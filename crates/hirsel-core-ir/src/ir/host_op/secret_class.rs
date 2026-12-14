@@ -21,6 +21,8 @@ impl HostOp {
                 | Self::SecretSignKeyFromSeed
                 | Self::SecretKeyShare
                 | Self::SecretAgree
+                | Self::SecretAgreementKey
+                | Self::SecretAgreeWith
                 | Self::SecretAeadSeal
                 | Self::SecretAeadOpen
                 | Self::SecretRedactor

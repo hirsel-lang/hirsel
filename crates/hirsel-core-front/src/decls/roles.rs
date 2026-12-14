@@ -58,7 +58,7 @@ impl Role {
             && (path.0.modules == ["secret"]
                 && matches!(
                     path.0.name.as_str(),
-                    "KeyShare" | "ClientOffer" | "HandshakeIkm"
+                    "KeyShare" | "AgreementKey" | "ClientOffer" | "HandshakeIkm"
                 )
                 || path.0.modules == ["schedule"] && path.0.name == "Schedule"
                 || path.0.modules == ["packet"]

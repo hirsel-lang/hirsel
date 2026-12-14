@@ -456,8 +456,11 @@ impl HostOp {
             | HostOp::WriteAt
             | HostOp::SecretWrap
             | HostOp::SecretPublicKey
-            | HostOp::SecretKeyShare => (vec![v(u64_), v(u64_), v(bytes)], outcome),
-            HostOp::SecretAgree => (vec![v(u64_), v(bytes), v(bytes)], outcome),
+            | HostOp::SecretKeyShare
+            | HostOp::SecretAgreementKey => (vec![v(u64_), v(u64_), v(bytes)], outcome),
+            HostOp::SecretAgree | HostOp::SecretAgreeWith => {
+                (vec![v(u64_), v(bytes), v(bytes)], outcome)
+            }
             HostOp::SecretSignKey | HostOp::SecretSignKeyFromSeed => {
                 (vec![v(u64_), v(u64_), v(bytes), v(bytes)], outcome)
             }

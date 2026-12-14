@@ -57,6 +57,7 @@ impl Cx<'_, '_, '_> {
             HostOp::MlKemDraw
             | HostOp::MlKemShared
             | HostOp::SecretKeyShare
+            | HostOp::SecretAgreementKey
             | HostOp::SecretTicketKey
             | HostOp::Hse1Seal => vec![first],
             HostOp::SecretFinishClient | HostOp::SecretAgree => {
@@ -64,6 +65,7 @@ impl Cx<'_, '_, '_> {
                 self.consume(vals[0], n);
                 vec![share]
             }
+            // The key is lent and stays usable whatever the result (TLS-8).
             _ => vec![self.runtime_key(first, n)],
         };
         match op {
@@ -88,7 +90,7 @@ impl Cx<'_, '_, '_> {
             HostOp::SecretRedactorAdd => operands.push(self.runtime_key(vals[1]?, n)),
             HostOp::SecretRedactFinish => operands.push(vals[1]?),
             HostOp::SecretSignKey => operands.extend([vals[1]?, vals[2]?, vals[3]?]),
-            HostOp::SecretAgree => operands.extend([vals[1]?, vals[2]?]),
+            HostOp::SecretAgree | HostOp::SecretAgreeWith => operands.extend([vals[1]?, vals[2]?]),
             HostOp::SecretSignKeyFromSeed => {
                 operands.extend([self.runtime_key(vals[1]?, n), vals[2]?, vals[3]?])
             }
@@ -102,9 +104,13 @@ impl Cx<'_, '_, '_> {
             HostOp::SecretSign
             | HostOp::SecretSignTlsServerVerify
             | HostOp::SecretPublicKey
-            | HostOp::SecretKeyShare => {
+            | HostOp::SecretKeyShare
+            | HostOp::SecretAgreementKey => {
                 let alg = self.runtime_alg(f, 1, vals[1], n)?;
-                if matches!(op, HostOp::SecretKeyShare | HostOp::SecretPublicKey) {
+                if matches!(
+                    op,
+                    HostOp::SecretKeyShare | HostOp::SecretAgreementKey | HostOp::SecretPublicKey
+                ) {
                     operands.extend([alg, vals[2]?]);
                 } else {
                     operands.extend([alg, vals[2]?, vals[3]?, vals[4]?]);

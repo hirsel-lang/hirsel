@@ -63,6 +63,7 @@ impl HostOp {
             | Self::SecretTicketKey
             | Self::SecretSignKey
             | Self::SecretKeyShare
+            | Self::SecretAgreementKey
             | Self::Hse1Seal => &[GrantKind::Random],
             Self::HandoverClaim | Self::HandoverAdopt => &[GrantKind::Handover, GrantKind::Net],
             Self::HandoverInspect | Self::HandoverMeta | Self::HandoverExchange => {
@@ -207,6 +208,7 @@ impl HostOp {
             | Self::TlsHandshakePsk
             | Self::TlsResumptionMaster
             | Self::SecretAgree
+            | Self::SecretAgreeWith
             | Self::ScheduleDtls12 => &[GrantKind::Secret],
             Self::ClockAdvance
             | Self::ClockAdvanceBoot

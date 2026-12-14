@@ -519,6 +519,8 @@ operations! {
     ("secret", "finish_client", Lane::Runtime(Kernel::Net(HostOp::SecretFinishClient)), "B", "pq-exchange-9476", false),
     ("schedule", "tls13_pq", Lane::Runtime(Kernel::Media(HostOp::ScheduleTls13Pq)), "A", "pq-exchange-9476", false),
     ("secret", "agree", Lane::Runtime(Kernel::Net(HostOp::SecretAgree)), "B", "secret-agree-9061", false),
+    ("secret", "agreement_key", Lane::Runtime(Kernel::Net(HostOp::SecretAgreementKey)), "B", "agreement-key", false),
+    ("secret", "agree_with", Lane::Runtime(Kernel::Net(HostOp::SecretAgreeWith)), "B", "agreement-key", false),
     ("schedule", "quic_initial", Lane::Runtime(Kernel::Media(HostOp::ScheduleQuicInitial)), "A", "media-w0-crypto-build-2282", false),
     ("schedule", "import_traffic", Lane::Runtime(Kernel::Media(HostOp::ScheduleImportTraffic)), "A", "media-w0-crypto-build-2282", false),
     ("schedule", "sealer", Lane::Runtime(Kernel::Media(HostOp::ScheduleSealer)), "A", "media-w0-crypto-build-2282", false),

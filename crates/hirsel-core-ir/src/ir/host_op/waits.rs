@@ -51,6 +51,8 @@ impl HostOp {
                     | HostOp::SecretPublicKey
                     | HostOp::SecretKeyShare
                     | HostOp::SecretAgree
+                    | HostOp::SecretAgreementKey
+                    | HostOp::SecretAgreeWith
                     | HostOp::SecretAeadSeal
                     | HostOp::SecretAeadOpen
                     | HostOp::SecretRedactor

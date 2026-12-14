@@ -947,3 +947,52 @@ fn pq_exchange_guest_law() {
         }
     }
 }
+
+/// A reusable agreement key has no recorded form: a recording refuses it with `Denied`
+/// before any draw, charge or write, so the tape holds no operation frame, and its replay
+/// refuses it the same way.
+#[test]
+fn agreement_key_denied_in_recording() {
+    let source = "pub fn main(r: Random) -> Result[(), Exit] {
+    let mut public: Bytes = list.with_capacity(32)
+    let denied = match secret.agreement_key(r, X25519, mut public) {
+        Error(Denied) => true,
+        _ => false,
+    }
+    assert(denied && list.len(public) == 0)
+    Ok(())
+}
+";
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = source_request(source, dir.path());
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/core");
+    request.inputs.packages[1] = PackageManifest::directory(&core, package("core"), true).unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        let mut options = native_options(backend, dir.path());
+        options.root_limit = 1 << 20;
+        options.grant_mask = 1 << grant_kind("Random").unwrap();
+        options.runtime = env_record_runtime();
+        options.recording = true;
+        let built = product.build(&entry, &options).unwrap();
+        let tape = dir.path().join(format!("{backend:?}.tape"));
+        let (code, _, err) = tape_run(&built.executable, &[], Some(&tape));
+        assert_eq!(code, Some(0), "{backend:?}: {err}");
+        use hirsel_tape_format::Frame;
+        let frames = hirsel_driver_fixtures::recording::rl8_root_frames(&tape);
+        assert!(
+            frames.iter().all(|f| !matches!(
+                f,
+                Frame::Issue { .. } | Frame::Op { .. } | Frame::Done { .. }
+            )),
+            "{backend:?}: a refused agreement key issued, drew or delivered data"
+        );
+        let (code, _, err) =
+            hirsel_driver_fixtures::recording::u4_replay(&built.executable, &tape, None);
+        assert_eq!(code, Some(0), "{backend:?}: {err}");
+    }
+}

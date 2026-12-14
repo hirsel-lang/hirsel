@@ -187,6 +187,10 @@ pub enum HostOp {
     SecretAnswerServer = 280,
     SecretFinishClient = 281,
     ScheduleTls13Pq = 282,
+    /// TLS-8: a reusable agreement key that ordinary agreements borrow.
+    SecretAgreementKey = 283,
+    /// TLS-8: the agreed value of a borrowed `AgreementKey`, designated as a `Secret`.
+    SecretAgreeWith = 284,
     MlKemDraw = 277,
     MlKemShared = 278,
     StdoutSize = hirsel_core_ids::host_op::TERM_SIZE as isize,
@@ -379,6 +383,8 @@ impl HostOp {
         HostOp::SecretSignKeyFromSeed,
         HostOp::SecretKeyShare,
         HostOp::SecretAgree,
+        HostOp::SecretAgreementKey,
+        HostOp::SecretAgreeWith,
         HostOp::ScheduleQuicInitial,
         HostOp::ScheduleImportTraffic,
         HostOp::ScheduleTls13,

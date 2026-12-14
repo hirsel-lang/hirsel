@@ -1731,6 +1731,7 @@ pub opaque resource type ClientOffer
 pub opaque resource type HandshakeIkm
 pub type PqGroup = X25519MlKem768 | MlKem1024
 pub opaque resource type KeyShare
+pub opaque resource type AgreementKey
 pub opaque resource type Schedule
 pub opaque resource type Sealer
 pub opaque resource type Opener
@@ -1754,6 +1755,8 @@ pub fn answer_server(group: PqGroup, peer: Bytes, r: Random, mut reply: Bytes) -
 pub fn finish_client(take state: ClientOffer, peer: Bytes) -> Result[HandshakeIkm, KeyError]
 pub fn key_share(r: Random, g: Group, mut public: Bytes) -> Result[KeyShare, KeyError]
 pub fn agree(take k: KeyShare, peer: Bytes, uses: String) -> Result[Secret, KeyError]
+pub fn agreement_key(r: Random, g: Group, mut public: Bytes) -> Result[AgreementKey, KeyError]
+pub fn agree_with(k: AgreementKey, peer: Bytes, uses: String) -> Result[Secret, KeyError]
 pub fn sign_key(alg: SignAlg, r: Random, uses: String, mut public: Bytes) -> Result[Secret, KeyError]
 pub fn sign(key: Secret, alg: SignAlg, r: Random, msg: Bytes, mut out: Bytes) -> Result[u64, KeyError]
 
@@ -1801,6 +1804,7 @@ neither domain is marked issued. A recorded pair binds each sealer to its positi
 |---|---|---|---|---|
 | `ClientOffer`, `HandshakeIkm` | resource, mechanical | `cross` | 8 | erase the exchange state and refund its charge |
 | `KeyShare` | resource, mechanical | `cross` | 8 | erase owned state and refund the share |
+| `AgreementKey` | resource, mechanical | `cross` | 8 | erase the private key, retire its registry ticket and refund the key |
 | `Schedule` | resource, mechanical | `cross` | 8 | erase secrets, retire sender ledgers and refund schedule charges |
 | `Sealer`, `Opener`, `HeaderMask` | resource, mechanical | `cross` | 8 | erase owned state and refund the object |
 
@@ -1874,6 +1878,34 @@ can hold the value while its entry lives, and it is refused while any schedule's
 holds that value. Without that, a host share agreed against a schedule's peer key would give
 the program that schedule's handshake secret, under whose keys it could seal with the
 schedule's own nonces.
+
+**Reusable agreement keys.** `secret.agreement_key(r, g, mut public)` generates a private
+key for `g`, as `key_share` does, and appends its public key to the spare of `public`. The
+key serves several ordinary agreements, as a protocol's static key does (Noise XX), and
+reaches no key schedule: `tls13`, `dtls12` and the PSK constructors take only a `KeyShare`.
+The key is registered in the agreements registry before its public key is written. The
+results, in this order:
+
+- `Denied` before issue in a recording or a replay, which have no form for the key.
+- `Capacity(c)` before issue when `public`'s spare is shorter than the public key, with its
+  length as `requested`.
+- `Capacity(c)` before issue when the current limit refuses the key's 128 bytes.
+- The key.
+
+`secret.agree_with(k, peer, uses)` borrows `k` and gives what `agree` would for the same
+private key, `peer` and `uses`, with `agree`'s work, charges and results, in its order
+(`Denied` first in a recording or a replay). The key stays usable whatever the result, so a
+bad peer key or a `Denied` leaves it for the next agreement. Each agreement reserves the
+agreed value as an ordinary agreement and pays its own 48-byte entry. A reservation lives
+while a share issued before it could still request a use it excludes (reservation lifetime,
+below): with no such share outstanding, the agreement's own entry retires and is refunded
+before it returns. A key counts toward the schedule side of that rule, so a schedule
+reservation made while a key lives is kept until the key drops.
+
+Dropping the key erases its private key, retires its ticket, which releases the
+reservations it was keeping, and refunds its 128 bytes. A queued message's discard and a
+unit's teardown drop it the same way. A key crosses to another unit as a handle; a crossing
+into or out of a recorded unit refuses it.
 
 **Signing key and certificate.** `secret.sign_key(alg, r, uses, mut public)` generates an
 Ed25519, P-256 or ML-DSA-65 key and designates its document ([TLS-5](#tls-5-secrets), signing
@@ -2425,7 +2457,8 @@ construction refunds everything it admitted before it returns.
 | --- | --- | --- |
 | `KeyShare` | 64 | at drop, or when a constructor consumes the share after schedule admission. A pre-issue refusal returns the charged share |
 | `Schedule` (each constructor and `srtp`) | 512 | at drop |
-| agreement registry entry (`tls13`, `dtls12`, `agree`) | 48, together with the schedule or the agreed Secret | when the entry retires, possibly after schedule drop. A refused construction refunds it at once |
+| `AgreementKey` | 128 | at drop |
+| agreement registry entry (`tls13`, `dtls12`, `agree`, `agree_with`) | 48, together with the schedule or the agreed Secret | when the entry retires, possibly after schedule drop. A refused construction refunds it at once |
 | send-key registry entry (SFrame send import) | 48, together with the schedule | at run end. A refused import refunds it at once |
 | a ledger entry (each issued sealer) | 16 | when its ledger retires |
 | `Sealer`, `Opener` | 1024 | at drop |

@@ -169,6 +169,8 @@ impl HostOp {
             HostOp::SecretSignKeyFromSeed => "secret_sign_key_from_seed",
             HostOp::SecretKeyShare => "secret_key_share",
             HostOp::SecretAgree => "secret_agree",
+            HostOp::SecretAgreementKey => "secret_agreement_key",
+            HostOp::SecretAgreeWith => "secret_agree_with",
             HostOp::ScheduleQuicInitial => "schedule_quic_initial",
             HostOp::ScheduleImportTraffic => "schedule_import_traffic",
             HostOp::ScheduleTls13 => "schedule_tls13",

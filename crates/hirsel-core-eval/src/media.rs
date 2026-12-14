@@ -1,5 +1,6 @@
 use super::*;
 mod pq;
+use hirsel_core_net::key_agreement::AGREEMENT_KEY_CHARGE;
 use hirsel_core_net::pq_exchange::{ClientOffer, HandshakeIkm, IKM_CHARGE};
 use hirsel_core_net::{
     agreement_registry::RegistryVerdict,
@@ -20,6 +21,7 @@ type Cipher = packet_protection::Cipher<PacketCipher>;
 
 pub(super) enum Payload {
     Share(key_share::Share),
+    Key(key_share::Key),
     ClientOffer(ClientOffer),
     Ikm(HandshakeIkm),
     Schedule(packet_schedule::Schedule<Limit>),
@@ -43,8 +45,8 @@ pub(super) struct Media {
 }
 
 pub(super) struct RegistryCharge {
-    payer: Limit,
-    queue: Arc<Mutex<Vec<Limit>>>,
+    pub(super) payer: Limit,
+    pub(super) queue: Arc<Mutex<Vec<Limit>>>,
 }
 
 impl Drop for RegistryCharge {
@@ -95,6 +97,11 @@ impl Machine<'_> {
                 drop(share);
                 self.refund_registry();
                 64
+            }
+            Payload::Key(key) => {
+                drop(key);
+                self.refund_registry();
+                AGREEMENT_KEY_CHARGE
             }
             Payload::ClientOffer(offer) => offer.charge(),
             Payload::Ikm(_) => IKM_CHARGE,
@@ -347,7 +354,7 @@ impl Machine<'_> {
         }
     }
 
-    fn refund_registry(&mut self) {
+    pub(super) fn refund_registry(&mut self) {
         let refunds = std::mem::take(&mut *self.host.world.agreement_refunds.lock().unwrap());
         for payer in refunds {
             self.refund(payer, REGISTRY_CHARGE);

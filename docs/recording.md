@@ -1170,6 +1170,7 @@ what the receiving unit can observe of it without a host operation:
 | a capability of virtual construction | its kind and its home unit's stream number; no rule list and no cell state. Every operation on it in the receiving unit passes the replay point there (virtual capabilities across units, above) |
 | `Secret` designation | its designation (below) and its canonical policy |
 | `KeyShare`, `Schedule`, `Sealer`, `Opener`, `HeaderMask` | its origin and profile; a schedule's stage, generations, retired spaces and sender ledger; a sealer's floor and highest sealed counter per domain; never key bytes |
+| `AgreementKey` | none: it has no recorded form. `secret.agreement_key` and `secret.agree_with` are `Denied` in a recording or a replay before any draw, charge or write, and no operation frame is written |
 | `Args`, `Child`, `Unique`, `Site`, `StaticFn`, a plain `fn` | as plain bytes; a function as its code descriptor |
 
 A snapshot starts with its kind tag: `Client` 0, `Shared` 1, `Socket` 2, `Listener` 3,

@@ -9,6 +9,8 @@ impl HostOp {
             | Self::SecretAnswerServer
             | Self::SecretFinishClient
             | Self::ScheduleTls13Pq
+            | Self::SecretAgreementKey
+            | Self::SecretAgreeWith
             | Self::MlKemShared
             | Self::SecretTicketKey
             | Self::SecretTicketSeal
@@ -150,6 +152,8 @@ impl HostOp {
             Self::SecretSignKeyFromSeed => native_import::hirsel_core_secret_sign_key_from_seed,
             Self::SecretKeyShare => native_import::hirsel_core_secret_key_share,
             Self::SecretAgree => native_import::hirsel_core_secret_agree,
+            Self::SecretAgreementKey => native_import::hirsel_core_secret_agreement_key,
+            Self::SecretAgreeWith => native_import::hirsel_core_secret_agree_with,
             Self::ScheduleQuicInitial => native_import::hirsel_core_schedule_quic_initial,
             Self::ScheduleImportTraffic => native_import::hirsel_core_schedule_import_traffic,
             Self::ScheduleTls13 => native_import::hirsel_core_schedule_tls13,

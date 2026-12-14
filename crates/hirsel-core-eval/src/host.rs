@@ -89,6 +89,8 @@ impl Machine<'_> {
             HostOp::SecretSignKeyFromSeed => return self.secret_sign_key_from_seed(t, a),
             HostOp::SecretKeyShare => return self.key_share(t, a),
             HostOp::SecretAgree => return self.secret_agree(t, a),
+            HostOp::SecretAgreementKey => return self.agreement_key(t, a),
+            HostOp::SecretAgreeWith => return self.agree_with(t, a),
             HostOp::SecretWrap
             | HostOp::SecretUnwrap
             | HostOp::SecretSign
@@ -247,6 +249,8 @@ impl Machine<'_> {
             | HostOp::SecretSignKeyFromSeed
             | HostOp::SecretKeyShare
             | HostOp::SecretAgree
+            | HostOp::SecretAgreementKey
+            | HostOp::SecretAgreeWith
             | HostOp::ScheduleQuicInitial
             | HostOp::ScheduleImportTraffic
             | HostOp::ScheduleTls13

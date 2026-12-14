@@ -812,6 +812,7 @@ tags!(HostOp {
     169 => SecretHmacSha1,
     170 => SecretVerifyHmacSha1,
     171 => SecretDeriveDigest,
+    172 => SecretAgreementKey,
     173 => NetDenials,
     174 => NetNarrowBegin,
     175 => NetNarrowEnd,
@@ -894,6 +895,7 @@ tags!(HostOp {
     252 => MlKemShared,
     253 => HubCall,
     254 => ChildCall,
+    255 => SecretAgreeWith,
 });
 
 tags!(RaiseCause {
