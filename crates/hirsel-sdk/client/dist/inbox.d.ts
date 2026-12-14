@@ -17,10 +17,14 @@ export declare class Inbox {
     private bufferedNum;
     private endedAttempt?;
     private activePool?;
+    private assembling?;
+    private activeAttempt?;
+    private recordLimit;
     seal(): void;
     receiver(attempt: number, codec: Codec<Frame>, limit: bigint, receive: Receive): ({ data }: {
         data: unknown;
     }) => void;
     private drain;
+    private assemble;
 }
 export {};

@@ -54,6 +54,8 @@ pub fn law_repair_coalesced(tasks: Tasks, c: Clock, r: Random) -> bool {
                 ended: list.new(),
                 group_bytes: 0u64,
                 frame_limit: 18446744073709551615u64,
+                record_bytes: 0u64,
+                record_limit: 18446744073709551615u64,
                 progress: list.new(),
                 due: list.new(),
             )),
@@ -741,6 +743,254 @@ fn wire_no_end(output: List[WireOutput]) -> bool {
 @test
 fn test_join_waits(tasks: Tasks, clock: Clock, random: Random) -> Result[(), ()] waits {
     if law_join_waits(tasks, clock, random) {
+        Ok(())
+    } else {
+        Error(())
+    }
+}
+
+const PIECE_FRAME: u64 = 16384u64
+
+fn piece_board(width: u64, mark: u8) -> List[SubRow] {
+    let mut key: Bytes = list.new()
+    std.codec.put_u64(mut key, 1u64)
+    let mut value: Bytes = list.with_capacity(width)
+    for _ in 0 .. width {
+        list.push(mut value, mark)
+    }
+    let mut rows: List[SubRow] = list.new()
+    list.push(mut rows, SubRow(sub: 1u32, key: take key, value: Some(take value)))
+    take rows
+}
+
+fn piece_session(tasks: Tasks, c: Clock, r: Random, head: Sender[HeadInput]) -> WireSession[()] {
+    let mut config = wire_defaults(1048576u64, std.http_origin.native_origin())
+    config.socket.max_frame = PIECE_FRAME
+    let service: Service[
+        WireSession[()],
+    ] = wire_service_seed(r, no_wire(), head, c, tasks, take config, string.new())
+    let Service(context: take initial, ..) = take service
+    let mut owner = take initial
+    owner.seat.joined = Some(7u64)
+    list.push(mut owner.seat.subs, (1u32, 1u64))
+    take owner
+}
+
+fn piece_stage(
+    mut owner: WireSession[()],
+    mut work: WireWork,
+    version: u64,
+    take body: OweBody,
+) -> bool {
+    match wire_update(
+        mut owner,
+        mut work,
+        Update(
+            version: version,
+            content: Some(Owe(session: 7u64, version: version, body: take body)),
+            outcomes: list.new(),
+            exact: false,
+            reader_age: None,
+            slot: None,
+        ),
+    ) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+fn piece_complete(take rows: List[SubRow]) -> OweBody {
+    let mut generations: List[(u32, u64)] = list.new()
+    list.push(mut generations, (1u32, 1u64))
+    let mut groups: List[OwedGroup] = list.new()
+    list.push(mut groups, fixture_owed_group(1u32, true, rows))
+    let mut content = empty_owe_content()
+    content.generations = take generations
+    content.rows = take rows
+    content.groups = take groups
+    Content(take content)
+}
+
+// One write turn: the session hands over a frame and the socket confirms it.
+fn piece_poll(mut owner: WireSession[()], mut work: WireWork) -> Option[Frame] {
+    let frame = result.unwrap(wire_step(mut owner, mut work, WPoll(true)))
+    if option.is_some(frame) {
+        let _ = result.unwrap(wire_step(mut owner, mut work, WSent))
+    }
+    take frame
+}
+
+fn piece_frame_bytes(f: Frame) -> u64 {
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut out, f))
+    list.len(out)
+}
+
+fn piece_value(groups: List[Group]) -> Option[Bytes] {
+    let rows = publication_rows(clone(groups))
+    if list.len(rows) != 1u64 || complete_subs(groups) != [1u32] {
+        return None
+    }
+    clone(rows[0u64].value)
+}
+
+// Around the negotiated frame size a Complete is one Batch while its encoding fits and ordered
+// Pieces of one record past it; past the session's record bound it is refused whole.
+pub fn law_large_complete_pieces(tasks: Tasks, c: Clock, r: Random) -> bool {
+    let (head, requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let mut owner = piece_session(tasks, c, r, head)
+    let mut work = wire_work()
+    let mut whole = 0u64
+    let mut pieced = 0u64
+    let mut exact = true
+    let mut version = 10u64
+    for width in PIECE_FRAME - 160u64 .. PIECE_FRAME + 40u64 {
+        version += 1u64
+        let mark: u8 = int.narrow(width % 251u64)
+        let rows = piece_board(width, mark)
+        let expected = clone(rows[0u64].value)
+        if !piece_stage(mut owner, mut work, version, piece_complete(take rows)) {
+            return false
+        }
+        let mut open: Option[PieceTransfer] = None
+        let mut delivered: Option[Frame] = None
+        let mut pieces = 0u64
+        while let Some(take frame) = piece_poll(mut owner, mut work) {
+            exact = exact && piece_frame_bytes(frame) <= PIECE_FRAME && option.is_none(delivered)
+            match take frame {
+                Piece(transfer, total, offset, take data) => {
+                    pieces += 1u64
+                    match take_piece(mut open, transfer, total, offset, data, 1048576u64) {
+                        Ok(Waiting) => (),
+                        Ok(Assembled(take f)) => {
+                            exact = exact && piece_frame_bytes(f) > PIECE_FRAME
+                            delivered = Some(take f)
+                        },
+                        Error(_) => return false,
+                    }
+                },
+                take other => {
+                    exact = exact && option.is_none(open)
+                    delivered = Some(take other)
+                },
+            }
+        }
+        exact = exact
+            && option.is_none(work.state.writes.transfer)
+            && match delivered {
+                Some(Batch(_, _, _, groups, ..)) => piece_value(groups) == expected,
+                _ => false,
+            }
+        if pieces == 0u64 {
+            whole += 1u64
+        } else {
+            exact = exact && pieces >= 2u64
+            pieced += 1u64
+        }
+    }
+    version += 1u64
+    let over = wire_subscription_record_limit(1048576u64) + 1u64
+    if !piece_stage(mut owner, mut work, version, piece_complete(piece_board(over, 1u8))) {
+        return false
+    }
+    let refused = match piece_poll(mut owner, mut work) {
+        Some(
+            Ended(1u32, Refused(Budget(Room(..)))),
+        ) => option.is_none(piece_poll(mut owner, mut work)),
+        _ => false,
+    }
+    let _ = take requests
+    exact && whole != 0u64 && pieced != 0u64 && refused && !owner.seat.reset_seen
+}
+
+@test
+fn test_large_complete_pieces(tasks: Tasks, clock: Clock, random: Random) -> Result[(), ()] {
+    if law_large_complete_pieces(tasks, clock, random) {
+        Ok(())
+    } else {
+        Error(())
+    }
+}
+
+type PieceCut = RetiredSub | QueuedReset | DroppedPiece
+
+// A transfer cut after its first piece leaves nothing staged, and the next frame is the Reset
+// that discards the partial record: no later piece and no assembled Complete reach the client.
+pub fn law_piece_transfer_aborts(tasks: Tasks, c: Clock, r: Random) -> bool {
+    let mut cuts: List[PieceCut] = list.new()
+    list.push(mut cuts, RetiredSub)
+    list.push(mut cuts, QueuedReset)
+    list.push(mut cuts, DroppedPiece)
+    for cut in cuts {
+        let (head, requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+        let mut owner = piece_session(tasks, c, r, head)
+        let mut work = wire_work()
+        let body = piece_complete(piece_board(3u64 * PIECE_FRAME, 5u8))
+        if !piece_stage(mut owner, mut work, 11u64, take body) {
+            return false
+        }
+        let first = match cut {
+            DroppedPiece => result.unwrap(wire_step(mut owner, mut work, WPoll(true))),
+            _ => piece_poll(mut owner, mut work),
+        }
+        let mut open: Option[PieceTransfer] = None
+        let Some(Piece(transfer, total, offset, take data)) = take first else {
+            return false
+        }
+        let Ok(Waiting) = take_piece(mut open, transfer, total, offset, data, 1048576u64) else {
+            return false
+        }
+        match cut {
+            RetiredSub => {
+                owner.seat.subs = list.new()
+                list.push(mut owner.seat.subs, (1u32, 2u64))
+            },
+            QueuedReset => {
+                if !piece_stage(mut owner, mut work, 12u64, Reset(reset_reasons(false, false))) {
+                    return false
+                }
+            },
+            DroppedPiece => {
+                let _ = result.unwrap(wire_step(mut owner, mut work, WDropped))
+            },
+        }
+        let mut reset_first = false
+        let mut seen = 0u64
+        while let Some(take frame) = piece_poll(mut owner, mut work) {
+            if seen == 0u64 {
+                reset_first = match frame {
+                    Reset(..) => true,
+                    _ => false,
+                }
+            }
+            seen += 1u64
+            match take frame {
+                Piece(transfer, total, offset, take data) => {
+                    if let Ok(
+                        Assembled(_),
+                    ) = take_piece(mut open, transfer, total, offset, data, 1048576u64) {
+                        return false
+                    }
+                },
+                take other => {
+                    if let Error(_) = piece_interrupted(mut open, other) {
+                        return false
+                    }
+                },
+            }
+        }
+        let _ = take requests
+        if !reset_first || option.is_some(open) || option.is_some(work.state.writes.transfer) {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn test_piece_transfer_aborts(tasks: Tasks, clock: Clock, random: Random) -> Result[(), ()] {
+    if law_piece_transfer_aborts(tasks, clock, random) {
         Ok(())
     } else {
         Error(())

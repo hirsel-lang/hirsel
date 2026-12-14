@@ -132,6 +132,12 @@ public struct ClientState: Sendable {
         return min(frameLimit, Int(open.hard.bytes - open.reserve.bytes))
     }
 
+    /// The largest record the session takes from Pieces: its open room, not one frame.
+    public var recordLimit: Int {
+        guard let open else { return frameLimit }
+        return Int(clamping: open.hard.bytes - open.reserve.bytes)
+    }
+
     public var isEnded: Bool { phase == .ended }
     public var isOffline: Bool { phase == .offline }
     public private(set) var lastCloseCode: UInt32?
@@ -347,7 +353,12 @@ public struct ClientState: Sendable {
 
     private mutating func receive(_ frame: Frame, _ arrivalUs: UInt64, _ effects: inout [StepEffect]) throws {
         let bytes = try FrameCodec.encode(frame).count
-        guard bytes <= frameLimit else { throw HirselCodecError.invalidTag }
+        var limit = frameLimit
+        if case let .batch(_, _, _, groups, _, _, _, _, _) = frame,
+           groups.contains(where: { if case .complete = $0 { true } else { false } }) {
+            limit = recordLimit
+        }
+        guard bytes <= limit else { throw HirselCodecError.invalidTag }
         switch (phase, frame) {
         case let (.welcome, .refusedOpen(.behind(applied))):
             try refusedOpen(.behind(applied), &effects)

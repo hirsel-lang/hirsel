@@ -121,6 +121,8 @@ public actor RemoteSession {
     private var connected = false
     private var transport: (any FrameTransport)?
     private var receiver: Task<Void, Never>?
+    /// A record arriving as Pieces: inert until its last byte, then one Batch carrying a Complete.
+    private var assembling: (transfer: UInt64, total: UInt32, record: Data)?
     private var sender: Task<Void, Never>?
     private var sends: [StepEffect] = []
     private var waiter: (UUID, CheckedContinuation<Void, Never>)?
@@ -339,7 +341,46 @@ public actor RemoteSession {
     private func received(_ id: UInt64, _ frame: Frame) {
         guard attempt == id else { return }
         receiver = nil
-        _ = apply(.received(id, frame), arrivalUs: DispatchTime.now().uptimeNanoseconds / 1000)
+        var whole = frame
+        switch frame {
+        case let .piece(transfer, total, offset, data):
+            guard let step = assemble(transfer, total, offset, data) else { lost(id, 1007, fromPeer: false); return }
+            guard let record = step else { readIfReady(); return }
+            whole = record
+        case .batch where assembling != nil:
+            lost(id, 1007, fromPeer: false)
+            return
+        case .reset:
+            assembling = nil
+        default:
+            break
+        }
+        _ = apply(.received(id, whole), arrivalUs: DispatchTime.now().uptimeNanoseconds / 1000)
+    }
+
+    /// Takes the next Piece of the open record, or opens one at offset zero: nil refuses the
+    /// Piece, `.some(nil)` waits for more, and the last Piece yields the record's frame.
+    private func assemble(_ transfer: UInt64, _ total: UInt32, _ offset: UInt32, _ data: Data) -> Frame?? {
+        guard !data.isEmpty else { return nil }
+        var open: (transfer: UInt64, total: UInt32, record: Data)
+        if let current = assembling {
+            open = current
+        } else {
+            guard offset == 0, Int(total) <= state.recordLimit else { return nil }
+            open = (transfer, total, Data(capacity: Int(total)))
+        }
+        assembling = nil
+        guard open.transfer == transfer, open.total == total, Int(offset) == open.record.count,
+              data.count <= Int(total) - open.record.count else { return nil }
+        open.record.append(data)
+        if open.record.count < Int(total) {
+            assembling = open
+            return .some(nil)
+        }
+        guard let frame = try? FrameCodec.decode(open.record),
+              case let .batch(_, _, _, groups, _, _, _, _, _) = frame,
+              groups.contains(where: { if case .complete = $0 { true } else { false } }) else { return nil }
+        return .some(frame)
     }
 
     private func lost(_ id: UInt64, _ code: UInt32, fromPeer: Bool = true) {
@@ -349,6 +390,7 @@ public actor RemoteSession {
     }
 
     private func hangup() {
+        assembling = nil
         attempt = nil
         connected = false
         receiver?.cancel()

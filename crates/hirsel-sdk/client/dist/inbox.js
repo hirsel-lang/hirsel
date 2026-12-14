@@ -393,6 +393,22 @@ function isAdjacentBatch(frame) {
     return true;
 }
 const maxSafeLimit = BigInt(Number.MAX_SAFE_INTEGER);
+/**
+ * @typedef {{attempt: number; transfer: bigint; record: Uint8Array; at: number}} Assembling
+ */
+/**
+ * @param {Frame} frame
+ * @returns {boolean}
+ */
+function carriesComplete(frame) {
+    if (frame.tag !== 'Batch')
+        return false;
+    const groups = frame.values[3];
+    for (let i = 0; i < groups.length; i++)
+        if (groups[i].tag === 'Complete')
+            return true;
+    return false;
+}
 // A host command seals the current read-ahead group.
 export class Inbox {
     /**
@@ -410,6 +426,15 @@ export class Inbox {
      */
     activePool;
     /**
+     * @type {(Assembling) | undefined}
+     */
+    assembling;
+    /**
+     * @type {(number) | undefined}
+     */
+    activeAttempt;
+    recordLimit = 0n;
+    /**
      * @returns {void}
      */
     seal() { this.tail = undefined; }
@@ -425,6 +450,8 @@ export class Inbox {
          * @type {Incoming | undefined}
          */
         let spare;
+        this.assembling = undefined;
+        this.recordLimit = limit;
         const fastLimit = limit <= maxSafeLimit ? Number(limit) : -1;
         const group = (/**
          * @returns {Incoming}
@@ -462,6 +489,7 @@ export class Inbox {
                         return;
                     }
                     this.activePool = pool;
+                    this.activeAttempt = attempt;
                     try {
                         const drained = this.drain(data, adjacent, codec, receive, 0, pool);
                         if (drained !== undefined && drained instanceof Promise)
@@ -597,13 +625,15 @@ export class Inbox {
                 }
             }
             /**
-             * @type {Frame}
+             * @type {Frame | undefined}
              */
             let frame;
             try {
                 frame = (native ? decodeCredit(bytes, pool) : undefined) ?? codec.decode(bytes);
+                frame = this.assemble(frame, codec);
             }
             catch {
+                this.assembling = undefined;
                 if (adjacent.length) {
                     const settled = receive.settle(adjacent);
                     if (settled !== undefined && settled instanceof Promise)
@@ -611,6 +641,8 @@ export class Inbox {
                 }
                 return receive.invalid();
             }
+            if (frame === undefined)
+                continue;
             if (frame.tag === 'Batch' && isAdjacentBatch(frame)) {
                 if (adjacent.length && (frame.values[6].length > 0) !== (adjacent[0].values[6].length > 0)) {
                     const settled = receive.settle(adjacent);
@@ -646,5 +678,56 @@ export class Inbox {
         }
         if (adjacent.length)
             return receive.settle(adjacent);
+    }
+    // A Piece joins the open record and yields its frame only when the record is whole. A Reset
+    // discards an open record, and a Batch before its last Piece breaks the publisher's order.
+    /**
+     * @param {Frame} frame
+     * @param {Codec<Frame>} codec
+     * @returns {Frame | undefined}
+     */
+    assemble(frame, codec) {
+        const attempt = (/**
+         * @type {number}
+         */
+        (this.activeAttempt));
+        const open = this.assembling?.attempt === attempt ? this.assembling : undefined;
+        if (frame.tag !== 'Piece') {
+            if (open === undefined)
+                return frame;
+            if (frame.tag === 'Batch')
+                throw new Error('a Batch interrupted a Piece transfer');
+            if (frame.tag === 'Reset')
+                this.assembling = undefined;
+            return frame;
+        }
+        const [transfer, total, offset, data] = frame.values;
+        if (data.byteLength === 0)
+            throw new Error('an empty Piece');
+        /**
+         * @type {Assembling}
+         */
+        let record;
+        if (open === undefined) {
+            if (offset !== 0 || BigInt(total) > this.recordLimit)
+                throw new Error('a Piece transfer outside the record limit');
+            record = { attempt, transfer, record: new Uint8Array(total), at: 0 };
+        }
+        else
+            record = open;
+        if (record.transfer !== transfer || record.record.byteLength !== total || record.at !== offset ||
+            data.byteLength > total - offset)
+            throw new Error('a Piece out of order');
+        record.record.set(data, offset);
+        record.at += data.byteLength;
+        if (record.at < total) {
+            this.assembling = record;
+            return undefined;
+        }
+        this.assembling = undefined;
+        const whole = codec.decode(record.record);
+        if (!carriesComplete(whole))
+            throw new Error('a Piece record without a Complete');
+        return whole;
     }
 }

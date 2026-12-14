@@ -345,6 +345,16 @@ impl ClientState {
         }
     }
 
+    /// The largest record the session takes from Pieces: its open room, not one frame.
+    pub fn record_limit(&self) -> usize {
+        match &self.open {
+            Some(open) => {
+                usize::try_from(open.hard.bytes - open.reserve.bytes).unwrap_or(usize::MAX)
+            }
+            None => self.frame_limit,
+        }
+    }
+
     pub fn is_ended(&self) -> bool {
         self.phase == Phase::Ended
     }

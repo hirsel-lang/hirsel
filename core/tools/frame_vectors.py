@@ -260,6 +260,9 @@ def vectors():
           'one Delta that changes no value, row or event and replaces slot 0 with Covered by no span and no tail', True)
     reset = pack('<IQIQ', 8, V, 0, 0)
     frame('revoked_send', 'Revoked(7u64)', pack('<IQ', 25, 7), 'A send retirement without an outcome')
+    frame('complete_piece', 'Piece(7u64, 40u32, 36u32, b("bbccddee"))',
+          pack('<IQII', 26, 7, 40, 36) + blob(bytes.fromhex('bbccddee')),
+          'The last piece of a transfer: its ID, the record total, the exact next offset and bytes')
     ordered = 'runner.QueueReply(send_id: 7u64, handle: 8u64, epoch: 9u64, position: 2u64, result: Decided(Returned(b("aabb"))))'
     frame('ordered_decision', f'Batch({HV}, Reader, 0x{AGE:016x}u64, list.new(), list.new(), list.new(), one({ordered}), None, None)',
           batch([], [], ordered=[pack('<QQQQII', 7, 8, 9, 2, 0, 0) + blob(identity)]),

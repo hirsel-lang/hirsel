@@ -10,7 +10,17 @@ impl ClientState {
         arrival_us: u64,
         effects: &mut Vec<StepEffect>,
     ) -> Step {
-        if bytes > self.frame_limit {
+        let limit = match &frame {
+            Frame::Batch(_, _, _, groups, ..)
+                if groups
+                    .iter()
+                    .any(|group| matches!(group, Group::Complete(..))) =>
+            {
+                self.record_limit()
+            }
+            _ => self.frame_limit,
+        };
+        if bytes > limit {
             return Err(CodecError::InvalidTag);
         }
         let bytes = bytes as u64;

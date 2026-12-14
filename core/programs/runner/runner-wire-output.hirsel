@@ -726,7 +726,16 @@ fn wire_take_output[G: send](s: WireSession[G], mut work: WireWork) -> Result[Op
         generations: take instances,
         external: source,
     ) = continue_outcomes(mut work.state.writes.output, take selected, s.origin.frame_max)?
-    let f = if work.state.retained.splice {
+    let pieces = wire_output_size(pending_frame)
+        + cached_groups_size(tapes)
+        + encoded_done_bytes(packed_done)
+        > s.origin.frame_max
+    let stamps: List[(u32, u64)] = if pieces {
+        clone(instances)
+    } else {
+        list.new()
+    }
+    let f = if work.state.retained.splice && !pieces {
         work.state.writes.packing = take tapes
         work.state.writes.encoded = take packed_done
         take pending_frame
@@ -764,7 +773,94 @@ fn wire_take_output[G: send](s: WireSession[G], mut work: WireWork) -> Result[Op
             }
         }
     }
+    if pieces {
+        return wire_open_transfer(mut work.state.writes, f, take stamps, s.origin.frame_max)
+    }
     Ok(Some(take f))
+}
+
+fn wire_open_transfer(
+    mut writes: WireWriteProgress,
+    whole: Frame,
+    take generations: List[(u32, u64)],
+    max: u64,
+) -> Result[Option[Frame], u16] {
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let mut record: Bytes = list.new()
+    std.codec.encode(codec, mut record, whole) ?=> |_| 1009u16
+    if list.len(record) > 4294967295u64 {
+        return Error(1009u16)
+    }
+    writes.transfers += 1u64
+    writes
+        .transfer = Some(box
+        .new(WireTransfer(
+        id: writes.transfers,
+        record: take record,
+        at: 0u64,
+        check: writes.check,
+        generations: take generations,
+    )))
+    Ok(wire_transfer_frame(mut writes, max))
+}
+
+// Only a Pong overtakes the next piece; once the last is handed off nothing does until it is sent.
+fn wire_transfer_frame(mut writes: WireWriteProgress, max: u64) -> Option[Frame] {
+    let (id, total, offset) = match writes.transfer {
+        Some(t) => (t.id, list.len(t.record), t.at),
+        None => return None,
+    }
+    if offset == total {
+        return None
+    }
+    if let Some(nonce) = replace(mut writes.pong, None) {
+        return Some(Pong(nonce))
+    }
+    let end = order.min(total, offset + (max - PIECE_HEADER_BYTES))
+    let mut data: Bytes = list.new()
+    let mut check: Option[u64] = None
+    if let Some(mut t) = writes.transfer {
+        data = clone(list.slice(t.record, offset, end))
+        t.at = end
+        check = t.check
+    }
+    writes.check = check
+    Some(Piece(id, int.narrow(total), int.narrow(offset), take data))
+}
+
+// A retired instance or a queued Reset ends an unfinished transfer through the dropped-unit
+// Reset, which carries the outcomes it owes.
+fn wire_transfer_aborts[G: send](s: WireSession[G], work: WireWork) -> bool {
+    let Some(t) = work.state.writes.transfer else {
+        return false
+    }
+    if t.at == list.len(t.record) {
+        return false
+    }
+    let mut live = clone(t.generations)
+    if wire_drop_stale(mut live, s.seat.subs) {
+        return true
+    }
+    for o in work.state.writes.output {
+        if let Reset(..) = o.frame {
+            return true
+        }
+    }
+    false
+}
+
+// The head output is an External frame the owner sends itself, not one of an open transfer's Pieces.
+fn wire_external_head(writes: WireWriteProgress) -> bool noalloc {
+    list.len(writes.output) != 0u64
+        && writes.output[0u64].external == External
+        && option.is_none(writes.transfer)
+}
+
+fn wire_transfer_bytes(writes: WireWriteProgress) -> u64 noalloc {
+    match writes.transfer {
+        Some(t) => list.capacity(t.record),
+        None => 0u64,
+    }
 }
 
 type WireSendingRows: send {
@@ -799,6 +895,7 @@ fn wire_dropped[G: send](mut s: WireSession[G], mut work: WireWork) -> Result[()
     }
     work.state.writes.check = None
     work.state.writes.sending_complete = false
+    work.state.writes.transfer = None
     let mut reader_age: Option[u64] = None
     for item in work.state.writes.output {
         if let Reset(_, Reader, age, _, _, _) = item.frame {
@@ -818,6 +915,12 @@ fn wire_dropped[G: send](mut s: WireSession[G], mut work: WireWork) -> Result[()
 }
 
 fn wire_sent[G: send](mut s: WireSession[G], mut work: WireWork) {
+    if let Some(t) = work.state.writes.transfer {
+        if t.at != list.len(t.record) {
+            return
+        }
+    }
+    work.state.writes.transfer = None
     if let Some(mut wire) = work.state.retained.ordered {
         let writing = replace(mut wire.writing, list.new())
         for take unit in writing {
@@ -1106,7 +1209,12 @@ fn wire_stage_update_with_held[G: send](
     }
     let allowance = wire_group_allowance(s.origin.frame_max, reply_slots_max(s.seat.reply_bounds))
     let requested = cached_groups_size(live_groups)
-    if requested > allowance {
+    // A Complete-bearing Batch past one frame travels as Pieces of one record; an exact event
+    // never does.
+    let record = source != EventRound
+        && list.len(live_complete) != 0u64
+        && BATCH_HEADER_BYTES + requested <= wire_subscription_record_limit(s.budget)
+    if requested > allowance && !record {
         if list.len(live_complete) == 0u64 {
             if s.seat.reset_seen {
                 return Error(1008u16)

@@ -566,6 +566,41 @@ test('[hirsel.16] two handles on one query share one interest; closing a view re
   await idle(a);
 });
 
+// Loopback only: its Place cuts a held Batch into Pieces, the form a Runner sends a Complete larger than one frame in.
+test('[hirsel.16] a Complete in ordered Pieces shows nothing before its last byte, and a lost connection discards the rest', async () => {
+  const net = track(new Loopback(seed()));
+  const a = await net.install('A', 'A') as RealInstallation, b = await net.install('B', 'B');
+  const view = local(a.api.boardAll({project: P}), boardRules(a.api));
+  await settled(a, b);
+  a.hold(true);
+  submit(b, ['move', 41, 'doing', 1]);
+  await settled(a, b);
+  const count = a.pieces(64);
+  assert.ok(count >= 3);
+  a.send(count - 1);
+  await settled(a);
+  assert.equal(ready(view.read(cardAt, 41n))?.column, 'todo');
+  a.send(1);
+  await settled(a);
+  assert.equal(ready(view.read(cardAt, 41n))?.column, 'doing');
+
+  submit(b, ['move', 42, 'doing', 1]);
+  await settled(a, b);
+  a.send(a.pieces(64) - 1);
+  await settled(a);
+  assert.equal(ready(view.read(cardAt, 42n))?.column, 'todo');
+  a.disconnect();
+  a.hold(false);
+  await settled(a);
+  a.connect();
+  await settled(a);
+  assert.deepEqual(ready(view.read(cardIds, undefined)), [41n, 42n, 43n, 44n]);
+  assert.deepEqual([41n, 42n].map(id => ready(view.read(cardAt, id))?.column), ['doing', 'doing']);
+  view.close();
+  await settled(a);
+  await idle(a);
+});
+
 // --- 5. Cleanup -------------------------------------------------------------------------------------------
 
 async function cleanup(open: Open) {

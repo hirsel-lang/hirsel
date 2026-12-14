@@ -5,8 +5,8 @@ use crate::codec::{Wire, Writer, decode};
 use crate::kernel::{ClientState, INITIAL_BACKOFF_MS, STABLE_MS, next_backoff};
 use crate::live::{Address, DialError, Read, Transport, WebSocket};
 use crate::protocol::{
-    Budget, Completion, DriverRequest, EndReason, Frame, HostCommand, PullResult, StepEffect,
-    StepInput, StepOutput,
+    Budget, Completion, DriverRequest, EndReason, Frame, Group, HostCommand, PullResult,
+    StepEffect, StepInput, StepOutput,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -16,6 +16,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 type Dialed = Result<Box<dyn Transport>, DialError>;
 /// Runs on its own thread, may block, and presents the given credential in the upgrade request.
 pub type Dial = Arc<dyn Fn(Option<&[u8]>) -> Dialed + Send + Sync>;
+
+/// A record arriving as Pieces: inert until its last byte, then one Batch carrying a Complete.
+struct Assembling {
+    transfer: u64,
+    total: u32,
+    record: Vec<u8>,
+}
 
 enum Link {
     Down,
@@ -36,6 +43,7 @@ pub struct Driver {
     retry: Option<Instant>,
     timers: Vec<(u64, Instant)>,
     dial_error: Option<DialError>,
+    assembling: Option<Assembling>,
     #[cfg(hirsel_tap)]
     tap: Option<Box<dyn FnMut(&StepInput, &StepOutput) + Send>>,
 }
@@ -54,6 +62,7 @@ impl Driver {
             retry: None,
             timers: Vec::new(),
             dial_error: None,
+            assembling: None,
             #[cfg(hirsel_tap)]
             tap: None,
         }
@@ -201,15 +210,73 @@ impl Driver {
                 Read::Message => {
                     let bytes = transport.message();
                     let (decoded, size) = (decode::<Frame>(bytes), bytes.len());
-                    match decoded {
-                        Ok(frame) => {
+                    let received = match decoded {
+                        Ok(Frame::Piece(transfer, total, offset, data)) => {
+                            match self.assemble(transfer, total, offset, data) {
+                                Ok(None) => continue,
+                                Ok(Some(record)) => Ok(record),
+                                Err(()) => Err(()),
+                            }
+                        }
+                        Ok(frame) => match (&frame, self.assembling.is_some()) {
+                            (Frame::Batch(..), true) => Err(()),
+                            (Frame::Reset(..), true) => {
+                                self.assembling = None;
+                                Ok((frame, size))
+                            }
+                            _ => Ok((frame, size)),
+                        },
+                        Err(_) => Err(()),
+                    };
+                    match received {
+                        Ok((frame, size)) => {
                             drop(self.drive(StepInput::Received(attempt, frame), size, true))
                         }
-                        Err(_) => self.lost(1007, false),
+                        Err(()) => self.lost(1007, false),
                     }
                 }
                 Read::Closed(code, from_peer) => self.lost(code, from_peer),
             }
+        }
+    }
+
+    /// Takes the next Piece of the open record, or opens one at offset zero. The last Piece
+    /// yields the record's frame and its length.
+    fn assemble(
+        &mut self,
+        transfer: u64,
+        total: u32,
+        offset: u32,
+        data: Vec<u8>,
+    ) -> Result<Option<(Frame, usize)>, ()> {
+        let whole = total as usize;
+        if data.is_empty() {
+            return Err(());
+        }
+        let mut open = match self.assembling.take() {
+            Some(open) => open,
+            None if offset == 0 && whole <= self.state.record_limit() => Assembling {
+                transfer,
+                total,
+                record: Vec::with_capacity(whole),
+            },
+            None => return Err(()),
+        };
+        if open.transfer != transfer
+            || open.total != total
+            || offset as usize != open.record.len()
+            || data.len() > whole - open.record.len()
+        {
+            return Err(());
+        }
+        open.record.extend_from_slice(&data);
+        if open.record.len() < whole {
+            self.assembling = Some(open);
+            return Ok(None);
+        }
+        match decode::<Frame>(&open.record) {
+            Ok(frame @ Frame::Batch(..)) if carries_complete(&frame) => Ok(Some((frame, whole))),
+            _ => Err(()),
         }
     }
 
@@ -233,6 +300,7 @@ impl Driver {
     }
 
     fn lost(&mut self, code: u32, from_peer: bool) {
+        self.assembling = None;
         let attempt = match std::mem::replace(&mut self.link, Link::Down) {
             Link::Down => return,
             Link::Dialing(attempt, _) => attempt,
@@ -334,4 +402,9 @@ impl Drop for Driver {
     fn drop(&mut self) {
         self.hangup();
     }
+}
+
+fn carries_complete(frame: &Frame) -> bool {
+    matches!(frame, Frame::Batch(_, _, _, groups, ..)
+        if groups.iter().any(|group| matches!(group, Group::Complete(..))))
 }

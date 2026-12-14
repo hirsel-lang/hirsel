@@ -149,6 +149,10 @@ export interface Wire {
   release(what: Release): number | undefined;
   /** Deliver each held unit as its own Batch, in order. */
   drain(): number | undefined;
+  /** Stage every held unit as one Batch cut into ordered Pieces of at most `frame` bytes; answers how many. */
+  pieces?(frame: number): number;
+  /** Deliver the next `count` staged Pieces. */
+  send?(count: number): void;
 }
 
 /** A Place the installations connect to. */
@@ -173,6 +177,8 @@ class Conn implements Wire {
   private readonly subs = new Map<number, ServedSub>();
   private readonly claims = new Map<bigint, {readonly stream: string; readonly epoch: bigint}>();
   private units: Unit[] = [];
+  private staged: Uint8Array[] = [];
+  private transfers = 0n;
   private version = 0n;
   private nextSend = 0n;
   private credit = GRANT;
@@ -209,11 +215,13 @@ get serving() { return this.subs.size; }
   private drop() {
     this.closed = true;
     this.units = [];
+    this.staged = [];
     this.net.forget(this);
   }
 
-  private emit(frame: Frame) {
-    const data = Frame.encode(frame);
+  private emit(frame: Frame) { this.post(Frame.encode(frame)); }
+
+  private post(data: Uint8Array) {
     queueMicrotask(() => { if (!this.closed) this.socket.onmessage?.({data}); });
   }
 
@@ -325,16 +333,33 @@ get serving() { return this.subs.size; }
       return i < 0 ? [] : this.units.splice(i, 1);
     })();
     if (units.length === 0) return;
+    this.install.trace?.publishers.push(Math.max(...units.map(u => u.publisher)));
+    this.emit(this.batch(units));
+    this.install.log('in', undefined);
+    return Math.max(...units.map(u => u.publisher));
+  }
+
+  pieces(frame: number): number {
+    const units = this.units.splice(0);
+    this.install.trace?.publishers.push(Math.max(...units.map(u => u.publisher)));
+    const record = Frame.encode(this.batch(units));
+    const transfer = ++this.transfers;
+    for (let at = 0; at < record.length; at += frame)
+      this.staged.push(Frame.encode({tag: 'Piece', values: [transfer, record.length, at, record.slice(at, at + frame)]}));
+    this.install.log('in', undefined);
+    return this.staged.length;
+  }
+
+  send(count: number) { for (const data of this.staged.splice(0, count)) this.post(data); }
+
+  private batch(units: Unit[]): Frame {
     const groups: Group[] = [], replies: QueueReply[] = [];
     let round: Round | undefined;
     for (const u of units) {
       if (u.kind === 'content') { if (u.group) groups.push(u.group); round = u.round; } else replies.push(u.reply);
     }
-    this.install.trace?.publishers.push(Math.max(...units.map(u => u.publisher)));
-    this.emit({tag: 'Batch', values: [++this.version, {tag: 'Holder'}, 0n, groups, [], [], replies, {tag: 'None'},
-      round ? {tag: 'Some', value: round} : {tag: 'None'}]});
-    this.install.log('in', undefined);
-    return Math.max(...units.map(u => u.publisher));
+    return {tag: 'Batch', values: [++this.version, {tag: 'Holder'}, 0n, groups, [], [], replies, {tag: 'None'},
+      round ? {tag: 'Some', value: round} : {tag: 'None'}]};
   }
 
   drain(): number | undefined {
@@ -673,6 +698,9 @@ export class RealInstallation implements Installation {
 
   hold(on: boolean) { this.held = on; if (!on && this.conn) this.deliver(this.conn.drain()); }
   release(what: Release) { if (this.conn) this.deliver(this.conn.release(what)); }
+  /** Cut the held units into Pieces of at most `frame` bytes and deliver none of them yet; answers how many. */
+  pieces(frame: number): number { return this.conn!.pieces!(frame); }
+  send(count: number) { this.conn!.send!(count); }
   dropReplies(on: boolean) { this.lossy = on; }
   private deliver(publisher: number | undefined) { if (publisher !== undefined) this.pendingPublisher = publisher; }
 
