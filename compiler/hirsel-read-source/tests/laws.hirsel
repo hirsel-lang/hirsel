@@ -1,0 +1,314 @@
+// Archive source worker laws. Archives are hand-encoded C bytes (packages §1, encoding 7);
+// expected replies are derived from the reply layout by hand, not from the worker.
+
+// One leaf library at minimum 0.6.0 with `src/empty.hirsel` and `src/one.hirsel`, whose
+// text is "// 猫\n// α\n".
+fn member_archive() -> Bytes {
+    b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10\x00\x02\x10src/empty.hirsel\x01\x05empty\x00\x0esrc/one.hirsel\x01\x04leaf\x0d// \xe7\x8c\xab\x0a// \xce\xb1\x0a\x00\x00"
+}
+
+// The same library with one member `leaf.hirsel` = "pub fn one() -> u64 { 1 }\n".
+fn leaf_archive() -> Bytes {
+    b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10\x00\x01\x0bleaf.hirsel\x01\x04leaf\x1apub fn one() -> u64 { 1 }\x0a\x00\x00"
+}
+
+const LIMIT: u64 = 67108864
+
+fn bytes_of(text: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(text))
+    out
+}
+
+fn le64(mut out: Bytes, x: u64) {
+    list.put_word_le(mut out, x)
+}
+
+fn le32(mut out: Bytes, x: u32) {
+    list.put_word_le(mut out, x)
+}
+
+fn framed32(mut out: Bytes, text: String) {
+    let n: u32 = int.narrow(string.byte_len(text))
+    le32(mut out, n)
+    list.append(mut out, string.as_bytes(text))
+}
+
+fn frame(archive: Bytes, request: Bytes, limit: u64) -> Bytes {
+    let mut f: Bytes = list.new()
+    le64(mut f, LIMIT)
+    le64(mut f, limit)
+    le64(mut f, list.len(request))
+    le64(mut f, list.len(archive))
+    list.append(mut f, request)
+    list.append(mut f, archive)
+    f
+}
+
+fn member(path: String) -> Bytes {
+    let mut r: Bytes = list.new()
+    list.push(mut r, 0)
+    list.append(mut r, string.as_bytes(path))
+    r
+}
+
+fn ask(archive: Bytes, request: Bytes, limit: u64) -> Result[Bytes, u8] {
+    serve(frame(archive, request, limit), policy())
+}
+
+fn expect_status(what: String, got: Result[Bytes, u8], want: u8) -> Result[(), String] {
+    match got {
+        Ok(_) => Error("\(what): answered, want status \(want)"),
+        Error(s) => if s == want {
+            Ok(())
+        } else {
+            Error("\(what): status \(s), want \(want)")
+        },
+    }
+}
+
+fn expect_reply(what: String, got: Result[Bytes, u8], want: Bytes) -> Result[(), String] {
+    match got {
+        Ok(b) => if b == want {
+            Ok(())
+        } else {
+            Error("\(what): reply of \(list.len(b)) bytes differs from the \(list.len(want)) expected")
+        },
+        Error(s) => Error("\(what): status \(s)"),
+    }
+}
+
+// The C bytes of a library `github.com/example/control` 1.0.0 at minimum 0.6.0 whose members
+// are the given (path, module, text) rows, already in path order.
+fn control(rows: List[(String, String, String)]) -> Bytes {
+    let mut c: Bytes = b"\x07\x00\x06\x00\x1agithub.com/example/control\x01\x00\x00\x00\x09charge-v1\x00\x00\x00\x00\x00"
+    varint(mut c, list.len(rows))
+    for i in 0u64 .. list.len(rows) {
+        let (path, module, text) = rows[i]
+        varint(mut c, string.byte_len(path))
+        list.append(mut c, string.as_bytes(path))
+        list.push(mut c, 1)
+        varint(mut c, string.byte_len(module))
+        list.append(mut c, string.as_bytes(module))
+        varint(mut c, string.byte_len(text))
+        list.append(mut c, string.as_bytes(text))
+    }
+    list.push(mut c, 0)
+    list.push(mut c, 0)
+    c
+}
+
+fn varint(mut out: Bytes, x: u64) {
+    let mut v = x
+    while v >= 128 {
+        let low: u8 = int.narrow(v & 127)
+        list.push(mut out, low | 128)
+        v = v >> 7
+    }
+    let last: u8 = int.narrow(v)
+    list.push(mut out, last)
+}
+
+/// bug: a member read returns the wrong range of the C bytes, or decodes text it should copy.
+/// oracle: the hand-encoded fixture, whose `src/one.hirsel` is the 13 bytes "// 猫\n// α\n".
+@test
+fn a_member_read_returns_its_exact_bytes() -> Result[(), String] {
+    expect_reply("one", ask(member_archive(), member("src/one.hirsel"), 13), b"// \xe7\x8c\xab\x0a// \xce\xb1\x0a")?
+    expect_reply("empty", ask(member_archive(), member("src/empty.hirsel"), 0), list.new())?
+    expect_status("one byte short", ask(member_archive(), member("src/one.hirsel"), 12), query.OUTPUT_LIMIT)?
+    expect_status("traversal", ask(member_archive(), member("../src/one.hirsel"), 13), query.INVALID_PATH)?
+    expect_status("suffix", ask(member_archive(), member("src/one.txt"), 13), query.INVALID_PATH)?
+    expect_status("absent", ask(member_archive(), member("src/two.hirsel"), 13), query.MISSING_PATH)
+}
+
+/// bug: the decoder accepts C bytes that the registry refuses, so a reader sees members of an
+/// archive no publisher could have produced.
+/// oracle: packages §1 rules: no trailing byte, minimal varints, minimum at or above 0.4.4,
+/// no two paths differing only in case, and a module component that is one identifier.
+@test
+fn archives_outside_the_encoding_are_malformed() -> Result[(), String] {
+    let mut trailing = member_archive()
+    list.push(mut trailing, 0u8)
+    expect_status("trailing byte", ask(trailing, member("src/one.hirsel"), 13), query.MALFORMED_ARCHIVE)?
+    let mut below = member_archive()
+    list.set(mut below, 2, 4u8)
+    expect_status("minimum 0.4.0", ask(below, member("src/one.hirsel"), 13), query.MALFORMED_ARCHIVE)?
+    list.set(mut below, 3, 4u8)
+    expect_reply("minimum 0.4.4", ask(below, member("src/one.hirsel"), 13), b"// \xe7\x8c\xab\x0a// \xce\xb1\x0a")?
+    // The version 7 spelled in two groups, 0x87 0x00, is not minimal.
+    let mut long: Bytes = b"\x87\x00"
+    list.append(mut long, list.slice(member_archive(), 1, list.len(member_archive())))
+    expect_status("non-minimal varint", ask(long, member("src/one.hirsel"), 13), query.MALFORMED_ARCHIVE)?
+    let folded = control([("A.hirsel", "a", ""), ("a.hirsel", "b", "")])
+    expect_status("case-folded paths", ask(folded, member("a.hirsel"), 0), query.MALFORMED_ARCHIVE)?
+    let keyword = control([("a.hirsel", "fn", "")])
+    expect_status("keyword module", ask(keyword, member("a.hirsel"), 0), query.MALFORMED_ARCHIVE)?
+    let unordered = control([("b.hirsel", "b", ""), ("a.hirsel", "a", "")])
+    expect_status("unordered paths", ask(unordered, member("a.hirsel"), 0), query.MALFORMED_ARCHIVE)?
+    expect_status("not an archive", ask(b"not an archive", member("a.hirsel"), 13), query.MALFORMED_ARCHIVE)
+}
+
+fn budgets(files: u64, total: u64, file_bytes: u64, lines: u64, line_bytes: u64, exports: u64) -> Bytes {
+    let mut r: Bytes = list.new()
+    list.push(mut r, 1)
+    for x in [files, total, file_bytes, lines, line_bytes, exports] {
+        le64(mut r, x)
+    }
+    r
+}
+
+/// bug: the index charges a budget one unit late or early, or writes an export entry in the
+/// wrong layout.
+/// oracle: the reply layout written out by hand for the one-file leaf library, and each
+/// budget one below what that file needs (1 file, 26 bytes, 1 line of 25, 1 export).
+@test
+fn the_index_reply_and_its_budgets_are_exact() -> Result[(), String] {
+    let mut want: Bytes = list.new()
+    le32(mut want, 1)
+    le32(mut want, 0)
+    framed32(mut want, "leaf.hirsel")
+    le32(mut want, 1)
+    framed32(mut want, "leaf")
+    le32(mut want, 26)
+    le32(mut want, 1)
+    framed32(mut want, "pub fn one() -> u64 { 1 }\n")
+    le32(mut want, 1)
+    list.push(mut want, exports.FUNCTION)
+    framed32(mut want, "one")
+    le32(mut want, 0)
+    expect_reply("exact", ask(leaf_archive(), budgets(1, 26, 26, 1, 25, 1), 512), want)?
+    expect_status("files", ask(leaf_archive(), budgets(0, 26, 26, 1, 25, 1), 512), query.INDEX_FILES)?
+    expect_status("bytes", ask(leaf_archive(), budgets(1, 25, 26, 1, 25, 1), 512), query.INDEX_BYTES)?
+    expect_status("file bytes", ask(leaf_archive(), budgets(1, 26, 25, 1, 25, 1), 512), query.INDEX_FILE_BYTES)?
+    expect_status("lines", ask(leaf_archive(), budgets(1, 26, 26, 0, 25, 1), 512), query.INDEX_LINES)?
+    expect_status("line bytes", ask(leaf_archive(), budgets(1, 26, 26, 1, 24, 1), 512), query.INDEX_LINE_BYTES)?
+    expect_status("exports", ask(leaf_archive(), budgets(1, 26, 26, 1, 25, 0), 512), query.INDEX_EXPORTS)?
+    let mut extra = budgets(1, 26, 26, 1, 25, 1)
+    list.push(mut extra, 0u8)
+    expect_status("trailing argument", ask(leaf_archive(), extra, 512), query.INVALID_PATH)?
+    expect_status("reply limit", ask(leaf_archive(), budgets(1, 26, 26, 1, 25, 1), 8), query.OUTPUT_LIMIT)
+}
+
+/// bug: a CRLF terminator is charged to the physical line, refusing a line that fits.
+/// oracle: two physical lines of 23 bytes, each before "\r\n".
+@test
+fn a_crlf_terminator_is_not_part_of_the_line() -> Result[(), String] {
+    let text = "pub fn a() -> u64 { 1 }\r\n// 45678901234567890123\r\n"
+    let n = string.byte_len(text)
+    let c = control([("crlf.hirsel", "crlf", text)])
+    match ask(c, budgets(1, n, n, 2, 23, 1), 4096) {
+        Ok(_) => {}
+        Error(s) => return Error("23-byte lines refused with \(s)"),
+    }
+    expect_status("22-byte budget", ask(c, budgets(1, n, n, 2, 22, 1), 4096), query.INDEX_LINE_BYTES)
+}
+
+/// bug: an export's offset points at `pub` instead of its item's first attribute, a comment is
+/// taken for part of the item, or a nested or private declaration is exported.
+/// oracle: byte offsets counted by hand in the member text.
+@test
+fn exports_are_public_top_level_items_at_their_first_attribute() -> Result[(), String] {
+    let text = "/// doc\n@test\npub fn a() -> u64 {\n    1\n}\nfn b() {}\npub type T: plain {\n    x: u64\n}\npub const C: u64 = 1\n"
+    let Ok(found) = exports.scan(bytes_of(text), false) else {
+        return Error("well-formed member refused")
+    }
+    if list.len(found) != 3 {
+        return Error("\(list.len(found)) exports, want 3")
+    }
+    let want_kinds = [exports.FUNCTION, exports.TYPE, exports.CONSTANT]
+    // "/// doc\n" is 8 bytes and `@test` starts the function; the function's 28 bytes and
+    // "fn b() {}\n" put `pub type` at 8 + 6 + 28 + 10 = 52, and its 33 bytes `pub const` at 85.
+    let want_offsets = [8u32, 52u32, 85u32]
+    for i in 0u64 .. 3 {
+        if found[i].kind != want_kinds[i] || found[i].offset != want_offsets[i] {
+            return Error("export \(i): kind \(found[i].kind) at \(found[i].offset)")
+        }
+    }
+    let Ok(foreign) = exports.scan(bytes_of("pub fn create(rate: i32) -> i32\n"), true) else {
+        return Error("foreign header refused")
+    }
+    if list.len(foreign) != 1 || foreign[0u64].offset != 0 {
+        return Error("foreign header export")
+    }
+    match exports.scan(bytes_of("pub fn create() -> i32 { 1 }\n"), true) {
+        Ok(_) => Error("a foreign function with a body was accepted"),
+        Error(_) => Ok(()),
+    }
+}
+
+fn paged() -> Bytes {
+    let mut big = string.new()
+    for i in 0u64 .. 400 {
+        let pad = if i < 10 {
+            "00"
+        } else if i < 100 {
+            "0"
+        } else {
+            ""
+        }
+        string.push(mut big, "// line \(pad)\(i)\n")
+    }
+    control([("big.hirsel", "big", big)])
+}
+
+fn window(first: u64, start: u64, path: String) -> Bytes {
+    let mut r: Bytes = list.new()
+    list.push(mut r, 3)
+    le64(mut r, first)
+    le64(mut r, start)
+    list.append(mut r, string.as_bytes(path))
+    r
+}
+
+/// bug: a window page boundary is off by one line, or a start inside a page is answered.
+/// oracle: a 400-line member of 12-byte lines ("// line NNN\n") pages at 160 lines: 1..160, 161..320, 321..400.
+@test
+fn windows_page_at_160_lines() -> Result[(), String] {
+    let c = paged()
+    // Each reply: sidebar (total, page, one metadata row), the member metadata, previous,
+    // next, then the framed window. The metadata row is 4+4+10+4+4+3+4+4 = 37 bytes.
+    let head = 82u64
+    let pages = [(1u64, 0u64, 161u64, 160u64), (161u64, 1u64, 321u64, 160u64), (321u64, 161u64, 0u64, 80u64)]
+    for i in 0u64 .. 3 {
+        let (start, previous, next, lines) = pages[i]
+        let Ok(reply) = ask(c, window(0, start, "big.hirsel"), 262144) else {
+            return Error("page at \(start) refused")
+        }
+        let p: u32 = list.word_le(reply, head)
+        let n: u32 = list.word_le(reply, head + 4)
+        let len: u32 = list.word_le(reply, head + 8)
+        let want_len = lines * 12
+        if int.widen(p) != previous || int.widen(n) != next || int.widen(len) != want_len {
+            return Error("page at \(start): previous \(p) next \(n) bytes \(len)")
+        }
+    }
+    expect_status("inside a page", ask(c, window(0, 2, "big.hirsel"), 262144), query.INVALID_PATH)?
+    expect_status("absent member", ask(c, window(0, 1, "nope.hirsel"), 262144), query.MISSING_PATH)
+}
+
+fn frame_words(request_len: u64, content_len: u64, content_limit: u64) -> Bytes {
+    let mut f: Bytes = list.new()
+    le64(mut f, content_limit)
+    le64(mut f, 13)
+    le64(mut f, request_len)
+    le64(mut f, content_len)
+    f
+}
+
+/// bug: a frame longer or shorter than its header says, or past its limits, is answered.
+/// oracle: the frame rules: request at most 1041 bytes, content within its limit, nothing
+/// after the content, nothing missing.
+@test
+fn malformed_frames_exit_2() -> Result[(), String] {
+    let request = member("src/one.hirsel")
+    let mut short = frame(member_archive(), request, 13)
+    list.pop(mut short)
+    expect_status("short", serve(short, policy()), 2)?
+    let mut long = frame(member_archive(), request, 13)
+    list.push(mut long, 0u8)
+    expect_status("trailing", serve(long, policy()), 2)?
+    expect_status("request over 1041", serve(frame_words(1042, 0, LIMIT), policy()), 2)?
+    expect_status("content over limit", serve(frame_words(0, 10, 9), policy()), 2)?
+    expect_status("unknown operation", ask(member_archive(), b"\x04src/one.hirsel", 13), query.INVALID_PATH)?
+    expect_status("empty request", ask(member_archive(), list.new(), 13), query.INVALID_PATH)
+}

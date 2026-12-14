@@ -187,6 +187,13 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                             bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**"]) + ["core/tools/contract_exec.py", "core/tools/case_progress.py"]')))
+    # The source reader and the source worker's laws, from source with the dev compiler.
+    compiler_members = ["hirsel-source", "hirsel-source-laws", "hirsel-read-source"]
+    out.append("\n" + call("hirsel_script_test", name="compiler-source-laws", script="tools/tests/compiler_laws.py",
+                            args=["buck-out/tmp/cargo-bin-exe/compiler-source-laws/hirsel", *compiler_members],
+                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
+                            data=Raw(f'glob(["core/core/**", "core/std/**", "compiler/hirsel.hcfg", "compiler/hirsel.lock", "compiler/hirsel.test.lock", "compiler/*/hirsel.hcfg"] + {[f"compiler/{m}/**" for m in compiler_members]!r})')))
     # Two seeded executions of the Store crash law with observed transitions.
     out.append("\n" + call("hirsel_script_test", name="core-store-crash-sim", script="tools/tests/store_crash_sim_gate.py",
                             args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-store-crash-sim/hirsel"],

@@ -1,0 +1,761 @@
+// A library's canonical C bytes (packages §1, encoding 7) decoded the way the registry admits
+// them: header, bindings, source files, foreign modules and assets, with every name, order,
+// path, pin and limit rule. Any departure refuses the whole archive; the reader keeps no
+// partial result. Source members are byte ranges of the caller's buffer, never copies.
+
+pub const ENCODING: u64 = 7
+
+/// The largest C bytes accepted.
+pub const LIMIT: u64 = 67108864
+
+/// Source files, archive rows, Wasm modules and assets together.
+const FILE_LIMIT: u64 = 65536
+
+const ASSET_COUNT: u64 = 64
+
+const ASSET_BYTES: u64 = 1048576
+
+const U32_MAX: u64 = 4294967295
+
+const U64_MAX: u64 = 18446744073709551615
+
+/// A Hirsel release. 0.0.0 is a local build, which satisfies every minimum.
+pub type Release: plain + key {
+    major: u32,
+    minor: u32,
+    patch: u32
+}
+
+/// One system library a foreign archive may link, on Linux or on macOS, from `since` on.
+pub type SystemLibrary {
+    linux: bool,
+    name: String,
+    since: Release
+}
+
+/// One toolchain package an archive may bind by name and major.
+pub type ToolchainPackage {
+    name: String,
+    major: u32
+}
+
+/// What the installation reading the archive contributes: its release, the package minimum
+/// base, the toolchain packages it ships and the system libraries it admits.
+pub type Policy {
+    running: Release,
+    base: Release,
+    toolchain: List[ToolchainPackage],
+    system: List[SystemLibrary]
+}
+
+/// One source member: its canonical path, module components, and its bytes as the range
+/// `start .. start + len` of the C bytes.
+pub type Member {
+    path: String,
+    module: List[String],
+    start: u64,
+    len: u64
+}
+
+/// A decoded archive: members in path order, and the module paths compiled as foreign
+/// declarations.
+pub type Archive {
+    members: List[Member],
+    foreign: List[List[String]]
+}
+
+pub fn local() -> Release {
+    Release(major: 0, minor: 0, patch: 0)
+}
+
+fn release_before(a: Release, b: Release) -> bool {
+    if a.major != b.major {
+        return a.major < b.major
+    }
+    if a.minor != b.minor {
+        return a.minor < b.minor
+    }
+    a.patch < b.patch
+}
+
+fn is_local(r: Release) -> bool {
+    r.major == 0 && r.minor == 0 && r.patch == 0
+}
+
+type Reader {
+    data: Bytes,
+    at: u64
+}
+
+fn raw(mut r: Reader, len: u64) -> Result[u64, ()] {
+    if len > list.len(r.data) - r.at {
+        return Error(())
+    }
+    let start = r.at
+    r.at += len
+    Ok(start)
+}
+
+// LEB128 with no redundant high zero group, at most ten groups, refused above `max`.
+fn number(mut r: Reader, max: u64) -> Result[u64, ()] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    while shift <= 63 {
+        let at = raw(mut r, 1)?
+        let b = r.data[at]
+        if shift == 63 && b > 1 {
+            return Error(())
+        }
+        let group: u64 = int.widen(b & 127)
+        value = value | (group << shift)
+        if b & 128 == 0 {
+            if (shift != 0 && b == 0) || value > max {
+                return Error(())
+            }
+            return Ok(value)
+        }
+        shift += 7
+    }
+    Error(())
+}
+
+fn count(mut r: Reader) -> Result[u64, ()] {
+    number(mut r, U64_MAX)
+}
+
+fn small(mut r: Reader) -> Result[u32, ()] {
+    let n = number(mut r, U32_MAX)?
+    Ok(int.narrow(n))
+}
+
+fn frame(mut r: Reader) -> Result[u64, ()] {
+    let len = count(mut r)?
+    raw(mut r, len)
+}
+
+fn text(mut r: Reader) -> Result[String, ()] {
+    let len = count(mut r)?
+    let start = raw(mut r, len)?
+    let mut piece: Bytes = list.new()
+    list.append(mut piece, list.slice(r.data, start, start + len))
+    match string.from_utf8(take piece) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(()),
+    }
+}
+
+fn digest(mut r: Reader) -> Result[u64, ()] {
+    raw(mut r, 32)
+}
+
+// A module component lexes as exactly one identifier spanning it.
+fn component(part: String) -> bool {
+    let n = string.byte_len(part)
+    if n == 0 {
+        return false
+    }
+    let b = string.as_bytes(part)
+    for i in 0u64 .. n {
+        if b[i] == b'.' {
+            return false
+        }
+    }
+    match source.lex.scan(string.as_bytes(part), 1024) {
+        Ok(tokens) => {
+            let first = tokens[0u64]
+            let len: u64 = int.widen(first.span.len)
+            first.kind == source.lex.IDENT && first.span.start == 0 && len == n
+        }
+        Error(_) => false,
+    }
+}
+
+fn module(mut r: Reader) -> Result[List[String], ()] {
+    let n = count(mut r)?
+    let mut parts: List[String] = list.new()
+    for _ in 0u64 .. n {
+        let part = text(mut r)?
+        if !component(part) {
+            return Error(())
+        }
+        list.push(mut parts, take part)
+    }
+    if list.len(parts) == 0 {
+        return Error(())
+    }
+    Ok(take parts)
+}
+
+fn before(a: String, b: String) -> bool {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b)) == Less
+}
+
+fn module_before(a: List[String], b: List[String]) -> bool {
+    let n = if list.len(a) < list.len(b) {
+        list.len(a)
+    } else {
+        list.len(b)
+    }
+    for i in 0u64 .. n {
+        match list.compare_bytes(string.as_bytes(a[i]), string.as_bytes(b[i])) {
+            Less => return true,
+            Greater => return false,
+            Equal => {}
+        }
+    }
+    list.len(a) < list.len(b)
+}
+
+fn same_module(a: List[String], b: List[String]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn ends_with(s: String, suffix: String) -> bool {
+    let n = string.byte_len(s)
+    let k = string.byte_len(suffix)
+    k <= n && string.slice(s, n - k, n) == suffix
+}
+
+fn lower(b: u8) -> bool {
+    b >= b'a' && b <= b'z'
+}
+
+fn digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn upper(b: u8) -> bool {
+    b >= b'A' && b <= b'Z'
+}
+
+/// A package identifier: a lowercase letter, then lowercase letters, digits or `_`, at most
+/// 64 bytes.
+pub fn identifier(name: String) -> bool {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    if n == 0 || n > 64 || !lower(b[0u64]) {
+        return false
+    }
+    for i in 1u64 .. n {
+        if !(lower(b[i]) || digit(b[i]) || b[i] == b'_') {
+            return false
+        }
+    }
+    true
+}
+
+fn label(b: Bytes, lo: u64, hi: u64, max: u64) -> bool {
+    if hi == lo || hi - lo > max || b[lo] == b'-' || b[hi - 1] == b'-' {
+        return false
+    }
+    for i in lo .. hi {
+        if !(lower(b[i]) || digit(b[i]) || b[i] == b'-') {
+            return false
+        }
+    }
+    true
+}
+
+fn host(b: Bytes, lo: u64, hi: u64) -> bool {
+    if hi - lo > 253 {
+        return false
+    }
+    let mut labels = 0u64
+    let mut start = lo
+    let mut last_numeric = false
+    for i in lo .. hi + 1 {
+        if i == hi || b[i] == b'.' {
+            if !label(b, start, i, 63) {
+                return false
+            }
+            labels += 1
+            last_numeric = true
+            for j in start .. i {
+                if !digit(b[j]) {
+                    last_numeric = false
+                }
+            }
+            start = i + 1
+        }
+    }
+    labels >= 2 && labels <= 127 && !last_numeric
+}
+
+fn registry_scope(b: Bytes, lo: u64, hi: u64) -> bool {
+    for i in lo .. hi {
+        if b[i] == b'/' {
+            return host(b, lo, i) && label(b, i + 1, hi, 64)
+        }
+    }
+    host(b, lo, hi)
+}
+
+/// A registry package name `scope/identifier`.
+pub fn registry_name(name: String) -> bool {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    if n > 255 {
+        return false
+    }
+    let mut slash = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            slash = i
+        }
+    }
+    if slash == n {
+        return false
+    }
+    registry_scope(b, 0, slash) && identifier(clone(string.slice(name, slash + 1, n)))
+}
+
+fn prerelease(pre: String) -> bool {
+    let b = string.as_bytes(pre)
+    let n = list.len(b)
+    if n > 255 {
+        return false
+    }
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'.' {
+            let len = i - start
+            if len == 0 || len > 64 {
+                return false
+            }
+            let mut numeric = true
+            for j in start .. i {
+                if !(lower(b[j]) || upper(b[j]) || digit(b[j]) || b[j] == b'-') {
+                    return false
+                }
+                if !digit(b[j]) {
+                    numeric = false
+                }
+            }
+            if len > 1 && b[start] == b'0' && numeric {
+                return false
+            }
+            start = i + 1
+        }
+    }
+    true
+}
+
+fn symbol_prefix(name: String) -> bool {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    if n == 0 || n > 32 || !(lower(b[0u64]) || upper(b[0u64])) {
+        return false
+    }
+    for i in 1u64 .. n {
+        if !(lower(b[i]) || upper(b[i]) || digit(b[i]) || b[i] == b'_') {
+            return false
+        }
+    }
+    true
+}
+
+fn target_name(name: String) -> bool {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    if n == 0 || n > 64 {
+        return false
+    }
+    for i in 0u64 .. n {
+        if !(lower(b[i]) || digit(b[i]) || b[i] == b'_' || b[i] == b'.' || b[i] == b'-') {
+            return false
+        }
+    }
+    true
+}
+
+fn toolchain_major(p: Policy, name: String) -> Option[u32] {
+    for i in 0u64 .. list.len(p.toolchain) {
+        if p.toolchain[i].name == name {
+            return Some(p.toolchain[i].major)
+        }
+    }
+    None
+}
+
+/// The canonical relative path rule: at most 1024 bytes, `/`-separated components of at most
+/// 255 bytes, each starting with a letter, digit or `_` and continuing with those, `.` or `-`,
+/// ending in `suffix`.
+pub fn path_rule(path: String, suffix: String) -> bool {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n > 1024 {
+        return false
+    }
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            if i - start > 255 || i == start {
+                return false
+            }
+            let first = b[start]
+            if !(lower(first) || upper(first) || digit(first) || first == b'_') {
+                return false
+            }
+            for j in start + 1 .. i {
+                let c = b[j]
+                if !(lower(c) || upper(c) || digit(c) || c == b'_' || c == b'.' || c == b'-') {
+                    return false
+                }
+            }
+            start = i + 1
+        }
+    }
+    ends_with(path, suffix)
+}
+
+// Each lowercased path prefix: the spelling of its last component, the first path that
+// reached it, and whether that path ends there.
+type Prefix {
+    spelling: String,
+    first: String,
+    file: bool
+}
+
+// Paths of one archive: no repeat, no two differing only in case, no file that is also a
+// directory, one spelling per directory.
+fn admit_path(mut tree: Map[String, Prefix], path: String, suffix: String) -> Result[(), ()] {
+    if !path_rule(path, suffix) {
+        return Error(())
+    }
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    let mut prefix = string.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            if start != 0 {
+                string.push(mut prefix, "/")
+            }
+            let part = clone(string.slice(path, start, i))
+            let mut folded = clone(part)
+            string.make_ascii_lower(mut folded)
+            string.push(mut prefix, folded)
+            let file = i == n
+            match map.get(tree, prefix) {
+                Some(seen) => {
+                    if seen.file || file {
+                        return Error(())
+                    }
+                    if seen.spelling != part {
+                        return Error(())
+                    }
+                }
+                None => map.insert(
+                    mut tree,
+                    clone(prefix),
+                    Prefix(spelling: take part, first: clone(path), file: file),
+                ),
+            }
+            start = i + 1
+        }
+    }
+    Ok(())
+}
+
+fn add_files(total: u64, added: u64) -> Result[u64, ()] {
+    if added > FILE_LIMIT || total + added > FILE_LIMIT {
+        return Error(())
+    }
+    Ok(total + added)
+}
+
+type Bound {
+    name: String,
+    major: u32,
+    tag: u64,
+    pin: u64,
+    minor: u32,
+    patch: u32
+}
+
+fn same_binding(data: Bytes, a: Bound, b: Bound) -> bool {
+    if a.tag != b.tag || a.minor != b.minor || a.patch != b.patch {
+        return false
+    }
+    a.tag == 0 || list.slice(data, a.pin, a.pin + 32) == list.slice(data, b.pin, b.pin + 32)
+}
+
+fn bindings(mut r: Reader, p: Policy, name: String, major: u32) -> Result[(), ()] {
+    let n = count(mut r)?
+    let mut last = string.new()
+    let mut seen: List[Bound] = list.new()
+    for k in 0u64 .. n {
+        let alias = text(mut r)?
+        if !identifier(alias) || alias == "core" || (k > 0 && !before(last, alias)) {
+            return Error(())
+        }
+        last = take alias
+        let bound = text(mut r)?
+        if bound != "core" && !registry_name(bound) && toolchain_major(p, bound) == None {
+            return Error(())
+        }
+        let bound_major = small(mut r)?
+        let bare = !registry_name(bound)
+        if bound == "core" || (bound == name && bound_major == major) {
+            return Error(())
+        }
+        let tag = number(mut r, U64_MAX)?
+        let mut row = Bound(name: clone(bound), major: bound_major, tag: tag, pin: 0, minor: 0, patch: 0)
+        if tag == 0 {
+            if toolchain_major(p, bound) != Some(bound_major) {
+                return Error(())
+            }
+        } else if tag == 1 && !bare {
+            row.pin = digest(mut r)?
+        } else if tag == 2 && !bare {
+            row.pin = digest(mut r)?
+            row.minor = small(mut r)?
+            row.patch = small(mut r)?
+        } else {
+            return Error(())
+        }
+        for i in 0u64 .. list.len(seen) {
+            if seen[i].name == row.name && seen[i].major == row.major && !same_binding(r.data, seen[i], row) {
+                return Error(())
+            }
+        }
+        list.push(mut seen, take row)
+    }
+    Ok(())
+}
+
+fn system_library(p: Policy, target: String, name: String, minimum: Release) -> bool {
+    let linux = target == "x86_64-unknown-linux-gnu" || target == "aarch64-unknown-linux-gnu"
+    if !linux && target != "aarch64-apple-darwin" {
+        return false
+    }
+    for i in 0u64 .. list.len(p.system) {
+        let row = p.system[i]
+        if row.linux == linux && row.name == name {
+            return !release_before(minimum, row.since)
+        }
+    }
+    false
+}
+
+fn foreign_modules(
+    mut r: Reader,
+    p: Policy,
+    minimum: Release,
+    members: List[Member],
+    mut tree: Map[String, Prefix],
+    files: u64,
+) -> Result[(List[List[String]], u64), ()] {
+    let mut total = files
+    let n = count(mut r)?
+    let mut modules: List[List[String]] = list.new()
+    let mut prefixes: List[String] = list.new()
+    for k in 0u64 .. n {
+        let m = module(mut r)?
+        if k > 0 && !module_before(modules[k - 1], m) {
+            return Error(())
+        }
+        let mut forming = 0u64
+        for i in 0u64 .. list.len(members) {
+            if same_module(members[i].module, m) {
+                forming += 1
+            }
+        }
+        if forming != 1 {
+            return Error(())
+        }
+        let symbols = text(mut r)?
+        if !symbol_prefix(symbols) {
+            return Error(())
+        }
+        for i in 0u64 .. list.len(prefixes) {
+            if prefixes[i] == symbols {
+                return Error(())
+            }
+        }
+        list.push(mut prefixes, take symbols)
+        let code = number(mut r, 1)?
+        if code == 0 {
+            number(mut r, 2)?
+            let rows = count(mut r)?
+            total = add_files(total, rows)?
+            let mut last = string.new()
+            for j in 0u64 .. rows {
+                let target = text(mut r)?
+                if (j > 0 && !before(last, target)) || !target_name(target) {
+                    return Error(())
+                }
+                let path = text(mut r)?
+                admit_path(mut tree, path, ".a")?
+                let pin = digest(mut r)?
+                let libraries = count(mut r)?
+                let mut previous = string.new()
+                for l in 0u64 .. libraries {
+                    let library = text(mut r)?
+                    if (l > 0 && !before(previous, library))
+                        || !system_library(p, target, library, minimum) {
+                        return Error(())
+                    }
+                    previous = take library
+                }
+                pinned(mut r, pin)?
+                last = take target
+            }
+        } else {
+            total = add_files(total, 1)?
+            let path = text(mut r)?
+            admit_path(mut tree, path, ".wasm")?
+            let pin = digest(mut r)?
+            pinned(mut r, pin)?
+            let imports = count(mut r)?
+            let mut last = string.new()
+            for j in 0u64 .. imports {
+                let namespace = text(mut r)?
+                if j > 0 && !before(last, namespace) {
+                    return Error(())
+                }
+                module(mut r)?
+                last = take namespace
+            }
+        }
+        list.push(mut modules, take m)
+    }
+    Ok((take modules, total))
+}
+
+// A framed body whose SHA-256 is the 32 bytes at `pin`.
+fn pinned(mut r: Reader, pin: u64) -> Result[(), ()] {
+    let start = frame(mut r)?
+    let len = r.at - start
+    let mut body: Bytes = list.new()
+    list.append(mut body, list.slice(r.data, start, start + len))
+    let d = std.sha256.hash(body)
+    for i in 0u64 .. 32 {
+        if d[i] != r.data[pin + i] {
+            return Error(())
+        }
+    }
+    Ok(())
+}
+
+const ASSET_SUFFIXES: String = ".js .mjs .wasm .css .json .wgsl .woff2 .png .webp .bin"
+
+fn asset_suffix(path: String) -> Option[String] {
+    let words = ASSET_SUFFIXES
+    let b = string.as_bytes(words)
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1 {
+        if i == list.len(b) || b[i] == b' ' {
+            let suffix = clone(string.slice(words, start, i))
+            if ends_with(path, suffix) {
+                return Some(take suffix)
+            }
+            start = i + 1
+        }
+    }
+    None
+}
+
+fn assets(mut r: Reader, minimum: Release, mut tree: Map[String, Prefix], total: u64) -> Result[(), ()] {
+    let n = count(mut r)?
+    if n > ASSET_COUNT {
+        return Error(())
+    }
+    add_files(total, n)?
+    let mut remaining = ASSET_BYTES
+    let mut last = string.new()
+    for k in 0u64 .. n {
+        let path = text(mut r)?
+        let Some(suffix) = asset_suffix(path) else {
+            return Error(())
+        }
+        if !is_local(minimum) && release_before(minimum, Release(major: 0, minor: 6, patch: 0)) {
+            return Error(())
+        }
+        admit_path(mut tree, path, suffix)?
+        if k > 0 && !before(last, path) {
+            return Error(())
+        }
+        let len = count(mut r)?
+        if len > remaining {
+            return Error(())
+        }
+        remaining -= len
+        raw(mut r, len)?
+        last = take path
+    }
+    Ok(())
+}
+
+/// Decode `data` under `p`, or refuse it.
+pub fn decode(data: Bytes, p: Policy) -> Result[Archive, ()] {
+    if list.len(data) > LIMIT {
+        return Error(())
+    }
+    let mut r = Reader(data: clone(data), at: 0)
+    let version = count(mut r)?
+    if version < ENCODING {
+        return Error(())
+    }
+    let minimum = Release(major: small(mut r)?, minor: small(mut r)?, patch: small(mut r)?)
+    if !is_local(p.running) && release_before(p.running, minimum) {
+        return Error(())
+    }
+    if version != ENCODING {
+        return Error(())
+    }
+    let name = text(mut r)?
+    if !registry_name(name) || is_local(minimum) || release_before(minimum, p.base) {
+        return Error(())
+    }
+    let major = small(mut r)?
+    small(mut r)?
+    small(mut r)?
+    let pre = text(mut r)?
+    if !string.is_empty(pre) && !prerelease(pre) {
+        return Error(())
+    }
+    if text(mut r)? != "charge-v1" {
+        return Error(())
+    }
+    number(mut r, U64_MAX)?
+    number(mut r, U64_MAX)?
+    number(mut r, U32_MAX)?
+    number(mut r, U64_MAX)?
+    bindings(mut r, p, name, major)?
+    let mut tree: Map[String, Prefix] = map.new()
+    let files = count(mut r)?
+    if files == 0 {
+        return Error(())
+    }
+    let mut total = add_files(0, files)?
+    let mut members: List[Member] = list.new()
+    let mut last = string.new()
+    for k in 0u64 .. files {
+        let path = text(mut r)?
+        if k > 0 && !before(last, path) {
+            return Error(())
+        }
+        admit_path(mut tree, path, ".hirsel")?
+        let m = module(mut r)?
+        let len = count(mut r)?
+        let start = raw(mut r, len)?
+        last = clone(path)
+        list.push(mut members, Member(path: take path, module: take m, start: start, len: len))
+    }
+    let (foreign, after) = foreign_modules(mut r, p, minimum, members, mut tree, total)?
+    total = after
+    assets(mut r, minimum, mut tree, total)?
+    if r.at != list.len(r.data) {
+        return Error(())
+    }
+    Ok(Archive(members: take members, foreign: take foreign))
+}
