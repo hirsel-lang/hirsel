@@ -18,6 +18,7 @@ ROUTES = {
     "host-laws": {"plan", "mac"},
     "apfs-cycle": {"plan", "cross", "mac"},
     "packed-places": {"plan", "mac_driver_inputs", "packed_places"},
+    "driver": {"plan", "mac_driver_inputs", "mac_driver_build", "mac_driver"},
 }
 COMMON = {"platform", "hygiene"}
 IMAGES = {"download", "digests", "images"}
@@ -29,6 +30,7 @@ ROUTE_STEPS = {
     "host-laws": COMMON | HOST_LAWS,
     "apfs-cycle": COMMON | APFS,
     "packed-places": set(),
+    "driver": set(),
     "release": COMMON | IMAGES | HOST_LAWS,
 }
 SOURCE = "a" * 40
@@ -51,10 +53,24 @@ def run_state(scope="fast", *, release_cut=False, control="none", public=True):
 
 
 class AggregateTest(unittest.TestCase):
+    def test_planned_jobs_for_each_route(self):
+        jobs, _ = mac_aggregate.workflow_jobs(mac_aggregate.WORKFLOW)
+        for scope, required in {**ROUTES, "release": RELEASE_JOBS}.items():
+            with self.subTest(scope=scope):
+                release = scope == "release"
+                outputs = plan("fast" if release else scope, release, "none", True)
+                self.assertEqual(outputs["scope"], scope)
+                self.assertEqual({job for job in jobs if not outputs.get(f"{job}_reason")},
+                                 required | {"aggregate"})
+                self.assertEqual(outputs["apfs"], "true" if scope in ("fast", "apfs-cycle") else "false")
+
     def test_timer_and_each_diagnostic_route(self):
         for scope in ROUTES:
             with self.subTest(scope=scope):
-                self.assertEqual(aggregate(run_state(scope), scope=scope)[0], {})
+                receipts = SHARDS if scope == "driver" else {}
+                failures, _ = aggregate(run_state(scope), scope=scope, driver_receipts=receipts,
+                                        source_commit=SOURCE)
+                self.assertEqual(failures, {})
         private = run_state(public=False)
         failures, rows = aggregate(private, public=False)
         self.assertEqual(failures, {})
@@ -77,7 +93,7 @@ class AggregateTest(unittest.TestCase):
                                                 driver_receipts=SHARDS, source_commit=SOURCE)
                         self.assertEqual(set(failures), {f"mac-{step}"})
 
-    def test_release_requires_all_jobs_and_exact_shard_receipts(self):
+    def test_release_requires_all_jobs(self):
         jobs = run_state(release_cut=True)
         kwargs = {"release_cut": True, "source_commit": SOURCE}
         self.assertEqual(aggregate(jobs, driver_receipts=SHARDS, **kwargs)[0], {})
@@ -86,13 +102,18 @@ class AggregateTest(unittest.TestCase):
                 with self.subTest(job=job, result=result):
                     changed = jobs | {job: {"result": result}}
                     self.assertIn(f"mac-{job}", aggregate(changed, driver_receipts=SHARDS, **kwargs)[0])
-        for shard in SHARDS:
-            with self.subTest(shard=shard):
+
+    def test_driver_and_release_require_exact_shard_receipts(self):
+        for scope, release in (("driver", False), ("fast", True)):
+            jobs = run_state(scope, release_cut=release)
+            for shard in SHARDS:
                 absent = {name: digest for name, digest in SHARDS.items() if name != shard}
                 wrong_source = SHARDS | {shard: "b" * 40}
                 for receipts in (absent, wrong_source):
-                    failures, _ = aggregate(jobs, driver_receipts=receipts, **kwargs)
-                    self.assertIn("mac-mac_driver", failures)
+                    with self.subTest(scope=scope, shard=shard, missing=shard not in receipts):
+                        failures, _ = aggregate(jobs, scope=scope, release_cut=release,
+                                                driver_receipts=receipts, source_commit=SOURCE)
+                        self.assertEqual(set(failures), {"mac-mac_driver"})
 
     def test_planner_cannot_excuse_required_release_job(self):
         jobs = run_state(release_cut=True)

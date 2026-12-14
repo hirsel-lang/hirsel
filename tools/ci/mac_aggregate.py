@@ -13,6 +13,7 @@ SCOPES = {
     "host-laws": ("mac",),
     "apfs-cycle": ("mac",),
     "packed-places": ("packed_places",),
+    "driver": ("mac_driver",),
 }
 RELEASE = ("mac", "mac_driver", "mac_compute", "ios_simulator", "nightly_native")
 MAC_STEPS = {
