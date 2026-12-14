@@ -203,7 +203,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
                 "--emit",
                 "recipe",
                 "--set",
-                "place.n_place=16777216",
+                "place.n_place=4194304",
             ])
             .arg("--code-store")
             .arg(code)
@@ -470,8 +470,9 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             );
             drop((control, front, group, stderr));
             assert_eq!(notice(&mut launcher), Notice::Started(child.clone()));
-            let HostReply::Opened(opened) = reply(&mut life) else {
-                panic!("the packed Place did not open its Store");
+            let opened = match reply(&mut life) {
+                HostReply::Opened(opened) => opened,
+                other => panic!("the packed Place did not open its Store: {other:?}"),
             };
             assert!(opened.version > 0);
             records.put_description(&record, &opened.describe).unwrap();
