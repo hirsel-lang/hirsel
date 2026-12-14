@@ -50,7 +50,10 @@ fn run_source_admit(
     let launcher = Launcher::new(&state, super::super::Lifecycle::Leader, || Ok(stores)).unwrap();
     let mut rig = Rig { dir, launcher };
     rig.launcher.admit_with(admission).unwrap();
-    rig.bind();
+    assert_eq!(
+        rig.ask(Request::Bind(group(), String::new())),
+        [Event::Bound(group(), String::new())]
+    );
     rig.ask(Request::Admit(
         group(),
         attempt(1),
@@ -471,14 +474,12 @@ fn bound_launcher(
     session
         .set_read_timeout(Some(Duration::from_secs(240)))
         .unwrap();
-    let Event::Bound(owner, address) =
-        ask(&mut session, Request::Bind(group(), "127.0.0.1:0".into()))
+    let Event::Bound(owner, address) = ask(&mut session, Request::Bind(group(), String::new()))
     else {
-        panic!("group listener was not bound");
+        panic!("group was not bound");
     };
     assert_eq!(owner, group());
-    let bound: std::net::SocketAddr = address.parse().unwrap();
-    assert!(bound.ip().is_loopback() && bound.port() != 0);
+    assert!(address.is_empty());
     (launcher, session)
 }
 
@@ -871,4 +872,112 @@ fn cold_fleet_place_assembles_under_two_gib() {
         hirsel_mod::Module::parse(&bytes).unwrap().header.coreir,
         root
     );
+}
+
+#[test]
+fn addressless_bind_opens_no_listener_and_listener_arrival_preserves_inflight_admission() {
+    use super::super::stores::Stores;
+    let open_rig = |compiler: super::super::Compiler| {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let stores = Stores::open(
+            hirsel_compiler_id::IDENTITY,
+            &state,
+            Duration::from_secs(86400),
+        )
+        .unwrap();
+        let admission = super::super::Admission::open(
+            hirsel_compiler_id::IDENTITY,
+            &state,
+            stores.records(),
+            super::super::limits(),
+            1 << 20,
+            Default::default(),
+        )
+        .unwrap()
+        .compile_with(compiler);
+        let launcher =
+            Launcher::new(&state, super::super::Lifecycle::Leader, || Ok(stores)).unwrap();
+        let mut rig = Rig { dir, launcher };
+        rig.launcher.admit_with(admission).unwrap();
+        rig
+    };
+
+    let fail_build: super::super::Compiler = Arc::new(|_args: &[String]| {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 1"]);
+        Ok(command)
+    });
+    let mut addressless = open_rig(fail_build);
+    assert_eq!(
+        addressless.ask(Request::Bind(group(), String::new())),
+        [Event::Bound(group(), String::new())]
+    );
+    assert!(
+        addressless.launcher.listener_addr(&group()).is_none(),
+        "addressless bind must not open a loopback TCP listener"
+    );
+    addressless.ask(Request::Admit(
+        group(),
+        attempt(1),
+        Input::Source(minimal_source_tree(), false),
+        Approvals::default(),
+        super::super::admit::fixture_deadline_ms(),
+    ));
+    let events = addressless.until(|e| e.iter().any(|ev| matches!(ev, Event::AdmissionFailed(..))));
+    assert!(
+        !events.iter().any(|ev| matches!(ev, Event::Arrived(..))),
+        "addressless bind must not emit Arrived: {events:?}"
+    );
+    addressless.ask(Request::Release(attempt(1)));
+
+    let gate_dir = tempfile::tempdir().unwrap();
+    let ready = gate_dir.path().join("ready");
+    let release = gate_dir.path().join("release");
+    let (ready_child, release_child) = (ready.clone(), release.clone());
+    let gated_build: super::super::Compiler = Arc::new(move |_args: &[String]| {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "printf ok > \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.01; done; exit 1",
+                "hirsel-arrival-law",
+            ])
+            .arg(&ready_child)
+            .arg(&release_child);
+        Ok(command)
+    });
+    let mut listening = open_rig(gated_build);
+    let addr = listening.bind();
+    listening.ask(Request::Admit(
+        group(),
+        attempt(1),
+        Input::Source(minimal_source_tree(), false),
+        Approvals::default(),
+        super::super::admit::fixture_deadline_ms(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "gated build child did not start");
+        listening.launcher.turn(Duration::from_millis(10)).unwrap();
+    }
+    let _probe = std::net::TcpStream::connect(addr).unwrap();
+    let arrived = listening.until(|e| e.contains(&Event::Arrived(group())));
+    assert!(
+        arrived.contains(&Event::Arrived(group())),
+        "loopback connection on unserved group listener did not emit Arrived: {arrived:?}"
+    );
+    fs::write(&release, b"go").unwrap();
+    let settled = listening.until(|e| {
+        e.iter()
+            .any(|ev| matches!(ev, Event::AdmissionFailed(a, _) if *a == attempt(1)))
+    });
+    assert!(
+        settled
+            .iter()
+            .any(|ev| matches!(ev, Event::AdmissionFailed(a, _) if *a == attempt(1))),
+        "in-flight admission did not settle after Arrived: {settled:?}"
+    );
+    listening.ask(Request::Release(attempt(1)));
 }

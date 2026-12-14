@@ -471,11 +471,8 @@ fn check_registered_archive_substitution(
     let (mut session, _launcher) =
         start_launcher(Command::new(prefix.join("hirsel")).current_dir(app), &state);
     let group = super::laws::group();
-    let bound = exchange(
-        &mut session,
-        Request::Bind(group.clone(), "127.0.0.1:0".into()),
-    );
-    assert!(matches!(bound, Event::Bound(owner, _) if owner == group));
+    let bound = exchange(&mut session, Request::Bind(group.clone(), String::new()));
+    assert!(matches!(bound, Event::Bound(owner, address) if owner == group && address.is_empty()));
     let store_entries = || {
         let mut entries = std::collections::BTreeMap::new();
         let mut directories = vec![state.clone()];
