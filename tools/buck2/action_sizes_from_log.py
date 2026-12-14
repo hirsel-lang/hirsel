@@ -213,7 +213,8 @@ def measured_commands(commands, traces, records, since, until):
 # Clippy twins, native observation, and the compiler-run product actions
 # (defs.bzl) whose peaks sit above the 1 GiB default request.
 SPECIAL_CATEGORIES = ('precheck', 'native_observation', 'clippy', 'dev_fixture_cache',
-                      'place_test_install', 'std_release_prebuild', 'toolchain_base', 'toolchain_helper')
+                      'place_test_install', 'std_release_prebuild', 'toolchain_base', 'toolchain_helper',
+                      'toolchain_images')
 
 
 def special_requests(traces, paths, since, until, previous):
@@ -232,10 +233,9 @@ def special_requests(traces, paths, since, until, previous):
                 fields = line.rstrip('\n').split('\t')
                 row = dict(f.strip().split('=', 1) for f in fields[1:] if '=' in f)
                 op = row.get('op')
-                # Both compiler stages draw on the same Place install reservation.
                 category = row.get('category')
                 if category == 'place_images':
-                    category = 'place_test_install'
+                    category = 'toolchain_images'
                 if category in SPECIAL_CATEGORIES and op in identities and op not in seen and row.get('exit') == '0':
                     groups[category].append(identities[op])
                     seen.add(op)

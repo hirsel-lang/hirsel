@@ -382,7 +382,7 @@ def hirsel_place_test_install(name, hirsel, runtime, packages, pack_host, instal
     products = name + "-products"
     images = name + "-images"
     _product_rule(_place_products, "place_test_install", name = products, hirsel = hirsel, runtime = runtime)
-    _product_rule(_place_images, "place_test_install", name = images, hirsel = hirsel,
+    _product_rule(_place_images, "toolchain_images", name = images, hirsel = hirsel,
                   products = ":" + products, packages = packages)
     for target, helpers in installs.items():
         _place_test_install(name = target, images = ":" + images, pack_host = pack_host,
@@ -625,7 +625,8 @@ def hirsel_toolchain_helpers(base, toolchain_packages, **kwargs):
                   toolchain_packages = _arm_cross_dep(toolchain_packages),
                   target = _arm_cross_value("aarch64-unknown-linux-gnu"), **kwargs)
 
-def _toolchain_images(ctx):
+def _toolchain_images_impl(ctx):
+    _check_release_inputs(ctx)
     # Keep the entire updated installation together. Image production also
     # publishes target proofs, objects and their registration.
     images = ctx.actions.declare_output("imaged", dir = True)
@@ -640,14 +641,38 @@ def _toolchain_images(ctx):
                  ctx.attrs.base[DefaultInfo].default_outputs[0], images.as_output(),
                  ctx.attrs.toolchain_packages[DefaultInfo].default_outputs[0], host_hirsel,
                  hidden = hidden),
-        env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
+        env = _product_env(ctx),
         category = "toolchain_images",
     )
-    return images
+    return [DefaultInfo(default_output = images)]
+
+_toolchain_images = rule(
+    impl = _toolchain_images_impl,
+    attrs = {
+        "product_jobs": attrs.int(),
+        "base": attrs.dep(),
+        "host_hirsel": attrs.option(attrs.configured_dep(), default = None),
+        "host_llvm_libraries": attrs.option(attrs.configured_dep(), default = None),
+        "toolchain_packages": attrs.one_of(attrs.configured_dep(), attrs.dep()),
+        "fault_inputs": attrs.query(),
+    },
+)
+
+def hirsel_toolchain_images(name, base, toolchain_packages):
+    _product_rule(
+        _toolchain_images,
+        "toolchain_images",
+        name = name,
+        base = base,
+        host_hirsel = _arm_cross_option("//:hirsel-cli-bin-hirsel"),
+        host_llvm_libraries = _arm_cross_option("toolchains//:llvm-libraries"),
+        toolchain_packages = _arm_cross_dep(toolchain_packages),
+        fault_inputs = _fault_inputs([base, toolchain_packages]),
+    )
 
 def _toolchain_bundle_impl(ctx):
     _check_release_inputs(ctx)
-    images = _toolchain_images(ctx)
+    images = ctx.attrs.images[DefaultInfo].default_outputs[0]
     bundle = ctx.actions.declare_output("hirsel-toolchain", dir = True)
     helpers = ctx.attrs.helpers[DefaultInfo].sub_targets
     embedded = [helpers[name][DefaultInfo].default_outputs[0] for name, embed in BUILT_HELPERS.items() if embed]
@@ -702,30 +727,26 @@ def _toolchain_bundle_impl(ctx):
 _toolchain_bundle = rule(
     impl = _toolchain_bundle_impl,
     attrs = {
-        "base": attrs.dep(),
+        "images": attrs.dep(),
         "commit": attrs.string(default = ""),
         "helpers": attrs.dep(),
-        "host_hirsel": attrs.option(attrs.configured_dep(), default = None),
-        "host_llvm_libraries": attrs.option(attrs.configured_dep(), default = None),
         "pack_host": attrs.dep(),
         "compiler_worker": attrs.dep(),
         "retain_helper": attrs.dep(),
         "prof_helper": attrs.dep(),
-        "toolchain_packages": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "_clang": attrs.dep(default = "toolchains//:clang"),
         "fault_inputs": attrs.query(),
     },
 )
 
-def hirsel_toolchain_bundle(toolchain_packages, **kwargs):
-    commit = read_root_config("hirsel", "commit", "") if kwargs.get("name") == "hirsel-toolchain" else ""
+def hirsel_toolchain_bundle(name, base, toolchain_packages, **kwargs):
+    images = name + "-package-images"
+    hirsel_toolchain_images(images, base, toolchain_packages)
     _toolchain_bundle(
-        host_hirsel = _arm_cross_option("//:hirsel-cli-bin-hirsel"),
-        host_llvm_libraries = _arm_cross_option("toolchains//:llvm-libraries"),
-        toolchain_packages = _arm_cross_dep(toolchain_packages),
-        fault_inputs = _fault_inputs([kwargs[name] for name in ["base", "helpers", "pack_host", "compiler_worker", "retain_helper", "prof_helper"]] +
-                                     [toolchain_packages]),
-        commit = commit,
+        name = name,
+        images = ":" + images,
+        fault_inputs = _fault_inputs([kwargs[key] for key in ["helpers", "pack_host", "compiler_worker", "retain_helper", "prof_helper"]]),
+        commit = read_root_config("hirsel", "commit", "") if name == "hirsel-toolchain" else "",
         **kwargs
     )
 

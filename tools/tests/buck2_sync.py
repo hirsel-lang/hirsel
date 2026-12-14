@@ -900,8 +900,10 @@ class ToolchainActions(unittest.TestCase):
                                      {name: name for name in helpers})
 
     def test_images_depend_on_the_matching_base_and_packages_only(self):
+        from _support.place_install import assert_image_requests
         for profile in ('checked', 'release'):
             with self.subTest(profile=profile):
+                assert_image_requests(self, sync.ROOT, profile)
                 actions = self.actions(profile, 'deps(attrfilter(category, toolchain_images, deps("//:hirsel-toolchain", 1)), 1)')
                 self.assertCountEqual([row['category'] for row in actions.values()],
                                       ['toolchain_base', 'symlinked_dir', 'toolchain_images'])

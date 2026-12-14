@@ -76,16 +76,8 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
 
     # The driver laws consume shipped package images, without the Place host
     # or deployment helpers. Reuse the prebuilt std products in the base.
-    out.append("\n" + call(
-        "genrule", name="driver-image-install", out="install", remote=True,
-        exec_compatible_with=Raw("[special_budget('place_test_install')]"),
-        cmd='set -eu; mkdir -p "$OUT" "$BUCK_SCRATCH_PATH"; '
-            'export TMPDIR="`realpath "$BUCK_SCRATCH_PATH"`" HIRSEL_JOBS=1 HIRSEL_MEMORY_LIMIT=2G; '
-            'export XDG_CACHE_HOME="$TMPDIR/cache" XDG_STATE_HOME="$TMPDIR/state"; '
-            'tar -m -C "$OUT" -xf "$(location :hirsel-toolchain-base)"; '
-            'cp "$(location :place-starter-packages)"/*.hpkg "$OUT/core-packages/"; '
-            '"$OUT/hirsel" toolchain-images "$OUT"',
-    ))
+    out.append("\n" + call("hirsel_toolchain_images", name="driver-image-install",
+                            base=":hirsel-toolchain-base", toolchain_packages=":place-starter-packages"))
 
     out.append("\n" + call("configured_alias", name="hirsel-cli-fault-laws", actual="//:hirsel-cli-bin-hirsel",
                            platform="//tools/buck2:checked-fault-laws"))

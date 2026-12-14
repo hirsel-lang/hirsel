@@ -58,6 +58,7 @@ load(":toolchain_dist.bzl",
      _hirsel_toolchain_base = "hirsel_toolchain_base",
      _hirsel_toolchain_bundle = "hirsel_toolchain_bundle",
      _hirsel_toolchain_helpers = "hirsel_toolchain_helpers",
+     _hirsel_toolchain_images = "hirsel_toolchain_images",
      _hirsel_toolchain_package = "hirsel_toolchain_package",
      _hirsel_toolchain_packages = "hirsel_toolchain_packages",
 )
@@ -103,6 +104,7 @@ hirsel_test = _hirsel_test
 hirsel_toolchain_base = _hirsel_toolchain_base
 hirsel_toolchain_bundle = _hirsel_toolchain_bundle
 hirsel_toolchain_helpers = _hirsel_toolchain_helpers
+hirsel_toolchain_images = _hirsel_toolchain_images
 hirsel_toolchain_package = _hirsel_toolchain_package
 hirsel_toolchain_packages = _hirsel_toolchain_packages
 native_tool_inputs = _native_tool_inputs

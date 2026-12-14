@@ -59,19 +59,25 @@ class Sizes(unittest.TestCase):
             self.assertEqual(list(result['profiles']['dev']), ['hirsel-foo'])
             self.assertEqual(result['profiles']['dev']['hirsel-foo']['memory_kb'], 262144)
 
-    def test_place_budget_includes_image_peak_and_both_compiler_stages_once(self):
+    def test_images_share_a_budget_separate_from_products_and_assembly(self):
         with tempfile.TemporaryDirectory() as directory:
             trace, usage = [Path(directory) / name for name in ('trace', 'usage')]
             trace.write_text('\n'.join(json.dumps(dict(
                 event='usage', operation=op, sampled=True, outcome='COMPLETED', end_s=101,
                 peak_memory_kb=peak, cpu_time_ms=2000, wall_time_ms=3000, identity='repo:hirsel-lang|build'))
-                for op, peak in [('std', 800000), ('images', 1600000), ('assembly', 2000000)]))
+                for op, peak in [('std', 800000), ('place', 1600000), ('dist', 1500000), ('assembly', 2000000)]))
             usage.write_text('101\top=std\tcategory=place_test_install\texit=0\n'
-                             '101\top=images\tcategory=place_images\texit=0\n'
+                             '101\top=place\tcategory=place_images\texit=0\n'
+                             '101\top=dist\tcategory=toolchain_images\texit=0\n'
                              '101\top=assembly\tcategory=place_assemble\texit=0\n')
-            rows = sizing.special_requests([trace], [usage, usage], 100, 102, {})
-            self.assertEqual(rows, {'place_test_install': dict(cpu_count=1, memory_kb=1966080, samples=2,
-                              pss_peak_kb=1600000, cpu_seconds=4, wall_seconds=6)})
+            previous = {'toolchain_images': dict(cpu_count=4, memory_kb=2097152)}
+            rows = sizing.special_requests([trace], [usage, usage], 100, 102, previous)
+            self.assertEqual(rows, {
+                'place_test_install': dict(cpu_count=1, memory_kb=983040, samples=1,
+                                           pss_peak_kb=800000, cpu_seconds=2, wall_seconds=3),
+                'toolchain_images': dict(cpu_count=4, memory_kb=1966080, samples=2,
+                                         pss_peak_kb=1600000, cpu_seconds=4, wall_seconds=6),
+            })
 
     def test_cpu_uses_whole_run_and_memory_keeps_largest_peak(self):
         # 20 samples: 18 at one core, then 1.5 and an outlier of 3.5. The

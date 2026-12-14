@@ -1,6 +1,30 @@
 """Buck graph probes and executable fixtures for the Place installation tests."""
+import json
 from pathlib import Path
 import subprocess
+
+
+def assert_image_requests(case, root, profile):
+    images = {'place-test-images', 'place-fault-images', 'driver-image-install', 'hirsel-toolchain-package-images',
+              'hirsel-toolchain-linux-dist-package-images', 'hirsel-toolchain-dist-package-images'}
+    products = {'place-test-products', 'place-fault-products'}
+    query = 'set(' + ' '.join(f'"//:{name}"' for name in sorted(images | products)) + ')'
+    rows = json.loads(subprocess.check_output([
+        root / '.buck2/bin/buck2', 'cquery', '--target-platforms', f'//tools/buck2:{profile}', query,
+        '--json', '-a', r'^buck\.execution_platform$|^product_jobs$'], cwd=root))
+    requests = json.loads((root / 'tools/buck2/action-sizes.json').read_text())['special_requests']
+    case.assertEqual(requests['toolchain_images']['cpu_count'], 4)
+    targets = {label.split()[0].removeprefix('root//:'): row for label, row in rows.items()}
+    case.assertEqual(targets.keys(), images | products)
+    for name, row in targets.items():
+        request = requests['toolchain_images' if name in images else 'place_test_install']
+        jobs = request['cpu_count']
+        case.assertEqual(row['product_jobs'], jobs, name)
+        case.assertEqual(row['buck.execution_platform'], f"root//tools/buck2:pool_{jobs}_{request['memory_kb']}", name)
+    driver = case.actions(profile, '"//:driver-image-install"')
+    command, = [v['cmd'] for v in driver.values() if v.get('category') == 'toolchain_images']
+    case.assertIn('__hirsel-toolchain-base__', command)
+    case.assertIn('__place-starter-packages__', command)
 
 
 def target_hashes(root, targets, *modified):

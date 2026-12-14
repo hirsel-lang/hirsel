@@ -720,12 +720,13 @@ exceeded the former 256 MiB reservation repeatedly. There is no fixed
 512 MiB anonymous-memory surcharge. special_requests in the same evidence
 sizes precheck, Clippy, native observation and the compiler-run product actions
 (`dev_fixture_cache`, `place_test_install`, `std_release_prebuild`,
-`toolchain_base`, `toolchain_helper`; their peaks sit above the 1 GiB default)
+`toolchain_base`, `toolchain_helper`, `toolchain_images`)
 from their own measured peaks, per worker category. The compiler-run actions
 use their reserved CPU count as `HIRSEL_JOBS`. The generator updates their
-memory requests and keeps their calibrated CPU counts. The std product
-and package image actions share the `place_test_install` budget. Its
-samples include both `place_test_install` and `place_images` operations.
+memory requests and keeps their calibrated CPU counts. The Place std product
+uses `place_test_install`. Package images for Place, fault tests, driver tests
+and distributions share the `toolchain_images` request. Its samples include
+`place_images` and `toolchain_images` operations. Assembly runs separately.
 The performance kits use `native_tools` and `board_<kit>`. The
 `mixed_place_starter` and `mixed_place_exe`
 genrules (both backends), are sized by hand from scheduler traces of their own
