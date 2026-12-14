@@ -379,7 +379,7 @@ if (!place) {
     assert.ok(sizes.every(n => n === 'Pending' || n === ids.length));
     assert.deepEqual(ready(shared.view.read(cardIds, undefined)), ids);
     check(small, refused.handle, 256 * KiB, true);
-    check(funded, shared.handle, 8387584, false);
+    check(funded, shared.handle, 8382688, false);
     await funded.api.increment({counter: 1n, by: 1n});
     await settled(small, funded);
     assert.equal(ready(tally.read(tallyValue, 1n)), 6n);

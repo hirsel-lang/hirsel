@@ -5,6 +5,7 @@
 use crate::bindings::{EntryRole, PlaceConfiguration};
 use crate::codec::{CodecError, Reader, encode};
 use crate::lanes::Lane;
+use crate::offer::record_offer;
 use crate::playout::{RoomPlayback, RoomSample, Tick};
 use crate::protocol::{
     Budget, CallCredit, CallItem, CallStart, Caller, Capability, CapacityEnd, Completion, Coverage,
@@ -355,7 +356,7 @@ impl ClientState {
 
     fn provisioned_offer(&self) -> u32 {
         self.open.as_ref().map_or(0, |open| {
-            u32::try_from(open.hard.bytes - open.reserve.bytes).unwrap_or(u32::MAX)
+            u32::try_from(record_offer(open.hard.bytes - open.reserve.bytes)).unwrap_or(u32::MAX)
         })
     }
 

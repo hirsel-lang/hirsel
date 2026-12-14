@@ -532,14 +532,29 @@ function frameCostWork(frame) {
     }
     return 0;
 }
-/** The largest Batch carrying a Complete a connection offers in its Hello. */
+// Runner refuses a `socket.max_frame` below this, so every Piece but the last carries at least
+// `pieceFrameFloor - pieceHeader` record bytes.
+const pieceFrameFloor = 41248n;
+const pieceHeader = 24n;
+/** The largest Batch carrying a Complete a connection offers in its Hello: the largest record
+ * whose frames, sent back to back, fit the receiver's room. A record past the frame floor may
+ * arrive as Pieces, each adding its header. */
 /**
  * @param {Open} arg0
  * @returns {number}
  */
 export function recordOffer({ hard, reserve }) {
     const room = hard.bytes - reserve.bytes;
-    return Number(room < 0xffffffffn ? room : 0xffffffffn);
+    let offer = room;
+    if (room > pieceFrameFloor) {
+        const full = room / pieceFrameFloor;
+        offer = pieceFrameFloor;
+        if (full * (pieceFrameFloor - pieceHeader) > offer)
+            offer = full * (pieceFrameFloor - pieceHeader);
+        if (room - pieceHeader * (full + 1n) > offer)
+            offer = room - pieceHeader * (full + 1n);
+    }
+    return Number(offer < 0xffffffffn ? offer : 0xffffffffn);
 }
 /**
  * @param {Frame} frame

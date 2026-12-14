@@ -10,5 +10,6 @@ pub mod image;
 pub mod kernel;
 mod lanes;
 pub mod live;
+mod offer;
 pub mod playout;
 pub mod protocol;

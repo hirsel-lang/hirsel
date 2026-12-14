@@ -19,10 +19,14 @@ hirsel_guard::install!();
 
 const RESERVE: u64 = 1 << 12;
 const HARD: u64 = 1 << 16;
-/// Hard bytes less reserve, the offer an SDK client makes with no tighter receiver.
-const OFFER: usize = (HARD - RESERVE) as usize;
+/// Hard bytes less reserve, the room the receiver holds.
+const ROOM: usize = (HARD - RESERVE) as usize;
+/// The smallest `socket.max_frame` Runner accepts.
+const FRAME_FLOOR: usize = 41_248;
+/// Past the frame floor a record of this room may arrive as two Pieces of 24 B header each.
+const OFFER: usize = ROOM - 48;
 /// The frame limit the Welcome grants, which must fit the same room and so lies below the offer.
-const FRAME_LIMIT: u32 = 32_768;
+const FRAME_LIMIT: u32 = FRAME_FLOOR as u32;
 
 fn query() -> Want {
     Want {
@@ -158,13 +162,17 @@ struct Session {
 
 impl Session {
     fn open() -> Self {
+        Self::with_hard(HARD)
+    }
+
+    fn with_hard(hard: u64) -> Self {
         let peer = Arc::new(Mutex::new(Peer::default()));
         let shared = peer.clone();
         let dial = Arc::new(move |_: Option<&[u8]>| {
             Ok(Box::new(Scripted(shared.clone(), Vec::new())) as Box<dyn Transport>)
         });
         let mut driver = Driver::new(place(), 0x5000, dial);
-        driver.submit(open(HARD)).unwrap();
+        driver.submit(open(hard)).unwrap();
         let mut session = Self {
             driver,
             peer,
@@ -312,13 +320,26 @@ fn hello_offer(hard: u64) -> u32 {
 }
 
 #[test]
-fn the_hello_offers_hard_less_reserve_capped_at_u32() {
-    // Bug: the offer is the frame limit, the hard budget, or wraps past u32::MAX.
-    // Oracle: CLIENT-SPEC Hello: hard bytes less reserve, at most the u32 maximum.
-    assert_eq!(hello_offer(HARD), (HARD - RESERVE) as u32);
-    assert_eq!(hello_offer(RESERVE + 1), 1);
-    assert_eq!(hello_offer(u64::from(u32::MAX) + RESERVE), u32::MAX);
-    assert_eq!(hello_offer(u64::from(u32::MAX) + RESERVE + 1), u32::MAX);
+fn the_hello_offers_the_largest_record_whose_frames_fit_the_room() {
+    // Bug: the offer is the frame limit, the whole room with no room for Piece headers, or wraps
+    // past u32::MAX. Oracle: CLIENT-SPEC Hello, each value derived by hand from the room R.
+    let floor = FRAME_FLOOR as u64;
+    for (room, offer) in [
+        (1, 1),
+        // One frame at the floor arrives whole.
+        (floor, floor),
+        // One byte more needs two Pieces, so the room must hold both headers.
+        (floor + 1, floor),
+        (floor + 49, floor + 1),
+        (ROOM as u64, OFFER as u64),
+        // Two full floor Pieces; a third byte would need a third header.
+        (2 * floor, 2 * (floor - 24)),
+        // Eight floor Pieces: 7 × 41,248 + 18,464.
+        (307_200, 307_008),
+        (1 << 40, u64::from(u32::MAX)),
+    ] {
+        assert_eq!(u64::from(hello_offer(room + RESERVE)), offer, "room {room}");
+    }
 }
 
 #[test]
@@ -372,6 +393,43 @@ fn pieces_are_bounded_by_the_offer_from_the_first_piece() {
         }
         assert_eq!(completes(&units), [1], "size {size}");
         assert!(!session.ended(), "size {size}");
+    }
+}
+
+#[test]
+fn a_record_at_the_offer_arrives_with_all_its_pieces_queued() {
+    // Bug: the offer is the whole room, so a record at the offer whose Pieces all arrive before
+    // the first is read needs the room plus their headers. Oracle: CLIENT-SPEC Hello and Pieces;
+    // each Piece at the frame floor carries `FRAME_FLOOR - 24` record bytes, which fills the room
+    // exactly at the offer.
+    for (room, offer) in [(ROOM, OFFER), (307_200, 307_008)] {
+        for (size, accepted) in [(offer, true), (offer + 1, false)] {
+            let mut session = Session::with_hard(room as u64 + RESERVE);
+            assert_eq!(session.peer.lock().unwrap().offers, [offer as u32]);
+            let wire = session.subscribe(1);
+            let bytes = encode(&session.complete(wire, size)).unwrap();
+            let total = u32::try_from(bytes.len()).unwrap();
+            let chunk = FRAME_FLOOR - 24;
+            let mut queued = 0;
+            {
+                let mut peer = session.peer.lock().unwrap();
+                for (index, data) in bytes.chunks(chunk).enumerate() {
+                    let piece = Frame::Piece(3, total, (index * chunk) as u32, data.to_vec());
+                    queued += encode(&piece).unwrap().len();
+                    peer.push(&piece);
+                }
+            }
+            if accepted {
+                assert_eq!(queued, room, "size {size}: the Pieces fill the room");
+            }
+            let units = session.pump();
+            assert_eq!(
+                completes(&units).len(),
+                usize::from(accepted),
+                "size {size}"
+            );
+            assert_eq!(malformed(&units), !accepted, "size {size}: {units:?}");
+        }
     }
 }
 

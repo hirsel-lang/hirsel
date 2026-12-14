@@ -592,6 +592,9 @@ interface Served { offered: number; retries: number; pieces: number; record?: nu
 
 let installs = 0;
 const RESERVE = {bytes: 1024n, work: 256n};
+// The room that makes the client offer exactly `offer`: past the 41,248 B frame floor a record may arrive as
+// Pieces of at least 41,224 B, each adding a 24 B header.
+const roomFor = (offer: number) => BigInt(offer <= 41248 ? offer : offer + 24 * Math.ceil(offer / 41224));
 
 export class RealInstallation implements LimitedInstallation {
   readonly api: BoardApi;
@@ -670,9 +673,9 @@ export class RealInstallation implements LimitedInstallation {
       ...(net.credential && {credential: () => net.credential!(this.caller)}),
       feeds: {label: `${this.durable.name}/`, intentArgs: (key, args) => b.board(key.slice(key.indexOf('/') + 1), args)},
       ...(net.release && {offline: {release: net.release}}),
-      // The client offers its hard byte budget less reserve as `max_record_bytes`.
+      // The client offers as `max_record_bytes` the largest record whose frames fit its hard byte budget less reserve.
       ...(this.durable.offer !== undefined && {open: {required: [{tag: net.crashDurable ? 'CrashDurable' : 'SessionMemory'}],
-        hard: {bytes: BigInt(this.durable.offer) + RESERVE.bytes, work: 1048576n}, reserve: RESERVE}}),
+        hard: {bytes: roomFor(this.durable.offer) + RESERVE.bytes, work: 1048576n}, reserve: RESERVE}}),
     });
     // This device lets its own account reopen a kept image offline.
     if (net.release) await this.client.kept.setOffline(b.caller(this.caller), 'allow');

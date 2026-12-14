@@ -897,8 +897,8 @@ See RUNNER-SPEC §3, “Call credit,” for demand, credit and frame bounds.
 
 Each Hello offers `max_record_bytes`, the largest encoded Batch carrying a Complete the
 connection takes ([client contract](CLIENT-SPEC.md)). TypeScript, Swift and the Rust kernel offer
-the open's hard bytes less its reserve, capped at the `u32` maximum, and compute it again on
-each connection. A larger Complete, whole or from Pieces, ends the connection as malformed
+the largest record whose frames, Piece headers included, fit the open's hard bytes less its
+reserve, capped at the `u32` maximum, and compute it again on each connection. A larger Complete, whole or from Pieces, ends the connection as malformed
 before any of it is allocated or shown. A subscription whose image cannot fit ends alone with
 `Refused(Budget(Room))`: its reads end, the session and its other subscriptions continue, and the
 client does not subscribe again by itself.

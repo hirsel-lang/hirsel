@@ -45,6 +45,10 @@ const KERNEL: &[(&str, &str)] = &[
         include_str!("../../hirsel-client/src/lanes.rs"),
     ),
     (
+        "src/offer.rs",
+        include_str!("../../hirsel-client/src/offer.rs"),
+    ),
+    (
         "src/playout.rs",
         include_str!("../../hirsel-client/src/playout.rs"),
     ),

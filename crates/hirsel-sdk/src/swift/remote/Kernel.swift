@@ -1,6 +1,18 @@
 import Foundation
 
 private let frameHeader = 12
+/// Runner refuses a `socket.max_frame` below this, so every Piece but the last carries at least
+/// `pieceFrameFloor - pieceHeader` record bytes.
+private let pieceFrameFloor: UInt64 = 41_248
+private let pieceHeader: UInt64 = 24
+
+/// The largest record whose frames, sent back to back, fit `room`: a record past the frame floor
+/// may arrive as Pieces, each adding its header.
+private func recordOfferWithin(_ room: UInt64) -> UInt64 {
+    guard room > pieceFrameFloor else { return room }
+    let full = room / pieceFrameFloor
+    return max(pieceFrameFloor, full * (pieceFrameFloor - pieceHeader), room - pieceHeader * (full + 1))
+}
 
 private extension Budget {
     static var zero: Self { Self(bytes: 0, work: 0) }
@@ -139,7 +151,7 @@ public struct ClientState: Sendable {
 
     private var provisionedOffer: UInt32 {
         guard let open else { return 0 }
-        return UInt32(clamping: open.hard.bytes - open.reserve.bytes)
+        return UInt32(clamping: recordOfferWithin(open.hard.bytes - open.reserve.bytes))
     }
 
     public var isEnded: Bool { phase == .ended }

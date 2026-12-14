@@ -1424,13 +1424,20 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     await settle();
     assert.deepEqual(await Promise.all(calls),[returned(1),returned(2)]);h.server.check();
   };
-  // CLIENT-SPEC Hello and Pieces: each Hello offers hard bytes less reserve, and a Batch carrying a
-  // Complete, whole or assembled, past that offer ends the connection before anything is exposed.
+  // CLIENT-SPEC Hello and Pieces: each Hello offers the largest record whose frames fit hard bytes
+  // less reserve, and a Batch carrying a Complete, whole or assembled, past that offer ends the
+  // connection before anything is exposed.
+  const receiveSession=async(room,frameLimit)=>{
+    const open={required:[{tag:'SessionMemory'}],hard:{bytes:BigInt(room)+1024n,work:1048576n},reserve:{bytes:1024n,work:256n}};
+    const h=await setup(new Memory(),{open,prepare:server=>{server.frameLimit=frameLimit;}});await ready(h);
+    return h;
+  };
   tests.receive_record_limit=async()=>{
-    const offer=65536, frameLimit=32768;
-    const open={required:[{tag:'SessionMemory'}],hard:{bytes:BigInt(offer)+1024n,work:1048576n},reserve:{bytes:1024n,work:256n}};
+    // Past the 41,248 B frame floor a record of this room may arrive as two Pieces of 24 B header each.
+    const roomBytes=65536, offer=roomBytes-48, frameLimit=32768;
+    const open={required:[{tag:'SessionMemory'}],hard:{bytes:BigInt(roomBytes)+1024n,work:1048576n},reserve:{bytes:1024n,work:256n}};
     const session=async()=>{
-      const h=await setup(new Memory(),{open,prepare:server=>{server.frameLimit=frameLimit;}});await ready(h);
+      const h=await receiveSession(roomBytes,frameLimit);
       const seen=[], ends=[];
       const subs=[1,2].map(n=>observeSubscription(h.client,want,bytes(n),(sub,change)=>{if(!change.invalidated)seen.push(sub.id);},reason=>ends.push(reason)));
       await settle();
@@ -1519,6 +1526,39 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(refused.seen,[refused.subs[1].id],'the sibling instance still takes an image');
     assert.deepEqual(refused.h.server.sent.filter(f=>f.tag==='Subscribe').map(f=>f.values[0]),refused.wires,'no resubscribe');
     assert.equal(refused.incompatible(),false);
+  };
+  // CLIENT-SPEC Hello and Pieces: a record at the offer fits the receiver's fixed room even when
+  // every one of its Pieces is queued before the first is read.
+  tests.receive_record_limit_back_to_back=async()=>{
+    const floor=41248;
+    // [room, offer]: two floor Pieces fill 65,536 exactly (41,248 + 24,288); eight fill 307,200
+    // (7 × 41,248 + 18,464).
+    for(const [room,offer] of [[65536,65488],[307200,307008]]){
+      for(const frameMax of [floor,262144]){
+        for(const size of [offer,offer+1]){
+          const h=await receiveSession(room,frameMax);
+          assert.deepEqual(h.server.sent.filter(f=>f.tag==='Hello').map(f=>f.values[3]),[offer],`offer for ${room}`);
+          const seen=[];
+          const sub=observeSubscription(h.client,want,bytes(1),(s,change)=>{if(!change.invalidated)seen.push(s.id);},()=>{});
+          await settle();
+          const wire=h.server.sent.find(f=>f.tag==='Subscribe').values[0];
+          const frame=value=>batch(1n,[complete(wire,[],value)]);
+          const bare=h.server.codec.encode(frame(bytes())).length;
+          const record=h.server.codec.encode(frame(new Uint8Array(size-bare).fill(0x5a)));
+          assert.equal(record.length,size);
+          const socket=h.server.sockets[0], frames=[];
+          for(let at=0;at<record.length;at+=frameMax-24)
+            frames.push(h.server.codec.encode({tag:'Piece',values:[3n,record.length,at,record.slice(at,at+frameMax-24)]}));
+          if(size===offer&&frameMax===floor)assert.equal(frames.reduce((n,f)=>n+f.length,0),room,'the Pieces fill the room');
+          for(const data of frames)socket.onmessage({data:data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength)});
+          await settle();
+          const label=`${size} B in ${frames.length} Pieces of ${frameMax} B`;
+          assert.deepEqual(seen,size===offer?[sub.id]:[],label);
+          assert.equal(h.client.state==='Incompatible',size!==offer,label);
+          assert.equal(h.server.sockets.length,1,`${label}: no reconnect`);
+        }
+      }
+    }
   };
   tests.incompatible_is_terminal=async()=>{
     const h=await setup();await ready(h);
