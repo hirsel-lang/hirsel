@@ -259,11 +259,7 @@ impl Installed {
             | Target::Aarch64Ios
             | Target::Aarch64IosSim => false,
         };
-        if packed_partitions
-            && roots
-                .iter()
-                .any(|id| id.major == 1 && matches!(id.name.as_str(), "runner" | "store"))
-        {
+        if packed_partitions {
             let llvm = hirsel_llvm_lazy::llvm_library().map_err(io::Error::other)?;
             let consumer = root
                 .join("lib")

@@ -117,6 +117,37 @@ pub fn takes_code(m: &Module, f: FuncId) -> bool {
             })
 }
 
+pub(crate) fn repeats(m: &Module, f: FuncId, body: &Body) -> bool {
+    let own = m.code_identity(f);
+    if body.calls.iter().any(|call| match call.callee {
+        Callee::Direct(g) => g == f || m.code_identity(g) == own,
+        _ => false,
+    }) {
+        return true;
+    }
+    let mut state = vec![0u8; body.blocks.len()];
+    let mut stack = vec![(0usize, 0usize)];
+    state[0] = 1;
+    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
+        let successors = hirsel_core_ir::liveness::successors(body, block);
+        if let Some(&to) = successors.get(*next) {
+            *next += 1;
+            match state[to] {
+                0 => {
+                    state[to] = 1;
+                    stack.push((to, 0));
+                }
+                1 => return true,
+                _ => {}
+            }
+        } else {
+            state[block] = 2;
+            stack.pop();
+        }
+    }
+    false
+}
+
 fn field_holds_code(shapes: &[Row], mut ty: &FieldTy) -> bool {
     while let FieldTy::Array(item, count) = ty {
         if *count == 0 {

@@ -16,7 +16,7 @@
 //! A program lowers every other library instance it reaches itself, so its
 //! optimiser sees the closure and dictionary arguments it passes them, and
 //! the held roots alone: those that take code a caller can bind
-//! ([`callable_variants::takes_code`]) and those that make an owned network
+//! ([`callable_variants::binds_code`]) and those that make an owned network
 //! wait, whose private and returnable variants a program builds.
 //!
 //! The unit and a program meet at five contracts:
@@ -564,9 +564,7 @@ impl StdReleaseProduct for CheckProduct {
         target: hirsel_core_layout::Target,
         directory: &Path,
     ) -> Result<PrebuiltStd, NativeStop> {
-        let roots = self.fixed_library_roots(|id| {
-            matches!(id.name.as_str(), "core" | "std" | "runner" | "store") && id.version == "1"
-        })?;
+        let roots = self.fixed_library_roots(|_| true)?;
         let store = Store::cas_artifact(&directory.join(PREBUILT))?;
         let (units, modules) = self.image_side(target, roots, &store, true)?;
         Ok(PrebuiltStd {

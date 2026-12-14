@@ -75,6 +75,7 @@ enum Def {
 mod resolve;
 mod words;
 use resolve::{declared, exact_place_origin, place_origin, width};
+pub(crate) use words::repeats;
 pub use words::takes_code;
 pub use words::{call_words, code_words};
 

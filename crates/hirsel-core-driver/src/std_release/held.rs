@@ -2,10 +2,10 @@
 use hirsel_core_ir::FuncId;
 
 /// A plain root a program lowers itself, without its plain callees. Its own
-/// function takes code a caller can bind or makes an owned network wait, whose
+/// function binds code a caller passes or makes an owned network wait, whose
 /// private or returnable variant only the program's unit can build.
 pub(super) fn root(module: &hirsel_core_ir::Module, root: FuncId) -> bool {
-    crate::callable_variants::takes_code(module, root)
+    crate::callable_variants::binds_code(module, root)
         || hirsel_core_ir::returnable::waits_owned(module, root)
 }
 
