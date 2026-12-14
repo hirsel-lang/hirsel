@@ -66,7 +66,7 @@ func liveFeature(event: EventBinding<UInt8, HirselUnit, UInt8>,
     try require(fate.intent == id && adapter.publication.pending.isEmpty, "pending survived its Fate")
     try require(try write.result.decode(answer) == .ok(9), "Runner write returned the wrong result")
     let image = try view.image()
-    try require(image?.version == update.version && image?.rows[0]?.values.first == u64.encode(9),
+    try require(image?.image.version == update.version && image?.image.rows[0]?.values.first == u64.encode(9),
                 "Fate preceded its versioned image")
     try require(try view.events(event.payload) == [65, 65], "exact events lost order or multiplicity")
 
@@ -97,7 +97,7 @@ func liveFeature(event: EventBinding<UInt8, HirselUnit, UInt8>,
     }
     _ = try await adapter.next(budget)
     let repaired = try view.image()
-    try require(repaired?.rows[0]?.values.first == u64.encode(11) && adapter.publication.events.isEmpty,
+    try require(repaired?.image.rows[0]?.values.first == u64.encode(11) && adapter.publication.events.isEmpty,
                 "reconnect did not repair without replaying missed events")
 
     try await remote.submit(.unsubscribe(90))

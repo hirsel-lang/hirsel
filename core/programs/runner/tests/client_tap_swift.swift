@@ -27,6 +27,16 @@ private func adapterImage(_ adapter: ObservableSession, _ handle: UInt32) -> Tap
     return TapImage(value: hex(image.value), rows: rows)
 }
 
+private func codecKeyed(_ image: TapImage?) -> TapImage? {
+    image.map { image in
+        TapImage(value: image.value, rows: Dictionary(uniqueKeysWithValues: image.rows.map { name, value in
+            let colon = name.firstIndex(of: ":")!
+            let key = name[name.index(after: colon)...].dropFirst(2 * 4)
+            return ("\(name[..<colon]):\(key)", value)
+        }))
+    }
+}
+
 @MainActor
 func tapLaws(event: EventBinding<UInt8, HirselUnit, UInt8>,
              write: CallBinding<UInt64, HirselResult<UInt64, HirselUnit>>,
@@ -63,7 +73,7 @@ func tapLaws(event: EventBinding<UInt8, HirselUnit, UInt8>,
     try require(Set(recording.redactions.map(\.field)) == ["Completed.Credential"],
                 "the recording did not name the credential redaction")
     guard case let .complete(projection) = tapReplay(recording) else { throw LawFailure("a whole capture did not replay") }
-    try require(projection.images[90] == adapterImage(firstAdapter, 90) && projection.images[90] != nil,
+    try require(codecKeyed(projection.images[90]) == adapterImage(firstAdapter, 90) && projection.images[90] != nil,
                 "the replayed projection differs from the published image")
     try require(projection.pending.isEmpty, "the replayed projection kept a settled intent")
     try require(whole.exportRepro().grade == 1 && whole.exportRepro().world == nil, "a capture alone is grade 1")
@@ -90,9 +100,11 @@ func tapLaws(event: EventBinding<UInt8, HirselUnit, UInt8>,
     try require(granted.read(.pending(arguments: true)) == .denied(.privateField), "Observe read ungranted arguments")
     try require(stranger.read(.image(handle: 90)) == .denied(.privateEntry), "Observe read an ungranted entry")
     try require(stranger.read(.timeline(after: -1)) == .denied(.privateField), "Observe read an ungranted field")
-    try require(granted.read(.image(handle: 90))
-                    == .ok(.image(version: firstAdapter.publication.images[90]?.version, adapterImage(firstAdapter, 90))),
-                "a granted read differs from the published image")
+    guard case let .ok(.image(version, observed)) = granted.read(.image(handle: 90)),
+          version == firstAdapter.publication.images[90]?.version,
+          codecKeyed(observed) == adapterImage(firstAdapter, 90) else {
+        throw LawFailure("a granted read differs from the published image")
+    }
     try require(commands() == before, "an Observe read submitted a command")
     await first.close()
     print("PASS tap_observe_denies")
@@ -118,7 +130,7 @@ func tapLaws(event: EventBinding<UInt8, HirselUnit, UInt8>,
     let wrapped = ring.recording()
     try require(wrapped.checkpointSequence == wrapped.next - 4 && wrapped.lost.isEmpty, "the payload ring lost steps")
     guard case let .complete(folded) = tapReplay(wrapped) else { throw LawFailure("an overflowed payload ring did not replay") }
-    try require(folded.images[90] == adapterImage(thirdAdapter, 90) && folded.images[90] != nil,
+    try require(codecKeyed(folded.images[90]) == adapterImage(thirdAdapter, 90) && folded.images[90] != nil,
                 "ring overflow changed the replayed projection")
     await third.close()
     print("PASS tap_metadata_ring_names_its_holes")

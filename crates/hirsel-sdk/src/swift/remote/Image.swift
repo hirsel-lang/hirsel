@@ -182,6 +182,9 @@ public struct QueryImage: Sendable, Equatable {
 
     public func boundary(_ slot: UInt16) -> SlotBoundary { slots[slot]?.boundary ?? .opaque }
 
+    /// Each slot's rows by codec key, the collection id removed.
+    public var rows: [UInt16: [Data: Data]] { slots.mapValues(\.rows).filter { !$0.value.isEmpty } }
+
     fileprivate func slot(_ index: UInt16) -> SlotImage { slots[index] ?? SlotImage() }
 
     /// Reads of this image under the query's declared slots. A slot the query does not declare, a

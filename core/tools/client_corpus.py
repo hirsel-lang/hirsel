@@ -133,6 +133,8 @@ def swift_check(root, compiler, runtime, swift, corpus):
         (sources / 'RoomPlayout.swift').write_bytes((tests / 'client_room_playout.swift').read_bytes())
         (sources / 'Feature.swift').write_bytes((tests / 'client_corpus_feature.swift').read_bytes())
         (sources / 'Tap.swift').write_bytes((tests / 'client_tap_swift.swift').read_bytes())
+        (sources / 'LocalReads.swift').write_bytes((tests / 'client_local_reads.swift').read_bytes())
+        local_reads = root / 'crates/hirsel-sdk/client/tests/local-reads.json'
         expected = contract_digest(root, schema, corpus.read_bytes())
         (consumer / 'Package.swift').write_text(f"""// swift-tools-version: 6.0
 import PackageDescription
@@ -184,7 +186,7 @@ let package = Package(
                                   text=True) as place:
                 try:
                     port = int(place.stdout.readline())
-                    subprocess.run([bin_path / 'Corpus', corpus, expected, f'ws://127.0.0.1:{port}/hirsel'],
+                    subprocess.run([bin_path / 'Corpus', corpus, expected, local_reads, f'ws://127.0.0.1:{port}/hirsel'],
                                    check=True, cwd=consumer)
                 finally:
                     place.stdin.close()

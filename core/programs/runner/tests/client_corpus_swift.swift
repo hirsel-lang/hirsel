@@ -600,7 +600,8 @@ struct ClientCorpus {
         let playout = grantPath.deletingLastPathComponent().appendingPathComponent("client-room-playout.json")
         try roomPlayout(JSONDecoder().decode([PlayoutCase].self, from: Data(contentsOf: playout)))
         print("PASS room_playout")
-        if args.count > 3 { try await live(URL(string: args[3])!) }
+        try localReadLaws(URL(fileURLWithPath: args[3]))
+        if args.count > 4 { try await live(URL(string: args[4])!) }
     }
 }
 

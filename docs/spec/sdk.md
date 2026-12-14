@@ -69,6 +69,9 @@ disclosure fixes which reads it accepts at compile time. A read answers `.known`
 image's rows and boundary prove it, and `.needsData` with the slot otherwise. `scope` throws for a
 boundary on an opaque slot, a tail on a slot that is not a log, or a slot the query does not
 declare. `localCapability` reports scoped reads, and no offline reopen or local execution.
+`ObservableSession` folds each handle's groups into the same `QueryImage`, and
+`view(handle, binding).image()` returns the decoded value with that image, boundaries included.
+`image.rows` lists each slot's rows by codec key.
 
 ## Rust remote
 

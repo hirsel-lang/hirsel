@@ -3,25 +3,6 @@ import HirselCore
 import HirselLive
 import Observation
 
-public struct HandleImage: Sendable {
-    public private(set) var version: UInt64
-    public private(set) var value: Data
-    public private(set) var rows: [UInt16: [Data: Data]] = [:]
-
-    fileprivate mutating func apply(_ version: UInt64, _ value: Data?, _ rows: [Row]) {
-        self.version = version
-        if let value { self.value = value }
-        for row in rows {
-            self.rows[row.slot, default: [:]][row.key] = row.value
-        }
-    }
-
-    fileprivate init(version: UInt64, value: Data) {
-        self.version = version
-        self.value = value
-    }
-}
-
 public struct ExactEvent: Sendable {
     public let handle: UInt32
     public let version: UInt64
@@ -30,7 +11,7 @@ public struct ExactEvent: Sendable {
 
 public struct SessionPublication: Sendable {
     public fileprivate(set) var unit: Publication?
-    public fileprivate(set) var images: [UInt32: HandleImage] = [:]
+    public fileprivate(set) var images: [UInt32: QueryImage] = [:]
     public fileprivate(set) var events: [ExactEvent] = []
     public fileprivate(set) var pending: [Data] = []
 }
@@ -61,20 +42,33 @@ public final class ObservableSession {
         case let .needBudget(required): return .needBudget(required)
         case let .page(value): page = value
         }
+        let next: SessionPublication
+        do {
+            next = try publish(page.unit, pending)
+        } catch {
+            await remote.release(page.id)
+            throw error
+        }
+        publication = next
+        await remote.release(page.id)
+        return .published(next)
+    }
+
+    private func publish(_ unit: Publication, _ pending: [Data]) throws -> SessionPublication {
         var next = publication
-        next.unit = page.unit
+        next.unit = unit
         next.events.removeAll()
-        switch page.unit {
+        switch unit {
         case let .batch(batch):
             guard let version = batch.version else { break }
             for group in batch.groups {
                 switch group {
-                case let .complete(handle, value, rows, _):
-                    var image = HandleImage(version: version, value: value)
-                    image.apply(version, nil, rows)
-                    next.images[handle] = image
-                case let .delta(handle, value, rows, events, _):
-                    next.images[handle]?.apply(version, value, rows)
+                case let .complete(handle, _, _, _):
+                    next.images[handle] = try QueryImage.apply(nil, version: version, group)
+                case let .delta(handle, _, _, events, _):
+                    if let previous = next.images[handle] {
+                        next.images[handle] = try QueryImage.apply(previous, version: version, group)
+                    }
                     next.events += events.map { ExactEvent(handle: handle, version: version, event: $0) }
                 }
             }
@@ -90,9 +84,7 @@ public final class ObservableSession {
             break
         }
         next.pending = pending
-        publication = next
-        await remote.release(page.id)
-        return .published(next)
+        return next
     }
 
     public func view<Arguments: WireValue, Value: WireValue>(_ handle: UInt32, _ binding: QueryBinding<Arguments, Value>) -> HandleView<Value> {
@@ -116,10 +108,8 @@ public struct HandleView<Value: WireValue> {
         }
     }
 
-    public func image() throws -> (version: UInt64, value: Value, rows: [UInt16: [Data: Data]])? {
-        try session.publication.images[handle].map { image in
-            (image.version, try codec.decode(image.value), image.rows)
-        }
+    public func image() throws -> (value: Value, image: QueryImage)? {
+        try session.publication.images[handle].map { (value: try codec.decode($0.value), image: $0) }
     }
 
     public func events<Payload: WireValue>(_ codec: HirselCodec<Payload>) throws -> [Payload] {
