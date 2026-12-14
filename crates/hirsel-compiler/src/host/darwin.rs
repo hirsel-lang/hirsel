@@ -7,7 +7,28 @@
 use super::ConfinementSpec;
 use std::convert::Infallible;
 use std::io;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Resolve `path` via `O_EVTONLY` + `F_GETPATH` so `realpath$DARWIN_EXTSN`
+/// stays out of the Darwin runtime archives.
+pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut buffer = [0u8; libc::MAXPATHLEN as usize];
+    // SAFETY: `file` is open and F_GETPATH writes at most MAXPATHLEN bytes, NUL included.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let resolved = std::ffi::CStr::from_bytes_until_nul(&buffer)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    Ok(std::ffi::OsStr::from_bytes(resolved.to_bytes()).into())
+}
 
 #[cfg(test)]
 pub(crate) fn missing_confinement() -> Option<&'static str> {

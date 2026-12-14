@@ -30,7 +30,7 @@ pub(crate) fn start(fd: RawFd) -> io::Result<()> {
         device: metadata.dev(),
         inode: metadata.ino(),
     };
-    let mut image = std::fs::File::open(std::env::current_exe()?)?;
+    let mut image = hirsel_core_ids::launch::running_image()?;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0; 65536];
     loop {

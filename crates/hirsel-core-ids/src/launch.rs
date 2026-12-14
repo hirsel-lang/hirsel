@@ -740,7 +740,7 @@ pub fn running_image() -> io::Result<File> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::MetadataExt;
-        let file = std::env::current_exe().and_then(File::open)?;
+        let file = darwin_executable_path().and_then(File::open)?;
         let opened = file.metadata()?;
         if (opened.dev() as u32, opened.ino()) != darwin_text_vnode()? {
             return Err(io::Error::other(
@@ -749,6 +749,50 @@ pub fn running_image() -> io::Result<File> {
         }
         Ok(file)
     }
+}
+
+/// The running executable's canonical path on macOS, using `_NSGetExecutablePath`
+/// and `F_GETPATH` so `std::env::current_exe`'s `realpath$DARWIN_EXTSN` import
+/// stays out of the Darwin runtime archives.
+#[cfg(target_os = "macos")]
+pub fn current_exe() -> io::Result<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let raw = darwin_executable_path()?;
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_NONBLOCK)
+        .open(&raw)?;
+    let mut buffer = [0u8; libc::MAXPATHLEN as usize];
+    // SAFETY: `file` is open and F_GETPATH writes at most MAXPATHLEN bytes, NUL included.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&buffer)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    Ok(std::ffi::OsStr::from_bytes(path.to_bytes()).into())
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_executable_path() -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn _NSGetExecutablePath(buf: *mut libc::c_char, bufsize: *mut u32) -> libc::c_int;
+    }
+    let mut buffer = vec![0u8; libc::MAXPATHLEN as usize];
+    let mut size = buffer.len() as u32;
+    // SAFETY: `_NSGetExecutablePath` writes at most `size` bytes into `buffer`
+    // and updates `size` to the required buffer length when it returns `-1`.
+    if unsafe { _NSGetExecutablePath(buffer.as_mut_ptr().cast(), &mut size) } != 0 {
+        buffer.resize(size as usize, 0);
+        if unsafe { _NSGetExecutablePath(buffer.as_mut_ptr().cast(), &mut size) } != 0 {
+            return Err(io::Error::other("could not read executable path"));
+        }
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&buffer)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    Ok(std::ffi::OsStr::from_bytes(path.to_bytes()).into())
 }
 
 #[cfg(target_os = "macos")]

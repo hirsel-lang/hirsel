@@ -667,7 +667,7 @@ pub fn running_image(fd: RawFd) -> io::Result<bool> {
     if unsafe { libc::fstat(fd, &mut image) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let running = std::fs::metadata(std::env::current_exe()?)?;
+    let running = std::fs::metadata(hirsel_core_ids::launch::current_exe()?)?;
     Ok((image.st_dev as u64, image.st_ino) == (running.dev(), running.ino()))
 }
 

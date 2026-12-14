@@ -158,7 +158,7 @@ fn run_with(
     if images || guest || arg == MODULE_WORKER {
         use crate::check_library::wire::{STORE_ENV, TOOLCHAIN_ENV};
         command.env(STORE_ENV, job.0.join("store"));
-        let worker = std::fs::canonicalize(&service.worker).map_err(unavailable)?;
+        let worker = host::canonicalize(&service.worker).map_err(unavailable)?;
         if let Some(root) = host::installed_toolchain_root(&worker).map_err(unavailable)? {
             command.env(TOOLCHAIN_ENV, root);
         }

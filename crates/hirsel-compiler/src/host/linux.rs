@@ -16,6 +16,8 @@ use std::time::Duration;
 #[cfg(test)]
 pub(crate) use tests::missing_confinement;
 
+pub(crate) use std::fs::canonicalize;
+
 const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
 const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
 const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;

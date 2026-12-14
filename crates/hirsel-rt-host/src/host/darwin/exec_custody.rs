@@ -15,8 +15,9 @@ pub(crate) fn standalone(unix: bool) -> Result<Custody, String> {
     probe().map_err(|e| e.to_string())?;
     super::exec::keep_child_status().map_err(|e| e.to_string())?;
     // Verify the path still names the mapped Mach-O vnode, as at image admission.
-    let _image = hirsel_core_ids::launch::running_image().map_err(|e| e.to_string())?;
-    let path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let image = hirsel_core_ids::launch::running_image().map_err(|e| e.to_string())?;
+    let path = hirsel_rt_kernel::host::sys::file_path(std::os::fd::AsRawFd::as_raw_fd(&image))
+        .map_err(|e| e.to_string())?;
     let path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     Helper::start(&path, None).map(Custody::Helper)
 }

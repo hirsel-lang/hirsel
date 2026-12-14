@@ -84,7 +84,7 @@ pub(crate) fn running_image() -> std::io::Result<(std::path::PathBuf, Option<(u6
     }
     #[cfg(target_os = "macos")]
     {
-        Ok((path::canonicalize(&std::env::current_exe()?)?, None))
+        Ok((hirsel_core_ids::launch::current_exe()?, None))
     }
     // An iOS start is an in-process embedded launch, which has no installation; EMB never
     // names the app's image (`_NSGetExecutablePath`).

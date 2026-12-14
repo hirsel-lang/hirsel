@@ -21,7 +21,7 @@ pub(super) struct Trampoline {
 impl Trampoline {
     pub fn new(target: &CStr, argv: &[CString], envp: &[CString]) -> io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
-        let path = std::env::current_exe()?;
+        let path = hirsel_core_ids::launch::current_exe()?;
         let image = CString::new(path.as_os_str().as_bytes())?;
         let mut args = vec![image.clone(), ARG.to_owned(), target.to_owned()];
         args.extend_from_slice(argv);
