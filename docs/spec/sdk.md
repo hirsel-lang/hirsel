@@ -1076,11 +1076,12 @@ their stored order and publishes their Fates on its own `observe`.
 
 #### Storage records
 
-Browser storage is IndexedDB database `hirsel`, version 3
-(`BROWSER_STORAGE_VERSION`), with three object stores. `state` holds the
+Browser storage is IndexedDB database `hirsel`, version 4
+(`BROWSER_STORAGE_VERSION`). `state` holds the
 installation, the directory and one record per stream. `queue` holds one
 record per stored intent, keyed by queue and order. `images` holds one record
-per stored image. `RECOVERY_VERSION` is 8. Opening a version 7 installation
+per stored image. `kept`, `kept-content`, `kept-code` and `kept-policy` hold
+the kept images below. `RECOVERY_VERSION` is 8. Opening a version 7 installation
 raises `StorageVersion(7, 8)` and preserves its intents, WAL and snapshots. The client moves, migrates and deletes no record of
 a database of another version, earlier or later: the open rejects with
 `StorageVersion`, a `ClientError` whose `found` and `current` are the stored
@@ -1098,15 +1099,17 @@ it at open with `StorageUnavailable`.
 
 A kept image is an image record with its keep bit set.
 Only a crash-durable driver with a code cache keeps one: `new NodeStorage(dir,
-{codeBytesMax})` stores them, and Browser and Memory storage answer a pin with
-`Unsupported`. Each key has one header, `HSK1`, a SHA-256 of its payload and the
+{codeBytesMax})` and `new BrowserStorage(name, {codeBytesMax})` store them, and
+Memory storage, or either without `codeBytesMax`, answers a pin with
+`Unsupported`. In the browser every kept write is one strict IndexedDB
+transaction, and a header swap compares and replaces in the same transaction. Each key has one header, `HSK1`, a SHA-256 of its payload and the
 payload: the key, the Caller, a 128-bit pin identity, a generation, the state
 (`eligible`, `suspended` or `revoked`), the basis (deployment, history, branch,
 version), the release's code references (name, SHA-256, length), the content
 digest and length, the progress of each queue the image covers, and the query's
 `max_bytes`. A progress entry binds `through` to the proof `(Caller, history,
 generation, token, StreamId)`, so a saved prefix answers for no other queue.
-Content and code are immutable files named by SHA-256, and code lives in a cache
+Content and code are immutable records named by SHA-256, and code lives in a cache
 of its own bound. The content, `HKC1` and its tagged payload, holds the image's
 rows and each slot's cover, `Opaque` or `Covered(spans, tail)`: sorted, disjoint,
 non-touching half-open key spans, with null as an infinity, and an optional log
@@ -1135,7 +1138,9 @@ otherwise. An entry is `Through(p)` only while the installation runs the queue
 its proof names, with the same generation, history and token; otherwise it is
 `Unattested` until a refresh from a new Complete. An image with an unattested
 entry, or with a saved prefix behind a settled cursor, reopens as historical. `kept.remove(caller)` deletes a Caller's
-records strictly.
+records strictly. A transport loss clears every image except a reopened kept
+image not yet replaced by its instance's Complete, so an offline boot stays on
+the saved image through each reconnect attempt.
 
 #### Adapters
 

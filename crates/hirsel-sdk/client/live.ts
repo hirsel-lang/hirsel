@@ -142,7 +142,7 @@ export class Client extends Session implements EventTransport {
           this.timer = this.stableTimer = undefined;
           for (const lane of this.lanes.values()) lane.retry = undefined;
           break;
-        case 'ClearSubscriptions': this.publications.invalidate(); break;
+        case 'ClearSubscriptions': this.publications.invalidate(['Losing', 'Backoff', 'Opening'].includes(scope.tag)); break;
         case 'CloseSocket': {
           const socket = this.socket;
           this.socket = this.window = undefined;
@@ -268,7 +268,7 @@ export class Client extends Session implements EventTransport {
       // after the frames this socket delivered before it.
       if (current(this.phase, {epoch})) {
         this.reduce({tag: 'RetireInstances'});
-        this.publications.invalidate();
+        this.publications.invalidate(true);
         for (const sub of this.subscriptions.entries) this.restoreImage(sub, true);
       }
       this.enqueueVoid(() => this.apply({tag: 'Lost', values: [attempt, code]}));
@@ -288,6 +288,8 @@ export class Client extends Session implements EventTransport {
     if (!validCaller(caller) || !u64(wireEpoch) || !Number.isInteger(frameMax) || frameMax < callHeader ||
         !u64(now) || !u64(retention)) { await this.incompatible(1007, epoch); return; }
     if (!sameCaller(this.caller, caller)) {
+      // A kept image held through the reconnect belongs to the last bound Caller.
+      this.publications.invalidate();
       await this.installation(async state => {
         if (current(this.phase, {epoch})) await this.bindCaller(state, caller);
       });

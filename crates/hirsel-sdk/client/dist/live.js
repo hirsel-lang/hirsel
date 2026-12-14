@@ -234,7 +234,7 @@ export class Client extends Session {
                         lane.retry = undefined;
                     break;
                 case 'ClearSubscriptions':
-                    this.publications.invalidate();
+                    this.publications.invalidate(['Losing', 'Backoff', 'Opening'].includes(scope.tag));
                     break;
                 case 'CloseSocket': {
                     const socket = this.socket;
@@ -441,7 +441,7 @@ export class Client extends Session {
             // after the frames this socket delivered before it.
             if (current(this.phase, { epoch })) {
                 this.reduce({ tag: 'RetireInstances' });
-                this.publications.invalidate();
+                this.publications.invalidate(true);
                 for (const sub of this.subscriptions.entries)
                     this.restoreImage(sub, true);
             }
@@ -479,6 +479,8 @@ export class Client extends Session {
             return;
         }
         if (!sameCaller(this.caller, caller)) {
+            // A kept image held through the reconnect belongs to the last bound Caller.
+            this.publications.invalidate();
             await this.installation(async (state) => {
                 if (current(this.phase, { epoch }))
                     await this.bindCaller(state, caller);

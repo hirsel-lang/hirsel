@@ -235,10 +235,10 @@ export class PublicationDriver {
     /**
      * @returns {void}
      */
-    invalidate() {
+    invalidate(keepKept = false) {
         this.cleared++;
         const after = this.version;
-        const { handles, events } = this.subscriptions.clear();
+        const { handles, events } = this.subscriptions.clear(keepKept);
         this.subscriptions.credit.reset();
         this.version = undefined;
         this.progress = new Map();

@@ -71,7 +71,7 @@ export declare class Subscriptions {
     held(handle: object): Sub | undefined;
     flushRooms(): void;
     room<S, M, V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, handlers: RoomHandlers<S, M>, decode: SubscriptionCodec<V, Slots, Keys>, live: RoomCodec<S, M>): LiveRoom<S, M, V, Slots, Keys>;
-    clear(): {
+    clear(keepKept?: boolean): {
         handles: number[];
         events: number[];
     };

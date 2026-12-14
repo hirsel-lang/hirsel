@@ -2936,7 +2936,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       const request={result:db,error:null};
       queueMicrotask(()=>{
         if(version===undefined){request.result={version:found,close(){}};request.onsuccess?.();return;}
-        assert.equal(version,3);
+        assert.equal(version,4);
         let aborted=false;request.transaction={abort(){aborted=true;}};
         if(found>version){request.error={name:'VersionError'};request.onerror?.();return;}
         if(found<version){request.onupgradeneeded?.({oldVersion:found});if(!aborted)found=version;}
@@ -2995,23 +2995,23 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       assert.equal(transactions.length,writeCount);
       assert(stored.state.size>0);
       const refusal=(version)=>error=>error instanceof runtime.StorageVersion&&error.code==='StorageVersion'&&
-        error.found===version&&error.current===3;
+        error.found===version&&error.current===4;
       // A database of an earlier or a later version is refused before any write and kept whole.
-      for(const version of [2,4]){
+      for(const version of [3,5]){
         found=version;
         const before=structuredClone(stored);
         await assert.rejects(new runtime.BrowserStorage().read(),refusal(version));
         await assert.rejects(new runtime.BrowserStorage().write(initial()),refusal(version));
         assert.deepEqual(stored,before);assert.equal(found,version);assert.equal(deleted,0);
       }
-      found=2;blocked=true;
+      found=3;blocked=true;
       await assert.rejects(runtime.eraseBrowserStorage(),/holds the client database open/);
-      assert.equal(deleted,0);assert.equal(found,2);
+      assert.equal(deleted,0);assert.equal(found,3);
       blocked=false;await runtime.eraseBrowserStorage();
       assert.equal(deleted,1);assert.equal(found,0);
       const returning=new runtime.BrowserStorage();
       assert.equal(await returning.read(),null,'the host\'s explicit erase opens empty');
-      assert.equal(found,3);returning.close();
+      assert.equal(found,4);returning.close();
     }finally{
       if(originalNavigator)Object.defineProperty(globalThis,'navigator',originalNavigator);else delete globalThis.navigator;
       if(originalIndexedDB)Object.defineProperty(globalThis,'indexedDB',originalIndexedDB);else delete globalThis.indexedDB;

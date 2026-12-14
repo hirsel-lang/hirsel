@@ -514,10 +514,12 @@ export class Subscriptions {
          */
         (this.reader))(sub, sub.handle))));
     }
+    // With `keepKept`, a kept image restored and not yet replaced by its instance's Complete outlives
+    // the clear: it stands for durable data, not for the transport that was lost.
     /**
      * @returns {{handles: number[]; events: number[]}}
      */
-    clear() {
+    clear(keepKept = false) {
         /**
          * @type {number[]}
          */
@@ -528,6 +530,12 @@ export class Subscriptions {
         const events = [];
         this.instances.clear();
         for (const sub of this.entries) {
+            if (keepKept && sub.image && sub.restored && sub.cover !== undefined) {
+                sub.proof = undefined;
+                sub.due = false;
+                sub.wireId = undefined;
+                continue;
+            }
             if (sub.image) {
                 handles.push(...this.ids(sub));
                 if (sub.event)

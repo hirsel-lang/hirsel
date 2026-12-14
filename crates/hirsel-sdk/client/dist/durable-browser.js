@@ -3,13 +3,21 @@
  */
 import { admitImage, CorruptState, decodeRecord, decodeState, decodeStored, encodeState, matchesScope, RECOVERY_VERSION, sameCaller } from './persistence.js';
 import { StorageVersion } from './client-api.js';
-// The IndexedDB version of this client's database, which holds the three record kinds.
-// `images` holds the snapshots.
-export const BROWSER_STORAGE_VERSION = 3;
+import { equal } from './image.js';
+/**
+ * @import {KeptDriver, OfflinePolicy} from './kept.js'
+ */
+import { digestHex } from './kept.js';
+/**
+ * @import {Caller} from './persistence.js'
+ */
+// The IndexedDB version of this client's database. `images` holds the ordinary snapshots; the
+// `kept*` stores hold kept headers, their content, the offline code cache and the device policy.
+export const BROWSER_STORAGE_VERSION = 4;
 const stores = (/**
  * @type {const}
  */
-(['state', 'queue', 'images']));
+(['state', 'queue', 'images', 'kept', 'kept-content', 'kept-code', 'kept-policy']));
 const intentStores = ['state', 'queue'];
 // The database at this client's version, or the version of a stored database it refuses.
 /**
@@ -87,8 +95,18 @@ export class BrowserStorage {
      * @type {(IDBDatabase) | undefined}
      */
     db;
-    constructor(name = 'hirsel') {
+    // Kept images, present when the host gives a code cache bound for offline releases.
+    /**
+     * @type {(BrowserKept) | undefined}
+     */
+    kept;
+    /**
+     * @param {{codeBytesMax?: number}} [options]
+     */
+    constructor(name = 'hirsel', options = {}) {
         this.name = name;
+        if (options.codeBytesMax !== undefined)
+            this.kept = new BrowserKept(() => this.database(), options.codeBytesMax);
     }
     /**
      * @param {string} name
@@ -329,6 +347,7 @@ export class BrowserStorage {
     }
     // A snapshot is not part of any settlement, so its write takes the default durability. The
     // `index` record holds each snapshot's size and store order; an unreadable one drops them all.
+    // Kept bytes are charged first, in the same transaction: an ordinary snapshot never displaces a pin.
     /**
      * @param {string} key
      * @param {Uint8Array} snapshot
@@ -341,9 +360,18 @@ export class BrowserStorage {
          * @type {Promise<void>}
          */
         (new Promise((resolve, reject) => {
-            const tx = db.transaction(['images'], 'readwrite'), store = tx.objectStore('images');
+            const scope = this.kept ? ['images', 'kept', 'kept-content'] : ['images'];
+            const tx = db.transaction(scope, 'readwrite'), store = tx.objectStore('images');
             const read = store.get('index');
-            read.onsuccess = () => {
+            const kept = this.kept && [tx.objectStore('kept').getAll(), tx.objectStore('kept-content').getAll()];
+            let remaining = kept ? 3 : 1;
+            const admit = () => {
+                if (--remaining !== 0)
+                    return;
+                let room = bytesMax;
+                for (const values of kept ?? [])
+                    for (const value of values.result)
+                        room -= value instanceof Uint8Array ? value.length : 0;
                 let index = (/**
                  * @type {ImageIndex}
                  */
@@ -352,13 +380,16 @@ export class BrowserStorage {
                     store.clear();
                     index = { seq: 0, entries: {} };
                 }
-                const admitted = admitImage(index, key, snapshot.length, bytesMax);
+                const admitted = admitImage(index, key, snapshot.length, room);
                 for (const name of admitted.evict)
                     store.delete(name);
                 if (admitted.store)
                     store.put(snapshot, key);
                 store.put(index, 'index');
             };
+            read.onsuccess = admit;
+            for (const values of kept ?? [])
+                values.onsuccess = admit;
             tx.oncomplete = () => resolve();
             tx.onabort = () => reject(tx.error ?? new Error('IndexedDB commit aborted'));
         })));
@@ -390,3 +421,246 @@ const validIndex = (/**
 (index) => !!index && typeof index === 'object' && Number.isSafeInteger(index.seq) && !!index.entries
     && typeof index.entries === 'object' && Object.entries(index.entries).every(([key, entry]) => key !== 'index'
     && Array.isArray(entry) && entry.length === 2 && entry.every(Number.isSafeInteger)));
+/**
+ * @typedef {'kept' | 'kept-content' | 'kept-code' | 'kept-policy'} Store
+ */
+// One transaction over `scope`. `work` issues its requests and returns the transaction's answer,
+// read once it has committed. Every kept write is strict: it returns once it is durable.
+/**
+ * @template T
+ * @param {Promise<IDBDatabase>} db
+ * @param {Store | Array<Store | 'images'>} scope
+ * @param {IDBTransactionMode} mode
+ * @param {(tx: IDBTransaction) => () => T} work
+ * @returns {Promise<T>}
+ */
+async function transact(db, scope, mode, work) {
+    const opened = await db;
+    return (/**
+     * @type {Promise<T>}
+     */
+    (new Promise((resolve, reject) => {
+        const tx = mode === 'readwrite' ? opened.transaction(scope, mode, { durability: 'strict' }) : opened.transaction(scope, mode);
+        /**
+         * @type {() => T}
+         */
+        let answer;
+        try {
+            answer = work(tx);
+        }
+        catch (error) {
+            tx.abort();
+            reject(error);
+            return;
+        }
+        tx.oncomplete = () => resolve(answer());
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    })));
+}
+const bytesOf = (/**
+ * @param {unknown} value
+ * @returns {Uint8Array | null}
+ */
+(value) => value instanceof Uint8Array ? value : null);
+const callerName = (/**
+ * @param {Caller} caller
+ */
+(caller) => `${caller.issuer}.${digestHex(caller.subject)}`);
+// Kept headers, content and code of one browser installation. A header is keyed by its image key;
+// content and code are immutable and keyed by their SHA-256. Each write is one strict IndexedDB
+// transaction, so a crash leaves the old record or the new one, and a header swap compares and
+// replaces in the same transaction.
+/**
+ * @implements {KeptDriver}
+ */
+export class BrowserKept {
+    db;
+    codeBytesMax;
+    /**
+     * @param {() => Promise<IDBDatabase>} db
+     * @param {number} codeBytesMax
+     */
+    constructor(db, codeBytesMax) {
+        this.db = db;
+        this.codeBytesMax = codeBytesMax;
+    }
+    /**
+     * @param {string} key
+     * @returns {Promise<Uint8Array | null>}
+     */
+    header(key) {
+        return transact(this.db(), 'kept', 'readonly', tx => {
+            const request = tx.objectStore('kept').get(key);
+            // A record that is no byte string still counts, so it is invalidated rather than skipped.
+            return () => request.result === undefined ? null : bytesOf(request.result) ?? new Uint8Array(0);
+        });
+    }
+    /**
+     * @returns {Promise<Array<[string, Uint8Array]>>}
+     */
+    headers() {
+        return transact(this.db(), 'kept', 'readonly', tx => {
+            const store = tx.objectStore('kept'), keys = store.getAllKeys(), values = store.getAll();
+            return () => keys.result.flatMap((/**
+             * @returns {Array<[string, Uint8Array]>}
+             */
+            (key, i) => typeof key === 'string' ? [[key, bytesOf(values.result[i]) ?? new Uint8Array(0)]] : []));
+        });
+    }
+    /**
+     * @param {string} key
+     * @param {Uint8Array | null} expect
+     * @param {Uint8Array | null} next
+     * @returns {Promise<boolean>}
+     */
+    swap(key, expect, next) {
+        return transact(this.db(), 'kept', 'readwrite', tx => {
+            const store = tx.objectStore('kept'), read = store.get(key);
+            let swapped = false;
+            read.onsuccess = () => {
+                const current = read.result === undefined ? null : bytesOf(read.result) ?? new Uint8Array(0);
+                if (current === null ? expect !== null : expect === null || !equal(current, expect))
+                    return;
+                if (next)
+                    store.put(next.slice(), key);
+                else
+                    store.delete(key);
+                swapped = true;
+            };
+            return () => swapped;
+        });
+    }
+    /**
+     * @param {Store} store
+     * @param {string} key
+     * @param {Uint8Array} bytes
+     * @returns {Promise<void>}
+     */
+    put(store, key, bytes) {
+        return transact(this.db(), store, 'readwrite', tx => { tx.objectStore(store).put(bytes.slice(), key); return () => { }; });
+    }
+    /**
+     * @param {Store} store
+     * @param {string} key
+     * @returns {Promise<Uint8Array | null>}
+     */
+    get(store, key) {
+        return transact(this.db(), store, 'readonly', tx => {
+            const request = tx.objectStore(store).get(key);
+            return () => bytesOf(request.result);
+        });
+    }
+    /**
+     * @param {Store} store
+     * @returns {Promise<Map<string, number>>}
+     */
+    sizes(store) {
+        return transact(this.db(), store, 'readonly', tx => {
+            const s = tx.objectStore(store), keys = s.getAllKeys(), values = s.getAll();
+            return () => new Map(keys.result.flatMap((/**
+             * @returns {Array<[string, number]>}
+             */
+            (key, i) => typeof key === 'string' ? [[key, bytesOf(values.result[i])?.length ?? 0]] : [])));
+        });
+    }
+    /**
+     * @param {Store} store
+     * @param {string} key
+     * @returns {Promise<void>}
+     */
+    delete(store, key) {
+        return transact(this.db(), store, 'readwrite', tx => { tx.objectStore(store).delete(key); return () => { }; });
+    }
+    /**
+     * @param {Uint8Array} digest
+     * @param {Uint8Array} bytes
+     * @returns {Promise<void>}
+     */
+    putContent(digest, bytes) { return this.put('kept-content', digestHex(digest), bytes); }
+    /**
+     * @param {Uint8Array} digest
+     * @returns {Promise<Uint8Array | null>}
+     */
+    content(digest) { return this.get('kept-content', digestHex(digest)); }
+    /**
+     * @returns {Promise<Map<string, number>>}
+     */
+    contents() { return this.sizes('kept-content'); }
+    /**
+     * @param {string} digest
+     * @returns {Promise<void>}
+     */
+    deleteContent(digest) { return this.delete('kept-content', digest); }
+    /**
+     * @param {Uint8Array} digest
+     * @param {Uint8Array} bytes
+     * @returns {Promise<void>}
+     */
+    putCode(digest, bytes) { return this.put('kept-code', digestHex(digest), bytes); }
+    /**
+     * @param {Uint8Array} digest
+     * @returns {Promise<Uint8Array | null>}
+     */
+    code(digest) { return this.get('kept-code', digestHex(digest)); }
+    /**
+     * @returns {Promise<Map<string, number>>}
+     */
+    codes() { return this.sizes('kept-code'); }
+    /**
+     * @param {string} digest
+     * @returns {Promise<void>}
+     */
+    deleteCode(digest) { return this.delete('kept-code', digest); }
+    /**
+     * @param {number} keep
+     * @returns {Promise<void>}
+     */
+    evictOrdinary(keep) {
+        return transact(this.db(), ['images'], 'readwrite', tx => {
+            const store = tx.objectStore('images'), read = store.get('index');
+            read.onsuccess = () => {
+                const index = (/**
+                 * @type {ImageIndex}
+                 */
+                (read.result));
+                if (!validIndex(index)) {
+                    store.clear();
+                    return;
+                }
+                let total = 0;
+                for (const [size] of Object.values(index.entries))
+                    total += size;
+                for (const [name, [size]] of Object.entries(index.entries).sort((a, b) => a[1][1] - b[1][1])) {
+                    if (total <= keep)
+                        break;
+                    total -= size;
+                    delete index.entries[name];
+                    store.delete(name);
+                }
+                store.put(index, 'index');
+            };
+            return () => { };
+        });
+    }
+    /**
+     * @param {Caller} caller
+     * @returns {Promise<OfflinePolicy>}
+     */
+    policy(caller) {
+        return transact(this.db(), 'kept-policy', 'readonly', tx => {
+            const request = tx.objectStore('kept-policy').get(callerName(caller));
+            return () => request.result === 'allow' ? 'allow' : 'locked';
+        });
+    }
+    /**
+     * @param {Caller} caller
+     * @param {OfflinePolicy} policy
+     * @returns {Promise<void>}
+     */
+    setPolicy(caller, policy) {
+        return transact(this.db(), 'kept-policy', 'readwrite', tx => {
+            tx.objectStore('kept-policy').put(policy, callerName(caller));
+            return () => { };
+        });
+    }
+}

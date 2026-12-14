@@ -2,11 +2,14 @@ import {admitImage, CorruptState, decodeRecord, decodeState, decodeStored, encod
   type ImageIndex, type Storage, type Installation, type InstallationScope, type Lease, type QueueEdits, type StreamEdits} from './persistence.js';
 
 import {StorageVersion} from './client-api.js';
+import {equal} from './image.js';
+import {digestHex, type KeptDriver, type OfflinePolicy} from './kept.js';
+import type {Caller} from './persistence.js';
 
-// The IndexedDB version of this client's database, which holds the three record kinds.
-// `images` holds the snapshots.
-export const BROWSER_STORAGE_VERSION = 3;
-const stores = ['state', 'queue', 'images'] as const;
+// The IndexedDB version of this client's database. `images` holds the ordinary snapshots; the
+// `kept*` stores hold kept headers, their content, the offline code cache and the device policy.
+export const BROWSER_STORAGE_VERSION = 4;
+const stores = ['state', 'queue', 'images', 'kept', 'kept-content', 'kept-code', 'kept-policy'] as const;
 const intentStores = ['state', 'queue'];
 
 // The database at this client's version, or the version of a stored database it refuses.
@@ -55,7 +58,11 @@ export class BrowserStorage implements Storage {
   readonly version = RECOVERY_VERSION;
   readonly durability = 'crash' as const;
   private db?: IDBDatabase;
-  constructor(private name = 'hirsel') {}
+  // Kept images, present when the host gives a code cache bound for offline releases.
+  readonly kept?: BrowserKept;
+  constructor(private name = 'hirsel', options: {codeBytesMax?: number} = {}) {
+    if (options.codeBytesMax !== undefined) this.kept = new BrowserKept(() => this.database(), options.codeBytesMax);
+  }
   async lock(name: string, wait: boolean): Promise<Lease | null> {
     let grant!: (lease: Lease | null) => void;
     let fail!: (error: unknown) => void;
@@ -182,19 +189,28 @@ export class BrowserStorage implements Storage {
   }
   // A snapshot is not part of any settlement, so its write takes the default durability. The
   // `index` record holds each snapshot's size and store order; an unreadable one drops them all.
+  // Kept bytes are charged first, in the same transaction: an ordinary snapshot never displaces a pin.
   async putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void> {
     const db = await this.database();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(['images'], 'readwrite'), store = tx.objectStore('images');
+      const scope = this.kept ? ['images', 'kept', 'kept-content'] : ['images'];
+      const tx = db.transaction(scope, 'readwrite'), store = tx.objectStore('images');
       const read = store.get('index');
-      read.onsuccess = () => {
+      const kept = this.kept && [tx.objectStore('kept').getAll(), tx.objectStore('kept-content').getAll()];
+      let remaining = kept ? 3 : 1;
+      const admit = () => {
+        if (--remaining !== 0) return;
+        let room = bytesMax;
+        for (const values of kept ?? []) for (const value of values.result) room -= value instanceof Uint8Array ? value.length : 0;
         let index = read.result as ImageIndex;
         if (!validIndex(index)) { store.clear(); index = {seq: 0, entries: {}}; }
-        const admitted = admitImage(index, key, snapshot.length, bytesMax);
+        const admitted = admitImage(index, key, snapshot.length, room);
         for (const name of admitted.evict) store.delete(name);
         if (admitted.store) store.put(snapshot, key);
         store.put(index, 'index');
       };
+      read.onsuccess = admit;
+      for (const values of kept ?? []) values.onsuccess = admit;
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error ?? new Error('IndexedDB commit aborted'));
     });
@@ -215,3 +231,119 @@ const validIndex = (index: ImageIndex | undefined): index is ImageIndex =>
   !!index && typeof index === 'object' && Number.isSafeInteger(index.seq) && !!index.entries
   && typeof index.entries === 'object' && Object.entries(index.entries).every(([key, entry]) => key !== 'index'
     && Array.isArray(entry) && entry.length === 2 && entry.every(Number.isSafeInteger));
+
+type Store = 'kept' | 'kept-content' | 'kept-code' | 'kept-policy';
+// One transaction over `scope`. `work` issues its requests and returns the transaction's answer,
+// read once it has committed. Every kept write is strict: it returns once it is durable.
+async function transact<T>(db: Promise<IDBDatabase>, scope: Store | Array<Store | 'images'>, mode: IDBTransactionMode,
+  work: (tx: IDBTransaction) => () => T): Promise<T> {
+  const opened = await db;
+  return new Promise<T>((resolve, reject) => {
+    const tx = mode === 'readwrite' ? opened.transaction(scope, mode, {durability: 'strict'}) : opened.transaction(scope, mode);
+    let answer: () => T;
+    try { answer = work(tx); } catch (error) { tx.abort(); reject(error); return; }
+    tx.oncomplete = () => resolve(answer());
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+  });
+}
+const bytesOf = (value: unknown): Uint8Array | null => value instanceof Uint8Array ? value : null;
+const callerName = (caller: Caller) => `${caller.issuer}.${digestHex(caller.subject)}`;
+
+// Kept headers, content and code of one browser installation. A header is keyed by its image key;
+// content and code are immutable and keyed by their SHA-256. Each write is one strict IndexedDB
+// transaction, so a crash leaves the old record or the new one, and a header swap compares and
+// replaces in the same transaction.
+export class BrowserKept implements KeptDriver {
+  constructor(private readonly db: () => Promise<IDBDatabase>, readonly codeBytesMax: number) {}
+
+  header(key: string): Promise<Uint8Array | null> {
+    return transact(this.db(), 'kept', 'readonly', tx => {
+      const request = tx.objectStore('kept').get(key);
+      // A record that is no byte string still counts, so it is invalidated rather than skipped.
+      return () => request.result === undefined ? null : bytesOf(request.result) ?? new Uint8Array(0);
+    });
+  }
+  headers(): Promise<Array<[string, Uint8Array]>> {
+    return transact(this.db(), 'kept', 'readonly', tx => {
+      const store = tx.objectStore('kept'), keys = store.getAllKeys(), values = store.getAll();
+      return () => keys.result.flatMap((key, i): Array<[string, Uint8Array]> =>
+        typeof key === 'string' ? [[key, bytesOf(values.result[i]) ?? new Uint8Array(0)]] : []);
+    });
+  }
+  swap(key: string, expect: Uint8Array | null, next: Uint8Array | null): Promise<boolean> {
+    return transact(this.db(), 'kept', 'readwrite', tx => {
+      const store = tx.objectStore('kept'), read = store.get(key);
+      let swapped = false;
+      read.onsuccess = () => {
+        const current = read.result === undefined ? null : bytesOf(read.result) ?? new Uint8Array(0);
+        if (current === null ? expect !== null : expect === null || !equal(current, expect)) return;
+        if (next) store.put(next.slice(), key); else store.delete(key);
+        swapped = true;
+      };
+      return () => swapped;
+    });
+  }
+
+  private put(store: Store, key: string, bytes: Uint8Array): Promise<void> {
+    return transact(this.db(), store, 'readwrite', tx => { tx.objectStore(store).put(bytes.slice(), key); return () => {}; });
+  }
+  private get(store: Store, key: string): Promise<Uint8Array | null> {
+    return transact(this.db(), store, 'readonly', tx => {
+      const request = tx.objectStore(store).get(key);
+      return () => bytesOf(request.result);
+    });
+  }
+  private sizes(store: Store): Promise<Map<string, number>> {
+    return transact(this.db(), store, 'readonly', tx => {
+      const s = tx.objectStore(store), keys = s.getAllKeys(), values = s.getAll();
+      return () => new Map(keys.result.flatMap((key, i): Array<[string, number]> =>
+        typeof key === 'string' ? [[key, bytesOf(values.result[i])?.length ?? 0]] : []));
+    });
+  }
+  private delete(store: Store, key: string): Promise<void> {
+    return transact(this.db(), store, 'readwrite', tx => { tx.objectStore(store).delete(key); return () => {}; });
+  }
+
+  putContent(digest: Uint8Array, bytes: Uint8Array): Promise<void> { return this.put('kept-content', digestHex(digest), bytes); }
+  content(digest: Uint8Array): Promise<Uint8Array | null> { return this.get('kept-content', digestHex(digest)); }
+  contents(): Promise<Map<string, number>> { return this.sizes('kept-content'); }
+  deleteContent(digest: string): Promise<void> { return this.delete('kept-content', digest); }
+
+  putCode(digest: Uint8Array, bytes: Uint8Array): Promise<void> { return this.put('kept-code', digestHex(digest), bytes); }
+  code(digest: Uint8Array): Promise<Uint8Array | null> { return this.get('kept-code', digestHex(digest)); }
+  codes(): Promise<Map<string, number>> { return this.sizes('kept-code'); }
+  deleteCode(digest: string): Promise<void> { return this.delete('kept-code', digest); }
+
+  evictOrdinary(keep: number): Promise<void> {
+    return transact(this.db(), ['images'], 'readwrite', tx => {
+      const store = tx.objectStore('images'), read = store.get('index');
+      read.onsuccess = () => {
+        const index = read.result as ImageIndex;
+        if (!validIndex(index)) { store.clear(); return; }
+        let total = 0;
+        for (const [size] of Object.values(index.entries)) total += size;
+        for (const [name, [size]] of Object.entries(index.entries).sort((a, b) => a[1][1] - b[1][1])) {
+          if (total <= keep) break;
+          total -= size;
+          delete index.entries[name];
+          store.delete(name);
+        }
+        store.put(index, 'index');
+      };
+      return () => {};
+    });
+  }
+
+  policy(caller: Caller): Promise<OfflinePolicy> {
+    return transact(this.db(), 'kept-policy', 'readonly', tx => {
+      const request = tx.objectStore('kept-policy').get(callerName(caller));
+      return () => request.result === 'allow' ? 'allow' : 'locked';
+    });
+  }
+  setPolicy(caller: Caller, policy: OfflinePolicy): Promise<void> {
+    return transact(this.db(), 'kept-policy', 'readwrite', tx => {
+      tx.objectStore('kept-policy').put(policy, callerName(caller));
+      return () => {};
+    });
+  }
+}

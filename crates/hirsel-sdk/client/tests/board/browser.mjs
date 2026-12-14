@@ -26,38 +26,81 @@ const server = createServer(({url}, res) => {
   res.writeHead(404).end();
 });
 
-async function boot({url, token, offline = false}) {
+// One page-side client. `storage` picks the host: `kept` is IndexedDB with a code cache, `plain` is
+// IndexedDB without one, `memory` is MemoryStorage. `release` is the verified code the host boots
+// offline: the served generated module, none, or bytes that are not the served module.
+async function boot({url, token, offline = false, storage: kind = 'kept', release: code = 'served', watchMs = 0}) {
   const {Client} = await import('/client/live.js');
   const {BrowserStorage} = await import('/client/durable-browser.js');
+  const {MemoryStorage} = await import('/client/memory.js');
   const {local} = await import('/client/local.js');
-  const {bind, identity, kind, stub, want} = await import('/generated/entries.js');
-  const storage = new BrowserStorage('board');
-  const client = await Client.open({url, storage, crashDurable: true, wants: want, kinds: kind, stubs: stub, identity,
-    credential: async () => Uint8Array.from(token)});
+  const {bind, identity, kind: kinds, stub, want} = await import('/generated/entries.js');
+  const artifact = async (name, bytes) => ({ref: {name, bytes: bytes.length,
+    digest: new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))}, bytes});
+  const served = new Uint8Array(await (await fetch('/generated/entries.js')).arrayBuffer());
+  const release = code === 'none' ? undefined
+    : [await artifact('entries.js', code === 'served' ? served : new TextEncoder().encode('// another release'))];
+  const storage = kind === 'memory' ? new MemoryStorage()
+    : new BrowserStorage('board', kind === 'kept' ? {codeBytesMax: 1 << 20} : {});
+  const client = await Client.open({url, storage, crashDurable: kind !== 'memory', wants: want, kinds, stubs: stub, identity,
+    credential: async () => Uint8Array.from(token), ...(release && {offline: {release}})});
+  // The board declares its own views Pinnable, as the Node laws do; the generator says Cached.
+  const pinnable = new Proxy(client, {get(target, key) {
+    if (key === 'subscribe') return (w, a, d, feed) =>
+      target.subscribe(w, a, d, feed && {...feed, query: {...feed.query, retention: {tag: 'Pinnable', maxBytes: 1n << 20n}}});
+    const value = Reflect.get(target, key, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  }});
   try {
-    const handle = bind(client).subscribeDecoded.modules.main.entries.board_tally(1n);
+    const handle = bind(pinnable).subscribeDecoded.modules.main.entries.board_tally(1n);
     const view = local(handle);
-    const seen = [];
+    const seen = [], states = [];
     const select = s => s.rows('tallies').map(rows => rows[0].value.value.value);
+    const stop = client.observeState(() => states.push(client.state));
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Board boot did not settle')), 10000);
-      const done = () => { clearTimeout(timer); resolve(); };
+      const done = () => { clearTimeout(timer); setTimeout(resolve, watchMs); };
       view.watch(select, undefined, row => {
         if (row.tag === 'Ready') {
           seen.push({basis: row.observation.basis.freshness, tally: row.observation.value});
-          if (!offline) done();
+          if (!offline && row.observation.basis.freshness === 'live') done();
         } else seen.push(row);
       });
       if (offline) {
-        client.observeState(() => { if (client.state === 'Backoff') done(); });
-        if (client.state === 'Backoff') done();
+        let backoff = false;
+        const settle = () => { if (!backoff && client.state === 'Backoff') { backoff = true; done(); } };
+        client.observeState(settle);
+        settle();
       }
     });
+    const caller = kind === 'memory' ? null : (await storage.read())?.caller ?? null;
+    if (!offline && caller && kind === 'kept') await client.kept.setOffline(caller, 'allow');
     const pin = await client.pin(handle, 1 << 20);
-    const result = {id: (await storage.read()).installation, pin, viewPin: await view.pin(), seen, state: client.state};
+    const viewPin = await view.pin();
+    const kept = caller ? (await client.kept.list(caller)).map(h => ({pin: h.pin, state: h.state})) : [];
+    const result = {id: kind === 'memory' ? null : (await storage.read()).installation, kept, seen, states, state: client.state,
+      pin: pin.tag === 'Ready' ? {tag: 'Ready', pin: pin.pin, bytes: pin.bytes} : pin,
+      viewPin: viewPin.tag === 'Ready' ? {tag: 'Ready', basis: viewPin.basis.id} : viewPin};
+    stop();
     view.close();
     return result;
   } finally { await client.close(); }
+}
+
+// Revokes the installation's kept records as an account change does, then lists them.
+async function revoke() {
+  const {BrowserStorage} = await import('/client/durable-browser.js');
+  const {KeptImages, decodeHeader} = await import('/client/kept.js');
+  const storage = new BrowserStorage('board', {codeBytesMax: 1 << 20});
+  const state = await storage.read();
+  const kept = new KeptImages(storage, 1 << 24, () => ({caller: state.caller, generation: state.generation}));
+  await kept.revoke();
+  const listed = (await kept.list(state.caller)).length;
+  const headers = await Promise.all((await storage.kept.headers()).map(async ([key, bytes]) =>
+    (await decodeHeader(bytes, key)).state));
+  const contents = (await storage.kept.contents()).size, codes = (await storage.kept.codes()).size;
+  storage.close();
+  return {listed, headers, contents, codes};
 }
 
 let browser;
@@ -77,7 +120,11 @@ try {
     if (!navigator.serviceWorker.controller) await new Promise(resolve => navigator.serviceWorker.oncontrollerchange = resolve);
   });
   await page.reload();
-  const live = await page.evaluate(boot, {url: net.url, token: [...token]});
+  const args = {url: net.url, token: [...token]};
+  const memory = await page.evaluate(boot, {...args, storage: 'memory'});
+  const plain = await page.evaluate(boot, {...args, storage: 'plain'});
+  const unreleased = await page.evaluate(boot, {...args, release: 'none'});
+  const live = await page.evaluate(boot, args);
   await page.close();
   await new Promise(resolve => server.close(resolve));
   const offline = await context.newPage();
@@ -90,25 +137,48 @@ try {
   await context.setOffline(true);
   const response = await offline.goto(origin);
   assert.ok(response.fromServiceWorker());
-  const saved = await offline.evaluate(boot, {url: net.url, token: [...token], offline: true});
-  console.log('Chromium', browser.version(), JSON.stringify({live, saved, errors, frames},
-    (_, x) => typeof x === 'bigint' ? String(x) : x));
-  const pin = {tag: 'Unsupported', capability: 'durable-storage'};
+  const otherRelease = await offline.evaluate(boot, {...args, offline: true, release: 'other'});
+  const saved = await offline.evaluate(boot, {...args, offline: true, watchMs: 3000});
+  const revoked = await offline.evaluate(revoke);
+  const afterRevoke = await offline.evaluate(boot, {...args, offline: true});
+  console.log('Chromium', browser.version(), JSON.stringify({memory, plain, unreleased, live, otherRelease, saved, revoked,
+    afterRevoke, errors, frames}, (_, x) => typeof x === 'bigint' ? String(x) : x));
+  const offlineRow = {tag: 'Unavailable', reason: 'Offline'};
+  // Hosts that cannot keep an image answer Unsupported and reopen nothing.
+  assert.deepEqual(memory.pin, {tag: 'Unsupported', capability: 'durable-storage'});
+  assert.deepEqual(plain.pin, {tag: 'Unsupported', capability: 'durable-storage'});
+  assert.deepEqual(unreleased.pin, {tag: 'Unsupported', capability: 'offline-release'});
+  for (const control of [memory, plain, unreleased]) {
+    assert.deepEqual(control.viewPin, {tag: 'Unsupported'});
+    assert.deepEqual(control.kept, []);
+  }
+  // Online, the client pin and the view pin are one kept record: the second refreshes the first.
   assert.equal(typeof live.id, 'bigint');
   assert.deepEqual(live.seen.at(-1), {basis: 'live', tally: 4n});
-  assert.deepEqual(live.pin, pin);
-  assert.deepEqual(saved.pin, pin);
-  assert.deepEqual(live.viewPin, {tag: 'Unsupported'});
-  assert.deepEqual(saved.viewPin, {tag: 'Unsupported'});
+  assert.equal(live.pin.tag, 'Ready');
+  assert.equal(live.viewPin.tag, 'Ready');
+  assert.ok(live.viewPin.basis.includes(`pin:${live.pin.pin.toString(16)}@`));
+  assert.deepEqual(live.kept, [{pin: live.pin.pin, state: 'eligible'}]);
+  // A release other than the one the image was pinned under reopens nothing and leaves the record.
+  assert.deepEqual(otherRelease.seen.filter(row => row.basis), []);
+  assert.deepEqual(otherRelease.kept, live.kept);
+  // Offline on the same installation: the kept image is the view, and stays it through every Backoff.
   assert.equal(saved.id, live.id);
   assert.ok(errors.some(e => e.includes('ERR_INTERNET_DISCONNECTED')));
   assert.deepEqual(frames, []);
-  assert.ok(saved.seen.some(row => row.tag === 'Unavailable'));
-  for (const row of saved.seen) {
-    if (row.basis) assert.deepEqual(row, {basis: 'saved', tally: 4n});
-    else assert.deepEqual(row, {tag: 'Unavailable', reason: 'Offline'});
-  }
-  assert.equal(saved.state, 'Backoff');
+  const first = saved.seen.findIndex(row => row.basis);
+  assert.ok(first >= 0);
+  for (const row of saved.seen.slice(0, first)) assert.deepEqual(row, offlineRow);
+  for (const row of saved.seen.slice(first)) assert.deepEqual(row, {basis: 'saved', tally: 4n});
+  assert.ok(saved.states.filter(state => state === 'Backoff').length >= 2);
+  // A pin needs the instance's own Complete; the restored image is not one. The record is kept.
+  assert.equal(saved.pin.tag, 'Incomplete');
+  assert.ok(saved.pin.needs.includes('complete'));
+  assert.deepEqual(saved.kept, live.kept);
+  // A revocation leaves only a tombstone with no content or code, and the next offline boot shows nothing saved.
+  assert.deepEqual(revoked, {listed: 0, headers: ['revoked'], contents: 0, codes: 0});
+  assert.deepEqual(afterRevoke.seen.filter(row => row.basis), []);
+  assert.deepEqual(afterRevoke.kept, []);
 } finally {
   server.close();
   await browser?.close();

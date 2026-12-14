@@ -69,7 +69,7 @@ export declare class PublicationDriver {
     }>['value']['groups'], owed?: RecoveryIdentity[]): boolean;
     private publishPage;
     end(phase: Phase): void;
-    invalidate(): void;
+    invalidate(keepKept?: boolean): void;
     private capacity;
     rawCapacity(bytes: bigint, epoch: number): Promise<void>;
     private clearScratchDeliveries;
