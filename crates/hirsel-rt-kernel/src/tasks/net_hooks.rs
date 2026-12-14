@@ -1,5 +1,6 @@
 //! What the socket operations reach of the running task's run.
 use super::*;
+pub use hirsel_rt_reactor::Sockets;
 
 /// NET-20: the running task's run's shared receives; null outside a task.
 pub fn shared_receives() -> *mut crate::tasks::shared_receives::Slot {

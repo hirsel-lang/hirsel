@@ -4,9 +4,10 @@ use crate::{entry::ProcessOperations, provider::deliver};
 use hirsel_rt_kernel::Joined;
 use hirsel_rt_kernel::host::sys::{self, Notice};
 use hirsel_rt_kernel::provider::{Outcome, Provider, Request, STEP_PENDING, Step, Wait};
+use hirsel_rt_kernel::tasks::Outside;
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     io,
     sync::{
         Arc, Mutex,
@@ -32,7 +33,7 @@ static ACTIVE: Mutex<Option<Relay>> = Mutex::new(None);
 #[derive(Default)]
 struct State {
     stopped: bool,
-    tokens: BTreeSet<u64>,
+    tokens: BTreeMap<u64, Outside>,
 }
 
 pub(crate) struct StopSignals {
@@ -66,8 +67,9 @@ impl StopRequest {
             state.stopped = true;
             std::mem::take(&mut state.tokens)
         };
-        for token in tokens {
+        for (token, outside) in tokens {
             hirsel_rt_kernel::readiness::ready_execution(&execution.generation.end, token);
+            drop(outside);
         }
     }
 }
@@ -300,8 +302,9 @@ fn relay(fd: i32, state: &Mutex<State>) {
         state.stopped = true;
         std::mem::take(&mut state.tokens)
     };
-    for token in tokens {
+    for (token, outside) in tokens {
         hirsel_rt_kernel::readiness::hirsel_core_ready(token);
+        drop(outside);
     }
 }
 
@@ -317,7 +320,7 @@ unsafe extern "C" fn await_stop(state: *mut u8, _: *mut Request, token: u64) -> 
     if state.stopped {
         Step::default()
     } else {
-        state.tokens.insert(token);
+        state.tokens.entry(token).or_insert_with(Outside::begin);
         Step {
             kind: STEP_PENDING,
             ..Step::default()
@@ -327,10 +330,11 @@ unsafe extern "C" fn await_stop(state: *mut u8, _: *mut Request, token: u64) -> 
 
 unsafe extern "C" fn abort(state: *mut u8, _: *mut Request, token: u64, _: u8) -> Outcome {
     // SAFETY: the OS launch pins the relay through every Process operation.
-    unsafe { &*state.cast::<Mutex<State>>() }
+    let removed = unsafe { &*state.cast::<Mutex<State>>() }
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .tokens
         .remove(&token);
+    drop(removed);
     Outcome::CANCELLED
 }

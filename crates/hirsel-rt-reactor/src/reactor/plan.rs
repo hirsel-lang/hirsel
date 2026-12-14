@@ -503,6 +503,10 @@ impl SlotPollers {
             .expect("slot poller initialized before use")
     }
 
+    pub(super) fn try_slot_ref(&self, ix: usize) -> Option<&Arc<Poller>> {
+        self.pollers.get(ix).and_then(OnceLock::get)
+    }
+
     pub fn get_or_init(&self, ix: usize) -> io::Result<Arc<Poller>> {
         if let Some(poller) = self.pollers[ix].get() {
             return Ok(poller.clone());

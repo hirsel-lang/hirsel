@@ -73,6 +73,9 @@ impl Sockets {
             self.waiting -= 1;
         }
     }
+    pub fn has_waiting(&self) -> bool {
+        self.waiting > 0
+    }
     /// An edge names a live socket. A direction's waiter still retries its
     /// syscall before committing a result, including after stale readiness.
     pub fn dispatch(&mut self, identity: u64, flags: Ready, mut ready: impl FnMut(u64)) {

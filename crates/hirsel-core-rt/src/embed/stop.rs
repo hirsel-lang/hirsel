@@ -2,15 +2,16 @@
 use hirsel_rt_host::provider::deliver;
 use hirsel_rt_kernel::provider::{Outcome, Provider, Request, STEP_PENDING, Step, Wait};
 use hirsel_rt_kernel::run_stop::Execution;
+use hirsel_rt_kernel::tasks::Outside;
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     sync::{Arc, Mutex},
 };
 
 #[derive(Default)]
 pub(super) struct StopState {
     pub(super) stopped: bool,
-    pub(super) tokens: BTreeSet<u64>,
+    pub(super) tokens: BTreeMap<u64, Outside>,
 }
 
 pub(crate) struct EmbedStopProvider {
@@ -52,8 +53,9 @@ pub(super) fn notify_process_stop(state: &Mutex<StopState>, owner: &Execution) {
         state.stopped = true;
         std::mem::take(&mut state.tokens)
     };
-    for token in tokens {
+    for (token, outside) in tokens {
         hirsel_rt_kernel::readiness::ready_execution(&owner.generation.end, token);
+        drop(outside);
     }
 }
 
@@ -69,7 +71,7 @@ unsafe extern "C" fn embed_stop_issue(state: *mut u8, _: *mut Request, token: u6
     if g.stopped {
         Step::default()
     } else {
-        g.tokens.insert(token);
+        g.tokens.entry(token).or_insert_with(Outside::begin);
         Step {
             kind: STEP_PENDING,
             ..Step::default()
@@ -84,10 +86,45 @@ unsafe extern "C" fn embed_stop_abort(
     _: u8,
 ) -> Outcome {
     // SAFETY: `EmbedStopProvider` pins `Mutex<StopState>` for the whole generation.
-    unsafe { &*state.cast::<Mutex<StopState>>() }
+    let removed = unsafe { &*state.cast::<Mutex<StopState>>() }
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .tokens
         .remove(&token);
+    drop(removed);
     Outcome::CANCELLED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    #[test]
+    fn embed_stop_pending_holds_outside_guard_until_abort() {
+        let provider = EmbedStopProvider::new();
+        let ptr = provider.provider_ptr();
+        // SAFETY: `embed_stop_issue` and `embed_stop_abort` ignore the request pointer.
+        let step = unsafe { ((*ptr).issue)((*ptr).state, ptr::null_mut(), 91) };
+        assert_eq!(step.kind, STEP_PENDING);
+        assert_eq!(
+            provider
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tokens
+                .len(),
+            1
+        );
+        // SAFETY: aborting releases the pending token and its `Outside` guard.
+        let _ = unsafe { ((*ptr).abort)((*ptr).state, ptr::null_mut(), 91, 0) };
+        assert!(
+            provider
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tokens
+                .is_empty()
+        );
+    }
 }

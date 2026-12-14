@@ -467,6 +467,11 @@ unsafe fn dispatch_root<const VACATE: bool>(
             RunPtr(run).dispatch_serial(pointer, if VACATE { Some(&mut resume) } else { None });
         let outcome = match turn {
             Turn::Parked(deadline) if VACATE => {
+                #[cfg(feature = "sim-world")]
+                if crate::sim_hooks::is_active() {
+                    let has_host_io = !run.net.is_null() && unsafe { (*run.net).has_waiting() };
+                    crate::sim_hooks::on_host_io_wait(has_host_io);
+                }
                 // A sole language waiter with no operation token receives its
                 // arrival through the Unit port. Its quiet connection still
                 // counts in the run view. Schedulers with cell or provider

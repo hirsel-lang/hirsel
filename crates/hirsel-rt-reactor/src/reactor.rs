@@ -687,8 +687,9 @@ impl Sockets {
             let slots = SHARED.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
             if let Some(slots) = slots
                 && let Some(here) = (slots.here)()
+                && let Some(poller) = slots.try_slot_ref(here.slot)
             {
-                self.poller = Some(slots.slot_ref(here.slot).clone());
+                self.poller = Some(poller.clone());
                 self.shared = Some(Shared {
                     unit: here.unit,
                     slots,

@@ -431,6 +431,8 @@ impl Scheduler {
                 // SAFETY: caller grants exclusive custody of root and its heap.
                 unsafe { trim_run_heap(root) };
             }
+            let has_host_io = !self.net.is_null() && unsafe { (*self.net).has_waiting() };
+            crate::sim_hooks::on_host_io_wait(has_host_io);
             crate::units::park(deadline);
             return;
         }

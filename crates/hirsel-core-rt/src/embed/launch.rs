@@ -824,7 +824,12 @@ fn stopping_a_place_posts_process_tokens_only_to_its_execution() {
         };
         let (own, _registered) = register(&place.generation_end);
         let token = u64::MAX - u64::from(force);
-        place.stop_trigger.lock().unwrap().tokens.insert(token);
+        place
+            .stop_trigger
+            .lock()
+            .unwrap()
+            .tokens
+            .insert(token, hirsel_rt_kernel::tasks::Outside::begin());
         if force {
             place.force_stop_and_join();
         } else {

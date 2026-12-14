@@ -554,6 +554,72 @@ fn sim_outside_work_blocks_deadlock_verdict() {
     assert_eq!(wait.live_units.len(), 2);
 }
 
+static HOST_SOCKETS: Mutex<Option<Box<tasks::Sockets>>> = Mutex::new(None);
+static DISARM_HOST_SOCKET: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn host_socket_wait_root(c: *mut Context, out: *mut u8, input: *mut u8) -> u8 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let fd: std::os::fd::OwnedFd = listener.into();
+
+    let mut sockets = Box::new(tasks::Sockets::default());
+    let key = sockets.insert(fd).expect("insert host listener");
+    sockets.arm(key, false, 1).expect("arm host listener");
+    let poller = sockets.poller().expect("sockets poller");
+    if DISARM_HOST_SOCKET.load(Ordering::Acquire) {
+        sockets.disarm(key, false);
+    }
+    let sockets_ptr: *mut tasks::Sockets = &raw mut *sockets;
+    *HOST_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()) = Some(sockets);
+    tasks::attach_net(sockets_ptr, poller);
+
+    // SAFETY: forwarded unchanged from the root task's own call.
+    unsafe { deadlock_root(c, out, input) }
+}
+
+#[test]
+fn sim_armed_host_socket_reports_outside_wait_while_disarmed_deadlocks() {
+    let _guard = SIM_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    DISARM_HOST_SOCKET.store(false, Ordering::Release);
+    let res = launch_sim_with(SimCoordinator::new(0xDEAD_0003u64), 1, 1 << 20, &|| {
+        run_root_fn(1 << 20, host_socket_wait_root)
+    })
+    .expect("armed host socket run");
+    drop(
+        HOST_SOCKETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+    );
+    let SimRunOutcome::OutsideWait(wait) = res.outcome else {
+        panic!("expected SimRunOutcome::OutsideWait, got {:?}", res.outcome);
+    };
+    assert_eq!(wait.awaiting_outside, vec![SimUnitId(0)]);
+    assert_eq!(wait.live_units.len(), 2);
+    assert!(wait.to_string().contains("SimOutsideWait:"));
+
+    DISARM_HOST_SOCKET.store(true, Ordering::Release);
+    let closed = launch_sim_with(SimCoordinator::new(0xDEAD_0004u64), 1, 1 << 20, &|| {
+        run_root_fn(1 << 20, host_socket_wait_root)
+    })
+    .expect("disarmed host socket run");
+    drop(
+        HOST_SOCKETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+    );
+    let SimRunOutcome::Deadlock(dl) = closed.outcome else {
+        panic!(
+            "expected SimRunOutcome::Deadlock after host socket disarmed, got {:?}",
+            closed.outcome
+        );
+    };
+    assert_eq!(dl.live_units.len(), 2);
+    assert!(dl.to_string().contains("SimDeadlock:"));
+}
+
 static SIBLING_RAN: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" fn sibling_worker(_c: *mut Context, out: *mut u8, _input: *mut u8) -> u8 {

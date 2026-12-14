@@ -29,7 +29,11 @@ use hirsel_rt_kernel::{
         },
     },
 };
-use std::{cell::RefCell, collections::VecDeque, net::SocketAddr};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, VecDeque},
+    net::SocketAddr,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimHookCounters {
@@ -68,6 +72,8 @@ struct ActiveState {
     quiescence: Option<Quiescence>,
     /// Waiters that began outside work during this session, each once.
     outside_work: Vec<Readies>,
+    /// Live Units currently parked with armed host OS sockets.
+    host_io_wait_units: BTreeSet<SimUnitId>,
 }
 
 /// The diagnostic the driver built when it ended the run at quiescence.
@@ -483,13 +489,29 @@ fn hook_on_outside_begin(readies: &Readies) {
     });
 }
 
-/// Whether open outside work can still wake the simulated world, with the live
-/// Units it is attributed to. Only work whose issuing Unit has finished is
-/// excluded: deadlock needs proof that nothing outside can wake a live Unit.
+fn hook_on_host_io_wait(waiting: bool) {
+    with_active(|state| {
+        if let Some(id) = state.coordinator.current_unit {
+            if waiting {
+                state.host_io_wait_units.insert(id);
+            } else {
+                state.host_io_wait_units.remove(&id);
+            }
+        }
+    });
+}
+
+/// Whether open outside work or armed host I/O can still wake the simulated
+/// world, with the live Units it is attributed to. Only work whose issuing
+/// Unit has finished is excluded: deadlock needs proof that nothing outside
+/// can wake a live Unit.
 fn open_outside_work(state: &mut ActiveState) -> Option<Vec<SimUnitId>> {
     state.outside_work.retain(|open| open.outside());
+    state
+        .host_io_wait_units
+        .retain(|&id| !state.coordinator.is_unit_done(id));
     let mut blocking = false;
-    let mut units = std::collections::BTreeSet::new();
+    let mut units = BTreeSet::new();
     for open in &state.outside_work {
         match state.coordinator.unit_id_for_key(open.unit_key()) {
             Some(id) if state.coordinator.is_unit_done(id) => {}
@@ -499,6 +521,10 @@ fn open_outside_work(state: &mut ActiveState) -> Option<Vec<SimUnitId>> {
             }
             None => blocking = true,
         }
+    }
+    for &id in &state.host_io_wait_units {
+        blocking = true;
+        units.insert(id);
     }
     blocking.then(|| units.into_iter().collect())
 }
@@ -547,6 +573,7 @@ static SIM_HOOKS_TABLE: SimHooks = SimHooks {
     now_world_ns: hook_now_world_ns,
     on_unit_spawned: hook_on_unit_spawned,
     on_outside_begin: hook_on_outside_begin,
+    on_host_io_wait: hook_on_host_io_wait,
     unit_id_for_key: hook_unit_id_for_key,
     current_unit_id: hook_current_unit_id,
     intra_unit_task_seed: hook_intra_unit_task_seed,
@@ -649,6 +676,7 @@ impl SimSession {
                 ready_events: VecDeque::new(),
                 quiescence: None,
                 outside_work: Vec::new(),
+                host_io_wait_units: BTreeSet::new(),
             })
         });
         let sim_guard = install_sim_hooks(&SIM_HOOKS_TABLE);
@@ -732,6 +760,7 @@ impl SimDriver for SessionDriver {
     fn on_unit_finished(&mut self, key: UnitKey) {
         with_active(|state| {
             if let Some(id) = state.coordinator.unit_id_for_key(key) {
+                state.host_io_wait_units.remove(&id);
                 state.coordinator.finish_unit(id);
             }
         });
@@ -755,6 +784,7 @@ impl SimDriver for SessionDriver {
                 if let Some(key) = state.coordinator.unit_key_for(sim_id)
                     && state.coordinator.mark_running(sim_id)
                 {
+                    state.host_io_wait_units.remove(&sim_id);
                     Action::Run(key, sim_id)
                 } else {
                     Action::Deliver(ArrivalLaneKey::HelperCancel { child: sim_id }, None)
