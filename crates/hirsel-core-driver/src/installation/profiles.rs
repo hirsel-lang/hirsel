@@ -45,6 +45,14 @@ impl Installed {
         }
         let cache = installed.cache();
         let mut request = CheckRequest::library_request(sources, &cache)?;
+        let installed_packages = || {
+            Ok(Some(hirsel_pkg::installed::InstalledPackages(
+                cache.clone(),
+            )))
+        };
+        let (archives, names): (Vec<&String>, Vec<&String>) = packages
+            .iter()
+            .partition(|operand| Path::new(operand.as_str()).extension() == Some("hpkg".as_ref()));
         let roots = if packages.is_empty() {
             hirsel_bundled::TOOLCHAIN
                 .iter()
@@ -59,8 +67,8 @@ impl Installed {
                 })
                 .collect::<BTreeSet<_>>()
         } else {
-            packages
-                .iter()
+            names
+                .into_iter()
                 .map(|name| {
                     let major = toolchain_major(name).ok_or_else(|| {
                         io::Error::other(format!("unknown toolchain library {name}"))
@@ -72,13 +80,19 @@ impl Installed {
                 })
                 .collect::<io::Result<BTreeSet<_>>>()?
         };
-        request.inputs.packages.extend(
-            hirsel_pkg::package_dir::PackageDir::toolchain_dependencies(&roots, || {
-                Ok(Some(hirsel_pkg::installed::InstalledPackages(
-                    cache.clone(),
-                )))
-            })?,
-        );
+        use hirsel_pkg::package_dir::PackageDir;
+        PackageDir::merge_library_inputs(
+            &mut request.inputs.packages,
+            PackageDir::toolchain_dependencies(&roots, installed_packages)?,
+        )?;
+        for path in archives {
+            let archive = hirsel_pkg::package_content::PackageArchive::open(Path::new(path), false)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            PackageDir::merge_library_inputs(
+                &mut request.inputs.packages,
+                PackageDir::library_archive(&archive, installed_packages)?,
+            )?;
+        }
         if sources.is_none() {
             let std = installed
                 .product(compiler, "std")?

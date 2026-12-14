@@ -494,7 +494,11 @@ fn assemble_place_closure(
         for (identity, unit) in ordered {
             if unit.has_pack_exports {
                 let module = unit.module.transient();
-                activation::collect_bindings(&module, &mut table)?;
+                activation::collect_bindings(
+                    &module,
+                    |package| toolchain.binary_search(package).is_ok(),
+                    &mut table,
+                )?;
                 if &identity != entry {
                     entered.push(identity.clone());
                 }
@@ -623,11 +627,12 @@ fn assemble_place_closure(
                 .iter()
                 .map(|(id, unit)| match precomputed.remove(id) {
                     Some(facts) => Ok(facts),
-                    None => place_members::Facts::compute(&unit.module.transient()).map(Arc::new),
+                    None => place_members::Facts::compute(&unit.module.transient(), toolchain)
+                        .map(Arc::new),
                 })
                 .collect::<Result<_, NativeStop>>()?
         } else {
-            place_members::Members::facts_all(&previous, &export.units)?
+            place_members::Members::facts_all(&previous, &export.units, toolchain)?
         };
         let contracts = members.contracts(retained.as_deref(), &export.units, &facts)?;
         if let Some(source) = &body_source {

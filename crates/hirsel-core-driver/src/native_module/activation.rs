@@ -72,16 +72,22 @@ fn first_place(
 fn binding(
     ids: &[Identity],
     materialized: &crate::instances::InstanceSet,
+    supplied: impl Fn(&hirsel_core_ids::PackageId) -> bool,
 ) -> Result<link::Binding, NativeStop> {
     let mut found = link::Binding::default();
     for id in ids {
-        collect_bindings(materialized.get(id).transient_ir()?.as_ref(), &mut found)?;
+        collect_bindings(
+            materialized.get(id).transient_ir()?.as_ref(),
+            &supplied,
+            &mut found,
+        )?;
     }
     Ok(found)
 }
 
 pub(in crate::native) fn collect_bindings(
     module: &hirsel_core_ir::Module,
+    supplied: impl Fn(&hirsel_core_ids::PackageId) -> bool,
     found: &mut link::Binding,
 ) -> Result<(), NativeStop> {
     for (i, function) in module.functions.iter().enumerate() {
@@ -89,7 +95,11 @@ pub(in crate::native) fn collect_bindings(
             continue;
         }
         let definition = &module.instances[function.instance.index()].definition.0;
-        if !definition.package.is_toolchain_runner(true) || definition.modules != ["runner"] {
+        if !definition
+            .package
+            .is_toolchain_runner(supplied(&definition.package))
+            || definition.modules != ["runner"]
+        {
             continue;
         }
         let Some((source, _)) = definition.name.split_once("$pack_export") else {
@@ -173,10 +183,13 @@ pub(in crate::native) fn merge_bindings(
     Ok(())
 }
 
-pub(in crate::native) fn is_handoff(definition: &DefPath) -> bool {
+pub(in crate::native) fn is_handoff(
+    definition: &DefPath,
+    supplied: impl Fn(&hirsel_core_ids::PackageId) -> bool,
+) -> bool {
     let item = &definition.0;
     item.modules == ["runner"]
-        && item.package.is_toolchain_runner(true)
+        && item.package.is_toolchain_runner(supplied(&item.package))
         && item.name == "bound_handoff"
 }
 
@@ -272,7 +285,11 @@ pub(super) fn dependencies(
     let (objects, _) = product.emit_instances(&ids, &materialized, &inputs, None, options)?;
     let binding = decl
         .activation
-        .map(|_| binding(&ids, &materialized))
+        .map(|_| {
+            binding(&ids, &materialized, |package| {
+                product.index.supplied_by_toolchain(package)
+            })
+        })
         .transpose()?;
     Ok(Dependencies {
         objects,

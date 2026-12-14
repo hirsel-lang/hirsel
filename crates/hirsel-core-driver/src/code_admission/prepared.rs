@@ -18,7 +18,45 @@ struct PreparedStamp {
 pub(super) struct CachedPrepared {
     stamp: PreparedStamp,
     objects: Arc<PreparedObjects>,
+    supply: Option<Supply>,
     index_bytes: usize,
+}
+
+type Supply = Vec<std::collections::BTreeMap<hirsel_core_ids::PackageId, bool>>;
+
+fn prepared_supply(
+    installed: &Installed,
+    compiler: CompilerIdentity,
+    recipe: &Recipe,
+) -> Result<Supply, AdmissionError> {
+    let supply = (recipe.prepared.iter())
+        .map(|&record| installed.prepared_supply(compiler, &recipe.launch.target, record))
+        .collect::<std::io::Result<_>>()?;
+    Ok(supply)
+}
+
+/// A recipe reusing a prepared library holds no more toolchain authority than
+/// that library was prepared with.
+fn refuse_elevation(
+    installed: &Installed,
+    compiler: CompilerIdentity,
+    recipe: &Recipe,
+    supply: &mut Option<Supply>,
+) -> Result<(), AdmissionError> {
+    if recipe.toolchain.is_empty() {
+        return Ok(());
+    }
+    let supply = match supply {
+        Some(supply) => supply,
+        None => supply.insert(prepared_supply(installed, compiler, recipe)?),
+    };
+    let elevated = |library: &std::collections::BTreeMap<_, bool>| {
+        (recipe.toolchain.iter()).any(|package| library.get(package) == Some(&false))
+    };
+    if supply.iter().any(elevated) {
+        return Err(AdmissionError::Binding("prepared library supplier"));
+    }
+    Ok(())
 }
 
 pub(super) enum HostInstallation<'a> {
@@ -50,6 +88,7 @@ impl HostInstallation<'_> {
             &recipe.prepared,
             budget,
         )?;
+        refuse_elevation(installed, compiler, recipe, &mut None)?;
         hirsel_code_admission::prepared::check_used(recipe, &libraries.libraries, budget)?;
         Ok(Some(libraries))
     }
@@ -103,10 +142,11 @@ impl HostInstallation<'_> {
                 files,
             });
         if let Some(stamp) = &stamp
-            && let Some(cached) = cache.as_ref()
+            && let Some(cached) = cache.as_mut()
             && cached.stamp == *stamp
         {
             budget.charge_bytes(cached.index_bytes)?;
+            refuse_elevation(installed, compiler, recipe, &mut cached.supply)?;
             hirsel_code_admission::prepared::check_used(recipe, &cached.objects.libraries, budget)?;
             return Ok(Some(Arc::clone(&cached.objects)));
         }
@@ -116,6 +156,8 @@ impl HostInstallation<'_> {
             &recipe.prepared,
             budget,
         )?;
+        let mut supply = None;
+        refuse_elevation(installed, compiler, recipe, &mut supply)?;
         hirsel_code_admission::prepared::check_used(recipe, &libraries.libraries, budget)?;
         let index_bytes = libraries.libraries.iter().map(|l| l.index_len()).sum();
         let objects = Arc::new(libraries);
@@ -123,6 +165,7 @@ impl HostInstallation<'_> {
             *cache = Some(CachedPrepared {
                 stamp,
                 objects: Arc::clone(&objects),
+                supply,
                 index_bytes,
             });
         }

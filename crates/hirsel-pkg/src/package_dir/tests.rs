@@ -321,3 +321,126 @@ fn run_reads_manifest_exec_policy_from_the_package_directory() {
     assert_eq!(replaced[0].base, crate::exec_binding::PolicyBase::Cwd);
     assert_eq!(replaced[0].request.file, "other.hcfg");
 }
+
+fn library_content(name: &str, source: &str) -> Content {
+    Content {
+        assets: Default::default(),
+        comptime: Default::default(),
+        id: Id {
+            name: name.to_owned(),
+            major: 1,
+        },
+        version: crate::package_manifest::name::Version {
+            major: 1,
+            minor: 0,
+            patch: 0,
+            pre: String::new(),
+        },
+        min_hirsel: hirsel_core_ids::hirsel_version::Core::minimum_base(),
+        bindings: BTreeMap::new(),
+        files: BTreeMap::from([(
+            "lib.hirsel".to_owned(),
+            Source {
+                module: vec!["lib".to_owned()],
+                bytes: source.as_bytes().to_vec().into(),
+            },
+        )]),
+        foreign: BTreeMap::new(),
+    }
+}
+
+fn written_archive(dir: &Path, file: &str, content: Content) -> PackageArchive {
+    use crate::package_content::Library;
+    let (root, encoded) = content.inventory().unwrap().encode().unwrap();
+    let entries = BTreeMap::from([(
+        root,
+        Library {
+            content,
+            encoded: encoded.into(),
+        },
+    )]);
+    let path = dir.join(file);
+    std::fs::write(&path, PackageArchive::encode(root, &entries, None).unwrap()).unwrap();
+    PackageArchive::open(&path, false).unwrap()
+}
+
+#[test]
+fn local_library_archives_register_as_ordinary_inputs_and_refuse_conflicting_supply() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "pub fn answer() -> u64 { 42 }\n";
+    let archive = written_archive(
+        dir.path(),
+        "lib.hpkg",
+        library_content("fixture.test/lib", source),
+    );
+    let inputs = PackageDir::library_archive(&archive, || Ok(None)).unwrap();
+    let [head] = inputs.as_slice() else {
+        panic!("one library input")
+    };
+    assert_eq!(head.package, PackageId::v1("fixture.test/lib"));
+    assert!(!head.toolchain);
+    assert_eq!(
+        head.namespace.as_ref().unwrap().root,
+        Some(hirsel_core_ids::ContentHash(archive.head.0))
+    );
+    let file = &head.sources[0];
+    assert_eq!(file.file, Path::new("fixture.test/lib@1/lib.hirsel"));
+    assert_eq!(file.package_path.as_deref(), Some("lib.hirsel"));
+    assert_eq!(
+        &file.captured.as_ref().unwrap().bytes[..],
+        source.as_bytes()
+    );
+
+    let mut packages = Vec::new();
+    PackageDir::merge_library_inputs(&mut packages, inputs.clone()).unwrap();
+    PackageDir::merge_library_inputs(&mut packages, inputs.clone()).unwrap();
+    assert_eq!(packages.len(), 1);
+
+    let edited = written_archive(
+        dir.path(),
+        "edited.hpkg",
+        library_content("fixture.test/lib", "pub fn answer() -> u64 { 43 }\n"),
+    );
+    let edited = PackageDir::library_archive(&edited, || Ok(None)).unwrap();
+    let error = PackageDir::merge_library_inputs(&mut packages.clone(), edited).unwrap_err();
+    assert!(error.to_string().contains("is bound to both"), "{error}");
+
+    let mut altered = inputs.clone();
+    let captured = altered[0].sources[0].captured.as_mut().unwrap();
+    captured.bytes = "pub fn answer() -> u64 { 44 }\n".as_bytes().to_vec().into();
+    let error = PackageDir::merge_library_inputs(&mut packages.clone(), altered).unwrap_err();
+    assert!(
+        error.to_string().contains("two different contents"),
+        "{error}"
+    );
+
+    let mut supplied = inputs[0].clone();
+    supplied.toolchain = true;
+    supplied.namespace.as_mut().unwrap().root = None;
+    let mut packages = vec![supplied];
+    let error = PackageDir::merge_library_inputs(&mut packages, inputs).unwrap_err();
+    assert!(
+        error.to_string().contains("supplied both by the toolchain"),
+        "{error}"
+    );
+    assert!(packages[0].toolchain && packages.len() == 1);
+
+    for name in ["runner", "telemetry"] {
+        let content = library_content(name, "pub fn ready() -> bool { true }\n");
+        let (root, encoded) = content.inventory().unwrap().encode().unwrap();
+        let library = crate::package_content::Library {
+            content,
+            encoded: encoded.into(),
+        };
+        let path = dir.path().join(format!("{name}.hpkg"));
+        let bytes = PackageArchive::encode(root, &BTreeMap::from([(root, library)]), None);
+        std::fs::write(&path, bytes.unwrap()).unwrap();
+        let error = PackageArchive::open(&path, false).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("bad package name \"{name}\"")),
+            "{error}"
+        );
+    }
+}

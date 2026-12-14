@@ -10,6 +10,25 @@ use std::path::{Component, Path, PathBuf};
 
 pub const MANIFEST: &str = "hirsel.hcfg";
 
+fn same_input(a: &PackageManifest, b: &PackageManifest) -> io::Result<bool> {
+    let key = |p: &PackageManifest| {
+        serde_json::to_vec(&(p, &p.namespace.as_ref().map(|ns| (ns, ns.root))))
+            .map_err(io::Error::other)
+    };
+    let captured = |p: &PackageManifest| {
+        p.sources
+            .iter()
+            .map(|source| {
+                source
+                    .captured
+                    .as_ref()
+                    .map(|c| (c.bytes.clone(), c.name.clone()))
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok(key(a)? == key(b)? && captured(a) == captured(b))
+}
+
 fn content_bindings(content: &Content) -> Vec<(&str, &Id)> {
     content
         .bindings
@@ -493,6 +512,67 @@ impl PackageDir {
             dependencies.push(Self::toolchain_dependency(&id, &installed)?);
         }
         Ok(dependencies)
+    }
+
+    /// The head and dependency inputs of a published library archive, named as
+    /// dependencies so an entryless library request can hold them.
+    pub fn library_archive(
+        archive: &PackageArchive,
+        installed: impl Fn() -> io::Result<Option<crate::installed::InstalledPackages>>,
+    ) -> io::Result<Vec<PackageManifest>> {
+        let resolved = Self::from_archive(archive, installed)?;
+        let head = &archive.entries[&archive.head].content;
+        let mut packages = vec![Self::manifest_from_content(
+            head,
+            None,
+            Some(archive.head),
+            content_bindings(head),
+            None,
+        )];
+        packages.extend(resolved.dependencies);
+        Ok(packages)
+    }
+
+    /// Add library inputs once each. One package with two roots, two contents
+    /// or two supply modes refuses.
+    pub fn merge_library_inputs(
+        packages: &mut Vec<PackageManifest>,
+        more: impl IntoIterator<Item = PackageManifest>,
+    ) -> io::Result<()> {
+        for package in more {
+            let Some(prior) = packages.iter().find(|p| p.package == package.package) else {
+                packages.push(package);
+                continue;
+            };
+            let root = |p: &PackageManifest| p.namespace.as_ref().and_then(|ns| ns.root);
+            let shown = |p: &PackageManifest| match (p.toolchain, root(p)) {
+                (true, _) => "the toolchain".to_owned(),
+                (false, Some(root)) => format!("the published library {root}"),
+                (false, None) => "a source tree".to_owned(),
+            };
+            let id = format!("{}@{}", package.package.name, package.package.version);
+            if prior.toolchain != package.toolchain {
+                return Err(io::Error::other(format!(
+                    "{id} is supplied both by {} and by {}",
+                    shown(prior),
+                    shown(&package)
+                )));
+            }
+            if root(prior) != root(&package) {
+                return Err(io::Error::other(format!(
+                    "{id} is bound to both {} and {}",
+                    shown(prior),
+                    shown(&package)
+                )));
+            }
+            if !same_input(prior, &package)? {
+                return Err(io::Error::other(format!(
+                    "{id} has two different contents from {}",
+                    shown(&package)
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn toolchain_program(

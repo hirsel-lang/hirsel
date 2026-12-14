@@ -1,0 +1,204 @@
+use super::*;
+use crate::code_admission::{
+    AdmissionError, NativeSemantics, ObjectKey, ObjectKind, admit_local_installed,
+};
+use crate::code_store::CodeStore;
+use crate::prelude::*;
+use crate::test_fixtures::admission::{Fixture, TARGET, limits};
+use crate::{Driver, tests::library_request};
+use hirsel_compiler_id::IDENTITY as COMPILER;
+use hirsel_core_ids::PackageId;
+use hirsel_pkg::package_content::{Binding, Content, Id, Library, PackageArchive, Source};
+use hirsel_pkg::package_dir::PackageDir;
+use std::collections::BTreeMap;
+
+const CORE: &str = "pub fn marker() -> u64 { 1 }\n";
+
+fn content(name: &str, source: &str, bindings: BTreeMap<String, (Id, Binding)>) -> Content {
+    Content {
+        assets: Default::default(),
+        comptime: Default::default(),
+        id: Id {
+            name: name.to_owned(),
+            major: 1,
+        },
+        version: hirsel_pkg::package_manifest::name::Version {
+            major: 1,
+            minor: 0,
+            patch: 0,
+            pre: String::new(),
+        },
+        min_hirsel: hirsel_core_ids::hirsel_version::Core::minimum_base(),
+        bindings,
+        files: BTreeMap::from([(
+            "lib.hirsel".to_owned(),
+            Source {
+                module: vec!["lib".to_owned()],
+                bytes: source.as_bytes().to_vec().into(),
+            },
+        )]),
+        foreign: BTreeMap::new(),
+    }
+}
+
+fn library(content: Content) -> (hirsel_pkg::package_content::Root, Library) {
+    let (root, encoded) = content.inventory().unwrap().encode().unwrap();
+    let library = Library {
+        content,
+        encoded: encoded.into(),
+    };
+    (root, library)
+}
+
+fn archive(path: &Path, head: Content, dependencies: Vec<Content>) -> PackageArchive {
+    let (root, head) = library(head);
+    let mut entries: BTreeMap<_, _> = dependencies.into_iter().map(library).collect();
+    entries.insert(root, head);
+    std::fs::write(path, PackageArchive::encode(root, &entries, None).unwrap()).unwrap();
+    PackageArchive::open(path, false).unwrap()
+}
+
+fn register(prefix: &Path, image: ContentHash, record: ContentHash) -> Installed {
+    let mut registration = Registration::default();
+    registration.select(
+        TARGET,
+        PreparedSelection {
+            directory: "inputs".into(),
+            image,
+            record,
+        },
+    );
+    registration.write(prefix).unwrap();
+    Installed::at(prefix).unwrap().unwrap()
+}
+
+#[test]
+fn a_registered_local_library_is_selected_only_for_its_exact_inputs() {
+    let prefix = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let source = "pub fn answer() -> u64 { 42 }\n";
+    let lib = |source: &str| content("fixture.test/lib", source, BTreeMap::new());
+    let registered = archive(&scratch.path().join("lib.hpkg"), lib(source), Vec::new());
+    let mut request = library_request(CORE, scratch.path());
+    PackageDir::merge_library_inputs(
+        &mut request.inputs.packages,
+        PackageDir::library_archive(&registered, || Ok(None)).unwrap(),
+    )
+    .unwrap();
+    let mut driver = Driver::new(COMPILER);
+    let (_, image) = driver
+        .produce_image(request, &mut Meter::new(false))
+        .unwrap();
+    let image = image.unwrap();
+    let identity = image.identity;
+    image
+        .publish_prepared_inputs(&prefix.path().join("inputs"))
+        .unwrap();
+    drop((image, scratch));
+    let install = register(prefix.path(), identity, ContentHash::of_bytes(b"prepared"));
+    for (source, expected) in [
+        (source, Some(identity)),
+        ("pub fn answer() -> u64 { 43 }\n", None),
+    ] {
+        let consumer = tempfile::tempdir().unwrap();
+        let dependency = lib(source);
+        let (root, _) = library(dependency.clone());
+        let bindings = BTreeMap::from([(
+            "lib".to_owned(),
+            (dependency.id.clone(), Binding::Exact(root)),
+        )]);
+        let app = content("fixture.test/app", "pub fn main() {}\n", bindings);
+        let app = archive(&consumer.path().join("app.hpkg"), app, vec![dependency]);
+        let resolved = PackageDir::from_archive(&app, || Ok(None)).unwrap();
+        let mut request = library_request(CORE, consumer.path());
+        request.inputs.packages.extend(resolved.dependencies);
+        request.inputs.packages.push(resolved.package);
+        request.capture_sources().unwrap();
+        driver
+            .select_prepared_library(&install, TARGET, &mut request)
+            .unwrap();
+        assert_eq!(driver.prepared_image.take(), expected);
+    }
+}
+
+#[test]
+fn a_prepared_provider_name_without_toolchain_supply_grants_no_authority() {
+    for name in ["runner", "telemetry"] {
+        for supplied in [false, true] {
+            let prefix = tempfile::tempdir().unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let file = scratch.path().join(format!("{name}.hirsel"));
+            std::fs::write(&file, "pub fn ready() -> bool { true }\n").unwrap();
+            let mut request = library_request(CORE, scratch.path());
+            request
+                .inputs
+                .packages
+                .push(hirsel_core_resolve::PackageManifest {
+                    package: PackageId::v1(name),
+                    comptime: Default::default(),
+                    sources: vec![hirsel_core_resolve::ModuleSource::disk(
+                        file,
+                        vec![name.to_owned()],
+                        false,
+                    )],
+                    dependencies: vec![PackageId::v1("core")],
+                    namespace: None,
+                    toolchain: supplied,
+                });
+            let (_, image) = Driver::new(COMPILER)
+                .produce_image(request, &mut Meter::new(false))
+                .unwrap();
+            let image = image.unwrap();
+            let identity = image.identity;
+            image
+                .publish_prepared_inputs(&prefix.path().join("inputs"))
+                .unwrap();
+            drop(image);
+
+            let mut fixture = Fixture::leaf();
+            let code = CodeStore::new(prefix.path().join("code"));
+            for (key, bytes) in &fixture.objects {
+                code.put(key.kind, bytes).unwrap();
+            }
+            let pair = fixture.recipe.bodies[0];
+            let object = |kind, hash| fixture.objects[&ObjectKey { kind, hash }].clone();
+            let mut record = PreparedLibrary::new(COMPILER.0, identity, TARGET);
+            record
+                .verify_unit(
+                    &std::sync::Arc::from(object(ObjectKind::Body, pair.body.hash).as_slice()),
+                    object(ObjectKind::Annex, pair.annex.hash),
+                )
+                .unwrap();
+            let digest = record.publish(prefix.path()).unwrap();
+            let installed = register(prefix.path(), identity, digest);
+            let admit = |recipe: &hirsel_core_ir::release_recipe::Recipe| {
+                let root = code.put(ObjectKind::Recipe, &recipe.encode()).unwrap().hash;
+                admit_local_installed(
+                    COMPILER,
+                    &code,
+                    root,
+                    &limits(),
+                    &NativeSemantics,
+                    &installed,
+                )
+                .map(drop)
+            };
+            fixture.recipe.prepared = vec![digest];
+            admit(&fixture.recipe).unwrap();
+            fixture.recipe.toolchain = vec![PackageId::v1(name)];
+            let claimed = admit(&fixture.recipe);
+            if supplied {
+                claimed.unwrap();
+            } else {
+                assert!(
+                    matches!(
+                        claimed,
+                        Err(AdmissionError::Binding("prepared library supplier"))
+                    ),
+                    "{name}: {:?}",
+                    claimed.err()
+                );
+            }
+        }
+    }
+}

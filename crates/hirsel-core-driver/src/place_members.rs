@@ -103,9 +103,16 @@ pub(super) struct Facts {
 }
 
 impl Facts {
-    pub(super) fn compute(module: &hirsel_core_ir::Module) -> Result<Self, NativeStop> {
+    pub(super) fn compute(
+        module: &hirsel_core_ir::Module,
+        toolchain: &[hirsel_core_ids::PackageId],
+    ) -> Result<Self, NativeStop> {
         let mut bindings = Binding::default();
-        activation::collect_bindings(module, &mut bindings)?;
+        activation::collect_bindings(
+            module,
+            |package| toolchain.binary_search(package).is_ok(),
+            &mut bindings,
+        )?;
         Ok(Self {
             uses: ViewUses::of(module, &module.link_symbols()),
             bindings,
@@ -378,6 +385,7 @@ impl Members {
     pub(super) fn facts_all(
         previous: &Previous<'_>,
         units: &BTreeMap<Identity, Unit>,
+        toolchain: &[hirsel_core_ids::PackageId],
     ) -> Result<Vec<Arc<Facts>>, NativeStop> {
         let mut facts = Vec::with_capacity(units.len());
         let mut misses = Vec::new();
@@ -391,7 +399,10 @@ impl Members {
         }
         misses.sort_by_key(|(pack, _, _)| *pack);
         let computed = hirsel_guard::in_order(misses, |(_, hash, module)| {
-            Ok::<_, NativeStop>((hash, Arc::new(Facts::compute(&module.transient())?)))
+            Ok::<_, NativeStop>((
+                hash,
+                Arc::new(Facts::compute(&module.transient(), toolchain)?),
+            ))
         })?
         .into_iter()
         .collect::<FxHashMap<_, _>>();

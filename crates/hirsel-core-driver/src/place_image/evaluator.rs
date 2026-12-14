@@ -14,6 +14,7 @@ impl VerifiedRelease {
         let mut export = self
             .place_image(|body| body.into_module())
             .expect("admitted Place");
+        let toolchain = self.recipe().toolchain.clone();
         drop(self);
         let mut table = module_link::Binding::default();
         let factory_id = export.units[&place.factory.identity]
@@ -22,7 +23,11 @@ impl VerifiedRelease {
         let mut units = Vec::with_capacity(export.units.len());
         for (identity, unit) in &mut export.units {
             bind_module(&mut unit.module, &unit.annex, None);
-            activation::collect_bindings(&unit.module, &mut table)?;
+            activation::collect_bindings(
+                &unit.module,
+                |package| toolchain.binary_search(package).is_ok(),
+                &mut table,
+            )?;
             units.push((
                 identity,
                 std::borrow::Cow::Owned(std::mem::take(&mut unit.module)),

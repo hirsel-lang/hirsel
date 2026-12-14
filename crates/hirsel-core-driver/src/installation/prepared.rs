@@ -235,6 +235,31 @@ impl Installed {
             .collect()
     }
 
+    /// Whether the toolchain supplies each package of the input image
+    /// registered for `record`.
+    pub(crate) fn prepared_supply(
+        &self,
+        compiler: hirsel_core_ids::CompilerIdentity,
+        target: &str,
+        record: ContentHash,
+    ) -> io::Result<BTreeMap<hirsel_core_ids::PackageId, bool>> {
+        let row = (self.registration.prepared.get(target).into_iter().flatten())
+            .find(|row| row.record == record)
+            .ok_or_else(|| io::Error::other("prepared library digest is not registered"))?;
+        let image = CoreImage::open(compiler, &self.root.join(&row.directory))?
+            .filter(|image| image.identity == row.image)
+            .ok_or_else(|| {
+                io::Error::other("registered prepared library image missing or damaged")
+            })?;
+        Ok(image
+            .directory()?
+            .inputs
+            .packages
+            .iter()
+            .map(|package| (package.package.clone(), package.toolchain))
+            .collect())
+    }
+
     pub(crate) fn prepared_objects(
         &self,
         compiler: hirsel_core_ids::CompilerIdentity,

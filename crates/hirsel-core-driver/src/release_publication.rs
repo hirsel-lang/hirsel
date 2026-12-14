@@ -359,6 +359,20 @@ impl ReleasePublicationSteps for CheckProduct {
             check_bounds(&[(PLACE_BYTES, n_place), (BUILD_ROOT, root_limit)])
                 .map_err(NativeStop::Entry)?;
         }
+        let mut owners: rustc_hash::FxHashMap<ContentHash, Vec<hirsel_core_ids::PackageId>> =
+            Default::default();
+        let mut own = |body: ContentHash, package: &hirsel_core_ids::PackageId| {
+            let packages = owners.entry(body).or_default();
+            if !packages.contains(package) {
+                packages.push(package.clone());
+            }
+        };
+        for (id, code) in &codes {
+            own(code.body.hash, &id.definition.0.package);
+        }
+        for (id, (_, memo)) in &memos {
+            own(memo.code().body.hash, &id.definition.0.package);
+        }
         let mut bodies: BTreeMap<_, _> = codes
             .iter()
             .map(|&(_, code)| (code.body.hash, code))
@@ -514,6 +528,7 @@ impl ReleasePublicationSteps for CheckProduct {
                         &released.addresses,
                     )?;
                     inline_groups.insert(inline_group.hash, inline_group);
+                    own(adapter.code.body.hash, &declared.path.0.package);
                     bodies.insert(adapter.code.body.hash, adapter.code);
                     raw_bodies.insert(adapter.code.body.hash, (adapter_body.into(), adapter_annex));
                 }
@@ -543,7 +558,8 @@ impl ReleasePublicationSteps for CheckProduct {
                     materialized,
                     released.codes.iter().map(|&(id, _)| id),
                 )?;
-                for (_, code) in released.codes {
+                for (id, code) in released.codes {
+                    own(code.body.hash, &id.definition.0.package);
                     bodies.entry(code.body.hash).or_insert(code);
                 }
                 for (hash, payload) in released.raw_bodies {
@@ -557,6 +573,7 @@ impl ReleasePublicationSteps for CheckProduct {
                 if let Some((body_bytes, _)) = raw_bodies.get(&export.code.body.hash).cloned() {
                     raw_bodies.insert(export.code.body.hash, (body_bytes, export_annex));
                 }
+                own(export.code.body.hash, &identity.definition.0.package);
                 bodies.insert(export.code.body.hash, export.code);
                 if units.contains_key(&identity) || memos.remove(&identity).is_some() {
                     units.insert(identity, export);
@@ -615,7 +632,16 @@ impl ReleasePublicationSteps for CheckProduct {
                     candidates.push(digest);
                 }
             }
+            drop(own);
             for digest in candidates {
+                let supply = installed.prepared_supply(options.compiler, &launch.target, digest)?;
+                let same_supply = |body: &&BodyRef| {
+                    owners.get(&body.body.hash).is_some_and(|packages| {
+                        packages.iter().all(|package| {
+                            supply.get(package) == Some(&self.index.supplied_by_toolchain(package))
+                        })
+                    })
+                };
                 let library =
                     installed.prepared_coverage(options.compiler, &launch.target, digest)?;
                 // Each selected digest has one index. Both recipe maps and
@@ -623,8 +649,9 @@ impl ReleasePublicationSteps for CheckProduct {
                 let [index] = library.libraries.as_slice() else {
                     unreachable!("one prepared digest")
                 };
-                let covered: rustc_hash::FxHashSet<_> =
-                    index.covered_pairs(bodies.values()).collect();
+                let covered: rustc_hash::FxHashSet<_> = index
+                    .covered_pairs(bodies.values().filter(same_supply))
+                    .collect();
                 let before = covered_by_prepared.len();
                 covered_by_prepared.extend(covered.iter().copied());
                 if covered_by_prepared.len() != before {

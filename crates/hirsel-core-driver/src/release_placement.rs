@@ -76,7 +76,11 @@ impl ReleasePlacementProduct for CheckProduct {
             let materialized = &reached.materialized;
             let handoffs = instances
                 .iter()
-                .filter(|id| crate::native::module::activation::is_handoff(&id.definition))
+                .filter(|id| {
+                    crate::native::module::activation::is_handoff(&id.definition, |package| {
+                        self.index.supplied_by_toolchain(package)
+                    })
+                })
                 .map(|id| materialized.get(id).transient_ir())
                 .collect::<Result<Vec<_>, _>>()?;
             crate::native::module::activation::admit_handoff(
@@ -134,7 +138,11 @@ impl Publication {
         .map_err(NativeStop::Entry)?;
         let handoffs = (self.units.keys())
             .chain(self.memos.keys())
-            .filter(|id| crate::native::module::activation::is_handoff(&id.definition))
+            .filter(|id| {
+                crate::native::module::activation::is_handoff(&id.definition, |package| {
+                    self.recipe.toolchain.binary_search(package).is_ok()
+                })
+            })
             .map(
                 |identity| match (self.units.get(identity), self.memos.get(identity)) {
                     (Some(unit), _) => Ok(unit.unbound()),

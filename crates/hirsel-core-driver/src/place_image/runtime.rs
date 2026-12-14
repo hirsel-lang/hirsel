@@ -106,6 +106,7 @@ impl crate::code_admission::RuntimeRelease {
         let server_adapter_id =
             crate::program_exports::adapter_identity(&placement.factory.identity);
         let mut precomputed_facts = (options.backend != Backend::Llvm).then(BTreeMap::new);
+        let toolchain = &self.recipe().toolchain;
         let mut export = project_place(
             &self.closure.export,
             &place.bodies,
@@ -117,7 +118,7 @@ impl crate::code_admission::RuntimeRelease {
                 let module = module.into_module();
                 // Stream non-entry, non-view Core IR. Emission loads cold
                 // modules from the body source as it needs them.
-                let fact = place_members::Facts::compute(&module)?;
+                let fact = place_members::Facts::compute(&module, toolchain)?;
                 let keep_module = fact.view
                     || identity == &placement.factory.identity
                     || identity == &server_adapter_id
