@@ -112,21 +112,13 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
     let diag = hirsel_core_ids::dev_diag::DevDiag::TraceRequestPhases
         .key()
         .unwrap();
-    launch.env(diag, "1").stderr(std::process::Stdio::piped());
-    let (mut launcher, mut session) = bound_launcher(launch, &state);
-    // Drain during planning too: code-read diagnostics can fill the pipe
-    // before either process has emitted its final phase counters.
-    let stderr = launcher.0.stderr.take().unwrap();
-    let (send, reports) = std::sync::mpsc::channel();
-    let drain = std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stderr).lines() {
-            let line = line.unwrap();
-            if line.contains("packed products built") || line.contains("packed compiler builds") {
-                send.send(line).unwrap();
-            }
-        }
-    });
+    // Phase traces can exceed a pipe buffer. Keep the writer independent of
+    // both the test thread's scheduling and the other process's diagnostics.
+    let trace = work.join("assembly.trace");
+    launch
+        .env(diag, "1")
+        .stderr(fs::File::create(&trace).unwrap());
+    let (launcher, mut session) = bound_launcher(launch, &state);
     let planned = plan(&clean);
     assert!(planned.status.success(), "{planned:?}");
     let root = hirsel_core_driver::native::recipe_build::parse_root(&clean).unwrap();
@@ -191,13 +183,25 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
         record.identity
     };
     let identity = publish(&mut session, 2);
-    // The launcher flushes its request trace after delivering Assembled.
+    // Assembled precedes the final trace write. Read each byte once, keeping
+    // a partial line across writes until both processes have reported.
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(fs::File::open(trace).unwrap());
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut line = String::new();
     let mut report = String::new();
-    while !report.contains(r#""packed compiler builds":"#) {
-        let line = reports
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|e| panic!("{e}: {report}"));
-        report.push_str(&line);
+    while !report.contains(r#""packed compiler builds":"#)
+        || !report.contains(r#""packed products built":"#)
+    {
+        assert!(Instant::now() < until, "missing build counters: {report}");
+        if reader.read_line(&mut line).unwrap() == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        } else if line.ends_with('\n') {
+            if line.contains("packed products built") || line.contains("packed compiler builds") {
+                report.push_str(&line);
+            }
+            line.clear();
+        }
     }
     assert_eq!(
         report.matches(r#""packed products built":1"#).count(),
@@ -212,7 +216,6 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
     let records = super::super::objects::Records::read_only(&state.join("objects")).unwrap();
     let digest = records.assembly(identity).unwrap().digest;
     drop((launcher, session));
-    drain.join().unwrap();
     crate::packed_writer::laws::separate_receiver(&install, &code, root, digest);
     let (_restarted, mut session) = bound_launcher(command(work), &state);
     assert_eq!(publish(&mut session, 3), identity);
