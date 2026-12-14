@@ -142,6 +142,30 @@ fn pad(out: &mut Vec<u8>, alignment: usize) {
     out.resize(out.len().next_multiple_of(alignment), 0);
 }
 
+/// The host entry's jump to the atom entry `delta` bytes past its first byte.
+fn entry_jump(arch: Arch, delta: i64) -> Result<Vec<u8>, &'static str> {
+    match arch {
+        Arch::X86_64 => {
+            let rel = delta
+                .checked_sub(5)
+                .and_then(|rel| i32::try_from(rel).ok())
+                .ok_or("atom entry outside jump range")?;
+            Ok([&[0xe9][..], &rel.to_le_bytes()].concat())
+        }
+        Arch::Aarch64 => {
+            if delta % 4 != 0 {
+                return Err("misaligned atom entry");
+            }
+            if !(-(1 << 27)..1 << 27).contains(&delta) {
+                return Err("atom entry outside branch range");
+            }
+            Ok((0x1400_0000 | (delta >> 2) as u32 & 0x03ff_ffff)
+                .to_le_bytes()
+                .into())
+        }
+    }
+}
+
 pub fn fill(
     host: &[u8],
     mut atoms: ExecutableAtoms,
@@ -200,24 +224,8 @@ pub fn fill(
         .ok_or_else(|| Error::other("missing host entry bytes"))?
         .0 as usize;
     let delta = (t + image.entry as usize) as i64 - entry.address() as i64;
-    match image.target.arch() {
-        Arch::X86_64 => {
-            out[at] = 0xe9;
-            out[at + 1..at + 5].copy_from_slice(
-                &i32::try_from(delta - 5)
-                    .map_err(Error::other)?
-                    .to_le_bytes(),
-            );
-        }
-        Arch::Aarch64 => {
-            if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
-                return Err(Error::other("atom entry outside branch range"));
-            }
-            out[at..at + 4].copy_from_slice(
-                &(0x14000000u32 | ((delta / 4) as u32 & 0x03ffffff)).to_le_bytes(),
-            );
-        }
-    }
+    let jump = entry_jump(image.target.arch(), delta).map_err(Error::other)?;
+    out[at..at + jump.len()].copy_from_slice(&jump);
     out.extend_from_slice(&image.text);
     if data.len() as u64 > capacity || d % image.data_align as usize != 0 {
         return Err(Error::other("atom host data reservation does not fit"));
@@ -286,4 +294,33 @@ pub fn fill(
     )?;
     out[..size_of_val(&header)].copy_from_slice(bytes_of(&header));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_entry_jump_reaches_both_signed_edges_and_refuses_past_them() {
+        let b = |delta| entry_jump(Arch::Aarch64, delta);
+        // B imm26 counts words: +2^25 - 1 words, -2^25 words, +1 word, -1 word.
+        assert_eq!(b((1 << 27) - 4), Ok(0x15ff_ffffu32.to_le_bytes().into()));
+        assert_eq!(b(-(1 << 27)), Ok(0x1600_0000u32.to_le_bytes().into()));
+        assert_eq!(b(4), Ok(0x1400_0001u32.to_le_bytes().into()));
+        assert_eq!(b(-4), Ok(0x17ff_ffffu32.to_le_bytes().into()));
+        for delta in [1 << 27, -(1 << 27) - 4] {
+            assert_eq!(b(delta), Err("atom entry outside branch range"), "{delta}");
+        }
+        for delta in [2, -1, (1 << 27) - 2, (1 << 27) + 2, -(1 << 27) - 2] {
+            assert_eq!(b(delta), Err("misaligned atom entry"), "{delta}");
+        }
+        let jmp = |delta| entry_jump(Arch::X86_64, delta);
+        // rel32 counts from the end of the five-byte JMP.
+        assert_eq!(jmp(5), Ok(vec![0xe9, 0, 0, 0, 0]));
+        assert_eq!(jmp(5 + 0x7fff_ffff), Ok(vec![0xe9, 0xff, 0xff, 0xff, 0x7f]));
+        assert_eq!(jmp(5 - 0x8000_0000), Ok(vec![0xe9, 0, 0, 0, 0x80]));
+        for delta in [6 + 0x7fff_ffff, 4 - 0x8000_0000, i64::MIN] {
+            assert_eq!(jmp(delta), Err("atom entry outside jump range"), "{delta}");
+        }
+    }
 }

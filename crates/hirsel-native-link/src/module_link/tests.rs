@@ -965,3 +965,6 @@ mod streaming;
 
 #[path = "tests_cells.rs"]
 mod cells_laws;
+
+#[path = "tests_aarch64.rs"]
+mod aarch64;

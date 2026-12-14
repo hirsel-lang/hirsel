@@ -278,19 +278,27 @@ impl Placement {
             }
             (Use::Direct(kind), _) => {
                 let (to, offset) = self.place(target)?;
+                let word: &mut [u8; 4] = (&mut out.bytes[field..field + 4]).try_into().unwrap();
+                let scale = Form::of(kind).check(u32::from_le_bytes(*word), at)?;
                 match to {
-                    Band::Data => out.text_fixups.push(Fixup {
-                        site: offset32(at, "text")?,
-                        kind,
-                        bias: 0,
-                        addend: data_target(
+                    Band::Data => {
+                        let addend = data_target(
                             offset,
                             addend,
                             0,
                             slots + out.data_len,
                             "AArch64 local-data",
-                        )?,
-                    }),
+                        )?;
+                        // D sits on at least a 64-byte boundary, so the low bits
+                        // of the loaded address are those of the addend.
+                        low12_aligned(scale, addend as u64)?;
+                        out.text_fixups.push(Fixup {
+                            site: offset32(at, "text")?,
+                            kind,
+                            bias: 0,
+                            addend,
+                        });
+                    }
                     Band::Text => {
                         // With T on a 4 KiB boundary, ADRP page differences and
                         // low-12 fields inside text are independent of T.
@@ -299,11 +307,10 @@ impl Placement {
                             .checked_add_signed(addend)
                             .filter(|&n| n <= out.text_len)
                             .ok_or("AArch64 local address outside text")?;
-                        let word: &mut [u8; 4] =
-                            (&mut out.bytes[field..field + 4]).try_into().unwrap();
+                        low12_aligned(scale, target)?;
                         *word = kind
                             .patch_aarch64(u32::from_le_bytes(*word), at, target)
-                            .ok_or("invalid AArch64 local-text instruction or address")?
+                            .ok_or("an AArch64 page reference out of reach")?
                             .to_le_bytes();
                     }
                 }
@@ -361,6 +368,9 @@ impl Placement {
                         let distance = i128::from(offset) + i128::from(addend) - i128::from(at);
                         let word =
                             u32::from_le_bytes(out.bytes[field..field + 4].try_into().unwrap());
+                        if at % 4 != 0 {
+                            return refuse("a misaligned AArch64 instruction");
+                        }
                         if word & 0x7c00_0000 != 0x1400_0000 {
                             return refuse(format_args!("a branch relocation on {word:#010x}"));
                         }
@@ -405,6 +415,14 @@ impl Placement {
                         }),
                     }
                 } else {
+                    if !x86 {
+                        let form = match kind {
+                            Use::Pointer => Form::Page,
+                            _ => Form::SlotLoad,
+                        };
+                        let word = &out.bytes[field..field + 4];
+                        form.check(u32::from_le_bytes(word.try_into().unwrap()), at)?;
+                    }
                     out.text_fixups.push(Fixup {
                         site: fixed,
                         kind: match (x86, kind) {
@@ -420,6 +438,70 @@ impl Placement {
         }
         Ok(())
     }
+}
+
+/// The AArch64 instruction a page or low-12 relocation rewrites.
+#[derive(Clone, Copy)]
+enum Form {
+    Page,
+    Add,
+    LoadStore,
+    SlotLoad,
+}
+
+impl Form {
+    fn of(kind: Kind) -> Self {
+        match kind {
+            Kind::PageData => Self::Page,
+            Kind::Low12AddData => Self::Add,
+            _ => Self::LoadStore,
+        }
+    }
+
+    /// Refuse a site that is not one whole instruction of this form before any
+    /// bit changes. Returns the log2 scale of the low-12 field.
+    fn check(self, word: u32, at: u64) -> Result<u32, String> {
+        if at % 4 != 0 {
+            return refuse("a misaligned AArch64 instruction");
+        }
+        let (scale, name) = match self {
+            Self::Page => ((word & 0x9f00_0000 == 0x9000_0000).then_some(0), "an ADRP"),
+            Self::Add => ((word & 0x7fc0_0000 == 0x1100_0000).then_some(0), "an ADD"),
+            Self::LoadStore => (load_store_scale(word), "a load or store"),
+            Self::SlotLoad => (
+                (word & 0xffc0_0000 == 0xf940_0000).then_some(3),
+                "a slot load",
+            ),
+        };
+        scale.ok_or_else(|| format!("{name} relocation on {word:#010x}"))
+    }
+}
+
+/// The access-size scale of an unsigned-offset LDR, STR or PRFM, or `None` for
+/// any other or unallocated encoding.
+fn load_store_scale(word: u32) -> Option<u32> {
+    if word & 0x3b00_0000 != 0x3900_0000 {
+        return None;
+    }
+    let (size, vector, opc) = (word >> 30, word >> 26 & 1 == 1, word >> 22 & 3);
+    match (vector, size, opc) {
+        // A 128-bit vector access has size 0 and the high operation bit set.
+        (true, 0, 2 | 3) => Some(4),
+        (true, _, 2 | 3) | (false, 2 | 3, 3) => None,
+        _ => Some(size),
+    }
+}
+
+/// Refuse a low-12 endpoint the scaled field would silently truncate.
+fn low12_aligned(scale: u32, to: u64) -> Result<(), String> {
+    if to & ((1 << scale) - 1) != 0 {
+        return refuse(format_args!(
+            "a low-12 offset {:#x} misaligned for a {}-byte access",
+            to & 0xfff,
+            1u32 << scale
+        ));
+    }
+    Ok(())
 }
 
 /// Decode the original executable section. ELF function symbols can omit private
