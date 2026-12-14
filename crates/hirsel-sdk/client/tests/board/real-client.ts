@@ -104,7 +104,7 @@ function buildSubscriptionCodec(kind: Query['kind']): BoardCodec {
     value: kind === 'page' ? decodeJson
       : bytes => { if (bytes.length !== 1 || bytes[0]! > 1) throw new TypeError('BadValue'); return bytes[0]!; },
     slot: position => { const name = names[position]; if (name === undefined) throw new TypeError('BadSlot'); return name; },
-    row: row => { if (row.value.tag !== 'Some') throw new TypeError('NoRow'); return Object.freeze(decodeJson(row.value.value)); },
+    row: row => row.value.tag === 'Some' ? Object.freeze(decodeJson(row.value.value)) : undefined,
     key: (slot, key) => encodeKey(String(slot), key),
     keyPrefixBytes: TABLE_KEY,
   } as BoardCodec;
@@ -546,6 +546,8 @@ interface Durable {
   readonly intents: Map<bigint, {readonly entry: string; readonly args: unknown}>;
   /** Intents the client ended `LocallyUnknown`: their effect may or may not have happened. */
   readonly uncertain: Map<bigint, OutboxEntry>;
+  /** Every key the client stored an image snapshot under. */
+  readonly images: Set<string>;
   next: number;
   phase: string;
   connected: boolean;
@@ -566,6 +568,7 @@ export class RealInstallation implements Installation {
   private last: Stamps = {publisher: 0, decoder: 0};
   private pendingPublisher = 0;
   private get feeds() { return this.client.feeds; }
+  private store!: Storage;
   private readonly stops: (() => void)[] = [];
   caller: string;
   private readonly net: Net;
@@ -573,7 +576,7 @@ export class RealInstallation implements Installation {
 
   static async install(net: Net, name: string, caller: string): Promise<RealInstallation> {
     const durable: Durable = {id: `${name}-${++installs}`, name, prefix: name.toLowerCase(), next: 0,
-      labels: new Map(), intents: new Map(), uncertain: new Map(), phase: 'start', connected: false,
+      labels: new Map(), intents: new Map(), uncertain: new Map(), images: new Set(), phase: 'start', connected: false,
       logs: {frames: [], connects: [], outbox_appends: [], sends: []}};
     const install = new RealInstallation(net, durable, caller, true);
     await install.open(false);
@@ -616,8 +619,9 @@ export class RealInstallation implements Installation {
     const b = this.binding, net = this.net;
     const name = (want: Want) => b.names[b.wants.findIndex(w => w.identity.length === want.identity.length
       && w.identity.every((byte, i) => byte === want.identity[i]))] ?? '?';
+    this.store = net.storage(this.durable.id, reopen);
     this.client = await Client.open({
-      url: net.url, storage: net.storage(this.durable.id, reopen), crashDurable: net.crashDurable, wants: b.wants,
+      url: net.url, storage: this.noting(this.store), crashDurable: net.crashDurable, wants: b.wants,
       kinds: b.kinds, stubs: b.stubs, identity: b.identity, clock,
       frame: this.trace?.codec,
       returnedError: (want, bytes) => b.refusal(name(want), bytes) !== undefined,
@@ -633,6 +637,19 @@ export class RealInstallation implements Installation {
     this.stops.push(this.client.observeIntents(() => this.changed()));
     this.stops.push(this.client.observeState(() => this.changed()));
     await this.settle();
+  }
+
+  // The same storage, noting each snapshot key the client writes so `footprint` can read the cache back.
+  private noting(storage: Storage): Storage {
+    const images = this.durable.images;
+    return new Proxy(storage, {get: (t, key) => {
+      const value = Reflect.get(t, key, t);
+      if (key === 'putImage') return (image: string, snapshot: Uint8Array, bytesMax: number) => {
+        images.add(image);
+        return t.putImage(image, snapshot, bytesMax);
+      };
+      return typeof value === 'function' ? value.bind(t) : value;
+    }});
   }
 
   private socket(protocols: string[]): Socket {
@@ -773,6 +790,17 @@ export class RealInstallation implements Installation {
       for (const slot of state.image?.slots.values() ?? []) for (const v of slot.entries.values()) { rows++; bytes += v.raw.length; }
     }
     return {views, rows, bytes};
+  }
+
+  /** What the client keeps beyond its subscriptions: stored image snapshots, and a Piece record still being assembled. */
+  async footprint(): Promise<{readonly snapshots: number; readonly snapshotBytes: number; readonly assemblyBytes: number}> {
+    let snapshots = 0, snapshotBytes = 0;
+    for (const key of this.durable.images) {
+      const stored = await this.store.image(key);
+      if (stored) { snapshots++; snapshotBytes += stored.length; }
+    }
+    const inbox = (this.client as unknown as {inbox: {assembling?: {record: Uint8Array}}}).inbox;
+    return {snapshots, snapshotBytes, assemblyBytes: inbox.assembling?.record.byteLength ?? 0};
   }
 
   deferImage() {

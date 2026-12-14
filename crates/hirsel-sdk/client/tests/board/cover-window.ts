@@ -5,10 +5,10 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Access} from '../../client/image.js';
-import type {Coverage} from '../../client/local.js';
+import type {Bound, Coverage} from '../../client/local.js';
 import {local, type View, type Viewable} from '../../client/local.js';
 import {pageIds, type Card, type Paged, type PageQuery} from './board.ts';
-import {RealInstallation} from './real-client.ts';
+import {Loopback, RealInstallation} from './real-client.ts';
 import type {BoardTransport, Installation, Seed} from './transport.ts';
 
 type Open = (s: Seed) => BoardTransport;
@@ -19,7 +19,7 @@ export type Display =
   | {readonly tag: 'Page'; readonly attempt: number; readonly ids: readonly bigint[]; readonly last: bigint | null;
       readonly more: boolean};
 /** Deliberately wrong pagers, each of which a law below must catch. */
-export type Mutant = 'stale' | 'leak';
+export type Mutant = 'stale' | 'leak' | 'saved';
 
 interface Attempt {
   readonly n: number;
@@ -102,6 +102,8 @@ export class Pager {
     const answer = a.view.read(pageIds, undefined);
     if (answer.tag === 'Unavailable') return {tag: 'Unavailable', reason: answer.reason};
     if (answer.tag !== 'Ready') return {tag: 'Pending'};
+    // A saved image is no validated Complete: a revisited page waits for the live answer.
+    if (answer.observation.basis.freshness !== 'live' && this.mutant !== 'saved') return {tag: 'Pending'};
     const value = (a.handle as unknown as {value(): Access<Paged>}).value();
     if (value.tag !== 'Ready') return {tag: 'Pending'};
     if (value.value.tag !== 'Shown') return {tag: 'Unavailable', reason: value.value.tag};
@@ -127,13 +129,21 @@ const page = (ids: readonly bigint[], last: bigint | null, more: boolean) => ({t
 const shape = (d: Display) => d.tag === 'Page' ? page(d.ids, d.last, d.more) : d;
 const asc = (count: bigint, anchor?: bigint): Request => ({anchor, direction: 'Ascending', count});
 const desc = (count: bigint, anchor?: bigint): Request => ({anchor, direction: 'Descending', count});
-const decode = (key: Uint8Array) => {
-  const view = new DataView(key.buffer, key.byteOffset, key.byteLength);
-  return [Number(view.getBigUint64(0)), view.getBigUint64(8)];
-};
-const spans = (c: Coverage | undefined) => c?.tag !== 'Covered' ? 'opaque'
-  : c.spans.map(({lo, hi}) => [lo, hi].map(b => b.tag === 'Unbounded' ? null : [b.tag, ...decode(b.key)]));
 const LAST = (1n << 64n) - 1n;
+// A bound over 16-byte card keys, restated as the half-open [Included lo, Excluded hi) it admits. A key of
+// those 16 bytes then 0x00 lies just past them, so it admits exactly what their successor key does.
+export function bound(b: Bound<Uint8Array>, upper: boolean): readonly [string, number, bigint] | null {
+  if (b.tag === 'Unbounded') return null;
+  const {key} = b;
+  if (key.length !== 16 && !(key.length === 17 && key[16] === 0)) throw new RangeError('CardKey');
+  const view = new DataView(key.buffer, key.byteOffset, 16);
+  const project = Number(view.getBigUint64(0)), id = view.getBigUint64(8);
+  const exact = key.length === 16 && b.tag === (upper ? 'Excluded' : 'Included');
+  const [p, k] = exact ? [project, id] : id === LAST ? [project + 1, 0n] : [project, id + 1n];
+  return [upper ? 'Excluded' : 'Included', p, k];
+}
+const spans = (c: Coverage | undefined) => c?.tag !== 'Covered' ? 'opaque'
+  : c.spans.map(({lo, hi}) => [bound(lo, false), bound(hi, true)]);
 
 interface Held { readonly views: number; readonly rows: number; readonly bytes: number; readonly staged: number;
   readonly subscriptions: number; readonly interests: number }
@@ -144,6 +154,11 @@ async function held(i: Installation): Promise<Held> {
 }
 const peak = (xs: readonly Held[]) => Object.fromEntries((['views', 'rows', 'bytes', 'staged', 'subscriptions'] as const)
   .map(k => [k, Math.max(...xs.map(x => x[k]))]));
+
+async function footprint(i: Installation) {
+  if (!(i instanceof RealInstallation)) throw new TypeError('RealInstallationRequired');
+  return {...await held(i), ...await i.footprint()};
+}
 
 async function step(pager: Pager, i: Installation) {
   await i.settle();
@@ -238,6 +253,97 @@ export function coverWindowLaws(open: Open) {
     assert.notDeepEqual(leak.release.after, ONE_PAGE(leak.pageBytes.last));
     assert.equal(leak.release.after.views, 3);
   });
+
+  test('[hirsel.16] revisit after revocation: a saved page never shows while the denial is held, under either funding',
+    async () => {
+      for (const overlap of [false, true]) assert.deepEqual(await revisit(open, overlap), REVISIT, `overlap ${overlap}`);
+      const saved = await revisit(open, false, 'saved');
+      assert.deepEqual(saved.held, page([40n, 50n, 60n], 60n, true));
+    });
+
+  test('[hirsel.16] cover bounds: a key followed by 0x00 admits what its successor admits, and nothing else passes', () => {
+    const key = (project: bigint, id: bigint, ...tail: number[]) => {
+      const out = new Uint8Array(16 + tail.length);
+      const view = new DataView(out.buffer);
+      view.setBigUint64(0, project); view.setBigUint64(8, id);
+      out.set(tail, 16);
+      return out;
+    };
+    const at = (tag: 'Included' | 'Excluded', k: Uint8Array): Bound<Uint8Array> => ({tag, key: k});
+    for (const hi of [at('Excluded', key(7n, 20n, 0)), at('Excluded', key(7n, 21n)), at('Included', key(7n, 20n))])
+      assert.deepEqual(bound(hi, true), ['Excluded', 7, 21n]);
+    for (const lo of [at('Included', key(7n, 20n, 0)), at('Included', key(7n, 21n)), at('Excluded', key(7n, 20n))])
+      assert.deepEqual(bound(lo, false), ['Included', 7, 21n]);
+    assert.deepEqual(bound(at('Excluded', key(7n, 20n)), true), ['Excluded', 7, 20n]);
+    assert.deepEqual(bound(at('Excluded', key(7n, LAST, 0)), true), ['Excluded', 8, 0n]);
+    assert.equal(bound({tag: 'Unbounded'}, true), null);
+    for (const bad of [key(7n, 20n, 1), key(7n, 20n, 0, 0), key(7n, 20n).subarray(0, 15)])
+      assert.throws(() => bound(at('Excluded', bad), true), /CardKey/);
+  });
+
+  test('[hirsel.16] board accounting: closed pages stay counted as snapshots, an interrupted Piece transfer as assembly',
+    async () => {
+      const net = new Loopback(SEED);
+      try {
+        const a = await net.install('A', 'A');
+        const pager = new Pager(a, false);
+        const shown: number[] = [];
+        for (const r of [asc(2n), asc(2n, 20n), desc(2n, 30n)]) {
+          pager.open(r);
+          assert.equal((await step(pager, a)).tag, 'Page');
+          shown.push((await held(a)).bytes);
+        }
+        pager.close();
+        await a.settle();
+        const closed = await footprint(a);
+        assert.deepEqual([closed.views, closed.rows, closed.bytes, closed.staged], [0, 0, 0, 0]);
+        // One snapshot per distinct page, each holding at least the row bytes that page arrived as.
+        assert.equal(closed.snapshots, 3);
+        assert.ok(closed.snapshotBytes > shown.reduce((x, y) => x + y, 0));
+
+        a.hold(true);
+        pager.open(asc(3n));
+        await a.settle();
+        const count = (a as RealInstallation).pieces(64);
+        (a as RealInstallation).send(count - 1);
+        await a.settle();
+        a.disconnect();
+        a.hold(false);
+        await a.settle();
+        const offline = await footprint(a);
+        assert.equal(offline.staged, 0);
+        // The open record is the whole Batch, which `count` Pieces of at most 64 bytes carry.
+        assert.ok(offline.assemblyBytes > (count - 1) * 64 && offline.assemblyBytes <= count * 64, `${offline.assemblyBytes}`);
+        a.connect();
+        await a.settle();
+        assert.deepEqual(shape(pager.refresh()), page([10n, 20n, 30n], 30n, true));
+        assert.equal((await footprint(a)).assemblyBytes, 0);
+        pager.close();
+      } finally { await net.close(); }
+    });
+}
+
+const TWELVE: Seed = {project: P, cards: Array.from({length: 12}, (_, i) => card(10n * BigInt(i + 1))), roster: {A: RW, B: RW}};
+const REVISIT = {revoked: {tag: 'Unavailable', reason: 'Revoked'}, held: {tag: 'Pending'},
+  released: {tag: 'Unavailable', reason: 'Revoked'}};
+
+// Visit two pages, lose read access, then revisit the first page while the Place's denial is held back.
+async function revisit(open: Open, overlap: boolean, mutant?: Mutant) {
+  const net = open(TWELVE);
+  const [a, b] = [await net.install('A', 'A'), await net.install('B', 'B')];
+  const pager = new Pager(a, overlap, mutant);
+  const visit = async (r: Request) => { pager.open(r); return shape(await step(pager, a)); };
+  assert.deepEqual(await visit(asc(3n, 30n)), page([40n, 50n, 60n], 60n, true));
+  assert.deepEqual(await visit(desc(3n, 100n)), page([70n, 80n, 90n], 70n, true));
+  void b.api.setMember({member: 'A', grant: {read: false, write: false}}).catch(() => {});
+  await b.settle();
+  const revoked = shape(await step(pager, a));
+  a.hold(true);
+  const held = await visit(asc(3n, 30n));
+  a.hold(false);
+  const released = shape(await step(pager, a));
+  pager.close();
+  return {revoked, held, released};
 }
 
 const ONE_PAGE = (bytes: number) => ({views: 1, rows: 2, bytes, staged: 0, subscriptions: 1, interests: 1});
@@ -317,7 +423,8 @@ async function memory(open: Open, mutant?: Mutant) {
     }
     const after = await held(a);
     pager.close();
-    return {peak: peak(samples), after, bytes};
+    await a.settle();
+    return {peak: peak(samples), after, bytes, closed: await footprint(a)};
   };
   const release = await run(false), overlap = await run(true);
   const [first, second, last] = overlap.bytes as [number, number, number];

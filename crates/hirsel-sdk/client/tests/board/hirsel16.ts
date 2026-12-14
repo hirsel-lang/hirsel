@@ -80,10 +80,10 @@ function generatedBinding(g: Generated, codec: Codecs): Binding & {query(kind: k
     const {index, names} = SLOTS[kind];
     const qc = g.queryCodec(codec[`Value${index}`]!, names, names.map((_, s) => codec[`Key${index}_${s}`]!),
       names.map((_, s) => codec[`RowValue${index}_${s}`]!));
+    // A deletion carries no row: decoding checks its slot and key, and it yields nothing.
     return {...qc, row(row) {
       const decoded = qc.row(row) as unknown as {value: {tag: string; value?: unknown}};
-      if (decoded.value.tag !== 'Some') throw new TypeError('NoRow');
-      return Object.freeze(decoded.value.value);
+      return decoded.value.tag === 'Some' ? Object.freeze(decoded.value.value) : undefined;
     }} as BoardCodec;
   };
   const keys = query('all') as unknown as {key(name: string, key: unknown): Uint8Array};
