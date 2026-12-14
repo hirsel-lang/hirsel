@@ -829,3 +829,1169 @@ fn one_allowance_copy_cannot_mint_fresh_budget(
     result.unwrap(std.dir.remove_all(parent, name_b))
     Ok(())
 }
+
+// Two-credit durable operation-ID follow-up law: proof-independent op_id binding,
+// live permission checks across reply loss/restart/withdrawal, settle, RequestMismatch,
+// changed-input/action/policy/allowance Conflict, and 1 effect / 1 charge / 1 remaining / 0 refunds.
+
+type RecoveryAllowanceRow: codec + send {
+    store_hi: u64,
+    store_lo: u64,
+    remaining: u64,
+    charged: u64,
+    refunded: u64,
+}
+
+type PermissionRow: codec + send {
+    principal: Bytes,
+    allowance_id: u64,
+    can_initiate: bool,
+    can_read_receipt: bool,
+    revoked: bool,
+    policy_revision: u64,
+}
+
+type OperationRow: codec + send {
+    principal: Bytes,
+    allowance_id: u64,
+    action: u64,
+    input: Bytes,
+    policy_revision: u64,
+    run_id: triggers.Id,
+    receipt: Option[Bytes],
+}
+
+type PermissionRefusal: codec + key + send =
+    UnknownProof
+    | Revoked
+    | WrongPrincipal
+    | InitiateNotPermitted
+    | ReadNotPermitted
+    | WrongAllowance
+    | PolicyMismatch
+
+type CommitRequest: codec + send {
+    op_id: u64,
+    proof_id: u64,
+    allowance_id: u64,
+    action: u64,
+    input: Bytes,
+    policy_revision: u64,
+    expected_hi: u64,
+    expected_lo: u64,
+}
+
+type CommitOutcome: codec + key + send =
+    Committed(u64, triggers.Id)
+    | AlreadyCommitted(u64, triggers.Id)
+    | Conflict
+    | Denied(PermissionRefusal)
+    | Exhausted
+    | StoreMismatch
+
+type ReadReceiptRequest: codec + send {
+    op_id: u64,
+    proof_id: u64,
+    allowance_id: u64,
+    action: u64,
+    input: Bytes,
+    policy_revision: u64,
+}
+
+type ReadReceiptOutcome: codec + key + send =
+    Receipt(Bytes)
+    | NotReady
+    | NotFound
+    | Conflict
+    | Refused(PermissionRefusal)
+
+type AccountingSnapshot: codec + send {
+    remaining: u64,
+    charged: u64,
+    refunded: u64,
+}
+
+type RecoveryDispatchArg: codec + send {
+    op_id: u64,
+    allowance_id: u64,
+    action: u64,
+    input: Bytes,
+    policy_revision: u64,
+}
+
+type PersistReceiptArg: codec + send {
+    op_id: u64,
+    receipt: Bytes,
+}
+
+type RecoveryExternalEffect: send {
+    op_id: u64,
+    allowance_id: u64,
+    action: u64,
+    input: Bytes,
+    policy_revision: u64,
+    reply: Sender[Bytes],
+}
+
+type RevokedProof: shareable + send {
+    id: u64,
+}
+
+type RecoveryControl: send {
+    effects: Sender[RecoveryExternalEffect],
+    completed: Sender[u64],
+    revoked_proof: Latest[RevokedProof],
+}
+
+type RecoveryHandles: shareable + send {
+    allowance: store.Table[u64, RecoveryAllowanceRow],
+    permissions: store.Table[u64, PermissionRow],
+    operations: store.Table[u64, OperationRow],
+    triggers: triggers.Tables,
+    steps: steps.Tables,
+}
+
+type RecoveryGrants: send =
+    RecoveryAttempt(runner.TriggerContext, RecoveryControl)
+    | RecoveryBind(Latest[RevokedProof])
+
+fn recovery_schema(mut d: store.Declare) -> Result[RecoveryHandles, store.Error] {
+    let allowance: store.TableDecl[
+        u64,
+        RecoveryAllowanceRow,
+    ] = store.declare_table_with(mut d, "recovery.allowance", std.codec.key_u64(), std.codec.of())?
+    let permissions: store.TableDecl[
+        u64,
+        PermissionRow,
+    ] = store.declare_table_with(
+        mut d,
+        "recovery.permissions",
+        std.codec.key_u64(),
+        std.codec.of(),
+    )?
+    let operations: store.TableDecl[
+        u64,
+        OperationRow,
+    ] = store.declare_table_with(mut d, "recovery.operations", std.codec.key_u64(), std.codec.of())?
+    let pending = triggers.declare_tables(mut d)?
+    let step_handles = steps.declare_tables(mut d, clone(pending))?
+    Ok(RecoveryHandles(
+        allowance: store.finish(mut d, take allowance)?,
+        permissions: store.finish(mut d, take permissions)?,
+        operations: store.finish(mut d, take operations)?,
+        triggers: take pending,
+        steps: take step_handles,
+    ))
+}
+
+fn recovery_trigger_tables(h: RecoveryHandles) -> triggers.Tables {
+    clone(h.triggers)
+}
+
+fn recovery_step_tables(h: RecoveryHandles) -> steps.Tables {
+    clone(h.steps)
+}
+
+fn copy_recovery_control(c: RecoveryControl) -> RecoveryControl {
+    RecoveryControl(
+        effects: channel.sender(c.effects),
+        completed: channel.sender(c.completed),
+        revoked_proof: latest.handle(c.revoked_proof),
+    )
+}
+
+fn make_recovery_attempt_grants(
+    seed: RecoveryControl,
+    _h: RecoveryHandles,
+    ctx: runner.TriggerContext,
+) -> Result[RecoveryGrants, Capacity] {
+    Ok(RecoveryAttempt(runner.share_trigger_context(ctx), copy_recovery_control(seed)))
+}
+
+fn make_recovery_bind_grants(
+    seed: RecoveryControl,
+    _h: RecoveryHandles,
+    _in: (),
+) -> Result[RecoveryGrants, Capacity] {
+    Ok(RecoveryBind(latest.handle(seed.revoked_proof)))
+}
+
+fn recovery_principal_subject(principal_id: u8) -> Bytes {
+    if principal_id == 1u8 {
+        clone(b"pri1")
+    } else {
+        clone(b"pri2")
+    }
+}
+
+fn recovery_credential(principal_id: u8, proof_id: u8) -> Bytes {
+    let mut tok: Bytes = list.with_capacity(2u64)
+    list.push(mut tok, principal_id)
+    list.push(mut tok, proof_id)
+    tok
+}
+
+fn recovery_bind_caller(
+    grant: RecoveryGrants,
+    offered: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    let RecoveryBind(revoked_proof) = grant else {
+        return Error(Rejected)
+    }
+    let raw = fixture.presented(offered)
+    if list.len(raw) != 2u64 {
+        return Error(Rejected)
+    }
+    let principal_id = raw[0u64]
+    let proof_id: u64 = int.widen(raw[1u64])
+    if latest.read(revoked_proof).id == proof_id {
+        return Error(Rejected)
+    }
+    Ok(Named(runner.BoundCaller(
+        caller: store.Caller(issuer: 2u8, subject: recovery_principal_subject(principal_id)),
+        expires_at_ms: None,
+    )))
+}
+
+fn check_permission_live(
+    tx: store.Tx,
+    h: RecoveryHandles,
+    caller_subject: Bytes,
+    proof_id: u64,
+    allowance_id: u64,
+    policy_revision: u64,
+    need_initiate: bool,
+    need_read: bool,
+) -> Result[Result[(), PermissionRefusal], u32] {
+    let Some(perm) = store.fetch(tx, h.permissions, proof_id) ?=> |_| 10u32 else {
+        return Ok(Error(UnknownProof))
+    }
+    if perm.principal != caller_subject {
+        return Ok(Error(WrongPrincipal))
+    }
+    if perm.revoked {
+        return Ok(Error(Revoked))
+    }
+    if perm.allowance_id != allowance_id {
+        return Ok(Error(WrongAllowance))
+    }
+    if perm.policy_revision != policy_revision {
+        return Ok(Error(PolicyMismatch))
+    }
+    if need_initiate && !perm.can_initiate {
+        return Ok(Error(InitiateNotPermitted))
+    }
+    if need_read && !perm.can_read_receipt {
+        return Ok(Error(ReadNotPermitted))
+    }
+    if !need_initiate && !need_read && !perm.can_initiate && !perm.can_read_receipt {
+        return Ok(Error(InitiateNotPermitted))
+    }
+    Ok(Ok(()))
+}
+
+fn recovery_external_dispatch(
+    control: RecoveryControl,
+    take arg: RecoveryDispatchArg,
+) -> Result[Bytes, ExternalError] waits {
+    let (reply, inbox): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
+    result
+        .unwrap(channel.send(
+        control.effects,
+        RecoveryExternalEffect(
+            op_id: arg.op_id,
+            allowance_id: arg.allowance_id,
+            action: arg.action,
+            input: clone(arg.input),
+            policy_revision: arg.policy_revision,
+            reply: take reply,
+        ),
+    ))
+    Ok(channel.receive(inbox) ?=> |_| Unavailable())
+}
+
+fn persist_receipt(
+    mut tx: store.Tx,
+    ops: store.Table[u64, OperationRow],
+    arg: PersistReceiptArg,
+) -> Result[(), u32] {
+    let Some(row0) = store.fetch(tx, ops, arg.op_id) ?=> |_| 2u32 else {
+        return Error(1u32)
+    }
+    let mut row = row0
+    row.receipt = Some(clone(arg.receipt))
+    store.put(mut tx, ops, arg.op_id, take row) ?=> |_| 3u32
+    Ok(())
+}
+
+fn recovery_dispatch_body(
+    mut ctx: steps.Ctx[RecoveryControl],
+    take arg: RecoveryDispatchArg,
+) -> Result[u64, steps.StepError[ExternalError]] waits {
+    let op_id = arg.op_id
+    let receipt = steps.step(mut ctx, take arg, recovery_external_dispatch)?
+    let saved: Result[
+        (),
+        steps.StepError[u32],
+    ] = steps.transaction(mut ctx, PersistReceiptArg(op_id, receipt: take receipt), persist_receipt)
+    match saved {
+        Ok(()) => Ok(op_id),
+        Error(_) => Error(Callback(Unavailable())),
+    }
+}
+
+fn recovery_dispatch_once(
+    g: RecoveryGrants,
+    _caller: runner.Caller,
+    take arg: RecoveryDispatchArg,
+) -> Result[u64, Capacity] waits {
+    let RecoveryAttempt(ctx, control) = g else {
+        fail("two-credit-recovery: recovery_dispatch_once received non-attempt grant")
+    }
+    let mut allowed: Map[u64, RecoveryControl] = map.new()
+    map.insert(mut allowed, 0u64, copy_recovery_control(control))
+    match steps.run(ctx, take allowed, take arg, recovery_dispatch_body) {
+        Ok(op_id) => {
+            let _ = channel.try_send(control.completed, op_id)
+            Ok(op_id)
+        },
+        Error(_) => Ok(0u64),
+    }
+}
+
+fn recovery_commit(
+    mut tx: store.Tx,
+    h: RecoveryHandles,
+    author: runner.Caller,
+    take req: CommitRequest,
+) -> Result[CommitOutcome, u32] {
+    let current_store = store.info(mut tx).id.store
+    if current_store.hi != req.expected_hi || current_store.lo != req.expected_lo {
+        return Ok(StoreMismatch)
+    }
+    let existing = store.fetch(tx, h.operations, req.op_id) ?=> |_| 1u32
+    if let Some(saved) = existing {
+        // Durable op_id is bound to (principal, allowance_id, action, input, policy_revision)
+        // independently of proof.
+        if saved.principal != author.subject {
+            return Ok(Denied(WrongPrincipal))
+        }
+        if saved.allowance_id != req.allowance_id
+            || saved.action != req.action
+            || saved.input != req.input
+            || saved.policy_revision != req.policy_revision {
+            return Ok(Conflict)
+        }
+        let perm_ok = check_permission_live(
+            tx,
+            h,
+            clone(author.subject),
+            req.proof_id,
+            req.allowance_id,
+            req.policy_revision,
+            false,
+            false,
+        )?
+        if let Error(reason) = perm_ok {
+            return Ok(Denied(reason))
+        }
+        return Ok(AlreadyCommitted(req.op_id, saved.run_id))
+    }
+    let perm_ok = check_permission_live(
+        tx,
+        h,
+        clone(author.subject),
+        req.proof_id,
+        req.allowance_id,
+        req.policy_revision,
+        true,
+        false,
+    )?
+    if let Error(reason) = perm_ok {
+        return Ok(Denied(reason))
+    }
+    let Some(current) = store.fetch(tx, h.allowance, req.allowance_id) ?=> |_| 2u32 else {
+        return Ok(StoreMismatch)
+    }
+    if current.store_hi != current_store.hi || current.store_lo != current_store.lo {
+        return Ok(StoreMismatch)
+    }
+    if current.remaining == 0u64 {
+        return Ok(Exhausted)
+    }
+    let target: triggers.Entry[
+        RecoveryDispatchArg,
+    ] = result.unwrap(triggers.granted(recovery_dispatch_once))
+    let mut entries = triggers.empty_entries()
+    triggers.allow(mut entries, target) ?=> |_| 3u32
+    let run_id = steps.schedule(
+        mut tx,
+        h.steps,
+        entries,
+        target,
+        RecoveryDispatchArg(
+            op_id: req.op_id,
+            allowance_id: req.allowance_id,
+            action: req.action,
+            input: clone(req.input),
+            policy_revision: req.policy_revision,
+        ),
+        2u64,
+        AfterCommit,
+    )
+        ?=> |_| 4u32
+    let mut next_row = current
+    next_row.remaining -= 1u64
+    next_row.charged += 1u64
+    store.put(mut tx, h.allowance, req.allowance_id, take next_row) ?=> |_| 5u32
+    let op_row = OperationRow(
+        principal: clone(author.subject),
+        allowance_id: req.allowance_id,
+        action: req.action,
+        input: clone(req.input),
+        policy_revision: req.policy_revision,
+        run_id,
+        receipt: None,
+    )
+    store.put(mut tx, h.operations, req.op_id, take op_row) ?=> |_| 6u32
+    // Non-disclosing reference only: grants no receipt access in the saved Runner reply.
+    Ok(Committed(req.op_id, run_id))
+}
+
+fn recovery_read_receipt(
+    mut tx: store.Tx,
+    h: RecoveryHandles,
+    author: runner.Caller,
+    take req: ReadReceiptRequest,
+) -> Result[ReadReceiptOutcome, u32] {
+    let Some(saved) = store.fetch(tx, h.operations, req.op_id) ?=> |_| 1u32 else {
+        return Ok(NotFound)
+    }
+    if saved.principal != author.subject {
+        return Ok(Refused(WrongPrincipal))
+    }
+    if saved.allowance_id != req.allowance_id
+        || saved.action != req.action
+        || saved.input != req.input
+        || saved.policy_revision != req.policy_revision {
+        return Ok(Conflict)
+    }
+    let perm_ok = check_permission_live(
+        tx,
+        h,
+        clone(author.subject),
+        req.proof_id,
+        req.allowance_id,
+        req.policy_revision,
+        false,
+        true,
+    )?
+    if let Error(reason) = perm_ok {
+        return Ok(Refused(reason))
+    }
+    match saved.receipt {
+        Some(raw_bytes) => Ok(Receipt(clone(raw_bytes))),
+        None => Ok(NotReady),
+    }
+}
+
+fn recovery_probe_accounting(
+    mut tx: store.Tx,
+    h: RecoveryHandles,
+    _author: runner.Caller,
+    take allowance_id: u64,
+) -> Result[AccountingSnapshot, u32] {
+    let Some(row) = store.fetch(tx, h.allowance, allowance_id) ?=> |_| 2u32 else {
+        return Error(1u32)
+    }
+    Ok(AccountingSnapshot(remaining: row.remaining, charged: row.charged, refunded: row.refunded))
+}
+
+fn recovery_ops_table(h: RecoveryHandles) -> store.Table[u64, OperationRow] {
+    clone(h.operations)
+}
+
+fn recovery_place(
+    mut r: runner.Registry[RecoveryGrants, RecoveryHandles],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(mut r, recovery_trigger_tables)
+    steps.register(mut r, recovery_step_tables, 131072u64, runner.DEFAULT_STEPS)?
+    steps.register_transaction(
+        mut r,
+        persist_receipt,
+        recovery_step_tables,
+        recovery_ops_table,
+        65536u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.granted(mut r, recovery_dispatch_once, 131072u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, recovery_commit, 262144u64, runner.DEFAULT_STEPS * 4u64)?
+    runner.transact_recovered(mut r, recovery_read_receipt, 131072u64, runner.DEFAULT_STEPS * 2u64)?
+    runner.transact_recovered(mut r, recovery_probe_accounting, 65536u64, runner.DEFAULT_STEPS)
+}
+
+fn mk_perm(take principal: Bytes, can_initiate: bool, can_read_receipt: bool) -> PermissionRow {
+    PermissionRow(
+        principal: take principal,
+        allowance_id: 1u64,
+        can_initiate,
+        can_read_receipt,
+        revoked: false,
+        policy_revision: 1u64,
+    )
+}
+
+fn seed_two_credit_recovery(dir: Dir, c: Clock, r: Random, tasks: Tasks) -> store.StoreId waits {
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, allowance_store_options()))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, recovery_schema))
+    let actual_store = store.identity(db)
+    let wrote = store.run(
+        mut db,
+        None,
+        (store.copy_env(h), actual_store.hi, actual_store.lo),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let row = RecoveryAllowanceRow(
+                store_hi: env.1,
+                store_lo: env.2,
+                remaining: 2u64,
+                charged: 0u64,
+                refunded: 0u64,
+            )
+            store.put(mut tx, env.0.allowance, 1u64, take row)?
+            let subj_a = recovery_principal_subject(1u8)
+            let subj_b = recovery_principal_subject(2u8)
+            // 10: A (init+read), 20: B (read-only recovery), 30: A (init-only), 40: Principal B.
+            store.put(mut tx, env.0.permissions, 10u64, mk_perm(clone(subj_a), true, true))?
+            store.put(mut tx, env.0.permissions, 20u64, mk_perm(clone(subj_a), false, true))?
+            store.put(mut tx, env.0.permissions, 30u64, mk_perm(clone(subj_a), true, false))?
+            store.put(mut tx, env.0.permissions, 40u64, mk_perm(take subj_b, true, true))
+        },
+    )
+    commit_durable(mut db, take wrote)
+    result.unwrap(store.close(take db))
+    actual_store
+}
+
+fn withdraw_permission_on_disk(dir: Dir, c: Clock, r: Random, tasks: Tasks, proof_id: u64) waits {
+    let mut opts = allowance_store_options()
+    opts.settings.create = Some(false)
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, opts))
+    let h = result.unwrap(store.bind_declaration(mut db, Open, recovery_schema))
+    let wrote = store.run(
+        mut db,
+        None,
+        (store.copy_env(h), proof_id),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let Some(row0) = store.fetch(tx, env.0.permissions, env.1)? else {
+                fail("two-credit-recovery: missing permission to withdraw")
+            }
+            let mut row = row0
+            row.revoked = true
+            store.put(mut tx, env.0.permissions, env.1, take row)
+        },
+    )
+    commit_durable(mut db, take wrote)
+    result.unwrap(store.close(take db))
+}
+
+type RecoveryPlaceJob: send {
+    config: runner.PlaceConfig[RecoveryGrants, RecoveryHandles, RecoveryControl, ()],
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]],
+}
+
+fn run_recovery_place(take job: RecoveryPlaceJob) -> Result[runner.Ended, runner.StartError] waits {
+    let RecoveryPlaceJob(
+        config: take config,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take job
+    runner.operate(take config, take stop, status, Some(take watch))
+}
+
+fn start_recovery_place(
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    take control: RecoveryControl,
+    trace_sink: Telemetry,
+) -> RunningPlace waits {
+    let target: triggers.Entry[
+        RecoveryDispatchArg,
+    ] = result.unwrap(triggers.granted(recovery_dispatch_once))
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, target))
+    let trigger_config = runner.TriggerConfig(
+        entries: take entries,
+        author: store.Caller(issuer: 0u8, subject: list.new()),
+    )
+    let bind_control = copy_recovery_control(control)
+    let all_grants: runner.Grants[
+        RecoveryGrants,
+        RecoveryHandles,
+        RecoveryControl,
+    ] = runner.Grants(
+        attempt: Some(runner.Mint(
+            seed: take control,
+            mint: make_recovery_attempt_grants,
+            mint_bytes: 65536u64,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+        call: None,
+        claim: None,
+        bind: Some(runner.Mint(
+            seed: take bind_control,
+            mint: make_recovery_bind_grants,
+            mint_bytes: 65536u64,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let mut wire = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    wire.n_pool = 4194304u64
+    let options = allowance_store_options()
+    let settings: runner.PlaceConfig[
+        RecoveryGrants,
+        RecoveryHandles,
+        RecoveryControl,
+        (),
+    ] = runner.PlaceConfig(
+        startup: None,
+        backing: runner.disk_backing(dir),
+        sizes: clone(options.settings),
+        selection: Reopen,
+        place: code.describe(recovery_place),
+        n_place: 1048576u64,
+        schema: code.describe(recovery_schema),
+        session: wire,
+        max_sessions: 4u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net: n,
+        tasks: tasks,
+        clock: c,
+        random: r,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: Some(runner.wire(recovery_bind_caller, 65536u64, runner.DEFAULT_STEPS)),
+        grants: Some(take all_grants),
+        triggers: Some(take trigger_config),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        watch,
+        watching,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
+    let status = result.unwrap(runner.status_root())
+    let allowance = result.unwrap(runner.operate_task_bytes(settings))
+    let job = RecoveryPlaceJob(
+        config: take settings,
+        stop: take stopping,
+        status: latest.handle(status),
+        watch: take watch,
+    )
+    let handle = task.spawn(tasks, bytes allowance, take job, run_recovery_place)
+    let phases = result.unwrap(channel.receive(watching))
+    while let Ok(phase) = channel.receive(phases) {
+        if let Ready = phase {
+            let address = option.unwrap(latest.read(status).addr)
+            return RunningPlace(handle: take handle, stop: take stop, address)
+        }
+    }
+    fail("two-credit-recovery: place did not reach Ready")
+}
+
+fn try_open_recovery_client(
+    tasks: Tasks,
+    address: Addr,
+    clock: Clock,
+    random: Random,
+    net: Net,
+    take supplied: Bytes,
+) -> Result[client.Client, client.CallError] waits {
+    let wanted = result.unwrap(client.entry_keys(recovery_place))
+    let source: runner.credential.Credential = runner.credential.fixed(fixture.token(supplied))
+    client.open(
+        tasks,
+        client.worker_cost(SocketWithProvider),
+        Tcp(net, address, b"127.0.0.1", "/hirsel"),
+        4u32,
+        clock,
+        random,
+        wanted,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        take source,
+        None,
+        5000u64,
+    )
+}
+
+fn open_recovery_client(
+    tasks: Tasks,
+    address: Addr,
+    clock: Clock,
+    random: Random,
+    net: Net,
+    take supplied: Bytes,
+) -> client.Client waits {
+    result.unwrap(try_open_recovery_client(tasks, address, clock, random, net, take supplied))
+}
+
+fn mk_commit(
+    op_id: u64,
+    proof_id: u64,
+    allowance_id: u64,
+    action: u64,
+    take input: Bytes,
+    policy_revision: u64,
+    id: store.StoreId,
+) -> CommitRequest {
+    CommitRequest(
+        op_id,
+        proof_id,
+        allowance_id,
+        action,
+        input: take input,
+        policy_revision,
+        expected_hi: id.hi,
+        expected_lo: id.lo,
+    )
+}
+
+fn call_accounting(
+    mut c: client.Client,
+    entry: client.Callee[u64, Result[AccountingSnapshot, u32]],
+    allowance_id: u64,
+) -> AccountingSnapshot waits {
+    let Ok(
+        client.Replied(answer: Returned(Ok(take snap)), ..),
+    ) = client.call(mut c, entry, allowance_id, 5000u32) else {
+        fail("two-credit-recovery: probe_accounting call failed unexpectedly")
+    }
+    take snap
+}
+
+fn cm(
+    mut c: client.Client,
+    e: client.Callee[CommitRequest, Result[CommitOutcome, u32]],
+    op: u64,
+    pr: u64,
+    act: u64,
+    take inp: Bytes,
+    rev: u64,
+    sid: store.StoreId,
+) -> CommitOutcome waits {
+    let req = mk_commit(op, pr, 1u64, act, take inp, rev, sid)
+    let Ok(
+        client.Replied(answer: Returned(Ok(take out)), ..),
+    ) = client.call(mut c, e, take req, 5000u32) else {
+        fail("two-credit-recovery: commit call failed")
+    }
+    take out
+}
+
+fn rd(
+    mut c: client.Client,
+    e: client.Callee[ReadReceiptRequest, Result[ReadReceiptOutcome, u32]],
+    op: u64,
+    pr: u64,
+    al: u64,
+    take inp: Bytes,
+) -> ReadReceiptOutcome waits {
+    let req = ReadReceiptRequest(
+        op_id: op,
+        proof_id: pr,
+        allowance_id: al,
+        action: 7u64,
+        input: take inp,
+        policy_revision: 1u64,
+    )
+    let Ok(
+        client.Replied(answer: Returned(Ok(take out)), ..),
+    ) = client.call(mut c, e, take req, 5000u32) else {
+        fail("two-credit-recovery: read_receipt call failed")
+    }
+    take out
+}
+
+fn wire_call_at_zero(
+    mut reader: std.wsock.Reader,
+    mut writer: std.wsock.Writer,
+    mut outgoing: std.wsock.Outbound,
+    clock: Clock,
+    stream: store.StreamId,
+    take arg: Bytes,
+) -> runner.Outcome waits {
+    let frame_codec: std.codec.Codec[runner.Frame] = std.codec.of()
+    let mut payload: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        frame_codec,
+        mut payload,
+        runner.single_call(stream, 0u64, 0u32, 5000u32, take arg),
+    ))
+    result.unwrap(wire_client.send(mut writer, mut outgoing, 2u8, payload, clock))
+    loop {
+        let packet = result
+            .unwrap(wire_client.receive(mut reader, mut writer, mut outgoing, clock, Never))
+        if let Batch(_, _, _, _, take done, _, _, _, _) = take packet {
+            if list.len(done) == 0u64 {
+                continue
+            }
+            assert(done[0u64].stream == stream && done[0u64].p == 0u64)
+            let mut items = take done
+            let item = option.unwrap(list.pop(mut items))
+            return clone(item.outcome)
+        }
+    }
+}
+
+fn verify_reused_stream_digest_mismatch(
+    net: Net,
+    address: Addr,
+    clock: Clock,
+    random: Random,
+    take commit_key: Bytes,
+    cred: Bytes,
+    take first_req: CommitRequest,
+    take mutated_req: CommitRequest,
+    expected_op_id: u64,
+    expected_run: triggers.Id,
+) waits {
+    let mut keys: List[Bytes] = list.with_capacity(1u64)
+    list.push(mut keys, take commit_key)
+    let socket = std.wsock.defaults(std.http_origin.native_origin())
+    let (
+        take input,
+        take output,
+        take encoder,
+        _,
+        stream,
+        window,
+        _,
+    ) = result
+        .unwrap(wire_client.open(
+        net,
+        address,
+        b"127.0.0.1",
+        clock,
+        random,
+        keys,
+        Some(fixture.token(cred)),
+        socket,
+        5000u64,
+    ))
+    let mut reader = take input
+    let mut writer = take output
+    let mut outgoing = take encoder
+    let req_codec: std.codec.Codec[CommitRequest] = std.codec.of()
+    let mut arg1: Bytes = list.new()
+    result.unwrap(std.codec.encode(req_codec, mut arg1, take first_req))
+    let mut arg2: Bytes = list.new()
+    result.unwrap(std.codec.encode(req_codec, mut arg2, take mutated_req))
+    let frame_codec: std.codec.Codec[runner.Frame] = std.codec.of()
+    let call_bytes = runner.CALL_ITEM_HEADER_BYTES + list.len(arg1) + list.len(arg2)
+    let mut credit = window
+    let need = wire_client.one_call(call_bytes)
+    let mut demand_raw: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        frame_codec,
+        mut demand_raw,
+        wire_client.report_window(mut credit, need, need),
+    ))
+    result.unwrap(wire_client.send(mut writer, mut outgoing, 2u8, demand_raw, clock))
+    while !wire_client.can_send(credit, call_bytes) {
+        let packet = result
+            .unwrap(wire_client.receive(mut reader, mut writer, mut outgoing, clock, Never))
+        if let Credit(epoch, value) = packet {
+            wire_client.grant(mut credit, epoch, value)
+        }
+    }
+    // 1. Fresh transport request at (stream, 0) carrying same op_id with replacement proof B.
+    let Returned(
+        value,
+    ) = wire_call_at_zero(mut reader, mut writer, mut outgoing, clock, stream, take arg1) else {
+        fail("two-credit-recovery: fresh transport request with proof B did not return")
+    }
+    let out_codec: std.codec.Codec[Result[CommitOutcome, u32]] = std.codec.of()
+    let Ok(
+        AlreadyCommitted(got_op, got_run),
+    ) = result.unwrap(std.codec.decode(out_codec, value)) else {
+        fail("two-credit-recovery: fresh request with proof B did not return AlreadyCommitted")
+    }
+    assert(got_op == expected_op_id && got_run == expected_run)
+    // 2. Reuse (stream, 0) with mutated bytes -> must refuse with RequestMismatch.
+    if let Refused(
+        RequestMismatch,
+    ) = wire_call_at_zero(mut reader, mut writer, mut outgoing, clock, stream, take arg2) {} else {
+        fail("two-credit-recovery: reused stream position did not return RequestMismatch")
+    }
+    result.unwrap(wire_client.send(mut writer, mut outgoing, 8u8, b"\x03\xe8", clock))
+    while let Ok(_) = wire_client.receive(mut reader, mut writer, mut outgoing, clock, Never) {}
+}
+
+@test
+fn one_allowance_two_credits_recovery_under_replacement_permission(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let store_id = seed_two_credit_recovery(dir, clock, random, tasks)
+
+    let (
+        effects_to,
+        effects_in,
+    ): (Sender[RecoveryExternalEffect], Receiver[RecoveryExternalEffect]) = channel.new(8u64)
+    let (completed_to, completed_in): (Sender[u64], Receiver[u64]) = channel.new(8u64)
+    let revoked_proof = latest.new(arc.new(RevokedProof(id: 0u64)))
+
+    let first_place = start_recovery_place(
+        dir,
+        clock,
+        random,
+        tasks,
+        net,
+        RecoveryControl(
+            effects: channel.sender(effects_to),
+            completed: channel.sender(completed_to),
+            revoked_proof: latest.handle(revoked_proof),
+        ),
+        trace_sink,
+    )
+
+    let commit_entry = client.transact_entry(recovery_commit)
+    let read_entry = client.transact_entry(recovery_read_receipt)
+    let acct_entry = client.transact_entry(recovery_probe_accounting)
+
+    let cred_a_proof_a = recovery_credential(1u8, 10u8)
+    let cred_a_proof_b = recovery_credential(1u8, 20u8)
+    let cred_a_init_only = recovery_credential(1u8, 30u8)
+    let cred_b_other = recovery_credential(2u8, 40u8)
+
+    let op_id = 101u64
+    let allowance_id = 1u64
+    let action = 7u64
+    let policy_rev = 1u64
+    let order_input = b"warehouse-A/route-8"
+    let original_receipt = b"receipt:op=101:allowance=1:action=7:warehouse-A/route-8:rev=1"
+
+    // Connect Principal A with permission A through a cuttable relay.
+    let relay_a = result.unwrap(fixture.relay(tasks, net, first_place.address, clock, random))
+    let mut client_a = open_recovery_client(
+        tasks,
+        fixture.relay_address(relay_a),
+        clock,
+        random,
+        net,
+        clone(cred_a_proof_a),
+    )
+    let (note_a, ready_a): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    assert(client.notify(mut client_a, note_a, 1u64))
+
+    // Start with two credits (remaining == 2, charged == 0, refunded == 0).
+    let start_acct = call_accounting(mut client_a, acct_entry, allowance_id)
+    assert(
+        start_acct.remaining == 2u64 && start_acct.charged == 0u64 && start_acct.refunded == 0u64,
+    )
+
+    // Cut the wire reply path and commit one operation under permission A.
+    fixture.relay_cut(relay_a)
+    let req_commit = mk_commit(
+        op_id,
+        10u64,
+        allowance_id,
+        action,
+        clone(order_input),
+        policy_rev,
+        store_id,
+    )
+    result.unwrap(client.start(mut client_a, 0u64, commit_entry, take req_commit, 5000u32, 1u64))
+
+    // Observe the single external effect and return the exact original receipt bytes.
+    let Some(first_effect) = receive_within(effects_in, clock, 5000u64) else {
+        fail("two-credit-recovery: external action did not fire")
+    }
+    assert(first_effect.op_id == op_id)
+    assert(first_effect.allowance_id == allowance_id)
+    assert(first_effect.action == action)
+    assert(first_effect.input == order_input)
+    assert(first_effect.policy_revision == policy_rev)
+    let mut effects_executed = 1u64
+    result.unwrap(channel.send(first_effect.reply, clone(original_receipt)))
+
+    // Wait for the receipt to be durably persisted in the Place's Store.
+    let Some(done_op) = receive_within(completed_in, clock, 5000u64) else {
+        fail("two-credit-recovery: receipt persistence did not complete")
+    }
+    assert(done_op == op_id)
+
+    // Client A must observe Unsettled on the lost wire reply.
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64)
+    let mut pending_a: Option[client.Pending] = None
+    while option.is_none(pending_a) {
+        while let Some(take done) = client.finished(mut client_a) {
+            match client.outcome_of(commit_entry, take done) {
+                Error(Unsettled(take handle)) => {
+                    pending_a = Some(take handle)
+                },
+                _ => fail("two-credit-recovery: expected Unsettled on lost wire reply"),
+            }
+        }
+        if option.is_none(pending_a) {
+            if let Error(_) = channel.receive_until(ready_a, At(clock, until)) {
+                fail("two-credit-recovery: cut client call did not land")
+            }
+        }
+    }
+    let handle_a = option.unwrap(take pending_a)
+    client.close(take client_a)
+    fixture.relay_end(take relay_a)
+
+    // Stop the Place, withdraw permission A durably, and reopen the Place from disk.
+    stop_allowance_place(take first_place)
+    withdraw_permission_on_disk(dir, clock, random, tasks, 10u64)
+    latest.publish(revoked_proof, arc.new(RevokedProof(id: 10u64)))
+
+    let reopened = start_recovery_place(
+        dir,
+        clock,
+        random,
+        tasks,
+        net,
+        RecoveryControl(
+            effects: channel.sender(effects_to),
+            completed: channel.sender(completed_to),
+            revoked_proof: latest.handle(revoked_proof),
+        ),
+        trace_sink,
+    )
+
+    // Zero additional effects after restart.
+    if let Ok(_) = channel.try_receive(effects_in) {
+        effects_executed += 1u64
+        fail("two-credit-recovery: unexpected second effect after restart")
+    }
+    assert(effects_executed == 1u64)
+
+    // Negative check 1: Withdrawn permission A is refused at watched WebSocket bind.
+    let revoked_open = try_open_recovery_client(
+        tasks,
+        reopened.address,
+        clock,
+        random,
+        net,
+        clone(cred_a_proof_a),
+    )
+    if let Ok(take c) = take revoked_open {
+        client.close(take c)
+        fail("two-credit-recovery: withdrawn permission A must be refused at watched bind")
+    }
+
+    // Open Principal A with independent replacement permission B (can_initiate: false, can_read_receipt: true).
+    let mut client_a_b = open_recovery_client(
+        tasks,
+        reopened.address,
+        clock,
+        random,
+        net,
+        clone(cred_a_proof_b),
+    )
+
+    // Settle the lost reply with identical arguments and Caller under the replacement session:
+    // returns ONLY the non-disclosing reference Committed(op_id, run_id), no receipt bytes, no re-charge.
+    let Ok(
+        client.Replied(answer: Returned(Ok(Committed(settled_op, settled_run))), ..),
+    ) = client.settle(mut client_a_b, commit_entry, take handle_a, 5000u32) else {
+        fail("two-credit-recovery: settle did not return original Committed reference")
+    }
+    assert(settled_op == op_id)
+
+    // Preserve digest mismatch refusal at a reused stream position, and prove proof-independent
+    // lookup on a fresh transport request carrying the same op_id with replacement proof B.
+    verify_reused_stream_digest_mismatch(
+        net,
+        reopened.address,
+        clock,
+        random,
+        client.entry_key(commit_entry),
+        clone(cred_a_proof_b),
+        mk_commit(op_id, 20u64, allowance_id, action, clone(order_input), policy_rev, store_id),
+        mk_commit(op_id, 30u64, allowance_id, action, clone(order_input), policy_rev, store_id),
+        op_id,
+        settled_run,
+    )
+
+    // Positive recovery check: Independent replacement permission B retrieves exact original receipt bytes.
+    let re = read_entry
+    let ce = commit_entry
+    let inp = order_input
+    let sid = store_id
+    let mut ab = take client_a_b
+    assert(rd(mut ab, re, op_id, 20u64, 1u64, clone(inp)) == Receipt(clone(original_receipt)))
+    // Negative check 2: Withdrawn permission A retrieves NO receipt bytes and cannot re-commit.
+    assert(rd(mut ab, re, op_id, 10u64, 1u64, clone(inp)) == Refused(Revoked))
+    assert(cm(mut ab, ce, op_id, 10u64, 7u64, clone(inp), 1u64, sid) == Denied(Revoked))
+    // Negative check 3: Recovery-only permission B cannot initiate a new spend on the remaining credit.
+    assert(
+        cm(mut ab, ce, 102u64, 20u64, 7u64, clone(inp), 1u64, sid) == Denied(InitiateNotPermitted),
+    )
+    // Negative check 4: Initiate-only caller (lacking read permission) retrieves NO receipt bytes.
+    let mut ai = open_recovery_client(
+        tasks,
+        reopened.address,
+        clock,
+        random,
+        net,
+        clone(cred_a_init_only),
+    )
+    assert(rd(mut ai, re, op_id, 30u64, 1u64, clone(inp)) == Refused(ReadNotPermitted))
+    // Negative check 5: Different caller (Principal B) naming op_id gets NO receipt bytes / cannot commit;
+    // cross-principal proof forgery (Principal A presenting Principal B's proof 40) is refused.
+    let mut cb = open_recovery_client(
+        tasks,
+        reopened.address,
+        clock,
+        random,
+        net,
+        clone(cred_b_other),
+    )
+    assert(rd(mut cb, re, op_id, 40u64, 1u64, clone(inp)) == Refused(WrongPrincipal))
+    assert(cm(mut cb, ce, op_id, 40u64, 7u64, clone(inp), 1u64, sid) == Denied(WrongPrincipal))
+    assert(rd(mut ab, re, op_id, 40u64, 1u64, clone(inp)) == Refused(WrongPrincipal))
+    // Negative check 6: Reusing op_id with changed input, action, policy_revision, or allowance_id -> Conflict.
+    assert(cm(mut ai, ce, op_id, 30u64, 7u64, b"warehouse-A/route-9", 1u64, sid) == Conflict)
+    assert(rd(mut ab, re, op_id, 20u64, 1u64, b"warehouse-A/route-9") == Conflict)
+    assert(cm(mut ai, ce, op_id, 30u64, 8u64, clone(inp), 1u64, sid) == Conflict)
+    assert(cm(mut ai, ce, op_id, 30u64, 7u64, clone(inp), 2u64, sid) == Conflict)
+    assert(rd(mut ab, re, op_id, 20u64, 2u64, clone(inp)) == Conflict)
+
+    // Final invariant verification across all recoveries and refusals:
+    // exactly 1 effect, exactly 1 charge, 1 credit remaining, and 0 refunds.
+    let end_acct = call_accounting(mut ab, acct_entry, allowance_id)
+    assert(end_acct.remaining == 1u64 && end_acct.charged == 1u64 && end_acct.refunded == 0u64)
+    if let Ok(_) = channel.try_receive(effects_in) {
+        effects_executed += 1u64
+        fail("two-credit-recovery: unexpected second external effect after recoveries")
+    }
+    assert(effects_executed == 1u64)
+
+    client.close(take ab)
+    client.close(take ai)
+    client.close(take cb)
+    stop_allowance_place(take reopened)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
