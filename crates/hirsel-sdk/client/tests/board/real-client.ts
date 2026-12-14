@@ -724,9 +724,9 @@ export class RealInstallation implements Installation {
   }
 
   async switchAccount(caller: string) {
-    // The client learns its Caller only from a Welcome: switching means a new connection as `caller`.
+    // The application binds the account itself; a connection reopens as `caller` and its Welcome confirms it.
     this.caller = caller;
-    if (this.online) { this.conn?.hangUp(); this.conn = undefined; this.client.reconnect(); }
+    await this.client.switchCaller(this.binding.caller(caller));
     await this.settle();
   }
 

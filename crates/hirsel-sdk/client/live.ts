@@ -46,21 +46,16 @@ export type {Done, Entry, Fault, Frame, Group, Part, Refusal, Room, RoomUpdate, 
 export type {Option, Codec} from './protocol/codec.js';
 export type {Outcome, SubscriptionEnd} from './outcome.js';
 import {callStarts, callDemand, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation,
-  recoverLanes, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall, type Binding, type Completion, type Lane, type QueuedCall, type Waiter} from './lanes.js';
+  recoverLanes, refused, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall, type Binding, type Completion, type Lane, type QueuedCall, type Waiter} from './lanes.js';
 import {Session} from './session.js';
 import {credentialUsable, httpVerdict, recordHttpRefusal, sendHttp, type HttpAttempt, type HttpReply} from './delivery.js';
 export type {HttpReply} from './delivery.js';
 const futureSlackMs = 300000n;
 const gone: Outcome<Uint8Array> = {tag: 'Failed', value: {tag: 'Gone'}};
-const noError = () => false;
 const emptyBytes = new Uint8Array();
 const textEncoder = new TextEncoder();
 const httpDecoder = new TextDecoder();
 const readHttp = (bytes: Uint8Array) => JSON.parse(httpDecoder.decode(bytes)) as HttpReply;
-
-function refused<R>(intent: bigint, error: unknown): PendingCall<Outcome<R>> {
-  return Object.assign(Promise.reject<Outcome<R>>(error), {intent, domainError: noError});
-}
 
 export class Client extends Session implements EventTransport {
   private readonly selection = new CallSelection();
@@ -292,41 +287,9 @@ export class Client extends Session implements EventTransport {
     const [caller, wireEpoch, grant, frameMax, , , , , now, retention] = frame.values;
     if (!validCaller(caller) || !u64(wireEpoch) || !Number.isInteger(frameMax) || frameMax < callHeader ||
         !u64(now) || !u64(retention)) { await this.incompatible(1007, epoch); return; }
-    const previous = this.caller;
-    if (!sameCaller(previous, caller)) {
+    if (!sameCaller(this.caller, caller)) {
       await this.installation(async state => {
-        if (!current(this.phase, {epoch})) return;
-        // No snapshot of the last bound Caller outlives the change (CLIENT-SPEC §6 "Image snapshot").
-        await this.snapshots.clear();
-        const lanes = [...this.lanes.values()];
-        if (previous && (previous.issuer !== 1 || caller.issuer !== 1)) { await this.switchCaller(state, caller); return; }
-        state.caller = caller;
-        if (previous) {
-          this.publications.emit({tag: 'Gap', handles: [], events: [], fates: [], scopeChanged: true});
-          // The new Caller owns none of these streams: retire them all and go on with one fresh stream.
-          for (const {stream} of lanes) state.streams[stream] = {...state.streams[stream], retired: true};
-          for (const queue of this.queues.owned()) {
-            if (queue.stream) state.streams[queue.stream] = {...state.streams[queue.stream], retired: true};
-          }
-          const moved = this.queues.move(caller);
-          applyQueue(state.queue, moved.edits);
-          const [first, ...rest] = lanes, record = emptyStream(caller);
-          await this.moveStream(first, state, 'pending-' + hex(randomGeneration(), 32), record, true);
-          moved.applied();
-          // Publish the committed stream even if the transport went away during the write.
-          for (const lane of lanes) if (lane.record.pending) this.finish(lane, {tag: 'LocallyUnknown'});
-          for (const lane of rest) await this.dropLane(lane);
-          this.pendingLanes.replace(first, record);
-        } else {
-          for (const lane of lanes) state.streams[lane.stream] = {...lane.record, caller};
-          const bound = this.queues.bind(caller);
-          applyQueue(state.queue, bound.edits);
-          this.caller = caller;
-          await this.writeStorage(state);
-          bound.applied();
-          for (const lane of lanes) this.pendingLanes.replace(lane, state.streams[lane.stream]);
-        }
-        this.caller = caller;
+        if (current(this.phase, {epoch})) await this.bindCaller(state, caller);
       });
     }
     if (!current(this.phase, {epoch})) return;
@@ -341,9 +304,44 @@ export class Client extends Session implements EventTransport {
         [...this.lanes.values()].map(lane => [lane.stream, lane.record])), this.caller),
     }]});
   }
-  // A Welcome named another Caller. The intents and streams of the previous one stay in storage
-  // untouched, and the session goes on with the new Caller's own (CLIENT-SPEC §6 "Caller").
-  private async switchCaller(state: Installation, caller: Caller): Promise<void> {
+  // The intents, streams and snapshots of the Caller the session binds next.
+  protected async bindCaller(state: Installation, caller: Caller): Promise<void> {
+    const previous = this.caller;
+    // No snapshot of the last bound Caller outlives the change (CLIENT-SPEC §6 "Image snapshot").
+    await this.snapshots.clear();
+    const lanes = [...this.lanes.values()];
+    if (previous && (previous.issuer !== 1 || caller.issuer !== 1)) { await this.replaceCaller(state, caller); return; }
+    state.caller = caller;
+    if (previous) {
+      this.publications.emit({tag: 'Gap', handles: [], events: [], fates: [], scopeChanged: true});
+      // The new Caller owns none of these streams: retire them all and go on with one fresh stream.
+      for (const {stream} of lanes) state.streams[stream] = {...state.streams[stream], retired: true};
+      for (const queue of this.queues.owned()) {
+        if (queue.stream) state.streams[queue.stream] = {...state.streams[queue.stream], retired: true};
+      }
+      const moved = this.queues.move(caller);
+      applyQueue(state.queue, moved.edits);
+      const [first, ...rest] = lanes, record = emptyStream(caller);
+      await this.moveStream(first, state, 'pending-' + hex(randomGeneration(), 32), record, true);
+      moved.applied();
+      // Publish the committed stream even if the transport went away during the write.
+      for (const lane of lanes) if (lane.record.pending) this.finish(lane, {tag: 'LocallyUnknown'});
+      for (const lane of rest) await this.dropLane(lane);
+      this.pendingLanes.replace(first, record);
+    } else {
+      for (const lane of lanes) state.streams[lane.stream] = {...lane.record, caller};
+      const bound = this.queues.bind(caller);
+      applyQueue(state.queue, bound.edits);
+      this.caller = caller;
+      await this.writeStorage(state);
+      bound.applied();
+      for (const lane of lanes) this.pendingLanes.replace(lane, state.streams[lane.stream]);
+    }
+    this.caller = caller;
+  }
+  // Another Caller is bound. The intents and streams of the previous one stay in storage untouched,
+  // and the session goes on with the new Caller's own (CLIENT-SPEC §6 "Caller").
+  private async replaceCaller(state: Installation, caller: Caller): Promise<void> {
     const error = new ClientError('CallerChanged');
     this.publications.emit({tag: 'Gap', handles: [], events: [], fates: [], scopeChanged: true});
     for (const call of this.calls) call.reject(error);

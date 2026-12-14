@@ -502,8 +502,8 @@ export class KeptImages {
         this.invalidating = done.catch(() => { });
         return done;
     }
-    // An account change, Unbound, BindingRevoked or a scope withdrawal: every kept record becomes a
-    // tombstone before this resolves. The count moves first, so a staged commit cannot follow it.
+    // An account change, Unbound or BindingRevoked: every kept record becomes a tombstone before this
+    // resolves. The count moves first, so a staged commit cannot follow it.
     /**
      * @returns {Promise<void>}
      */
@@ -513,11 +513,31 @@ export class KeptImages {
         if (!driver)
             return Promise.resolve();
         return this.invalidate(async () => {
-            await this.rewrite(driver, h => h.state === 'revoked' ? undefined : {
-                key: h.key, caller: h.caller, pin: h.pin, generation: h.generation + 1n, state: 'revoked', basis: null,
-                release: [], content: null, progress: [], maxBytes: h.maxBytes,
-            }, 'delete');
+            await this.rewrite(driver, h => h.state === 'revoked' ? undefined : tombstone(h), 'delete');
             await this.collect(driver);
+        });
+    }
+    // The Place withdrew one interest's scope: `caller`'s record of `key` becomes a tombstone, which a
+    // reopen refuses and never answers with the ordinary snapshot. A commit staged against the old
+    // header loses its swap. A record this client cannot read is left for a revocation.
+    /**
+     * @param {string} key
+     * @param {Caller} caller
+     * @returns {Promise<void>}
+     */
+    withdraw(key, caller) {
+        const driver = this.driver;
+        if (!driver)
+            return Promise.resolve();
+        return this.invalidate(async () => {
+            const changed = await this.leased(false, async () => {
+                const { raw, header: h } = await this.read(driver, key);
+                if (!h || h === 'corrupt' || h.state === 'revoked' || !sameCaller(h.caller, caller))
+                    return false;
+                return driver.swap(key, raw, await encodeHeader(tombstone(h)));
+            });
+            if (changed)
+                await this.collect(driver);
         });
     }
     // A header this client cannot read is kept as it is, except by a revocation: no record of an
@@ -645,6 +665,13 @@ export class KeptImages {
             (h.basis)), snapshot: content.snapshot, cover: content.cover, progress, pin: h.pin, maxBytes: h.maxBytes, historical };
     }
 }
+// A revoked record keeps its key, owner and pin identity and nothing it could reopen.
+const tombstone = (/**
+ * @param {KeptHeader} h
+ * @returns {KeptHeader}
+ */
+(h) => ({ key: h.key, caller: h.caller, pin: h.pin, generation: h.generation + 1n,
+    state: 'revoked', basis: null, release: [], content: null, progress: [], maxBytes: h.maxBytes }));
 // A saved prefix is attested only by the same Caller, history, generation, token and stream.
 /**
  * @param {Progress} p

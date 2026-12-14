@@ -39,6 +39,9 @@ export declare class Snapshots {
     /** Called after a publication: each handle's image is written once, by the latest write to start. */
     published(subs: Iterable<Sub>): void;
     private flush;
+    /** The Place withdrew the interest's scope: it refreshes no pin from now on, and its kept record
+     * becomes a tombstone after the writes already started. */
+    withdraw(sub: Sub): Promise<void>;
     /** Deletes every snapshot of the installation once the writes already started are done. Kept
      * records become tombstones, and no pin staged before this call can commit after it. */
     clear(): Promise<void>;

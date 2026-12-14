@@ -61,6 +61,18 @@ function domainError(value) {
 }
 const noError = () => false;
 const yesError = () => true;
+/**
+ * @template R
+ * @param {bigint} intent
+ * @param {unknown} error
+ * @returns {PendingCall<Outcome<R>>}
+ */
+export function refused(intent, error) {
+    return Object.assign((/**
+     * @type {typeof Promise.reject<Outcome<R>>}
+     */
+    (Promise.reject))(error), { intent, domainError: noError });
+}
 // The validation pass and the completion read the same decoded value. The
 // bytes remain owned by this call through validation and publication.
 /**

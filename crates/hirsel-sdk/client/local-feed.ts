@@ -14,6 +14,8 @@ export interface FeedSession extends PreviewSession {
   observeState(listener: () => void): () => void;
   /** Pins a handle's committed image durably; without it a feed's `pin()` answers `Unsupported`. */
   pin?(handle: object, maxBytes: number | null): Promise<PinResult>;
+  /** Drops the handle's kept image once the Place withdrew its scope, so no reopen shows it again. */
+  withdraw?(handle: object): Promise<void>;
 }
 export interface FeedOptions {
   /** A stored intent's arguments as the view's rules take them, from the entry key and the stub's decoding. */
@@ -53,7 +55,9 @@ interface Entry {
   readonly feed: LocalFeed;
   readonly listeners: Set<() => void>;
   released: boolean;
-  cache?: {readonly epoch: number; readonly publication: LocalPublication};
+  // Set while the committed value withholds the image, so the kept record is dropped once per withdrawal.
+  withdrawn: boolean;
+  cache?: {readonly epoch: number; readonly publication: LocalPublication; readonly inputs: readonly unknown[]};
 }
 
 const intentKey = (bytes: Uint8Array) => bytes.reduce((n, byte) => n << 8n | BigInt(byte), 0n);
@@ -89,7 +93,9 @@ export function localFeeds(session: FeedSession, {intentArgs, label = '', onErro
   // Every stored intent seen, kept past its listing until its Fate: a success stays until no image owes it.
   const known = new Map<bigint, Known>();
   const undecodable = new Set<bigint>();
-  let epoch = 0, closed = false;
+  // `units` counts the session's publications and intent changes: each one republishes. A change of
+  // connection state alone republishes only what it changes.
+  let epoch = 0, units = 0, closed = false;
 
   function learn() {
     for (const p of session.pending('arguments')) {
@@ -116,6 +122,11 @@ export function localFeeds(session: FeedSession, {intentArgs, label = '', onErro
 
   function published(unit: Publication) {
     learn();
+    units++;
+    if (unit.tag === 'Batch') {
+      const touched = new Set(unit.content.map(c => c.handle));
+      for (const entry of entries.values()) if (touched.has(entry.handle.id)) withdrawn(entry);
+    }
     if (unit.tag !== 'Room' && unit.tag !== 'Latest' && unit.fates.length > 0) {
       // A failed intent is still listed, as `Retained`; a succeeded one is not.
       const retained = new Set(session.pending('arguments').filter(p => p.phase.tag === 'Retained').map(p => intentKey(p.intent)));
@@ -142,7 +153,7 @@ export function localFeeds(session: FeedSession, {intentArgs, label = '', onErro
   function watch() {
     stops = [
       session.observe(published),
-      session.observeIntents(() => { learn(); changed(); }),
+      session.observeIntents(() => { learn(); units++; changed(); }),
       session.observeState(changed),
     ];
     learn();
@@ -167,37 +178,61 @@ export function localFeeds(session: FeedSession, {intentArgs, label = '', onErro
     return out;
   }
 
-  function publish(entry: Entry): LocalPublication {
+  // A committed value that withholds the image ends the pin: the kept record must not reopen it.
+  function withdrawn(entry: Entry) {
+    const state = subscriptionReader(entry.handle as never)?.state as Sub | undefined;
+    if (!state?.image || state.restored) return;
+    const now = entry.spec.unavailable?.(state.image.value.decoded) !== undefined;
+    if (now && !entry.withdrawn) session.withdraw?.(entry.handle)?.catch(error => onError?.(error));
+    entry.withdrawn = now;
+  }
+
+  // What a publication is made of, compared item by item: equal inputs keep the previous publication,
+  // so a change of connection state that shows nothing new (a saved image while reconnecting) reaches
+  // no watcher. The image is mutated in place, so `units` stands for its content.
+  function inputs(entry: Entry): {inputs: unknown[]; make: () => LocalPublication} {
     const reader = subscriptionReader(entry.handle as never);
     const state = reader?.state as Sub | undefined;
-    if (!state?.active) return {tag: 'Ended'};
+    if (!state?.active) return {inputs: ['Ended'], make: () => ({tag: 'Ended'})};
     const live = session.state === 'Ready';
-    if (!state.image) return live ? {tag: 'Pending'} : {tag: 'Unavailable', reason: 'Offline'};
+    if (!state.image) {
+      const blocked: LocalPublication = live ? {tag: 'Pending'} : {tag: 'Unavailable', reason: 'Offline'};
+      return {inputs: [blocked.tag, live], make: () => blocked};
+    }
     const reason = entry.spec.unavailable?.(state.image.value.decoded);
-    if (reason !== undefined) return {tag: 'Unavailable', reason};
+    if (reason !== undefined) return {inputs: ['Unavailable', reason], make: () => ({tag: 'Unavailable', reason})};
+    const image = state.image, current = !state.restored, listed = intents(state, current);
+    return {inputs: ['Ready', units, current && live, ...listed.flatMap(i => [i.id, i.standing])],
+      make: () => publish(entry, reader!, image, state.cover, current && live, listed)};
+  }
+
+  function publish(entry: Entry, reader: NonNullable<ReturnType<typeof subscriptionReader>>, committed: NonNullable<Sub['image']>,
+    cover: Sub['cover'], fresh: boolean, listed: LocalIntent[]): LocalPublication {
     const slots = entry.spec.query.slots.map(s => s.name);
     const image = new Map<string, ReadonlyMap<string, unknown>>();
     for (const name of slots) {
-      const slot = state.image.slots.get(name);
+      const slot = committed.slots.get(name);
       image.set(name, new Map([...(slot?.entries ?? [])].map(([key, v]) => [key, v.decoded])));
     }
     // The image's rows are keyed by the codec's keys, so its cover is read in the same key space.
-    const prefix = reader!.codec.keyPrefixBytes ?? 0;
+    const prefix = reader.codec.keyPrefixBytes ?? 0;
     const covered: Record<string, Coverage> = {};
-    for (const [slot, cover] of state.cover ?? []) {
+    for (const [slot, bound] of cover ?? []) {
       const name = slots[slot];
-      if (name !== undefined) covered[name] = coverage(slotCover(cover, prefix));
+      if (name !== undefined) covered[name] = coverage(slotCover(bound, prefix));
     }
-    const current = !state.restored;
-    return {tag: 'Ready', basis: {id: `${label}h${entry.handle.id}#${epoch}`, freshness: current && live ? 'live' : 'saved'},
-      repairing: false, image, coverage: covered, intents: intents(state, current)};
+    return {tag: 'Ready', basis: {id: `${label}h${entry.handle.id}#${epoch}`, freshness: fresh ? 'live' : 'saved'},
+      repairing: false, image, coverage: covered, intents: listed};
   }
 
   function current(entry: Entry): LocalPublication {
     if (entry.released || closed) return {tag: 'Ended'};
-    if (entry.cache?.epoch === epoch) return entry.cache.publication;
-    const publication = publish(entry);
-    entry.cache = {epoch, publication};
+    const cache = entry.cache;
+    if (cache?.epoch === epoch) return cache.publication;
+    const next = inputs(entry);
+    const same = cache && cache.inputs.length === next.inputs.length && cache.inputs.every((v, i) => Object.is(v, next.inputs[i]));
+    const publication = same ? cache.publication : next.make();
+    entry.cache = {epoch, publication, inputs: next.inputs};
     return publication;
   }
 
@@ -209,7 +244,7 @@ export function localFeeds(session: FeedSession, {intentArgs, label = '', onErro
       if (entries.size === 0) watch();
       const listeners = new Set<() => void>();
       const pin = spec.pin ?? (session.pin && (() => hostPin(session, handle, spec.query, label)));
-      const entry: Entry = {handle, spec, listeners, released: false, feed: {
+      const entry: Entry = {handle, spec, listeners, released: false, withdrawn: false, feed: {
         query: spec.query, args: spec.args, codec: spec.codec,
         current: () => current(entry),
         observe: listener => {

@@ -83,6 +83,14 @@ export declare abstract class Session {
     /** Pins the image the handle's interest holds now, at most `maxBytes` of content, or refuses it
      * when null: the query's declaration does not permit a durable pin. A released handle pins nothing. */
     pin(handle: object, maxBytes: number | null): Promise<PinResult>;
+    /** The handle's committed value withdrew its scope (a Place's denial): its kept record becomes a
+     * tombstone and no later image refreshes it. A released handle holds no record. */
+    withdraw(handle: object): Promise<void>;
+    /** Binds `caller` now, online or offline, without waiting for a Welcome: every subscription ends,
+     * no snapshot or kept image of the previous Caller survives, and its intents stay stored. A
+     * connection reopens so the next Welcome proves the account (CLIENT-SPEC §6 "Caller"). */
+    switchCaller(caller: Caller): Promise<void>;
+    protected endSubscriptions(reason: string): void;
     protected readyResolve: () => void;
     protected readyReject: (error: unknown) => void;
     protected ready: Promise<void>;
@@ -156,4 +164,6 @@ export declare abstract class Session {
         error?: unknown;
     }): Promise<void>;
     protected expire(_item: Item): Promise<void>;
+    protected bindCaller(_state: Installation, _caller: Caller): Promise<void>;
+    reconnect(): void;
 }

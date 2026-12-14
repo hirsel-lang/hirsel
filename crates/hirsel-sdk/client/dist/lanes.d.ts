@@ -36,6 +36,7 @@ export interface QueuedCall extends Waiter {
     pendingRow?: PendingIntent;
     failed?: (bytes: Uint8Array) => boolean;
 }
+export declare function refused<R>(intent: bigint, error: unknown): PendingCall<Outcome<R>>;
 export declare class TypedCall<R> implements QueuedCall {
     readonly intent: bigint;
     readonly binding: Binding | undefined;

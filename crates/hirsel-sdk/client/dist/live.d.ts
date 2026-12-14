@@ -1,7 +1,7 @@
 import { type EventTransport, type Options } from './client-api.js';
 export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } from './client-api.js';
 export type { EntryKind, EventTransport, Identity, Options, State, Transport } from './client-api.js';
-import { type HttpRequest, type StreamId } from './persistence.js';
+import { type Caller, type HttpRequest, type Installation, type StreamId } from './persistence.js';
 export { CorruptState, RECOVERY_VERSION, intact, validCaller, validHttpRequest } from './persistence.js';
 export type { Clock, Socket } from './browser.js';
 export type { Caller, HttpRequest, Installation, Lease, Pending, QueueEdits, RetainedOutcome, Storage, Stored, StreamId, StreamRecord } from './persistence.js';
@@ -44,7 +44,8 @@ export declare class Client extends Session implements EventTransport {
     protected incompatible(code: number, epoch?: number): Promise<void>;
     reconnect(): void;
     private bindWelcome;
-    private switchCaller;
+    protected bindCaller(state: Installation, caller: Caller): Promise<void>;
+    private replaceCaller;
     /** Deletes a retained intent. Rejects with `ClientError('NotRetained')` for any other. */
     acknowledge(intent: bigint): Promise<void>;
     observe(listener: (unit: Publication) => void): () => void;

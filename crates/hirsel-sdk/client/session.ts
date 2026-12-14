@@ -1,14 +1,14 @@
 import {OrderedDispatch} from './ordered.js';
 import {ClientError, connectionError, type BoundSettings, type Options, type State} from './client-api.js';
 import {defaultClock, type Clock, type Socket} from './browser.js';
-import {fresh, runMemoryInstallation, tryMemoryLock, unlockMemoryLock, maxU64, randomGeneration, type Caller, type Installation, type InstallationRows,
+import {fresh, runMemoryInstallation, sameCaller, validCaller, tryMemoryLock, unlockMemoryLock, maxU64, randomGeneration, type Caller, type Installation, type InstallationRows,
   type Lease, type MemoryLedger, type MemorySlot, type QueueEdits, type Stored, type StreamEdits, type StreamId, type StreamRecord} from './persistence.js';
 import {Subscriptions} from './subscriptions.js';
 import {Snapshots} from './snapshots.js';
 import type {Basis, KeptImages, PinResult} from './kept.js';
 import {eventCallback} from './event.js';
 import {PublicationDriver} from './publication-driver.js';
-import {credential, type Event, type Phase} from './state.js';
+import {canReconnect, credential, type Event, type Phase} from './state.js';
 import {pendingIntents, setSentPhase, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
 import type {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js';
 import type {Codec} from './protocol/codec.js';
@@ -112,6 +112,35 @@ export abstract class Session {
     const sub = this.subscriptions.held(handle);
     if (!sub) return Promise.resolve({tag: 'Refused', reason: 'Released'});
     return this.snapshots.pin(sub, maxBytes);
+  }
+  /** The handle's committed value withdrew its scope (a Place's denial): its kept record becomes a
+   * tombstone and no later image refreshes it. A released handle holds no record. */
+  withdraw(handle: object): Promise<void> {
+    const sub = this.subscriptions.held(handle);
+    return sub ? this.snapshots.withdraw(sub) : Promise.resolve();
+  }
+  /** Binds `caller` now, online or offline, without waiting for a Welcome: every subscription ends,
+   * no snapshot or kept image of the previous Caller survives, and its intents stay stored. A
+   * connection reopens so the next Welcome proves the account (CLIENT-SPEC §6 "Caller"). */
+  async switchCaller(caller: Caller): Promise<void> {
+    if (!validCaller(caller)) throw new TypeError('InvalidCaller');
+    await this.enqueue(async () => {
+      const tag = this.phase.tag, connected = !canReconnect(this.phase) && tag !== 'Initial' && tag !== 'SubjectTooLong';
+      if (sameCaller(this.caller, caller) || tag === 'Closed' || tag === 'Fenced' || tag === 'StorageUnavailable') return;
+      if (connected) await this.run({tag: 'Transient', epoch: this.phase.epoch});
+      this.endSubscriptions('CallerChanged');
+      await this.installation(state => this.bindCaller(state, caller));
+      if (connected && canReconnect(this.phase)) this.reconnect();
+    });
+  }
+  // Ends every subscription without a frame to the Place: each handle's last unit is `Ended`.
+  protected endSubscriptions(reason: string): void {
+    for (const sub of [...this.subscriptions.entries]) {
+      const handles = this.subscriptions.ids(sub);
+      this.subscriptions.remove(sub);
+      this.reduce({tag: 'Host', value: {tag: 'Unsubscribe', value: sub.handle}});
+      for (const handle of handles) this.publications.emit({tag: 'Ended', handle, reason, fates: []});
+    }
   }
   protected readyResolve!: () => void;
   protected readyReject!: (error: unknown) => void;
@@ -555,4 +584,6 @@ export abstract class Session {
   protected schedulePump(): void { return absent(); }
   protected drop(_call: QueuedCall, _why: {error?: unknown}): Promise<void> { return absent(); }
   protected expire(_item: Item): Promise<void> { return absent(); }
+  protected bindCaller(_state: Installation, _caller: Caller): Promise<void> { return absent(); }
+  reconnect(): void { return absent(); }
 }

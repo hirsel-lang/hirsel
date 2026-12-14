@@ -147,6 +147,18 @@ export class Snapshots {
     this.flushing = false;
   }
 
+  /** The Place withdrew the interest's scope: it refreshes no pin from now on, and its kept record
+   * becomes a tombstone after the writes already started. */
+  withdraw(sub: Sub): Promise<void> {
+    this.pins.delete(sub);
+    const done = this.chain.then(async () => {
+      const caller = this.caller();
+      if (caller) await this.kept.withdraw(await this.key(sub, caller), caller);
+    });
+    this.chain = done.catch(() => {});
+    return done;
+  }
+
   /** Deletes every snapshot of the installation once the writes already started are done. Kept
    * records become tombstones, and no pin staged before this call can commit after it. */
   clear(): Promise<void> {

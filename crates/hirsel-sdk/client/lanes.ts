@@ -31,6 +31,9 @@ function domainError(value: unknown): boolean {
 }
 const noError = () => false;
 const yesError = () => true;
+export function refused<R>(intent: bigint, error: unknown): PendingCall<Outcome<R>> {
+  return Object.assign(Promise.reject<Outcome<R>>(error), {intent, domainError: noError});
+}
 
 // The validation pass and the completion read the same decoded value. The
 // bytes remain owned by this call through validation and publication.

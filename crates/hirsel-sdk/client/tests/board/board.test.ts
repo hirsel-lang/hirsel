@@ -343,8 +343,8 @@ async function revoke(open: Open) {
   emit(net, 'PR03', 'peer_reconnect', facts);
 }
 
-// A durable client can republish saved rows while reconnecting before it receives the denial.
-test('[synthetic] PR03: X revokes Y\'s read through the roster; Y loses the rows and the pin, keeps its work', () => revoke(synthetic));
+// Reconnecting publishes no saved rows before the denial, and the denial tombstones the kept record.
+test('[hirsel.16] PR03: X revokes Y\'s read through the roster; Y loses the rows and the pin, keeps its work', () => revoke(durable));
 
 test('[hirsel.16] IS06: a read-only member pins the board, and every write it tries is refused Unauthorized', async () => {
   const net = durable(seed());
@@ -397,8 +397,8 @@ async function switchAccount(open: Open) {
   await (pin.tag === 'Ready' ? pin.unpin() : undefined);
 }
 
-// Without a new Welcome the previous account's handle has not ended.
-test('[synthetic] switching account hides the previous account before any read, and switching back restores it', () => switchAccount(synthetic));
+// `Client.switchCaller` binds the account offline: no Welcome is needed to end the previous account's handles.
+test('[hirsel.16] switching account hides the previous account before any read, and switching back restores it', () => switchAccount(durable));
 
 test('[hirsel.16] CR02: a stored move survives restart and stays with its caller across two Welcomes', async () => {
   const net = durable(seed());

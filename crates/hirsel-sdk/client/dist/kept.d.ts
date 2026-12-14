@@ -159,6 +159,7 @@ export declare class KeptImages {
     suspend(caller: Caller | null): Promise<void>;
     private invalidate;
     revoke(): Promise<void>;
+    withdraw(key: string, caller: Caller): Promise<void>;
     private rewrite;
     setOffline(caller: Caller, policy: OfflinePolicy): Promise<void>;
     remove(caller: Caller): Promise<void>;

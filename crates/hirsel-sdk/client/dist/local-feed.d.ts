@@ -9,6 +9,8 @@ export interface FeedSession extends PreviewSession {
     observeState(listener: () => void): () => void;
     /** Pins a handle's committed image durably; without it a feed's `pin()` answers `Unsupported`. */
     pin?(handle: object, maxBytes: number | null): Promise<PinResult>;
+    /** Drops the handle's kept image once the Place withdrew its scope, so no reopen shows it again. */
+    withdraw?(handle: object): Promise<void>;
 }
 export interface FeedOptions {
     /** A stored intent's arguments as the view's rules take them, from the entry key and the stub's decoding. */
