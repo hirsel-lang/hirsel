@@ -18,6 +18,7 @@ import {Hirsel16, served} from './hirsel16.ts';
 import {Loopback, artifact, RealInstallation} from './real-client.ts';
 import {BatchTrace, checkDisplay, type Visible} from './trace.ts';
 import {Synthetic, type Mutants} from './synthetic.ts';
+import {coverWindowLaws} from './cover-window.ts';
 import type {BoardTransport, Installation, Seed} from './transport.ts';
 
 type Open = (s: Seed, mutants?: Mutants) => BoardTransport;
@@ -977,3 +978,7 @@ async function tally(open: Open, name: string, inputs: readonly Input[]) {
   await idle(a);
   await idle(b);
 }
+
+// --- 6. Bounded pages -------------------------------------------------------------------------------------
+
+coverWindowLaws(real);

@@ -5,6 +5,7 @@ import {all, replace, type Command, type Input, type Scope, type Viewable} from 
 
 export type Card = Readonly<{card: bigint; column: string; title: string; revision: bigint}>;
 export type Comment = Readonly<{card: bigint; body: string}>;
+export type CardRef = Readonly<{project: bigint; card: bigint}>;
 export type Placed = Readonly<{project: bigint; card: Card}>;
 export type Posted = Readonly<{project: bigint; n: bigint; comment: Comment}>;
 export type Tally = Readonly<{counter: bigint; value: bigint}>;
@@ -16,6 +17,12 @@ export type Grant = Readonly<{read: boolean; write: boolean}>;
 export type Membership = Readonly<{member: string; grant: Grant}>;
 export type Window = Readonly<{project: bigint; low: bigint; high: bigint}>;
 export type Project = Readonly<{project: bigint}>;
+export type Direction = Readonly<{tag: 'Ascending' | 'Descending'}>;
+export type Option<T> = Readonly<{tag: 'None'}> | Readonly<{tag: 'Some'; value: T}>;
+/** `board.hirsel` `Browse`: one page after an exclusive anchor card. */
+export type Browse = Readonly<{project: bigint; anchor: Option<bigint>; direction: Direction; count: bigint}>;
+export type WindowPage = Readonly<{last: Option<CardKey>; has_more: boolean}>;
+export type Paged = Readonly<{tag: 'Shown'; value: WindowPage}> | Readonly<{tag: 'Withheld' | 'Declined'}>;
 export type Refusal =
   | {readonly tag: 'Missing' | 'Unauthorized' | 'Unavailable'}
   | {readonly tag: 'Conflict'; readonly revision: bigint};
@@ -32,6 +39,8 @@ type BoardSlots = {
 // A window's scope is also a board scope (its args extend `Project`), so one selector serves both.
 export type WindowQuery = {readonly args: Window; readonly slots: BoardSlots};
 export type BoardQuery = {readonly args: Project; readonly slots: BoardSlots};
+/** A page selects card summaries alone; its comments stay behind a separate query. */
+export type PageQuery = {readonly args: Browse; readonly slots: Pick<BoardSlots, 'cards'>};
 export type TallyQuery = {readonly args: bigint; readonly slots: {
   readonly tallies: {readonly row: Tally; readonly key: bigint; readonly kind: 'table'; readonly disclosed: true}}};
 
@@ -41,6 +50,7 @@ export interface BoardApi {
   readonly boardWindow: (args: Window) => Viewable<WindowQuery>;
   readonly boardAll: (args: Project) => Viewable<BoardQuery>;
   readonly boardTally: (counter: bigint) => Viewable<TallyQuery>;
+  readonly boardPage: (args: Browse) => Viewable<PageQuery>;
   readonly moveCard: Command<Move>;
   readonly renameCard: Command<Rename>;
   readonly increment: Command<Bump>;
@@ -48,6 +58,7 @@ export interface BoardApi {
   readonly setMember: Command<Membership>;
   readonly claim: Command<Project>;
   readonly addCard: Command<Placed>;
+  readonly removeCard: Command<CardRef>;
   readonly addComment: Command<Posted>;
 }
 
@@ -107,5 +118,8 @@ export const commentsIn = (s: Scope<BoardQuery>, column: string): Input<Readonly
 /** The returned comments, which can be read but not asked about beyond themselves. */
 export const commentBodies = (s: Scope<BoardQuery>, _: undefined): Input<readonly string[]> =>
   s.rows('comments').map(rows => rows.map(c => c.body));
+/** The page's card ids in Store key order. */
+export const pageIds = (s: Scope<PageQuery>, _: undefined): Input<readonly bigint[]> =>
+  s.rows('cards').map(ids);
 export const tallyValue = (s: Scope<TallyQuery>, counter: bigint): Input<bigint | undefined> =>
   s.point('tallies', counter).map(t => t?.value);

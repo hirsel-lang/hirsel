@@ -63,7 +63,7 @@ type Decided = {tag: 'Ok'; value: unknown} | {tag: 'Error'; value: {tag: string}
 // The board's query slots, by generated entry index, with their key and row codecs.
 const SLOTS: Record<Query['kind'] | 'effects', {index: number; names: readonly string[]}> = {
   window: {index: 0, names: ['cards', 'comments']}, all: {index: 1, names: ['cards', 'comments']},
-  tally: {index: 2, names: ['tallies']}, effects: {index: 11, names: ['effects']},
+  tally: {index: 2, names: ['tallies']}, effects: {index: 11, names: ['effects']}, page: {index: 12, names: ['cards']},
 };
 
 function generatedBinding(g: Generated, codec: Codecs): Binding & {query(kind: keyof typeof SLOTS): BoardCodec} {
@@ -94,7 +94,7 @@ function generatedBinding(g: Generated, codec: Codecs): Binding & {query(kind: k
   };
   const toWire = (name: string, args: unknown) => name === 'set_member'
     ? {...args as object, member: callerOf((args as {member: string}).member)} : args;
-  const entries = Object.fromEntries([...Object.values(COMMANDS), 'move_card', 'rename_card', 'send_once', ...Object.keys(QUERY_KIND)]
+  const entries = Object.fromEntries([...Object.values(COMMANDS), 'move_card', 'rename_card', 'send_once', 'remove_card', ...Object.keys(QUERY_KIND)]
     .map(name => { const s = stub(name); return [name, Object.freeze({key: s.key, kind: s.kind, want: s.want})]; }));
   // The app declares which slots disclose their key intervals; the generator cannot say it yet.
   const queries = Object.fromEntries(Object.entries(QUERIES).map(([kind, q]) =>
@@ -113,7 +113,7 @@ function generatedBinding(g: Generated, codec: Codecs): Binding & {query(kind: k
       return decided.tag === 'Error' ? decided.value.tag : undefined;
     },
     subscription: kind => query(kind),
-    denied: value => (value as {tag: string}).tag === 'Denied',
+    denied: value => ['Denied', 'Withheld'].includes((value as {tag: string}).tag),
     caller: callerOf,
     query,
   };

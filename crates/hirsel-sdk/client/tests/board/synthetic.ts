@@ -5,7 +5,7 @@
 // behind is `decided`, and a send whose reply was lost is `withheld`. `retireOnFate` swaps in the
 // pre-`hirsel.16` presence rule (retire a prediction on its Fate, ignoring the image), as a mutant.
 import {attachLocalFeed, type Coverage, type LocalFeed, type LocalIntent, type LocalPublication, type Pin} from '../../client/local.js';
-import type {BoardApi, Bump, Membership, Move, Notice, Placed, Posted, Project, Rename, Window} from './board.ts';
+import type {BoardApi, Browse, Bump, CardRef, Membership, Move, Notice, Placed, Posted, Project, Rename, Window} from './board.ts';
 import {COMMANDS, ENTRIES, Place, QUERIES, codec, print, type Answer, type CommandName, type Outcome, type Query} from './place.ts';
 import {OWNER, seeding, type BoardTransport, type ClientLogs, type Failure, type Installation, type OutboxState,
   type Release, type Resources, type Seed, type Stamps} from './transport.ts';
@@ -70,9 +70,11 @@ class Client implements Installation {
     const subscribe = <A>(kind: Query['kind']) => (args: A) => this.subscribe({kind, args} as Query);
     this.api = Object.freeze({
       boardWindow: subscribe<Window>('window'), boardAll: subscribe<Project>('all'), boardTally: subscribe<bigint>('tally'),
+      boardPage: subscribe<Browse>('page'),
       moveCard: command<Move>('move_card'), renameCard: command<Rename>('rename_card'), increment: command<Bump>('increment'),
       sendOnce: command<Notice>('send_once'), setMember: command<Membership>('set_member'),
       claim: command<Project>('claim'), addCard: command<Placed>('add_card'), addComment: command<Posted>('add_comment'),
+      removeCard: command<CardRef>('remove_card'),
     }) as unknown as BoardApi;
   }
 

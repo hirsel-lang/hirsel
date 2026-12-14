@@ -2,12 +2,14 @@
 // entry descriptors, key encoding and query answers. `synthetic.ts` serves it to a modelled kernel;
 // `real-client.ts` serves it over encoded hirsel.16 frames to the real TypeScript client.
 import type {Coverage, EntryDescriptor, LocalCodec, QueryDescriptor} from '../../client/local.js';
-import {bump, move, rename, type Bump, type Card, type Comment, type Decision, type Grant, type Membership,
-  type Move, type Notice, type Placed, type Posted, type Project, type Rename, type Tally, type Window} from './board.ts';
+import {bump, move, rename, type Browse, type Bump, type Card, type CardRef, type Comment, type Decision, type Grant, type Membership,
+  type Move, type Notice, type Paged, type Placed, type Posted, type Project, type Rename, type Tally, type Window} from './board.ts';
 import type {PlaceEffect} from './transport.ts';
 
 
 export const LAST = (1n << 64n) - 1n;
+export const PAGE_MAX = 8n;
+type Bound = {readonly tag: 'Included' | 'Excluded'; readonly key: string};
 export const u64 = (n: unknown) => {
   if (typeof n !== 'bigint' || n < 0n || n > LAST) throw new TypeError('ExpectedU64');
   const out = new Uint8Array(8);
@@ -50,16 +52,19 @@ export const ENTRIES = Object.freeze({
   rename_card: entry('rename_card', 5, 'transact'), increment: entry('increment', 6, 'transact'),
   send_once: entry('send_once', 7, 'transact', true), set_member: entry('set_member', 8, 'transact'),
   claim: entry('claim', 9, 'transact'), add_card: entry('add_card', 10, 'transact'),
-  add_comment: entry('add_comment', 11, 'transact'),
+  add_comment: entry('add_comment', 11, 'transact'), board_page: entry('board_page', 12, 'query'),
+  remove_card: entry('remove_card', 13, 'transact'),
 });
-export type CommandName = Exclude<keyof typeof ENTRIES, 'board_window' | 'board_all' | 'board_tally'>;
+export type CommandName = Exclude<keyof typeof ENTRIES, 'board_window' | 'board_all' | 'board_tally' | 'board_page'>;
 export const COMMANDS = {claim: 'claim', setMember: 'set_member', addCard: 'add_card', addComment: 'add_comment',
   increment: 'increment'} as const;
 
 export type Query = {readonly kind: 'window'; readonly args: Window} | {readonly kind: 'all'; readonly args: Project}
-  | {readonly kind: 'tally'; readonly args: bigint};
+  | {readonly kind: 'tally'; readonly args: bigint} | {readonly kind: 'page'; readonly args: Browse};
 export interface Answer {
   readonly denied: boolean;
+  /** A page's own typed value; the other queries answer only whether the caller could read. */
+  readonly value?: Paged;
   readonly image: ReadonlyMap<string, ReadonlyMap<string, unknown>>;
   readonly coverage: Readonly<Record<string, Coverage>>;
   readonly print: string;
@@ -86,6 +91,7 @@ export class Place {
     const select = <T>(rows: ReadonlyMap<string, T>, lo: Uint8Array, hi: Uint8Array, inclusive: boolean) =>
       new Map([...rows].filter(([k]) => k >= hex(lo) && (inclusive ? k <= hex(hi) : k < hex(hi))));
     let image: Map<string, ReadonlyMap<string, unknown>>, coverage: Record<string, Coverage>;
+    if (q.kind === 'page') return this.page(q.args);
     if (q.kind === 'tally') {
       const k = u64(q.args);
       image = new Map([['tallies', select(this.tallies, k, k, true)]]);
@@ -101,6 +107,38 @@ export class Place {
         hi: {tag: inclusive ? 'Included' : 'Excluded', key: hi}}]}};
     }
     return {denied: false, image, coverage, print: print([[...image].map(([s, m]) => [s, [...m]]), coverage])};
+  }
+
+  // `board.hirsel` `board_page` over `runner.cover_window`: at most `count` rows in traversal order and one probe
+  // past them; with a successor the cover stops at the last visible key, otherwise it spans the whole interval.
+  private page(b: Browse): Answer {
+    const done = (value: Paged, rows: [string, Card][], coverage: Record<string, Coverage>): Answer => {
+      const image = new Map<string, ReadonlyMap<string, unknown>>([['cards', new Map(rows)]]);
+      return {denied: false, value, image, coverage, print: print([value, rows, coverage])};
+    };
+    if (b.count === 0n || b.count > PAGE_MAX) return done({tag: 'Declined'}, [], {});
+    const key = (card: bigint) => hex(tuple([b.project, card], 2));
+    const ascending = b.direction.tag === 'Ascending';
+    let lo: Bound = {tag: 'Included', key: key(0n)}, hi: Bound = {tag: 'Included', key: key(LAST)};
+    if (b.anchor.tag === 'Some') {
+      if (ascending) lo = {tag: 'Excluded', key: key(b.anchor.value)};
+      else hi = {tag: 'Excluded', key: key(b.anchor.value)};
+    }
+    const inside = (k: string) => (lo.tag === 'Included' ? k >= lo.key : k > lo.key) && (hi.tag === 'Included' ? k <= hi.key : k < hi.key);
+    const order = [...this.cards].filter(([k]) => inside(k)).sort(([a], [b]) => a < b ? -1 : 1);
+    if (!ascending) order.reverse();
+    const visible = order.slice(0, Number(b.count));
+    const more = order.length > visible.length;
+    const last = visible.at(-1);
+    if (more) {
+      if (ascending) hi = {tag: 'Included', key: last![0]};
+      else lo = {tag: 'Included', key: last![0]};
+    }
+    const bound = ({tag, key}: Bound) => ({tag, key: Uint8Array.from(key.match(/../g)!.map(x => parseInt(x, 16)))});
+    const value: Paged = {tag: 'Shown', value: {last: last ? {tag: 'Some', value: [b.project, last[1].card]} : {tag: 'None'},
+      has_more: more}};
+    return done(value, visible.sort(([a], [b]) => a < b ? -1 : 1),
+      {cards: {tag: 'Covered', spans: [{lo: bound(lo), hi: bound(hi)}]}});
   }
 
   execute(caller: string, queue: string, name: CommandName, args: unknown, intent: string): {position: bigint; outcome: Outcome} {
@@ -132,6 +170,15 @@ export class Place {
       const card = this.cards.get(k);
       if (!card) return {ok: false, reason: 'Missing'};
       return decide(name === 'move_card' ? move(card, edit) : rename(card, edit), c => this.cards.set(k, c), name);
+    }
+    if (name === 'remove_card') {
+      const {project, card} = args as CardRef;
+      const k = hex(encodeKey('cards', [project, card]));
+      const found = this.cards.get(k);
+      if (!found) return {ok: false, reason: 'Missing'};
+      this.cards.delete(k);
+      this.effects.push({intent, op: name});
+      return {ok: true, value: found};
     }
     if (name === 'add_card' || name === 'add_comment') {
       const placed = args as Placed & Posted;
@@ -168,4 +215,5 @@ export const QUERIES: Record<Query['kind'], QueryDescriptor> = {
   window: {want: ENTRIES.board_window.want, slots: BOARD_SLOTS, retention: PINNABLE},
   all: {want: ENTRIES.board_all.want, slots: BOARD_SLOTS, retention: PINNABLE},
   tally: {want: ENTRIES.board_tally.want, retention: PINNABLE, slots: [Object.freeze({name: 'tallies', kind: 'table', disclosed: true})]},
+  page: {want: ENTRIES.board_page.want, slots: [BOARD_SLOTS[0]], retention: PINNABLE},
 };

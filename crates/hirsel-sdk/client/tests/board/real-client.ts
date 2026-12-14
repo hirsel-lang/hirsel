@@ -25,10 +25,10 @@ import {Frame, Group, QueueReply, type Caller, type Coverage as WireCoverage, ty
   Round, type Want} from '../../client/protocol/frame.js';
 import {subscriptionReader, type Sub, type SubscriptionCodec, type SubscriptionControl} from '../../client/image.js';
 import type {Clock, Socket} from '../../client/browser.js';
-import type {EntryDescriptor, LocalCodec, QueryDescriptor} from '../../client/local.js';
+import type {Coverage, EntryDescriptor, LocalCodec, QueryDescriptor} from '../../client/local.js';
 import type {BatchTrace} from './trace.ts';
 import type {BoardApi} from './board.ts';
-import {COMMANDS, ENTRIES, LAST, Place, QUERIES, codec as localCodec, encodeKey, print, tuple, u64, type Answer,
+import {COMMANDS, ENTRIES, LAST, Place, QUERIES, codec as localCodec, encodeKey, hex, print, tuple, u64, type Answer,
   type CommandName, type Query} from './place.ts';
 import {OWNER, seeding, type BoardTransport, type ClientLogs, type Failure, type Installation, type OutboxEntry,
   type PlaceEffect, type Release, type Resources, type Seed, type Stamps} from './transport.ts';
@@ -41,10 +41,10 @@ const decodeJson = (bytes: Uint8Array): unknown => JSON.parse(text.decode(bytes)
   (_, x) => x !== null && typeof x === 'object' && typeof x.$n === 'string' && Object.keys(x).length === 1 ? BigInt(x.$n) : x);
 
 const NAMES = Object.keys(ENTRIES) as (keyof typeof ENTRIES)[];
-export type QueryName = 'board_window' | 'board_all' | 'board_tally';
-export const QUERY_KIND = {board_window: 'window', board_all: 'all', board_tally: 'tally'} as const;
+export type QueryName = 'board_window' | 'board_all' | 'board_tally' | 'board_page';
+export const QUERY_KIND = {board_window: 'window', board_all: 'all', board_tally: 'tally', board_page: 'page'} as const;
 const SLOT_NAMES: Record<Query['kind'], readonly string[]> = {window: ['cards', 'comments'], all: ['cards', 'comments'],
-  tally: ['tallies']};
+  tally: ['tallies'], page: ['cards']};
 const slotIndex = (kind: Query['kind'], name: string) => SLOT_NAMES[kind].indexOf(name);
 // As in the Runner, a row key and a cover bound are data-tree keys: the table's id as a big-endian u32,
 // then the slot's key codec bytes. The ids are `board.hirsel`'s, numbered in declaration order.
@@ -57,8 +57,9 @@ const treeKey = (slot: string, key: Uint8Array) => {
   return out;
 };
 
-// A query's value: one byte, 1 for a selection and 0 for the Place's `Denied` answer.
+// A query's value: one byte, 1 for a selection and 0 for the Place's `Denied` answer. A page's value is its JSON.
 const DENIED = 0, SELECTED = 1;
+const WITHHELD = {tag: 'Withheld'} as const;
 type Decision = {tag: 'Ok'; value: unknown} | {tag: 'Error'; reason: {tag: string}};
 
 export type BoardCodec = SubscriptionCodec<unknown, Record<string, unknown>, Record<string, unknown>>;
@@ -100,7 +101,8 @@ function subscriptionCodec(kind: Query['kind']): BoardCodec {
 function buildSubscriptionCodec(kind: Query['kind']): BoardCodec {
   const names = SLOT_NAMES[kind];
   return {
-    value: bytes => { if (bytes.length !== 1 || bytes[0]! > 1) throw new TypeError('BadValue'); return bytes[0]!; },
+    value: kind === 'page' ? decodeJson
+      : bytes => { if (bytes.length !== 1 || bytes[0]! > 1) throw new TypeError('BadValue'); return bytes[0]!; },
     slot: position => { const name = names[position]; if (name === undefined) throw new TypeError('BadSlot'); return name; },
     row: row => { if (row.value.tag !== 'Some') throw new TypeError('NoRow'); return Object.freeze(decodeJson(row.value.value)); },
     key: (slot, key) => encodeKey(String(slot), key),
@@ -120,7 +122,7 @@ const LOOPBACK: Binding = {
   result: (_, bytes) => decodeJson(bytes),
   refusal: (_, bytes) => { const d = decodeJson(bytes) as Decision; return d.tag === 'Error' ? d.reason.tag : undefined; },
   subscription: subscriptionCodec,
-  denied: value => value === DENIED,
+  denied: value => value === DENIED || (value as {tag?: string} | null)?.tag === WITHHELD.tag,
   caller: callerOf,
 };
 
@@ -379,8 +381,25 @@ class Conn implements Wire {
   }
 }
 
+// The half-open data-tree interval of a typed span over 16-byte card keys; an empty one certifies nothing.
+const after = (key: Uint8Array) => {
+  const out = key.slice();
+  for (let i = out.length - 1; i >= 0 && ++out[i]! === 256; i--) out[i] = 0;
+  return out;
+};
+function halfOpen(slot: string, coverage: Coverage | undefined): WireCoverage[] {
+  if (coverage?.tag !== 'Covered') return [];
+  const spans = coverage.spans.flatMap(({lo, hi}) => {
+    if (lo.tag === 'Unbounded' || hi.tag === 'Unbounded') throw new RangeError('UnboundedPage');
+    const [from, to] = [lo.tag === 'Included' ? lo.key : after(lo.key), hi.tag === 'Excluded' ? hi.key : after(hi.key)];
+    return hex(from) < hex(to) ? [{lo: {tag: 'Some' as const, value: treeKey(slot, from)}, hi: {tag: 'Some' as const, value: treeKey(slot, to)}}] : [];
+  });
+  return [{tag: 'Covered', values: [spans, {tag: 'None'}]}];
+}
+
 function complete(sub: ServedSub, answer: Answer): Group {
-  if (answer.denied) return {tag: 'Complete', values: [sub.id, Uint8Array.of(DENIED), [], []]};
+  const page = sub.query.kind === 'page';
+  if (answer.denied) return {tag: 'Complete', values: [sub.id, page ? encodeJson(WITHHELD) : Uint8Array.of(DENIED), [], []]};
   const rows = [...answer.image].flatMap(([slot, rows]) => [...rows].map(([key, row]) => ({
     slot: slotIndex(sub.query.kind, slot), key: treeKey(slot, Uint8Array.from(key.match(/../g)!.map(b => parseInt(b, 16)))),
     value: {tag: 'Some' as const, value: encodeJson(row)}})));
@@ -388,6 +407,8 @@ function complete(sub: ServedSub, answer: Answer): Group {
   const span = (slot: string, lo: Uint8Array, hi: Uint8Array): WireCoverage =>
     ({tag: 'Covered', values: [[{lo: {tag: 'Some', value: treeKey(slot, lo)}, hi: {tag: 'Some', value: treeKey(slot, hi)}}], {tag: 'None'}]});
   const {query} = sub;
+  if (page) return {tag: 'Complete', values: [sub.id, encodeJson(answer.value), rows,
+    halfOpen('cards', answer.coverage.cards).map(cover => ({slot: 0, cover}))]};
   const cover = query.kind === 'tally' ? {slot: 0, cover: span('tallies', u64(query.args), u64(query.args + 1n))}
     : query.kind === 'window' ? {slot: 0, cover: span('cards', tuple([query.args.project, query.args.low], 2), tuple([query.args.project, query.args.high], 2))}
     : {slot: 0, cover: span('cards', tuple([query.args.project, 0n], 2), tuple([query.args.project + 1n, 0n], 2))};
@@ -567,9 +588,9 @@ export class RealInstallation implements Installation {
     const subscribe = (name: QueryName) => (args: unknown) => this.subscribe(name, args);
     this.api = Object.freeze({
       boardWindow: subscribe('board_window'), boardAll: subscribe('board_all'), boardTally: subscribe('board_tally'),
-      moveCard: command('move_card'), renameCard: command('rename_card'), increment: command('increment'),
+      boardPage: subscribe('board_page'), moveCard: command('move_card'), renameCard: command('rename_card'), increment: command('increment'),
       sendOnce: command('send_once'), setMember: command('set_member'), claim: command('claim'),
-      addCard: command('add_card'), addComment: command('add_comment'),
+      addCard: command('add_card'), addComment: command('add_comment'), removeCard: command('remove_card'),
     }) as unknown as BoardApi;
   }
 
@@ -740,6 +761,18 @@ export class RealInstallation implements Installation {
     const leases = (await this.client.kept.list(this.binding.caller(this.caller))).length;
     return {subscriptions, interests: interests.size, observers: this.feeds.observers, leases,
       stagedBytes: this.conn?.stagedBytes ?? 0, outbox: this.outbox().length};
+  }
+
+  /** What the client holds for its active subscriptions: views, decoded image rows and the bytes they arrived as. */
+  retained(): {readonly views: number; readonly rows: number; readonly bytes: number} {
+    let views = 0, rows = 0, bytes = 0;
+    for (const handle of this.feeds.handles()) {
+      const state = subscriptionReader(handle)?.state as Sub | undefined;
+      if (!state?.active) continue;
+      views++;
+      for (const slot of state.image?.slots.values() ?? []) for (const v of slot.entries.values()) { rows++; bytes += v.raw.length; }
+    }
+    return {views, rows, bytes};
   }
 
   deferImage() {

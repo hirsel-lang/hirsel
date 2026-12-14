@@ -31,6 +31,11 @@ pub type Comment: codec + send {
     body: String
 }
 
+pub type CardRef: codec + send {
+    project: u64,
+    card: u64
+}
+
 // A new card on a project's board.
 pub type Placed: codec + send {
     project: u64,
@@ -92,6 +97,18 @@ pub type Refusal: codec + send = Missing | Conflict(u64) | Unauthorized | Unavai
 // The query value says whether the caller could read; a refused read publishes no selection.
 pub type Access: codec + send = Allowed | Denied
 
+// One page of a project's card summaries after an exclusive `anchor` card, `count` at most `PAGE_MAX`.
+pub type Browse: codec + send {
+    project: u64,
+    anchor: Option[u64],
+    direction: runner.WindowDirection,
+    count: u64
+}
+
+// `Withheld` is a read the roster refuses and `Declined` a count outside the product's bounds;
+// neither publishes a selection.
+pub type Paged: codec + send = Shown(runner.WindowPage[(u64, u64)]) | Withheld | Declined
+
 type Board: shareable + send {
     cards: store.Table[(u64, u64), Card],
     comments: store.Table[(u64, u64, u64), Comment],
@@ -103,6 +120,8 @@ type Board: shareable + send {
 }
 
 const LAST: u64 = 18446744073709551615u64
+
+const PAGE_MAX: u64 = 8u64
 
 /// The shared pure move rule: the card moves to the edit's column only at the expected revision.
 pub fn move(card: Card, edit: Move) -> Result[Card, Refusal] {
@@ -248,6 +267,55 @@ fn board_all(
     take p: Project,
 ) -> Result[runner.Answer[Access], Capacity] {
     select(tx, h, caller, p.project, Included((p.project, 0u64)), Included((p.project, LAST)))
+}
+
+fn page_slots() -> Result[runner.Slots[Board], runner.RegisterError] {
+    let mut declared = runner.table_slot("cards", code.describe(cards_table))?
+    runner.disclose(mut declared, "cards")?
+    Ok(take declared)
+}
+
+// Card summaries only: a page selects no comments, and every anchor lies inside the project's range.
+fn board_page(
+    tx: store.Tx,
+    h: Board,
+    caller: store.Caller,
+    take b: Browse,
+) -> Result[runner.Answer[Paged], Capacity] {
+    let mut selected = runner.covers()
+    if !grant(tx, h, caller).read {
+        return Ok(runner.Answer(value: Withheld, covers: take selected))
+    }
+    if b.count == 0u64 || b.count > PAGE_MAX {
+        return Ok(runner.Answer(value: Declined, covers: take selected))
+    }
+    let mut lo: store.Bound[(u64, u64)] = Included((b.project, 0u64))
+    let mut hi: store.Bound[(u64, u64)] = Included((b.project, LAST))
+    if let Some(card) = b.anchor {
+        match b.direction {
+            Ascending => {
+                lo = Excluded((b.project, card))
+            },
+            Descending => {
+                hi = Excluded((b.project, card))
+            },
+        }
+    }
+    let value = match runner.cover_window(
+        tx,
+        mut selected,
+        "cards",
+        h.cards,
+        lo,
+        hi,
+        b.direction,
+        b.count,
+    ) {
+        Ok(take page) => Shown(take page),
+        Error(Full(cause)) => return Error(capacity(cause)),
+        Error(_) => fail("board: a card bound does not encode"),
+    }
+    Ok(runner.Answer(value: take value, covers: take selected))
 }
 
 fn board_tally(
@@ -413,6 +481,20 @@ fn add_card(
     Ok(take card)
 }
 
+// A card leaves the board, refused `Missing` when it is already gone.
+fn remove_card(
+    mut tx: store.Tx,
+    h: Board,
+    caller: store.Caller,
+    take gone: CardRef,
+) -> Result[Card, Refusal] {
+    let key = (gone.project, gone.card)
+    let found = writable(tx, h, caller, key)?
+    let _ = store.delete(mut tx, h.cards, key) ?=> |_| Unavailable
+    record(mut tx, h, caller, "remove_card", 0u64)?
+    Ok(take found)
+}
+
 fn add_comment(
     mut tx: store.Tx,
     h: Board,
@@ -525,6 +607,19 @@ fn place(
         code.describe(board_effects),
         take effect_slots,
         1048576u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.query_as(
+        mut registry,
+        code.describe(board_page),
+        page_slots()?,
+        65536u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.transact_recovered(
+        mut registry,
+        code.describe(remove_card),
+        65536u64,
         runner.DEFAULT_STEPS,
     )
 }
