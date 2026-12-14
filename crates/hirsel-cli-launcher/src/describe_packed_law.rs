@@ -64,6 +64,7 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
             .arg(&source)
             .args(["--emit", "module", "--backend", "cranelift", "--entry"])
             .arg("local/hosted_open_place@1/main/main")
+            .args(["--set", &format!("place.n_place={N_PLACE}")])
             .arg("--code-store")
             .arg(&code)
             .arg("-o")

@@ -179,7 +179,7 @@ pub(crate) fn preflight(
     let stream = match host::connect(installed)? {
         Some(stream) => stream,
         None => {
-            writer = Writer::start(installed, false)?;
+            writer = Writer::start(installed, None)?;
             writer.connect()?
         }
     };

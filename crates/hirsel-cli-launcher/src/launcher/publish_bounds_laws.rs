@@ -490,19 +490,21 @@ fn isolated_install(root: &Path) -> std::path::PathBuf {
         .canonicalize()
         .unwrap();
     let prefix = root.join("install");
-    let copy = match hirsel_core_driver::host::HOST_TARGET.os() {
-        hirsel_core_layout::Os::Linux => {
-            "cp -R --reflink=auto \"$1\"/. \"$2\" && chmod -R u+w \"$2\""
+    // Give the launcher and compiler distinct executable identities. The remaining
+    // registered inputs are immutable and can stay in the shared installation.
+    fs::create_dir_all(prefix.join("libexec/hirsel")).unwrap();
+    for (dir, executable) in [("", "hirsel"), ("libexec/hirsel", "pack_host")] {
+        for entry in fs::read_dir(seed.join(dir)).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let destination = prefix.join(dir).join(&name);
+            if name == executable {
+                fs::copy(entry.path(), destination).unwrap();
+            } else if name != "libexec" {
+                std::os::unix::fs::symlink(entry.path(), destination).unwrap();
+            }
         }
-        hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => "cp -cR \"$1\"/. \"$2\"",
-    };
-    let copied = Command::new("/bin/sh")
-        .args(["-c", &format!("mkdir -p \"$2\" && {copy}"), "install"])
-        .arg(&seed)
-        .arg(&prefix)
-        .output()
-        .unwrap();
-    assert!(copied.status.success(), "{copied:?}");
+    }
     prefix
 }
 

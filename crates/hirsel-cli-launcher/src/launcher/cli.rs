@@ -486,7 +486,10 @@ pub(super) fn open_admission(
     if let Some(installation) = hirsel_core_driver::installation::Installed::discover(
         &hirsel_host_tools::compiler_executable()?,
     )? {
-        opened.writer = Some(crate::packed_writer::Writer::start(&installation, true)?);
+        opened.writer = Some(crate::packed_writer::Writer::start(
+            &installation,
+            Some(std::path::absolute(state.join("assemble"))?),
+        )?);
     }
     if production {
         opened.tree_limits = super::admit::TreeLimits::admitted();

@@ -171,6 +171,9 @@ fn inspect_packed_inner(
     let mut view = release.describe_view(DescribeProduct::Packed(digest))?;
     let mut command =
         crate::child_env::command(std::env::current_exe()?, crate::child_env::Kind::Inspection);
+    if let Some(limit) = hirsel_guard::limit() {
+        command.env("HIRSEL_MEMORY_LIMIT", limit.to_string());
+    }
     hirsel_host_tools::die_with_parent(&mut command, libc::SIGKILL);
     let mut inspection =
         crate::describe::Inspection::new(&mut command, root.hash, digest, decoded_bytes)?;

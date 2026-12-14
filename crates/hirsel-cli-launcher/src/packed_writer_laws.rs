@@ -95,7 +95,7 @@ pub(crate) fn separate_receiver(
     expected: ContentHash,
 ) {
     let installed = Installed::at(install).unwrap().unwrap();
-    let writer = Writer::start(&installed, false).unwrap();
+    let writer = Writer::start(&installed, None).unwrap();
     let store = CodeStore::new(code);
     let limits = control_limits();
     let until =

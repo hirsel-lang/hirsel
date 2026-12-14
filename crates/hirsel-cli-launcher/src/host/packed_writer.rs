@@ -109,10 +109,10 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn start(installed: &Installed, advertise: bool) -> io::Result<Self> {
+    pub(crate) fn start(installed: &Installed, staging: Option<PathBuf>) -> io::Result<Self> {
         let path = installed.libexec("pack_host");
         let binary = File::open(&path)?;
-        let listener = if advertise {
+        let listener = if staging.is_some() {
             match UnixListener::bind_addr(&address(installed)?) {
                 Ok(listener) => Some(listener),
                 Err(why) if why.kind() == io::ErrorKind::AddrInUse => None,
@@ -128,7 +128,11 @@ impl Writer {
                 // The admitting process keeps custody of the listener. Only the installed
                 // compiler reads requests, even when the first contact is a local audit.
                 while poll(&control, listener.as_ref())?.is_some() {
-                    let scratch = tempfile::tempdir()?;
+                    // A crashed launcher reclaims its compiler scratch on the next open.
+                    let scratch = match &staging {
+                        Some(path) => tempfile::tempdir_in(path)?,
+                        None => tempfile::tempdir()?,
+                    };
                     let mut command = hirsel_host_tools::release_command(&binary, &path);
                     command
                         .env_clear()
