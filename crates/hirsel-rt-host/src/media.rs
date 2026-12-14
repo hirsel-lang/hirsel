@@ -1,6 +1,7 @@
 //! Owned media state is pinned independently of the one-word resource carrier.
 use crate::host_file;
 pub mod agreement;
+pub mod agreement_key;
 use hirsel_rt_kernel::{Context, funding::Payer};
 #[cfg(feature = "record")]
 use hirsel_tape_format::media::Operand;
@@ -263,6 +264,11 @@ struct Head {
 struct Slot<T> {
     head: Head,
     value: T,
+}
+
+/// The bytes `hold` boxes for a `T`.
+pub(crate) const fn slot_bytes<T>() -> usize {
+    size_of::<Slot<T>>()
 }
 
 pub fn hold<T: Resource>(value: T) -> u64 {

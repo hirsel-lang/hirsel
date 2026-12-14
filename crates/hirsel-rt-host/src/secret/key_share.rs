@@ -43,28 +43,39 @@ impl Drop for RegistryTicket {
         #[cfg(not(feature = "record"))]
         drop(ticket);
         #[cfg(feature = "record")]
-        {
-            use hirsel_rt_kernel::recording::group::Group;
-            let group = hirsel_rt_kernel::tasks::running::current_group();
-            Group::reach(group);
-            let retired = ticket.retire();
-            let context = hirsel_rt_kernel::tasks::current_context();
-            match group {
-                Some(group) if group.replaying() => {
-                    drop(retired);
-                    group.replay_counted();
-                }
-                // A drop outside a running task (a unit's teardown) refunds
-                // as any charge's drop does, in both modes.
-                Some(group) if !context.is_null() => {
-                    // SAFETY: the running task pins its context and its limit.
-                    let local = unsafe { (*context).current.payer() };
-                    for payment in retired {
-                        payment.release_paid(local, group);
-                    }
-                }
-                _ => drop(retired),
+        release_entries(|| ticket.retire());
+    }
+}
+
+/// Release the registry entries a ticket's end or a borrowed completion
+/// retires, at a take point. The paying unit's stream holds its `refund`
+/// take there, and a replay releases it at that take (recording.md,
+/// "Charges released by a run-wide count").
+pub(crate) fn release_entries(retire: impl FnOnce() -> Vec<crate::media::Payment>) {
+    #[cfg(not(feature = "record"))]
+    drop(retire());
+    #[cfg(feature = "record")]
+    {
+        use hirsel_rt_kernel::recording::group::Group;
+        let group = hirsel_rt_kernel::tasks::running::current_group();
+        Group::reach(group);
+        let retired = retire();
+        let context = hirsel_rt_kernel::tasks::current_context();
+        match group {
+            Some(group) if group.replaying() => {
+                drop(retired);
+                group.replay_counted();
             }
+            // A drop outside a running task (a unit's teardown) refunds
+            // as any charge's drop does, in both modes.
+            Some(group) if !context.is_null() => {
+                // SAFETY: the running task pins its context and its limit.
+                let local = unsafe { (*context).current.payer() };
+                for payment in retired {
+                    payment.release_paid(local, group);
+                }
+            }
+            _ => drop(retired),
         }
     }
 }

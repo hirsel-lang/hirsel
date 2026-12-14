@@ -31,6 +31,7 @@ mod functions {
     pub(super) use hirsel_rt_host::host_file::*;
     pub(super) use hirsel_rt_host::host_ops::*;
     pub(super) use hirsel_rt_host::media::agreement::*;
+    pub(super) use hirsel_rt_host::media::agreement_key::*;
     pub(super) use hirsel_rt_host::media::import::*;
     pub(super) use hirsel_rt_host::media::packet::*;
     pub(super) use hirsel_rt_host::media::pq::*;

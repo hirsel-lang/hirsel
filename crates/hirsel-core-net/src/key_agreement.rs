@@ -41,8 +41,66 @@ pub struct KeyShare(Key);
 
 enum Key {
     Host(agreement::EphemeralPrivateKey),
-    VirtualX25519(X25519Secret),
-    VirtualP256(p256::SecretKey),
+    Virtual(Static),
+}
+
+/// A scalar kept in memory, so agreement can borrow it. Both backends erase
+/// it on drop.
+enum Static {
+    X25519(X25519Secret),
+    P256(p256::SecretKey),
+}
+
+impl Static {
+    fn from_draws<E>(
+        group: Group,
+        mut draw: impl FnMut(&mut [u8; 32]) -> Result<(), E>,
+        public: &mut [u8],
+    ) -> Result<Self, E> {
+        match group {
+            Group::X25519 => {
+                let mut candidate = Zeroizing::new([0; 32]);
+                draw(&mut candidate)?;
+                let key = X25519Secret::from(*candidate);
+                public.copy_from_slice(X25519Public::from(&key).as_bytes());
+                Ok(Self::X25519(key))
+            }
+            Group::P256 => {
+                let key = draw_p256(draw)?;
+                public.copy_from_slice(key.public_key().to_sec1_point(false).as_bytes());
+                Ok(Self::P256(key))
+            }
+        }
+    }
+
+    fn group(&self) -> Group {
+        match self {
+            Self::X25519(_) => Group::X25519,
+            Self::P256(_) => Group::P256,
+        }
+    }
+
+    fn agree(&self, peer: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        match self {
+            Self::X25519(key) => {
+                let peer = X25519Public::from(<[u8; 32]>::try_from(peer).ok()?);
+                let shared = key.diffie_hellman(&peer);
+                shared
+                    .was_contributory()
+                    .then(|| Zeroizing::new(*shared.as_bytes()))
+            }
+            Self::P256(key) => {
+                if peer.len() != Group::P256.public_len() || peer[0] != 4 {
+                    return None;
+                }
+                let peer = p256::PublicKey::from_sec1_bytes(peer).ok()?;
+                let shared = ecdh::diffie_hellman(key.to_nonzero_scalar(), peer.as_affine());
+                Some(Zeroizing::new(
+                    shared.raw_secret_bytes().as_slice().try_into().unwrap(),
+                ))
+            }
+        }
+    }
 }
 
 impl KeyShare {
@@ -62,31 +120,17 @@ impl KeyShare {
     /// owns its cursor, which moves only after it has filled a whole block.
     pub fn from_draws<E>(
         group: Group,
-        mut draw: impl FnMut(&mut [u8; 32]) -> Result<(), E>,
+        draw: impl FnMut(&mut [u8; 32]) -> Result<(), E>,
         public: &mut [u8],
     ) -> Result<Self, E> {
-        match group {
-            Group::X25519 => {
-                let mut candidate = Zeroizing::new([0; 32]);
-                draw(&mut candidate)?;
-                let key = X25519Secret::from(*candidate);
-                public.copy_from_slice(X25519Public::from(&key).as_bytes());
-                Ok(Self(Key::VirtualX25519(key)))
-            }
-            Group::P256 => {
-                let key = draw_p256(draw)?;
-                public.copy_from_slice(key.public_key().to_sec1_point(false).as_bytes());
-                Ok(Self(Key::VirtualP256(key)))
-            }
-        }
+        Static::from_draws(group, draw, public).map(|key| Self(Key::Virtual(key)))
     }
 
     pub fn group(&self) -> Group {
         match &self.0 {
             Key::Host(key) if key.algorithm() == &agreement::X25519 => Group::X25519,
             Key::Host(_) => Group::P256,
-            Key::VirtualX25519(_) => Group::X25519,
-            Key::VirtualP256(_) => Group::P256,
+            Key::Virtual(key) => key.group(),
         }
     }
 
@@ -107,24 +151,55 @@ impl KeyShare {
                 })
                 .ok()
             }
-            Key::VirtualX25519(key) => {
-                let peer = X25519Public::from(<[u8; 32]>::try_from(peer).ok()?);
-                let shared = key.diffie_hellman(&peer);
-                shared
-                    .was_contributory()
-                    .then(|| Zeroizing::new(*shared.as_bytes()))
-            }
-            Key::VirtualP256(key) => {
-                if peer.len() != Group::P256.public_len() || peer[0] != 4 {
-                    return None;
-                }
-                let peer = p256::PublicKey::from_sec1_bytes(peer).ok()?;
-                let shared = ecdh::diffie_hellman(key.to_nonzero_scalar(), peer.as_affine());
-                Some(Zeroizing::new(
-                    shared.raw_secret_bytes().as_slice().try_into().unwrap(),
-                ))
-            }
+            Key::Virtual(key) => key.agree(peer),
         }
+    }
+}
+
+/// The logical charge of a reusable agreement key: its in-memory scalar,
+/// its registry ticket and the host object that holds them. The native host
+/// asserts that its object fits.
+pub const AGREEMENT_KEY_CHARGE: u64 = 128;
+
+/// A reusable agreement key (ecosystem Decision 7). Only ordinary agreements
+/// borrow it, and each leaves it usable. Its drop erases the scalar.
+pub struct AgreementKey {
+    key: Static,
+    host: bool,
+}
+
+impl AgreementKey {
+    /// The OS draws the scalar, so no program can know it. The caller
+    /// provides exactly the group's public-key length.
+    pub fn host(group: Group, public: &mut [u8]) -> Result<Self, ring::error::Unspecified> {
+        use ring::rand::SecureRandom;
+        let random = SystemRandom::new();
+        let key = Static::from_draws(group, |draw| random.fill(draw), public)?;
+        Ok(Self { key, host: true })
+    }
+
+    /// As `KeyShare::from_draws`: the program's provider draws the scalar.
+    pub fn from_draws<E>(
+        group: Group,
+        draw: impl FnMut(&mut [u8; 32]) -> Result<(), E>,
+        public: &mut [u8],
+    ) -> Result<Self, E> {
+        let key = Static::from_draws(group, draw, public)?;
+        Ok(Self { key, host: false })
+    }
+
+    pub fn group(&self) -> Group {
+        self.key.group()
+    }
+
+    /// Whether the OS drew this key, so no program can know its scalar.
+    pub fn is_host(&self) -> bool {
+        self.host
+    }
+
+    /// The value `KeyShare::agree` would give for the same scalar and peer.
+    pub fn agree(&self, peer: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        self.key.agree(peer)
     }
 }
 

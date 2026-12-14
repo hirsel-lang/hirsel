@@ -199,5 +199,7 @@ fn root_virtual_agreement_verdicts_are_recorded_and_replayed() {
     }
 }
 
+#[path = "agreement_key_tests.rs"]
+mod agreement_key_tests;
 #[path = "media_tests.rs"]
 mod media_tests;

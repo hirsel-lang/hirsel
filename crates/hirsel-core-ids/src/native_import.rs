@@ -363,6 +363,8 @@ macro_rules! native_imports {
             hirsel_core_secret_aead_open Provider,
             hirsel_core_secret_aead_seal Provider,
             hirsel_core_secret_agree Provider,
+            hirsel_core_secret_agree_with Provider,
+            hirsel_core_secret_agreement_key Provider,
             hirsel_core_secret_answer_server Provider,
             hirsel_core_secret_derive_argon2id Provider,
             hirsel_core_secret_derive_base64 Provider,

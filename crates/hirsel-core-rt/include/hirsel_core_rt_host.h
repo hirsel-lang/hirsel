@@ -661,6 +661,8 @@ HirselCoreHostOutcome hirsel_core_secret_sign_key(HirselCoreContext *, uint64_t,
 HirselCoreHostOutcome hirsel_core_secret_sign_key_from_seed(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_key_share(HirselCoreContext *, uint64_t, uint64_t, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_agree(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
+HirselCoreHostOutcome hirsel_core_secret_agreement_key(HirselCoreContext *, uint64_t random, uint64_t group, HirselCoreBuffer *public_key, uint64_t site);
+HirselCoreHostOutcome hirsel_core_secret_agree_with(HirselCoreContext *, uint64_t key, const HirselCoreBuffer *peer, const HirselCoreBuffer *uses, uint64_t site);
 void hirsel_core_media_drop(HirselCoreContext *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_quic_initial(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_import_traffic(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t);

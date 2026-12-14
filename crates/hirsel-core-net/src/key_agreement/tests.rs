@@ -62,6 +62,29 @@ fn agreement_matches_rfc7748_and_rfc5903() {
         assert_eq!(&*a_key.agree(&b_public).unwrap(), hex(shared).as_slice());
         assert_eq!(&*b_key.agree(&a_public).unwrap(), hex(shared).as_slice());
 
+        // A reusable key gives the vector's value on every borrow, and a
+        // host-drawn one agrees with its peer.
+        let mut reused_public = vec![0; group.public_len()];
+        let reused = AgreementKey::from_draws(
+            group,
+            |block| {
+                block.copy_from_slice(&hex(a));
+                Ok::<_, ()>(())
+            },
+            &mut reused_public,
+        )
+        .unwrap();
+        assert_eq!(reused_public, hex(published_a));
+        for _ in 0..2 {
+            assert_eq!(&*reused.agree(&b_public).unwrap(), hex(shared).as_slice());
+        }
+        assert!(reused.agree(&vec![0; group.public_len()]).is_none());
+        let mut reusable_public = vec![0; group.public_len()];
+        let reusable = AgreementKey::host(group, &mut reusable_public).unwrap();
+        assert!(reusable.is_host() && !reused.is_host());
+        let agreed = share(group, &hex(b)).0.agree(&reusable_public).unwrap();
+        assert_eq!(*reusable.agree(&b_public).unwrap(), *agreed);
+
         let (virtual_key, virtual_public) = share(group, &hex(a));
         let mut host_public = vec![0; group.public_len()];
         let host_key = KeyShare::host(group, &mut host_public).unwrap();
