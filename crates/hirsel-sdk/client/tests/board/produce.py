@@ -152,13 +152,12 @@ def main():
             origin = f'http://127.0.0.1:{page.getsockname()[1]}'
         dev, url = serve(hirsel, platform, package, jwks, work / 'dev.log', origin, libraries)
         try:
-            if observed:
-                subprocess.run([hirsel, 'dev', 'checkpoint', 'empty', package], stdout=subprocess.DEVNULL, check=True,
-                               timeout=120)
+            subprocess.run([hirsel, 'dev', 'checkpoint', 'empty', package], stdout=subprocess.DEVNULL, check=True,
+                           timeout=120)
             state = work / 'installs'
             state.mkdir()
             place = {'hirsel': str(hirsel), 'board': str(package), 'url': url, 'sdk': str(root / 'generated'),
-                     'state': str(state), 'singleUse': not observed}
+                     'state': str(state)}
             env = {**os.environ, 'BOARD_MODE': 'served', 'BOARD_PLACE': json.dumps(place)}
             for key in ('BOARD_OBSERVED', 'BOARD_LIMITS', 'BOARD_TRACES'):
                 env.pop(key, None)

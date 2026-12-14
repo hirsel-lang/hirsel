@@ -323,7 +323,7 @@ if (!place) {
       assert.equal(c.max_record_bytes_offered, offer);
       assert.equal(c.ended_reason, refused ? ROOM : null);
       assert.deepEqual([c.piece_frames_for_refused_sub, c.reset_count, c.close_count, c.retry_count], [0, 0, 0, 0]);
-      assert.equal(c.record_bytes, refused ? null : size);
+      assert.equal(c.record_bytes, refused ? null : size, `${i.name}: ${JSON.stringify(c)}`);
       if (refused) assert.equal(c.piece_frames, 0);
       else assert.ok(c.piece_frames! >= 2);
     };
@@ -392,6 +392,9 @@ if (!place) {
       large_board: [funded, shared.handle]});
 
     const peers = await Promise.all([size - 1, size, size + 1].map((offer, i) => net.install('B' + i, 'A', offer)));
+    // At the exact limit, the two Piece headers do not fit in the same input turn as the record.
+    // Deliver the original frames one at a time and check visibility before each fragment.
+    for (const peer of peers) peer.hold(true);
     const boards = peers.map(board);
     await settled(...peers);
     for (const [i, peer] of peers.entries()) {
@@ -400,8 +403,17 @@ if (!place) {
       if (i === 0) {
         assert.deepEqual([peer.ended(handle), view.read(cardIds, undefined).tag], [ROOM, 'Ended']);
       } else {
+        const pieces = peer.counters(handle).piece_frames!;
+        for (let n = 0; n < pieces; n++) {
+          assert.equal(view.read(cardIds, undefined).tag, 'Pending');
+          peer.send(1);
+          await settled(peer);
+        }
         assert.deepEqual(ready(view.read(cardIds, undefined)), ids);
       }
+      peer.hold(false);
+      assert.deepEqual(peer.logs.connects, []);
+      assert.equal((await peer.resources()).stagedBytes, 0);
     }
     record(net, 'RL-B2', undefined, Object.fromEntries(['under', 'exact', 'over'].map((k, i) =>
       [k, [peers[i]!, boards[i]!.handle] as const])));
