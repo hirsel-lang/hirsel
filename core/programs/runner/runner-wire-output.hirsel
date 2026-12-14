@@ -500,15 +500,24 @@ fn continuation_row_size(row: ContinuationRow) -> u64 noalloc {
     }
 }
 
+// Outcomes ride with a Complete only within the record limit too; the rest continue at the
+// same version.
 fn continue_outcomes(
     mut queue: List[WireOutput],
     take offered: WireOutput,
     max: u64,
+    record_limit: u64,
 ) -> Result[WireOutput, u16] {
     let mut size = wire_output_size(offered.frame)
         + cached_groups_size(offered.tapes)
         + encoded_done_bytes(offered.encoded)
-    if size <= max {
+    let mut room = if offered.external != EventRound
+        && wire_carries_complete(offered.frame, offered.tapes) {
+        order.min(max, record_limit)
+    } else {
+        max
+    }
+    if size <= room {
         return Ok(take offered)
     }
     let WireOutput(
@@ -591,7 +600,7 @@ fn continue_outcomes(
         if row_bytes > int.saturating_sub(max, BATCH_HEADER_BYTES) {
             return Error(1009u16)
         }
-        if row_bytes > int.saturating_sub(max, size) {
+        if row_bytes > int.saturating_sub(room, size) {
             list.push(
                 mut chunks,
                 continuation_unit(
@@ -623,6 +632,7 @@ fn continue_outcomes(
             stamps = list.new()
             checked_at = None
             size = BATCH_HEADER_BYTES
+            room = max
         }
         size += row_bytes
         match take row {
@@ -725,7 +735,12 @@ fn wire_take_output[G: send](s: WireSession[G], mut work: WireWork) -> Result[Op
         check: check,
         generations: take instances,
         external: source,
-    ) = continue_outcomes(mut work.state.writes.output, take selected, s.origin.frame_max)?
+    ) = continue_outcomes(
+        mut work.state.writes.output,
+        take selected,
+        s.origin.frame_max,
+        s.seat.record_limit,
+    )?
     let computed = wire_output_size(pending_frame)
         + cached_groups_size(tapes)
         + encoded_done_bytes(packed_done)
@@ -1216,20 +1231,15 @@ fn wire_stage_update_with_held[G: send](
         }
     }
     let allowance = wire_group_allowance(s.origin.frame_max, reply_slots_max(s.seat.reply_bounds))
-    let envelope = BATCH_HEADER_BYTES
-        + if rounds {
-            wire_pending_round_bytes(s, due)
-        } else {
-            0u64
-        }
     let record_limit = s.seat.record_limit
+    let mut alone: List[OwedGroup] = list.new()
     if source != EventRound && list.len(live_complete) != 0u64 {
-        // A Complete that cannot travel as one record with its envelope and Round ends only its
-        // own instance.
+        // A Complete is judged in a Batch of its own: its round's Round, outcomes and other
+        // images never cause its refusal.
         let mut kept: List[OwedGroup] = list.new()
         for take group in take live_groups {
             let size = owed_group_size(group)
-            if group.complete && int.saturating_add(envelope, size) > record_limit {
+            if group.complete && int.saturating_add(BATCH_HEADER_BYTES, size) > record_limit {
                 let sub = group.sub
                 list.retain(
                     mut live_complete,
@@ -1251,7 +1261,7 @@ fn wire_stage_update_with_held[G: send](
                         requested: int.saturating_sub(size, COMPLETE_HEADER_BYTES),
                         available: int.saturating_sub(
                             record_limit,
-                            int.saturating_add(envelope, COMPLETE_HEADER_BYTES),
+                            BATCH_HEADER_BYTES + COMPLETE_HEADER_BYTES,
                         ),
                     ))),
                 )
@@ -1260,15 +1270,40 @@ fn wire_stage_update_with_held[G: send](
             }
         }
         live_groups = take kept
+        let whole = int.saturating_add(
+            BATCH_HEADER_BYTES + wire_pending_round_bytes(s, due),
+            cached_groups_size(live_groups),
+        )
+        if list.len(live_complete) != 0u64 && whole > record_limit {
+            // The round goes first with its Round listing these images due; each image follows
+            // alone at the same version.
+            let mut rest: List[OwedGroup] = list.new()
+            for take group in take live_groups {
+                if group.complete {
+                    list.push(mut due, group.sub)
+                    list.push(mut alone, take group)
+                } else {
+                    list.push(mut rest, take group)
+                }
+            }
+            live_groups = take rest
+        }
     }
+    let head_complete = list.len(alone) == 0u64 && list.len(live_complete) != 0u64
+    let envelope = BATCH_HEADER_BYTES
+        + if rounds {
+            wire_pending_round_bytes(s, due)
+        } else {
+            0u64
+        }
     let requested = cached_groups_size(live_groups)
     // A Complete-bearing Batch past one frame travels as Pieces of one record; an exact event
     // never does.
     let record = source != EventRound
-        && list.len(live_complete) != 0u64
+        && head_complete
         && int.saturating_add(envelope, requested) <= record_limit
     if requested > allowance && !record {
-        if list.len(live_complete) == 0u64 {
+        if !head_complete {
             if s.seat.reset_seen {
                 return Error(1008u16)
             }
@@ -1318,15 +1353,18 @@ fn wire_stage_update_with_held[G: send](
     } else {
         None
     }
-    if list.len(live_groups) != 0u64
+    let head = list.len(live_groups) != 0u64
         || list.len(extra_groups) != 0u64
         || list.len(done) != 0u64
         || list.len(packed_rows) != 0u64
         || list.len(local) != 0u64
-        || option.is_some(round) {
+        || option.is_some(round)
+    if head || list.len(alone) != 0u64 {
         let charge = BATCH_HEADER_BYTES
             + wire_round_bytes(round)
             + cached_charge(live_groups)
+            + BATCH_HEADER_BYTES * list.len(alone)
+            + cached_charge(alone)
             + (
                 if list.len(marks) != 0u64 {
                     0u64
@@ -1351,38 +1389,84 @@ fn wire_stage_update_with_held[G: send](
                 )
             }
         }
-        let check = if list.len(live_groups) != 0u64 {
-            Some(computed)
-        } else {
-            None
+        let mut stamps: List[List[(u32, u64)]] = list.new()
+        for group in alone {
+            let sub = group.sub
+            let mut own: List[(u32, u64)] = list.new()
+            if let Some(generation) = sub_generation(generations, sub) {
+                list.push(mut own, (sub, generation))
+            }
+            list.retain(
+                mut generations,
+                scoped fn(stamp: (u32, u64)) -> bool {
+                    stamp.0 != sub
+                },
+            )
+            list.push(mut stamps, take own)
         }
         let (by, age_ms) = match reader_age {
             Some(age) => (Reader, age),
             None => (Holder, 0u64),
         }
-        let frame: Frame = Batch(
-            version,
-            by,
-            age_ms,
-            take extra_groups,
-            take done,
-            take local,
-            list.new(),
-            None,
-            take round,
-        )
-        list.push(
-            mut output,
-            WireOutput(
-                frame: take frame,
-                encoded: take packed_rows,
-                tapes: take live_groups,
-                marks: take marks,
-                generations: take generations,
-                external: source,
-                check: check,
-            ),
-        )
+        if head {
+            let check = if list.len(live_groups) != 0u64 {
+                Some(computed)
+            } else {
+                None
+            }
+            let frame: Frame = Batch(
+                version,
+                by,
+                age_ms,
+                take extra_groups,
+                take done,
+                take local,
+                list.new(),
+                None,
+                take round,
+            )
+            list.push(
+                mut output,
+                WireOutput(
+                    frame: take frame,
+                    encoded: take packed_rows,
+                    tapes: take live_groups,
+                    marks: take marks,
+                    generations: take generations,
+                    external: source,
+                    check: check,
+                ),
+            )
+        }
+        let mut index = 0u64
+        for take group in take alone {
+            let mut tapes: List[OwedGroup] = list.new()
+            list.push(mut tapes, take group)
+            let own = replace(mut stamps[index], list.new())
+            index += 1u64
+            list.push(
+                mut output,
+                WireOutput(
+                    frame: Batch(
+                        version,
+                        by,
+                        age_ms,
+                        list.new(),
+                        list.new(),
+                        list.new(),
+                        list.new(),
+                        None,
+                        None,
+                    ),
+                    encoded: list.new(),
+                    tapes: take tapes,
+                    marks: list.new(),
+                    generations: take own,
+                    external: source,
+                    check: Some(computed),
+                ),
+            )
+        }
     }
     for take e in ended {
         let TerminalUpdate(sub, generation, version: checked_at, outcome: take why, ..) = take e
