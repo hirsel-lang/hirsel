@@ -1,0 +1,358 @@
+const RECEIPT_BODY_BYTES: u64 = 4194304u64
+
+type ReceiptTables: shareable + send {
+    runs: store.Table[u64, triggers.Id],
+    triggers: triggers.Tables
+}
+
+fn receipt_schema(mut d: store.Declare) -> Result[ReceiptTables, store.Error] {
+    let runs: store.TableDecl[u64, triggers.Id] = store.declare_table(mut d, "runs")?
+    Ok(ReceiptTables(
+        runs: store.finish(mut d, take runs)?,
+        triggers: triggers.declare_tables(mut d)?,
+    ))
+}
+
+type ReceiptEntry: send {
+    run: u64,
+    resume: Sender[()]
+}
+
+type ReceiptGrant: send {
+    entered: Sender[ReceiptEntry],
+    tables: ReceiptTables
+}
+
+fn receipt_mint(
+    entered: Sender[ReceiptEntry],
+    h: ReceiptTables,
+    _ctx: runner.TriggerContext,
+) -> Result[ReceiptGrant, Capacity] {
+    Ok(ReceiptGrant(entered: channel.sender(entered), tables: clone(h)))
+}
+
+fn receipt_entries() -> triggers.Entries {
+    let mut entries = triggers.empty_entries()
+    result
+        .unwrap(triggers.allow(mut entries, result.unwrap(triggers.granted_attempt(receipt_body))))
+    take entries
+}
+
+fn receipt_arm(
+    mut tx: store.Tx,
+    h: ReceiptTables,
+    run: u64,
+    take work: triggers.Work,
+) -> Result[triggers.Id, store.Error] {
+    let id = triggers.write_for(
+        mut tx,
+        h.triggers,
+        receipt_entries(),
+        result.unwrap(triggers.granted_attempt(receipt_body)),
+        run,
+        AfterCommit,
+        take work,
+    )
+        ?=> |_| Missing("arm")
+    store.put(mut tx, h.runs, run, id)?
+    Ok(id)
+}
+
+fn receipt_siblings(
+    mut tx: store.Tx,
+    h: ReceiptTables,
+    _caller: runner.Caller,
+    take _arg: (),
+) -> Result[triggers.Id, u32] {
+    let _ = receipt_arm(mut tx, h, 1u64, Invocation) ?=> |_| 1u32
+    let id = receipt_arm(mut tx, h, 2u64, Obligation(list.new())) ?=> |_| 2u32
+    Ok(id)
+}
+
+fn receipt_settle(
+    mut tx: store.Tx,
+    h: ReceiptTables,
+    _attempt: triggers.Attempt,
+    take _arg: (),
+    _env: (),
+) -> Result[(), store.Error] {
+    let _ = receipt_arm(mut tx, h, 3u64, Invocation)?
+    Ok(())
+}
+
+fn receipt_body(
+    g: ReceiptGrant,
+    ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take run: u64,
+) -> Result[(u64, u64), Capacity] waits {
+    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result.unwrap(channel.send(g.entered, ReceiptEntry(run, resume: take resume)))
+    assert(triggers.is_first_attempt(runner.trigger_attempt(ctx)))
+    if run == 1u64 {
+        result.unwrap(channel.receive(wait))
+        let unit = std.codec.of_unit()
+        let key = result.unwrap(runner.attempt_key(receipt_settle, unit, unit))
+        if let Ok(
+            Returned(_),
+        ) = runner.trigger_call_finish(ctx, take key, list.new(), Returned(b"ok")) {} else {
+            fail("sibling did not settle")
+        }
+        return Ok((0u64, 0u64))
+    }
+    assert(run == 3u64)
+    let (reader, snap) = result.unwrap(runner.trigger_snapshot(ctx))
+    let failed = option.unwrap(result.unwrap(store.get(reader, snap, g.tables.runs, 2u64)))
+    let Some(
+        OutOfBytes(requested, available),
+    ) = result.unwrap(triggers.outcome(reader, snap, g.tables.triggers, failed)) else {
+        fail("dependent did not observe the launch refusal")
+    }
+    Ok((requested, available))
+}
+
+fn receipt_read(
+    tx: store.Tx,
+    h: ReceiptTables,
+    take run: u64,
+) -> Result[runner.Answer[Option[triggers.Terminal]], Capacity] {
+    let Some(id) = result.unwrap(store.fetch(tx, h.runs, run)) else {
+        return Ok(runner.Answer(value: None, covers: runner.covers()))
+    }
+    let outcome = result.unwrap(triggers.fetch_outcome(tx, h.triggers, id))
+    if option.is_some(outcome) {
+        assert(option.is_none(result.unwrap(triggers.fetch_pending(tx, h.triggers, id))))
+    }
+    Ok(runner.Answer(value: take outcome, covers: runner.covers()))
+}
+
+fn receipt_place(
+    mut reg: runner.Registry[ReceiptGrant, ReceiptTables],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: ReceiptTables) -> triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    runner.transact_recovered(mut reg, receipt_siblings, 262144u64, runner.DEFAULT_STEPS)?
+    runner.query(mut reg, receipt_read, runner.slots(), 131072u64, runner.DEFAULT_STEPS)?
+    runner.register_attempt(
+        mut reg,
+        receipt_settle,
+        (),
+        receipt_settle,
+        262144u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.granted_attempt(mut reg, receipt_body, RECEIPT_BODY_BYTES, runner.DEFAULT_STEPS)
+}
+
+type ReceiptConfig = runner.PlaceConfig[ReceiptGrant, ReceiptTables, Sender[ReceiptEntry], ()]
+
+type ReceiptJob: send {
+    settings: ReceiptConfig,
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]]
+}
+
+fn receipt_run(take job: ReceiptJob) -> Result[runner.Ended, runner.StartError] waits {
+    let ReceiptJob(
+        settings: take settings,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take job
+    runner.operate(take settings, take stop, status, Some(take watch))
+}
+
+type ReceiptPlace {
+    running: Task[Result[runner.Ended, runner.StartError]],
+    stop: Sender[()]
+}
+
+fn receipt_stop(take place: ReceiptPlace) waits {
+    let ReceiptPlace(running: take running, stop: take stop) = take place
+    result.unwrap(channel.send(stop, ()))
+    if let Ok(Ok(Stopped(None))) = task.join(take running) {} else {
+        fail("expected a clean shutdown with no scheduled work")
+    }
+}
+
+fn receipt_open(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    entered: Sender[ReceiptEntry],
+    take selection: runner.Selection,
+) -> (ReceiptPlace, client.Client) waits {
+    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session.n_pool = 4194304u64
+    let mut sizes = disk_options().settings
+    sizes.limits = Some(store.small_place_limits())
+    sizes.checkpoint_bytes = Some(65536u64)
+    sizes.group_bytes = Some(65536u64)
+    let settings: ReceiptConfig = runner.PlaceConfig(
+        startup: None,
+        backing: runner.disk_backing(dir),
+        sizes: take sizes,
+        selection: take selection,
+        place: code.describe(receipt_place),
+        n_place: 1048576u64,
+        schema: code.describe(receipt_schema),
+        session,
+        max_sessions: 1u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net,
+        tasks,
+        clock,
+        random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: Some(runner.wire_plain(plain_probe_caller, 4096u64, 65536u64)),
+        grants: Some(runner.Grants(
+            attempt: Some(runner.Mint(
+                seed: channel.sender(entered),
+                mint: receipt_mint,
+                mint_bytes: 65536u64,
+                mint_steps: runner.DEFAULT_STEPS,
+            )),
+            call: None,
+            claim: None,
+            bind: None,
+        )),
+        triggers: Some(runner.TriggerConfig(
+            entries: receipt_entries(),
+            author: subject_caller(1u8),
+        )),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let allowance = result.unwrap(runner.operate_task_bytes(settings))
+    let (stop, halt): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        watch,
+        phases,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
+    let status = result.unwrap(runner.status_root())
+    let job = ReceiptJob(
+        settings: take settings,
+        stop: take halt,
+        status: latest.handle(status),
+        watch: take watch,
+    )
+    let running = task.spawn(tasks, bytes allowance, take job, receipt_run)
+    let events = result.unwrap(channel.receive(phases))
+    loop {
+        match channel.receive(events) {
+            Ok(Ready) => break,
+            Ok(Starting(_)) => (),
+            _ => fail("receipt place did not become ready"),
+        }
+    }
+    let c = result
+        .unwrap(client.client_at(
+        tasks,
+        client.worker_cost(SocketWithProvider),
+        net,
+        clock,
+        random,
+        result.unwrap(client.entry_keys(receipt_place)),
+        std.wsock.defaults(std.http_origin.native_origin()),
+        managed_address(latest.read(status)),
+        b"127.0.0.1",
+        runner.credential.fixed(fixture.token(b"\x01")),
+        None,
+        5000u64,
+    ))
+    (ReceiptPlace(running: take running, stop: take stop), take c)
+}
+
+fn receipt_check(mut c: client.Client, tasks: Tasks, expected: (u64, u64)) waits {
+    let read = client.query_entry(receipt_read, runner.slots())
+    let Some(
+        Returned(sibling),
+    ) = result.unwrap(client.fence(mut c, read, 1u64, tasks, 5000u64)).value else {
+        fail("missing sibling settlement")
+    }
+    assert(sibling == b"ok")
+    let Some(
+        OutOfBytes(requested, available),
+    ) = result.unwrap(client.fence(mut c, read, 2u64, tasks, 5000u64)).value else {
+        fail("missing launch refusal")
+    }
+    assert((requested, available) == expected)
+    let Some(
+        Returned(dependent),
+    ) = result.unwrap(client.fence(mut c, read, 3u64, tasks, 5000u64)).value else {
+        fail("missing dependent result")
+    }
+    let codec: std.codec.Codec[(u64, u64)] = std.codec.of()
+    assert(result.unwrap(std.codec.decode(codec, dependent)) == expected)
+    assert(option.is_none(result.unwrap(client.fence(mut c, read, 4u64, tasks, 5000u64)).value))
+}
+
+@test
+fn trigger_launch_refusal_reaches_live_client_and_reopens(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(8u64)
+    let (
+        running,
+        first,
+    ) = receipt_open(dir, clock, random, tasks, net, trace_sink, to, Current(0u64))
+    let mut c = take first
+    let read = client.query_entry(receipt_read, runner.slots())
+    let refused = result.unwrap(client.subscribe(mut c, read, 2u64, 5000u64))
+    let before = option.unwrap(result.unwrap(client.current(c, refused, 0u64)))
+    assert(option.is_none(before.value))
+    let answer = result
+        .unwrap(client.call(mut c, client.transact_entry(receipt_siblings), (), 5000u32))
+    let client.Replied(answer: Returned(Ok(id)), ..) = take answer else {
+        fail("could not arm siblings")
+    }
+    let seen = result.unwrap(client.changed(mut c, refused, before.version, 5000u64))
+    assert(seen.version > id.version)
+    let client.Seen(value: Some(OutOfBytes(requested, available)), ..) = take seen else {
+        fail("client did not receive the launch refusal")
+    }
+    assert(requested > available && requested >= RECEIPT_BODY_BYTES)
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    let sibling = result.unwrap(channel.receive_until(entered, At(clock, until)))
+    assert(sibling.run == 1u64)
+    assert(option.is_none(result.unwrap(client.fence(mut c, read, 1u64, tasks, 5000u64)).value))
+    let dependent = result.unwrap(client.subscribe(mut c, read, 3u64, 5000u64))
+    let pending = option.unwrap(result.unwrap(client.current(c, dependent, 0u64)))
+    assert(option.is_none(pending.value))
+    result.unwrap(channel.send(sibling.resume, ()))
+    let done = result.unwrap(client.changed(mut c, dependent, pending.version, 5000u64))
+    assert(option.is_some(done.value))
+    assert(result.unwrap(channel.try_receive(entered)).run == 3u64)
+    receipt_check(mut c, tasks, (requested, available))
+    client.close(take c)
+    receipt_stop(take running)
+    let (reopened, second) = receipt_open(dir, clock, random, tasks, net, trace_sink, to, Reopen)
+    let mut after = take second
+    receipt_check(mut after, tasks, (requested, available))
+    client.close(take after)
+    receipt_stop(take reopened)
+    if let Error(Empty) = channel.try_receive(entered) {} else {
+        fail("unexpected trigger body entry")
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
