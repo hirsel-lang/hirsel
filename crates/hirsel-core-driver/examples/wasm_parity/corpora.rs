@@ -439,7 +439,11 @@ pub fn run_front_cases(
         let mut names = BTreeSet::new();
         let mut parsed_calls = Vec::new();
         let mut non_scalar = false;
-        let mut waits = 0usize;
+        let tests: BTreeSet<String> = super::programs::find_test_functions(orig_source)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let mut unadmitted = 0usize;
         let mut excluded_lines = 0usize;
         for line in orig_source
             .lines()
@@ -455,9 +459,9 @@ pub fn run_front_cases(
             else {
                 continue;
             };
-            // As for std laws: a `waits` function is not a closed synchronous compute export.
-            if is_waits_fn(orig_source, fn_name.trim()) {
-                waits += 1;
+            // Neither a `waits` nor a `@test` function is a closed synchronous compute export.
+            if is_waits_fn(orig_source, fn_name.trim()) || tests.contains(fn_name.trim()) {
+                unadmitted += 1;
                 continue;
             }
             let fn_key = format!("{rel}:{}", fn_name.trim());
@@ -485,13 +489,13 @@ pub fn run_front_cases(
             parsed_calls.push((call_str.trim().to_owned(), fn_name.trim().to_owned(), args));
         }
         if non_scalar || names.is_empty() {
-            let reason = if non_scalar || waits + excluded_lines == 0 {
+            let reason = if non_scalar || unadmitted + excluded_lines == 0 {
                 "takes host capability or non-scalar argument in expect: run".into()
             } else if excluded_lines == 0 {
-                format!("all {waits} run line(s) call a `waits` function")
+                format!("all {unadmitted} run line(s) call a `waits` or `@test` function")
             } else {
                 format!(
-                    "every run line is excluded ({excluded_lines}) or calls a `waits` function ({waits})"
+                    "every run line is excluded ({excluded_lines}) or calls a `waits` or `@test` function ({unadmitted})"
                 )
             };
             report.excluded += 1;

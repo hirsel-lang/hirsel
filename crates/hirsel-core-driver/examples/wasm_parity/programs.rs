@@ -30,7 +30,7 @@ fn has_empty_authority(pkg: &pkg_v1::Package) -> bool {
             .is_some_and(|t| t.grants.is_empty() && !t.sources.is_empty())
 }
 
-fn find_test_functions(source: &str) -> Vec<(String, bool)> {
+pub(super) fn find_test_functions(source: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
     let mut i = 0;
