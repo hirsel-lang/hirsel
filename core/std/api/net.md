@@ -39,14 +39,14 @@ returns `Ok(true)` once all `count` bytes arrive, `Ok(false)` if the stream ends
 before `count` bytes, or `Error(NetError)` on failure or timeout. `Ok(false)`
 and `Error` leave `out` at its entry length.
 
-## Host TCP defaults
+## TCP options
 
-The native host sets `TCP_NODELAY` on every ordinary TCP `connect` and `accept`
-(and `SO_REUSEADDR` on IPv4 listeners / `IPV6_V6ONLY` on IPv6 sockets). On the
-TLS server accept path only, after handshake, it also sets `TCP_NOTSENT_LOWAT`
-to 16 KiB (16,384 bytes); plain TCP sockets and TLS client connections do not
-set `TCP_NOTSENT_LOWAT`. Treat these as native implementation defaults rather
-than portable caller rights ([NET-1](../../../docs/spec/net.md#net-1-socket-operation-declarations));
+`host.connect` and `host.listen` open with `net.tcp_defaults()` (`nodelay: true`,
+`notsent_lowat: 0`, no keepalive). The host adds no per-path option of its own: a
+server that wants write pacing passes `notsent_lowat` in `host.listen_with`, and every
+caller-visible option comes from `TcpOptions` and `host.tcp_set_option`
+([NET-1](../../../docs/spec/net.md#net-1-socket-operation-declarations),
+[NET-1a](../../../docs/spec/net.md#net-1a-socket-option-allowance-timestamp-and-info-contract)).
 UDP options and single-socket group ownership are specified separately in
 [NET-16](../../../docs/spec/net.md#net-16-udp-groups).
 
