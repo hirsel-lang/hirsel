@@ -313,6 +313,7 @@ pub fn lower_release<R: Send, E: Send>(
                 codegen_jobs,
                 key: visit.key,
                 symbols: visit.symbols,
+                members: visit.members,
                 lower: visit.lower,
                 target,
             })
@@ -404,6 +405,7 @@ pub struct ReleasePartition<'a> {
     /// the printed oracle does not need to inspect fresh modules.
     pub key: Option<hirsel_core_ids::ContentHash>,
     symbols: Option<Vec<String>>,
+    members: Vec<(String, usize)>,
     lower: core::LowerPartition<'a>,
     target: hirsel_core_layout::Target,
 }
@@ -413,6 +415,12 @@ impl ReleasePartition<'_> {
     /// bodies already included. The partition optimizer needs no lent std.
     pub fn uses_projected_imports(&self) -> bool {
         self.symbols.is_some()
+    }
+
+    /// Each function the partition owns, by symbol, with its Core
+    /// instruction count, in plan order. Empty for an unpartitioned unit.
+    pub fn members(&self) -> &[(String, usize)] {
+        &self.members
     }
 
     /// The `exports` (sorted) that name a function of the partition's module:

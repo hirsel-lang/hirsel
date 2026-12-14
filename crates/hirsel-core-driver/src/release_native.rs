@@ -387,12 +387,22 @@ fn emit_release_image(
                             "hirsel-llvm-partition {index} hit {}",
                             start.elapsed().as_nanos()
                         );
+                        eprintln!(
+                            "hirsel-llvm-residual {index} key={key} result=hit {}",
+                            std.evidence(partition.members())
+                        );
                     }
                     reused_partitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok::<_, NativeStop>(offload::Piece::Ready(hit.0, hit.1));
                 }
                 let output_key = key.unwrap_or(unit);
                 if let Some(piece) = dispatch.lookup(store, spool, output_key)? {
+                    if start.is_some() {
+                        eprintln!(
+                            "hirsel-llvm-residual {index} key={output_key} result=remote {}",
+                            std.evidence(partition.members())
+                        );
+                    }
                     return Ok(piece);
                 }
                 lowered_partitions.fetch_add(
@@ -417,6 +427,7 @@ fn emit_release_image(
                     Some(bytes) if !bytes.is_empty() => hirsel_llvm_lazy::Lend::Borrow(bytes),
                     _ => hirsel_llvm_lazy::Lend::None,
                 };
+                let evidence = start.map(|_| std.evidence(partition.members()));
                 let beside = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let new_peak = (cfg!(test) || memory.is_some())
                     && peak.fetch_max(beside, std::sync::atomic::Ordering::SeqCst) < beside;
@@ -452,6 +463,10 @@ fn emit_release_image(
                         held.len(),
                         held.iter().filter(|part| part.compiled).count()
                     );
+                }
+                if let Some(evidence) = evidence {
+                    let key = key.map_or_else(|| "none".to_owned(), |key| key.to_string());
+                    eprintln!("hirsel-llvm-residual {index} key={key} result=lowered {evidence}");
                 }
                 record.sites = sites.sites;
                 record.debug_sites = sites.debug_sites;
@@ -805,6 +820,7 @@ b0(v0: ptr(place t1)):
                 points: BTreeMap::new(),
                 parts: Default::default(),
                 lent: Vec::new(),
+                blocked: BTreeMap::new(),
                 lowered: 0,
             };
             let parts = emit_release_image(

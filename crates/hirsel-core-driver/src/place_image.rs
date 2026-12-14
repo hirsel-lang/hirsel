@@ -278,11 +278,13 @@ impl VerifiedRelease {
             units: BTreeMap::new(),
             addresses: Arc::default(),
         };
-        let helpers = class_install::project(
+        let roles = class_install::roles(&export, &self.recipe().toolchain, &source)?;
+        let projection = class_install::project(
             &main,
             &placement,
             &self.recipe().toolchain,
             (&export, Some(&ordinary)),
+            &roles,
             &source,
             &mut extra,
             retained.as_deref_mut().map(|link| &mut link.helpers),
@@ -306,7 +308,7 @@ impl VerifiedRelease {
             &files,
             &placement,
             &serving_recipe,
-            (&main, &helpers),
+            (&main, &projection),
             export,
             &decl,
             options,
@@ -326,7 +328,7 @@ fn assemble_place_closure(
     files: &[wire::SourceRow],
     placement: &wire::Placement,
     serving_recipe: &hirsel_mod::ServingRecipe,
-    (main, [install, prepare, preflight]): (&Identity, &[Identity; 3]),
+    (main, projection): (&Identity, &class_install::Projection),
     export: crate::code_admission::ExportClosure<crate::code_admission::AdmittedModule>,
     decl: &EntryDecl,
     options: NativeOptions,
@@ -334,8 +336,14 @@ fn assemble_place_closure(
     mut retained: Option<&mut PlaceLink>,
     body_source: Option<Arc<crate::code_admission::BodySource>>,
     precomputed_facts: Option<BTreeMap<Identity, Arc<place_members::Facts>>>,
-    (library, packed_libraries): (Option<&Path>, &[PathBuf]),
+    (library, packed_libraries): (Option<&Path>, &[(PathBuf, ContentHash)]),
 ) -> Result<BuildProduct, NativeStop> {
+    let [install, prepare, preflight] = &projection.helpers;
+    if !export.units.contains_key(preflight) {
+        return Err(NativeStop::Entry(
+            "the Runner Prepare preflight does not resolve in the Place closure".into(),
+        ));
+    }
     let memory = crate::assembly_memory::Probe::enabled();
     let schema = Some(serving_recipe.schema);
     let target = hirsel_core_layout::Target::from_triple(&options.target)
@@ -540,7 +548,7 @@ fn assemble_place_closure(
             packed_libraries,
             files,
             &options,
-            &entered,
+            (&entered, &projection.changed),
         )? {
             Some(side) => side,
             None => std_side(&units, entry, library, &options, files)?,
@@ -963,7 +971,7 @@ fn installed_std_library(compiler: hirsel_core_ids::CompilerIdentity) -> Option<
         .map(|image| image.store_root())
 }
 
-fn packed_libraries(target: &str, prepared: &[ContentHash]) -> Vec<PathBuf> {
+fn packed_libraries(target: &str, prepared: &[ContentHash]) -> Vec<(PathBuf, ContentHash)> {
     if prepared.is_empty() {
         return Vec::new();
     }

@@ -120,6 +120,10 @@ pub(crate) struct StagedStdUnit {
 }
 
 impl StagedStdUnit {
+    pub(in crate::native) fn body_hash(&self) -> ContentHash {
+        self.code.body.hash
+    }
+
     pub(in crate::native) fn load(self) -> io::Result<Unit> {
         let bytes = self.annex.read()?;
         let annex = Annex::read_frame(

@@ -125,7 +125,7 @@ impl<'a> Dispatch<'a> {
                 llvm: crate::tool_inputs::llvm_library()?,
                 runtime,
                 std: std.key,
-                lent: std.lent.iter().map(|b| b.address).collect(),
+                lent: std.lent.iter().map(|(_, b)| b.address).collect(),
                 entry,
                 entered: entered.to_vec(),
                 closed,

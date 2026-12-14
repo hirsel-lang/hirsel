@@ -7,13 +7,13 @@ use super::*;
 /// unlike the cache key the part's object is stored under.
 pub(super) fn finish(
     alias: ContentHash,
-    part: &StdPart,
+    part: &Part,
     object: &[u8],
-    exports: &BTreeSet<String>,
+    module: &StdModule,
     private_names: &BTreeSet<&[u8]>,
-    lends: bool,
     shared_names: &BTreeSet<&[u8]>,
 ) -> Result<(NativeObject, Adjacency), String> {
+    let (exports, lends) = (&module.exports, module.lends);
     let mut cut =
         hirsel_llvm_lazy::core::split_native_object(object, &[(&part.name, alias)], true, None)?;
     let mut object = cut.pop().ok_or("a release std part cuts to no object")?;
@@ -38,7 +38,7 @@ pub(super) fn finish(
     let suffix = |name: &[u8]| {
         symbol_suffix(
             name,
-            part.module,
+            &module.namespace,
             lends,
             !lends && shared_names.contains(name),
             private_names.contains(name) || own.contains(name),
@@ -55,7 +55,7 @@ pub(super) fn finish(
     if let Some(debug) = &mut object.debug {
         for section in &mut debug.sections {
             if let Some(suffix) = suffix(section.symbol.as_bytes()) {
-                section.symbol.push_str(&suffix);
+                section.symbol.push_str(suffix);
             }
         }
     }

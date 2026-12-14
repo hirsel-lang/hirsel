@@ -47,7 +47,6 @@ use crate::remote::{self, Remote};
 use hirsel_core_ir::step_contexts::Summary;
 use hirsel_core_ir::{FuncId, Identity, release_recipe::SourceRow, source::NativeObject};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 #[path = "std_release/deferred.rs"]
 mod deferred;
 #[path = "std_release/finish.rs"]
@@ -62,15 +61,17 @@ pub(crate) mod image;
 #[path = "std_release/prebuild.rs"]
 mod prebuild;
 use prebuild::lower;
+#[path = "std_release/objects.rs"]
+mod objects;
 #[path = "std_release/select.rs"]
 mod select;
+#[path = "std_release/selection.rs"]
+mod selection;
 #[path = "std_release/stored.rs"]
 mod stored;
-use stored::{
-    code_name, load_record, named_rows, part_name, read_prebuilt_object, record_files, whole,
-};
+use stored::{code_name, load_record, named_rows, record_files, whole};
 
-const STD_SCHEMA: u32 = 18;
+const STD_SCHEMA: u32 = 19;
 
 /// The largest body, in LLVM instructions after the std's optimiser, the std
 /// lends a program's inliner. LLVM's inline cost decides each call site; this
@@ -91,21 +92,67 @@ fn library(definition: &DefPath) -> bool {
 struct StdRecord {
     schema: u32,
     prebuilt: bool,
+    prepared: Option<ContentHash>,
     requested: Vec<Identity>,
-    roots: Vec<Identity>,
-    units: Vec<(Identity, ContentHash)>,
-    summaries: Vec<(ContentHash, Summary)>,
+    roots: Vec<StdRoot>,
+    units: Vec<StdUnit>,
     points: crate::source_delta::FilePoints,
-    exports: Vec<BTreeSet<String>>,
+    modules: Vec<StdModule>,
     parts: Vec<StdPart>,
-    lent: Vec<Bare>,
-    lends: Vec<bool>,
     shared: BTreeSet<String>,
-    dependencies: Option<Vec<Vec<u32>>>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct StdRoot {
+    identity: Identity,
+    code: ContentHash,
+    summary: Summary,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct StdUnit {
+    identity: Identity,
+    owner: ContentHash,
+    member: Option<ContentHash>,
+    files: Vec<u32>,
+    edges: Vec<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct StdModule {
+    namespace: String,
+    exports: BTreeSet<String>,
+    lends: bool,
+    lent: Bare,
+    members: Vec<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Edge {
+    Inlined(u32),
+    Private(u32),
+    Shared(u32),
+    Imported(u32),
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct PartObject {
+    frame: Bare,
+    length: u64,
+    adjacency: Adjacency,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 struct StdPart {
+    key: ContentHash,
+    def: Part,
+    unit: Option<u32>,
+    edges: Vec<Edge>,
+    object: Option<PartObject>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+struct Part {
     name: String,
     strong: bool,
     module: usize,
@@ -117,8 +164,9 @@ pub struct StdSide {
     pub roots: BTreeSet<Identity>,
     pub summaries: BTreeMap<ContentHash, Summary>,
     pub points: crate::source_delta::FilePoints,
-    pub(crate) parts: StdParts,
-    pub(crate) lent: Vec<Bare>,
+    pub(crate) parts: Vec<StdParts>,
+    pub(crate) lent: Vec<(usize, Bare)>,
+    pub(crate) blocked: BTreeMap<String, Vec<String>>,
     pub lowered: u64,
 }
 
@@ -130,14 +178,30 @@ pub(crate) struct SideUnits<U> {
     dependencies: Option<Vec<Vec<u32>>>,
 }
 
+/// The registered prepared library a packed record binds: its digest, and the
+/// member key of each body it validated.
+pub(crate) struct PreparedBinding {
+    pub(crate) digest: ContentHash,
+    pub(crate) members: BTreeMap<ContentHash, ContentHash>,
+}
+
 trait LowerUnit: Clone {
     fn owner(&self) -> io::Result<ContentHash>;
+    fn body(&self) -> ContentHash;
+    fn files(&self) -> Vec<std::sync::Arc<str>>;
     fn load(self) -> io::Result<Unit>;
 }
 
 impl LowerUnit for Unit {
     fn owner(&self) -> io::Result<ContentHash> {
         Unit::owner(self)
+    }
+    fn body(&self) -> ContentHash {
+        self.code.body.hash
+    }
+    fn files(&self) -> Vec<std::sync::Arc<str>> {
+        let files: BTreeSet<_> = self.annex().sites().map(|s| s.file.clone()).collect();
+        files.into_iter().collect()
     }
     fn load(self) -> io::Result<Unit> {
         Ok(self)
@@ -147,6 +211,12 @@ impl LowerUnit for Unit {
 impl LowerUnit for StagedStdUnit {
     fn owner(&self) -> io::Result<ContentHash> {
         Ok(self.owner)
+    }
+    fn body(&self) -> ContentHash {
+        self.body_hash()
+    }
+    fn files(&self) -> Vec<std::sync::Arc<str>> {
+        self.files.clone()
     }
     fn load(self) -> io::Result<Unit> {
         StagedStdUnit::load(self)
@@ -166,12 +236,13 @@ const STD_NAMESPACE: &str = hirsel_llvm_lazy::LENT_NAMESPACE;
 /// Ends with [`STD_NAMESPACE`] so reach resolution treats it as std-owned.
 const SHARED_NAMESPACE: &str = "$shared$std";
 
-fn namespace(module: usize) -> Cow<'static, str> {
-    if module == 0 {
-        Cow::Borrowed(STD_NAMESPACE)
-    } else {
-        Cow::Owned(format!("$part{module}{STD_NAMESPACE}"))
-    }
+/// A prebuilt module's namespace names its roots, never its position, so a
+/// module's private definitions keep their names however the side is ordered.
+fn module_namespace(module: &ModuleRoots) -> io::Result<String> {
+    let roots: Vec<_> = module.roots.iter().chain(&module.shared).collect();
+    let digest = hirsel_core_ids::encoding::key("hirsel.core-std-module.v1", &roots)?;
+    let hex = digest.to_string();
+    Ok(format!("$m{}{STD_NAMESPACE}", &hex[..16]))
 }
 
 /// Whether a non-exported symbol defined in a deferred (`lends == false`)
@@ -186,46 +257,72 @@ fn is_shared_deferred_symbol(name: &[u8]) -> bool {
     if name.starts_with(b"hirsel.g.") {
         return true;
     }
-    name.len() >= 65
+    content_symbol(name).is_some_and(|stem| stem.len() == name.len() || name[65] == b'.')
+}
+
+/// The `h`-prefixed digest a content or identity symbol starts with.
+impl StdSide {
+    /// A residual partition's evidence: each member with its instruction
+    /// count, then each blocked member's sorted witnesses, joined by the
+    /// member's identity symbol.
+    pub(crate) fn evidence(&self, members: &[(String, usize)]) -> String {
+        use std::fmt::Write;
+        let mut row = format!("build={}", self.key);
+        for (symbol, instructions) in members {
+            write!(row, " member={symbol}:{instructions}").unwrap();
+        }
+        for (symbol, _) in members {
+            let stem = content_symbol(symbol.as_bytes()).map_or(symbol.as_str(), |stem| {
+                std::str::from_utf8(stem).unwrap_or(symbol)
+            });
+            for witness in self.blocked.get(stem).into_iter().flatten() {
+                write!(row, " blocked={symbol} {witness}").unwrap();
+            }
+        }
+        row
+    }
+}
+
+fn content_symbol(name: &[u8]) -> Option<&[u8]> {
+    (name.len() >= 65
         && name[0] == b'h'
         && name[1..65]
             .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        && (name.len() == 65 || name[65] == b'.')
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
+    .then(|| &name[..65])
 }
 
-fn symbol_suffix(
+fn symbol_suffix<'a>(
     name: &[u8],
-    module: usize,
+    namespace: &'a str,
     lends: bool,
     is_shared_helper: bool,
     is_private_local: bool,
-) -> Option<Cow<'static, str>> {
+) -> Option<&'a str> {
     if !lends && is_shared_helper {
-        Some(Cow::Borrowed(SHARED_NAMESPACE))
+        Some(SHARED_NAMESPACE)
     } else if is_private_local {
         if !lends && is_shared_deferred_symbol(name) {
-            Some(Cow::Borrowed(SHARED_NAMESPACE))
+            Some(SHARED_NAMESPACE)
         } else {
-            Some(namespace(module))
+            Some(namespace)
         }
     } else {
         None
     }
 }
 
-fn part_final_name(
-    part: &StdPart,
-    exports: &BTreeSet<String>,
-    lends: bool,
-    shared: &BTreeSet<String>,
-) -> Vec<u8> {
+fn part_final_name(part: &Part, module: &StdModule, shared: &BTreeSet<String>) -> Vec<u8> {
     let mut name = part.name.as_bytes().to_vec();
-    if !part.name.is_empty() && !exports.contains(&part.name) {
-        let is_shared_helper = !lends && shared.contains(&part.name);
-        if let Some(suffix) =
-            symbol_suffix(&name, part.module, lends, is_shared_helper, part.strong)
-        {
+    if !part.name.is_empty() && !module.exports.contains(&part.name) {
+        let is_shared_helper = !module.lends && shared.contains(&part.name);
+        if let Some(suffix) = symbol_suffix(
+            &name,
+            &module.namespace,
+            module.lends,
+            is_shared_helper,
+            part.strong,
+        ) {
             name.extend_from_slice(suffix.as_bytes());
         }
     }
@@ -241,8 +338,9 @@ impl StdSide {
             roots: BTreeSet::new(),
             summaries: BTreeMap::new(),
             points: BTreeMap::new(),
-            parts: StdParts::default(),
+            parts: Vec::new(),
             lent: Vec::new(),
+            blocked: BTreeMap::new(),
             lowered: 0,
         }
     }
@@ -266,7 +364,7 @@ pub(crate) fn std_side(
             .any(|i| self::library(&i.definition) && scope.contains(&i.definition.0.package))
     });
     if covered {
-        return Ok(StdSide::empty(side_key(kin, false, &[], &[], &[], None)?));
+        return Ok(StdSide::empty(side_key(kin, false, None, &[], &[], &[])?));
     }
     if let Some(side) = prebuilt_side(units, library, kin, rows, options)? {
         return Ok(side);
@@ -279,7 +377,7 @@ pub(crate) fn std_side(
         select::program_side(units, entry)
     };
     if roots.is_empty() {
-        return Ok(StdSide::empty(side_key(kin, false, &[], &[], &[], None)?));
+        return Ok(StdSide::empty(side_key(kin, false, None, &[], &[], &[])?));
     }
     let units: BTreeMap<_, _> = reached
         .into_iter()
@@ -301,7 +399,8 @@ pub(crate) fn std_side(
     };
     let (shared, remote) = (Store::cas(&options.cas)?, remote::for_build(options));
     let (store, key, record, lowered) = lower(&generator, kin, side_units, &shared, remote)?;
-    side(&store, key, record, lowered)
+    let whole = selection::Selection::whole(&record);
+    side(vec![(store, key, record, whole)], key, lowered)
 }
 
 const MISSING_SIZE_STD: &str =
@@ -323,22 +422,36 @@ impl NativeOptions {
         }
         let store = Store::cas_artifact(&root)?;
         let kin = Generator::of(self).kin(crate::tool_inputs::llvm_library()?)?;
-        installed_record(&store, kin)?.ok_or_else(|| io::Error::other(MISSING_SIZE_STD))?;
+        installed_record(&store, kin, None)?.ok_or_else(|| io::Error::other(MISSING_SIZE_STD))?;
         Ok(())
     }
 }
 
+#[cfg(not(any(test, feature = "native-test-fixtures")))]
+fn admitted_owner(_: &Identity, unit: &Unit, _: ContentHash) -> io::Result<ContentHash> {
+    unit.owner()
+}
+#[cfg(any(test, feature = "native-test-fixtures"))]
+use adjacency_laws::observe_owner as admitted_owner;
+
 fn installed_record(
     store: &Store,
     kin: ContentHash,
+    prepared: Option<ContentHash>,
 ) -> io::Result<Option<(ContentHash, StdRecord)>> {
-    let Some(key) = store
-        .get(prebuilt_name(kin)?)?
-        .and_then(|bytes| decode::<ContentHash>(&bytes))
-    else {
+    let Some(bytes) = store.get(prebuilt_name(kin, prepared)?)? else {
         return Ok(None);
     };
-    Ok(load_record(store, key, kin)?.map(|record| (key, record)))
+    let key = decode::<ContentHash>(&bytes)
+        .ok_or_else(|| io::Error::other("an installed release std names no record"))?;
+    let record = load_record(store, key, kin)?
+        .ok_or_else(|| io::Error::other("an installed release std record is missing"))?;
+    if record.prepared != prepared {
+        return Err(io::Error::other(
+            "an installed release std record binds another prepared library",
+        ));
+    }
+    Ok(Some((key, record)))
 }
 
 fn prebuilt_side(
@@ -348,15 +461,78 @@ fn prebuilt_side(
     rows: &[SourceRow],
     options: &NativeOptions,
 ) -> Result<Option<StdSide>, NativeStop> {
-    prebuilt_side_with(units, library, kin, rows, options, None)
+    let Some(path) = library
+        .map(|root| root.join(PREBUILT))
+        .filter(|path| path.is_dir())
+    else {
+        return Ok(None);
+    };
+    let store = Store::cas_artifact(&path)?;
+    let Some((key, record)) = installed_record(&store, kin, None)? else {
+        if options.codegen == hirsel_core_ids::CodegenProfile::Size {
+            return Err(NativeStop::Entry(MISSING_SIZE_STD.into()));
+        }
+        return Ok(None);
+    };
+    let mut matched = 0;
+    let mut matched_specialized = 0;
+    let specialized_library = |identity: &Identity| {
+        self::library(&identity.definition)
+            && !(identity.closures.is_empty() && identity.dictionaries.is_empty())
+    };
+    for row in &record.units {
+        let Some(unit) = units.get(&row.identity) else {
+            continue;
+        };
+        let candidate = admitted_owner(&row.identity, unit, row.owner)?;
+        if candidate != row.owner {
+            crate::meter::trace::count("std owner mismatch", 1);
+            return Ok(None);
+        }
+        if options
+            .coverage
+            .as_ref()
+            .is_some_and(|scope| scope.contains(&row.identity.definition.0.package))
+        {
+            return Ok(None);
+        }
+        matched += 1;
+        matched_specialized += u64::from(specialized_library(&row.identity));
+    }
+    for (file, digest) in record_files(&record) {
+        if crate::source_delta::file_digest(rows, file).is_some_and(|row| row != digest) {
+            return Ok(None);
+        }
+    }
+    crate::meter::trace::count("installed std owners matched", matched);
+    crate::meter::trace::count(
+        "specialized library owners outside installed std",
+        units.keys().filter(|id| specialized_library(id)).count() as u64 - matched_specialized,
+    );
+    // A program imports bodies only from modules defining a root in its
+    // checked closure. Calls left uninlined resolve to the shipped objects.
+    let symbols: BTreeSet<_> = units.keys().map(Identity::symbol).collect();
+    let lent = record
+        .modules
+        .iter()
+        .map(|module| !module.exports.is_disjoint(&symbols))
+        .collect();
+    let chosen = selection::Selection {
+        lent,
+        ..selection::Selection::whole(&record)
+    };
+    Ok(Some(side(vec![(store, key, record, chosen)], key, 0)?))
 }
 
+/// The packed records `libraries` hold for this build, each bound to its
+/// registered prepared library, cut to the parts whose consumed members
+/// agree with `units`. A Place lowers every other member it reaches itself.
 pub(super) fn packed_library_side(
     units: &BTreeMap<Identity, Unit>,
-    libraries: &[std::path::PathBuf],
+    libraries: &[(std::path::PathBuf, ContentHash)],
     rows: &[SourceRow],
     options: &NativeOptions,
-    entered: &[Identity],
+    (entered, changed): (&[Identity], &[Identity]),
 ) -> Result<Option<StdSide>, NativeStop> {
     #[cfg(any(test, feature = "native-test-fixtures"))]
     if adjacency_laws::std_only() {
@@ -366,151 +542,60 @@ pub(super) fn packed_library_side(
         return Ok(None);
     }
     let kin = Generator::of(options).kin(crate::tool_inputs::llvm_library()?)?;
-    for library in libraries {
-        if let Some(side) =
-            prebuilt_side_with(units, Some(library), kin, rows, options, Some(entered))?
-        {
-            return Ok(Some(side));
-        }
-    }
-    Ok(None)
-}
-
-fn prebuilt_side_with(
-    units: &BTreeMap<Identity, Unit>,
-    library: Option<&Path>,
-    kin: ContentHash,
-    rows: &[SourceRow],
-    options: &NativeOptions,
-    entered: Option<&[Identity]>,
-) -> Result<Option<StdSide>, NativeStop> {
-    let Some(path) = library
-        .map(|root| root.join(PREBUILT))
-        .filter(|path| path.is_dir())
-    else {
-        return Ok(None);
-    };
-    let store = Store::cas_artifact(&path)?;
-    let Some((key, mut record)) = installed_record(&store, kin)? else {
-        if options.codegen == hirsel_core_ids::CodegenProfile::Size {
-            return Err(NativeStop::Entry(MISSING_SIZE_STD.into()));
-        }
-        return Ok(None);
-    };
-    match (entered, &record.dependencies) {
-        (Some(entered), Some(dependencies))
-            if packed_closure_matches(&record, dependencies, units, entered) => {}
-        (None, None) => {}
-        _ => return Ok(None),
-    }
-    let mut matched = 0;
-    let mut matched_specialized = 0;
-    let specialized_library = |identity: &Identity| {
-        self::library(&identity.definition)
-            && !(identity.closures.is_empty() && identity.dictionaries.is_empty())
-    };
-    for (identity, owner) in &record.units {
+    let owner = |identity: &Identity, installed: ContentHash| -> io::Result<Option<ContentHash>> {
         let Some(unit) = units.get(identity) else {
+            return Ok(None);
+        };
+        admitted_owner(identity, unit, installed).map(Some)
+    };
+    let file = |path: &str| crate::source_delta::file_digest(rows, path);
+    let program = selection::Program {
+        owner: &owner,
+        file: &file,
+        entered,
+        changed,
+    };
+    let mut chosen = Vec::new();
+    let mut keys = Vec::new();
+    for (directory, digest) in libraries {
+        let path = directory.join(PREBUILT);
+        if !path.is_dir() {
+            continue;
+        }
+        let store = Store::cas_artifact(&path)?;
+        let Some((key, record)) = installed_record(&store, kin, Some(*digest))? else {
             continue;
         };
-        #[cfg(not(any(test, feature = "native-test-fixtures")))]
-        let candidate = unit.owner()?;
-        #[cfg(any(test, feature = "native-test-fixtures"))]
-        let candidate = adjacency_laws::observe_owner(identity, unit, *owner)?;
-        if candidate != *owner {
-            crate::meter::trace::count("std owner mismatch", 1);
-            return Ok(None);
-        }
-        if options
-            .coverage
-            .as_ref()
-            .is_some_and(|scope| scope.contains(&identity.definition.0.package))
-        {
-            return Ok(None);
-        }
-        matched += 1;
-        matched_specialized += u64::from(specialized_library(identity));
+        let selection = selection::select(&record, &program)?;
+        keys.push((key, selection.key(&record)));
+        chosen.push((store, key, record, selection));
     }
-    for (file, digest) in record_files(&record) {
-        if crate::source_delta::file_digest(rows, file).is_some_and(|row| row != digest) {
-            return Ok(None);
-        }
-    }
-    // A program imports bodies only from modules defining a root in its
-    // checked closure. Calls left uninlined resolve to the shipped objects.
-    let symbols: BTreeSet<_> = units.keys().map(Identity::symbol).collect();
-    // Keep the new fixed partitions out of the optimizer's lending module.
-    // Their calls resolve through the same exported symbols as outlined std calls.
-    let std_exports = record.dependencies.is_some().then(|| {
+    let selected: usize = chosen
+        .iter()
+        .map(|(_, _, _, selection)| selection.roots.iter().filter(|&&root| root).count())
+        .sum();
+    #[cfg(any(test, feature = "native-test-fixtures"))]
+    adjacency_laws::packed_roots(chosen.iter().flat_map(|(_, _, record, selection)| {
         record
             .roots
             .iter()
-            .filter(|root| self::library(&root.definition))
-            .map(Identity::symbol)
-            .collect::<BTreeSet<_>>()
-    });
-    record.lent = record
-        .lent
-        .into_iter()
-        .zip(&record.exports)
-        .filter_map(|(blob, exports)| {
-            let lends_std = std_exports
-                .as_ref()
-                .is_none_or(|std| !exports.is_disjoint(std));
-            (lends_std && !exports.is_disjoint(&symbols)).then_some(blob)
-        })
-        .collect();
-    if record.dependencies.is_some() {
-        let selected = record.roots.iter().filter(|root| units.contains_key(*root));
-        #[cfg(any(test, feature = "native-test-fixtures"))]
-        adjacency_laws::packed_roots(selected.clone());
-        crate::meter::trace::count(
-            "installed packed library roots selected",
-            selected.count() as u64,
-        );
-    }
-    crate::meter::trace::count("installed std owners matched", matched);
-    crate::meter::trace::count(
-        "specialized library owners outside installed std",
-        units.keys().filter(|id| specialized_library(id)).count() as u64 - matched_specialized,
+            .zip(&selection.roots)
+            .filter(|(_, selected)| **selected)
+            .map(|(root, _)| &root.identity)
+    }));
+    #[cfg(any(test, feature = "native-test-fixtures"))]
+    adjacency_laws::blocked(
+        chosen
+            .iter()
+            .flat_map(|(_, _, _, selection)| &selection.blocked),
     );
-    side(&store, key, record, 0).map(Some)
-}
-
-/// Any emitted or lent definition selected by the Place must use the exact
-/// installed owner of every callee, including private bodies and imports
-/// supplied by another partition in this same record.
-fn packed_closure_matches(
-    record: &StdRecord,
-    dependencies: &[Vec<u32>],
-    units: &BTreeMap<Identity, Unit>,
-    entered: &[Identity],
-) -> bool {
-    let mut pending = Vec::new();
-    for root in record.roots.iter().filter(|root| units.contains_key(*root)) {
-        if entered.binary_search(root).is_ok() {
-            return false;
-        }
-        let Ok(at) = record.units.binary_search_by(|(id, _)| id.cmp(root)) else {
-            return false;
-        };
-        pending.push(at);
+    crate::meter::trace::count("installed packed library roots selected", selected as u64);
+    if selected == 0 {
+        crate::meter::trace::count("installed packed library empty selections", 1);
+        return Ok(None);
     }
-    if pending.is_empty() {
-        return false;
-    }
-    let mut seen = vec![false; record.units.len()];
-    while let Some(at) = pending.pop() {
-        if std::mem::replace(&mut seen[at], true) {
-            continue;
-        }
-        let (identity, _) = &record.units[at];
-        if !units.contains_key(identity) || entered.binary_search(identity).is_ok() {
-            return false;
-        }
-        pending.extend(dependencies[at].iter().map(|&child| child as usize));
-    }
-    true
+    let key = hirsel_core_ids::encoding::key("hirsel.core-std-selection.v1", &keys)?;
+    side(chosen, key, 0).map(Some)
 }
 
 pub use stored::PREBUILT;
@@ -532,6 +617,7 @@ pub(crate) trait StdReleaseProduct {
         &self,
         target: hirsel_core_layout::Target,
         directory: &Path,
+        prepared: PreparedBinding,
     ) -> Result<PrebuiltStd, NativeStop>;
 }
 
@@ -563,6 +649,7 @@ impl StdReleaseProduct for CheckProduct {
             store,
             units,
             modules,
+            prepared: None,
         })
     }
 
@@ -570,6 +657,7 @@ impl StdReleaseProduct for CheckProduct {
         &self,
         target: hirsel_core_layout::Target,
         directory: &Path,
+        prepared: PreparedBinding,
     ) -> Result<PrebuiltStd, NativeStop> {
         let roots = self.fixed_library_roots(|_| true)?;
         let store = Store::cas_artifact(&directory.join(PREBUILT))?;
@@ -580,6 +668,7 @@ impl StdReleaseProduct for CheckProduct {
             store,
             units,
             modules,
+            prepared: Some(prepared),
         })
     }
 }
@@ -592,6 +681,7 @@ pub struct PrebuiltStd {
     store: Store,
     units: SideUnits<StagedStdUnit>,
     modules: Vec<ModuleRoots>,
+    prepared: Option<PreparedBinding>,
 }
 
 /// The instance limit every release std is walked and lowered under: the
@@ -600,266 +690,118 @@ const SIDE_INSTANCE_LIMIT: usize = crate::instance_walk::DEFAULT_INSTANCE_LIMIT;
 
 use stored::{Generator, side_key};
 
+/// The side `chosen` exposes: only each record's surviving roots, summaries,
+/// points, lent bodies and parts.
 fn side(
-    store: &Store,
+    chosen: Vec<(Store, ContentHash, StdRecord, selection::Selection)>,
     key: ContentHash,
-    record: StdRecord,
     lowered: u64,
 ) -> Result<StdSide, NativeStop> {
-    let instance = record
-        .roots
-        .first()
-        .cloned()
-        .ok_or_else(|| NativeStop::Entry("the release std has no root".into()))?;
-    Ok(StdSide {
+    let mut side = StdSide {
         key,
-        lent: record.lent,
+        roots: BTreeSet::new(),
+        summaries: BTreeMap::new(),
+        points: BTreeMap::new(),
+        parts: Vec::with_capacity(chosen.len()),
+        lent: Vec::new(),
+        blocked: BTreeMap::new(),
         lowered,
-        roots: record.roots.into_iter().collect(),
-        summaries: record.summaries.into_iter().collect(),
-        points: record.points,
-        parts: StdParts {
-            key,
+    };
+    for (source, (store, _, record, chosen)) in chosen.into_iter().enumerate() {
+        let instance = record
+            .roots
+            .first()
+            .map(|root| root.identity.clone())
+            .ok_or_else(|| NativeStop::Entry("the release std has no root".into()))?;
+        for (root, _) in record
+            .roots
+            .into_iter()
+            .zip(&chosen.roots)
+            .filter(|(_, s)| **s)
+        {
+            if let Some(known) = side.summaries.insert(root.code, root.summary.clone())
+                && known != root.summary
+            {
+                return Err(NativeStop::Entry(format!(
+                    "installed std records disagree on the summary of {}",
+                    root.identity.definition
+                )));
+            }
+            side.roots.insert(root.identity);
+        }
+        for ((file, row), _) in record
+            .points
+            .into_iter()
+            .zip(&chosen.files)
+            .filter(|(_, k)| **k)
+        {
+            match side.points.get(&file) {
+                Some(known) if *known != row => {
+                    return Err(NativeStop::Entry(format!(
+                        "installed std records disagree on the points of {file}"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    side.points.insert(file, row);
+                }
+            }
+        }
+        side.lent.extend(
+            (record.modules.iter().zip(&chosen.lent))
+                .filter(|(_, lent)| **lent)
+                .map(|(module, _)| (source, module.lent)),
+        );
+        for (identity, witness) in &chosen.blocked {
+            (side.blocked.entry(identity.symbol()).or_default()).push(witness.to_string());
+        }
+        side.parts.push(StdParts {
             prebuilt: record.prebuilt,
-            packed_library: record.dependencies.is_some(),
+            packed_library: record.prepared.is_some(),
             instance: Some(instance),
-            store: Some(store.clone()),
-            exports: record.exports,
-            lends: record.lends,
+            store: Some(store),
+            modules: record.modules,
             shared: record.shared,
-            parts: record.parts,
-        },
-    })
+            parts: (record.parts.into_iter().zip(&chosen.parts))
+                .filter(|(_, kept)| **kept)
+                .map(|(part, _)| part)
+                .collect(),
+        });
+    }
+    for witnesses in side.blocked.values_mut() {
+        witnesses.sort();
+        witnesses.dedup();
+    }
+    Ok(side)
 }
 
 #[derive(Default)]
 pub(crate) struct StdParts {
-    key: ContentHash,
     prebuilt: bool,
     packed_library: bool,
     instance: Option<Identity>,
     store: Option<Store>,
-    exports: Vec<BTreeSet<String>>,
-    lends: Vec<bool>,
+    modules: Vec<StdModule>,
     shared: BTreeSet<String>,
     parts: Vec<StdPart>,
 }
 
 fn private_names<'a>(
     parts: &'a [StdPart],
-    exports: &[BTreeSet<String>],
-    lends: &[bool],
+    modules: &[StdModule],
     shared: &BTreeSet<String>,
 ) -> Vec<BTreeSet<&'a [u8]>> {
-    let mut names = vec![BTreeSet::new(); exports.len()];
-    for part in parts {
+    let mut names = vec![BTreeSet::new(); modules.len()];
+    for StdPart { def: part, .. } in parts {
+        let module = &modules[part.module];
         if part.strong
-            && !exports[part.module].contains(&part.name)
-            && (lends[part.module] || !shared.contains(&part.name))
+            && !module.exports.contains(&part.name)
+            && (module.lends || !shared.contains(&part.name))
         {
             names[part.module].insert(part.name.as_bytes());
         }
     }
     names
-}
-
-impl StdSide {
-    /// The std's objects a link of `program` takes, in part order: each part
-    /// defining a symbol `program`'s objects name and do not define, and
-    /// each part defining one those parts name, in turn. A unit generated
-    /// whole is its one part. The shared cache holds each part's object, or
-    /// gets it, generated from the part's bitcode alone, as its program
-    /// would have generated it, under the link contract.
-    pub(super) fn objects(
-        &self,
-        program: &[ObjectProduct],
-        options: &NativeOptions,
-        (scratch, spool): (&Store, &super::object_product::Spool),
-    ) -> Result<Vec<ObjectProduct>, NativeStop> {
-        let parts = &self.parts;
-        let (Some(instance), Some(store)) = (&parts.instance, &parts.store) else {
-            return Ok(Vec::new());
-        };
-        let emit = |message: String| NativeStop::Emit {
-            definition: instance.definition.clone(),
-            message,
-        };
-        let by_name: BTreeMap<Vec<u8>, usize> = parts
-            .parts
-            .iter()
-            .enumerate()
-            .filter(|(_, part)| !part.name.is_empty())
-            .map(|(i, part)| {
-                let name = part_final_name(
-                    part,
-                    &parts.exports[part.module],
-                    parts.lends[part.module],
-                    &parts.shared,
-                );
-                (name, i)
-            })
-            .collect();
-        let mut taken = vec![false; parts.parts.len()];
-        let mut reach = |names: Vec<Vec<u8>>| -> Result<Vec<usize>, NativeStop> {
-            let mut next = Vec::new();
-            for name in names {
-                match by_name.get(&name) {
-                    Some(&i) => {
-                        if !std::mem::replace(&mut taken[i], true) {
-                            next.push(i);
-                        }
-                    }
-                    None if name.ends_with(STD_NAMESPACE.as_bytes()) => {
-                        return Err(emit(format!(
-                            "no part of the release std defines {}",
-                            String::from_utf8_lossy(&name)
-                        )));
-                    }
-                    None => {}
-                }
-            }
-            Ok(next)
-        };
-        let mut next = if by_name.is_empty() {
-            (0..parts.parts.len()).collect()
-        } else {
-            let mut named = Vec::new();
-            for object in program {
-                let bytes = object.link_bytes()?.expect("a verified release object");
-                named.extend(
-                    hirsel_llvm_lazy::core::undefined_symbols(bytes.as_ref()).map_err(emit)?,
-                );
-            }
-            reach(named)?
-        };
-        let product = |key, bare: Bare, object: NativeObject| {
-            let frame = spool.put(&object.bytes, bare.check)?;
-            io::Result::Ok(ObjectProduct::staged(
-                (instance.clone(), key),
-                store,
-                bare,
-                frame,
-                object
-                    .debug
-                    .map(|debug| spool.put_debug(debug))
-                    .transpose()?,
-                false,
-            ))
-        };
-        let mut linked = BTreeMap::new();
-        let mut installed_reads = 0;
-        let mut private_names = None;
-        while !next.is_empty() {
-            let mut named = Vec::new();
-            let mut missed = Vec::new();
-            for i in next {
-                let key = part_name(self.key, i)?;
-                let object = if parts.prebuilt {
-                    read_prebuilt_object(store, key)?
-                } else {
-                    native_object::load_std(store, key)?
-                };
-                match object {
-                    Some((bare, object, adjacency)) => {
-                        installed_reads += u64::from(parts.prebuilt);
-                        let referenced = match adjacency {
-                            Some(adjacency) => adjacency.referenced,
-                            None => {
-                                #[cfg(any(test, feature = "native-test-fixtures"))]
-                                adjacency_laws::scanned();
-                                hirsel_llvm_lazy::core::undefined_symbols(&object.bytes)
-                                    .map_err(emit)?
-                            }
-                        };
-                        named.extend(referenced);
-                        linked.insert(i, product(key, bare, object)?);
-                    }
-                    None => missed.push(i),
-                }
-            }
-            if !missed.is_empty() {
-                let bitcode_spool = super::object_product::Spool::new(scratch);
-                let bitcode = missed
-                    .iter()
-                    .map(|&i| {
-                        let (_, code) =
-                            store
-                                .get_keyed_blob(code_name(self.key, i)?)?
-                                .ok_or_else(|| {
-                                    NativeStop::Entry(
-                                        "a release std part's bitcode is missing".into(),
-                                    )
-                                })?;
-                        Ok(deferred::Code::stage(&bitcode_spool, &code)?)
-                    })
-                    .collect::<Result<Vec<_>, NativeStop>>()?;
-                let target = hirsel_core_layout::Target::from_triple(&options.target)
-                    .expect("supported native target");
-                let private_names = private_names.get_or_insert_with(|| {
-                    self::private_names(&parts.parts, &parts.exports, &parts.lends, &parts.shared)
-                });
-                let empty_shared = BTreeSet::new();
-                let shared_bytes: BTreeSet<&[u8]> =
-                    parts.shared.iter().map(String::as_bytes).collect();
-                deferred::generate(
-                    options.codegen,
-                    bitcode.iter(),
-                    scratch.root(),
-                    target,
-                    &emit,
-                    |n, object| {
-                        let i = missed[n];
-                        let part = &parts.parts[i];
-                        let module_shared = if parts.lends[part.module] {
-                            &empty_shared
-                        } else {
-                            &shared_bytes
-                        };
-                        let (object, adjacency) = finish(
-                            bitcode[n].alias,
-                            part,
-                            object,
-                            &parts.exports[part.module],
-                            &private_names[part.module],
-                            parts.lends[part.module],
-                            module_shared,
-                        )
-                        .map_err(emit)?;
-                        let key = part_name(self.key, i)?;
-                        let bare = native_object::publish_std(store, key, &object, &adjacency)?;
-                        named.extend(adjacency.referenced);
-                        linked.insert(i, product(key, bare, object)?);
-                        Ok(())
-                    },
-                )?;
-            }
-            next = if by_name.is_empty() {
-                Vec::new()
-            } else {
-                reach(named)?
-            };
-        }
-        let products: Vec<_> = linked.into_values().collect();
-        #[cfg(any(test, feature = "native-test-fixtures"))]
-        adjacency_laws::selected(&products, installed_reads);
-        crate::meter::trace::count("installed std object reads", installed_reads);
-        if parts.packed_library {
-            crate::meter::trace::count("installed packed library object reads", installed_reads);
-        }
-        Ok(products)
-    }
-
-    #[cfg(any(test, feature = "native-test-fixtures"))]
-    pub fn codes(&self) -> Vec<Vec<u8>> {
-        let parts = &self.parts;
-        let store = parts.store.as_ref().expect("a std with parts");
-        (0..parts.parts.len())
-            .map(|i| {
-                let code = store.get_keyed_blob(code_name(self.key, i).unwrap());
-                code.unwrap().expect("a part's bitcode").1.to_vec()
-            })
-            .collect()
-    }
 }
 
 #[cfg(any(test, feature = "native-test-fixtures"))]

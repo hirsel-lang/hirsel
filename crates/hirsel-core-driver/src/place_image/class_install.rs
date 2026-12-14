@@ -145,47 +145,134 @@ impl<'a> ReverseCallers<'a> {
     }
 }
 
+/// The checked Runner members a Place's helpers specialize: the class
+/// Install and Prepare predicates, and the preflight the Prepare predicate
+/// hands its selector.
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Roles {
+    install: Identity,
+    prepare: Identity,
+    pub(super) preflight: Identity,
+}
+
+impl Roles {
+    fn of(&self, id: &Identity) -> Option<Helper> {
+        if *id == self.install {
+            Some(Helper::Install)
+        } else if *id == self.prepare {
+            Some(Helper::Prepare)
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolve each role once. Each predicate is the one checked Runner member
+/// of its name; the preflight is the checked `StaticFn[fn() -> Result[(),
+/// Exit]]` operand the Prepare predicate passes to its Runner selector.
+pub(super) fn roles(
+    serving: &ExportClosure<impl Sized>,
+    toolchain: &[hirsel_core_ids::PackageId],
+    source: &BodySource,
+) -> Result<Roles, NativeStop> {
+    let checked = |id: &Identity| toolchain.binary_search(&id.definition.0.package).is_ok();
+    let one = |name: &str| {
+        let mut found = (serving.units.keys())
+            .filter(|id| crate::placement::runner_member(&id.definition, name, checked(id)));
+        match (found.next(), found.next()) {
+            (Some(id), None) => Ok(id.clone()),
+            _ => Err(NativeStop::Entry(format!(
+                "Place requires one checked Runner `{name}`"
+            ))),
+        }
+    };
+    let install = one("class_install_projection")?;
+    let prepare = one("prepare_projection")?;
+    let refuse =
+        |what: &str| NativeStop::Entry(format!("invalid Runner Prepare preflight: {what}"));
+    let module = source.read_module(&serving.units[&prepare].code)?;
+    let entry = (0..module.functions.len())
+        .map(|f| FuncId(f as u32))
+        .find(|&f| {
+            module.functions[f.index()].body.is_some()
+                && module.identity(module.functions[f.index()].instance) == prepare
+        })
+        .ok_or_else(|| refuse("the Prepare predicate has no body"))?;
+    let budget = crate::code_admission::limits::local_budget();
+    let (selector, operand) = crate::placement::static_operand(&module, entry, &budget.debit())
+        .map_err(|error| refuse(&error.to_string()))?;
+    let selector = module.identity(module.functions[selector.index()].instance);
+    if selector.definition.0.package != prepare.definition.0.package
+        || selector.definition.0.modules != prepare.definition.0.modules
+    {
+        return Err(refuse("the selector is not a Runner member"));
+    }
+    let function = &module.functions[operand.source.index()];
+    let preflight = module.identity(function.instance);
+    if preflight.definition.0.package != prepare.definition.0.package
+        || preflight.definition.0.modules != prepare.definition.0.modules
+        || !preflight.closures.is_empty()
+        || !preflight.dictionaries.is_empty()
+    {
+        return Err(refuse("the operand is not a checked Runner member"));
+    }
+    let signature = &module.signatures[function.signature.index()];
+    if !signature.params.is_empty()
+        || signature.never
+        || (signature.results.is_empty() && signature.dest.is_none())
+    {
+        return Err(refuse("the operand is not `fn() -> Result[(), Exit]`"));
+    }
+    if module.revision_root(operand.source).identity() != &preflight {
+        return Err(refuse("the operand revises another member"));
+    }
+    if !serving.units.contains_key(&preflight) {
+        return Err(refuse("the operand is not in the Place closure"));
+    }
+    if preflight == install || preflight == prepare {
+        return Err(refuse("the operand names a predicate"));
+    }
+    Ok(Roles {
+        install,
+        prepare,
+        preflight,
+    })
+}
+
+/// The projected helpers `[install, prepare, preflight]`, and every
+/// original member whose helper copy differs from it.
+pub(super) struct Projection {
+    pub(super) helpers: [Identity; 3],
+    pub(super) changed: Vec<Identity>,
+}
+
 pub(super) fn project(
     main: &Identity,
     placement: &wire::Placement,
     toolchain: &[hirsel_core_ids::PackageId],
     (serving, ordinary): (&ExportClosure<impl Sized>, Option<&FxHashSet<ContentHash>>),
+    roles: &Roles,
     source: &Arc<BodySource>,
     out: &mut ExportClosure<AdmittedModule>,
     retained: Option<&mut Helpers>,
-) -> Result<[Identity; 3], NativeStop> {
-    let mut checks = serving.units.keys().filter(|id| {
-        crate::placement::runner_member(
-            &id.definition,
-            "prepare_preflight",
-            toolchain.binary_search(&id.definition.0.package).is_ok(),
-        )
-    });
-    let preflight = checks
-        .next()
-        .filter(|_| checks.next().is_none())
-        .ok_or_else(|| {
-            NativeStop::Entry("Place requires one checked Runner Prepare preflight".into())
-        })?;
+) -> Result<Projection, NativeStop> {
+    let member = |id: &Identity| {
+        serving
+            .units
+            .get_key_value(id)
+            .map(|(id, _)| id)
+            .ok_or_else(|| NativeStop::Entry(format!("the Place closure lacks {}", id.definition)))
+    };
+    let preflight = member(&roles.preflight)?;
     let mut retained = retained;
     let prior = retained.as_deref_mut().map(std::mem::take);
     let mut next = Helpers::default();
     let callers = ReverseCallers::build(serving, Arc::make_mut(&mut out.addresses), ordinary);
     // Both private helpers specialize the same predicates. They differ
     // only in the values substituted for those predicates.
-    let predicate = |id: &Identity| {
-        let checked = toolchain.binary_search(&id.definition.0.package).is_ok();
-        [
-            (Helper::Install, "class_install_projection"),
-            (Helper::Prepare, "prepare_projection"),
-        ]
-        .into_iter()
-        .find(|(_, name)| crate::placement::runner_member(&id.definition, name, checked))
-        .map(|(role, _)| role)
-    };
     let mut changed = BTreeSet::new();
     let mut pending = vec![main, &placement.factory.identity];
-    pending.extend(serving.units.keys().filter(|id| predicate(id).is_some()));
+    pending.extend([member(&roles.install)?, member(&roles.prepare)?]);
     while let Some(id) = pending.pop() {
         if changed.insert(id) {
             for &caller_idx in callers.callers_of(serving.addresses[id]) {
@@ -198,11 +285,11 @@ pub(super) fn project(
             helper,
             [main, preflight],
             placement,
-            toolchain,
+            (toolchain, roles),
             serving,
             &callers,
             &changed,
-            &|id| predicate(id).map(|role| role == helper),
+            &|id| roles.of(id).map(|role| role == helper),
             source,
             out,
             (prior.as_ref(), &mut next),
@@ -216,7 +303,10 @@ pub(super) fn project(
     if let Some(retained) = retained {
         *retained = next;
     }
-    Ok(helpers)
+    Ok(Projection {
+        helpers,
+        changed: changed.into_iter().cloned().collect(),
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "shared reverse-callgraph index")]
@@ -224,7 +314,7 @@ fn project_helper<'a>(
     helper: Helper,
     [main, preflight]: [&'a Identity; 2],
     placement: &wire::Placement,
-    toolchain: &[hirsel_core_ids::PackageId],
+    (toolchain, roles): (&[hirsel_core_ids::PackageId], &Roles),
     serving: &'a ExportClosure<impl Sized>,
     callers: &ReverseCallers<'a>,
     changed: &BTreeSet<&'a Identity>,
@@ -235,11 +325,12 @@ fn project_helper<'a>(
 ) -> Result<Identity, NativeStop> {
     let factory = &placement.factory.identity;
     let scope = key(
-        "hirsel.place-helper-scope.v1",
+        "hirsel.place-helper-scope.v2",
         &(
             matches!(helper, Helper::Prepare),
             factory,
             toolchain,
+            roles,
             &changed,
         ),
     )?;

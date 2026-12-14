@@ -31,7 +31,7 @@ fn installed_packed_std_owners_match_recipe() {
 }
 
 fn installed_packed_std_members(work: &Path) {
-    use super::std_release::{INSTALLED_REFUSED, capture_installed, capture_std_only};
+    use super::std_release::{capture_installed, capture_std_only};
     use crate::installation::{Flavour, Installed};
     use hirsel_pack::packed_place::{PackedImage, PackedSlot};
     use hirsel_rt_kernel::run_stop::ContainedWorker;
@@ -245,14 +245,24 @@ fn installed_packed_std_members(work: &Path) {
         }
 
         if name == "second" {
-            let (refused, trace) = capture_installed(Some(caller.clone()), || {
-                release.assemble_place_module(&host, &lease, &options)
+            let mut changed = options.clone();
+            changed.cas = member.join("changed-cas");
+            changed.output = member.join("changed.mod");
+            let (partial, trace) = capture_installed(Some(caller.clone()), || {
+                release.assemble_place_module(&host, &lease, &changed)
             });
-            assert!(
-                matches!(refused, Err(NativeStop::Entry(reason)) if reason == INSTALLED_REFUSED)
-            );
+            let partial = partial.unwrap();
             assert_eq!(trace.mismatch.as_ref(), Some(&caller));
-            assert_eq!(trace.installed_reads, 0);
+            assert!(!trace.packed_roots.contains(&caller));
+            assert!(trace.packed_roots.contains(&store));
+            let witness = format!("{} kind=owner", caller.definition);
+            assert!(
+                trace.blocked.iter().any(|(_, row)| row.contains(&witness)),
+                "{:?}",
+                trace.blocked,
+            );
+            assert!(trace.installed_reads > 0);
+            assert!(partial.compiled > 0);
         }
     }
 }

@@ -296,9 +296,23 @@ impl Installed {
             let consumer = root
                 .join("lib")
                 .join(llvm.file_name().expect("LLVM library filename"));
+            let index = hirsel_code_admission::prepared::PreparedIndex::read(
+                &hirsel_code_admission::prepared::path(&root, record),
+                compiler.0,
+                triple,
+                record,
+                image_id,
+                &crate::code_admission::limits::local_budget().debit(),
+            )
+            .map_err(io::Error::other)?;
+            let prepared = crate::native::std_release::PreparedBinding {
+                digest: record,
+                members: index.member_keys().collect(),
+            };
+            drop(index);
             let side = checked
                 .prebuild_batch(&image)
-                .prebuilt_packed_library(target, &image_dir)
+                .prebuilt_packed_library(target, &image_dir, prepared)
                 .map_err(io::Error::other)?;
             drop((checked, image));
             crate::store::packs::settle::settle_packs();
@@ -325,14 +339,14 @@ impl Installed {
         &self,
         target: &str,
         prepared: &[ContentHash],
-    ) -> Vec<PathBuf> {
+    ) -> Vec<(PathBuf, ContentHash)> {
         self.registration
             .prepared
             .get(target)
             .into_iter()
             .flatten()
             .filter(|row| prepared.binary_search(&row.record).is_ok())
-            .map(|row| self.root.join(&row.directory))
+            .map(|row| (self.root.join(&row.directory), row.record))
             .collect()
     }
 }

@@ -79,15 +79,10 @@ impl ImageProduct for CheckProduct {
                             row.held = held::root(&ir, instance.function);
                             row.has_body = ir.functions[instance.function.index()].body.is_some();
                             row.place_boundary = packed_library
-                                && (ir
+                                && ir
                                     .functions
                                     .iter()
-                                    .any(|f| f.pack_export && f.body.is_some())
-                                    || crate::placement::runner_member(
-                                        &id.definition,
-                                        "prepare_preflight",
-                                        true,
-                                    ));
+                                    .any(|f| f.pack_export && f.body.is_some());
                             row.weight = ir
                                 .functions
                                 .iter()
@@ -246,7 +241,7 @@ fn pack_chunks(
 fn partition_deferred(
     fixed: &[bool],
     deferred: &[usize],
-    rows: &[Row],
+    (rows, rank): (&[Row], &[usize]),
     edges: &[Vec<usize>],
     max_instructions: usize,
 ) -> Vec<ModuleRoots> {
@@ -269,6 +264,7 @@ fn partition_deferred(
                 shared_items.push(i);
             }
         }
+        shared_items.sort_by_key(|&i| rank[i]);
         let root_chunks = pack_chunks(deferred, rows, edges, &stop, true, max_instructions);
         let shared_chunks = pack_chunks(&shared_items, rows, edges, &stop, false, max_instructions);
         counts.fill(0);
@@ -376,9 +372,25 @@ fn partition(
         rows,
         index,
         packed_library,
-        CORE_INSTRUCTIONS,
-        DEFERRED_CORE_INSTRUCTIONS,
+        LEND_LIMIT,
+        (CORE_INSTRUCTIONS, DEFERRED_CORE_INSTRUCTIONS),
     )
+}
+
+fn fits(root: usize, rows: &[Row], edges: &[Vec<usize>], limit: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![root];
+    let mut weight = 0;
+    while let Some(i) = pending.pop() {
+        if seen.insert(i) {
+            weight += rows[i].weight;
+            if weight > limit {
+                return false;
+            }
+            pending.extend_from_slice(&edges[i]);
+        }
+    }
+    true
 }
 
 fn partition_with_limits(
@@ -386,23 +398,37 @@ fn partition_with_limits(
     rows: &[Row],
     index: &BTreeMap<Identity, usize>,
     packed_library: bool,
-    lending_limit: usize,
-    deferred_limit: usize,
+    lend_limit: usize,
+    (lending_limit, deferred_limit): (usize, usize),
 ) -> Vec<ModuleRoots> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| rows[a].identity.cmp(&rows[b].identity));
+    let mut rank = vec![0usize; rows.len()];
+    for (at, &i) in order.iter().enumerate() {
+        rank[i] = at;
+    }
     let edges: Vec<Vec<usize>> = rows
         .iter()
-        .map(|row| match &row.children {
-            Ok(children) => children.iter().map(|id| index[id]).collect(),
-            Err(_) => Vec::new(),
+        .map(|row| {
+            let mut children: Vec<usize> = match &row.children {
+                Ok(children) => children.iter().map(|id| index[id]).collect(),
+                Err(_) => Vec::new(),
+            };
+            children.sort_by_key(|&i| rank[i]);
+            children.dedup();
+            children
         })
         .collect();
+    let mut roots: Vec<&Identity> = roots.iter().collect();
+    roots.sort();
+    roots.dedup();
     let mut fixed = vec![false; rows.len()];
-    for root in roots {
-        fixed[index[root]] = true;
+    for root in &roots {
+        fixed[index[*root]] = true;
     }
     let mut modules = Vec::new();
     if !packed_library {
-        let all: Vec<usize> = roots.iter().map(|root| index[root]).collect();
+        let all: Vec<usize> = roots.iter().map(|root| index[*root]).collect();
         for (chunk_roots, chunk_reached) in
             pack_chunks(&all, rows, &edges, &fixed, true, lending_limit)
         {
@@ -420,16 +446,9 @@ fn partition_with_limits(
             });
         }
     } else {
-        let lending: Vec<usize> = roots
-            .iter()
-            .filter(|root| library(&root.definition))
-            .map(|root| index[root])
-            .collect();
-        let deferred: Vec<usize> = roots
-            .iter()
-            .filter(|root| !library(&root.definition))
-            .map(|root| index[root])
-            .collect();
+        let (lending, deferred): (Vec<usize>, Vec<usize>) = (roots.iter())
+            .map(|root| index[*root])
+            .partition(|&root| fits(root, rows, &edges, lend_limit));
         for (chunk_roots, chunk_reached) in
             pack_chunks(&lending, rows, &edges, &fixed, true, lending_limit)
         {
@@ -449,7 +468,7 @@ fn partition_with_limits(
         modules.extend(partition_deferred(
             &fixed,
             &deferred,
-            rows,
+            (rows, &rank),
             &edges,
             deferred_limit,
         ));
@@ -512,7 +531,7 @@ mod partition_laws {
             id("runner@1/mod/r2"),
             id("store@1/mod/s1"),
         ];
-        let modules = partition_with_limits(&roots, &rows, &index, true, 100, 100);
+        let modules = partition_with_limits(&roots, &rows, &index, true, 50, (100, 100));
         let lending: Vec<_> = modules.iter().filter(|m| m.lends).collect();
         let deferred: Vec<_> = modules.iter().filter(|m| !m.lends).collect();
         assert_eq!(lending.len(), 1);
@@ -539,5 +558,45 @@ mod partition_laws {
                 item.definition
             );
         }
+    }
+
+    #[test]
+    fn partition_depends_on_the_fixed_identities_not_their_order() {
+        let shape = |rows: Vec<Row>, roots: Vec<Identity>| {
+            let index: BTreeMap<_, _> = (rows.iter().enumerate())
+                .map(|(i, row)| (row.identity.clone(), i))
+                .collect();
+            let mut modules: Vec<_> =
+                partition_with_limits(&roots, &rows, &index, true, 10, (100, 100))
+                    .into_iter()
+                    .map(|m| (m.roots, m.shared, m.reached, m.lends))
+                    .collect();
+            modules.sort();
+            modules
+        };
+        let rows = || {
+            vec![
+                row("runner@1/mod/a", &["runner@1/mod/x", "runner@1/mod/y"], 30),
+                row("runner@1/mod/b", &["runner@1/mod/y"], 60),
+                row("runner@1/mod/c", &["runner@1/mod/x"], 30),
+                row("runner@1/mod/x", &[], 5),
+                row("runner@1/mod/y", &[], 5),
+            ]
+        };
+        let roots = vec![
+            id("runner@1/mod/a"),
+            id("runner@1/mod/b"),
+            id("runner@1/mod/c"),
+        ];
+        let forward = shape(rows(), roots.clone());
+        let mut reversed = rows();
+        reversed.reverse();
+        for row in &mut reversed {
+            if let Ok(children) = &mut row.children {
+                children.reverse();
+            }
+        }
+        let backward = shape(reversed, roots.into_iter().rev().collect());
+        assert_eq!(forward, backward);
     }
 }

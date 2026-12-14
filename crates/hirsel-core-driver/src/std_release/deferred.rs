@@ -24,7 +24,7 @@ impl Code {
 pub(super) struct Deferred<'a> {
     pub(super) path: &'a Path,
     pub(super) module: usize,
-    pub(super) parts: Vec<(StdPart, Code)>,
+    pub(super) parts: Vec<(Part, Code)>,
     pub(super) failure: Option<io::Error>,
     pub(super) spool: Spool,
 }
@@ -39,7 +39,7 @@ impl hirsel_llvm_lazy::Held for Deferred<'_> {
             let staged = Code::stage(&self.spool, code);
             match staged {
                 Ok(code) => self.parts.push((
-                    StdPart {
+                    Part {
                         name: name.into(),
                         strong,
                         module: self.module,

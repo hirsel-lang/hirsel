@@ -57,6 +57,36 @@ pub fn activation_registration<'a>(
     descriptor(module, body, *registration, budget).map(Some)
 }
 
+/// The callee and checked `StaticFn` operand of the one direct call in
+/// `entry`'s body that passes a function descriptor as its last argument.
+pub fn static_operand<'a>(
+    module: &'a Module,
+    entry: FuncId,
+    budget: &Debit<'_>,
+) -> DecodeResult<(FuncId, Descriptor<'a>)> {
+    let body = module.functions[entry.index()]
+        .body
+        .as_ref()
+        .ok_or(DecodeError::Malformed("selector root has no body"))?;
+    let mut selected = None;
+    for call in &body.calls {
+        budget.check()?;
+        let Callee::Direct(target) = call.callee else {
+            continue;
+        };
+        let Some([.., Arg::Value(value)]) = call.args.get(&body.pools.args) else {
+            continue;
+        };
+        let Ok(operand) = descriptor(module, body, *value, budget) else {
+            continue;
+        };
+        if selected.replace((target, operand)).is_some() {
+            return Err(DecodeError::Malformed("ambiguous static function operand"));
+        }
+    }
+    selected.ok_or(DecodeError::Malformed("missing static function operand"))
+}
+
 fn call<'a>(
     module: &'a Module,
     entry: FuncId,

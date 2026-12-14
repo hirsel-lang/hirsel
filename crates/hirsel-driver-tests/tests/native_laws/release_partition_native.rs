@@ -538,11 +538,6 @@ fn serve(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args) -> Re
         !cold_std.parts.is_empty(),
         "the module reaches installed std parts"
     );
-    assert_eq!(cold_std.scanned, 0, "prebuilt std parts carry adjacency");
-    assert_eq!(
-        warm_std.scanned, 0,
-        "warm std selection never rescans covered parts"
-    );
     assert_eq!(
         warm_std.parts, cold_std.parts,
         "the same ordered object and debug bytes"

@@ -1,7 +1,8 @@
 //! How a release std side is kept in its store: its record, its parts'
-//! bitcode and objects by part index, and its lent bodies by content. A
-//! prebuilt side's objects and every side's lent bodies are each one
-//! Zstandard frame that records its content size.
+//! bitcode and objects by part key, and its lent bodies by content. A
+//! prebuilt side's objects, which its record names by content, and every
+//! side's lent bodies are each one Zstandard frame that records its content
+//! size.
 use super::*;
 use hirsel_core_ids::encoding::read_fixed_prefix;
 
@@ -43,78 +44,132 @@ pub(super) fn object_frame(object: &NativeObject) -> io::Result<Vec<u8>> {
 
 pub(super) fn put_prebuilt_object(
     store: &Store,
-    key: ContentHash,
     frame: &[u8],
-    adjacency: &Adjacency,
-) -> io::Result<()> {
-    let blob = store.put_blob(frame)?;
-    store.put_keyed_value(key, &(blob, adjacency))
+    adjacency: Adjacency,
+) -> io::Result<PartObject> {
+    Ok(PartObject {
+        frame: store.put_blob(frame)?,
+        length: frame.len() as u64,
+        adjacency,
+    })
 }
 
-#[cfg(test)]
-pub(super) fn write_legacy_object(store: &Store, key: ContentHash, object: &NativeObject) {
-    let frame = compress(&encode(object).unwrap()).unwrap();
-    store.put_keyed_blob(key, &frame).unwrap();
+/// An installed part's object, read and checked against its record: a frame
+/// missing, of another length or not an object is refused.
+pub(super) fn read_prebuilt_object(store: &Store, object: &PartObject) -> io::Result<NativeObject> {
+    let invalid = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("installed release std object {what}"),
+        )
+    };
+    let frame = store
+        .get_blob(object.frame)?
+        .ok_or_else(|| invalid("is missing"))?;
+    if frame.len() as u64 != object.length {
+        return Err(invalid("has another length than its record"));
+    }
+    decode(&decompress(&frame)?).ok_or_else(|| invalid("is not an object"))
 }
 
-pub(super) fn read_prebuilt_object(
-    store: &Store,
-    key: ContentHash,
-) -> io::Result<Option<native_object::StdObject>> {
-    let Some(record) = store.get(key)? else {
-        return Ok(None);
-    };
-    let Ok((blob, suffix)) = read_fixed_prefix::<Bare>(&record) else {
-        return Ok(None);
-    };
-    let Some(frame) = store.get_blob(blob)? else {
-        return Ok(None);
-    };
-    let native: NativeObject = decode(&decompress(&frame)?)
-        .ok_or_else(|| io::Error::other("invalid prebuilt release std object"))?;
-    let check = crate::store::checksum(&native.bytes);
-    Ok(Some((
-        Bare { check, ..blob },
-        native,
-        Adjacency::read(suffix)?,
-    )))
-}
-
+/// The record under `key`, or none when the store holds none. A record
+/// present but undecodable, of another schema or unsound is refused.
 pub(super) fn load_record(
     store: &Store,
     key: ContentHash,
     kin: ContentHash,
 ) -> io::Result<Option<StdRecord>> {
-    let Some(record) = store
-        .get(key)?
-        .and_then(|bytes| decode::<StdRecord>(&bytes))
-    else {
+    let Some(bytes) = store.get(key)? else {
         return Ok(None);
     };
-    let sound = record.schema == STD_SCHEMA
-        && !record.parts.is_empty()
-        && record.lent.len() == record.exports.len()
-        && record.lends.len() == record.exports.len()
-        && record.dependencies.as_ref().is_none_or(|rows| {
-            record.prebuilt
-                && rows.len() == record.units.len()
-                && rows
-                    .iter()
-                    .all(|children| children.iter().all(|&child| (child as usize) < rows.len()))
-        })
-        && record
-            .parts
-            .iter()
-            .all(|part| part.module < record.exports.len())
-        && side_key(
-            kin,
-            record.prebuilt,
-            &record.requested,
-            &record.units,
-            &record_files(&record),
-            record.dependencies.as_deref(),
-        )? == key;
-    Ok(sound.then_some(record))
+    let invalid = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("release std record {key} {what}"),
+        )
+    };
+    let (schema, _) = read_fixed_prefix::<u32>(&bytes).map_err(|_| invalid("is empty"))?;
+    if schema != STD_SCHEMA {
+        return Err(invalid(&format!("has schema {schema}, not {STD_SCHEMA}")));
+    }
+    let record = decode::<StdRecord>(&bytes).ok_or_else(|| invalid("does not decode"))?;
+    if let Some(fault) = unsound(&record) {
+        return Err(invalid(fault));
+    }
+    if side_key(
+        kin,
+        record.prebuilt,
+        record.prepared,
+        &record.requested,
+        &record.units,
+        &record_files(&record),
+    )? != key
+    {
+        return Err(invalid("is not the side its key names"));
+    }
+    Ok(Some(record))
+}
+
+fn unsound(record: &StdRecord) -> Option<&'static str> {
+    let units = record.units.len();
+    let parts = record.parts.len();
+    let files = record.points.len();
+    let sorted = |a: &Identity, b: &Identity| a < b;
+    if record.parts.is_empty() || record.modules.is_empty() {
+        return Some("has no part");
+    }
+    if record.prepared.is_some() && !record.prebuilt {
+        return Some("binds a prepared library but was lowered for one program");
+    }
+    if !record
+        .units
+        .windows(2)
+        .all(|w| sorted(&w[0].identity, &w[1].identity))
+        || !record
+            .roots
+            .windows(2)
+            .all(|w| sorted(&w[0].identity, &w[1].identity))
+    {
+        return Some("is not in canonical order");
+    }
+    let in_units = |&at: &u32| (at as usize) < units;
+    if !record.units.iter().all(|unit| {
+        unit.edges.iter().all(in_units)
+            && unit.edges.windows(2).all(|w| w[0] < w[1])
+            && unit.files.iter().all(|&f| (f as usize) < files)
+            && (record.prepared.is_none() || unit.member.is_some())
+    }) {
+        return Some("has a member row outside the record");
+    }
+    if !record.roots.iter().all(|root| {
+        record
+            .units
+            .binary_search_by(|unit| unit.identity.cmp(&root.identity))
+            .is_ok()
+    }) {
+        return Some("has a root that is no member");
+    }
+    if !record
+        .modules
+        .iter()
+        .all(|m| m.members.iter().all(in_units))
+    {
+        return Some("has a lent dependency outside the record");
+    }
+    let edge_in_range = |edge: &Edge| match *edge {
+        Edge::Inlined(at) => (at as usize) < units,
+        Edge::Private(at) | Edge::Shared(at) | Edge::Imported(at) => (at as usize) < parts,
+    };
+    if !record.parts.iter().all(|part| {
+        part.def.module < record.modules.len()
+            && part.unit.as_ref().is_none_or(in_units)
+            && part.edges.iter().all(edge_in_range)
+            && part.edges.windows(2).all(|w| w[0] < w[1])
+            && part.object.is_some() == record.prebuilt
+    }) {
+        return Some("has a part row outside the record");
+    }
+    None
 }
 
 /// Whether the side under `key` still holds what a link of it may read:
@@ -123,29 +178,25 @@ pub(super) fn load_record(
 /// again, so a cache that lost a file never fails a build. A prebuilt side
 /// ships in its image, where nothing collects it, and is taken whole. A blob
 /// present but damaged is still a stop when it is read.
-pub(super) fn whole(store: &Store, key: ContentHash, record: &StdRecord) -> io::Result<bool> {
+pub(super) fn whole(store: &Store, record: &StdRecord) -> io::Result<bool> {
     if record.prebuilt {
         return Ok(true);
     }
-    for blob in &record.lent {
-        if !store.has_blob(blob.address)? {
+    for module in &record.modules {
+        if !store.has_blob(module.lent.address)? {
             return Ok(false);
         }
     }
-    for i in 0..record.parts.len() {
-        if !store.has_keyed_blob(code_name(key, i)?)? {
+    for part in &record.parts {
+        if !store.has_keyed_blob(code_name(part.key)?)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-pub(super) fn part_name(key: ContentHash, i: usize) -> io::Result<ContentHash> {
-    hirsel_core_ids::encoding::key("hirsel.core-std-part.v1", &(key, i as u64))
-}
-
-pub(super) fn code_name(key: ContentHash, i: usize) -> io::Result<ContentHash> {
-    hirsel_core_ids::encoding::key("hirsel.core-std-code.v1", &(key, i as u64))
+pub(super) fn code_name(part: ContentHash) -> io::Result<ContentHash> {
+    hirsel_core_ids::encoding::key("hirsel.core-std-code.v2", &part)
 }
 
 /// Where `std-product` publishes its image's prebuilt release std, inside
@@ -214,21 +265,26 @@ impl<'a> Generator<'a> {
     }
 }
 
-pub(super) fn prebuilt_name(kin: ContentHash) -> io::Result<ContentHash> {
-    hirsel_core_ids::encoding::key("hirsel.core-std-prebuilt.v1", &kin)
+/// Where an image's store names its record for `kin`, and for a packed
+/// record, the registered prepared library it binds.
+pub(super) fn prebuilt_name(
+    kin: ContentHash,
+    prepared: Option<ContentHash>,
+) -> io::Result<ContentHash> {
+    hirsel_core_ids::encoding::key("hirsel.core-std-prebuilt.v2", &(kin, prepared))
 }
 
 pub(super) fn side_key(
     kin: ContentHash,
     prebuilt: bool,
+    prepared: Option<ContentHash>,
     roots: &[Identity],
-    units: &[(Identity, ContentHash)],
+    units: &[StdUnit],
     files: &[(&str, ContentHash)],
-    dependencies: Option<&[Vec<u32>]>,
 ) -> io::Result<ContentHash> {
     hirsel_core_ids::encoding::key(
-        "hirsel.core-std-side.v5",
-        &(kin, prebuilt, roots, units, files, dependencies),
+        "hirsel.core-std-side.v6",
+        &(kin, prebuilt, prepared, roots, units, files),
     )
 }
 
@@ -242,10 +298,10 @@ impl StdSide {
     pub(crate) fn lent_key(&self) -> Option<ContentHash> {
         match self.lent.as_slice() {
             [] => None,
-            [one] => Some(one.address),
+            [(_, one)] => Some(one.address),
             frames => Some(ContentHash::of_parts(
                 "hirsel.std-lending-modules.v1",
-                frames.iter().map(|blob| blob.address.0.as_slice()),
+                frames.iter().map(|(_, blob)| blob.address.0.as_slice()),
             )),
         }
     }
@@ -254,9 +310,8 @@ impl StdSide {
     /// against the same record that supplies its content address to cache keys.
     pub(crate) fn lent_bytes(&self) -> Result<Vec<u8>, NativeStop> {
         let mut modules = Vec::with_capacity(self.lent.len());
-        for &blob in &self.lent {
-            let frame = self
-                .parts
+        for &(source, blob) in &self.lent {
+            let frame = self.parts[source]
                 .store
                 .as_ref()
                 .expect("a std side with lent bodies has a store")
@@ -266,14 +321,15 @@ impl StdSide {
                 })?;
             modules.push(decompress(&frame)?);
         }
+        crate::meter::trace::count("installed std lent reads", modules.len() as u64);
         if modules.len() <= 1 {
             return Ok(modules.pop().unwrap_or_default());
         }
         hirsel_llvm_lazy::join_lent(&modules).map_err(|message| NativeStop::Emit {
             definition: self
                 .parts
-                .instance
-                .as_ref()
+                .iter()
+                .find_map(|parts| parts.instance.as_ref())
                 .expect("a nonempty std side")
                 .definition
                 .clone(),
@@ -311,16 +367,43 @@ mod frame_laws {
     fn a_prebuilt_frame_recording_past_the_limit_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::cas(dir.path()).unwrap();
-        let key = ContentHash([7; 32]);
-        let blob = store.put_blob(&hirsel_zstd::forged_frame(1 << 40)).unwrap();
+        let forged = hirsel_zstd::forged_frame(1 << 40);
         let adjacency = Adjacency {
             defined: Vec::new(),
             referenced: Vec::new(),
         };
-        store.put_keyed_value(key, &(blob, &adjacency)).unwrap();
-        let refused = read_prebuilt_object(&store, key).err().unwrap();
+        let object = put_prebuilt_object(&store, &forged, adjacency).unwrap();
+        let refused = read_prebuilt_object(&store, &object).err().unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
         assert!(refused.to_string().contains("over the limit"), "{refused}");
+    }
+
+    #[test]
+    fn an_installed_record_of_the_previous_schema_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::cas(dir.path()).unwrap();
+        let kin = ContentHash::of_bytes(b"kin");
+        let key = ContentHash::of_bytes(b"side");
+        let record = StdRecord {
+            schema: STD_SCHEMA - 1,
+            prebuilt: true,
+            prepared: None,
+            requested: Vec::new(),
+            roots: Vec::new(),
+            units: Vec::new(),
+            points: BTreeMap::new(),
+            modules: Vec::new(),
+            parts: Vec::new(),
+            shared: BTreeSet::new(),
+        };
+        store.put_keyed(key, &encode(&record).unwrap()).unwrap();
+        store
+            .put_keyed(prebuilt_name(kin, None).unwrap(), &encode(&key).unwrap())
+            .unwrap();
+        let refused = installed_record(&store, kin, None).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        let expected = format!("has schema {}, not {STD_SCHEMA}", STD_SCHEMA - 1);
+        assert!(refused.to_string().contains(&expected), "{refused}");
     }
 }
 
@@ -338,7 +421,7 @@ pub(crate) fn build_side(
     frames: &[ContentHash],
 ) -> io::Result<StdSide> {
     let kin = Generator::of(options).kin(crate::tool_inputs::llvm_library()?)?;
-    if frames.is_empty() && expected == side_key(kin, false, &[], &[], &[], None)? {
+    if frames.is_empty() && expected == side_key(kin, false, None, &[], &[], &[])? {
         return Ok(StdSide::empty(expected));
     }
     let missing = || io::Error::other("remote build requires the same installed release std");
@@ -349,16 +432,20 @@ pub(crate) fn build_side(
         .product(options.compiler, "std")?
         .ok_or_else(missing)?;
     let store = Store::cas_artifact(&image.store_root().join(PREBUILT))?;
-    let (key, mut record) = installed_record(&store, kin)?.ok_or_else(missing)?;
-    if expected != key || record.dependencies.is_some() {
+    let (key, record) = installed_record(&store, kin, None)?.ok_or_else(missing)?;
+    if expected != key {
         return Err(missing());
     }
     let mut wanted = frames.iter().peekable();
-    record
-        .lent
-        .retain(|blob| wanted.next_if_eq(&&blob.address).is_some());
+    let lent = (record.modules.iter())
+        .map(|module| wanted.next_if_eq(&&module.lent.address).is_some())
+        .collect();
     if wanted.next().is_some() {
         return Err(missing());
     }
-    side(&store, key, record, 0).map_err(io::Error::other)
+    let chosen = selection::Selection {
+        lent,
+        ..selection::Selection::whole(&record)
+    };
+    side(vec![(store, key, record, chosen)], key, 0).map_err(io::Error::other)
 }

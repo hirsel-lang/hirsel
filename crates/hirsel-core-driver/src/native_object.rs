@@ -22,25 +22,13 @@ struct Root {
     definitions: Definitions,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Adjacency {
     pub defined: Vec<Vec<u8>>,
     pub referenced: Vec<Vec<u8>>,
 }
 
-impl Adjacency {
-    /// Old std records end after the ordinary blob reference.
-    pub(crate) fn read(suffix: &[u8]) -> io::Result<Option<Self>> {
-        if suffix.is_empty() {
-            return Ok(None);
-        }
-        decode(suffix)
-            .map(Some)
-            .ok_or_else(|| io::Error::other("invalid std object adjacency"))
-    }
-}
-
-pub(crate) type StdObject = (Bare, NativeObject, Option<Adjacency>);
+pub(crate) type StdObject = (Bare, NativeObject, Adjacency);
 
 const DEBUG_SCHEMA: u32 = 2;
 fn coverage_name(key: ContentHash) -> ContentHash {
@@ -160,17 +148,19 @@ pub(crate) fn publish_std(
     Ok(object)
 }
 
+/// A lowered std part's object and its adjacency. A part never stored is a
+/// miss; a part stored without its adjacency is damaged and refused.
 pub(crate) fn load_std(store: &Store, key: ContentHash) -> io::Result<Option<StdObject>> {
     let Some(payload) = store.get(key)? else {
         return Ok(None);
     };
-    let Ok((root, suffix)) = read_fixed_prefix::<Root>(&payload) else {
-        return Ok(None);
-    };
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid std object record");
+    let (root, suffix) = read_fixed_prefix::<Root>(&payload).map_err(|_| invalid())?;
+    let adjacency: Adjacency = decode(suffix).ok_or_else(invalid)?;
     let Some((bare, object)) = load_native(store, root)? else {
         return Ok(None);
     };
-    Ok(Some((bare, object, Adjacency::read(suffix)?)))
+    Ok(Some((bare, object, adjacency)))
 }
 
 /// The object stored under `key` when every part checks; the link hands its

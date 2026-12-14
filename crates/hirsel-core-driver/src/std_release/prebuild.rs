@@ -39,10 +39,14 @@ impl PrebuiltStd {
             files,
             dependencies,
         } = self.units;
-        let owners = units
-            .iter()
-            .map(|(identity, unit)| Ok((identity.clone(), unit.owner()?)))
-            .collect::<io::Result<Vec<_>>>()?;
+        let prepared = self.prepared.as_ref().map(|binding| binding.digest);
+        let rows = unit_rows(
+            &units,
+            dependencies.as_deref(),
+            &files,
+            self.prepared.as_ref().map(|binding| &binding.members),
+        )?;
+        drop(dependencies);
         let named: Vec<_> = files.iter().map(|row| (&*row.path, row.digest)).collect();
         let store = &self.store;
         let mut generating = Vec::new();
@@ -55,18 +59,11 @@ impl PrebuiltStd {
         let empty_shared = BTreeSet::new();
         for generator in generators {
             let kin = generator.kin(llvm)?;
-            let key = side_key(
-                kin,
-                true,
-                &requested,
-                &owners,
-                &named,
-                dependencies.as_deref(),
-            )?;
+            let key = side_key(kin, true, prepared, &requested, &rows, &named)?;
             if let Some(record) = load_record(store, key, kin)?
-                && whole(store, key, &record)?
+                && whole(store, &record)?
             {
-                store.put_keyed(prebuilt_name(kin)?, &encode(&key)?)?;
+                store.put_keyed(prebuilt_name(kin, prepared)?, &encode(&key)?)?;
                 continue;
             }
             generating.push(generator);
@@ -75,9 +72,9 @@ impl PrebuiltStd {
                 key,
                 StdRecord::new(
                     true,
+                    prepared,
                     requested.clone(),
-                    owners.clone(),
-                    dependencies.clone(),
+                    rows.clone(),
                     shared_symbols.clone(),
                 ),
             ));
@@ -109,6 +106,8 @@ impl PrebuiltStd {
                     run,
                     |(index, module)| {
                         let lends = module.lends;
+                        let namespace = module_namespace(&module)?;
+                        let members = module_members(&rows, &module.reached);
                         let reached = module
                             .reached
                             .into_iter()
@@ -127,6 +126,13 @@ impl PrebuiltStd {
                             false,
                             lends,
                         )?;
+                        let row = StdModule {
+                            namespace,
+                            exports: prepared.kept.exports.iter().cloned().collect(),
+                            lends,
+                            lent: Bare::default(),
+                            members,
+                        };
                         let module_shared = if lends {
                             &empty_shared
                         } else {
@@ -136,49 +142,47 @@ impl PrebuiltStd {
                             .iter()
                             .map(|generator| {
                                 let emitted =
-                                    emit_module(generator, &prepared, index, store, lends)?;
+                                    emit_module(generator, &prepared, index, store, &row)?;
                                 generate_module(
                                     generator.codegen,
                                     target,
                                     &prepared,
                                     emitted,
                                     store,
-                                    lends,
+                                    &row,
                                     module_shared,
                                 )
                             })
                             .collect::<Result<Vec<_>, NativeStop>>()?;
-                        Ok::<_, NativeStop>((prepared.kept, lends, generated))
+                        Ok::<_, NativeStop>((prepared.kept, row, generated))
                     },
                 )?;
-                for (kept, lends, generated) in built {
-                    let module_exports: BTreeSet<String> = kept.exports.iter().cloned().collect();
-                    for (((_, key, record), seen_shared), generated) in
+                for (kept, row, generated) in built {
+                    for (((_, _, record), seen_shared), generated) in
                         records.iter_mut().zip(&mut published_shared).zip(generated)
                     {
+                        let module = record.modules.len();
                         let mut kept_parts = Vec::with_capacity(generated.parts.len());
-                        for (part, (frame, adjacency)) in
+                        for (mut part, (frame, adjacency)) in
                             generated.parts.into_iter().zip(generated.objects)
                         {
-                            let final_name =
-                                part_final_name(&part, &module_exports, lends, &record.shared);
-                            let dedup = !lends
+                            part.module = module;
+                            let final_name = part_final_name(&part, &row, &record.shared);
+                            let dedup = !row.lends
                                 && (final_name.ends_with(SHARED_NAMESPACE.as_bytes())
                                     || part.name.starts_with("hirsel.llvm.cleanup."));
                             if dedup && !seen_shared.insert(final_name) {
                                 continue;
                             }
-                            let index = record.parts.len() + kept_parts.len();
-                            stored::put_prebuilt_object(
-                                store,
-                                part_name(*key, index)?,
-                                &frame,
-                                &adjacency,
-                            )?;
-                            kept_parts.push(part);
+                            let object = stored::put_prebuilt_object(store, &frame, adjacency)?;
+                            kept_parts.push((part, Some(object)));
                         }
                         let lent = store.put_blob(&generated.lent)?;
-                        record.keep(&kept, kept_parts, lent, lends)?;
+                        let row = StdModule {
+                            lent,
+                            ..row.clone()
+                        };
+                        record.keep(&kept, kept_parts, row)?;
                     }
                     // A product store holds what it has not published on the heap.
                     store.commit()?;
@@ -186,70 +190,326 @@ impl PrebuiltStd {
             }
         }
         for (kin, key, mut record) in records {
-            record.close();
+            record.close(kin, None, &files)?;
             store.put_keyed(key, &encode(&record)?)?;
-            store.put_keyed(prebuilt_name(kin)?, &encode(&key)?)?;
+            store.put_keyed(prebuilt_name(kin, prepared)?, &encode(&key)?)?;
         }
         Ok(store.commit()?)
     }
 }
 
+/// Each member's row, in identity order: its admitted owner, the prepared
+/// member key its body validated under when the side binds a prepared
+/// library, the side's files its sites name, and its callees.
+fn unit_rows<U: LowerUnit>(
+    units: &BTreeMap<Identity, U>,
+    dependencies: Option<&[Vec<u32>]>,
+    files: &[SourceRow],
+    members: Option<&BTreeMap<ContentHash, ContentHash>>,
+) -> Result<Vec<StdUnit>, NativeStop> {
+    let file_index: BTreeMap<&str, u32> = (files.iter().enumerate())
+        .map(|(i, row)| (&*row.path, i as u32))
+        .collect();
+    units
+        .iter()
+        .enumerate()
+        .map(|(at, (identity, unit))| {
+            let member = match members {
+                Some(members) => Some(*members.get(&unit.body()).ok_or_else(|| {
+                    NativeStop::Entry(format!(
+                        "the prepared library validated no member for {}",
+                        identity.definition
+                    ))
+                })?),
+                None => None,
+            };
+            let files = (unit.files().iter())
+                .map(|file| {
+                    file_index.get(&**file).copied().ok_or_else(|| {
+                        NativeStop::Entry(format!("no source row for a std site's file {file}"))
+                    })
+                })
+                .collect::<Result<_, NativeStop>>()?;
+            Ok(StdUnit {
+                identity: identity.clone(),
+                owner: unit.owner()?,
+                member,
+                files,
+                edges: dependencies.map_or_else(Vec::new, |rows| rows[at].clone()),
+            })
+        })
+        .collect()
+}
+
+/// A module's lent bodies' one dependency set: every member its join
+/// reached, and every member those call.
+fn module_members(rows: &[StdUnit], reached: &BTreeSet<Identity>) -> Vec<u32> {
+    let mut seen = vec![false; rows.len()];
+    let mut pending: Vec<usize> = (reached.iter())
+        .filter_map(|id| rows.binary_search_by(|row| row.identity.cmp(id)).ok())
+        .collect();
+    while let Some(at) = pending.pop() {
+        if !std::mem::replace(&mut seen[at], true) {
+            pending.extend(rows[at].edges.iter().map(|&callee| callee as usize));
+        }
+    }
+    (0..rows.len() as u32)
+        .filter(|&at| seen[at as usize])
+        .collect()
+}
+
 impl StdRecord {
     fn new(
         prebuilt: bool,
+        prepared: Option<ContentHash>,
         requested: Vec<Identity>,
-        units: Vec<(Identity, ContentHash)>,
-        dependencies: Option<Vec<Vec<u32>>>,
+        units: Vec<StdUnit>,
         shared: BTreeSet<String>,
     ) -> Self {
         StdRecord {
             schema: STD_SCHEMA,
             prebuilt,
+            prepared,
             requested,
             roots: Vec::new(),
             units,
-            summaries: Vec::new(),
             points: BTreeMap::new(),
-            exports: Vec::new(),
+            modules: Vec::new(),
             parts: Vec::new(),
-            lent: Vec::new(),
-            lends: Vec::new(),
             shared,
-            dependencies,
         }
     }
 
     fn keep(
         &mut self,
         kept: &Kept,
-        parts: Vec<StdPart>,
-        lent: Bare,
-        lends: bool,
+        parts: Vec<(Part, Option<PartObject>)>,
+        module: StdModule,
     ) -> Result<(), NativeStop> {
-        self.exports.push(kept.exports.iter().cloned().collect());
-        self.parts.extend(parts);
-        self.roots.extend(kept.roots.iter().cloned());
-        self.summaries.extend(
-            kept.codes
-                .iter()
-                .copied()
-                .zip(kept.summaries.iter().cloned()),
+        self.modules.push(module);
+        self.parts
+            .extend(parts.into_iter().map(|(def, object)| StdPart {
+                key: ContentHash::default(),
+                def,
+                unit: None,
+                edges: Vec::new(),
+                object,
+            }));
+        self.roots.extend(
+            (kept.roots.iter().zip(&kept.codes).zip(&kept.summaries)).map(
+                |((identity, &code), summary)| StdRoot {
+                    identity: identity.clone(),
+                    code,
+                    summary: summary.clone(),
+                },
+            ),
         );
         crate::source_delta::extend_file_points(&mut self.points, kept.sources.clone())
-            .map_err(NativeStop::Entry)?;
-        self.lent.push(lent);
-        self.lends.push(lends);
-        Ok(())
+            .map_err(NativeStop::Entry)
     }
 
-    fn close(&mut self) {
-        self.roots.sort();
-        self.summaries.sort_by_key(|(code, _)| *code);
+    /// Order the record canonically and give each part its key and edges:
+    /// the member it defines, every member it consumes, and every part its
+    /// object names.
+    fn close(
+        &mut self,
+        kin: ContentHash,
+        scope: Option<ContentHash>,
+        files: &[SourceRow],
+    ) -> Result<(), NativeStop> {
+        self.roots.sort_by(|a, b| a.identity.cmp(&b.identity));
         for (_, points) in self.points.values_mut() {
             points.sort_unstable();
             points.dedup();
         }
+        if !self
+            .points
+            .keys()
+            .map(String::as_str)
+            .eq(files.iter().map(|row| &*row.path))
+        {
+            return Err(NativeStop::Entry(
+                "the release std's points name other files than its members".into(),
+            ));
+        }
+        let mut symbols: BTreeMap<Vec<u8>, u32> = (self.units.iter().enumerate())
+            .map(|(at, unit)| (unit.identity.symbol().into_bytes(), at as u32))
+            .collect();
+        for root in &self.roots {
+            if root.summary.free {
+                let at = self
+                    .units
+                    .binary_search_by(|unit| unit.identity.cmp(&root.identity))
+                    .expect("a root is a member") as u32;
+                let free = hirsel_core_ir::step_contexts::free_identity(root.code);
+                symbols.insert(hirsel_core_ir::symbol(free).into_bytes(), at);
+            }
+        }
+        let digests = component_digests(&self.units)?;
+        let finals: Vec<Vec<u8>> = (self.parts.iter())
+            .map(|part| part_final_name(&part.def, &self.modules[part.def.module], &self.shared))
+            .collect();
+        let named: BTreeMap<&[u8], u32> = (finals.iter().enumerate())
+            .filter(|(p, name)| !name.is_empty() && self.parts[*p].def.strong)
+            .map(|(p, name)| (name.as_slice(), p as u32))
+            .collect();
+        let mut keyed = Vec::with_capacity(self.parts.len());
+        for (p, part) in self.parts.iter().enumerate() {
+            let name = part.def.name.as_bytes();
+            let unit = content_symbol(name)
+                .and_then(|stem| symbols.get(stem))
+                .or_else(|| symbols.get(name))
+                .copied();
+            let consumed = match unit {
+                Some(at) => closure(&self.units, at),
+                None if content_named(&part.def.name) => Vec::new(),
+                None => self.modules[part.def.module].members.clone(),
+            };
+            let digest: Vec<ContentHash> = match unit {
+                Some(at) => vec![digests[at as usize]],
+                None => consumed.iter().map(|&at| digests[at as usize]).collect(),
+            };
+            let mut edges: Vec<Edge> = consumed.into_iter().map(Edge::Inlined).collect();
+            for referenced in part.object.iter().flat_map(|o| &o.adjacency.referenced) {
+                let Some(&q) = named.get(referenced.as_slice()) else {
+                    continue;
+                };
+                if q as usize == p {
+                    continue;
+                }
+                let target = &self.parts[q as usize].def;
+                edges.push(if referenced.ends_with(SHARED_NAMESPACE.as_bytes()) {
+                    Edge::Shared(q)
+                } else if referenced.as_slice() != target.name.as_bytes() {
+                    Edge::Private(q)
+                } else {
+                    Edge::Imported(q)
+                });
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            let key = hirsel_core_ids::encoding::key(
+                "hirsel.core-std-part.v2",
+                &(kin, scope, &finals[p], part.def.strong, digest),
+            )?;
+            keyed.push((key, unit, edges));
+        }
+        for (part, (key, unit, edges)) in self.parts.iter_mut().zip(keyed) {
+            part.key = key;
+            part.unit = unit;
+            part.edges = edges;
+        }
+        Ok(())
     }
+}
+
+fn content_named(name: &str) -> bool {
+    name.starts_with("hirsel.g.") || name.starts_with("hirsel.llvm.cleanup.")
+}
+
+/// The members `at` reaches over call edges, itself included, in order.
+fn closure(units: &[StdUnit], at: u32) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![at];
+    while let Some(at) = pending.pop() {
+        if seen.insert(at) {
+            pending.extend(units[at as usize].edges.iter().copied());
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Each member's digest over its whole consumed closure: its strongly
+/// connected component's sorted rows, with internal edges as ordinals and
+/// outgoing edges as their components' digests, and its ordinal there.
+fn component_digests(units: &[StdUnit]) -> io::Result<Vec<ContentHash>> {
+    let n = units.len();
+    let unvisited = u32::MAX;
+    let (mut index, mut low) = (vec![unvisited; n], vec![0u32; n]);
+    let mut on_stack = vec![false; n];
+    let (mut stack, mut components) = (Vec::new(), Vec::<Vec<usize>>::new());
+    let mut component = vec![usize::MAX; n];
+    let mut next = 0u32;
+    for start in 0..n {
+        if index[start] != unvisited {
+            continue;
+        }
+        let mut work = vec![(start, 0usize)];
+        index[start] = next;
+        low[start] = next;
+        next += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        while let Some(&(v, i)) = work.last() {
+            if let Some(&w) = units[v].edges.get(i) {
+                work.last_mut().expect("a frame").1 += 1;
+                let w = w as usize;
+                if index[w] == unvisited {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut members = Vec::new();
+                loop {
+                    let w = stack.pop().expect("a component member");
+                    on_stack[w] = false;
+                    component[w] = components.len();
+                    members.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                members.sort_unstable();
+                components.push(members);
+            }
+        }
+    }
+    let mut component_digest = Vec::with_capacity(components.len());
+    let mut digests = vec![ContentHash::default(); n];
+    for (c, members) in components.iter().enumerate() {
+        let rows = members
+            .iter()
+            .map(|&at| {
+                let unit = &units[at];
+                let mut internal = Vec::new();
+                let mut outgoing = Vec::new();
+                for &callee in &unit.edges {
+                    let callee = callee as usize;
+                    if component[callee] == c {
+                        internal
+                            .push(members.binary_search(&callee).expect("same component") as u32);
+                    } else {
+                        outgoing.push(component_digest[component[callee]]);
+                    }
+                }
+                internal.sort_unstable();
+                outgoing.sort_unstable();
+                outgoing.dedup();
+                (&unit.identity, unit.owner, unit.member, internal, outgoing)
+            })
+            .collect::<Vec<_>>();
+        let digest = hirsel_core_ids::encoding::key("hirsel.core-std-component.v1", &rows)?;
+        component_digest.push(digest);
+        for (ordinal, &at) in members.iter().enumerate() {
+            digests[at] = hirsel_core_ids::encoding::key(
+                "hirsel.core-std-member.v1",
+                &(digest, ordinal as u32),
+            )?;
+        }
+    }
+    Ok(digests)
 }
 
 pub(super) fn lower<U: LowerUnit>(
@@ -265,22 +525,12 @@ pub(super) fn lower<U: LowerUnit>(
         files,
         dependencies,
     } = side;
-    let owners = units
-        .iter()
-        .map(|(identity, unit)| Ok((identity.clone(), unit.owner()?)))
-        .collect::<io::Result<Vec<_>>>()?;
+    let rows = unit_rows(&units, dependencies.as_deref(), &files, None)?;
     let named: Vec<_> = files.iter().map(|row| (&*row.path, row.digest)).collect();
-    let key = side_key(
-        kin,
-        false,
-        &requested,
-        &owners,
-        &named,
-        dependencies.as_deref(),
-    )?;
+    let key = side_key(kin, false, None, &requested, &rows, &named)?;
     let store = cache.side(key);
     if let Some(record) = load_record(&store, key, kin)?
-        && whole(&store, key, &record)?
+        && whole(&store, &record)?
     {
         remote.iter().for_each(|r| r.offer_side(&store, key));
         return Ok((store, key, record, 0));
@@ -288,11 +538,12 @@ pub(super) fn lower<U: LowerUnit>(
     let received = remote.as_deref().map(|r| r.std_side(cache, key));
     if let Some(store) = received.transpose()?.flatten()
         && let Some(record) = load_record(&store, key, kin)?
-        && whole(&store, key, &record)?
+        && whole(&store, &record)?
     {
         return Ok((store, key, record, 0));
     }
-    let mut record = StdRecord::new(false, requested, owners, dependencies, BTreeSet::new());
+    let members = (0..rows.len() as u32).collect();
+    let mut record = StdRecord::new(false, None, requested, rows, BTreeSet::new());
     let prepared = prepare(
         record.requested.clone(),
         Vec::new(),
@@ -303,15 +554,25 @@ pub(super) fn lower<U: LowerUnit>(
         options.capture,
         true,
     )?;
-    let emitted = emit_module(options, &prepared, 0, &store, true)?;
-    let mut parts = Vec::with_capacity(emitted.parts.len());
-    for (i, (part, code)) in emitted.parts.into_iter().enumerate() {
-        store.put_keyed_blob(code_name(key, i)?, &code.read()?)?;
-        parts.push(part);
-    }
+    let module = StdModule {
+        namespace: STD_NAMESPACE.to_owned(),
+        exports: prepared.kept.exports.iter().cloned().collect(),
+        lends: true,
+        lent: Bare::default(),
+        members,
+    };
+    let emitted = emit_module(options, &prepared, 0, &store, &module)?;
+    let (parts, codes): (Vec<_>, Vec<_>) = emitted.parts.into_iter().unzip();
     let lent = stored::put_lent(&store, &emitted.lent)?;
-    record.keep(&prepared.kept, parts, lent, true)?;
-    record.close();
+    record.keep(
+        &prepared.kept,
+        parts.into_iter().map(|part| (part, None)).collect(),
+        StdModule { lent, ..module },
+    )?;
+    record.close(kin, Some(key), &files)?;
+    for (part, code) in record.parts.iter().zip(codes) {
+        store.put_keyed_blob(code_name(part.key)?, &code.read()?)?;
+    }
     store.put_keyed(key, &encode(&record)?)?;
     remote.iter().for_each(|r| r.offer_side(&store, key));
     let lowered = record.units.len() as u64;
@@ -476,7 +737,7 @@ fn prepare<U: LowerUnit>(
 }
 
 struct Emitted {
-    parts: Vec<(StdPart, deferred::Code)>,
+    parts: Vec<(Part, deferred::Code)>,
     lent: Vec<u8>,
 }
 
@@ -485,8 +746,9 @@ fn emit_module(
     prepared: &Prepared,
     index: usize,
     store: &Store,
-    lends: bool,
+    row: &StdModule,
 ) -> Result<Emitted, NativeStop> {
+    let lends = row.lends;
     let emit = |message: String| NativeStop::Emit {
         definition: prepared.first.definition.clone(),
         message,
@@ -519,12 +781,11 @@ fn emit_module(
         failure: None,
         spool: crate::native::object_product::Spool::new(store),
     };
-    let scope = namespace(index);
     // Outlined partitions own their spawn entries and other weak definitions.
     let lend = if lends {
         hirsel_llvm_lazy::Lend::Lend {
             limit: LEND_LIMIT,
-            namespace: &scope,
+            namespace: &row.namespace,
         }
     } else {
         hirsel_llvm_lazy::Lend::Defer
@@ -553,7 +814,7 @@ fn emit_module(
 }
 
 struct Generated {
-    parts: Vec<StdPart>,
+    parts: Vec<Part>,
     objects: Vec<(Vec<u8>, Adjacency)>,
     lent: Vec<u8>,
 }
@@ -564,7 +825,7 @@ fn generate_module(
     prepared: &Prepared,
     emitted: Emitted,
     store: &Store,
-    lends: bool,
+    row: &StdModule,
     shared: &BTreeSet<String>,
 ) -> Result<Generated, NativeStop> {
     let emit = |message: String| NativeStop::Emit {
@@ -591,9 +852,8 @@ fn generate_module(
                 codes[j].alias,
                 &parts[j],
                 object,
-                &exports,
+                row,
                 &private,
-                lends,
                 &shared_bytes,
             )
             .map_err(emit)?;
@@ -607,4 +867,71 @@ fn generate_module(
         objects,
         lent,
     })
+}
+
+#[cfg(test)]
+mod key_laws {
+    use super::*;
+
+    fn id(name: &str) -> Identity {
+        Identity::plain(DefPath::core(name))
+    }
+
+    /// `a` calls `b`; `c` is unrelated. Each member gets a part named by its
+    /// symbol, in the module `place` gives it.
+    fn keys(owners: [&str; 3], place: [usize; 3]) -> Vec<ContentHash> {
+        let units = ["a", "b", "c"]
+            .into_iter()
+            .zip(owners)
+            .map(|(name, owner)| StdUnit {
+                identity: id(name),
+                owner: ContentHash::of_bytes(owner.as_bytes()),
+                member: None,
+                files: Vec::new(),
+                edges: if name == "a" { vec![1] } else { Vec::new() },
+            })
+            .collect();
+        let mut record = StdRecord::new(true, None, Vec::new(), units, BTreeSet::new());
+        record.modules = (0..3)
+            .map(|m| StdModule {
+                namespace: format!("$m{m}$std"),
+                exports: BTreeSet::new(),
+                lends: false,
+                lent: Bare::default(),
+                members: Vec::new(),
+            })
+            .collect();
+        record.parts = ["a", "b", "c"]
+            .into_iter()
+            .zip(place)
+            .map(|(name, module)| StdPart {
+                key: ContentHash::default(),
+                def: Part {
+                    name: id(name).symbol(),
+                    strong: false,
+                    module,
+                },
+                unit: None,
+                edges: Vec::new(),
+                object: None,
+            })
+            .collect();
+        record
+            .close(ContentHash::of_bytes(b"kin"), None, &[])
+            .unwrap();
+        record.parts.iter().map(|part| part.key).collect()
+    }
+
+    #[test]
+    fn a_part_key_follows_its_consumed_closure_only() {
+        let base = keys(["a", "b", "c"], [0, 1, 2]);
+        assert_eq!(keys(["a", "b", "c"], [2, 0, 1]), base, "module order");
+        let unrelated = keys(["a", "b", "c changed"], [0, 1, 2]);
+        assert_eq!(unrelated[..2], base[..2]);
+        assert_ne!(unrelated[2], base[2]);
+        let callee = keys(["a", "b changed", "c"], [0, 1, 2]);
+        assert_ne!(callee[0], base[0]);
+        assert_ne!(callee[1], base[1]);
+        assert_eq!(callee[2], base[2]);
+    }
 }

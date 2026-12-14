@@ -8,13 +8,13 @@ use std::cell::RefCell;
 
 #[derive(Default)]
 pub struct Trace {
-    pub scanned: usize,
     pub parts: Vec<(ContentHash, ContentHash, Option<ContentHash>)>,
     pub installed_reads: u64,
     pub matched: BTreeMap<Identity, ContentHash>,
     pub packed_roots: BTreeSet<Identity>,
     pub residual_roots: BTreeSet<Identity>,
     pub mismatch: Option<Identity>,
+    pub blocked: Vec<(Identity, String)>,
     change_site: Option<Identity>,
     require_installed: bool,
     std_only: bool,
@@ -108,14 +108,6 @@ pub(super) fn observe_owner(
     })
 }
 
-pub(super) fn scanned() {
-    TRACE.with_borrow_mut(|trace| {
-        if let Some(trace) = trace {
-            trace.scanned += 1;
-        }
-    });
-}
-
 pub(super) fn selected(objects: &[ObjectProduct], installed_reads: u64) {
     TRACE.with_borrow_mut(|trace| {
         if let Some(trace) = trace {
@@ -136,6 +128,14 @@ pub(super) fn packed_roots<'a>(roots: impl Iterator<Item = &'a Identity>) {
     TRACE.with_borrow_mut(|trace| {
         if let Some(trace) = trace {
             trace.packed_roots.extend(roots.cloned());
+        }
+    });
+}
+
+pub(super) fn blocked<'a>(rows: impl Iterator<Item = &'a (Identity, selection::Witness)>) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            (trace.blocked).extend(rows.map(|(id, witness)| (id.clone(), witness.to_string())));
         }
     });
 }
@@ -201,68 +201,7 @@ fn elf(name: &str, callee: Option<&str>) -> Vec<u8> {
 }
 
 #[cfg(test)]
-fn write_part(side: &StdSide, i: usize, callee: Option<&str>, legacy: bool) {
-    let parts = &side.parts;
-    let store = parts.store.as_ref().unwrap();
-    let part = &parts.parts[i];
-    let key = part_name(side.key, i).unwrap();
-    let private = private_names(&parts.parts, &parts.exports, &parts.lends, &parts.shared);
-    let empty_shared = BTreeSet::new();
-    let shared_bytes: BTreeSet<&[u8]> = parts.shared.iter().map(String::as_bytes).collect();
-    let module_shared = if parts.lends[part.module] {
-        &empty_shared
-    } else {
-        &shared_bytes
-    };
-    let (object, names) = finish(
-        key,
-        part,
-        &elf(&part.name, callee),
-        &parts.exports[part.module],
-        &private[part.module],
-        parts.lends[part.module],
-        module_shared,
-    )
-    .unwrap();
-    let rewritten = |name: &str| {
-        let is_shared = !parts.lends[part.module] && module_shared.contains(name.as_bytes());
-        let is_private = private[part.module].contains(name.as_bytes());
-        if let Some(suffix) = symbol_suffix(
-            name.as_bytes(),
-            part.module,
-            parts.lends[part.module],
-            is_shared,
-            is_private,
-        ) {
-            format!("{name}{suffix}").into_bytes()
-        } else {
-            name.as_bytes().to_vec()
-        }
-    };
-    assert!(names.defined.contains(&rewritten(&part.name)));
-    assert_eq!(
-        names.referenced,
-        callee.into_iter().map(rewritten).collect::<Vec<_>>()
-    );
-
-    match (parts.prebuilt, legacy) {
-        (true, false) => {
-            stored::put_prebuilt_object(store, key, &stored::object_frame(&object).unwrap(), &names)
-                .unwrap()
-        }
-        (true, true) => stored::write_legacy_object(store, key, &object),
-        (false, false) => {
-            native_object::publish_std(store, key, &object, &names).unwrap();
-        }
-        (false, true) => {
-            native_object::publish(store, key, &object).unwrap();
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn std_adjacency_preserves_reach_after_a_provider_changes() {
+fn fixture() -> (tempfile::TempDir, NativeOptions, Store) {
     let dir = tempfile::tempdir().unwrap();
     let options = NativeOptions::development(
         hirsel_compiler_id::IDENTITY,
@@ -273,172 +212,245 @@ fn std_adjacency_preserves_reach_after_a_provider_changes() {
         dir.path().join("cas"),
     );
     let store = Store::cas(&options.cas).unwrap();
-    let spool = crate::native::object_product::Spool::new(&store);
-    let legacy_store = Store::cas(&dir.path().join("legacy")).unwrap();
-    let root = Identity::plain(DefPath::core("adjacency"));
-    let program = {
-        let bytes = elf("program", Some("entry"));
-        let bare = Bare::of(&bytes);
-        [ObjectProduct::shared(
-            (root.clone(), bare.address),
-            &store,
-            (bare, bytes.into()),
-            None,
-            false,
-        )]
+    (dir, options, store)
+}
+
+#[cfg(test)]
+fn module(namespace: &str, exports: &[&str], lends: bool) -> StdModule {
+    StdModule {
+        namespace: namespace.into(),
+        exports: exports.iter().map(|name| (*name).into()).collect(),
+        lends,
+        lent: Bare::default(),
+        members: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn parts(
+    store: &Store,
+    prebuilt: bool,
+    instance: &Identity,
+    (modules, shared): (Vec<StdModule>, &[&str]),
+    names: &[(&str, usize)],
+) -> StdParts {
+    StdParts {
+        prebuilt,
+        packed_library: prebuilt,
+        instance: Some(instance.clone()),
+        store: Some(store.clone()),
+        modules,
+        shared: shared.iter().map(|name| (*name).into()).collect(),
+        parts: (names.iter())
+            .map(|&(name, module)| StdPart {
+                key: ContentHash::of_parts(
+                    "adjacency-part",
+                    [name.as_bytes(), &[u8::from(prebuilt)]],
+                ),
+                def: Part {
+                    name: name.into(),
+                    strong: true,
+                    module,
+                },
+                unit: None,
+                edges: Vec::new(),
+                object: None,
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+fn open_side(key: ContentHash, root: &Identity, parts: Vec<StdParts>) -> StdSide {
+    StdSide {
+        key,
+        roots: BTreeSet::from([root.clone()]),
+        summaries: Default::default(),
+        points: Default::default(),
+        parts,
+        lent: Vec::new(),
+        blocked: BTreeMap::new(),
+        lowered: 0,
+    }
+}
+
+#[cfg(test)]
+fn write_part(side: &mut StdSide, source: usize, i: usize, callee: Option<&str>) {
+    let parts = &side.parts[source];
+    let part = &parts.parts[i];
+    let module = &parts.modules[part.def.module];
+    let private = private_names(&parts.parts, &parts.modules, &parts.shared);
+    let empty = BTreeSet::new();
+    let shared: BTreeSet<&[u8]> = parts.shared.iter().map(String::as_bytes).collect();
+    let module_shared = if module.lends { &empty } else { &shared };
+    let (object, names) = finish(
+        part.key,
+        &part.def,
+        &elf(&part.def.name, callee),
+        module,
+        &private[part.def.module],
+        module_shared,
+    )
+    .unwrap();
+    let rewritten = |name: &str| {
+        let is_shared = !module.lends && module_shared.contains(name.as_bytes());
+        let is_private = private[part.def.module].contains(name.as_bytes());
+        let suffix = symbol_suffix(
+            name.as_bytes(),
+            &module.namespace,
+            module.lends,
+            is_shared,
+            is_private,
+        );
+        format!("{name}{}", suffix.unwrap_or_default()).into_bytes()
     };
+    assert!(names.defined.contains(&rewritten(&part.def.name)));
+    assert_eq!(
+        names.referenced,
+        callee.into_iter().map(rewritten).collect::<Vec<_>>()
+    );
+    let store = parts.store.clone().unwrap();
+    let key = part.key;
+    if parts.prebuilt {
+        let frame = stored::object_frame(&object).unwrap();
+        side.parts[source].parts[i].object =
+            Some(stored::put_prebuilt_object(&store, &frame, names).unwrap());
+    } else {
+        native_object::publish_std(&store, key, &object, &names).unwrap();
+    }
+}
+
+#[cfg(test)]
+fn program(store: &Store, root: &Identity, calls: &[(&str, &str)]) -> Vec<ObjectProduct> {
+    (calls.iter())
+        .map(|(name, callee)| {
+            let bytes = elf(name, Some(callee));
+            let bare = Bare::of(&bytes);
+            ObjectProduct::shared(
+                (root.clone(), bare.address),
+                store,
+                (bare, bytes.into()),
+                None,
+                false,
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn std_adjacency_follows_a_provider_change_in_installed_and_lowered_parts() {
+    let (_dir, options, store) = fixture();
+    let spool = crate::native::object_product::Spool::new(&store);
+    let root = Identity::plain(DefPath::core("adjacency"));
+    let program = program(&store, &root, &[("program", "entry")]);
     for prebuilt in [false, true] {
         let key = ContentHash::of_bytes(if prebuilt { b"installed" } else { b"source" });
-        let open_side = |store: &Store| StdSide {
+        let names = ["leaf", "entry", "relay", "replacement"].map(|name| (name, 0));
+        let module = module("$mfixture$std", &["entry"], true);
+        let mut side = open_side(
             key,
-            roots: BTreeSet::from([root.clone()]),
-            summaries: Default::default(),
-            points: Default::default(),
-            lent: Vec::new(),
-            lowered: 0,
-            parts: StdParts {
-                key,
+            &root,
+            vec![parts(
+                &store.side(key),
                 prebuilt,
-                packed_library: false,
-                instance: Some(root.clone()),
-                store: Some(store.side(key)),
-                exports: vec![BTreeSet::from(["entry".into()])],
-                lends: vec![true],
-                shared: BTreeSet::new(),
-                parts: ["leaf", "entry", "relay", "replacement"]
-                    .map(|name| StdPart {
-                        name: name.to_owned(),
-                        strong: true,
-                        module: 0,
-                    })
-                    .into(),
-            },
-        };
-        let legacy = open_side(&legacy_store);
-        let indexed = open_side(&store);
-        for (i, reference) in [(0, Some("relay")), (1, Some("relay")), (3, None)] {
-            write_part(&legacy, i, reference, true);
-            write_part(&indexed, i, reference, false);
+                &root,
+                (vec![module], &[]),
+                &names,
+            )],
+        );
+        for (i, reference) in [(0, None), (1, Some("relay")), (3, None)] {
+            write_part(&mut side, 0, i, reference);
         }
-
         for (callee, expected) in [("leaf", [0, 1, 2]), ("replacement", [1, 2, 3])] {
-            write_part(&legacy, 2, Some(callee), true);
-            write_part(&indexed, 2, Some(callee), false);
-            let select = |side: &StdSide| {
-                let (parts, trace) =
-                    capture(|| side.objects(&program, &options, (&store, &spool)).unwrap());
-                assert_eq!(
-                    parts.iter().map(|part| part.key).collect::<Vec<_>>(),
-                    expected.map(|i| part_name(key, i).unwrap()),
-                );
-                let bytes = parts
-                    .into_iter()
-                    .map(|part| {
-                        (
-                            part.identity,
-                            part.read(),
-                            encode(&part.staged_debug().unwrap()).unwrap(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                (bytes, trace.scanned)
-            };
-            let (cold, scans) = select(&legacy);
-            assert_eq!(scans, 3);
-            let (warm, scans) = select(&indexed);
-            assert_eq!(scans, 0);
-            assert_eq!(cold, warm);
+            write_part(&mut side, 0, 2, Some(callee));
+            let (taken, trace) =
+                capture(|| side.objects(&program, &options, (&store, &spool)).unwrap());
+            assert_eq!(
+                taken.iter().map(|part| part.key).collect::<Vec<_>>(),
+                expected.map(|i| side.parts[0].parts[i].key),
+            );
+            assert_eq!(trace.installed_reads, if prebuilt { 3 } else { 0 });
         }
         let missing: &str = &format!("missing{STD_NAMESPACE}");
-        for (side, legacy) in [(&legacy, true), (&indexed, false)] {
-            write_part(side, 2, Some(missing), legacy);
-            let error = side
-                .objects(&program, &options, (&store, &spool))
-                .err()
-                .unwrap();
-            assert!(matches!(error, NativeStop::Emit { message, .. }
-                if message == format!("no part of the release std defines {missing}")));
-        }
+        write_part(&mut side, 0, 2, Some(missing));
+        let error = side
+            .objects(&program, &options, (&store, &spool))
+            .err()
+            .unwrap();
+        assert!(matches!(error, NativeStop::Emit { message, .. }
+            if message == format!("no part of the release std defines {missing}")));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_parts_refuse_a_frame_of_another_length() {
+    let (_dir, options, store) = fixture();
+    let spool = crate::native::object_product::Spool::new(&store);
+    let root = Identity::plain(DefPath::core("frame"));
+    let program = program(&store, &root, &[("program", "entry")]);
+    let key = ContentHash::of_bytes(b"frame");
+    let module = module("$mframe$std", &["entry"], true);
+    let names = [("entry", 0)];
+    let mut side = open_side(
+        key,
+        &root,
+        vec![parts(
+            &store.side(key),
+            true,
+            &root,
+            (vec![module], &[]),
+            &names,
+        )],
+    );
+    write_part(&mut side, 0, 0, None);
+    side.parts[0].parts[0].object.as_mut().unwrap().length += 1;
+    let error = side.objects(&program, &options, (&store, &spool)).err();
+    assert!(
+        matches!(error, Some(NativeStop::Input(error)) if error.kind() == io::ErrorKind::InvalidData)
+    );
 }
 
 #[cfg(test)]
 #[test]
 fn deferred_modules_share_one_internal_helper_definition() {
-    let dir = tempfile::tempdir().unwrap();
-    let options = NativeOptions::development(
-        hirsel_compiler_id::IDENTITY,
-        "x86_64-unknown-linux-gnu".to_owned(),
-        Default::default(),
-        Link::Driver(Default::default()),
-        dir.path().join("out"),
-        dir.path().join("cas"),
-    );
-    let store = Store::cas(&options.cas).unwrap();
+    let (_dir, options, store) = fixture();
     let spool = crate::native::object_product::Spool::new(&store);
     let root = Identity::plain(DefPath::core("shared_adjacency"));
-    let program = [("caller_a", "entry_a"), ("caller_b", "entry_b")].map(|(name, callee)| {
-        let bytes = elf(name, Some(callee));
-        let bare = Bare::of(&bytes);
-        ObjectProduct::shared(
-            (root.clone(), bare.address),
-            &store,
-            (bare, bytes.into()),
-            None,
-            false,
-        )
-    });
-    let key = ContentHash::of_bytes(b"shared-deferred-helper");
-    let side = StdSide {
-        key,
-        roots: BTreeSet::from([root.clone()]),
-        summaries: Default::default(),
-        points: Default::default(),
-        lent: Vec::new(),
-        lowered: 0,
-        parts: StdParts {
-            key,
-            prebuilt: true,
-            packed_library: true,
-            instance: Some(root),
-            store: Some(store.side(key)),
-            exports: vec![
-                BTreeSet::from(["entry_a".into()]),
-                BTreeSet::from(["entry_b".into()]),
-                BTreeSet::new(),
-            ],
-            lends: vec![false, false, false],
-            shared: BTreeSet::from(["shared_helper".into()]),
-            parts: vec![
-                StdPart {
-                    name: "entry_a".into(),
-                    strong: true,
-                    module: 0,
-                },
-                StdPart {
-                    name: "entry_b".into(),
-                    strong: true,
-                    module: 1,
-                },
-                StdPart {
-                    name: "shared_helper".into(),
-                    strong: true,
-                    module: 2,
-                },
-            ],
-        },
-    };
-    write_part(&side, 0, Some("shared_helper"), false);
-    write_part(&side, 1, Some("shared_helper"), false);
-    write_part(&side, 2, None, false);
-
-    let (parts, trace) = capture(|| side.objects(&program, &options, (&store, &spool)).unwrap());
-    assert_eq!(trace.scanned, 0);
-    assert_eq!(
-        parts.iter().map(|part| part.key).collect::<Vec<_>>(),
-        [0, 1, 2].map(|i| part_name(key, i).unwrap()),
+    let program = program(
+        &store,
+        &root,
+        &[("caller_a", "entry_a"), ("caller_b", "entry_b")],
     );
-    let helper_defs: Vec<_> = parts
+    let key = ContentHash::of_bytes(b"shared-deferred-helper");
+    let modules = vec![
+        module("$ma$std", &["entry_a"], false),
+        module("$mb$std", &["entry_b"], false),
+        module("$mc$std", &[], false),
+    ];
+    let names = [("entry_a", 0), ("entry_b", 1), ("shared_helper", 2)];
+    let mut side = open_side(
+        key,
+        &root,
+        vec![parts(
+            &store.side(key),
+            true,
+            &root,
+            (modules, &["shared_helper"]),
+            &names,
+        )],
+    );
+    write_part(&mut side, 0, 0, Some("shared_helper"));
+    write_part(&mut side, 0, 1, Some("shared_helper"));
+    write_part(&mut side, 0, 2, None);
+
+    let (taken, _) = capture(|| side.objects(&program, &options, (&store, &spool)).unwrap());
+    assert_eq!(
+        taken.iter().map(|part| part.key).collect::<Vec<_>>(),
+        [0, 1, 2].map(|i| side.parts[0].parts[i].key),
+    );
+    let helper_defs: Vec<_> = taken
         .iter()
         .flat_map(|part| {
             hirsel_llvm_lazy::core::native_names(&part.read())
@@ -455,6 +467,37 @@ fn deferred_modules_share_one_internal_helper_definition() {
 
 #[cfg(test)]
 #[test]
+fn two_records_defining_one_name_differently_are_refused() {
+    let (_dir, options, store) = fixture();
+    let spool = crate::native::object_product::Spool::new(&store);
+    let root = Identity::plain(DefPath::core("records"));
+    let program = program(&store, &root, &[("program", "entry")]);
+    let key = ContentHash::of_bytes(b"records");
+    let record = |tag: &[u8]| {
+        let module = module("$mrecords$std", &["entry"], true);
+        let mut parts = parts(
+            &store.side(key),
+            true,
+            &root,
+            (vec![module], &[]),
+            &[("entry", 0)],
+        );
+        parts.parts[0].key = ContentHash::of_bytes(tag);
+        parts
+    };
+    let mut side = open_side(key, &root, vec![record(b"one"), record(b"one")]);
+    write_part(&mut side, 0, 0, None);
+    write_part(&mut side, 1, 0, None);
+    let (taken, _) = capture(|| side.objects(&program, &options, (&store, &spool)).unwrap());
+    assert_eq!(taken.len(), 1);
+    side.parts[1].parts[0].key = ContentHash::of_bytes(b"two");
+    let error = side.objects(&program, &options, (&store, &spool)).err();
+    assert!(matches!(error, Some(NativeStop::Emit { message, .. })
+        if message == "installed std records define entry differently"));
+}
+
+#[cfg(test)]
+#[test]
 fn deferred_content_named_glue_and_bodies_share_namespace_while_words_stay_private() {
     let body = format!("h{}.body", "a".repeat(64));
     let words = format!("h{}.body.words", "a".repeat(64));
@@ -463,20 +506,20 @@ fn deferred_content_named_glue_and_bodies_share_namespace_while_words_stay_priva
     for (name, expected_suffix) in [
         (body.as_str(), SHARED_NAMESPACE),
         (glue, SHARED_NAMESPACE),
-        (words.as_str(), "$part3$std"),
+        (words.as_str(), "$mthree$std"),
     ] {
-        let part = StdPart {
+        let part = Part {
             name: name.into(),
             strong: true,
-            module: 3,
+            module: 0,
         };
         assert_eq!(
-            part_final_name(&part, &empty, false, &empty),
+            part_final_name(&part, &module("$mthree$std", &[], false), &empty),
             format!("{name}{expected_suffix}").into_bytes()
         );
         assert_eq!(
-            part_final_name(&part, &empty, true, &empty),
-            format!("{name}$part3$std").into_bytes()
+            part_final_name(&part, &module("$mthree$std", &[], true), &empty),
+            format!("{name}$mthree$std").into_bytes()
         );
     }
 }

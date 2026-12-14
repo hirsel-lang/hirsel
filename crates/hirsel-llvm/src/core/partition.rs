@@ -678,6 +678,7 @@ pub(crate) struct Visit<'a> {
     pub(crate) index: usize,
     pub(crate) key: Option<hirsel_core_ids::ContentHash>,
     pub(crate) symbols: Option<Vec<String>>,
+    pub(crate) members: Vec<(String, usize)>,
     pub(crate) lower: LowerPartition<'a>,
 }
 
@@ -720,6 +721,15 @@ impl Prepared<'_> {
         each: &(dyn Fn(Visit<'_>) -> std::result::Result<R, E> + Sync),
     ) -> std::result::Result<R, Stop<E>> {
         let members = self.plan.map(|plan| plan[partition].as_slice());
+        let owned = (members.unwrap_or_default().iter())
+            .map(|f| {
+                let body = self.module.functions[f.index()].body.as_ref();
+                (
+                    self.analyses.items.function_symbols[f.index()].clone(),
+                    body.map_or(0, |body| body.insts.len()),
+                )
+            })
+            .collect();
         let label = members.map(|members| {
             hirsel_core_ir::source::release_partition_label(
                 &self.analyses.items.function_symbols[members[0].index()],
@@ -853,6 +863,7 @@ impl Prepared<'_> {
             index: partition,
             key,
             symbols,
+            members: owned,
             lower,
         })
         .map_err(Stop::Each)
