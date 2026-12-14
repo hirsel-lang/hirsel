@@ -69,7 +69,8 @@ def prepare_web(compiler, executable, work):
 def write_wants(sdk, output, *, prefix=(), env=None):
     """Write the generated toggle and board entry keys as the Hello the wire benchmarks read.
 
-    Its demand is the SDK client's Hello with nothing queued: no calls, bytes or head bytes."""
+    Its demand is the SDK client's Hello with nothing queued: no calls, bytes or head bytes. It offers the SDK
+    client's default record limit, 8 MiB of hard bytes less its 1 KiB reserve."""
     subprocess.run([*prefix, "node", "--input-type=module", "-e", """
 import {writeFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
@@ -78,7 +79,7 @@ const {Frame} = await import(pathToFileURL(process.argv[3]));
 const {want, kind} = await import(new URL('entries.js', base));
 const wants = want.filter((_, i) => kind[i] !== 'compute');
 const demand = {calls: 0, byte_count: 0n, head_bytes: 0};
-await writeFile(process.argv[2], Frame.encode({tag: 'Hello', values: [wants, demand, {tag: 'None'}]}));
+await writeFile(process.argv[2], Frame.encode({tag: 'Hello', values: [wants, demand, {tag: 'None'}, 8387584]}));
 """, sdk, output, ROOT / "crates/hirsel-sdk/client/protocol/frame.js"], check=True, cwd=ROOT, env=env)
 
 def command(executable, listen, args):

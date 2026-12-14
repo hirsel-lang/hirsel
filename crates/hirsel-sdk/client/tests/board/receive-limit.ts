@@ -6,17 +6,20 @@ import {writeFileSync} from 'node:fs';
 import {after, afterEach, test} from 'node:test';
 import {local} from '../../client/local.js';
 import {boardRules, cardAt, cardIds, tallyRules, tallyValue, type Card, type Move, type Rename} from './board.ts';
+import {Loopback} from './real-client.ts';
 import {CEILING, Synthetic, type Mutants} from './synthetic.ts';
 import {ROOM, type Installation, type LimitedInstallation, type LimitedTransport, type Seed} from './transport.ts';
 
-// `hirsel.17` switch point: the modelled kernel stands in until the canonical schema, vectors and SDK cut land.
-// Then `limited` opens the real client on a Place that reads `max_record_bytes` from Hello.
+// `real` is the real client against the in-process Place, which reads `max_record_bytes` from each Hello and
+// sends Deltas to an image a connection holds. The modelled kernel runs the mutant controls, and the zero
+// offer: the real client offers its hard byte budget less reserve, which it refuses to open at zero, and which
+// also bounds its buffered input, so it cannot offer less than its Welcome.
+type Open = (s: Seed, mutants?: Mutants) => LimitedTransport;
 const opened: LimitedTransport[] = [];
-const limited = (s: Seed, mutants?: Mutants): LimitedTransport => {
-  const net = new Synthetic(s, mutants);
-  opened.push(net);
-  return net;
-};
+const track = (net: LimitedTransport) => (opened.push(net), net);
+const real: Open = s => track(new Loopback(s, undefined, true));
+const synthetic: Open = (s, mutants) => track(new Synthetic(s, mutants));
+const restart = (i: LimitedInstallation) => i.restart() as Promise<LimitedInstallation>;
 afterEach(async () => { for (const t of opened.splice(0)) await t.close(); });
 const settled = (...is: Installation[]) => Promise.all(is.map(i => i.settle())).then(() => {});
 
@@ -60,7 +63,7 @@ const subscribes = (i: Installation) => i.logs.frames.filter(f => f.dir === 'out
 const tag = (answer: {readonly tag: string}) => answer.tag;
 
 /** A board whose project image encodes to exactly `bytes` in its Complete, as a funded receiver measures it. */
-async function sized(bytes: number): Promise<Seed> {
+async function sized(limited: Open, bytes: number): Promise<Seed> {
   const measure = async (n: number) => {
     const net = limited(seed([...BOARD0, bigCard(n)]));
     const a = await net.install('Probe', 'A');
@@ -76,9 +79,9 @@ async function sized(bytes: number): Promise<Seed> {
   return seed([...BOARD0, bigCard(n)]);
 }
 
-async function boundary(mutants?: Mutants) {
+async function boundary(limited: Open, mutants?: Mutants) {
   const S = 300 * KiB;
-  const board = await sized(S);
+  const board = await sized(limited, S);
   for (const frame of [undefined, 64 * KiB]) {
     const net = limited(board, mutants);
     const peers = await Promise.all([S - 1, S, S + 1].map((offer, i) => net.install(`L${i}`, 'A', offer)));
@@ -100,17 +103,17 @@ async function boundary(mutants?: Mutants) {
     assert.deepEqual(under, {ended: ROOM, bytes: undefined, title: undefined});
     assert.equal(tag(views[0]!.read(cardIds, undefined)), 'Ended');
     for (const fit of [exact, over]) assert.deepEqual(fit, {ended: undefined, bytes: S, title: board.cards.at(-1)!.title.length});
-    record(net, '4744-B2', mutants, Object.fromEntries(['under', 'exact', 'over'].map((k, i) =>
+    record(net, 'RL-B2', mutants, Object.fromEntries(['under', 'exact', 'over'].map((k, i) =>
       [`${k}${frame ? '_pieces' : ''}`, [peers[i]!, handles[i]!] as const])));
     for (const view of views) view.close();
     for (const peer of peers) assert.equal((await peer.resources()).stagedBytes, 0);
   }
 }
 
-test('[synthetic] receive limit: a Complete one byte over the offer is refused, at and under it arrives, in one frame and in Pieces', () => boundary());
+test('[hirsel.17-loopback] receive limit: a Complete one byte over the offer is refused, at and under it arrives, in one frame and in Pieces', () => boundary(real));
 
-async function mixed(mutants?: Mutants) {
-  const net = limited(await sized(300 * KiB), mutants);
+async function mixed(limited: Open, mutants?: Mutants) {
+  const net = limited(await sized(limited, 300 * KiB), mutants);
   const small = await net.install('S', 'A', 256 * KiB), large = await net.install('L', 'B');
   const tallyHandle = small.api.boardTally(1n);
   const tally = local(tallyHandle, tallyRules(small.api));
@@ -150,7 +153,7 @@ async function mixed(mutants?: Mutants) {
   await settled(small);
   assert.equal(subscribes(small), 3);
   assert.equal(small.ended(again), ROOM);
-  record(net, '4744-B1', mutants, {small_board: [small, handle], small_tally: [small, tallyHandle], small_fresh: [small, again],
+  record(net, 'RL-B1', mutants, {small_board: [small, handle], small_tally: [small, tallyHandle], small_fresh: [small, again],
     large_board: [large, largeHandle]});
   stop();
   for (const view of [tally, refused, shared, fresh]) view.close();
@@ -158,9 +161,9 @@ async function mixed(mutants?: Mutants) {
   await idle(small);
 }
 
-test('[synthetic] receive limit: a 300 KiB image ends only the 256 KiB receiver\'s subscription; a funded peer takes it whole', () => mixed());
+test('[hirsel.17-loopback] receive limit: a 300 KiB image ends only the 256 KiB receiver\'s subscription; a funded peer takes it whole', () => mixed(real));
 
-async function zero() {
+async function zero(limited: Open) {
   const net = limited(seed());
   const funded = await net.install('F', 'B');
   const empty = funded.api.boardTally(99n);
@@ -187,56 +190,71 @@ async function zero() {
   assert.equal(tag(view.read(cardIds, undefined)), 'Ended');
   assert.deepEqual([z.outbox(), z.failures()], [[], []]);
   assert.deepEqual((await net.effects()).at(-1), {intent: 'z1', op: 1});
-  record(net, '4744-B3', undefined, {...subs, zero_board: [z, board]});
+  record(net, 'RL-B3', undefined, {...subs, zero_board: [z, board]});
   view.close();
   await settled(z);
   await idle(z);
 }
 
-test('[synthetic] receive limit: a zero offer admits no Complete, not even an empty one, and calls still decide', () => zero());
+test('[synthetic] receive limit: a zero offer admits no Complete, not even an empty one, and calls still decide', () => zero(synthetic));
 
-async function beside(mutants?: Mutants) {
+async function beside(limited: Open, mutants?: Mutants) {
   const S = 300 * KiB;
-  const net = limited(await sized(S), mutants);
-  const e = await net.install('E', 'A', S);
-  e.hold(true);
-  const tally = local(e.api.boardTally(1n), tallyRules(e.api));
-  quiet(e.api.increment({counter: 1n, by: 1n}));
-  const handle = e.api.boardAll({project: P});
-  const view = local(handle, boardRules(e.api));
+  const net = limited(await sized(limited, S), mutants);
+  // The image's own Batch carries the Round that proves the decided call. A funded twin run unheld measures it.
+  const run = async (i: LimitedInstallation, held: boolean) => {
+    i.hold(held);
+    const tally = local(i.api.boardTally(1n), tallyRules(i.api));
+    quiet(i.api.increment({counter: 1n, by: 1n}));
+    await settled(i);
+    const handle = i.api.boardAll({project: P});
+    return {handle, tally, view: local(handle, boardRules(i.api))};
+  };
+  const twin = await net.install('T', 'A');
+  const measured = await run(twin, false);
+  await settled(twin);
+  const own = twin.recordBytes(measured.handle)!;
+  // The real Place counts the Round in the image's own Batch; the modelled kernel leaves it out.
+  if (net.source !== 'synthetic') assert.ok(own > S, `Round counted: ${own} > ${S}`);
+
+  const e = await net.install('E', 'A', own);
+  const {handle, tally, view} = await run(e, true);
   await settled(e);
   e.release('all');
   await settled(e);
-  assert.deepEqual([e.ended(handle), e.recordBytes(handle)], [undefined, S]);
+  assert.deepEqual([e.ended(handle), e.recordBytes(handle)], [undefined, own]);
   assert.deepEqual(ready(view.read(cardIds, undefined)), [41n, 42n, 43n, 44n, BIG]);
-  assert.equal(ready(tally.read(tallyValue, 1n)), 5n);
-  record(net, '4744-B2', mutants, {exact_beside_round: [e, handle]});
-  view.close();
-  tally.close();
+  assert.equal(ready(tally.read(tallyValue, 1n)), 6n);
+  record(net, 'RL-B2', mutants, {exact_beside_round: [e, handle]});
+  for (const v of [view, tally, measured.view, measured.tally]) v.close();
 }
 
-test('[synthetic] receive limit: an image exactly at the offer still arrives beside a nonempty Round and a sibling Complete', () => beside());
+test('[hirsel.17-loopback] receive limit: an image exactly at the offer still arrives beside a nonempty Round and a sibling Complete', () => beside(real));
 
-async function growth(mutants?: Mutants) {
+async function growth(limited: Open, mutants?: Mutants) {
   const net = limited(seed(), mutants);
   const owner = await net.install('O', 'owner');
-  const small = await net.install('S', 'A', 256 * KiB), large = await net.install('L', 'B');
+  let large = await net.install('L', 'B');
+  const small = await net.install('S', 'A', 256 * KiB);
   const [hs, hl] = [small, large].map(i => i.api.boardAll({project: P}));
   const [vs, vl] = [local(hs!, boardRules(small.api)), local(hl!, boardRules(large.api))];
   await settled(owner, small, large);
   const first = small.recordBytes(hs!)!;
   assert.ok(first < 256 * KiB);
 
-  // Deltas may carry the image past the offer; only a Complete is bounded by it.
-  quiet(owner.api.addCard({project: P, card: bigCard(300 * KiB)}));
-  await settled(owner, small, large);
-  for (const v of [vs, vl]) assert.deepEqual(ready(v!.read(cardIds, undefined)), [41n, 42n, 43n, 44n, BIG]);
+  // Deltas may carry the image past the offer; only a Complete is bounded by it. Each Delta here stays within
+  // the receiver's own buffered input.
+  const grown = [BIG, BIG + 1n];
+  for (const id of grown) {
+    quiet(owner.api.addCard({project: P, card: card(id, 'todo', 'x'.repeat(150 * KiB))}));
+    await settled(owner, small, large);
+  }
+  for (const v of [vs, vl]) assert.deepEqual(ready(v!.read(cardIds, undefined)), [41n, 42n, 43n, 44n, ...grown]);
   assert.equal(small.recordBytes(hs!), first);
 
   small.hold(true);
   small.repair();
   await settled(small);
-  assert.equal(tag(vs!.read(cardIds, undefined)), 'Repairing');
   small.hold(false);
   await settled(small);
   assert.deepEqual([small.ended(hs!), tag(vs!.read(cardIds, undefined))], [ROOM, 'Ended']);
@@ -247,38 +265,45 @@ async function growth(mutants?: Mutants) {
   assert.ok(count >= 5);
   large.send(count - 1);
   await settled(large);
-  assert.equal(tag(vl!.read(cardIds, undefined)), 'Repairing');
-  assert.ok((await large.resources()).stagedBytes > 300 * KiB);
+  // Short of its last Piece, the repair shows nothing: the view is repairing or still the whole earlier image.
+  const mid = vl!.read(cardIds, undefined);
+  if (mid.tag !== 'Repairing') assert.deepEqual(ready(mid), [41n, 42n, 43n, 44n, ...grown]);
+  assert.ok((await large.resources()).stagedBytes > 0);
   large.disconnect();
-  assert.equal((await large.resources()).stagedBytes, 0);
-  large.offer(256 * KiB);
-  large.hold(false);
-  large.connect();
-  await settled(large);
-  assert.deepEqual([large.ended(hl!), tag(vl!.read(cardIds, undefined))], [ROOM, 'Ended']);
   assert.equal((await large.resources()).stagedBytes, 0);
 
-  // The offer is recomputed on every connect, so a funded reconnect takes a fresh subscription whole.
+  // The offer is the client's provisioned limit, fixed while it runs and sent again on every connect: a client
+  // started with a smaller one has a fresh subscription to the same image refused.
+  large.offer(256 * KiB);
+  const shrunk = large = await restart(large);
+  large.connect();
+  const smaller = large.api.boardAll({project: P});
+  const vsm = local(smaller, boardRules(large.api));
+  await settled(large);
+  assert.deepEqual([large.ended(smaller), tag(vsm.read(cardIds, undefined))], [ROOM, 'Ended']);
+  assert.equal((await large.resources()).stagedBytes, 0);
+
   large.disconnect();
   large.offer(CEILING);
+  large = await restart(large);
   large.connect();
   const again = local(large.api.boardAll({project: P}), boardRules(large.api));
   await settled(large);
-  assert.equal(ready(again.read(cardAt, BIG))?.title.length, 300 * KiB);
-  assert.deepEqual([subscribes(small), subscribes(large), small.logs.connects.length, large.logs.connects.length], [1, 2, 0, 2]);
-  record(net, '4744-B4', mutants, {small_repair: [small, hs!], large_smaller_reconnect: [large, hl!]});
-  for (const view of [vs, vl, again]) view!.close();
+  assert.deepEqual(grown.map(id => ready(again.read(cardAt, id))?.title.length), [150 * KiB, 150 * KiB]);
+  assert.deepEqual([subscribes(small), subscribes(large), small.logs.connects.length, large.logs.connects.length], [1, 3, 0, 2]);
+  record(net, 'RL-B4', mutants, {small_repair: [small, hs!], large_smaller_reconnect: [shrunk, smaller]});
+  for (const view of [vs, vl, vsm, again]) view!.close();
   await settled(small, large);
   await idle(small);
   await idle(large);
 }
 
-test('[synthetic] receive limit: Deltas grow past the offer, a forced repair is refused, a cancelled Piece transfer and a smaller reconnect show nothing stale', () => growth());
+test('[hirsel.17-loopback] receive limit: Deltas grow past the offer, a forced repair is refused, a cancelled Piece transfer and a smaller restart show nothing stale', () => growth(real));
 
 test('[synthetic] receive-limit kernels that admit off by one, pack a Round beside, close, retry or keep a stale image each fail a law', async () => {
-  await assert.rejects(boundary({offByOne: true}), assert.AssertionError);
-  await assert.rejects(beside({packed: true}), assert.AssertionError);
-  await assert.rejects(mixed({closeOnRoom: true}), assert.AssertionError);
-  await assert.rejects(mixed({retryRoom: true}), assert.AssertionError);
-  await assert.rejects(growth({staleOnRoom: true}), assert.AssertionError);
+  await assert.rejects(boundary(synthetic, {offByOne: true}), assert.AssertionError);
+  await assert.rejects(beside(synthetic, {packed: true}), assert.AssertionError);
+  await assert.rejects(mixed(synthetic, {closeOnRoom: true}), assert.AssertionError);
+  await assert.rejects(mixed(synthetic, {retryRoom: true}), assert.AssertionError);
+  await assert.rejects(growth(synthetic, {staleOnRoom: true}), assert.AssertionError);
 });

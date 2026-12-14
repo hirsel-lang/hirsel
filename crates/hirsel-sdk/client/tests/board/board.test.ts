@@ -14,7 +14,7 @@ import {RECOVERY_VERSION, StorageVersion} from '../../client/live.js';
 import {local, rule, type Answer, type Coverage, type Mode, type Scope} from '../../client/local.js';
 import {boardRules, cardAt, cardIds, commentBodies, commentsIn, countByColumn, idsBetween, search, tallyRules, tallyValue,
   type BoardQuery, type Card, type Move, type Rename, type WindowQuery} from './board.ts';
-import {Hirsel16, served} from './hirsel16.ts';
+import {Hirsel17, served} from './hirsel17.ts';
 import {Loopback, artifact, RealInstallation} from './real-client.ts';
 import {BatchTrace, checkDisplay, type Visible} from './trace.ts';
 import {Synthetic, type Mutants} from './synthetic.ts';
@@ -27,8 +27,8 @@ const opened: BoardTransport[] = [];
 const track = (t: BoardTransport) => (opened.push(t), t);
 // With `BOARD_PLACE` set (`produce.py`), `real` is a served `board.hirsel` Place; otherwise the in-process one.
 const place = served();
-const hirsel16 = place && await Hirsel16.load(place);
-const real: Open = hirsel16 ? s => track(hirsel16(s)) : s => track(new Loopback(s));
+const hirsel17 = place && await Hirsel17.load(place);
+const real: Open = hirsel17 ? s => track(hirsel17(s)) : s => track(new Loopback(s));
 const synthetic: Open = (s, mutants) => track(new Synthetic(s, mutants));
 // The real client on crash-durable storage that boots a verified release: the Place's own source.
 const roots: string[] = [];
@@ -38,7 +38,7 @@ const durableLoopback: Open = s => {
   roots.push(root);
   return track(new Loopback(s, {root, release}));
 };
-const durable: Open = hirsel16 ? real : durableLoopback;
+const durable: Open = hirsel17 ? real : durableLoopback;
 after(() => { for (const root of roots.splice(0)) rmSync(root, {recursive: true, force: true}); });
 afterEach(async () => { for (const t of opened.splice(0)) await t.close(); });
 const settled = (...is: Installation[]) => Promise.all(is.map(i => i.settle())).then(() => {});
@@ -132,7 +132,7 @@ async function bounded(open: Open, mutants?: Mutants) {
 // The Place sends row keys and cover bounds as data-tree keys, with the table id leading both, so a
 // covered absence and a covered range are known only when the client reads the cover in the same key
 // space as the rows.
-test('[hirsel.16] bounded board: present, Known(None), NeedsData, opaque comments, different bounds over identical rows', async () => {
+test('[hirsel.17] bounded board: present, Known(None), NeedsData, opaque comments, different bounds over identical rows', async () => {
   const {net, a, ha, hb, wa, wb, full, answers} = await bounded(real);
   assert.deepEqual(answers, AU_EXPECTED);
   assert.deepEqual(ready(full.read(allCards, undefined)), WINDOW_SEED);
@@ -220,7 +220,7 @@ async function savedView(open: Open) {
   await idle(a);
 }
 
-test('[hirsel.16] saved view: unseen questions offline, two drafts that leave no trace, one real submission', () => savedView(durable));
+test('[hirsel.17] saved view: unseen questions offline, two drafts that leave no trace, one real submission', () => savedView(durable));
 
 // --- 3. A second installation edits; A recovers -----------------------------------------------------------
 
@@ -278,7 +278,7 @@ async function peer(bOps: readonly Op[], order: 'peer' | 'own') {
 }
 
 const B0 = jrows(BOARD0);
-test('[hirsel.16] PR01: A moves offline while B renames and moves other cards; both orders converge', async () => {
+test('[hirsel.17] PR01: A moves offline while B renames and moves other cards; both orders converge', async () => {
   const bOps: Op[] = [['rename', 41, 'Spec v2', 1], ['move', 43, 'done', 1]];
   const peerFirst = await peer(bOps, 'peer'), ownFirst = await peer(bOps, 'own');
   const peerOnly = {...B0, 41: ['todo', 'Spec v2', 2], 43: ['done', 'Ship', 2]};
@@ -293,7 +293,7 @@ test('[hirsel.16] PR01: A moves offline while B renames and moves other cards; b
   emit(peerFirst.net, 'PR01', 'peer_reconnect', facts);
 });
 
-test('[hirsel.16] PR02: B moves the same card first; A is refused and keeps its original arguments', async () => {
+test('[hirsel.17] PR02: B moves the same card first; A is refused and keeps its original arguments', async () => {
   const run = await peer([['move', 42, 'done', 1]], 'peer');
   const final = {...B0, 42: ['done', 'Wire', 2]};
   const facts = {final_A_order_peer_first: run.final_A, final_B_order_peer_first: run.final_B,
@@ -351,9 +351,9 @@ async function revoke(open: Open) {
 }
 
 // Reconnecting publishes no saved rows before the denial, and the denial tombstones the kept record.
-test('[hirsel.16] PR03: X revokes Y\'s read through the roster; Y loses the rows and the pin, keeps its work', () => revoke(durable));
+test('[hirsel.17] PR03: X revokes Y\'s read through the roster; Y loses the rows and the pin, keeps its work', () => revoke(durable));
 
-test('[hirsel.16] IS06: a read-only member pins the board, and every write it tries is refused Unauthorized', async () => {
+test('[hirsel.17] IS06: a read-only member pins the board, and every write it tries is refused Unauthorized', async () => {
   const net = durable(seed());
   const r = await net.install('R', 'R');
   const view = local(r.api.boardAll({project: P}), boardRules(r.api));
@@ -424,7 +424,7 @@ async function switchAccount(open: Open) {
 }
 
 // `Client.switchCaller` binds the account offline: no Welcome is needed to end the previous account's handles.
-test('[hirsel.16] switching account hides the previous account before any read, and switching back restores it', () => switchAccount(durable));
+test('[hirsel.17] switching account hides the previous account before any read, and switching back restores it', () => switchAccount(durable));
 
 test('[loopback] incompatible storage refuses a saved board and pending edit before changing any bytes', async () => {
   const root = mkdtempSync(join(tmpdir(), 'board-version-'));
@@ -466,7 +466,7 @@ test('[loopback] incompatible storage refuses a saved board and pending edit bef
   await idle(reopened, 1);
 });
 
-test('[hirsel.16] CR02: a stored move survives restart and stays with its caller across two Welcomes', async () => {
+test('[hirsel.17] CR02: a stored move survives restart and stays with its caller across two Welcomes', async () => {
   const net = durable(seed());
   let a = await net.install('A', 'A');
   const b = await net.install('B', 'B');
@@ -676,8 +676,8 @@ async function increments(open: Open, order: Order, mutants?: Mutants) {
   return {net, trace, final, effects: await net.effects(), sends: a.logs.sends, stamps};
 }
 
-test('[hirsel.16] both delivery orders, same-frame settlement, and a peer increment against our own', async () => {
-  // hirsel.16 increment traces from 4: settled together, Fate before repair, content before Fate, peer first.
+test('[hirsel.17] both delivery orders, same-frame settlement, and a peer increment against our own', async () => {
+  // hirsel.17 increment traces from 4: settled together, Fate before repair, content before Fate, peer first.
   assert.deepEqual((await increments(real, 'together')).trace, [4n, 5n, 5n]);
   const own = await increments(real, 'fate');
   assert.deepEqual(own.trace, [4n, 5n, 5n, 5n]);
@@ -700,7 +700,7 @@ test('[synthetic] a kernel that retires a prediction on its Fate fails both spli
   assert.deepEqual((await increments(synthetic, 'content', mutant)).trace, [4n, 5n, 6n, 5n]);
 });
 
-test('[hirsel.16] CX05: a send-once command whose reply is lost is reported LocallyUnknown and never repeated', async () => {
+test('[hirsel.17] CX05: a send-once command whose reply is lost is reported LocallyUnknown and never repeated', async () => {
   const net = real(seed());
   let a = await net.install('A', 'A');
   a.phase('before_crash');
@@ -720,7 +720,7 @@ test('[hirsel.16] CX05: a send-once command whose reply is lost is reported Loca
 });
 
 // Loopback only: its Place counts the interests it serves, the oracle for one shared interest.
-test('[hirsel.16] two handles on one query share one interest; closing a view releases only its own feed', async () => {
+test('[hirsel.17] two handles on one query share one interest; closing a view releases only its own feed', async () => {
   const net = track(new Loopback(seed()));
   const a = await net.install('A', 'A') as RealInstallation, b = await net.install('B', 'B');
   const h1 = a.api.boardAll({project: P}), h2 = a.api.boardAll({project: P});
@@ -746,7 +746,7 @@ test('[hirsel.16] two handles on one query share one interest; closing a view re
 });
 
 // Loopback only: its Place cuts a held Batch into Pieces, the form a Runner sends a Complete larger than one frame in.
-test('[hirsel.16] a Complete in ordered Pieces shows nothing before its last byte, and a lost connection discards the rest', async () => {
+test('[hirsel.17] a Complete in ordered Pieces shows nothing before its last byte, and a lost connection discards the rest', async () => {
   const net = track(new Loopback(seed()));
   const a = await net.install('A', 'A') as RealInstallation, b = await net.install('B', 'B');
   const view = local(a.api.boardAll({project: P}), boardRules(a.api));
@@ -847,7 +847,7 @@ async function cleanup(open: Open) {
     outbox_entries: left.outbox, live_consumer_released_early: releasedEarly});
 }
 
-test('[hirsel.16] CO06 cleanup: a rule fault leaves the intent pending and writes nothing out of scope; close releases everything', () => cleanup(durable));
+test('[hirsel.17] CO06 cleanup: a rule fault leaves the intent pending and writes nothing out of scope; close releases everything', () => cleanup(durable));
 
 type Input = 'submit' | 'peer' | 'fate' | 'content' | 'image' | 'all' | 'defer';
 const examples: Record<string, readonly Input[]> = {
@@ -869,7 +869,7 @@ after(() => {
 
 for (const [name, inputs] of Object.entries(examples)) {
   const runner = place && !inputs.includes('defer');
-  test(`[${runner ? 'hirsel.16' : 'loopback'}] tally: ${name}`, () => tally(runner ? durable : durableLoopback, name, inputs));
+  test(`[${runner ? 'hirsel.17' : 'loopback'}] tally: ${name}`, () => tally(runner ? durable : durableLoopback, name, inputs));
 }
 
 async function tally(open: Open, name: string, inputs: readonly Input[]) {
@@ -944,7 +944,7 @@ async function tally(open: Open, name: string, inputs: readonly Input[]) {
   await settled(a, b);
   const effects = await net.effects();
   const total = effects.reduce((n, e) => n + BigInt(e.op), 4n);
-  const delivery = net.source === 'hirsel.16-loopback' ? 'injected' : held ? 'relay' : 'runner';
+  const delivery = net.source === 'hirsel.17-loopback' ? 'injected' : held ? 'relay' : 'runner';
   const record = {name, source: net.source, delivery, attempts, calls: wire.calls, rows, effects};
   traces.push(record);
   assert.deepEqual(effects, inputs.filter(i => i === 'submit' || i === 'peer').map(i =>

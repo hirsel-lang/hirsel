@@ -1,4 +1,4 @@
-// A `BoardTransport` whose installations connect to a served `board.hirsel` Place over `hirsel.16`. Each
+// A `BoardTransport` whose installations connect to a served `board.hirsel` Place over `hirsel.17`. Each
 // installation is the same real `Client` glue as `Loopback` (`real-client.ts`), on its own crash-durable
 // `NodeStorage` directory, with the generated bindings' codecs and a credential the dev issuer signs.
 // `produce.py` serves the Place and names it in `BOARD_PLACE`; every transport restores the Place's empty
@@ -25,7 +25,8 @@ import type {Socket} from '../../client/browser.js';
 import type {LocalCodec} from '../../client/local.js';
 import type {Artifact} from '../../client/kept.js';
 import {COMMANDS, QUERIES, codec as boardCodec, type CommandName, type Query} from './place.ts';
-import {QUERY_KIND, RealInstallation, artifact, type Binding, type BoardCodec, type Net, type QueryName, type Wire} from './real-client.ts';
+import {QUERY_KIND, type Binding, type BoardCodec, type QueryName} from './binding.ts';
+import {RealInstallation, artifact, type Net, type Wire} from './real-client.ts';
 import {OWNER, seeding, type BoardTransport, type Installation, type PlaceEffect, type Release, type Seed} from './transport.ts';
 
 const run = promisify(execFile);
@@ -134,10 +135,10 @@ class Relay implements Wire {
   private readonly calls = new Map<string, Sent>();
   private readonly subs = new Set<number>();
   private readonly subscribed = new Set<number>();
-  private readonly net: Hirsel16;
+  private readonly net: Hirsel17;
   private readonly install: RealInstallation;
 
-  constructor(net: Hirsel16, install: RealInstallation, caller: string, protocols: string[]) {
+  constructor(net: Hirsel17, install: RealInstallation, caller: string, protocols: string[]) {
     this.net = net; this.install = install;
     const ws = this.ws = new WebSocket(net.place.url, protocols);
     ws.binaryType = 'arraybuffer';
@@ -282,8 +283,8 @@ class Relay implements Wire {
 
 // --- The transport ---------------------------------------------------------------------------------------
 
-export class Hirsel16 implements BoardTransport, Net {
-  readonly source = 'hirsel.16';
+export class Hirsel17 implements BoardTransport, Net {
+  readonly source = 'hirsel.17';
   readonly crashDurable = true;
   // The served SDK's generated module is the code each installation boots offline.
   readonly release: readonly Artifact[];
@@ -299,12 +300,12 @@ export class Hirsel16 implements BoardTransport, Net {
   private owner?: {client: Client; effects: object; seeded: number};
   private last = Date.now();
 
-  static async load(place: Served): Promise<(seed: Seed) => Hirsel16> {
+  static async load(place: Served): Promise<(seed: Seed) => Hirsel17> {
     const g = await import(pathToFileURL(join(place.sdk, 'entries.js')).href) as Generated;
     const codec = await import(pathToFileURL(join(place.sdk, 'codec.js')).href) as Codecs;
     const binding = generatedBinding(g, codec);
     const release = [await artifact('entries.js', readFileSync(join(place.sdk, 'entries.js')))];
-    return seed => new Hirsel16(place, binding, seed, release);
+    return seed => new Hirsel17(place, binding, seed, release);
   }
 
   private constructor(place: Served, binding: ReturnType<typeof generatedBinding>, seed: Seed, release: readonly Artifact[]) {

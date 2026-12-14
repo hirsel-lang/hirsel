@@ -1,6 +1,6 @@
 // The in-process Place shared by every board transport: the same pure rules as `board.hirsel`, its
 // entry descriptors, key encoding and query answers. `synthetic.ts` serves it to a modelled kernel;
-// `real-client.ts` serves it over encoded hirsel.16 frames to the real TypeScript client.
+// `real-client.ts` serves it over encoded hirsel.17 frames to the real TypeScript client.
 import type {Coverage, EntryDescriptor, LocalCodec, QueryDescriptor} from '../../client/local.js';
 import {bump, move, rename, type Browse, type Bump, type Card, type CardRef, type Comment, type Decision, type Grant, type Membership,
   type Move, type Notice, type Paged, type Placed, type Posted, type Project, type Rename, type Tally, type Window} from './board.ts';

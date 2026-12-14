@@ -1,6 +1,6 @@
 // The seam between the board application and whatever serves it. The board and its law suite use only
 // these interfaces. `synthetic.ts` implements them over a modelled kernel; `real-client.ts` implements
-// them over the real `hirsel.16` TypeScript `Client`, fed encoded wire frames by an in-process Place,
+// them over the real `hirsel.17` TypeScript `Client`, fed encoded wire frames by an in-process Place,
 // with `attachLocalFeed` already called on every subscription handle it hands out. A real client works
 // asynchronously, so a law awaits `settle()` before it reads what an action caused.
 //
@@ -108,8 +108,8 @@ export function seeding(seed: Seed): readonly SeedCall[] {
 export interface PlaceEffect { readonly intent: string; readonly op: number | string }
 
 export interface BoardTransport {
-  /** What produced the evidence: `synthetic` for the modelled kernel, `hirsel.16-loopback` for the real client
-   * against the in-process Place, `hirsel.16` for the real client against a served `board.hirsel`. */
+  /** What produced the evidence: `synthetic` for the modelled kernel, `hirsel.17-loopback` for the real client
+   * against the in-process Place, `hirsel.17` for the real client against a served `board.hirsel`. */
   readonly source: string;
   /** A new installation with its own storage, signed in as `caller`, connected. The Place already holds the seed. */
   install(name: string, caller: string): Promise<Installation>;
@@ -124,7 +124,8 @@ export interface BoardTransport {
 // `Refused(Budget(Room))` and nothing else: no Piece, close, retry or older image presented as current.
 export const ROOM = 'Refused(Budget(Room))';
 export interface ReceiveLimit {
-  /** The offer every later connect sends. It takes effect at the next connect. */
+  /** The limit the client is provisioned with. A real client takes it when it next starts (`restart`), and every
+   * connect from then on offers it. */
   offer(bytes: number): void;
   /** How the Place ended this handle's subscription instance, or `undefined` while it is live. */
   ended(handle: object): string | undefined;

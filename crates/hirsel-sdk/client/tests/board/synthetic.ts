@@ -1,10 +1,10 @@
 // An in-process `BoardTransport`: a Place model that runs the same pure rules as `board.hirsel`, and one
 // client-kernel model per installation that hands the local adapter a `LocalFeed`. It stands in for the
-// `hirsel.16` kernel until that feed joins, so it implements the standing-intent rule itself: a sent intent
+// `hirsel.17` kernel until that feed joins, so it implements the standing-intent rule itself: a sent intent
 // at position p predicts until the image proves a prefix at or past p, a decided success whose image is
 // behind is `decided`, and a send whose reply was lost is `withheld`. `retireOnFate` swaps in the
-// pre-`hirsel.16` presence rule (retire a prediction on its Fate, ignoring the image), as a mutant.
-// It also models the `hirsel.17` receive limit (`ReceiveLimit`), so its laws stand before the real cut joins.
+// older presence rule (retire a prediction on its Fate, ignoring the image), as a mutant.
+// It also models the `hirsel.17` receive limit (`ReceiveLimit`), for the mutant controls and the zero offer.
 import {attachLocalFeed, type Coverage, type LocalFeed, type LocalIntent, type LocalPublication, type Pin} from '../../client/local.js';
 import type {BoardApi, Browse, Bump, CardRef, Membership, Move, Notice, Placed, Posted, Project, Rename, Window} from './board.ts';
 import {COMMANDS, ENTRIES, Place, QUERIES, codec, print, type Answer, type CommandName, type Outcome, type Query} from './place.ts';
@@ -402,7 +402,7 @@ class Client implements LimitedInstallation {
 
 /** Deliberately wrong kernels, each of which some law in the suite must catch. */
 export interface Mutants {
-  /** Retire a prediction on its Fate, before the image proves it (the pre-`hirsel.16` presence rule). */
+  /** Retire a prediction on its Fate, before the image proves it (the older presence rule). */
   readonly retireOnFate?: boolean;
   /** Claim every public slot is wholly covered, so an absent row and an unasked one read alike (rows-only answers). */
   readonly rowsOnly?: boolean;

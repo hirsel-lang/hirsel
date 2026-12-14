@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
-import {Hirsel16, served} from './hirsel16.ts';
+import {Hirsel17, served} from './hirsel17.ts';
 
 const {chromium} = await import(process.argv[2]);
-const open = await Hirsel16.load(served());
+const open = await Hirsel17.load(served());
 const net = open({project: 7n, cards: [], roster: {A: {read: true, write: true}}, tallies: [{counter: 1n, value: 4n}]});
 const worker = `
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));

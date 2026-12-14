@@ -1,12 +1,17 @@
-// A `BoardTransport` over the real `hirsel.16` TypeScript client. Every installation is a real `Client`
+// A `BoardTransport` over the real `hirsel.17` TypeScript client. Every installation is a real `Client`
 // (`live.js`). `Loopback` serves the shared `place.ts` Place in process: its socket decodes the client's
-// frames and answers with frames it encodes, both with the real `protocol/frame.js` codec. `hirsel16.ts`
+// frames and answers with frames it encodes, both with the real `protocol/frame.js` codec. `hirsel17.ts`
 // connects the same installations to a served `board.hirsel` Place instead. The client's own kernel,
 // queues, ordered streams, Batch publication, cover and Round proof decide what each installation holds.
 //
+// The Loopback Place reads each Hello's `max_record_bytes` and keeps every Batch carrying a Complete within the
+// lesser of it and its own ceiling: replies and other images go in their own Batches, and an image whose own
+// Batch cannot fit ends that instance with `Refused(Budget(Room))`. A `deltas` Loopback sends a change to an
+// image a connection holds as a Delta.
+//
 // What is test glue, not client code:
 // - `Binding`: the board's argument, result, row and query-value codecs. `Loopback` uses bigint-aware JSON
-//   and `place.ts` `encodeKey`; `hirsel16.ts` uses the generated bindings.
+//   and `place.ts` `encodeKey`; `hirsel17.ts` uses the generated bindings.
 // - The feed spec each subscription hands `Client.subscribe`, which attaches it to the client's own `feeds`: the query descriptor,
 //   key and row codecs, and the Place's `Denied` value read as `Revoked`. The fold itself is client code.
 // - The release a durable `Net` names as the verified code its installations boot offline, and the device
@@ -16,115 +21,25 @@
 //   `sends` records every call start the Place receives, a resend of a decided position included.
 import {mkdtempSync} from 'node:fs';
 import {join} from 'node:path';
-import {Client, type Fate, type Options, type Publication} from '../../client/live.js';
+import {Client, type Fate, type Publication} from '../../client/live.js';
 import {MemoryStorage} from '../../client/memory.js';
 import type {Storage} from '../../client/persistence.js';
 import {NodeStorage} from '../../client/node.js';
 import type {Artifact} from '../../client/kept.js';
-import {Frame, Group, QueueReply, type Caller, type Coverage as WireCoverage, type Outcome as WireOutcome,
-  Round, type Want} from '../../client/protocol/frame.js';
-import {subscriptionReader, type Sub, type SubscriptionCodec, type SubscriptionControl} from '../../client/image.js';
+import {Frame, Group, QueueReply, type Coverage as WireCoverage, type Outcome as WireOutcome, Round,
+  type Want} from '../../client/protocol/frame.js';
+import {subscriptionReader, type Sub, type SubscriptionControl} from '../../client/image.js';
 import type {Clock, Socket} from '../../client/browser.js';
-import type {Coverage, EntryDescriptor, LocalCodec, QueryDescriptor} from '../../client/local.js';
+import type {Coverage} from '../../client/local.js';
 import type {BatchTrace} from './trace.ts';
 import type {BoardApi} from './board.ts';
-import {COMMANDS, ENTRIES, LAST, Place, QUERIES, codec as localCodec, encodeKey, hex, print, tuple, u64, type Answer,
-  type CommandName, type Query} from './place.ts';
-import {OWNER, seeding, type BoardTransport, type ClientLogs, type Failure, type Installation, type OutboxEntry,
-  type PlaceEffect, type Release, type Resources, type Seed, type Stamps} from './transport.ts';
+import {COMMANDS, LAST, Place, hex, print, tuple, u64, type Answer, type CommandName, type Query} from './place.ts';
+import {DENIED, LOOPBACK, NAMES, QUERY_KIND, SELECTED, WITHHELD, callerOf, decodeJson, encodeJson, slotIndex, text, treeKey,
+  utf8, type Binding, type QueryName} from './binding.ts';
+import {OWNER, ROOM, seeding, type ClientLogs, type Failure, type LimitedInstallation,
+  type LimitedTransport, type OutboxEntry, type PlaceEffect, type Release, type Resources, type Seed, type Stamps,
+  type WireCounters} from './transport.ts';
 
-// --- Byte codecs (generated-binding stand-ins) -----------------------------------------------------------
-
-const utf8 = new TextEncoder(), text = new TextDecoder();
-const encodeJson = (v: unknown) => utf8.encode(JSON.stringify(v, (_, x) => typeof x === 'bigint' ? {$n: `${x}`} : x));
-const decodeJson = (bytes: Uint8Array): unknown => JSON.parse(text.decode(bytes),
-  (_, x) => x !== null && typeof x === 'object' && typeof x.$n === 'string' && Object.keys(x).length === 1 ? BigInt(x.$n) : x);
-
-const NAMES = Object.keys(ENTRIES) as (keyof typeof ENTRIES)[];
-export type QueryName = 'board_window' | 'board_all' | 'board_tally' | 'board_page';
-export const QUERY_KIND = {board_window: 'window', board_all: 'all', board_tally: 'tally', board_page: 'page'} as const;
-const SLOT_NAMES: Record<Query['kind'], readonly string[]> = {window: ['cards', 'comments'], all: ['cards', 'comments'],
-  tally: ['tallies'], page: ['cards']};
-const slotIndex = (kind: Query['kind'], name: string) => SLOT_NAMES[kind].indexOf(name);
-// As in the Runner, a row key and a cover bound are data-tree keys: the table's id as a big-endian u32,
-// then the slot's key codec bytes. The ids are `board.hirsel`'s, numbered in declaration order.
-const TABLE_ID: Record<string, number> = {cards: 1, comments: 2, tallies: 4};
-const TABLE_KEY = 4;
-const treeKey = (slot: string, key: Uint8Array) => {
-  const out = new Uint8Array(TABLE_KEY + key.length);
-  new DataView(out.buffer).setUint32(0, TABLE_ID[slot]!);
-  out.set(key, TABLE_KEY);
-  return out;
-};
-
-// A query's value: one byte, 1 for a selection and 0 for the Place's `Denied` answer. A page's value is its JSON.
-const DENIED = 0, SELECTED = 1;
-const WITHHELD = {tag: 'Withheld'} as const;
-type Decision = {tag: 'Ok'; value: unknown} | {tag: 'Error'; reason: {tag: string}};
-
-export type BoardCodec = SubscriptionCodec<unknown, Record<string, unknown>, Record<string, unknown>>;
-/** The codecs and descriptors of one Place's entries, as the installation's glue uses them. */
-export interface Binding {
-  readonly identity: NonNullable<Options['identity']>;
-  readonly names: readonly string[];
-  readonly wants: Want[];
-  readonly kinds: Options['kinds'];
-  readonly stubs: NonNullable<Options['stubs']>;
-  readonly entries: Readonly<Record<CommandName | QueryName, EntryDescriptor>>;
-  readonly queries: Readonly<Record<Query['kind'], QueryDescriptor>>;
-  readonly codec: LocalCodec;
-  args(name: string, args: unknown): Uint8Array;
-  /** A stored intent's decoded arguments, in the board's shapes. */
-  board(name: string, args: unknown): unknown;
-  result(name: string, bytes: Uint8Array): unknown;
-  /** The `Refusal` tag of an entry's returned bytes, or undefined for a success. */
-  refusal(name: string, bytes: Uint8Array): string | undefined;
-  subscription(kind: Query['kind']): BoardCodec;
-  denied(value: unknown): boolean;
-  caller(name: string): Caller;
-}
-
-const callerOf = (name: string): Caller => {
-  const subject = new Uint8Array(16);
-  subject.set(utf8.encode(name).subarray(0, 16));
-  return {issuer: 2, subject};
-};
-
-// One codec object per kind, so handles on equal arguments share one interest (keyed by entry, args, codec).
-const SUBSCRIPTION_CODECS = new Map<Query['kind'], BoardCodec>();
-function subscriptionCodec(kind: Query['kind']): BoardCodec {
-  let c = SUBSCRIPTION_CODECS.get(kind);
-  if (!c) SUBSCRIPTION_CODECS.set(kind, c = buildSubscriptionCodec(kind));
-  return c;
-}
-
-function buildSubscriptionCodec(kind: Query['kind']): BoardCodec {
-  const names = SLOT_NAMES[kind];
-  return {
-    value: kind === 'page' ? decodeJson
-      : bytes => { if (bytes.length !== 1 || bytes[0]! > 1) throw new TypeError('BadValue'); return bytes[0]!; },
-    slot: position => { const name = names[position]; if (name === undefined) throw new TypeError('BadSlot'); return name; },
-    row: row => row.value.tag === 'Some' ? Object.freeze(decodeJson(row.value.value)) : undefined,
-    key: (slot, key) => encodeKey(String(slot), key),
-    keyPrefixBytes: TABLE_KEY,
-  } as BoardCodec;
-}
-
-const LOOPBACK: Binding = {
-  identity: {digest: new Uint8Array(32).fill(0xb0), target: 'local-board', n_place: 1n},
-  names: NAMES,
-  wants: NAMES.map(n => ENTRIES[n].want),
-  kinds: NAMES.map(n => ENTRIES[n].kind),
-  stubs: NAMES.map(n => ({key: ENTRIES[n].key, args: {decode: decodeJson}})),
-  entries: ENTRIES, queries: QUERIES, codec: localCodec,
-  args: (_, args) => encodeJson(args),
-  board: (_, args) => args,
-  result: (_, bytes) => decodeJson(bytes),
-  refusal: (_, bytes) => { const d = decodeJson(bytes) as Decision; return d.tag === 'Error' ? d.reason.tag : undefined; },
-  subscription: subscriptionCodec,
-  denied: value => value === DENIED || (value as {tag?: string} | null)?.tag === WITHHELD.tag,
-  caller: callerOf,
-};
 
 const now = () => Number(process.hrtime.bigint() / 1000n);
 const intentKey = (bytes: Uint8Array) => bytes.reduce((n, byte) => n << 8n | BigInt(byte), 0n);
@@ -134,10 +49,21 @@ const equalBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.
 
 interface Stream { through: bigint | undefined; readonly replies: Map<bigint, WireOutcome> }
 type Unit = {readonly kind: 'content'; readonly publisher: number; readonly groups: Group[]; readonly round: Round}
-  | {readonly kind: 'fate'; readonly publisher: number; readonly reply: QueueReply};
-interface ServedSub { readonly id: number; readonly query: Query; last?: string; progress?: string }
+  | {readonly kind: 'fate'; readonly publisher: number; readonly reply: QueueReply}
+  | {readonly kind: 'ended'; readonly publisher: number; readonly frame: Frame};
+/** `rows`: the image this connection holds for the subscription, by slot and key, so a change can go out as a Delta. */
+interface ServedSub { readonly id: number; readonly query: Query; last?: string; progress?: string;
+  rows?: Map<string, string>; denied?: boolean }
 const GRANT = {calls: 0n, byte_count: 0n, share_calls: 16, share_bytes: 262144n};
 const STORE = {hi: 0x169n, lo: 1n};
+/** The Place's own record ceiling: half its session budget, capped at u32. */
+const CEILING = 0xffff_ffff;
+const NONE = {tag: 'None'} as const;
+const batchFrame = (version: bigint, groups: Group[], replies: QueueReply[], round: Round | undefined): Frame =>
+  ({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, groups, [], [], replies, NONE, round ? {tag: 'Some', value: round} : NONE]});
+// A Batch's fixed framing: every field but its groups, replies and Round.
+const BATCH_HEADER = Frame.encode(batchFrame(0n, [], [], undefined)).length;
+const hasComplete = (frame: Frame) => frame.tag === 'Batch' && frame.values[3].some(g => g.tag === 'Complete');
 
 /** One connection as an installation holds it: its socket and the delivery controls the laws drive. */
 export interface Wire {
@@ -155,6 +81,8 @@ export interface Wire {
   pieces?(frame: number): number;
   /** Deliver the next `count` staged Pieces. */
   send?(count: number): void;
+  /** The Place drops this connection's images and owes each live subscription a fresh Complete. */
+  repair?(): void;
 }
 
 /** A Place the installations connect to. */
@@ -184,6 +112,9 @@ class Conn implements Wire {
   private version = 0n;
   private nextSend = 0n;
   private credit = GRANT;
+  /** The Hello's `max_record_bytes`, and the session ceiling: the lesser of it and the Place's own. */
+  private offer = 0;
+  private ceiling = 0;
   closed = false;
   readonly socket: Socket;
 
@@ -206,6 +137,7 @@ class Conn implements Wire {
   get stagedBytes() {
     const pieces = this.staged.reduce((bytes, piece) => bytes + piece.length, 0);
     return this.units.reduce((n, u) => n + (u.kind === 'fate' ? QueueReply.encode(u.reply).length
+      : u.kind === 'ended' ? Frame.encode(u.frame).length
       : Round.encode(u.round).length + u.groups.reduce((bytes, g) => bytes + Group.encode(g).length, 0)), pieces);
   }
 
@@ -216,6 +148,7 @@ class Conn implements Wire {
   }
 
   private drop() {
+    if (!this.closed) this.install.closed();
     this.closed = true;
     this.units = [];
     this.staged = [];
@@ -224,13 +157,16 @@ class Conn implements Wire {
 
   private emit(frame: Frame) { this.post(Frame.encode(frame)); }
 
+  // A socket delivers each message in its own task, so the client may drain one before the next arrives.
   private post(data: Uint8Array) {
-    queueMicrotask(() => { if (!this.closed) this.socket.onmessage?.({data}); });
+    setImmediate(() => { if (!this.closed) this.socket.onmessage?.({data}); });
   }
 
   private receive(frame: Frame) {
     switch (frame.tag) {
       case 'Hello':
+        this.offer = frame.values[3];
+        this.ceiling = Math.min(this.offer, CEILING);
         this.emit({tag: 'Welcome', values: [callerOf(this.caller), 1n, GRANT, 262144, 262144n, LOOPBACK.identity.digest,
           LOOPBACK.identity.target, LOOPBACK.identity.n_place, 14000000n, 5184000000n, STORE, 0,
           {item_bytes: 262132, positions: 64, retained_bytes: 262144n}]});
@@ -263,6 +199,7 @@ class Conn implements Wire {
         if (!kind) throw new Error(`Subscribe to non-query slot ${slot}`);
         const sub = {id, query: {kind, args: decodeJson(args)} as Query};
         this.subs.set(id, sub);
+        this.install.subscribed(id, this.offer);
         this.install.log('out', 'subscribe');
         this.round([sub]);
         this.install.flush(this);
@@ -306,30 +243,61 @@ class Conn implements Wire {
       result: once ? {tag: 'OnceDecided', value: outcome} : {tag: 'Decided', value: outcome}}});
   }
 
-  /** Changed rows need a Complete. Queue progress alone needs only a Round. */
-  round(subs: Iterable<ServedSub> = this.subs.values()) {
-    const round: Round = {advances: [...this.claims].map(([handle, {stream}]) => {
+  private progress(due: number[] = []): Round {
+    return {advances: [...this.claims].map(([handle, {stream}]) => {
       const through = this.net.stream(stream).through;
       return [handle, through === undefined ? {tag: 'None'} : {tag: 'Some', value: through}];
-    }), due: []};
+    }), due};
+  }
+
+  /** Changed rows need a Complete, or a Delta on an image this connection holds. Queue progress alone needs only a Round. */
+  round(subs: Iterable<ServedSub> = this.subs.values()) {
+    const round = this.progress();
     const progress = print(round.advances);
     const groups: Group[] = [];
     let changed = false;
-    for (const sub of subs) {
+    for (const sub of [...subs]) {
       const answer = this.net.place.answer(this.caller, sub.query);
       if (answer.print === sub.last && progress === sub.progress) continue;
-      changed = true;
       if (answer.print !== sub.last) {
         if (groups.length >= this.net.groupSlots) {
           round.due.push(sub.id);
+          changed = true;
           continue;
         }
-        groups.push(complete(sub, answer));
+        const rows = imageRows(answer);
+        const group = this.net.deltas && sub.rows && sub.denied === answer.denied ? delta(sub, sub.rows, rows)
+          : complete(sub, answer);
+        if (group.tag === 'Complete' && !this.fits(group, round)) { this.refuse(sub, group, round); continue; }
+        groups.push(group);
         sub.last = answer.print;
+        sub.rows = rows;
+        sub.denied = answer.denied;
       }
+      changed = true;
       sub.progress = progress;
     }
     if (changed) this.units.push({kind: 'content', publisher: now(), groups, round});
+  }
+
+  /** A Complete fits when its own Batch, the Complete and its Round with no reply or other image, is within the ceiling. */
+  private fits(group: Group, round: Round) { return Frame.encode(batchFrame(0n, [group], [], round)).length <= this.ceiling; }
+
+  /** The image alone cannot fit: only this instance ends, with the bytes it asked for and the room the session has. */
+  private refuse(sub: ServedSub, group: Group, round: Round) {
+    const requested = BigInt(Frame.encode(batchFrame(0n, [group], [], round)).length - BATCH_HEADER);
+    const available = BigInt(Math.max(0, this.ceiling - BATCH_HEADER));
+    this.subs.delete(sub.id);
+    this.units.push({kind: 'ended', publisher: now(),
+      frame: {tag: 'Ended', values: [sub.id, {tag: 'Refused', value: {tag: 'Budget', value: {requested, available}}}]}});
+  }
+
+  /** The Place drops every image it serves here: a Round names them due, and each is owed a fresh Complete. */
+  repair() {
+    const subs = [...this.subs.values()];
+    for (const sub of subs) { sub.last = undefined; sub.rows = undefined; }
+    this.units.push({kind: 'content', publisher: now(), groups: [], round: this.progress(subs.map(s => s.id))});
+    this.round();
   }
 
   deferImage() {
@@ -340,13 +308,16 @@ class Conn implements Wire {
   }
 
   release(what: Release): number | undefined {
-    const units = what === 'all' ? this.units.splice(0) : (() => {
+    return this.deliver(what === 'all' ? this.units.splice(0) : (() => {
       const i = this.units.findIndex(u => u.kind === what);
       return i < 0 ? [] : this.units.splice(i, 1);
-    })();
+    })());
+  }
+
+  private deliver(units: Unit[]): number | undefined {
     if (units.length === 0) return;
     this.install.trace?.publishers.push(Math.max(...units.map(u => u.publisher)));
-    this.emit(this.batch(units));
+    for (const frame of this.records(units)) this.post(this.sent(frame));
     this.install.log('in', undefined);
     return Math.max(...units.map(u => u.publisher));
   }
@@ -354,29 +325,66 @@ class Conn implements Wire {
   pieces(frame: number): number {
     const units = this.units.splice(0);
     this.install.trace?.publishers.push(Math.max(...units.map(u => u.publisher)));
-    const record = Frame.encode(this.batch(units));
-    const transfer = ++this.transfers;
-    for (let at = 0; at < record.length; at += frame)
-      this.staged.push(Frame.encode({tag: 'Piece', values: [transfer, record.length, at, record.slice(at, at + frame)]}));
+    for (const record of this.records(units)) {
+      const data = this.sent(record);
+      if (record.tag !== 'Batch') { this.staged.push(data); continue; }
+      const transfer = ++this.transfers, count = Math.ceil(data.length / frame);
+      for (let at = 0; at < data.length; at += frame)
+        this.staged.push(Frame.encode({tag: 'Piece', values: [transfer, data.length, at, data.slice(at, at + frame)]}));
+      for (const g of record.values[3]) this.install.served(g.values[0], {pieces: count});
+    }
     this.install.log('in', undefined);
     return this.staged.length;
   }
 
   send(count: number) { for (const data of this.staged.splice(0, count)) this.post(data); }
 
+  /** Encodes a record and tells the installation what it carries for each subscription instance. */
+  private sent(frame: Frame): Uint8Array {
+    const data = Frame.encode(frame);
+    if (frame.tag === 'Ended') this.install.served(frame.values[0], {ended: ROOM});
+    if (frame.tag === 'Reset') this.install.reset();
+    if (frame.tag === 'Batch') for (const g of frame.values[3]) if (g.tag === 'Complete') this.install.served(g.values[0], {record: data.length});
+    return data;
+  }
+
+  /** Held units as records, in order. A Batch is cut wherever a Complete would no longer fit the ceiling beside
+   * replies or other images; each Complete then goes with its own Round in a Batch of its own. */
+  private records(units: Unit[]): Frame[] {
+    const out: Frame[] = [];
+    let open: Unit[] = [];
+    const flush = () => { if (open.length) out.push(...this.batches(open)); open = []; };
+    for (const u of units) {
+      if (u.kind === 'ended') { flush(); out.push(u.frame); continue; }
+      const next = [...open, u];
+      if (open.length && !this.within(this.batch(next))) flush();
+      open.push(u);
+    }
+    flush();
+    return out;
+  }
+
+  private within(frame: Frame) { return !hasComplete(frame) || Frame.encode(frame).length <= this.ceiling; }
+
+  private batches(units: Unit[]): Frame[] {
+    const whole = this.batch(units);
+    if (this.within(whole) || units.length !== 1 || units[0]!.kind !== 'content') return [whole];
+    const [u] = units as [Extract<Unit, {kind: 'content'}>];
+    return u.groups.map(g => batchFrame(++this.version, [g], [], u.round));
+  }
+
   private batch(units: Unit[]): Frame {
     const groups: Group[] = [], replies: QueueReply[] = [];
     let round: Round | undefined;
     for (const u of units) {
-      if (u.kind === 'content') { groups.push(...u.groups); round = u.round; } else replies.push(u.reply);
+      if (u.kind === 'content') { groups.push(...u.groups); round = u.round; } else if (u.kind === 'fate') replies.push(u.reply);
     }
-    return {tag: 'Batch', values: [++this.version, {tag: 'Holder'}, 0n, groups, [], [], replies, {tag: 'None'},
-      round ? {tag: 'Some', value: round} : {tag: 'None'}]};
+    return batchFrame(++this.version, groups, replies, round);
   }
 
   drain(): number | undefined {
     let publisher: number | undefined;
-    while (this.units.length) publisher = this.release(this.units[0]!.kind);
+    while (this.units.length) publisher = this.deliver(this.units.splice(0, 1));
     return publisher;
   }
 }
@@ -397,11 +405,32 @@ function halfOpen(slot: string, coverage: Coverage | undefined): WireCoverage[] 
   return [{tag: 'Covered', values: [spans, {tag: 'None'}]}];
 }
 
+/** A query answer's rows by slot and key, each as its encoded row. */
+function imageRows(answer: Answer): Map<string, string> {
+  const rows = new Map<string, string>();
+  for (const [slot, image] of answer.image) for (const [key, row] of image) rows.set(`${slot}/${key}`, text.decode(encodeJson(row)));
+  return rows;
+}
+
+const hexBytes = (key: string) => Uint8Array.from(key.match(/../g)!.map(b => parseInt(b, 16)));
+
+/** The rows that changed from `before` to `after`, a removed row as None. */
+function delta(sub: ServedSub, before: Map<string, string>, after: Map<string, string>): Group {
+  const row = (at: string, value: string | undefined) => {
+    const [slot, key] = at.split('/') as [string, string];
+    return {slot: slotIndex(sub.query.kind, slot), key: treeKey(slot, hexBytes(key)),
+      value: value === undefined ? NONE : {tag: 'Some' as const, value: utf8.encode(value)}};
+  };
+  const rows = [...after].filter(([at, v]) => before.get(at) !== v).map(([at, v]) => row(at, v));
+  for (const at of before.keys()) if (!after.has(at)) rows.push(row(at, undefined));
+  return {tag: 'Delta', values: [sub.id, NONE, rows, [], []]};
+}
+
 function complete(sub: ServedSub, answer: Answer): Group {
   const page = sub.query.kind === 'page';
   if (answer.denied) return {tag: 'Complete', values: [sub.id, page ? encodeJson(WITHHELD) : Uint8Array.of(DENIED), [], []]};
   const rows = [...answer.image].flatMap(([slot, rows]) => [...rows].map(([key, row]) => ({
-    slot: slotIndex(sub.query.kind, slot), key: treeKey(slot, Uint8Array.from(key.match(/../g)!.map(b => parseInt(b, 16)))),
+    slot: slotIndex(sub.query.kind, slot), key: treeKey(slot, hexBytes(key)),
     value: {tag: 'Some' as const, value: encodeJson(row)}})));
   // Half-open spans over data-tree keys, as the wire states them. Only `cards` and `tallies` disclose one.
   const span = (slot: string, lo: Uint8Array, hi: Uint8Array): WireCoverage =>
@@ -461,10 +490,12 @@ export async function artifact(name: string, bytes: Uint8Array): Promise<Artifac
   return {ref: {name, digest, bytes: bytes.length}, bytes};
 }
 
-export class Loopback implements BoardTransport, Net {
-  readonly source = 'hirsel.16-loopback';
+export class Loopback implements LimitedTransport, Net {
+  readonly source = 'hirsel.17-loopback';
   readonly binding = LOOPBACK;
   groupSlots = Infinity;
+  /** Send a change to an image a connection holds as a Delta, as the Runner does, instead of a fresh Complete. */
+  readonly deltas: boolean;
   readonly url = 'ws://local-board/hirsel';
   readonly crashDurable: boolean;
   readonly release?: readonly Artifact[];
@@ -477,7 +508,8 @@ export class Loopback implements BoardTransport, Net {
   private readonly installs = new Set<RealInstallation>();
 
   // A `durable` Loopback keeps each installation in a `NodeStorage` directory with a verified release.
-  constructor(seed: Seed, durable?: {readonly root: string; readonly release: readonly Artifact[]}) {
+  constructor(seed: Seed, durable?: {readonly root: string; readonly release: readonly Artifact[]}, deltas = false) {
+    this.deltas = deltas;
     this.crashDurable = !!durable;
     this.root = durable?.root;
     if (durable) {
@@ -491,8 +523,8 @@ export class Loopback implements BoardTransport, Net {
     this.place.effects.length = 0;
   }
 
-  async install(name: string, caller: string): Promise<Installation> {
-    return RealInstallation.install(this, name, caller);
+  async install(name: string, caller: string, offer?: number): Promise<LimitedInstallation> {
+    return RealInstallation.install(this, name, caller, offer);
   }
 
   storage(id: string): Storage {
@@ -551,11 +583,17 @@ interface Durable {
   next: number;
   phase: string;
   connected: boolean;
+  /** The receive limit the client is provisioned with when it opens; undefined for the client's default. */
+  offer?: number;
 }
 
-let installs = 0;
+/** What the Place sent one subscription instance, as this installation's handles share it. */
+interface Served { offered: number; retries: number; pieces: number; record?: number; ended?: string }
 
-export class RealInstallation implements Installation {
+let installs = 0;
+const RESERVE = {bytes: 1024n, work: 256n};
+
+export class RealInstallation implements LimitedInstallation {
   readonly api: BoardApi;
   private client!: Client;
   trace?: BatchTrace;
@@ -570,13 +608,16 @@ export class RealInstallation implements Installation {
   private get feeds() { return this.client.feeds; }
   private store!: Storage;
   private readonly stops: (() => void)[] = [];
+  private readonly instances = new WeakMap<Sub, Served>();
+  private closes = 0;
+  private resets = 0;
   caller: string;
   private readonly net: Net;
   private readonly durable: Durable;
 
-  static async install(net: Net, name: string, caller: string): Promise<RealInstallation> {
+  static async install(net: Net, name: string, caller: string, offer?: number): Promise<RealInstallation> {
     const durable: Durable = {id: `${name}-${++installs}`, name, prefix: name.toLowerCase(), next: 0,
-      labels: new Map(), intents: new Map(), uncertain: new Map(), images: new Set(), phase: 'start', connected: false,
+      labels: new Map(), intents: new Map(), uncertain: new Map(), images: new Set(), phase: 'start', connected: false, offer,
       logs: {frames: [], connects: [], outbox_appends: [], sends: []}};
     const install = new RealInstallation(net, durable, caller, true);
     await install.open(false);
@@ -629,6 +670,9 @@ export class RealInstallation implements Installation {
       ...(net.credential && {credential: () => net.credential!(this.caller)}),
       feeds: {label: `${this.durable.name}/`, intentArgs: (key, args) => b.board(key.slice(key.indexOf('/') + 1), args)},
       ...(net.release && {offline: {release: net.release}}),
+      // The client offers its hard byte budget less reserve as `max_record_bytes`.
+      ...(this.durable.offer !== undefined && {open: {required: [{tag: net.crashDurable ? 'CrashDurable' : 'SessionMemory'}],
+        hard: {bytes: BigInt(this.durable.offer) + RESERVE.bytes, work: 1048576n}, reserve: RESERVE}}),
     });
     // This device lets its own account reopen a kept image offline.
     if (net.release) await this.client.kept.setOffline(b.caller(this.caller), 'allow');
@@ -801,6 +845,49 @@ export class RealInstallation implements Installation {
     }
     const inbox = (this.client as unknown as {inbox: {assembling?: {record: Uint8Array}}}).inbox;
     return {snapshots, snapshotBytes, assemblyBytes: inbox.assembling?.record.byteLength ?? 0};
+  }
+
+  // --- Receive limits ---
+
+  private instance(wire: number): Sub | undefined {
+    for (const handle of this.feeds.handles()) {
+      const state = subscriptionReader(handle)?.state as Sub | undefined;
+      if (state?.active && state.wireId === wire) return state;
+    }
+  }
+  private state(handle: object) { return subscriptionReader(handle as SubscriptionControl)?.state as Sub | undefined; }
+  private servedOf(handle: object) { const s = this.state(handle); return s && this.instances.get(s); }
+
+  /** The Place received a Subscribe for `wire`: a first one, a resubscription on a new connection, or, for an
+   * instance the Place ended, a retry. */
+  subscribed(wire: number, offered: number) {
+    const sub = this.instance(wire);
+    if (!sub) return;
+    const served = this.instances.get(sub);
+    if (!served) this.instances.set(sub, {offered, retries: 0, pieces: 0});
+    else if (served.ended) served.retries++;
+    else Object.assign(served, {offered, pieces: 0});
+  }
+  served(wire: number, what: {readonly record?: number; readonly ended?: string; readonly pieces?: number}) {
+    const sub = this.instance(wire), served = sub && this.instances.get(sub);
+    if (!served) return;
+    if (what.record !== undefined) served.record = what.record;
+    if (what.ended !== undefined) served.ended = what.ended;
+    served.pieces += what.pieces ?? 0;
+  }
+  closed() { this.closes++; }
+  reset() { this.resets++; }
+
+  offer(bytes: number) { this.durable.offer = bytes; }
+  ended(handle: object) { return this.servedOf(handle)?.ended; }
+  recordBytes(handle: object) { return this.servedOf(handle)?.record; }
+  repair() { this.conn!.repair!(); this.flush(this.conn!); }
+  counters(handle: object): WireCounters {
+    const served = this.servedOf(handle);
+    if (!served) throw new Error('UnknownHandle');
+    return {max_record_bytes_offered: served.offered, ended_reason: served.ended ?? null,
+      piece_frames_for_refused_sub: served.ended ? served.pieces : 0, reset_count: this.resets, close_count: this.closes,
+      retry_count: served.retries};
   }
 
   deferImage() {
