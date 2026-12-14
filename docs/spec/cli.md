@@ -1623,9 +1623,12 @@ dynamic loader's own: every `LD_*` and `DYLD_*` variable and `GLIBC_TUNABLES`, s
 read `HIRSEL_LLVM_NO_FACTS`, `HIRSEL_LLVM_PARTITION_INSTRUCTIONS`, and
 `HIRSEL_DEBUG_FORCE_ICE` at startup.
 A resident compiler refuses a request
-whose digest of those variables differs from its own, and a request from
-another toolchain. The client then compiles in its own process, and the
-server keeps serving. A server re-reads its executable's identity for each
+whose digest of those variables differs from its own, a request from
+another toolchain, and on Linux a request from under another memory limit
+than its own: the nearest enclosing cgroup with a finite `memory.max`. A
+server stays charged to the cgroup it started in after its client exits, so a
+client capped elsewhere compiles under its own limit. The client then compiles
+in its own process, and the server keeps serving. A server re-reads its executable's identity for each
 request, refuses the request and exits once the file holds another
 toolchain or is gone.
 

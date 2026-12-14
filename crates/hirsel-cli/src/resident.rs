@@ -20,7 +20,7 @@ use route::parse_mode;
 use route::{Mode, Route, mode, route};
 use wire::{read_message, write_message};
 
-const PROTOCOL: u32 = 6;
+const PROTOCOL: u32 = 7;
 /// The variables a compiler reads once, when it starts, so that a server
 /// keeps its own: the memory limit and the guard's oracle switch (read at the
 /// first allocation), and the LLVM engine's facts switch, partition bound and
@@ -125,11 +125,28 @@ fn startup_digest(env: &[(Vec<u8>, Vec<u8>)]) -> ContentHash {
     ContentHash::of_parts("hirsel.resident-startup.v1", parts)
 }
 
+/// The nearest enclosing cgroup with a memory limit. A server started under it
+/// stays charged to it and capped by it after its client exits, so it serves
+/// only clients under the same one.
+fn memory_domain() -> Option<Vec<u8>> {
+    let mountinfo = hirsel_host_tools::mountinfo().ok()?;
+    let membership = hirsel_host_tools::cgroup_membership(None).ok()?;
+    let resolved = hirsel_core_ids::cgroup::resolve_mounted(&mountinfo, &membership).ok()?;
+    resolved
+        .ancestors()
+        .find(|path| {
+            std::fs::read_to_string(path.join("memory.max"))
+                .is_ok_and(|limit| limit.trim() != "max")
+        })
+        .map(|path| path.as_os_str().as_bytes().to_vec())
+}
+
 #[derive(Serialize, Deserialize)]
 struct Request {
     protocol: u32,
     toolchain: Toolchain,
     env: Vec<(Vec<u8>, Vec<u8>)>,
+    memory_domain: Option<Vec<u8>>,
     cwd: Vec<u8>,
     umask: u32,
     args: Vec<String>,
@@ -210,6 +227,7 @@ fn try_submit(route: &Route, mode: Mode, args: &[String]) -> io::Result<Option<i
         protocol: PROTOCOL,
         toolchain,
         env: environment(),
+        memory_domain: memory_domain(),
         cwd: std::env::current_dir()?.into_os_string().into_vec(),
         umask: hirsel_host_tools::umask()?,
         args: args.to_vec(),
@@ -510,6 +528,7 @@ pub(crate) fn run(
             protocol: PROTOCOL,
             toolchain,
             env: vec![],
+            memory_domain: None,
             cwd: vec![],
             umask: 0,
             args: vec![],
@@ -622,6 +641,7 @@ fn serve_requests(
     budget: memo::Budget,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let startup = startup_digest(&environment());
+    let domain = memory_domain();
     // A client that closes its streams mid-request fails that request, not
     // the server.
     hirsel_guard::output::refuse_closed_streams();
@@ -675,11 +695,12 @@ fn serve_requests(
             let _ = refuse(&mut stream, "the client runs another toolchain");
             continue;
         }
-        if startup_digest(&request.env) != startup {
+        if startup_digest(&request.env) != startup || request.memory_domain != domain {
             let _ = send_answer(
                 &mut stream,
                 &Answer::StartupMismatch(
-                    "the client's startup variables differ from the server's".into(),
+                    "the client's startup variables or memory cgroup differ from the server's"
+                        .into(),
                 ),
             );
             continue;

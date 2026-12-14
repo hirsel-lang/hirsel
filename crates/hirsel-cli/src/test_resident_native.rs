@@ -174,7 +174,7 @@ fn resident_server_answers_every_directory_and_contains_a_panic() {
             .env("XDG_CACHE_HOME", law.path("cache"))
             .env("XDG_RUNTIME_DIR", &runtime);
     };
-    let build = |side: &str, panic: bool, resident: bool| {
+    let request = |side: &str, panic: bool, resident: bool| {
         let directory = law.path(side);
         let _ = std::fs::remove_file(directory.join("program"));
         let mut request = hirsel_native_fixtures::process::tape_request_command(&args, &directory);
@@ -186,14 +186,19 @@ fn resident_server_answers_every_directory_and_contains_a_panic() {
         if panic {
             request.env("HIRSEL_RESIDENT_LAW_PANIC", "1");
         }
+        request
+    };
+    let outcome = |side: &str, request: std::process::Command| {
         let (status, stdout, stderr) =
             hirsel_native_fixtures::process::tape_request_output(request);
-        let program = std::process::Command::new(directory.join("program"))
+        let program = std::process::Command::new(law.path(side).join("program"))
             .output()
             .ok();
         let ran = program.map(|run| (run.status.code(), run.stdout));
         ((status, stdout, ran), stderr)
     };
+    let build =
+        |side: &str, panic: bool, resident: bool| outcome(side, request(side, panic, resident));
     let one_shot = [build("one", false, false), build("two", false, false)];
     for (side, (answer, stderr)) in ["one", "two"].iter().zip(&one_shot) {
         assert_eq!(answer.0, Some(0), "{stderr}");
@@ -228,7 +233,59 @@ fn resident_server_answers_every_directory_and_contains_a_panic() {
         "one was not served after the panic: {stderr}"
     );
     assert_eq!(answer, one_shot[0].0, "{stderr}");
+    if let Some(scoped) = memory_scoped(request("two", false, true)) {
+        let (scoped, stderr) = outcome("two", scoped);
+        assert!(
+            !stderr.contains("hirsel-request-phases"),
+            "the server served a client under another memory limit: {stderr}"
+        );
+        assert_eq!(scoped, one_shot[1].0, "{stderr}");
+    }
     stop_resident(&runtime, &elsewhere, server);
+}
+
+/// `command` in a new systemd user scope under its own memory limit, or None
+/// where the host makes no such scope.
+fn memory_scoped(command: std::process::Command) -> Option<std::process::Command> {
+    let scope = || {
+        let mut scope = std::process::Command::new("systemd-run");
+        scope.args(["--user", "--scope", "--quiet", "-p", "MemoryMax=2G"]);
+        scope
+    };
+    let made = scope()
+        .args(["--", "true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        eprintln!("no systemd user scope: the memory-limit case is skipped");
+        return None;
+    }
+    let mut scoped = scope();
+    // Set the request's variables inside the scope: systemd-run itself finds
+    // the user manager through the inherited XDG_RUNTIME_DIR.
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => {
+                let mut assignment = name.to_owned();
+                assignment.push("=");
+                assignment.push(value);
+                scoped.arg("--setenv").arg(assignment);
+            }
+            None => {
+                scoped.env_remove(name);
+            }
+        }
+    }
+    scoped
+        .arg("--")
+        .arg(command.get_program())
+        .args(command.get_args());
+    if let Some(directory) = command.get_current_dir() {
+        scoped.current_dir(directory);
+    }
+    Some(scoped)
 }
 
 #[test]
