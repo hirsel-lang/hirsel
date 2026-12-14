@@ -290,6 +290,10 @@ def distribution_gates(out, call, Raw, reads, slots):
                             extra_env={"HIRSEL_JOBS": "1"}))
     runtimes = {flag: "//:hirsel-core-rt" + slot["buck_suffix"] + "-archives"
                 for flag, slot in slots.items()}
+    for package in [None, *packages]:
+        out.append("\n" + call("hirsel_repro_install", name=f"hirsel-repro-{package}" if package else "hirsel-repro",
+                                hirsel="//:hirsel-cli-bin-hirsel", runtime=runtimes["runtime"] + "-host",
+                                packages=[f":toolchain-package-{package}"] if package else []))
     # Check native host compilation in every shipped standalone runtime profile.
     out.append("\n" + call("filegroup", name="native-host-release-archives", copy=False,
                            srcs={flag: target for flag, target in runtimes.items()

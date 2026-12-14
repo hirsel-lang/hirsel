@@ -52,6 +52,7 @@ load(":toolchain_dist.bzl",
      _hirsel_darwin_foreign_kit = "hirsel_darwin_foreign_kit",
      _hirsel_dev_fixture_cache = "hirsel_dev_fixture_cache",
      _hirsel_place_test_install = "hirsel_place_test_install",
+     _hirsel_repro_install = "hirsel_repro_install",
      _hirsel_std_release = "hirsel_std_release",
      _hirsel_store_retain = "hirsel_store_retain",
      _hirsel_toolchain_base = "hirsel_toolchain_base",
@@ -94,6 +95,7 @@ hirsel_ios_gate_inputs = _hirsel_ios_gate_inputs
 hirsel_library = _hirsel_library
 hirsel_pic_staticlib = _hirsel_pic_staticlib
 hirsel_place_test_install = _hirsel_place_test_install
+hirsel_repro_install = _hirsel_repro_install
 hirsel_script_test = _hirsel_script_test
 hirsel_std_release = _hirsel_std_release
 hirsel_store_retain = _hirsel_store_retain

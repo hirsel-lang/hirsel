@@ -100,7 +100,7 @@ def main(arguments=None, *, projection_output=None):
         return 1
     if projection_output is None:
         buck = state / 'bin/buck2'
-        print(f'prepare: ready; Buck2 is {buck} (not on PATH), e.g. `{buck.relative_to(ROOT)} build //:hirsel-toolchain`',
+        print(f'prepare: ready; Buck2 is {buck} (not on PATH), e.g. `{buck.relative_to(ROOT)} build //:hirsel-repro --show-full-output`',
               file=sys.stderr)
     return 0
 

@@ -253,7 +253,7 @@ commands, profile provenance, interleaved measurements and the declined BOLT tri
 
 ```sh
 export CARGO_BUILD_JOBS=4 HIRSEL_JOBS=4 RUST_TEST_THREADS=4
-.buck2/bin/buck2 build //:hirsel-toolchain --show-output   # the installation prefix
+.buck2/bin/buck2 build //:hirsel-repro --show-full-output  # installed host CLI with std
 .buck2/bin/buck2 test //:hirsel-core-syntax-unittest       # one crate's unit tests
 .buck2/bin/buck2 test -c hirsel.tests=focus //:hirsel-core-front-unittest -- --test-arg=tests::m1_program_manifest --test-arg=--exact
 .buck2/bin/buck2 test //:core-driver-native-openat2   # bodies that need the host's openat2, on this host
@@ -261,6 +261,25 @@ python3 tools/buck2/sync.py --if-stale            # the generated build files, a
 tools/affected                                    # every target the change can affect
 python3 tools/buck2/fmt.py                       # format changed Rust
 ```
+
+For compiler edits, use `//:hirsel-repro` for packages that need only core
+and std. Run `<printed-prefix>/hirsel test <package>` or use Buck directly.
+For a toolchain dependency, append its name. For example, Runner brings
+Store and claim_rule with it. Set `absolute_cli` to the installed executable
+before changing directories.
+
+```sh
+absolute_cli="$(.buck2/bin/buck2 build //:hirsel-repro --show-full-simple-output)/hirsel"
+(cd deploy/front && "$absolute_cli" test . --frozen --package-store vendor --fixture files=fixtures --rerun --test-timeout 300)
+.buck2/bin/buck2 build //:hirsel-repro-runner --show-full-output
+```
+
+These targets install the configured compiler (checked by default), core,
+std, the plain host runtime, the link kit and the selected package archives.
+Requests check package images on demand in the request store. Use
+`.buck2/bin/buck2 build //:hirsel-toolchain --show-full-output` for packaging,
+acceptance, helpers, additional runtime profiles, prebuilt release std or
+shipped package images and proofs. A repro install cannot qualify a release.
 
 Builds use Buck2's default isolation dir, `v2`: never pass
 `--isolation-dir` (or pass only `--isolation-dir v2`) and leave
