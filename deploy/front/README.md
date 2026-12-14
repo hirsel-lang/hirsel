@@ -22,6 +22,20 @@ HCFG bundle, and replaces that policy without restarting or rebinding.
   `committed.front` this version cannot read, stops the start with exit 65; the
   operator removes `committed.front` to start again from `baseline.hcfg`.
 
+## Proxy deadlines
+
+Each intake accepts three optional, positive millisecond limits in `Limits`.
+For example, `write_ms: Some(1500)` sets the write progress timeout for
+upstream uploads and downstream replies. It defaults to `handler_ms`.
+`proxy_idle_ms` limits each upstream response read and defaults to 5000.
+`proxy_lease_ms` limits the relay lifetime from request head completion and
+defaults to the standard stream lease of 300000.
+
+The route's `deadline_ms` covers the upstream exchange and the relayed reply
+together. Progress renews idle timers only. The earlier of the route deadline
+and the intake lease ends the relay. If the response has started, Front closes
+the connection without completing the body or sending a second status.
+
 ## Build
 
 Build the direct entry with the grants it seals. `reload_wake` must be a Stdin

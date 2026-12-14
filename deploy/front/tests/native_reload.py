@@ -73,9 +73,8 @@ TEXTS = {
 BLOCKS = [b"first block\n", b"second block\n" * 40, b"third\n"]
 UNMEASURED = b"".join(BLOCKS)
 HANDLER_MS = 2000
-# The slow upstream waits this long before each block: under the route's 2000 ms deadline
-# (each read's idle bound) and under write_ms, while the whole body outlasts write_ms.
 SLOW_GAP_S = 0.8
+INDEX_BLOCKS = [bytes([n]) * 1011 for n in range(3)]
 
 
 def settings(port, upstream, path="one.txt", cap=1, endpoint="old", ready_body_ms=1500):
@@ -121,8 +120,13 @@ def settings(port, upstream, path="one.txt", cap=1, endpoint="old", ready_body_m
             admission: Some("submit"), action: Proxy(upstream: "old", failure: Gateway),
             request_body_max: Some(1), response_body_max: Some(64))),
         ("unmeasured", Route(table: "public", paths: [Exact("/unmeasured/chunked"),
-            Exact("/unmeasured/eof"), Exact("/unmeasured/cut"), Exact("/unmeasured/slow")],
+            Exact("/unmeasured/eof"), Exact("/unmeasured/cut"), Exact("/unmeasured/late")],
             action: Proxy(upstream: "old", failure: Gateway))),
+        ("slow", Route(table: "public", paths: [Exact("/unmeasured/slow")],
+            action: Proxy(upstream: "old", failure: Gateway), deadline_ms: Some(5000))),
+        ("index", Route(table: "public", paths: [Exact("/index.json")],
+            action: Proxy(upstream: "old", failure: Gateway), response_body_max: Some(65536),
+            deadline_ms: Some(5000))),
         ("text", Route(table: "public", paths: [Exact("/text/large"), Exact("/text/small"),
             Exact("/text/ceiling"), Exact("/text/over")],
             action: Proxy(upstream: "old", failure: Gateway), transform: Some("text-gzip"))),
@@ -261,6 +265,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
     def unmeasured(self, body):
         kind = self.path.rsplit("/", 1)[1]
+        if kind == "late":
+            time.sleep(SLOW_GAP_S)
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         if kind == "eof":
@@ -271,17 +277,27 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if not body:
             return
-        for block in BLOCKS[:1] if kind == "cut" else BLOCKS:
-            if kind == "slow":
-                time.sleep(SLOW_GAP_S)
-            self.wfile.write(block if kind == "eof" else b"%x\r\n%s\r\n" % (len(block), block))
-            self.wfile.flush()
-        if kind in ("chunked", "slow"):
-            self.wfile.write(b"0\r\n\r\n")
-        self.close_connection = kind not in ("chunked", "slow")
+        blocks = INDEX_BLOCKS if kind == "index.json" else BLOCKS
+        try:
+            for i, block in enumerate(blocks):
+                if kind == "slow" or (kind == "late" and i):
+                    time.sleep(SLOW_GAP_S)
+                if kind == "index.json" and i:
+                    time.sleep(2.6)
+                self.wfile.write(block if kind == "eof" else b"%x\r\n%s\r\n" % (len(block), block))
+                self.wfile.flush()
+                if kind == "cut":
+                    break
+            self.close_connection = kind in ("eof", "cut")
+            if not self.close_connection:
+                self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            if kind not in ("index.json", "late", "slow"):
+                raise
+            self.close_connection = True
 
     def text(self, body):
-        if self.path.startswith("/unmeasured/"):
+        if self.path.startswith("/unmeasured/") or self.path == "/index.json":
             return self.unmeasured(body)
         payload = TEXTS[self.path]
         self.send_response(200)
@@ -439,6 +455,21 @@ def unmeasured(origin):
         send(sock, "GET", "chunked")
         assert head(incoming)[0] == 200
         assert read_chunked(incoming) == (UNMEASURED, True)
+
+
+def relay_cutoff(origin, path, prefix, deadline):
+    with unix(origin) as sock, sock.makefile("rb") as incoming:
+        began = time.monotonic()
+        sock.sendall(f"GET {path} HTTP/1.1\r\n".encode() + ADDRESS + b"\r\n")
+        status, headers, _ = read_full(incoming)
+        assert status == 200 and headers["Transfer-Encoding"] == "chunked", dict(headers)
+        received, complete = read_chunked(incoming)
+        assert received == prefix and not complete, (path, len(received), complete)
+        assert incoming.read() == b""
+        elapsed = time.monotonic() - began
+        assert deadline <= elapsed < deadline + 0.2, (path, deadline, elapsed)
+        print(f"{path} closed at {elapsed * 1000:.1f} ms after {len(received)} bytes")
+
 
 def source(ip):
     return f"Host: front.example\r\nCF-Connecting-IP: {ip}\r\n".encode()
@@ -619,6 +650,8 @@ def run(hirsel, binary, work, libraries, server):
         limited_source, refilled = rate(origin)
         leases(origin)
         slow_sink_credits(origin, server)
+        relay_cutoff(origin, "/index.json", b"".join(INDEX_BLOCKS[:2]), 5)
+        relay_cutoff(origin, "/unmeasured/late", b"".join(BLOCKS[:2]), 2)
         time.sleep(max(0, refilled - time.monotonic()) + 0.05)
         with unix(origin) as sock, sock.makefile("rb") as incoming:
             assert submit(sock, incoming, limited_source)[0] == 200
@@ -677,6 +710,15 @@ def run(hirsel, binary, work, libraries, server):
     try:
         assert get(origin) == (200, b"new\n")
         assert wake(control, state, 7, first).startswith(b"error stale epoch, current is 8")
+    finally:
+        stop(child)
+    timed = a.replace(b"handler_ms: 2000,", b"handler_ms: 2000, write_ms: Some(600), "
+                      b"proxy_idle_ms: Some(1200), proxy_lease_ms: Some(2100),", 1)
+    (config / "baseline.hcfg").write_bytes(timed)
+    child = restart(binary, work, origin, control)
+    try:
+        relay_cutoff(origin, "/index.json", INDEX_BLOCKS[0], 1.2)
+        relay_cutoff(origin, "/unmeasured/slow", b"".join(BLOCKS[:2]), 2.1)
     finally:
         stop(child)
     print("Front control reload passed")

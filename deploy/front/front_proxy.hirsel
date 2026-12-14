@@ -65,7 +65,13 @@ pub fn find(
 
 const BLOCK_BYTES: u64 = 8192
 
-const IDLE_MS: u64 = 5000
+const DEFAULT_PROXY_IDLE_MS: u64 = 5000
+
+type RelayLimits {
+    response_max: u64,
+    idle_ms: u64,
+    until: u64,
+}
 
 pub fn relay(
     req: std.http.Request,
@@ -73,17 +79,18 @@ pub fn relay(
     plan: front_plan.Plan,
     index: u64,
     endpoint: Endpoint,
-    response_max: Option[u64],
+    limits: front_v1.Limits,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let route = view plan.routes[index]
     let Proxy(failure: failure, ..) = view route.action else {
         fail("proxy action lost its policy")
     }
-    let max = match response_max {
-        Some(value) => value,
-        None => 18446744073709551615u64,
-    }
-    let upstream = match exchange(req, mut body, plan, index, endpoint, max) {
+    let bounds = RelayLimits(
+        response_max: option.unwrap_or(route.response_body_max, 18446744073709551615u64),
+        idle_ms: option.unwrap_or(limits.proxy_idle_ms, DEFAULT_PROXY_IDLE_MS),
+        until: clock.deadline_after_ms(host.mono_ns(endpoint.clock), route.deadline_ms),
+    )
+    let upstream = match exchange(req, mut body, plan, index, endpoint, bounds) {
         Ok(take connection) => take connection,
         Error(Incoming(error)) => return std.http.empty_reply(error.status, true),
         Error(Reservation(_)) => return std.http.empty_reply(503, true),
@@ -91,7 +98,7 @@ pub fn relay(
             Upstream(error),
         ) => return Ok(Reply(outage(failure, std.http_client.gateway_status(error), true)?)),
     }
-    finish(req, body, endpoint.tasks, take upstream, route, plan.cache, failure, max)
+    finish(req, body, endpoint.tasks, take upstream, route, plan.cache, failure, bounds)
 }
 
 fn exchange(
@@ -100,7 +107,7 @@ fn exchange(
     plan: front_plan.Plan,
     index: u64,
     endpoint: Endpoint,
-    max: u64,
+    bounds: RelayLimits,
 ) -> Result[std.http_client.Connection, std.http_client.RelayError] waits {
     let mut fields: List[(Bytes, Bytes)] = list.new()
     std.http.relay_fields(req, mut fields)
@@ -119,11 +126,7 @@ fn exchange(
     }
     let outgoing = std.http_client.relay_request(req, take headers) ?=> Upstream
     let _ = std.http_client.preflight(endpoint.authority, outgoing, false) ?=> Upstream
-    let route_deadline = clock.deadline_after_ms(
-        host.mono_ns(endpoint.clock),
-        plan.routes[index].deadline_ms,
-    )
-    let deadline = order.min(route_deadline, std.http.handler_deadline(req))
+    let deadline = order.min(bounds.until, std.http.handler_deadline(req))
     let mut upstream = std.http_client.dial(
         endpoint.net,
         std.net.localhost(endpoint.port),
@@ -145,11 +148,11 @@ fn exchange(
                 take upstream,
                 endpoint.tasks,
                 list.with_capacity(BLOCK_BYTES),
-                max,
+                bounds.response_max,
             ),
         }
     }
-    std.http_client.finish_request(mut upstream, max) ?=> Upstream
+    std.http_client.finish_request(mut upstream, bounds.response_max) ?=> Upstream
     Ok(take upstream)
 }
 
@@ -161,7 +164,7 @@ fn finish(
     route: front_plan.Route,
     cache: front_v1.CachePolicy,
     failure: front_v1.Failure,
-    max: u64,
+    bounds: RelayLimits,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let mut upstream = take connected
     let (status, advertised) = response_head(upstream)
@@ -172,7 +175,7 @@ fn finish(
             }
         }
     }
-    let frame = match std.http_client.limit_response(mut upstream, max) {
+    let frame = match std.http_client.limit_response(mut upstream, bounds.response_max) {
         Ok(framing) => framing,
         Error(
             error,
@@ -203,11 +206,8 @@ fn finish(
             return compress(body, tasks, take upstream, status, n, take fields, gzip, failure)
         }
     }
-    let mut response = std.http.response_relayed(
-        status,
-        take upstream,
-        order.min(route.deadline_ms, IDLE_MS),
-    )?
+    let mut response = std.http.response_relayed(status, take upstream, bounds.idle_ms)?
+    std.http.limit_relay(mut response, bounds.until)?
     for (name, value) in fields {
         std.http.header(mut response, std.http.copy_bytes(name), std.http.copy_bytes(value))?
     }
