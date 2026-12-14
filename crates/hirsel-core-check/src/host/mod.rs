@@ -5,7 +5,7 @@ pub mod linker_rusage;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(all(any(test, feature = "native-test-fixtures"), target_os = "macos"))]
-pub(crate) use darwin::*;
+pub use darwin::*;
 #[cfg(target_os = "macos")]
 pub use darwin::{HOST_TARGET, link_sdk, process_fd_count, process_resident_bytes};
 #[cfg(all(any(test, feature = "native-test-fixtures"), target_os = "linux"))]

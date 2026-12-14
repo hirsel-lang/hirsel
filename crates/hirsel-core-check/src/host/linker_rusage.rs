@@ -9,12 +9,12 @@ pub fn canary_log() -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn canary_log() -> Option<PathBuf> {
+pub fn canary_log() -> Option<PathBuf> {
     None
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn output_with_rusage(
+pub fn output_with_rusage(
     command: &mut Command,
     _log: &std::path::Path,
 ) -> std::io::Result<std::process::Output> {
