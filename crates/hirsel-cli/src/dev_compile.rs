@@ -17,7 +17,8 @@ use std::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Mutex, mpsc},
     thread,
     time::Instant,
 };
@@ -167,9 +168,34 @@ impl Compiler {
             .stdout(Stdio::from(io::stderr().as_fd().try_clone_to_owned()?));
         Ok(Self {
             timing,
-            child: command.spawn()?,
+            child: spawn_worker(command)?,
             channel: BufReader::new(parent),
         })
+    }
+
+    /// The worker's exit status once it has exited, without blocking.
+    fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    /// Describes a request this worker failed, naming its exit status when it
+    /// has exited. Reaps for at most one poll interval and never retries.
+    pub(super) fn lost(mut self, error: &io::Error) -> String {
+        let deadline = Instant::now() + self.timing.poll;
+        loop {
+            if let Some(status) = self.exited() {
+                return format!(
+                    "dev compiler worker exited ({status}) before answering: {error}; \
+                     the next request starts a fresh worker"
+                );
+            }
+            if Instant::now() >= deadline {
+                return format!(
+                    "dev compiler worker failed: {error}; the next request starts a fresh worker"
+                );
+            }
+            thread::sleep(self.timing.poll / 4);
+        }
     }
 
     fn request(
@@ -221,6 +247,55 @@ impl Compiler {
             )),
         }
     }
+}
+
+/// The live worker in `slot`. A worker that exited while idle is reaped,
+/// reported and replaced before any request reaches it, so its closed channel
+/// never answers a later request with a broken pipe. No request is retried:
+/// nothing was sent to the exited worker.
+pub(super) fn live(
+    slot: &mut Option<Compiler>,
+    start: impl FnOnce() -> io::Result<Compiler>,
+) -> io::Result<&mut Compiler> {
+    if let Some(status) = slot.as_mut().and_then(Compiler::exited) {
+        eprintln!("hirsel dev: the idle compiler worker exited ({status}); starting a fresh one");
+        *slot = None;
+    }
+    if slot.is_none() {
+        *slot = Some(start()?);
+    }
+    Ok(slot.as_mut().expect("started compiler"))
+}
+
+/// Spawns workers from one thread that lives as long as this process. The
+/// worker arms Linux `PR_SET_PDEATHSIG`, which fires when the spawning
+/// *thread* exits, so a worker spawned on a request thread (dev eval, call
+/// replay) was killed as soon as that request returned.
+fn spawn_worker(command: Command) -> io::Result<Child> {
+    type Job = (Command, mpsc::SyncSender<io::Result<Child>>);
+    static SPAWNER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+    let stopped = || io::Error::other("the dev worker spawner stopped");
+    let (reply, answer) = mpsc::sync_channel(1);
+    {
+        let mut spawner = SPAWNER.lock().unwrap();
+        if spawner.is_none() {
+            let (jobs, queue) = mpsc::channel::<Job>();
+            thread::Builder::new()
+                .name("hirsel-dev-spawner".into())
+                .spawn(move || {
+                    for (mut command, reply) in queue {
+                        let _ = reply.send(command.spawn());
+                    }
+                })?;
+            *spawner = Some(jobs);
+        }
+        spawner
+            .as_ref()
+            .expect("spawner started")
+            .send((command, reply))
+            .map_err(|_| stopped())?;
+    }
+    answer.recv().map_err(|_| stopped())?
 }
 
 impl Drop for Compiler {
@@ -379,19 +454,15 @@ impl super::Supervisor<'_> {
         kind: RequestKind,
     ) -> io::Result<(ResultKind, Option<super::packed::Admission>)> {
         let mut slot = self.compiler.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(Compiler::start(self.options.timing)?);
-        }
+        let timing = self.options.timing;
+        let worker = live(&mut slot, || Compiler::start(timing))?;
         // This request alone owns the verdict. A repaired build can publish
         // again, and only its last admission can accompany the final reply.
         let mut admission = None;
-        let answer = slot
-            .as_mut()
-            .expect("started compiler")
-            .request(args, kind, |root| {
-                admission = Some(self.admit_module(root));
-                Ok(())
-            });
+        let answer = worker.request(args, kind, |root| {
+            admission = Some(self.admit_module(root));
+            Ok(())
+        });
         if answer.is_err() {
             *slot = None;
         }
@@ -440,5 +511,73 @@ mod tests {
             Some(libc::ESRCH),
             "dropped compiler child {pid} must be reaped with no zombie remaining"
         );
+    }
+
+    fn timing() -> DevTiming {
+        DevTiming {
+            rescan: Duration::from_millis(200),
+            poll: Duration::from_millis(5),
+            stop_grace: Duration::from_secs(2),
+            ready: Duration::from_secs(2),
+            desk_timeline_bytes: 0,
+        }
+    }
+
+    /// A stand-in worker running `script` with its end of the channel as
+    /// stdin, armed with the parent-death signal the real worker arms.
+    fn stand_in(script: &str) -> Compiler {
+        let (parent, worker) = UnixStream::pair().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .process_group(0)
+            .args(["-c", script])
+            .stdin(Stdio::from(OwnedFd::from(worker)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::host::spawner_death::arm(&mut command);
+        Compiler {
+            timing: timing(),
+            child: spawn_worker(command).unwrap(),
+            channel: BufReader::new(parent),
+        }
+    }
+
+    /// Dev evals and call replays start the worker on their own request
+    /// thread. That worker must keep serving later requests after the thread
+    /// returns; a worker that died with it made the next request on the same
+    /// dev session fail with a broken pipe after a successful one.
+    #[test]
+    fn worker_started_on_a_request_thread_outlives_it() {
+        let mut workers: Vec<Compiler> = (0..2)
+            .map(|_| thread::spawn(|| stand_in("sleep 60")).join().unwrap())
+            .collect();
+        let settle = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < settle {
+            for worker in &mut workers {
+                assert_eq!(worker.exited(), None, "worker died with its request thread");
+                worker.channel.get_ref().write_all(b"{}\n").unwrap();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A worker that exited between requests is replaced before the next
+    /// request reaches it, and a worker lost mid-request is named with its
+    /// exit status.
+    #[test]
+    fn idle_exited_worker_is_replaced_and_a_lost_one_named() {
+        let mut dead = stand_in("exit 7");
+        dead.child.wait().unwrap();
+        assert!(
+            dead.lost(&io::ErrorKind::BrokenPipe.into())
+                .contains("exit status: 7")
+        );
+
+        let mut gone = stand_in("exit 7");
+        gone.child.wait().unwrap();
+        let mut slot = Some(gone);
+        let fresh = live(&mut slot, || Ok(stand_in("sleep 60"))).unwrap();
+        assert_eq!(fresh.exited(), None);
+        fresh.channel.get_ref().write_all(b"{}\n").unwrap();
     }
 }

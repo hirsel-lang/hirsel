@@ -246,3 +246,69 @@ fn dev_timeline_bytes_setting_resolves_defaults_and_overrides() {
         0
     );
 }
+
+/// Answers one eval exchange from a scripted dev session: reads the request
+/// through the client's half-close, writes `reply`, then holds the connection
+/// open (`hold`) or closes it.
+fn scripted_eval(reply: &'static [u8], hold: bool) -> Result<crate::eval::EvalWireReply, String> {
+    let (client, mut session) = UnixStream::pair().unwrap();
+    let (done, wait_done) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut request = Vec::new();
+        session.read_to_end(&mut request).unwrap();
+        assert!(request.starts_with(eval_control::EVAL_PREFIX));
+        session.write_all(reply).unwrap();
+        if hold {
+            let _ = wait_done.recv();
+        }
+    });
+    let req = crate::eval::EvalWireRequest::default();
+    let answer = eval_control::exchange(client, &req, std::time::Duration::from_millis(50));
+    drop(done);
+    server.join().unwrap();
+    answer
+}
+
+/// A reply deadline is reported as one, never as the raw `EAGAIN` the socket
+/// returns; a partial or cut reply says how much arrived; an evaluator limit
+/// refusal is a reply, not a transport failure.
+#[test]
+fn dev_eval_exchange_separates_deadline_partial_and_refusal() {
+    let silent = scripted_eval(b"", true).unwrap_err();
+    assert!(
+        silent.contains("did not finish answering within 50ms") && !silent.contains("os error"),
+        "{silent}"
+    );
+    let stalled = scripted_eval(b"{\"exit_code\":", true).unwrap_err();
+    assert!(
+        stalled.contains("within 50ms (13 bytes of a partial reply arrived)"),
+        "{stalled}"
+    );
+    let cut = scripted_eval(b"{\"exit_code\":", false).unwrap_err();
+    assert_eq!(
+        cut,
+        "dev session closed the eval connection after 13 bytes of a partial reply"
+    );
+    let refusal = br#"{"exit_code":1,"receipt":{"status":"refused","cap":"rows","steps":9,"peak_bytes":0,"rows_read":512,"bytes_read":0,"exchanges":1,"check_ms":0.0,"eval_ms":0.0,"warm":true}}"#;
+    let refused = scripted_eval(refusal, false).unwrap();
+    assert_eq!(refused.receipt.cap.as_deref(), Some("rows"));
+    assert_eq!(refused.receipt.rows_read, 512);
+}
+
+/// A request thread that cannot be spawned gives its concurrency slot back
+/// and is refused, instead of leaking the slot until every eval is refused.
+#[test]
+fn dev_request_slot_is_released_when_its_thread_cannot_spawn() {
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..3 {
+        // No address space holds a 128 TiB stack, so `pthread_create` fails.
+        let unspawnable = std::thread::Builder::new().stack_size(1 << 47);
+        let why =
+            eval_control::spawn_admitted_on(unspawnable, &ACTIVE, 1, "eval", || {}).unwrap_err();
+        assert!(
+            why.starts_with("the dev session could not start a thread for the eval: "),
+            "{why}"
+        );
+        assert_eq!(ACTIVE.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+}

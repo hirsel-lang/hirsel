@@ -11,7 +11,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::AtomicUsize,
     thread,
     time::{Duration, Instant},
 };
@@ -24,13 +24,6 @@ const REPLAY_IO_WAIT: Duration = Duration::from_secs(90);
 const DESK_SETTLE: Duration = Duration::from_secs(60);
 
 static ACTIVE_REPLAYS: AtomicUsize = AtomicUsize::new(0);
-
-struct ActiveGuard;
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        ACTIVE_REPLAYS.fetch_sub(1, Ordering::Relaxed);
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReplayWireRequest {
@@ -124,27 +117,19 @@ pub(super) fn serve_calls(mut peer: UnixStream, state: &State) -> io::Result<()>
     Ok(())
 }
 
-pub(super) fn spawn_serve_replay(
-    mut peer: UnixStream,
-    state: State,
-    body: Vec<u8>,
-) -> io::Result<()> {
-    let prev = ACTIVE_REPLAYS.fetch_add(1, Ordering::Relaxed);
-    if prev >= MAX_CONCURRENT_REPLAY {
-        ACTIVE_REPLAYS.fetch_sub(1, Ordering::Relaxed);
-        let reply = refused_reply(
-            ReplayMode::Exact,
-            None,
-            None,
-            "too many concurrent dev replay requests".into(),
-        );
-        let _ = serde_json::to_writer(&mut peer, &reply);
-        return Ok(());
+pub(super) fn spawn_serve_replay(peer: UnixStream, state: State, body: Vec<u8>) -> io::Result<()> {
+    let mut refusal = peer.try_clone()?;
+    if let Err(why) = eval_control::spawn_admitted(
+        &ACTIVE_REPLAYS,
+        MAX_CONCURRENT_REPLAY,
+        "replay",
+        move || {
+            let _ = serve_replay(peer, &state, &body);
+        },
+    ) {
+        let reply = refused_reply(ReplayMode::Exact, None, None, why);
+        let _ = serde_json::to_writer(&mut refusal, &reply);
     }
-    thread::Builder::new().spawn(move || {
-        let _guard = ActiveGuard;
-        let _ = serve_replay(peer, &state, &body);
-    })?;
     Ok(())
 }
 

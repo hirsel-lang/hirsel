@@ -11,6 +11,12 @@ pub(crate) mod mapped_rss;
 #[path = "darwin/mapped_rss.rs"]
 pub(crate) mod mapped_rss;
 #[cfg(all(test, target_os = "linux"))]
+#[path = "linux/spawner_death.rs"]
+pub(crate) mod spawner_death;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "darwin/spawner_death.rs"]
+pub(crate) mod spawner_death;
+#[cfg(all(test, target_os = "linux"))]
 #[path = "linux/zombie.rs"]
 pub(crate) mod zombie;
 #[cfg(all(test, target_os = "macos"))]
