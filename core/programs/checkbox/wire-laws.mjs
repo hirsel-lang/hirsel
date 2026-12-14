@@ -87,7 +87,7 @@ async function raw(credential = randomBytes(16), entries = want, demand = oneCal
     sentCalls++;
     sentBytes += need;
   };
-  send({tag: 'Hello', values: [entries, demand, none]});
+  send({tag: 'Hello', values: [entries, demand, none, 8387584]});
   return {socket, send, next, spendCall};
 }
 
