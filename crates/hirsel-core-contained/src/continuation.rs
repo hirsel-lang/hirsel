@@ -1,7 +1,10 @@
 //! A single store-local rendezvous. Only the polling stack can run Wasm.
-//! Only the embedding stack can spend steps, switch tasks or use a lease.
+//! Only the embedding stack can spend steps or switch tasks.
 use crate::ledger::{GRANULE, Ledger};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::task::{Context, Poll, Waker};
 use wasmtime::{Caller, Error, Memory, Store, Trap};
 
@@ -27,23 +30,56 @@ pub trait Host {
     /// A refusal may switch tasks. Only borrow the charge list afterwards.
     fn admit(&mut self, bytes: u64) -> impl FnOnce(&mut Self::Charges) -> bool;
     fn on_stack<R>(&self, f: impl FnOnce() -> R) -> R;
+    /// Poll synchronously on the engine stack, only from the owning task.
+    fn access_poll(&self) -> impl Fn(&mut dyn FnMut()) + use<Self>;
     fn remaining(&self) -> Option<u64>;
     fn debit(&mut self, n: u64) -> Result<(), Stop>;
     fn checkpoint(&mut self) -> Result<(), Stop>;
     fn dispatch(&mut self, slot: usize, word: u32, bytes: GuestMemory<'_>) -> Result<u32, Stop>;
 }
 
-struct Lease(*mut [u8]);
-// SAFETY: the unique producer is parked with KeepStore. The consumer moves
-// with that same task and can only take the lease once. No user state moves
-// through the cell. The driver revokes it before polling or dropping the fiber.
-unsafe impl Send for Lease {}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Invocation {
+    instance: (u64, u64),
+    nonce: u64,
+}
+
+enum Access {
+    Size,
+    Read(usize, *mut [u8]),
+    Write(usize, *const [u8]),
+}
+
+// SAFETY: the host buffer is pinned exclusively for one synchronous poll.
+// Only that poll may dereference it, and no guest address leaves the fiber.
+unsafe impl Send for Access {}
+
+impl Access {
+    unsafe fn apply(self, bytes: &mut [u8]) -> Option<usize> {
+        match self {
+            Self::Size => return Some(bytes.len()),
+            Self::Read(at, dst) => {
+                let src = bytes.get(at..)?.get(..dst.len())?;
+                // SAFETY: the requesting task lends the destination until poll returns.
+                unsafe { (&mut *dst).copy_from_slice(src) };
+            }
+            Self::Write(at, src) => {
+                let dst = bytes.get_mut(at..)?.get_mut(..src.len())?;
+                // SAFETY: the requesting task pins the source until poll returns.
+                dst.copy_from_slice(unsafe { &*src });
+            }
+        }
+        Some(0)
+    }
+}
 
 enum Turn {
     Idle,
     Admit(u64),
     Fuel(u64),
-    Import(u64, usize, u32, Lease),
+    Import(u64, usize, u32, Invocation),
+    Access(Invocation, Access),
+    Copied(Option<usize>),
     Reply(u64, u32),
     Stop,
 }
@@ -76,6 +112,8 @@ fn exchange(cell: &Cell, request: impl FnOnce() -> Turn) -> Poll<Result<(u64, u3
 pub struct Exchange {
     cell: Cell,
     memory: Option<Memory>,
+    instance: (u64, u64),
+    nonce: AtomicU64,
 }
 
 impl Default for Exchange {
@@ -83,6 +121,8 @@ impl Default for Exchange {
         Self {
             cell: Arc::new(Mutex::new(Turn::Idle)),
             memory: None,
+            instance: (0, 0),
+            nonce: AtomicU64::new(0),
         }
     }
 }
@@ -103,7 +143,8 @@ impl Exchange {
         Ok(allowed != 0)
     }
 
-    pub fn bind(&mut self, memory: Memory) {
+    pub fn bind(&mut self, memory: Memory, instance: (u64, u64)) {
+        self.instance = instance;
         self.memory = Some(memory);
     }
 }
@@ -131,11 +172,36 @@ pub unsafe fn import<T: Owner>(
         .memory
         .ok_or_else(|| Error::msg("missing entry memory"))?;
     let cell = channel.cell.clone();
-    // SAFETY: the wrapper holds only a Caller, a memory handle and scalar
-    // words. The future retains this borrow from the first poll through reply.
+    let invocation = Invocation {
+        instance: channel.instance,
+        nonce: channel
+            .nonce
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1),
+    };
+    // SAFETY: the poll retains no guest borrow or host buffer between turns.
     let (fuel, reply) = unsafe {
-        caller.poll_memory(memory, |bytes| {
-            exchange(&cell, || Turn::Import(left, slot, word, Lease(bytes)))
+        caller.poll_import(|mut store| {
+            let mut turn = cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::mem::replace(&mut *turn, Turn::Idle) {
+                Turn::Idle => *turn = Turn::Import(left, slot, word, invocation),
+                Turn::Access(token, request) => {
+                    let current = store.data().exchange();
+                    let valid = token == invocation
+                        && token.instance == current.instance
+                        && token.nonce == current.nonce.load(Ordering::Relaxed);
+                    *turn = Turn::Copied(if valid {
+                        request.apply(memory.data_mut(&mut store))
+                    } else {
+                        None
+                    });
+                }
+                Turn::Reply(fuel, value) => return Poll::Ready(Ok((fuel, value))),
+                _ => return Poll::Ready(Err(Error::msg("entry stopped"))),
+            }
+            Poll::Pending
         })??
     };
     caller.set_fuel(fuel)?;
@@ -148,42 +214,27 @@ enum Phase {
     Ready,
     Polling,
     Parked,
-    Borrowed(Lease),
 }
 
 /// No memory reference crosses a callback checkpoint. Each access borrows
 /// just the selected range for the duration of a checked copy.
 pub struct GuestMemory<'a> {
-    phase: *mut Phase,
-    scope: std::marker::PhantomData<&'a mut ()>,
+    access: &'a mut dyn FnMut(Access) -> Option<usize>,
 }
 
 impl GuestMemory<'_> {
-    fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the unique token cannot escape dispatch. The dispatcher
-        // changes phase only after permanently retiring the owner's stack.
-        unsafe {
-            let Phase::Borrowed(lease) = &mut *self.phase else {
-                std::process::abort()
-            };
-            &mut *lease.0
-        }
-    }
-
-    pub fn size(&mut self) -> usize {
-        self.bytes().len()
+    pub fn size(&mut self) -> Option<usize> {
+        (self.access)(Access::Size)
     }
 
     pub fn read<const N: usize>(&mut self, at: usize) -> Option<[u8; N]> {
-        self.bytes().get(at..)?.get(..N)?.try_into().ok()
+        let mut bytes = [0; N];
+        (self.access)(Access::Read(at, &mut bytes[..]))?;
+        Some(bytes)
     }
 
     pub fn write(&mut self, at: usize, source: &[u8]) -> Option<()> {
-        self.bytes()
-            .get_mut(at..)?
-            .get_mut(..source.len())?
-            .copy_from_slice(source);
-        Some(())
+        (self.access)(Access::Write(at, source)).map(|_| ())
     }
 }
 
@@ -197,6 +248,28 @@ struct Frame<F, T: Owner, R> {
     future: F,
     output: Option<(Store<T>, Option<Result<R, Error>>)>,
     charges: T::Charges,
+}
+
+impl<F, T: Owner, R> Frame<F, T, R>
+where
+    F: Future<Output = (Store<T>, Result<R, Error>)>,
+{
+    unsafe fn poll(&mut self) -> bool {
+        self.phase = Phase::Polling;
+        // SAFETY: scoped pins the frame until disposal.
+        let future = unsafe { std::pin::Pin::new_unchecked(&mut self.future) };
+        match future.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Pending => {
+                self.phase = Phase::Parked;
+                false
+            }
+            Poll::Ready(output) => {
+                self.output = Some((output.0, Some(output.1)));
+                self.phase = Phase::Ready;
+                true
+            }
+        }
+    }
 }
 
 impl<F, T: Owner, R> Drop for Frame<F, T, R> {
@@ -236,7 +309,11 @@ impl<H: Host> Entry<'_, H> {
 
     // SAFETY: scoped pins the frame and grants exclusive task access until
     // abandonment. Only raw addresses into it may span calls to the host.
-    unsafe fn handoff<F, T: Owner<Charges = H::Charges>, R>(
+    unsafe fn handoff<
+        F: Future<Output = (Store<T>, Result<R, Error>)>,
+        T: Owner<Charges = H::Charges>,
+        R,
+    >(
         &mut self,
         frame: *mut Frame<F, T, R>,
     ) -> Result<(), Stop> {
@@ -255,21 +332,38 @@ impl<H: Host> Entry<'_, H> {
                 self.settle(left, true)?;
                 0
             }
-            Turn::Import(left, slot, word, lease) => {
+            Turn::Import(left, slot, word, token) => {
                 self.settle(left, true)?;
-                // SAFETY: only this turn may use the parked fiber's lease.
-                let phase = unsafe { &raw mut (*frame).phase };
-                unsafe { *phase = Phase::Borrowed(lease) };
-                let result = self.host.dispatch(
+                let poll = self.host.access_poll();
+                let mut access = |request| {
+                    let mut request = Some(request);
+                    let mut result = None;
+                    // SAFETY: only this synchronous poll can touch the frame.
+                    // It returns Pending inside the import, before any guest instruction.
+                    unsafe {
+                        poll(&mut || {
+                            let frame = &mut *frame;
+                            let Some(op) = request.take() else {
+                                std::process::abort()
+                            };
+                            assert!(matches!(frame.phase, Phase::Parked));
+                            replace(&frame.cell, Turn::Access(token, op));
+                            assert!(!frame.poll());
+                            let Turn::Copied(value) = replace(&frame.cell, Turn::Idle) else {
+                                std::process::abort()
+                            };
+                            result = value;
+                        });
+                    }
+                    result
+                };
+                let value = self.host.dispatch(
                     slot,
                     word,
                     GuestMemory {
-                        phase,
-                        scope: std::marker::PhantomData,
+                        access: &mut access,
                     },
-                );
-                unsafe { *phase = Phase::Parked };
-                let value = result?;
+                )?;
                 self.host.checkpoint()?;
                 value
             }
@@ -340,22 +434,7 @@ pub unsafe fn drive<T: Owner, R>(
             let mut entry = Entry { host, ledger };
             let mut stop = None;
             loop {
-                let ready = entry.host.on_stack(|| {
-                    let frame = &mut *frame;
-                    frame.phase = Phase::Polling;
-                    let future = std::pin::Pin::new_unchecked(&mut frame.future);
-                    match future.poll(&mut Context::from_waker(Waker::noop())) {
-                        Poll::Pending => {
-                            frame.phase = Phase::Parked;
-                            false
-                        }
-                        Poll::Ready(output) => {
-                            frame.output = Some((output.0, Some(output.1)));
-                            frame.phase = Phase::Ready;
-                            true
-                        }
-                    }
-                });
+                let ready = entry.host.on_stack(|| (*frame).poll());
                 if ready {
                     break;
                 }

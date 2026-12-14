@@ -104,7 +104,27 @@ impl ModuleV3 {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct Binding {
+    namespace: &'static [u8],
+    field: &'static [u8],
+    lanes: &'static [u8],
+    result: u8,
+}
+
 impl Row {
+    pub(super) fn binding(&self) -> Binding {
+        // SAFETY: the checked descriptor names static strings and lane tags.
+        unsafe {
+            Binding {
+                namespace: bytes(self.namespace, self.namespace_len),
+                field: bytes(self.field, self.field_len),
+                lanes: bytes(self.lanes, self.param_count),
+                result: self.result,
+            }
+        }
+    }
+
     fn text(data: *const u8, len: usize) -> Result<&'static str, Error> {
         // SAFETY: the row's names are static.
         std::str::from_utf8(unsafe { bytes(data, len) })
@@ -352,3 +372,7 @@ pub unsafe extern "C" fn hirsel_core_contained_guest_trap(context: *mut Context)
 #[cfg(test)]
 #[path = "imports_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lifecycle.rs"]
+mod lifecycle;

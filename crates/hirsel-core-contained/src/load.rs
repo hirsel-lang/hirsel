@@ -38,10 +38,11 @@ impl ImageEngine {
         stack: Arc<dyn StackCreator>,
         fiber_stack: usize,
         wasm_stack: usize,
+        image: impl Send + Sync + 'static,
     ) -> Result<Self> {
         let mut config = super::engine_config();
         config
-            .with_custom_code_memory(Some(Arc::new(ImageCode)))
+            .with_custom_code_memory(Some(Arc::new(ImageCode { _image: image })))
             .with_host_memory(memory)
             .with_host_stack(stack)
             .async_stack_size(fiber_stack)
@@ -58,24 +59,36 @@ impl ImageEngine {
     /// # Safety
     ///
     /// The bytes must be the unmodified output of the pinned precompiler and
-    /// must reside at a 64 KiB boundary in the image's read-execute segment.
-    pub unsafe fn load(&self, artifact: &'static [u8]) -> Result<Module> {
+    /// must reside in the read-execute segment pinned by this engine's image
+    /// owner until its last code registration has been destroyed.
+    pub unsafe fn load(&self, artifact: &[u8]) -> Result<Module> {
+        if !artifact.as_ptr().addr().is_multiple_of(alignment()) {
+            return Err(Error::msg("misaligned contained image"));
+        }
         // SAFETY: The caller provides the trusted artifact and its lifetime and
         // memory protections. ImageCode requires no writes or protection changes.
         unsafe { Module::deserialize_raw(&self.0, NonNull::from(artifact)) }
     }
 }
 
-struct ImageCode;
+// Wasmtime drops unwind registrations after unpublish_executable. Keep
+// the image pinned until it drops the code-memory handler itself.
+struct ImageCode<P> {
+    _image: P,
+}
 
-impl CustomCodeMemory for ImageCode {
+fn alignment() -> usize {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => 4 << 10,
+        ("aarch64", "linux") => 64 << 10,
+        ("aarch64", "macos") => 16 << 10,
+        _ => unreachable!("unsupported contained runtime target"),
+    }
+}
+
+impl<P: Send + Sync> CustomCodeMemory for ImageCode<P> {
     fn required_alignment(&self) -> usize {
-        match (std::env::consts::ARCH, std::env::consts::OS) {
-            ("x86_64", "linux") => 4 << 10,
-            ("aarch64", "linux") => 64 << 10,
-            ("aarch64", "macos") => 16 << 10,
-            _ => unreachable!("unsupported contained runtime target"),
-        }
+        alignment()
     }
 
     fn publish_executable(&self, address: *const u8, len: usize) -> Result<()> {

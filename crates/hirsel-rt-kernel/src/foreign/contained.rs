@@ -6,7 +6,7 @@ use hirsel_core_layout::abi_layout as abi;
 use std::any::Any;
 
 pub struct Operations {
-    pub release: unsafe fn(*mut Context, &Call, u64),
+    pub release: unsafe fn(*mut Context, &Call, u64, super::handles::InstanceKey),
     pub end_task: unsafe fn(Box<dyn Any>, *const std::ffi::c_void),
 }
 

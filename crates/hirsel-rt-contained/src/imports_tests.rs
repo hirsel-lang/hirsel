@@ -136,7 +136,7 @@ unsafe extern "C" fn all(
         let words = std::slice::from_raw_parts(words, 6);
         SEEN.with_borrow_mut(|seen| seen.extend(words));
         let memory = &mut *token.cast::<GuestMemory<'_>>();
-        assert_eq!(memory.size(), 65536);
+        assert_eq!(memory.size(), Some(65536));
         memory.write(65528, &words[3].to_le_bytes()).unwrap();
         assert_eq!(memory.read::<8>(65528), Some(words[3].to_le_bytes()));
         assert_eq!(memory.write(65529, &[0; 8]), None);
@@ -266,7 +266,7 @@ static OPERATIONS: Operations = Operations {
     release: no_release,
     end_task: no_end,
 };
-unsafe fn no_release(_: *mut Context, _: &Call, _: u64) {}
+unsafe fn no_release(_: *mut Context, _: &Call, _: u64, _: crate::InstanceKey) {}
 unsafe fn no_end(_: Box<dyn std::any::Any>, _: *const c_void) {}
 
 /// # Safety
@@ -312,7 +312,12 @@ impl Bound {
         let memory = instance
             .get_memory(store.as_mut().unwrap(), "memory")
             .unwrap();
-        store.as_mut().unwrap().data_mut().exchange.bind(memory);
+        store
+            .as_mut()
+            .unwrap()
+            .data_mut()
+            .exchange
+            .bind(memory, (0, 0));
         Self {
             store,
             instance,

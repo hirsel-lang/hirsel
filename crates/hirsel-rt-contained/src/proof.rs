@@ -65,7 +65,12 @@ impl Fixture {
         let memory = instance
             .get_memory(store.as_mut().unwrap(), "memory")
             .unwrap();
-        store.as_mut().unwrap().data_mut().exchange.bind(memory);
+        store
+            .as_mut()
+            .unwrap()
+            .data_mut()
+            .exchange
+            .bind(memory, (0, 0));
         let function = instance
             .get_typed_func(store.as_mut().unwrap(), name)
             .unwrap();
@@ -151,7 +156,7 @@ fn metered_bulk_and_lease() {
                 let out = fixture.call(ctx, n, &mut |c, slot, word, mut bytes| {
                     let local = 0u8;
                     assert!(std::ptr::addr_of!(local) as usize > (*c).stack_limit);
-                    assert_eq!((slot, bytes.size()), (0, 65536));
+                    assert_eq!((slot, bytes.size()), (0, Some(65536)));
                     assert_eq!(
                         bytes.read::<1>(n as usize - 1).unwrap()[0],
                         if calls == 0 { 0 } else { 42 }
@@ -722,4 +727,37 @@ fn generation_end(in_poll: bool) {
         assert_eq!((ctx.contained_active, before - ctx.available()), (false, 0));
         assert_eq!(*data.trace.lock().unwrap(), ["fiber", "store"]);
     }
+}
+
+#[test]
+fn accesses_across_task_switches_observe_growth_without_reentering_the_guest() {
+    let guest = module(
+        b"\x00asm\x01\x00\x00\x00\
+        \x01\x06\x01\x60\x01\x7f\x01\x7f\
+        \x02\x0c\x01\x03env\x04echo\x00\x00\
+        \x03\x02\x01\x00\x05\x03\x01\x00\x01\
+        \x07\x11\x02\x06memory\x02\x00\x04grow\x00\x01\
+        \x0a\x0f\x01\x0d\x00\x41\x00\x10\x00\x1a\x20\x00\x40\x00\x10\x00\x0b",
+    );
+    root(|ctx| unsafe {
+        let before = (*ctx).available();
+        let mut f = Fixture::new(ctx, &guest, "grow");
+        let mut seen = Vec::new();
+        let result = f.call(ctx, 1, &mut |_, _, pages, mut memory| {
+            seen.push((pages, memory.size()));
+            let end = (pages as usize + 1) * 65536;
+            assert_eq!(memory.write(end - 1, &[19]), Some(()));
+            assert_eq!(memory.read::<1>(end), None);
+            tasks::checkpoint();
+            assert_eq!(memory.size(), Some(end));
+            assert_eq!(memory.read::<1>(end - 1), Some([19]));
+            assert_eq!(memory.read::<1>(65535), Some([19]));
+            Ok(pages + 7)
+        });
+        assert_eq!(result.unwrap(), 8);
+        assert_eq!(seen, [(0, Some(65536)), (1, Some(131072))]);
+        assert_eq!(before - (*ctx).available(), 131072);
+        drop(f);
+        assert_eq!((*ctx).available(), before);
+    });
 }

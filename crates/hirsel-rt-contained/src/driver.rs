@@ -53,7 +53,7 @@ pub(super) struct Task<'a> {
     pub callback: Option<&'a mut Invoke<'a>>,
 }
 
-impl Host for Task<'_> {
+impl<'a> Host for Task<'a> {
     type Charges = Charges;
 
     unsafe fn scoped<F, R>(&mut self, frame: F, run: impl FnOnce(&mut Self, *mut F) -> R) -> R {
@@ -97,6 +97,17 @@ impl Host for Task<'_> {
         // SAFETY: only the synchronous poll of this entry runs here.
         unsafe { host(self.site, f) }
     }
+    fn access_poll(&self) -> impl Fn(&mut dyn FnMut()) + use<'a> {
+        let (owner, site) = (self.context, self.site);
+        move |poll| {
+            if hirsel_rt_kernel::tasks::current_context() != owner {
+                return;
+            }
+            // SAFETY: only the current task polls its parked import.
+            unsafe { host(site, poll) };
+        }
+    }
+
     fn remaining(&self) -> Option<u64> {
         // SAFETY: the guard keeps the context live.
         steps::remaining(unsafe { &*self.context })
@@ -118,7 +129,7 @@ impl Host for Task<'_> {
             .callback
             .as_mut()
             .ok_or(Stop::Boundary(b"contained trap: host import"))?;
-        // SAFETY: only the task has the flushed step window and lease.
+        // SAFETY: only the task has the flushed step window and access token.
         unsafe {
             steps::enter_import(&mut *self.context);
             let result = if steps::take_many(self.context, 1, self.site) {

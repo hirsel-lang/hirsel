@@ -441,7 +441,7 @@ impl Run {
     /// # Safety
     /// The current finalizer exclusively owns its resource and context.
     unsafe fn cleanup_handle(&self, context: *mut Context, ordinal: u64) {
-        let Some(kind) = self.handles.kind(ordinal) else {
+        let Some((kind, instance)) = self.handles.owner(ordinal) else {
             return;
         };
         if kind.is_contained() {
@@ -449,7 +449,7 @@ impl Run {
                 // SAFETY: as for this function; the release descriptor is static.
                 unsafe {
                     let release = &*kind.contained;
-                    ((*release.module).operations.release)(context, release, ordinal);
+                    ((*release.module).operations.release)(context, release, ordinal, instance);
                 }
             }
             return;
@@ -466,7 +466,7 @@ impl Run {
             count: 1,
             result: None,
             release: true,
-            instance: 0,
+            instance: handles::InstanceKey::default(),
         };
         // SAFETY: table preflight recognizes a racing use or explicit release.
         // Keep the sole argument and kind table pinned through the cleanup.
@@ -603,7 +603,7 @@ pub unsafe extern "C" fn hirsel_core_foreign_call(
             count: call.count,
             result: call.new_kind.as_ref(),
             release: call.release,
-            instance: 0,
+            instance: handles::InstanceKey::default(),
         };
         let status = handles.prepare(context, site);
         if status != 0 {
@@ -640,6 +640,7 @@ pub unsafe fn refuse(context: *mut Context, site: u64, status: u8) -> u8 {
         handles::WRONG_KIND => b"foreign handle of another kind",
         handles::ALREADY_HELD => b"foreign pointer already held",
         handles::NEEDS_HOST_DIR => b"foreign call needs a host Dir",
+        handles::WRONG_INSTANCE => b"foreign handle of another instance",
         handles::DISCARDED => b"foreign instance discarded",
         #[expect(clippy::unreachable, reason = "handles emit only these codes")]
         _ => unreachable!("foreign handle refusal"),

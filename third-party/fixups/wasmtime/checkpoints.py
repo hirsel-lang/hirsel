@@ -59,20 +59,18 @@ edit('vm/libcalls.rs', 'c9bf1bc200ff9a468cb49127a2e325044df597c3fc1e87abff808bca
 caller = "impl<T> Caller<'_, T> {"
 edit('func.rs', '3304f62918f051cbe16f0d85ee8cd518df6ddb9fa745c386ba5d0847b91836af', [
     (caller, caller + """
-    /// Park an inline typed import while retaining the exclusive memory borrow.
+    /// Poll an inline typed import with a fresh store borrow on each turn.
     ///
     /// # Safety
     /// Call only from an async Wasm entry. All live host frames on this
     /// fiber must be safe to migrate. Propagate cancellation immediately.
     #[cfg(feature = "async")]
-    pub unsafe fn poll_memory<R>(
+    pub unsafe fn poll_import<R>(
         &mut self,
-        memory: crate::Memory,
-        mut poll: impl FnMut(&mut [u8]) -> core::task::Poll<R> + Send,
+        mut poll: impl FnMut(crate::StoreContextMut<'_, T>) -> core::task::Poll<R> + Send,
     ) -> Result<R> where T: Send + 'static {
         self.store.as_context_mut().with_blocking(|mut store, cx| {
-            let bytes = memory.data_mut(&mut store);
-            cx.block_on(core::future::poll_fn(|_| poll(bytes)))
+            cx.block_on(core::future::poll_fn(|_| poll(store.as_context_mut())))
         })
     }
 """),

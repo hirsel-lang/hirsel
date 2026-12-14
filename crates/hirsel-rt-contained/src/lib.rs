@@ -21,7 +21,7 @@ use hirsel_rt_kernel::{
     foreign::{
         self, Run,
         contained::{Call, Operations, TaskInstances},
-        handles::{Argument, Operands},
+        handles::{Argument, InstanceKey, Operands},
     },
     funding::Payer,
     limit::Capacity,
@@ -38,6 +38,7 @@ use std::{
 
 mod driver;
 mod exit_text;
+mod image;
 mod imports;
 mod loans;
 #[cfg(test)]
@@ -46,12 +47,14 @@ mod measure;
 mod proof;
 mod slots;
 
+use image::{Image, RunEngine};
 use imports::{Callback, Crossing, ModuleV3};
 use loans::{ArgumentType, LoanLayout, is_loan, loan_bytes, round8};
 
 #[derive(Default)]
 struct Instances {
-    live: Vec<(usize, Box<Live>)>,
+    live: HashMap<InstanceKey, Box<Live>>,
+    pinned: HashMap<*const ModuleV3, InstanceKey>,
     callback: Callback,
 }
 
@@ -72,9 +75,14 @@ impl Instances {
             .unwrap()
     }
 
-    fn take(&mut self, key: usize) -> Option<Box<Live>> {
-        let at = self.live.iter().position(|(k, _)| *k == key)?;
-        Some(self.live.swap_remove(at).1)
+    fn close(&mut self, key: InstanceKey, run: &Run) {
+        run.handles.consume(key);
+        self.remove(key);
+    }
+
+    fn remove(&mut self, key: InstanceKey) {
+        self.live.remove(&key);
+        self.pinned.retain(|_, binding| *binding != key);
     }
 }
 
@@ -83,7 +91,7 @@ pub(crate) struct Live {
     instance: Instance,
     memory: Memory,
     words: imports::Words,
-    id: u64,
+    module: *const ModuleV3,
 }
 
 /// `foreign.guest_exit(m, c)` ends the call as the trap `exit c` (FFI-12).
@@ -195,49 +203,6 @@ impl Drop for Charges {
     }
 }
 
-static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-struct RunEngine {
-    engine: ImageEngine,
-    prepared: Mutex<HashMap<usize, InstancePre<State>>>,
-}
-
-impl RunEngine {
-    fn new(root: u64, wasm_stack: usize) -> Self {
-        let slots = Arc::new(slots::Creator(Arc::new(slots::Slots::new(root))));
-        let engine = unwrap_host(ImageEngine::new(
-            slots.clone(),
-            slots,
-            hirsel_core_ids::foreign_settings::FIBER_BYTES as usize,
-            wasm_stack,
-        ));
-        Self {
-            engine,
-            prepared: Mutex::default(),
-        }
-    }
-}
-
-fn prepared(runtime: &RunEngine, module: &'static ModuleV3) -> Result<InstancePre<State>, Error> {
-    let mut prepared = runtime
-        .prepared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = std::ptr::from_ref(module) as usize;
-    if let Some(pre) = prepared.get(&key) {
-        return Ok(pre.clone());
-    }
-    // SAFETY: the linker placed the unmodified artifact at a 64 KiB
-    // boundary of the image's read-execute segment (FFI-15).
-    let artifact = unsafe { std::slice::from_raw_parts(module.base.artifact, module.base.len) };
-    let loaded = unsafe { runtime.engine.load(artifact) }?;
-    let mut linker = Linker::new(runtime.engine.engine());
-    imports::bind(&mut linker, module.rows())?;
-    let pre = linker.instantiate_pre(&loaded)?;
-    prepared.insert(key, pre.clone());
-    Ok(pre)
-}
-
 use hirsel_core_contained::continuation::{self, Stop as End};
 
 enum Stop {
@@ -292,27 +257,14 @@ macro_rules! metered {
 )]
 unsafe fn instantiate(
     context: *mut Context,
-    module: &'static ModuleV3,
+    module: &ModuleV3,
+    image: &Image,
+    key: InstanceKey,
     site: u64,
-) -> Result<Box<Live>, Stop> {
-    // SAFETY: as above; a task's `run` is the process's configuration,
-    // live for the run, and its root limit is the program's, where the
-    // context's own is the first calling task's grant.
-    let run = unsafe { &*(*context).foreign.cast::<Run>() };
-    let runtime = run
-        .engine
-        .get_or_init(|| {
-            // SAFETY: the calling task pins its run configuration and launch metadata.
-            let root = unsafe {
-                (*context)
-                    .run
-                    .as_ref()
-                    .map_or((*context).root_limit, |config| config.root_limit)
-            };
-            Box::new(RunEngine::new(root, run.wasm_stack))
-        })
-        .downcast_ref::<RunEngine>()
-        .unwrap();
+) -> Result<(), Stop> {
+    let pre = &image.prepared;
+    // SAFETY: initialization may invoke imports before the instance is live.
+    Instances::of(unsafe { &mut *context }, module);
     let rows = module.rows();
     let state = State::new(imports::words(rows));
     let crossing = Crossing {
@@ -320,22 +272,25 @@ unsafe fn instantiate(
         words: state.words.clone(),
         site,
     };
-    let mut store = Store::new(runtime.engine.engine(), state);
+    let mut store = Store::new(pre.module().engine(), state);
     store.limiter_async(|state| state);
     unwrap_host(continuation::configure(&mut store));
     let mut store = Some(store);
     // SAFETY: as above.
     let instance = unsafe {
-        metered!(context, store, &crossing, true, async |s| prepared(
-            runtime, module
-        )?
-        .instantiate_async(s)
-        .await)?
+        metered!(context, store, &crossing, true, async |s| pre
+            .instantiate_async(s)
+            .await)?
     };
     let memory = instance
         .get_memory(store.as_mut().unwrap(), "memory")
         .expect("an admitted module exports its memory");
-    store.as_mut().unwrap().data_mut().exchange.bind(memory);
+    store
+        .as_mut()
+        .unwrap()
+        .data_mut()
+        .exchange
+        .bind(memory, (key.id, key.generation));
     if let Some(initialize) = instance.get_func(store.as_mut().unwrap(), "_initialize") {
         // SAFETY: as above.
         unsafe {
@@ -344,13 +299,16 @@ unsafe fn instantiate(
                 .await)?
         };
     }
-    Ok(Box::new(Live {
+    let live = Box::new(Live {
         store,
         instance,
         memory,
         words: crossing.words,
-        id: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
-    }))
+        module,
+    });
+    // SAFETY: all guest entries are settled and the task owns the new key.
+    unsafe { Instances::of(&mut *context, module).live.insert(key, live) };
+    Ok(())
 }
 
 /// FFI-14 closed trap map. Other Wasmtime `Trap` variants belong to unadmitted
@@ -601,17 +559,18 @@ unsafe fn publish(
 unsafe fn stopped(
     context: *mut Context,
     operands: Operands,
-    live: Option<Box<Live>>,
+    entered: bool,
     stop: Stop,
     site: u64,
     quiet: bool,
 ) -> u8 {
     // SAFETY: the pinned run owns the table.
     let table = unsafe { &*operands.table };
-    match live {
-        Some(live) => table.orphan(live.id, operands.result.is_some()),
+    if entered {
+        table.orphan(operands.instance, operands.result.is_some());
+    } else {
         // SAFETY: the call was prepared and never issued.
-        None => unsafe { operands.rollback() },
+        unsafe { operands.rollback() }
     }
     // SAFETY: as above.
     unsafe {
@@ -634,6 +593,11 @@ unsafe fn stopped(
     1
 }
 
+enum Target<'a> {
+    Owned(InstanceKey),
+    Fresh(&'a Image),
+}
+
 /// The contained call. Zero on success, with the result written; one on
 /// failure, with the cause recorded unless `quiet`.
 ///
@@ -646,6 +610,7 @@ unsafe fn call(
     result: *mut u64,
     site: u64,
     quiet: bool,
+    target: Option<Target<'_>>,
 ) -> u8 {
     // SAFETY: the generated slot pins the run, descriptor and operands.
     unsafe {
@@ -660,16 +625,51 @@ unsafe fn call(
         let run = &*(*context).foreign.cast::<Run>();
         // SAFETY: a v3 call descriptor names a v3 module (FFI-15).
         let module = &*call.module.cast::<ModuleV3>();
-        let key = call.module as usize;
+        let pinned = std::ptr::from_ref(module);
+        let per_call = matches!(target, Some(Target::Fresh(_)));
+        let target = match target {
+            Some(target) => target,
+            None => match Instances::of(&mut *context, module)
+                .pinned
+                .get(&pinned)
+                .copied()
+            {
+                Some(key) => Target::Owned(key),
+                None => Target::Fresh(unwrap_host(host(site, || {
+                    RunEngine::of(context).pinned(module)
+                }))),
+            },
+        };
+        let (key, fresh) = match target {
+            Target::Owned(key) => (key, None),
+            Target::Fresh(image) => (image.instance(), Some(image)),
+        };
+        let refuse = move |text: &'static [u8]| {
+            if !quiet {
+                foreign::fail(context, site, text);
+            }
+            1
+        };
+        if per_call && !call.new_kind.is_null() {
+            return refuse(b"contained handle requires an owned instance");
+        }
+        if fresh.is_none()
+            && Instances::of(&mut *context, module)
+                .live
+                .get(&key)
+                .is_none_or(|live| !std::ptr::eq(live.module, module))
+        {
+            return refuse(b"foreign instance discarded");
+        }
         let types = types(call);
-        let mut operands = Operands {
+        let operands = Operands {
             table: &raw const run.handles,
             arguments,
             parameters: call.parameters,
             count: call.count,
             result: call.new_kind.as_ref(),
             release: call.release,
-            instance: 0,
+            instance: key,
         };
         let status = operands.prepare(context, site);
         if status != 0 {
@@ -679,12 +679,6 @@ unsafe fn call(
                 foreign::refuse(context, site, status)
             };
         }
-        let refuse = move |text: &'static [u8]| {
-            if !quiet {
-                foreign::fail(context, site, text);
-            }
-            1
-        };
         let Some(layout) = LoanLayout::new(types, arguments) else {
             operands.rollback();
             return refuse(b"contained loans exceed linear memory");
@@ -693,38 +687,50 @@ unsafe fn call(
             operands.rollback();
             return 1;
         }
-        let mut live = match Instances::of(&mut *context, module).take(key) {
-            Some(live) => live,
-            None => match instantiate(context, module, site) {
-                Ok(live) => live,
-                Err(stop) => return stopped(context, operands, None, stop, site, quiet),
-            },
+        if let Some(image) = fresh {
+            if let Err(stop) = instantiate(context, module, image, key, site) {
+                return stopped(context, operands, false, stop, site, quiet);
+            }
+            if !per_call {
+                Instances::of(&mut *context, module)
+                    .pinned
+                    .insert(pinned, key);
+            }
+        }
+        // The guard excludes nested entries. Callbacks touch only the separate
+        // callback field, and abandonment leaves the box in task custody.
+        let Some(live) = Instances::of(&mut *context, module).live.get_mut(&key) else {
+            std::process::abort()
         };
-        operands.instance = live.id;
         let crossing = Crossing {
             rows: module.rows(),
             words: live.words.clone(),
             site,
         };
-        let area = match lend(
-            context, &mut live, module, types, arguments, layout, &crossing,
-        ) {
+        let area = match lend(context, live, module, types, arguments, layout, &crossing) {
             Ok(Ok(area)) => area,
             Ok(Err(text)) => {
                 operands.rollback();
-                Instances::of(&mut *context, module).live.push((key, live));
+                if per_call {
+                    Instances::of(&mut *context, module).close(key, run);
+                }
                 return refuse(text);
             }
-            Err(stop) => return stopped(context, operands, Some(live), stop, site, quiet),
+            Err(stop) => {
+                Instances::of(&mut *context, module).remove(key);
+                return stopped(context, operands, true, stop, site, quiet);
+            }
         };
         operands.issue();
-        match enter(context, &mut live, call, types, arguments, area, &crossing) {
+        match enter(context, live, call, types, arguments, area, &crossing) {
             Ok(bits) => {
                 let outcome = operands.deliver(bits);
                 if outcome.status == 0 {
-                    publish(&live, types, arguments, area, result, outcome.value);
+                    publish(live, types, arguments, area, result, outcome.value);
                 }
-                Instances::of(&mut *context, module).live.push((key, live));
+                if per_call {
+                    Instances::of(&mut *context, module).close(key, run);
+                }
                 if outcome.status == 0 {
                     0
                 } else if quiet {
@@ -733,7 +739,10 @@ unsafe fn call(
                     foreign::refuse(context, site, outcome.status)
                 }
             }
-            Err(stop) => stopped(context, operands, Some(live), stop, site, quiet),
+            Err(stop) => {
+                Instances::of(&mut *context, module).remove(key);
+                stopped(context, operands, true, stop, site, quiet)
+            }
         }
     }
 }
@@ -743,7 +752,7 @@ unsafe fn call(
 ///
 /// # Safety
 /// The current finalizer exclusively owns its resource and context.
-unsafe fn release(context: *mut Context, release: &Call, ordinal: u64) {
+unsafe fn release(context: *mut Context, release: &Call, ordinal: u64, key: InstanceKey) {
     debug_assert_eq!(release.count, 1);
     let mut argument: Argument = [ordinal, 0];
     let mut result = 0;
@@ -756,6 +765,7 @@ unsafe fn release(context: *mut Context, release: &Call, ordinal: u64) {
             &raw mut result,
             0,
             true,
+            Some(Target::Owned(key)),
         )
     };
 }
@@ -769,8 +779,8 @@ unsafe fn release(context: *mut Context, release: &Call, ordinal: u64) {
 unsafe fn end_task(instances: Box<dyn Any>, run: *const std::ffi::c_void) {
     let run = unsafe { &*run.cast::<Run>() };
     let instances = instances.downcast::<Instances>().unwrap();
-    for (_, live) in instances.live {
-        run.handles.consume(live.id);
+    for (key, _) in instances.live {
+        run.handles.consume(key);
     }
 }
 
@@ -798,7 +808,7 @@ pub unsafe extern "C" fn hirsel_core_contained_call_v3(
     // SAFETY: as above.
     unsafe {
         hirsel_rt_kernel::process::deny_describe_capability(context);
-        call(context, &*descriptor, arguments, result, site, false)
+        call(context, &*descriptor, arguments, result, site, false, None)
     }
 }
 

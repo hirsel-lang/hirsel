@@ -20,6 +20,13 @@ pub const ALREADY_HELD: u8 = 5;
 pub const NEEDS_HOST_DIR: u8 = 6;
 /// FFI-13: the handle's instance was discarded.
 pub const DISCARDED: u8 = 7;
+pub const WRONG_INSTANCE: u8 = 8;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct InstanceKey {
+    pub id: u64,
+    pub generation: u64,
+}
 
 unsafe extern "Rust" {
     /// A host Dir grant's stable descriptor and whether it may write, or
@@ -38,8 +45,8 @@ pub struct Handles(Mutex<Table>);
 #[derive(Default)]
 struct Table {
     entries: hashbrown::HashMap<u64, Handle, RandomState>,
-    /// Pointers held, by instance generation (FFI-12); a native one is 0.
-    pointers: hashbrown::HashSet<(u64, u64), RandomState>,
+    /// Pointers held, by owning instance. Native pointers share the zero key.
+    pointers: hashbrown::HashSet<(InstanceKey, u64), RandomState>,
     last_ordinal: u64,
     newest: u64,
     reserved: usize,
@@ -48,8 +55,8 @@ struct Table {
 struct Handle {
     pointer: u64,
     kind: &'static Kind,
-    /// The contained instance generation that made it; 0 for native.
-    instance: u64,
+    /// The contained instance that made it, or the zero key for native.
+    instance: InstanceKey,
     /// Its instance was discarded (FFI-13): every use refuses.
     orphaned: bool,
     in_flight: bool,
@@ -66,8 +73,8 @@ pub struct Operands {
     pub count: usize,
     pub result: Option<&'static Kind>,
     pub release: bool,
-    /// The contained instance the call enters; 0 for native.
-    pub instance: u64,
+    /// The contained instance the call enters, or the zero key for native.
+    pub instance: InstanceKey,
 }
 
 impl Operands {
@@ -280,6 +287,8 @@ impl Table {
                     return Preflight::Refused(IN_USE);
                 } else if !ptr::eq(handle.kind, kind) {
                     return Preflight::Refused(WRONG_KIND);
+                } else if handle.instance != call.instance {
+                    return Preflight::Refused(WRONG_INSTANCE);
                 } else if handle.in_flight {
                     return Preflight::Wait;
                 }
@@ -314,7 +323,7 @@ impl Table {
         Ok(())
     }
 
-    fn insert(&mut self, pointer: u64, kind: &'static Kind, instance: u64) -> u64 {
+    fn insert(&mut self, pointer: u64, kind: &'static Kind, instance: InstanceKey) -> u64 {
         self.last_ordinal += 1;
         let ordinal = self.last_ordinal;
         if let Some(newest) = self.entries.get_mut(&self.newest) {
@@ -353,13 +362,13 @@ impl Table {
 }
 
 impl Handles {
-    pub fn kind(&self, ordinal: u64) -> Option<&'static Kind> {
+    pub fn owner(&self, ordinal: u64) -> Option<(&'static Kind, InstanceKey)> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .get(&ordinal)
-            .map(|handle| handle.kind)
+            .map(|handle| (handle.kind, handle.instance))
     }
 
     /// FFI-13: a mechanical release skips an orphaned handle and consumes it.
@@ -378,7 +387,7 @@ impl Handles {
 
     /// FFI-13: a discarded instance's live and in-flight handles are
     /// orphaned, and a call that made none returns its reservation.
-    pub fn orphan(&self, instance: u64, reserved: bool) {
+    pub fn orphan(&self, instance: InstanceKey, reserved: bool) {
         let mut state = self
             .0
             .lock()
@@ -398,7 +407,7 @@ impl Handles {
 
     /// FFI-13: at its task's end an instance is dropped, and its handles are
     /// consumed with no release.
-    pub fn consume(&self, instance: u64) {
+    pub fn consume(&self, instance: InstanceKey) {
         let mut state = self
             .0
             .lock()
