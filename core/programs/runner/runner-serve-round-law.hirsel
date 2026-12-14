@@ -258,3 +258,499 @@ fn w3_1_queue_round_attests_own_image(
         _ => Error("the Round place did not stop cleanly"),
     }
 }
+
+type W31DueTrace {
+    handle: Option[u64],
+    image: Option[Bytes],
+    completes: u64,
+    deltas: u64,
+    due_rounds: u64,
+    due_after_repair: u64,
+    repaired: bool,
+    repair_image: Option[Bytes],
+    post_repair_deltas: u64,
+    terminal: Option[u64],
+    decided_0: Option[u64],
+    decided_1: Option[u64],
+    decided_2: Option[u64],
+}
+
+fn w3_1_due_trace() -> W31DueTrace {
+    W31DueTrace(
+        handle: None,
+        image: None,
+        completes: 0u64,
+        deltas: 0u64,
+        due_rounds: 0u64,
+        due_after_repair: 0u64,
+        repaired: false,
+        repair_image: None,
+        post_repair_deltas: 0u64,
+        terminal: None,
+        decided_0: None,
+        decided_1: None,
+        decided_2: None,
+    )
+}
+
+fn w3_1_raw_send(
+    mut writer: std.wsock.Writer,
+    mut outgoing: std.wsock.Outbound,
+    clock: Clock,
+    take frame: runner.Frame,
+) -> Result[(), String] waits {
+    let codec: std.codec.Codec[runner.Frame] = std.codec.of()
+    let mut payload: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut payload, take frame))
+    wire_client.send(mut writer, mut outgoing, 2u8, payload, clock) ?=> |_| "raw frame send failed"
+    Ok(())
+}
+
+fn w3_1_raw_send_ordered(
+    mut writer: std.wsock.Writer,
+    mut outgoing: std.wsock.Outbound,
+    clock: Clock,
+    handle: u64,
+    epoch: u64,
+    position: u64,
+    put_slot: u32,
+    key: u64,
+    value: u64,
+) -> Result[(), String] waits {
+    let arg = w3_1_kv_arg(key, value)
+    let len: u32 = int.narrow(list.len(arg))
+    let item = runner.QueueCallItem(
+        handle,
+        epoch,
+        key: w3_1_put_key(),
+        position,
+        slot: put_slot,
+        deadline_ms: 60000u32,
+        arg: take arg,
+        trace: None,
+    )
+    w3_1_raw_send(
+        mut writer,
+        mut outgoing,
+        clock,
+        Call([NumberedStart(len, take item)], list.new()),
+    )
+}
+
+fn w3_1_due_fold(
+    mut seen: W31DueTrace,
+    take f: runner.Frame,
+    stream: runner.StreamId,
+    epoch: u64,
+    sub: u32,
+) -> Result[bool, String] {
+    let mut got_delta = false
+    match take f {
+        QueueReady(got, got_epoch, status) if got == stream && got_epoch == epoch => match status {
+            Owned(handle, _, _) => {
+                seen.handle = Some(handle)
+            },
+            _ => return Error("queue claim refused"),
+        },
+        Batch(_, _, _, take groups, _, _, queued, _, take round) => {
+            let mut batch_has_sub = false
+            let mut batch_complete = false
+            for g in groups {
+                if runner.group_sub(g) == sub {
+                    batch_has_sub = true
+                    if let Complete(..) = g {
+                        batch_complete = true
+                    } else {
+                        got_delta = true
+                    }
+                }
+            }
+            if batch_complete {
+                seen.completes += 1u64
+                seen.image = None
+            } else if got_delta {
+                seen.deltas += 1u64
+                if seen.repaired {
+                    seen.post_repair_deltas += 1u64
+                }
+            }
+            for row in runner.publication_rows(take groups) {
+                if row.sub == sub {
+                    seen.image = clone(row.value)
+                }
+            }
+            if batch_complete && seen.due_rounds != 0u64 && !seen.repaired {
+                seen.repaired = true
+                seen.repair_image = clone(seen.image)
+            }
+            for reply in queued {
+                if option.is_some(seen.handle) && reply.handle == option.unwrap(seen.handle) {
+                    if let Decided(take oc) = clone(reply.result) {
+                        let v = w3_1_decode_u64(take oc)?
+                        if reply.position == 0u64 {
+                            seen.decided_0 = Some(v)
+                        } else if reply.position == 1u64 {
+                            seen.decided_1 = Some(v)
+                        } else if reply.position == 2u64 {
+                            seen.decided_2 = Some(v)
+                        }
+                    }
+                }
+            }
+            if let Some(r) = round {
+                if w3_1_round_encoded(round) - w3_1_round_encoded(None) != w3_1_round_width(r) {
+                    return Error("a Round's width differs from its spec")
+                }
+                let mut sub_due = false
+                for due_sub in r.due {
+                    if due_sub == sub {
+                        sub_due = true
+                    }
+                }
+                if sub_due {
+                    if batch_has_sub {
+                        return Error("a Round marked sub due alongside a group for that sub")
+                    }
+                    seen.due_rounds += 1u64
+                    if seen.repaired {
+                        seen.due_after_repair += 1u64
+                    }
+                }
+                for (handle, terminal) in r.advances {
+                    let Some(owned) = seen.handle else {
+                        return Error("a Round named a queue before its QueueReady")
+                    }
+                    if handle != owned {
+                        continue
+                    }
+                    if option.is_some(seen.terminal)
+                        && terminal != seen.terminal
+                        && (
+                            option.is_none(terminal)
+                                || option.unwrap(terminal) < option.unwrap(seen.terminal)
+                        ) {
+                        return Error("a queue's Round terminal went back")
+                    }
+                    seen.terminal = terminal
+                }
+            }
+        },
+        Ended(_, _) => return Error("the watched subscription ended"),
+        Reset(..) => return Error("unexpected Reset under publication pressure"),
+        _ => (),
+    }
+    Ok(got_delta)
+}
+
+fn w3_1_raw_next(
+    mut reader: std.wsock.Reader,
+    mut writer: std.wsock.Writer,
+    mut outgoing: std.wsock.Outbound,
+    clock: Clock,
+    label: String,
+) -> Result[runner.Frame, String] waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    let f = wire_client.receive(mut reader, mut writer, mut outgoing, clock, At(clock, until))
+        ?=> |_| "timed out or closed while \(label)"
+    Ok(take f)
+}
+
+fn w3_1_wait_value(
+    peer: wire_client.Conn,
+    mut peer_p: u64,
+    get_slot: u32,
+    key: u64,
+    want: u64,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    loop {
+        let got = w3_1_call_sync(peer, peer_p, get_slot, w3_1_u64_arg(key))?
+        peer_p += 1u64
+        if got == want {
+            return Ok(())
+        }
+        if host.mono_ns(clock) >= until {
+            return Error("timed out waiting for key \(key) to reach \(want) (got \(got))")
+        }
+        host.sleep_until(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2u64))
+    }
+}
+
+fn w3_1_run_live_pressure(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    hold_reader: bool,
+) -> Result[W31DueTrace, String] waits {
+    let place = w3_1_start_place(
+        None,
+        false,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        4u64,
+        4194304u64,
+        runner.Stop(lag_ms: 0u64, grace_ms: 60000u64),
+        None,
+        true,
+    )?
+    let keys = w3_1_keys()
+    let put_slot = wire_client.slot(keys, w3_1_put_key())
+    let get_slot = wire_client.slot(keys, w3_1_get_key())
+    let watch_slot = wire_client.slot(keys, w3_1_watch_key())
+    let sid_pair = latest.read(place.status).store_id
+    let store_id = store.StoreId(hi: sid_pair.0, lo: sid_pair.1)
+    let stream = wire_client.mint_stream(random, host.wall_ms(clock))
+    let binding = store.queue_binding([71u8; 16], [72u8; 16])
+    let watched_key = 20u64
+
+    let peer = w3_1_dial(place, tasks, clock, random, Some(fixture.token(b"\x0b")))?
+    let mut peer_p = 0u64
+    let mut seen = w3_1_due_trace()
+    {
+        let std.wsock.Connected(
+            reader: take r,
+            writer: take w,
+            outgoing: take out,
+            ..,
+        ) = result
+            .unwrap(std.wsock.local_client(
+            place.dialer,
+            place.socket,
+            clock,
+            random,
+            Some(fixture.token(b"\x0a")),
+        ))
+        let mut reader = take r
+        let mut writer = take w
+        let mut outgoing = take out
+        let want = runner.WindowWant(calls: 8u32, byte_count: 65536u64, head_bytes: 65536u32)
+        w3_1_raw_send(mut writer, mut outgoing, clock, Hello(wire_client.wants(keys), want, None))?
+        let mut welcomed = false
+        let mut placed = 0u64
+        while !welcomed || placed < list.len(keys) {
+            match w3_1_raw_next(mut reader, mut writer, mut outgoing, clock, "handshaking")? {
+                Welcome(..) => {
+                    welcomed = true
+                },
+                Placed(_) => {
+                    placed += 1u64
+                },
+                Credit(..) => (),
+                _ => return Error("unexpected handshake frame"),
+            }
+        }
+        w3_1_raw_send(
+            mut writer,
+            mut outgoing,
+            clock,
+            QueueResume(runner.ResumeQueue(
+                history: store_id,
+                branch: 0u32,
+                stream,
+                binding,
+                epoch: 1u64,
+                settled: None,
+                allocated: None,
+                genesis: true,
+                pending: list.new(),
+            )),
+        )?
+        w3_1_raw_send(
+            mut writer,
+            mut outgoing,
+            clock,
+            Subscribe(1u32, watch_slot, w3_1_u64_arg(watched_key), None, None, None),
+        )?
+        while option.is_none(seen.handle) || seen.completes == 0u64 {
+            let f = w3_1_raw_next(mut reader, mut writer, mut outgoing, clock, "initial subscribe")?
+            let _ = w3_1_due_fold(mut seen, take f, stream, 1u64, 1u32)?
+        }
+        let handle = option.unwrap(seen.handle)
+
+        // Commit 10 updates to the watched key: when the reader is held, the first fills
+        // local_conn (cap 1), the second stalls the Front writer, the third fills output,
+        // the next 5 occupy all SESSION_OUTPUT_C slots before wire_take_mail, and the rest
+        // bounce in Publisher so sub 1 becomes due with zero Reset.
+        for v in 1u64 .. 11u64 {
+            let got = w3_1_call_sync(peer, peer_p, put_slot, w3_1_kv_arg(watched_key, v))?
+            peer_p += 1u64
+            if got != v {
+                return Error("peer put returned wrong value")
+            }
+            if !hold_reader {
+                let target = Some(w3_1_u64_arg(v))
+                while seen.image != target {
+                    let f = w3_1_raw_next(
+                        mut reader,
+                        mut writer,
+                        mut outgoing,
+                        clock,
+                        "unheld peer delta",
+                    )?
+                    let _ = w3_1_due_fold(mut seen, take f, stream, 1u64, 1u32)?
+                }
+            }
+        }
+
+        // Submit ordered position 0 while still held (bounces under pressure, keeping advance 0
+        // untaken while sub 1 is due).
+        w3_1_raw_send_ordered(
+            mut writer,
+            mut outgoing,
+            clock,
+            handle,
+            1u64,
+            0u64,
+            put_slot,
+            watched_key,
+            100u64,
+        )?
+        w3_1_wait_value(peer, mut peer_p, get_slot, watched_key, 100u64, clock)?
+
+        if hold_reader {
+            // Read 2 deltas so Serve releases 2 publication slots without draining mail yet
+            // (joined.progressed stays false while sub 1 stays due).
+            let mut stepped = 0u64
+            while stepped < 2u64 {
+                let f = w3_1_raw_next(
+                    mut reader,
+                    mut writer,
+                    mut outgoing,
+                    clock,
+                    "partial slot release",
+                )?
+                if w3_1_due_fold(mut seen, take f, stream, 1u64, 1u32)? {
+                    stepped += 1u64
+                }
+            }
+            // One synchronous peer read gives Publisher a clean turn to apply CrossProgress.
+            let _ = w3_1_call_sync(peer, peer_p, get_slot, w3_1_u64_arg(watched_key))?
+            peer_p += 1u64
+        } else {
+            while seen.terminal != Some(0u64) || option.is_none(seen.decided_0) {
+                let f = w3_1_raw_next(mut reader, mut writer, mut outgoing, clock, "unheld pos 0")?
+                let _ = w3_1_due_fold(mut seen, take f, stream, 1u64, 1u32)?
+            }
+        }
+
+        // Submit ordered position 1: under held pressure, a slot is open while sub 1 is still
+        // due and un-drained, so Publisher emits a Batch with Round.due == [1] and no group for
+        // sub 1; once the reader drains, WDrained triggers the replacement Complete repair.
+        w3_1_raw_send_ordered(
+            mut writer,
+            mut outgoing,
+            clock,
+            handle,
+            1u64,
+            1u64,
+            put_slot,
+            watched_key,
+            101u64,
+        )?
+        w3_1_wait_value(peer, mut peer_p, get_slot, watched_key, 101u64, clock)?
+
+        let target_101 = Some(w3_1_u64_arg(101u64))
+        while seen.terminal != Some(1u64)
+            || option.is_none(seen.decided_0)
+            || option.is_none(seen.decided_1)
+            || seen.image != target_101
+            || (hold_reader && !seen.repaired) {
+            let f = w3_1_raw_next(
+                mut reader,
+                mut writer,
+                mut outgoing,
+                clock,
+                "draining due and repair",
+            )?
+            let _ = w3_1_due_fold(mut seen, take f, stream, 1u64, 1u32)?
+        }
+
+        // Submit ordered position 2 after repair: must deliver a normal Delta with due == [].
+        w3_1_raw_send_ordered(
+            mut writer,
+            mut outgoing,
+            clock,
+            handle,
+            1u64,
+            2u64,
+            put_slot,
+            watched_key,
+            102u64,
+        )?
+        let target_102 = Some(w3_1_u64_arg(102u64))
+        while seen.terminal != Some(2u64)
+            || option.is_none(seen.decided_2)
+            || seen.image != target_102 {
+            let f = w3_1_raw_next(mut reader, mut writer, mut outgoing, clock, "post-repair pos 2")?
+            let _ = w3_1_due_fold(mut seen, take f, stream, 1u64, 1u32)?
+        }
+    }
+    let _ = wire_client.close(take peer)
+    let _ = channel.send(place.stop, ())
+    match w3_1_join_place(take place) {
+        Ok(Ok(Stopped(_))) => Ok(take seen),
+        _ => Error("the live Round.due place did not stop cleanly"),
+    }
+}
+
+@test
+fn w3_1_live_publication_pressure_round_due_and_repair(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let seen = w3_1_run_live_pressure(clock, random, tasks, net, trace_sink, true)?
+    if seen.due_rounds == 0u64 {
+        return Error("live publication pressure did not emit a Round.due frame")
+    }
+    if !seen.repaired || seen.completes != 2u64 {
+        return Error("expected initial Complete plus one repair Complete (got \(seen.completes))")
+    }
+    if seen.repair_image != Some(w3_1_u64_arg(101u64)) {
+        return Error("repair Complete did not carry the newest committed value")
+    }
+    if seen.due_after_repair != 0u64 {
+        return Error("a Round after repair still listed sub 1 due")
+    }
+    if seen.post_repair_deltas == 0u64 || seen.image != Some(w3_1_u64_arg(102u64)) {
+        return Error("post-repair write did not deliver as a normal Delta")
+    }
+    if seen.decided_0 != Some(100u64)
+        || seen.decided_1 != Some(101u64)
+        || seen.decided_2 != Some(102u64) {
+        return Error("ordered replies did not all decide cleanly")
+    }
+    Ok(())
+}
+
+@test
+fn w3_1_unheld_publication_has_no_round_due(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let seen = w3_1_run_live_pressure(clock, random, tasks, net, trace_sink, false)?
+    if seen.due_rounds != 0u64 {
+        return Error("unheld reader unexpectedly triggered Round.due")
+    }
+    if seen.completes != 1u64 || seen.repaired {
+        return Error("unheld reader unexpectedly triggered a repair Complete")
+    }
+    if seen.image != Some(w3_1_u64_arg(102u64))
+        || seen.decided_0 != Some(100u64)
+        || seen.decided_1 != Some(101u64)
+        || seen.decided_2 != Some(102u64) {
+        return Error("unheld reader missed committed values or ordered replies")
+    }
+    Ok(())
+}
