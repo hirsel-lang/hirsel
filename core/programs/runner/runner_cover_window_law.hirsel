@@ -1,0 +1,371 @@
+fn window_law_db(clock: Clock, random: Random) -> store.Db waits {
+    result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+}
+
+fn window_law_keys(mut d: store.Declare) -> Result[store.Table[(u64, u64), ()], store.Error] {
+    let rows: store.TableDecl[(u64, u64), ()] = store.declare_table(mut d, "ranked")?
+    store.finish(mut d, take rows)
+}
+
+fn window_law_page(
+    tx: store.Tx,
+    t: store.Table[(u64, u64), ()],
+    lo: store.Bound[(u64, u64)],
+    hi: store.Bound[(u64, u64)],
+    direction: WindowDirection,
+    k: u64,
+    last: Option[(u64, u64)],
+    more: bool,
+) {
+    let mut selected = covers()
+    result.unwrap(cover(mut selected, "prior", t, Unbounded, Unbounded))
+    let page = result.unwrap(cover_window(tx, mut selected, "ranked", t, lo, hi, direction, k))
+    if page.last != last
+        || page.has_more != more
+        || list.len(selected.spans) != 2
+        || selected.spans[0].name != "prior"
+        || selected.spans[1].name != "ranked" {
+        fail("wrong last key, successor flag or selection")
+    }
+    let expected = if more {
+        let edge: store.Bound[(u64, u64)] = Included(option.unwrap(last))
+        match direction {
+            Ascending => store.key_span(t, lo, edge),
+            Descending => store.key_span(t, edge, hi),
+        }
+    } else {
+        store.key_span(t, lo, hi)
+    }
+    let Span(low, high) = result.unwrap(take expected) else {
+        fail("expected a span")
+    }
+    if selected.spans[1].low != low || selected.spans[1].high != high {
+        fail("incorrect window endpoints")
+    }
+}
+
+@test
+fn test_cover_window_bounds(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+    let mut db = window_law_db(clock, random)
+    let rows = store.bind_declaration(mut db, Migrate, window_law_keys)?
+    let Committed(_) = store.run(
+        mut db,
+        None,
+        rows,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            for id in 1u64 .. 5u64 {
+                store.put(mut tx, t, (7u64, id), ())?
+            }
+            store.put(mut tx, t, (8u64, 1u64), ())
+        },
+    )? else {
+        fail("ranked write refused")
+    }
+    for deleted in [false, true] {
+        let Committed(
+            _,
+        ) = store.run(
+            mut db,
+            None,
+            (store.copy_env(rows), deleted),
+            fn(mut tx, env) -> Result[(), store.Error] {
+                let t = view env.0
+                let a = (7u64, 1u64)
+                let b = (7u64, 2u64)
+                let c = (7u64, 3u64)
+                let d = (7u64, 4u64)
+                if env.1 {
+                    assert(store.delete(mut tx, t, a)?)
+                    assert(store.delete(mut tx, t, d)?)
+                }
+                let lo: store.Bound[(u64, u64)] = Excluded(a)
+                let hi: store.Bound[(u64, u64)] = Excluded(d)
+                window_law_page(tx, t, lo, hi, Ascending, 1, Some(b), true)
+                window_law_page(tx, t, lo, hi, Descending, 1, Some(c), true)
+                window_law_page(tx, t, lo, hi, Ascending, 2, Some(c), false)
+                window_law_page(tx, t, lo, hi, Descending, 2, Some(b), false)
+                window_law_page(tx, t, lo, hi, Ascending, 18446744073709551615u64, Some(c), false)
+                window_law_page(tx, t, lo, hi, Descending, 3, Some(b), false)
+                window_law_page(tx, t, Excluded(c), hi, Ascending, 1, None, false)
+                window_law_page(tx, t, lo, Excluded(b), Descending, 1, None, false)
+                window_law_page(tx, t, Excluded(b), Included(b), Ascending, 1, None, false)
+                Ok(())
+            },
+        )? else {
+            fail("exclusive or deleted anchor changed the page")
+        }
+    }
+    store.close(take db)
+}
+
+fn window_law_prior(c: CoverSet, t: store.Table[u64, Old], count: u64) {
+    assert(list.len(c.spans) == count)
+    let Span(low, high) = result.unwrap(store.key_span(t, Included(1u64), Included(1u64))) else {
+        fail("expected a span")
+    }
+    for span in c.spans {
+        assert(span.name == "prior" && span.collection == store.table_identity(t))
+        assert(span.low == low && span.high == high && span.tail == None)
+    }
+}
+
+@test
+fn test_cover_window_errors(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+    let mut db = window_law_db(clock, random)
+    let old = store.bind_declaration(mut db, Migrate, old_accounts)?
+    let Committed(_) = store.run(
+        mut db,
+        None,
+        old,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            store.put(mut tx, t, 1u64, Old(balance: 10u64))
+        },
+    )? else {
+        fail("first write refused")
+    }
+    let current: store.Table[
+        u64,
+        New,
+    ] = store.table(mut db, "accounts", std.codec.key_u64(), std.codec.of())?
+    let Committed(_) = store.run(
+        mut db,
+        None,
+        current,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            store.put(mut tx, t, 2u64, New(balance: 20u64, bonus: 7u64))
+        },
+    )? else {
+        fail("second write refused")
+    }
+    let Seen(seen) = store.look(
+        store.reader(db)?,
+        store.snapshot(db),
+        None,
+        old,
+        fn(tx, t) -> () {
+            let mut selected = covers()
+            result.unwrap(cover(mut selected, "prior", t, Included(1u64), Included(1u64)))
+            let Error(
+                Missing(field),
+            ) = cover_window(tx, mut selected, "next", t, Unbounded, Unbounded, Ascending, 0) else {
+                fail("zero count accepted")
+            }
+            assert(field == "n")
+            window_law_prior(selected, t, 1)
+            let Error(
+                Stale(id),
+            ) = cover_window(tx, mut selected, "next", t, Unbounded, Unbounded, Ascending, 1) else {
+                fail("the probe must report the unknown writer")
+            }
+            let (_, expected_id) = store.table_identity(t)
+            assert(id == expected_id)
+            window_law_prior(selected, t, 1)
+            for _ in 1u64 .. 16u64 {
+                result.unwrap(cover(mut selected, "prior", t, Included(1u64), Included(1u64)))
+            }
+            let Error(
+                Limit(Key),
+            ) = cover_window(
+                tx,
+                mut selected,
+                "next",
+                t,
+                Unbounded,
+                Included(1u64),
+                Descending,
+                1,
+            ) else {
+                fail("seventeenth cover accepted")
+            }
+            window_law_prior(selected, t, 16)
+        },
+    )? else {
+        fail("window refusal changed the selection or error")
+    }
+    assert(list.len(seen.reads) == 4)
+    let Span(first, middle) = store.key_span(old, Unbounded, Included(1u64))? else {
+        fail("expected first span")
+    }
+    let Span(_, end) = store.key_span(old, Unbounded, Included(2u64))? else {
+        fail("expected probe span")
+    }
+    let Span(a, b) = view seen.reads[0] else {
+        fail("missing first gap")
+    }
+    let Span(c, d) = view seen.reads[1] else {
+        fail("missing probe gap")
+    }
+    assert(a == first && b == middle && c == middle && d == end)
+    store.close(take db)
+}
+
+fn window_law_query(
+    tx: store.Tx,
+    h: ImageLawHandles,
+    take direction: WindowDirection,
+) -> Result[Answer[WindowPage[u64]], Capacity] {
+    let mut selected = covers()
+    let page = result
+        .unwrap(cover_window(
+        tx,
+        mut selected,
+        "rows",
+        h.rows,
+        Included(0u64),
+        Excluded(50u64),
+        direction,
+        2u64,
+    ))
+    Ok(Answer(value: take page, covers: take selected))
+}
+
+fn window_law_place(mut r: Registry[(), ImageLawHandles]) -> Result[(), RegisterError] {
+    let mut named = table_slot("rows", image_table)?
+    disclose(mut named, "rows")?
+    query(mut r, window_law_query, take named, 131072u64, DEFAULT_STEPS)
+}
+
+fn window_law_key(id: u32, n: u64) -> Bytes {
+    let mut key: Bytes = list.new()
+    list.put_word_be(mut key, id)
+    list.put_word_be(mut key, n)
+    take key
+}
+
+fn window_law_expect(
+    owed: Owe,
+    id: u32,
+    complete: bool,
+    reverse: bool,
+    last: u64,
+    more: bool,
+    expected: Option[Inline[(u64, bool), 2]],
+) {
+    let content = owe_content_view(owed)
+    assert(list.len(content.ended) == 0 && list.len(content.groups) == 1)
+    assert(content.groups[0].complete == complete)
+    let (take value, take rows, take published) = match unpack_group(content.groups[0]) {
+        Complete(_, take v, take r, take p) => (take v, take r, take p),
+        Delta(_, Some(take v), take r, _, take p) => (take v, take r, take p),
+        _ => fail("missing change to the window value"),
+    }
+    let page: WindowPage[u64] = result.unwrap(std.codec.decode(std.codec.of(), value))
+    assert(page.last == Some(last) && page.has_more == more)
+    if let Some(pair) = expected {
+        assert(list.len(rows) == 2)
+        for i in 0u64 .. 2u64 {
+            let (n, present) = pair[i]
+            let row = view rows[i]
+            let want = if present {
+                Some(image_law_number(n))
+            } else {
+                None
+            }
+            assert(row.slot == 0 && row.key == window_law_key(id, n) && row.value == want)
+        }
+    } else {
+        assert(list.len(rows) == 0)
+    }
+    assert(list.len(published) == 1 && published[0].slot == 0)
+    let Covered(spans, None) = view published[0].cover else {
+        fail("missing public interval")
+    }
+    let low = if more && reverse {
+        last
+    } else {
+        0u64
+    }
+    let mut high = window_law_key(id, 50)
+    if more && !reverse {
+        high = window_law_key(id, last)
+        list.push(mut high, 0u8)
+    }
+    assert(list.len(spans) == 1)
+    assert(spans[0].lo == Some(window_law_key(id, low)) && spans[0].hi == Some(take high))
+}
+
+fn window_law_delta(mut board: Board[(), ImageLawHandles], db: store.Db) -> Owe waits {
+    board.newest = Some(store.snapshot(db))
+    let mut fenced = Fenced(sessions: map.new())
+    let updates = owe_rows(round(mut board, mut fenced))
+    assert(map.contains(fenced.sessions, 1u64))
+    image_law_one(take updates)
+}
+
+@test
+fn test_cover_window_live(clock: Clock, random: Random) -> Result[(), String] waits {
+    for reverse in [false, true] {
+        let (take opened, take h) = image_law_db(clock, random)
+        let mut db = take opened
+        let (_, id) = store.table_identity(h.rows)
+        for n in [10u64, 20u64, 30u64, 40u64] {
+            image_law_write(mut db, h, Put(n, n))
+        }
+        let (take configured, take key) = cover_law_board(window_law_place, db, h)
+        let mut board = take configured
+        let direction: WindowDirection = if reverse {
+            Descending
+        } else {
+            Ascending
+        }
+        let mut arg: Bytes = list.new()
+        result.unwrap(std.codec.encode(std.codec.of(), mut arg, direction))
+        let initial = at_base(mut board, 1, 1, take key, take arg)
+        let (last, gap, probe, far) = if reverse {
+            (30u64, 35u64, 20u64, 10u64)
+        } else {
+            (20u64, 15u64, 30u64, 40u64)
+        }
+        let first = if reverse {
+            [(30u64, true), (40u64, true)]
+        } else {
+            [(10u64, true), (20u64, true)]
+        }
+        window_law_expect(initial, id, true, reverse, last, true, Some(first))
+        image_law_write(mut db, h, Remove(far))
+        let affected = result.unwrap(affected_routes(board, store.snapshot(db)))
+        assert(list.len(affected.hits) == 0 && map.len(affected.resets) == 0)
+        assert(list.len(image_law_cover_round(mut board, db)) == 0)
+        image_law_write(mut db, h, Remove(probe))
+        window_law_expect(window_law_delta(mut board, db), id, false, reverse, last, false, None)
+        image_law_write(mut db, h, Put(probe, probe))
+        window_law_expect(window_law_delta(mut board, db), id, false, reverse, last, true, None)
+        image_law_write(mut db, h, Put(gap, gap))
+        let inserted = if reverse {
+            [(last, false), (gap, true)]
+        } else {
+            [(gap, true), (last, false)]
+        }
+        window_law_expect(
+            window_law_delta(mut board, db),
+            id,
+            false,
+            reverse,
+            gap,
+            true,
+            Some(inserted),
+        )
+        image_law_write(mut db, h, Remove(gap))
+        let refill = if reverse {
+            [(last, true), (gap, false)]
+        } else {
+            [(gap, false), (last, true)]
+        }
+        window_law_expect(
+            window_law_delta(mut board, db),
+            id,
+            false,
+            reverse,
+            last,
+            true,
+            Some(refill),
+        )
+        result.unwrap(store.close(take db))
+    }
+    Ok(())
+}

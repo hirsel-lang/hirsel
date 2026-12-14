@@ -135,11 +135,73 @@ A projector keeps derived tables current with a source `Table[K, V]`, either `Lo
 
 ### Live Runner queries
 
-Runner queries run inside `store.look` and return `runner.Answer[R]` naming up to 16 covered spans over registered **slots**:
+Runner queries run inside `store.look` and return `runner.Answer[R]` with up to 16 covers across all registered **slots** before merging.
 
 - Register each covered table with `runner.table_slot("notes", code.describe(note_table))?` (or `runner.slot` for multi-slot queries) and pass the slots to `runner.query` / `runner.query_as`.
 - Inside the query body, `runner.table_answer("notes", tables.notes, Unbounded, Unbounded)` is shorthand for returning `()` plus one `runner.cover` span over `"notes"`.
 - On every durable commit, Runner reruns only views whose read set was hit and sends keyed diffs for covered rows.
+
+### Paginate a live table
+
+Use `runner.cover_window(tx, mut covers, name, table, lo, hi, direction, k)` when the query promises a page. The result is a `Result[runner.WindowPage[K], store.Error]` for table key type `K`. A successful call adds one cover. With a successor the cover stops at the last visible key, otherwise it spans the requested interval, even when empty. An error leaves existing covers intact. An ordinary `runner.cover` still selects its entire interval.
+
+This example uses the [Places](/docs/places/) starter's `notes` table. Suppose editors may read every note with ID 1 through 128, including its owner, and may know whether another note exists. The product allows at most four notes per page.
+
+```hirsel
+type Browse: codec {
+    anchor: Option[u32],
+    direction: runner.WindowDirection,
+    count: u64
+}
+
+type BrowseResult: codec = Page(runner.WindowPage[u32]) | Refused | ReadFailed
+
+fn browse(
+    tx: store.Tx,
+    tables: Tables,
+    caller: runner.Caller,
+    take request: Browse,
+) -> Result[runner.Answer[BrowseResult], Capacity] {
+    let mut selected = runner.covers()
+    if !auth.can_edit(caller) || request.count == 0u64 || request.count > 4u64 {
+        return Ok(runner.Answer(value: Refused, covers: take selected))
+    }
+    let mut lo: store.Bound[u32] = Included(1u32)
+    let mut hi: store.Bound[u32] = Included(128u32)
+    if let Some(id) = request.anchor {
+        if id < 1u32 || id > 128u32 {
+            return Ok(runner.Answer(value: Refused, covers: take selected))
+        }
+        match request.direction {
+            Ascending => { lo = Excluded(id) },
+            Descending => { hi = Excluded(id) },
+        }
+    }
+    let value: BrowseResult = match runner.cover_window(
+        tx, mut selected, "notes", tables.notes, lo, hi, request.direction, request.count,
+    ) {
+        Ok(take page) => Page(take page),
+        Error(Full(Allocation(c))) => return Error(c),
+        Error(_) => ReadFailed,
+    }
+    Ok(runner.Answer(value: take value, covers: take selected))
+}
+```
+
+Call `register_browse(mut entries)?` inside the starter’s `register` function.
+
+```hirsel
+fn register_browse[G: send](mut entries: runner.Registry[G, Tables]) -> Result[(), runner.RegisterError] {
+    let slots = runner.table_slot("notes", code.describe(note_table))?
+    runner.query_as(mut entries, code.describe(browse), take slots, 1048576u64, runner.DEFAULT_STEPS)
+}
+```
+
+The example keeps the slot opaque, so it sends full rows without certifying gaps. Only enable `runner.disclose` when callers may also learn which keys are absent. If permissions depend on membership rows, read them in this transaction so permission changes invalidate the view.
+
+With IDs 10, 20, 30 and 40, start with `anchor: None` and `count: 2`. Ascending returns 10 and 20 with `last: Some(20)` and `has_more: true`. Subscribe again with anchor 20 to get 30 and 40. Descending starts with 40 then 30, sent in Store order as 30 and 40. Pass anchor 30 to get 20 then 10. Either anchor still works after its row is deleted. For tied ranks use the entire key, such as `(rank, id)`.
+
+Use a fresh subscription for each new anchor and show only the latest requested, validated Complete. Release the old subscription first unless both views and their buffers fit. Pages can move independently, so combining them cannot establish a single snapshot. Budget the encoded value, all slots, bounds and live Deltas, including removals and insertions. The row maximum alone cannot guarantee a byte limit.
 
 ## Branches, pins and exact-version forks
 

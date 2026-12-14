@@ -84,7 +84,7 @@ A `wire` binding takes a static function of its grant and credential bytes and d
 
 | Slot kind | Key | Cover |
 | --- | --- | --- |
-| Table | Declared key | `cover` |
+| Table | Declared key | `cover`, `cover_window` |
 | Cell | Unit | `cover_cell` |
 | Log | u64 sequence | `cover_log`, `cover_tail` |
 | Groups | Group key | `cover_groups` |
@@ -131,6 +131,42 @@ Each transact registration chooses reply recovery. The direct forms take the sta
 - `query_as_via(mut r, definition, descriptor, run, slots, n, s)` registers a `query_as` view in the same via shape, with an adapter `fn(Tx, H, Caller, take A, Env) -> Result[Answer[R], Capacity]`. The definition names the view and its key; the subscribing Caller scopes it exactly as for `query_as` (§3 "Shared views"). `triggers.transact_via(definition, run)` is the trigger entry reference of a `transact_via_*` entry: it names the definition, and the registration's descriptor and the trigger's Caller reach `run`. `room_via` (§1.1 "Rooms") is the same shape for a room's admission view: every subscribe, rerun and repair of a membership, a session's or an in-process member's, calls `run` with the member's Caller, so the admission body runs only when `run` calls it. With these an application's access module can make every query, room admission and trigger body take a proof it mints from the Caller, a `Principal`, in place of a raw Caller.
 - Via query and transact registration reach only the authorities used by their bodies. Runner supplies the Store operations through its head and publisher at execution time.
 - Recovery is part of `Described`, the exported contract, the entry key and the release digest. A Want with another recovery choice gets `Placed(Gone)` (§6). A recovered call on that key follows V5. Both choices observe L61. Recording is governed by §7.
+
+**Live table windows.** A query can select a bounded part of a named table slot in its own transaction.
+
+```hirsel
+pub type WindowDirection: codec + send = Ascending | Descending
+
+pub type WindowPage[K]: codec + send {
+    last: Option[K],
+    has_more: bool
+}
+
+pub fn cover_window[K, V](
+    tx: store.Tx,
+    mut covers: CoverSet,
+    take name: String,
+    table: store.Table[K, V],
+    lo: store.Bound[K],
+    hi: store.Bound[K],
+    direction: WindowDirection,
+    k: u64,
+) -> Result[WindowPage[K], store.Error]
+```
+
+The caller checks authority, the anchor and a product maximum for `k` before selecting. Use a contiguous authorized interval in full table key order, breaking ties with a unique component. An anchor is an exclusive bound inside that interval, even if its row has since been deleted. Every selected row must be safe to send in full. The last visible key and the existence of another row must be public. Opaque slots still send rows. Authorize disclosure separately and infer absence only inside authorized disclosed coverage. Never span private holes or implicitly include related rows.
+
+`runner.cover_window` walks `store.range` (Ascending) or `store.range_reverse` (Descending) with `next_in`. It keeps the last visible key in traversal order, or `None` for no matches. After `k` rows it probes exactly once more. A successor sets `has_more` to true. Only the visible boundary enters the result and cover. The successor key and row stay private.
+
+| Scan outcome | Span added with `cover` |
+| --- | --- |
+| Ascending with a successor | `lo` through `Included(last)` |
+| Descending with a successor | `Included(last)` through `hi` |
+| Exhausted in either direction, including exactly `k` or zero rows | Original `lo` through `hi` |
+
+An empty key interval contributes no image span. A nonempty interval with no rows can still prove absence when disclosed. One successful call consumes one of the selection's 16 covers before sorting, dropping empty spans or merging. Zero returns `Error(Missing("n"))`. A seventeenth cover returns `Error(Limit(Key))`. Every error preserves the previous selection and propagates the Store error. Ordinary stepped reads remain recorded, including the probe and any failed decode (§3, STORE-SPEC §1.3). A change beyond the probe alone cannot hit this window. A change to the successor can cause a rerun and fence even when the visible rows stay the same.
+
+Each run selects a fixed span. Direction controls membership and navigation. Rows still travel in Store key order. The query chooses its own typed `Answer.value` alongside the covers. All normal read, step, entry, projection and session charges apply. The helper allocates no buffer sized by `k`. Bound encoded sizes, other slots and live Deltas separately. A connection's receive capacity never changes a shared answer. See the [pagination example](../../../docs/place-store.md#paginate-a-live-table).
 
 **Reading a query.** A query has one read surface, Subscribe. A read that wants one answer subscribes, takes the `Complete` image at the publisher's base (G3) and unsubscribes: `fence` in the [native client](client.hirsel), a B-11 one-shot read over HTTP, and `hirsel call` without `--follow`. A `Call` that names a query, a room or an Event entry is `Refused(NotAllowed)` and closes no position. So the native client's `query_entry` and `query_as_entry` give a `ViewEntry`, which `subscribe` and `fence` take and `call` does not, and a `Callee` names only compute, transact and granted entries. A query body gets a read-only transaction (§1.4), so no read surface can write. A query body returns `Result[Answer[R], Capacity]`, where `Error(Capacity)` is reserved for actual byte exhaustion. Model application-domain query failures (such as unauthorized or missing domain state) by choosing a codec `R = Result[Value, Problem]` (or a domain sum type) inside `Answer.value`, with covers chosen deliberately for what the caller may observe; keep capacity exhaustion distinct (`table_answer` and `seq_answer` map Store `Full` to `Capacity` and never turn a failed cover into an empty successful answer).
 
