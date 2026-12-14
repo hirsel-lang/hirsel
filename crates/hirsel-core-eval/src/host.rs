@@ -28,7 +28,7 @@ impl Machine<'_> {
             let buffer = a[if op == HostOp::ReadAt { 2 } else { 1 }];
             if self.load(buffer + 16, 8) <= self.load(buffer + 8, 8) {
                 self.check_cancel(t)?;
-                return Ok(vec![0, OTHER, 22, 0]);
+                return Ok(vec![0, NO_SPACE, 0, 0]);
             }
         }
         if op == HostOp::Random && self.load(a[1] + 16, 8) == 0 {

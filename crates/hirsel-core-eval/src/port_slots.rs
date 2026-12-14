@@ -270,6 +270,14 @@ impl Machine<'_> {
             };
             return Ok(port_outcome(vocab, words[0], [0, denied, 0, 0, 0]));
         }
+        let stream_receive = match vocab {
+            Vocab::Net => matches!(words[0], 4 | NET_RECV_STAMPED),
+            Vocab::Exec => words[0] == exec::RECV,
+            _ => false,
+        };
+        if stream_receive && (words[2] == 0 || words[3] == 0) {
+            return Ok(port_outcome(vocab, words[0], [0, NET_NO_SPACE, 0, 0, 0]));
+        }
         let exec_error = vocab == Vocab::Exec && exec::exec_error_op(words[0]);
         let deadline_error = if exec_error { 2 } else { 6 };
         if deadline.is_some_and(|due| self.passed(due)) {

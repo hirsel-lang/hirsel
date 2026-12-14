@@ -217,7 +217,8 @@ impl Machine<'_> {
         {
             return None;
         }
-        let io = |t: u64| (1..=5).contains(&t).then_some(t);
+        let read = dir && matches!(DirOp::from_word(op), Some(DirOp::Read | DirOp::ReadAt));
+        let io = |t: u64| ((1..=5).contains(&t) || (read && t == NO_SPACE)).then_some(t);
         let len = match (dir, DirOp::from_word(op)) {
             (false, _) => call.words[1],
             (true, Some(DirOp::Write)) => call.words[2],
@@ -309,6 +310,7 @@ impl Machine<'_> {
             1 => {
                 let ok = (1..=9).contains(&w[0])
                     || (op == NET_UNIX_LISTEN && w[0] == 10)
+                    || (w[0] == NET_NO_SPACE && w[1] == 0 && matches!(op, 4 | NET_RECV_STAMPED))
                     || (w[0] == 13
                         && w[1] == 0
                         && hirsel_core_ids::host_op::delivers_exhausted(

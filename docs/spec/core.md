@@ -766,7 +766,7 @@ Outcome: success.
   ([Store §3.3b](../../core/programs/store/STORE-SPEC.md)). A read never returns bytes the host failed to read: an unreadable page is an
   error for the read that reaches it, never zeros. `host.read` appends to `buf` at most its spare
   capacity and advances the cursor by the returned count. `Ok(0)` means EOF. A buffer
-  with no spare capacity gives `Error(Other(22))` (EINVAL) before issue, even at EOF.
+  with no spare capacity gives `Error(NoSpace)` before issue, even at EOF.
   A read that returns an error has appended nothing
   and moved no cursor, so a partial read is delivered as `Ok`. A successful `host.write`
   committed all of `b`; a `WriteError`'s `written` bytes stay written. Streams take bytes

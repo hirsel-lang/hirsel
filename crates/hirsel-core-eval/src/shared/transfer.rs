@@ -146,7 +146,7 @@ impl Machine<'_> {
         let (_, data, len, cap) = self.carrier(buf);
         let room = cap.saturating_sub(len);
         if room == 0 {
-            return (err_errno(ENOBUFS), None);
+            return (err_signal(ERR_NO_SPACE), None);
         }
         loop {
             let next_name = {

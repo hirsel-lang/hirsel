@@ -280,6 +280,8 @@ pub(super) const DENIED: u64 = 2;
 pub(super) const EXISTS: u64 = 3;
 pub(super) const CLOSED: u64 = 4;
 pub(super) const OTHER: u64 = 5;
+pub(super) const NO_SPACE: u64 = 6;
+pub(super) const NET_NO_SPACE: u64 = 14;
 
 pub(super) fn random_seed(m: &Module, f: FuncId) -> u64 {
     let function = &m.functions[f.index()];

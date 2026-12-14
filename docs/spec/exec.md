@@ -807,6 +807,8 @@ operations), fresh kind-checked ids issued only by a reply, and cross-provider h
   none.
 - **Counts.** A `Recv` reply's count must equal the bytes the server staged with `fill`,
   which is at most `min(room, max)`. A `Send` reply's count is at most the bytes offered.
+  A pipe read with no spare capacity or a zero `max` gives `NoSpace` before issue, so a
+  served `Recv` always carries a positive `room` and `max`.
 - **Error replies.** A `Failed` or `IoFailed` reply delivers no bytes. It discards whatever
   the server staged, so the caller's buffer is unchanged, and it issues no ids.
 - **An observed Proc.** After a server answers `Ended`, later waits return the cached

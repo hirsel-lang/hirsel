@@ -17,9 +17,9 @@ const ERR_DENIED: u64 = 1;
 const ERR_RESET: u64 = 5;
 const ERR_WOULD_BLOCK: u64 = 6;
 const ERR_OTHER: u64 = 8;
+const ERR_NO_SPACE: u64 = 14;
 const ENOENT: u64 = 2;
 const EINVAL: u64 = 22;
-const ENOBUFS: u64 = 105;
 
 pub(super) fn is_shared(key: u64) -> bool {
     key & TAG_MASK == TAG

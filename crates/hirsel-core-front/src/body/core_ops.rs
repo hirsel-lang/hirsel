@@ -1391,10 +1391,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
 
     fn runtime_io_error(&mut self, to: AddressId, error: ValueId, code: ValueId, n: NodeId) {
         let join = self.new_block(&[]);
-        for case in 0..4 {
-            let Some(on) =
-                self.runtime_compare(Ty::Scalar(Scalar::U8), error, u64::from(case + 1), n)
-            else {
+        for (tag, case) in [(1, 0), (2, 1), (3, 2), (4, 3), (6, 5)] {
+            let Some(on) = self.runtime_compare(Ty::Scalar(Scalar::U8), error, tag, n) else {
                 return;
             };
             let yes = self.new_block(&[]);

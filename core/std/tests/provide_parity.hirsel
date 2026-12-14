@@ -614,7 +614,10 @@ fn timed_read(take lag: LateRead) -> (bool, ReadHalf) waits {
     let LateRead(input: take input, c, cancel) = take lag
     let mut r = take input
     let mut data: Bytes = list.with_capacity(2)
-    let zero = result.unwrap(host.recv_bounded(mut r, mut data, 0, Never))
+    let no_room = match host.recv_bounded(mut r, mut data, 0, Never) {
+        Error(NoSpace) => true,
+        _ => false
+    }
     let until: Until = if cancel {
         Never
     } else {
@@ -625,7 +628,7 @@ fn timed_read(take lag: LateRead) -> (bool, ReadHalf) waits {
         Error(Aborted) => cancel && host.mono_ns(c) == 1,
         _ => false
     }
-    (zero == 0 && withdrawn && list.len(data) == 0, take r)
+    (no_room && withdrawn && list.len(data) == 0, take r)
 }
 
 // The read is taken before time advances to 1. Its deadline passes at 5,
@@ -706,6 +709,119 @@ fn sim_read_withdrawal(tasks: Tasks, cancel: bool, seed: u64) -> bool waits {
         && host.mono_ns(c) == 11
         && list.len(data) == 1
         && data[0] == b'x'
+}
+
+fn no_space[T](r: Result[T, NetError]) -> bool {
+    match r {
+        Error(NoSpace) => true,
+        _ => false
+    }
+}
+
+fn room_reader(n: Net) -> bool waits {
+    let (r, _) = net.split(result.unwrap(host.connect(n, net.localhost(80), Never)))
+    let mut half = take r
+    let mut buf: Bytes = list.with_capacity(2)
+    list.push(mut buf, b'!')
+    let zero = no_space(host.recv_bounded(mut half, mut buf, 0, Never))
+    list.push(mut buf, b'!')
+    let full = no_space(host.recv_bounded(mut half, mut buf, 2, Never))
+    list.truncate(mut buf, 1)
+    let unrelated = match host.recv_bounded(mut half, mut buf, 1, Never) {
+        Error(Other(22)) => list.len(buf) == 1,
+        _ => false
+    }
+    let got = match host.recv_bounded(mut half, mut buf, 1, Never) {
+        Ok(1) => true,
+        _ => false
+    }
+    let waiting = list.compare_bytes(buf, b"!x") == Equal
+    let full_before_end = no_space(host.recv_bounded(mut half, mut buf, 1, Never))
+    list.truncate(mut buf, 1)
+    let end = match host.recv_bounded(mut half, mut buf, 1, Never) {
+        Ok(0) => list.len(buf) == 1,
+        _ => false
+    }
+    list.push(mut buf, b'!')
+    let full_at_end = no_space(host.recv_bounded(mut half, mut buf, 1, Never))
+    list.truncate(mut buf, 1)
+    let zero_at_end = no_space(host.recv_bounded(mut half, mut buf, 0, Never))
+    let served = no_space(host.recv_bounded(mut half, mut buf, 1, Never))
+    zero
+        && full
+        && unrelated
+        && got
+        && waiting
+        && full_before_end
+        && end
+        && full_at_end
+        && zero_at_end
+        && served
+        && list.compare_bytes(buf, b"!") == Equal
+}
+
+// The next call that is not a Released notice, which is answered Done.
+fn room_next(mut s: Served[NetOp]) -> Option[Call[NetOp]] waits {
+    loop {
+        let Some(take call) = provide.next(mut s) else {
+            return None
+        }
+        match provide.net_op(call) {
+            Released(id: _, part: _) => {
+                let _ = net_answer(mut s, take call, Done)
+            },
+            _ => return Some(take call),
+        }
+    }
+}
+
+// Answers the reader's receives in order: Other(22), the byte "x", the end, then
+// NoSpace. Each must ask for exactly one byte of room.
+fn room_server(take port: Served[NetOp]) -> bool waits {
+    let mut s = take port
+    let Some(take dial) = room_next(mut s) else {
+        return false
+    }
+    if !net_answer(mut s, take dial, Socket(8, net.localhost(80))) {
+        return false
+    }
+    let mut step: u64 = 0
+    while step < 4 {
+        let Some(take call) = room_next(mut s) else {
+            return false
+        }
+        let mut c = take call
+        match provide.net_op(c) {
+            Recv(socket: 8, room: 1, max: 1) => {},
+            _ => return false,
+        }
+        let reply: NetReply = match step {
+            0 => Failed(Other(22)),
+            1 => Count(provide.fill(mut s, mut c, b"x")),
+            2 => Count(0),
+            _ => Failed(NoSpace),
+        }
+        if !net_answer(mut s, take c, reply) {
+            return false
+        }
+        step += 1
+    }
+    option.is_none(room_next(mut s))
+}
+
+// A receive with no room, from a full buffer or a zero max_receive, is refused
+// with NoSpace before the server sees it, at the end of the stream too, and
+// leaves the destination as it was. The server's own sequence of receives is
+// the oracle: it sees only the four with room, the waiting byte arrives on the
+// next one, an Other(22) from the server stays Other(22), and only the clean
+// end returns 0.
+// expect: run served_receive_without_room(tasks) = true
+fn served_receive_without_room(tasks: Tasks) -> bool waits {
+    let (n, port) = provide.net(bytes 4096)
+    let server = task.spawn(tasks, bytes 65536, take port, room_server)
+    let read = room_reader(n)
+    let _ = take n
+    read && result.unwrap(task.join(take server))
 }
 
 type WaitForStop: send {
@@ -1468,10 +1584,15 @@ fn exec_deadline_client(take input: ExecDeadline) -> bool waits {
     let mut proc = take process
     let mut output = option.unwrap(take read_half)
     let mut buf: Bytes = list.with_capacity(4)
-    list.push(mut buf, b'z')
+    list.fill(mut buf, 4, b'z')
+    let full = no_space(host.recv_bounded(mut output, mut buf, 1, At(time, 1)))
+    list.truncate(mut buf, 1)
+    let zero = no_space(host.recv_bounded(mut output, mut buf, 0, At(time, 1)))
     let read_result = host.recv_bounded(mut output, mut buf, 1, At(time, 1))
     let timed_wait = exec.wait(mut proc, At(time, 2))
-    list.len(buf) == 1
+    full
+        && zero
+        && list.len(buf) == 1
         && buf[0] == b'z'
         && match read_result {
             Error(TimedOut) => true,
@@ -1485,6 +1606,7 @@ fn exec_deadline_client(take input: ExecDeadline) -> bool waits {
 
 // The server takes and stages a live read. After advancing the virtual clock,
 // both the read and the later wait withdraw. Neither late reply can commit.
+// The two reads without room before it never reach the server.
 // expect: run exec_deadline_withdrawal(tasks) = true
 fn exec_deadline_withdrawal(tasks: Tasks) -> bool waits {
     let (e, s) = provide.exec(bytes 65)
