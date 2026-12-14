@@ -19,6 +19,7 @@ import check_env_vars
 import check_file_lengths
 import check_pool_budgets
 import check_repo_hygiene
+import check_runtime_kit
 import check_spec_narration
 import check_target
 import check_test_runners
@@ -82,6 +83,8 @@ def checks(changes):
         ('boundaries', full or rust, lambda: check_boundaries.check(ROOT)),
         ('engine-free workers', full or any(Path(path).name in ('Cargo.toml', 'Cargo.lock') for path in paths)
          or touches('tools/check_engine_free.py'), lambda: check_engine_free.check(ROOT)),
+        ('runtime kit closure', full or any(Path(path).name in ('Cargo.toml', 'Cargo.lock') for path in paths)
+         or touches('tools/check_runtime_kit.py', 'tools/runtime_kit_baseline.tsv'), lambda: check_runtime_kit.check(ROOT)),
         ('bug classes', full or rust, lambda: check_bug_classes.check(ROOT)),
         ('developer environment', full or rust, lambda: check_env_vars.check(ROOT)),
         ('unreachable rationale', full or rust, lambda: check_unreachable_rationale.check(ROOT)),
