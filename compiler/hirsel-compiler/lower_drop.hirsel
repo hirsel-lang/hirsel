@@ -1,0 +1,698 @@
+// Release of owned storage. A string, list or deque owns its blocks, and a record, tuple,
+// sum, `Option` or `Result` owns what its parts own. An expression is evaluated at a
+// level: a view leaves a fresh value to the enclosing scope, a pass hands it on, a move
+// also takes a whole owning local, and an own position copies a borrowed value so the
+// result is always owned. A local that owns its value lives in frame slots and moving it
+// out zeroes them, so releasing all-zero words does nothing. Each scope holds its owning
+// locals, matched subjects and fresh values, and leaving it releases them in reverse; a
+// failure leaves them to the end of the process. A string or a list of values that own
+// nothing goes back with one runtime call; any other type gets a body after the source
+// functions that releases its parts.
+
+type Held = Owner(u64) | Spill(slot: u32, ty: u32) | Temp(values: List[ir.ValueId], ty: u32)
+
+// A branch of a valued `if`, `match` or `bound`, waiting for its jump to the join.
+type Leg {
+    block: u32,
+    values: List[ir.ValueId],
+    owned: bool
+}
+
+const VIEW: u8 = 0
+
+const PASS: u8 = 1
+
+const MOVE: u8 = 2
+
+const OWN: u8 = 3
+
+const NO_MARK: u64 = 18446744073709551615
+
+const BORROWED: u8 = 0
+
+const OWNED: u8 = 1
+
+const PASSED: u8 = 2
+
+const RELEASE: u8 = 0
+
+const COPY: u8 = 1
+
+fn needs_drop(m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32) -> bool {
+    let at: u64 = int.widen(t)
+    if at >= list.len(l.need) {
+        return owns(m, c, t, 0)
+    }
+    if l.need[at] == 0 {
+        l.need[at] = if owns(m, c, t, 0) {
+            2
+        } else {
+            1
+        }
+    }
+    l.need[at] == 2
+}
+
+fn owns(m: source.syntax.Module, c: check.Checked, t: u32, depth: u64) -> bool {
+    if t == types.STRING {
+        return true
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE || depth > 64 {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.ListOf(_) | types.DequeOf(_) => true,
+        types.CallableOf(..) => false,
+        types.InlineOf(element: e, ..) => owns(m, c, e, depth + 1),
+        types.RecordOf(_) | types.TupleOf(..) => {
+            parts_own(m, c, types.payload(m, c.tys, c.field_ty, t, 0), depth)
+        }
+        _ => {
+            for k in 0u32 .. types.tags(m, c.tys, t) {
+                if parts_own(m, c, types.payload(m, c.tys, c.field_ty, t, k), depth) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+fn parts_own(m: source.syntax.Module, c: check.Checked, ps: List[u32], depth: u64) -> bool {
+    for i in 0u64 .. list.len(ps) {
+        if owns(m, c, ps[i], depth + 1) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether a type expression names a `View` anywhere.
+fn mentions_view(m: source.syntax.Module, t: source.syntax.TypeId) -> bool {
+    match m.types[int.widen(t.index)] {
+        source.syntax.Named(name: n, args: r) => {
+            check.spelled(m, n, "View") || any_view(m, r)
+        }
+        source.syntax.Qualified(args: r, ..) => any_view(m, r),
+        source.syntax.TupleType(items: r, ..) => any_view(m, r),
+        _ => false,
+    }
+}
+
+fn any_view(m: source.syntax.Module, r: source.syntax.Range) -> bool {
+    for i in check.low(r) .. check.high(r) {
+        if mentions_view(m, m.type_args[i]) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether function `f` owns its `take` parameters: a source function never called through
+// a callable value.
+fn owns_params(m: source.syntax.Module, c: check.Checked, f: u64) -> bool {
+    if f >= list.len(m.functions) {
+        return false
+    }
+    for k in 0u64 .. list.len(c.called) {
+        if int.widen(c.called[k].0) == f {
+            return false
+        }
+    }
+    true
+}
+
+// Whether function `f` gives back a view rather than an owned value.
+fn view_result(m: source.syntax.Module, c: check.Checked, f: u64) -> bool {
+    if !owns_params(m, c, f) {
+        return false
+    }
+    match m.functions[f].result {
+        Some(t) => mentions_view(m, t),
+        None => false,
+    }
+}
+
+// Whether the value of `e` is owned, borrowed, or left in `l.owned` by its evaluation.
+fn classify(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> u8 {
+    let at: u64 = int.widen(e.index)
+    let kind = c.kind[at]
+    if kind == check.CONSTANT {
+        return PASSED
+    }
+    if kind == check.VARIANT {
+        return OWNED
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..) | Format(..) | Tuple(..) | Elements(..) | Closure(..) | Loop(..) => OWNED,
+        Field(..) | Index(..) => BORROWED,
+        Call(..) => if kind == check.FUNCTION {
+            if view_result(m, c, int.widen(c.target[at])) {
+                BORROWED
+            } else {
+                OWNED
+            }
+        } else if kind == check.CALL_VALUE
+            || kind == check.ISOLATE
+            || kind == check.RECORD
+            || kind == check.EXIT_VALUE
+            || kind == check.LIST_NEW
+            || kind == check.CLONE
+            || kind == check.LIST_SET
+            || kind == check.LIST_POP
+            || kind == check.POP_FRONT
+            || kind == check.STDIN_READ {
+            OWNED
+        } else if kind == check.UNWRAP || kind == check.FROM_UTF8 || kind == check.REPLACE {
+            PASSED
+        } else {
+            BORROWED
+        },
+        _ => PASSED,
+    }
+}
+
+// The level for argument `i` of an operation of `kind`.
+fn arg_level(kind: u8, i: u64) -> u8 {
+    if kind == check.RECORD || kind == check.VARIANT || kind == check.EXIT_VALUE {
+        return OWN
+    }
+    if kind == check.UNWRAP || kind == check.FROM_UTF8 {
+        return MOVE
+    }
+    if kind == check.LIST_PUSH && i == 1 {
+        return OWN
+    }
+    if (kind == check.LIST_INSERT || kind == check.LIST_SET) && i == 2 {
+        return OWN
+    }
+    VIEW
+}
+
+// The value of `e` at `level`, with whether it is owned in `l.owned`.
+fn value_at(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    level: u8,
+) -> Result[Values, String] {
+    l.taking = level
+    l.tail = NO_MARK
+    expr(m, c, mut l, e)
+}
+
+// `value_at`, with an owning local held from scope position `tail` on taken whole.
+fn tail_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    level: u8,
+    tail: u64,
+) -> Result[Values, String] {
+    l.taking = level
+    l.tail = tail
+    expr(m, c, mut l, e)
+}
+
+fn owned_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+) -> Result[List[ir.ValueId], String] {
+    match value_at(m, c, mut l, e, OWN)? {
+        Some(v) => Ok(v),
+        None => Ok(list.new()),
+    }
+}
+
+// A copy of `v` of type `t` that owns its storage.
+fn copy_out(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    t: u32,
+    v: List[ir.ValueId],
+) -> Result[List[ir.ValueId], String] {
+    if l.cur == None {
+        return Ok(clone(v))
+    }
+    match clone_value(m, c, mut l, t, v) {
+        Some(x) => Ok(x),
+        None => {
+            let s = source.syntax.token(m, check.token_of(m, e)).span
+            Error("@\(s.start): a copy of a value outside the subset")
+        }
+    }
+}
+
+// `v` of type `t`, copied when it is borrowed and the scope has values above `mark` that
+// it could borrow from.
+fn keep_past(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    t: u32,
+    v: List[ir.ValueId],
+    mark: u64,
+) -> Result[List[ir.ValueId], String] {
+    if !needs_drop(m, c, mut l, t) {
+        l.owned = true
+        return Ok(clone(v))
+    }
+    if l.owned || list.len(l.scope) <= mark {
+        return Ok(clone(v))
+    }
+    l.owned = true
+    copy_out(m, c, mut l, e, t, v)
+}
+
+fn hold_temp(m: source.syntax.Module, c: check.Checked, mut l: Lower, v: List[ir.ValueId], t: u32) {
+    if l.cur == None || !needs_drop(m, c, mut l, t) {
+        return
+    }
+    list.push(mut l.scope, Temp(values: clone(v), ty: t))
+}
+
+fn hold_owner(mut l: Lower, local: u64) {
+    l.held[local] = list.len(l.scope)
+    list.push(mut l.scope, Owner(local))
+}
+
+// A fresh value of type `t` kept in new slots until its scope closes; the first slot.
+fn spill(mut l: Lower, v: List[ir.ValueId], t: u32) -> u32 {
+    let s = slots_for(mut l, list.len(v))
+    for j in 0u64 .. list.len(v) {
+        let a = slot_address(mut l, s - int.narrow(j))
+        emit(mut l, ir.Store(address: a, value: v[j]))
+    }
+    list.push(mut l.scope, Spill(slot: s, ty: t))
+    s
+}
+
+fn release(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: Held) {
+    match h {
+        Owner(local) => {
+            let v = local_value(m, c, mut l, local)
+            drop_value(m, c, mut l, c.local_ty[local], v)
+        }
+        Spill(slot: s, ty: t) => {
+            let mut v: List[ir.ValueId] = list.new()
+            for j in 0u64 .. words(m, c, t) {
+                let a = slot_address(mut l, s - int.narrow(j))
+                list.push(mut v, load(mut l, a))
+            }
+            drop_value(m, c, mut l, t, v)
+        }
+        Temp(values: v, ty: t) => drop_value(m, c, mut l, t, v),
+    }
+}
+
+// Release everything held above `mark`, innermost first, and leave it held.
+fn drop_above(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) {
+    let mut i = list.len(l.scope)
+    while i > mark {
+        i -= 1
+        if l.cur == None {
+            return
+        }
+        let h = clone(l.scope[i])
+        release(m, c, mut l, h)
+    }
+}
+
+// Release everything held above `mark`, innermost first, and close it.
+fn close_to(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) {
+    drop_above(m, c, mut l, mark)
+    while list.len(l.scope) > mark {
+        let Some(h) = list.pop(mut l.scope) else {
+            return
+        }
+        if let Owner(local) = h {
+            l.held[local] = NO_MARK
+        }
+    }
+}
+
+// Release a value `v` of type `t`.
+fn drop_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+) {
+    if l.cur == None || !needs_drop(m, c, mut l, t) {
+        return
+    }
+    if t == types.STRING {
+        let _ = runtime(mut l, "free_list", [v[0]], 0, false)
+        return
+    }
+    if let Some(el) = list_element(c, t) {
+        if !needs_drop(m, c, mut l, el) {
+            let _ = runtime(mut l, "free_list", [v[0]], 0, false)
+            return
+        }
+    }
+    let _ = helper_call(m, c, mut l, RELEASE, t, v)
+}
+
+// The words of the result of the body that does `kind` to `v` of type `t`, adding the
+// body to `helpers` when no earlier one does. A value of at most two words passes in
+// registers, a longer one by the address of its words; a copy of more than two words
+// returns through the address of its words, which comes first.
+fn helper_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    kind: u8,
+    t: u32,
+    v: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    let mut k = list.len(l.helpers)
+    for i in 0u64 .. list.len(l.helpers) {
+        let (hk, ht) = l.helpers[i]
+        if hk == kind && ht == t {
+            k = i
+        }
+    }
+    if k == list.len(l.helpers) {
+        list.push(mut l.helpers, (kind, t))
+    }
+    let n = list.len(v)
+    let mut args: List[ir.Arg] = list.new()
+    let back = kind == COPY && n > 2
+    let out = if back {
+        let first = slots_for(mut l, n)
+        list.push(mut args, ir.ByAddress(slot_address(mut l, first)))
+        first
+    } else {
+        0
+    }
+    if n <= 2 {
+        for j in 0u64 .. n {
+            list.push(mut args, ir.ByValue(v[j]))
+        }
+    } else {
+        let first = slots_for(mut l, n)
+        for j in 0u64 .. n {
+            let a = slot_address(mut l, first - int.narrow(j))
+            emit(mut l, ir.Store(address: a, value: v[j]))
+        }
+        list.push(mut args, ir.ByAddress(slot_address(mut l, first)))
+    }
+    let target = ir.Direct(int.narrow(l.first_helper + k))
+    if kind == RELEASE {
+        return call(mut l, target, take args, 0, false)
+    }
+    if !back {
+        return call(mut l, target, take args, n, true)
+    }
+    let _ = call(mut l, target, take args, 0, true)
+    let mut r: List[ir.ValueId] = list.new()
+    for j in 0u64 .. n {
+        let a = slot_address(mut l, out - int.narrow(j))
+        let w = load(mut l, a)
+        list.push(mut r, w)
+    }
+    r
+}
+
+// Release elements `from` up to `to` of the list at `ptr`, whose elements are `el`.
+fn drop_elements(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ptr: ir.ValueId,
+    from: ir.ValueId,
+    to: ir.ValueId,
+    el: u32,
+) {
+    if l.cur == None || !needs_drop(m, c, mut l, el) {
+        return
+    }
+    let s = l.slots
+    l.slots += 1
+    let start = slot_address(mut l, s)
+    emit(mut l, ir.Store(address: start, value: from))
+    let head = block(mut l, 0)
+    let body = block(mut l, 0)
+    let exit = block(mut l, 0)
+    jump(mut l, head, list.new())
+    l.cur = Some(head)
+    let ha = slot_address(mut l, s)
+    let i = load(mut l, ha)
+    let more = compare(mut l, ir.Lt, types.U64, i, to)
+    branch(mut l, more, body, exit)
+    l.cur = Some(body)
+    let data = read_word(mut l, ptr, 0)
+    let size = constant(mut l, element_size(m, c, el))
+    let skip = wrap(mut l, ir.Mul, i, size)
+    let addr = wrap(mut l, ir.Add, data, skip)
+    let x = element(m, c, mut l, el, addr)
+    drop_value(m, c, mut l, el, x)
+    let step = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, i, step)
+    let na = slot_address(mut l, s)
+    emit(mut l, ir.Store(address: na, value: next))
+    jump(mut l, head, list.new())
+    l.cur = Some(exit)
+}
+
+// Release the parts of a value `v` of type `t` that is not itself a string or a list.
+fn drop_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+) {
+    if let Some(el) = list_element(c, t) {
+        let zero = constant(mut l, 0)
+        let none = compare(mut l, ir.Eq, types.U64, v[0], zero)
+        let some = block(mut l, 0)
+        let done = block(mut l, 0)
+        branch(mut l, none, done, some)
+        l.cur = Some(some)
+        let n = read_word(mut l, v[0], 1)
+        drop_elements(m, c, mut l, v[0], zero, n, el)
+        let _ = runtime(mut l, "free_list", [v[0]], 0, false)
+        jump(mut l, done, list.new())
+        l.cur = Some(done)
+        return
+    }
+    if let Some((el, n)) = types.inline_parts(c.tys, t) {
+        let w = words(m, c, el)
+        for i in 0u64 .. n {
+            drop_value(m, c, mut l, el, slice(v, i * w, w))
+        }
+        return
+    }
+    if types.is_product(c.tys, t) {
+        drop_fields(m, c, mut l, types.payload(m, c.tys, c.field_ty, t, 0), v, 0)
+        return
+    }
+    let done = block(mut l, 0)
+    for k in 0u32 .. types.tags(m, c.tys, t) {
+        let ps = types.payload(m, c.tys, c.field_ty, t, k)
+        if !parts_own(m, c, ps, 0) {
+            continue
+        }
+        let key = constant(mut l, int.widen(k))
+        let is = compare(mut l, ir.Eq, types.U64, v[0], key)
+        let yes = block(mut l, 0)
+        let no = block(mut l, 0)
+        branch(mut l, is, yes, no)
+        l.cur = Some(yes)
+        drop_fields(m, c, mut l, ps, v, 1)
+        jump(mut l, done, list.new())
+        l.cur = Some(no)
+    }
+    jump(mut l, done, list.new())
+    l.cur = Some(done)
+}
+
+fn drop_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    fs: List[u32],
+    v: List[ir.ValueId],
+    from: u64,
+) {
+    let mut at = from
+    for f in 0u64 .. list.len(fs) {
+        let n = words(m, c, fs[f])
+        drop_value(m, c, mut l, fs[f], slice(v, at, n))
+        at += n
+    }
+}
+
+/// The body that releases or copies a value of the type of the `k`th entry of `helpers`,
+/// which the bodies of the functions and of earlier entries name.
+pub fn helper_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    k: u64,
+    mut helpers: List[(u8, u32)],
+) -> Result[ir.Body, String] {
+    let (kind, t) = helpers[k]
+    let n = words(m, c, t)
+    let result = if kind == COPY {
+        t
+    } else {
+        types.UNIT
+    }
+    let mut l = fresh(c, result, replace(mut helpers, list.new()))
+    let back = kind == COPY && n > 2
+    let first = if back {
+        1u64
+    } else {
+        0u64
+    }
+    let count = if n <= 2 {
+        n
+    } else {
+        1
+    }
+    let entry = block(mut l, first + count)
+    let ps = params_of(l, entry)
+    l.cur = Some(entry)
+    if back {
+        l.out = ps[0].id
+    }
+    let mut v: List[ir.ValueId] = list.new()
+    if n <= 2 {
+        for j in 0u64 .. n {
+            list.push(mut v, ps[first + j])
+        }
+    } else {
+        for j in 0u64 .. n {
+            let w = read_word(mut l, ps[first], int.narrow(j))
+            list.push(mut v, w)
+        }
+    }
+    if kind == RELEASE {
+        drop_parts(m, c, mut l, t, v)
+        ret(m, c, mut l, list.new())
+    } else {
+        let Some(r) = copy_parts(m, c, mut l, t, v) else {
+            return Error("a copy of a value outside the subset")
+        }
+        ret(m, c, mut l, r)
+    }
+    assemble(take l, mut helpers)
+}
+
+// The values of the arms in `legs`, copied where some are owned and others borrowed, as
+// the arguments of their jumps to `join`.
+fn join_legs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    legs: List[Leg],
+    join: u32,
+    t: u32,
+) -> Result[(), String] {
+    let mut any = false
+    for i in 0u64 .. list.len(legs) {
+        if legs[i].owned {
+            any = true
+        }
+    }
+    let drop = t != types.NEVER && needs_drop(m, c, mut l, t)
+    for i in 0u64 .. list.len(legs) {
+        l.cur = Some(legs[i].block)
+        let v = if drop && any && !legs[i].owned {
+            copy_out(m, c, mut l, e, t, legs[i].values)?
+        } else {
+            clone(legs[i].values)
+        }
+        jump(mut l, join, v)
+    }
+    l.owned = any || !drop
+    Ok(())
+}
+
+// Arm `x` of a valued branch at `level`, its scope from `mark` closed; `None` when it
+// leaves.
+fn arm(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    level: u8,
+    tail: u64,
+    t: u32,
+    mark: u64,
+) -> Result[Option[Leg], String] {
+    let r = tail_value(m, c, mut l, x, level, least(tail, mark))?
+    let Some(v) = r else {
+        close_to(m, c, mut l, mark)
+        return Ok(None)
+    }
+    let kept = keep_past(m, c, mut l, x, t, v, mark)?
+    let owned = l.owned
+    close_to(m, c, mut l, mark)
+    let Some(b) = l.cur else {
+        return Ok(None)
+    }
+    Ok(Some(Leg(block: b, values: kept, owned: owned)))
+}
+
+fn passing(level: u8) -> u8 {
+    if level > PASS {
+        level
+    } else {
+        PASS
+    }
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+// Store zeros over `n` words from word `offset` of a moved part: of the spill at `spilled`,
+// or of the home of `local`.
+fn zero_part(mut l: Lower, spilled: u32, local: u64, offset: u64, n: u64) {
+    for j in 0u64 .. n {
+        let zero = constant(mut l, 0)
+        let a = if spilled != check.NONE {
+            slot_address(mut l, spilled - int.narrow(offset + j))
+        } else {
+            home(mut l, local, offset + j)
+        }
+        emit(mut l, ir.Store(address: a, value: zero))
+    }
+}
+
+// The words at place `p` of `n` words, taken out and replaced by zeros.
+fn take_place(mut l: Lower, p: Place, n: u64) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = list.new()
+    for j in 0u64 .. n {
+        let a = spot(mut l, p, j)
+        list.push(mut out, load(mut l, a))
+    }
+    for j in 0u64 .. n {
+        let zero = constant(mut l, 0)
+        let a = spot(mut l, p, j)
+        emit(mut l, ir.Store(address: a, value: zero))
+    }
+    out
+}
+
+// Whether a place rooted at `local` is storage this function may move out of: an owning
+// local or a `mut` parameter.
+fn movable(l: Lower, local: u64) -> bool {
+    l.held[local] != NO_MARK || l.ptr[local] != check.NONE
+}

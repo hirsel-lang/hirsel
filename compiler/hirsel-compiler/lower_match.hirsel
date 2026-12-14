@@ -1,0 +1,334 @@
+// Lowering of `match`: a switch on the subject's tag or value selects the arms whose
+// patterns name keys, the rest are tested in order, and each arm binds the parts it names.
+
+// A fresh subject that owns storage is held in slots for the enclosing scope, and its
+// bindings take their parts out of it; a subject that is an owning local gives up only
+// the parts its `take` bindings name.
+fn match_expr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    x: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    ty: u32,
+    level: u8,
+    tail: u64,
+) -> Result[Values, String] {
+    let Some(v) = value_at(m, c, mut l, x, PASS)? else {
+        return Ok(None)
+    }
+    let Some(start) = l.cur else {
+        return Ok(None)
+    }
+    let st = type_at(c, x)
+    let mut own = 0u8
+    let mut spilled = check.NONE
+    let mut subject = 0u64
+    if needs_drop(m, c, mut l, st) {
+        if l.owned {
+            spilled = spill(mut l, v, st)
+            own = 1
+        } else {
+            match source.syntax.expr(m, x) {
+                Name(..) => if c.kind[int.widen(x.index)] == check.LOCAL {
+                    let local: u64 = int.widen(c.target[int.widen(x.index)])
+                    if l.held[local] != NO_MARK {
+                        subject = local
+                        own = 2
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    let n: u64 = int.widen(arms.len)
+    let width = if ty == types.NEVER {
+        0u64
+    } else {
+        words(m, c, ty)
+    }
+    let join = block(mut l, width)
+    let mut entries: List[u32] = list.new()
+    for _ in 0u64 .. n {
+        let b = block(mut l, 0)
+        list.push(mut entries, b)
+    }
+    let mut retry: List[u32] = list.new()
+    for _ in 0u64 .. n + 1 {
+        let b = block(mut l, 0)
+        list.push(mut retry, b)
+    }
+    let _ = start
+    jump(mut l, retry[0], list.new())
+    for i in 0u64 .. n + 1 {
+        l.cur = Some(retry[i])
+        dispatch(m, c, mut l, arms, i, entries, st, v)
+    }
+    let mut legs: List[Leg] = list.new()
+    for i in 0u64 .. n {
+        let a = m.arms[int.widen(arms.start) + i]
+        l.cur = Some(entries[i])
+        let mark = list.len(l.scope)
+        let p = a.pattern
+        let keyed = key_of(c, p, st)
+        l.taken = list.new()
+        test(m, c, mut l, p, v, retry[i + 1], keyed, own, 0)?
+        let taken = replace(mut l.taken, list.new())
+        match a.guard {
+            Some(g) => {
+                let ok = one(sub(m, c, mut l, g)?)
+                close_to(m, c, mut l, mark)
+                if l.cur != None {
+                    let body = block(mut l, 0)
+                    branch(mut l, ok, body, retry[i + 1])
+                    l.cur = Some(body)
+                }
+            }
+            None => {}
+        }
+        if l.cur != None {
+            for q in 0u64 .. list.len(taken) {
+                let (local, offset, n_words) = taken[q]
+                zero_part(mut l, spilled, subject, offset, n_words)
+                hold_owner(mut l, local)
+            }
+        }
+        if let Some(g) = arm(m, c, mut l, a.body, level, tail, ty, mark)? {
+            list.push(mut legs, take g)
+        }
+    }
+    join_legs(m, c, mut l, e, legs, join, ty)?
+    if ty == types.NEVER {
+        l.cur = None
+        return Ok(None)
+    }
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
+}
+
+fn key_of(c: check.Checked, p: source.syntax.PatId, st: u32) -> bool {
+    let k = c.pat_kind[int.widen(p.index)]
+    k == patterns.P_TAG
+        || k == patterns.P_VALUE
+            && (st == types.BOOL || types.is_integer(st) && !types.is_signed(st))
+}
+
+fn keys(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.PatId,
+    st: u32,
+) -> Option[List[u64]] {
+    let at: u64 = int.widen(p.index)
+    let k = c.pat_kind[at]
+    if k == patterns.P_ALT {
+        let source.syntax.Alt(items: is) = source.syntax.pattern_of(m, p) else {
+            return None
+        }
+        let mut out: List[u64] = list.new()
+        for i in int.widen(is.start) .. ir.end(ir.Range(start: is.start, len: is.len)) {
+            let more = keys(m, c, m.pat_fields[i].pattern, st)?
+            list.append(mut out, more)
+        }
+        return Some(out)
+    }
+    if !key_of(c, p, st) {
+        return None
+    }
+    if k == patterns.P_TAG {
+        Some([int.widen(c.pat_target[at])])
+    } else {
+        Some([c.pat_bits[at]])
+    }
+}
+
+fn dispatch(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    arms: source.syntax.Range,
+    from: u64,
+    entries: List[u32],
+    st: u32,
+    v: List[ir.ValueId],
+) {
+    let n: u64 = int.widen(arms.len)
+    let mut seen: List[u64] = list.new()
+    let mut targets: List[u32] = list.new()
+    let mut otherwise = check.NONE
+    for i in from .. n {
+        match keys(m, c, m.arms[int.widen(arms.start) + i].pattern, st) {
+            Some(ks) => for k in 0u64 .. list.len(ks) {
+                let mut known = false
+                for q in 0u64 .. list.len(seen) {
+                    if seen[q] == ks[k] {
+                        known = true
+                    }
+                }
+                if !known {
+                    list.push(mut seen, ks[k])
+                    list.push(mut targets, entries[i])
+                }
+            },
+            None => {
+                otherwise = entries[i]
+                break
+            }
+        }
+    }
+    if otherwise == check.NONE {
+        otherwise = block(mut l, 0)
+    }
+    if list.len(seen) == 0 {
+        jump(mut l, otherwise, list.new())
+        return
+    }
+    let start: u32 = int.narrow(list.len(l.arms))
+    for q in 0u64 .. list.len(seen) {
+        let e = edge(mut l, targets[q], list.new())
+        list.push(mut l.arms, ir.Arm(key: seen[q], edge: e))
+    }
+    let o = edge(mut l, otherwise, list.new())
+    close(
+        mut l,
+        ir.Switch(
+            value: v[0],
+            arms: ir.Range(start: start, len: int.narrow(list.len(seen))),
+            otherwise: o,
+        ),
+    )
+}
+
+fn test(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: source.syntax.PatId,
+    v: List[ir.ValueId],
+    fail: u32,
+    decided: bool,
+    own: u8,
+    offset: u64,
+) -> Result[(), String] {
+    if l.cur == None {
+        return Ok(())
+    }
+    let at: u64 = int.widen(p.index)
+    let ty = c.pat_ty[at]
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Wild(..) => {}
+        source.syntax.Bind(name: name, mutable: mutable) => {
+            if c.pat_kind[at] == patterns.P_TAG {
+                if !decided {
+                    expect_key(mut l, ty, v[0], int.widen(c.pat_target[at]), fail)
+                }
+            } else {
+                let local: u64 = int.widen(c.pat_target[at])
+                let taking = own == 1 || own == 2 && name > 0 && check.spelled(m, name - 1, "take")
+                if taking && !l.captured[local] && needs_drop(m, c, mut l, c.local_ty[local]) {
+                    if l.slot[local] != check.NONE {
+                        for j in 0u64 .. list.len(v) {
+                            let a = home(mut l, local, j)
+                            emit(mut l, ir.Store(address: a, value: v[j]))
+                        }
+                    } else {
+                        settle(mut l, local, v)
+                    }
+                    list.push(mut l.taken, (local, offset, list.len(v)))
+                } else if l.slot[local] != check.NONE {
+                    for j in 0u64 .. list.len(v) {
+                        let a = home(mut l, local, j)
+                        emit(mut l, ir.Store(address: a, value: v[j]))
+                    }
+                } else if mutable {
+                    settle(mut l, local, v)
+                } else {
+                    l.words[local] = clone(v)
+                }
+            }
+        }
+        source.syntax.Scalar(..) => if !decided {
+            expect_key(mut l, ty, v[0], c.pat_bits[at], fail)
+        },
+        source.syntax.Ctor(fields: fs, ..) => {
+            let record = c.pat_kind[at] == patterns.P_RECORD
+            let tag = if record {
+                0u32
+            } else {
+                c.pat_target[at]
+            }
+            if !record && !decided {
+                expect_key(mut l, ty, v[0], int.widen(tag), fail)
+            }
+            let ps = types.payload(m, c.tys, c.field_ty, ty, tag)
+            let first: u64 = if record {
+                0
+            } else {
+                1
+            }
+            for f in int.widen(fs.start) .. ir.end(ir.Range(start: fs.start, len: fs.len)) {
+                let index: u64 = int.widen(c.pat_field[f])
+                let mut at = first
+                for i in 0u64 .. index {
+                    at += words(m, c, ps[i])
+                }
+                let part = slice(v, at, words(m, c, ps[index]))
+                let q = m.pat_fields[f].pattern
+                test(m, c, mut l, q, part, fail, false, own, offset + at)?
+            }
+        }
+        source.syntax.Alt(items: is) => {
+            let mut held: List[u32] = list.new()
+            patterns.bound(m, c, p, mut held)
+            for i in 0u64 .. list.len(held) {
+                let local: u64 = int.widen(held[i])
+                if l.slot[local] == check.NONE {
+                    let s = slots_for(mut l, words(m, c, c.local_ty[local]))
+                    l.slot[local] = s
+                }
+            }
+            let matched = block(mut l, 0)
+            for i in int.widen(is.start) .. ir.end(ir.Range(start: is.start, len: is.len)) {
+                let next = block(mut l, 0)
+                test(m, c, mut l, m.pat_fields[i].pattern, v, next, false, 0, 0)?
+                jump(mut l, matched, list.new())
+                l.cur = Some(next)
+            }
+            jump(mut l, fail, list.new())
+            l.cur = Some(matched)
+        }
+        source.syntax.TuplePattern(items: fs, ..) => {
+            let ps = types.items(c.tys, ty)
+            for f in int.widen(fs.start) .. ir.end(ir.Range(start: fs.start, len: fs.len)) {
+                let index: u64 = int.widen(c.pat_field[f])
+                let mut at = 0u64
+                for i in 0u64 .. index {
+                    at += words(m, c, ps[i])
+                }
+                let part = slice(v, at, words(m, c, ps[index]))
+                let q = m.pat_fields[f].pattern
+                test(m, c, mut l, q, part, fail, false, own, offset + at)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expect_key(mut l: Lower, t: u32, x: ir.ValueId, key: u64, fail: u32) {
+    let k = constant(mut l, key)
+    let same = compare(
+        mut l,
+        ir.Eq,
+        if types.is_integer(t) || t == types.BOOL {
+            t
+        } else {
+            types.U64
+        },
+        x,
+        k,
+    )
+    let ok = block(mut l, 0)
+    branch(mut l, same, ok, fail)
+    l.cur = Some(ok)
+}
