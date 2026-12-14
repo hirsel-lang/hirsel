@@ -136,11 +136,12 @@ Each session takes the head's value directly rather than configuring its own. A 
 
 **Sizing `build.root_limit`.** `platform.serve` uses `runner.operate` to start and drain the place.
 `runner.operate_bytes(config)` is what `operate` spends: the
-head (`n_place`, `n_publisher` and its own reserve), every session's
+head (`n_place`, `n_publisher` and its own reserve, including one largest registered granted
+operation's all-in watcher and bookkeeping cost when an attempt mint is configured), every session's
 reserve up to `max_sessions`, and operate's own 256 KiB. The current task's root
 limit (`hirsel build --set build.root_limit=BYTES`) must exceed it plus what `main` keeps; a smaller one is
-refused `Full(capacity)` with the requested and available bytes. The store takes the
-rest. `operate` derives the Store options and reservation using the sizing rules
+refused `Full(capacity)` with the requested and available bytes. With an uncapped default remainder the store takes the
+rest; with an explicit `backing.share` (or capped non-memory Store limits), surplus host budget expands the head's granted-operation space inside the same plan without borrowing from the store or adding a concurrency-count knob. `runner.place_operation_plan(config, root_limit)` checks every registered granted entry individually against the usable operation space and reports which registered operations can overlap (`runner.operation_plan_text`). `operate` derives the Store options and reservation using the sizing rules
 of `store.sized_with` ([store.md](store.md#sizing-a-store)). Use `store.derived_sizes()` for
 default sizing. `PlaceConfig.sizes` can override individual figures.
 

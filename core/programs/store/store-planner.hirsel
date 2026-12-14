@@ -437,6 +437,93 @@ fn tiered_sizes(kind: Kind, resident_limit: u64, o: Settings) -> TieredSizes {
     sizes
 }
 
+type ReserveFail = ShareShort(WriterParts) | SettingShort(String, u64, u64)
+
+fn setting_shortage(take name: String, need: u64, have: u64) -> Shortage {
+    let mut parts: List[(String, u64)] = list.with_capacity(1)
+    list.push(mut parts, (take name, need))
+    Shortage(need, have, parts: take parts)
+}
+
+fn is_setting_shortage(short: Shortage) -> bool {
+    if list.len(short.parts) != 1 {
+        return false
+    }
+    let key = view short.parts[0].0
+    key == "store.journal_limit"
+        || key == "store.writer_pin_bytes"
+        || key == "store.cache_bytes"
+        || key == "store.resident_limit"
+}
+
+fn setting_shortage_error(short: Shortage) -> Option[Error] {
+    if list.len(short.parts) != 1 {
+        return None
+    }
+    let key = view short.parts[0].0
+    let cap = Capacity(requested: short.need, available: short.have)
+    if key == "store.journal_limit" {
+        return Some(Full(Journal(cap)))
+    }
+    if key == "store.cache_bytes" {
+        return Some(Full(Cache(cap)))
+    }
+    if key == "store.resident_limit" {
+        return Some(Full(Resident(cap)))
+    }
+    if key == "store.writer_pin_bytes" {
+        return Some(Full(Allocation(cap)))
+    }
+    None
+}
+
+fn tiered_setting_shortage(o: Settings) -> Option[(String, u64, u64)] {
+    if !supplied_tiered(o) {
+        return None
+    }
+    let writer = history.size_or(o.writer_pin_bytes, MIN_WRITER_PINS)
+    if writer < MIN_WRITER_PINS {
+        return Some((string.from("store.writer_pin_bytes"), MIN_WRITER_PINS, writer))
+    }
+    let readers = history.size_or(o.readers, READER_PIN_MIN)
+    let shared_floor = history.size_or(o.shared_cache_bytes, 0u64)
+    let partitions = int.checked_add(writer, readers)?
+    let min_cache = int.checked_add(partitions, shared_floor)?
+    if let Some(cache) = o.cache_bytes {
+        if cache < min_cache {
+            return Some((string.from("store.cache_bytes"), min_cache, cache))
+        }
+    }
+    let cache = history.size_or(o.cache_bytes, min_cache)
+    let dirty = history.size_or(o.dirty_bytes, MIN_WRITER_PINS)
+    let pager_link = history.size_or(o.pager_task_bytes, (MIN_WRITER_PINS + 3) / 4)
+    let fixed = tiered_fixed(dirty, pager_link)?
+    let min_resident = int.checked_add(cache, fixed)?
+    if let Some(resident) = o.resident_limit {
+        if resident < min_resident {
+            return Some((string.from("store.resident_limit"), min_resident, resident))
+        }
+    }
+    None
+}
+
+fn journal_setting_shortage(
+    checkpoint_budget: u64,
+    frame: u64,
+    o: Settings,
+) -> Option[(String, u64, u64)] {
+    let Some(limit) = o.journal_limit else {
+        return None
+    }
+    let Some(minimum_journal) = int.checked_add(checkpoint_budget, frame) else {
+        return None
+    }
+    if limit < minimum_journal {
+        return Some((string.from("store.journal_limit"), minimum_journal, limit))
+    }
+    None
+}
+
 fn bind_settings(kind: Kind, share: u64, o: Settings) -> Result[OpenPlan, Shortage] {
     let (take options, _) = writer_reservation(kind, share, o)?
     Ok(take options)
@@ -445,7 +532,10 @@ fn bind_settings(kind: Kind, share: u64, o: Settings) -> Result[OpenPlan, Shorta
 fn bind_directory_settings(share: u64, o: Settings) -> Result[OpenPlan, Shortage] {
     match directory_disk_reservation(share, o) {
         Ok((take options, _)) => Ok(take options),
-        Error(parts) => Error(writer_shortage(share, parts)),
+        Error(ShareShort(parts)) => Error(writer_shortage(share, parts)),
+        Error(
+            SettingShort(take name, need, have),
+        ) => Error(setting_shortage(take name, need, have)),
     }
 }
 
@@ -460,7 +550,8 @@ pub fn directory_writer_need(o: Settings) -> u64 {
     loop forever {
         match directory_disk_reservation(share, o) {
             Ok(_) => return share,
-            Error(parts) => {
+            Error(SettingShort(_, _, _)) => return unbounded,
+            Error(ShareShort(parts)) => {
                 // As the share rises, the derived pack and resident sizes can
                 // only grow. The priced total is a lower bound on any fit.
                 let Some(need) = writer_total(parts) else {
@@ -490,7 +581,7 @@ pub fn place_need(kind: Kind, o: Settings) -> Result[u64, Shortage] {
         match planned(kind, share, o) {
             Ok(_) => return Ok(share),
             Error(take short) => {
-                if short.need <= share {
+                if is_setting_shortage(short) || short.need <= share {
                     return Error(take short)
                 }
                 share = short.need
@@ -530,7 +621,10 @@ pub fn directory_place_need(d: Dir, clock: Clock, o: Settings) -> Result[u64, Er
     settings.limits = Some(limits_from_rep(limits))
     Ok(
         place_need(Directory, settings)
-            ?=> |short| Full(Allocation(Capacity(requested: short.need, available: short.have))),
+            ?=> |short| match setting_shortage_error(short) {
+                Some(take problem) => take problem,
+                None => Full(Allocation(Capacity(requested: short.need, available: short.have))),
+            },
     )
 }
 
@@ -585,8 +679,13 @@ pub fn planned(kind: Kind, share: u64, o: Settings) -> Result[PlacePlan, Shortag
         let starter = follower_starter_bytes()
         let extra = service + starter
         let writer_share = int.saturating_sub(share, extra)
-        let (take options, take writer) = writer_reservation(kind, writer_share, o)
-            ?=> |short| {
+        let (
+            take options,
+            take writer,
+        ) = writer_reservation(kind, writer_share, o)
+            ?=> |short| if is_setting_shortage(short) {
+                take short
+            } else {
                 let Shortage(parts: take writer_terms, ..) = take short
                 let mut parts = take writer_terms
                 add_size(mut parts, "follower_service", service)
@@ -854,7 +953,10 @@ fn writer_reservation(
     let fit = disk_reservation(kind, share, o)
     match take fit {
         Ok(take fitted) => Ok(take fitted),
-        Error(parts) => Error(writer_shortage(share, parts)),
+        Error(ShareShort(parts)) => Error(writer_shortage(share, parts)),
+        Error(
+            SettingShort(take name, need, have),
+        ) => Error(setting_shortage(take name, need, have)),
     }
 }
 
@@ -1048,22 +1150,33 @@ fn bucket_cut_parts(pack: u64, l: StoreLimits) -> WriterParts {
 fn directory_disk_reservation(
     share: u64,
     o: Settings,
-) -> Result[(OpenPlan, WriterPlan), WriterParts] {
+) -> Result[(OpenPlan, WriterPlan), ReserveFail] {
     let unbounded = 18446744073709551615u64
+    let l = limits_from_rep(types.named_limits(optional_limits_to_rep(o.limits)))
+    let frame = l.frame
+    if let Some(
+        (take name, need, have),
+    ) = journal_setting_shortage(history.size_or(o.checkpoint_bytes, 0u64), frame, o) {
+        return Error(SettingShort(take name, need, have))
+    }
+    if let Some((take name, need, have)) = tiered_setting_shortage(o) {
+        return Error(SettingShort(take name, need, have))
+    }
     let batch = history.size_or(frame_batch_setting(o), DEFAULT_FRAME_BATCH)
     let batch_charge = history.size_or(charge.seq(bytes[u8], batch), unbounded)
     if batch_charge > share {
         let mut short = writer_parts()
         writer_add(mut short, "store.transfer.frame_batch", batch_charge)
-        return Error(take short)
+        return Error(ShareShort(take short))
     }
     let pack = history.size_or(o.pack_bytes, default_pack_bytes(share))
     let checkpoint_budget = history.size_or(
         o.checkpoint_bytes,
         default_checkpoint_bytes(share, pack),
     )
-    let l = limits_from_rep(types.named_limits(optional_limits_to_rep(o.limits)))
-    let frame = l.frame
+    if let Some((take name, need, have)) = journal_setting_shortage(checkpoint_budget, frame, o) {
+        return Error(SettingShort(take name, need, have))
+    }
     let floor = int.checked_add(checkpoint_budget, frame)
     let minimum_journal = history.size_or(floor, unbounded)
     let journal_budget = history.size_or(o.journal_limit, minimum_journal)
@@ -1116,25 +1229,36 @@ fn disk_reservation(
     kind: Kind,
     share: u64,
     o: Settings,
-) -> Result[(OpenPlan, WriterPlan), WriterParts] {
+) -> Result[(OpenPlan, WriterPlan), ReserveFail] {
     if let Directory = kind {
         return directory_disk_reservation(share, o)
     }
     let unbounded = 18446744073709551615u64
+    let l = limits_from_rep(types.named_limits(optional_limits_to_rep(o.limits)))
+    let frame = l.frame
+    if let Some(
+        (take name, need, have),
+    ) = journal_setting_shortage(history.size_or(o.checkpoint_bytes, 0u64), frame, o) {
+        return Error(SettingShort(take name, need, have))
+    }
+    if let Some((take name, need, have)) = tiered_setting_shortage(o) {
+        return Error(SettingShort(take name, need, have))
+    }
     let batch = history.size_or(frame_batch_setting(o), DEFAULT_FRAME_BATCH)
     let batch_charge = history.size_or(charge.seq(bytes[u8], batch), unbounded)
     if batch_charge > share {
         let mut short = writer_parts()
         writer_add(mut short, "store.transfer.frame_batch", batch_charge)
-        return Error(take short)
+        return Error(ShareShort(take short))
     }
     let pack = history.size_or(o.pack_bytes, default_pack_bytes(share))
     let checkpoint_budget = history.size_or(
         o.checkpoint_bytes,
         default_checkpoint_bytes(share, pack),
     )
-    let l = limits_from_rep(types.named_limits(optional_limits_to_rep(o.limits)))
-    let frame = l.frame
+    if let Some((take name, need, have)) = journal_setting_shortage(checkpoint_budget, frame, o) {
+        return Error(SettingShort(take name, need, have))
+    }
     let floor = int.checked_add(checkpoint_budget, frame)
     let minimum_journal = history.size_or(floor, unbounded)
     let journal_budget = history.size_or(o.journal_limit, minimum_journal)
@@ -1269,7 +1393,7 @@ fn finish_disk_reservation(
     page: u64,
     take parts_in: WriterParts,
     take cut_parts_in: WriterParts,
-) -> Result[(OpenPlan, WriterPlan), WriterParts] {
+) -> Result[(OpenPlan, WriterPlan), ReserveFail] {
     let unbounded = 18446744073709551615u64
     let frame = l.frame
     let mut valid = valid_in
@@ -1372,10 +1496,10 @@ fn finish_disk_reservation(
         }
     }
     let Some(total) = writer_total(parts) else {
-        return Error(take parts)
+        return Error(ShareShort(take parts))
     }
     if !valid || resident < history.MIB || total > share {
-        return Error(take parts)
+        return Error(ShareShort(take parts))
     }
     let mut sized = make_sized_options(
         kind,

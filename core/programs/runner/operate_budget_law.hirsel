@@ -175,7 +175,13 @@ fn reserve_local_store[G: send, H: shareable + inert + send, S: send, A: send](
     opening: bool,
     report: scoped fn(store.Shortage, Capacity) -> () waits,
 ) -> Result[
-    (store.Opening, u64, u64, Option[store.FollowerPlan], (u64, RoomPlan, bool, PlaceAdmission)),
+    (
+        store.Opening,
+        u64,
+        u64,
+        Option[store.FollowerPlan],
+        (u64, RoomPlan, bool, PlaceAdmission, u64),
+    ),
     StartError,
 ] waits {
     reserve_store_for_place(
@@ -204,7 +210,13 @@ fn reserve_local_store[G: send, H: shareable + inert + send, S: send, A: send](
 fn place_store[G: send, H: shareable + inert + send, S: send, A: send](
     p: PlaceConfig[G, H, S, A],
 ) -> Result[
-    (store.Opening, u64, u64, Option[store.FollowerPlan], (u64, RoomPlan, bool, PlaceAdmission)),
+    (
+        store.Opening,
+        u64,
+        u64,
+        Option[store.FollowerPlan],
+        (u64, RoomPlan, bool, PlaceAdmission, u64),
+    ),
     StartError,
 ] waits {
     let n_place = launch_n_place(p.n_place)
@@ -636,7 +648,7 @@ fn operate_derived_budgets(
             + budget_task(8192u64)
             + option.unwrap(charge.channel(bytes[LinkOut], LINK_OUT_SLOTS))
             + option.unwrap(charge.channel(bytes[LinkGrant], LINK_GRANT_SLOTS))
-        let fixed = budget_task(8192u64)
+        let fixed = budget_task(link_accept_bytes(owners, low.session.socket.max_frame))
             + option.unwrap(charge.channel(bytes[()], 1u64))
             + option.unwrap(charge.map(bytes[u64], bytes[LinkTasks], order.max(owners, 4u64)))
         assert(linked == plain + fixed + owners * pair)
@@ -1488,4 +1500,130 @@ fn offline_phase_entries(c: Clock, r: Random, tasks: Tasks) -> Result[(), String
         }
     }
     Ok(())
+}
+
+fn transient_overlap_place_run(
+    take job: (PlaceConfig[(), (), (), ()], PlaceConfig[(), (), (), ()], u64),
+) -> Result[(), String] waits {
+    let (take first, take second, hold_bytes) = take job
+    let mut transient: Bytes = list.with_capacity(hold_bytes)
+    list.fill(mut transient, hold_bytes, 1u8)
+    let overlap_err = insufficient_operate(take first)
+    let Full(short) = view overlap_err else {
+        return Error("transient overlap returned non-Full: \(start_text(overlap_err))")
+    }
+    if short.grant != HostingTask
+        || short.requested <= short.available
+        || option.is_none(string.find(start_text(overlap_err), 0u64, "hosting task grant")) {
+        return Error("transient overlap misattributed grant: \(start_text(overlap_err))")
+    }
+    drop(take transient)
+    open_sized_place(take second, 0u64)
+}
+
+@test
+fn explicit_store_share_shortfall_and_transient_host_overlap(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut leaf = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut leaf))
+    let make_disk_cfg = scoped fn() -> PlaceConfig[(), (), (), ()] {
+        let mut cfg = budget_config(disk_backing(dir), c, r, tasks, n, trace_sink)
+        cfg.sizes.group_bytes = Some(65536u64)
+        cfg.sizes.pack_bytes = Some(65536u64)
+        cfg.sizes.checkpoint_bytes = Some(65536u64)
+        cfg.sizes.resident_limit = Some(1048576u64)
+        cfg.sizes.limits = Some(store.small_place_limits())
+        take cfg
+    }
+    let exact_store = result.unwrap(store.place_need(Directory, make_disk_cfg().sizes))
+    let mut exact_cfg = make_disk_cfg()
+    exact_cfg.backing.share = Some(exact_store)
+    let exact_root = operate_task_bytes(exact_cfg) ?=> |e| start_text(e)
+    let exact_child = task.spawn(tasks, bytes exact_root, take exact_cfg, serve_default_disk)
+    let exact_res = result.unwrap(task.join(take exact_child))
+    if let Error(why) = exact_res {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("exact explicit StoreShare failed: \(why)")
+    }
+    let mut short_share = make_disk_cfg()
+    short_share.backing.share = Some(exact_store - 1u64)
+    let quote_err = match operate_task_bytes(short_share) {
+        Error(take problem) => take problem,
+        Ok(_) => {
+            result.unwrap(host.remove_tree(d, leaf))
+            return Error("operate_task_bytes accepted StoreShare one byte short")
+        },
+    }
+    let Full(
+        StartCapacity(grant: StoreShare, requested, available, minimum),
+    ) = view quote_err else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("operate_task_bytes wrong grant: \(start_text(quote_err))")
+    }
+    if requested != exact_store || available != exact_store - 1u64 || minimum != exact_store {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("operate_task_bytes wrong amounts: \(start_text(quote_err))")
+    }
+    let runtime_err = insufficient_operate(take short_share)
+    let Full(
+        StartCapacity(
+            grant: StoreShare,
+            requested: run_req,
+            available: run_avail,
+            minimum: run_min,
+        ),
+    ) = view runtime_err else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("operate misattributed explicit StoreShare: \(start_text(runtime_err))")
+    }
+    let share_text = start_text(runtime_err)
+    if run_req != exact_store
+        || run_avail != exact_store - 1u64
+        || run_min != exact_store
+        || option.is_none(string.find(share_text, 0u64, "Place Store grant"))
+        || option.is_none(string.find(share_text, 0u64, "\(exact_store) bytes requested")) {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("explicit StoreShare diagnostic mismatch: \(share_text)")
+    }
+    let journal_floor = 65536u64 + store.small_place_limits().frame
+    let mut short_journal = make_disk_cfg()
+    short_journal.sizes.journal_limit = Some(journal_floor - 1u64)
+    let j_quote = match operate_task_bytes(short_journal) {
+        Error(take problem) => take problem,
+        Ok(_) => {
+            result.unwrap(host.remove_tree(d, leaf))
+            return Error("operate_task_bytes accepted impossible journal_limit")
+        },
+    }
+    let Open(Store(Full(Journal(j_cap)))) = view j_quote else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("operate_task_bytes wrong journal error: \(start_text(j_quote))")
+    }
+    let j_text = start_text(j_quote)
+    if j_cap.requested != journal_floor
+        || j_cap.available != journal_floor - 1u64
+        || option.is_none(string.find(j_text, 0u64, "store.journal_limit")) {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("journal diagnostic mismatch: \(j_text)")
+    }
+    let mut overlap_first = make_disk_cfg()
+    overlap_first.backing.share = Some(exact_store)
+    let mut overlap_second = make_disk_cfg()
+    overlap_second.backing.share = Some(exact_store)
+    let overlap_budget = exact_root + 131072u64
+    let overlap_child = task.spawn(
+        tasks,
+        bytes overlap_budget,
+        (take overlap_first, take overlap_second, 524288u64),
+        transient_overlap_place_run,
+    )
+    let overlap_res = result.unwrap(task.join(take overlap_child))
+    result.unwrap(host.remove_tree(d, leaf))
+    overlap_res
 }

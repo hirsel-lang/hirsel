@@ -151,7 +151,8 @@ type ArmedTimer {
 type Watcher {
     attempt: u64,
     task_handle: Task[Outcome],
-    settled_at: Option[u64]
+    settled_at: Option[u64],
+    charged: u64,
 }
 
 type TriggerDrive[G: send] {
@@ -163,6 +164,7 @@ type TriggerDrive[G: send] {
     entries: triggers.Entries,
     author: Caller,
     grants: Option[Sender[MintRequest[TriggerContext, G]]],
+    operation_budget: Option[u64],
     active: Map[triggers.Id, Watcher],
     fires: Map[triggers.Id, HeldFire],
     deferred: Map[triggers.Id, ()],
@@ -195,6 +197,7 @@ fn make_trigger_drive[G: send](
         entries: take entries,
         author: take author,
         grants: take grants,
+        operation_budget: None,
         active: map.new(),
         fires: map.new(),
         deferred: map.new(),
@@ -812,6 +815,7 @@ fn run_due_granted[G: send, H: shareable + inert + send](
         GrantedCut => return Error(Missing("trigger publisher")),
         GrantedNotDue => return Ok(false),
         GrantedHeld => return Ok(false),
+        GrantedBusy => return Ok(false),
     }
     loop {
         drain_published(published)
@@ -838,6 +842,88 @@ fn copy_trigger_launch_bytes(source: Bytes) -> Result[Bytes, Refusal] {
     Ok(take copied)
 }
 
+fn head_available_bytes() -> u64 {
+    match (bound bytes int.U64_MAX {}) {
+        Ok(()) => int.U64_MAX,
+        Error(cap) => cap.available,
+    }
+}
+
+fn head_settlement_reserve[G: send, H: shareable + inert + send](r: Registry[G, H]) -> u64 {
+    let rooms = fold_rooms(r)
+    int.saturating_add(rooms.head_entry, option.unwrap(charge.block(bytes[()], 0u64)))
+}
+
+fn active_trigger_bytes[G: send](drive: Box[TriggerDrive[G]]) -> u64 {
+    let mut total = 0u64
+    for (_, watcher) in drive.active {
+        total = int.saturating_add(total, watcher.charged)
+    }
+    total
+}
+
+fn trigger_operation_room[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    drive: Box[TriggerDrive[G]],
+) -> (u64, u64) {
+    let settlement = head_settlement_reserve(r)
+    let live_free = int.saturating_sub(head_available_bytes(), settlement)
+    let in_use = active_trigger_bytes(drive)
+    let live_idle = int.saturating_add(live_free, in_use)
+    match drive.operation_budget {
+        Some(planned) => {
+            let usable = order.min(planned, live_idle)
+            let available = order.min(int.saturating_sub(planned, in_use), live_free)
+            (available, usable)
+        },
+        None => (live_free, live_idle),
+    }
+}
+
+type TriggerFit = TriggerFits(u64) | TriggerBusy | TriggerImpossible(Room)
+
+fn trigger_launch_need[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    drive: Box[TriggerDrive[G]],
+    p: triggers.Pending,
+    key: Bytes,
+) -> Option[u64] {
+    let Some(Granted(launch)) = registered_adapter(r, key) else {
+        return None
+    }
+    let GrantedLaunch(allowance, ..) = launch()
+    let copy_bytes = match granted_trigger_copy_bytes(
+        list.len(triggers.argument(p)),
+        list.len(drive.author.subject),
+    ) {
+        Ok(n) => n,
+        Error(_) => return Some(int.U64_MAX),
+    }
+    match granted_trigger_op_bytes(allowance, copy_bytes) {
+        Ok(n) => Some(n),
+        Error(_) => Some(int.U64_MAX),
+    }
+}
+
+fn classify_granted_trigger[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    drive: Box[TriggerDrive[G]],
+    p: triggers.Pending,
+    key: Bytes,
+) -> Option[TriggerFit] {
+    let Some(needed) = trigger_launch_need(r, drive, p, key) else {
+        return None
+    }
+    let (available, usable) = trigger_operation_room(r, drive)
+    if needed > usable {
+        return Some(TriggerImpossible(Room(requested: needed, available: usable)))
+    }
+    if needed > available {
+        return Some(TriggerBusy)
+    }
+    Some(TriggerFits(needed))
+}
+
 fn launch_trigger[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     mut drive: Box[TriggerDrive[G]],
@@ -846,17 +932,25 @@ fn launch_trigger[G: send, H: shareable + inert + send](
     key: Bytes,
     t: Option[Telemetry],
     at: std.telemetry.Context,
+    charged: u64,
 ) -> Result[(), Refusal] {
     let Some(Granted(launch)) = registered_adapter(r, key) else {
         return Error(NoEntry)
     }
-    let go = launch().go
+    let GrantedLaunch(allowance, go: take go) = launch()
+    let watcher_charge = match granted_watcher_bytes(allowance) {
+        Ok(n) => n,
+        Error(_) => int.U64_MAX,
+    }
+    let settlement = head_settlement_reserve(r)
+    let (available_before, _) = trigger_operation_room(r, drive)
+    if charged > available_before {
+        return Error(Budget(Room(requested: charged, available: available_before)))
+    }
     let grant_to = match drive.grants {
         Some(grants) => channel.sender(grants),
         None => return Error(NoEntry),
     }
-    map.try_reserve(mut drive.active, 1u64) ?=> |cap| Budget(capacity_room(cap))
-    map.try_reserve(mut drive.fires, 1u64) ?=> |cap| Budget(capacity_room(cap))
     let context = TriggerContext(attempt: a, to: channel.sender(drive.to), t, at)
     let source = FromAttempt(take grant_to, take context)
     let raw = copy_trigger_launch_bytes(triggers.argument(p))?
@@ -865,12 +959,24 @@ fn launch_trigger[G: send, H: shareable + inert + send](
         issuer: drive.author.issuer,
         subject: copy_trigger_launch_bytes(drive.author.subject)?,
     )
+    let launch_room_before_maps = int.saturating_sub(head_available_bytes(), settlement)
+    let map_guard = int.saturating_add(watcher_charge, granted_trigger_bookkeeping_bytes())
+    if map_guard > launch_room_before_maps {
+        return Error(Budget(Room(requested: charged, available: launch_room_before_maps)))
+    }
+    map.try_reserve(mut drive.active, 1u64) ?=> |cap| Budget(capacity_room(cap))
+    map.try_reserve(mut drive.fires, 1u64) ?=> |cap| Budget(capacity_room(cap))
+    let launch_room = int.saturating_sub(head_available_bytes(), settlement)
+    if watcher_charge > launch_room {
+        return Error(Budget(Room(requested: watcher_charge, available: launch_room)))
+    }
     match go(drive.tasks, take source, take caller, take raw, Some(Triggered(take notice))) {
         Ok(take watcher) => {
             let running = Watcher(
                 attempt: triggers.number(a),
                 task_handle: take watcher,
                 settled_at: None,
+                charged,
             )
             map.insert(mut drive.active, triggers.run_id(a), take running)
             Ok(())
@@ -970,11 +1076,64 @@ fn advance_trigger[G: send, H: shareable + inert + send](
             true
         },
     )?
-    let Some(take p) = take next else {
+    let Some(take first) = take next else {
         return Ok(false)
     }
-    let due = triggers.due_time(p)
     let now_ms = store.next_call_info(hd.db).at
+    let mut p = take first
+    if triggers.due_time(p) <= now_ms
+        && !triggers.cancelling(p)
+        && !(triggers.is_queued(p) && !triggers.exhausted(p))
+        && triggers.is_granted(p)
+        && !triggers.is_alarm(p) {
+        if let Some(wanted) = trigger_entry_key(hd.r, p, drive.entries)? {
+            if let Some(TriggerBusy) = classify_granted_trigger(hd.r, drive, p, wanted) {
+                let alternate = triggers.next_pending_where(
+                    store.reader(hd.db)?,
+                    snapshot,
+                    drive.tables,
+                    scoped fn(row: triggers.Pending) -> bool {
+                        let id = triggers.pending_id(row)
+                        if triggers.cancelling(row) {
+                            return true
+                        }
+                        if map.contains(drive.active, id) || map.contains(drive.deferred, id) {
+                            return false
+                        }
+                        if triggers.is_queued(row) && !triggers.exhausted(row) {
+                            return true
+                        }
+                        if triggers.is_alarm(row) || !triggers.is_granted(row) {
+                            return true
+                        }
+                        for (_, watcher) in drive.active {
+                            if watcher.settled_at == Some(id.version) {
+                                return false
+                            }
+                        }
+                        if triggers.due_time(row) > now_ms {
+                            return true
+                        }
+                        match trigger_entry_key(hd.r, row, drive.entries) {
+                            Ok(
+                                Some(wanted_row),
+                            ) => match classify_granted_trigger(hd.r, drive, row, wanted_row) {
+                                Some(TriggerImpossible(_)) => true,
+                                _ => false,
+                            },
+                            Ok(None) => true,
+                            Error(_) => false,
+                        }
+                    },
+                )?
+                let Some(take picked) = take alternate else {
+                    return Ok(false)
+                }
+                p = take picked
+            }
+        }
+    }
+    let due = triggers.due_time(p)
     if now_ms < due {
         arm_trigger_timer(mut drive, due)?
         return Ok(false)
@@ -1016,10 +1175,17 @@ fn advance_trigger[G: send, H: shareable + inert + send](
         GrantedHeld => Ok(true),
         GrantedRunning => Ok(true),
         GrantedSettled => Ok(true),
+        GrantedBusy => Ok(false),
     }
 }
 
-type GrantedStart = GrantedNotDue | GrantedCut | GrantedHeld | GrantedRunning | GrantedSettled
+type GrantedStart =
+    GrantedNotDue
+    | GrantedCut
+    | GrantedHeld
+    | GrantedRunning
+    | GrantedSettled
+    | GrantedBusy
 
 fn start_granted[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
@@ -1028,8 +1194,15 @@ fn start_granted[G: send, H: shareable + inert + send](
     take key: Option[Bytes],
     facts: FireFacts,
 ) -> Result[GrantedStart, store.Error] waits {
-    let (fire, at) = open_fire(mut hd.tel, facts)
     let due = triggers.due_time(p)
+    let fit = match view key {
+        Some(wanted) => match classify_granted_trigger(hd.r, drive, p, wanted) {
+            Some(TriggerBusy) => return Ok(GrantedBusy),
+            other => other,
+        },
+        None => None,
+    }
+    let (fire, at) = open_fire(mut hd.tel, facts)
     let revision: Bytes = clone(drive.revision)
     let Some(wanted) = take key else {
         let ran = store.run(
@@ -1089,9 +1262,18 @@ fn start_granted[G: send, H: shareable + inert + send](
             Ok(GrantedHeld)
         },
         Body(a) => {
+            if let Some(TriggerImpossible(room)) = fit {
+                finish_trigger(mut hd, drive, a, Refused(Budget(room)))?
+                end_fire(take fire, Refused, 0)
+                return Ok(GrantedSettled)
+            }
+            let charged = match fit {
+                Some(TriggerFits(n)) => n,
+                _ => 0u64,
+            }
             if let Error(
                 take problem,
-            ) = launch_trigger(hd.r, mut drive, p, a, wanted, hd.tel.t, at) {
+            ) = launch_trigger(hd.r, mut drive, p, a, wanted, hd.tel.t, at, charged) {
                 finish_trigger(mut hd, drive, a, Refused(take problem))?
                 end_fire(take fire, Refused, 0)
                 return Ok(GrantedSettled)

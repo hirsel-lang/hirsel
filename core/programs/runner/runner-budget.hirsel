@@ -4,8 +4,6 @@ const OPERATE_OWN_BYTES: u64 = 262144
 
 const HEAD_STATE_BYTES: u64 = 262144
 
-const HEAD_ATTEMPT_FLOOR: u64 = 2097152
-
 const SERVE_STATE_BYTES: u64 = 65536
 
 const SERVE_REFUSALS: u64 = 16
@@ -102,7 +100,47 @@ fn charged_task(n: u64) -> u64 {
     option.unwrap(charge.task(bytes[()], n))
 }
 
-fn head_own_bytes(rooms: RoomPlan, attempting: bool, park: bool) -> Result[u64, Capacity] {
+fn granted_watcher_bytes(allowance: u64) -> Result[u64, Capacity] {
+    let grant = add_place_bytes(allowance, GRANTED_WATCH_BYTES)?
+    match charge.task(bytes[Outcome], grant) {
+        Some(total) => Ok(total),
+        None => Error(Capacity(requested: grant, available: int.U64_MAX)),
+    }
+}
+
+fn granted_trigger_bookkeeping_bytes() -> u64 {
+    let active = option.unwrap(charge.map(bytes[triggers.Id], bytes[Watcher], 1u64))
+    let fires = option.unwrap(charge.map(bytes[triggers.Id], bytes[HeldFire], 1u64))
+    active + fires
+}
+
+fn granted_trigger_copy_bytes(arg_len: u64, subject_len: u64) -> Result[u64, Capacity] {
+    let arg_bytes = if arg_len == 0u64 {
+        0u64
+    } else {
+        match charge.seq(bytes[u8], arg_len) {
+            Some(n) => n,
+            None => return Error(Capacity(requested: arg_len, available: int.U64_MAX)),
+        }
+    }
+    let subject_bytes = if subject_len == 0u64 {
+        0u64
+    } else {
+        match charge.seq(bytes[u8], subject_len) {
+            Some(n) => n,
+            None => return Error(Capacity(requested: subject_len, available: int.U64_MAX)),
+        }
+    }
+    add_place_bytes(arg_bytes, subject_bytes)
+}
+
+fn granted_trigger_op_bytes(allowance: u64, copy_bytes: u64) -> Result[u64, Capacity] {
+    let watcher = granted_watcher_bytes(allowance)?
+    let with_slot = add_place_bytes(watcher, granted_trigger_bookkeeping_bytes())?
+    add_place_bytes(with_slot, copy_bytes)
+}
+
+fn head_fixed_and_settle_bytes(rooms: RoomPlan, park: bool) -> Result[u64, Capacity] {
     let relays = if park {
         2u64 * charged_task(65536u64)
     } else {
@@ -113,18 +151,24 @@ fn head_own_bytes(rooms: RoomPlan, attempting: bool, park: bool) -> Result[u64, 
     let timers = 2u64 * charged_task(4096u64)
     let fixed = add_place_bytes(add_place_bytes(wakes, timers)?, HEAD_STATE_BYTES)?
     let entry = add_place_bytes(rooms.head_entry, option.unwrap(charge.block(bytes[()], 0u64)))?
-    let mut own = add_place_bytes(fixed, entry)?
-    if attempting {
-        if let Some(n) = rooms.head_granted {
-            let watcher = add_place_bytes(n, GRANTED_WATCH_BYTES)?
-            own = add_place_bytes(
-                own,
-                add_place_bytes(watcher, option.unwrap(charge.task(bytes[Outcome], 0u64)))?,
-            )?
-        }
-        own = order.max(own, HEAD_ATTEMPT_FLOOR)
+    add_place_bytes(fixed, entry)
+}
+
+const GRANTED_BASE_COPY_BYTES: u64 = 4096u64
+
+fn head_base_operation_bytes(rooms: RoomPlan, attempting: bool) -> Result[u64, Capacity] {
+    if !attempting {
+        return Ok(0u64)
     }
-    Ok(own)
+    match rooms.head_granted {
+        Some(n) => granted_trigger_op_bytes(n, GRANTED_BASE_COPY_BYTES),
+        None => Ok(0u64),
+    }
+}
+
+fn head_own_bytes(rooms: RoomPlan, attempting: bool, park: bool) -> Result[u64, Capacity] {
+    let base = head_fixed_and_settle_bytes(rooms, park)?
+    add_place_bytes(base, head_base_operation_bytes(rooms, attempting)?)
 }
 
 fn head_bytes[G: send, H: shareable + inert + send, S: send](
@@ -640,6 +684,25 @@ fn backing_reservation(backing: Backing) -> (store.Kind, u64) {
     (backing_kind(backing), weak_room)
 }
 
+fn store_shortage_error(short: store.Shortage) -> Option[StartError] {
+    if list.len(short.parts) != 1u64 {
+        return None
+    }
+    let key = view short.parts[0u64].0
+    if key == "store.journal_limit" {
+        return Some(Open(Store(Full(Journal(Capacity(
+            requested: short.need,
+            available: short.have,
+        ))))))
+    }
+    if key == "store.writer_pin_bytes"
+        || key == "store.cache_bytes"
+        || key == "store.resident_limit" {
+        return Some(Exceeds(Bound(name: string.from(key), value: short.need, limit: short.have)))
+    }
+    None
+}
+
 fn minimum_store_share(
     backing: Backing,
     clock: Clock,
@@ -651,7 +714,10 @@ fn minimum_store_share(
     }
     Ok(
         store.place_need(kind, sizes)
-            ?=> |short| hosting_shortage(Capacity(requested: short.need, available: short.have)),
+            ?=> |short| match store_shortage_error(short) {
+                Some(take problem) => take problem,
+                None => hosting_shortage(Capacity(requested: short.need, available: short.have)),
+            },
     )
 }
 
@@ -764,7 +830,13 @@ fn reserve_place_store[G: send, H: shareable + inert + send, S: send, A: send](
     opening: bool,
     report: scoped fn(store.Shortage, Capacity) -> () waits,
 ) -> Result[
-    (store.Opening, u64, u64, Option[store.FollowerPlan], (u64, RoomPlan, bool, PlaceAdmission)),
+    (
+        store.Opening,
+        u64,
+        u64,
+        Option[store.FollowerPlan],
+        (u64, RoomPlan, bool, PlaceAdmission, u64),
+    ),
     StartError,
 ] waits {
     let (hosted, links, hub_reserve) = match view p.startup {
@@ -817,7 +889,13 @@ fn reserve_store_for_place[G: send, H: shareable + inert + send, S: send, A: sen
     opening: bool,
     report: scoped fn(store.Shortage, Capacity) -> () waits,
 ) -> Result[
-    (store.Opening, u64, u64, Option[store.FollowerPlan], (u64, RoomPlan, bool, PlaceAdmission)),
+    (
+        store.Opening,
+        u64,
+        u64,
+        Option[store.FollowerPlan],
+        (u64, RoomPlan, bool, PlaceAdmission, u64),
+    ),
     StartError,
 ] waits {
     let (n_publisher, app_bytes) = place_app_reservation(settings, publisher_bytes, http)?
@@ -838,6 +916,10 @@ fn reserve_store_for_place[G: send, H: shareable + inert + send, S: send, A: sen
     )?
     let transfer_bytes = host_transfer_bytes(backing, sizes) ?=> hosting_shortage
     let front = front_config_bytes(max_sessions, session, http)?
+    let attempting = match grants {
+        Some(g) => option.is_some(g.attempt),
+        None => false,
+    }
     // The head's park relay follows the Store plan (store_park), and the plan follows the
     // share the head leaves. Plan without the relay; when that plan starts a pager, reserve
     // the relay and plan again at the share that remains.
@@ -868,14 +950,25 @@ fn reserve_store_for_place[G: send, H: shareable + inert + send, S: send, A: sen
             funded_store,
             take follower,
             starts,
-        ) = fund_place_store(operating, front, held, backing, clock, sizes, opening, report)?
+            head_extra,
+        ) = fund_place_store(
+            operating,
+            front,
+            held,
+            backing,
+            clock,
+            sizes,
+            attempting,
+            opening,
+            report,
+        )?
         if park || !starts {
             return Ok((
                 take options,
                 share,
                 funded_store,
                 take follower,
-                (claims, rooms, park, admission),
+                (claims, rooms, park, admission, head_extra),
             ))
         }
         park = true
@@ -889,9 +982,10 @@ fn fund_place_store(
     backing: Backing,
     clock: Clock,
     sizes: store.Settings,
+    attempting: bool,
     opening: bool,
     report: scoped fn(store.Shortage, Capacity) -> () waits,
-) -> Result[(store.Opening, u64, u64, Option[store.FollowerPlan], bool), StartError] waits {
+) -> Result[(store.Opening, u64, u64, Option[store.FollowerPlan], bool, u64), StartError] waits {
     let overhead = add_place_bytes(operating, front) ?=> hosting_shortage
     let reserved = add_place_bytes(overhead, add_place_bytes(PLACE_KEEP, held) ?=> hosting_shortage)
         ?=> hosting_shortage
@@ -940,7 +1034,31 @@ fn fund_place_store(
         opening,
         report,
     )?
-    Ok((take options, share, total, take follower, park))
+    let head_extra = if !attempting {
+        0u64
+    } else if option.is_some(backing.share) {
+        let limit_spare = int.saturating_sub(nominal_share, share)
+        let live_spare = int.saturating_sub(free, int.saturating_add(overhead, total))
+        order.min(limit_spare, live_spare)
+    } else if !unbound_opening(backing, sizes)
+        && (option.is_some(sizes.cache_bytes) || option.is_some(sizes.resident_limit)) {
+        let non_memory = match kind {
+            Memory => false,
+            _ => true,
+        }
+        if non_memory {
+            let floor = minimum_store_share(backing, clock, kind, sizes)?
+            let store_cap = order.max(total, floor)
+            let limit_spare = int.saturating_sub(nominal_share, store_cap)
+            let live_spare = int.saturating_sub(free, int.saturating_add(overhead, total))
+            order.min(limit_spare, live_spare)
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    Ok((take options, share, total, take follower, park, head_extra))
 }
 
 type StoreReservation {
@@ -990,6 +1108,15 @@ fn reserve_store(
         ) = match store.unbound_place_grant(kind, share, head_room, sizes, sim) {
             Ok(take reserved) => take reserved,
             Error(cap) => {
+                if exact && share <= head_room {
+                    let floor = minimum_store_share(backing, clock, kind, sizes)?
+                    return Error(Full(StartCapacity(
+                        grant: StoreShare,
+                        requested: floor,
+                        available: share,
+                        minimum: floor,
+                    )))
+                }
                 let need = minimum_host_grant(
                     backing,
                     clock,
@@ -1006,12 +1133,10 @@ fn reserve_store(
             },
         }
         if exact && store_share < selected_share {
-            return Error(Full(StartCapacity(
-                grant: StoreShare,
+            return Error(Full(hosting_grant(Capacity(
                 requested: selected_share,
                 available: store_share,
-                minimum: selected_share,
-            )))
+            ))))
         }
         if unbound_opening(backing, sizes) {
             return Ok((take request, store_share, total, None, true))
@@ -1021,15 +1146,21 @@ fn reserve_store(
     let plan = match store.planned(kind, share, sizes) {
         Ok(take store_plan) => take store_plan,
         Error(short) => {
-            let cap: Capacity = if option.is_some(store.bucket_transport(kind)) {
-                Capacity(requested: int.saturating_add(required, short.need), available: limit)
-            } else {
-                Capacity(requested: short.need, available: short.have)
+            if let Some(take problem) = store_shortage_error(short) {
+                report(short, Capacity(requested: short.need, available: short.have))
+                return Error(take problem)
             }
-            report(short, cap)
-            let mut refusal = hosting_grant(cap)
-            refusal
-                .minimum = minimum_host_grant(
+            if exact {
+                let cap: Capacity = Capacity(requested: short.need, available: short.have)
+                report(short, cap)
+                return Error(Full(StartCapacity(
+                    grant: StoreShare,
+                    requested: short.need,
+                    available: short.have,
+                    minimum: short.need,
+                )))
+            }
+            let need = minimum_host_grant(
                 backing,
                 clock,
                 sizes,
@@ -1039,6 +1170,17 @@ fn reserve_store(
                 overhead,
                 limit - free,
             )?
+            let cap: Capacity = if option.is_some(store.bucket_transport(kind)) {
+                Capacity(
+                    requested: order.max(int.saturating_add(required, short.need), need),
+                    available: limit,
+                )
+            } else {
+                Capacity(requested: short.need, available: short.have)
+            }
+            report(short, cap)
+            let mut refusal = hosting_grant(cap)
+            refusal.minimum = need
             return Error(Full(refusal))
         },
     }
@@ -1071,4 +1213,136 @@ fn shortage_text(short: store.Shortage, cap: Capacity) -> String {
     }
     string.push(mut line, "\n")
     take line
+}
+
+pub type GrantedOpCost: shareable + send {
+    path: String,
+    allowance: u64,
+    all_in_bytes: u64,
+}
+
+pub type OperationOverlapPlan: shareable + send {
+    usable_bytes: u64,
+    entries: List[GrantedOpCost],
+    pairs: List[(String, String, u64)],
+    all_fit_together: bool,
+    total_all_in_bytes: u64,
+}
+
+pub fn place_operation_plan[G: send, H: shareable + inert + send, S: send, A: send](
+    p: PlaceConfig[G, H, S, A],
+    root_limit: u64,
+) -> Result[OperationOverlapPlan, StartError] waits {
+    let n_place = launch_n_place(p.n_place)
+    let reg = placed(p.place, n_place) ?=> |problem| Open(Place(take problem))
+    let registered = registered_granted_entries(reg)
+    let rooms = fold_rooms(reg)
+    let total_min = operate_task_bytes(p)?
+    let attempting = match p.grants {
+        Some(g) => option.is_some(g.attempt),
+        None => false,
+    }
+    let base_ops = head_base_operation_bytes(rooms, attempting) ?=> hosting_shortage
+    let fixed_plus_store = int.saturating_sub(total_min, base_ops)
+    if root_limit < fixed_plus_store {
+        return Error(Full(StartCapacity(
+            grant: ExecutableRoot,
+            requested: total_min,
+            available: root_limit,
+            minimum: total_min,
+        )))
+    }
+    let headroom = root_limit - fixed_plus_store
+    let non_memory = match backing_kind(p.backing) {
+        Memory => false,
+        _ => true,
+    }
+    let capped_default = option.is_none(p.backing.share)
+        && !unbound_opening(p.backing, p.sizes)
+        && non_memory
+        && (option.is_some(p.sizes.cache_bytes) || option.is_some(p.sizes.resident_limit))
+    let usable_bytes = if !attempting {
+        0u64
+    } else if option.is_some(p.backing.share) || capped_default {
+        headroom
+    } else {
+        order.min(headroom, base_ops)
+    }
+    let responsible = if option.is_some(p.backing.share) {
+        "store.share or build.root_limit"
+    } else {
+        "build.root_limit"
+    }
+    let mut entries: List[GrantedOpCost] = list.with_capacity(list.len(registered))
+    let mut total_all_in = 0u64
+    let mut overflow = false
+    for i in 0 .. list.len(registered) {
+        let (path, allowance) = view registered[i]
+        let all_in = granted_trigger_op_bytes(allowance, 0u64) ?=> hosting_shortage
+        if attempting && all_in > usable_bytes {
+            return Error(Exceeds(Bound(
+                name: "granted operation \(path) (\(responsible))",
+                value: all_in,
+                limit: usable_bytes,
+            )))
+        }
+        match int.checked_add(total_all_in, all_in) {
+            Some(sum) => {
+                total_all_in = sum
+            },
+            None => {
+                overflow = true
+                total_all_in = int.U64_MAX
+            },
+        }
+        list.push(
+            mut entries,
+            GrantedOpCost(path: string.from(path), allowance, all_in_bytes: all_in),
+        )
+    }
+    let mut pairs: List[(String, String, u64)] = list.new()
+    let count = list.len(entries)
+    for i in 0 .. count {
+        for j in i .. count {
+            let a = view entries[i]
+            let b = view entries[j]
+            if let Some(combined) = int.checked_add(a.all_in_bytes, b.all_in_bytes) {
+                if combined <= usable_bytes {
+                    list.push(mut pairs, (string.from(a.path), string.from(b.path), combined))
+                }
+            }
+        }
+    }
+    let all_fit_together = !overflow && total_all_in <= usable_bytes
+    Ok(OperationOverlapPlan(
+        usable_bytes,
+        entries: take entries,
+        pairs: take pairs,
+        all_fit_together,
+        total_all_in_bytes: total_all_in,
+    ))
+}
+
+pub fn operation_plan_text(plan: OperationOverlapPlan) -> String {
+    let mut out = string.from("usable operation space: \(plan.usable_bytes) bytes\n")
+    for i in 0 .. list.len(plan.entries) {
+        let row = view plan.entries[i]
+        string.push(
+            mut out, "entry \(row.path): allowance \(row.allowance) bytes, all-in \(row.all_in_bytes) bytes\n",
+        )
+    }
+    for i in 0 .. list.len(plan.pairs) {
+        let pair = view plan.pairs[i]
+        string.push(mut out, "overlap \(pair.0) + \(pair.1): \(pair.2) bytes\n")
+    }
+    if plan.all_fit_together {
+        string.push(
+            mut out, "all registered operations fit together: \(plan.total_all_in_bytes) bytes\n",
+        )
+    } else {
+        string.push(
+            mut out, "all registered operations combined: \(plan.total_all_in_bytes) bytes (exceeds usable space)\n",
+        )
+    }
+    take out
 }
