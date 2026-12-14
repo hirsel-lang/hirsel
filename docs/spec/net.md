@@ -50,8 +50,8 @@ plays no part. A withdrawn, cancelled or ungranted receive reports that first,
 and so does a refusal of the receive itself, such as `recv_stamped` on a
 socket without receive stamps. With room, `Ok(0)` means end of stream. The
 same rules hold for `recv_stamped`, `shared_take`, `shared_take_stamped`, a TLS
-stream and an Exec pipe. `NoSpace` is never delivered after issue: a served
-Net or Exec provider that answers a receive with it fails with `Fail`. Datagram
+stream and an Exec pipe. A served Net provider may also answer a
+stream receive with `NoSpace`. Datagram
 receives and `recv_ready` take no part. Send attempts the concatenation of its two borrowed slices
 and returns the number of prefix bytes committed across both. Each operation
 keeps one absolute deadline through readiness retries.

@@ -253,14 +253,18 @@ impl Port {
 
 pub(super) fn reply_error(vocab: Vocab, call: &PortCall, tag: u64, code: u64) -> Option<IoError> {
     let op = call.words[0];
-    // An IoError's tags are 1 to 5; a NetError's are 1 to 9, plus 10
-    // (`BoundNotListening`) on ListenUnix and 13 (`Exhausted`) with code 0 on an accept.
+    // An IoError's tags are 1 to 5, plus 6 (`NoSpace`) on a file read; a
+    // NetError's are 1 to 9, plus 10 (`BoundNotListening`) on ListenUnix, 13
+    // (`Exhausted`) with code 0 on an accept and 14 (`NoSpace`) with code 0 on a
+    // stream receive.
     let ok = match vocab {
         Vocab::Net => {
             (1..=9).contains(&tag)
                 || (op == SERVED_UNIX_LISTEN && tag == 10)
                 || (tag == 13 && code == 0 && delivers_exhausted(NetCall::Served(op)))
+                || (tag == 14 && code == 0 && matches!(op, NET_RECV | NET_RECV_STAMPED))
         }
+        Vocab::Dir if tag == 6 => op == DirOp::Read.word() || op == DirOp::ReadAt.word(),
         _ => (1..=5).contains(&tag),
     };
     ok.then_some(IoError {
