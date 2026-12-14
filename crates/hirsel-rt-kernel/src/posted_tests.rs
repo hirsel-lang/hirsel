@@ -17,12 +17,9 @@ use hirsel_core_layout::{
     charge,
     cross::{CLIENT, POSTED_PUBLISHER, POSTED_READER},
 };
-use std::sync::{
-    Mutex as StdMutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub(super) static POOL_LOCK: StdMutex<()> = StdMutex::new(());
+pub(super) use crate::units::hooks::TEST_POOL_LOCK as POOL_LOCK;
 
 const PLAIN_U64_CHARGE: u64 = charge::SHARED_NODE + 8;
 

@@ -233,3 +233,8 @@ pub(crate) fn abandon_charged_call() {
         (pool_hooks().abandon_charged_call)();
     }
 }
+
+/// Serializes unit tests that install the process-global untied pool in-process
+/// (instead of isolating in a child process).
+#[cfg(test)]
+pub(crate) static TEST_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

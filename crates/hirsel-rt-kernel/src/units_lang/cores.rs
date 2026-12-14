@@ -379,11 +379,9 @@ mod tests {
         assert_eq!(run_root_fn(1 << 20, body), 0);
     }
 
-    static POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn spawn_unit_on_admission_order_and_reclaim() {
-        let _guard = POOL_LOCK
+        let _guard = crate::units::hooks::TEST_POOL_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe extern "C" fn helper_body(_c: *mut Context, out: *mut u8, input: *mut u8) -> u8 {
