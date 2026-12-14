@@ -64,6 +64,22 @@ impl Cx<'_, '_, '_> {
                     return self.out;
                 }
             }
+            if self.fd.path.package_is("core", "1")
+                && !self.fd.private_kernel
+                && let Err(message) = hirsel_core_ir::wf::private_kernel::check_entry(
+                    &self.e.module,
+                    &self.b,
+                    |path: &DefPath| {
+                        self.p
+                            .fns
+                            .iter()
+                            .any(|callee| callee.private_kernel && &callee.path == path)
+                    },
+                )
+            {
+                self.refuse("CT-1", self.header, message);
+                return self.out;
+            }
             let sig_has_vectors = self.e.module.signatures
                 [self.e.module.functions[f.index()].signature.index()]
             .has_vectors();

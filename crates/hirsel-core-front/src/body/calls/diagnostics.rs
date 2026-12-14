@@ -1,13 +1,5 @@
 use super::*;
 
-fn mlkem_kernel_entry(caller: &DefPath, callee: &DefPath) -> bool {
-    (caller.is_core("mlkem.seed_key")
-        && (callee.is_core("mlkem_hash.expand_seed")
-            || callee.is_core("mlkem_engine.generate_rows")))
-        || (caller.is_core("mlkem.encap_into") && callee.is_core("mlkem_engine.encapsulate"))
-        || (caller.is_core("mlkem.decap_into") && callee.is_core("mlkem_engine.decapsulate"))
-}
-
 impl Cx<'_, '_, '_> {
     pub(super) fn refuse_private_call(
         &mut self,
@@ -16,7 +8,7 @@ impl Cx<'_, '_, '_> {
     ) -> bool {
         if !callee.private_kernel
             || self.fd.private_kernel
-            || mlkem_kernel_entry(&self.fd.path, &callee.path)
+            || self.fd.path.package_is("core", "1") && callee.path.package_is("core", "1")
         {
             return false;
         }

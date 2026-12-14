@@ -15,17 +15,63 @@ fn plain_record(m: &Module, id: TypeId) -> bool {
 }
 
 fn word_storage(m: &Module, place: PlaceTy) -> bool {
-    let PlaceTy::Declared(id) = place else {
+    matches!(place, PlaceTy::Declared(id) if word_record(&m.types, id.index()))
+}
+
+fn private_storage_loan(
+    b: &Body,
+    pointers: &[Option<AddressId>],
+    m: &Module,
+    a: AddressId,
+) -> bool {
+    let AddressBase::Address(at) = projection_root(b, pointers, a, true) else {
         return false;
     };
-    let shape = &m.types[id.index()];
-    shape.repr == hirsel_core_layout::Repr::Own
-        && shape.finalizer.is_none()
-        && shape.clone.is_none()
-        && matches!(&shape.body, ShapeBody::Record(fields)
-            if !fields.is_empty() && fields.iter().all(|f|
-                matches!(&f.ty, FieldTy::Array(elem, _) if matches!(**elem,
-                    FieldTy::Scalar(s) if Ty::Scalar(s).int().is_some()))))
+    let info = &b.addresses[at.index()];
+    info.steps.get(&b.pools.steps).unwrap() == [Step::Deref]
+        && matches!(info.ty, PlaceTy::Declared(id) if private_storage(&m.types, id.index()))
+}
+
+pub fn check_entry(m: &Module, b: &Body, kernel: impl Fn(&DefPath) -> bool) -> Result<(), String> {
+    let mut pointers = vec![None; b.values.len()];
+    for i in &b.insts {
+        if let Inst::Pointer { result, address } = i {
+            pointers[result.index()] = Some(*address);
+        }
+    }
+    for i in &b.insts {
+        let Inst::Call { call } = i else {
+            continue;
+        };
+        let call = &b.calls[call.index()];
+        let Callee::Direct(f) = call.callee else {
+            continue;
+        };
+        if !kernel(&m.instances[m.functions[f.index()].instance.index()].definition) {
+            continue;
+        }
+        let sig = &m.signatures[call.signature.index()];
+        if sig.dest.is_some() || !sig.results.is_empty() {
+            return Err("a private kernel entered from ordinary code cannot return a value".into());
+        }
+        let args = call.args.get(&b.pools.args).unwrap();
+        for (&arg, param) in args.iter().zip(&sig.params) {
+            if matches!(
+                param,
+                Param::Address {
+                    loan: Loan::Mut,
+                    ..
+                }
+            ) && !matches!(arg, Arg::Address(a) if private_storage_loan(b, &pointers, m, a))
+            {
+                return Err(
+                    "a private kernel entered from ordinary code writes only into private storage"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 // Strip only identity projections. A field, element, byte offset or a load

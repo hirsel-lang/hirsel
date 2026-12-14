@@ -411,3 +411,128 @@ fn pqc_private_kernel_mlkem_vectors() {
         }
     }
 }
+
+#[test]
+fn pqc_private_kernel_entries_lend_only_private_storage() {
+    use hirsel_core_program_tests::{Checked, package};
+    let real = hirsel_core_program_tests::repo().join("core/core");
+    let mlkem = fs::read_to_string(real.join("mlkem.hirsel")).unwrap();
+    let edit = |from: &str, to: &str| {
+        assert_eq!(mlkem.matches(from).count(), 1, "{from}");
+        mlkem.replacen(from, to, 1)
+    };
+    let spill = edit(
+        "        mut w.key,\n        mut w.secrets,",
+        "        mut spill,\n        mut w.secrets,",
+    )
+    .replacen(
+        "fn decap_into(key: DecapKey, mut w: Workspace) noalloc {\n",
+        "fn decap_into(key: DecapKey, mut w: Workspace) noalloc {\n    let mut spill: Inline[u8, 32] = [0; 32]\n",
+        1,
+    );
+    let result = format!("{mlkem}\nfn leak(x: u64) -> u64 noalloc {{\n    ct.barrier_u64(x)\n}}\n");
+    let counted = edit(
+        "    ek: Inline[u8, 1184]\n}",
+        "    ek: Inline[u8, 1184],\n    uses: u64\n}",
+    )
+    .replacen(
+        "        ek: [0; 1184],\n    ) {",
+        "        ek: [0; 1184],\n        uses: 0,\n    ) {",
+        1,
+    );
+    let writes = "writes only into private storage";
+    for (name, source, expected) in [
+        ("unchanged", mlkem.clone(), vec![]),
+        ("write into a local", spill, vec![writes]),
+        ("value result", result, vec!["cannot return a value"]),
+        ("storage with a scalar field", counted, vec![writes; 3]),
+    ] {
+        let core = tempfile::tempdir().unwrap();
+        for entry in fs::read_dir(&real).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "hirsel") {
+                fs::copy(&path, core.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        fs::write(core.path().join("mlkem.hirsel"), &source).unwrap();
+        let checked = Checked::source_with_core("fn main() {}", None, core.path());
+        let found: Vec<_> = checked
+            .product
+            .diagnostics
+            .iter()
+            .filter(|r| {
+                checked.product.index.module_path(r.primary.module).package == package("core")
+            })
+            .collect();
+        assert_eq!(found.len(), expected.len(), "{name}: {found:?}");
+        for (refusal, message) in found.iter().zip(expected) {
+            assert_eq!(refusal.rule, "CT-1", "{name}: {found:?}");
+            assert!(refusal.message.contains(message), "{name}: {found:?}");
+        }
+    }
+
+    let app = Checked::source("fn f(x: u64) -> u64 noalloc { ct.barrier_u64(x) }", None);
+    let refusals: Vec<_> = app
+        .product
+        .diagnostics
+        .iter()
+        .filter(|r| app.product.index.module_path(r.primary.module).package == package("app"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].rule, "CT-1");
+    assert!(
+        refusals[0]
+            .message
+            .contains("require a checked private kernel"),
+        "{refusals:?}"
+    );
+}
+
+#[test]
+fn pqc_private_storage_is_core_fixed_word_resources() {
+    use hirsel_core_ir::{AllocKind, Inst};
+    let private_rows = |program: &hirsel_core_program_tests::SourceProgram| {
+        let mut rows = std::collections::BTreeMap::new();
+        for body in program.functions.iter().filter_map(|f| f.body.as_ref()) {
+            for inst in &body.insts {
+                if let Inst::Alloc {
+                    kind: kind @ AllocKind::Resource { ty, .. },
+                    ..
+                } = inst
+                {
+                    rows.insert(
+                        program.types[ty.index()].name.clone(),
+                        kind.private_resource(&program.types),
+                    );
+                }
+            }
+        }
+        rows
+    };
+    let (core, _) = hirsel_core_program_tests::SourceProgram::core_entries(&[
+        "core@1/mlkem/workspace",
+        "core@1/mlkem/empty_key",
+    ]);
+    let rows = private_rows(&core);
+    assert_eq!(rows.get("core@1/mlkem/DecapKey"), Some(&true), "{rows:?}");
+    assert_eq!(rows.get("core@1/mlkem/Workspace"), Some(&true), "{rows:?}");
+    let (app, _) = hirsel_core_program_tests::SourceProgram::lower(
+        r#"
+resource type Pad {
+    a: Inline[u8, 32]
+}
+fn make() -> u64 {
+    match Pad(a: [0; 32]) {
+        Ok(take p) => {
+            let _ = take p
+            1
+        },
+        Error(_) => 0,
+    }
+}
+"#,
+        None,
+    );
+    let rows = private_rows(&app);
+    assert_eq!(rows.get("app@1/main/Pad"), Some(&false), "{rows:?}");
+}

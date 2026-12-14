@@ -1,6 +1,6 @@
 use super::{AddressId, Body, Inst, PlaceTy, TypeId, ValueId};
 use hirsel_core_ids::native_import;
-use hirsel_core_layout::{Cleanup, FieldTy, RecipeRow, Row, TypeRef, cleanup_class};
+use hirsel_core_layout::{Cleanup, FieldTy, RecipeRow, Repr, Row, Ty, TypeRef, cleanup_class};
 use std::sync::Arc;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
@@ -38,10 +38,7 @@ impl AllocKind {
     }
 
     pub fn private_resource(&self, shapes: &[Row]) -> bool {
-        matches!(self, Self::Resource { ty, .. } if matches!(
-            shapes[ty.0 as usize].name.as_str(),
-            "core@1/mlkem/DecapKey" | "core@1/mlkem/Workspace"
-        ))
+        matches!(self, Self::Resource { ty, .. } if private_storage(shapes, ty.index()))
     }
 
     pub fn resource_allocator(&self, shapes: &[Row]) -> Option<(native_import::Symbol, u64)> {
@@ -77,6 +74,29 @@ impl AllocKind {
     pub fn terminal(&self, shapes: &[Row], recipes: &[RecipeRow]) -> bool {
         self.cleanup(shapes, recipes) == Some(Cleanup::Terminal)
     }
+}
+
+fn integer_array(ty: &FieldTy) -> bool {
+    matches!(ty, FieldTy::Array(elem, _)
+        if matches!(**elem, FieldTy::Scalar(s) if Ty::Scalar(s).int().is_some()))
+}
+
+pub fn word_record(shapes: &[Row], row: usize) -> bool {
+    let shape = &shapes[row];
+    shape.repr == Repr::Own
+        && shape.finalizer.is_none()
+        && shape.clone.is_none()
+        && matches!(&shape.body, hirsel_core_layout::Body::Record(fields)
+            if !fields.is_empty() && fields.iter().all(|f| integer_array(&f.ty)))
+}
+
+pub fn private_storage(shapes: &[Row], row: usize) -> bool {
+    let shape = &shapes[row];
+    shape.repr == Repr::Resource
+        && shape.name.starts_with("core@1/")
+        && matches!(&shape.body, hirsel_core_layout::Body::Record(fields)
+            if !fields.is_empty() && fields.iter().all(|f| integer_array(&f.ty)
+                || matches!(f.ty, FieldTy::Inline(t) if word_record(shapes, t.index()))))
 }
 
 pub fn sequence_edge(shapes: &[Row], place: PlaceTy) -> Option<&FieldTy> {
