@@ -356,6 +356,36 @@ fn f2 = n2 g2 extern
         }
         other => panic!("expected socket InvalidCoreIr double-drop refusal, got {other:?}"),
     }
+
+    let stray = double_drop_entry.replace("app@1/main/entry", "app@1/main/stray");
+    let calls_stray = valid_entry
+        .replace(
+            "inst n2 = app@1/main/drop_r [] []\n",
+            "inst n2 = app@1/main/drop_r [] []\ninst n3 = app@1/main/stray [] []\n",
+        )
+        .replace(
+            "fn f2 = n2 g2 extern\n",
+            "fn f2 = n2 g2 extern\nfn f3 = n3 g0 extern\n",
+        )
+        .replace(
+            "  drop a0 t0\n  return\n",
+            "  drop a0 t0\n  call f3 g0 ()\n  return\n",
+        );
+    let unreached = ReleaseFixture::from_modules(
+        "app@1/main/entry",
+        &[
+            ("app@1/main/entry", &calls_stray),
+            ("app@1/main/stray", &stray),
+            ("app@1/main/mk", HELPER_MAKE),
+            ("app@1/main/drop_r", HELPER_DROP),
+        ],
+    );
+    match unreached.admit_local(&limits()) {
+        Err(AdmissionError::InvalidCoreIr(reason)) => {
+            assert!(reason.contains("may be dropped already"), "{reason}");
+        }
+        other => panic!("expected an invalid callee to be refused, got {other:?}"),
+    }
 }
 
 #[test]

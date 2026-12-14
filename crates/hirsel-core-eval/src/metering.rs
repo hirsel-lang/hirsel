@@ -262,6 +262,7 @@ impl Default for Report {
             details: Vec::new(),
             heads: Vec::new(),
             events: Vec::new(),
+            absent: None,
         }
     }
 }

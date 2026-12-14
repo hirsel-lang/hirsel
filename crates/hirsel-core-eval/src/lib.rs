@@ -138,6 +138,7 @@ pub struct Report {
     pub details: Vec<Option<String>>,
     pub heads: Vec<String>,
     pub events: Vec<Event>,
+    pub absent: Option<FuncId>,
 }
 
 #[derive(Debug, Default, PartialEq)]

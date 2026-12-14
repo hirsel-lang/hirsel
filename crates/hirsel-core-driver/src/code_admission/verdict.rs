@@ -64,18 +64,6 @@ impl AdmittedModule {
         matches!(self.source, None | Some(AdmittedBody::Shared(_)))
     }
 
-    pub(crate) fn retain_packed_bytes(mut self) -> Self {
-        if let Some(AdmittedBody::Stored(source, code)) = &self.source
-            && code.pack.is_some()
-        {
-            let bytes = source
-                .read_body(code)
-                .expect("verified body present in BodySource");
-            self.source = Some(AdmittedBody::Verified(bytes.into_boxed_slice()));
-        }
-        self
-    }
-
     pub(crate) fn transient(&self) -> std::borrow::Cow<'_, hirsel_core_ir::Module> {
         match (self.decoded.get(), &self.source) {
             (Some(module), _) => std::borrow::Cow::Borrowed(module),

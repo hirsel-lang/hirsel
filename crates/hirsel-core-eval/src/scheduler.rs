@@ -391,6 +391,7 @@ pub(super) fn run_world_module(
         details: details(&chain),
         heads,
         events: mach.host.sched.events.take().unwrap_or_default(),
+        absent: mach.host.world.absent,
     };
     (report, checked)
 }

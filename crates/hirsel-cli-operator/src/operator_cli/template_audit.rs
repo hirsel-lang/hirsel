@@ -14,6 +14,7 @@ impl TemplateAudit {
         registration: &Registration,
         upload: Option<&Upload>,
     ) -> Result<(), Failure> {
+        let mut audited = std::collections::HashMap::new();
         for class in &registration.classes {
             let Code::Pinned(recipe) = class.code else {
                 continue;
@@ -36,14 +37,19 @@ impl TemplateAudit {
             if let Self::Deploy(compiler) = self
                 && pooled
             {
-                hirsel_cli_launcher::toolchain::template_pack7(
-                    compiler,
-                    &proof.store,
-                    ContentHash(recipe),
-                    &template.launch,
-                    &proof.limits,
-                )
-                .map_err(refused)?;
+                audited
+                    .entry(recipe)
+                    .or_insert_with(|| {
+                        hirsel_cli_launcher::toolchain::template_pack7(
+                            compiler,
+                            &proof.store,
+                            ContentHash(recipe),
+                            &template.launch,
+                            &proof.limits,
+                        )
+                    })
+                    .clone()
+                    .map_err(refused)?;
             }
         }
         Ok(())

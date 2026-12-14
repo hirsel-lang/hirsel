@@ -20,9 +20,20 @@ use runtime::launch_plan;
 pub use runtime::{read_packed_launch, read_serve_bindings, read_serve_services};
 #[path = "place_image/describe.rs"]
 mod describe;
-pub use describe::evaluate_packed_describe;
+pub use describe::{
+    DescribeProduct, DescribeReader, DescribeReads, DescribeView, StreamReader,
+    evaluate_packed_describe,
+};
+#[path = "place_image/build_identity.rs"]
+mod build_identity;
 #[path = "place_image/roots.rs"]
 mod roots;
+pub use build_identity::packed_build_key;
+#[path = "place_image/product.rs"]
+mod product;
+#[path = "place_image/writer.rs"]
+pub mod writer;
+pub use product::{PackedProduct, PackedSource, packed_product};
 use roots::read_roots;
 
 pub trait PlaceImageProduct {
@@ -246,11 +257,7 @@ impl VerifiedRelease {
             .as_deref()
             .ok_or_else(|| NativeStop::Entry("Serve lacks startup parameters".into()))?
             .to_vec();
-        let (mut options, decl) = launch_options(self.recipe(), &parameters, None, options)?;
-        options.output_kind = OutputKind::Module;
-        if options.backend == Backend::Llvm {
-            options.codegen = hirsel_core_ids::CodegenProfile::Speed;
-        }
+        let (options, decl) = build_identity::module_options(self.recipe(), &parameters, options)?;
         let phase = crate::meter::trace::span("Place verified projection");
         let ordinary = self
             .place_bodies()

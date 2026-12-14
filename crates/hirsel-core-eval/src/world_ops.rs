@@ -867,6 +867,10 @@ impl<'m> Host<'m> for WorldHost<'m> {
     fn current(&self) -> usize {
         self.sched.current
     }
+    fn bodiless(m: &mut Machine<'m, Self>, _: &Task, f: FuncId) -> Stop {
+        m.host.world.absent = Some(f);
+        std::panic::resume_unwind(Box::new(RunStop("AbsentBody")))
+    }
     fn event(m: &mut Machine<'m, Self>, kind: u8, object: u64, value: u64) {
         m.world_event(kind, object, value);
     }

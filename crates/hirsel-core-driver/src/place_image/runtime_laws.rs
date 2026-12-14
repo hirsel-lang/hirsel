@@ -178,11 +178,26 @@ fn runtime_place_projection_reads_each_selected_pack_once() {
         &NativeSemantics,
     )
     .unwrap();
-    let source = verified.source();
-    let launch = hirsel_core_ids::launch::Metadata::embedded(None, TARGET, 0, true);
-    let result = verified.describe_packed(&launch).unwrap();
+    let root = verified.root();
+    let digest = ContentHash::of_bytes(b"executable");
+    let mut view = verified
+        .describe_view(crate::native::recipe_build::DescribeProduct::Executable(
+            digest,
+        ))
+        .unwrap();
+    let header = view.header().to_vec();
+    let result = crate::native::recipe_build::evaluate_packed_describe(
+        &header, root, digest, None, &mut view,
+    )
+    .unwrap();
     assert_eq!(result.status, 37, "{:?}", result.stderr);
-    assert_eq!(source.pack_loads(), [0, 1, 2]);
+    assert_eq!(
+        view.reads(),
+        crate::native::recipe_build::DescribeReads {
+            members: 5,
+            packs: 3
+        }
+    );
 }
 
 const DESCRIBE_ENTRY: &str = r#"core v1

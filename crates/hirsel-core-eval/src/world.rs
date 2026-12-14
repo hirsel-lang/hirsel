@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct World {
+    pub(super) absent: Option<FuncId>,
     pub(super) handover_claimed: bool,
     pub(super) startup: serving::Startup,
     pub(super) serving: serving::Bindings,

@@ -1,64 +1,173 @@
 //! A Packed image's grant-free Describe runs its admitted Serve entry with
-//! Describe launch metadata. The packed machine code contains only the
-//! registration and factory, so this launch evaluates the retained CoreIR.
+//! Describe launch metadata over a read-only view of the admitted release.
+//! Only the bodies the operation reaches are decoded and joined.
 use super::*;
 use crate::AssemblyRecord;
-use crate::code_admission::{AdmittedModule, ReleaseLease, RuntimeRelease, limits, packed};
+use crate::code_admission::{
+    BodySource, ExportClosure, ReleaseLease, RuntimeRelease, limits, packed,
+};
 use crate::test_eval::Evaluated;
 use hirsel_core_eval::{EntryObservations, Nans, Outcome};
 use hirsel_core_ids::encoding::{read_compact_prefix, write_compact};
 use hirsel_core_ids::launch::Metadata;
-use hirsel_core_ir::release_recipe::ObjectRef;
+use hirsel_core_ir::Callee;
+use hirsel_core_ir::normal::PackedClosure;
+use hirsel_core_ir::release_recipe::{BodyRef, ObjectRef, Recipe};
 use hirsel_core_layout::{Layout, Tag, case_of};
 use hirsel_core_materialize::{Join, PreparedUnit};
-use std::io::{self, Write};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+
+/// The product a locally admitted release's Describe launch binds.
+pub enum DescribeProduct {
+    Packed(ContentHash),
+    Executable(ContentHash),
+}
 
 impl VerifiedRelease {
-    /// Run the admitted Serve entry's Describe branch. The caller supplies the
-    /// identity of the Packed image it checked against this release.
-    pub fn describe_packed(mut self, launch: &Metadata) -> Result<Evaluated, NativeStop> {
-        let (export_index, entry) = self
+    /// A Describe view over this locally admitted release. The caller has
+    /// checked the bound product against the release.
+    pub fn describe_view(mut self, product: DescribeProduct) -> Result<DescribeView, NativeStop> {
+        let (digest, revision) = match product {
+            DescribeProduct::Packed(digest) => {
+                let recipe = self
+                    .serving_recipe()?
+                    .ok_or_else(|| NativeStop::Entry("the release is no Place".into()))?;
+                (digest, recipe.factory.revision)
+            }
+            DescribeProduct::Executable(digest) => {
+                let serve = self.recipe().serve().expect("verified Serve");
+                (digest, hirsel_core_ir::code_revision(serve.address))
+            }
+        };
+        let export_index = self
             .recipe()
             .exports
             .iter()
-            .enumerate()
-            .find(|(_, export)| export.is_serve())
+            .position(|export| export.is_serve())
             .expect("verified Serve");
-        let entry = entry.identity.clone();
-        let (body, annex) = self.serve_body();
-        let decl = EntryDecl {
-            unit: false,
-            exit: true,
-            parameters: annex
-                .1
-                .clone()
-                .ok_or_else(|| NativeStop::Entry("Serve lacks startup parameters".into()))?,
-            error: None,
-        };
-        let result = result_layout(&entry, &decl, &body.module)?;
-        let limit = self.recipe().launch.root_limit;
-        let export = self.project(export_index, true, AdmittedModule::retain_packed_bytes);
-        drop(self);
-        let revisions = export
-            .addresses
-            .iter()
-            .map(|(identity, address)| (identity.digest(), hirsel_core_ir::code_revision(*address)))
-            .collect();
-        let mut join = Join::new(&entry);
-        for (identity, unit) in export.units {
-            join.add(&identity, Cow::Owned(unit.module.into_module()), FuncId(0))
-                .map_err(NativeStop::Entry)?;
-        }
-        let (module, function) = join.finish().map_err(NativeStop::Entry)?;
-        evaluate_description(module, function, result, limit, &revisions, launch)
+        let root = self.root();
+        let recipe = self.recipe().clone();
+        let source = self.source();
+        let export = self.project(export_index, true, drop);
+        let parts = ViewParts::new(root, &recipe, &export)?;
+        Ok(parts.bind(source, recipe.packs, digest, revision))
     }
 }
 
-/// The private input from the admitting worker to the bounded inspector.
-/// The member bodies are already admitted. The inspector binds their checked
-/// constants and uses the same interpreter as a standalone Describe.
+/// Counts what one Describe evaluation read from its view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DescribeWork {
+    pub(crate) indexed: usize,
+    pub(crate) packs: usize,
+    pub(crate) joined: usize,
+    pub(crate) evaluations: usize,
+}
+
+trait MemberView {
+    fn indexed(&self) -> usize;
+    fn packs(&self) -> usize;
+    fn load(&mut self, symbol: &ContentHash) -> Result<Option<(Identity, Module)>, NativeStop>;
+}
+
+struct Operation<'a> {
+    entry: &'a Identity,
+    decl: &'a EntryDecl,
+    limit: u64,
+    revisions: &'a hirsel_core_eval::Revisions,
+    launch: &'a Metadata,
+}
+
+impl Operation<'_> {
+    /// Evaluate from the entry body alone. A call that reaches a body not yet
+    /// joined stops the run; that member and its direct callees are joined
+    /// and the deterministic, grant-free run starts again. A member the view
+    /// does not index is refused.
+    fn evaluate(
+        &self,
+        view: &mut impl MemberView,
+    ) -> Result<(Evaluated, DescribeWork), NativeStop> {
+        let _phase = crate::meter::trace::span("packed Describe evaluation");
+        let entry = self.entry.digest();
+        let (identity, module) = view
+            .load(&entry)?
+            .filter(|(identity, _)| identity == self.entry)
+            .ok_or_else(|| NativeStop::Entry("the Describe entry is absent".into()))?;
+        let result = result_layout(self.entry, self.decl, &module)?;
+        let mut joined = vec![(identity, module)];
+        let mut held = BTreeSet::from([entry]);
+        let mut cache = normal::AbiClosureCache::default();
+        let mut work = DescribeWork {
+            indexed: view.indexed(),
+            ..DescribeWork::default()
+        };
+        loop {
+            work.evaluations += 1;
+            let mut join = Join::new(self.entry);
+            for (identity, module) in &joined {
+                join.add(identity, Cow::Borrowed(module), FuncId(0))
+                    .map_err(NativeStop::Entry)?;
+            }
+            let symbols: HashMap<FuncId, ContentHash> = join.symbols().collect();
+            let (module, function) = join.finish().map_err(NativeStop::Entry)?;
+            let absent = match evaluate_description(
+                module,
+                function,
+                &result,
+                self.limit,
+                self.revisions,
+                self.launch,
+            ) {
+                Err(absent) => absent,
+                Ok(evaluated) => {
+                    work.joined = joined.len();
+                    work.packs = view.packs();
+                    let trace = crate::meter::trace::count;
+                    trace("Describe members indexed", work.indexed as u64);
+                    trace("Describe packs decoded", work.packs as u64);
+                    trace("Describe members joined", work.joined as u64);
+                    trace("Describe evaluations", work.evaluations as u64);
+                    return Ok((evaluated, work));
+                }
+            };
+            let mut queue = vec![symbols[&absent]];
+            let before = joined.len();
+            while let Some(symbol) = queue.pop() {
+                if !held.insert(symbol) {
+                    continue;
+                }
+                let (identity, module) = view.load(&symbol)?.ok_or_else(|| {
+                    NativeStop::Entry(
+                        "the Describe operation reached code outside the admitted release".into(),
+                    )
+                })?;
+                let unit =
+                    PreparedUnit::new(&identity, Cow::Borrowed(&module), FuncId(0), &mut cache);
+                if let Some(body) = &module.functions[0].body {
+                    for call in &body.calls {
+                        if let Callee::Direct(callee) = call.callee
+                            && module.functions[callee.index()].body.is_none()
+                        {
+                            queue.push(unit.symbols()[callee.index()]);
+                        }
+                    }
+                }
+                drop(unit);
+                joined.push((identity, module));
+            }
+            if joined.len() == before {
+                return Err(NativeStop::Entry(
+                    "the Describe operation reached a body it already joined".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// The operation metadata the admitting side sends first. The inspector
+/// requests member bodies only as the operation reaches them.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct DescribeInput {
+struct DescribeHeader {
     root: ContentHash,
     digest: ContentHash,
     target: String,
@@ -68,24 +177,112 @@ struct DescribeInput {
     entry: Identity,
     decl: EntryDecl,
     revisions: hirsel_core_eval::Revisions,
-    chunks: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum DescribeRequest {
+    Member(ContentHash),
+    Pack(ContentHash),
 }
 
 type Constants = Vec<(hirsel_core_ids::DefPath, Arc<hirsel_core_ir::StaticValue>)>;
+type MemberReply = Option<(Identity, Constants, ObjectRef, Option<ObjectRef>, Vec<u8>)>;
+
+/// Reads served to one inspector: member records and shared pack frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DescribeReads {
+    pub members: u64,
+    pub packs: u64,
+}
+
+/// A read-only view of one admitted release for a bounded inspector. It
+/// answers only for the release's own members.
+pub struct DescribeView {
+    source: Arc<BodySource>,
+    packs: Vec<ObjectRef>,
+    header: Vec<u8>,
+    members: HashMap<ContentHash, (Identity, BodyRef, Constants)>,
+    served: BTreeSet<ContentHash>,
+    reads: DescribeReads,
+}
+
+struct ViewParts {
+    header: DescribeHeader,
+    members: HashMap<ContentHash, (Identity, BodyRef, Constants)>,
+}
+
+impl ViewParts {
+    fn new<M>(
+        root: ContentHash,
+        recipe: &Recipe,
+        export: &ExportClosure<M>,
+    ) -> Result<Self, NativeStop> {
+        let entry = recipe.serve().expect("admitted Serve").identity.clone();
+        let parameters = export
+            .units
+            .get(&entry)
+            .and_then(|unit| unit.annex.1.clone())
+            .ok_or_else(|| NativeStop::Entry("Serve lacks startup parameters".into()))?;
+        Ok(Self {
+            header: DescribeHeader {
+                root,
+                digest: ContentHash::default(),
+                target: recipe.launch.target.clone(),
+                n_place: recipe.launch.n_place,
+                revision: ContentHash::default(),
+                limit: recipe.launch.root_limit,
+                decl: EntryDecl {
+                    unit: false,
+                    exit: true,
+                    parameters,
+                    error: None,
+                },
+                entry,
+                revisions: export
+                    .addresses
+                    .iter()
+                    .map(|(id, at)| (id.digest(), hirsel_core_ir::code_revision(*at)))
+                    .collect(),
+            },
+            members: export
+                .units
+                .iter()
+                .map(|(id, unit)| (id.digest(), (id.clone(), unit.code, unit.values.clone())))
+                .collect(),
+        })
+    }
+
+    fn bind(
+        mut self,
+        source: Arc<BodySource>,
+        packs: Vec<ObjectRef>,
+        digest: ContentHash,
+        revision: ContentHash,
+    ) -> DescribeView {
+        self.header.digest = digest;
+        self.header.revision = revision;
+        let mut header = Vec::new();
+        write_compact(&mut header, &self.header).expect("in-memory header");
+        DescribeView {
+            source,
+            packs,
+            header,
+            members: self.members,
+            served: BTreeSet::new(),
+            reads: DescribeReads::default(),
+        }
+    }
+}
 
 impl RuntimeRelease {
-    /// Stream the admitted Serve closure in pack order without loading or
-    /// executing any part of the assembly. The caller owns the assembly's file.
-    pub fn write_packed_describe(
+    /// Bind a Describe view of the packed assembly to this admitted release
+    /// under its lease. No body or pack is read until the inspector asks.
+    pub fn describe_view(
         &self,
         lease: &ReleaseLease<'_>,
         record: &AssemblyRecord,
         module: &std::fs::File,
-        mut out: impl Write,
-        mut checkpoint: impl FnMut() -> io::Result<()>,
-    ) -> Result<(), NativeStop> {
-        let _phase = crate::meter::trace::span("packed Describe snapshot");
-        checkpoint()?;
+    ) -> Result<DescribeView, NativeStop> {
         let (head, digest) = hirsel_mod::named(module)
             .map_err(|why| NativeStop::Entry(format!("module: {why:?}")))?;
         if !record.packed
@@ -104,223 +301,297 @@ impl RuntimeRelease {
             .place
             .as_ref()
             .ok_or_else(|| NativeStop::Entry("the release is no Place".into()))?;
-        let entry = self
-            .recipe()
-            .serve()
-            .expect("admitted Serve")
-            .identity
-            .clone();
-        let export = &self.closure.export;
-        let mut members: Vec<_> = export.units.iter().collect();
-        members.sort_by_key(|(_, unit)| unit.code.pack);
-        let chunks = members.chunk_by(|(_, a), (_, b)| a.code.pack == b.code.pack);
-        let header =
-            DescribeInput {
-                root: self.root(),
-                digest,
-                target: self.recipe().launch.target.clone(),
-                n_place: self.recipe().launch.n_place,
-                revision: place.recipe.factory.revision,
-                limit: self.recipe().launch.root_limit,
-                decl: EntryDecl {
-                    unit: false,
-                    exit: true,
-                    parameters: export.units[&entry].annex.1.clone().ok_or_else(|| {
-                        NativeStop::Entry("Serve lacks startup parameters".into())
-                    })?,
-                    error: None,
-                },
-                entry,
-                revisions: export
-                    .addresses
-                    .iter()
-                    .map(|(id, at)| (id.digest(), hirsel_core_ir::code_revision(*at)))
-                    .collect(),
-                chunks: chunks.clone().count(),
-            };
-        write_compact(&mut out, &header)?;
-        let packs = &self.recipe().packs;
-        let source = lease.body_source(packs);
-        for chunk in chunks {
-            checkpoint()?;
-            let pack = chunk[0].1.code.pack.map(|index| packs[index as usize]);
-            write_compact(&mut out, &(pack, chunk.len()))?;
-            if let Some(pack) = pack {
-                // Admission already checked each member against this content-addressed pack.
-                // Give the inspector the pooled rows directly.
-                out.write_all(&source.read_verified(ObjectKind::Body, &pack)?)?;
-            }
-            for (identity, unit) in chunk {
-                checkpoint()?;
-                let body = unit.code.body;
-                write_compact(&mut out, &(identity, &unit.values, body))?;
-                if pack.is_none() {
-                    out.write_all(&source.read_verified(ObjectKind::Body, &body)?)?;
-                }
-            }
+        let parts = ViewParts::new(self.root(), self.recipe(), &self.closure.export)?;
+        let packs = self.recipe().packs.clone();
+        let source = Arc::new(lease.body_source(&packs));
+        Ok(parts.bind(source, packs, digest, place.recipe.factory.revision))
+    }
+
+    /// Prepare a Describe view for a dedicated executable whose digest is
+    /// known only after this release is consumed. The view reads under the
+    /// same lease, which must outlive it.
+    pub fn describe_executable(
+        &self,
+        lease: &ReleaseLease<'_>,
+    ) -> Result<impl FnOnce(ContentHash) -> DescribeView + use<>, NativeStop> {
+        if lease.root() != self.root() {
+            return Err(NativeStop::Entry(
+                "the lease does not hold the admitted release".into(),
+            ));
         }
-        checkpoint()?;
-        out.flush()?;
-        Ok(())
+        let parts = ViewParts::new(self.root(), self.recipe(), &self.closure.export)?;
+        let packs = self.recipe().packs.clone();
+        let source = Arc::new(lease.body_source(&packs));
+        let serve = self.recipe().serve().expect("admitted Serve");
+        let revision = hirsel_core_ir::code_revision(serve.address);
+        Ok(move |digest| parts.bind(source, packs, digest, revision))
     }
 }
 
-/// Run only the launcher's private, admitted inspection input. No grant table
-/// or executable is accepted by this entry point.
+impl DescribeView {
+    pub fn header(&self) -> &[u8] {
+        &self.header
+    }
+
+    pub fn reads(&self) -> DescribeReads {
+        self.reads
+    }
+
+    /// Answer one inspector request. A pack frame is served only for a pack
+    /// that holds a member already answered.
+    pub fn answer(&mut self, request: &[u8]) -> Result<Vec<u8>, NativeStop> {
+        let (request, rest): (DescribeRequest, _) = read_compact_prefix(request)?;
+        if !rest.is_empty() {
+            return Err(NativeStop::Entry("trailing Describe request".into()));
+        }
+        let mut out = Vec::new();
+        match request {
+            DescribeRequest::Member(symbol) => {
+                self.reads.members += 1;
+                let reply: MemberReply = match self.members.get(&symbol) {
+                    None => None,
+                    Some((identity, code, values)) => {
+                        let pack = code.pack.map(|index| self.packs[index as usize]);
+                        let loose = match pack {
+                            Some(pack) => {
+                                self.served.insert(pack.hash);
+                                Vec::new()
+                            }
+                            None => self.source.read_verified(ObjectKind::Body, &code.body)?,
+                        };
+                        Some((identity.clone(), values.clone(), code.body, pack, loose))
+                    }
+                };
+                write_compact(&mut out, &reply)?;
+            }
+            DescribeRequest::Pack(hash) => {
+                if !self.served.contains(&hash) {
+                    return Err(NativeStop::Entry(
+                        "the Describe inspector asked for a pack it holds no member of".into(),
+                    ));
+                }
+                self.reads.packs += 1;
+                let pack = *self
+                    .packs
+                    .iter()
+                    .find(|pack| pack.hash == hash)
+                    .expect("admitted pack");
+                // Admission already checked each member against this content-addressed pack.
+                out = self.source.read_verified(ObjectKind::Body, &pack)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Serve the header and then one reply per length-framed request until
+    /// the inspector closes the stream.
+    pub fn serve(
+        &mut self,
+        mut stream: impl Read + Write,
+        mut checkpoint: impl FnMut() -> io::Result<()>,
+    ) -> Result<DescribeReads, NativeStop> {
+        let _phase = crate::meter::trace::span("packed Describe view");
+        checkpoint()?;
+        write_frame(&mut stream, &self.header)?;
+        loop {
+            let mut len = [0; 4];
+            match stream.read_exact(&mut len) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(error) => return Err(error.into()),
+            }
+            let len = u32::from_le_bytes(len) as usize;
+            if len > MAX_REQUEST {
+                return Err(NativeStop::Entry("oversized Describe request".into()));
+            }
+            let mut request = vec![0; len];
+            stream.read_exact(&mut request)?;
+            checkpoint()?;
+            let reply = self.answer(&request)?;
+            write_frame(&mut stream, &reply)?;
+        }
+        let reads = self.reads;
+        let trace = crate::meter::trace::count;
+        trace("Describe member reads", reads.members);
+        trace("Describe pack reads", reads.packs);
+        Ok(reads)
+    }
+}
+
+const MAX_REQUEST: usize = 1 << 10;
+
+fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(bytes.len()).map_err(io::Error::other)?;
+    stream.write_all(&len.to_le_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()
+}
+
+/// The inspector's side of a Describe view: one request, one reply.
+pub trait DescribeReader {
+    fn ask(&mut self, request: &[u8]) -> io::Result<Vec<u8>>;
+}
+
+impl DescribeReader for DescribeView {
+    fn ask(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
+        self.answer(request).map_err(io::Error::other)
+    }
+}
+
+/// Length-framed transport matching [`DescribeView::serve`].
+pub struct StreamReader<S> {
+    stream: S,
+    max_frame: u64,
+}
+
+impl<S: Read + Write> StreamReader<S> {
+    pub fn new(stream: S, max_frame: u64) -> Self {
+        Self { stream, max_frame }
+    }
+
+    pub fn header(&mut self) -> io::Result<Vec<u8>> {
+        self.frame()
+    }
+
+    fn frame(&mut self) -> io::Result<Vec<u8>> {
+        let mut len = [0; 4];
+        self.stream.read_exact(&mut len)?;
+        let len = u32::from_le_bytes(len);
+        if u64::from(len) > self.max_frame {
+            return Err(io::Error::from_raw_os_error(libc::EFBIG));
+        }
+        let mut bytes = vec![0; len as usize];
+        self.stream.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl<S: Read + Write> DescribeReader for StreamReader<S> {
+    fn ask(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
+        write_frame(&mut self.stream, request)?;
+        self.frame()
+    }
+}
+
+/// Run Describe, or Preview with its input, as the bounded inspector. The
+/// inspector holds no store and no grant; every body comes through `reader`.
 pub fn evaluate_packed_describe(
-    bytes: &[u8],
+    header: &[u8],
     root: ContentHash,
     digest: ContentHash,
+    preview: Option<Vec<u8>>,
+    reader: &mut impl DescribeReader,
 ) -> Result<Evaluated, NativeStop> {
-    let (header, mut bytes): (DescribeInput, _) = read_compact_prefix(bytes)?;
+    Ok(evaluate_view(header, root, digest, preview, reader)?.0)
+}
+
+fn evaluate_view(
+    header: &[u8],
+    root: ContentHash,
+    digest: ContentHash,
+    preview: Option<Vec<u8>>,
+    reader: &mut impl DescribeReader,
+) -> Result<(Evaluated, DescribeWork), NativeStop> {
+    let (header, rest): (DescribeHeader, _) = read_compact_prefix(header)?;
+    if !rest.is_empty() {
+        return Err(NativeStop::Entry("trailing Describe input".into()));
+    }
     if header.root != root || header.digest != digest {
         return Err(NativeStop::Entry(
             "the Describe input names a different packed assembly".into(),
         ));
     }
-    let mut seen = BTreeSet::new();
-    let mut join = Join::new(&header.entry);
-    let mut result = None;
-    // Keep a small number of independent ABI caches across batches. Each
-    // worker holds about a MiB of member input, rounded up to whole packs.
-    // A loose chunk has no pack size bound, so stream it one unit at a time.
-    let width = hirsel_guard::jobs().min(6);
-    let mut caches: Vec<_> = (0..width)
-        .map(|_| normal::AbiClosureCache::default())
-        .collect();
-    let mut batch = Vec::new();
-    let mut size = 0_u64;
-    const GROUP_BYTES: u64 = 1 << 20;
-    for _ in 0..header.chunks {
-        let ((pack, count), rest): ((Option<ObjectRef>, usize), _) = read_compact_prefix(bytes)?;
-        bytes = rest;
-        if !batch.is_empty() && (pack.is_none() || (size >= GROUP_BYTES && batch.len() == width)) {
-            join_packs(&mut batch, &mut caches, &header, &mut join, &mut result)?;
-        }
-        let mut chunk = if let Some(pack) = pack {
-            Some(DescribePack {
-                hash: pack.hash,
-                frame: describe_frame(&mut bytes, pack)?,
-                members: Vec::new(),
-            })
-        } else {
-            None
-        };
-        for _ in 0..count {
-            let ((identity, values, body), rest): ((Identity, Constants, ObjectRef), _) =
-                read_compact_prefix(bytes)?;
-            bytes = rest;
-            if !seen.insert(identity.clone()) {
-                return Err(NativeStop::Entry("duplicate Describe member".into()));
-            }
-            if let Some(chunk) = &mut chunk {
-                chunk.members.push((identity, values, body));
-            } else {
-                let mut module = normal::assembly_module(describe_frame(&mut bytes, body)?);
-                hirsel_code_admission::bind_module_constants(&mut module, &values);
-                if identity == header.entry {
-                    result = Some(result_layout(&identity, &header.decl, &module)?);
-                }
-                join.add(&identity, Cow::Owned(module), FuncId(0))
-                    .map_err(NativeStop::Entry)?;
-            }
-        }
-        if let Some(chunk) = chunk {
-            if batch.is_empty() || size >= GROUP_BYTES {
-                batch.push(Vec::new());
-                size = 0;
-            }
-            for (_, _, body) in &chunk.members {
-                size = size.saturating_add(body.len);
-            }
-            batch.last_mut().unwrap().push(chunk);
-        }
-    }
-    join_packs(&mut batch, &mut caches, &header, &mut join, &mut result)?;
-    drop(caches);
-    if !bytes.is_empty() {
-        return Err(NativeStop::Entry("trailing Describe input".into()));
-    }
-    let (module, function) = join.finish().map_err(NativeStop::Entry)?;
-    let launch = Metadata::embedded(Some(digest.0), &header.target, header.n_place, true)
+    let mut launch = Metadata::embedded(Some(digest.0), &header.target, header.n_place, true)
         .with_launch_identity(Some(header.revision.0), true);
-    evaluate_description(
-        module,
-        function,
-        result.ok_or_else(|| NativeStop::Entry("the Describe entry is absent".into()))?,
-        header.limit,
-        &header.revisions,
-        &launch,
-    )
-}
-
-struct DescribePack<'a> {
-    hash: ContentHash,
-    frame: &'a [u8],
-    members: Vec<(Identity, Constants, ObjectRef)>,
-}
-
-fn join_packs(
-    batch: &mut Vec<Vec<DescribePack<'_>>>,
-    caches: &mut [normal::AbiClosureCache],
-    header: &DescribeInput,
-    join: &mut Join<'_>,
-    result: &mut Option<ResultLayout>,
-) -> Result<(), NativeStop> {
-    let tasks = batch.iter().zip(caches).collect();
-    let prepared =
-        hirsel_guard::in_order(tasks, |(group, cache)| prepare_packs(group, cache, header))?;
-    for (units, layout) in prepared {
-        if layout.is_some() {
-            *result = layout;
+    if let Some(input) = preview {
+        if input.len() as u64 > header.n_place {
+            return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
         }
-        for unit in units {
-            join.add_prepared(unit).map_err(NativeStop::Entry)?;
-        }
+        launch = launch.with_preview(input);
     }
-    batch.clear();
-    Ok(())
+    let mut view = ReaderView {
+        reader,
+        packs: HashMap::new(),
+        members: 0,
+        reads: 0,
+    };
+    Operation {
+        entry: &header.entry,
+        decl: &header.decl,
+        limit: header.limit,
+        revisions: &header.revisions,
+        launch: &launch,
+    }
+    .evaluate(&mut view)
 }
 
-fn prepare_packs<'a>(
-    group: &'a [DescribePack<'_>],
-    cache: &mut normal::AbiClosureCache,
-    header: &DescribeInput,
-) -> Result<(Vec<PreparedUnit<'a>>, Option<ResultLayout>), NativeStop> {
-    // unbounded-ok: the launcher copies already-admitted packs into a private
-    // snapshot and runs this inspector under a process memory limit.
-    let budget = limits::local_budget();
-    let mut units = Vec::new();
-    let mut result = None;
-    for chunk in group {
-        let pack = packed::decode_pack(chunk.frame, chunk.hash, &budget.debit())?;
-        for (identity, values, body) in &chunk.members {
-            let index = pack.find_body(body.hash).ok_or_else(|| {
-                NativeStop::Entry("the Describe member is absent from its pack".into())
-            })?;
-            let mut module = pack.unpack_module(index).map_err(AdmissionError::from)?;
-            hirsel_code_admission::bind_module_constants(&mut module, values);
-            if identity == &header.entry {
-                result = Some(result_layout(identity, &header.decl, &module)?);
-            }
-            units.push(PreparedUnit::new(
-                identity,
-                Cow::Owned(module),
-                FuncId(0),
-                cache,
+struct ReaderView<'r, R> {
+    reader: &'r mut R,
+    packs: HashMap<ContentHash, PackedClosure>,
+    members: usize,
+    reads: usize,
+}
+
+impl<R: DescribeReader> MemberView for ReaderView<'_, R> {
+    fn indexed(&self) -> usize {
+        self.members
+    }
+    fn packs(&self) -> usize {
+        self.reads
+    }
+    fn load(&mut self, symbol: &ContentHash) -> Result<Option<(Identity, Module)>, NativeStop> {
+        let mut request = Vec::new();
+        write_compact(&mut request, &DescribeRequest::Member(*symbol))?;
+        let reply = self.reader.ask(&request)?;
+        self.members += 1;
+        let (reply, rest): (MemberReply, _) = read_compact_prefix(&reply)?;
+        if !rest.is_empty() {
+            return Err(NativeStop::Entry("trailing Describe reply".into()));
+        }
+        let Some((identity, values, body, pack, loose)) = reply else {
+            return Ok(None);
+        };
+        if identity.digest() != *symbol {
+            return Err(NativeStop::Entry(
+                "the Describe view answered a different member".into(),
             ));
         }
+        let mut module = match pack {
+            None => {
+                if loose.len() as u64 != body.len || ObjectKind::Body.hash(&loose) != body.hash {
+                    return Err(NativeStop::Entry(
+                        "the Describe member does not match its body".into(),
+                    ));
+                }
+                normal::assembly_module(&loose)
+            }
+            Some(pack) => {
+                if !self.packs.contains_key(&pack.hash) {
+                    let mut request = Vec::new();
+                    write_compact(&mut request, &DescribeRequest::Pack(pack.hash))?;
+                    let frame = self.reader.ask(&request)?;
+                    if frame.len() as u64 != pack.len {
+                        return Err(NativeStop::Entry(
+                            "the Describe pack does not match its length".into(),
+                        ));
+                    }
+                    // unbounded-ok: the inspector runs under a process memory limit
+                    // and the admitting side verified this content-addressed pack.
+                    let budget = limits::local_budget();
+                    let decoded = packed::decode_pack(&frame, pack.hash, &budget.debit())?;
+                    self.packs.insert(pack.hash, decoded);
+                    self.reads += 1;
+                }
+                let decoded = &self.packs[&pack.hash];
+                let entry = decoded.find_body(body.hash).ok_or_else(|| {
+                    NativeStop::Entry("the Describe member is absent from its pack".into())
+                })?;
+                decoded.unpack_module(entry).map_err(AdmissionError::from)?
+            }
+        };
+        hirsel_code_admission::bind_module_constants(&mut module, &values);
+        Ok(Some((identity, module)))
     }
-    Ok((units, result))
-}
-
-fn describe_frame<'a>(bytes: &mut &'a [u8], object: ObjectRef) -> io::Result<&'a [u8]> {
-    let len = usize::try_from(object.len).map_err(io::Error::other)?;
-    let (frame, rest) = bytes
-        .split_at_checked(len)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-    *bytes = rest;
-    Ok(frame)
 }
 
 struct ResultLayout {
@@ -356,19 +627,19 @@ fn result_layout(
 fn evaluate_description(
     module: Module,
     function: FuncId,
-    layout: ResultLayout,
+    layout: &ResultLayout,
     limit: u64,
     revisions: &hirsel_core_eval::Revisions,
     launch: &Metadata,
-) -> Result<Evaluated, NativeStop> {
+) -> Result<Evaluated, FuncId> {
     let ResultLayout {
         size,
         tag,
         exit,
         grants,
     } = layout;
-    let mut result = vec![0; size];
-    let grants = vec![0; grants];
+    let mut result = vec![0; *size];
+    let grants = vec![0; *grants];
     let (report, _) = hirsel_core_eval::run_entry_with_grants(
         Cow::Owned(module),
         function,
@@ -388,6 +659,9 @@ fn evaluate_description(
         None,
         None,
     );
+    if let (Outcome::Stopped("AbsentBody"), Some(absent)) = (&report.outcome, report.absent) {
+        return Err(absent);
+    }
     let mut stderr = report.stderr;
     let status = match report.outcome {
         Outcome::Returned(_) => {
@@ -395,10 +669,10 @@ fn evaluate_description(
             let width = tag.width as usize;
             let at = tag.offset as usize;
             word[..width].copy_from_slice(&result[at..at + width]);
-            if case_of(&tag, u64::from_le_bytes(word)) == 0 {
+            if case_of(tag, u64::from_le_bytes(word)) == 0 {
                 0
             } else {
-                match result[exit] {
+                match result[*exit] {
                     status @ 1..=100 => i32::from(status),
                     _ => 1,
                 }
@@ -427,106 +701,172 @@ fn evaluate_description(
 mod tests {
     use super::*;
 
-    #[test]
-    fn packed_describe_evaluates_a_callee_from_pooled_rows() {
-        let mut module = hirsel_core_ir::text::parse(
+    struct Members {
+        units: HashMap<ContentHash, (Identity, Module)>,
+        indexed: usize,
+    }
+
+    impl MemberView for Members {
+        fn indexed(&self) -> usize {
+            self.indexed
+        }
+        fn packs(&self) -> usize {
+            0
+        }
+        fn load(&mut self, symbol: &ContentHash) -> Result<Option<(Identity, Module)>, NativeStop> {
+            Ok(self.units.remove(symbol))
+        }
+    }
+
+    fn release(helper: u8, extra: bool, omit: Option<&str>) -> (Identity, Members) {
+        let (extra_inst, extra_call, extra_fn) = if extra {
+            (
+                "inst n5 = app@1/main/extra [] []\n",
+                "  call f5 g2 ()\n",
+                "fn f5 = n5 g2 {\nb0:\n  return\n}\n",
+            )
+        } else {
+            ("", "", "")
+        };
+        let text = format!(
             r#"core v1
-type t0 = own "core@1/core/Exit" { status: u8 }
-type t1 = own "Result" | Ok { } | Error { error: t0 }
+type t0 = own "core@1/core/Exit" {{ status: u8 }}
+type t1 = own "Result" | Ok {{ }} | Error {{ error: t0 }}
 sig g0 = () -> () dest t1
 sig g1 = () -> (u8)
-inst n0 = app@1/main/serve [] []
-inst n1 = app@1/main/status [] []
-fn f0 = n0 g0 {
+sig g2 = () -> ()
+inst n0 = app@1/main/main [] []
+inst n1 = app@1/main/describe [] []
+inst n2 = app@1/main/helper [] []
+inst n3 = app@1/main/serve [] []
+inst n4 = app@1/main/indirect [] []
+{extra_inst}fn f0 = n0 g0 {{
   addr a0 = v0 : t1
   addr a1 = a0 case 1 0 : t0
   addr a2 = a1 field 0 : u8
 b0(v0: ptr(place t1)):
   step
   v1: u8 = call f1 g1 ()
+  v2: u8 = const 0
+  v3: bool = eq v1, v2
+  branch v3, b1, b2
+b1:
+  address a0
+  set_case a0, 0
+  return
+b2:
+  call f3 g2 ()
   address a0
   set_case a0, 1
   address a1
   address a2
   store a2, v1
   return
-}
-fn f1 = n1 g1 {
+}}
+fn f1 = n1 g1 {{
 b0:
-  v0: u8 = const 37
+  v0: ptr(fn g2) = fnref f4
+  call v0 g2 ()
+  v1: u8 = call f2 g1 ()
+  return v1
+}}
+fn f2 = n2 g1 {{
+b0:
+  v0: u8 = const {helper}
   return v0
-}
-"#,
-        )
-        .unwrap();
-        let entry = module.identity(module.functions[0].instance);
-        let callee = module.identity(module.functions[1].instance);
+}}
+fn f3 = n3 g2 {{
+b0:
+{extra_call}  return
+}}
+fn f4 = n4 g2 {{
+b0:
+  return
+}}
+{extra_fn}"#
+        );
+        let module = hirsel_core_ir::text::parse(&text).unwrap();
         let positions = hirsel_core_ir::source::SourceMap::default();
-        let object = |bytes: &[u8]| ObjectRef {
-            hash: ObjectKind::Body.hash(bytes),
-            len: bytes.len() as u64,
-        };
-        let (callee_body, callee_annex) =
-            normal::encode_with_annex(&module, FuncId(1), &positions.positions());
-        module.functions[1].body = None;
-        let (entry_body, entry_annex) =
-            normal::encode_with_annex(&module, FuncId(0), &positions.positions());
-        let mut builder = normal::PackedClosureBuilder::default();
-        let callee_ref = object(&callee_body.bytes);
-        builder
-            .add_body(callee_ref.hash, &callee_body.bytes, &callee_annex.encode())
-            .unwrap();
-        let pack = packed::compress_pack(&builder.encode()).unwrap();
-
-        let header = DescribeInput {
-            root: ContentHash::of_bytes(b"recipe"),
-            digest: ContentHash::of_bytes(b"assembly"),
-            target: crate::host::HOST_TARGET.triple().to_owned(),
-            n_place: 4096,
-            revision: ContentHash::default(),
-            limit: 1 << 20,
-            decl: EntryDecl {
-                unit: false,
-                exit: true,
-                parameters: Vec::new(),
-                error: None,
-            },
-            entry: entry.clone(),
-            revisions: Default::default(),
-            chunks: 2,
-        };
-        let mut snapshot = Vec::new();
-        let values = Constants::new();
-        write_compact(&mut snapshot, &header).unwrap();
-        write_compact(&mut snapshot, &(None::<ObjectRef>, 1_usize)).unwrap();
-        write_compact(&mut snapshot, &(&entry, &values, object(&entry_body.bytes))).unwrap();
-        snapshot.extend_from_slice(&entry_body.bytes);
-        write_compact(&mut snapshot, &(Some(object(&pack)), 1_usize)).unwrap();
-        snapshot.extend_from_slice(&pack);
-        write_compact(&mut snapshot, &(&callee, &values, callee_ref)).unwrap();
-
-        let result = evaluate_packed_describe(&snapshot, header.root, header.digest).unwrap();
-        assert_eq!(result.status, 37, "{:?}", result.stderr);
-
-        let mut builder = normal::PackedClosureBuilder::default();
-        let entry_ref = object(&entry_body.bytes);
-        builder
-            .add_body(entry_ref.hash, &entry_body.bytes, &entry_annex.encode())
-            .unwrap();
-        let entry_pack = packed::compress_pack(&builder.encode()).unwrap();
-        snapshot.clear();
-        write_compact(&mut snapshot, &header).unwrap();
-        for (frame, id, body) in [
-            (&pack, &callee, callee_ref),
-            (&entry_pack, &entry, entry_ref),
-        ] {
-            write_compact(&mut snapshot, &(Some(object(frame)), 1_usize)).unwrap();
-            snapshot.extend_from_slice(frame);
-            write_compact(&mut snapshot, &(id, &values, body)).unwrap();
+        let mut units = HashMap::new();
+        for (i, function) in module.functions.iter().enumerate() {
+            let identity = module.identity(function.instance);
+            if omit.is_some_and(|name| identity.definition.0.name == name) {
+                continue;
+            }
+            let mut alone = module.clone();
+            for (j, other) in alone.functions.iter_mut().enumerate() {
+                if j != i {
+                    other.body = None;
+                }
+            }
+            let (encoded, _) =
+                normal::encode_with_annex(&alone, FuncId(i as u32), &positions.positions());
+            units.insert(
+                identity.digest(),
+                (identity, normal::assembly_module(&encoded.bytes)),
+            );
         }
-        let pooled = evaluate_packed_describe(&snapshot, header.root, header.digest).unwrap();
-        assert_eq!(pooled.status, result.status);
-        assert_eq!(pooled.stdout, result.stdout);
-        assert_eq!(pooled.stderr, result.stderr);
+        let indexed = units.len();
+        let entry = module.identity(module.functions[0].instance);
+        (entry, Members { units, indexed })
+    }
+
+    fn describe(
+        helper: u8,
+        extra: bool,
+        omit: Option<&str>,
+    ) -> Result<(i32, DescribeWork), NativeStop> {
+        let (entry, mut members) = release(helper, extra, omit);
+        let decl = EntryDecl {
+            unit: false,
+            exit: true,
+            parameters: Vec::new(),
+            error: None,
+        };
+        let launch = Metadata::embedded(None, crate::host::HOST_TARGET.triple(), 4096, true);
+        let (evaluated, work) = Operation {
+            entry: &entry,
+            decl: &decl,
+            limit: 1 << 20,
+            revisions: &Default::default(),
+            launch: &launch,
+        }
+        .evaluate(&mut members)?;
+        Ok((evaluated.status, work))
+    }
+
+    #[test]
+    fn describe_joins_only_the_bodies_the_operation_reaches() {
+        let (status, base) = describe(0, false, None).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(
+            base,
+            DescribeWork {
+                indexed: 5,
+                packs: 0,
+                joined: 4,
+                evaluations: 3
+            }
+        );
+        let (status, grown) = describe(0, true, None).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(grown.joined, base.joined);
+        assert_eq!(grown.evaluations, base.evaluations);
+        assert_eq!(grown.indexed, base.indexed + 1);
+
+        let (status, served) = describe(9, true, None).unwrap();
+        assert_eq!(status, 9);
+        assert_eq!(served.joined, base.joined + 2);
+    }
+
+    #[test]
+    fn describe_refuses_a_body_outside_the_admitted_view() {
+        let refused = describe(0, false, Some("indirect")).unwrap_err();
+        assert!(
+            refused.to_string().contains("outside the admitted release"),
+            "{refused}"
+        );
+        let refused = describe(0, false, Some("main")).unwrap_err();
+        assert!(refused.to_string().contains("entry is absent"), "{refused}");
     }
 }

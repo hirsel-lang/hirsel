@@ -37,9 +37,7 @@ impl crate::code_admission::RuntimeRelease {
         Ok((plan, executor))
     }
 
-    /// The toolchain key that identifies a packed Place module assembled from
-    /// this verified release under `options` (recipe, backend, target, module ABI,
-    /// recording, and launch emission flags).
+    /// The toolchain half of this release's packed build identity under `options`.
     pub fn packed_toolchain(&self, options: &NativeOptions) -> Result<ContentHash, NativeStop> {
         let main = self.recipe().serve().expect("admitted Serve");
         let annex = &self.closure.export.units[&main.identity].annex;
@@ -47,22 +45,7 @@ impl crate::code_admission::RuntimeRelease {
             .1
             .as_deref()
             .ok_or_else(|| NativeStop::Entry("Serve lacks startup parameters".into()))?;
-        let (mut options, _) = launch_options(self.recipe(), parameters, None, options)?;
-        options.output_kind = OutputKind::Module;
-        if options.backend == Backend::Llvm {
-            options.codegen = hirsel_core_ids::CodegenProfile::Speed;
-        }
-        let environment =
-            ContentHash::of_bytes(&crate::native::environment(&options, hirsel_mod::abi())?);
-        Ok(key(
-            "hirsel.packed-assembly-toolchain.v1",
-            &(
-                environment,
-                options.debug_lines,
-                options.place_allowance,
-                options.stack_reserve,
-            ),
-        )?)
+        super::build_identity::packed_toolchain(self.recipe(), parameters, options)
     }
 
     /// Assemble a packed Place module directly from this already-admitted runtime
@@ -70,6 +53,14 @@ impl crate::code_admission::RuntimeRelease {
     pub fn assemble_place_module(
         &self,
         _published: &CodeStore,
+        lease: &crate::code_admission::ReleaseLease<'_>,
+        options: &NativeOptions,
+    ) -> Result<BuildProduct, NativeStop> {
+        self.assemble_leased(lease, options)
+    }
+
+    pub(super) fn assemble_leased(
+        &self,
         lease: &crate::code_admission::ReleaseLease<'_>,
         options: &NativeOptions,
     ) -> Result<BuildProduct, NativeStop> {
@@ -90,11 +81,8 @@ impl crate::code_admission::RuntimeRelease {
             .1
             .as_deref()
             .ok_or_else(|| NativeStop::Entry("Serve lacks startup parameters".into()))?;
-        let (mut options, decl) = launch_options(self.recipe(), parameters, None, options)?;
-        options.output_kind = OutputKind::Module;
-        if options.backend == Backend::Llvm {
-            options.codegen = hirsel_core_ids::CodegenProfile::Speed;
-        }
+        let (options, decl) =
+            super::build_identity::module_options(self.recipe(), parameters, options)?;
 
         let place = self
             .closure

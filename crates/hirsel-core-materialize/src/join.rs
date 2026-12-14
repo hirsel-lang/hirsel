@@ -109,6 +109,10 @@ pub struct PreparedUnit<'a> {
 }
 
 impl<'a> PreparedUnit<'a> {
+    pub fn symbols(&self) -> &[ContentHash] {
+        &self.symbols
+    }
+
     pub fn new(
         identity: &'a Identity,
         module: Cow<'a, Module>,
@@ -568,6 +572,10 @@ impl<'e> Join<'e> {
             .take()
             .expect("the body copy holds the named rows");
         Ok(())
+    }
+
+    pub fn symbols(&self) -> impl Iterator<Item = (FuncId, ContentHash)> + '_ {
+        self.functions.iter().map(|(symbol, &f)| (f, *symbol))
     }
 
     pub fn finish(mut self) -> Result<(Module, FuncId), String> {
