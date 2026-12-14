@@ -1,0 +1,320 @@
+fn limit_session(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    head: Sender[HeadInput],
+    offer: u32,
+) -> WireSession[()] {
+    let mut owner = piece_session(tasks, c, r, head)
+    owner.seat.record_limit = wire_session_record_limit(offer, owner.budget)
+    list.push(mut owner.seat.subs, (2u32, 1u64))
+    take owner
+}
+
+fn limit_group_bytes(width: u64) -> u64 {
+    owed_group_size(fixture_owed_group(1u32, true, piece_board(width, 1u8)))
+}
+
+// Rows whose Complete group makes a Batch of exactly `whole` bytes after `envelope`.
+fn limit_rows(whole: u64, envelope: u64, mark: u8) -> Option[List[SubRow]] {
+    let base = envelope + limit_group_bytes(64u64)
+    if whole < base {
+        return None
+    }
+    let width = 64u64 + (whole - base)
+    if envelope + limit_group_bytes(width) != whole {
+        return None
+    }
+    Some(piece_board(width, mark))
+}
+
+fn limit_body(take rows: List[SubRow]) -> OweBody {
+    let mut generations: List[(u32, u64)] = list.new()
+    list.push(mut generations, (1u32, 1u64))
+    let mut groups: List[OwedGroup] = list.new()
+    list.push(mut groups, fixture_owed_group(1u32, true, rows))
+    let mut content = empty_owe_content()
+    content.generations = take generations
+    content.rows = take rows
+    content.groups = take groups
+    Content(take content)
+}
+
+fn sibling_body() -> OweBody {
+    let mut generations: List[(u32, u64)] = list.new()
+    list.push(mut generations, (2u32, 1u64))
+    let mut rows = piece_board(32u64, 9u8)
+    rows[0u64].sub = 2u32
+    let mut groups: List[OwedGroup] = list.new()
+    list.push(mut groups, fixture_owed_group(2u32, false, rows))
+    let mut content = empty_owe_content()
+    content.generations = take generations
+    content.rows = take rows
+    content.groups = take groups
+    Content(take content)
+}
+
+// The image at `version`, then the sibling's Delta one version later.
+fn limit_stage(
+    mut owner: WireSession[()],
+    mut work: WireWork,
+    version: u64,
+    take rows: List[SubRow],
+) -> bool {
+    piece_stage(mut owner, mut work, version, limit_body(take rows))
+        && piece_stage(mut owner, mut work, version + 1u64, sibling_body())
+}
+
+type LimitSeen: send {
+    complete: Option[Bytes],
+    sibling: bool,
+    pieces: u64,
+    refused: Option[(u64, u64)],
+    single: Option[(Frame, u64)],
+    broken: bool
+}
+
+fn limit_drain(mut owner: WireSession[()], mut work: WireWork, capacity: u64) -> LimitSeen {
+    let mut seen = LimitSeen(
+        complete: None,
+        sibling: false,
+        pieces: 0u64,
+        refused: None,
+        single: None,
+        broken: false,
+    )
+    let mut open: Option[PieceTransfer] = None
+    while let Some(take frame) = piece_poll(mut owner, mut work) {
+        let length = piece_frame_bytes(frame)
+        let whole = match take frame {
+            Piece(transfer, total, offset, take data) => {
+                seen.pieces += 1u64
+                match take_piece(mut open, transfer, total, offset, data, capacity) {
+                    Ok(Waiting) => None,
+                    Ok(Assembled(take f)) => Some(take f),
+                    Error(_) => {
+                        seen.broken = true
+                        None
+                    },
+                }
+            },
+            Ended(1u32, Refused(Budget(Room(requested: asked, available: room)))) => {
+                seen.refused = Some((asked, room))
+                None
+            },
+            take other => {
+                if let Error(_) = frame_admitted(mut open, other, length, capacity) {
+                    seen.broken = true
+                }
+                if seen.pieces == 0u64 && carries_complete(other) {
+                    seen.single = Some((clone(other), length))
+                }
+                Some(take other)
+            },
+        }
+        if let Some(Batch(_, _, _, groups, ..)) = whole {
+            for take row in publication_rows(clone(groups)) {
+                if row.sub == 2u32 {
+                    seen.sibling = true
+                }
+            }
+            if complete_subs(groups) == [1u32] {
+                seen.complete = piece_value(groups)
+            }
+        }
+    }
+    seen.broken = seen.broken || option.is_some(open) || option.is_some(work.state.writes.transfer)
+    take seen
+}
+
+// Around a session's record limit a Complete-bearing Batch, counted whole with its envelope and
+// Round, is delivered atomically up to and at the limit, in one frame or as Pieces, and one byte
+// past it ends only that instance with the saturating payload room: no Piece, no Reset, and the
+// sibling's Delta still arrives. A zero offer admits no Complete and leaves Deltas usable.
+pub fn law_receive_record_limit(tasks: Tasks, c: Clock, r: Random) -> bool {
+    let half: u32 = int.narrow(PIECE_FRAME / 2u64)
+    let fragmented: u32 = int.narrow(3u64 * PIECE_FRAME)
+    let offers = [half, fragmented, 0u32]
+    let mut version = 10u64
+    for offer in offers {
+        for round in [false, true] {
+            let envelope = BATCH_HEADER_BYTES
+                + if round {
+                    round_bytes(1u64, 1u64, 0u64)
+                } else {
+                    0u64
+                }
+            let limit: u64 = int.widen(offer)
+            let mut wholes: List[u64] = list.new()
+            if limit == 0u64 {
+                list.push(mut wholes, envelope + limit_group_bytes(64u64))
+            } else {
+                list.push(mut wholes, limit - 1u64)
+                list.push(mut wholes, limit)
+                list.push(mut wholes, limit + 1u64)
+            }
+            for whole in wholes {
+                version += 2u64
+                let (head, requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+                let mut owner = limit_session(tasks, c, r, head, offer)
+                let mut work = wire_work()
+                if round {
+                    list.push(
+                        mut owner.seat.queue_progress,
+                        WireQueueProgress(handle: 4u64, terminal: Some(3u64), sent: false),
+                    )
+                }
+                let Some(rows) = limit_rows(whole, envelope, int.narrow(whole % 251u64)) else {
+                    return false
+                }
+                let expected = clone(rows[0u64].value)
+                let group = owed_group_size(fixture_owed_group(1u32, true, clone(rows)))
+                if !limit_stage(mut owner, mut work, version, take rows) {
+                    return false
+                }
+                let seen = limit_drain(mut owner, mut work, order.max(limit, 1u64))
+                let _ = take requests
+                if seen.broken || owner.seat.reset_seen || !seen.sibling {
+                    return false
+                }
+                if whole <= limit {
+                    let fragmented = whole > PIECE_FRAME
+                    if seen.complete != expected
+                        || option.is_some(seen.refused)
+                        || (seen.pieces != 0u64) != fragmented {
+                        return false
+                    }
+                    if let Some((single, length)) = seen.single {
+                        let mut open: Option[PieceTransfer] = None
+                        if length != whole
+                            || frame_admitted(mut open, single, length, length - 1u64) == Ok(()) {
+                            return false
+                        }
+                    }
+                } else {
+                    let room = int.saturating_sub(limit, envelope + COMPLETE_HEADER_BYTES)
+                    if seen.refused != Some((group - COMPLETE_HEADER_BYTES, room))
+                        || option.is_some(seen.complete)
+                        || seen.pieces != 0u64 {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+@test
+fn test_receive_record_limit(tasks: Tasks, clock: Clock, random: Random) -> Result[(), ()] {
+    if law_receive_record_limit(tasks, clock, random) {
+        Ok(())
+    } else {
+        Error(())
+    }
+}
+
+// With the default budget one 300 KiB image is refused to a 256 KiB receiver alone, while a
+// funded peer on the same view takes it atomically as Pieces; neither loses its sibling.
+pub fn law_receive_limit_peers(tasks: Tasks, c: Clock, r: Random) -> bool {
+    let whole = 300u64 * 1024u64
+    for offer in [262144u32, 4294967295u32] {
+        let (head, requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+        let mut owner = limit_session(tasks, c, r, head, offer)
+        let mut work = wire_work()
+        let Some(rows) = limit_rows(whole, BATCH_HEADER_BYTES, 7u8) else {
+            return false
+        }
+        if !limit_stage(mut owner, mut work, 11u64, take rows) {
+            return false
+        }
+        let seen = limit_drain(mut owner, mut work, 1048576u64)
+        let _ = take requests
+        let funded = offer != 262144u32
+        if seen.broken
+            || owner.seat.reset_seen
+            || !seen.sibling
+            || option.is_some(seen.complete) != funded
+            || option.is_some(seen.refused) == funded
+            || (seen.pieces >= 2u64) != funded {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn test_receive_limit_peers(tasks: Tasks, clock: Clock, random: Random) -> Result[(), ()] {
+    if law_receive_limit_peers(tasks, clock, random) {
+        Ok(())
+    } else {
+        Error(())
+    }
+}
+
+// The publisher ends only a Complete that cannot fit one record with the owe's envelope and
+// Round, removes its rows, stamp and due entry, and leaves the rest of the owe deliverable.
+@test
+fn test_unfit_complete_refused_alone() -> Result[(), String] {
+    let mut subs = subscriptions()
+    let small = fixture_owed_group(1u32, true, piece_board(64u64, 1u8))
+    let mut wide = piece_board(4096u64, 2u8)
+    wide[0u64].sub = 2u32
+    let large = fixture_owed_group(2u32, true, clone(wide))
+    let small_size = owed_group_size(small)
+    let large_size = owed_group_size(large)
+    let mut content = empty_owe_content()
+    list.push(mut content.generations, (1u32, 5u64))
+    list.push(mut content.generations, (2u32, 6u64))
+    content.rows = piece_board(64u64, 1u8)
+    for take row in take wide {
+        list.push(mut content.rows, take row)
+    }
+    list.push(mut content.groups, take small)
+    list.push(mut content.groups, take large)
+    list.push(mut content.due, 2u32)
+    list.push(
+        mut content.progress,
+        QueueAdvance(owner: None, queue: Some(1u64), handle: Some(1u64), terminal: Some(2u64)),
+    )
+    content.group_bytes = small_size + large_size
+    content.record_bytes = small_size + large_size
+    content.frame_limit = PIECE_FRAME
+    let envelope = BATCH_HEADER_BYTES + round_bytes(1u64, 1u64, 1u64)
+    // The small image fits with the Round; the large one would fit alone without it.
+    content.record_limit = envelope + large_size - 1u64
+    let mut out = Owe(session: 7u64, version: 9u64, body: Content(take content))
+    refuse_unfit_completes(mut subs, mut out)
+    let after = owe_content_view(out)
+    let room = content_room(after, 2u32)
+    let expected = Some((
+        large_size - COMPLETE_HEADER_BYTES,
+        envelope + large_size - 1u64 - envelope - COMPLETE_HEADER_BYTES,
+    ))
+    if owe_completes(after) != [1u32] || room != expected {
+        return Error("the unfit Complete was not refused alone with its payload room")
+    }
+    for row in after.rows {
+        if row.sub == 2u32 {
+            return Error("the refused instance kept its rows")
+        }
+    }
+    if option.is_some(sub_generation(after.generations, 2u32))
+        || list.len(after.due) != 0u64
+        || after.group_bytes != small_size
+        || !owe_frame_fits(out) {
+        return Error("the remaining owe was not left whole")
+    }
+    Ok(())
+}
+
+fn content_room(content: OweContent, sub: u32) -> Option[(u64, u64)] {
+    for ended in content.ended {
+        if ended.sub == sub && ended.generation == 6u64 {
+            if let Refused(Budget(Room(requested: asked, available: room))) = ended.outcome {
+                return Some((asked, room))
+            }
+        }
+    }
+    None
+}

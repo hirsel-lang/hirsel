@@ -726,10 +726,10 @@ fn wire_take_output[G: send](s: WireSession[G], mut work: WireWork) -> Result[Op
         generations: take instances,
         external: source,
     ) = continue_outcomes(mut work.state.writes.output, take selected, s.origin.frame_max)?
-    let pieces = wire_output_size(pending_frame)
+    let computed = wire_output_size(pending_frame)
         + cached_groups_size(tapes)
         + encoded_done_bytes(packed_done)
-        > s.origin.frame_max
+    let pieces = computed > s.origin.frame_max
     let stamps: List[(u32, u64)] = if pieces {
         clone(instances)
     } else {
@@ -774,7 +774,13 @@ fn wire_take_output[G: send](s: WireSession[G], mut work: WireWork) -> Result[Op
         }
     }
     if pieces {
-        return wire_open_transfer(mut work.state.writes, f, take stamps, s.origin.frame_max)
+        return wire_open_transfer(
+            mut work.state.writes,
+            f,
+            take stamps,
+            s.origin.frame_max,
+            order.min(computed, s.seat.record_limit),
+        )
     }
     Ok(Some(take f))
 }
@@ -784,12 +790,14 @@ fn wire_open_transfer(
     whole: Frame,
     take generations: List[(u32, u64)],
     max: u64,
+    bound: u64,
 ) -> Result[Option[Frame], u16] {
     let codec: std.codec.Codec[Frame] = std.codec.of()
     let mut record: Bytes = list.new()
     std.codec.encode(codec, mut record, whole) ?=> |_| 1009u16
-    if list.len(record) > 4294967295u64 {
-        return Error(1009u16)
+    // The staged size was judged against the record limit; a different encoding is a defect.
+    if list.len(record) != bound || bound > 4294967295u64 {
+        return Error(1011u16)
     }
     writes.transfers += 1u64
     writes
@@ -1208,12 +1216,57 @@ fn wire_stage_update_with_held[G: send](
         }
     }
     let allowance = wire_group_allowance(s.origin.frame_max, reply_slots_max(s.seat.reply_bounds))
+    let envelope = BATCH_HEADER_BYTES
+        + if rounds {
+            wire_pending_round_bytes(s, due)
+        } else {
+            0u64
+        }
+    let record_limit = s.seat.record_limit
+    if source != EventRound && list.len(live_complete) != 0u64 {
+        // A Complete that cannot travel as one record with its envelope and Round ends only its
+        // own instance.
+        let mut kept: List[OwedGroup] = list.new()
+        for take group in take live_groups {
+            let size = owed_group_size(group)
+            if group.complete && int.saturating_add(envelope, size) > record_limit {
+                let sub = group.sub
+                list.retain(
+                    mut live_complete,
+                    scoped fn(id: u32) -> bool {
+                        id != sub
+                    },
+                )
+                list.retain(
+                    mut generations,
+                    scoped fn(stamp: (u32, u64)) -> bool {
+                        stamp.0 != sub
+                    },
+                )
+                wire_end(
+                    mut s,
+                    mut output,
+                    sub,
+                    Refused(Budget(Room(
+                        requested: int.saturating_sub(size, COMPLETE_HEADER_BYTES),
+                        available: int.saturating_sub(
+                            record_limit,
+                            int.saturating_add(envelope, COMPLETE_HEADER_BYTES),
+                        ),
+                    ))),
+                )
+            } else {
+                list.push(mut kept, take group)
+            }
+        }
+        live_groups = take kept
+    }
     let requested = cached_groups_size(live_groups)
     // A Complete-bearing Batch past one frame travels as Pieces of one record; an exact event
     // never does.
     let record = source != EventRound
         && list.len(live_complete) != 0u64
-        && BATCH_HEADER_BYTES + requested <= s.seat.record_limit
+        && int.saturating_add(envelope, requested) <= record_limit
     if requested > allowance && !record {
         if list.len(live_complete) == 0u64 {
             if s.seat.reset_seen {
@@ -1474,6 +1527,23 @@ fn wire_take_round[G: send](mut s: WireSession[G], take due: List[u32]) -> Optio
         return None
     }
     Some(Round(advances: take advances, due: take due))
+}
+
+fn wire_pending_round_bytes[G: send](s: WireSession[G], due: List[u32]) -> u64 {
+    let mut advances = 0u64
+    let mut terminals = 0u64
+    for p in s.seat.queue_progress {
+        if !p.sent {
+            advances += 1u64
+            if option.is_some(p.terminal) {
+                terminals += 1u64
+            }
+        }
+    }
+    if advances == 0u64 {
+        return 0u64
+    }
+    round_bytes(advances, terminals, list.len(due))
 }
 
 fn wire_progress_unsent[G: send](mut s: WireSession[G]) {
