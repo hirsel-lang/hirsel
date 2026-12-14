@@ -116,7 +116,7 @@ export class Place {
       const image = new Map<string, ReadonlyMap<string, unknown>>([['cards', new Map(rows)]]);
       return {denied: false, value, image, coverage, print: print([value, rows, coverage])};
     };
-    if (b.count === 0n || b.count > PAGE_MAX) return done({tag: 'Declined'}, [], {});
+    if (b.count === 0n || b.count > PAGE_MAX) return done({tag: 'Declined'}, [], {cards: {tag: 'Covered', spans: []}});
     const key = (card: bigint) => hex(tuple([b.project, card], 2));
     const ascending = b.direction.tag === 'Ascending';
     let lo: Bound = {tag: 'Included', key: key(0n)}, hi: Bound = {tag: 'Included', key: key(LAST)};

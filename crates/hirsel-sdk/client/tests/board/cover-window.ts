@@ -193,11 +193,12 @@ export function coverWindowLaws(open: Open) {
       assert.deepEqual(await visit(asc(2n, 20n)), page([30n, 40n], 40n, false));
       assert.deepEqual(await visit(desc(2n, 20n)), page([10n], 10n, false));
 
-      assert.deepEqual(await visit(asc(9n)), {tag: 'Unavailable', reason: 'Declined'});
-      assert.deepEqual(await visit(asc(0n)), {tag: 'Unavailable', reason: 'Declined'});
-      assert.equal(pager.coverage(), undefined);
-      const h = await held(a);
-      assert.deepEqual([h.views, h.rows, h.subscriptions], [1, 0, 1]);
+      for (const count of [9n, 0n]) {
+        assert.deepEqual(await visit(asc(count)), {tag: 'Unavailable', reason: 'Declined'});
+        assert.deepEqual(pager.coverage(), {tag: 'Covered', spans: []});
+        const h = await held(a);
+        assert.deepEqual([h.views, h.rows, h.subscriptions], [1, 0, 1]);
+      }
       pager.close();
       await a.settle();
       assert.deepEqual(await held(a), {views: 0, rows: 0, bytes: 0, staged: 0, subscriptions: 0, interests: 0});
