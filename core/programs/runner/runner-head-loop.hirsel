@@ -63,6 +63,24 @@ pub type HeadInput: send =
     | OwnedFinishCommand(Box[OwnedFinishWork])
     | OwnedPinsLost
 
+type HeadBatch {
+    to: Option[WirePort],
+    items: List[HeadIn],
+    next: u64,
+}
+
+// Fill each consumed slot from the tail. Once the two meet, the prefix
+// already holds the rest in pop order, including across turn boundaries.
+fn next_head_item(mut batch: HeadBatch) -> HeadIn {
+    let last = option.unwrap(list.pop(mut batch.items))
+    if batch.next >= list.len(batch.items) {
+        return take last
+    }
+    let i = batch.next
+    batch.next += 1u64
+    list.set(mut batch.items, i, take last)
+}
+
 type HeadLoop {
     class_decisions: Map[u32, Bytes],
     class_decision_epoch: u64,
@@ -79,7 +97,7 @@ type HeadLoop {
     reported: Option[((u64, u64), (u64, u64, u64, u64, u64, u64))],
     mailbox_reported: Option[u64],
     mailbox_next_ns: u64,
-    waiting: Deque[Requests],
+    waiting: Deque[HeadBatch],
     take_waiter: bool,
     clocked: bool,
     flight: bool,
@@ -538,9 +556,6 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 if count == 0u64 {
                     continue
                 }
-                for i in 0 .. count / 2u64 {
-                    list.swap(mut batch.items, i, count - 1u64 - i)
-                }
                 for i in 0 .. count {
                     number_arrival(mut batch.items[i], mut state.arrived)
                     let id = request_prof_id(batch.items[i])
@@ -566,7 +581,11 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                         prof.REASON_NONE,
                     )
                 }
-                deque.push_back(mut state.waiting, take batch)
+                let Requests(to: take to, items: take items) = take batch
+                deque.push_back(
+                    mut state.waiting,
+                    HeadBatch(to: take to, items: take items, next: 0u64),
+                )
                 continue
             },
             Some(OwnerLeft(owner)) => {
@@ -685,7 +704,8 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             Some(SnapshotCommand(take host_result)) => {
                 while let Some(take queued) = deque.pop_front(mut state.waiting) {
                     let mut batch = take queued
-                    while let Some(take item) = list.pop(mut batch.items) {
+                    while list.len(batch.items) != 0u64 {
+                        let item = next_head_item(mut batch)
                         prof.mark(
                             prof.STAGE_HEAD_QUEUE,
                             prof.EDGE_END,
@@ -1275,6 +1295,11 @@ fn queued_released(deliveries: List[QueueDelivery]) noalloc {
     }
 }
 
+type TurnOwner {
+    number: u64,
+    queue: Option[(store.QueueOwner, Bytes)],
+}
+
 fn run_requests_turn_item[G: send, H: shareable + inert + send](
     mut head: Head[G, H],
     mut queued_batch: List[QueueDelivery],
@@ -1283,7 +1308,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
     closed: bool,
     hold: bool,
     has_sink: bool,
-    mut cached_owner: u64,
+    mut cached_owner: TurnOwner,
 ) -> Result[bool, store.Error] waits {
     let id = head_in_id(item)
     prof.mark(
@@ -1332,7 +1357,7 @@ fn run_request_item[G: send, H: shareable + inert + send](
     closed: bool,
     hold: bool,
     has_sink: bool,
-    mut cached_owner: u64,
+    mut cached_owner: TurnOwner,
 ) -> Result[bool, store.Error] waits {
     let fast_ordered = !closed
         && !hold
@@ -1369,9 +1394,9 @@ fn run_request_item[G: send, H: shareable + inert + send](
     if list.len(head.waiting) != 0u64 {
         refresh_waiting(mut head, true)
     }
-    let owner = if option.is_none(req.seed) && cached_owner != 0u64 {
+    let owner = if option.is_none(req.seed) && cached_owner.number != 0u64 {
         let cur = latest.read(req.identity).number
-        if cur == cached_owner {
+        if cur == cached_owner.number {
             cur
         } else {
             if !latest.read(req.live).active {
@@ -1379,7 +1404,7 @@ fn run_request_item[G: send, H: shareable + inert + send](
                 return Ok(true)
             }
             note_port(mut head.ports, cur, to, req.live)
-            cached_owner = cur
+            cached_owner.number = cur
             cur
         }
     } else {
@@ -1393,21 +1418,28 @@ fn run_request_item[G: send, H: shareable + inert + send](
             return Ok(true)
         }
         note_port(mut head.ports, num, to, req.live)
-        cached_owner = num
+        cached_owner.number = num
         num
     }
-    begin_ordered_in_turn(mut head, mut queued_batch, take req, owner, has_sink)?
+    begin_ordered_in_turn(
+        mut head,
+        mut queued_batch,
+        take req,
+        owner,
+        has_sink,
+        mut cached_owner.queue,
+    )?
     Ok(true)
 }
 
 fn run_requests_turn_body[G: send, H: shareable + inert + send](
     mut head: Head[G, H],
     mut state: HeadLoop,
-    mut batch: Requests,
+    mut batch: HeadBatch,
     mut queued_batch: List[QueueDelivery],
     has_sink: bool,
 ) -> Result[(), store.Error] waits {
-    let mut cached_owner = 0u64
+    let mut cached_owner = TurnOwner(number: 0u64, queue: None)
     let mut ran_any = false
     while list.len(batch.items) != 0u64 {
         if head.cut || state.closed || option.is_some(state.pause) || state.resuming {
@@ -1416,12 +1448,13 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send](
         if ran_any && state.project_left == 0u64 {
             break
         }
-        let item = option.unwrap(list.pop(mut batch.items))
-        if !store.turn_batch_active(head.db)
-            && list.len(batch.items) != 0u64
-            && (!ran_any || state.project_left > 1u64) {
-            if let Requested(_) = view item {
-                let _ = store.begin_turn_batch(mut head.db)?
+        let item = next_head_item(mut batch)
+        if !store.turn_batch_active(head.db) {
+            cached_owner.queue = None
+            if list.len(batch.items) != 0u64 && (!ran_any || state.project_left > 1u64) {
+                if let Requested(_) = view item {
+                    let _ = store.begin_turn_batch(mut head.db)?
+                }
             }
         }
         let _ = run_requests_turn_item(
@@ -1443,7 +1476,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send](
 fn run_requests_turn[G: send, H: shareable + inert + send](
     mut head: Head[G, H],
     mut state: HeadLoop,
-    take incoming: Requests,
+    take incoming: HeadBatch,
 ) -> Result[(), store.Error] waits {
     let mut batch = take incoming
     let count = list.len(batch.items)
@@ -1453,9 +1486,9 @@ fn run_requests_turn[G: send, H: shareable + inert + send](
     let hold = option.is_some(state.pause) || state.resuming
     let has_sink = option.is_some(head.tel.t)
     if count == 1u64 || state.closed || hold {
-        let item = option.unwrap(list.pop(mut batch.items))
+        let item = next_head_item(mut batch)
         let mut queued_batch: List[QueueDelivery] = list.new()
-        let mut cached_owner = 0u64
+        let mut cached_owner = TurnOwner(number: 0u64, queue: None)
         let res = run_requests_turn_item(
             mut head,
             mut queued_batch,

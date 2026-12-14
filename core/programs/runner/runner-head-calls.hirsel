@@ -461,7 +461,7 @@ fn execute_local[G: send, H: shareable + inert + send](
         ) => route.local
             && route.position == request.id
             && store.queue_session_matches(hd.db, route.owner, request.caller, owner)?
-            && route.digest == Some(store.request_digest(request.key, request.arg))
+            && (option.is_some(route.cross) || option.is_some(route.digest))
             && (
                 option.is_some(preflight)
                     || recovery == Some(Unrecovered)
@@ -930,10 +930,15 @@ fn refuse_parked[G: send, H: shareable + inert + send](
 }
 
 fn ordered_route_current(db: store.Db, q: Request) -> Result[bool, store.Error] {
-    ordered_route_current_owner(db, q, latest.read(q.identity).number)
+    ordered_route_current_owner(db, q, latest.read(q.identity).number, None)
 }
 
-fn ordered_route_current_owner(db: store.Db, q: Request, owner: u64) -> Result[bool, store.Error] {
+fn ordered_route_current_owner(
+    db: store.Db,
+    q: Request,
+    owner: u64,
+    checked: Option[(store.QueueOwner, Bytes)],
+) -> Result[bool, store.Error] {
     let Ordered(route) = view q.origin else {
         return Ok(true)
     }
@@ -942,11 +947,20 @@ fn ordered_route_current_owner(db: store.Db, q: Request, owner: u64) -> Result[b
             && !route.local
             && route.position == q.p
             && route.digest == Some(q.digest)
-            && store.stream_record_matches(
+            && store.format.stream_record_matches(
                 q.stream,
-                store.StreamKey(caller: clone(q.caller), id: q.stream_id),
+                q.caller.issuer,
+                q.caller.subject,
+                q.stream_id.t,
+                q.stream_id.n,
             )
-            && store.queue_matches(db, route.owner, q.stream, owner)?,
+            && match view checked {
+                Some((bound, stream)) if bound == route.owner && stream == q.stream => {
+                    check_store_health(db)?
+                    store.queue_owner_claim(bound) == owner
+                },
+                _ => store.queue_matches(db, route.owner, q.stream, owner)?,
+            },
     )
 }
 
@@ -1198,6 +1212,7 @@ fn ordered_delivery_committed(
 fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
+    mut checked: Option[(store.QueueOwner, Bytes)],
     take q: Request,
     take raw: Bytes,
     ticket: store.Ticket,
@@ -1209,12 +1224,18 @@ fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
     }
     let Request(
         flight: flight,
+        stream: take stream,
         p: p,
         deadline: deadline,
         origin: Ordered(take first),
         ..,
     ) = take q else {
         fail("runner: expected queue worker")
+    }
+    // A turn holds the writer. Reuse only the binding, until the batch
+    // ends. Store still checks the live owner and window on every call.
+    if option.is_none(checked) && store.turn_batch_active(hd.db) {
+        checked = Some((clone(first.owner), take stream))
     }
     store.record_wait_call(hd.db, version, ticket, flight.dispatched)
     flight_complete(mut hd.ports.recorder, flight, deadline, true, false)
@@ -1231,8 +1252,9 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     take incoming: Request,
     owner: u64,
     has_sink: bool,
+    mut checked: Option[(store.QueueOwner, Bytes)],
 ) -> Result[(), store.Error] waits {
-    if !ordered_route_current_owner(hd.db, incoming, owner)? {
+    if !ordered_route_current_owner(hd.db, incoming, owner, checked)? {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
         return retire_wrong_queue(mut hd, take incoming)
@@ -1358,13 +1380,29 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     }
     match take served {
         Ok(TurnCommitted(store.Receipt(ticket, reply: take raw), version)) => {
-            stage_turn_queue_reply(mut hd, mut queued_batch, take q, take raw, ticket, version)?
+            stage_turn_queue_reply(
+                mut hd,
+                mut queued_batch,
+                mut checked,
+                take q,
+                take raw,
+                ticket,
+                version,
+            )?
             if has_sink {
                 end_call(hd.tel.t, take span, facts, Returned, 0, version)
             }
         },
         Ok(TurnKept(store.Receipt(ticket, reply: take raw), version)) => {
-            stage_turn_queue_reply(mut hd, mut queued_batch, take q, take raw, ticket, version)?
+            stage_turn_queue_reply(
+                mut hd,
+                mut queued_batch,
+                mut checked,
+                take q,
+                take raw,
+                ticket,
+                version,
+            )?
             if has_sink {
                 end_call(hd.tel.t, take span, facts, Returned, 0, 0)
             }
