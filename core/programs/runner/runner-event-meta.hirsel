@@ -1,0 +1,172 @@
+pub const EVENT_META_BYTES_MAX: u64 = 1048576
+
+const EVENT_META_SLACK: u64 = 65536
+
+pub type EventMetaWriter: codec + send {
+    identity: Bytes,
+    number: u32,
+    recovery: Recovery,
+    count: u32,
+    byte_count: u64,
+}
+
+pub type EventMetaFeed: codec + send {
+    identity: Bytes,
+    number: u32,
+    schema: Bytes,
+}
+
+pub type EventMeta: codec + send {
+    activation: u64,
+    writers: List[EventMetaWriter],
+    feeds: List[EventMetaFeed],
+}
+
+pub type EventMetaRefusal: codec + send =
+    MetaDenied
+    | MetaCutover(u64)
+    | MetaCapacity(u64, u64)
+    | MetaBusy
+
+pub type EventMetaReply: codec + send = MetaRead(EventMeta) | MetaRefused(EventMetaRefusal)
+
+fn event_meta_push[T](
+    c: std.codec.Codec[T],
+    mut into: Bytes,
+    mut needed: u64,
+    item: T,
+    allowed: u64,
+) -> Result[(), EventMetaRefusal] {
+    let size = std.codec.encoded_len(c, item) ?=> |_| MetaCapacity(int.U64_MAX, allowed)
+    needed = int.saturating_add(needed, size)
+    if needed <= allowed {
+        std.codec.encode(c, mut into, item) ?=> |_| MetaCapacity(int.U64_MAX, allowed)
+    }
+    Ok(())
+}
+
+// Writers and feeds come from the one Registry the head serves, so the activation, the
+// writer limits and the feed numbers and schemas in a reply belong to one generation.
+fn event_meta_body[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    allowed: u64,
+) -> Result[Bytes, EventMetaRefusal] {
+    let writer_codec: std.codec.Codec[EventMetaWriter] = std.codec.of()
+    let feed_codec: std.codec.Codec[EventMetaFeed] = std.codec.of()
+    let mut writers: Bytes = list.new()
+    let mut feeds: Bytes = list.new()
+    let mut writer_count = 0u64
+    let mut feed_count = 0u64
+    let mut needed = 20u64
+    let registered = order.min(list.len(r.t.rows), list.len(r.arguments))
+    for at in 0 .. registered {
+        let row = view r.t.rows[at]
+        let Some(exported) = row.exported else {
+            continue
+        }
+        let number: u32 = int.narrow(at)
+        let described = view r.t.exported[exported].described
+        if let Writer(index) = row.index {
+            if let Emitting(_, _, writer) = view r.writers[index] {
+                let item = EventMetaWriter(
+                    identity: clone(described.identity),
+                    number,
+                    recovery: writer.recovery,
+                    count: writer.limits.count,
+                    byte_count: writer.limits.byte_count,
+                )
+                event_meta_push(writer_codec, mut writers, mut needed, item, allowed)?
+                writer_count += 1u64
+            }
+        } else if described.kind == Event {
+            let (_, _, _, take payload) = result.unwrap(decode_event_schema(described.result))
+            let item = EventMetaFeed(
+                identity: clone(described.identity),
+                number,
+                schema: take payload,
+            )
+            event_meta_push(feed_codec, mut feeds, mut needed, item, allowed)?
+            feed_count += 1u64
+        }
+    }
+    if needed > allowed {
+        return Error(MetaCapacity(needed, allowed))
+    }
+    let mut body: Bytes = list.with_capacity(needed)
+    std.codec.put_u32(mut body, 0u32)
+    std.codec.put_u64(mut body, r.activation)
+    std.codec.put_u32(mut body, int.narrow(writer_count))
+    list.append(mut body, writers)
+    std.codec.put_u32(mut body, int.narrow(feed_count))
+    list.append(mut body, feeds)
+    Ok(take body)
+}
+
+/// The head's turn: an encoded `MetaRead` of the registration it serves, at most `most`
+/// bytes (capped by EVENT_META_BYTES_MAX). `want` 0 accepts the serving activation; any
+/// other value must equal it. A head in a cutover or closing refuses rather than answer
+/// from a registration about to be replaced.
+fn event_meta_read[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    want: u64,
+    most: u64,
+    cutting: bool,
+) -> Result[Bytes, EventMetaRefusal] {
+    if cutting || (want != 0u64 && want != r.activation) {
+        return Error(MetaCutover(r.activation))
+    }
+    let allowed = order.min(most, EVENT_META_BYTES_MAX)
+    let reserve = int.saturating_add(int.saturating_mul(allowed, 2u64), EVENT_META_SLACK)
+    match (
+        bound bytes reserve {
+            event_meta_body(r, allowed)
+        }
+    ) {
+        Ok(take read) => take read,
+        Error(cap) => Error(MetaCapacity(cap.requested, cap.available)),
+    }
+}
+
+/// Asks the head for its event metadata on behalf of `asker`. Only the desk operator is
+/// answered; any other asker is refused before the head is asked.
+pub fn event_meta_ask(
+    head: Sender[HeadInput],
+    asker: DeskAsker,
+    want: u64,
+    most: u64,
+) -> Result[Bytes, EventMetaRefusal] waits {
+    if let DeskCaller(_) = asker {
+        return Error(MetaDenied)
+    }
+    let asked = host_head(
+        head,
+        scoped fn(
+            take answer: Sender[Result[Bytes, EventMetaRefusal]],
+        ) -> Result[HeadInput, Capacity] {
+            Ok(EventMetaCommand(want, most, take answer))
+        },
+    )
+    match take asked {
+        Some(take read) => take read,
+        None => Error(MetaBusy),
+    }
+}
+
+fn host_event_meta(
+    head: Sender[HeadInput],
+    ask: u64,
+    asker: DeskAsker,
+    want: u64,
+    most: u64,
+) -> HostReply waits {
+    let body = match event_meta_ask(head, asker, want, most) {
+        Ok(take read) => take read,
+        Error(why) => {
+            let codec: std.codec.Codec[EventMetaReply] = std.codec.of()
+            let mut refused: Bytes = list.new()
+            result.unwrap(std.codec.encode(codec, mut refused, MetaRefused(why)))
+            take refused
+        },
+    }
+    PlaceEventMeta(ask, take body)
+}
