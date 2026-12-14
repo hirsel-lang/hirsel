@@ -7,6 +7,11 @@ fn reader(take s: Socket) -> u64 waits {
     let mut r = take read
     let _ = take write
     let mut b: Bytes = list.with_capacity(4)
+    let Error(NoSpace) = host.recv_bounded(mut r, mut b, 0, Never) else { return 0 }
+    let mut full: Bytes = list.with_capacity(1)
+    list.push(mut full, 42u8)
+    let Error(NoSpace) = host.recv_bounded(mut r, mut full, 4, Never) else { return 0 }
+    if full != b"*" || list.len(b) != 0 { return 0 }
     result.unwrap(host.recv_bounded(mut r, mut b, 4, Never))
 }
 

@@ -1567,7 +1567,7 @@ Directory journal writes use the provider durability and alignment contracts bel
 - **A = 4,096**, the write alignment. ⌊x⌋ₐ = ⌊x / A⌋ × A and ⌈x⌉ₐ = ⌈x / A⌉ × A.
 - Sync is cancellable at issue. A provider retains an in-flight buffer until its I/O completes. Directory operations expose the same results and recording events on ring and helper hosts.
   - **`Durable`** is `Write` plus O_DSYNC. The completion of every `write_at` on it means its bytes survive a crash. That is the guarantee `host.sync` would give for those bytes, so no `sync` needs to follow.
-  - **`Direct`** is `Durable` with an alignment contract. Every `write_at` and `zero_at` on the handle must have an offset, a length and (for `write_at`) a buffer address that are multiples of A. Otherwise the host returns `Other(22)` (EINVAL; `IoError` is `NotFound | Denied | Exists | Closed | Other(u32)`, `core/core/core.hirsel:321`) without issuing any I/O.
+  - **`Direct`** is `Durable` with an alignment contract. Every `write_at` and `zero_at` on the handle must have an offset, a length and (for `write_at`) a buffer address that are multiples of A. Otherwise the host returns `Other(22)` (EINVAL) without issuing any I/O.
   - The host checks that contract itself on every provider, the sim fs and the crash bridge included. It does not rely on the file system to refuse.
   - **What the open asks for.** Where the provider accepts O_DIRECT with `statx` `STATX_DIOALIGN` offset and memory alignments that divide A, the host opens O_DIRECT|O_DSYNC. Otherwise it opens O_DSYNC alone and keeps the same contract.
 - **`Durable` and `Direct` in the sim fs and the crash bridge (two events).** The schedule orders two events for each issued write on such a handle.
@@ -1721,6 +1721,7 @@ Store file I/O must preserve the durability, cancellation and alignment contract
 **EIO and short writes.**
 - **Reads.** A ring `READ` returns n > 0 bytes, 0 at EOF, or an error.
   - A short read is not an error: the host returns the bytes it got, as `read`/`read_at` already may (`docs/spec/core.md`).
+  - An otherwise valid `read` or `read_at` with no spare destination capacity returns `IoError.NoSpace` before issue, even at EOF. The destination and file position stay unchanged. Store propagates this as `Io(NoSpace)`. Only a successful zero count with room indicates EOF.
   - An unreadable page gives `Other(5)` (EIO) for the read that reaches it. The host never fills zeros, and never returns bytes from a page the kernel did not read.
   - A Tiered page read or a journal scan that hits it fails like any failed host read. Other pages are unaffected, and a later read of the same page is a new read.
   - Zero-filling is not an option. A zero run is a kind-0 head, the torn tail: a zero-filled page below `d` would read as `Corrupt`, and one past `d` would silently end recovery early.

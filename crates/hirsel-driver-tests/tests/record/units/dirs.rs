@@ -23,9 +23,16 @@ fn reader(take d: Dir) -> u64 waits {
     }
     let mut f = result.unwrap(host.open(d, "w", Read))
     let mut got: Bytes = list.with_capacity(1)
+    list.push(mut got, 42u8)
+    let Error(NoSpace) = host.read(mut f, mut got) else { return 4 }
+    let Error(NoSpace) = host.read_at(mut f, 0, mut got) else { return 5 }
+    if got != b"*" { return 6 }
+    list.clear(mut got)
     let read = result.unwrap(host.read(mut f, mut got))
+    let Error(NoSpace) = host.read(mut f, mut got) else { return 8 }
+    let Error(NoSpace) = host.read_at(mut f, 1, mut got) else { return 9 }
     result.unwrap(host.close(take f))
-    if read != 1 { return 3 }
+    if read != 1 || got != b"w" { return 3 }
     7
 }
 
@@ -84,7 +91,7 @@ fn made_dir_crosses_with_its_authority() {
                     Frame::Op { op: o, object, .. } | Frame::Issue { op: o, object, .. }
                         if matches!(
                             *o,
-                            op::OPEN | op::READ | op::WRITE | op::CLOSE | op::MKDTEMP
+                            op::OPEN | op::READ | op::READ_AT | op::WRITE | op::CLOSE | op::MKDTEMP
                         ) =>
                     {
                         Some((*o, *object))

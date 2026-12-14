@@ -203,6 +203,22 @@ fn exec_close_rows_match_by_part_and_impossible_spawn_issues_no_handles() {
                     len: 0,
                     capacity: bytes.len(),
                 };
+                for (len, max) in [(0, 0), (bytes.len(), 4)] {
+                    b.len = len;
+                    let refused = hirsel_core_host_recv_bounded(
+                        &mut context,
+                        output,
+                        &mut b,
+                        max,
+                        0,
+                        0,
+                        0,
+                        803,
+                    );
+                    assert_eq!(refused.error, IoError { tag: 14, code: 0 });
+                    assert_eq!((refused.status, b.len, bytes), (0, len, [0xcc; 4]));
+                }
+                b.len = 0;
                 let read =
                     hirsel_core_host_recv_bounded(&mut context, output, &mut b, 4, 0, 0, 0, 803);
                 let proc = spawned.outcome.value;

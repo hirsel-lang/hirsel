@@ -303,6 +303,8 @@ Before taking a new arrival the Front secures the means to answer it. A full ope
 
 The session task waits on its inbox until the earliest deadline in one heap. It handles Hello expiry, credit reclaim, the session end deadline, individual call deadlines, idle probes and binding expiry. A clock adjustment must preserve the binding's exclusive wall-clock expiry. The Front waits for the earliest of its row, write and guard deadlines. One indexed heap orders row deadlines by time and session ID. Each row owns at most one entry, for incomplete assembly while live or Close linger while closing. The first incomplete input starts the session's [`place.ws_assembly_ms`](../../../docs/operator-settings.md#place-ws-assembly-ms) interval. Bytes and control frames leave it fixed. Completion removes the deadline, and a new partial message starts its own. At expiry the Front reports `Closed(Slow)` once and drops the transport, including for a silent local dial.
 
+An otherwise valid stream receive with a full destination or a zero maximum returns `NetError.NoSpace` before issue, even at EOF. On a Front virtual socket this spends no credit, requests no new credit and leaves queued bytes and the destination intact. A readiness probe still works without a destination. Only a successful shared take can report a session's terminal zero count.
+
 #### Delivery by session ID
 
 | Producer | Destination and progress rule |
