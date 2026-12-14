@@ -595,7 +595,8 @@ unresolved input can be reviewed and cannot be approved for launch.
 
 Publication derives a Place's binding from its Serve root and checks that the registration
 and schema use the same Store handle type and that the serving factory takes the entry's
-grants and returns its result. The checked activation and its binding adapters are ordinary
+grants and returns its result. A check that refuses source diagnostics reports those
+diagnostics, with their spans and exit status, and derives no binding. The checked activation and its binding adapters are ordinary
 body, annex and group objects in the recipe inventory. Exact-closure admission roots them
 under Serve, verifies the identities derived from the Serve code and walks their dependencies.
 Admission refuses a Program root recorded with a placement, a Place root recorded as Program,

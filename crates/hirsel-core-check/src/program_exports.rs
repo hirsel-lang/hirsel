@@ -258,10 +258,6 @@ pub(crate) fn check(
     test_sources: impl Iterator<Item = SourceId>,
     retained: Option<(ContentHash, &mut Option<Adapters>)>,
 ) -> io::Result<()> {
-    let selection = entry
-        .map(|path| placement(product, path))
-        .transpose()?
-        .flatten();
     product.native_entry = entry.map(|e| crate::entry_binding::bind_entry(program, e, false));
     let mut fail_calls = BTreeMap::new();
     product.tripwire_inventory = Arc::new(program.tripwires(|path, calls| {
@@ -280,8 +276,15 @@ pub(crate) fn check(
             product.test_entries.insert(path, decl);
         }
     }
+    if !product.accepted() {
+        return Ok(());
+    }
+    let selection = entry
+        .map(|path| placement(product, path))
+        .transpose()?
+        .flatten();
     let retained = match retained {
-        Some((shape, slot)) if product.accepted() => {
+        Some((shape, slot)) => {
             let key = hirsel_core_ids::encoding::key(
                 "hirsel.dev-export-adapters.v1",
                 &(shape, entry, exports, pack, &selection, implemented),

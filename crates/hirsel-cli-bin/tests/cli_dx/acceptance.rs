@@ -689,3 +689,96 @@ fn test_watch_runs_the_saved_revision_through_the_resident_compiler() {
     drop(watch);
     reader.join().unwrap();
 }
+
+#[test]
+fn check_reports_source_refusals_ahead_of_place_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let libraries = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../core")
+        .canonicalize()
+        .unwrap();
+    let new = run_in(&root, &["new", "app", "--place"]);
+    assert!(new.status.success(), "{}", stderr(&new));
+    let app = root.join("app");
+    let source = app.join("main.hirsel");
+    let starter = std::fs::read_to_string(&source).unwrap();
+    let registration = "    runner.http_fallback(mut entries, respond_site)\n";
+    let factory = "        code.describe(serve),\n";
+    assert_eq!(starter.matches(registration).count(), 1);
+    assert_eq!(starter.matches(factory).count(), 1);
+    let missing = format!("{registration}    runner.no_such_helper(mut entries)\n");
+    let line = starter[..starter.find(registration).unwrap()]
+        .lines()
+        .count()
+        + 2;
+    let unplaced = "fn unplaced() -> Result[(), Exit] {\n    Ok(())\n}\n";
+    let check = |text: &str| {
+        std::fs::write(&source, text).unwrap();
+        let run = |extra: &[&str]| {
+            Command::new(hirsel_bin())
+                .current_dir(&app)
+                .env("HIRSEL_NO_RESIDENT", "1")
+                .env("XDG_CACHE_HOME", root.join("cache"))
+                .env("XDG_RUNTIME_DIR", root.join("run"))
+                .arg("check")
+                .arg("--libraries")
+                .arg(&libraries)
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        let plain = run(&[]);
+        let json = run(&["--json"]);
+        let document: Value = serde_json::from_slice(&json.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {}", stdout(&json)));
+        (
+            plain.status.code(),
+            stderr(&plain),
+            json.status.code(),
+            document,
+        )
+    };
+    let refuses_missing_name = |(plain, text, json, document): (_, String, _, Value)| {
+        assert_eq!(plain, Some(1), "{text}");
+        assert!(
+            text.contains(&format!(
+                "main.hirsel:{line}:5-26: LANG-7 name `runner.no_such_helper` was not found"
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains("placement") && !text.contains("package image"),
+            "{text}"
+        );
+        assert_eq!(json, Some(1), "{document}");
+        assert_eq!(document["error"]["code"], "check_refused", "{document}");
+        let [diagnostic] = document["diagnostics"].as_array().unwrap().as_slice() else {
+            panic!("{document}")
+        };
+        assert_eq!(diagnostic["rule"], "LANG-7", "{document}");
+        assert_eq!(diagnostic["primary"]["line"], line, "{document}");
+        assert_eq!(diagnostic["primary"]["column"], 5, "{document}");
+    };
+
+    let (plain, text, json, document) = check(&starter);
+    assert_eq!((plain, json), (Some(0), Some(0)), "{text}\n{document}");
+
+    refuses_missing_name(check(&starter.replace(registration, &missing)));
+
+    let invalid = starter.replace(factory, "        code.describe(unplaced),\n") + unplaced;
+    let (plain, text, json, document) = check(&invalid);
+    let refusal = "Serve registration, schema and factory do not form a typed placement";
+    assert_eq!(plain, Some(2), "{text}");
+    assert!(text.contains(refusal), "{text}");
+    assert_eq!(json, Some(2), "{document}");
+    assert_eq!(document["error"]["code"], "invalid_input", "{document}");
+    assert!(
+        document["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(refusal)),
+        "{document}"
+    );
+
+    refuses_missing_name(check(&invalid.replace(registration, &missing)));
+}
