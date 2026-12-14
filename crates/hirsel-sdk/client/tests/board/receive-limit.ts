@@ -391,15 +391,15 @@ if (!place) {
     record(net, 'RL-B1', undefined, {small_board: [small, refused.handle], small_tally: [small, sibling], small_fresh: [small, fresh.handle],
       large_board: [funded, shared.handle]});
 
-    const peers = await Promise.all([size - 1, size, size + 1].map((offer, i) => net.install('B' + i, 'A', offer)));
-    // At the exact limit, the two Piece headers do not fit in the same input turn as the record.
-    // Deliver the original frames one at a time and check visibility before each fragment.
-    for (const peer of peers) peer.hold(true);
-    const boards = peers.map(board);
-    await settled(...peers);
-    for (const [i, peer] of peers.entries()) {
-      const {handle, view} = boards[i]!;
-      check(peer, handle, size - 1 + i, i === 0);
+    const boundary: Record<string, [LimitedInstallation, object]> = {};
+    for (const [i, name] of ['under', 'exact', 'over'].entries()) {
+      const offer = size - 1 + i;
+      const peer = await net.install('B' + i, 'A', offer);
+      // Deliver each original Piece in its own input turn and check visibility before the last.
+      peer.hold(true);
+      const {handle, view} = board(peer);
+      await settled(peer);
+      check(peer, handle, offer, i === 0);
       if (i === 0) {
         assert.deepEqual([peer.ended(handle), view.read(cardIds, undefined).tag], [ROOM, 'Ended']);
       } else {
@@ -414,9 +414,9 @@ if (!place) {
       peer.hold(false);
       assert.deepEqual(peer.logs.connects, []);
       assert.equal((await peer.resources()).stagedBytes, 0);
+      boundary[name] = [peer, handle];
+      view.close();
     }
-    record(net, 'RL-B2', undefined, Object.fromEntries(['under', 'exact', 'over'].map((k, i) =>
-      [k, [peers[i]!, boards[i]!.handle] as const])));
     // Pause the actual Piece stream after one fragment, then reopen the same storage with less room.
     const receiver = await net.install('R', 'B');
     receiver.hold(true);
@@ -441,9 +441,32 @@ if (!place) {
     assert.equal(restarted.view.read(cardIds, undefined).tag, 'Ended');
     assert.equal((await smaller.footprint()).assemblyBytes, 0);
     record(net, 'RL-B4', undefined, {small_repair: [small, initial.handle], large_smaller_reconnect: [smaller, restarted.handle]});
+
+    // Preserve native socket timing and also force the original Pieces into one input turn.
+    const burst = await net.install('Burst', 'A', size);
+    const natural = await net.install('Natural', 'A', size);
+    burst.hold(true);
+    const queued = board(burst);
+    await settled(burst);
+    check(burst, queued.handle, size, false);
+    const wireBytes = (await burst.resources()).stagedBytes;
+    assert.ok(wireBytes > size);
+    assert.equal(queued.view.read(cardIds, undefined).tag, 'Pending');
+    const direct = board(natural);
+    burst.release('all');
+    await settled(natural, burst);
+    const unpaced = direct.view.read(cardIds, undefined), together = queued.view.read(cardIds, undefined);
+    const delivery = {offer: size, wireBytes, natural: unpaced.tag, back_to_back: together.tag};
+    t.diagnostic(JSON.stringify(delivery));
+    check(natural, direct.handle, size, false);
+    for (const peer of [natural, burst]) assert.deepEqual(peer.logs.connects, []);
+    assert.deepEqual([unpaced.tag, together.tag], ['Ready', 'Ready'], JSON.stringify(delivery));
+    assert.deepEqual(ready(unpaced), ids);
+    assert.deepEqual(ready(together), ids);
+    record(net, 'RL-B2', undefined, {...boundary, natural: [natural, direct.handle], back_to_back: [burst, queued.handle]});
     t.diagnostic(JSON.stringify({protocol: net.source, size, sizes, cases: counted}));
     stop();
-    for (const b of [initial, probe, refused, shared, fresh, restarted, ...boards]) b.view.close();
+    for (const b of [initial, probe, refused, shared, fresh, restarted, direct, queued]) b.view.close();
     tally.close();
   });
 }
