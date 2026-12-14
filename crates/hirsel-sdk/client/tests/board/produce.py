@@ -98,13 +98,15 @@ def main():
     p.add_argument('--sdk', type=Path, help='reuse the sdk directory emitted by hirsel sdk ts for this board')
     p.add_argument('--observed', required=True, type=Path, help='where to write the BOARD_OBSERVED JSONL records')
     p.add_argument('--traces', type=Path, help='separate JSONL for tally delivery examples')
+    p.add_argument('--limits', type=Path, help='separate JSONL for receive-limit wire counters')
     p.add_argument('--playwright', type=Path, help='Playwright module entry point for the Chromium offline check')
     p.add_argument('--node', default='node')
     a = p.parse_args()
     hirsel, platform = a.hirsel.resolve(), a.platform_host.resolve()
     observed = a.observed.resolve()
-    if a.traces and a.traces.resolve() == observed:
-        p.error('--traces and --observed require distinct files')
+    extra = [x.resolve() for x in (a.traces, a.limits) if x]
+    if observed in extra or len(set(extra)) < len(extra):
+        p.error('--observed, --traces and --limits require distinct files')
     with tempfile.TemporaryDirectory(prefix='local-board-') as tmp, socket.socket() as page:
         work = Path(tmp)
         package = work / 'board'
@@ -130,6 +132,8 @@ def main():
             env = {**os.environ, 'BOARD_PLACE': json.dumps(place), 'BOARD_OBSERVED': str(observed)}
             if a.traces:
                 env['BOARD_TRACES'] = str(a.traces.resolve())
+            if a.limits:
+                env['BOARD_LIMITS'] = str(a.limits.resolve())
             laws = subprocess.run([a.node, '--test', '--test-concurrency=1', 'tests/board/board.test.ts'], cwd=root,
                                   env=env, timeout=1800)
             if a.playwright:

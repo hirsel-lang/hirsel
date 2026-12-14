@@ -118,3 +118,38 @@ export interface BoardTransport {
   /** Stops every installation's process. */
   close(): Promise<void>;
 }
+
+// Receive limits (`hirsel.17`). Hello carries `max_record_bytes`: the largest encoded Batch holding a Complete
+// this connection takes atomically. A required image that cannot fit alone ends that subscription instance with
+// `Refused(Budget(Room))` and nothing else: no Piece, close, retry or older image presented as current.
+export const ROOM = 'Refused(Budget(Room))';
+export interface ReceiveLimit {
+  /** The offer every later connect sends. It takes effect at the next connect. */
+  offer(bytes: number): void;
+  /** How the Place ended this handle's subscription instance, or `undefined` while it is live. */
+  ended(handle: object): string | undefined;
+  /** The encoded bytes of the last Batch that carried a Complete for this handle. */
+  recordBytes(handle: object): number | undefined;
+  /** The Place drops this connection's images and owes every live subscription a fresh Complete. */
+  repair(): void;
+  /** Stage held output as ordered Pieces of at most `frame` bytes and deliver none yet; answers how many. */
+  pieces(frame: number): number;
+  /** Deliver the next `count` staged Pieces. */
+  send(count: number): void;
+  /** Wire counts for this handle's subscription instance, as the Place and kernel exchanged them. */
+  counters(handle: object): WireCounters;
+}
+/** Per-instance counts. Pieces count only frames carrying a refused instance's image since its last connect. */
+export interface WireCounters {
+  readonly max_record_bytes_offered: number;
+  readonly ended_reason: string | null;
+  readonly piece_frames_for_refused_sub: number;
+  readonly reset_count: number;
+  readonly close_count: number;
+  readonly retry_count: number;
+}
+export type LimitedInstallation = Installation & ReceiveLimit;
+export interface LimitedTransport extends BoardTransport {
+  /** As `install`, offering `offer` bytes on every connection. */
+  install(name: string, caller: string, offer?: number): Promise<LimitedInstallation>;
+}
