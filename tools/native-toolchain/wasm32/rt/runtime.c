@@ -211,7 +211,8 @@ uint32_t hirsel_rt_begin_build(addr scratch, addr dest, addr region, word capaci
     BuildFrame *b = (BuildFrame *)(uintptr_t)scratch;
     word width = result & 255, header = width * (callback & 255);
     addr tag = dest + (addr)((result >> 8) & 255);
-    if (capacity > (UINT64_MAX >> (64 - 8 * width))) { store(tag, 1, 1); return 0; }
+    addr failure = dest + (addr)((result >> 24) & 255);
+    if (capacity > (UINT64_MAX >> (64 - 8 * width))) { store(tag, 1, 1); store(failure, 0, 1); return 0; }
     unsigned overflow = capacity > UINT64_MAX - 23;
     word charge = overflow ? UINT64_MAX : (capacity + 7) & ~(word)7;
     word available = 0;
@@ -220,7 +221,7 @@ uint32_t hirsel_rt_begin_build(addr scratch, addr dest, addr region, word capaci
         if (!invocation.status) record(site, charge, available, CAUSE_KIND_START + 6, 0);
         return 2;
     }
-    if (header > capacity) { store(tag, 1, 1); return 0; }
+    if (header > capacity) { store(tag, 1, 1); store(failure, 0, 1); return 0; }
     *b = (BuildFrame){.child={.root=(addr)(uintptr_t)&b->data, .first=header,.end=header},
         .data=block+16,.width=width,.capacity=capacity,.used=header,.active=scratch,
         .id=next_dest_id(),.block=block,.dest=dest,.previous=charge};
@@ -233,12 +234,12 @@ uint32_t hirsel_rt_receive_build(addr scratch, word callback, word result, word 
     addr tag = b->dest + (addr)((result >> 8) & 255);
     unsigned returned = b->child.result[(callback >> 8) & 255];
     if (b->failure == 2) {cause(1,site);return 1;}
-    if (b->failure == 1 || returned == 1) {store(tag,1,1);return 0;}
+    if (b->failure == 1 || returned == 1) {store(tag,1,1);store(b->dest+(addr)((result>>24)&255),0,1);return 0;}
     addr receipt = (addr)(uintptr_t)b->child.result + (addr)(callback >> 16);
     if (returned || b->child.finished != 1 || b->active || load(receipt,8)!=b->id || load(receipt+8,8)) {
         cause(1,site);return 1;
     }
-    addr sealed = b->dest + (addr)(result >> 16);
+    addr sealed = b->dest + (addr)((result >> 16) & 255);
     store(b->block,b->used,8);
     store(b->block+8,b->width,8);
     word words[8] = {b->data,b->used,0,b->width,b->block,0,b->previous,(b->used+7) & ~(word)7};

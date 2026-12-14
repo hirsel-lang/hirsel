@@ -235,9 +235,13 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             .expect("checked root writer");
         let width = plan.result & 255;
         let tag = dest + ((plan.result >> 8) & 255);
+        let overflow = |machine: &mut Self| {
+            machine.store(tag, 1, 1);
+            machine.store(dest + ((plan.result >> 24) & 255), 1, 0);
+            Ok(vec![])
+        };
         if capacity > u64::MAX >> (64 - 8 * width) {
-            self.store(tag, 1, 1);
-            return Ok(vec![]);
+            return overflow(self);
         }
         let too_large = capacity > u64::MAX - 16 - charge::ROUND_MASK;
         let previous = if too_large {
@@ -249,8 +253,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             self.admit_locator_block(t, region, capacity.saturating_add(16), previous, too_large)?;
         let header = width * (plan.callback & 255);
         if header > capacity {
-            self.store(tag, 1, 1);
-            return Ok(vec![]);
+            return overflow(self);
         }
         let root = self.try_block(144, None, 0, None)?;
         let child = root + 56;
@@ -295,8 +298,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 return Err(Stop::Cause("Bounds"));
             }
             if state.failure == OVERFLOW || returned_tag == 1 {
-                machine.store(tag, 1, 1);
-                return Ok(vec![]);
+                return overflow(machine);
             }
             let r = returned + (plan.callback >> 16);
             let receipt = [machine.load(r, 8), machine.load(r + 8, 8)];
@@ -309,7 +311,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             let used = state.used;
             machine.store(block, 8, used);
             machine.store(block + 8, 8, width);
-            let payload = dest + (plan.result >> 16);
+            let payload = dest + ((plan.result >> 16) & 255);
             let retained = charge::round8(used).expect("used within admission");
             for (i, w) in [data, used, 0, width, block, 0, previous, retained]
                 .into_iter()

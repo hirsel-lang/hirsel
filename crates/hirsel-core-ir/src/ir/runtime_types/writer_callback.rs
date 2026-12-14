@@ -192,17 +192,32 @@ pub fn writer_build(
     };
     let tag = layout.tag?;
     let payload = *layout.offsets.first()?.first()?;
+    let FieldTy::Inline(failure) = error.fields[0].ty else {
+        return None;
+    };
+    let Layout::Fixed(failure) = &recipes.get(failure.index())?.layout else {
+        return None;
+    };
+    let overflow = failure.tag?;
+    let overflow_at = layout
+        .offsets
+        .get(1)?
+        .first()?
+        .checked_add(overflow.offset)?;
     if tag.encoding != Encoding::Direct
         || tag.width != 1
         || tag.offset >= 256
         || payload >= 256
         || payload.checked_add(64)? > layout.size
+        || overflow.encoding != Encoding::Direct
+        || overflow.width != 1
+        || overflow_at >= 256
     {
         return None;
     }
     Some(WriterBuild {
         callback: child.plan(),
-        result: width | tag.offset << 8 | payload << 16,
+        result: width | tag.offset << 8 | payload << 16 | overflow_at << 24,
         signature: child.signature,
     })
 }
