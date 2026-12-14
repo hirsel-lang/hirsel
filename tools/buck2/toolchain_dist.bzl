@@ -290,66 +290,104 @@ hirsel_compiler_pair = rule(
     attrs = {"hirsel": attrs.dep(), "worker": attrs.dep()},
 )
 
-def _place_test_install_impl(ctx):
-    # The installation the place_starter laws copy: the test compiler, its std
-    # product with the test runtime and link kit, the starter's toolchain
-    # packages and their package images, as a shipped toolchain holds them.
-    # The cold std install runs here, once per compiler, outside the laws'
-    # waits; an installation is relocatable, so each law copies it.
-    install = ctx.actions.declare_output("install", dir = True)
-    script = ctx.actions.write("install.sh", [
-        "set -eu",
-        SCRATCH_SH,
-        'absolute() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }',
-        'compiler="$(absolute "$1")"; runtime="$(absolute "$2")"; kit="$(cd "$3" && pwd)"; packages="$(cd "$4" && pwd)"',
-        'mkdir -p "$5"; root="$(cd "$5" && pwd)"',
-        'export LLVM_SYS_231_PREFIX="$(cd "$6" && pwd)" TMPDIR="$scratch/tmp"; mkdir -p "$TMPDIR"',
-        '"$compiler" std-product --install "$root" --runtime "$runtime" --link-kit "$kit" > /dev/null',
-        'cp "$packages"/*.hpkg "$root/core-packages/"',
-        'mkdir -p "$root/libexec/hirsel"; cp "$7/supervisor" "$root/libexec/hirsel/supervisor"',
-        'cp "$8" "$root/libexec/hirsel/pack_host"; cp "$9/store_desk" "$root/libexec/hirsel/store_desk"',
-        'cp "${10}/local_bucket" "$root/libexec/hirsel/local_bucket"',
-        'cp "${11}/fleet_control" "${12}/fleet_janitor" "$root/libexec/hirsel/"',
-        '"$compiler" toolchain-images "$root"',
-    ])
-    llvm = ctx.attrs._llvm[DefaultInfo].default_outputs[0]
+_PLACE_ENV_SH = (
+    'set -eu; ' + SCRATCH_SH +
+    'export LLVM_SYS_231_PREFIX="$(cd "$1" && pwd)" TMPDIR="$scratch/tmp"; mkdir -p "$TMPDIR" "$2"; ' +
+    'root="$(cd "$2" && pwd)"; shift 2; '
+)
+
+def _place_products_impl(ctx):
+    products = ctx.actions.declare_output("products", dir = True)
     ctx.actions.run(
-        cmd_args("/bin/sh", script, ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
+        cmd_args("/bin/sh", "-c", _PLACE_ENV_SH +
+                 'exec "$1" std-product --install "$root" --runtime "$2" --link-kit "$3" > /dev/null', "sh",
+                 ctx.attrs._llvm[DefaultInfo].default_outputs[0], products.as_output(),
+                 ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
                  ctx.attrs.runtime[DefaultInfo].default_outputs[0],
                  ctx.attrs._link_kit[DefaultInfo].default_outputs[0],
-                 ctx.attrs.packages[DefaultInfo].default_outputs[0], install.as_output(), llvm,
-                 ctx.attrs._supervisor[DefaultInfo].default_outputs[0],
-                 ctx.attrs.pack_host[DefaultInfo].default_outputs[0], ctx.attrs._store_desk[DefaultInfo].default_outputs[0],
-                 ctx.attrs._local_bucket[DefaultInfo].default_outputs[0],
-                 ctx.attrs._fleet_control[DefaultInfo].default_outputs[0],
-                 ctx.attrs._fleet_janitor[DefaultInfo].default_outputs[0],
                  hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
         env = _product_env(ctx),
         category = "place_test_install",
     )
-    return [DefaultInfo(default_output = install)]
+    return [DefaultInfo(default_output = products)]
+
+_PLACE_PRODUCT_ATTRS = {
+    "product_jobs": attrs.int(),
+    "hirsel": attrs.dep(),
+    "_llvm": attrs.dep(default = "root//tools/buck2/native-toolchain:llvm"),
+    "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),
+}
+
+_place_products = rule(
+    impl = _place_products_impl,
+    attrs = _PLACE_PRODUCT_ATTRS | {
+        "runtime": attrs.dep(),
+        "_link_kit": attrs.dep(default = "root//tools/buck2/native-toolchain:kit"),
+    },
+)
+
+def _place_images_impl(ctx):
+    # Image production updates registrations and proofs throughout the prefix.
+    images = ctx.actions.declare_output("imaged", dir = True)
+    ctx.actions.run(
+        cmd_args("/bin/sh", "-c", _PLACE_ENV_SH +
+                 'cp -RPp "$2/." "$root/"; chmod -R u+w "$root"; ' +
+                 'cp "$3"/*.hpkg "$root/core-packages/"; exec "$1" toolchain-images "$root"', "sh",
+                 ctx.attrs._llvm[DefaultInfo].default_outputs[0], images.as_output(),
+                 ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
+                 ctx.attrs.products[DefaultInfo].default_outputs[0],
+                 ctx.attrs.packages[DefaultInfo].default_outputs[0],
+                 hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
+        env = _product_env(ctx),
+        category = "place_images",
+    )
+    return [DefaultInfo(default_output = images)]
+
+_place_images = rule(
+    impl = _place_images_impl,
+    attrs = _PLACE_PRODUCT_ATTRS | {"products": attrs.dep(), "packages": attrs.dep()},
+)
+
+def _place_test_install_impl(ctx):
+    install = ctx.actions.declare_output("install", dir = True)
+    helpers = ["pack_host", ctx.attrs.pack_host[DefaultInfo].default_outputs[0]]
+    for name, dep in ctx.attrs.helpers.items():
+        helpers.extend([name, cmd_args(dep[DefaultInfo].default_outputs[0], format = "{}/" + name)])
+    ctx.actions.run(
+        cmd_args("/bin/sh", "-c",
+                 'set -eu; root="$2"; mkdir -p "$root"; cp -RPp "$1/." "$root/"; shift 2; ' +
+                 'chmod u+w "$root"; bin="$root/libexec/hirsel"; mkdir -p "$bin"; chmod u+w "$bin"; ' +
+                 'while [ "$#" -gt 0 ]; do ' +
+                 'if ! [ -f "$2" ] || ! [ -x "$2" ]; then echo "missing executable: $1" >&2; exit 1; fi; ' +
+                 'cp "$2" "$bin/$1"; shift 2; done', "sh",
+                 ctx.attrs.images[DefaultInfo].default_outputs[0], install.as_output(), helpers),
+        category = "place_assemble",
+    )
+    views = {}
+    if "platform_main" in ctx.attrs.helpers:
+        views["platform-host"] = [DefaultInfo(default_output = install.project("libexec/hirsel"))]
+    return [DefaultInfo(default_output = install, sub_targets = views),
+            RunInfo(args = cmd_args(install, format = "{}/hirsel"))]
 
 _place_test_install = rule(
     impl = _place_test_install_impl,
     attrs = {
+        "images": attrs.dep(),
         "pack_host": attrs.dep(),
-        "_local_bucket": attrs.dep(default = "root//:toolchain-helpers[local_bucket]"),
-        "_store_desk": attrs.dep(default = "root//:toolchain-helpers[store_desk]"),
-        "_fleet_control": attrs.dep(default = "root//:toolchain-helpers[fleet_control]"),
-        "_fleet_janitor": attrs.dep(default = "root//:toolchain-helpers[fleet_janitor]"),
-        "product_jobs": attrs.int(),
-        "hirsel": attrs.dep(),
-        "runtime": attrs.dep(),
-        "packages": attrs.dep(),
-        "_link_kit": attrs.dep(default = "root//tools/buck2/native-toolchain:kit"),
-        "_supervisor": attrs.dep(default = "root//:toolchain-helpers[supervisor]"),
-        "_llvm": attrs.dep(default = "root//tools/buck2/native-toolchain:llvm"),
-        "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),
+        "helpers": attrs.dict(attrs.string(), attrs.dep()),
     },
 )
 
-def hirsel_place_test_install(**kwargs):
-    _product_rule(_place_test_install, "place_test_install", **kwargs)
+def hirsel_place_test_install(name, hirsel, runtime, packages, pack_host, installs):
+    products = name + "-products"
+    images = name + "-images"
+    _product_rule(_place_products, "place_test_install", name = products, hirsel = hirsel, runtime = runtime)
+    _product_rule(_place_images, "place_test_install", name = images, hirsel = hirsel,
+                  products = ":" + products, packages = packages)
+    for target, helpers in installs.items():
+        _place_test_install(name = target, images = ":" + images, pack_host = pack_host,
+                            helpers = {h: "//:toolchain-helpers[" + h + "]" for h in helpers},
+                            visibility = ["PUBLIC"])
 
 def _darwin_foreign_kit_impl(ctx):
     output = ctx.actions.declare_output("darwin-foreign", dir = True)

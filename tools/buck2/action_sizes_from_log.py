@@ -232,8 +232,12 @@ def special_requests(traces, paths, since, until, previous):
                 fields = line.rstrip('\n').split('\t')
                 row = dict(f.strip().split('=', 1) for f in fields[1:] if '=' in f)
                 op = row.get('op')
-                if row.get('category') in SPECIAL_CATEGORIES and op in identities and op not in seen and row.get('exit') == '0':
-                    groups[row['category']].append(identities[op])
+                # Both compiler stages draw on the same Place install reservation.
+                category = row.get('category')
+                if category == 'place_images':
+                    category = 'place_test_install'
+                if category in SPECIAL_CATEGORIES and op in identities and op not in seen and row.get('exit') == '0':
+                    groups[category].append(identities[op])
                     seen.add(op)
     return {name: dict(cpu_count=previous.get(name, {}).get('cpu_count', 1),
                        memory_kb=max(131072, math.ceil(max(e['peak_memory_kb'] for e in samples) * 1.2 / 65536) * 65536),

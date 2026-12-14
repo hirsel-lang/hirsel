@@ -281,6 +281,33 @@ Requests check package images on demand in the request store. Use
 acceptance, helpers, additional runtime profiles, prebuilt release std or
 shipped package images and proofs. A repro install cannot qualify a release.
 
+For the served SDK board, build the matching host and installed libraries
+together. Pass both executable paths to the board producer.
+
+```sh
+prefix="$(.buck2/bin/buck2 build //:board-served-install --show-full-simple-output)"
+python3 crates/hirsel-sdk/client/tests/board/produce.py \
+  --hirsel "$prefix/hirsel" --platform-host "$prefix/libexec/hirsel/platform_main" \
+  --node-modules "$node_modules" --observed "$observed"
+```
+
+The producer sets `BOARD_PLACE` after `hirsel dev` starts listening. For a
+manual session use `"$prefix/hirsel" dev . --platform-host "$prefix/libexec/hirsel/platform_main"`
+in the board package. The host is a separate executable. The install also
+provides `pack_host`, `places_harness`, `supervisor`, `local_bucket`,
+`fleet_control` and `fleet_janitor` in `libexec/hirsel`. Assembly fails if
+any selected executable is missing. The dev subscription law uses this
+same prefix and its `[platform-host]` directory.
+
+`//:board-served-install` and `//:place-test-install` share the configured
+compiler's std products, runtime and link kit, then the images and proofs
+for the claim_rule, store, runner and jwtbind archives in `core-packages`.
+A package-only edit rebuilds the images. A helper-only edit reuses both
+stages. Assembly copies the whole registered prefix before adding the
+requested helpers. `//:place-fault-install` builds separate products and
+images with the fault compiler and runtime. Use `//:hirsel-toolchain` for
+the full layout and release checks.
+
 Builds use Buck2's default isolation dir, `v2`: never pass
 `--isolation-dir` (or pass only `--isolation-dir v2`) and leave
 `BUCK_ISOLATION_DIR` unset. Each worktree already has its own `v2` daemon.
@@ -696,7 +723,9 @@ sizes precheck, Clippy, native observation and the compiler-run product actions
 `toolchain_base`, `toolchain_helper`; their peaks sit above the 1 GiB default)
 from their own measured peaks, per worker category. The compiler-run actions
 use their reserved CPU count as `HIRSEL_JOBS`. The generator updates their
-memory requests and keeps their calibrated CPU counts.
+memory requests and keeps their calibrated CPU counts. The std product
+and package image actions share the `place_test_install` budget. Its
+samples include both `place_test_install` and `place_images` operations.
 The performance kits use `native_tools` and `board_<kit>`. The
 `mixed_place_starter` and `mixed_place_exe`
 genrules (both backends), are sized by hand from scheduler traces of their own

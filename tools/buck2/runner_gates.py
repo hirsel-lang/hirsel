@@ -262,8 +262,8 @@ def runner_gates(out):
     out.append("\n" + call("hirsel_script_test", name="core-wire-dev-subscription", script="tools/tests/wire_gate.py",
                             host=True,
                             args=["--case", "cli_dev_restores_subscription"],
-                            files_env={"HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
-                                       "HIRSEL_PLACE_TEST_HOST": "//:toolchain-helpers[platform_main]"},
+                            files_env={"HIRSEL_PLACE_TEST_INSTALL": "//:board-served-install",
+                                       "HIRSEL_PLACE_TEST_HOST": "//:board-served-install[platform-host]"},
                             data=["core/programs/wire/dev.hirsel", "core/programs/runner/fixtures/ingress.hirsel",
                                   "tools/tests/wire_admission.py", "tools/tests/wire_migration.py",
                                   "tools/tests/wire_wsock.py", "tools/tests/wire_process.py", "tools/loopback_peer.py"]))

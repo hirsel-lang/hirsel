@@ -660,11 +660,11 @@ class GeneratedStamp(unittest.TestCase):
             (self.root / 'src/lib.rs').write_text(content)
             self.assertIn('first-party', sync.generated.stale(self.root))
 
-    def test_a_lane_change_touching_a_generated_file_is_refused_with_the_commands_that_drop_it(self):
-        self.assertEqual(sync.generated.refusal(['README.md', 'crates/a/src/lib.rs']), [])
-        refused = '\n'.join(sync.generated.refusal(['BUCK', 'README.md']))
-        self.assertIn('no lane commits: BUCK', refused)
-        self.assertIn('git rm -q --cached BUCK', refused)
+    def test_all_generated_build_inputs_are_ignored_and_untracked(self):
+        paths = sync.generated.BUILD_INPUTS
+        ignored = subprocess.check_output(['git', 'check-ignore', '--', *paths], cwd=sync.ROOT, text=True)
+        self.assertCountEqual(ignored.splitlines(), paths)
+        self.assertEqual(subprocess.check_output(['git', 'ls-files', '--', *paths], cwd=sync.ROOT), b'')
 
 
 class GeneratedParts(unittest.TestCase):
@@ -675,14 +675,13 @@ class GeneratedParts(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix='hirsel-sync-')
         cls.root = Path(cls.temp.name).resolve()
-        archive = subprocess.run(['git', 'archive', 'HEAD', '--', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
-                                  'crates', 'third-party', 'tools/buck2', 'tools/native-toolchain',
-                                  'tools/toolchain-dist', 'NOTICES.md', 'README.md', 'deny.toml'],
-                                 cwd=sync.ROOT, check=True, capture_output=True).stdout
-        subprocess.run(['tar', '-x', '-C', str(cls.root)], input=archive, check=True)
+        with tempfile.TemporaryFile() as archive:
+            subprocess.run(['git', 'archive', 'HEAD'], cwd=sync.ROOT, check=True, stdout=archive)
+            archive.seek(0)
+            subprocess.run(['tar', '-x', '-C', str(cls.root)], stdin=archive, check=True)
         cls.addClassCleanup(cls.temp.cleanup)
         cls.patches = [patch.object(sync, 'ROOT', cls.root), patch.object(sync, 'HERE', cls.root / 'tools/buck2'),
-                       patch.object(sync, 'THIRD_PARTY', cls.root / 'third-party')]
+                       patch.object(sync, 'THIRD_PARTY', cls.root / 'third-party'), patch.object(sync, 'READS')]
         for active in cls.patches:
             active.start()
             cls.addClassCleanup(active.stop)
@@ -743,7 +742,11 @@ class GeneratedParts(unittest.TestCase):
         self.edit('crates/hirsel-intern/tests/added.rs', 'hirsel_guard::install!();\n\n#[test]\nfn added() {}\n')
         self.assertEqual(self.sync('--if-stale'), ['first-party'])
         self.assertIn('    name = "hirsel-intern-test-added",\n', self.buck())
-        self.assertEqual(self.rewritten(), ['BUCK'])
+        metadata = 'tools/buck2/workspace-metadata.json'
+        self.assertEqual(self.rewritten(), ['BUCK', metadata])
+        packages = json.loads((self.root / metadata).read_text())['packages']
+        intern, = [pkg for pkg in packages if pkg['name'] == 'hirsel-intern']
+        self.assertIn({'kind': ['test']}, intern['targets'])
 
     def library(self, name):
         """The crate's hirsel_library call in the root BUCK."""
@@ -850,6 +853,52 @@ class ToolchainActions(unittest.TestCase):
                 self.assertCountEqual([Path(arg).name for arg in command.strip('[]').split(', ') if arg.endswith('.hpkg')],
                                       [f'{package}-1.hpkg' for package in archives])
 
+    def test_place_invalidation(self):
+        from _support.place_install import target_hashes
+
+        products = {'place-test-products', 'place-fault-products'}
+        images = {'place-test-images', 'place-fault-images'}
+        installs = {'board-served-install', 'place-test-install', 'place-fault-install'}
+        targets = products | images | installs | {'hirsel-repro', 'hirsel-repro-runner'}
+
+        baseline = target_hashes(sync.ROOT, targets)
+        self.assertEqual(baseline.keys(), targets)
+        for path, changed in [('core/programs/platform/places-harness.hirsel', installs),
+                              ('core/programs/jwtbind/jwtbind.hirsel', images | installs),
+                              ('crates/hirsel-cli-bin/src/main.rs', targets)]:
+            with self.subTest(path=path):
+                after = target_hashes(sync.ROOT, targets, path)
+                self.assertEqual(after.keys(), targets)
+                self.assertEqual({name for name in targets if after[name] != baseline[name]}, changed)
+
+    def test_place_inputs_and_helpers(self):
+        from _support.place_install import assert_inputs
+
+        common = {'pack_host', 'supervisor', 'local_bucket', 'fleet_control', 'fleet_janitor'}
+        for name, prefix, helpers in [
+                ('place-test-install', 'place-test', common | {'store_desk'}),
+                ('place-fault-install', 'place-fault', common | {'store_desk'}),
+                ('board-served-install', 'place-test', common | {'places_harness', 'platform_main'})]:
+            for profile in ('checked', 'release'):
+                with self.subTest(name=name, profile=profile):
+                    assert_inputs(self, profile, name, prefix, helpers)
+
+    def test_served_assembly_rejects_missing_executables(self):
+        from _support.place_install import assembly_cases
+
+        actions = self.actions('checked', '"//:board-served-install"')
+        command, = [v['cmd'] for v in actions.values() if v.get('category') == 'place_assemble']
+        with tempfile.TemporaryDirectory() as work:
+            for missing, result, dest, helpers in assembly_cases(command, work):
+                if missing:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f'missing executable: {missing}', result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((dest / 'proof').read_text(), 'registered')
+                    self.assertEqual({p.name: p.read_text() for p in (dest / 'libexec/hirsel').iterdir()},
+                                     {name: name for name in helpers})
+
     def test_images_depend_on_the_matching_base_and_packages_only(self):
         for profile in ('checked', 'release'):
             with self.subTest(profile=profile):
@@ -939,9 +988,10 @@ class GuardedRoots(unittest.TestCase):
             (root / 'lib.rs').write_text('//! A library.\n#[cfg(test)]\nhirsel_guard::install!();\n')
             (root / 'support.rs').write_text('hirsel_guard::install!(Counting);\n')
             (root / 'main.rs').write_text('#[path = "support.rs"]\nmod support;\n')
-            self.assertFalse(sync.guarded(root / 'plain.rs'))
-            self.assertTrue(sync.guarded(root / 'lib.rs'))
-            self.assertTrue(sync.guarded(root / 'main.rs'))
+            with patch.object(sync, 'ROOT', root), patch.object(sync, 'READS', sync.generated.Reads(root)):
+                self.assertFalse(sync.guarded(root / 'plain.rs'))
+                self.assertTrue(sync.guarded(root / 'lib.rs'))
+                self.assertTrue(sync.guarded(root / 'main.rs'))
 
 
 if __name__ == '__main__':

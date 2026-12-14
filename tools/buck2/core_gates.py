@@ -87,15 +87,19 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
             '"$OUT/hirsel" toolchain-images "$OUT"',
     ))
 
-    out.append("\n" + call("hirsel_place_test_install", name="place-test-install", hirsel="//:hirsel-cli-bin-hirsel",
-                           runtime="//:core-driver-runtime-pic", packages=":place-starter-packages",
-                           pack_host="//:hirsel-cli-bin-hirsel-pack-host",
-                           visibility=["PUBLIC"]))
     out.append("\n" + call("configured_alias", name="hirsel-cli-fault-laws", actual="//:hirsel-cli-bin-hirsel",
                            platform="//tools/buck2:checked-fault-laws"))
-    out.append("\n" + call("hirsel_place_test_install", name="place-fault-install", hirsel="//:hirsel-cli-fault-laws",
-                           runtime="//:core-driver-fault-runtime-pic", packages=":place-starter-packages",
-                           pack_host="//:hirsel-cli-bin-hirsel-pack-host", visibility=["PUBLIC"]))
+    dev = ["supervisor", "local_bucket", "fleet_control", "fleet_janitor"]
+    starter = [*dev, "store_desk"]
+    for name, compiler, runtime, installs in (
+        ("place-test", "//:hirsel-cli-bin-hirsel", "//:core-driver-runtime-pic",
+         {"place-test-install": starter, "board-served-install": [*dev, "places_harness", "platform_main"]}),
+        ("place-fault", "//:hirsel-cli-fault-laws", "//:core-driver-fault-runtime-pic",
+         {"place-fault-install": starter}),
+    ):
+        out.append("\n" + call("hirsel_place_test_install", name=name, hirsel=compiler, runtime=runtime,
+                               packages=":place-starter-packages", pack_host="//:hirsel-cli-bin-hirsel-pack-host",
+                               installs=installs))
 
     out.append("\n" + call(
         "genrule", name="prepared-install-fixture", out="install", remote=True,
