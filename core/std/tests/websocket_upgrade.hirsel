@@ -543,7 +543,7 @@ fn served_upgrade_of(mut s: Served[NetOp], head: Bytes) -> bool waits {
     served_upgrade_reply(mut s, head, selected_response_bytes())
 }
 
-fn served_upgrade_reply(mut s: Served[NetOp], head: Bytes, expected: Bytes) -> bool waits {
+fn served_connect(mut s: Served[NetOp]) -> bool waits {
     let Some(take connect) = provide.next(mut s) else {
         return false
     }
@@ -551,17 +551,20 @@ fn served_upgrade_reply(mut s: Served[NetOp], head: Bytes, expected: Bytes) -> b
         Connect(addr: addr, ..) => addr.port == 80,
         _ => false
     }
-    if !dialed || !answered(mut s, take connect, Socket(8, net.localhost(80))) {
+    dialed && answered(mut s, take connect, Socket(8, net.localhost(80)))
+}
+
+fn served_upgrade_reply(mut s: Served[NetOp], head: Bytes, expected: Bytes) -> bool waits {
+    if !served_connect(mut s) {
         return false
     }
-    let Some(take request) = provide.next(mut s) else {
-        return false
-    }
-    let mut c = take request
-    let took = provide.fill(mut s, mut c, head)
-    let n = list.len(head)
-    if took != n || !answered(mut s, take c, Count(n)) {
-        return false
+    let mut at = 0u64
+    while at < list.len(head) {
+        let end = order.min(at + 8192u64, list.len(head))
+        if !served_recv(mut s, list.slice(head, at, end), Count(end - at)) {
+            return false
+        }
+        at = end
     }
     let Some(take response) = provide.next(mut s) else {
         return false
@@ -633,6 +636,88 @@ fn served_origin(take job: (Net, Clock, bool)) -> u16 waits {
         Error(Http(code)) => code,
         Error(_) => 0,
     }
+}
+
+// expect: run wsock_head_refusals(tasks) = true
+fn wsock_head_refusals(tasks: Tasks) -> bool waits {
+    let mut long = b"GET /"
+    list.fill(mut long, http1.HEAD_MAX - 5, b'a')
+    let mut bad_frame =
+        b"GET /hirsel HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 12\r\nContent-Length: x\r\nCookie: "
+    list.fill(mut bad_frame, 30000, b'a')
+    list.append(mut bad_frame, b"\r\n\r\n")
+    for (
+        wire,
+        code,
+        response,
+    ) in [
+        (
+            long,
+            431u16,
+            b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            b"BAD\r\n",
+            400u16,
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        (
+            bad_frame,
+            426u16,
+            b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+    ] {
+        let (c, hand) = provide.clock(0, 0)
+        let (n, served) = provide.net(bytes 32768)
+        let mut s = take served
+        let child = task.spawn(tasks, bytes 65536, (n, c, false), served_origin)
+        if !served_upgrade_reply(mut s, wire, response)
+            || !served_drain(mut s)
+            || result.unwrap(task.join(take child)) != code {
+            return false
+        }
+        let _ = take hand
+    }
+    true
+}
+
+fn opening_error(take job: ServedReader) -> wsock.Error waits {
+    let ServedReader(n: take n, c) = take job
+    let config = wsock.defaults(http_origin.native_origin())
+    let pool = result.unwrap(wsock.pending(config))
+    let slot = option.unwrap(result.unwrap(wsock.acquire(pool)))
+    let socket = result.unwrap(host.connect(n, net.localhost(80), Never))
+    match wsock.server(take socket, take slot, net.LOCALHOST_V4, config, c, 0) {
+        Error(e) => e,
+        Ok(_) => fail("unexpected upgrade"),
+    }
+}
+
+// expect: run wsock_head_transport(tasks) = true
+fn wsock_head_transport(tasks: Tasks) -> bool waits {
+    for partial in [false, true] {
+        let replies: List[NetReply] = [Count(0u64), Failed(Reset), Failed(TimedOut)]
+        for reply in replies {
+            let (c, hand) = provide.clock(0, 0)
+            let (n, served) = provide.net(bytes 256)
+            let mut s = take served
+            let child = task.spawn(tasks, bytes 65536, ServedReader(n, c), opening_error)
+            if !served_connect(mut s)
+                || partial && !served_recv(mut s, b"GET", Count(3))
+                || !served_recv(mut s, b"", reply)
+                || !served_drain(mut s) {
+                return false
+            }
+            match (reply, result.unwrap(task.join(take child))) {
+                (Count(0), Eof)
+                    | (Failed(Reset), Network(Reset))
+                    | (Failed(TimedOut), Network(TimedOut)) => {},
+                _ => return false,
+            }
+            let _ = take hand
+        }
+    }
+    true
 }
 
 // RFC 6455 §10.2. A refused Origin sends 403 and yields no Upgraded socket.
@@ -775,9 +860,6 @@ fn split_frame_across_readiness(tasks: Tasks) -> bool waits {
     upgraded && first && second && drained && read
 }
 
-// HTTP-3 head bound: an upgrade request carrying a 20 KiB Cookie (real cookie
-// and JWT heads exceed 8 KiB) arrives in one receive within the 32 KiB head
-// bound, is answered 101, and the session then reads its first frame.
 // expect: run large_cookie_upgrade(tasks) = true
 fn large_cookie_upgrade(tasks: Tasks) -> bool waits {
     let (c, hand) = provide.clock(0, 0)
@@ -789,10 +871,9 @@ fn large_cookie_upgrade(tasks: Tasks) -> bool waits {
     list.append(mut head, list.slice(base, 0, list.len(base) - 2))
     list.append(mut head, b"Cookie: s=")
     list.fill(mut head, 20480, b'a')
-    list.append(mut head, b"\r\n\r\n")
+    list.append(mut head, b"\r\n\r\n\x82\x82\x00")
     let upgraded = served_upgrade_of(mut s, head)
-    let framed = served_ready(mut s, Done)
-        && served_recv(mut s, b"\x82\x82\x00\x00\x00\x00hi", Count(8))
+    let framed = served_ready(mut s, Done) && served_recv(mut s, b"\x00\x00\x00hi", Count(5))
     let drained = served_drain(mut s)
     let read = result.unwrap(task.join(take child))
     let _ = take hand

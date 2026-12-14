@@ -746,8 +746,7 @@ pub fn server_with(
 type Request {
     reader: ReadHalf,
     writer: WriteHalf,
-    input: Bytes,
-    head: http1.Head,
+    http_reader: http.RequestReader,
     deadline_ns: u64,
 }
 
@@ -774,38 +773,31 @@ fn receive_request(
     let mut writer = take w
     let deadline_ns = after(accepted_ns, config.upgrade_ms)
     let deadline = At(clock, deadline_ns)
-    let mut input = buffer(http1.HEAD_MAX)?
-    let mut head = http1.head()
-    let mut cursor = http1.cursor()
-    loop {
-        if expired(deadline) {
-            return Error(Network(TimedOut))
-        }
-        let status: u16 = match http1.resume(input, mut head, mut cursor) {
-            Complete => {
-                return Ok(Request(
-                    reader: take reader,
-                    writer: take writer,
-                    input: take input,
-                    head: take head,
-                    deadline_ns,
-                ))
-            },
-            Partial => 0,
-            Bad => 400,
-            TooLarge => 431,
-        }
-        if status != 0 {
+    let limits = http.ReadLimits(head_max: http1.HEAD_MAX, fields_max: 64, body_max: 0)
+    let mut request = http.request_reader(limits, b"")
+    match http.read_request_head(mut request, mut reader, deadline) {
+        Error(PeerClosed) => return Error(Eof),
+        Error(Network(e)) => return Error(Network(e)),
+        Error(Refused(408)) => return Error(Network(TimedOut)),
+        _ if expired(deadline) => return Error(Network(TimedOut)),
+        Ok(()) => {},
+        // A complete head belongs to the responder and upgrade policy even if framing failed.
+        Error(Refused(_)) if http.reader_head(request).end != 0 => {},
+        Error(Refused(code)) => {
+            let status: u16 = if code == 414 || code == 431 {
+                431
+            } else {
+                let mut head = http1.head()
+                if http1.request(http.reader_wire(request), mut head) == Partial {
+                    return Error(Eof)
+                }
+                400
+            }
             let _ = refuse(mut writer, status, deadline)
             return Error(Http(status))
-        }
-        let max = list.capacity(input)
-        match host.recv_bounded(mut reader, mut input, max, deadline) {
-            Ok(0) => return Error(Eof),
-            Ok(_) => {},
-            Error(e) => return Error(Network(e)),
-        }
+        },
     }
+    Ok(Request(reader: take reader, writer: take writer, http_reader: take request, deadline_ns))
 }
 
 /// Offers the complete HTTP head to a responder before checking upgrade admission.
@@ -823,34 +815,33 @@ pub fn server_with_http(
     admit: scoped fn(Ip) -> bool waits,
 ) -> Result[Option[Upgraded], Error] waits {
     let mut request = receive_request(take socket, config, clock, accepted_ns)?
-    let reply = match respond(list.slice(request.input, 0u64, request.head.end), request.head) {
-        Ok(take response) => take response,
-        Error(Allocation(c)) => return Error(Allocation(c)),
-        Error(_) => {
-            let _ = refuse(mut request.writer, 500u16, At(clock, request.deadline_ns))
-            return Error(Http(500u16))
-        },
-    }
-    if let Some(take response) = take reply {
-        let head_only = list.slice(
-            request.input,
-            request.head.method.start,
-            request.head.method.end,
-        )
-            == b"HEAD"
-        let mut scratch: Bytes = list.with_capacity(RECEIVE_LOAN_BYTES)
-        http.write_stream_response(
-            mut request.writer,
-            mut scratch,
-            response,
-            request.head.version,
-            head_only,
-            clock,
-            request.deadline_ns,
-            None,
-        )
-            ?=> Network
-        return Ok(None)
+    {
+        let head = http.reader_head(request.http_reader)
+        let input = http.reader_wire(request.http_reader)
+        let reply = match respond(list.slice(input, 0u64, head.end), head) {
+            Ok(take response) => take response,
+            Error(Allocation(c)) => return Error(Allocation(c)),
+            Error(_) => {
+                let _ = refuse(mut request.writer, 500u16, At(clock, request.deadline_ns))
+                return Error(Http(500u16))
+            },
+        }
+        if let Some(take response) = take reply {
+            let head_only = list.slice(input, head.method.start, head.method.end) == b"HEAD"
+            let mut scratch: Bytes = list.with_capacity(RECEIVE_LOAN_BYTES)
+            http.write_stream_response(
+                mut request.writer,
+                mut scratch,
+                response,
+                head.version,
+                head_only,
+                clock,
+                request.deadline_ns,
+                None,
+            )
+                ?=> Network
+            return Ok(None)
+        }
     }
     Ok(Some(upgrade_request(take request, take slot, peer, config, clock, admit)?))
 }
@@ -887,20 +878,30 @@ fn upgrade_request(
     let Request(
         reader: take reader,
         writer: take output,
-        input: take input,
-        head: take parsed,
+        http_reader: take request,
         deadline_ns,
     ) = take request
     let deadline = At(clock, deadline_ns)
     let mut writer = take output
-    let end = parsed.end
-    let (current, take response) = match upgrade_head(input, clone(parsed), config.origin) {
+    let (
+        current,
+        take response,
+    ) = match upgrade_head(
+        http.reader_wire(request),
+        clone(http.reader_head(request)),
+        config.origin,
+    ) {
         Ok(take reply) => take reply,
         Error(code) => {
             let _ = refuse(mut writer, code, deadline)
             return Error(Http(code))
         },
     }
+    let Ok((take input, take parsed)) = http.into_wire(take request) else {
+        let _ = refuse(mut writer, 400, deadline)
+        return Error(Http(400))
+    }
+    let end = parsed.end
     let ip = net.unmap_v4(peer)
     if !admit(ip) {
         let _ = refuse(mut writer, 503, deadline)
