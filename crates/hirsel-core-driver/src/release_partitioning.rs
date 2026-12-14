@@ -127,16 +127,21 @@ pub(crate) fn compute_partition_workers() -> usize {
     workers(COMPUTE_PARTITION_PEAK)
 }
 
+/// The memory one release std module takes at its peak, from
+/// specialisation through code generation for every variant. A module is
+/// cut at a few tens of thousands of core instructions
+/// (`std_release::image`), far below the partition bound
+/// [`PARTITION_PEAK`] describes: each extra worker raised the prebuild's
+/// VmData peak by about 120 MiB for std and for a packed library.
+const STD_MODULE_PEAK: u64 = 192 << 20;
+
 /// What the release std prebuild keeps beside its module workers: the
 /// calling thread's run of generated objects before it puts and commits
-/// them, LLVM code generation threads, and allocator slack. Without it, 8
-/// workers at [`PARTITION_PEAK`] took the whole 3.7 GiB a 4 GiB limit left
-/// the platform pack, and LLVM failed to allocate.
-pub(crate) const STD_MODULE_RESERVE: u64 = 1 << 30;
+/// them, LLVM code generation threads, and allocator slack.
+pub(crate) const STD_MODULE_RESERVE: u64 = 512 << 20;
 
-/// How many release std modules lower, optimise and generate at once. A
-/// module is cut at the partition bound, so it peaks at [`PARTITION_PEAK`]
-/// like a partition, in the memory left beyond [`STD_MODULE_RESERVE`].
+/// How many release std modules lower, optimise and generate at once, each
+/// at [`STD_MODULE_PEAK`] in the memory left beyond [`STD_MODULE_RESERVE`].
 pub(crate) fn std_module_workers() -> usize {
     let (jobs, left) = budget();
     std_module_width(jobs, left)
@@ -146,7 +151,7 @@ fn std_module_width(jobs: usize, left: Option<u64>) -> usize {
     width(
         jobs,
         left.map(|left| left.saturating_sub(STD_MODULE_RESERVE)),
-        PARTITION_PEAK,
+        STD_MODULE_PEAK,
     )
 }
 
@@ -276,13 +281,14 @@ mod tests {
     #[test]
     fn std_module_workers_keep_the_reserve() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(std_module_width(32, Some((4096 - 370) * MIB)), 6);
+        assert_eq!(std_module_width(4, Some((2048 - 300) * MIB)), 4);
+        assert_eq!(std_module_width(4, Some((2048 - 900) * MIB)), 3);
         assert_eq!(std_module_width(32, None), 32);
         assert_eq!(std_module_width(32, Some(STD_MODULE_RESERVE)), 1);
         for left in (0..16 << 10).step_by(37).map(|mib| mib * MIB) {
             let width = std_module_width(32, Some(left));
             assert!(
-                width == 1 || width as u64 * PARTITION_PEAK + STD_MODULE_RESERVE <= left,
+                width == 1 || width as u64 * STD_MODULE_PEAK + STD_MODULE_RESERVE <= left,
                 "{width} workers in {left} bytes"
             );
         }
