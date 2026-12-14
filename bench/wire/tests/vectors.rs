@@ -164,6 +164,7 @@ fn frame(name: &str) -> Frame {
             Frame::Call(vec![start], vec![cursor()])
         }
         "call_piece" => Frame::CallPiece(7, 1, bytes("bbcc")),
+        "complete_piece" => Frame::Piece(7, 40, 36, bytes("bbccddee")),
         "queue_resume" => Frame::QueueResume(codec::ResumeQueue {
             history: APPLIED.store,
             branch: APPLIED.branch,
@@ -663,7 +664,7 @@ fn frame_vectors_match_w3a_and_decode_strictly() -> Result<()> {
             "Frame" => (),
             "Want" => {
                 prefix.extend(bytes("0000000001000000"));
-                suffix.extend([0; 20]);
+                suffix.extend([0; 24]);
             }
             "Entry" => prefix.extend(5u32.to_le_bytes()),
             "Done" => {
@@ -684,7 +685,7 @@ fn frame_vectors_match_w3a_and_decode_strictly() -> Result<()> {
                 prefix.extend(7u32.to_le_bytes());
                 prefix.extend(0u32.to_le_bytes());
                 prefix.extend(1u32.to_le_bytes());
-                suffix.extend([0; 20]);
+                suffix.extend([0; 28]);
             }
             other => panic!("unknown W3a type {other}"),
         }

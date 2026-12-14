@@ -402,6 +402,7 @@ pub enum Frame {
     QueueReady(StreamId, u64, QueuePlacementStatus),
     CallPiece(u64, u32, Vec<u8>),
     Revoked(u64),
+    Piece(u64, u32, u32, Vec<u8>),
 }
 
 impl Frame {
@@ -693,6 +694,7 @@ sum!(Frame {
     21 => RefusedOpen(refusal),
     22 => QueueResume(claim), 23 => QueueReady(stream, epoch, status),
     24 => CallPiece(send, offset, bytes), 25 => Revoked(send),
+    26 => Piece(transfer, total, offset, data),
 });
 
 pub fn encode(frame: &Frame) -> Vec<u8> {
