@@ -63,7 +63,7 @@ def refuses (P : Prog) (start : Nat → Option AState) (bi : Nat) : Bool :=
     | _, _ => false
 
 /-- The moves that may change `c`: the instruction and its failure edge, or the
-terminator's edges. -/
+terminator's edges, or at an exit its acts. -/
 def moves (P : Prog) : Cfg → List Move
   | .run b pc _ =>
     match P.blocks[b]? with
@@ -74,6 +74,7 @@ def moves (P : Prog) : Cfg → List Move
       | none =>
         match blk.term with
         | .flagBranch .. => [.next]
+        | .other pre [] => if pre.isEmpty then [] else [.next]
         | .other _ es => (List.range es.length).map .edge
   | _ => []
 

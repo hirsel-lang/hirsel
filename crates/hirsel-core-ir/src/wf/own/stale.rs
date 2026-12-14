@@ -96,6 +96,11 @@ fn push<I: PartialEq>(to: &mut Vec<I>, i: I) {
 }
 
 impl Stale {
+    /// The tracked places of the caller's `&mut` region buffers, which every exit must leave filled.
+    #[cfg(test)]
+    pub(in crate::wf) fn mut_buffers(&self) -> &[usize] {
+        &self.mut_buffers
+    }
     pub(in crate::wf) fn new(
         m: &Module,
         sig: &Signature,

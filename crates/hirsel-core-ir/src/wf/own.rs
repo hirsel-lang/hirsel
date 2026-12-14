@@ -117,6 +117,16 @@ impl Own<'_> {
             _ => None,
         }
     }
+    /// An address whose `Use` checks tracked place `q` and no other.
+    #[cfg(test)]
+    pub(super) fn use_of(&self, q: usize) -> Option<AddressId> {
+        (0..self.hits.len())
+            .find(|&a| {
+                let mut hit = self.hits[a].iter().chain(&self.deref_hits[a]);
+                hit.next() == Some(&q) && hit.all(|&x| x == q)
+            })
+            .map(|a| AddressId(a as u32))
+    }
     pub(super) fn may_drop(&self, now: &[u8], q: usize) -> bool {
         self.pairs[q].iter().all(|&p| now[p] & D != 0)
     }

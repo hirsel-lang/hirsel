@@ -6631,7 +6631,7 @@ def «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole» : Prog w
       ⟨[.begin 0], none, false⟩,
       ⟨[.use 0, .drop 0, .write 1], none, false⟩,
       ⟨[.dead 0], none, false⟩,
-    ], .other [] []⟩,
+    ], .other [.use 0] []⟩,
   ]
   owned := []
   nulls := []
@@ -6676,7 +6676,7 @@ def «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled» : Pr
       ⟨[.use 0, .drop 0, .write 1], none, false⟩,
       ⟨[.write 0], none, false⟩,
       ⟨[.dead 0], none, false⟩,
-    ], .other [] []⟩,
+    ], .other [.use 0] []⟩,
   ]
   owned := []
   nulls := []
@@ -6761,7 +6761,7 @@ def «a_region_anchor_does_not_publish_a_whole_lend».«frozen» : Prog where
     ⟨[
       ⟨[.use 1, .drop 1, .write 0], none, false⟩,
       ⟨[.write 1], none, false⟩,
-    ], .other [] []⟩,
+    ], .other [.use 1] []⟩,
   ]
   owned := []
   nulls := []
@@ -7606,7 +7606,7 @@ def «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_regio
     ⟨[
       ⟨[.use 0, .drop 0, .write 1], none, false⟩,
       ⟨[.write 0], none, false⟩,
-    ], .other [] []⟩,
+    ], .other [.use 0] []⟩,
   ]
   owned := []
   nulls := []
@@ -7648,7 +7648,7 @@ def «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region
     ⟨[
       ⟨[.use 0, .drop 0, .write 1], none, false⟩,
       ⟨[.write 0], none, false⟩,
-    ], .other [] []⟩,
+    ], .other [.use 0] []⟩,
   ]
   owned := []
   nulls := []

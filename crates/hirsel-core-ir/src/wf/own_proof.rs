@@ -598,6 +598,19 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
         Ok(())
     }
 
+    /// The caller reads each `&mut` region buffer it lent once the body exits
+    /// (`stale_exit`), as a `use` of an address that names that buffer alone.
+    fn exit_uses(&self, out: &mut Vec<String>) -> Result<(), String> {
+        for &q in self.own.stale.mut_buffers() {
+            let a = self
+                .own
+                .use_of(q)
+                .ok_or_else(|| format!("no address names only region buffer {q}"))?;
+            self.act(&Act::Use(a), out)?;
+        }
+        Ok(())
+    }
+
     fn edge(&self, e: EdgeId) -> Result<String, String> {
         let edge = &self.b.edges[e.index()];
         let ptrs = ptr_args(self.b, edge);
@@ -683,12 +696,19 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                     for a in cause.addresses() {
                         self.act(&Act::Use(a), &mut pre)?;
                     }
+                    if cleanup.is_none() {
+                        self.exit_uses(&mut pre)?;
+                    }
                     let edges = cleanup.map_or_else(String::new, |c| format!("⟨{}, [], []⟩", c.0));
                     format!(".other [{}] [{edges}]", pre.join(", "))
                 }
-                Terminator::Return(_) | Terminator::Propagate | Terminator::Unreachable => {
-                    format!(".other [{seal}] []")
+                Terminator::Return(_) | Terminator::Propagate => {
+                    let mut pre = Vec::new();
+                    pre.extend((!seal.is_empty()).then(|| seal.to_owned()));
+                    self.exit_uses(&mut pre)?;
+                    format!(".other [{}] []", pre.join(", "))
                 }
+                Terminator::Unreachable => format!(".other [{seal}] []"),
             };
             writeln!(out, "    ], {term}⟩,").unwrap();
         }
