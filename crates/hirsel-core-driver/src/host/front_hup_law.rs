@@ -4,7 +4,7 @@
 //! so the test's blocking writer open returns exactly when one attempt is in
 //! progress and holds it there until the manifest is written. Policies, epochs,
 //! status codes and refusal lines all come from the inputs written here.
-use super::{connect_unix, hup_pending, identity, listeners, proc};
+use super::{connect_unix, front_command, hup_pending, identity, listeners, proc};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
@@ -405,7 +405,7 @@ fn hup_reloads_the_compiled_front_and_coalesces_wakes() {
         String::from_utf8_lossy(&built.stderr)
     );
 
-    let mut child = Command::new(&image)
+    let mut child = front_command(&image)
         .arg("--serve")
         .current_dir(work)
         .stdin(Stdio::null())

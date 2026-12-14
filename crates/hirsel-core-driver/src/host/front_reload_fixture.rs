@@ -8,7 +8,11 @@ use std::{
     io::{BufRead, BufReader},
     os::{
         fd::OwnedFd,
-        unix::{fs::MetadataExt, net::UnixStream, process::ExitStatusExt},
+        unix::{
+            fs::MetadataExt,
+            net::UnixStream,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -49,6 +53,31 @@ pub fn main(reload_wake: Stdin, life: Process, net: Net, out: Stdout) -> Result[
 }
 "#;
 
+fn front_command(image: &Path) -> Command {
+    let mut command = Command::new(image);
+    // Ignored dispositions and blocked signals survive exec. Start each child
+    // with ordinary delivery so only the generated entry can reserve HUP.
+    // SAFETY: only async-signal-safe operations run between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            let mut signals = std::mem::zeroed();
+            libc::sigemptyset(&mut signals);
+            for signal in [libc::SIGHUP, libc::SIGTERM] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR
+                    || libc::sigaddset(&mut signals, signal) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if libc::sigprocmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
 struct Service {
     child: Child,
     out: BufReader<UnixStream>,
@@ -69,7 +98,7 @@ impl Service {
         reader
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        let child = Command::new(image)
+        let child = front_command(image)
             .arg(arg)
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(writer)))
@@ -87,6 +116,7 @@ impl Service {
         line.trim_end().to_owned()
     }
 
+    #[track_caller]
     fn wait(&mut self) -> std::process::ExitStatus {
         let mut line = String::new();
         assert_eq!(self.out.read_line(&mut line).unwrap(), 0, "{line}");
