@@ -77,6 +77,16 @@ const makeClaim = (/**
  * @returns {Claim}
  */
 (queue, record, reported, retired) => ({ queue, record, owned: false, authEpoch: -1, authBranch: -1, reported, retired, issueStamp: 0, issueAllocated: undefined }));
+// `eligible` yields nothing for a queue whose head is in flight when that head is all it holds, or
+// when the head is send-once, which holds its queue until decided. Pump and demand scans pass over it.
+const idle = (/**
+ * @param {Claim} claim
+ */
+(claim) => {
+    const { items } = claim.queue, first = items.first;
+    return first !== undefined && first.inFlight !== undefined &&
+        (items.size === 1 || (claim.dispatched === undefined && unrecovered(first.record.want)));
+});
 export class OrderedDispatch {
     host;
     nativeCodec;
@@ -558,7 +568,7 @@ export class OrderedDispatch {
             empty(candidates);
             for (let ci = 0; ci < list.length && calls < callsMax; ci++) {
                 const claim = list[ci];
-                if (claim.queue.items.first === undefined)
+                if (claim.queue.items.first === undefined || idle(claim))
                     continue;
                 this.eligible(claim, candidates, callsMax - calls);
                 for (let i = 0; i < candidates.length; i++) {
@@ -694,8 +704,11 @@ export class OrderedDispatch {
          */
         let owed;
         for (let i = 0; i < owned.length; i++) {
-            const queue = owned[i], first = queue.items.first;
-            if (first?.durable)
+            const queue = owned[i], first = queue.items.first, claim = (/**
+             * @type {Claim | undefined}
+             */
+            (queue.claim));
+            if (first?.durable && !(claim && !claim.retired && idle(claim)))
                 queues.push(queue);
             if (first?.record.delivery) {
                 owed ??= [];

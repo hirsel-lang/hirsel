@@ -49,6 +49,13 @@ const sameStore = (x: StoreId, y: StoreId) => x.hi === y.hi && x.lo === y.lo;
 const fixedId = (id: bigint) => Array.from(intentBytes(id)) as QueueBinding['token'];
 const makeClaim = (queue: Queue, record: StreamRecord & {ordered: QueueHeader}, reported?: bigint, retired?: boolean): Claim =>
   ({queue, record, owned: false, authEpoch: -1, authBranch: -1, reported, retired, issueStamp: 0, issueAllocated: undefined});
+// `eligible` yields nothing for a queue whose head is in flight when that head is all it holds, or
+// when the head is send-once, which holds its queue until decided. Pump and demand scans pass over it.
+const idle = (claim: Claim) => {
+  const {items} = claim.queue, first = items.first;
+  return first !== undefined && first.inFlight !== undefined &&
+    (items.size === 1 || (claim.dispatched === undefined && unrecovered(first.record.want)));
+};
 
 export class OrderedDispatch {
   private history?: StoreId; private branch = 0; private limits?: QueueLimits;
@@ -216,7 +223,7 @@ export class OrderedDispatch {
       const candidates = this.scratchCandidates; empty(candidates);
       for (let ci = 0; ci < list.length && calls < callsMax; ci++) {
         const claim = list[ci];
-        if (claim.queue.items.first === undefined) continue;
+        if (claim.queue.items.first === undefined || idle(claim)) continue;
         this.eligible(claim, candidates, callsMax - calls);
         for (let i = 0; i < candidates.length; i++) {
           const item = candidates[i], size = this.cost(item, window);
@@ -293,8 +300,8 @@ export class OrderedDispatch {
     const queues = this.scratchQueues; empty(queues);
     let owed: Item[] | undefined;
     for (let i = 0; i < owned.length; i++) {
-      const queue = owned[i], first = queue.items.first;
-      if (first?.durable) queues.push(queue);
+      const queue = owned[i], first = queue.items.first, claim = queue.claim as Claim | undefined;
+      if (first?.durable && !(claim && !claim.retired && idle(claim))) queues.push(queue);
       if (first?.record.delivery) { owed ??= []; for (const item of queue.items) { if (!item.record.delivery) break; owed.push(item); } }
     }
     if (owed) { empty(queues); return this.pumpOwed(owed, window); }
