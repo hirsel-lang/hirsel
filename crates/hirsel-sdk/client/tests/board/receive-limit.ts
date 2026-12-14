@@ -328,16 +328,19 @@ if (place && process.env.BOARD_LIMITS) {
     const first = small.recordBytes(initial.handle)!;
     assert.ok(first < 256 * KiB);
     // Keep each individual write within the board's transaction budget.
-    const extra = Array.from({length: 8}, (_, i) => BIG + BigInt(i));
-    for (const id of extra) await writer.api.addCard({project: P, card: card(id, 'todo', 'x'.repeat(37 * KiB))});
+    const extra = Array.from({length: 50}, (_, i) => BIG + BigInt(i));
+    for (const id of extra) await writer.api.addCard({project: P, card: card(id, 'todo', 'x'.repeat(6050))});
     await settled(small, writer);
+    assert.deepEqual(writer.failures(), []);
     const ids = [...BOARD0.map(c => c.card), ...extra];
     assert.deepEqual(ready(initial.view.read(cardIds, undefined)), ids);
     assert.equal(small.recordBytes(initial.handle), first);
 
-    const probe = board(writer);
-    await settled(writer);
-    const title = 'x'.repeat(37 * KiB + size - writer.recordBytes(probe.handle)!);
+    // A writer's Complete includes its queue progress. Measure on a fresh peer like the boundary clients.
+    const meter = await net.install('Probe', 'B');
+    const probe = board(meter);
+    await settled(meter);
+    const title = 'x'.repeat(6050 + size - meter.recordBytes(probe.handle)!);
     await writer.api.renameCard({project: P, card: BIG, expected: 1n, title});
     await settled(writer, small);
     assert.equal(ready(initial.view.read(cardAt, BIG))?.title.length, title.length);

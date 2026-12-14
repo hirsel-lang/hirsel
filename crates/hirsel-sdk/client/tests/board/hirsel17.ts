@@ -371,14 +371,19 @@ export class Hirsel17 implements BoardTransport, Net {
     const client = await Client.open({url: this.url, storage: new MemoryStorage(), wants: b.wants, kinds: b.kinds,
       stubs: b.stubs, identity: b.identity, credential: () => this.credential(OWNER),
       socket: (url, protocols) => this.plain(url, protocols)});
-    for (const [command, args] of seeding(seed)) {
-      const name: CommandName = COMMANDS[command];
-      const outcome = await client.call(b.wants[b.names.indexOf(name)]!, b.args(name, args), bytes => bytes);
-      const refused = outcome.tag !== 'Returned' ? outcome.tag : b.refusal(name, outcome.value);
-      if (refused !== undefined) throw new Error(`SeedRefused ${command} ${refused}`);
+    try {
+      for (const [command, args] of seeding(seed)) {
+        const name: CommandName = COMMANDS[command];
+        const outcome = await client.call(b.wants[b.names.indexOf(name)]!, b.args(name, args), bytes => bytes);
+        const refused = outcome.tag !== 'Returned' ? outcome.tag : b.refusal(name, outcome.value);
+        if (refused !== undefined) throw new Error(`SeedRefused ${command} ${refused}`);
+      }
+      const effects = client.subscribe(b.wants[SLOTS.effects.index]!, b.args('board_effects', undefined), b.query('effects'));
+      this.owner = {client, effects, seeded: 0};
+    } catch (error) {
+      await client.close();
+      throw error;
     }
-    const effects = client.subscribe(b.wants[SLOTS.effects.index]!, b.args('board_effects', undefined), b.query('effects'));
-    this.owner = {client, effects, seeded: 0};
     await this.quiet();
     this.owner.seeded = this.rows().length;
   }
