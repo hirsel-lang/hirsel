@@ -599,6 +599,58 @@ fn pc32_text_accepts_both_signed_limits_and_refuses_overflow() {
 }
 
 #[test]
+fn aarch64_branch26_patches_only_b_or_bl_within_its_signed_reach() {
+    let branch = |word: u32, addend: i64| {
+        let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+        let text = section(&mut obj, ".text", SectionKind::Text, &word.to_le_bytes(), 4);
+        let target = symbol(&mut obj, ENTRY, Some((text, 4)), true);
+        relocate(&mut obj, text, 0, target, elf::R_AARCH64_JUMP26, addend);
+        let header = Header {
+            target: Target::Aarch64Linux,
+            ..header()
+        };
+        link(header, &[&obj.write().unwrap()], &root(), vec![], None)
+    };
+    for (word, addend, patched) in [
+        (0x1400_0000u32, (1 << 27) - 4, 0x15ff_ffffu32),
+        (0x1400_0000, -(1 << 27), 0x1600_0000),
+        (0x9400_0000, (1 << 27) - 4, 0x95ff_ffff),
+        (0x9400_0000, -(1 << 27), 0x9600_0000),
+        (0x9400_0000, -4, 0x97ff_ffff),
+        (0x17ff_ffff, 8, 0x1400_0002),
+    ] {
+        let image = branch(word, addend).unwrap();
+        let mut expected = patched.to_le_bytes().to_vec();
+        expected.extend(0xd420_0000u32.to_le_bytes().repeat(3));
+        assert_eq!(image.text[8192..], expected, "{word:#x} {addend}");
+    }
+    for addend in [1 << 27, -(1 << 27) - 4, i64::MAX - 3, i64::MIN] {
+        assert_eq!(
+            branch(0x9400_0000, addend).unwrap_err(),
+            "a branch farther than 128 MiB"
+        );
+    }
+    for addend in [(1 << 27) - 3, -(1 << 27) + 2, (1 << 27) + 1, -(1 << 27) - 1] {
+        assert_eq!(
+            branch(0x1400_0000, addend).unwrap_err(),
+            "a misaligned branch"
+        );
+    }
+    for word in [
+        0x5400_0000u32,
+        0xb400_0000,
+        0x1000_0000,
+        0x1800_0000,
+        0xd65f_03c0,
+    ] {
+        assert_eq!(
+            branch(word, 0).unwrap_err(),
+            format!("a branch relocation on {word:#010x}")
+        );
+    }
+}
+
+#[test]
 fn edited_member_relocates_against_retained_sections() {
     let caller = |padding: usize| {
         let mut obj = x86();
