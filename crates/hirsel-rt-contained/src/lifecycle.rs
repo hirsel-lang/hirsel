@@ -466,3 +466,204 @@ fn a_selection_outside_its_module_mode_refuses_and_changes_nothing() {
         assert!((*ctx).causes.is_empty());
     });
 }
+
+/// `fill(n, loan)` marks the loan, calls `env.tick` n times, then returns its
+/// instance's call count.
+const TICKS: &[u8] = b"\x00asm\x01\x00\x00\x00\
+    \x01\x0d\x02\x60\x01\x7f\x01\x7f\x60\x03\x7f\x7f\x7f\x01\x7f\
+    \x02\x0c\x01\x03env\x04tick\x00\x00\
+    \x03\x03\x02\x00\x01\
+    \x05\x03\x01\x00\x01\
+    \x06\x06\x01\x7f\x01\x41\x00\x0b\
+    \x07\x18\x03\x06memory\x02\x00\x04area\x00\x01\x04fill\x00\x02\
+    \x0a\x34\x02\x05\x00\x41\x80\x08\x0b\
+    \x2c\x00\x20\x01\x41\xaa\x01\x3a\x00\x00\x02\x40\x03\x40\x20\x00\x45\x0d\x01\
+    \x20\x00\x10\x00\x1a\x20\x00\x41\x01\x6b\x21\x00\x0c\x00\x0b\x0b\
+    \x23\x00\x41\x01\x6a\x24\x00\x23\x00\x0b";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Asked {
+    BeforeEntry,
+    AfterCallback,
+    InsideCallback,
+    Shielded,
+    AfterFailure,
+}
+
+thread_local! {
+    static ASKED: std::cell::Cell<Option<Asked>> = const { std::cell::Cell::new(None) };
+    static TICKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "C" fn tick(
+    ctx: *mut Context,
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+    words: *mut u64,
+    out: *mut u64,
+    _: u64,
+) -> u8 {
+    TICKED.set(TICKED.get() + 1);
+    // SAFETY: the engine lends one lane word and the result word.
+    unsafe {
+        match ASKED.get() {
+            Some(Asked::AfterCallback | Asked::Shielded) => {
+                (*ctx).cancel_requested.store(true, Ordering::Release)
+            }
+            Some(Asked::InsideCallback) => {
+                (*ctx).cancel_requested.store(true, Ordering::Release);
+                if !steps::take_many(ctx, 4096, 91) {
+                    return 1;
+                }
+            }
+            Some(Asked::AfterFailure) => {
+                (*ctx).cancel_requested.store(true, Ordering::Release);
+                foreign::fail(ctx, 92, b"tick failed");
+                return 1;
+            }
+            _ => {}
+        }
+        out.write(words.read());
+    }
+    v3::INVOKE_OK
+}
+
+#[test]
+fn cancellation_at_the_entry_ends_the_call_once_without_copy_back() {
+    use super::Row;
+    use hirsel_rt_kernel::cause;
+    let rows: &'static [Row; 1] = Box::leak(Box::new([Row {
+        namespace: b"env".as_ptr(),
+        namespace_len: 3,
+        field: b"tick".as_ptr(),
+        field_len: 4,
+        lanes: [v3::LANE_I32].as_ptr(),
+        param_count: 1,
+        result: v3::LANE_I32,
+        reserved: [0; 7],
+        invoke: tick,
+    }]));
+    static TYPES: [u8; 4] = [
+        abi::CONTAINED_ARG_U32,
+        0,
+        abi::CONTAINED_ARG_MUT,
+        abi::CONTAINED_ARG_U8,
+    ];
+    let parameters: &'static [Parameter; 2] = Box::leak(Box::new([
+        Parameter {
+            kind: ptr::null(),
+            dir: false,
+        },
+        Parameter {
+            kind: ptr::null(),
+            dir: false,
+        },
+    ]));
+    let code = compile(TICKS);
+    // SAFETY: the leaked reservation is never unmapped.
+    let artifact = unsafe { publish(Slab::new().leak(), &code) };
+    let module: &'static ModuleV3 = Box::leak(Box::new(ModuleV3 {
+        base: Module {
+            artifact,
+            len: code.len(),
+            loan_area: b"area".as_ptr(),
+            loan_area_len: 4,
+            operations: &hirsel_core_contained_ops,
+        },
+        imports: rows.as_ptr(),
+        import_count: 1,
+        mode: v3::MODE_TASK,
+        reserved: [0; 7],
+    }));
+    let fill = &Call {
+        module: &module.base,
+        name: b"fill".as_ptr(),
+        name_len: 4,
+        parameters: parameters.as_ptr(),
+        types: TYPES.as_ptr(),
+        count: 2,
+        new_kind: ptr::null(),
+        result: abi::CONTAINED_RESULT_I32,
+        release: false,
+    };
+    for asked in [
+        Asked::BeforeEntry,
+        Asked::AfterCallback,
+        Asked::InsideCallback,
+        Asked::Shielded,
+        Asked::AfterFailure,
+    ] {
+        with_run(|ctx, _, _| unsafe {
+            let enter = move |n: u64, loan: &mut [u8; 4]| {
+                let mut args: [Argument; 2] = [[n, 0], [loan.as_mut_ptr() as u64, 4]];
+                let mut result = u64::MAX;
+                let status = hirsel_core_contained_call_v3(
+                    ctx,
+                    fill,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    args.as_mut_ptr(),
+                    &raw mut result,
+                    73,
+                );
+                (status, result)
+            };
+            let causes = move || {
+                let found = (*ctx)
+                    .causes
+                    .iter()
+                    .map(|c| (c.kind(), c.site))
+                    .collect::<Vec<_>>();
+                if let Some(cell) = (*ctx).causes.take_first() {
+                    (*ctx).primary = Some(cell);
+                }
+                found
+            };
+            let mut loan = [1, 2, 3, 4];
+            assert_eq!(enter(1, &mut loan), (0, 1));
+            assert_eq!(loan, [0xaa, 2, 3, 4]);
+            let before = (*ctx).available();
+            let mut loan = [1, 2, 3, 4];
+            TICKED.set(0);
+            ASKED.set(Some(asked));
+            match asked {
+                Asked::BeforeEntry => (*ctx).cancel_requested.store(true, Ordering::Release),
+                Asked::Shielded => (*ctx).cancel_shield = 1,
+                _ => {}
+            }
+            let (status, value) = enter(3, &mut loan);
+            ASKED.set(None);
+            let observed = (status, loan, TICKED.get());
+            let pending = (*ctx).cancel_requested.load(Ordering::Acquire);
+            let refunded = (*ctx).available() - before;
+            let (expected, site, next) = match asked {
+                Asked::BeforeEntry => ((1, [1, 2, 3, 4], 0), Some(73), 2),
+                Asked::AfterCallback => ((1, [1, 2, 3, 4], 1), Some(73), 1),
+                Asked::InsideCallback => ((1, [1, 2, 3, 4], 1), Some(91), 1),
+                Asked::Shielded => ((0, [0xaa, 2, 3, 4], 3), None, 3),
+                Asked::AfterFailure => ((1, [1, 2, 3, 4], 1), None, 1),
+            };
+            assert_eq!(observed, expected, "{asked:?}");
+            assert_eq!(refunded, if next == 1 { 65536 } else { 0 }, "{asked:?}");
+            match asked {
+                Asked::Shielded => {
+                    assert_eq!(value, 2);
+                    assert!(pending && causes().is_empty());
+                    (*ctx).cancel_shield = 0;
+                    assert!(!steps::contained_checkpoint(ctx, 93));
+                    assert_eq!(causes(), [(cause::CANCELLED, 93)]);
+                }
+                Asked::AfterFailure => {
+                    assert!(pending);
+                    assert_eq!(causes(), [(cause::FAIL, 92)]);
+                    (*ctx).cancel_requested.store(false, Ordering::Release);
+                }
+                _ => {
+                    assert!(!pending);
+                    assert_eq!(causes(), [(cause::CANCELLED, site.unwrap())]);
+                }
+            }
+            assert_eq!(enter(0, &mut loan), (0, next), "{asked:?}");
+        });
+    }
+}
