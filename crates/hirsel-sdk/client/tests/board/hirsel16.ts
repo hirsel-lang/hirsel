@@ -162,6 +162,13 @@ class Relay implements Wire {
     return !this.closed && (this.calls.size > 0 || this.subs.size > 0 || this.install.awaitingSubscribe(this.subscribed));
   }
 
+  get serving() { return this.subscribed.size; }
+
+  private ended(id: number) {
+    this.subs.delete(id);
+    this.subscribed.delete(id);
+  }
+
   get stagedBytes() {
     return this.units.reduce((n, u) => n + u.batch[3].reduce((m, g) => m + Group.encode(g).length, 0)
       + u.batch[6].reduce((m, r) => m + QueueReply.encode(r).length, 0), 0);
@@ -190,7 +197,7 @@ class Relay implements Wire {
       this.subs.add(frame.values[0]);
       this.subscribed.add(frame.values[0]);
       this.install.log('out', 'subscribe');
-    } else if (frame.tag === 'Unsubscribe') this.subs.delete(frame.value);
+    } else if (frame.tag === 'Unsubscribe') this.ended(frame.value);
     else if (frame.tag === 'Call') {
       for (const start of frame.values[0]) {
         if (start.tag !== 'NumberedStart' && start.tag !== 'OnceStart') continue;
@@ -208,7 +215,7 @@ class Relay implements Wire {
     this.net.touch();
     const publisher = now();
     const frame = Frame.decode(data);
-    if (frame.tag === 'Ended') this.subs.delete(frame.values[0]);
+    if (frame.tag === 'Ended') this.ended(frame.values[0]);
     if (frame.tag !== 'Batch') { this.socket.onmessage?.({data}); return; }
     const [version, server, base, groups, done, localDone, replies, credit, round] = frame.values;
     for (const group of groups) this.subs.delete(group.values[0]);

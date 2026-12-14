@@ -131,7 +131,7 @@ const equalBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.
 // --- The Place's side of the wire ------------------------------------------------------------------------
 
 interface Stream { through: bigint | undefined; readonly replies: Map<bigint, WireOutcome> }
-type Unit = {readonly kind: 'content'; readonly publisher: number; readonly group?: Group; readonly round: Round}
+type Unit = {readonly kind: 'content'; readonly publisher: number; readonly groups: Group[]; readonly round: Round}
   | {readonly kind: 'fate'; readonly publisher: number; readonly reply: QueueReply};
 interface ServedSub { readonly id: number; readonly query: Query; last?: string; progress?: string }
 const GRANT = {calls: 0n, byte_count: 0n, share_calls: 16, share_bytes: 262144n};
@@ -141,8 +141,8 @@ const STORE = {hi: 0x169n, lo: 1n};
 export interface Wire {
   readonly socket: Socket;
   readonly stagedBytes: number;
-  /** Subscriptions the in-process Place is serving on this connection; a relay to a served Place does not know. */
-  readonly serving?: number;
+  /** Outstanding wire subscriptions, counted at the Loopback Place or the served relay. */
+  readonly serving: number;
   /** The Place went away under this connection, as a network loss would take it. */
   hangUp(code?: number): void;
   /** Deliver the oldest held unit of a kind, or every held unit in one Batch; answers its publisher stamp. */
@@ -200,10 +200,11 @@ class Conn implements Wire {
     queueMicrotask(() => { if (!this.closed) this.socket.onopen?.(); });
   }
 
-get serving() { return this.subs.size; }
+  get serving() { return this.subs.size; }
   get stagedBytes() {
+    const pieces = this.staged.reduce((bytes, piece) => bytes + piece.length, 0);
     return this.units.reduce((n, u) => n + (u.kind === 'fate' ? QueueReply.encode(u.reply).length
-      : Round.encode(u.round).length + (u.group ? Group.encode(u.group).length : 0)), 0);
+      : Round.encode(u.round).length + u.groups.reduce((bytes, g) => bytes + Group.encode(g).length, 0)), pieces);
   }
 
   hangUp(code = 1006) {
@@ -261,7 +262,7 @@ get serving() { return this.subs.size; }
         const sub = {id, query: {kind, args: decodeJson(args)} as Query};
         this.subs.set(id, sub);
         this.install.log('out', 'subscribe');
-        this.refresh(sub);
+        this.round([sub]);
         this.install.flush(this);
         return;
       }
@@ -304,27 +305,36 @@ get serving() { return this.subs.size; }
   }
 
   /** Changed rows need a Complete. Queue progress alone needs only a Round. */
-  round() { for (const sub of this.subs.values()) this.refresh(sub); }
-
-  private refresh(sub: ServedSub) {
-    const answer = this.net.place.answer(this.caller, sub.query);
+  round(subs: Iterable<ServedSub> = this.subs.values()) {
     const round: Round = {advances: [...this.claims].map(([handle, {stream}]) => {
       const through = this.net.stream(stream).through;
       return [handle, through === undefined ? {tag: 'None'} : {tag: 'Some', value: through}];
     }), due: []};
     const progress = print(round.advances);
-    if (answer.print === sub.last && progress === sub.progress) return;
-    const group = answer.print === sub.last ? undefined : complete(sub, answer);
-    sub.last = answer.print;
-    sub.progress = progress;
-    this.units.push({kind: 'content', publisher: now(), group, round});
+    const groups: Group[] = [];
+    let changed = false;
+    for (const sub of subs) {
+      const answer = this.net.place.answer(this.caller, sub.query);
+      if (answer.print === sub.last && progress === sub.progress) continue;
+      changed = true;
+      if (answer.print !== sub.last) {
+        if (groups.length >= this.net.groupSlots) {
+          round.due.push(sub.id);
+          continue;
+        }
+        groups.push(complete(sub, answer));
+        sub.last = answer.print;
+      }
+      sub.progress = progress;
+    }
+    if (changed) this.units.push({kind: 'content', publisher: now(), groups, round});
   }
 
   deferImage() {
     const next = this.units.find(u => u.kind === 'content');
-    if (!next?.group) throw new Error('Missing Complete');
-    const due = [next.group.values[0]];
-    this.units.unshift({kind: 'content', publisher: now(), round: {...next.round, due}});
+    if (!next?.groups.length) throw new Error('Missing Complete');
+    const due = [next.groups[0].values[0]];
+    this.units.unshift({kind: 'content', publisher: now(), groups: [], round: {...next.round, due}});
   }
 
   release(what: Release): number | undefined {
@@ -356,7 +366,7 @@ get serving() { return this.subs.size; }
     const groups: Group[] = [], replies: QueueReply[] = [];
     let round: Round | undefined;
     for (const u of units) {
-      if (u.kind === 'content') { if (u.group) groups.push(u.group); round = u.round; } else replies.push(u.reply);
+      if (u.kind === 'content') { groups.push(...u.groups); round = u.round; } else replies.push(u.reply);
     }
     return {tag: 'Batch', values: [++this.version, {tag: 'Holder'}, 0n, groups, [], [], replies, {tag: 'None'},
       round ? {tag: 'Some', value: round} : {tag: 'None'}]};
@@ -433,6 +443,7 @@ export async function artifact(name: string, bytes: Uint8Array): Promise<Artifac
 export class Loopback implements BoardTransport, Net {
   readonly source = 'hirsel.16-loopback';
   readonly binding = LOOPBACK;
+  groupSlots = Infinity;
   readonly url = 'ws://local-board/hirsel';
   readonly crashDurable: boolean;
   readonly release?: readonly Artifact[];
@@ -488,6 +499,11 @@ export class Loopback implements BoardTransport, Net {
     let s = this.streams.get(key);
     if (!s) this.streams.set(key, s = {through: undefined, replies: new Map()});
     return s;
+  }
+
+  repair() {
+    this.groupSlots = Infinity;
+    for (const c of this.conns) c.round();
   }
 
   /** A Place round finished: every connection stages what changed for it; the others deliver unless held. */
@@ -561,7 +577,7 @@ export class RealInstallation implements Installation {
   get logs() { return this.durable.logs; }
 
   /** Interests the Place is serving this installation, counted from the `Subscribe` and `Unsubscribe` it received. */
-  get serving() { return this.conn?.serving; }
+  get serving() { return this.conn?.serving ?? 0; }
   get holding() { return this.held; }
   awaitingSubscribe(sent: ReadonlySet<number>) {
     return this.feeds.handles().some(handle => {

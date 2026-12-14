@@ -33,15 +33,17 @@ def issuer(node, package):
     return json.dumps({'keys': [{'kty': 'OKP', 'crv': 'Ed25519', 'kid': 'local', 'alg': 'EdDSA', 'x': jwk['x']}]})
 
 
-def stage(hirsel, package, work, node_modules):
+def stage(hirsel, package, work, node_modules, sdk=None):
     root = work / 'stage'
     root.mkdir()
-    subprocess.run([hirsel, 'sdk', 'ts', package], cwd=root, check=True, timeout=600)
-    sdk = root / 'sdk'
-    shutil.move(sdk / 'client', root / 'client')
-    # The laws run this tree's client runtime (the local feed included) under the kit's compiler and Runner.
+    if sdk is None:
+        subprocess.run([hirsel, 'sdk', 'ts', package], cwd=root, check=True, timeout=600)
+        sdk = root / 'sdk'
+    shutil.copytree(sdk / 'main', root / 'generated')
+    # The runtime and its wire codec must agree even when the kit predates a frame.
+    shutil.copytree(sdk / 'client', root / 'client')
     shutil.copytree(CLIENT / 'dist', root / 'client', dirs_exist_ok=True)
-    shutil.move(sdk / 'main', root / 'generated')
+    shutil.copytree(CLIENT / 'protocol', root / 'client/protocol', dirs_exist_ok=True)
     shutil.copytree(BOARD, root / 'tests/board', ignore=shutil.ignore_patterns('*.hirsel', '*.hcfg', '*.py'))
     (root / 'package.json').write_text('{"private":true,"type":"module"}')
     (root / 'node_modules').symlink_to(node_modules)
@@ -93,6 +95,7 @@ def main():
     p.add_argument('--hirsel', required=True, type=Path, help="the kit's hirsel binary")
     p.add_argument('--platform-host', required=True, type=Path, help="the kit's platform_main binary")
     p.add_argument('--node-modules', required=True, type=Path, help='a node_modules holding typescript and @types/node')
+    p.add_argument('--sdk', type=Path, help='reuse the sdk directory emitted by hirsel sdk ts for this board')
     p.add_argument('--observed', required=True, type=Path, help='where to write the BOARD_OBSERVED JSONL records')
     p.add_argument('--traces', type=Path, help='separate JSONL for tally delivery examples')
     p.add_argument('--playwright', type=Path, help='Playwright module entry point for the Chromium offline check')
@@ -109,7 +112,7 @@ def main():
         shutil.copy(BOARD / 'board.hirsel', package / 'main.hirsel')
         shutil.copy(BOARD / 'board.hcfg', package / 'hirsel.hcfg')
         jwks = issuer(a.node, package)
-        root = stage(hirsel, package, work, a.node_modules.resolve())
+        root = stage(hirsel, package, work, a.node_modules.resolve(), a.sdk)
         subprocess.run([a.node, root / 'node_modules/typescript/bin/tsc', '-p', 'tests/board/tsconfig.json'],
                        cwd=root, check=True, timeout=300)
         origin = None

@@ -3,13 +3,14 @@
 // test. With `BOARD_OBSERVED=<path>` the run also writes observation records tagged with the transport
 // that produced them.
 //
-// The two mutant controls and the laws marked synthetic use the modelled kernel.
+// Only the two mutant controls use the modelled kernel.
 import assert from 'node:assert/strict';
-import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {after, afterEach, test} from 'node:test';
 import {isDeepStrictEqual} from 'node:util';
+import {RECOVERY_VERSION, StorageVersion} from '../../client/live.js';
 import {local, rule, type Answer, type Coverage, type Mode, type Scope} from '../../client/local.js';
 import {boardRules, cardAt, cardIds, commentBodies, commentsIn, countByColumn, idsBetween, search, tallyRules, tallyValue,
   type BoardQuery, type Card, type Move, type Rename, type WindowQuery} from './board.ts';
@@ -72,6 +73,7 @@ function ready<T, M extends Mode>(answer: Answer<T, M>): T {
   return answer.observation.value;
 }
 async function idle(i: Installation, outbox = 0) {
+  if (i instanceof RealInstallation) assert.equal(i.serving, 0);
   assert.deepEqual(await i.resources(), {subscriptions: 0, interests: 0, observers: 0, leases: 0, stagedBytes: 0, outbox});
 }
 
@@ -81,7 +83,7 @@ function emit(net: BoardTransport, id: string, area: string, facts: object, logs
 }
 after(() => {
   const path = process.env.BOARD_OBSERVED;
-  if (path) writeFileSync(path, observed.map(o => JSON.stringify(o)).join('\n') + '\n');
+  if (path) writeFileSync(path, observed.map(o => JSON.stringify(o) + '\n').join(''));
 });
 
 // --- 1. Bounded board -------------------------------------------------------------------------------------
@@ -131,6 +133,7 @@ async function bounded(open: Open, mutants?: Mutants) {
 test('[hirsel.16] bounded board: present, Known(None), NeedsData, opaque comments, different bounds over identical rows', async () => {
   const {net, a, ha, hb, wa, wb, full, answers} = await bounded(real);
   assert.deepEqual(answers, AU_EXPECTED);
+  assert.deepEqual(ready(full.read(allCards, undefined)), WINDOW_SEED);
   const miss = wa.read(cardAt, 25n);
   assert.equal(miss.tag, 'NeedsData');
   assert.equal(miss.tag === 'NeedsData' && miss.slot, 'cards');
@@ -325,6 +328,8 @@ async function revoke(open: Open) {
   assert.deepEqual(after, {tag: 'Unavailable', reason: 'Revoked'});
   stop();
   yv.close();
+  await settled(y);
+  await idle(y);
   y = await y.restart();
   const reopened = local(y.api.boardAll({project: P}), boardRules(y.api));
   await settled(y);
@@ -376,12 +381,22 @@ async function switchAccount(open: Open) {
   const av = local(a.api.boardAll({project: P}), boardRules(a.api));
   await settled(a);
   const pin = await av.pin();
+  assert.equal(pin.tag, 'Ready');
+  assert.deepEqual(await a.resources(), {subscriptions: 1, interests: 1, observers: 1, leases: 1, stagedBytes: 0, outbox: 0});
   a.disconnect();
   submit(a, MOVE42);
   await settled(a);
+  assert.deepEqual(a.outbox().map(e => [e.state, opOf(e.args)]), [['stored', MOVE42]]);
+  const changes: string[] = [];
+  const stop = av.watch(cardIds, undefined, answer => changes.push(answer.tag));
+  assert.deepEqual(changes, ['Ready']);
   await a.switchAccount('Z');
+  assert.deepEqual(changes, ['Ready', 'Ended']);
+  stop();
   assert.equal(av.read(cardIds, undefined).tag, 'Ended');
   assert.deepEqual(a.outbox(), []);
+  av.close();
+  await idle(a);
   const offline = local(a.api.boardAll({project: P}), boardRules(a.api));
   await settled(a);
   assert.deepEqual(offline.read(cardIds, undefined), {tag: 'Unavailable', reason: 'Offline'});
@@ -390,15 +405,64 @@ async function switchAccount(open: Open) {
   assert.deepEqual(offline.read(cardIds, undefined), {tag: 'Unavailable', reason: 'Revoked'});
   assert.deepEqual(await net.effects(), []);
   offline.close();
-  av.close();
+  await settled(a);
+  await idle(a);
   a.disconnect();
   await a.switchAccount('A');
   assert.deepEqual(a.outbox().map(e => opOf(e.args)), [MOVE42]);
-  await (pin.tag === 'Ready' ? pin.unpin() : undefined);
+  assert.equal(a.logs.sends.length, 0);
+  await idle(a, 1);
+  await pin.unpin();
+  await idle(a, 1);
+  a.connect();
+  await settled(a);
+  assert.deepEqual(a.logs.sends.map(s => s.intent), ['a1']);
+  assert.deepEqual(await net.effects(), [{intent: 'a1', op: 'move_card'}]);
+  await idle(a);
 }
 
 // `Client.switchCaller` binds the account offline: no Welcome is needed to end the previous account's handles.
 test('[hirsel.16] switching account hides the previous account before any read, and switching back restores it', () => switchAccount(durable));
+
+test('[loopback] incompatible storage refuses a saved board and pending edit before changing any bytes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'board-version-'));
+  roots.push(root);
+  const bytes = () => readdirSync(root, {recursive: true, withFileTypes: true}).filter(e => e.isFile())
+    .map(e => join(e.parentPath, e.name)).sort().map(path => [path, readFileSync(path)]);
+  let version: number = RECOVERY_VERSION;
+  const net = track(new class extends Loopback {
+    override storage(id: string) {
+      return new Proxy(super.storage(id), {get: (driver, key) => key === 'version' ? version : Reflect.get(driver, key)});
+    }
+  }(seed(), {root, release}));
+  const a = await net.install('A', 'A');
+  assert.ok(a instanceof RealInstallation);
+  const view = local(a.api.boardAll({project: P}), boardRules(a.api));
+  await settled(a);
+  const pin = await view.pin();
+  assert.equal(pin.tag, 'Ready');
+  a.disconnect();
+  submit(a, MOVE42);
+  await settled(a);
+  view.close();
+  await a.stop();
+  const before = bytes();
+  assert.ok(before.length > 0);
+  version--;
+  await assert.rejects(a.restart(), e => e instanceof StorageVersion && e.found === version && e.current === RECOVERY_VERSION);
+  assert.deepEqual(bytes(), before);
+  version = RECOVERY_VERSION;
+  const reopened = await a.restart();
+  const saved = local(reopened.api.boardAll({project: P}), boardRules(reopened.api));
+  await settled(reopened);
+  assert.equal(ready(saved.committed(cardAt, 42n))?.column, 'todo');
+  assert.equal(ready(saved.read(cardAt, 42n))?.column, 'doing');
+  assert.deepEqual(reopened.outbox().map(e => [e.state, opOf(e.args)]), [['stored', MOVE42]]);
+  assert.deepEqual(reopened.logs.sends, []);
+  saved.close();
+  await pin.unpin();
+  await idle(reopened, 1);
+});
 
 test('[hirsel.16] CR02: a stored move survives restart and stays with its caller across two Welcomes', async () => {
   const net = durable(seed());
@@ -462,6 +526,53 @@ test('[hirsel.16] CR02: a stored move survives restart and stays with its caller
 });
 
 // --- 4. Delivery orders and the non-idempotent increment --------------------------------------------------
+
+test('[loopback] DS03: a full publisher keeps the success visible until Complete repairs the due view', async () => {
+  const net = new Loopback(seed());
+  track(net);
+  const first = await net.install('A', 'A');
+  assert.ok(first instanceof RealInstallation);
+  const wire = new BatchTrace();
+  const a = await first.restart(wire);
+  a.connect();
+  await settled(a);
+  const handle = a.api.boardTally(1n);
+  const view = local(handle, tallyRules(a.api));
+  const rows: Visible[] = [];
+  view.watch(tallyValue, 1n, answer => rows.push(wire.callback(handle, view, answer)));
+  await settled(a);
+  assert.equal(ready(view.read(tallyValue, 1n)), 4n);
+  const id = rows.at(-1)!.sub;
+  assert.ok(id !== undefined);
+  const start = rows.length;
+  a.hold(true);
+  net.groupSlots = 0;
+  const call = quiet(a.api.increment({counter: 1n, by: 1n}));
+  await settled(a);
+  assert.equal(ready(view.read(tallyValue, 1n)), 5n);
+  a.release('all');
+  await settled(a);
+  assert.deepEqual(a.outbox(), []);
+  const due = rows.at(-1)!;
+  assert.deepEqual(due.batch?.groups, []);
+  assert.deepEqual(due.batch?.replies, [[1n, 0n]]);
+  assert.deepEqual(due.batch?.round, {advances: [[1n, {tag: 'Some', value: 0n}]], due: [id]});
+  assert.deepEqual([due.due, due.proof, due.committed, due.displayed, due.decided], [true, [null], 4n, 5n, [call.intent]]);
+  net.repair();
+  a.hold(false);
+  await settled(a);
+  const repaired = rows.at(-1)!;
+  assert.deepEqual(repaired.batch?.groups, [[id, 'Complete']]);
+  assert.deepEqual(repaired.batch?.replies, []);
+  assert.deepEqual([repaired.due, repaired.proof, repaired.committed, repaired.decided], [false, [0n], 5n, []]);
+  const effects = await net.effects();
+  assert.deepEqual(effects, [{intent: 'a1', op: 1}]);
+  wire.check(rows);
+  checkDisplay(rows.slice(start), effects);
+  view.close();
+  await settled(a);
+  await idle(a);
+});
 
 type Order = 'together' | 'fate' | 'content' | 'peer';
 async function increments(open: Open, order: Order, mutants?: Mutants) {
@@ -577,21 +688,28 @@ test('[hirsel.16] a Complete in ordered Pieces shows nothing before its last byt
   await settled(a, b);
   const count = a.pieces(64);
   assert.ok(count >= 3);
+  const staged = (await a.resources()).stagedBytes;
+  assert.ok(staged > 0);
   a.send(count - 1);
   await settled(a);
   assert.equal(ready(view.read(cardAt, 41n))?.column, 'todo');
+  const last = (await a.resources()).stagedBytes;
+  assert.ok(last > 0 && last < staged);
   a.send(1);
   await settled(a);
   assert.equal(ready(view.read(cardAt, 41n))?.column, 'doing');
+  assert.equal((await a.resources()).stagedBytes, 0);
 
   submit(b, ['move', 42, 'doing', 1]);
   await settled(a, b);
   a.send(a.pieces(64) - 1);
   await settled(a);
+  assert.ok((await a.resources()).stagedBytes > 0);
   assert.equal(ready(view.read(cardAt, 42n))?.column, 'todo');
   a.disconnect();
   a.hold(false);
   await settled(a);
+  assert.equal((await a.resources()).stagedBytes, 0);
   a.connect();
   await settled(a);
   assert.deepEqual(ready(view.read(cardIds, undefined)), [41n, 42n, 43n, 44n]);
@@ -678,7 +796,7 @@ const examples: Record<string, readonly Input[]> = {
 const traces: object[] = [];
 after(() => {
   const path = process.env.BOARD_TRACES;
-  if (path) writeFileSync(path, traces.map(t => JSON.stringify(t, (_, x) => typeof x === 'bigint' ? String(x) : x)).join('\n') + '\n');
+  if (path) writeFileSync(path, traces.map(t => JSON.stringify(t, (_, x) => typeof x === 'bigint' ? String(x) : x) + '\n').join(''));
 });
 
 for (const [name, inputs] of Object.entries(examples)) {
