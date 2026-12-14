@@ -406,7 +406,7 @@ fn rl9_narrowed_exec_crosses() {
             })
             .collect();
         let item = [
-            vec![0, g + 2, 8],
+            vec![0, g + 2, 0, 0, 0, 0, 0, 8],
             vec![0; 8],
             vec![1, 1, 6, g + 4, 13, 0, 0, 0, 0],
         ]

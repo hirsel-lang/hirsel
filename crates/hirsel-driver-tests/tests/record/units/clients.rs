@@ -149,7 +149,7 @@ fn u5_clients_cross_and_drop_in_another_unit() {
                 frame_position(&frames[1].1, 3)
             ),
         );
-        let five = [0, 3, 8, 5, 0, 0, 0, 0, 0, 0, 0, 0];
+        let five = [0, 3, 0, 0, 0, 0, 0, 8, 5, 0, 0, 0, 0, 0, 0, 0];
         one_line(
             "take",
             0,

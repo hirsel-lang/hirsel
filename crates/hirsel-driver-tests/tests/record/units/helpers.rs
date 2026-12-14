@@ -426,7 +426,7 @@ fn u5_items_replay_from_their_takes() {
         );
         one_line(
             "item",
-            &[0, 2, 8, 5],
+            &[0, 2, 0, 0, 0, 0, 0, 8, 5],
             1,
             &format!(
                 "replay: Diverged(Take) at {} in root ",

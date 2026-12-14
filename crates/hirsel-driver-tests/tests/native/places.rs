@@ -291,6 +291,7 @@ pub fn main(hub: places.Places) -> Result[(), Exit] waits {
                     if publishes < 3 {
                         field(&mut reply, &[publishes; 32]);
                         field(&mut reply, b"d");
+                        reply.extend_from_slice(&0u64.to_le_bytes());
                     } else {
                         reply = vec![8];
                         reply.extend_from_slice(&1u64.to_le_bytes());
