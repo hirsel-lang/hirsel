@@ -550,9 +550,35 @@ impl Places for Served {
     }
 }
 
+/// Whether `pid` is still running. `kill(pid, 0)` also succeeds for a process that has
+/// exited but is not yet reaped; an orphan waits in that state whenever its new parent (a
+/// subreaper test runner, or an init that does not reap) never collects it, so the host's
+/// process state is read as well.
 fn alive(pid: u32) -> bool {
     // SAFETY: signal 0 only probes for the process.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    let exists = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+    exists && crate::host::zombie::zombie(pid) != Some(true)
+}
+
+#[test]
+fn an_exited_but_unreaped_process_is_not_alive() {
+    let mut running = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut done = std::process::Command::new("true").spawn().unwrap();
+    // SAFETY: WNOWAIT blocks until `done` exits and leaves it unreaped.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let id = done.id() as libc::id_t;
+    assert_eq!(
+        unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) },
+        0
+    );
+    assert!(alive(running.id()));
+    assert!(!alive(done.id()));
+    running.kill().unwrap();
+    running.wait().unwrap();
+    done.wait().unwrap();
 }
 
 fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
