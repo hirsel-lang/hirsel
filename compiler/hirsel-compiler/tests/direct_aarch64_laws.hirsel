@@ -1,0 +1,959 @@
+// The direct AArch64 backend end to end: bodies selected, encoded, checked and linked,
+// then run on an executor written here from the Arm architecture manual's pseudocode,
+// which shares no code with the encoder or the selector. Expected results and failure
+// codes are worked by hand from each operation's semantics.
+
+// A return address outside every image: reaching it ends a run.
+const SENTINEL: u64 = 0xFFFFFFF0
+
+const STACK_TOP: u64 = 0x80000000
+
+const STACK_WORDS: u64 = 8192
+
+const ENTRY_FP: u64 = 0x5EED0029
+
+const PLATFORM: u64 = 0x5EED0018
+
+const FUEL: u64 = 200000
+
+const MIN: u64 = 0x8000000000000000
+
+const MAX: u64 = 0x7FFFFFFFFFFFFFFF
+
+const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+// Executor state: x0..x30, sp, pc, the condition flags and the stack's doublewords.
+type Cpu {
+    x: List[u64],
+    sp: u64,
+    pc: u64,
+    n: bool,
+    z: bool,
+    c: bool,
+    v: bool,
+    mem: List[u64]
+}
+
+type Ran: key = Returned(List[u64]) | Trapped(pc: u64)
+
+fn cpu(entry: u64, args: List[u64], budget: u64) -> Cpu {
+    let mut x: List[u64] = list.new()
+    for r in 0u64 .. 31 {
+        list.push(mut x, 0xBAD00000 + r)
+    }
+    for i in 0u64 .. list.len(args) {
+        x[i] = args[i]
+    }
+    x[18] = PLATFORM
+    x[28] = budget
+    x[29] = ENTRY_FP
+    x[30] = SENTINEL
+    let mut mem: List[u64] = list.new()
+    list.fill(mut mem, STACK_WORDS, 0xA5A5A5A5A5A5A5A5)
+    Cpu(x: x, sp: STACK_TOP, pc: entry, n: false, z: false, c: false, v: false, mem: mem)
+}
+
+fn xr(c: Cpu, r: u64) -> u64 {
+    if r == 31 {
+        0
+    } else {
+        c.x[r]
+    }
+}
+
+fn xs(c: Cpu, r: u64) -> u64 {
+    if r == 31 {
+        c.sp
+    } else {
+        c.x[r]
+    }
+}
+
+fn put(mut c: Cpu, r: u64, v: u64) {
+    if r != 31 {
+        c.x[r] = v
+    }
+}
+
+fn put_sp(mut c: Cpu, r: u64, v: u64) {
+    if r == 31 {
+        c.sp = v
+    } else {
+        c.x[r] = v
+    }
+}
+
+// The base of an access: sp must be 16-byte aligned to serve as one.
+fn base_of(c: Cpu, r: u64) -> u64 {
+    if r == 31 && c.sp % 16 != 0 {
+        fail("access through a misaligned sp \(c.sp)")
+    }
+    xs(c, r)
+}
+
+fn index_of(addr: u64, size: u64) -> u64 {
+    let low = STACK_TOP - STACK_WORDS * 8
+    if addr < low || addr >= STACK_TOP || STACK_TOP - addr < size || addr % size != 0 {
+        fail("access at \(addr)")
+    }
+    (addr - low) / 8
+}
+
+fn load_at(c: Cpu, addr: u64, size: u64) -> u64 {
+    let w = c.mem[index_of(addr, size)]
+    if size == 8 {
+        return w
+    }
+    (w >> ((addr % 8) * 8)) & ((1u64 << (size * 8)) - 1)
+}
+
+fn store_at(mut c: Cpu, addr: u64, size: u64, v: u64) {
+    let k = index_of(addr, size)
+    if size == 8 {
+        c.mem[k] = v
+        return
+    }
+    let at = (addr % 8) * 8
+    let m = ((1u64 << (size * 8)) - 1) << at
+    c.mem[k] = (c.mem[k] & ~m) | ((v << at) & m)
+}
+
+fn sixty_four(w: u32) {
+    if w >> 31 != 1 {
+        fail("no executor form for the 32-bit word \(w)")
+    }
+}
+
+fn asr_of(v: u64, n: u64) -> u64 {
+    if v >> 63 == 1 {
+        ~(~v >> n)
+    } else {
+        v >> n
+    }
+}
+
+fn shift_of(v: u64, kind: u64, amount: u64) -> u64 {
+    if amount == 0 {
+        return v
+    }
+    if kind == 0 {
+        v << amount
+    } else if kind == 1 {
+        v >> amount
+    } else if kind == 2 {
+        asr_of(v, amount)
+    } else {
+        (v >> amount) | (v << (64 - amount))
+    }
+}
+
+// The manual's AddWithCarry, setting NZCV when `flags`.
+fn add_carry(mut c: Cpu, x: u64, y: u64, carry: u64, flags: bool) -> u64 {
+    let s = int.wrapping_add(int.wrapping_add(x, y), carry)
+    if flags {
+        c.n = s >> 63 == 1
+        c.z = s == 0
+        c.c = s < x || (carry == 1 && s == x)
+        c.v = ((x ^ s) & (y ^ s)) >> 63 == 1
+    }
+    s
+}
+
+fn holds(c: Cpu, cond: u64) -> bool {
+    let k = cond >> 1
+    let base = if k == 0 {
+        c.z
+    } else if k == 1 {
+        c.c
+    } else if k == 2 {
+        c.n
+    } else if k == 3 {
+        c.v
+    } else if k == 4 {
+        c.c && !c.z
+    } else if k == 5 {
+        c.n == c.v
+    } else if k == 6 {
+        c.n == c.v && !c.z
+    } else {
+        true
+    }
+    if cond & 1 == 1 && cond != 15 {
+        !base
+    } else {
+        base
+    }
+}
+
+// The high doubleword of the unsigned 128-bit product, from 32-bit halves.
+fn umulh_of(a: u64, b: u64) -> u64 {
+    let m = 0xFFFFFFFFu64
+    let p0 = (a & m) * (b & m)
+    let p1 = (a & m) * (b >> 32)
+    let p2 = (a >> 32) * (b & m)
+    let p3 = (a >> 32) * (b >> 32)
+    let mid = (p0 >> 32) + (p1 & m) + (p2 & m)
+    p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+}
+
+fn smulh_of(a: u64, b: u64) -> u64 {
+    let mut h = umulh_of(a, b)
+    if a >> 63 == 1 {
+        h = int.wrapping_sub(h, b)
+    }
+    if b >> 63 == 1 {
+        h = int.wrapping_sub(h, a)
+    }
+    h
+}
+
+fn signed_of(v: u64) -> i64 {
+    int.truncate(v)
+}
+
+fn bits_of(v: i64) -> u64 {
+    int.truncate(v)
+}
+
+fn sdiv_of(n: u64, d: u64) -> u64 {
+    if d == 0 {
+        return 0
+    }
+    if n == MIN && d == ALL {
+        return MIN
+    }
+    bits_of(signed_of(n) / signed_of(d))
+}
+
+fn branch_to(mut c: Cpu, offset: i64) {
+    let pc: i64 = int.narrow(c.pc)
+    c.pc = int.narrow(pc + offset)
+}
+
+// Run the word at pc.
+fn exec(mut c: Cpu, w: u32) {
+    let rd = field(w, 0, 5)
+    let rn = field(w, 5, 5)
+    let rm = field(w, 16, 5)
+    let pc = c.pc
+    c.pc = pc + 4
+    if w >> 26 == 0x05 || w >> 26 == 0x25 {
+        if w >> 26 == 0x25 {
+            if c.sp % 16 != 0 {
+                fail("call with a misaligned sp \(c.sp)")
+            }
+            c.x[30] = pc + 4
+        }
+        c.pc = pc
+        branch_to(mut c, sext(field(w, 0, 26), 26) * 4)
+    } else if w & 0xFF000010 == 0x54000000 {
+        if holds(c, field(w, 0, 4)) {
+            c.pc = pc
+            branch_to(mut c, sext(field(w, 5, 19), 19) * 4)
+        }
+    } else if w & 0x7E000000 == 0x34000000 {
+        let mut t = xr(c, rd)
+        if w >> 31 == 0 {
+            t = t & 0xFFFFFFFF
+        }
+        if (t != 0) == (field(w, 24, 1) == 1) {
+            c.pc = pc
+            branch_to(mut c, sext(field(w, 5, 19), 19) * 4)
+        }
+    } else if w & 0xFFFFFC1F == 0xD65F0000 {
+        c.pc = xr(c, rn)
+    } else if (w >> 23) & 0x3F == 0x22 {
+        sixty_four(w)
+        let imm = field(w, 10, 12) << (field(w, 22, 1) * 12)
+        let flags = field(w, 29, 1) == 1
+        let x = xs(c, rn)
+        let r = if field(w, 30, 1) == 1 {
+            add_carry(mut c, x, ~imm, 1, flags)
+        } else {
+            add_carry(mut c, x, imm, 0, flags)
+        }
+        if flags {
+            put(mut c, rd, r)
+        } else {
+            put_sp(mut c, rd, r)
+        }
+    } else if (w >> 24) & 0x1F == 0x0B && field(w, 21, 1) == 0 {
+        sixty_four(w)
+        let y = shift_of(xr(c, rm), field(w, 22, 2), field(w, 10, 6))
+        let flags = field(w, 29, 1) == 1
+        let x = xr(c, rn)
+        let r = if field(w, 30, 1) == 1 {
+            add_carry(mut c, x, ~y, 1, flags)
+        } else {
+            add_carry(mut c, x, y, 0, flags)
+        }
+        put(mut c, rd, r)
+    } else if (w >> 24) & 0x1F == 0x0A {
+        sixty_four(w)
+        let mut y = shift_of(xr(c, rm), field(w, 22, 2), field(w, 10, 6))
+        if field(w, 21, 1) == 1 {
+            y = ~y
+        }
+        let x = xr(c, rn)
+        let opc = field(w, 29, 2)
+        let r = if opc == 1 {
+            x | y
+        } else if opc == 2 {
+            x ^ y
+        } else {
+            x & y
+        }
+        if opc == 3 {
+            c.n = r >> 63 == 1
+            c.z = r == 0
+            c.c = false
+            c.v = false
+        }
+        put(mut c, rd, r)
+    } else if (w >> 23) & 0x3F == 0x24 {
+        sixty_four(w)
+        let Some(m) = decode_mask(field(w, 22, 1), field(w, 16, 6), field(w, 10, 6), 64) else {
+            fail("reserved mask in \(w)")
+        }
+        let x = xr(c, rn)
+        let opc = field(w, 29, 2)
+        if opc == 1 {
+            put_sp(mut c, rd, x | m)
+        } else if opc == 2 {
+            put_sp(mut c, rd, x ^ m)
+        } else if opc == 0 {
+            put_sp(mut c, rd, x & m)
+        } else {
+            let r = x & m
+            c.n = r >> 63 == 1
+            c.z = r == 0
+            c.c = false
+            c.v = false
+            put(mut c, rd, r)
+        }
+    } else if (w >> 23) & 0x3F == 0x25 {
+        sixty_four(w)
+        let hw = field(w, 21, 2) * 16
+        let imm = field(w, 5, 16) << hw
+        let opc = field(w, 29, 2)
+        if opc == 2 {
+            put(mut c, rd, imm)
+        } else if opc == 0 {
+            put(mut c, rd, ~imm)
+        } else if opc == 3 {
+            let old = xr(c, rd)
+            put(mut c, rd, (old & ~(0xFFFFu64 << hw)) | imm)
+        } else {
+            fail("unallocated move wide \(w)")
+        }
+    } else if (w >> 23) & 0x3F == 0x26 {
+        sixty_four(w)
+        let opc = field(w, 29, 2)
+        if field(w, 16, 6) != 0 || opc == 1 || opc == 3 {
+            fail("no executor form for the bitfield \(w)")
+        }
+        let bits = field(w, 10, 6) + 1
+        let v = xr(c, rn)
+        let mut r = v
+        if bits < 64 {
+            let low = v & ((1u64 << bits) - 1)
+            r = low
+            if opc == 0 && (low >> (bits - 1)) & 1 == 1 {
+                r = low | ~((1u64 << bits) - 1)
+            }
+        }
+        put(mut c, rd, r)
+    } else if (w >> 21) & 0x3FF == 0x0D6 {
+        sixty_four(w)
+        let op = field(w, 10, 6)
+        let x = xr(c, rn)
+        let y = xr(c, rm)
+        let r = if op == 2 {
+            if y == 0 {
+                0u64
+            } else {
+                x / y
+            }
+        } else if op == 3 {
+            sdiv_of(x, y)
+        } else if op == 8 {
+            x << (y & 63)
+        } else if op == 9 {
+            x >> (y & 63)
+        } else if op == 10 {
+            asr_of(x, y & 63)
+        } else {
+            fail("no executor form for the two-source word \(w)")
+        }
+        put(mut c, rd, r)
+    } else if (w >> 24) & 0x7F == 0x1B {
+        sixty_four(w)
+        let op = field(w, 21, 3)
+        let x = xr(c, rn)
+        let y = xr(c, rm)
+        let r = if op == 0 {
+            let p = int.wrapping_mul(x, y)
+            let a = xr(c, field(w, 10, 5))
+            if field(w, 15, 1) == 1 {
+                int.wrapping_sub(a, p)
+            } else {
+                int.wrapping_add(a, p)
+            }
+        } else if op == 2 {
+            smulh_of(x, y)
+        } else if op == 6 {
+            umulh_of(x, y)
+        } else {
+            fail("no executor form for the three-source word \(w)")
+        }
+        put(mut c, rd, r)
+    } else if (w >> 21) & 0x1FF == 0x0D4 {
+        sixty_four(w)
+        let r = if holds(c, field(w, 12, 4)) {
+            xr(c, rn)
+        } else {
+            let y = xr(c, rm)
+            let inc = field(w, 10, 2) == 1
+            if field(w, 30, 1) == 0 {
+                if inc {
+                    int.wrapping_add(y, 1)
+                } else {
+                    y
+                }
+            } else if inc {
+                int.wrapping_neg(y)
+            } else {
+                ~y
+            }
+        }
+        put(mut c, rd, r)
+    } else if (w >> 24) & 0x3F == 0x39 {
+        let size = 1u64 << field(w, 30, 2)
+        let addr = base_of(c, rn) + field(w, 10, 12) * size
+        let opc = field(w, 22, 2)
+        if opc == 0 {
+            store_at(mut c, addr, size, xr(c, rd))
+        } else if opc == 1 {
+            let v = load_at(c, addr, size)
+            put(mut c, rd, v)
+        } else {
+            fail("no executor form for the access \(w)")
+        }
+    } else if (w >> 25) & 0x1F == 0x14 && field(w, 30, 2) == 2 {
+        let idx = field(w, 23, 2)
+        let off = sext(field(w, 15, 7), 7) * 8
+        let b = base_of(c, rn)
+        let bi: i64 = int.narrow(b)
+        let moved: u64 = int.narrow(bi + off)
+        let addr = if idx == 1 {
+            b
+        } else {
+            moved
+        }
+        let rt2 = field(w, 10, 5)
+        if field(w, 22, 1) == 1 {
+            let first = load_at(c, addr, 8)
+            let second = load_at(c, addr + 8, 8)
+            put(mut c, rd, first)
+            put(mut c, rt2, second)
+        } else {
+            store_at(mut c, addr, 8, xr(c, rd))
+            store_at(mut c, addr + 8, 8, xr(c, rt2))
+        }
+        if idx == 1 || idx == 3 {
+            put_sp(mut c, rn, moved)
+        }
+    } else {
+        fail("no executor form for \(w)")
+    }
+}
+
+// Call the code at `entry` of `image` with `args` and a step budget, until it returns to
+// the sentinel or reaches a permanently undefined word. A return must restore sp, the
+// frame pointer and the platform register.
+fn execute(image: List[u8], entry: u64, args: List[u64], budget: u64) -> Ran {
+    let mut c = cpu(entry, args, budget)
+    for _ in 0u64 .. FUEL {
+        if c.pc == SENTINEL {
+            if c.sp != STACK_TOP {
+                fail("returned with sp \(c.sp)")
+            }
+            if c.x[29] != ENTRY_FP {
+                fail("returned without the caller's frame pointer")
+            }
+            if c.x[18] != PLATFORM {
+                fail("changed the platform register")
+            }
+            return Returned(clone(c.x))
+        }
+        if c.pc % 4 != 0 || c.pc + 4 > list.len(image) {
+            fail("fetch at \(c.pc)")
+        }
+        let w = word_at(image, c.pc / 4)
+        if w >> 16 == 0 {
+            return Trapped(pc: c.pc)
+        }
+        exec(mut c, w)
+    }
+    fail("ran out of fuel")
+}
+
+fn arm_member(text: String, id: u32) -> member.Member {
+    let b = load(text)
+    let p = match direct_aarch64.select(b) {
+        Ok(take p) => p,
+        Error(_) => fail("selection refused f\(id)"),
+    }
+    match direct_aarch64.encode(p, id, 0) {
+        Ok(take m) => m,
+        Error(_) => fail("encoding refused f\(id)"),
+    }
+}
+
+fn arm_code(words: List[u32], origin: member.Symbol) -> member.Member {
+    let mut code: List[u8] = list.new()
+    let mut insns: List[u64] = list.new()
+    let mut returns: List[u64] = list.new()
+    for k in 0u64 .. list.len(words) {
+        for j in 0u64 .. 4 {
+            list.push(mut code, int.truncate(words[k] >> int.narrow(j * 8)))
+        }
+        list.push(mut insns, k * 4)
+        if words[k] == 0xD65F03C0 {
+            list.push(mut returns, k * 4)
+        }
+    }
+    let len = list.len(code)
+    member.Member(
+        header: member.Header(
+            schema: member.SCHEMA,
+            target: member.Aarch64Linux,
+            backend: member.DIRECT,
+            origin: origin,
+            revision: 0,
+            sections: 1,
+            limit: 4096,
+        ),
+        bytes: code,
+        sections: [member.Section(role: member.Code, align: 16, start: 0, len: len, zero: 0)],
+        defs: [
+            member.Def(
+                symbol: origin,
+                revision: 0,
+                visibility: member.Exported,
+                section: 0,
+                offset: 0,
+                extent: len,
+                role: member.Code,
+            ),
+        ],
+        refs: [],
+        exec: member.Exec(
+            entry: 0,
+            frame: 0,
+            status: 0,
+            insns: insns,
+            calls: [],
+            returns: returns,
+            fails: [],
+        ),
+    )
+}
+
+// The runtime drop operation: `movz x0, #0; movz x1, #status; ret`.
+fn arm_drop(status: u32) -> member.Member {
+    arm_code([0xD2800000u32, 0xD2800001 | (status << 5), 0xD65F03C0], member.Runtime(0))
+}
+
+// Run function 0 of `text`, linked before a drop operation that returns `drop`.
+fn run_body(text: String, args: List[u64], budget: u64, drop: u32) -> Ran {
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_member(text, 0))
+    list.push(mut members, arm_drop(drop))
+    assert(relocations_hold(members))
+    let l = clean(members)
+    execute(l.image, l.starts[0], args, budget)
+}
+
+fn returned(take r: Ran) -> List[u64] {
+    match r {
+        Returned(take x) => x,
+        Trapped(pc: pc) => fail("trapped at \(pc)"),
+    }
+}
+
+// x0 and the status in x1 of a call.
+fn gave(text: String, args: List[u64], value: u64, status: u64) {
+    let x = returned(run_body(text, args, 100, 0))
+    if x[0] != value || x[1] != status {
+        fail("\(text) gave (\(x[0]), \(x[1])), not (\(value), \(status))")
+    }
+}
+
+fn minus(n: u64) -> u64 {
+    ~(n - 1)
+}
+
+fn binary(op: String, a: u64, b: u64, value: u64, status: u64) {
+    let text = "graph v1\nvalues 3\nb0(v0, v1):\n  v2 = \(op) v0, v1 fail b1\n  return v2\nb1:\n  propagate\n"
+    gave(text, [a, b], value, status)
+}
+
+fn unchecked(op: String, a: u64, b: u64, value: u64) {
+    let text = "graph v1\nvalues 3\nb0(v0, v1):\n  v2 = \(op) v0, v1\n  return v2\n"
+    gave(text, [a, b], value, 0)
+}
+
+const OVER: u64 = 1
+
+const ZERO_DIV: u64 = 8
+
+@test
+fn direct_aarch64_word_arithmetic_checks_like_the_language() -> Result[(), ()] {
+    binary("add", 5, 7, 12, 0)
+    binary("add", MAX, 1, 0, OVER)
+    binary("add", minus(3), minus(4), minus(7), 0)
+    binary("add", MIN, minus(1), 0, OVER)
+    binary("add u64", ALL, 1, 0, OVER)
+    binary("add u64", ALL - 1, 1, ALL, 0)
+    binary("sub", MIN, 1, 0, OVER)
+    binary("sub", 3, 5, minus(2), 0)
+    binary("sub u64", 3, 5, 0, OVER)
+    binary("sub u64", 10, 3, 7, 0)
+    binary("mul", 3037000499, 3037000499, 9223372030926249001, 0)
+    binary("mul", 3037000500, 3037000500, 0, OVER)
+    binary("mul", 1u64 << 62, minus(2), MIN, 0)
+    binary("mul", 1u64 << 62, 2, 0, OVER)
+    binary("mul", minus(1), minus(1), 1, 0)
+    binary("mul u64", 1u64 << 32, 1u64 << 32, 0, OVER)
+    binary("mul u64", 1u64 << 32, 0xFFFFFFFF, 0xFFFFFFFF00000000, 0)
+    unchecked("add", MAX, 1, MIN)
+    unchecked("sub", 0, 1, ALL)
+    unchecked("mul", 1u64 << 32, 1u64 << 32, 0)
+    unchecked("bitand", 0xF0F0, 0xFF00, 0xF000)
+    unchecked("bitor", 0xF0F0, 0xFF00, 0xFFF0)
+    unchecked("bitxor", 0xF0F0, 0xFF00, 0x0FF0)
+    Ok(())
+}
+
+@test
+fn direct_aarch64_narrow_arithmetic_stays_in_range() -> Result[(), ()] {
+    binary("add i32", 2147483647, 1, 0, OVER)
+    binary("add i32", minus(2147483648), minus(1), 0, OVER)
+    binary("add i32", 2147483647, minus(1), 2147483646, 0)
+    binary("add u8", 200, 55, 255, 0)
+    binary("add u8", 200, 56, 0, OVER)
+    binary("sub u16", 0, 1, 0, OVER)
+    binary("mul i16", 181, 181, 32761, 0)
+    binary("mul i16", 182, 182, 0, OVER)
+    binary("mul i16", minus(128), 256, minus(32768), 0)
+    binary("mul u32", 65536, 65536, 0, OVER)
+    binary("mul u32", 65535, 65537, 4294967295, 0)
+    Ok(())
+}
+
+@test
+fn direct_aarch64_division_and_shifts_fail_like_the_language() -> Result[(), ()] {
+    binary("div", 7, minus(2), minus(3), 0)
+    binary("div", minus(7), 2, minus(3), 0)
+    binary("div", MIN, minus(1), 0, OVER)
+    binary("div", MIN, 1, MIN, 0)
+    binary("div", 5, 0, 0, ZERO_DIV)
+    binary("rem", minus(7), 2, minus(1), 0)
+    binary("rem", 7, minus(2), 1, 0)
+    binary("rem", MIN, minus(1), 0, 0)
+    binary("rem", 5, 0, 0, ZERO_DIV)
+    binary("div u64", ALL, 2, MAX, 0)
+    binary("div u64", 1, 0, 0, ZERO_DIV)
+    binary("rem u64", ALL, 10, 5, 0)
+    binary("div i32", minus(2147483648), minus(1), 0, OVER)
+    binary("div i32", minus(2147483648), 2, minus(1073741824), 0)
+    binary("div i8", minus(128), minus(1), 0, OVER)
+    binary("rem i8", minus(128), minus(1), 0, 0)
+    binary("shl", 1, 63, MIN, 0)
+    binary("shl", 1, 64, 0, OVER)
+    binary("shl", 1, minus(1), 0, OVER)
+    binary("shl u8", 0x81, 1, 2, 0)
+    binary("shl u8", 1, 8, 0, OVER)
+    binary("shl i8", 0x40, 1, minus(128), 0)
+    binary("shl i32", minus(1), 31, minus(2147483648), 0)
+    binary("shr", minus(8), 1, minus(4), 0)
+    binary("shr", minus(1), 63, minus(1), 0)
+    binary("shr u64", MIN, 63, 1, 0)
+    binary("shr u32", 0xFFFFFFFF, 32, 0, OVER)
+    binary("shr u32", 0xFFFFFFFF, 31, 1, 0)
+    binary("shr i16", minus(32768), 15, minus(1), 0)
+    Ok(())
+}
+
+fn compared(op: String, a: u64, b: u64, value: u64) {
+    let text = "graph v1\nvalues 3\nb0(v0, v1):\n  v2 = \(op) v0, v1\n  return v2\n"
+    gave(text, [a, b], value, 0)
+}
+
+@test
+fn direct_aarch64_comparisons_and_switches_pick_by_signedness() -> Result[(), ()] {
+    compared("lt", minus(1), 1, 1)
+    compared("lt u64", ALL, 1, 0)
+    compared("le", 5, 5, 1)
+    compared("le u32", 4294967295, 1, 0)
+    compared("gt i32", minus(1), 0, 0)
+    compared("gt u64", ALL, 0, 1)
+    compared("ge", minus(5), minus(4), 0)
+    compared("ge u8", 255, 0, 1)
+    compared("eq", 7, 7, 1)
+    compared("ne", 7, 7, 0)
+    let text =
+        "graph v1\nvalues 4\nb0(v0):\n  switch v0 [1 -> b1, 5000 -> b2] else b3\nb1:\n  v1 = const 11\n  return v1\nb2:\n  v2 = const 22\n  return v2\nb3:\n  v3 = const 18446744073709551615\n  return v3\n"
+    gave(text, [1u64], 11, 0)
+    gave(text, [5000u64], 22, 0)
+    gave(text, [4999u64], ALL, 0)
+    Ok(())
+}
+
+@test
+fn direct_aarch64_slots_hold_stores_and_both_results_return() -> Result[(), ()] {
+    let text =
+        "graph v1\nvalues 4\naddr a0 = s0\nb0(v0, v1):\n  address a0\n  store a0, v0\n  v2 = read a0\n  v3 = add v2, v1 fail b1\n  return v3, v2\nb1:\n  propagate\n"
+    let x = returned(run_body(text, [40u64, 2], 100, 0))
+    assert(x[0] == 42 && x[1] == 0 && x[2] == 40)
+    // A failing drop stores its own status, unless a failure is already stored.
+    let own =
+        "graph v1\nvalues 0\naddr a0 = s0\nb0:\n  address a0\n  drop a0 fail b1\n  return\nb1:\n  propagate\n"
+    assert(returned(run_body(own, [], 100, 9))[1] == 9)
+    assert(returned(run_body(own, [], 100, 0))[1] == 0)
+    let kept =
+        "graph v1\nvalues 0\naddr a0 = s0\nb0:\n  address a0\n  raise bounds cleanup b1\nb1:\n  drop a0 fail b2\n  propagate\nb2:\n  propagate\n"
+    assert(returned(run_body(kept, [], 100, 9))[1] == 3)
+    Ok(())
+}
+
+// The caller and callee fixtures of the x86-64 laws, linked with the drop operation.
+fn linked_pair() -> layout.Link {
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_member(callee(), 1))
+    list.push(mut members, arm_member(caller(), 0))
+    list.push(mut members, arm_drop(0))
+    assert(relocations_hold(members))
+    clean(members)
+}
+
+@test
+fn direct_aarch64_calls_loops_and_steps_run_linked() -> Result[(), ()] {
+    let l = linked_pair()
+    // f0(1, 14): f1 doubles 1, 2 and 4 while 14 falls to 12, 8 and 0, so b1 runs three
+    // times, takes three steps and returns its last v2, 4.
+    let x = returned(execute(l.image, l.starts[1], [1u64, 14], 3))
+    assert(x[0] == 4 && x[1] == 0)
+    // Two steps run out on the third pass.
+    let y = returned(execute(l.image, l.starts[1], [1u64, 14], 2))
+    assert(y[0] == 0 && y[1] == 2)
+    // f1 overflows doubling 2^62 and its failure propagates through f0's cleanup.
+    let z = returned(execute(l.image, l.starts[1], [1u64 << 62, 5], 10))
+    assert(z[0] == 0 && z[1] == 1)
+    Ok(())
+}
+
+// A plan of one block: the prologue of `frame` bytes, the probe, then the epilogue.
+fn framed(frame: u64) -> member.Member {
+    let mut ops: List[direct_aarch64.Op] = list.new()
+    direct_aarch64.prologue(mut ops, frame)
+    let sp_copy = aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: 0, rn: 31, imm: 0)
+    let fp_copy = aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: 3, rn: 29, imm: 0)
+    list.push(mut ops, direct_aarch64.Do(sp_copy))
+    list.push(mut ops, direct_aarch64.Do(fp_copy))
+    list.push(
+        mut ops,
+        direct_aarch64
+            .Do(aarch64.Scaled(
+            access: aarch64.Load,
+            size: aarch64.Double,
+            rt: 9,
+            rn: 31,
+            offset: 0,
+        )),
+    )
+    list.push(
+        mut ops,
+        direct_aarch64
+            .Do(aarch64.Scaled(
+            access: aarch64.Load,
+            size: aarch64.Double,
+            rt: 1,
+            rn: 29,
+            offset: 0,
+        )),
+    )
+    list.push(
+        mut ops,
+        direct_aarch64
+            .Do(aarch64.Scaled(
+            access: aarch64.Load,
+            size: aarch64.Double,
+            rt: 2,
+            rn: 29,
+            offset: 8,
+        )),
+    )
+    direct_aarch64.epilogue(mut ops)
+    let p = direct_aarch64.Plan(
+        blocks: [direct_aarch64.Block(kind: machine.Entry, ops: ops)],
+        frame: frame,
+        status: 0,
+    )
+    match direct_aarch64.encode(p, 0, 0) {
+        Ok(take m) => m,
+        Error(_) => fail("encoding refused a frame of \(frame)"),
+    }
+}
+
+@test
+fn direct_aarch64_frames_keep_sp_aligned_and_a_frame_record() -> Result[(), ()] {
+    // The frame record is the caller's x29 then the return address, at the new x29, 16
+    // bytes below the entry sp; the frame lies below it and sp stays 16-byte aligned.
+    let frames: List[u64] = [0u64, 16, 4080, 4096, 4112, 32752]
+    for i in 0u64 .. list.len(frames) {
+        let f = frames[i]
+        let mut members: List[member.Member] = list.new()
+        list.push(mut members, framed(f))
+        let l = clean(members)
+        let x = returned(execute(l.image, 0, [], 0))
+        assert(x[0] == STACK_TOP - 16 - f)
+        assert(x[3] == STACK_TOP - 16)
+        assert(x[1] == ENTRY_FP && x[2] == SENTINEL)
+    }
+    Ok(())
+}
+
+fn with_ref(m: member.Member, r: u64, x: member.Reference) -> member.Member {
+    let mut out = clone(m)
+    out.refs[r] = x
+    out
+}
+
+fn retargeted(x: member.Reference, kind: member.RefKind) -> member.Reference {
+    member.Reference(
+        kind: kind,
+        section: x.section,
+        insn: x.insn,
+        field: x.field,
+        width: x.width,
+        addend: x.addend,
+        pc: x.pc,
+        target: x.target,
+    )
+}
+
+fn checked_with(m: member.Member, peers: List[member.Member]) -> Result[(), direct_check.RefFault] {
+    let mut all: List[member.Member] = clone(peers)
+    list.push(mut all, clone(m))
+    direct_check.references(m, all)
+}
+
+@test
+fn direct_aarch64_references_are_refused_off_their_target_and_pattern() -> Result[(), ()] {
+    let f1 = arm_member(callee(), 1)
+    let f0 = arm_member(caller(), 0)
+    let rt = arm_drop(0)
+    let mut peers: List[member.Member] = list.new()
+    list.push(mut peers, clone(f1))
+    list.push(mut peers, clone(rt))
+    assert(checked_with(f0, peers) == Ok(()))
+    let call = f0.refs[0]
+    // An x86-64 kind on an AArch64 member, and an AArch64 kind on an x86-64 member.
+    let x86_kind = with_ref(f0, 0, retargeted(call, member.CallRel32))
+    assert(member.validate(x86_kind) == Error(member.RefTarget(reference: 0)))
+    let x86 = compiled(caller(), 0, 0)
+    let arm_kind = with_ref(x86, 0, retargeted(x86.refs[0], member.Call26))
+    assert(member.validate(arm_kind) == Error(member.RefTarget(reference: 0)))
+    // An AArch64 field is the whole word, relative to its own instruction.
+    let mut moved = call
+    moved.pc = member.FieldStart
+    assert(member.validate(with_ref(f0, 0, moved)) == Error(member.RefField(reference: 0)))
+    let mut ragged = clone(f0)
+    ragged.sections[0].len = ragged.sections[0].len - 2
+    assert(member.validate(ragged) == Error(member.Alignment(section: 0)))
+    // A call reference on the frame's opening store, and a branch with an addend.
+    let mut stray = clone(f0)
+    let mut at_store = call
+    at_store.insn = 0
+    at_store.field = 0
+    list.push(mut stray.refs, at_store)
+    let last = list.len(stray.refs) - 1
+    assert(checked_with(stray, peers) == Error(direct_check.Pattern(reference: last)))
+    let mut offset = call
+    offset.addend = 4
+    assert(checked_with(with_ref(f0, 0, offset), peers) == Error(direct_check.Addend(reference: 0)))
+    // A call without its reference.
+    let mut bare = clone(f0)
+    list.clear(mut bare.refs)
+    assert(checked_with(bare, peers) == Error(direct_check.Unreferenced(insn: call.insn)))
+    // A call resolving to a member of the other target.
+    let mut mixed: List[member.Member] = list.new()
+    list.push(mut mixed, compiled(callee(), 1, 0))
+    list.push(mut mixed, clone(rt))
+    assert(checked_with(f0, mixed) == Error(direct_check.Target(reference: 0)))
+    let mut both: List[member.Member] = list.new()
+    list.push(mut both, clone(f1))
+    list.push(mut both, compiled(callee(), 2, 0))
+    assert(link_fault(layout.Plan(cell: CELL, fill: 0), both) == Some(layout.Target(index: 1)))
+    Ok(())
+}
+
+fn link_fault(plan: layout.Plan, members: List[member.Member]) -> Option[layout.LinkFault] {
+    match layout.link(plan, members) {
+        Ok(_) => None,
+        Error(f) => Some(f),
+    }
+}
+
+fn data_ref(kind: member.RefKind, insn: u64, addend: i64) -> member.Reference {
+    member.Reference(
+        kind: kind,
+        section: 0,
+        insn: insn,
+        field: insn,
+        width: 4,
+        addend: addend,
+        pc: member.InstructionStart,
+        target: member.Function(1),
+    )
+}
+
+// f2: `adrp x9, f1; add x9, x9, :lo12:f1+24; ldr x10, [x9, :lo12:f1+load]; ret`.
+fn addressing(load: i64) -> member.Member {
+    let mut m = arm_code([0x90000009u32, 0x91000129, 0xF940012A, 0xD65F03C0], member.Function(2))
+    list.push(mut m.refs, data_ref(member.Page21, 0, 24))
+    list.push(mut m.refs, data_ref(member.Low12Add, 4, 24))
+    list.push(mut m.refs, data_ref(member.Low12Load, 8, load))
+    m
+}
+
+@test
+fn direct_aarch64_page_and_low_references_address_their_target() -> Result[(), ()] {
+    // Cells of a page put the drop at 0, f1 at 4096 and f2 at 8192, so f2's page is
+    // one below its own and the low bits are the addend.
+    let f1 = arm_member(callee(), 1)
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_drop(0))
+    list.push(mut members, clone(f1))
+    list.push(mut members, addressing(16))
+    assert(relocations_hold(members))
+    let l = match layout.link(layout.Plan(cell: 4096, fill: 0), members) {
+        Ok(take l) => l,
+        Error(_) => fail("link refused"),
+    }
+    assert(l.starts[1] == 4096 && l.starts[2] == 8192)
+    let adrp = word_at(l.image, 8192 / 4)
+    assert(page_pair(adrp, word_at(l.image, 8196 / 4), 8192) == 4096 + 24)
+    assert(page_pair(adrp, word_at(l.image, 8200 / 4), 8192) == 4096 + 16)
+    // A doubleword load of an address that is not a multiple of 8.
+    let mut skewed: List[member.Member] = list.new()
+    list.push(mut skewed, arm_drop(0))
+    list.push(mut skewed, clone(f1))
+    list.push(mut skewed, addressing(12))
+    assert(checked_with(skewed[2], skewed) == Error(direct_check.Addend(reference: 2)))
+    let refused = link_fault(layout.Plan(cell: 4096, fill: 0), skewed)
+    assert(refused == Some(layout.Misaligned(index: 2, reference: 2)))
+    Ok(())
+}

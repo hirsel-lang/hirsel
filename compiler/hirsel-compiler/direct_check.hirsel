@@ -7,8 +7,8 @@
 // propagation must carry a stored status that a failed drop never replaces, and each
 // instruction's reads and results must be the body's, in body order.
 //
-// `references` decodes the encoded bytes with its own length decoder and checks every
-// branch, call and relocation against the decoded instruction boundaries.
+// `references` decodes the encoded bytes with its own decoder for the member's target and
+// checks every branch, call and relocation against the decoded instruction boundaries.
 
 const UNKNOWN: u64 = 18446744073709551615
 
@@ -648,6 +648,7 @@ pub type RefFault: key =
     | Unresolved(reference: u64)
     | Ambiguous(reference: u64)
     | NotCode(reference: u64)
+    | Target(reference: u64)
     | TargetBoundary(reference: u64)
 
 // An instruction the decoder read: its start, its length, its first opcode byte after
@@ -812,6 +813,9 @@ fn code_insns(m: member.Member) -> Result[List[Insn], RefFault] {
 // pattern, field, addend and target its kind requires.
 pub fn references(m: member.Member, peers: List[member.Member]) -> Result[(), RefFault] {
     member.validate(m) ?=> Member
+    if m.header.target == member.Aarch64Linux {
+        return arm_references(m, peers)
+    }
     let insns = code_insns(m)?
     let e = view m.exec
     if list.len(insns) != list.len(e.insns) {
@@ -901,6 +905,7 @@ fn reference(
     let want: u64 = match x.kind {
         member.CallRel32 => 0xE8,
         member.JumpRel32 => 0xE9,
+        _ => return Error(Pattern(reference: r)),
     }
     if insn.opcode != want || x.field != insn.at + 1 {
         return Error(Pattern(reference: r))
@@ -909,22 +914,7 @@ fn reference(
     if x.pc != member.FieldStart || x.addend != -back {
         return Error(Addend(reference: r))
     }
-    let mut found: Option[u64] = None
-    let mut def = 0u64
-    for p in 0u64 .. list.len(peers) {
-        for d in 0u64 .. list.len(peers[p].defs) {
-            if peers[p].defs[d].symbol == x.target {
-                if found != None {
-                    return Error(Ambiguous(reference: r))
-                }
-                found = Some(p)
-                def = d
-            }
-        }
-    }
-    let Some(p) = found else {
-        return Error(Unresolved(reference: r))
-    }
+    let (p, def) = defined(m, peers, r)?
     let target = view peers[p]
     let d = target.defs[def]
     if d.role != member.Code || target.sections[d.section].role != member.Code {
@@ -933,6 +923,232 @@ fn reference(
     let their = code_insns(target)?
     if find(their, d.offset) == None {
         return Error(TargetBoundary(reference: r))
+    }
+    Ok(())
+}
+
+// The one peer and definition of reference `r`'s target, in a member of `m`'s target.
+fn defined(m: member.Member, peers: List[member.Member], r: u64) -> Result[(u64, u64), RefFault] {
+    let x = m.refs[r]
+    let mut found: Option[(u64, u64)] = None
+    for p in 0u64 .. list.len(peers) {
+        for d in 0u64 .. list.len(peers[p].defs) {
+            if peers[p].defs[d].symbol == x.target {
+                if found != None {
+                    return Error(Ambiguous(reference: r))
+                }
+                found = Some((p, d))
+            }
+        }
+    }
+    let Some((p, d)) = found else {
+        return Error(Unresolved(reference: r))
+    }
+    if peers[p].header.target != m.header.target {
+        return Error(Target(reference: r))
+    }
+    Ok((p, d))
+}
+
+// AArch64 instruction classes, read from the manual's encoding tables apart from the
+// encoder.
+fn is_b(w: u32) -> bool {
+    w & 0xFC000000 == 0x14000000
+}
+
+fn is_bl(w: u32) -> bool {
+    w & 0xFC000000 == 0x94000000
+}
+
+fn is_bcond(w: u32) -> bool {
+    w & 0xFF000010 == 0x54000000
+}
+
+fn is_cbz(w: u32) -> bool {
+    w & 0x7E000000 == 0x34000000
+}
+
+fn is_tbz(w: u32) -> bool {
+    w & 0x7E000000 == 0x36000000
+}
+
+fn is_adrp(w: u32) -> bool {
+    w & 0x9F000000 == 0x90000000
+}
+
+// `add xd, xn, #imm12` with no shift.
+fn is_add_low(w: u32) -> bool {
+    w & 0xFFC00000 == 0x91000000
+}
+
+// A general-register load or store with an unsigned scaled offset.
+fn is_access_low(w: u32) -> bool {
+    w & 0x3F000000 == 0x39000000
+}
+
+const ARM_RET: u32 = 0xD65F03C0
+
+fn signed_bits(v: u32, n: u32) -> i64 {
+    let x: i64 = int.widen(v)
+    if (v >> (n - 1)) & 1 == 1 {
+        x - (1i64 << int.narrow(n))
+    } else {
+        x
+    }
+}
+
+// The byte offset a local branch word reaches from its own address.
+fn arm_branch(w: u32) -> Option[i64] {
+    if is_b(w) || is_bl(w) {
+        return Some(signed_bits(w & 0x3FFFFFF, 26) * 4)
+    }
+    if is_bcond(w) || is_cbz(w) {
+        return Some(signed_bits((w >> 5) & 0x7FFFF, 19) * 4)
+    }
+    if is_tbz(w) {
+        return Some(signed_bits((w >> 5) & 0x3FFF, 14) * 4)
+    }
+    None
+}
+
+fn arm_words(m: member.Member) -> Result[List[u32], RefFault] {
+    let Some(c) = member.code_section(m) else {
+        return Error(Member(member.SectionCount))
+    }
+    let code = member.section_bytes(m, c)
+    let mut out: List[u32] = list.new()
+    let mut at = 0u64
+    while at + 4 <= list.len(code) {
+        let mut w = 0u32
+        for k in 0u64 .. 4 {
+            let b: u32 = int.widen(code[at + k])
+            w = w | (b << int.narrow(k * 8))
+        }
+        list.push(mut out, w)
+        at += 4
+    }
+    if at != list.len(code) {
+        return Error(Undecodable(at: at))
+    }
+    Ok(out)
+}
+
+fn referenced(m: member.Member, at: u64, kind: member.RefKind) -> bool {
+    for r in 0u64 .. list.len(m.refs) {
+        if m.refs[r].insn == at && m.refs[r].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn arm_references(m: member.Member, peers: List[member.Member]) -> Result[(), RefFault] {
+    let words = arm_words(m)?
+    let n = list.len(words)
+    let e = view m.exec
+    if list.len(e.insns) != n {
+        return Error(Boundaries)
+    }
+    for i in 0u64 .. n {
+        if e.insns[i] != i * 4 {
+            return Error(Boundaries)
+        }
+    }
+    for i in 0u64 .. list.len(e.calls) {
+        let at = e.calls[i]
+        if at % 4 != 0 || !is_bl(words[at / 4]) {
+            return Error(Metadata(at: at))
+        }
+    }
+    for i in 0u64 .. list.len(e.returns) {
+        let at = e.returns[i]
+        if at % 4 != 0 || words[at / 4] != ARM_RET {
+            return Error(Metadata(at: at))
+        }
+    }
+    for i in 0u64 .. list.len(e.fails) {
+        let at = e.fails[i].insn
+        if at % 4 != 0 || !(is_bcond(words[at / 4]) || is_cbz(words[at / 4])) {
+            return Error(Metadata(at: at))
+        }
+    }
+    for i in 0u64 .. n {
+        let w = words[i]
+        let at = i * 4
+        if is_bl(w) && !referenced(m, at, member.Call26) {
+            return Error(Unreferenced(insn: at))
+        }
+        if is_adrp(w) && !referenced(m, at, member.Page21) {
+            return Error(Unreferenced(insn: at))
+        }
+        if is_bl(w) || is_b(w) && referenced(m, at, member.Jump26) {
+            continue
+        }
+        let Some(d) = arm_branch(w) else {
+            continue
+        }
+        let from: i64 = int.narrow(at)
+        let to = from + d
+        let size: i64 = int.narrow(n * 4)
+        if to < 0 || to >= size {
+            return Error(BranchTarget(insn: at))
+        }
+    }
+    for r in 0u64 .. list.len(m.refs) {
+        arm_reference(m, words, peers, r)?
+    }
+    Ok(())
+}
+
+fn arm_reference(
+    m: member.Member,
+    words: List[u32],
+    peers: List[member.Member],
+    r: u64,
+) -> Result[(), RefFault] {
+    let x = m.refs[r]
+    if x.insn % 4 != 0 || x.insn / 4 >= list.len(words) {
+        return Error(Boundary(reference: r))
+    }
+    if x.field != x.insn || x.width != 4 || x.pc != member.InstructionStart {
+        return Error(Field(reference: r))
+    }
+    let w = words[x.insn / 4]
+    let (fits, branch) = match x.kind {
+        member.Call26 => (is_bl(w), true),
+        member.Jump26 => (is_b(w), true),
+        member.Page21 => (is_adrp(w), false),
+        member.Low12Add => (is_add_low(w), false),
+        member.Low12Load => (is_access_low(w), false),
+        _ => (false, false),
+    }
+    if !fits {
+        return Error(Pattern(reference: r))
+    }
+    if branch && x.addend != 0 {
+        return Error(Addend(reference: r))
+    }
+    let (p, def) = defined(m, peers, r)?
+    let target = view peers[p]
+    let d = target.defs[def]
+    let sec = target.sections[d.section]
+    if branch {
+        if d.role != member.Code || sec.role != member.Code {
+            return Error(NotCode(reference: r))
+        }
+        if d.offset % 4 != 0 || d.offset >= sec.len {
+            return Error(TargetBoundary(reference: r))
+        }
+        return Ok(())
+    }
+    if x.addend < 0 || int.unsigned_abs(x.addend) > d.extent {
+        return Error(Addend(reference: r))
+    }
+    if x.kind == member.Low12Load {
+        let size = 1u64 << int.widen(w >> 30)
+        if sec.align < size || (d.offset + int.unsigned_abs(x.addend)) % size != 0 {
+            return Error(Addend(reference: r))
+        }
     }
     Ok(())
 }

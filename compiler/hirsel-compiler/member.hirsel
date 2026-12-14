@@ -49,9 +49,20 @@ pub type Def {
     role: Role
 }
 
-// The operation a reference performs, which fixes its instruction pattern: a call or a
-// jump whose 32-bit field ends the instruction, opcode byte first.
-pub type RefKind: key = CallRel32 | JumpRel32
+// The operation a reference performs, which fixes its instruction pattern and its target.
+// On x86-64, a call or a jump whose 32-bit field ends the instruction, opcode byte first.
+// On AArch64 the field is the whole instruction word: a `bl` or a `b` reaching the target,
+// an `adrp` taking the target's 4 KiB page, and an `add` immediate or an unsigned-offset
+// load or store taking the low 12 bits of the target's address.
+pub type RefKind: key = CallRel32 | JumpRel32 | Call26 | Jump26 | Page21 | Low12Add | Low12Load
+
+pub fn kind_target(k: RefKind) -> Target {
+    match k {
+        CallRel32 => X86_64Linux,
+        JumpRel32 => X86_64Linux,
+        _ => Aarch64Linux,
+    }
+}
 
 // The PC the patched value is relative to: the start of the field itself, or of the
 // instruction holding it. On x86-64 the field ends the instruction, so a field-start PC
@@ -60,7 +71,9 @@ pub type RefKind: key = CallRel32 | JumpRel32
 pub type Pc: key = FieldStart | InstructionStart
 
 // A reference in section `section`: the instruction starting at `insn` holds the field
-// `field .. field + width`, patched with `target + addend - pc`.
+// `field .. field + width`. An x86-64 field is patched with `target + addend - pc`; an
+// AArch64 word gets its kind's field for the address `target + addend`, relative to the
+// instruction or its page.
 pub type Reference: key {
     kind: RefKind,
     section: u64,
@@ -113,6 +126,8 @@ pub type MemberFault: key =
     | RefRange(reference: u64)
     | RefWidth(reference: u64)
     | RefSection(reference: u64)
+    | RefTarget(reference: u64)
+    | RefField(reference: u64)
     | Metadata(at: u64)
 
 // `a + b`, or a fault when it overflows.
@@ -121,6 +136,18 @@ fn add(a: u64, b: u64, fault: MemberFault) -> Result[u64, MemberFault] {
         Some(s) => Ok(s),
         None => Error(fault),
     }
+}
+
+// `at + addend`, or None outside the address space.
+pub fn offset_by(at: u64, addend: i64) -> Option[u64] {
+    let mag: u64 = int.unsigned_abs(addend)
+    if addend >= 0 {
+        return int.checked_add(at, mag)
+    }
+    if mag > at {
+        return None
+    }
+    Some(at - mag)
 }
 
 pub fn is_power_of_two(x: u64) -> bool {
@@ -167,6 +194,9 @@ pub fn validate(m: Member) -> Result[(), MemberFault] {
         if !is_power_of_two(s.align) || s.start % s.align != 0 {
             return Error(Alignment(section: i))
         }
+        if h.target == Aarch64Linux && s.role == Code && (s.align < 4 || s.len % 4 != 0) {
+            return Error(Alignment(section: i))
+        }
         let stop = add(s.start, s.len, SectionRange(section: i))?
         let _ = add(stop, s.zero, SectionRange(section: i))?
         if stop > len {
@@ -207,12 +237,19 @@ pub fn validate(m: Member) -> Result[(), MemberFault] {
         if s.role != Code {
             return Error(RefSection(reference: i))
         }
+        if kind_target(r.kind) != h.target {
+            return Error(RefTarget(reference: i))
+        }
         if r.width != 4 {
             return Error(RefWidth(reference: i))
         }
         let stop = add(r.field, r.width, RefRange(reference: i))?
         if r.insn > r.field || stop > s.len {
             return Error(RefRange(reference: i))
+        }
+        if h.target == Aarch64Linux
+            && (r.field != r.insn || r.insn % 4 != 0 || r.pc != InstructionStart) {
+            return Error(RefField(reference: i))
         }
     }
     let Some(c) = code_section(m) else {

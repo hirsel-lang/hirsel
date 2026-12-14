@@ -1,0 +1,238 @@
+// The direct AArch64 machine plan of one function: physical AArch64 instructions in the
+// same entry, body, edge, failure and exit blocks as the x86-64 plan, with every local
+// branch naming a machine block and every call naming a symbol. Encoding resolves the
+// branches through labels and turns each call into a `Call26` reference for layout.
+//
+// A member's calling convention: arguments in x0..x5, results in x0 and x2, the status in
+// x1. The step budget lives in x28. A call may change every register but the frame
+// pointer, the stack pointer and the budget. x16 and x17 are scratch for transfers and
+// status words, x9..x11 are the selector's temporaries, and x18 is never touched.
+//
+// The frame: `stp x29, x30, [sp, #-16]!`, `mov x29, sp`, then `frame` bytes below the
+// frame pointer, a multiple of 16, so sp stays 16-byte aligned. Slot `off` is the word at
+// `x29 - 8 - off`, which the plan reaches as `sp + frame - 8 - off`.
+
+pub const ARGS: u64 = 6
+
+pub const RESULT: u8 = 0
+
+pub const STATUS: u8 = 1
+
+pub const SECOND: u8 = 2
+
+pub const BUDGET: u8 = 28
+
+// The most bytes a frame may take, so a scaled offset from sp reaches every slot.
+pub const FRAME_LIMIT: u64 = 32768
+
+pub fn arg_reg(i: u64) -> u8 {
+    int.narrow(i)
+}
+
+pub type Op =
+    Do(aarch64.Insn)
+    // A branch to machine block `to`.
+    | Goto(toward: aarch64.Toward, to: u64)
+    // A `bl` to a symbol, patched by layout.
+    | Call(member.Symbol)
+
+pub type Block {
+    kind: machine.Kind,
+    ops: List[Op]
+}
+
+pub type Plan {
+    blocks: List[Block],
+    frame: u64,
+    status: u64,
+}
+
+pub type EncodeFault: key =
+    Shape(block: u64, op: u64)
+    | Encoding(block: u64, op: u64, fault: aarch64.Fault)
+    | Reach(at: u64)
+    | Full
+
+pub fn sp_offset(frame: u64, slot: u64) -> u64 {
+    frame - 8 - slot
+}
+
+pub fn loc(frame: u64, l: machine.Loc) -> aarch64.Loc {
+    match l {
+        machine.Reg(r) => aarch64.Reg(r),
+        machine.Slot(off) => aarch64.Slot(sp_offset(frame, off)),
+    }
+}
+
+// `rd = rn + by` or `rd = rn - by`, for any `by` below 2^24, in at most two
+// instructions.
+pub fn adjust(mut ops: List[Op], sub: bool, rd: u8, rn: u8, by: u64) {
+    let op = if sub {
+        aarch64.Sub
+    } else {
+        aarch64.Add
+    }
+    let high = by & ~0xFFFu64
+    let low = by & 0xFFF
+    let mut from = rn
+    if high != 0 {
+        list.push(
+            mut ops,
+            Do(aarch64.ArithImm(op: op, width: aarch64.X64, rd: rd, rn: from, imm: high)),
+        )
+        from = rd
+    }
+    if low != 0 || from != rd {
+        list.push(
+            mut ops,
+            Do(aarch64.ArithImm(op: op, width: aarch64.X64, rd: rd, rn: from, imm: low)),
+        )
+    }
+}
+
+pub fn prologue(mut ops: List[Op], frame: u64) {
+    list.push(
+        mut ops,
+        Do(aarch64.Pair(
+            load: false,
+            width: aarch64.X64,
+            index: aarch64.Pre,
+            rt: aarch64.FP,
+            rt2: aarch64.LR,
+            rn: aarch64.SP,
+            offset: -16,
+        )),
+    )
+    adjust(mut ops, false, aarch64.FP, aarch64.SP, 0)
+    if frame != 0 {
+        adjust(mut ops, true, aarch64.SP, aarch64.SP, frame)
+    }
+}
+
+// Close the frame and return: sp from the frame pointer, then the saved pair.
+pub fn epilogue(mut ops: List[Op]) {
+    adjust(mut ops, false, aarch64.SP, aarch64.FP, 0)
+    list.push(
+        mut ops,
+        Do(aarch64.Pair(
+            load: true,
+            width: aarch64.X64,
+            index: aarch64.Post,
+            rt: aarch64.FP,
+            rt2: aarch64.LR,
+            rn: aarch64.SP,
+            offset: 16,
+        )),
+    )
+    list.push(mut ops, Do(aarch64.Return(rn: aarch64.LR)))
+}
+
+// The member of function `id` at body revision `revision`.
+pub fn encode(p: Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFault] {
+    let mut a = aarch64.assembler()
+    let mut labels: List[u64] = list.new()
+    for _ in 0u64 .. list.len(p.blocks) {
+        list.push(mut labels, aarch64.label(mut a))
+    }
+    let mut refs: List[member.Reference] = list.new()
+    let mut calls: List[u64] = list.new()
+    let mut returns: List[u64] = list.new()
+    let mut fails: List[member.FailSite] = list.new()
+    for i in 0u64 .. list.len(p.blocks) {
+        placed(aarch64.bind(mut a, labels[i]), i, 0)?
+        let blk = view p.blocks[i]
+        for j in 0u64 .. list.len(blk.ops) {
+            let at = list.len(a.words) * 4
+            match blk.ops[j] {
+                Do(insn) => {
+                    if insn == aarch64.Return(rn: aarch64.LR) {
+                        list.push(mut returns, at)
+                    }
+                    placed(aarch64.emit(mut a, insn), i, j)?
+                }
+                Goto(toward: t, to: to) => {
+                    if to >= list.len(p.blocks) {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    match p.blocks[to].kind {
+                        machine.Fail(inst: k) => if t != aarch64.Jump {
+                            list.push(mut fails, member.FailSite(insn: at, site: k))
+                        },
+                        _ => {}
+                    }
+                    placed(aarch64.branch(mut a, t, labels[to]), i, j)?
+                }
+                Call(sym) => {
+                    list.push(mut calls, at)
+                    list.push(
+                        mut refs,
+                        member.Reference(
+                            kind: member.Call26,
+                            section: 0,
+                            insn: at,
+                            field: at,
+                            width: 4,
+                            addend: 0,
+                            pc: member.InstructionStart,
+                            target: sym,
+                        ),
+                    )
+                    placed(aarch64.emit(mut a, aarch64.BranchLink(offset: 0)), i, j)?
+                }
+            }
+        }
+    }
+    let words = list.len(a.words)
+    let code = match aarch64.finish(a) {
+        Ok(take c) => c,
+        Error(aarch64.Placed(at: at, ..)) => return Error(Reach(at: at * 4)),
+    }
+    let mut insns: List[u64] = list.new()
+    for k in 0u64 .. words {
+        list.push(mut insns, k * 4)
+    }
+    let len = list.len(code)
+    let sym = member.Function(id)
+    Ok(member.Member(
+        header: member.Header(
+            schema: member.SCHEMA,
+            target: member.Aarch64Linux,
+            backend: member.DIRECT,
+            origin: sym,
+            revision: revision,
+            sections: 1,
+            limit: aarch64.LIMIT,
+        ),
+        bytes: take code,
+        sections: [member.Section(role: member.Code, align: 16, start: 0, len: len, zero: 0)],
+        defs: [
+            member.Def(
+                symbol: sym,
+                revision: revision,
+                visibility: member.Exported,
+                section: 0,
+                offset: 0,
+                extent: len,
+                role: member.Code,
+            ),
+        ],
+        refs: take refs,
+        exec: member.Exec(
+            entry: 0,
+            frame: p.frame,
+            status: p.status,
+            insns: take insns,
+            calls: take calls,
+            returns: take returns,
+            fails: take fails,
+        ),
+    ))
+}
+
+fn placed(r: Result[(), aarch64.Placed], block: u64, op: u64) -> Result[(), EncodeFault] {
+    match r {
+        Ok(()) => Ok(()),
+        Error(aarch64.Placed(fault: aarch64.Full, ..)) => Error(Full),
+        Error(aarch64.Placed(fault: f, ..)) => Error(Encoding(block: block, op: op, fault: f)),
+    }
+}

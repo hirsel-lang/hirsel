@@ -1,0 +1,764 @@
+// Direct AArch64 selection for one body: the homes the x86-64 selector allocates, coloured
+// from this target's pool, then a plan whose blocks mirror the x86-64 plan's, with edge
+// moves and parameter binding as simultaneous transfers.
+
+const T0: u8 = 9
+
+const T1: u8 = 10
+
+const T2: u8 = 11
+
+// The registers coloured names may take, in preference order.
+fn pool() -> List[u8] {
+    [19u8, 20, 21, 22, 23, 24, 25, 26, 27, 12, 13, 14, 15]
+}
+
+pub type SelectFault: key = Refused(direct.SelectError) | Frame(size: u64) | Moves(aarch64.Fault)
+
+pub fn homes(b: ir.Body) -> Result[direct.Homes, direct.SelectError] {
+    direct.allocate(b, pool())
+}
+
+type Sel {
+    homes: direct.Homes,
+    edge_mb: List[u64],
+    fail_mb: List[u64],
+    exit: u64
+}
+
+fn emit(mut ops: List[Op], i: aarch64.Insn) {
+    list.push(mut ops, Do(i))
+}
+
+fn ldr(rt: u8, off: u64) -> aarch64.Insn {
+    aarch64.Scaled(access: aarch64.Load, size: aarch64.Double, rt: rt, rn: aarch64.SP, offset: off)
+}
+
+fn str(rt: u8, off: u64) -> aarch64.Insn {
+    aarch64.Scaled(access: aarch64.Store, size: aarch64.Double, rt: rt, rn: aarch64.SP, offset: off)
+}
+
+fn reg3(op: aarch64.ArithOp, rd: u8, rn: u8, rm: u8) -> aarch64.Insn {
+    aarch64.ArithReg(
+        op: op,
+        width: aarch64.X64,
+        rd: rd,
+        rn: rn,
+        rm: rm,
+        shift: aarch64.Lsl,
+        amount: 0,
+    )
+}
+
+fn cmp_imm(rn: u8, imm: u64) -> aarch64.Insn {
+    aarch64.ArithImm(op: aarch64.Subs, width: aarch64.X64, rd: aarch64.ZR, rn: rn, imm: imm)
+}
+
+fn mul(rd: u8, rn: u8, rm: u8) -> aarch64.Insn {
+    aarch64.MulAdd(sub: false, width: aarch64.X64, rd: rd, rn: rn, rm: rm, ra: aarch64.ZR)
+}
+
+fn invert(c: aarch64.Cond) -> aarch64.Cond {
+    match c {
+        aarch64.Eq => aarch64.Ne,
+        aarch64.Ne => aarch64.Eq,
+        aarch64.Hs => aarch64.Lo,
+        aarch64.Lo => aarch64.Hs,
+        aarch64.Mi => aarch64.Pl,
+        aarch64.Pl => aarch64.Mi,
+        aarch64.Vs => aarch64.Vc,
+        aarch64.Vc => aarch64.Vs,
+        aarch64.Hi => aarch64.Ls,
+        aarch64.Ls => aarch64.Hi,
+        aarch64.Ge => aarch64.Lt,
+        aarch64.Lt => aarch64.Ge,
+        aarch64.Gt => aarch64.Le,
+        aarch64.Le => aarch64.Gt,
+        aarch64.Al => aarch64.Al,
+    }
+}
+
+// `rd = 1` when `c` holds, else 0.
+fn cset(rd: u8, c: aarch64.Cond) -> aarch64.Insn {
+    aarch64.Select(
+        op: aarch64.Csinc,
+        width: aarch64.X64,
+        cond: invert(c),
+        rd: rd,
+        rn: aarch64.ZR,
+        rm: aarch64.ZR,
+    )
+}
+
+fn home(s: Sel, name: u64) -> machine.Loc {
+    s.homes.locs[name]
+}
+
+fn load(mut ops: List[Op], s: Sel, reg: u8, name: u64) {
+    match home(s, name) {
+        machine.Reg(r) => if r != reg {
+            emit(mut ops, aarch64.mov(reg, r))
+        },
+        machine.Slot(off) => emit(mut ops, ldr(reg, sp_offset(s.homes.frame, off))),
+    }
+}
+
+fn store_to(mut ops: List[Op], s: Sel, name: u64, reg: u8) {
+    match home(s, name) {
+        machine.Reg(r) => if r != reg {
+            emit(mut ops, aarch64.mov(r, reg))
+        },
+        machine.Slot(off) => emit(mut ops, str(reg, sp_offset(s.homes.frame, off))),
+    }
+}
+
+fn constant(mut ops: List[Op], rd: u8, bits: u64) -> Result[(), SelectFault] {
+    let insns = aarch64.constant(rd, bits) ?=> Moves
+    for i in 0u64 .. list.len(insns) {
+        emit(mut ops, insns[i])
+    }
+    Ok(())
+}
+
+// Write the status word; zero clears it.
+fn status(mut ops: List[Op], s: Sel, code: u32) -> Result[(), SelectFault] {
+    let at = sp_offset(s.homes.frame, s.homes.status)
+    if code == 0 {
+        emit(mut ops, str(aarch64.ZR, at))
+        return Ok(())
+    }
+    constant(mut ops, aarch64.IP0, int.widen(code))?
+    emit(mut ops, str(aarch64.IP0, at))
+    Ok(())
+}
+
+fn transfers(
+    mut ops: List[Op],
+    frame: u64,
+    dst: List[machine.Loc],
+    src: List[machine.Loc],
+) -> Result[(), SelectFault] {
+    let mut d: List[aarch64.Loc] = list.new()
+    let mut f: List[aarch64.Loc] = list.new()
+    for i in 0u64 .. list.len(dst) {
+        list.push(mut d, loc(frame, dst[i]))
+        list.push(mut f, loc(frame, src[i]))
+    }
+    let insns = aarch64.transfers(d, f) ?=> Moves
+    for i in 0u64 .. list.len(insns) {
+        emit(mut ops, insns[i])
+    }
+    Ok(())
+}
+
+fn edge_target(b: ir.Body, s: Sel, e: ir.EdgeId) -> u64 {
+    let edge = b.edges[int.widen(e.id)]
+    if edge.args.len > 0 {
+        s.edge_mb[int.widen(e.id)]
+    } else {
+        1 + int.widen(edge.target.id)
+    }
+}
+
+fn fail_target(s: Sel, f: Option[ir.BlockId]) -> u64 {
+    match f {
+        Some(t) => 1 + int.widen(t.id),
+        None => s.exit,
+    }
+}
+
+fn if_cond(c: aarch64.Cond, to: u64) -> Op {
+    Goto(toward: aarch64.IfCond(c), to: to)
+}
+
+fn if_nonzero(rt: u8, to: u64) -> Op {
+    Goto(toward: aarch64.IfZero(nonzero: true, width: aarch64.X64, rt: rt), to: to)
+}
+
+fn jump(to: u64) -> Op {
+    Goto(toward: aarch64.Jump, to: to)
+}
+
+fn compare_cond(op: ir.CompareOp, signed: bool) -> aarch64.Cond {
+    match (op, signed) {
+        (ir.Eq, _) => aarch64.Eq,
+        (ir.Ne, _) => aarch64.Ne,
+        (ir.Lt, true) => aarch64.Lt,
+        (ir.Le, true) => aarch64.Le,
+        (ir.Gt, true) => aarch64.Gt,
+        (ir.Ge, true) => aarch64.Ge,
+        (ir.Lt, false) => aarch64.Lo,
+        (ir.Le, false) => aarch64.Ls,
+        (ir.Gt, false) => aarch64.Hi,
+        (ir.Ge, false) => aarch64.Hs,
+    }
+}
+
+// Extend the low `width` bits of `rn` into `rd`, as the type's canonical word.
+fn extend(rd: u8, rn: u8, ty: ir.Int) -> aarch64.Insn {
+    let op = if direct.signed(ty) {
+        aarch64.Sbfm
+    } else {
+        aarch64.Ubfm
+    }
+    aarch64.Bitfield(
+        op: op,
+        width: aarch64.X64,
+        rd: rd,
+        rn: rn,
+        immr: 0,
+        imms: direct.width_of(ty) - 1,
+    )
+}
+
+// Checked `+ - *` of t0 and t1 into t0. A word result checks the carry, the overflow or
+// the high half of the product; a narrower one is computed exactly in the word and must
+// equal its own extension from the type's width.
+fn checked(
+    mut ops: List[Op],
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    f: Option[ir.BlockId],
+    k: u64,
+    stub: u64,
+) -> Result[(), SelectFault] {
+    let word = direct.width_of(ty) == 64
+    if f == None {
+        if ty != ir.I64 {
+            return Error(Refused(direct.Unsupported(inst: k)))
+        }
+        match op {
+            ir.Add => emit(mut ops, reg3(aarch64.Add, T0, T0, T1)),
+            ir.Sub => emit(mut ops, reg3(aarch64.Sub, T0, T0, T1)),
+            _ => emit(mut ops, mul(T0, T0, T1)),
+        }
+        return Ok(())
+    }
+    if !word {
+        match op {
+            ir.Add => emit(mut ops, reg3(aarch64.Add, T0, T0, T1)),
+            ir.Sub => emit(mut ops, reg3(aarch64.Sub, T0, T0, T1)),
+            _ => emit(mut ops, mul(T0, T0, T1)),
+        }
+        emit(mut ops, extend(T2, T0, ty))
+        emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, T2, T0))
+        list.push(mut ops, if_cond(aarch64.Ne, stub))
+        return Ok(())
+    }
+    let signed = direct.signed(ty)
+    match (op, signed) {
+        (ir.Add, true) => {
+            emit(mut ops, reg3(aarch64.Adds, T0, T0, T1))
+            list.push(mut ops, if_cond(aarch64.Vs, stub))
+        }
+        (ir.Sub, true) => {
+            emit(mut ops, reg3(aarch64.Subs, T0, T0, T1))
+            list.push(mut ops, if_cond(aarch64.Vs, stub))
+        }
+        (ir.Add, false) => {
+            emit(mut ops, reg3(aarch64.Adds, T0, T0, T1))
+            list.push(mut ops, if_cond(aarch64.Hs, stub))
+        }
+        (ir.Sub, false) => {
+            emit(mut ops, reg3(aarch64.Subs, T0, T0, T1))
+            list.push(mut ops, if_cond(aarch64.Lo, stub))
+        }
+        (_, true) => {
+            emit(mut ops, aarch64.MulHigh(signed: true, rd: T2, rn: T0, rm: T1))
+            emit(mut ops, mul(T0, T0, T1))
+            emit(
+                mut ops,
+                aarch64.ArithReg(
+                    op: aarch64.Subs,
+                    width: aarch64.X64,
+                    rd: aarch64.ZR,
+                    rn: T2,
+                    rm: T0,
+                    shift: aarch64.Asr,
+                    amount: 63,
+                ),
+            )
+            list.push(mut ops, if_cond(aarch64.Ne, stub))
+        }
+        (_, false) => {
+            emit(mut ops, aarch64.MulHigh(signed: false, rd: T2, rn: T0, rm: T1))
+            emit(mut ops, mul(T0, T0, T1))
+            list.push(mut ops, if_nonzero(T2, stub))
+        }
+    }
+    Ok(())
+}
+
+// Division of t0 by t1 into t0: a zero divisor fails with `Division`. The processor's
+// division never traps, and its signed `MIN / -1` wraps, so a signed quotient fails with
+// `Overflow` when the dividend is the word's MIN and the divisor -1, or when a narrower
+// quotient leaves its type's range; the remainder of `MIN % -1` is 0, as `msub` leaves
+// it. The signed quotient's stub keeps the status written before each of its branches,
+// which the success path clears again.
+fn divide(
+    mut ops: List[Op],
+    s: Sel,
+    ty: ir.Int,
+    f: Option[ir.BlockId],
+    k: u64,
+    rem: bool,
+) -> Result[(), SelectFault] {
+    if f == None {
+        return Error(Refused(direct.Unsupported(inst: k)))
+    }
+    let stub = s.fail_mb[k]
+    let signed = direct.signed(ty)
+    let quotient = signed && !rem
+    if quotient {
+        status(mut ops, s, direct.DIVISION)?
+    }
+    list.push(
+        mut ops,
+        Goto(toward: aarch64.IfZero(nonzero: false, width: aarch64.X64, rt: T1), to: stub),
+    )
+    if quotient {
+        status(mut ops, s, direct.OVERFLOW)?
+        emit(
+            mut ops,
+            aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: aarch64.IP0, rn: T1, imm: 1),
+        )
+        emit(
+            mut ops,
+            aarch64.LogicImm(
+                op: aarch64.Eor,
+                width: aarch64.X64,
+                rd: aarch64.IP1,
+                rn: T0,
+                mask: 0x8000000000000000,
+            ),
+        )
+        emit(
+            mut ops,
+            aarch64.LogicReg(
+                op: aarch64.Orr,
+                invert: false,
+                width: aarch64.X64,
+                rd: aarch64.IP0,
+                rn: aarch64.IP0,
+                rm: aarch64.IP1,
+                shift: aarch64.Lsl,
+                amount: 0,
+            ),
+        )
+        list.push(
+            mut ops,
+            Goto(
+                toward: aarch64.IfZero(nonzero: false, width: aarch64.X64, rt: aarch64.IP0),
+                to: stub,
+            ),
+        )
+    }
+    emit(mut ops, aarch64.Divide(signed: signed, width: aarch64.X64, rd: T2, rn: T0, rm: T1))
+    if rem {
+        emit(mut ops, aarch64.MulAdd(sub: true, width: aarch64.X64, rd: T0, rn: T2, rm: T1, ra: T0))
+        return Ok(())
+    }
+    emit(mut ops, aarch64.mov(T0, T2))
+    if quotient {
+        if direct.width_of(ty) < 64 {
+            emit(mut ops, extend(T2, T0, ty))
+            emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, T2, T0))
+            list.push(mut ops, if_cond(aarch64.Ne, stub))
+        }
+        status(mut ops, s, 0)?
+    }
+    Ok(())
+}
+
+// A shift of t0 by t1: a count that is negative or at least the width fails with
+// `Overflow`. A narrow `<<` then keeps the type's canonical word.
+fn shift(
+    mut ops: List[Op],
+    ty: ir.Int,
+    f: Option[ir.BlockId],
+    k: u64,
+    stub: u64,
+    op: aarch64.Shift,
+) -> Result[(), SelectFault] {
+    if f == None {
+        return Error(Refused(direct.Unsupported(inst: k)))
+    }
+    let width = direct.width_of(ty)
+    emit(mut ops, cmp_imm(T1, width))
+    list.push(mut ops, if_cond(aarch64.Hs, stub))
+    emit(mut ops, aarch64.ShiftReg(op: op, width: aarch64.X64, rd: T0, rn: T0, rm: T1))
+    if width < 64 && op == aarch64.Lsl {
+        emit(mut ops, extend(T0, T0, ty))
+    }
+    Ok(())
+}
+
+fn logic(
+    mut ops: List[Op],
+    op: aarch64.LogicOp,
+    f: Option[ir.BlockId],
+    k: u64,
+) -> Result[(), SelectFault] {
+    if f != None {
+        return Error(Refused(direct.Unsupported(inst: k)))
+    }
+    emit(
+        mut ops,
+        aarch64.LogicReg(
+            op: op,
+            invert: false,
+            width: aarch64.X64,
+            rd: T0,
+            rn: T0,
+            rm: T1,
+            shift: aarch64.Lsl,
+            amount: 0,
+        ),
+    )
+    Ok(())
+}
+
+fn inst_ops(b: ir.Body, s: Sel, k: u64, mut ops: List[Op]) -> Result[(), SelectFault] {
+    let unsupported = Refused(direct.Unsupported(inst: k))
+    match b.insts[k] {
+        ir.Const(result: r, bits: bits) => {
+            let name = ir.value_name(r)
+            match home(s, name) {
+                machine.Reg(h) => constant(mut ops, h, bits)?,
+                machine.Slot(_) => {
+                    constant(mut ops, T0, bits)?
+                    store_to(mut ops, s, name, T0)
+                }
+            }
+        }
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
+            load(mut ops, s, T0, ir.value_name(l))
+            load(mut ops, s, T1, ir.value_name(x))
+            let stub = s.fail_mb[k]
+            match op {
+                ir.BitAnd => logic(mut ops, aarch64.And, f, k)?,
+                ir.BitOr => logic(mut ops, aarch64.Orr, f, k)?,
+                ir.BitXor => logic(mut ops, aarch64.Eor, f, k)?,
+                ir.Div => divide(mut ops, s, ty, f, k, false)?,
+                ir.Rem => divide(mut ops, s, ty, f, k, true)?,
+                ir.Shl => shift(mut ops, ty, f, k, stub, aarch64.Lsl)?,
+                ir.Shr => shift(
+                    mut ops,
+                    ty,
+                    f,
+                    k,
+                    stub,
+                    if direct.signed(ty) {
+                        aarch64.Asr
+                    } else {
+                        aarch64.Lsr
+                    },
+                )?,
+                ir.Add => checked(mut ops, op, ty, f, k, stub)?,
+                ir.Sub => checked(mut ops, op, ty, f, k, stub)?,
+                ir.Mul => checked(mut ops, op, ty, f, k, stub)?,
+                _ => return Error(unsupported),
+            }
+            store_to(mut ops, s, ir.value_name(r), T0)
+        }
+        ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
+            load(mut ops, s, T0, ir.value_name(l))
+            load(mut ops, s, T1, ir.value_name(x))
+            emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, T0, T1))
+            emit(mut ops, cset(T0, compare_cond(op, direct.signed(ty))))
+            store_to(mut ops, s, ir.value_name(r), T0)
+        }
+        ir.Place(address: a, ..) => {
+            let row = b.addresses[int.widen(a.id)]
+            match row.base {
+                ir.SlotBase(slot) => {
+                    if row.steps.len != 0 {
+                        return Error(unsupported)
+                    }
+                    let off = sp_offset(s.homes.frame, s.homes.slots[int.widen(slot.id)])
+                    adjust(mut ops, false, T0, aarch64.SP, off)
+                }
+                ir.ValueBase(v) => {
+                    if row.steps.len != 1 {
+                        return Error(unsupported)
+                    }
+                    load(mut ops, s, T0, ir.value_name(v))
+                    match b.steps[int.widen(row.steps.start)] {
+                        ir.Field(n) => {
+                            let words: u64 = int.widen(n)
+                            constant(mut ops, T1, words * 8)?
+                        }
+                        ir.Byte(x) => load(mut ops, s, T1, ir.value_name(x)),
+                        _ => return Error(unsupported),
+                    }
+                    emit(mut ops, reg3(aarch64.Add, T0, T0, T1))
+                }
+                _ => return Error(unsupported),
+            }
+            store_to(mut ops, s, ir.address_name(b, a), T0)
+        }
+        ir.Read(result: r, address: a) => {
+            load(mut ops, s, T1, ir.address_name(b, a))
+            let size = if direct.byte_address(b, a) {
+                aarch64.Byte
+            } else {
+                aarch64.Double
+            }
+            emit(
+                mut ops,
+                aarch64.Scaled(access: aarch64.Load, size: size, rt: T0, rn: T1, offset: 0),
+            )
+            store_to(mut ops, s, ir.value_name(r), T0)
+        }
+        ir.Locate(result: r, address: a) => {
+            load(mut ops, s, T0, ir.address_name(b, a))
+            store_to(mut ops, s, ir.value_name(r), T0)
+        }
+        ir.Store(address: a, value: v) => {
+            load(mut ops, s, T1, ir.address_name(b, a))
+            load(mut ops, s, T0, ir.value_name(v))
+            let size = if direct.byte_address(b, a) {
+                aarch64.Byte
+            } else {
+                aarch64.Double
+            }
+            emit(
+                mut ops,
+                aarch64.Scaled(access: aarch64.Store, size: size, rt: T0, rn: T1, offset: 0),
+            )
+        }
+        ir.Drop(address: a, fail: f) => {
+            load(mut ops, s, arg_reg(0), ir.address_name(b, a))
+            list.push(mut ops, Call(member.Runtime(direct.DROP)))
+            if f != None {
+                list.push(mut ops, if_nonzero(STATUS, s.fail_mb[k]))
+            }
+        }
+        ir.Tick(..) => {
+            emit(
+                mut ops,
+                aarch64.ArithImm(
+                    op: aarch64.Subs,
+                    width: aarch64.X64,
+                    rd: BUDGET,
+                    rn: BUDGET,
+                    imm: 1,
+                ),
+            )
+            list.push(mut ops, if_cond(aarch64.Lo, s.fail_mb[k]))
+        }
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let target = match row.callee {
+                ir.Direct(f) => member.Function(f),
+                ir.Runtime(name) => match direct.runtime_id(b, name) {
+                    Some(id) => member.Runtime(id),
+                    None => return Error(unsupported),
+                },
+                _ => return Error(unsupported),
+            }
+            if int.widen(row.args.len) > ARGS || row.results.len > 2 {
+                return Error(unsupported)
+            }
+            let mut dst: List[machine.Loc] = list.new()
+            let mut src: List[machine.Loc] = list.new()
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                let name = match b.args[i] {
+                    ir.ByValue(v) => ir.value_name(v),
+                    ir.ByAddress(a) => ir.address_name(b, a),
+                }
+                let reg = arg_reg(list.len(dst))
+                list.push(mut dst, machine.Reg(reg))
+                list.push(mut src, home(s, name))
+            }
+            transfers(mut ops, s.homes.frame, dst, src)?
+            list.push(mut ops, Call(target))
+            list.push(mut ops, if_nonzero(STATUS, s.fail_mb[k]))
+            if row.results.len >= 1 {
+                store_to(mut ops, s, ir.value_name(b.pool[int.widen(row.results.start)]), RESULT)
+            }
+            if row.results.len == 2 {
+                store_to(
+                    mut ops,
+                    s,
+                    ir.value_name(b.pool[int.widen(row.results.start) + 1]),
+                    SECOND,
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+fn term_ops(b: ir.Body, s: Sel, t: u64, mut ops: List[Op]) -> Result[(), SelectFault] {
+    match b.blocks[t].term {
+        ir.Jump(e) => list.push(mut ops, jump(edge_target(b, s, e))),
+        ir.Branch(condition: c, yes: y, no: n) => {
+            load(mut ops, s, T0, ir.value_name(c))
+            list.push(mut ops, if_nonzero(T0, edge_target(b, s, y)))
+            list.push(mut ops, jump(edge_target(b, s, n)))
+        }
+        ir.Return(r) => {
+            if r.len > 2 {
+                return Error(Refused(direct.UnsupportedTerm(block: t)))
+            }
+            let mut dst: List[machine.Loc] = list.new()
+            let mut src: List[machine.Loc] = list.new()
+            for i in 0u64 .. int.widen(r.len) {
+                let reg = if i == 0 {
+                    RESULT
+                } else {
+                    SECOND
+                }
+                list.push(mut dst, machine.Reg(reg))
+                list.push(mut src, home(s, ir.value_name(b.pool[int.widen(r.start) + i])))
+            }
+            transfers(mut ops, s.homes.frame, dst, src)?
+            if r.len == 0 {
+                emit(mut ops, aarch64.mov(RESULT, aarch64.ZR))
+            }
+            emit(mut ops, aarch64.mov(STATUS, aarch64.ZR))
+            epilogue(mut ops)
+        }
+        ir.Raise(cause: cause, cleanup: cleanup) => {
+            status(mut ops, s, direct.cause_code(cause))?
+            list.push(mut ops, jump(fail_target(s, cleanup)))
+        }
+        ir.Propagate => list.push(mut ops, jump(s.exit)),
+        ir.Unreachable => emit(mut ops, aarch64.Undefined(imm: 0)),
+        ir.Switch(value: x, arms: arms, otherwise: o) => {
+            load(mut ops, s, T0, ir.value_name(x))
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                let key = b.arms[i].key
+                if key < 4096 {
+                    emit(mut ops, cmp_imm(T0, key))
+                } else {
+                    constant(mut ops, T1, key)?
+                    emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, T0, T1))
+                }
+                list.push(mut ops, if_cond(aarch64.Eq, edge_target(b, s, b.arms[i].edge)))
+            }
+            list.push(mut ops, jump(edge_target(b, s, o)))
+        }
+    }
+    Ok(())
+}
+
+fn stub_ops(b: ir.Body, s: Sel, k: u64, mut ops: List[Op]) -> Result[(), SelectFault] {
+    let at = sp_offset(s.homes.frame, s.homes.status)
+    match b.insts[k] {
+        ir.Binary(op: ir.Div, ty: t, ..) => if !direct.signed(t) {
+            status(mut ops, s, direct.DIVISION)?
+        },
+        ir.Binary(op: ir.Rem, ..) => status(mut ops, s, direct.DIVISION)?,
+        ir.Binary(..) => status(mut ops, s, direct.OVERFLOW)?,
+        ir.Tick(..) => status(mut ops, s, direct.STEPS)?,
+        // A failing drop never replaces a failure already stored.
+        ir.Drop(..) => {
+            emit(mut ops, ldr(aarch64.IP0, at))
+            emit(mut ops, cmp_imm(aarch64.IP0, 0))
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csel,
+                    width: aarch64.X64,
+                    cond: aarch64.Eq,
+                    rd: aarch64.IP0,
+                    rn: STATUS,
+                    rm: aarch64.IP0,
+                ),
+            )
+            emit(mut ops, str(aarch64.IP0, at))
+        }
+        _ => emit(mut ops, str(STATUS, at)),
+    }
+    list.push(mut ops, jump(fail_target(s, ir.fail_of(b, b.insts[k]))))
+    Ok(())
+}
+
+// The machine plan of a body.
+pub fn select(b: ir.Body) -> Result[Plan, SelectFault] {
+    let h = homes(b) ?=> Refused
+    if h.frame > FRAME_LIMIT {
+        return Error(Frame(size: h.frame))
+    }
+    let n = list.len(b.blocks)
+    let mut next = 1 + n
+    let mut edge_mb: List[u64] = list.new()
+    for e in 0u64 .. list.len(b.edges) {
+        if b.edges[e].args.len > 0 {
+            list.push(mut edge_mb, next)
+            next += 1
+        } else {
+            list.push(mut edge_mb, 0)
+        }
+    }
+    let mut fail_mb: List[u64] = list.new()
+    for k in 0u64 .. list.len(b.insts) {
+        if direct.has_stub(b, k) {
+            list.push(mut fail_mb, next)
+            next += 1
+        } else {
+            list.push(mut fail_mb, 0)
+        }
+    }
+    let s = Sel(homes: take h, edge_mb: take edge_mb, fail_mb: take fail_mb, exit: next)
+    let frame = s.homes.frame
+    let mut blocks: List[Block] = list.new()
+    let entry = b.blocks[0].params
+    if int.widen(entry.len) > ARGS {
+        return Error(Refused(direct.UnsupportedTerm(block: 0)))
+    }
+    let mut ops: List[Op] = list.new()
+    prologue(mut ops, frame)
+    status(mut ops, s, 0)?
+    let mut dst: List[machine.Loc] = list.new()
+    let mut src: List[machine.Loc] = list.new()
+    for p in 0u64 .. int.widen(entry.len) {
+        list.push(mut dst, home(s, ir.value_name(ir.param(b, 0, p))))
+        list.push(mut src, machine.Reg(arg_reg(p)))
+    }
+    transfers(mut ops, frame, dst, src)?
+    list.push(mut ops, jump(1))
+    list.push(mut blocks, Block(kind: machine.Entry, ops: take ops))
+    for t in 0u64 .. n {
+        let mut ops: List[Op] = list.new()
+        let range = b.blocks[t].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            inst_ops(b, s, k, mut ops)?
+        }
+        term_ops(b, s, t, mut ops)?
+        list.push(mut blocks, Block(kind: machine.Body(block: t), ops: take ops))
+    }
+    for e in 0u64 .. list.len(b.edges) {
+        let edge = b.edges[e]
+        if edge.args.len == 0 {
+            continue
+        }
+        let target: u64 = int.widen(edge.target.id)
+        let mut ops: List[Op] = list.new()
+        let mut dst: List[machine.Loc] = list.new()
+        let mut src: List[machine.Loc] = list.new()
+        for i in 0u64 .. int.widen(edge.args.len) {
+            list.push(mut dst, home(s, ir.value_name(ir.param(b, target, i))))
+            list.push(mut src, home(s, ir.value_name(b.pool[int.widen(edge.args.start) + i])))
+        }
+        transfers(mut ops, frame, dst, src)?
+        list.push(mut ops, jump(1 + target))
+        list.push(mut blocks, Block(kind: machine.Edge(edge: e), ops: take ops))
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if !direct.has_stub(b, k) {
+            continue
+        }
+        let mut ops: List[Op] = list.new()
+        stub_ops(b, s, k, mut ops)?
+        list.push(mut blocks, Block(kind: machine.Fail(inst: k), ops: take ops))
+    }
+    let mut ops: List[Op] = list.new()
+    emit(mut ops, ldr(STATUS, sp_offset(frame, s.homes.status)))
+    emit(mut ops, aarch64.mov(RESULT, aarch64.ZR))
+    epilogue(mut ops)
+    list.push(mut blocks, Block(kind: machine.Exit, ops: take ops))
+    Ok(Plan(blocks: take blocks, frame: frame, status: s.homes.status))
+}
