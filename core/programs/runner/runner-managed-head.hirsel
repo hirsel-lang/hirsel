@@ -611,6 +611,219 @@ fn release_watermark() -> Latest[u64] {
     latest.new(arc.new(0u64))
 }
 
+type ManagedOpening {
+    telemetry: HeadTelemetry,
+    wake: Wake,
+    selection: Selection,
+    at_genesis: bool,
+    persistent: bool,
+    opening: store.Opening,
+    registration: Option[(Bytes, ReleaseRecord)],
+}
+
+fn plan_managed_store(
+    backing: Backing,
+    take options: store.Opening,
+    take requested: Selection,
+    fields: ServingFields,
+    telemetry: Option[Telemetry],
+    random: Random,
+    sample_ppm: u64,
+    activate: scoped fn() -> Result[(Bytes, ReleaseRecord), RegisterError],
+) -> Result[ManagedOpening, StartError] {
+    match backing.source {
+        Seat(..) if !fields.seated => return Error(NoSeat),
+        Seat(..) => (),
+        _ if fields.seated => return Error(Seated),
+        _ => (),
+    }
+    let mut tel = place_telemetry(telemetry, random, sample_ppm)
+    let wake = open_wake(mut tel, fields.wake)
+    let expected_store = fields.store_id
+    let seated = if let Seat(..) = backing.source {
+        true
+    } else {
+        false
+    }
+    let at_genesis = if let Current(0u64) = requested {
+        true
+    } else {
+        false
+    }
+    let selection = if seated && at_genesis {
+        Reopen
+    } else {
+        take requested
+    }
+    let persistent = persistent_backing(backing)
+    let mut opening = take options
+    opening.diagnostics = match telemetry {
+        Some(sink) => Some(store.open_diagnostics(sink)),
+        None => None,
+    }
+    if fields.wake {
+        if seated {
+            opening.settings.create = Some(list.len(fields.move_envelope) == 0u64)
+        }
+        opening
+            .claim_auth = decode_claim_auth(fields.move_envelope)
+            ?=> |problem| Open(Store(take problem))
+    }
+    if !fields.wake {
+        if let Some((hi, lo)) = expected_store {
+            opening.expect = Some(store.StoreId(hi, lo))
+        }
+    }
+    let registration = if option.is_some(store.bucket_transport(opening.kind)) {
+        if let Some((hi, lo)) = expected_store {
+            opening.expect = Some(store.StoreId(hi, lo))
+        }
+        if let Current(expected) = selection {
+            opening.activation = Some(expected)
+        }
+        if list.len(fields.revision) == 0u64 {
+            return Error(Open(IdentityUnknown))
+        }
+        let (take description, take record) = activate() ?=> |problem| Open(Place(take problem))
+        serve_open_retention(mut opening, record.binding, fields.retention)
+            ?=> |problem| Open(Store(problem))
+        Some((take description, take record))
+    } else {
+        None
+    }
+    Ok(ManagedOpening(
+        telemetry: take tel,
+        wake: take wake,
+        selection: take selection,
+        at_genesis,
+        persistent,
+        opening: take opening,
+        registration: take registration,
+    ))
+}
+
+fn recover_managed_store(
+    take backing: Backing,
+    opening: store.Opening,
+    take follower_plan: Option[store.FollowerPlan],
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    fields: ServingFields,
+    telemetry: Option[Telemetry],
+    wake: Wake,
+    to: Sender[LifeEvent],
+    discard_registration: scoped fn(),
+) -> Result[(store.Db, Option[BackingGuard], Option[Task[()]]), StartError] waits {
+    if let Some(sink) = telemetry {
+        note_wake_phase(sink, DIAG_PHASE_STORE_OPEN_START)
+    }
+    let (
+        take opened,
+        take temporary,
+    ) = match open_selected_for(take backing, opening, tasks, clock, random, fields.wake) {
+        Ok(take opened) => take opened,
+        Error(
+            BucketOpen(
+                store.Refusal(error: NotCurrent(version), authority: take authority),
+                op_ms,
+                take slot_guard,
+                on_not_current,
+            ),
+        ) => {
+            discard_registration()
+            let reported = on_not_current(
+                take authority,
+                opening,
+                take follower_plan,
+                tasks,
+                clock,
+                version,
+                fields.witness,
+                op_ms,
+            )
+            let _ = take slot_guard
+            return Error(Open(take reported))
+        },
+        Error(
+            BucketOpen(store.Refusal(error: NotFound, ..), _, _, _),
+        ) if opening.activation != None => return Error(Open(NotCurrent(Empty))),
+        Error(take problem) => return Error(backing_start_error(take problem)),
+    }
+    if let Some(sink) = telemetry {
+        note_wake_phase(sink, DIAG_PHASE_STORE_OPEN_DONE)
+    }
+    let mut db = take opened
+    if let Some(expected) = fields.store_id {
+        let actual = store.identity_words(db)
+        if expected != actual {
+            let _ = close_store(take db)
+            return Error(Open(StoreMismatch(expected, actual)))
+        }
+    }
+    let workspace = attach_place_workspace(mut db, opening, tasks, channel.sender(to))
+    mark_wake(wake, WAKE_STORE_OPEN)
+    Ok((take db, take temporary, take workspace))
+}
+
+fn accept_managed_store(
+    mut db: store.Db,
+    persistent: bool,
+    take reopened: Option[(u64, ReleaseRecord)],
+    release: Bytes,
+    fields: ServingFields,
+    random: Random,
+    telemetry: Option[Telemetry],
+    wake: Wake,
+    inbox: Receiver[HeadInput],
+    orders: Latest[PlaceOrder],
+    drain: Latest[Option[DrainWindow]],
+    to: Sender[LifeEvent],
+    describe: scoped fn() -> Result[(Bytes, String), OpenError],
+) -> Result[Option[u64], StartError] waits {
+    if let Some(sink) = telemetry {
+        note_wake_phase(sink, DIAG_PHASE_HEAD_PREPARED)
+    }
+    mark_wake(wake, WAKE_REGISTERED)
+    let (version, take read) = if persistent {
+        let selected = match take reopened {
+            Some(take active) => Ok(take active),
+            None => latest_release(db),
+        }
+        let (version, take row) = (take selected) ?=> |problem| Open(Store(take problem))
+        let raw = capture_release_row(db, version, row, fields.witness)
+            ?=> |problem| Open(Store(take problem))
+        (version, take raw)
+    } else {
+        (0u64, list.new())
+    }
+    let (take reported, take manifest) = describe() ?=> Open
+    let activated = Activated(
+        clone(release),
+        version,
+        store.identity_words(db),
+        take read,
+        take reported,
+        take manifest,
+    )
+    if let Some(sink) = telemetry {
+        note_wake_phase(sink, DIAG_PHASE_OPEN_READY)
+    }
+    if !head_await_store_acceptance(
+        inbox,
+        HeadStartWait(orders: latest.handle(orders), window: latest.handle(drain)),
+        to,
+        take activated,
+    ) {
+        return Ok(None)
+    }
+    // A restored Store's foreign registry is wiped before serving even when this launch carries no class.
+    if let Error(take problem) = reconcile_place_registry(mut db, random, fields.classes) {
+        return Error(Open(Store(take problem)))
+    }
+    Ok(Some(version))
+}
+
 fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
     take job: ManagedHead[G, H, S, A],
     mut ports: ManagedHeadPorts[G, H, A],
@@ -657,121 +870,49 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
     ports.generations = take generations
     ports.posted_watermark = take posted_w
     ports.settle_for_fork = backing.settle_for_fork
-    match backing.source {
-        Seat(..) if !fields.seated => return Error(NoSeat),
-        Seat(..) => (),
-        _ if fields.seated => return Error(Seated),
-        _ => (),
-    }
-    let mut tel = place_telemetry(telemetry, random, operator.sample_ppm(settings))
-    let wake = open_wake(mut tel, fields.wake)
-    let mut migrated = false
-    let expected_store = fields.store_id
-    let seated = if let Seat(..) = backing.source {
-        true
-    } else {
-        false
-    }
-    let at_genesis = if let Current(0u64) = requested {
-        true
-    } else {
-        false
-    }
-    let selection = if seated && at_genesis {
-        Reopen
-    } else {
-        take requested
-    }
-    let persistent = persistent_backing(backing)
-    let mut opening = take options
-    opening.diagnostics = match telemetry {
-        Some(sink) => Some(store.open_diagnostics(sink)),
-        None => None,
-    }
-    let mut head_source = Some(take head_registry)
-    let mut registration: Option[(Registry[G, H], Bytes, ReleaseRecord)] = None
-    if fields.wake {
-        if seated {
-            opening.settings.create = Some(list.len(fields.move_envelope) == 0u64)
-        }
-        opening
-            .claim_auth = decode_claim_auth(fields.move_envelope)
-            ?=> |problem| Open(Store(take problem))
-    }
-    if !fields.wake {
-        if let Some((hi, lo)) = expected_store {
-            opening.expect = Some(store.StoreId(hi, lo))
-        }
-    }
-    if option.is_some(store.bucket_transport(opening.kind)) {
-        if let Some((hi, lo)) = expected_store {
-            opening.expect = Some(store.StoreId(hi, lo))
-        }
-        if let Current(expected) = selection {
-            opening.activation = Some(expected)
-        }
-        if list.len(fields.revision) == 0u64 {
-            return Error(Open(IdentityUnknown))
-        }
-        let reg = option.unwrap(replace(mut head_source, None))
-        let (
-            take description,
-            take record,
-        ) = activation_of(reg, n_place, list.new(), release_image(fields))
-            ?=> |problem| Open(Place(take problem))
-        serve_open_retention(mut opening, record.binding, fields.retention)
-            ?=> |problem| Open(Store(problem))
-        registration = Some((take reg, take description, take record))
-    }
-    if let Some(sink) = telemetry {
-        note_wake_phase(sink, DIAG_PHASE_STORE_OPEN_START)
-    }
-    let selected_backing = take backing
+    let ManagedOpening(
+        telemetry: take initial_telemetry,
+        wake: take wake,
+        selection: take selection,
+        at_genesis,
+        persistent,
+        opening: take opening,
+        registration: take activation,
+    ) = plan_managed_store(
+        backing,
+        take options,
+        take requested,
+        fields,
+        telemetry,
+        random,
+        operator.sample_ppm(settings),
+        scoped fn() -> Result[(Bytes, ReleaseRecord), RegisterError] {
+            activation_of(head_registry, n_place, list.new(), release_image(fields))
+        },
+    )?
+    let mut tel = take initial_telemetry
+    let mut pending = Some((take head_registry, take activation))
     let (
         take opened,
         take temporary,
-    ) = match open_selected_for(take selected_backing, opening, tasks, clock, random, fields.wake) {
-        Ok(take opened) => take opened,
-        Error(
-            BucketOpen(
-                store.Refusal(error: NotCurrent(version), authority: take authority),
-                op_ms,
-                take slot_guard,
-                on_not_current,
-            ),
-        ) => {
-            let _ = take registration
-            let reported = on_not_current(
-                take authority,
-                opening,
-                take follower_plan,
-                tasks,
-                clock,
-                version,
-                fields.witness,
-                op_ms,
-            )
-            let _ = take slot_guard
-            return Error(Open(take reported))
+        take workspace,
+    ) = recover_managed_store(
+        take backing,
+        opening,
+        take follower_plan,
+        tasks,
+        clock,
+        random,
+        fields,
+        telemetry,
+        wake,
+        to,
+        scoped fn() {
+            let _ = replace(mut pending, None)
         },
-        Error(
-            BucketOpen(store.Refusal(error: NotFound, ..), _, _, _),
-        ) if opening.activation != None => return Error(Open(NotCurrent(Empty))),
-        Error(take problem) => return Error(backing_start_error(take problem)),
-    }
-    if let Some(sink) = telemetry {
-        note_wake_phase(sink, DIAG_PHASE_STORE_OPEN_DONE)
-    }
+    )?
     let mut db = take opened
-    if let Some(expected) = expected_store {
-        let actual = store.identity_words(db)
-        if expected != actual {
-            let _ = close_store(take db)
-            return Error(Open(StoreMismatch(expected, actual)))
-        }
-    }
-    let workspace = attach_place_workspace(mut db, opening, tasks, channel.sender(to))
-    mark_wake(wake, WAKE_STORE_OPEN)
+    let mut migrated = false
     if !head_advance(
         to,
         inbox,
@@ -782,36 +923,20 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
         end_wake(take wake, migrated, false)
         return Ok(None)
     }
-    let prepared = match take registration {
-        Some(
-            (take reg, take description, take record),
-        ) => head_prepare_for(
-            mut db,
-            selection,
-            persistent,
-            Ok(take reg),
-            schema,
-            n_place,
-            tasks,
-            Some((take description, take record)),
-            fields,
-            None,
-            mut migrated,
-        ),
-        None => head_prepare_for(
-            mut db,
-            selection,
-            persistent,
-            Ok(option.unwrap(take head_source)),
-            schema,
-            n_place,
-            tasks,
-            None,
-            fields,
-            None,
-            mut migrated,
-        ),
-    }
+    let (take reg_source, take prepared_release) = option.unwrap(take pending)
+    let prepared = head_prepare_for(
+        mut db,
+        selection,
+        persistent,
+        Ok(take reg_source),
+        schema,
+        n_place,
+        tasks,
+        take prepared_release,
+        fields,
+        None,
+        mut migrated,
+    )
     let (take prepared_reg, local, release, take reopened) = match take prepared {
         Ok(take values) => take values,
         Error(take problem) => {
@@ -820,67 +945,33 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
         },
     }
     let mut reg = take prepared_reg
-    if let Some(sink) = telemetry {
-        note_wake_phase(sink, DIAG_PHASE_HEAD_PREPARED)
-    }
-    mark_wake(wake, WAKE_REGISTERED)
-    let (version, take read) = if persistent {
-        let selected = match take reopened {
-            Some(take active) => Ok(take active),
-            None => latest_release(db),
-        }
-        let (version, take row) = match take selected {
-            Ok(take found) => take found,
-            Error(take problem) => {
-                let _ = close_store(take db)
-                return Error(Open(Store(take problem)))
-            },
-        }
-        match capture_release_row(db, version, row, fields.witness) {
-            Ok(take raw) => (version, take raw),
-            Error(take problem) => {
-                let _ = close_store(take db)
-                return Error(Open(Store(take problem)))
-            },
-        }
-    } else {
-        (0u64, list.new())
-    }
-    let (
-        take reported,
-        take manifest,
-    ) = match opened_description(reg, clock, schema, n_place, fields, hosted) {
-        Ok(take found) => take found,
-        Error(take problem) => {
-            let _ = close_store(take db);
-            return Error(Open(take problem))
-        },
-    }
-    let activated = Activated(
-        clone(release),
-        version,
-        store.identity_words(db),
-        take read,
-        take reported,
-        take manifest,
-    )
-    if let Some(sink) = telemetry {
-        note_wake_phase(sink, DIAG_PHASE_OPEN_READY)
-    }
-    if !head_await_store_acceptance(
+    let version = match accept_managed_store(
+        mut db,
+        persistent,
+        take reopened,
+        release,
+        fields,
+        random,
+        telemetry,
+        wake,
         inbox,
-        HeadStartWait(orders: latest.handle(orders), window: latest.handle(drain)),
+        orders,
+        drain,
         to,
-        take activated,
+        scoped fn() -> Result[(Bytes, String), OpenError] {
+            opened_description(reg, clock, schema, n_place, fields, hosted)
+        },
     ) {
-        close_store(take db) ?=> Open
-        end_wake(take wake, migrated, false)
-        return Ok(None)
-    }
-    // A restored Store's foreign registry is wiped before serving even when this launch carries no class.
-    if let Error(take problem) = reconcile_place_registry(mut db, random, fields.classes) {
-        let _ = close_store(take db)
-        return Error(Open(Store(take problem)))
+        Ok(Some(version)) => version,
+        Ok(None) => {
+            close_store(take db) ?=> Open
+            end_wake(take wake, migrated, false)
+            return Ok(None)
+        },
+        Error(take problem) => {
+            let _ = close_store(take db)
+            return Error(take problem)
+        },
     }
     let running_grants = match take granting {
         Some(take starting) => {
@@ -1024,7 +1115,9 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
                 Some(
                     control,
                 ) => head_await_serving(
-                    mut hd,
+                    hd.out,
+                    hd.db,
+                    mut hd.ports.front,
                     control.events,
                     inbox,
                     HeadStartWait(

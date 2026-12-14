@@ -28,14 +28,88 @@ fn run_store_op[G: send, H: shareable + inert + send](
     n_place: u64,
     op: StoreOp,
 ) -> Result[Ended, StartError] waits {
+    let place = p.place
+    let schema = p.schema
+    let register = scoped fn() -> Result[(), RegisterError] {
+        let _ = placed(place, n_place)?
+        Ok(())
+    }
     match op {
         Serving => Error(Missing("a store operation")),
-        DryRun => operate_dry_run(p, take options, n_place),
-        StoreVerify => operate_store_verify(p, take options, n_place),
-        StoreRepair => operate_store_repair(p, take options, n_place),
-        StoreSnapshot => operate_store_snapshot(p, take options, n_place),
-        ReleaseSnapshot => operate_release_snapshot(p, take options, n_place),
-        SnapshotDryRun => operate_snapshot_dry_run(p, take options, n_place),
+        DryRun => operate_dry_run(
+            operator_directory(p.backing)?,
+            p.tasks,
+            p.clock,
+            p.random,
+            take options,
+            register,
+            scoped fn(db: store.Db) -> Result[store.EvolutionPlan, store.Error] waits {
+                store.rehearse_evolution(db, schema)
+            },
+        ),
+        StoreVerify => {
+            let mut db = open_operator_store(
+                operator_directory(p.backing)?,
+                p.tasks,
+                p.clock,
+                p.random,
+                take options,
+                register,
+            )?
+            let found = store.verify_release(mut db, schema) ?=> |problem| Open(Store(problem))
+            report_store_verify(take db, found)
+        },
+        StoreRepair => {
+            let mut db = open_operator_store(
+                operator_directory(p.backing)?,
+                p.tasks,
+                p.clock,
+                p.random,
+                take options,
+                register,
+            )?
+            let _ = store.bind_declaration(mut db, Open, code.callable(schema))
+                ?=> |problem| Open(Store(problem))
+            repair_store_indexes(take db)
+        },
+        StoreSnapshot => {
+            let db = open_operator_store(
+                operator_directory(p.backing)?,
+                p.tasks,
+                p.clock,
+                p.random,
+                take options,
+                register,
+            )?
+            operate_store_snapshot(take db)
+        },
+        ReleaseSnapshot => {
+            let mut db = snapshot_store(p.clock, p.random, options, register)?
+            let _ = store.bind_declaration(mut db, Migrate, code.callable(schema))
+                ?=> |problem| Open(Migrate(problem))
+            operate_release_snapshot(take db)
+        },
+        SnapshotDryRun => operate_snapshot_dry_run(
+            operator_directory(p.backing)?,
+            p.clock,
+            p.random,
+            options,
+            register,
+            scoped fn(
+                mut scratch: store.Db,
+                taken: store.CatalogSnapshot,
+            ) -> Result[store.EvolutionPlan, store.Error] waits {
+                store.plan_snapshot(mut scratch, taken, describe_version(), schema)
+            },
+        ),
+    }
+}
+
+fn operator_directory(backing: Backing) -> Result[Dir, StartError] {
+    match backing.source {
+        Disk(d, ..) => Ok(d),
+        Temp(d, _) => Ok(d),
+        _ => Error(Missing("directory store")),
     }
 }
 
@@ -76,20 +150,19 @@ fn push_operator_refusal(mut line: String, refusal: OperatorRefusal) {
     }
 }
 
-fn operate_dry_run[G: send, H: shareable + inert + send](
-    p: StoreAccess[G, H],
+fn operate_dry_run(
+    dir: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
     take options: store.Opening,
-    n_place: u64,
+    register: scoped fn() -> Result[(), RegisterError],
+    rehearse: scoped fn(store.Db) -> Result[store.EvolutionPlan, store.Error] waits,
 ) -> Result[Ended, StartError] waits {
-    let dir = match p.backing.source {
-        Disk(d, ..) => d,
-        Temp(d, _) => d,
-        _ => return Error(Missing("directory store")),
-    }
-    let _ = placed(p.place, n_place) ?=> |problem| Open(Place(problem))
+    register() ?=> |problem| Open(Place(problem))
     let mut opening = take options
     opening.settings.create = Some(false)
-    let result_open = store.open(p.tasks, dir, p.clock, p.random, opening)
+    let result_open = store.open(tasks, dir, clock, random, opening)
     let db = match take result_open {
         Ok(take opened) => take opened,
         Error(NewStore(found)) => {
@@ -103,7 +176,7 @@ fn operate_dry_run[G: send, H: shareable + inert + send](
     let planned = match current_description(db) {
         Ok(_) => {
             text = dry_run_sizes(opening)
-            let plan = store.rehearse_evolution(db, p.schema)
+            let plan = rehearse(db)
             if let Ok(shown) = plan {
                 if list.len(shown.refusals) == 0u64
                     && option.is_none(shown.failure)
@@ -300,13 +373,10 @@ fn dry_run_size(mut text: String, name: String, count: u64) {
     string.push(mut text, " \(name)=\(count)")
 }
 
-fn operate_store_verify[G: send, H: shareable + inert + send](
-    p: StoreAccess[G, H],
-    take options: store.Opening,
-    n_place: u64,
+fn report_store_verify(
+    take db: store.Db,
+    found: store.VerifyOutcome,
 ) -> Result[Ended, StartError] waits {
-    let mut db = open_operator_store(p, take options, n_place)?
-    let found = store.verify_release(mut db, p.schema) ?=> |problem| Open(Store(problem))
     let mut text = string.new()
     for name in found.changed {
         string.push(mut text, "changed ")
@@ -359,14 +429,8 @@ fn operate_store_verify[G: send, H: shareable + inert + send](
     Ok(Unstarted)
 }
 
-fn operate_store_repair[G: send, H: shareable + inert + send](
-    p: StoreAccess[G, H],
-    take options: store.Opening,
-    n_place: u64,
-) -> Result[Ended, StartError] waits {
-    let mut db = open_operator_store(p, take options, n_place)?
-    let _ = store.bind_declaration(mut db, Open, code.callable(p.schema))
-        ?=> |problem| Open(Store(problem))
+fn repair_store_indexes(take opened: store.Db) -> Result[Ended, StartError] waits {
+    let mut db = take opened
     let done = store.repair_indexes(mut db) ?=> |problem| Open(Store(problem))
     let mut text = string.new()
     for finding in done.findings {
@@ -394,34 +458,33 @@ fn operate_store_repair[G: send, H: shareable + inert + send](
     Ok(Unstarted)
 }
 
-fn open_operator_store[G: send, H: shareable + inert + send](
-    p: StoreAccess[G, H],
+fn open_operator_store(
+    dir: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
     take options: store.Opening,
-    n_place: u64,
+    register: scoped fn() -> Result[(), RegisterError],
 ) -> Result[store.Db, StartError] waits {
-    let dir = match p.backing.source {
-        Disk(d, ..) => d,
-        Temp(d, _) => d,
-        _ => return Error(Missing("directory store")),
-    }
-    let _ = placed(p.place, n_place) ?=> |problem| Open(Place(problem))
+    register() ?=> |problem| Open(Place(problem))
     let mut opening = take options
     opening.settings.create = Some(false)
-    Ok(store.open(p.tasks, dir, p.clock, p.random, opening) ?=> |problem| Open(Store(problem)))
+    Ok(store.open(tasks, dir, clock, random, opening) ?=> |problem| Open(Store(problem)))
 }
 
 const SNAPSHOT_BYTES: u64 = 67108864u64
 
-fn snapshot_store[G: send, H: shareable + inert + send](
-    p: StoreAccess[G, H],
+fn snapshot_store(
+    clock: Clock,
+    random: Random,
     options: store.Opening,
-    n_place: u64,
+    register: scoped fn() -> Result[(), RegisterError],
 ) -> Result[store.Db, StartError] {
-    let _ = placed(p.place, n_place) ?=> |problem| Open(Place(problem))
+    register() ?=> |problem| Open(Place(problem))
     Ok(
         store.memory(
-            p.clock,
-            p.random,
+            clock,
+            random,
             store.writer_opening(Memory, options.share, store.default_settings()),
         )
             ?=> |problem| Open(Store(problem)),
@@ -438,12 +501,7 @@ fn emit_snapshot(taken: store.CatalogSnapshot) -> Result[Ended, StartError] {
     Ok(Unstarted)
 }
 
-fn operate_store_snapshot[G: send, H: shareable + inert + send](
-    p: StoreAccess[G, H],
-    take options: store.Opening,
-    n_place: u64,
-) -> Result[Ended, StartError] waits {
-    let db = open_operator_store(p, take options, n_place)?
+fn operate_store_snapshot(take db: store.Db) -> Result[Ended, StartError] waits {
     let taken = match store_describe_version(db) {
         Ok(layout) => store.catalog_snapshot(db, layout),
         Error(take problem) => Error(take problem),
@@ -452,29 +510,23 @@ fn operate_store_snapshot[G: send, H: shareable + inert + send](
     emit_snapshot(taken ?=> |problem| Open(Store(problem)))
 }
 
-fn operate_release_snapshot[G: send, H: shareable + inert + send](
-    p: StoreAccess[G, H],
-    take options: store.Opening,
-    n_place: u64,
-) -> Result[Ended, StartError] waits {
-    let mut db = snapshot_store(p, options, n_place)?
-    let _ = store.bind_declaration(mut db, Migrate, code.callable(p.schema))
-        ?=> |problem| Open(Migrate(problem))
+fn operate_release_snapshot(take db: store.Db) -> Result[Ended, StartError] waits {
     let taken = store.catalog_snapshot(db, describe_version())
     store.close(take db) ?=> |problem| Open(Store(problem))
     emit_snapshot(taken ?=> |problem| Open(Store(problem)))
 }
 
-fn operate_snapshot_dry_run[G: send, H: shareable + inert + send](
-    p: StoreAccess[G, H],
-    take options: store.Opening,
-    n_place: u64,
+fn operate_snapshot_dry_run(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    options: store.Opening,
+    register: scoped fn() -> Result[(), RegisterError],
+    plan: scoped fn(
+        mut store.Db,
+        store.CatalogSnapshot,
+    ) -> Result[store.EvolutionPlan, store.Error] waits,
 ) -> Result[Ended, StartError] waits {
-    let dir = match p.backing.source {
-        Disk(d, ..) => d,
-        Temp(d, _) => d,
-        _ => return Error(Missing("directory store")),
-    }
     let mut raw: Bytes = list.new()
     std.file.read_bounded(dir, mut raw, "catalog.snapshot", SNAPSHOT_BYTES)
         ?=> |_| Missing("catalog snapshot")
@@ -486,8 +538,8 @@ fn operate_snapshot_dry_run[G: send, H: shareable + inert + send](
         },
         Error(_) => return Error(Missing("catalog snapshot")),
     }
-    let mut scratch = snapshot_store(p, options, n_place)?
-    let planned = store.plan_snapshot(mut scratch, taken, describe_version(), p.schema)
+    let mut scratch = snapshot_store(clock, random, options, register)?
+    let planned = plan(mut scratch, taken)
     store.close(take scratch) ?=> |problem| Open(Store(problem))
     let mut text = string.new()
     dry_run_report(mut text, take planned)

@@ -120,3 +120,198 @@ fn test_ruling3_item11_publisher_derived_staging(
     result.unwrap(store.close(take db))
     zero_ok
 }
+
+type WeightedTables: shareable + send {
+    table: store.Table[u64, u64],
+    factor: u64,
+}
+
+fn direct_read(tx: store.Tx, tables: Qh, take _arg: u32) -> Result[Answer[u64], Capacity] {
+    let n = option.unwrap(result.unwrap(store.fetch(tx, tables.t, 0u64)))
+    Ok(Answer(value: n, covers: covers()))
+}
+
+fn weighted_read(
+    tx: store.Tx,
+    tables: WeightedTables,
+    take _arg: u32,
+) -> Result[Answer[u64], Capacity] {
+    let n = option.unwrap(result.unwrap(store.fetch(tx, tables.table, 0u64)))
+    Ok(Answer(value: (n + 1u64) * tables.factor, covers: covers()))
+}
+
+fn direct_views(mut reg: Registry[(), Qh]) -> Result[(), RegisterError] {
+    query(mut reg, direct_read, slots(), 65536u64, DEFAULT_STEPS)
+}
+
+fn weighted_views(mut reg: Registry[(), WeightedTables]) -> Result[(), RegisterError] {
+    query(mut reg, weighted_read, slots(), 65536u64, DEFAULT_STEPS)
+}
+
+type ViewPublisher {
+    to: PublisherPost,
+    running: Task[()],
+    owner: FixtureOwner,
+    round: Latest[RoundAt],
+}
+
+fn launch_view_publisher[H: shareable + inert + send](
+    db: store.Db,
+    tasks: Tasks,
+    take h: H,
+    staging: Option[u64],
+    place: StaticFn[fn(mut Registry[(), H]) -> Result[(), RegisterError]],
+) -> ViewPublisher waits {
+    let reg = result.unwrap(placed(place, 1048576u64))
+    let key = {
+        let entry = view reg.t.exported[0u64]
+        entry_key(
+            entry.described.identity,
+            entry.args_fp,
+            entry.result_fp,
+            entry.described.recovery,
+        )
+    }
+    let mail = result.unwrap(mailbox(8u64, RowsOnly))
+    let round = latest.handle(mail.rounds.round)
+    let (
+        take to,
+        take running,
+    ) = result
+        .unwrap(start_publisher_with_staging(
+        db,
+        true,
+        take reg,
+        arc.new(take h),
+        take mail,
+        tasks,
+        4194304u64,
+        staging,
+        None,
+        None,
+    ))
+    let owner = fixture_owner(to, law_caller(1u64))
+    fixture_subscribe(owner, 1u32, take key, no_arg())
+    ViewPublisher(to: take to, running: take running, owner: take owner, round: take round)
+}
+
+fn view_delivery(p: ViewPublisher, version: u64) -> Owe waits {
+    let message = result.unwrap(channel.receive(p.owner.inbox))
+    let Notice(
+        e: Updated(Update(version: at, content: Some(take owing), ..)),
+    ) = publisher_notice(take message) else {
+        fail("missing view delivery")
+    }
+    if at != version || owing.version != version || latest.read(p.round).at != version {
+        fail("delivery and published round disagree")
+    }
+    take owing
+}
+
+fn observe_view(p: ViewPublisher, version: u64, expected: u64, complete: bool) waits {
+    let owing = view_delivery(p, version)
+    let Content(content) = view owing.body else {
+        fail("unexpected view reset")
+    }
+    if list.len(content.ended) != 0u64
+        || list.len(content.groups) != 1u64
+        || content.groups[0u64].sub != 1u32
+        || content.groups[0u64].complete != complete
+        || !group_number(law_group_payload(content.groups[0u64]).value, expected) {
+        fail("wrong published group or handler result")
+    }
+}
+
+fn release_view(p: ViewPublisher, db: store.Db, staged: bool) waits {
+    if staged {
+        result.unwrap(send_input(p.to, Staged(store.snapshot(db))))
+    }
+    result
+        .unwrap(send_input(p.to, Released(durable_release(RowsAt(store.snapshot(db)), no_owed()))))
+}
+
+fn halt_view(take p: ViewPublisher, version: u64) waits {
+    let ViewPublisher(
+        to: take to,
+        running: take running,
+        round: take clean,
+        owner: take owner,
+    ) = take p
+    fixture_close(take owner)
+    result.unwrap(send_input(to, Halt))
+    result.unwrap(task.join(take running))
+    if latest.read(clean).at != version {
+        fail("clean halt invalidated a released round")
+    }
+}
+
+@test
+fn distinct_publisher_clients(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let tables = result.unwrap(install_subs_data(mut db))
+    set(mut db, tables.t, 0u64, 7u64)
+    let initial = store.version(store.snapshot(db))
+    let direct = launch_view_publisher(db, tasks, clone(tables), None, direct_views)
+    let capped = launch_view_publisher(db, tasks, clone(tables), Some(65536u64), direct_views)
+    let weighted = launch_view_publisher(
+        db,
+        tasks,
+        WeightedTables(table: clone(tables.t), factor: 3u64),
+        None,
+        weighted_views,
+    )
+    observe_view(direct, initial, 7u64, true)
+    observe_view(capped, initial, 7u64, true)
+    observe_view(weighted, initial, 24u64, true)
+    set(mut db, tables.t, 0u64, 11u64)
+    let version = store.version(store.snapshot(db))
+    release_view(direct, db, true)
+    release_view(capped, db, true)
+    release_view(weighted, db, false)
+    observe_view(weighted, version, 36u64, false)
+    observe_view(direct, version, 11u64, false)
+    let limited = view_delivery(capped, version)
+    let Content(content) = view limited.body else {
+        return Error("staging shortage reset the session")
+    }
+    if list.len(content.groups) != 0u64
+        || list.len(content.ended) != 1u64
+        || content.ended[0u64].sub != 1u32 {
+        return Error("staging shortage did not end exactly the affected view")
+    }
+    let Refused(Budget(room)) = view content.ended[0u64].outcome else {
+        return Error("wrong staged query refusal")
+    }
+    if room.requested != 65536u64 || room.available >= room.requested {
+        return Error("staging failed to charge the round before the query")
+    }
+    halt_view(take capped, version)
+    let ViewPublisher(
+        running: take first,
+        round: take cancelled,
+        to: take first_post,
+        owner: take first_owner,
+    ) = take direct
+    let Error(Cancelled(_)) = task.cancel_join(take first) else {
+        return Error("active publisher did not cancel")
+    }
+    let Error(Closed(_)) = try_input(first_post, Drained) else {
+        return Error("cancelled publisher left its mailbox open")
+    }
+    let _ = take first_owner
+    if latest.read(cancelled).at != ROUND_HALTED || latest.read(weighted.round).at != version {
+        return Error("cancellation did not fence exactly one publisher")
+    }
+    halt_view(take weighted, version)
+    result.unwrap(store.close(take db))
+    Ok(())
+}

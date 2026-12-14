@@ -72,6 +72,89 @@ fn head_prepare_registered[G: send, H: shareable + inert + send](
     Ok((take reg, take h, take release))
 }
 
+fn select_store_release(
+    db: store.Db,
+    selection: Selection,
+    persistent: bool,
+    predecessor: Option[Bytes],
+    witness: u64,
+) -> Result[(Option[Bytes], Option[(u64, ReleaseRecord)]), OpenError] waits {
+    let current = current_description(db) ?=> evolution_open_error
+    let selected: Option[(u64, ReleaseRecord)] = match selection {
+        Install(_) => None,
+        PlannedInstall(_, _) => None,
+        InstallAt(target, _) => {
+            let next = store.version(store.snapshot(db)) + 1u64
+            if next
+                != (
+                    if target == 0u64 {
+                        1u64
+                    } else {
+                        target
+                    }
+                ) {
+                return Error(InstallVersion(next))
+            }
+            None
+        },
+        ClassInstall(_) => None,
+        InstallFrom(_) => {
+            let Some(expected) = view predecessor else {
+                return Error(IdentityUnknown)
+            }
+            if !persistent || current == None {
+                return Error(IdentityUnknown)
+            }
+            let version = activation_result(activation_version(db))?
+            let prior = activation_result(release_record(db, version))? ?=> |_| IdentityUnknown
+            if prior.binding != expected {
+                return Error(PredecessorChanged(clone(prior.binding)))
+            }
+            None
+        },
+        Reopen => match current {
+            None => None,
+            Some(_) => Some(activation_result(latest_release(db))?),
+        },
+        Current(expected) => match current {
+            None => {
+                if expected != 0u64 {
+                    return Error(NotCurrent(Empty))
+                }
+                None
+            },
+            Some(_) => {
+                let (version, take prior) = activation_result(latest_release(db))?
+                if version != expected {
+                    return Error(not_current_activation(
+                        db,
+                        version,
+                        option.unwrap(take current),
+                        witness,
+                    ))
+                }
+                Some((version, take prior))
+            },
+        },
+    }
+    Ok((take current, take selected))
+}
+
+fn confirm_store_generation(
+    db: store.Db,
+    version: u64,
+    retention: Bytes,
+) -> Result[(), OpenError] waits {
+    let delivered = decode_retention(retention) ?=> Store
+    let reader = store.reader(db) ?=> Store
+    let confirmed = store.restore_activation_selection(reader, store.snapshot(db), version)
+        ?=> Store
+    if confirmed.generation != delivered.generation {
+        return Error(Store(Changed("restore generation")))
+    }
+    Ok(())
+}
+
 fn head_prepare_for[G: send, H: shareable + inert + send](
     mut db: store.Db,
     selection: Selection,
@@ -140,78 +223,17 @@ fn head_prepare_for[G: send, H: shareable + inert + send](
     if persistent && list.len(fields.revision) == 0u64 {
         return Error(IdentityUnknown)
     }
-    let current = current_description(db) ?=> evolution_open_error
-    let selected: Option[(u64, ReleaseRecord)] = match selection {
-        Install(_) => None,
-        PlannedInstall(_, _) => None,
-        InstallAt(target, _) => {
-            let next = store.version(store.snapshot(db)) + 1u64
-            if next
-                != (
-                    if target == 0u64 {
-                        1u64
-                    } else {
-                        target
-                    }
-                ) {
-                return Error(InstallVersion(next))
-            }
-            None
-        },
-        ClassInstall(version) => {
-            let (
-                take reg,
-                take h,
-                take release,
-            ) = install_class(
-                mut db,
-                take registration,
-                schema,
-                n_place,
-                fields,
-                predecessor,
-                version,
-            )?
-            return Ok((take reg, take h, take release, None))
-        },
-        InstallFrom(_) => {
-            let Some(expected) = view predecessor else {
-                return Error(IdentityUnknown)
-            }
-            if !persistent || current == None {
-                return Error(IdentityUnknown)
-            }
-            let version = activation_result(activation_version(db))?
-            let prior = activation_result(release_record(db, version))? ?=> |_| IdentityUnknown
-            if prior.binding != expected {
-                return Error(PredecessorChanged(clone(prior.binding)))
-            }
-            None
-        },
-        Reopen => match current {
-            None => None,
-            Some(_) => Some(activation_result(latest_release(db))?),
-        },
-        Current(expected) => match current {
-            None => {
-                if expected != 0u64 {
-                    return Error(NotCurrent(Empty))
-                }
-                None
-            },
-            Some(_) => {
-                let (version, take prior) = activation_result(latest_release(db))?
-                if version != expected {
-                    return Error(not_current_activation(
-                        db,
-                        version,
-                        option.unwrap(take current),
-                        fields.witness,
-                    ))
-                }
-                Some((version, take prior))
-            },
-        },
+    let (
+        take current,
+        take selected,
+    ) = select_store_release(db, selection, persistent, predecessor, fields.witness)?
+    if let ClassInstall(version) = selection {
+        let (
+            take reg,
+            take h,
+            take release,
+        ) = install_class(mut db, take registration, schema, n_place, fields, predecessor, version)?
+        return Ok((take reg, take h, take release, None))
     }
     let reg = (take registration) ?=> Place
     check_live_session_contract(db, reg) ?=> Store
@@ -231,13 +253,7 @@ fn head_prepare_for[G: send, H: shareable + inert + send](
                 fields.witness,
             ))
         }
-        let delivered = decode_retention(fields.retention) ?=> Store
-        let reader = store.reader(db) ?=> Store
-        let confirmed = store.restore_activation_selection(reader, store.snapshot(db), version)
-            ?=> Store
-        if confirmed.generation != delivered.generation {
-            return Error(Store(Changed("restore generation")))
-        }
+        confirm_store_generation(db, version, fields.retention)?
         let h = open_place_schema(mut db, schema) ?=> Store
         let ReleaseRecord(release: take release, ..) = take record
         return Ok((take reg, take h, take release, Some((version, take prior))))
@@ -449,6 +465,19 @@ fn commit_registered[G: send, H: shareable + inert + send](
         stage_place_registry(mut stage) ?=> Migrate
     }
     settle_held(db, mut stage, selection, reg, h, current, record.binding)?
+    commit_store_activation(mut db, take stage, selection, current, description, record, delivery)
+}
+
+fn commit_store_activation(
+    mut db: store.Db,
+    take staging: store.StagedMigration,
+    selection: Selection,
+    current: Option[Bytes],
+    description: Bytes,
+    record: ReleaseRecord,
+    delivery: RetentionDelivery,
+) -> Result[u64, OpenError] waits {
+    let mut stage = take staging
     let version = store.version(store.snapshot(db)) + 1u64
     let release_codec: std.codec.Codec[ReleaseRecord] = std.codec.of()
     activation_result(store.stage_activation(
@@ -736,6 +765,53 @@ fn operate_install[G: send, H: shareable + inert + send](
         schema: schema,
         ..,
     ) = take p
+    let mut pending = Some(take head)
+    install_store(
+        take backing,
+        take options,
+        selection,
+        tasks,
+        clock,
+        random,
+        scoped fn(
+            mut opened: store.Db,
+            persistent: bool,
+            fields: ServingFields,
+            predecessor: Option[Bytes],
+        ) -> Result[(), OpenError] waits {
+            let mut migrated = false
+            let _ = head_prepare_for(
+                mut opened,
+                selection,
+                persistent,
+                option.unwrap(replace(mut pending, None)),
+                schema,
+                n_place,
+                tasks,
+                None,
+                fields,
+                predecessor,
+                mut migrated,
+            )?
+            Ok(())
+        },
+    )
+}
+
+fn install_store(
+    take backing: Backing,
+    take options: store.Opening,
+    selection: Selection,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    prepare: scoped fn(
+        mut store.Db,
+        bool,
+        ServingFields,
+        Option[Bytes],
+    ) -> Result[(), OpenError] waits,
+) -> Result[u64, StartError] waits {
     let persistent = persistent_backing(backing)
     let typed = match selection {
         PlannedInstall(_, _) => true,
@@ -802,23 +878,10 @@ fn operate_install[G: send, H: shareable + inert + send](
             return Error(Open(StoreMismatch(id, actual)))
         }
     }
-    let mut migrated = false
     let installed: Result[
         u64,
         StartError,
-    ] = match head_prepare_for(
-        mut opened,
-        selection,
-        persistent,
-        take head,
-        schema,
-        n_place,
-        tasks,
-        None,
-        fields,
-        predecessor,
-        mut migrated,
-    ) {
+    ] = match prepare(mut opened, persistent, fields, predecessor) {
         Ok(_) => if persistent {
             match activation_version(opened) {
                 Ok(version) => Ok(version),

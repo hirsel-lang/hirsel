@@ -131,6 +131,368 @@ fn start_drain(
     Ok(task.spawn(tasks, bytes 4096u64, take alarm, drain_timer))
 }
 
+type ServingStart {
+    wire_config: WireConfig,
+    idle: Option[u64],
+    credit_window: operator.Window,
+    watch: Option[Sender[Phase]],
+    current: Status,
+    assets: Arc[Bytes],
+    to: Sender[LifeEvent],
+    inbox: Receiver[LifeEvent],
+    head_to: Sender[HeadInput],
+    inbox_head: Receiver[HeadInput],
+    stream: Option[Socket],
+    lifecycle: Option[LifecycleStartup],
+    places: Option[(Socket, Socket)],
+    links: Option[Args],
+}
+
+fn begin_serving(
+    take supplied_config: WireConfig,
+    settings: operator.BoundPlace,
+    configured_idle: Option[u64],
+    limit: u64,
+    fields: ServingFields,
+    take watching: Option[Sender[Receiver[Phase]]],
+    status: Latest[Status],
+    n_place: u64,
+    observer: Option[StatusObserver],
+    take startup: PlaceStartup,
+) -> Result[ServingStart, StartError] waits {
+    let mut wire_config = take supplied_config
+    wire_config.room_policy = operator.room_at_open(settings, wire_config.room_policy)?
+    wire_config
+        .socket
+        .assembly_ms = operator.ws_assembly_ms(settings, wire_config.socket.assembly_ms)
+    let idle = if fields.idle_ms == 0u64 {
+        configured_idle
+    } else {
+        Some(fields.idle_ms)
+    }
+    let credit_window = place_wire_window(
+        wire_config,
+        limit,
+        list.len(string.as_bytes(fields.target)),
+        settings,
+    )?
+    let watch = status_watch(take watching)?
+    let mut current = copy_status(latest.read(status))
+    let assets = arc.new(serving_assets(fields))
+    current.digest = serving_executable(fields)
+    current.target = string.from(fields.target)
+    current.n_place = n_place
+    publish_phase(status, watch, observer, mut current, Starting(Recovering))?
+    let (to, inbox): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
+    let (head_to, inbox_head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(65u64)
+    let (take stream, take lifecycle, take places, links) = match take startup {
+        InstalledStartup(
+            ServingStartup(
+                front: take front,
+                lifecycle: take control,
+                places: take supplied,
+                links,
+                ..,
+            ),
+        ) => (Some(take front), Some(take control), take supplied, links),
+        LocalStartup(take control) => (None, take control, None, None),
+    }
+    Ok(ServingStart(
+        wire_config: take wire_config,
+        idle,
+        credit_window,
+        watch: take watch,
+        current: take current,
+        assets: take assets,
+        to: take to,
+        inbox: take inbox,
+        head_to: take head_to,
+        inbox_head: take inbox_head,
+        stream: take stream,
+        lifecycle: take lifecycle,
+        places: take places,
+        links,
+    ))
+}
+
+fn start_serving_host(
+    fields: ServingFields,
+    n_place: u64,
+    backing: Backing,
+    store_sizes: store.Settings,
+    take lifecycle: Option[LifecycleStartup],
+    tasks: Tasks,
+    clock: Clock,
+    head_to: Sender[HeadInput],
+    to: Sender[LifeEvent],
+    lifecycle_stop: bool,
+    rooms: RoomPlan,
+    wire_config: WireConfig,
+    limit: u64,
+) -> Result[
+    (
+        u64,
+        Option[HostControl],
+        Option[Sender[u64]],
+        Latest[PlaceOrder],
+        Sender[(Sender[Bytes], u64, bool)],
+        Receiver[(Sender[Bytes], u64, bool)],
+    ),
+    StartError,
+] {
+    let hub_funds = hub_task_funding(fields) ?=> hosting_shortage
+    let reader_bytes = add_place_bytes(
+        add_place_bytes(n_place, hub_funds.reader) ?=> hosting_shortage,
+        host_transfer_bytes(backing, store_sizes) ?=> hosting_shortage,
+    )
+        ?=> hosting_shortage
+    let hosting = start_host_control(
+        take lifecycle,
+        tasks,
+        clock,
+        n_place,
+        reader_bytes,
+        head_to,
+        to,
+        fields.hub_bindings,
+        fields.child_in,
+        lifecycle_stop,
+    )?
+    let first_write = match hosting {
+        Some(host) => Some(channel.sender(host.ack)),
+        None => None
+    }
+    let orders = place_order()
+    let (
+        _hint_to,
+        hint_from,
+    ): (
+        Sender[(Sender[Bytes], u64, bool)],
+        Receiver[(Sender[Bytes], u64, bool)],
+    ) = channel.new(1u64)
+    check_room_shortage(rooms, wire_config, limit)?
+    Ok((hub_funds.head, take hosting, take first_write, take orders, take _hint_to, take hint_from))
+}
+
+type ServingRegisters {
+    drain: Latest[Option[DrainWindow]],
+    released: Latest[u64],
+    watermark: WatermarkPublisher,
+    watermark_reader: core.Reader[ReleaseWatermark],
+    lifecycle: core.Publisher[ServeLifecycle],
+    lifecycle_reader: core.Reader[ServeLifecycle],
+    rounds: core.Publisher[PubRoundState],
+    round_reader: core.Reader[PubRoundState],
+    stopping: Option[Task[()]],
+}
+
+fn start_serving_registers(
+    front_generation: u64,
+    take stop: Option[StopInput],
+    to: Sender[LifeEvent],
+    tasks: Tasks,
+) -> Result[ServingRegisters, StartError] {
+    let initial: Option[DrainWindow] = None
+    let root = arc.new(initial)
+    let drain = latest.new(take root)
+    let released = release_watermark()
+    let (
+        take wm_pub,
+        take wm_reader,
+    ) = new_watermark_register(front_generation) ?=> hosting_shortage
+    let (take life_pub, take life_reader) = new_lifecycle_register()
+    let (take pub_round_pub, take pub_round_reader) = new_pub_round_register()
+    let stopping: Option[Task[()]] = match take stop {
+        Some(take input) => if let Some(take pending) = pending_stop(input) {
+            // try_send-drop-ok: fresh channel with room for every pending entry
+            let _ = channel.try_send(to, take pending)
+            None
+        } else {
+            let incoming = IncomingStop(from: take input, to: channel.sender(to))
+            Some(task.spawn(tasks, bytes 4096u64, take incoming, watch_stop))
+        },
+        None => None,
+    }
+    Ok(ServingRegisters(
+        drain: take drain,
+        released: take released,
+        watermark: take wm_pub,
+        watermark_reader: take wm_reader,
+        lifecycle: take life_pub,
+        lifecycle_reader: take life_reader,
+        rounds: take pub_round_pub,
+        round_reader: take pub_round_reader,
+        stopping: take stopping,
+    ))
+}
+
+fn fund_serving_head(
+    head: u64,
+    broker_bytes: u64,
+    claims: u64,
+    store_bytes: u64,
+    options: store.Opening,
+    flight: Option[FlightConfig],
+    hosting: Option[HostControl],
+    clock: Clock,
+) -> Result[(u64, u64, bool, CutActivity, Latest[CutStatus], Option[FlightRecorder]), StartError] {
+    let with_broker = add_place_bytes(head, broker_bytes) ?=> hosting_shortage
+    let funded_head = add_place_bytes(with_broker, claims - recovery_inbox_slot())
+        ?=> hosting_shortage
+    let allowance = add_place_bytes(funded_head, store_bytes) ?=> hosting_shortage
+    let phase = store.opening_phase_bytes(options)
+    let (opening, lent) = fund_open(allowance, phase, widen_unit_workspace)?
+    let activity = cut_activity()?
+    let cut = latest.handle(activity.root)
+    let recorder = flight_recorder(flight, hosting, clock)
+    Ok((opening, phase, lent, take activity, take cut, take recorder))
+}
+
+type ServePorts {
+    head: core.Client[ServeToHead],
+    head_inbox: Inbox[ServeToHead],
+    publisher: core.Client[CrossPubIn],
+    publisher_inbox: Inbox[CrossPubIn],
+    life: core.Client[ServeLifeEvent],
+    life_inbox: Inbox[ServeLifeEvent],
+    ready: core.Client[ServeReady],
+    ready_inbox: Inbox[ServeReady],
+}
+
+fn open_serve_ports(wire_config: WireConfig) -> Result[ServePorts, StartError] {
+    let s2h_bytes = serve_to_head_bytes(wire_config.socket.max_frame, wire_config.n_pool)
+    let s2h_made: Result[
+        (core.Client[ServeToHead], Inbox[ServeToHead]),
+        Capacity,
+    ] = conn.new(SERVE_TO_HEAD_CAP, bytes s2h_bytes)
+    let (take s2h_client, take s2h_inbox) = (take s2h_made) ?=> hosting_shortage
+    let s2p_bytes = serve_to_pub_bytes(wire_config.socket.max_frame)
+    let s2p_made: Result[
+        (core.Client[CrossPubIn], Inbox[CrossPubIn]),
+        Capacity,
+    ] = conn.new(SERVE_TO_PUB_CAP, bytes s2p_bytes)
+    let (take s2p_client, take s2p_inbox) = (take s2p_made) ?=> hosting_shortage
+    let life_made: Result[
+        (core.Client[ServeLifeEvent], Inbox[ServeLifeEvent]),
+        Capacity,
+    ] = conn.new(32u64, bytes 4096u64)
+    let (take life_client, take life_inbox) = (take life_made) ?=> hosting_shortage
+    let (
+        take ready_client,
+        take ready_inbox,
+    ): (
+        core.Client[ServeReady],
+        Inbox[ServeReady],
+    ) = conn.new(1u64, bytes 0u64) ?=> hosting_shortage
+    Ok(ServePorts(
+        head: take s2h_client,
+        head_inbox: take s2h_inbox,
+        publisher: take s2p_client,
+        publisher_inbox: take s2p_inbox,
+        life: take life_client,
+        life_inbox: take life_inbox,
+        ready: take ready_client,
+        ready_inbox: take ready_inbox,
+    ))
+}
+
+fn serve_task_grant(total: u64, calls: u64, front: u64, extra: u64) -> Result[u64, StartError] {
+    let share = int.saturating_sub(total, calls)
+    Ok(
+        add_place_bytes(add_place_bytes(share, front) ?=> hosting_shortage, extra)
+            ?=> hosting_shortage,
+    )
+}
+
+fn await_serve_ready(
+    take handle: ServeHandle,
+    ready: Inbox[ServeReady],
+) -> Result[
+    (ServeHandle, core.Client[HeadToServe], core.Client[ServeControl], Option[Addr]),
+    StartError,
+] waits {
+    match conn.receive(ready) {
+        Ok(
+            ServeStarted(take h2s, take ctrl, _, addr),
+        ) => Ok((take handle, take h2s, take ctrl, addr)),
+        take failed => {
+            let unit = if let UnitServe(_) = handle {
+                true
+            } else {
+                false
+            }
+            join_serve_handle(take handle)
+            match take failed {
+                Ok(ServeStartListenError(err)) => Error(Listen(err)),
+                Ok(
+                    ServeStartCapacity(req, avail),
+                ) => Error(hosting_shortage(Capacity(requested: req, available: avail))),
+                Ok(ServeStartMissing(take label)) => Error(Missing(take label)),
+                _ => if unit {
+                    Error(Missing("Serve Unit"))
+                } else {
+                    Error(Missing("Serve"))
+                },
+            }
+        },
+    }
+}
+
+fn start_root_relays(
+    tasks: Tasks,
+    pub_to: PublisherPost,
+    take to_serve: core.Client[HeadToServe],
+    take serve_ctrl: core.Client[ServeControl],
+    take s2p_inbox: Inbox[CrossPubIn],
+    take life_inbox: Inbox[ServeLifeEvent],
+    to: Sender[LifeEvent],
+    first_write: Option[Sender[u64]],
+    root_call_grant: u64,
+    ingress: scoped fn(u64, core.Client[HeadToServe]) -> Task[()],
+) -> Result[RootServeRelays, StartError] waits {
+    let _ = send_input(pub_to, SetCrossServe(conn.client(to_serve)))
+    let (
+        measure_ask,
+        measure_rx,
+    ): (Sender[Sender[ServeChargeSample]], Receiver[Sender[ServeChargeSample]]) = channel.new(1u64)
+    let (workers_ask, workers_rx): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1u64)
+    let ingress_budget = add_place_bytes(SERVE_HEAD_INGRESS_BYTES, root_call_grant)
+        ?=> hosting_shortage
+    let head_ingress = ingress(ingress_budget, to_serve)
+    let pub_relay = task.spawn(
+        tasks,
+        bytes SERVE_PUB_RELAY_BYTES,
+        RootPubRelayJob(
+            from_serve: take s2p_inbox,
+            pub_to: share_post(pub_to),
+            to_serve: conn.client(to_serve),
+        ),
+        run_root_pub_relay,
+    )
+    let life_relay = task.spawn(
+        tasks,
+        bytes SERVE_LIFE_RELAY_BYTES,
+        RootLifeRelayJob(
+            from_serve: take life_inbox,
+            events: channel.sender(to),
+            first_write: copy_write_notice(first_write),
+            measure_reply: take measure_rx,
+            workers_reply: take workers_rx,
+        ),
+        run_root_life_relay,
+    )
+    let relays = RootServeRelays(
+        head_ingress: take head_ingress,
+        pub_relay: take pub_relay,
+        life_relay: take life_relay,
+        to_serve: take to_serve,
+        serve_ctrl: take serve_ctrl,
+        measure_ask: take measure_ask,
+        workers_ask: take workers_ask,
+    )
+    Ok(take relays)
+}
+
 fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send](
     take registries: ServingRegistries[G, H],
     settings: operator.BoundPlace,
@@ -223,43 +585,33 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     }
     let mut local_handles = take granted_members
     let mut charge_probe = take probe
-    let mut wire_config = take supplied_config
-    wire_config.room_policy = operator.room_at_open(settings, wire_config.room_policy)?
-    wire_config
-        .socket
-        .assembly_ms = operator.ws_assembly_ms(settings, wire_config.socket.assembly_ms)
-    let idle = if fields.idle_ms == 0u64 {
-        configured_idle
-    } else {
-        Some(fields.idle_ms)
-    }
-    let credit_window = place_wire_window(
-        wire_config,
-        limit,
-        list.len(string.as_bytes(fields.target)),
+    let ServingStart(
+        wire_config: take wire_config,
+        idle,
+        credit_window,
+        watch: take watch,
+        current: take current,
+        assets: take assets,
+        to: take to,
+        inbox: take inbox,
+        head_to: take head_to,
+        inbox_head: take inbox_head,
+        stream: take stream,
+        lifecycle: take lifecycle,
+        places: take places,
+        links,
+    ) = begin_serving(
+        take supplied_config,
         settings,
+        configured_idle,
+        limit,
+        fields,
+        take watching,
+        status,
+        n_place,
+        observer,
+        take startup,
     )?
-    let watch = status_watch(take watching)?
-    let mut current = copy_status(latest.read(status))
-    let assets = arc.new(serving_assets(fields))
-    current.digest = serving_executable(fields)
-    current.target = string.from(fields.target)
-    current.n_place = n_place
-    publish_phase(status, watch, observer, mut current, Starting(Recovering))?
-    let (to, inbox): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
-    let (head_to, inbox_head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(65u64)
-    let (take stream, take lifecycle, take places, links) = match take startup {
-        InstalledStartup(
-            ServingStartup(
-                front: take front,
-                lifecycle: take control,
-                places: take supplied,
-                links,
-                ..,
-            ),
-        ) => (Some(take front), Some(take control), take supplied, links),
-        LocalStartup(take control) => (None, take control, None, None),
-    }
     let routes_to_readers = option.is_some(stream)
     let (
         stage_to,
@@ -280,38 +632,29 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         Receiver[SessionPool[WireSession[G]]],
     ) = channel.new(1u64)
     let (unit_to, unit_from): (Sender[UnitPool[G, H]], Receiver[UnitPool[G, H]]) = channel.new(1u64)
-    let hub_funds = hub_task_funding(fields) ?=> hosting_shortage
-    let reader_bytes = add_place_bytes(
-        add_place_bytes(n_place, hub_funds.reader) ?=> hosting_shortage,
-        host_transfer_bytes(backing, store_sizes) ?=> hosting_shortage,
-    )
-        ?=> hosting_shortage
-    let hosting = start_host_control(
+    let (
+        broker_bytes,
+        take hosting,
+        take first_write,
+        take orders,
+        take _hint_to,
+        take hint_from,
+    ) = start_serving_host(
+        fields,
+        n_place,
+        backing,
+        store_sizes,
         take lifecycle,
         tasks,
         clock,
-        n_place,
-        reader_bytes,
         head_to,
         to,
-        fields.hub_bindings,
-        fields.child_in,
         option.is_none(stop),
+        rooms,
+        wire_config,
+        limit,
     )?
     let hosted = option.is_some(hosting)
-    let first_write = match hosting {
-        Some(host) => Some(channel.sender(host.ack)),
-        None => None
-    }
-    let orders = place_order()
-    let (
-        _hint_to,
-        hint_from,
-    ): (
-        Sender[(Sender[Bytes], u64, bool)],
-        Receiver[(Sender[Bytes], u64, bool)],
-    ) = channel.new(1u64)
-    check_room_shortage(rooms, wire_config, limit)?
     let wire_total = place_wire_serving_bytes(
         wire_config,
         limit,
@@ -323,27 +666,17 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     )
         ?=> hosting_shortage
     let serving_total = add_place_bytes(wire_total, app_bytes) ?=> hosting_shortage
-    let initial: Option[DrainWindow] = None
-    let root = arc.new(initial)
-    let drain = latest.new(take root)
-    let released = release_watermark()
-    let (
-        take wm_pub,
-        take wm_reader,
-    ) = new_watermark_register(front_generation) ?=> hosting_shortage
-    let (take life_pub, take life_reader) = new_lifecycle_register()
-    let (take pub_round_pub, take pub_round_reader) = new_pub_round_register()
-    let _stopping: Option[Task[()]] = match take stop {
-        Some(take input) => if let Some(take pending) = pending_stop(input) {
-            // try_send-drop-ok: fresh channel with room for every pending entry
-            let _ = channel.try_send(to, take pending)
-            None
-        } else {
-            let incoming = IncomingStop(from: take input, to: channel.sender(to))
-            Some(task.spawn(tasks, bytes 4096u64, take incoming, watch_stop))
-        },
-        None => None,
-    }
+    let ServingRegisters(
+        drain: take drain,
+        released: take released,
+        watermark: take wm_pub,
+        watermark_reader: take wm_reader,
+        lifecycle: take life_pub,
+        lifecycle_reader: take life_reader,
+        rounds: take pub_round_pub,
+        round_reader: take pub_round_reader,
+        stopping: take _stopping,
+    ) = start_serving_registers(front_generation, take stop, to, tasks)?
     let head = hosted_head_bytes(n_publisher, place_grants, rooms, supplied_wire, park)?
     let granting = place_grant_start(take place_grants, supplied_wire)
     let session_grants = match granting {
@@ -403,15 +736,14 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         None => None,
     }
     let mut serve_http = take split_http
-    let with_broker = add_place_bytes(head, hub_funds.head) ?=> hosting_shortage
-    let funded_head = add_place_bytes(with_broker, claims - recovery_inbox_slot())
-        ?=> hosting_shortage
-    let allowance = add_place_bytes(funded_head, store_bytes) ?=> hosting_shortage
-    let phase = store.opening_phase_bytes(options)
-    let (opening, lent) = fund_open(allowance, phase, widen_unit_workspace)?
-    let activity = cut_activity()?
-    let cut = latest.handle(activity.root)
-    let recorder = flight_recorder(flight, hosting, clock)
+    let (
+        opening,
+        phase,
+        lent,
+        take activity,
+        take cut,
+        take recorder,
+    ) = fund_serving_head(head, broker_bytes, claims, store_bytes, options, flight, hosting, clock)?
     let rebind: Option[HttpRebind[A]] = None
     let head_job = ManagedHead(
         places: take places,
@@ -536,30 +868,16 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             take lc_reader,
             take pr_reader,
         ) = option.unwrap(replace(mut unused_serve_inputs, None))
-        let s2h_bytes = serve_to_head_bytes(wire_config.socket.max_frame, wire_config.n_pool)
-        let s2h_made: Result[
-            (core.Client[ServeToHead], Inbox[ServeToHead]),
-            Capacity,
-        ] = conn.new(SERVE_TO_HEAD_CAP, bytes s2h_bytes)
-        let (take s2h_client, take s2h_inbox) = (take s2h_made) ?=> hosting_shortage
-        let s2p_bytes = serve_to_pub_bytes(wire_config.socket.max_frame)
-        let s2p_made: Result[
-            (core.Client[CrossPubIn], Inbox[CrossPubIn]),
-            Capacity,
-        ] = conn.new(SERVE_TO_PUB_CAP, bytes s2p_bytes)
-        let (take s2p_client, take s2p_inbox) = (take s2p_made) ?=> hosting_shortage
-        let life_made: Result[
-            (core.Client[ServeLifeEvent], Inbox[ServeLifeEvent]),
-            Capacity,
-        ] = conn.new(32u64, bytes 4096u64)
-        let (take life_client, take life_inbox) = (take life_made) ?=> hosting_shortage
-        let (
-            take ready_client,
-            take ready_inbox,
-        ): (
-            core.Client[ServeReady],
-            Inbox[ServeReady],
-        ) = conn.new(1u64, bytes 0u64) ?=> hosting_shortage
+        let ServePorts(
+            head: take s2h_client,
+            head_inbox: take s2h_inbox,
+            publisher: take s2p_client,
+            publisher_inbox: take s2p_inbox,
+            life: take life_client,
+            life_inbox: take life_inbox,
+            ready: take ready_client,
+            ready_inbox: take ready_inbox,
+        ) = open_serve_ports(wire_config)?
         let has_watch_probes = match view session_wire {
             Some(b) => option.is_some(b.probes),
             None => false,
@@ -635,12 +953,12 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             Option[Addr],
             Registry[G, H],
         ) = if !needs_in_root {
-            let serve_wire_share = int.saturating_sub(wire_total, root_call_grant)
-            let unit_grant = add_place_bytes(
-                add_place_bytes(serve_wire_share, front_reserve) ?=> hosting_shortage,
+            let unit_grant = serve_task_grant(
+                wire_total,
+                root_call_grant,
+                front_reserve,
                 unit_extra,
-            )
-                ?=> hosting_shortage
+            )?
             let (
                 announce,
                 announced,
@@ -672,40 +990,31 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 Ok(take h) => take h,
                 Error((cap, _)) => return Error(hosting_shortage(cap)),
             }
-            match conn.receive(ready_inbox) {
-                Ok(ServeStarted(take h2s, take ctrl, _, addr)) => {
-                    if hosted {
-                        let Ok(take prepare) = conn.receive(announced) else {
-                            let _ = task.cancel_join(take unit_task)
-                            return Error(Missing("Serve generations"))
-                        }
-                        let _ = channel.send(
-                            unit_to,
-                            UnitPool(prepare: take prepare, grants: take grants_to),
-                        )
-                    }
-                    (UnitServe(take unit_task), take h2s, take ctrl, addr, take for_sessions)
-                },
-                take failed => {
-                    let _ = task.join(take unit_task)
-                    return match take failed {
-                        Ok(ServeStartListenError(err)) => Error(Listen(err)),
-                        Ok(
-                            ServeStartCapacity(req, avail),
-                        ) => Error(hosting_shortage(Capacity(requested: req, available: avail))),
-                        Ok(ServeStartMissing(take label)) => Error(Missing(take label)),
-                        _ => Error(Missing("Serve Unit")),
-                    }
-                },
+            let (
+                take handle,
+                take h2s,
+                take ctrl,
+                addr,
+            ) = await_serve_ready(UnitServe(take unit_task), ready_inbox)?
+            if hosted {
+                let Ok(take prepare) = conn.receive(announced) else {
+                    cancel_join_serve_handle(take handle)
+                    return Error(Missing("Serve generations"))
+                }
+                let _ = channel.send(
+                    unit_to,
+                    UnitPool(prepare: take prepare, grants: take grants_to),
+                )
             }
+            (take handle, take h2s, take ctrl, addr, take for_sessions)
         } else {
             let root_reg = placed(place_fn, n_place) ?=> |_| Missing("Serve registration")
-            let local_wire_share = int.saturating_sub(serving_total, root_call_grant)
-            let local_grant = add_place_bytes(
-                add_place_bytes(local_wire_share, front_reserve) ?=> hosting_shortage,
+            let local_grant = serve_task_grant(
+                serving_total,
+                root_call_grant,
+                front_reserve,
                 unit_extra,
-            )
-                ?=> hosting_shortage
+            )?
             let job = ServeInRootJob(
                 start: take unit_start,
                 registration: take for_sessions,
@@ -722,81 +1031,54 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 Ok(take h) => take h,
                 Error((cap, _)) => return Error(hosting_shortage(cap)),
             }
-            match conn.receive(ready_inbox) {
-                Ok(
-                    ServeStarted(take h2s, take ctrl, _, addr),
-                ) => (LocalServe(take local_task), take h2s, take ctrl, addr, take root_reg),
-                take failed => {
-                    let _ = task.join(take local_task)
-                    return match take failed {
-                        Ok(ServeStartListenError(err)) => Error(Listen(err)),
-                        Ok(
-                            ServeStartCapacity(req, avail),
-                        ) => Error(hosting_shortage(Capacity(requested: req, available: avail))),
-                        Ok(ServeStartMissing(take label)) => Error(Missing(take label)),
-                        _ => Error(Missing("Serve")),
-                    }
-                },
-            }
+            let (
+                take handle,
+                take h2s,
+                take ctrl,
+                addr,
+            ) = await_serve_ready(LocalServe(take local_task), ready_inbox)?
+            (take handle, take h2s, take ctrl, addr, take root_reg)
         }
-        let _ = send_input(pub_to, SetCrossServe(conn.client(to_serve)))
-        let (
-            measure_ask,
-            measure_rx,
-        ): (
-            Sender[Sender[ServeChargeSample]],
-            Receiver[Sender[ServeChargeSample]],
-        ) = channel.new(1u64)
-        let (
-            workers_ask,
-            workers_rx,
-        ): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1u64)
-        let ingress_job = RootHeadIngressJob(
-            from_serve: take s2h_inbox,
-            head_to: channel.sender(head_to),
-            to_serve: conn.client(to_serve),
-            bind_grant: take session_wire,
-            call_grant: take serve_grants,
-            registration: take ingress_reg,
-            generations: take grants_from,
+        let mut pending = Some((
+            take s2h_inbox,
+            take session_wire,
+            take serve_grants,
+            take ingress_reg,
+            take grants_from,
+        ))
+        let relays = start_root_relays(
             tasks,
-            clock,
-        )
-        let ingress_run: fn(take RootHeadIngressJob[G, H]) -> () waits = root_head_ingress
-        let ingress_budget = add_place_bytes(SERVE_HEAD_INGRESS_BYTES, root_call_grant)
-            ?=> hosting_shortage
-        let head_ingress = task.spawn(tasks, bytes ingress_budget, take ingress_job, ingress_run)
-        let pub_relay = task.spawn(
-            tasks,
-            bytes SERVE_PUB_RELAY_BYTES,
-            RootPubRelayJob(
-                from_serve: take s2p_inbox,
-                pub_to: share_post(pub_to),
-                to_serve: conn.client(to_serve),
-            ),
-            run_root_pub_relay,
-        )
-        let life_relay = task.spawn(
-            tasks,
-            bytes SERVE_LIFE_RELAY_BYTES,
-            RootLifeRelayJob(
-                from_serve: take life_inbox,
-                events: channel.sender(to),
-                first_write: copy_write_notice(first_write),
-                measure_reply: take measure_rx,
-                workers_reply: take workers_rx,
-            ),
-            run_root_life_relay,
-        )
-        let relays = RootServeRelays(
-            head_ingress: take head_ingress,
-            pub_relay: take pub_relay,
-            life_relay: take life_relay,
-            to_serve: take to_serve,
-            serve_ctrl: take serve_ctrl,
-            measure_ask: take measure_ask,
-            workers_ask: take workers_ask,
-        )
+            pub_to,
+            take to_serve,
+            take serve_ctrl,
+            take s2p_inbox,
+            take life_inbox,
+            to,
+            first_write,
+            root_call_grant,
+            scoped fn(ingress_budget: u64, to_serve: core.Client[HeadToServe]) -> Task[()] {
+                let (
+                    take s2h_inbox,
+                    take session_wire,
+                    take serve_grants,
+                    take ingress_reg,
+                    take grants_from,
+                ) = option.unwrap(replace(mut pending, None))
+                let ingress_job = RootHeadIngressJob(
+                    from_serve: take s2h_inbox,
+                    head_to: channel.sender(head_to),
+                    to_serve: conn.client(to_serve),
+                    bind_grant: take session_wire,
+                    call_grant: take serve_grants,
+                    registration: take ingress_reg,
+                    generations: take grants_from,
+                    tasks,
+                    clock,
+                )
+                let ingress_run: fn(take RootHeadIngressJob[G, H]) -> () waits = root_head_ingress
+                task.spawn(tasks, bytes ingress_budget, take ingress_job, ingress_run)
+            },
+        )?
         Ok((take serve_handle, take relays, bound_addr))
     }
     let start_staging = scoped fn(take asked: Box[StageRequest]) -> Option[Task[()]] {
