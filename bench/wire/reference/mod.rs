@@ -750,7 +750,7 @@ async fn session(
         }
     })
     .await??;
-    let Frame::Hello(requested, demand, bookmark) = first else {
+    let Frame::Hello(requested, demand, bookmark, _) = first else {
         return Err("expected Hello first".into());
     };
     let principal: Principal = match credential {

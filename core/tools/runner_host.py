@@ -717,14 +717,14 @@ def welcome_n_place(address):
         with peer.makefile('rb') as stream:
             peer.sendall((f'GET /hirsel HTTP/1.1\r\nHost: {address}\r\n'
                           'Upgrade: websocket\r\nConnection: Upgrade\r\n'
-                          'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: hirsel.16\r\n'
+                          'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: hirsel.17\r\n'
                           f'Authorization: Bearer {os.urandom(16).hex()}\r\n'
                           'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n').encode())
             assert stream.readline().startswith(b'HTTP/1.1 101 '), 'place refused the test session'
             for line in stream:
                 if line == b'\r\n':
                     break
-            hello = b'\0' * 4 + b'\0' * 4 + b'\0' * 16 + b'\0' * 4
+            hello = b'\0' * 4 + b'\0' * 4 + b'\0' * 16 + b'\0' * 4 + b'\xff' * 4
             mask = os.urandom(4)
             masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(hello))
             peer.sendall(bytes([0x82, 0x80 | len(hello)]) + mask + masked)

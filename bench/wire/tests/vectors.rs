@@ -110,12 +110,13 @@ fn cursor() -> codec::SettledCursor {
 }
 fn frame(name: &str) -> Frame {
     match name {
-        "want" => Frame::Hello(vec![want()], WindowWant::default(), None),
+        "want" => Frame::Hello(vec![want()], WindowWant::default(), None, 0),
         "entry_ready" | "placed_ready" => Frame::Placed(Entry::Ready(N)),
         "entry_resolve" | "placed_resolve" => Frame::Placed(Entry::Resolve(7, bytes("cafe"))),
         "entry_gone" | "placed_gone" => Frame::Placed(Entry::Gone),
-        "hello_empty" => Frame::Hello(vec![], WindowWant::default(), None),
-        "hello_entry" => Frame::Hello(vec![want()], DEMAND, Some(APPLIED)),
+        "hello_empty" => Frame::Hello(vec![], WindowWant::default(), None, 0),
+        "hello_record_max" => Frame::Hello(vec![], WindowWant::default(), None, u32::MAX),
+        "hello_entry" => Frame::Hello(vec![want()], DEMAND, Some(APPLIED), 262_144),
         "call_streamid" => Frame::call(STREAM, P, 0x11121314, 0x21222324, bytes("aabb")),
         "call_trace" => {
             let trace = Some(
@@ -643,7 +644,7 @@ fn frame_vectors_match_w3a_and_decode_strictly() -> Result<()> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../core/programs/runner/frame-vectors.json");
     let fixtures: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    assert_eq!(codec::SUBPROTOCOL, "hirsel.16");
+    assert_eq!(codec::SUBPROTOCOL, "hirsel.17");
     assert!(
         fixtures["contract"]
             .as_str()

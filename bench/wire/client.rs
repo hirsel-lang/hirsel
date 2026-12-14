@@ -111,6 +111,7 @@ impl Client {
                         head_bytes: 0,
                     },
                     bookmark,
+                    u32::MAX,
                 ))
                 .into(),
             ))

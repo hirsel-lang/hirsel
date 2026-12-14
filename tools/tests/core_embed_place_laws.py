@@ -59,7 +59,7 @@ def ws_connect(port: int, timeout: float = 10.0) -> socket.socket:
         f"Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
         f"Sec-WebSocket-Version: 13\r\n"
-        f"Sec-WebSocket-Protocol: hirsel.16\r\n"
+        f"Sec-WebSocket-Protocol: hirsel.17\r\n"
         f"Authorization: Bearer {bytes(range(1, 17)).hex()}\r\n\r\n"
     )
     sock.sendall(req.encode("ascii"))
@@ -129,7 +129,7 @@ def enc_hello(manifest: dict, item_sizes: list[int]) -> bytes:
         recovery = e["recovery"]
         out.extend(struct.pack("<I", 0) if recovery is None else
                    struct.pack("<II", 1, {"recovered": 0, "unrecovered": 1}[recovery]))
-    out.extend(struct.pack("<IQII", len(item_sizes), sum(item_sizes), item_sizes[0], 0))
+    out.extend(struct.pack("<IQIII", len(item_sizes), sum(item_sizes), item_sizes[0], 0, 0xFFFFFFFF))
     return bytes(out)
 
 

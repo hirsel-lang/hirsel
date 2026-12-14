@@ -74,7 +74,7 @@ pub struct LocalDone {
 pub const CALLS_MAX: u32 = 256;
 pub const CALL_FRAME_HEADER_BYTES: u64 = 12;
 pub const BATCH_BYTES: usize = 48;
-pub const SUBPROTOCOL: &str = "hirsel.16";
+pub const SUBPROTOCOL: &str = "hirsel.17";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -345,7 +345,7 @@ pub enum QueuePlacementStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
-    Hello(Vec<Want>, WindowWant, Option<Position>),
+    Hello(Vec<Want>, WindowWant, Option<Position>, u32),
     Call(Vec<CallStart>, Vec<SettledCursor>),
     Subscribe(
         u32,
@@ -678,7 +678,7 @@ record!(QueuePendingSize {
 });
 sum!(QueuePlacementStatus { 0 => Owned(f0, f1, f2), 1 => OwnershipLost, 2 => HistoryMissing, 3 => InvalidCursor, 4 => QueueFull, 5 => TooEarly(f0), 6 => QueueCapacity(f0, f1, f2), });
 sum!(Frame {
-    0 => Hello(wants, demand, bookmark), 1 => Call(starts, cursors),
+    0 => Hello(wants, demand, bookmark, max_record_bytes), 1 => Call(starts, cursors),
     2 => Subscribe(sub, slot, arg, resume, freshness, trace), 3 => Unsubscribe(sub),
     4 => Welcome(caller, epoch, credit, frame_max, budget, executable, target, n_place, keyed_at, retention, store, branch, limits),
     5 => Placed(entry),
@@ -735,7 +735,7 @@ pub fn bearer_credential(authorization: &str) -> Option<Vec<u8>> {
 /// A Hello file lets W4/W6 supply the real generated identities and fingerprints.
 pub fn wants_file(path: &std::path::Path) -> Result<Vec<Want>> {
     match decode(&std::fs::read(path)?)? {
-        Frame::Hello(wants, _, None) if wants.len() == 2 => Ok(wants),
+        Frame::Hello(wants, _, None, _) if wants.len() == 2 => Ok(wants),
         _ => Err("wants file must be Hello with no bookmark and [toggle, board]".into()),
     }
 }
