@@ -875,7 +875,7 @@ export class RealInstallation implements LimitedInstallation {
     if (what.ended !== undefined) served.ended = what.ended;
     served.pieces += what.pieces ?? 0;
   }
-  closed() { this.closes++; }
+  closed() { if (this.online) this.closes++; }
   reset() { this.resets++; }
 
   offer(bytes: number) { this.durable.offer = bytes; }

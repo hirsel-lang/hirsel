@@ -166,7 +166,7 @@ async function step(pager: Pager, i: Installation) {
 }
 
 export function coverWindowLaws(open: Open) {
-  test('[hirsel.16] board page: forward and reverse, exact k, k + 1, empty, a deleted anchor and the product maximum',
+  test('[hirsel.17] board page: forward and reverse, exact k, k + 1, empty, a deleted anchor and the product maximum',
     async () => {
       const net = open(SEED);
       const a = await net.install('A', 'A');
@@ -204,7 +204,7 @@ export function coverWindowLaws(open: Open) {
       assert.deepEqual(await held(a), {views: 0, rows: 0, bytes: 0, staged: 0, subscriptions: 0, interests: 0});
     });
 
-  test('[hirsel.16] live page: insertion in a gap, deletion and refill, a change beyond the probe, a change only to has_more',
+  test('[hirsel.17] live page: insertion in a gap, deletion and refill, a change beyond the probe, a change only to has_more',
     async () => {
       const net = open(SEED);
       const [a, b] = [await net.install('A', 'A'), await net.install('B', 'B')];
@@ -226,7 +226,7 @@ export function coverWindowLaws(open: Open) {
       pager.close();
     });
 
-  test('[hirsel.16] navigation: only the latest validated Complete shows, a cancelled attempt drops, refusal and revocation',
+  test('[hirsel.17] navigation: only the latest validated Complete shows, a cancelled attempt drops, refusal and revocation',
     async t => {
       const facts = await lifecycle(open);
       t.diagnostic(`peaks ${JSON.stringify(facts.peaks)}`);
@@ -234,7 +234,7 @@ export function coverWindowLaws(open: Open) {
       assert.deepEqual(facts.ends, LIFECYCLE_ENDS);
     });
 
-  test('[hirsel.16] release-first holds one page; funded overlap peaks at both pages and drops back', async t => {
+  test('[hirsel.17] release-first holds one page; funded overlap peaks at both pages and drops back', async t => {
     const facts = await memory(open);
     t.diagnostic(`release-first ${JSON.stringify(facts.release)} overlap ${JSON.stringify(facts.overlap)}`);
     assert.deepEqual(facts.release.peak, {views: 1, rows: 2, bytes: facts.pageBytes.max, staged: facts.release.peak.staged,
@@ -246,7 +246,7 @@ export function coverWindowLaws(open: Open) {
     assert.ok(facts.release.peak.staged > 0 && facts.overlap.peak.staged > 0);
   });
 
-  test('[hirsel.16] mutant pagers: a retired attempt that keeps showing, a page left subscribed on release-first', async () => {
+  test('[hirsel.17] mutant pagers: a retired attempt that keeps showing, a page left subscribed on release-first', async () => {
     const stale = await lifecycle(open, 'stale');
     assert.notDeepEqual(stale.shown, LIFECYCLE);
     assert.deepEqual(stale.shown[4], page([30n, 35n], 35n, true));
@@ -255,14 +255,14 @@ export function coverWindowLaws(open: Open) {
     assert.equal(leak.release.after.views, 3);
   });
 
-  test('[hirsel.16] revisit after revocation: a saved page never shows while the denial is held, under either funding',
+  test('[hirsel.17] revisit after revocation: a saved page never shows while the denial is held, under either funding',
     async () => {
       for (const overlap of [false, true]) assert.deepEqual(await revisit(open, overlap), REVISIT, `overlap ${overlap}`);
       const saved = await revisit(open, false, 'saved');
       assert.deepEqual(saved.held, page([40n, 50n, 60n], 60n, true));
     });
 
-  test('[hirsel.16] cover bounds: a key followed by 0x00 admits what its successor admits, and nothing else passes', () => {
+  test('[hirsel.17] cover bounds: a key followed by 0x00 admits what its successor admits, and nothing else passes', () => {
     const key = (project: bigint, id: bigint, ...tail: number[]) => {
       const out = new Uint8Array(16 + tail.length);
       const view = new DataView(out.buffer);
@@ -282,7 +282,7 @@ export function coverWindowLaws(open: Open) {
       assert.throws(() => bound(at('Excluded', bad), true), /CardKey/);
   });
 
-  test('[hirsel.16] board accounting: closed pages stay counted as snapshots, an interrupted Piece transfer as assembly',
+  test('[hirsel.17] board accounting: closed pages stay counted as snapshots, an interrupted Piece transfer as assembly',
     async () => {
       const net = new Loopback(SEED);
       try {

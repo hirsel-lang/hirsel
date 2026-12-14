@@ -172,7 +172,6 @@ class Client implements LimitedInstallation {
   disconnect() {
     if (!this.online) return;
     this.online = false;
-    this.closes++;
     this.queue = [];
     this.transfers = [];
     for (const interest of this.interests.values()) {
@@ -282,7 +281,7 @@ class Client implements LimitedInstallation {
     }
     this.interests.delete(interest.key);
     for (const sub of this.subs) if (sub.interest === interest) { sub.ended = true; sub.reason = reason; }
-    if (this.net.closeOnRoom) this.disconnect();
+    if (this.net.closeOnRoom) { this.closes++; this.disconnect(); }
   }
 
   private changed() {

@@ -291,6 +291,7 @@ async function growth(limited: Open, mutants?: Mutants) {
   await settled(large);
   assert.deepEqual(grown.map(id => ready(again.read(cardAt, id))?.title.length), [150 * KiB, 150 * KiB]);
   assert.deepEqual([subscribes(small), subscribes(large), small.logs.connects.length, large.logs.connects.length], [1, 3, 0, 2]);
+  assert.equal(shrunk.counters(smaller).close_count, 0);
   record(net, 'RL-B4', mutants, {small_repair: [small, hs!], large_smaller_reconnect: [shrunk, smaller]});
   for (const view of [vs, vl, vsm, again]) view!.close();
   await settled(small, large);
