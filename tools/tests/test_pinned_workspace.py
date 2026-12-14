@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -95,6 +96,19 @@ class OfflineSources(unittest.TestCase):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.compiler = Path(os.environ['HIRSEL']).resolve()
 
+    def observe_offline_lock(self, after_lock=None):
+        run = subprocess.run
+
+        def observed(cmd, **kwargs):
+            if cmd[:2] != [self.compiler, 'lock'] or '--offline' not in cmd:
+                return run(cmd, **kwargs)
+            result = run(cmd, stderr=subprocess.PIPE, text=True, **kwargs)
+            if after_lock:
+                after_lock(cmd[2] / 'hirsel.lock')
+            return result
+
+        return patch.object(subprocess, 'run', observed)
+
     def test_stage_real_cohort_and_nightly_inputs(self):
         sources = pins.stage(pins.REALTIME, self.work, self.compiler, fetch=True)
         deps = pins.hcfg.package(pins.REALTIME, self.compiler)['dependencies']
@@ -125,17 +139,44 @@ class OfflineSources(unittest.TestCase):
         for member, path in located:
             self.assertTrue((path / 'hirsel.hcfg').is_file(), member.label)
 
+    def test_wrong_member_after_offline_lock_prevents_publication(self):
+        root = pins.hcfg.package(pins.REALTIME, self.compiler)['dependencies']['dtls']['root']
+        url, rev = pins.REALTIME_SOURCE
+        locks = []
+
+        def redirect_member(lock):
+            locks.append(lock)
+            if len(locks) > 1:
+                return
+            text = lock.read_text()
+            self.assertEqual(text.count('dir: "source/dtls"'), 1)
+            lock.write_text(text.replace('dir: "source/dtls"', 'dir: "source/rtp"'))
+
+        with self.observe_offline_lock(redirect_member), self.assertRaises(ValueError) as error:
+            pins.realtime(self.work, self.compiler)
+        self.assertEqual(len(locks), 1)
+        self.assertEqual(str(error.exception), f'git:{url}#{rev}/dtls did not reproduce hirsel.ai/dtls@1 at {root}')
+        self.assertFalse(list(self.work.iterdir()))
+
     def test_changed_source_fails_even_with_intact_vendor_and_manifest(self):
         checkout = pins.checkout_revision
+        root = pins.hcfg.package(pins.REALTIME, self.compiler)['dependencies']['dtls']['root']
 
         def changed(stage, *args, **kwargs):
             checkout(stage, *args, **kwargs)
             with (stage / 'dtls/wire.hirsel').open('a') as source:
                 source.write('\n// changed\n')
 
-        with patch.object(pins, 'checkout_revision', changed), self.assertRaises(subprocess.CalledProcessError) as error:
+        with patch.object(pins, 'checkout_revision', changed), self.observe_offline_lock(), \
+                self.assertRaises(subprocess.CalledProcessError) as error:
             pins.realtime(self.work, self.compiler)
         self.assertEqual(error.exception.cmd[1], 'lock')
+        message = error.exception.stderr.splitlines()[0]
+        mismatch = re.fullmatch(
+            r'hirsel: hirsel\.ai/dtls@1 is bound to (sha256:[0-9a-f]{64}) \(the member source/dtls\), '
+            rf'but hirsel\.ai/realtime_cohort@1 -> hirsel\.ai/dtls@1 pins {root} exactly', message)
+        self.assertIsNotNone(mismatch, message)
+        self.assertNotEqual(mismatch[1], root)
         self.assertFalse(list(self.work.iterdir()))
 
 
