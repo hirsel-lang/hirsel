@@ -949,5 +949,6 @@ mod c_v7_fixtures;
 mod check_library_reply;
 mod worker_result_tests;
 
+mod pinned_worker;
 mod pipe_lifecycle;
 mod staged_input;

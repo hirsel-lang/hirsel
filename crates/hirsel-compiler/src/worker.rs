@@ -101,7 +101,7 @@ fn run_with(
     };
 
     let spec = host::ConfinementSpec {
-        worker: executable,
+        worker: &executable,
         scratch: &job.0,
         images: staging
             .as_ref()
@@ -118,7 +118,7 @@ fn run_with(
     let mut command = if let Some(confinement) = &confinement {
         confinement.command(arg)
     } else {
-        let mut command = std::process::Command::new(executable);
+        let mut command = std::process::Command::new(&executable);
         command.arg(arg);
         let cpu = spec.cpu_seconds;
         let file = spec.file_bytes;

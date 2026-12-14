@@ -25,6 +25,8 @@ mod host;
 mod images;
 pub use images::ImageCache;
 mod module_settings;
+mod pinned;
+pub use pinned::{PinnedWorker, WORKER_DIGEST_DOMAIN, worker_digest};
 mod publication;
 pub use module_settings::{DEFAULT_RETIRED_BYTES, ModulePolicy};
 pub mod read_source;
@@ -168,6 +170,9 @@ pub struct Service {
     /// The installed worker that links no code-generation engine, for the
     /// workers that need none.
     engine_free: Option<PathBuf>,
+    /// The pinned executable bound to `__read-source`, which serves that argv
+    /// in place of the engine-free worker.
+    read_source: Option<pinned::Pinned>,
     pub(crate) scratch: PathBuf,
     caps: Caps,
     grant: Grant,
@@ -242,6 +247,7 @@ impl Service {
         Self {
             worker,
             engine_free: None,
+            read_source: None,
             scratch,
             caps,
             grant: Grant::new(workers, queue, input_allowance),
@@ -263,17 +269,30 @@ impl Service {
         self
     }
 
+    /// Serve `__read-source`, and only that argv, with the pinned `worker`.
+    /// Each read verifies the executable against its pin before it takes a
+    /// seat or sends a byte, and refuses a missing or substituted one.
+    pub fn with_read_source(mut self, worker: PinnedWorker) -> Self {
+        self.read_source = Some(pinned::Pinned::new(read_source::WORKER_ARG, worker));
+        self
+    }
+
     /// The executable that serves the worker `arg`.
-    pub(crate) fn executable(&self, arg: &str) -> Result<&Path, Refusal> {
+    pub(crate) fn executable(&self, arg: &str) -> Result<PathBuf, Refusal> {
+        if arg == read_source::WORKER_ARG
+            && let Some(pinned) = &self.read_source
+        {
+            return pinned.verify();
+        }
         match arg {
             read_source::WORKER_ARG
             | check_library::WORKER_ARG
-            | grant::module::EVALUATE_WORKER => self.engine_free.as_deref().ok_or_else(|| {
+            | grant::module::EVALUATE_WORKER => self.engine_free.clone().ok_or_else(|| {
                 unavailable(format!(
                     "{ENGINE_FREE_WORKER} is not installed beside hirsel"
                 ))
             }),
-            _ => Ok(&self.worker),
+            _ => Ok(self.worker.clone()),
         }
     }
 
