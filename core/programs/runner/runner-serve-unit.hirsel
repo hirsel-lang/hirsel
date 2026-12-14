@@ -25,7 +25,6 @@ type ServeCrossState {
     routes_to_readers: bool,
     store_id: store.StoreId,
     watch_bridge: Option[Sender[std.stream_watch.Probe]],
-    watch_answers: Option[Sender[(u64, u8)]],
     head_consumed: Sender[()],
     to_head: core.Client[ServeToHead],
     to_pub: core.Client[CrossPubIn],
@@ -42,7 +41,6 @@ fn new_serve_cross_state(
     routes_to_readers: bool,
     store_id: (u64, u64),
     take watch_bridge: Option[Sender[std.stream_watch.Probe]],
-    take watch_answers: Option[Sender[(u64, u8)]],
     take head_consumed: Sender[()],
     take to_head: core.Client[ServeToHead],
     take to_pub: core.Client[CrossPubIn],
@@ -108,7 +106,6 @@ fn new_serve_cross_state(
         routes_to_readers,
         store_id: store.StoreId(hi: store_id.0, lo: store_id.1),
         watch_bridge: take watch_bridge,
-        watch_answers: take watch_answers,
         head_consumed: take head_consumed,
         to_head: take to_head,
         to_pub: take to_pub,
@@ -228,43 +225,63 @@ fn run_root_to_serve_relay(take args: (Inbox[ServeControl], Sender[ServeInput]))
     let _ = channel.send(serve_to, ServeRetire)
 }
 
-type ServeWatchBridgeJob: send {
-    inbox: Receiver[std.stream_watch.Probe],
-    to_head: core.Client[ServeToHead],
-    answers: Receiver[(u64, u8)],
+type WatchBridgeIn: send = Ask(std.stream_watch.Probe) | Answered(u64, u8)
+
+fn run_serve_watch_relay(
+    take args: (Receiver[std.stream_watch.Probe], Sender[WatchBridgeIn]),
+) waits {
+    let (take probes, take bridge) = take args
+    while let Ok(take probe) = channel.receive(probes) {
+        if let Error(_) = channel.send(bridge, Ask(take probe)) {
+            return
+        }
+    }
 }
 
-fn run_serve_watch_bridge(take job: ServeWatchBridgeJob) waits {
-    let ServeWatchBridgeJob(
-        inbox: take inbox,
-        to_head: take to_head,
-        answers: take answers,
-    ) = take job
+fn run_serve_watch_answers(take args: (Inbox[WatchProbeAnswer], Sender[WatchBridgeIn])) waits {
+    let (take answers, take bridge) = take args
+    while let Ok(answer) = conn.receive(answers) {
+        if let Error(_) = channel.send(bridge, Answered(answer.probe, answer.verdict)) {
+            return
+        }
+    }
+}
+
+// Wire rows probe inline on the listener, so answers return on their own connection.
+fn run_serve_watch_bridge(
+    take args: (Receiver[WatchBridgeIn], core.Client[ServeToHead], core.Client[WatchProbeAnswer]),
+) waits {
+    let (take inbox, take to_head, take answers) = take args
     let mut pending: Map[u64, Sender[bool]] = map.new()
     let mut next_id = 1u64
     loop {
-        while let Ok((pid, verdict)) = channel.try_receive(answers) {
-            if let Some(take reply) = map.remove(mut pending, pid) {
-                match verdict {
-                    0u8 => {
-                        // try_send-drop-ok: probe requester owns cap-1 reply slot
-                        let _ = channel.try_send(reply, true)
-                    },
-                    1u8 => {
-                        // try_send-drop-ok: probe requester owns cap-1 reply slot
-                        let _ = channel.try_send(reply, false)
-                    },
-                    _ => (),
-                }
-            }
-        }
         match channel.receive(inbox) {
-            Ok(std.stream_watch.Probe(key: take key, reply: take reply)) => {
+            Ok(Ask(std.stream_watch.Probe(key: take key, reply: take reply))) => {
                 let pid = next_id
                 next_id += 1u64
                 map.insert(mut pending, pid, take reply)
-                if let Error(_) = conn.try_send(to_head, CrossWatchProbeAsk(pid, clone(key))) {
+                if let Error(
+                    _,
+                ) = conn.try_send(
+                    to_head,
+                    CrossWatchProbeAsk(pid, clone(key), conn.client(answers)),
+                ) {
                     let _ = map.remove(mut pending, pid)
+                }
+            },
+            Ok(Answered(pid, verdict)) => {
+                if let Some(take reply) = map.remove(mut pending, pid) {
+                    match verdict {
+                        0u8 => {
+                            // try_send-drop-ok: probe requester owns cap-1 reply slot
+                            let _ = channel.try_send(reply, true)
+                        },
+                        1u8 => {
+                            // try_send-drop-ok: probe requester owns cap-1 reply slot
+                            let _ = channel.try_send(reply, false)
+                        },
+                        _ => (),
+                    }
                 }
             },
             Error(_) => return,
@@ -839,7 +856,7 @@ type ServeInfra {
     serve_to: Sender[ServeInput],
     inbox_serve: Receiver[ServeInput],
     watch_bridge_tx: Option[Sender[std.stream_watch.Probe]],
-    watch_task: Option[Task[()]],
+    watch_task: Option[(Task[()], Task[()], Task[()])],
     cross_state: ServeCrossState,
     cross_pub: PublisherPost,
     h2s_relay: Task[()],
@@ -870,7 +887,7 @@ type ServeLoopSeed {
 type ServeRelayHandles {
     h2s_relay: Task[()],
     ctrl_relay: Task[()],
-    watch_task: Option[Task[()]],
+    watch_task: Option[(Task[()], Task[()], Task[()])],
     fw_task: Option[Task[()]],
     relay_task: Option[Task[()]],
 }
@@ -951,6 +968,22 @@ cold fn start_serve_infra(
             let _ = conn.try_send(ready_reply, ServeStartCapacity(cap.requested, cap.available))
             return Error(ServeUnitCapacity(cap.requested, cap.available))
         },
+    }
+    let watch_answers: Option[
+        (core.Client[WatchProbeAnswer], Inbox[WatchProbeAnswer]),
+    ] = if has_watch_probes {
+        let made: Result[
+            (core.Client[WatchProbeAnswer], Inbox[WatchProbeAnswer]),
+            Capacity,
+        ] = conn.new(SERVE_WATCH_ANSWERS, bytes 0u64)
+        let Ok(take pair) = take made else {
+            // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+            let _ = conn.try_send(ready_reply, ServeStartCapacity(serve_watch_answer_bytes(), 0u64))
+            return Error(ServeUnitCapacity(serve_watch_answer_bytes(), 0u64))
+        }
+        Some(take pair)
+    } else {
+        None
     }
     let probed = option.is_some(probe)
     let mut front_owner: Option[LocalHttpFront] = None
@@ -1117,27 +1150,41 @@ cold fn start_serve_infra(
     ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(serve_slots)
     let (
         take watch_bridge_tx,
-        take watch_ans_tx,
         take watch_task,
     ): (
         Option[Sender[std.stream_watch.Probe]],
-        Option[Sender[(u64, u8)]],
-        Option[Task[()]],
-    ) = if has_watch_probes {
-        let (
-            w_tx,
-            w_rx,
-        ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(16u64)
-        let (a_tx, a_rx): (Sender[(u64, u8)], Receiver[(u64, u8)]) = channel.new(16u64)
-        let wjob = ServeWatchBridgeJob(
-            inbox: take w_rx,
-            to_head: conn.client(to_head),
-            answers: take a_rx,
-        )
-        let t = task.spawn(tasks, bytes SERVE_WATCH_BRIDGE_BYTES, take wjob, run_serve_watch_bridge)
-        (Some(take w_tx), Some(take a_tx), Some(take t))
-    } else {
-        (None, None, None)
+        Option[(Task[()], Task[()], Task[()])],
+    ) = match take watch_answers {
+        Some((take answer_client, take answer_inbox)) => {
+            let (
+                w_tx,
+                w_rx,
+            ): (
+                Sender[std.stream_watch.Probe],
+                Receiver[std.stream_watch.Probe],
+            ) = channel.new(16u64)
+            let (b_tx, b_rx): (Sender[WatchBridgeIn], Receiver[WatchBridgeIn]) = channel.new(32u64)
+            let relay = task.spawn(
+                tasks,
+                bytes SERVE_WATCH_RELAY_BYTES,
+                (take w_rx, channel.sender(b_tx)),
+                run_serve_watch_relay,
+            )
+            let answers = task.spawn(
+                tasks,
+                bytes SERVE_WATCH_RELAY_BYTES,
+                (take answer_inbox, take b_tx),
+                run_serve_watch_answers,
+            )
+            let bridge = task.spawn(
+                tasks,
+                bytes SERVE_WATCH_BRIDGE_BYTES,
+                (take b_rx, conn.client(to_head), take answer_client),
+                run_serve_watch_bridge,
+            )
+            (Some(take w_tx), Some((take relay, take answers, take bridge)))
+        },
+        None => (None, None),
     }
     let (consumed_to, consumed_from): (Sender[()], Receiver[()]) = channel.new(1u64)
     let cross_state = new_serve_cross_state(
@@ -1153,7 +1200,6 @@ cold fn start_serve_infra(
             Some(tx) => Some(channel.sender(tx)),
             None => None,
         },
-        take watch_ans_tx,
         take consumed_to,
         conn.client(to_head),
         conn.client(to_pub),
@@ -1209,8 +1255,10 @@ cold fn start_serve_infra(
     ) = conn.send(ready_reply, ServeStarted(take h2s_client, take ctrl_client, None, bound_addr)) {
         let _ = task.cancel_join(take h2s_relay)
         let _ = task.cancel_join(take ctrl_relay)
-        if let Some(take t) = take watch_task {
-            let _ = task.cancel_join(take t)
+        if let Some((take relay, take answers, take bridge)) = take watch_task {
+            let _ = task.cancel_join(take relay)
+            let _ = task.cancel_join(take answers)
+            let _ = task.cancel_join(take bridge)
         }
         if let Some(take t) = take fw_task {
             let _ = task.cancel_join(take t)
@@ -1321,8 +1369,10 @@ cold fn abort_serve_infra(take infra: ServeInfra, take problem: StartError) -> S
     ) = take infra
     let _ = task.cancel_join(take h2s_relay)
     let _ = task.cancel_join(take ctrl_relay)
-    if let Some(take t) = take watch_task {
-        let _ = task.cancel_join(take t)
+    if let Some((take relay, take answers, take bridge)) = take watch_task {
+        let _ = task.cancel_join(take relay)
+        let _ = task.cancel_join(take answers)
+        let _ = task.cancel_join(take bridge)
     }
     if let Some(take t) = take fw_task {
         let _ = task.cancel_join(take t)
@@ -1399,8 +1449,10 @@ cold fn prepare_serve_loop(
         Error(take problem) => {
             let _ = task.cancel_join(take h2s_relay)
             let _ = task.cancel_join(take ctrl_relay)
-            if let Some(take t) = take watch_task {
-                let _ = task.cancel_join(take t)
+            if let Some((take relay, take answers, take bridge)) = take watch_task {
+                let _ = task.cancel_join(take relay)
+                let _ = task.cancel_join(take answers)
+                let _ = task.cancel_join(take bridge)
             }
             if let Some(take t) = take fw_task {
                 let _ = task.cancel_join(take t)
@@ -1517,8 +1569,10 @@ cold fn stop_serve_relays(take relays: ServeRelayHandles) waits {
     ) = take relays
     let _ = task.cancel_join(take h2s_relay)
     let _ = task.cancel_join(take ctrl_relay)
-    if let Some(take t) = take watch_task {
-        let _ = task.cancel_join(take t)
+    if let Some((take relay, take answers, take bridge)) = take watch_task {
+        let _ = task.cancel_join(take relay)
+        let _ = task.cancel_join(take answers)
+        let _ = task.cancel_join(take bridge)
     }
     if let Some(take t) = take fw_task {
         let _ = task.cancel_join(take t)
