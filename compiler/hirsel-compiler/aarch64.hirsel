@@ -1,0 +1,837 @@
+// Direct AArch64 encoding: one 32-bit word per instruction, every immediate range,
+// alignment and register checked before a bit is placed. Branch offsets are in bytes from
+// the instruction's own address. Register 31 is the stack pointer or the zero register,
+// as each operand defines.
+
+pub const LIMIT: u64 = 1048576
+
+pub const IP0: u8 = 16
+
+pub const IP1: u8 = 17
+
+pub const FP: u8 = 29
+
+pub const LR: u8 = 30
+
+pub const SP: u8 = 31
+
+pub const ZR: u8 = 31
+
+pub type Width: key = W32 | X64
+
+pub type Size: key = Byte | Half | Word | Double
+
+pub type Shift: key = Lsl | Lsr | Asr | Ror
+
+pub type Cond: key = Eq | Ne | Hs | Lo | Mi | Pl | Vs | Vc | Hi | Ls | Ge | Lt | Gt | Le | Al
+
+pub type ArithOp: key = Add | Adds | Sub | Subs
+
+pub type LogicOp: key = And | Orr | Eor | Ands
+
+pub type FieldOp: key = Sbfm | Bfm | Ubfm
+
+pub type WideOp: key = Movn | Movz | Movk
+
+pub type SelectOp: key = Csel | Csinc | Csinv | Csneg
+
+// A signed load extends to the given width.
+pub type Access: key = Store | Load | LoadSigned(Width)
+
+pub type Index: key = Offset | Pre | Post
+
+pub type Insn: key =
+    ArithImm(op: ArithOp, width: Width, rd: u8, rn: u8, imm: u64)
+    | ArithReg(op: ArithOp, width: Width, rd: u8, rn: u8, rm: u8, shift: Shift, amount: u64)
+    | LogicImm(op: LogicOp, width: Width, rd: u8, rn: u8, mask: u64)
+    | LogicReg(
+        op: LogicOp,
+        invert: bool,
+        width: Width,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        shift: Shift,
+        amount: u64,
+    )
+    | Bitfield(op: FieldOp, width: Width, rd: u8, rn: u8, immr: u64, imms: u64)
+    | ShiftReg(op: Shift, width: Width, rd: u8, rn: u8, rm: u8)
+    | MulAdd(sub: bool, width: Width, rd: u8, rn: u8, rm: u8, ra: u8)
+    | MulHigh(signed: bool, rd: u8, rn: u8, rm: u8)
+    | Divide(signed: bool, width: Width, rd: u8, rn: u8, rm: u8)
+    // `imm << shift`, with `shift` one of 0, 16, 32 and 48 bits.
+    | MoveWide(op: WideOp, width: Width, rd: u8, imm: u64, shift: u64)
+    | Select(op: SelectOp, width: Width, cond: Cond, rd: u8, rn: u8, rm: u8)
+    // `[rn + offset]`, with an unsigned offset in bytes that is a multiple of the size.
+    | Scaled(access: Access, size: Size, rt: u8, rn: u8, offset: u64)
+    | Unscaled(access: Access, size: Size, rt: u8, rn: u8, offset: i64)
+    | Pair(load: bool, width: Width, index: Index, rt: u8, rt2: u8, rn: u8, offset: i64)
+    | Adr(rd: u8, offset: i64)
+    | Adrp(rd: u8, pages: i64)
+    | Branch(offset: i64)
+    | BranchLink(offset: i64)
+    | BranchCond(cond: Cond, offset: i64)
+    | CompareBranch(nonzero: bool, width: Width, rt: u8, offset: i64)
+    | TestBranch(nonzero: bool, rt: u8, bit: u64, offset: i64)
+    | BranchReg(rn: u8)
+    | CallReg(rn: u8)
+    | Return(rn: u8)
+    | Breakpoint(imm: u64)
+    | Undefined(imm: u64)
+    | Nop
+
+pub type Fault: key = Register(u8) | Range | Misaligned | Bitmask | Form | Unbound | Full
+
+fn reg(r: u8) -> Result[u32, Fault] {
+    if r > 31 {
+        return Error(Register(r))
+    }
+    Ok(int.widen(r))
+}
+
+fn sf(w: Width) -> u32 {
+    match w {
+        W32 => 0,
+        X64 => 0x80000000,
+    }
+}
+
+fn width_bits(w: Width) -> u64 {
+    match w {
+        W32 => 32,
+        X64 => 64,
+    }
+}
+
+fn flag(b: bool, bit: u32) -> u32 {
+    if b {
+        bit
+    } else {
+        0
+    }
+}
+
+fn unsigned_field(v: u64, n: u64) -> Result[u32, Fault] {
+    if v >> n != 0 {
+        return Error(Range)
+    }
+    Ok(int.truncate(v))
+}
+
+// The low `n` bits of `v`, which must be a signed `n`-bit value.
+fn signed_field(v: i64, n: u64) -> Result[u32, Fault] {
+    let half: i64 = 1i64 << int.narrow(n - 1)
+    if v < -half || v >= half {
+        return Error(Range)
+    }
+    let u: u64 = int.truncate(v)
+    Ok(int.truncate(u & ((1u64 << n) - 1)))
+}
+
+fn scaled_field(v: i64, scale: i64, n: u64) -> Result[u32, Fault] {
+    if v % scale != 0 {
+        return Error(Misaligned)
+    }
+    signed_field(v / scale, n)
+}
+
+fn op_bits(op: ArithOp) -> u32 {
+    match op {
+        Add => 0,
+        Adds => 0x20000000,
+        Sub => 0x40000000,
+        Subs => 0x60000000,
+    }
+}
+
+fn logic_bits(op: LogicOp) -> u32 {
+    match op {
+        And => 0,
+        Orr => 0x20000000,
+        Eor => 0x40000000,
+        Ands => 0x60000000,
+    }
+}
+
+fn shift_bits(s: Shift) -> u32 {
+    match s {
+        Lsl => 0,
+        Lsr => 1,
+        Asr => 2,
+        Ror => 3,
+    }
+}
+
+pub fn cond_bits(c: Cond) -> u32 {
+    match c {
+        Eq => 0,
+        Ne => 1,
+        Hs => 2,
+        Lo => 3,
+        Mi => 4,
+        Pl => 5,
+        Vs => 6,
+        Vc => 7,
+        Hi => 8,
+        Ls => 9,
+        Ge => 10,
+        Lt => 11,
+        Gt => 12,
+        Le => 13,
+        Al => 14,
+    }
+}
+
+fn size_bits(s: Size) -> u32 {
+    match s {
+        Byte => 0,
+        Half => 1,
+        Word => 2,
+        Double => 3,
+    }
+}
+
+fn access_bits(a: Access, s: Size) -> Result[u32, Fault] {
+    match (a, s) {
+        (Store, _) => Ok(0),
+        (Load, _) => Ok(1),
+        (LoadSigned(X64), Double) => Error(Form),
+        (LoadSigned(X64), _) => Ok(2),
+        (LoadSigned(W32), Byte) => Ok(3),
+        (LoadSigned(W32), Half) => Ok(3),
+        (LoadSigned(W32), _) => Error(Form),
+    }
+}
+
+fn shifted(w: Width, shift: Shift, amount: u64) -> Result[u32, Fault] {
+    if amount >= width_bits(w) {
+        return Error(Range)
+    }
+    let a: u32 = int.truncate(amount)
+    Ok((shift_bits(shift) << 22) | (a << 10))
+}
+
+fn three(rd: u8, rn: u8, rm: u8) -> Result[u32, Fault] {
+    Ok((reg(rm)? << 16) | (reg(rn)? << 5) | reg(rd)?)
+}
+
+fn ror(x: u64, r: u64, e: u64, m: u64) -> u64 {
+    if r == 0 {
+        x
+    } else {
+        ((x >> r) | (x << (e - r))) & m
+    }
+}
+
+// The N, immr and imms fields, in place, of a logical immediate: a rotated run of ones
+// repeated across the width in elements of 2 to 64 bits.
+pub fn bitmask(mask: u64, w: Width) -> Result[u32, Fault] {
+    let mut v = mask
+    if w == W32 {
+        if mask >> 32 != 0 {
+            return Error(Bitmask)
+        }
+        v = mask | (mask << 32)
+    }
+    if v == 0 || v == ~0u64 {
+        return Error(Bitmask)
+    }
+    let mut e = 64u64
+    loop {
+        if e == 2 {
+            break
+        }
+        let half = e / 2
+        let m = (1u64 << half) - 1
+        if v & m != (v >> half) & m {
+            break
+        }
+        e = half
+    }
+    let m: u64 = if e == 64 {
+        ~0u64
+    } else {
+        (1u64 << e) - 1
+    }
+    let elt = v & m
+    let ones: u64 = int.widen(int.count_ones(elt))
+    let run = (1u64 << ones) - 1
+    for r in 0u64 .. e {
+        if ror(run, r, e, m) == elt {
+            let n: u32 = if e == 64 {
+                1
+            } else {
+                0
+            }
+            let imms: u32 = int.truncate(((~(e - 1) << 1) & 0x3F) | (ones - 1))
+            let immr: u32 = int.truncate(r)
+            return Ok((n << 22) | (immr << 16) | (imms << 10))
+        }
+    }
+    Error(Bitmask)
+}
+
+fn pair(
+    load: bool,
+    w: Width,
+    index: Index,
+    rt: u8,
+    rt2: u8,
+    rn: u8,
+    offset: i64,
+) -> Result[u32, Fault] {
+    let t = reg(rt)?
+    let t2 = reg(rt2)?
+    let n = reg(rn)?
+    if load && rt == rt2 {
+        return Error(Form)
+    }
+    if index != Offset && rn != SP && (rn == rt || rn == rt2) {
+        return Error(Form)
+    }
+    let (opc, scale): (u32, i64) = match w {
+        W32 => (0, 4),
+        X64 => (0x80000000, 8),
+    }
+    let idx: u32 = match index {
+        Post => 1,
+        Offset => 2,
+        Pre => 3,
+    }
+    let imm7 = scaled_field(offset, scale, 7)?
+    Ok(
+        opc
+            | 0x28000000
+            | (idx << 23)
+            | flag(load, 0x400000)
+            | (imm7 << 15)
+            | (t2 << 10)
+            | (n << 5)
+            | t,
+    )
+}
+
+fn adr(base: u32, rd: u8, v: i64) -> Result[u32, Fault] {
+    let d = reg(rd)?
+    let imm = signed_field(v, 21)?
+    Ok(base | ((imm & 3) << 29) | ((imm >> 2) << 5) | d)
+}
+
+pub fn encode(i: Insn) -> Result[u32, Fault] {
+    match i {
+        ArithImm(op: op, width: w, rd: rd, rn: rn, imm: imm) => {
+            let mut sh = 0u32
+            let mut field = imm
+            if imm >= 4096 && imm % 4096 == 0 {
+                sh = 1
+                field = imm / 4096
+            }
+            let imm12 = unsigned_field(field, 12)?
+            let n = reg(rn)?
+            let d = reg(rd)?
+            Ok(sf(w) | op_bits(op) | 0x11000000 | (sh << 22) | (imm12 << 10) | (n << 5) | d)
+        }
+        ArithReg(op: op, width: w, rd: rd, rn: rn, rm: rm, shift: s, amount: a) => {
+            if s == Ror {
+                return Error(Form)
+            }
+            Ok(sf(w) | op_bits(op) | 0x0B000000 | shifted(w, s, a)? | three(rd, rn, rm)?)
+        }
+        LogicImm(op: op, width: w, rd: rd, rn: rn, mask: mask) => {
+            let fields = bitmask(mask, w)?
+            Ok(sf(w) | logic_bits(op) | 0x12000000 | fields | (reg(rn)? << 5) | reg(rd)?)
+        }
+        LogicReg(op: op, invert: inv, width: w, rd: rd, rn: rn, rm: rm, shift: s, amount: a) => {
+            Ok(
+                sf(w)
+                    | logic_bits(op)
+                    | 0x0A000000
+                    | shifted(w, s, a)?
+                    | flag(inv, 0x200000)
+                    | three(rd, rn, rm)?,
+            )
+        }
+        Bitfield(op: op, width: w, rd: rd, rn: rn, immr: immr, imms: imms) => {
+            let bits = width_bits(w)
+            if immr >= bits || imms >= bits {
+                return Error(Range)
+            }
+            let opc: u32 = match op {
+                Sbfm => 0,
+                Bfm => 0x20000000,
+                Ubfm => 0x40000000,
+            }
+            let r: u32 = int.truncate(immr)
+            let s: u32 = int.truncate(imms)
+            let n = flag(w == X64, 0x400000)
+            Ok(sf(w) | opc | 0x13000000 | n | (r << 16) | (s << 10) | (reg(rn)? << 5) | reg(rd)?)
+        }
+        ShiftReg(op: s, width: w, rd: rd, rn: rn, rm: rm) => {
+            Ok(sf(w) | 0x1AC02000 | (shift_bits(s) << 10) | three(rd, rn, rm)?)
+        }
+        MulAdd(sub: sub, width: w, rd: rd, rn: rn, rm: rm, ra: ra) => {
+            Ok(sf(w) | 0x1B000000 | flag(sub, 0x8000) | (reg(ra)? << 10) | three(rd, rn, rm)?)
+        }
+        MulHigh(signed: s, rd: rd, rn: rn, rm: rm) => {
+            Ok(0x9B407C00 | flag(!s, 0x800000) | three(rd, rn, rm)?)
+        }
+        Divide(signed: s, width: w, rd: rd, rn: rn, rm: rm) => {
+            Ok(sf(w) | 0x1AC00800 | flag(s, 0x400) | three(rd, rn, rm)?)
+        }
+        MoveWide(op: op, width: w, rd: rd, imm: imm, shift: shift) => {
+            if shift % 16 != 0 || shift >= width_bits(w) {
+                return Error(Range)
+            }
+            let imm16 = unsigned_field(imm, 16)?
+            let hw: u32 = int.truncate(shift / 16)
+            let opc: u32 = match op {
+                Movn => 0,
+                Movz => 0x40000000,
+                Movk => 0x60000000,
+            }
+            Ok(sf(w) | opc | 0x12800000 | (hw << 21) | (imm16 << 5) | reg(rd)?)
+        }
+        Select(op: op, width: w, cond: c, rd: rd, rn: rn, rm: rm) => {
+            let bits: u32 = match op {
+                Csel => 0,
+                Csinc => 0x400,
+                Csinv => 0x40000000,
+                Csneg => 0x40000400,
+            }
+            Ok(sf(w) | bits | 0x1A800000 | (cond_bits(c) << 12) | three(rd, rn, rm)?)
+        }
+        Scaled(access: a, size: s, rt: rt, rn: rn, offset: off) => {
+            let opc = access_bits(a, s)?
+            let scale: u64 = 1u64 << int.widen(size_bits(s))
+            if off % scale != 0 {
+                return Error(Misaligned)
+            }
+            let imm12 = unsigned_field(off / scale, 12)?
+            Ok(
+                (size_bits(s) << 30)
+                    | 0x39000000
+                    | (opc << 22)
+                    | (imm12 << 10)
+                    | (reg(rn)? << 5)
+                    | reg(rt)?,
+            )
+        }
+        Unscaled(access: a, size: s, rt: rt, rn: rn, offset: off) => {
+            let opc = access_bits(a, s)?
+            let imm9 = signed_field(off, 9)?
+            Ok(
+                (size_bits(s) << 30)
+                    | 0x38000000
+                    | (opc << 22)
+                    | (imm9 << 12)
+                    | (reg(rn)? << 5)
+                    | reg(rt)?,
+            )
+        }
+        Pair(load: l, width: w, index: x, rt: rt, rt2: rt2, rn: rn, offset: off) => {
+            pair(l, w, x, rt, rt2, rn, off)
+        }
+        Adr(rd: rd, offset: off) => adr(0x10000000, rd, off),
+        Adrp(rd: rd, pages: p) => adr(0x90000000, rd, p),
+        Branch(offset: off) => Ok(0x14000000 | scaled_field(off, 4, 26)?),
+        BranchLink(offset: off) => Ok(0x94000000 | scaled_field(off, 4, 26)?),
+        BranchCond(cond: c, offset: off) => {
+            Ok(0x54000000 | (scaled_field(off, 4, 19)? << 5) | cond_bits(c))
+        }
+        CompareBranch(nonzero: nz, width: w, rt: rt, offset: off) => {
+            let t = reg(rt)?
+            Ok(sf(w) | 0x34000000 | flag(nz, 0x1000000) | (scaled_field(off, 4, 19)? << 5) | t)
+        }
+        TestBranch(nonzero: nz, rt: rt, bit: bit, offset: off) => {
+            let t = reg(rt)?
+            let b = unsigned_field(bit, 6)?
+            let imm14 = scaled_field(off, 4, 14)?
+            Ok(
+                ((b >> 5) << 31)
+                    | 0x36000000
+                    | flag(nz, 0x1000000)
+                    | ((b & 31) << 19)
+                    | (imm14 << 5)
+                    | t,
+            )
+        }
+        BranchReg(rn: rn) => Ok(0xD61F0000 | (reg(rn)? << 5)),
+        CallReg(rn: rn) => Ok(0xD63F0000 | (reg(rn)? << 5)),
+        Return(rn: rn) => Ok(0xD65F0000 | (reg(rn)? << 5)),
+        Breakpoint(imm: imm) => Ok(0xD4200000 | (unsigned_field(imm, 16)? << 5)),
+        Undefined(imm: imm) => unsigned_field(imm, 16),
+        Nop => Ok(0xD503201F),
+    }
+}
+
+pub fn mov(rd: u8, rm: u8) -> Insn {
+    LogicReg(op: Orr, invert: false, width: X64, rd: rd, rn: ZR, rm: rm, shift: Lsl, amount: 0)
+}
+
+// The fewest instructions this module offers that leave `bits` in `rd`: one logical
+// immediate, or a move of the first halfword that is not all zeros (or all ones, when
+// more halfwords are) followed by a keep of each other such halfword.
+pub fn constant(rd: u8, bits: u64) -> Result[List[Insn], Fault] {
+    if rd >= 31 {
+        return Error(Register(rd))
+    }
+    let mut zeros = 0u64
+    let mut ones = 0u64
+    for k in 0u64 .. 4 {
+        let h = (bits >> (k * 16)) & 0xFFFF
+        if h == 0 {
+            zeros += 1
+        }
+        if h == 0xFFFF {
+            ones += 1
+        }
+    }
+    let inverted = ones > zeros
+    let skip: u64 = if inverted {
+        0xFFFF
+    } else {
+        0
+    }
+    let mut out: List[Insn] = list.new()
+    let most = if ones > zeros {
+        ones
+    } else {
+        zeros
+    }
+    if 4 - most > 1 && bitmask(bits, X64) != Error(Bitmask) {
+        list.push(mut out, LogicImm(op: Orr, width: X64, rd: rd, rn: ZR, mask: bits))
+        return Ok(out)
+    }
+    for k in 0u64 .. 4 {
+        let h = (bits >> (k * 16)) & 0xFFFF
+        if h == skip {
+            continue
+        }
+        if list.len(out) == 0 {
+            if inverted {
+                list.push(
+                    mut out,
+                    MoveWide(op: Movn, width: X64, rd: rd, imm: h ^ 0xFFFF, shift: k * 16),
+                )
+            } else {
+                list.push(mut out, MoveWide(op: Movz, width: X64, rd: rd, imm: h, shift: k * 16))
+            }
+        } else {
+            list.push(mut out, MoveWide(op: Movk, width: X64, rd: rd, imm: h, shift: k * 16))
+        }
+    }
+    if list.len(out) == 0 {
+        let op = if inverted {
+            Movn
+        } else {
+            Movz
+        }
+        list.push(mut out, MoveWide(op: op, width: X64, rd: rd, imm: 0, shift: 0))
+    }
+    Ok(out)
+}
+
+// A general register, or the doubleword at `sp + offset`.
+pub type Loc: key = Reg(u8) | Slot(u64)
+
+fn check_loc(l: Loc) -> Result[(), Fault] {
+    match l {
+        Reg(r) => {
+            if r >= 31 || r == IP0 || r == IP1 {
+                return Error(Register(r))
+            }
+        }
+        Slot(off) => {
+            if off % 8 != 0 {
+                return Error(Misaligned)
+            }
+            if off >= 32768 {
+                return Error(Range)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn moved(mut out: List[Insn], dst: Loc, src: Loc) {
+    match (dst, src) {
+        (Reg(d), Reg(s)) => {
+            if d != s {
+                list.push(mut out, mov(d, s))
+            }
+        }
+        (
+            Reg(d),
+            Slot(off),
+        ) => list.push(mut out, Scaled(access: Load, size: Double, rt: d, rn: SP, offset: off)),
+        (
+            Slot(off),
+            Reg(s),
+        ) => list.push(mut out, Scaled(access: Store, size: Double, rt: s, rn: SP, offset: off)),
+        (Slot(a), Slot(b)) => {
+            if a != b {
+                list.push(mut out, Scaled(access: Load, size: Double, rt: IP1, rn: SP, offset: b))
+                list.push(mut out, Scaled(access: Store, size: Double, rt: IP1, rn: SP, offset: a))
+            }
+        }
+    }
+}
+
+// `dst[i] = src[i]` for all `i` at once. A destination no pending move still reads goes
+// first; a cycle saves one destination's old value in ip0 and its readers take it from
+// there; a move between two slots passes through ip1. No other register or the flags
+// change, so neither scratch register may be a location.
+pub fn transfers(dst: List[Loc], src: List[Loc]) -> Result[List[Insn], Fault] {
+    if list.len(dst) != list.len(src) {
+        return Error(Form)
+    }
+    for i in 0u64 .. list.len(dst) {
+        check_loc(dst[i])?
+        check_loc(src[i])?
+        for j in 0u64 .. i {
+            if dst[j] == dst[i] {
+                return Error(Form)
+            }
+        }
+    }
+    let mut s: List[Loc] = clone(src)
+    let mut held: List[bool] = list.new()
+    let mut done: List[bool] = list.new()
+    for i in 0u64 .. list.len(dst) {
+        list.push(mut held, false)
+        list.push(mut done, dst[i] == s[i])
+    }
+    let mut out: List[Insn] = list.new()
+    loop {
+        let mut pending = false
+        let mut progress = false
+        for i in 0u64 .. list.len(dst) {
+            if done[i] {
+                continue
+            }
+            pending = true
+            let mut read = false
+            for j in 0u64 .. list.len(dst) {
+                if j != i && !done[j] && !held[j] && s[j] == dst[i] {
+                    read = true
+                }
+            }
+            if !read {
+                if held[i] {
+                    moved(mut out, dst[i], Reg(IP0))
+                } else {
+                    moved(mut out, dst[i], s[i])
+                }
+                done[i] = true
+                progress = true
+            }
+        }
+        if !pending {
+            return Ok(out)
+        }
+        if !progress {
+            for i in 0u64 .. list.len(dst) {
+                if !done[i] {
+                    let old = dst[i]
+                    match old {
+                        Reg(r) => list.push(mut out, mov(IP0, r)),
+                        Slot(
+                            off,
+                        ) => list.push(
+                            mut out,
+                            Scaled(access: Load, size: Double, rt: IP0, rn: SP, offset: off),
+                        ),
+                    }
+                    for j in 0u64 .. list.len(dst) {
+                        if !done[j] && s[j] == old {
+                            held[j] = true
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+// How a label is reached.
+pub type Toward: key =
+    Jump
+    | Link
+    | IfCond(Cond)
+    | IfZero(nonzero: bool, width: Width, rt: u8)
+    | IfBit(nonzero: bool, rt: u8, bit: u64)
+
+pub type Placed: key {
+    at: u64,
+    fault: Fault
+}
+
+type Fixup {
+    at: u64,
+    label: u64,
+    toward: Toward
+}
+
+pub type Asm {
+    words: List[u32],
+    labels: List[Option[u64]],
+    fixups: List[Fixup],
+}
+
+pub fn assembler() -> Asm {
+    Asm(words: list.new(), labels: list.new(), fixups: list.new())
+}
+
+fn toward(t: Toward, offset: i64) -> Insn {
+    match t {
+        Jump => Branch(offset: offset),
+        Link => BranchLink(offset: offset),
+        IfCond(c) => BranchCond(cond: c, offset: offset),
+        IfZero(
+            nonzero: nz,
+            width: w,
+            rt: rt,
+        ) => CompareBranch(nonzero: nz, width: w, rt: rt, offset: offset),
+        IfBit(
+            nonzero: nz,
+            rt: rt,
+            bit: b,
+        ) => TestBranch(nonzero: nz, rt: rt, bit: b, offset: offset),
+    }
+}
+
+fn push_word(mut a: Asm, w: u32) -> Result[(), Placed] {
+    let at = list.len(a.words)
+    if (at + 1) * 4 > LIMIT {
+        return Error(Placed(at: at, fault: Full))
+    }
+    list.push(mut a.words, w)
+    Ok(())
+}
+
+pub fn emit(mut a: Asm, i: Insn) -> Result[(), Placed] {
+    match encode(i) {
+        Ok(w) => push_word(mut a, w),
+        Error(f) => Error(Placed(at: list.len(a.words), fault: f)),
+    }
+}
+
+pub fn label(mut a: Asm) -> u64 {
+    list.push(mut a.labels, None)
+    list.len(a.labels) - 1
+}
+
+// Bind `l` to the next instruction; a label binds once.
+pub fn bind(mut a: Asm, l: u64) -> Result[(), Placed] {
+    let at = list.len(a.words)
+    if l >= list.len(a.labels) || a.labels[l] != None {
+        return Error(Placed(at: at, fault: Unbound))
+    }
+    a.labels[l] = Some(at)
+    Ok(())
+}
+
+pub fn branch(mut a: Asm, t: Toward, l: u64) -> Result[(), Placed] {
+    let at = list.len(a.words)
+    if l >= list.len(a.labels) {
+        return Error(Placed(at: at, fault: Unbound))
+    }
+    match encode(toward(t, 0)) {
+        Ok(w) => {
+            list.push(mut a.fixups, Fixup(at: at, label: l, toward: t))
+            push_word(mut a, w)
+        }
+        Error(f) => Error(Placed(at: at, fault: f)),
+    }
+}
+
+// The code's bytes, little-endian, once every branch reaches its label.
+pub fn finish(a: Asm) -> Result[List[u8], Placed] {
+    let mut words: List[u32] = clone(a.words)
+    for k in 0u64 .. list.len(a.fixups) {
+        let f = a.fixups[k]
+        let Some(to) = a.labels[f.label] else {
+            return Error(Placed(at: f.at, fault: Unbound))
+        }
+        let target: i64 = int.narrow(to)
+        let from: i64 = int.narrow(f.at)
+        match encode(toward(f.toward, (target - from) * 4)) {
+            Ok(w) => {
+                words[f.at] = w
+            }
+            Error(fault) => return Error(Placed(at: f.at, fault: fault)),
+        }
+    }
+    let mut out: List[u8] = list.new()
+    for k in 0u64 .. list.len(words) {
+        for j in 0u32 .. 4 {
+            list.push(mut out, int.truncate(words[k] >> (j * 8)))
+        }
+    }
+    Ok(out)
+}
+
+// The field a layout patches once addresses are known: a branch's 26-, 19- or 14-bit word
+// offset, the page offset of an `adrp`, or the low 12 bits of an address in an `add`
+// immediate or, scaled by the access size, in a load or store.
+pub type Fix: key = Branch26 | Branch19 | Branch14 | Page21 | Low12
+
+fn delta(pc: u64, to: u64) -> Result[i64, Fault] {
+    let Some(p): Option[i64] = int.try_narrow(pc) else {
+        return Error(Range)
+    }
+    let Some(t): Option[i64] = int.try_narrow(to) else {
+        return Error(Range)
+    }
+    Ok(t - p)
+}
+
+// `word` at address `pc` with its `fix` field reaching address `to`.
+pub fn patch(fix: Fix, word: u32, pc: u64, to: u64) -> Result[u32, Fault] {
+    if pc % 4 != 0 {
+        return Error(Misaligned)
+    }
+    match fix {
+        Branch26 => {
+            if word & 0x7C000000 != 0x14000000 {
+                return Error(Form)
+            }
+            Ok((word & 0xFC000000) | scaled_field(delta(pc, to)?, 4, 26)?)
+        }
+        Branch19 => {
+            if word & 0xFF000010 != 0x54000000 && word & 0x7E000000 != 0x34000000 {
+                return Error(Form)
+            }
+            Ok((word & 0xFF00001F) | (scaled_field(delta(pc, to)?, 4, 19)? << 5))
+        }
+        Branch14 => {
+            if word & 0x7E000000 != 0x36000000 {
+                return Error(Form)
+            }
+            Ok((word & 0xFFF8001F) | (scaled_field(delta(pc, to)?, 4, 14)? << 5))
+        }
+        Page21 => {
+            if word & 0x9F000000 != 0x90000000 {
+                return Error(Form)
+            }
+            let pages = delta(pc >> 12, to >> 12)?
+            let rd: u8 = int.truncate(word & 31)
+            adr(0x90000000, rd, pages)
+        }
+        Low12 => {
+            let lo: u32 = int.truncate(to & 0xFFF)
+            if word & 0xFFC00000 == 0x91000000 {
+                return Ok((word & 0xFFC003FF) | (lo << 10))
+            }
+            if word & 0x3F000000 != 0x39000000 {
+                return Error(Form)
+            }
+            let scale = word >> 30
+            if lo & ((1u32 << scale) - 1) != 0 {
+                return Error(Misaligned)
+            }
+            Ok((word & 0xFFC003FF) | ((lo >> scale) << 10))
+        }
+    }
+}
