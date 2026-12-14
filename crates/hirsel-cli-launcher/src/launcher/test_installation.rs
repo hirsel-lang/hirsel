@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -7,6 +8,27 @@ pub(in crate::launcher) fn path() -> PathBuf {
         .join(std::env::var_os("HIRSEL_PLACE_TEST_INSTALL").expect("installed archives"))
         .canonicalize()
         .unwrap()
+}
+
+pub(in crate::launcher) fn isolated_install(root: &Path) -> PathBuf {
+    let seed = path();
+    let prefix = root.join("install");
+    // Give the launcher and compiler distinct executable identities. The remaining
+    // registered inputs are immutable and can stay in the shared installation.
+    fs::create_dir_all(prefix.join("libexec/hirsel")).unwrap();
+    for (dir, executable) in [("", "hirsel"), ("libexec/hirsel", "pack_host")] {
+        for entry in fs::read_dir(seed.join(dir)).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let destination = prefix.join(dir).join(&name);
+            if name == executable {
+                fs::copy(entry.path(), destination).unwrap();
+            } else if name != "libexec" {
+                std::os::unix::fs::symlink(entry.path(), destination).unwrap();
+            }
+        }
+    }
+    prefix
 }
 
 fn stage_tree(from: &Path, to: &Path) {
