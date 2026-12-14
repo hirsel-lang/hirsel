@@ -10,7 +10,9 @@
 //! geometry and exact inventories. Symbols are compared as sets, never by
 //! their spelling.
 
-use super::{AdmittedKit, Digest, Grant, KitInput, Role, Side, batch::target_tag, digest};
+pub mod image;
+
+use super::{AdmittedKit, Digest, Grant, Kit, KitInput, Role, Side, batch::target_tag, digest};
 use hirsel_core_layout::Target;
 use std::collections::BTreeSet;
 
@@ -129,6 +131,20 @@ impl TargetShellDescriptor {
         }
         digest(&out)
     }
+}
+
+/// Binds `shell` into the target kit's inventory as its
+/// [`KitInput::TargetShell`] input. A shell for another target is refused and
+/// the kit is left unchanged.
+pub fn bind_target_shell(kit: &mut Kit, shell: &TargetShellDescriptor) -> Result<(), ShellRefusal> {
+    if shell.target != kit.target {
+        return Err(ShellRefusal::Target {
+            shell: shell.target,
+            required: kit.target,
+        });
+    }
+    kit.inputs.insert(KitInput::TargetShell, shell.digest());
+    Ok(())
 }
 
 /// Segment protection.

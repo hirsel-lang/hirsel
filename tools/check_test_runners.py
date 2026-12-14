@@ -216,6 +216,10 @@ def ignored_buck_runners(root, rules):
         if isinstance(node, ast.FunctionDef)
     }
     for rule, attrs in rules:
+        if rule == 'rust_test' and (binary := literal(attrs, 'test_binary')):
+            args = literal(attrs, 'args', []) or []
+            if any(flag in args for flag in IGNORED):
+                runners[binary].append((literal(attrs, 'name'), args))
         if rule == 'hirsel_core_driver_native_test' and passes_ignored(macros[rule]):
             if delegated := literal(attrs, 'delegated_cgroup', []):
                 args = [*delegated, '--ignored', '--exact']

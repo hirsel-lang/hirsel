@@ -40,6 +40,8 @@ mod native_kit_direct_laws;
 #[cfg(test)]
 mod native_kit_laws;
 #[cfg(test)]
+mod native_kit_shell_image_laws;
+#[cfg(test)]
 mod native_kit_shell_laws;
 #[cfg(test)]
 mod sealed_laws;

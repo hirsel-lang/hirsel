@@ -1,4 +1,5 @@
-"""Link the Exec helper's Rust main against the bundle's pinned desktop kit."""
+"""Link a target runtime program (the Exec helper's Rust main, or a target
+shell's startup object and runtime archive) against the pinned desktop kit."""
 
 import json
 from pathlib import Path
@@ -25,4 +26,4 @@ def main(kit, target, archive, output, objects=()):
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    main(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5:])
