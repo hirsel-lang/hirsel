@@ -418,9 +418,9 @@ unsafe extern "C" fn entry(ctx: *mut Context, cfg: *const Config, _: *mut MainRe
                 assert_eq!(call(ctx, TRY_LOCK, file, None, 0).value, 1);
                 assert_eq!(call(ctx, UNLOCK, file, None, 0).error, IoError::OK);
                 let mut buf = literal(b"unchanged");
-                let pointer = buf.data;
-                let read = call(ctx, READ, file, Some(&mut buf), 0);
-                assert_eq!(read.error, IoError::from_errno(libc::EINVAL));
+                let (pointer, n) = (buf.data, (*state).issued.len());
+                let r = call(ctx, READ, file, Some(&mut buf), 0);
+                assert_eq!((r.error, (*state).issued.len()), (IoError::NO_SPACE, n));
                 assert_eq!((buf.data, buf.len, buf.capacity), (pointer, 9, 0));
                 (*state).close_next_read = true;
                 let mut bytes = [0u8; 8];
