@@ -1,8 +1,8 @@
 //! The client contract's types. `hirsel sdk rust-protocol` writes this file.
 
 pub const CLIENT_CONTRACT_DIGEST: Option<&str> =
-    Some("9c5357379dfcd7f35ca3457f6f04e419ccb4b018b9474eee865564c67a9f1966");
-pub const SUBPROTOCOL: &str = "hirsel.16";
+    Some("c95f4a45a6bb1eb1e594a8ce899ce60eb0dc07f45e2f87f97a29a33a3952e79e");
+pub const SUBPROTOCOL: &str = "hirsel.17";
 
 crate::wire! {
     type RowKeyTable = u32;
@@ -10,7 +10,7 @@ crate::wire! {
 
 crate::wire! {
     enum Frame {
-        0 => Hello(f0: Vec<Want>, f1: WindowWant, f2: Option<StorePosition>),
+        0 => Hello(f0: Vec<Want>, f1: WindowWant, f2: Option<StorePosition>, f3: u32),
         1 => Call(f0: Vec<CallStart>, f1: Vec<SettledCursor>),
         2 => Subscribe(f0: u32, f1: u32, f2: Vec<u8>, f3: Option<Vec<u8>>, f4: Option<Freshness>, f5: Option<Context>),
         3 => Unsubscribe(f0: u32),

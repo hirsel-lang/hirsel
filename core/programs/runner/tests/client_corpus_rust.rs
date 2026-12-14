@@ -216,7 +216,7 @@ impl Peer {
         } else {
             HostCommand::Open(configuration)
         })?;
-        let Some(Frame::Hello(wants, _, _)) = self.sends.first().cloned() else {
+        let Some(Frame::Hello(wants, _, _, _)) = self.sends.first().cloned() else {
             return Err("Hello missing".into());
         };
         let expected: Vec<Want> = self.place.entries.iter().map(|e| e.want.clone()).collect();

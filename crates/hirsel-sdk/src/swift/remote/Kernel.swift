@@ -115,6 +115,7 @@ public struct ClientState: Sendable {
     private var nextPage: UInt64 = 1
 
     private var frameLimit = 262_144
+    private var recordOffer: UInt32 = 0
     private var itemLimit: UInt32 = 0
     private var argumentLimit: UInt64 = 0
 
@@ -132,10 +133,13 @@ public struct ClientState: Sendable {
         return min(frameLimit, Int(open.hard.bytes - open.reserve.bytes))
     }
 
-    /// The largest record the session takes from Pieces: its open room, not one frame.
-    public var recordLimit: Int {
-        guard let open else { return frameLimit }
-        return Int(clamping: open.hard.bytes - open.reserve.bytes)
+    /// The largest Batch carrying a Complete this connection takes, whole or from Pieces: the
+    /// offer its Hello made.
+    public var recordLimit: Int { Int(recordOffer) }
+
+    private var provisionedOffer: UInt32 {
+        guard let open else { return 0 }
+        return UInt32(clamping: open.hard.bytes - open.reserve.bytes)
     }
 
     public var isEnded: Bool { phase == .ended }
@@ -336,7 +340,8 @@ public struct ClientState: Sendable {
             phase = .welcome
             let want = WindowWant(calls: 1, byte_count: UInt64(frameLimit), head_bytes: 0)
             window = want
-            send(.hello(place.entries.map(\.want), want, bookmark), &effects)
+            recordOffer = provisionedOffer
+            send(.hello(place.entries.map(\.want), want, bookmark, recordOffer), &effects)
         case (.send, .done), (.hangup, .done):
             break
         case let (.clock, .time(ms)):

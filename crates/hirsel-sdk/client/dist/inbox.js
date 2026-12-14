@@ -433,7 +433,7 @@ export class Inbox {
      * @type {(number) | undefined}
      */
     activeAttempt;
-    recordLimit = 0n;
+    recordLimit = 0;
     /**
      * @returns {void}
      */
@@ -442,16 +442,17 @@ export class Inbox {
      * @param {number} attempt
      * @param {Codec<Frame>} codec
      * @param {bigint} limit
+     * @param {number} record
      * @param {Receive} receive
      * @returns {({data}: {data: unknown}) => void}
      */
-    receiver(attempt, codec, limit, receive) {
+    receiver(attempt, codec, limit, record, receive) {
         /**
          * @type {Incoming | undefined}
          */
         let spare;
         this.assembling = undefined;
-        this.recordLimit = limit;
+        this.recordLimit = record;
         const fastLimit = limit <= maxSafeLimit ? Number(limit) : -1;
         const group = (/**
          * @returns {Incoming}
@@ -630,7 +631,7 @@ export class Inbox {
             let frame;
             try {
                 frame = (native ? decodeCredit(bytes, pool) : undefined) ?? codec.decode(bytes);
-                frame = this.assemble(frame, codec);
+                frame = this.assemble(frame, bytes.byteLength, codec);
             }
             catch {
                 this.assembling = undefined;
@@ -680,19 +681,23 @@ export class Inbox {
             return receive.settle(adjacent);
     }
     // A Piece joins the open record and yields its frame only when the record is whole. A Reset
-    // discards an open record, and a Batch before its last Piece breaks the publisher's order.
+    // discards an open record, and a Batch before its last Piece breaks the publisher's order. A
+    // Batch carrying a Complete, whole or assembled, stays within the offer this connection made.
     /**
      * @param {Frame} frame
+     * @param {number} size
      * @param {Codec<Frame>} codec
      * @returns {Frame | undefined}
      */
-    assemble(frame, codec) {
+    assemble(frame, size, codec) {
         const attempt = (/**
          * @type {number}
          */
         (this.activeAttempt));
         const open = this.assembling?.attempt === attempt ? this.assembling : undefined;
         if (frame.tag !== 'Piece') {
+            if (size > this.recordLimit && carriesComplete(frame))
+                throw new Error('a Complete outside the record limit');
             if (open === undefined)
                 return frame;
             if (frame.tag === 'Batch')
@@ -709,7 +714,7 @@ export class Inbox {
          */
         let record;
         if (open === undefined) {
-            if (offset !== 0 || BigInt(total) > this.recordLimit)
+            if (offset !== 0 || total > this.recordLimit)
                 throw new Error('a Piece transfer outside the record limit');
             record = { attempt, transfer, record: new Uint8Array(total), at: 0 };
         }

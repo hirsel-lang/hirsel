@@ -369,7 +369,7 @@ function advance(state, event) {
             }
             case 'SendHello': {
                 request = { tag: 'Send', value: { tag: 'Hello', values: [state.wants, state.demand,
-                            state.bookmark ? some(state.bookmark) : none] } };
+                            state.bookmark ? some(state.bookmark) : none, state.open ? recordOffer(state.open) : 0] } };
                 break;
             }
         }
@@ -531,6 +531,15 @@ function frameCostWork(frame) {
         return work;
     }
     return 0;
+}
+/** The largest Batch carrying a Complete a connection offers in its Hello. */
+/**
+ * @param {Open} arg0
+ * @returns {number}
+ */
+export function recordOffer({ hard, reserve }) {
+    const room = hard.bytes - reserve.bytes;
+    return Number(room < 0xffffffffn ? room : 0xffffffffn);
 }
 /**
  * @param {Frame} frame

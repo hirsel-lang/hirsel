@@ -222,6 +222,7 @@ pub struct ClientState {
     held: Vec<(u64, Size)>,
     next_page: u64,
     frame_limit: usize,
+    record_offer: u32,
     item_limit: u32,
     argument_limit: u64,
     handshake_refusal: Option<HandshakeRefusal>,
@@ -274,6 +275,7 @@ impl ClientState {
             held: Vec::new(),
             next_page: 1,
             frame_limit: 262_144,
+            record_offer: 0,
             item_limit: 0,
             argument_limit: 0,
             handshake_refusal: None,
@@ -345,14 +347,16 @@ impl ClientState {
         }
     }
 
-    /// The largest record the session takes from Pieces: its open room, not one frame.
+    /// The largest Batch carrying a Complete this connection takes, whole or from Pieces: the
+    /// offer its Hello made.
     pub fn record_limit(&self) -> usize {
-        match &self.open {
-            Some(open) => {
-                usize::try_from(open.hard.bytes - open.reserve.bytes).unwrap_or(usize::MAX)
-            }
-            None => self.frame_limit,
-        }
+        self.record_offer as usize
+    }
+
+    fn provisioned_offer(&self) -> u32 {
+        self.open.as_ref().map_or(0, |open| {
+            u32::try_from(open.hard.bytes - open.reserve.bytes).unwrap_or(u32::MAX)
+        })
     }
 
     pub fn is_ended(&self) -> bool {
@@ -843,7 +847,9 @@ impl ClientState {
                 };
                 self.window = Some(want.clone());
                 let wants = self.place.entries.iter().map(|e| e.want.clone()).collect();
-                self.send(Frame::Hello(wants, want, self.bookmark.clone()), effects);
+                self.record_offer = self.provisioned_offer();
+                let hello = Frame::Hello(wants, want, self.bookmark.clone(), self.record_offer);
+                self.send(hello, effects);
             }
             (Owed::Send | Owed::Hangup, Completion::Done) => {}
             (Owed::Wait, Completion::Done) => {

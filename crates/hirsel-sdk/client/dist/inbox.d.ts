@@ -21,7 +21,7 @@ export declare class Inbox {
     private activeAttempt?;
     private recordLimit;
     seal(): void;
-    receiver(attempt: number, codec: Codec<Frame>, limit: bigint, receive: Receive): ({ data }: {
+    receiver(attempt: number, codec: Codec<Frame>, limit: bigint, record: number, receive: Receive): ({ data }: {
         data: unknown;
     }) => void;
     private drain;

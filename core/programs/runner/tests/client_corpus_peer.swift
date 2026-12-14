@@ -117,7 +117,7 @@ struct Peer {
 
     mutating func hello(reconnecting: Bool = false, configuration: Open = config) throws {
         _ = try input(.host(reconnecting ? .reconnect : .open(configuration)))
-        guard case let .hello(wants, _, _)? = sends.first else { throw LawFailure("Hello missing") }
+        guard case let .hello(wants, _, _, _)? = sends.first else { throw LawFailure("Hello missing") }
         try require(wants == place.entries.map(\.want), "Hello changed Want.recovery")
         sends.removeAll()
     }

@@ -21,7 +21,7 @@ export type {LiveRoom, PeerId, RoomCodec, RoomFullReason, RoomHandlers, RoomPeer
 export {RoomPlayouts} from './room.js';
 export type {Access, CallOptions, Change, Frozen, RowChange, Subscription, SubscriptionCodec, SubscriptionControl} from './image.js';
 import {canReconnect, credential, current, laneOwed, ownsHttp, stableMs, type Phase} from './state.js';
-import {admitCallDirect, Frame as protocolFrame, initialState, openRefusal, type SessionAction} from './kernel.js';
+import {admitCallDirect, Frame as protocolFrame, initialState, openRefusal, recordOffer, type SessionAction} from './kernel.js';
 import type {IntentPhase, Open} from './protocol/step.js';
 import {callHeader, SendWindow} from './credit.js';
 import {LinkProbe} from './round-trip.js';
@@ -244,7 +244,7 @@ export class Client extends Session implements EventTransport {
       return this.complete(attempt, {tag: 'Done'});
     }); };
     const {hard, reserve} = this.kernel.open!;
-    const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, {
+    const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, recordOffer(this.kernel.open!), {
       schedule: drain => { this.enqueueVoid(drain); },
       capacity: bytes => { this.enqueueVoid(() => this.publications.rawCapacity(bytes, epoch)); },
       frame: frame => this.advance({tag: 'Received', values: [attempt, frame]}),

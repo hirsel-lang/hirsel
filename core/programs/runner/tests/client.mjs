@@ -105,7 +105,7 @@ class Server {
           if(this.welcome===false)return;
           const identity=s.token?(this.caller ?? caller):{issuer:1,subject:bytes(...Array(16).fill(++this.anonymous))};
           s.demand=f.values[1];this.allocate(s,false);
-          this.emit(s,{tag:'Welcome',values:[identity,s.epoch,s.credit,262144,262144n,
+          this.emit(s,{tag:'Welcome',values:[identity,s.epoch,s.credit,this.frameLimit??262144,262144n,
             this.revision ?? bytes(3),'test',1024n,birth,retention, {hi:0n, lo:0n}, 0, {item_bytes:262132,positions:64,retained_bytes:262144n}]});
           s.principal=identity.subject;this.onHello?.(s,f);
           if(this.placed)for(const _ of f.values[0])this.emit(s,{tag:'Placed',value:{tag:'Ready',value:0}});
@@ -1424,6 +1424,99 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     await settle();
     assert.deepEqual(await Promise.all(calls),[returned(1),returned(2)]);h.server.check();
   };
+  // CLIENT-SPEC Hello and Pieces: each Hello offers hard bytes less reserve, and a Batch carrying a
+  // Complete, whole or assembled, past that offer ends the connection before anything is exposed.
+  tests.receive_record_limit=async()=>{
+    const offer=65536, frameLimit=32768;
+    const open={required:[{tag:'SessionMemory'}],hard:{bytes:BigInt(offer)+1024n,work:1048576n},reserve:{bytes:1024n,work:256n}};
+    const session=async()=>{
+      const h=await setup(new Memory(),{open,prepare:server=>{server.frameLimit=frameLimit;}});await ready(h);
+      const seen=[], ends=[];
+      const subs=[1,2].map(n=>observeSubscription(h.client,want,bytes(n),(sub,change)=>{if(!change.invalidated)seen.push(sub.id);},reason=>ends.push(reason)));
+      await settle();
+      const wires=h.server.sent.filter(f=>f.tag==='Subscribe').map(f=>f.values[0]);
+      let version=0n;
+      const image=(wire,size)=>{
+        const frame=value=>batch(++version,[complete(wire,[],value)]);
+        const bare=h.server.codec.encode(frame(bytes())).length;version--;
+        const padded=frame(new Uint8Array(size-bare).fill(0x5a));
+        assert.equal(h.server.codec.encode(padded).length,size);
+        return padded;
+      };
+      const send=async frame=>{h.server.emit(h.server.sockets.at(-1),frame);await settle();};
+      const piece=(transfer,record,at,end)=>({tag:'Piece',values:[transfer,record.length,at,record.slice(at,end)]});
+      return {h,subs,seen,ends,wires,image,send,piece,
+        incompatible:()=>h.client.state==='Incompatible',
+        offers:()=>h.server.sent.filter(f=>f.tag==='Hello').map(f=>f.values[3])};
+    };
+    const big=await setup(new Memory(),{open:{...open,hard:{bytes:1n<<40n,work:1048576n}}});await ready(big);
+    assert.deepEqual(big.server.sent.filter(f=>f.tag==='Hello').map(f=>f.values[3]),[0xffffffff],'the offer is capped at the u32 maximum');
+    for(const [size,accepted] of [[offer-1,true],[offer,true],[offer+1,false]]){
+      const whole=await session();
+      assert.deepEqual(whole.offers(),[offer]);
+      await whole.send(whole.image(whole.wires[0],size));
+      assert.deepEqual(whole.seen,accepted?[whole.subs[0].id]:[],`whole ${size}`);
+      assert.equal(whole.incompatible(),!accepted,`whole ${size}`);
+
+      const cut=await session(), record=cut.h.server.codec.encode(cut.image(cut.wires[0],size));
+      await cut.send(cut.piece(9n,record,0,1000));
+      assert.equal(cut.incompatible(),!accepted,`first Piece of ${size}`);
+      if(accepted){
+        for(let at=1000;at<record.length;at+=20000){
+          assert.deepEqual(cut.seen,[],`nothing shows before the last Piece of ${size}`);
+          await cut.send(cut.piece(9n,record,at,at+20000));
+        }
+        assert.deepEqual(cut.seen,[cut.subs[0].id],`Pieces of ${size}`);
+        assert.equal(cut.incompatible(),false);
+      }
+
+      const repair=await session();
+      await repair.send(repair.image(repair.wires[0],256));
+      const later=repair.h.server.codec.encode(repair.image(repair.wires[0],size));
+      for(let at=0;at<later.length;at+=30000)await repair.send(repair.piece(4n,later,at,at+30000));
+      assert.deepEqual(repair.seen,accepted?[repair.subs[0].id,repair.subs[0].id]:[repair.subs[0].id],`repair ${size}`);
+      assert.equal(repair.incompatible(),!accepted,`repair ${size}`);
+    }
+
+    for(const bad of [
+      (record,at)=>({tag:'Piece',values:[8n,record.length,at,record.slice(at)]}),
+      (record,at)=>({tag:'Piece',values:[7n,record.length+1,at,record.slice(at)]}),
+      (record,at)=>({tag:'Piece',values:[7n,record.length,at+1,record.slice(at)]}),
+      (record,at)=>({tag:'Piece',values:[7n,record.length,at,bytes()]}),
+      (record,at)=>batch(99n,[]),
+    ]){
+      const t=await session(), record=t.h.server.codec.encode(t.image(t.wires[0],4096));
+      await t.send(t.piece(7n,record,0,100));
+      assert.equal(t.incompatible(),false);
+      await t.send(bad(record,100));
+      assert.deepEqual(t.seen,[]);assert.equal(t.incompatible(),true,'a malformed transfer');
+    }
+
+    const reset=await session(), held=reset.h.server.codec.encode(reset.image(reset.wires[0],4096));
+    await reset.send(reset.piece(7n,held,0,100));
+    await reset.send({tag:'Reset',values:[50n,{tag:'Holder'},0n,[],[],[]]});
+    assert.equal(reset.incompatible(),false);
+    await reset.send(reset.piece(7n,held,100));
+    assert.equal(reset.incompatible(),true,'a Reset discards the open transfer');
+
+    const lost=await session(), cut=lost.h.server.codec.encode(lost.image(lost.wires[0],4096));
+    await lost.send(lost.piece(7n,cut,0,100));
+    lost.h.server.close(lost.h.server.sockets[0],1006);await settle();await lost.h.time.advance(60000);await ready(lost.h);
+    assert.deepEqual(lost.offers(),[offer,offer],'each connection offers again');
+    await lost.send(lost.piece(7n,cut,100));
+    assert.deepEqual(lost.seen,[]);
+    assert.equal(lost.incompatible(),true,'a loss discards the open transfer');
+
+    const refused=await session();
+    const room={tag:'Refused',value:{tag:'Budget',value:{requested:BigInt(offer)*2n,available:BigInt(offer)}}};
+    await refused.send({tag:'Ended',values:[refused.wires[0],room]});
+    assert.deepEqual(refused.ends,[room]);
+    assert.deepEqual(refused.subs.map(sub=>sub.value().tag),['Ended','Pending']);
+    await refused.send(refused.image(refused.wires[1],offer));
+    assert.deepEqual(refused.seen,[refused.subs[1].id],'the sibling instance still takes an image');
+    assert.deepEqual(refused.h.server.sent.filter(f=>f.tag==='Subscribe').map(f=>f.values[0]),refused.wires,'no resubscribe');
+    assert.equal(refused.incompatible(),false);
+  };
   tests.incompatible_is_terminal=async()=>{
     const h=await setup();await ready(h);
     h.server.close(h.server.sockets[0],1008);await settle();await h.time.advance(120000);
@@ -1505,7 +1598,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const h=await setup(new Memory(),{prepare:server=>{server.welcome=false;}});
     h.client.observeState((state,code)=>states.push([state,code]));
     const refused=assert.rejects(h.client.whenReady(),{code:'Incompatible'});
-    assert.deepEqual(h.server.sockets[0].protocols.slice(0,2),['hirsel.16','hirsel']);
+    assert.deepEqual(h.server.sockets[0].protocols.slice(0,2),['hirsel.17','hirsel']);
     h.server.close(h.server.sockets[0],4405);
     await refused;await h.time.advance(120000);
     assert.equal(h.client.state,'Incompatible');assert.deepEqual(states.at(-1),['Incompatible',4405]);

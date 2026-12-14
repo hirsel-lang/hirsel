@@ -247,7 +247,7 @@ function advance(state: KernelState, event: Event): Transition {
       }
       case 'SendHello': {
         request = {tag: 'Send', value: {tag: 'Hello', values: [state.wants, state.demand,
-          state.bookmark ? some(state.bookmark) : none]}};
+          state.bookmark ? some(state.bookmark) : none, state.open ? recordOffer(state.open) : 0]}};
         break;
       }
     }
@@ -362,6 +362,12 @@ function frameCostWork(frame: Frame): number {
     return work;
   }
   return 0;
+}
+
+/** The largest Batch carrying a Complete a connection offers in its Hello. */
+export function recordOffer({hard, reserve}: Open): number {
+  const room = hard.bytes - reserve.bytes;
+  return Number(room < 0xffffffffn ? room : 0xffffffffn);
 }
 
 export function frameCost(frame: Frame): Budget {

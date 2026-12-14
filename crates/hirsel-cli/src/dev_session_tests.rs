@@ -450,6 +450,7 @@ fn rejoin_rebinds_room_transact_compute_preserves_set_and_ends_incompatible_subs
             head_bytes: 256,
         },
         None,
+        262_144,
     );
     write_ws_frame(&mut client, true, 2, &encode(&hello).unwrap());
     let (_, raw_hello) = read_ws_frame(&mut place1);
@@ -501,7 +502,7 @@ fn rejoin_rebinds_room_transact_compute_preserves_set_and_ends_incompatible_subs
     place2.write_all(switching.as_bytes()).unwrap();
 
     let (_, raw_rejoin_hello) = read_ws_frame(&mut place2);
-    let Frame::Hello(wants, _, _) = decode::<Frame>(&raw_rejoin_hello).unwrap() else {
+    let Frame::Hello(wants, _, _, _) = decode::<Frame>(&raw_rejoin_hello).unwrap() else {
         panic!("expected Hello on rejoin");
     };
     assert_eq!(wants[0].identity, entry_id("pkg/main/q(v1)"));
@@ -812,6 +813,7 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
             head_bytes: 256,
         },
         None,
+        262_144,
     );
     write_ws_frame(&mut client, true, 2, &encode(&hello).unwrap());
     let _ = read_ws_frame(&mut place);

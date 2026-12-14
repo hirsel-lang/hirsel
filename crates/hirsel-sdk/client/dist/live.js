@@ -38,7 +38,7 @@ import { canReconnect, credential, current, laneOwed, ownsHttp, stableMs } from 
 /**
  * @import {SessionAction} from './kernel.js'
  */
-import { admitCallDirect, Frame as protocolFrame, initialState, openRefusal } from './kernel.js';
+import { admitCallDirect, Frame as protocolFrame, initialState, openRefusal, recordOffer } from './kernel.js';
 /**
  * @import {IntentPhase, Open} from './protocol/step.js'
  */
@@ -413,7 +413,10 @@ export class Client extends Session {
          * @type {Open}
          */
         (this.kernel.open));
-        const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, {
+        const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, recordOffer((/**
+         * @type {Open}
+         */
+        (this.kernel.open))), {
             schedule: drain => { this.enqueueVoid(drain); },
             capacity: bytes => { this.enqueueVoid(() => this.publications.rawCapacity(bytes, epoch)); },
             frame: frame => this.advance({ tag: 'Received', values: [attempt, frame] }),

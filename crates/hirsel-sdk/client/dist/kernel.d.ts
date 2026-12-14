@@ -119,6 +119,8 @@ export interface Transition extends StepOutput {
     readonly actions: readonly SessionAction[];
     readonly completed?: Completion;
 }
+/** The largest Batch carrying a Complete a connection offers in its Hello. */
+export declare function recordOffer({ hard, reserve }: Open): number;
 export declare function frameCost(frame: Frame): Budget;
 export declare function frameFits(state: KernelState, frame: Frame): boolean;
 export declare function frameFitCost(state: KernelState, frame: Frame): number;
