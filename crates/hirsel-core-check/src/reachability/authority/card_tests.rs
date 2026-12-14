@@ -32,8 +32,9 @@ fn persisted_declarations_solve_as_a_fresh_walk() {
             .check
             .function
             .ok_or_else(|| io::Error::other("no function"))?;
+        let ir = body.transient_ir()?;
         Ok(Arc::new(dependencies(
-            body.ir()?,
+            &ir,
             root,
             body.check.template.as_ref(),
         )))
