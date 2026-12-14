@@ -2070,15 +2070,25 @@ the desk's served source, `group:NAME[@INCARNATION]`.
   refuses every pin, which turns the served source off for that Place. The read and the
   reply are charged to the host-control task's limit, so the desk takes no byte from the
   head's or a call's limit.
-- **Timeline.** A production host pins nothing but leased pins and retains zero timeline
-  (never sends `HostDeskTimeline`; `version:` / `at:` targets refuse `NoWindow`). On
-  `hirsel dev`, when [`host.dev.desk.timeline_bytes`](../../../docs/launch-settings.md#host-dev-desk-timeline-bytes)
-  is nonzero (default 16 MiB), the dev launcher sends `HostDeskTimeline(budget)` (`HostCommand`
-  tag 10) after `HostStoreAccepted`; the head then records a `Snapshot` per committed version
-  and evicts oldest entries first so retained bytes never exceed `budget`. Historical
-  `--at version:BRANCH,V` and `--at at:BRANCH,MS` queries over the dev desk ingress resolve
-  against retained timeline snapshots (refusing evicted boundaries with `BelowFloor`/`Past`)
-  and lease a normal desk pin at that snapshot.
+- **Dev history.** A production host and a dev host with
+  [`host.dev.desk.timeline_bytes`](../../../docs/launch-settings.md#host-dev-desk-timeline-bytes)
+  set to zero have no capture grant. The Place grants leased pins only for live reads.
+  A historical target at that interface refuses `NoWindow`. An accepted dev open may
+  receive a grant from the session through operator-only `HostHistory` (tag 10).
+  The reply is `PlaceHistory` (tag 39). A grant names its session, member, continuity
+  epoch, open, serving activation and serial. The host pulls a sealed byte prefix in
+  bounded pieces and acknowledges its length and last serial. A lost acknowledgement
+  does not release the grant. Closing discards the buffer and all open-local evidence.
+  The session retains complete authorized logical states, resolves historical selectors
+  and accounts for all opens, transfers and readers under one limit. A missing commit
+  fences affected selectors. Neither recording nor replay admits a grant.
+- **Call identity.** On an enabled private upstream upgrade the Runner returns
+  `X-Hirsel-Dev-History` with decimal open and connection numbers separated by a colon.
+  The proxy strips it. Occurrences start at one and count every Call start and Subscribe
+  in upstream order. Pieces and internal retries consume no number. A receipt names
+  the actual Store base, original activation and occurrence, entry, arguments, caller,
+  observable inputs and result. Only an unambiguous match may enable exact replay.
+  A refused or incomplete capture leaves live execution and delivery unchanged.
 - **Log.** `note` is `DeskNote(collection, plan, rows, read_bytes, refused)`: the frame's
   collection name, empty when it is longer than 128 bytes or the frame names none, the plan
   (`Catalog`, `Get`, `Page`, `Count`, `ChangesPage` or `Stats`, or none for a frame refused
@@ -2097,11 +2107,13 @@ the desk's served source, `group:NAME[@INCARNATION]`.
   `runner_desk_reads_no_credential` (L-D8, and the reserved refusal) and
   `runner_desk_pages_alike` (E-L3: the rows and their order are the same at every page
   size; E-L7: a 10,000-row scan is at most 11 frames and 5,000 keys are 5 `Get` frames at
-  the default bounds), `runner_desk_dev_timeline_commits_and_eviction` (dev session timeline
-  retains commits within `timeline_bytes`, answers historical `version:`/`at:` frames, evicts
-  oldest entries cleanly on overflow, and redacts credentials/reserved tables on historical
-  reads) and `runner_desk_production_retains_zero_timeline` (production `head_desk_of` retains
-  zero timeline entries across commits and refuses historical targets `NoWindow`).
+  the default bounds), `runner_desk_dev_timeline_commits_and_eviction`
+  (operator-only pull, sealed prefixes, redaction and credit release),
+  `runner_history_batch_binds_each_base_and_skips_duplicate` (deciding images and
+  correlation), `runner_history_receipt_carries_observed_span` (the transaction's observed
+  trace), `runner_history_query_uses_the_published_root` (published clock and root under
+  a concurrent writer), and `runner_desk_production_retains_zero_timeline` (live desk reads
+  and `NoWindow` for historical targets).
   `host_desk_answers_only_the_operator_socket` (platform, L-D12): a
   `Desk` frame on the Fleet link listener is `Denied` and reaches no Place.
   `desk_pin_reads_its_snapshot` (Store, L-D9): pages of one pin are one Snapshot's rows

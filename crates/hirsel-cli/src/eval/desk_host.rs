@@ -16,6 +16,7 @@ pub(crate) use super::desk_package::{desk_package, schema_module_source};
 
 pub(crate) const DESK_EXCHANGE_DEF: &str = "desk@1/desk/exchange";
 pub(crate) const DESK_WRITE_DEF: &str = "desk@1/desk/write_frame";
+pub(crate) const DESK_HISTORY_DEF: &str = "desk@1/desk/history_image";
 
 pub(crate) trait DeskTransport {
     fn exchange(
@@ -24,6 +25,10 @@ pub(crate) trait DeskTransport {
         target: DeskTarget,
         frame: &[u8],
     ) -> Result<(u64, Vec<u8>), String>;
+
+    fn history_image(&mut self, _token: u64, _limit: u64) -> Result<Vec<u8>, String> {
+        Err("this desk holds no dev history".into())
+    }
 }
 
 pub(crate) struct DevDeskTransport {
@@ -40,12 +45,17 @@ impl DeskTransport for DevDeskTransport {
         crate::request::launch::dev::control::desk_exchange(&self.directory, pin, target, frame)
             .map_err(|(why, _)| why)
     }
+
+    fn history_image(&mut self, token: u64, limit: u64) -> Result<Vec<u8>, String> {
+        crate::request::launch::dev::control::history_image(&self.directory, token, limit)
+    }
 }
 
 pub(crate) struct DeskState<'a> {
     transport: &'a mut dyn DeskTransport,
     target: DeskTarget,
     pin: u64,
+    history: Option<(u64, u64)>,
     row_limit: u64,
     read_limit: u64,
     record_trace: bool,
@@ -93,6 +103,7 @@ impl<'a> DeskState<'a> {
             transport,
             target,
             pin: 0,
+            history: None,
             row_limit,
             read_limit,
             record_trace,
@@ -106,6 +117,28 @@ impl<'a> DeskState<'a> {
             capped: None,
             trace: Vec::new(),
         }
+    }
+
+    /// Reads through a dev history reader lease and lets the evaluator import its state.
+    pub(crate) fn with_history(mut self, token: u64, byte_limit: u64) -> Self {
+        self.pin = token;
+        self.history = Some((token, byte_limit));
+        self
+    }
+
+    pub(crate) fn has_history(&self) -> bool {
+        self.history.is_some()
+    }
+
+    fn history_image(&mut self) -> Result<Vec<u8>, PureStop> {
+        let (token, limit) = self.history.ok_or(PureStop::WorldOperation)?;
+        let image = self.transport.history_image(token, limit).map_err(|why| {
+            self.trace.push(format!("history image refused: {why}"));
+            PureStop::WorldOperation
+        })?;
+        self.exchanges += 1;
+        self.bytes_read = self.bytes_read.saturating_add(image.len() as u64);
+        Ok(image)
     }
 
     pub(crate) fn fetch_catalog(&mut self) -> Result<(u64, Vec<Collection>), String> {
@@ -657,7 +690,9 @@ impl EvalHost for DeskHost<'_> {
             return false;
         }
         let name = def.to_string();
-        name == DESK_EXCHANGE_DEF || name == DESK_WRITE_DEF
+        name == DESK_EXCHANGE_DEF
+            || name == DESK_WRITE_DEF
+            || (name == DESK_HISTORY_DEF && self.desk.as_ref().is_some_and(DeskState::has_history))
     }
 
     fn call(&mut self, call: &EvalHostCall<'_>) -> Result<(EvalHostResult, u64), PureStop> {
@@ -677,6 +712,14 @@ impl EvalHost for DeskHost<'_> {
             let req_bytes = call.read_bytes(req_index).ok_or(PureStop::WorldOperation)?;
             let (reply_bytes, steps) = desk.exchange_frame(&req_bytes)?;
             return Ok((EvalHostResult::Bytes(reply_bytes), steps));
+        }
+        if def_name == DESK_HISTORY_DEF {
+            let Some(desk) = self.desk.as_mut() else {
+                return Err(PureStop::WorldOperation);
+            };
+            let image = desk.history_image()?;
+            let steps = 1u64.saturating_add(image.len() as u64);
+            return Ok((EvalHostResult::Bytes(image), steps));
         }
         if def_name == DESK_WRITE_DEF {
             let Some(desk) = self.desk.as_mut() else {

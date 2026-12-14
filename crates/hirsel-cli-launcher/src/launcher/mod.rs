@@ -443,6 +443,11 @@ impl<I: Images> Launcher<I> {
                 ChildNotice::Reply(child, HostReply::CallAnswer(ticket, body)) => {
                     self.hub_answer(child, ticket, body);
                 }
+                ChildNotice::Reply(child, reply @ HostReply::History(..)) => {
+                    if let Some(dev) = &mut self.dev {
+                        dev.history_reply(child, reply);
+                    }
+                }
                 ChildNotice::Reply(child, reply) => {
                     let reply = self.capture_answer(&child, reply);
                     if let HostReply::MailboxDepth(at, depth) = reply {
@@ -694,6 +699,13 @@ impl<I: Images> Launcher<I> {
     }
 
     fn command(&mut self, child: Child, command: &HostCommand) {
+        if matches!(command, HostCommand::History(..)) {
+            self.emit(Event::Placed(
+                child,
+                HostReply::Refused("history requires a private dev open".into()),
+            ));
+            return;
+        }
         if let Some(reply) = self.capture_request(&child, command) {
             self.emit(Event::Placed(child, reply));
             return;

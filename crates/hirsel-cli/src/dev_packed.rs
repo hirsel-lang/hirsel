@@ -182,6 +182,9 @@ impl<'a> Supervisor<'a> {
                 self.options.retired_code_bytes,
                 self.telemetry.clone(),
             )?;
+            if let Some(history) = &self.history {
+                packed.set_history(history.clone());
+            }
             packed.register(
                 &self.options.name,
                 &self.listener,

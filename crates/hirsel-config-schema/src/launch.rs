@@ -518,7 +518,7 @@ pub const DEV_DESK_TIMELINE_BYTES: Number = Number {
     max: 1 << 30,
     default: Some(16 << 20),
     omitted: "",
-    effect: "Bounds the bytes retained by a hirsel dev Place's in-memory session timeline across commits. Oldest entries evict first so retained bytes never exceed the bound. Zero disables the dev timeline; production hosts always retain zero timeline.",
+    effect: "Bounds in-memory history for one dev session across active and draining Places. Capture grants, transfers, retained snapshots and receipts share the bound. Oldest entries evict first. Zero disables history. Production hosts retain no history.",
 };
 pub const RESIDENT_IDLE: Number = Number {
     key: "host.compiler.resident.idle_exit",

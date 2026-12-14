@@ -28,6 +28,7 @@ fn serve_input_coalescable(msg: ServeInput) -> bool noalloc {
 }
 
 type ServeCrossOutbox {
+    history: Option[Box[HistoryFront]],
     to_head: core.Client[ServeToHead],
     to_pub: core.Client[CrossPubIn],
     held_to_head: Option[ServeToHead],
@@ -52,6 +53,7 @@ fn new_serve_cross_outbox(
     staged_limit: u64,
 ) -> ServeCrossOutbox {
     ServeCrossOutbox(
+        history: None,
         to_head: take to_head,
         to_pub: take to_pub,
         held_to_head: None,
@@ -116,7 +118,7 @@ fn try_flush_held_to_head(mut outbox: ServeCrossOutbox, now: u64) -> bool {
     drain_pending_owner_left(mut outbox, now)
 }
 
-fn flush_cross_turn_batch(mut outbox: ServeCrossOutbox, now: u64) -> bool {
+fn flush_cross_turn_batch[M](_mode: M, mut outbox: ServeCrossOutbox, now: u64) -> bool {
     if !try_flush_held_to_head(mut outbox, now) {
         return false
     }
@@ -130,7 +132,8 @@ fn flush_cross_turn_batch(mut outbox: ServeCrossOutbox, now: u64) -> bool {
     outbox.staged_bytes = 0u64
     map.clear(mut outbox.staged_batch_index)
     let mut raw: Bytes = list.with_capacity(order.max(128u64, est))
-    let msg = if list.len(outbox.staged_batches) == 1u64
+    let msg = if bytes[M] == bytes[()]
+        && list.len(outbox.staged_batches) == 1u64
         && list.len(outbox.staged_cursors) == 0u64
         && list.len(outbox.staged_checks) == 0u64 {
         let CrossRowPosts(
@@ -142,6 +145,13 @@ fn flush_cross_turn_batch(mut outbox: ServeCrossOutbox, now: u64) -> bool {
         result.unwrap(std.codec.encode(codec, mut raw, take items))
         CrossRunBatch(row_id, session, take raw)
     } else {
+        let mut open = 0u64
+        if bytes[M] != bytes[()] {
+            if let Some(front) = view outbox.history {
+                open = front.open
+                history_number_posts(front, mut outbox.staged_batches)
+            }
+        }
         let payload = CrossTurnBatchPayload(
             cursors: replace(mut outbox.staged_cursors, list.new()),
             batches: replace(mut outbox.staged_batches, list.new()),
@@ -149,7 +159,11 @@ fn flush_cross_turn_batch(mut outbox: ServeCrossOutbox, now: u64) -> bool {
         )
         let codec: std.codec.Codec[CrossTurnBatchPayload] = std.codec.of()
         result.unwrap(std.codec.encode(codec, mut raw, take payload))
-        CrossTurnBatch(take raw)
+        if bytes[M] == bytes[()] {
+            CrossTurnBatch(take raw)
+        } else {
+            CrossHistoryTurn(open, take raw)
+        }
     }
     if !try_send_to_head(mut outbox, take msg, now) {
         return false
@@ -189,7 +203,8 @@ fn row_has_cross_outbox_work(work: WireWork) -> bool noalloc {
     }
 }
 
-fn collect_row_cross_outbox[C: send](
+fn collect_row_cross_outbox[C: send, M](
+    mode: M,
     mut outbox: ServeCrossOutbox,
     mut row: WireRow[C],
     id: u64,
@@ -215,7 +230,7 @@ fn collect_row_cross_outbox[C: send](
     }
     let mut cleared_gate = false
     if let Some(take claim) = replace(mut row.work.state.requests.cross_queue_claim, None) {
-        if !flush_cross_turn_batch(mut outbox, now) {
+        if !flush_cross_turn_batch(mode, mut outbox, now) {
             row.work.state.requests.cross_queue_claim = Some(take claim)
             if outbox.head_lost {
                 if !row.transport.closing {
@@ -288,7 +303,7 @@ fn collect_row_cross_outbox[C: send](
             outbox.staged_items + add_items > CROSS_OUTBOX_MAX_ITEMS
                 || outbox.staged_bytes + add_bytes > outbox.staged_limit
         ) {
-        if !flush_cross_turn_batch(mut outbox, now) {
+        if !flush_cross_turn_batch(mode, mut outbox, now) {
             if outbox.head_lost {
                 if !row.transport.closing {
                     wire_owner_refuse(mut row, 1013u16)
@@ -341,7 +356,7 @@ fn collect_row_cross_outbox[C: send](
 }
 
 fn queue_cross_owner_left(mut outbox: ServeCrossOutbox, id: u64, now: u64) {
-    let _ = flush_cross_turn_batch(mut outbox, now)
+    let _ = flush_cross_turn_batch((), mut outbox, now)
     if outbox.head_lost {
         return
     }
@@ -501,6 +516,7 @@ fn serve_rows_cross[C: send, S: send](
     }
     let mut owners: SeatTable[u64, SessionTask[C, S]] = seat_table()
     let mut prepared_service: Option[(Box[Service[C]], Option[WireRetirement])] = None
+    let mut history_open = 0u64
     let mut deployment = take initial_deployment
     let mut cross_outbox: Option[ServeCrossOutbox] = match view cross_init {
         Some(
@@ -540,6 +556,7 @@ fn serve_rows_cross[C: send, S: send](
             StepReadyRows => {
                 while let Some(id) = deque.pop_front(mut queues.ready) {
                     step_ready_row_cross(
+                        (),
                         mut owners,
                         mut shared,
                         id,
@@ -563,7 +580,42 @@ fn serve_rows_cross[C: send, S: send](
                 shared_publish_settled(mut shared)
                 if let Some(mut outbox) = cross_outbox {
                     let now = host.mono_ns(time)
-                    let _ = flush_cross_turn_batch(mut outbox, now)
+                    let _ = flush_cross_turn_batch((), mut outbox, now)
+                    let _ = drain_pending_pub_cleanup(mut outbox, now)
+                    sync_cross_retry_due(outbox, mut queues.due)
+                    if outbox.pub_lost {
+                        deque.push_back(mut queues.effects, CrossPubClosed)
+                    }
+                }
+                Ok(RowDone)
+            },
+            HistoryReadyRows => {
+                while let Some(id) = deque.pop_front(mut queues.ready) {
+                    step_ready_row_cross(
+                        1u64,
+                        mut owners,
+                        mut shared,
+                        id,
+                        window,
+                        time,
+                        tasks,
+                        pub_to,
+                        to,
+                        config.socket,
+                        limit,
+                        park_service,
+                        resume_service,
+                        mut queues.due,
+                        mut queues.wall_due,
+                        mut queues.effects,
+                        mut queues.ready,
+                        mut cross_outbox,
+                    )
+                }
+                shared_publish_settled(mut shared)
+                if let Some(mut outbox) = cross_outbox {
+                    let now = host.mono_ns(time)
+                    let _ = flush_cross_turn_batch(1u64, mut outbox, now)
                     let _ = drain_pending_pub_cleanup(mut outbox, now)
                     sync_cross_retry_due(outbox, mut queues.due)
                     if outbox.pub_lost {
@@ -726,6 +778,27 @@ fn serve_rows_cross[C: send, S: send](
                 shared_released(mut shared, take batch)
                 Ok(RowDone)
             },
+            SetHistoryOpen(open, room, take markers) => {
+                history_open = 0
+                if let Some(mut outbox) = cross_outbox {
+                    outbox.history = None
+                    if open != 0 && room > 256 {
+                        let space = bound bytes room {
+                            box
+                                .new(HistoryFront(
+                                open,
+                                markers: take markers,
+                                points: list.with_capacity((room - 256) / bytes[HistoryPoint]),
+                            ))
+                        }
+                        if let Ok(take front) = take space {
+                            outbox.history = Some(take front)
+                            history_open = open
+                        }
+                    }
+                }
+                Ok(RowFlag(open == history_open))
+            },
             OpeningChunk(id, front, take part) => {
                 if let Some(i) = seat_position(owners, id) {
                     if let Some(mut pending) = owners.rows[i].1.opening {
@@ -736,6 +809,8 @@ fn serve_rows_cross[C: send, S: send](
                         )
                         if let OpenFailed = opening_chunk(
                             mut pending.handshake,
+                            history_open,
+                            id,
                             part,
                             port,
                             front_fence.row_bytes,
@@ -772,6 +847,22 @@ fn serve_rows_cross[C: send, S: send](
                         }
                     }
                 }
+                Ok(RowDone)
+            },
+            HistoryMessage(id, take whole, take digests) => {
+                if let Some(mut outbox) = cross_outbox {
+                    if let Some(mut front) = outbox.history {
+                        history_arrived(mut front, id, whole)
+                    }
+                }
+                deliver_front_message(
+                    mut owners,
+                    mut shared,
+                    mut queues.ready,
+                    id,
+                    take whole,
+                    take digests,
+                )
                 Ok(RowDone)
             },
             FrontMessage(id, take whole, take digests) => {

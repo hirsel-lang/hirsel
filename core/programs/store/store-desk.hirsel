@@ -171,7 +171,11 @@ fn desk_audited(entry: CatalogEntry, schemas: CatalogSchemas) -> bool {
 
 // Whether no desk reads this collection's or index's rows: it holds credential material,
 // or it is in the reserved namespace without an audited schema, or it indexes such a table.
-fn desk_reserved(session: DeskSession, entry: CatalogEntry, schemas: CatalogSchemas) -> bool {
+fn desk_reserved(
+    records: List[(CatalogEntry, CatalogSchemas)],
+    entry: CatalogEntry,
+    schemas: CatalogSchemas,
+) -> bool {
     if desk_credentials(entry.name) || desk_credentials(entry.table) {
         return true
     }
@@ -179,7 +183,7 @@ fn desk_reserved(session: DeskSession, entry: CatalogEntry, schemas: CatalogSche
         return true
     }
     if entry.table != entry.name && std.string.starts_with(entry.table, "hirsel.") {
-        for (other, theirs) in session.catalog {
+        for (other, theirs) in records {
             if other.name == entry.table {
                 return !desk_audited(other, theirs)
             }
@@ -202,7 +206,6 @@ pub opaque type DeskPins: send {
 type DeskPin: send {
     number: u64,
     at: Snapshot,
-    base: Option[Snapshot],
     // When the lease ends, and when the pin ends whatever its lease.
     ends: u64,
     dies: u64
@@ -274,325 +277,6 @@ pub type DeskTarget: codec + send =
     | DeskDiffLast
     | DeskDiffBase
 
-// Minimum retained-byte charge per dev timeline entry so empty or overwrite-only commits
-// remain strictly bounded by `timeline_bytes`.
-const DESK_TIMELINE_ENTRY_OVERHEAD: u64 = 256u64
-
-type DeskTimelineEntry: send {
-    version: u64,
-    wall_ms: u64,
-    bytes_held: u64,
-    at: Snapshot,
-}
-
-/// Bounded in-memory session timeline for `hirsel dev` (RUNNER-SPEC §14.13). Production
-/// hosts bind `budget == 0`, retaining zero entries and pinning nothing per commit.
-pub opaque type DeskTimeline: send {
-    entries: List[DeskTimelineEntry],
-    budget: u64,
-    retained: u64,
-    recorded: bool,
-    last_version: u64,
-    last_resident: u64,
-}
-
-/// An empty dev timeline bounded by `budget` bytes. Zero disables retention.
-pub fn desk_timeline(budget: u64) -> DeskTimeline {
-    DeskTimeline(
-        entries: list.new(),
-        budget: budget,
-        retained: 0u64,
-        recorded: false,
-        last_version: 0u64,
-        last_resident: 0u64,
-    )
-}
-
-/// A disabled timeline (production default): retains zero entries.
-pub fn desk_timeline_disabled() -> DeskTimeline {
-    desk_timeline(0u64)
-}
-
-pub fn desk_timeline_len(tl: DeskTimeline) -> u64 {
-    list.len(tl.entries)
-}
-
-pub fn desk_timeline_retained_bytes(tl: DeskTimeline) -> u64 {
-    tl.retained
-}
-
-pub fn desk_timeline_budget(tl: DeskTimeline) -> u64 {
-    tl.budget
-}
-
-/// Updates the dev timeline's byte bound, evicting oldest entries to stay within `budget`,
-/// and records the current head when `budget > 0`.
-pub fn desk_timeline_set_budget(mut tl: DeskTimeline, budget: u64, db: Db) {
-    tl.budget = budget
-    if budget == 0u64 {
-        tl.entries = list.new()
-        tl.retained = 0u64
-        tl.recorded = false
-        return
-    }
-    let limit_evict = list.len(tl.entries)
-    while list.len(tl.entries) > 0u64 && tl.retained > tl.budget limit limit_evict {
-        let evicted = list.remove(mut tl.entries, 0u64)
-        tl.retained -= evicted.bytes_held
-    }
-    desk_timeline_record(mut tl, db)
-}
-
-/// Records the current head snapshot into `tl` if `tl.budget > 0` and the head version has
-/// advanced since the last recorded entry. Evicts oldest entries so `retained <= budget`.
-pub fn desk_timeline_record(mut tl: DeskTimeline, db: Db) {
-    if tl.budget == 0u64 {
-        return
-    }
-    let ver = main_commit_version(db)
-    if tl.recorded && ver <= tl.last_version {
-        return
-    }
-    let resident = db.accounting.resident
-    let delta = if !tl.recorded {
-        resident
-    } else if resident >= tl.last_resident {
-        resident - tl.last_resident
-    } else {
-        tl.last_resident - resident
-    }
-    let charge = int.saturating_add(DESK_TIMELINE_ENTRY_OVERHEAD, delta)
-    tl.recorded = true
-    tl.last_version = ver
-    tl.last_resident = resident
-    if charge > tl.budget {
-        tl.entries = list.new()
-        tl.retained = 0u64
-        return
-    }
-    let limit_evict = list.len(tl.entries)
-    while list.len(tl.entries) > 0u64
-        && int.saturating_add(tl.retained, charge) > tl.budget limit limit_evict {
-        let evicted = list.remove(mut tl.entries, 0u64)
-        tl.retained -= evicted.bytes_held
-    }
-    let at = snapshot(db)
-    let wall_ms = host.wall_ms(db.clock)
-    list.push(
-        mut tl.entries,
-        DeskTimelineEntry(version: ver, wall_ms: wall_ms, bytes_held: charge, at: take at),
-    )
-    tl.retained += charge
-}
-
-fn desk_timeline_resolve(
-    tl: DeskTimeline,
-    target: DeskTarget,
-) -> Result[Snapshot, desk_frame.Refusal] {
-    if tl.budget == 0u64 {
-        return Error(Store("NoWindow"))
-    }
-    let total = list.len(tl.entries)
-    if total == 0u64 {
-        return Error(Store("NoData"))
-    }
-    match target {
-        DeskLatest => Ok(clone(tl.entries[total - 1u64].at)),
-        DeskVersion(br, v) => {
-            if br != 0u32 {
-                return Error(Store("NoData"))
-            }
-            if v < tl.entries[0u64].version {
-                return Error(Store("BelowFloor"))
-            }
-            if v > tl.entries[total - 1u64].version {
-                return Error(Store("Future"))
-            }
-            for i in 0 .. total {
-                if tl.entries[i].version == v {
-                    return Ok(clone(tl.entries[i].at))
-                }
-            }
-            Error(Store("VersionAbsent"))
-        },
-        DeskAt(br, ms) => {
-            if br != 0u32 {
-                return Error(Store("NoData"))
-            }
-            if ms < tl.entries[0u64].wall_ms {
-                return Error(Store("Past"))
-            }
-            if ms > tl.entries[total - 1u64].wall_ms {
-                return Error(Store("Future"))
-            }
-            let mut best = 0u64
-            for i in 0 .. total {
-                if tl.entries[i].wall_ms <= ms {
-                    best = i
-                } else {
-                    break
-                }
-            }
-            Ok(clone(tl.entries[best].at))
-        },
-        _ => Error(Malformed),
-    }
-}
-
-fn desk_timeline_resolve_diff_boundary(
-    tl: DeskTimeline,
-    boundary: DeskBoundary,
-) -> Result[Snapshot, desk_frame.Refusal] {
-    if tl.budget == 0u64 {
-        return Error(Store("NoWindow"))
-    }
-    let total = list.len(tl.entries)
-    if total == 0u64 {
-        return Error(Store("NoData"))
-    }
-    let oldest = tl.entries[0u64].version
-    match boundary {
-        BoundaryLatest => Ok(clone(tl.entries[total - 1u64].at)),
-        BoundaryVersion(br, v) => {
-            if br != 0u32 {
-                return Error(Store("NoData"))
-            }
-            if v < oldest {
-                return Error(Store("BelowFloor: oldest pinned version is \(oldest)"))
-            }
-            if v > tl.entries[total - 1u64].version {
-                return Error(Store("Future"))
-            }
-            for i in 0 .. total {
-                if tl.entries[i].version == v {
-                    return Ok(clone(tl.entries[i].at))
-                }
-            }
-            Error(Store("VersionAbsent: oldest pinned version is \(oldest)"))
-        },
-        BoundaryAt(br, ms) => {
-            if br != 0u32 {
-                return Error(Store("NoData"))
-            }
-            if ms < tl.entries[0u64].wall_ms {
-                return Error(Store("Past: oldest pinned version is \(oldest)"))
-            }
-            if ms > tl.entries[total - 1u64].wall_ms {
-                return Error(Store("Future"))
-            }
-            let mut best = 0u64
-            for i in 0 .. total {
-                if tl.entries[i].wall_ms <= ms {
-                    best = i
-                } else {
-                    break
-                }
-            }
-            Ok(clone(tl.entries[best].at))
-        },
-    }
-}
-
-fn desk_pin_insert(
-    mut pins: DeskPins,
-    db: Db,
-    take at: Snapshot,
-    take base: Option[Snapshot],
-) -> Result[(u64, Snapshot, Option[Snapshot]), desk_frame.Refusal] {
-    desk_pins_sweep(mut pins, db)
-    if list.len(pins.pins) >= pins.most || pins.next > DESK_PIN_COUNT {
-        return Error(Busy)
-    }
-    let now = host.mono_ns(db.clock)
-    let ends = int.saturating_add(now, pins.lease_ns)
-    let dies = int.saturating_add(now, pins.age_ns)
-    let taken = pins.tag | pins.next
-    pins.next += 1
-    let pin_base = match view base {
-        Some(b) => Some(clone(b)),
-        None => None,
-    }
-    list.push(
-        mut pins.pins,
-        DeskPin(
-            number: taken,
-            at: clone(at),
-            base: take pin_base,
-            ends: order.min(ends, dies),
-            dies: dies,
-        ),
-    )
-    Ok((taken, take at, take base))
-}
-
-/// The pin a frame naming `number` and `target` is answered at, its Snapshot, and any base
-/// Snapshot for a two-boundary diff. When `number != 0`, `DeskDiffBase` reads the pin's base
-/// Snapshot; any other target reads the pin's `at` Snapshot (carrying its `base`, if any).
-/// When `number == 0`, `DeskDiff` and `DeskDiffLast` validate and pin both boundaries
-/// atomically from `tl` before answering any frame.
-pub fn desk_lease_target(
-    mut pins: DeskPins,
-    tl: DeskTimeline,
-    db: Db,
-    number: u64,
-    target: DeskTarget,
-) -> Result[(u64, Snapshot, Option[Snapshot]), desk_frame.Refusal] {
-    if number != 0u64 {
-        desk_pins_sweep(mut pins, db)
-        let now = host.mono_ns(db.clock)
-        let ends = int.saturating_add(now, pins.lease_ns)
-        for i in 0 .. list.len(pins.pins) {
-            if pins.pins[i].number == number {
-                pins.pins[i].ends = order.min(ends, pins.pins[i].dies)
-                if let DeskDiffBase = target {
-                    let Some(b) = view pins.pins[i].base else {
-                        return Error(Malformed)
-                    }
-                    return Ok((number, clone(b), None))
-                }
-                let base = match view pins.pins[i].base {
-                    Some(b) => Some(clone(b)),
-                    None => None,
-                }
-                return Ok((number, clone(pins.pins[i].at), take base))
-            }
-        }
-        return Error(SnapshotExpired)
-    }
-    match target {
-        DeskLatest => {
-            let (taken, at) = desk_lease(mut pins, db, 0u64)?
-            Ok((taken, take at, None))
-        },
-        DeskVersion(_, _) | DeskAt(_, _) => {
-            let at = desk_timeline_resolve(tl, target)?
-            desk_pin_insert(mut pins, db, take at, None)
-        },
-        DeskDiff(from_b, to_b) => {
-            let from_snap = desk_timeline_resolve_diff_boundary(tl, from_b)?
-            let to_snap = desk_timeline_resolve_diff_boundary(tl, to_b)?
-            desk_pin_insert(mut pins, db, take to_snap, Some(take from_snap))
-        },
-        DeskDiffLast => {
-            if tl.budget == 0u64 {
-                return Error(Store("NoWindow"))
-            }
-            let total = list.len(tl.entries)
-            if total == 0u64 {
-                return Error(Store("NoData"))
-            }
-            if total < 2u64 {
-                let oldest = tl.entries[0u64].version
-                return Error(Store("BelowFloor: oldest pinned version is \(oldest)"))
-            }
-            let from_snap = clone(tl.entries[total - 2u64].at)
-            let to_snap = clone(tl.entries[total - 1u64].at)
-            desk_pin_insert(mut pins, db, take to_snap, Some(take from_snap))
-        },
-        DeskDiffBase => Error(Malformed),
-    }
-}
-
 /// The pin a frame naming `number` is answered at, and its Snapshot. 0 takes a new pin at
 /// db's head; any other number starts that pin's lease again, never past its age. Ended
 /// pins are dropped first. `SnapshotExpired`: no live pin has this number. `Busy`: the
@@ -623,7 +307,7 @@ pub fn desk_lease(
     let dies = int.saturating_add(now, pins.age_ns)
     list.push(
         mut pins.pins,
-        DeskPin(number: taken, at: clone(at), base: None, ends: order.min(ends, dies), dies: dies),
+        DeskPin(number: taken, at: clone(at), ends: order.min(ends, dies), dies: dies),
     )
     Ok((taken, take at))
 }
@@ -876,11 +560,15 @@ fn within(session: DeskSession, read: u64) -> Result[(), desk_frame.Refusal] {
 }
 
 fn desk_catalog(session: DeskSession) -> List[desk_frame.Collection] {
-    let mut out: List[desk_frame.Collection] = list.with_capacity(list.len(session.catalog))
-    for (entry, schemas) in session.catalog {
+    desk_collections(session.catalog)
+}
+
+fn desk_collections(records: List[(CatalogEntry, CatalogSchemas)]) -> List[desk_frame.Collection] {
+    let mut out: List[desk_frame.Collection] = list.with_capacity(list.len(records))
+    for (entry, schemas) in records {
         let mut values: List[desk_frame.ValueSchema] = list.with_capacity(list.len(schemas.values))
         // A reserved collection no desk reads is listed with its counts and no schema.
-        let reserved = desk_reserved(session, entry, schemas)
+        let reserved = desk_reserved(records, entry, schemas)
         if !reserved {
             for v in schemas.values {
                 list.push(
@@ -920,7 +608,7 @@ fn desk_catalog(session: DeskSession) -> List[desk_frame.Collection] {
 fn source_id(session: DeskSession, source: String) -> Result[u32, desk_frame.Refusal] {
     for (entry, schemas) in session.catalog {
         if entry.name == source {
-            if desk_reserved(session, entry, schemas) {
+            if desk_reserved(session.catalog, entry, schemas) {
                 return Error(Reserved(clone(source)))
             }
             return Ok(entry.id)

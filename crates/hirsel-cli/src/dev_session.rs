@@ -53,9 +53,14 @@ pub(super) struct Releases {
     sessions: Vec<Weak<Bell>>,
     key: Option<String>,
     calls: Option<super::calls::SharedCallRing>,
+    history: Option<Arc<super::history::DevHistory>>,
 }
 
 impl Releases {
+    pub(super) fn set_history(&mut self, history: Arc<super::history::DevHistory>) {
+        self.history = Some(history);
+    }
+
     pub(super) fn set_calls(&mut self, calls: super::calls::SharedCallRing) {
         self.calls = Some(calls);
     }
@@ -136,7 +141,7 @@ fn plain(current: &Current) -> bool {
 }
 
 #[derive(Default)]
-struct Session {
+struct Session<H: session_calls::Capture> {
     hello: Option<Value>,
     subs: BTreeMap<u32, Value>,
     room_states: BTreeMap<u32, Vec<u8>>,
@@ -147,13 +152,13 @@ struct Session {
     welcomes: usize,
     ping: Option<Vec<u8>>,
     latest: Option<Vec<u8>>,
-    tracker: session_calls::CallTracker,
+    tracker: session_calls::CallTracker<H>,
 }
 
-impl Session {
-    fn new(calls: Option<super::calls::SharedCallRing>) -> Self {
+impl<H: session_calls::Capture> Session<H> {
+    fn new(calls: Option<super::calls::SharedCallRing>, capture: H) -> Self {
         Self {
-            tracker: session_calls::CallTracker::new(calls),
+            tracker: session_calls::CallTracker::new(calls, capture),
             ..Self::default()
         }
     }
@@ -187,7 +192,7 @@ fn authentication_close(payload: &[u8]) -> bool {
     matches!(u16::from_be_bytes([high, low]), 1008 | 4401 | 4402 | 4405)
 }
 
-impl Session {
+impl<H: session_calls::Capture> Session<H> {
     fn from_client(
         &mut self,
         codec: &Schema,
@@ -207,7 +212,7 @@ impl Session {
             }
             Some("Subscribe") => {
                 let sub = number(&values[0])?;
-                self.tracker.on_subscribe(sub, &frame);
+                self.tracker.on_subscribe(sub, &frame, upstream.is_some());
                 self.subs.insert(sub, frame);
             }
             Some("Unsubscribe") => {
@@ -315,7 +320,9 @@ impl Session {
         client: &Socket,
         describe: &Describe,
         rejoin: &Rejoin<'_>,
+        join: Option<(u64, u64)>,
     ) -> Result<(), Error> {
+        self.tracker.link(join);
         let Some(mut hello) = self.hello.clone() else {
             return Ok(());
         };
@@ -407,6 +414,9 @@ impl Session {
             // seat go to the client unchanged, even though its subscription ID stays.
             fresh["values"][3] = json!({"tag":"None"});
             upstream.send_rejoin(&encode(codec, &fresh)?, rejoin)?;
+            if H::ENABLED {
+                self.tracker.resubscribed(sub);
+            }
             if self.room_states.contains_key(&sub) {
                 self.owed_room_states.insert(sub);
             }
@@ -472,32 +482,65 @@ fn serve_request(
             DevChannelRoute::Events => incoming.serve_dev_events(dev_channel),
         };
     }
-    let (mut joined, manifest) = {
+    let (joined, manifest, history) = {
         let releases = current.lock().unwrap();
         (
             releases.active.clone(),
             incoming.manifest_request(releases.key.as_deref()),
+            releases.history.clone(),
         )
     };
     if let Some(head_only) = manifest {
         return incoming.serve_manifest(head_only, joined.as_deref().and_then(Release::describe));
     }
-    let Some(Upgrade {
-        client,
-        upstream,
-        request,
-        bell,
-        wait,
-    }) = incoming.forward(backend, &current, channel.is_some())?
+    let Some(upgrade) =
+        incoming.forward(backend, &current, channel.is_some(), history.is_some())?
     else {
         return Ok(());
     };
     let calls = {
         let mut releases = current.lock().unwrap();
-        releases.watch(&bell);
+        releases.watch(&upgrade.bell);
         releases.calls()
     };
-    let mut session = Session::new(calls);
+    if let Some(history) = history {
+        serve_session(
+            Session::new(calls, session_calls::Tracking::new(history)),
+            backend,
+            current,
+            codec,
+            joined,
+            upgrade,
+        )
+    } else {
+        serve_session(
+            Session::new(calls, ()),
+            backend,
+            current,
+            codec,
+            joined,
+            upgrade,
+        )
+    }
+}
+
+fn serve_session<H: session_calls::Capture>(
+    mut session: Session<H>,
+    backend: SocketAddr,
+    current: Current,
+    codec: Arc<Schema>,
+    mut joined: Option<Arc<Release>>,
+    upgrade: Upgrade,
+) -> Result<(), Error> {
+    let Upgrade {
+        client,
+        upstream,
+        request,
+        bell,
+        wait,
+        join,
+    } = upgrade;
+    session.tracker.link(join);
     let mut upstream = Some(upstream);
     loop {
         let (release, switching) = {
@@ -524,8 +567,9 @@ fn serve_request(
             };
             let rejoin = Rejoin::new(&wait, &is_stopped);
             let mut restore = || {
-                let installed = Socket::open(backend, &request, Arc::clone(&bell), &rejoin)?;
-                session.rejoin(&codec, &installed, &client, describe, &rejoin)?;
+                let (installed, join) =
+                    Socket::open(backend, &request, Arc::clone(&bell), &rejoin, H::ENABLED)?;
+                session.rejoin(&codec, &installed, &client, describe, &rejoin, join)?;
                 Ok::<_, Error>(installed)
             };
             match restore() {

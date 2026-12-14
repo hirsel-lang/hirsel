@@ -94,7 +94,7 @@ fn read_test_frame(stream: &mut UnixStream) -> Vec<u8> {
 #[test]
 fn host_command_desk_timeline_and_at_round_trip() {
     for cmd in [
-        HostCommand::DeskTimeline(4096),
+        HostCommand::History(1, DeskAsker::Operator, vec![1; 65]),
         HostCommand::DeskAt(
             7,
             DeskAsker::Operator,
@@ -160,13 +160,7 @@ fn dev_control_desk_ingress_relays_frames_and_refuses_when_idle() {
     state.set_desk(Some(DeskEndpoint::Dedicated(endpoint)));
 
     let responder = thread::spawn(move || {
-        for expected_target in [
-            DeskTarget::Version(0, 5),
-            DeskTarget::Latest,
-            DeskTarget::Diff(DeskBoundary::Version(0, 4), DeskBoundary::Latest),
-            DeskTarget::DiffLast,
-            DeskTarget::DiffBase,
-        ] {
+        for _ in 0..2 {
             let raw = read_test_frame(&mut theirs);
             let HostCommand::DeskAt(ask, asker, pin, target, frame) =
                 HostCommand::decode(&raw).unwrap()
@@ -174,7 +168,7 @@ fn dev_control_desk_ingress_relays_frames_and_refuses_when_idle() {
                 panic!("expected DeskAt");
             };
             assert_eq!(asker, DeskAsker::Operator);
-            assert_eq!(target, expected_target);
+            assert_eq!(target, DeskTarget::Latest);
             let out_pin = if pin == 0 { 99 } else { pin };
             let reply = HostReply::Desk(
                 ask,
@@ -192,31 +186,28 @@ fn dev_control_desk_ingress_relays_frames_and_refuses_when_idle() {
         }
     });
 
-    let (pin, reply1) = desk_exchange(path, 0, DeskTarget::Version(0, 5), b"v5").unwrap();
+    let (pin, reply1) = desk_exchange(path, 0, DeskTarget::Latest, b"p1").unwrap();
     assert_eq!(pin, 99);
-    assert_eq!(reply1, b"reply:v5");
+    assert_eq!(reply1, b"reply:p1");
 
     let (pin2, reply2) = desk_exchange(path, pin, DeskTarget::Latest, b"p2").unwrap();
     assert_eq!(pin2, 99);
     assert_eq!(reply2, b"reply:p2");
 
-    let (pin3, reply3) = desk_exchange(
-        path,
-        0,
-        DeskTarget::Diff(DeskBoundary::Version(0, 4), DeskBoundary::Latest),
-        b"diff",
-    )
+    let no_window = hirsel_client::codec::encode(&crate::eval::desk_frame::DeskReply::Refused(
+        crate::eval::desk_frame::Refusal::Store("NoWindow".into()),
+    ))
     .unwrap();
-    assert_eq!(pin3, 99);
-    assert_eq!(reply3, b"reply:diff");
-
-    let (pin4, reply4) = desk_exchange(path, 0, DeskTarget::DiffLast, b"last").unwrap();
-    assert_eq!(pin4, 99);
-    assert_eq!(reply4, b"reply:last");
-
-    let (pin5, reply5) = desk_exchange(path, pin4, DeskTarget::DiffBase, b"base").unwrap();
-    assert_eq!(pin5, 99);
-    assert_eq!(reply5, b"reply:base");
+    for target in [
+        DeskTarget::Version(0, 5),
+        DeskTarget::At(0, 1),
+        DeskTarget::Diff(DeskBoundary::Version(0, 4), DeskBoundary::Latest),
+        DeskTarget::DiffLast,
+        DeskTarget::DiffBase,
+    ] {
+        let (answered, reply) = desk_exchange(path, pin, target, b"old").unwrap();
+        assert_eq!((answered, reply.as_slice()), (0, no_window.as_slice()));
+    }
 
     responder.join().unwrap();
     state.set_desk(None);

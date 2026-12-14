@@ -5,7 +5,7 @@ pub(crate) mod render;
 pub(crate) mod replay;
 pub(crate) mod wire;
 
-pub(crate) use replay::EvalReplaySpec;
+pub(crate) use replay::{EvalHistory, EvalReplaySpec};
 pub(crate) use wire::{
     EvalDiagnostic, EvalReceipt, EvalWireReply, EvalWireRequest, OverlayDiffEntry,
     reply_to_lsp_json,
@@ -13,8 +13,8 @@ pub(crate) use wire::{
 
 use crate::launcher::session::DeskTarget;
 use desk_host::{
-    DESK_EXCHANGE_DEF, DESK_WRITE_DEF, DeskHost, DeskState, DeskTransport, DevDeskTransport,
-    desk_package as build_desk_package, schema_module_source,
+    DESK_EXCHANGE_DEF, DESK_HISTORY_DEF, DESK_WRITE_DEF, DeskHost, DeskState, DeskTransport,
+    DevDeskTransport, desk_package as build_desk_package, schema_module_source,
 };
 use hirsel_cli_args::{EvalOption as Opt, Request};
 use hirsel_core_driver::prelude::*;
@@ -340,14 +340,18 @@ fn execute_at_head(
         Err(msg) => return EvalWireReply::error_reply(1, msg, "EVAL"),
     };
     let mut desk_state = transport.map(|t| {
-        DeskState::new(
+        let desk = DeskState::new(
             t,
             target_boundary,
             req.row_limit,
             req.read_limit,
             req.trace,
             req.what_if,
-        )
+        );
+        match req.replay.as_ref().and_then(|spec| spec.history.as_ref()) {
+            Some(history) => desk.with_history(history.token, req.byte_limit),
+            None => desk,
+        }
     });
     let catalog_collections = if let Some(desk) = desk_state.as_mut() {
         match desk.fetch_catalog() {
@@ -400,6 +404,9 @@ fn execute_at_head(
     if has_desk {
         allowed.push(DESK_EXCHANGE_DEF);
         allowed.push(DESK_WRITE_DEF);
+        if req.replay.is_some() {
+            allowed.push(DESK_HISTORY_DEF);
+        }
     }
     let host_target = hirsel_core_driver::host::HOST_TARGET.into();
     let (module, entry_func) = match product.eval_code_with_scopes(

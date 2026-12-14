@@ -110,6 +110,26 @@ pub enum DeskAsker {
     Caller(u8, Vec<u8>),
 }
 
+impl Wire for DeskAsker {
+    fn put(&self, w: &mut Writer) {
+        match self {
+            DeskAsker::Operator => w.u32(0),
+            DeskAsker::Caller(issuer, subject) => {
+                w.u32(1);
+                w.0.push(*issuer);
+                w.bytes(subject);
+            }
+        }
+    }
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(match r.u32()? {
+            0 => DeskAsker::Operator,
+            1 => DeskAsker::Caller(r.u8()?, r.bytes()?),
+            _ => return Err(malformed("desk asker tag")),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeskNote {
     pub collection: String,
@@ -287,32 +307,20 @@ impl Wire for HostCommand {
             Self::Desk(ask, asker, pin, frame) => {
                 w.u32(9);
                 w.u64(*ask);
-                match asker {
-                    DeskAsker::Operator => w.u32(0),
-                    DeskAsker::Caller(issuer, subject) => {
-                        w.u32(1);
-                        w.0.push(*issuer);
-                        w.bytes(subject);
-                    }
-                }
+                asker.put(w);
                 w.u64(*pin);
                 w.bytes(frame);
             }
-            Self::DeskTimeline(budget) => {
+            Self::History(ask, asker, body) => {
                 w.u32(10);
-                w.u64(*budget);
+                w.u64(*ask);
+                asker.put(w);
+                w.bytes(body);
             }
             Self::DeskAt(ask, asker, pin, target, frame) => {
                 w.u32(11);
                 w.u64(*ask);
-                match asker {
-                    DeskAsker::Operator => w.u32(0),
-                    DeskAsker::Caller(issuer, subject) => {
-                        w.u32(1);
-                        w.0.push(*issuer);
-                        w.bytes(subject);
-                    }
-                }
+                asker.put(w);
                 w.u64(*pin);
                 match target {
                     DeskTarget::Latest => w.u32(0),
@@ -455,24 +463,11 @@ impl Wire for HostCommand {
             },
             7 => Self::Published,
             8 => Self::Snapshot,
-            9 => Self::Desk(
-                r.u64()?,
-                match r.u32()? {
-                    0 => DeskAsker::Operator,
-                    1 => DeskAsker::Caller(r.u8()?, r.bytes()?),
-                    _ => return Err(malformed("desk asker tag")),
-                },
-                r.u64()?,
-                r.bytes()?,
-            ),
-            10 => Self::DeskTimeline(r.u64()?),
+            9 => Self::Desk(r.u64()?, DeskAsker::get(r)?, r.u64()?, r.bytes()?),
+            10 => Self::History(r.u64()?, DeskAsker::get(r)?, r.bytes()?),
             11 => Self::DeskAt(
                 r.u64()?,
-                match r.u32()? {
-                    0 => DeskAsker::Operator,
-                    1 => DeskAsker::Caller(r.u8()?, r.bytes()?),
-                    _ => return Err(malformed("desk asker tag")),
-                },
+                DeskAsker::get(r)?,
                 r.u64()?,
                 match r.u32()? {
                     0 => DeskTarget::Latest,
@@ -813,6 +808,11 @@ impl Wire for HostReply {
                 w.u32(36);
                 ticket.put(w);
             }
+            Self::History(ask, body) => {
+                w.u32(39);
+                w.u64(*ask);
+                w.bytes(body);
+            }
             Self::OwnedFinished(ticket, released) => {
                 w.u32(37);
                 ticket.put(w);
@@ -945,6 +945,14 @@ impl Wire for HostReply {
             35 => Self::OwnedPin(HubTicket::get(r)?, PinResult::get(r)?),
             36 => Self::OwnedClosing(HubTicket::get(r)?),
             37 => Self::OwnedFinished(HubTicket::get(r)?, r.bool()?),
+            39 => {
+                let ask = r.u64()?;
+                let body = r.slice()?;
+                if body.len() > super::super::dev::history::MAX_RESPONSE {
+                    return Err(malformed("history reply too large"));
+                }
+                Self::History(ask, body.to_vec())
+            }
             _ => return Err(malformed("host reply tag")),
         })
     }

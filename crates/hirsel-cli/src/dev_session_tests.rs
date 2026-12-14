@@ -879,3 +879,6 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
     assert_eq!(rec.outcome_tag, "Returned");
     assert_eq!(rec.outcome_hex.as_deref(), Some("0102"));
 }
+
+#[path = "dev_session_history_tests.rs"]
+mod history;

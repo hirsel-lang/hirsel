@@ -1,0 +1,631 @@
+type HistoryRequest: codec + send {
+    session: u64,
+    member: u64,
+    epoch: u64,
+    open: u64,
+    activation: u64,
+    serial: u64,
+    op: u8,
+    value: u64,
+    offset: u64,
+}
+
+type HistoryResponse: codec + send {
+    status: u8,
+    open: u64,
+    serial: u64,
+    grant: u64,
+    first: u64,
+    last: u64,
+    total: u64,
+    data: Bytes,
+}
+
+type HistoryGrant: send {
+    scope: HistoryRequest,
+    outbox: store.DeskTimeline,
+    queries: Option[Box[HistoryReceiver]],
+}
+
+type HistoryWork: send {
+    request: HistoryRequest,
+    funded: Option[Box[HistoryGrant]],
+    answer: Sender[HistoryResponse],
+}
+
+fn history_refused(status: u8) -> HistoryResponse {
+    HistoryResponse(
+        status,
+        open: 0,
+        serial: 0,
+        grant: 0,
+        first: 0,
+        last: 0,
+        total: 0,
+        data: list.new(),
+    )
+}
+
+fn history_control(
+    mut desk: HeadDesk,
+    db: store.Db,
+    activation: u64,
+    cutting: bool,
+    request: HistoryRequest,
+    take funded: Option[Box[HistoryGrant]],
+) -> HistoryResponse {
+    if request.activation != activation || (cutting && request.op != 4) {
+        return history_refused(4)
+    }
+    if request.session == 0 || request.member == 0 || request.epoch == 0 || request.open == 0 {
+        return history_refused(3)
+    }
+    if request.serial != 1 {
+        return history_refused(5)
+    }
+    if request.op == 0 {
+        if desk.timeline_active || request.offset != 0 {
+            return history_refused(5)
+        }
+        let Some(take initial) = take funded else {
+            return history_refused(6)
+        }
+        desk.history = Some(take initial)
+        desk.timeline_active = true
+    }
+    let scope = match view desk.history {
+        Some(active) => active.scope,
+        None => return history_refused(8),
+    }
+    if scope.open != request.open
+        || scope.session != request.session
+        || scope.member != request.member
+        || scope.epoch != request.epoch {
+        return history_refused(3)
+    }
+    let mut reply = history_refused(0)
+    reply.open = request.open
+    reply.serial = request.serial
+    if request.op == 4 && request.value == 0 && request.offset == 0 {
+        desk.history = None
+        desk.timeline_active = false
+        return take reply
+    }
+    if let Some(mut grant) = desk.history {
+        return history_pull(mut grant, db, request, take reply)
+    }
+    history_refused(8)
+}
+
+fn history_pull(
+    mut grant: HistoryGrant,
+    db: store.Db,
+    request: HistoryRequest,
+    take initial: HistoryResponse,
+) -> HistoryResponse {
+    let mut reply = take initial
+    if request.op == 0 {
+        store.desk_timeline_record(mut grant.outbox, db)
+    } else if request.op == 3 {
+        if !store.desk_timeline_ack(mut grant.outbox, request.value, request.offset) {
+            return history_refused(5)
+        }
+    } else if request.op != 2 && (request.op != 1 || request.offset != 0 || request.value != 0) {
+        return history_refused(2)
+    }
+    let (raw, last, missed) = store.desk_timeline_read(grant.outbox)
+    reply.grant = grant.scope.value
+    reply.total = list.len(raw)
+    if list.len(raw) != 0 {
+        reply.first = list.word_le(raw, 8)
+        reply.last = last
+    }
+    if missed && list.len(raw) == 0 {
+        reply.status = 9
+    }
+    if request.op == 2 {
+        if request.value == 0 || request.value > 65536 || request.offset >= list.len(raw) {
+            return history_refused(2)
+        }
+        let end = order.min(list.len(raw), request.offset + request.value)
+        let copied = bound bytes (end - request.offset + 256) {
+            clone(list.slice(raw, request.offset, end))
+        }
+        let Ok(take data) = take copied else {
+            return history_refused(6)
+        }
+        reply.data = take data
+    }
+    take reply
+}
+
+type HistoryControl {
+    last: u64,
+    room: u64,
+}
+
+fn history_room(value: u64) -> u64 {
+    match (bound bytes value {}) {
+        Ok(()) => value,
+        Error(cap) => order.min(value, cap.available / 2),
+    }
+}
+
+fn history_exchange(
+    mut control: HistoryControl,
+    head: Sender[HeadInput],
+    asker: DeskAsker,
+    body: Bytes,
+) -> HistoryResponse waits {
+    if let DeskCaller(_) = asker {
+        return history_refused(1)
+    }
+    let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
+    let Ok(request) = std.codec.decode(codec, body) else {
+        return history_refused(2)
+    }
+    if request.op == 0 && control.room != 0 {
+        return history_refused(5)
+    }
+    let room = if request.op == 0 {
+        history_room(request.value)
+    } else {
+        0u64
+    }
+    let response = host_head(
+        head,
+        scoped fn(take answer: Sender[HistoryResponse]) -> Result[HeadInput, Capacity] {
+            let funded = if room > 1024 {
+                let prepared = bound bytes room {
+                    box
+                        .new(HistoryGrant(
+                        scope: request,
+                        outbox: store.desk_timeline(room - 512 - room / 32 - room / 8),
+                        queries: None,
+                    ))
+                }
+                match take prepared {
+                    Ok(take grant) => Some(take grant),
+                    Error(_) => None,
+                }
+            } else {
+                None
+            }
+            Ok(HistoryCommand(box
+                .new(HistoryWork(request, funded: take funded, answer: take answer))))
+        },
+    )
+    match take response {
+        Some(take reply) => {
+            if request.op == 0 && reply.open == request.open && reply.grant != 0 {
+                control.room = room
+            }
+            take reply
+        },
+        None => history_refused(8),
+    }
+}
+
+fn host_history(
+    mut control: HistoryControl,
+    head: Sender[HeadInput],
+    life: Sender[LifeEvent],
+    clock: Clock,
+    ask: u64,
+    asker: DeskAsker,
+    body: Bytes,
+) -> HostReply waits {
+    let mut reply = if option.is_some(lifecycle_origin(clock)) {
+        if ask <= control.last {
+            history_refused(5)
+        } else {
+            control.last = ask
+            history_exchange(mut control, head, asker, body)
+        }
+    } else {
+        history_refused(1)
+    }
+    if reply.status == 0 {
+        let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
+        if let Ok(request) = std.codec.decode(codec, body) {
+            if request.op == 0 || request.op == 4 {
+                let open = if request.op == 0 {
+                    request.open
+                } else {
+                    0u64
+                }
+                let markers = history_query_connect(head, open, control.room / 8)
+                if result.is_err(markers) {
+                    reply = history_refused(8)
+                }
+                let next = match take markers {
+                    Ok(take client) => take client,
+                    Error(_) => None,
+                }
+                let (done, ready): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+                if let Ok(
+                    (),
+                ) = channel.send(life, HistoryOpen(open, control.room / 32, take next, take done)) {
+                    if let Ok(true) = channel.receive(ready) {} else {
+                        reply = history_refused(8)
+                    }
+                } else {
+                    reply = history_refused(8)
+                }
+            }
+        }
+    }
+    let mut raw: Bytes = list.with_capacity(53 + list.len(reply.data))
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, reply))
+    PlaceHistory(ask, take raw)
+}
+
+// Serve assigns monotonically increasing, zero-based row numbers for the life
+// of one open. A replacement Front never resets that counter.
+fn history_header(mut reply: Bytes, open: u64, row: u64) {
+    let n = list.len(reply)
+    if open == 0 || row == int.U64_MAX || n < 4 || list.slice(reply, n - 4, n) != b"\r\n\r\n" {
+        return
+    }
+    list.truncate(mut reply, n - 2)
+    list.append(mut reply, b"X-Hirsel-Dev-History: ")
+    front_mux_append_u64_decimal(mut reply, open)
+    list.push(mut reply, 58u8)
+    front_mux_append_u64_decimal(mut reply, row + 1)
+    list.append(mut reply, b"\r\n\r\n")
+}
+
+type HistoryPoint {
+    row: u64,
+    calls: u64,
+    subs: u64
+}
+
+type HistoryFront {
+    open: u64,
+    points: List[HistoryPoint],
+    markers: Option[core.Client[HistoryMarker]],
+}
+
+// Wire credit already counts all starts, including incomplete and refused
+// calls. Keep the breakpoints at which subscriptions changed that numbering.
+fn history_arrived(mut front: HistoryFront, row: u64, frame: Bytes) {
+    if front.open == 0 || list.len(frame) < 4 {
+        return
+    }
+    let tag: u32 = list.word_le(frame, 0)
+    if tag != 1 && tag != 2 {
+        return
+    }
+    let mut i = list.len(front.points)
+    while i != 0 limit i {
+        if front.points[i - 1].row == row {
+            break
+        }
+        i -= 1
+    }
+    let calls = if i == 0 {
+        0u64
+    } else {
+        front.points[i - 1].calls
+    }
+    let subs = if i == 0 {
+        0u64
+    } else {
+        front.points[i - 1].subs
+    }
+    if i == 0 || tag == 2 {
+        if list.len(front.points) == list.capacity(front.points) {
+            front.open = 0
+            return
+        }
+        let prior = if tag == 2 {
+            int.saturating_add(subs, 1)
+        } else {
+            subs
+        }
+        list.push(mut front.points, HistoryPoint(row, calls, subs: prior))
+        i = list.len(front.points)
+    }
+    if tag == 2 && list.len(frame) >= 8 {
+        if let Some(client) = view front.markers {
+            let ordinal = int.saturating_add(calls, front.points[i - 1].subs)
+            if ordinal != int.U64_MAX {
+                // try_send-drop-ok: a missing occurrence cannot authorize a query receipt
+                let _ = conn.try_send(
+                    client,
+                    HistoryMarker(row, ordinal, sub: list.word_le(frame, 4)),
+                )
+            }
+        }
+    }
+    if tag == 1 && list.len(frame) >= 8 {
+        let n: u32 = list.word_le(frame, 4)
+        front.points[i - 1].calls = int.saturating_add(calls, int.widen(n))
+    }
+}
+
+fn history_ordinal(front: HistoryFront, row: u64, send_id: u64) -> u64 {
+    for point in front.points {
+        if point.row == row && send_id < point.calls && front.open != 0 {
+            let at = int.saturating_add(send_id, point.subs)
+            if at < int.U64_MAX {
+                return at + 1
+            }
+        }
+    }
+    0
+}
+
+fn history_number_posts(front: HistoryFront, mut batches: List[CrossRowPosts]) {
+    for i in 0 .. list.len(batches) {
+        let row = batches[i].row_id
+        for j in 0 .. list.len(batches[i].items) {
+            match batches[i].items[j] {
+                CrossStreamReq(mut q) => {
+                    q.send_id = history_ordinal(front, row, q.send_id)
+                },
+                CrossLocalReq(mut q) => {
+                    q.send_id = history_ordinal(front, row, q.send_id)
+                },
+            }
+        }
+    }
+}
+
+// Keep the route inside the existing port envelope. Unrepresentable order or
+// scope leaves this batch on the ordinary delivery path without a receipt.
+type HistoryRoute: send {
+    row: u32,
+    port: core.Client[HeadToServe],
+    open: u32,
+    next: u32,
+    omitted: u32,
+}
+
+fn history_route(
+    row: u64,
+    open: u64,
+    decoded: List[CrossHeadItem],
+    port: core.Client[HeadToServe],
+) -> Option[HistoryRoute] {
+    if row > 4294967295 || open == 0 || open > 4294967295 {
+        return None
+    }
+    let mut first = 0u64
+    let mut next = 0u64
+    let mut omitted = 0u32
+    for item in decoded {
+        let at = match item {
+            CrossStreamReq(q) => q.send_id,
+            CrossLocalReq(q) => q.send_id,
+        }
+        if at == 0 || at >= 4294967295 || at < next {
+            return None
+        }
+        if first == 0 {
+            first = at
+        } else if at > next {
+            if at - first > 32 {
+                return None
+            }
+            for skip in next .. at {
+                omitted |= 1u32 << (int.narrow(skip - first) : u32)
+            }
+        }
+        next = at + 1
+    }
+    Some(HistoryRoute(
+        row: int.narrow(row),
+        port: conn.client(port),
+        open: int.narrow(open),
+        next: int.narrow(first),
+        omitted,
+    ))
+}
+
+fn history_next(mut route: HistoryRoute) -> u64 {
+    while route.omitted & 1u32 != 0u32 limit 32u64 {
+        route.omitted = route.omitted >> 1u32
+        route.next += 1
+    }
+    let next = route.next
+    route.next += 1
+    route.omitted = route.omitted >> 1u32
+    int.widen(next)
+}
+
+fn history_cross_requests(
+    mut rows: Map[u64, RootRowLease],
+    row_id: u64,
+    session: Option[SessionId],
+    take decoded: List[CrossHeadItem],
+    to_serve: core.Client[HeadToServe],
+    clock: Clock,
+    open: u64,
+) -> Option[Requests] {
+    let count = list.len(decoded)
+    let order = history_route(row_id, open, decoded, to_serve)
+    let mut batch = build_cross_run_requests(
+        mut rows,
+        row_id,
+        session,
+        take decoded,
+        to_serve,
+        clock,
+    )?
+    if list.len(batch.items) == count {
+        if let Some(take route) = take order {
+            batch.to = Some(HistoryPort(take route))
+        }
+    }
+    Some(take batch)
+}
+
+fn history_switch(control: ServeControl) -> Option[u64] {
+    if let CtrlHistoryOpen(open, _, _) = control {
+        return Some(open)
+    }
+    None
+}
+
+type HistoryStart {
+    attempt: store.DeskAttempt,
+    local: Option[u64],
+    after: (u64, u64),
+}
+
+fn history_start[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut port: Option[WirePort],
+    item: HeadIn,
+) -> Option[HistoryStart] {
+    if let Some(mut history) = head.desk.history {
+        store.desk_timeline_record(mut history.outbox, head.db)
+        if let Some(HistoryPort(mut route)) = port {
+            return history_request_start(
+                mut history,
+                mut route,
+                item,
+                head.db,
+                head.r,
+                head.tel,
+                head.busy,
+                list.len(head.parked) != 0 || list.len(head.waiting) != 0,
+            )
+        }
+    }
+    None
+}
+
+fn history_request_start[G: send, H: shareable + inert + send](
+    mut history: HistoryGrant,
+    mut route: HistoryRoute,
+    item: HeadIn,
+    db: store.Db,
+    entries: Registry[G, H],
+    tel: HeadTelemetry,
+    busy: Map[Bytes, Worker],
+    stalled: bool,
+) -> Option[HistoryStart] {
+    if int.widen(route.open) != history.scope.open {
+        return None
+    }
+    let occurrence = history_next(mut route)
+    if occurrence == 0 || stalled {
+        return None
+    }
+    match item {
+        Requested(q) => {
+            if option.is_some(q.claim)
+                || option.is_some(reply_session(entries, q.origin))
+                || map.contains(busy, q.stream) {
+                return None
+            }
+            let ord = resolved_ordinal(entries, q.key, q.ordinal)
+            let mut ids = tel.ids
+            let scope = match ordinal_entry(entries, ord) {
+                Some(Checked(Transact(..))) => match tel.t {
+                    Some(sink) => Some(std.telemetry.scope(sink, Some(trace_root(mut ids)))),
+                    None => None,
+                },
+                Some(WriterOwned(Emitting(_, _, go))) if go.recovery == Recovered => None,
+                _ => return None,
+            }
+            let attempt = store.desk_attempt(
+                mut history.outbox,
+                db,
+                history.scope.activation,
+                int.widen(route.row) + 1,
+                occurrence,
+                q.p,
+                q.key,
+                q.arg,
+                q.caller,
+                q.stream,
+                Some(q.digest),
+                is_queue_origin(q.origin),
+                scope,
+            )?
+            Some(HistoryStart(attempt, local: None, after: std.rand.state(ids.pcg)))
+        },
+        LocalRequested(q) => {
+            if option.is_some(reply_session(entries, q.origin)) {
+                return None
+            }
+            let ord = resolved_ordinal(entries, q.key, q.ordinal)
+            if ordinal_recovery(entries, ord) != Some(Unrecovered) {
+                return None
+            }
+            let attempt = store.desk_attempt(
+                mut history.outbox,
+                db,
+                history.scope.activation,
+                int.widen(route.row) + 1,
+                occurrence,
+                q.id,
+                q.key,
+                q.arg,
+                q.caller,
+                b"",
+                None,
+                false,
+                None,
+            )?
+            Some(HistoryStart(attempt, local: Some(q.request), after: std.rand.state(tel.ids.pcg)))
+        },
+    }
+}
+
+fn history_local(group: List[GroupReply], request: u64) -> Option[View[Bytes]] in group {
+    for reply in group {
+        match reply {
+            LocalReply(
+                CallAnswer(_, id, LocalDelivery(_, Immediate(Returned(value)), _)),
+            ) if id == request => return Some(view value),
+            LocalReply(OrderedAnswer(delivery)) if delivery.request == request => {
+                let raw = view delivery.payload
+                if list.len(raw) >= 8 && list.word_le(raw, 0) == 0u32 {
+                    let n: u32 = list.word_le(raw, 4)
+                    if int.widen(n) == list.len(raw) - 8 {
+                        return Some(list.slice(raw, 8, list.len(raw)))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    None
+}
+
+fn history_decide[G: send, H: shareable + inert + send](mut head: Head[G, H], start: HistoryStart) {
+    if let Some(mut history) = head.desk.history {
+        if std.rand.state(head.tel.ids.pcg) != start.after {
+            store.desk_discard(mut history.outbox, start.attempt)
+            return
+        }
+        if let Some(request) = start.local {
+            for held in head.held {
+                if let EventSealed(pending) = view held {
+                    if let Some(reply) = history_local(pending.group, request) {
+                        store.desk_decided(
+                            mut history.outbox,
+                            head.db,
+                            start.attempt,
+                            Some(view reply),
+                        )
+                        return
+                    }
+                }
+            }
+            store.desk_decided(
+                mut history.outbox,
+                head.db,
+                start.attempt,
+                history_local(head.group, request),
+            )
+        } else {
+            store.desk_decided(mut history.outbox, head.db, start.attempt, None)
+        }
+    }
+}

@@ -1,0 +1,707 @@
+use super::calls::{CallRecord, MAX_ENTRIES};
+#[path = "dev_history_join.rs"]
+mod join;
+use crate::eval::desk_frame::{
+    Collection as DeskCollection, CollectionStats, DeskReply, DeskRequest, Identity, KeyBound,
+    Refusal, Row,
+};
+use crate::launcher::session::{DeskBoundary, DeskTarget};
+use hirsel_client::codec::{Reader, Wire, decode, encode};
+use hirsel_core_ids::hex;
+use join::verify;
+pub(crate) use join::{CallJoin, EntryIdentity};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::{
+    collections::VecDeque,
+    io::{self, Write},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) use crate::launcher::dev::history::{
+    Budget, Charge, Frame, History, Ledger, Receipt, Scope, Source,
+};
+
+#[path = "dev_history_desk.rs"]
+mod desk;
+#[path = "dev_history_image.rs"]
+mod image;
+#[path = "dev_history_ingest.rs"]
+mod ingest;
+
+use desk::*;
+pub(crate) use image::Image;
+use image::*;
+
+const LENGTH: usize = 8;
+const IMAGE: u8 = 0;
+const RECEIPT: u8 = 1;
+const GAP: u8 = 2;
+const GET_KEYS_MAX: usize = 1024;
+const ROWS_MAX: u64 = 1024;
+const READ_BYTES_MAX: u64 = 1 << 20;
+const LEASE: Duration = Duration::from_secs(60);
+const AGE: Duration = Duration::from_secs(600);
+const PINS_MAX: usize = 8;
+const READERS_MAX: usize = 8;
+const ARC_HEADER: usize = 2 * size_of::<usize>();
+
+fn nonzero_random() -> u64 {
+    let random = SystemRandom::new();
+    loop {
+        let mut bytes = [0; 8];
+        if random.fill(&mut bytes).is_ok() && bytes != [0; 8] {
+            return u64::from_le_bytes(bytes);
+        }
+    }
+}
+
+struct Gap {
+    id: u64,
+    source: Source,
+    branch: Option<u32>,
+    wall_ms: u64,
+}
+
+enum Entry {
+    Image(Arc<Image>),
+    Gap(Gap),
+}
+
+impl Entry {
+    fn source(&self) -> Source {
+        match self {
+            Self::Image(image) => image.source,
+            Self::Gap(gap) => gap.source,
+        }
+    }
+
+    fn id(&self) -> u64 {
+        match self {
+            Self::Image(image) => image.id,
+            Self::Gap(gap) => gap.id,
+        }
+    }
+
+    fn wall_ms(&self) -> u64 {
+        match self {
+            Self::Image(image) => image.wall_ms,
+            Self::Gap(gap) => gap.wall_ms,
+        }
+    }
+}
+
+/// A verified execution receipt bound to the image its call read.
+pub(crate) struct StoredReceipt {
+    open: u64,
+    connection: u64,
+    ordinal: u64,
+    image: u64,
+    epoch: u64,
+    ambiguous: AtomicBool,
+    payload: Box<[u8]>,
+    _charge: Charge,
+}
+
+impl StoredReceipt {
+    pub(crate) fn receipt(&self) -> Receipt<'_> {
+        Receipt::decode(&self.payload).expect("stored receipts are decoded on capture")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    Desk,
+    Reader,
+}
+
+struct Lease {
+    token: u64,
+    holder: Holder,
+    at: Arc<Image>,
+    base: Option<Arc<Image>>,
+    ends: Instant,
+    dies: Instant,
+}
+
+trait Grow {
+    type Item;
+    fn len(&self) -> usize;
+    fn capacity(&self) -> usize;
+    fn reserve_exact(&mut self, extra: usize);
+}
+
+impl<T> Grow for Vec<T> {
+    type Item = T;
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn capacity(&self) -> usize {
+        Vec::capacity(self)
+    }
+    fn reserve_exact(&mut self, extra: usize) {
+        Vec::reserve_exact(self, extra);
+    }
+}
+
+impl<T> Grow for VecDeque<T> {
+    type Item = T;
+    fn len(&self) -> usize {
+        VecDeque::len(self)
+    }
+    fn capacity(&self) -> usize {
+        VecDeque::capacity(self)
+    }
+    fn reserve_exact(&mut self, extra: usize) {
+        VecDeque::reserve_exact(self, extra);
+    }
+}
+
+/// A container whose capacity is charged before it grows. The old and new buffers are
+/// both charged across the reallocation.
+#[derive(Default)]
+struct Charged<C> {
+    items: C,
+    charge: Option<Charge>,
+}
+
+impl<C: Grow> Charged<C> {
+    fn room(&mut self, budget: &Budget, spare: usize) -> bool {
+        if self.items.len() + spare <= self.items.capacity() {
+            return true;
+        }
+        let capacity = (self.items.capacity() * 2)
+            .max(self.items.len() + spare)
+            .max(8);
+        let Some(charge) = budget.reserve((capacity * size_of::<C::Item>()) as u64) else {
+            return false;
+        };
+        self.items.reserve_exact(capacity - self.items.len());
+        self.charge = Some(charge);
+        true
+    }
+}
+
+struct Partial {
+    length: [u8; LENGTH],
+    have: usize,
+    body: Option<(Vec<u8>, Charge)>,
+    need: usize,
+}
+
+struct Open {
+    source: Source,
+    prefix: (u64, u64, u64),
+    expect: u64,
+    partial: Option<Partial>,
+    last: u64,
+    broken: bool,
+}
+
+#[derive(Default)]
+struct State {
+    budget: Option<Budget>,
+    members: Vec<(Box<str>, u64)>,
+    epoch: u64,
+    next_id: u64,
+    opens: Charged<Vec<Open>>,
+    entries: Charged<VecDeque<Entry>>,
+    receipts: Charged<Vec<Arc<StoredReceipt>>>,
+    leases: Charged<Vec<Lease>>,
+    joins: Charged<VecDeque<(u64, CallJoin)>>,
+    claims: Charged<Vec<(u64, u64)>>,
+}
+
+/// The session-owned history of complete logical snapshots.
+pub(crate) struct DevHistory {
+    session: u64,
+    member: Box<str>,
+    state: Mutex<State>,
+}
+
+/// Why a historical read or replay could not be answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refused(pub(crate) String);
+
+impl Refused {
+    fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+}
+
+impl DevHistory {
+    /// The session ledger and the launcher handle sharing its budget, or none when
+    /// `timeline_bytes` disables history.
+    pub(crate) fn start(timeline_bytes: u64, member: &str) -> Option<(Arc<Self>, History)> {
+        if timeline_bytes == 0 {
+            return None;
+        }
+        let ledger = Self::new(member);
+        let history = History::new(timeline_bytes, Arc::clone(&ledger) as Arc<dyn Ledger>)?;
+        ledger.bind(history.budget().clone());
+        Some((ledger, history))
+    }
+
+    pub(crate) fn new(member: &str) -> Arc<Self> {
+        let session = nonzero_random();
+        Arc::new(Self {
+            session,
+            member: member.into(),
+            state: Mutex::new(State {
+                epoch: 1,
+                next_id: 1,
+                ..State::default()
+            }),
+        })
+    }
+
+    /// Charges every retained byte to the launcher's history budget.
+    pub(crate) fn bind(&self, budget: Budget) {
+        self.lock().budget = Some(budget);
+    }
+
+    pub(crate) fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// Admits one Runner-issued connection join, refusing any join seen before.
+    pub(crate) fn claim(&self, open: u64, connection: u64) -> bool {
+        let mut state = self.lock();
+        let Some(budget) = state.budget.clone() else {
+            return false;
+        };
+        if open == 0
+            || connection == 0
+            || state.claims.items.contains(&(open, connection))
+            || !state.claims.room(&budget, 1)
+        {
+            return false;
+        }
+        state.claims.items.push((open, connection));
+        true
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Starts a new continuity epoch. Captures from earlier epochs stay sealed but are
+    /// never selected for the current Store again.
+    pub(crate) fn rotate(&self) {
+        let mut state = self.lock();
+        state.epoch += 1;
+        for open in &mut state.opens.items {
+            open.broken = true;
+            open.partial = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> Option<u64> {
+        self.lock().budget.as_ref().map(Budget::used)
+    }
+
+    pub(crate) fn desk(
+        &self,
+        pin: u64,
+        target: DeskTarget,
+        frame: &[u8],
+        now: Instant,
+    ) -> (u64, Vec<u8>) {
+        let leased = self
+            .lock()
+            .desk_lease(self.session, &self.member, pin, target, now);
+        let reply = match leased {
+            Ok((pin, image)) => (pin, answer(&image, frame)),
+            Err(refusal) => (0, DeskReply::Refused(refusal)),
+        };
+        (
+            reply.0,
+            encode(&reply.1).unwrap_or_else(|_| {
+                encode(&DeskReply::Refused(Refusal::Malformed)).unwrap_or_default()
+            }),
+        )
+    }
+
+    /// Resolves a recorded call to its exact receipt and image and holds a reader lease.
+    pub(crate) fn lease_call(
+        self: &Arc<Self>,
+        record: &CallRecord,
+        now: Instant,
+    ) -> Result<CallLease, Refused> {
+        let mut state = self.lock();
+        state.sweep(now);
+        let join = state
+            .join(record.seq, self.session)
+            .ok_or_else(|| Refused::new("this call has no proved history join"))?;
+        let receipt = state.receipt(join)?;
+        let decoded = receipt.receipt();
+        verify(&decoded, join, record)?;
+        if receipt.epoch != state.epoch {
+            return Err(Refused::new(
+                "the Store was restored or reset after this call; its lineage is uncertain",
+            ));
+        }
+        let image = state
+            .entries
+            .items
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Image(image) if image.id == receipt.image => Some(Arc::clone(image)),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                Refused::new(format!(
+                    "the state call #{} read was evicted from dev history",
+                    record.seq
+                ))
+            })?;
+        let token = state.lease(Holder::Reader, Arc::clone(&image), None, now)?;
+        let epoch = state.epoch;
+        drop(state);
+        Ok(CallLease {
+            history: Arc::clone(self),
+            token,
+            epoch,
+            image,
+            receipt: Some(receipt),
+        })
+    }
+
+    /// Holds a reader lease on the newest captured state of this member's Store.
+    pub(crate) fn lease_latest(self: &Arc<Self>, now: Instant) -> Result<CallLease, Refused> {
+        let mut state = self.lock();
+        state.sweep(now);
+        let image = match state.timeline(self.session, &self.member).last() {
+            Some(Entry::Image(image)) => Arc::clone(image),
+            Some(Entry::Gap(_)) => {
+                return Err(Refused::new(
+                    "the newest Store state was not captured (dev history has a gap)",
+                ));
+            }
+            None => return Err(Refused::new("dev history holds no Store state yet")),
+        };
+        let token = state.lease(Holder::Reader, Arc::clone(&image), None, now)?;
+        let epoch = state.epoch;
+        drop(state);
+        Ok(CallLease {
+            history: Arc::clone(self),
+            token,
+            epoch,
+            image,
+            receipt: None,
+        })
+    }
+
+    /// Whether a reader lease still holds its state in an unchanged lineage.
+    pub(crate) fn holds(&self, lease: &CallLease, now: Instant) -> bool {
+        let mut state = self.lock();
+        state.sweep(now);
+        state.epoch == lease.epoch && state.leases.items.iter().any(|l| l.token == lease.token)
+    }
+
+    /// The image a reader lease holds, restarting its lease.
+    pub(crate) fn leased(&self, token: u64, now: Instant) -> Option<Arc<Image>> {
+        let mut state = self.lock();
+        state.sweep(now);
+        let lease = state
+            .leases
+            .items
+            .iter_mut()
+            .find(|lease| lease.token == token && lease.holder == Holder::Reader)?;
+        lease.ends = (now + LEASE).min(lease.dies);
+        Some(Arc::clone(&lease.at))
+    }
+
+    /// The verified head a recorded call read, when its receipt is still held.
+    pub(crate) fn bound_head(&self, record: &CallRecord) -> Option<u64> {
+        let state = self.lock();
+        let join = state.join(record.seq, self.session)?;
+        let receipt = state.receipt(join).ok()?;
+        let decoded = receipt.receipt();
+        verify(&decoded, join, record).ok()?;
+        Some(decoded.head)
+    }
+
+    fn release(&self, token: u64) {
+        let mut state = self.lock();
+        state.leases.items.retain(|lease| lease.token != token);
+    }
+}
+
+/// A reader lease on the exact state a recorded call read. Dropping it releases the reader.
+pub(crate) struct CallLease {
+    history: Arc<DevHistory>,
+    token: u64,
+    epoch: u64,
+    image: Arc<Image>,
+    receipt: Option<Arc<StoredReceipt>>,
+}
+
+impl CallLease {
+    pub(crate) fn token(&self) -> u64 {
+        self.token
+    }
+
+    pub(crate) fn image(&self) -> &Image {
+        &self.image
+    }
+
+    pub(crate) fn receipt(&self) -> Option<Receipt<'_>> {
+        self.receipt.as_ref().map(|receipt| receipt.receipt())
+    }
+}
+
+impl Drop for CallLease {
+    fn drop(&mut self) {
+        self.history.release(self.token);
+    }
+}
+
+impl State {
+    fn sweep(&mut self, now: Instant) {
+        self.leases.items.retain(|lease| lease.ends > now);
+    }
+
+    fn member(&self, name: &str) -> Option<u64> {
+        if let Some((_, id)) = self.members.iter().find(|(n, _)| &**n == name) {
+            return Some(*id);
+        }
+        match self.members.as_slice() {
+            [(_, id)] => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn receipt(&self, join: &CallJoin) -> Result<Arc<StoredReceipt>, Refused> {
+        let found = self
+            .receipts
+            .items
+            .iter()
+            .find(|r| {
+                r.open == join.open && r.connection == join.connection && r.ordinal == join.ordinal
+            })
+            .ok_or_else(|| Refused::new("no execution receipt was captured for this call"))?;
+        if found.ambiguous.load(Relaxed) {
+            return Err(Refused::new(
+                "more than one receipt claims this call; its identity is ambiguous",
+            ));
+        }
+        Ok(Arc::clone(found))
+    }
+
+    fn pinned(&self, image: &Arc<Image>) -> bool {
+        self.leases.items.iter().any(|lease| {
+            Arc::ptr_eq(&lease.at, image)
+                || lease.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, image))
+        })
+    }
+
+    fn evict(&mut self, now: Instant, keep: &[u64]) -> bool {
+        self.sweep(now);
+        let Some(front) = self.entries.items.front() else {
+            return false;
+        };
+        if let Entry::Image(image) = front
+            && (self.pinned(image) || keep.contains(&image.id))
+        {
+            return false;
+        }
+        let id = front.id();
+        self.entries.items.pop_front();
+        self.receipts.items.retain(|receipt| receipt.image != id);
+        true
+    }
+
+    fn reserve(&mut self, bytes: u64, now: Instant, keep: &[u64]) -> Option<Charge> {
+        let budget = self.budget.clone()?;
+        loop {
+            if let Some(charge) = budget.reserve(bytes) {
+                return Some(charge);
+            }
+            if !self.evict(now, keep) {
+                return None;
+            }
+        }
+    }
+
+    fn entry_room(&mut self, now: Instant, keep: &[u64]) -> bool {
+        let Some(budget) = self.budget.clone() else {
+            return false;
+        };
+        loop {
+            if self.entries.room(&budget, 2) {
+                return true;
+            }
+            if !self.evict(now, keep) {
+                return false;
+            }
+        }
+    }
+
+    fn gap(&mut self, source: Source, branch: Option<u32>, wall_ms: u64) {
+        let now = Instant::now();
+        if !self.entry_room(now, &[]) && self.entries.items.len() == self.entries.items.capacity() {
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.items.push_back(Entry::Gap(Gap {
+            id,
+            source,
+            branch,
+            wall_ms,
+        }));
+    }
+
+    fn lease(
+        &mut self,
+        holder: Holder,
+        at: Arc<Image>,
+        base: Option<Arc<Image>>,
+        now: Instant,
+    ) -> Result<u64, Refused> {
+        let most = match holder {
+            Holder::Desk => PINS_MAX,
+            Holder::Reader => READERS_MAX,
+        };
+        if self
+            .leases
+            .items
+            .iter()
+            .filter(|l| l.holder == holder)
+            .count()
+            >= most
+        {
+            return Err(Refused::new("Busy"));
+        }
+        let budget = self.budget.clone().ok_or(Refused::new("NoData"))?;
+        if !self.leases.room(&budget, 1) {
+            return Err(Refused::new("Busy"));
+        }
+        let mut token = 0;
+        while token == 0 || self.leases.items.iter().any(|l| l.token == token) {
+            token = nonzero_random();
+        }
+        self.leases.items.push(Lease {
+            token,
+            holder,
+            at,
+            base,
+            ends: now + LEASE,
+            dies: now + AGE,
+        });
+        Ok(token)
+    }
+
+    fn track(&self, session: u64, member: &str) -> Option<(Scope, (u64, u64))> {
+        let member = self.member(member)?;
+        let scope = Scope {
+            session,
+            member,
+            epoch: self.epoch,
+        };
+        self.entries
+            .items
+            .iter()
+            .rev()
+            .map(Entry::source)
+            .find(|source| source.scope == scope)
+            .map(|source| (scope, source.store))
+    }
+
+    fn timeline(&self, session: u64, member: &str) -> Vec<&Entry> {
+        let Some((scope, store)) = self.track(session, member) else {
+            return Vec::new();
+        };
+        self.entries
+            .items
+            .iter()
+            .filter(|e| {
+                let source = e.source();
+                source.scope == scope
+                    && source.store == store
+                    && match e {
+                        Entry::Image(image) => image.branch == 0,
+                        Entry::Gap(gap) => gap.branch.is_none_or(|b| b == 0),
+                    }
+            })
+            .collect()
+    }
+
+    fn desk_lease(
+        &mut self,
+        session: u64,
+        member: &str,
+        pin: u64,
+        target: DeskTarget,
+        now: Instant,
+    ) -> Result<(u64, Arc<Image>), Refusal> {
+        self.sweep(now);
+        if pin != 0 {
+            let lease = self
+                .leases
+                .items
+                .iter_mut()
+                .find(|l| l.token == pin)
+                .ok_or(Refusal::SnapshotExpired)?;
+            lease.ends = (now + LEASE).min(lease.dies);
+            return match target {
+                DeskTarget::DiffBase => lease
+                    .base
+                    .clone()
+                    .map(|base| (pin, base))
+                    .ok_or(Refusal::Malformed),
+                _ => Ok((pin, Arc::clone(&lease.at))),
+            };
+        }
+        let line = self.timeline(session, member);
+        let (at, base) = match target {
+            DeskTarget::Version(..) | DeskTarget::At(..) => (resolve(&line, target)?, None),
+            DeskTarget::Diff(from, to) => {
+                let from = resolve_boundary(&line, from)?;
+                (resolve_boundary(&line, to)?, Some(from))
+            }
+            DeskTarget::DiffLast => {
+                let images: Vec<&Arc<Image>> = line
+                    .iter()
+                    .filter_map(|e| match e {
+                        Entry::Image(image) => Some(image),
+                        Entry::Gap(_) => None,
+                    })
+                    .collect();
+                let [.., from, to] = images.as_slice() else {
+                    return Err(match images.first() {
+                        None => store("NoData"),
+                        Some(oldest) => store(format!(
+                            "BelowFloor: oldest pinned version is {}",
+                            oldest.head
+                        )),
+                    });
+                };
+                if !matches!(line.last(), Some(Entry::Image(last)) if Arc::ptr_eq(last, to))
+                    || gap_between(&line, from.id, to.id)
+                {
+                    return Err(store("Gap"));
+                }
+                (Arc::clone(to), Some(Arc::clone(from)))
+            }
+            DeskTarget::Latest | DeskTarget::DiffBase => return Err(Refusal::Malformed),
+        };
+        let pin = self
+            .lease(Holder::Desk, Arc::clone(&at), base, now)
+            .map_err(|_| Refusal::Busy)?;
+        Ok((pin, at))
+    }
+}
+
+fn wall_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}

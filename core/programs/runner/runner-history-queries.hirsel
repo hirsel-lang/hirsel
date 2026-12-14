@@ -1,0 +1,228 @@
+type HistoryMarker: cross {
+    row: u64,
+    ordinal: u64,
+    sub: u32,
+}
+
+type HistoryObserved: send {
+    generation: Option[u64],
+    query: store.DeskQuery,
+}
+
+type HistoryReceiver: send {
+    initial: u64,
+    empty: Sender[HistoryObserved],
+    ready: Receiver[HistoryObserved],
+}
+
+type HistoryObserver: send {
+    serving: Option[u64],
+    incoming: Inbox[HistoryMarker],
+    markers: List[HistoryMarker],
+    empty: Receiver[HistoryObserved],
+    ready: Sender[HistoryObserved],
+}
+
+type HistoryConnect: send {
+    open: u64,
+    observer: Option[Box[HistoryObserver]],
+    receiver: Option[Box[HistoryReceiver]],
+    acknowledged: Sender[bool],
+}
+
+fn history_query_connect(
+    head: Sender[HeadInput],
+    open: u64,
+    room: u64,
+) -> Result[Option[core.Client[HistoryMarker]], ()] waits {
+    let (answer, replies): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let mut observer: Option[Box[HistoryObserver]] = None
+    let mut receiver: Option[Box[HistoryReceiver]] = None
+    let mut marker: Option[core.Client[HistoryMarker]] = None
+    if open != 0 && room >= 32768 {
+        let prepared = bound bytes room {
+            let pair: Result[
+                (core.Client[HistoryMarker], Inbox[HistoryMarker]),
+                Capacity,
+            ] = conn.new(32u64, bytes 2048u64)
+            if let Ok((take client, take incoming)) = take pair {
+                let (
+                    recycle,
+                    empty,
+                ): (Sender[HistoryObserved], Receiver[HistoryObserved]) = channel.new(4u64)
+                let (
+                    ready,
+                    receive,
+                ): (Sender[HistoryObserved], Receiver[HistoryObserved]) = channel.new(4u64)
+                for _ in 0u64 .. 4 {
+                    result
+                        .unwrap(channel.try_send(
+                        recycle,
+                        HistoryObserved(generation: None, query: store.desk_query_buffer(room / 8)),
+                    ))
+                }
+                marker = Some(take client)
+                observer = Some(box
+                    .new(HistoryObserver(
+                    serving: None,
+                    incoming: take incoming,
+                    markers: list.with_capacity(64),
+                    empty: take empty,
+                    ready: take ready,
+                )))
+                receiver = Some(box
+                    .new(HistoryReceiver(initial: 0, empty: take recycle, ready: take receive)))
+            }
+        }
+        if result.is_err(prepared) || option.is_none(marker) {
+            return Ok(None)
+        }
+    } else if open != 0 {
+        return Ok(None)
+    }
+    let install = HistoryConnect(
+        open,
+        observer: take observer,
+        receiver: take receiver,
+        acknowledged: take answer,
+    )
+    channel.send(head, HistoryConnectCommand(box.new(take install))) ?=> |_| ()
+    if let Ok(true) = channel.receive(replies) {
+        return Ok(take marker)
+    }
+    Error(())
+}
+
+fn history_query_attach(
+    mut desk: HeadDesk,
+    generation: u64,
+    publisher: PublisherPost,
+    take command: HistoryConnect,
+) {
+    let HistoryConnect(
+        open,
+        observer: take observer,
+        receiver: take supplied,
+        acknowledged: take answer,
+    ) = take command
+    if let Some(take supplied_box) = take supplied {
+        if let Some(mut history) = desk.history {
+            if history.scope.open != open || option.is_some(history.queries) {
+                return
+            }
+            let mut receiver = take supplied_box
+            receiver.initial = generation
+            history.queries = Some(take receiver)
+        } else {
+            return
+        }
+    } else if desk.timeline_active || open != 0 {
+        return
+    }
+    let _ = try_input(publisher, HistoryWatch(take observer, take answer))
+}
+
+fn history_query_drain(mut grant: HistoryGrant, generation: u64) {
+    if let Some(mut inbox) = grant.queries {
+        for _ in 0u64 .. 4 {
+            let Ok(take observed) = channel.try_receive(inbox.ready) else {
+                break
+            }
+            if option.unwrap_or(observed.generation, inbox.initial) == generation {
+                store.desk_query_decided(mut grant.outbox, observed.query, grant.scope.activation)
+            }
+            // try_send-drop-ok: a closed publisher cannot reuse the slot
+            let _ = channel.try_send(inbox.empty, take observed)
+        }
+    }
+}
+
+fn history_query_marker(mut sink: HistoryObserver, row: u64, sub: u32) -> Option[u64] {
+    for _ in 0u64 .. 32 {
+        let Ok(point) = conn.try_receive(sink.incoming) else {
+            break
+        }
+        if list.len(sink.markers) == list.capacity(sink.markers) {
+            let _ = list.remove(mut sink.markers, 0)
+        }
+        list.push(mut sink.markers, point)
+    }
+    for i in 0 .. list.len(sink.markers) {
+        if sink.markers[i].row == row && sink.markers[i].sub == sub {
+            return Some(list.remove(mut sink.markers, i).ordinal)
+        }
+    }
+    None
+}
+
+fn history_query_capture[G: send, H: shareable + inert + send](
+    mut sink: HistoryObserver,
+    b: Board[G, H],
+    joined: List[Joiner],
+    who: u64,
+    sub: u32,
+    generation: u64,
+    serving: Option[u64],
+) {
+    let Some(i) = joiner(joined, who) else {
+        return
+    }
+    let CrossPort(row, _) = view joined[i].to else {
+        return
+    }
+    let Some(ordinal) = history_query_marker(mut sink, row, sub) else {
+        return
+    }
+    let Some(active) = sub_at(b.subs, who, sub) else {
+        return
+    }
+    if !active.live || active.generation != generation || row == int.U64_MAX {
+        return
+    }
+    let Some(shared_view) = seat_value(b.subs.indexed, active.routes) else {
+        return
+    }
+    let Some(image) = view shared_view.image else {
+        return
+    }
+    let RowsAt(snapshot) = view b.base else {
+        return
+    }
+    let Ok(take available) = channel.try_receive(sink.empty) else {
+        return
+    }
+    let mut observed = take available
+    observed.generation = serving
+    let input = view active.input
+    let accepted = store.desk_query_observed(
+        mut observed.query,
+        snapshot,
+        row + 1,
+        ordinal,
+        sub,
+        input.key,
+        input.arg,
+        input.caller,
+        image.value,
+    )
+    if !accepted {
+        observed.generation = Some(int.U64_MAX)
+    }
+    // try_send-drop-ok: one slot is outstanding, closure means Head teardown
+    let _ = channel.try_send(sink.ready, take observed)
+}
+
+fn history_joined[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    joined: List[Joiner],
+    who: u64,
+    sub: u32,
+    generation: u64,
+) {
+    if let Some(take held) = replace(mut b.subs.observer, None) {
+        let mut sink = take held
+        let serving = sink.serving
+        history_query_capture(mut sink, b, joined, who, sub, generation, serving)
+        b.subs.observer = Some(take sink)
+    }
+}

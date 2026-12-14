@@ -87,18 +87,15 @@ fn package_dev_calls_ring_and_replay_watch() {
 
     let seq_arg = transact_seq.to_string();
     let (rep_code, rep_doc) = run_json(&fixture, &["dev", "replay", &seq_arg, "runner", "--json"]);
-    assert_eq!(rep_code, 1, "{rep_doc}");
+    assert_eq!(rep_code, 0, "{rep_doc}");
     assert_eq!(rep_doc["seq"], transact_seq);
     assert_eq!(rep_doc["mode"], "exact");
-    assert_eq!(rep_doc["requested_head"], Value::Null);
-    assert_eq!(rep_doc["effective_head"], Value::Null);
-    assert!(rep_doc.get("new_value").is_none(), "{rep_doc}");
-    assert!(
-        rep_doc["refused"]
-            .as_str()
-            .is_some_and(|r| r.contains("no recorded pre-call head") && r.contains("--latest")),
-        "{rep_doc}"
-    );
+    let base = calls.iter().find(|c| c["args_json"]["k"] == 0).unwrap()["post_call_version"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(rep_doc["requested_head"], base, "{rep_doc}");
+    assert_eq!(rep_doc["effective_head"], base, "{rep_doc}");
+    assert_eq!(rep_doc["new_value"], "Ok(Ok(70))", "{rep_doc}");
 
     let (rep_code, rep_doc) = run_json(
         &fixture,
@@ -106,6 +103,8 @@ fn package_dev_calls_ring_and_replay_watch() {
     );
     assert_eq!(rep_code, 0, "{rep_doc}");
     assert_eq!(rep_doc["mode"], "latest");
+    assert_eq!(rep_doc["requested_head"], base);
+    assert_eq!(rep_doc["effective_head"], transact_rec["post_call_version"]);
     assert_eq!(rep_doc["entry_kind"], "Transact");
     assert!(
         rep_doc["new_value"]
@@ -114,19 +113,41 @@ fn package_dev_calls_ring_and_replay_watch() {
         "expected replayed value 70: {rep_doc}"
     );
 
-    let (q_code, q_doc) = run_json(
+    dev_call_entry(
         &fixture,
-        &["dev", "replay", "last", "runner", "--latest", "--json"],
+        &address,
+        "runner/dev_fixture_put_row",
+        &["--k", "0", "--v", "99"],
     );
-    assert_eq!(q_code, 0, "{q_doc}");
-    assert_eq!(q_doc["seq"], query_seq);
-    assert_eq!(q_doc["entry_kind"], "Query");
-    assert!(
-        q_doc["new_value"]
-            .as_str()
-            .is_some_and(|v| v.contains("10")),
-        "expected replayed query value 10: {q_doc}"
-    );
+    let query = query_seq.to_string();
+    for (mode, expected) in [("exact", "10"), ("latest", "99")] {
+        let mut args = vec!["dev", "replay", &query, "runner", "--json"];
+        if mode == "latest" {
+            args.push("--latest");
+        }
+        let (code, doc) = run_json(&fixture, &args);
+        assert_eq!(code, 0, "{doc}");
+        assert_eq!(doc["seq"], query_seq);
+        assert_eq!(doc["entry_kind"], "Query");
+        assert_eq!(doc["mode"], mode);
+        assert_eq!(
+            doc["requested_head"], transact_rec["post_call_version"],
+            "{doc}"
+        );
+        let requested = doc["requested_head"].as_u64().unwrap();
+        let effective = doc["effective_head"].as_u64().unwrap();
+        if mode == "exact" {
+            assert_eq!(effective, requested);
+        } else {
+            assert!(effective > requested);
+        }
+        assert!(
+            doc["new_value"]
+                .as_str()
+                .is_some_and(|v| v.contains(expected)),
+            "{doc}"
+        );
+    }
 
     let granted_call = Command::new(&fixture.compiler)
         .args([
@@ -163,9 +184,7 @@ fn package_dev_calls_ring_and_replay_watch() {
     }
 
     let mut watch_child = Command::new(&fixture.compiler)
-        .args([
-            "dev", "replay", &seq_arg, "runner", "--latest", "--watch", "--json",
-        ])
+        .args(["dev", "replay", &seq_arg, "runner", "--watch", "--json"])
         .current_dir(fixture.law.dir.path())
         .env("XDG_RUNTIME_DIR", fixture.law.path("run"))
         .stdout(Stdio::piped())
@@ -195,7 +214,9 @@ fn package_dev_calls_ring_and_replay_watch() {
     let second_json: Value = serde_json::from_str(second_line.trim())
         .unwrap_or_else(|e| panic!("invalid watch line 2 `{second_line}`: {e}"));
     assert_eq!(second_json["seq"], transact_seq);
-    assert_eq!(second_json["mode"], "latest");
+    assert_eq!(second_json["mode"], "exact");
+    assert_eq!(second_json["requested_head"], base);
+    assert_eq!(second_json["effective_head"], base);
     assert!(
         second_json["new_value"]
             .as_str()
@@ -275,9 +296,9 @@ fn edit_source(path: &Path, from: &str, to: &str) {
 
 #[test]
 fn dev_replay_refuses_an_unbound_head_unless_latest_is_requested() {
-    let fixture = Fixture::dedicated();
+    let fixture = Fixture::new();
     write_dev_diff_fixture(&fixture);
-    let mut dev = fixture.dev("replay-unbound", &["--fresh"]);
+    let mut dev = fixture.dev("replay-bound", &["--fresh"]);
     dev.wait_for(PUBLIC);
     let address = dev_public_address(&dev);
     for k in 1u64..=3u64 {
@@ -296,16 +317,32 @@ fn dev_replay_refuses_an_unbound_head_unless_latest_is_requested() {
         .find(|c| c["args_json"]["k"] == 1)
         .unwrap_or_else(|| panic!("missing the k=1 call: {calls_doc}"));
     let seq = first["seq"].as_u64().unwrap().to_string();
-    // The session sees reply heads only; neither the last one nor a reply head minus one
-    // names the snapshot a call read, so no call carries a pre-call head.
+    let (code, exact) = run_json(&fixture, &["dev", "replay", &seq, "runner", "--json"]);
+    assert_eq!(code, 0, "{exact}");
+    assert_eq!(exact["mode"], "exact");
+    assert_eq!(exact["requested_head"], exact["effective_head"]);
     assert!(
-        calls.iter().all(|c| c.get("pre_call_version").is_none()),
-        "{calls_doc}"
+        exact["effective_head"].as_u64().unwrap() < first["post_call_version"].as_u64().unwrap()
     );
-    let latest = calls
+    assert_eq!(exact["new_value"], "Ok(Ok(10))", "{exact}");
+    dev.stop();
+    let mut dev = fixture.dev("replay-unbound", &[]);
+    dev.wait_for(PUBLIC);
+    let address = dev_public_address(&dev);
+    dev_call_entry(
+        &fixture,
+        &address,
+        "runner/dev_fixture_put_row",
+        &["--k", "4", "--v", "40"],
+    );
+    let (_, resumed) = run_json(&fixture, &["dev", "calls", "runner", "--json"]);
+    let latest = resumed["calls"]
+        .as_array()
+        .unwrap()
         .iter()
-        .filter_map(|c| c["post_call_version"].as_u64())
-        .max()
+        .find(|c| c["args_json"]["k"] == 4)
+        .unwrap()["post_call_version"]
+        .as_u64()
         .unwrap();
 
     let (code, refused) = run_json(&fixture, &["dev", "replay", &seq, "runner", "--json"]);
@@ -317,7 +354,7 @@ fn dev_replay_refuses_an_unbound_head_unless_latest_is_requested() {
     let reason = refused["refused"].as_str().unwrap();
     assert!(
         reason.starts_with("exact replay unavailable: ")
-            && reason.contains("no recorded pre-call head")
+            && reason.contains("no proved history join")
             && reason.contains("--latest"),
         "{refused}"
     );
@@ -489,31 +526,33 @@ fn dev_replay_of_the_starter_note_save_refuses_without_a_second_call() {
         });
         (replayed.status.code(), doc)
     };
-    let (code, doc) = replay(&[]);
-    assert_eq!(code, Some(1), "{doc}");
-    assert_eq!(doc["mode"], "exact", "{doc}");
-    assert_eq!(doc["requested_head"], Value::Null, "{doc}");
-    assert!(
-        doc["refused"]
-            .as_str()
-            .is_some_and(|r| r.contains("no recorded pre-call head")),
-        "{doc}"
-    );
-    let (code, doc) = replay(&["--latest"]);
-    assert_eq!(code, Some(1), "{doc}");
-    assert_eq!(doc["mode"], "latest", "{doc}");
-    assert!(doc.get("new_value").is_none(), "{doc}");
-    assert!(doc.get("diff").is_none(), "{doc}");
-    assert!(
-        doc["diagnostics"]
-            .as_array()
-            .is_some_and(|d| d.iter().any(|d| {
-                d["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("event-emitting writer"))
-            })),
-        "{doc}"
-    );
-    assert_eq!(ring(), before, "replay touched the call ring");
+    let post = save["post_call_version"].as_u64().unwrap();
+    for (mode, extra) in [("exact", &[][..]), ("latest", &["--latest"][..])] {
+        let (code, doc) = replay(extra);
+        assert_eq!(code, Some(1), "{doc}");
+        assert_eq!(doc["mode"], mode, "{doc}");
+        let head = doc["requested_head"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{doc}"));
+        assert!(head < post, "{doc}");
+        assert_eq!(
+            doc["effective_head"],
+            if mode == "exact" { head } else { post },
+            "{doc}"
+        );
+        assert!(doc.get("new_value").is_none(), "{doc}");
+        assert!(doc.get("diff").is_none(), "{doc}");
+        assert!(
+            doc["diagnostics"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|d| {
+                    d["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("event-emitting writer"))
+                })),
+            "{doc}"
+        );
+        assert_eq!(ring(), before, "replay touched the call ring");
+    }
     dev.stop();
 }

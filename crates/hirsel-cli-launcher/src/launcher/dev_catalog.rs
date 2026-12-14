@@ -22,6 +22,7 @@ struct Member {
 
 /// The package dev caller holds each member's listener. The Catalog still decides when a
 /// member's group may use it and which generation may accept new connections.
+#[derive(Default)]
 pub(in crate::launcher) struct CatalogLink {
     members: BTreeMap<String, Member>,
     observed: Vec<Event>,
@@ -30,6 +31,10 @@ pub(in crate::launcher) struct CatalogLink {
 }
 
 impl CatalogLink {
+    pub(in crate::launcher) fn history_reply(&mut self, child: Child, reply: HostReply) {
+        self.observed.push(Event::Placed(child, reply));
+    }
+
     pub(super) fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.observed)
     }
@@ -155,12 +160,7 @@ impl Launcher<DevImages> {
             .checked_mul(2)
             .ok_or("too many package dev members")?;
         self.supervise_journal(journal, journal::Config::local(slots)?, state.to_owned());
-        self.dev = Some(CatalogLink {
-            members: BTreeMap::new(),
-            observed: Vec::new(),
-            reply: None,
-            request: 0,
-        });
+        self.dev = Some(CatalogLink::default());
         self.supervise_catalog(
             program,
             state.to_owned(),

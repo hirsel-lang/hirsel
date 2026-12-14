@@ -183,6 +183,10 @@ pub fn exchange(_db: Db, _request: Bytes) -> Bytes {
 
 pub fn write_frame(_db: Db, _frame: Bytes) {}
 
+pub fn history_image(_db: Db) -> Bytes {
+    list.new()
+}
+
 pub fn table[K, V](name: String) -> Table[K, V] {
     Table(name: clone(name))
 }

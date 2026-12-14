@@ -33,7 +33,7 @@ mod calls_control;
 mod desk;
 #[path = "dev_control_eval.rs"]
 mod eval_control;
-pub(crate) use eval_control::{eval_on_dev, has_live_dev};
+pub(crate) use eval_control::{eval_on_dev, has_live_dev, history_image};
 use hirsel_cli_launcher::dev_client::{
     DESK_HEADER_BYTES, DESK_PREFIX, IO_WAIT, MESSAGE_BYTES, outcome, present_edit_diagnostic,
     project, query, write_record,
@@ -57,27 +57,19 @@ pub(super) fn edit_state(paths: &[PathBuf], state: &[super::directory::SourceSta
     hirsel_core_ids::hex::encode(&hash.finalize())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DeskPhase {
-    Replaced,
-    Restarting,
-    Unchanged,
-    Stopped,
-}
-
 #[derive(Clone)]
 pub(super) struct State {
     session: Arc<Mutex<Session>>,
     link: Option<link::Control>,
     addresses: Arc<Value>,
     desk: Arc<Mutex<Option<DeskEndpoint>>>,
-    desk_generation: Arc<AtomicU64>,
     desk_ask: Arc<AtomicU64>,
     served: Arc<Mutex<Option<served::Served>>>,
     jobs: checkpoint::Jobs,
     compiler: Arc<Mutex<Option<super::compiler::Compiler>>>,
     timing: crate::launch_settings::DevTiming,
     pub(super) calls: Option<super::calls::SharedCallRing>,
+    history: Option<Arc<super::history::DevHistory>>,
 }
 
 struct Session {
@@ -200,7 +192,6 @@ impl State {
             link,
             addresses: Arc::new(addresses),
             desk: Arc::new(Mutex::new(None)),
-            desk_generation: Arc::new(AtomicU64::new(0)),
             desk_ask: Arc::new(AtomicU64::new(0)),
             served: Arc::new(Mutex::new(None)),
             jobs: checkpoint::Jobs::default(),
@@ -208,6 +199,7 @@ impl State {
             timing: crate::launch_settings::DevTiming::resolve(&mut Default::default(), None)
                 .expect("default dev timing"),
             calls: None,
+            history: None,
         }
     }
 
@@ -217,6 +209,14 @@ impl State {
 
     pub(super) fn set_calls(&mut self, calls: super::calls::SharedCallRing) {
         self.calls = Some(calls);
+    }
+
+    pub(super) fn set_history(&mut self, history: Arc<super::history::DevHistory>) {
+        self.history = Some(history);
+    }
+
+    pub(super) fn history(&self) -> Option<&Arc<super::history::DevHistory>> {
+        self.history.as_ref()
     }
 
     pub(super) fn compiler_handle(&self) -> Arc<Mutex<Option<super::compiler::Compiler>>> {
@@ -232,36 +232,7 @@ impl State {
     }
 
     pub(super) fn set_desk(&self, endpoint: Option<DeskEndpoint>) {
-        let mut desk = self.desk.lock().unwrap();
-        if endpoint.is_some() {
-            self.desk_generation.fetch_add(1, Ordering::AcqRel);
-        }
-        *desk = endpoint;
-    }
-
-    pub(super) fn desk_generation(&self) -> u64 {
-        self.desk_generation.load(Ordering::Acquire)
-    }
-
-    pub(super) fn desk_phase(&self, failed_on: u64) -> DeskPhase {
-        let building = {
-            let session = self.session.lock().unwrap();
-            if session.stopping || stopped() {
-                return DeskPhase::Stopped;
-            }
-            session
-                .receipts
-                .back()
-                .is_some_and(|receipt| receipt.state == Outcome::Building)
-        };
-        let desk = self.desk.lock().unwrap();
-        let generation = self.desk_generation.load(Ordering::Acquire);
-        match (desk.is_some(), building) {
-            (true, _) if generation != failed_on => DeskPhase::Replaced,
-            (_, true) => DeskPhase::Restarting,
-            (true, false) => DeskPhase::Unchanged,
-            (false, false) => DeskPhase::Stopped,
-        }
+        *self.desk.lock().unwrap() = endpoint;
     }
 
     pub(super) fn session(&self) -> String {
@@ -440,6 +411,9 @@ fn serve(mut peer: UnixStream, state: &State) -> io::Result<()> {
     }
     if let Some(body) = request.strip_prefix(eval_control::EVAL_PREFIX) {
         return eval_control::spawn_serve(peer, state.clone(), body.to_vec());
+    }
+    if let Some(body) = request.strip_prefix(eval_control::HISTORY_IMAGE_PREFIX) {
+        return eval_control::serve_history_image(peer, state, body);
     }
     if request == calls_control::CALLS_CMD {
         return calls_control::serve_calls(peer, state);

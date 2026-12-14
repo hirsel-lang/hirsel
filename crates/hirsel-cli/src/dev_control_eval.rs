@@ -9,10 +9,11 @@ use std::{
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) const EVAL_PREFIX: &[u8] = b"eval ";
+pub(super) const HISTORY_IMAGE_PREFIX: &[u8] = b"history-image ";
 const MAX_CONCURRENT_EVAL: usize = 8;
 const EVAL_IO_WAIT: Duration = Duration::from_secs(30);
 
@@ -107,6 +108,73 @@ fn serve_eval(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Result<()
     let reply = eval_on_worker(state, req);
     serde_json::to_writer(&mut peer, &reply)?;
     Ok(())
+}
+
+pub(super) fn serve_history_image(
+    mut peer: UnixStream,
+    state: &State,
+    body: &[u8],
+) -> io::Result<()> {
+    let leased = <[u8; 16]>::try_from(body).ok().and_then(|body| {
+        let token = u64::from_be_bytes(body[..8].try_into().unwrap());
+        let limit = u64::from_be_bytes(body[8..].try_into().unwrap());
+        let image = state.history()?.leased(token, Instant::now())?;
+        Some((image, limit))
+    });
+    match leased {
+        Some((image, limit)) if image.resolved_len() <= limit => {
+            hirsel_host_tools::socket_option(peer.set_write_timeout(Some(EVAL_IO_WAIT)))?;
+            let mut out = io::BufWriter::new(peer);
+            out.write_all(&[0])?;
+            image.write_resolved(&mut out)?;
+            out.flush()
+        }
+        Some(_) => {
+            peer.write_all(&[1])?;
+            peer.write_all(b"Limits: the captured Store state exceeds the eval byte limit")
+        }
+        None => {
+            peer.write_all(&[1])?;
+            peer.write_all(b"SnapshotExpired: the dev history reader lease ended")
+        }
+    }
+}
+
+/// Fetches the captured Store state a dev history reader lease holds.
+pub(crate) fn history_image(directory: &str, token: u64, limit: u64) -> Result<Vec<u8>, String> {
+    let project = fs::canonicalize(directory)
+        .map_err(|e| format!("invalid dev directory {directory}: {e}"))?;
+    let socket = socket_path(&project).map_err(|e| e.to_string())?;
+    let mut stream = at_socket(&socket, |p| UnixStream::connect(p)).map_err(|e| e.to_string())?;
+    if hirsel_host_tools::peer_uid(&stream).map_err(|e| e.to_string())?
+        != crate::operator::operator_uid()
+    {
+        return Err("dev socket has a different peer UID".into());
+    }
+    hirsel_host_tools::socket_option(stream.set_read_timeout(Some(EVAL_IO_WAIT)))
+        .map_err(|e| e.to_string())?;
+    hirsel_host_tools::socket_option(stream.set_write_timeout(Some(IO_WAIT)))
+        .map_err(|e| e.to_string())?;
+    let mut payload = Vec::from(HISTORY_IMAGE_PREFIX);
+    payload.extend_from_slice(&token.to_be_bytes());
+    payload.extend_from_slice(&limit.to_be_bytes());
+    stream.write_all(&payload).map_err(|e| e.to_string())?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(|e| e.to_string())?;
+    let mut response = Vec::new();
+    stream
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut response)
+        .map_err(|e| e.to_string())?;
+    match response.split_first() {
+        Some((0, _)) => {
+            response.remove(0);
+            Ok(response)
+        }
+        Some((1, detail)) => Err(String::from_utf8_lossy(detail).into_owned()),
+        _ => Err("dev session closed the history connection".into()),
+    }
 }
 
 pub(crate) fn eval_on_dev(project: &Path, req: &EvalWireRequest) -> Result<EvalWireReply, String> {

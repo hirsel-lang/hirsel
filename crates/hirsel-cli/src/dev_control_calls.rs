@@ -1,9 +1,12 @@
 use super::super::{fallback_sources, sources};
-use super::{DeskPhase, IO_WAIT, State, at_socket, edit, eval_control, socket_path};
-use crate::eval::{EvalDiagnostic, EvalReceipt, EvalReplaySpec, EvalWireRequest, OverlayDiffEntry};
+use super::{IO_WAIT, State, at_socket, edit, eval_control, socket_path};
+use crate::eval::{
+    EvalDiagnostic, EvalHistory, EvalReceipt, EvalReplaySpec, EvalWireRequest, OverlayDiffEntry,
+};
 use crate::request::launch::dev::calls::{CallRecord, format_call_line, read_persisted_calls};
 use hirsel_cli_launcher::operator_cli::wait::Wait;
 use hirsel_cli_output::Failure;
+use hirsel_core_ids::hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -20,8 +23,6 @@ pub(super) const CALLS_CMD: &[u8] = b"calls";
 pub(super) const REPLAY_PREFIX: &[u8] = b"replay ";
 const MAX_CONCURRENT_REPLAY: usize = 8;
 const REPLAY_IO_WAIT: Duration = Duration::from_secs(90);
-// A source edit restarts the dev Place; its desk answers busy or absent until it serves again.
-const DESK_SETTLE: Duration = Duration::from_secs(60);
 
 static ACTIVE_REPLAYS: AtomicUsize = AtomicUsize::new(0);
 
@@ -84,6 +85,7 @@ fn empty_receipt(status: &str) -> EvalReceipt {
 fn refused_reply(
     mode: ReplayMode,
     record: Option<&CallRecord>,
+    requested_head: Option<u64>,
     old_outcome: Option<Value>,
     reason: String,
 ) -> ReplayWireReply {
@@ -93,7 +95,7 @@ fn refused_reply(
         entry_path: record.map(|r| r.entry_path.clone()).unwrap_or_default(),
         entry_kind: record.map(|r| r.entry_kind.clone()).unwrap_or_default(),
         mode,
-        requested_head: record.and_then(|r| r.pre_call_version),
+        requested_head,
         effective_head: None,
         old_outcome,
         new_value: None,
@@ -127,7 +129,7 @@ pub(super) fn spawn_serve_replay(peer: UnixStream, state: State, body: Vec<u8>) 
             let _ = serve_replay(peer, &state, &body);
         },
     ) {
-        let reply = refused_reply(ReplayMode::Exact, None, None, why);
+        let reply = refused_reply(ReplayMode::Exact, None, None, None, why);
         let _ = serde_json::to_writer(&mut refusal, &reply);
     }
     Ok(())
@@ -140,6 +142,7 @@ fn serve_replay(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Result<
         Err(error) => {
             let reply = refused_reply(
                 ReplayMode::Exact,
+                None,
                 None,
                 None,
                 format!("malformed dev replay request: {error}"),
@@ -164,12 +167,13 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
             mode,
             None,
             None,
+            None,
             "call ring is not enabled on this dev session".into(),
         );
     };
     let record = match ring.lock().unwrap().get(&req.selector) {
         Ok(rec) => rec,
-        Err(why) => return refused_reply(mode, None, None, why),
+        Err(why) => return refused_reply(mode, None, None, None, why),
     };
     let old_outcome = record
         .outcome_json
@@ -180,58 +184,104 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
             "{} entries require a recorded run and hirsel tape replay",
             record.entry_kind
         );
-        return refused_reply(mode, Some(&record), old_outcome, why);
+        return refused_reply(mode, Some(&record), None, old_outcome, why);
     }
     let reads_store = record.entry_kind != "Compute";
-    let at_selector = match (mode, record.pre_call_version) {
-        (ReplayMode::Latest, _) => None,
-        (ReplayMode::Exact, _) if !reads_store => None,
-        (ReplayMode::Exact, Some(head)) => Some(format!("version:0,{head}")),
-        (ReplayMode::Exact, None) => {
-            let why = "exact replay unavailable: the call has no recorded pre-call head; \
-                       rerun with --latest to replay against the latest head"
+    let lease = match (reads_store, state.history()) {
+        (false, _) => None,
+        (true, None) => {
+            let why = "dev history is disabled (host.dev.desk.timeline_bytes = 0), \
+                       and replaying a Store call reads its captured Store state"
                 .to_owned();
-            return refused_reply(mode, Some(&record), old_outcome, why);
+            return refused_reply(mode, Some(&record), None, old_outcome, why);
+        }
+        (true, Some(history)) => {
+            let leased = match mode {
+                ReplayMode::Exact => history.lease_call(&record, Instant::now()),
+                ReplayMode::Latest => history.lease_latest(Instant::now()),
+            };
+            match leased {
+                Ok(lease) => Some(lease),
+                Err(why) => {
+                    let why = match mode {
+                        ReplayMode::Exact => format!(
+                            "exact replay unavailable: {}; \
+                             rerun with --latest to replay against the latest captured state",
+                            why.0
+                        ),
+                        ReplayMode::Latest => format!("latest replay unavailable: {}", why.0),
+                    };
+                    let requested = history.bound_head(&record);
+                    return refused_reply(mode, Some(&record), requested, old_outcome, why);
+                }
+            }
         }
     };
-
-    let spec = EvalReplaySpec {
+    let requested_head = match (&lease, mode) {
+        (Some(lease), ReplayMode::Exact) => lease.receipt().map(|receipt| receipt.head),
+        _ => state
+            .history()
+            .and_then(|history| history.bound_head(&record)),
+    };
+    let mut eval_req = EvalWireRequest {
+        source: String::new(),
+        is_module: false,
+        in_package: Some(req.project.clone()),
+        dev_dir: reads_store.then(|| req.project.clone()),
+        what_if: record.entry_kind == "Transact",
+        ..EvalWireRequest::default()
+    };
+    let history = match &lease {
+        None => None,
+        Some(lease) => {
+            let image = lease.image();
+            if image.resolved_len() > eval_req.byte_limit {
+                let why = format!(
+                    "the captured Store state ({} bytes) exceeds the replay byte limit ({} bytes)",
+                    image.resolved_len(),
+                    eval_req.byte_limit
+                );
+                return refused_reply(mode, Some(&record), requested_head, old_outcome, why);
+            }
+            eval_req.at_selector = Some(format!("version:0,{}", image.head()));
+            Some(match lease.receipt() {
+                Some(receipt) => EvalHistory {
+                    token: lease.token(),
+                    version: receipt.call_version,
+                    at: receipt.at,
+                    seed: receipt.seed,
+                    trace_hex: hex::encode(receipt.trace),
+                },
+                None => EvalHistory {
+                    token: lease.token(),
+                    version: image.head(),
+                    at: image.wall_ms(),
+                    seed: 0,
+                    trace_hex: hex::encode(&[0; 4]),
+                },
+            })
+        }
+    };
+    eval_req.replay = Some(EvalReplaySpec {
         entry_path: record.entry_path.clone(),
         entry_kind: record.entry_kind.clone(),
         args_hex: record.args_hex.clone(),
         caller_issuer: record.caller_issuer,
         caller_subject_hex: record.caller_subject_hex.clone(),
-    };
-    let eval_req = EvalWireRequest {
-        source: String::new(),
-        is_module: false,
-        in_package: Some(req.project.clone()),
-        dev_dir: reads_store.then(|| req.project.clone()),
-        at_selector,
-        what_if: record.entry_kind == "Transact",
-        replay: Some(spec),
-        ..EvalWireRequest::default()
-    };
-
-    let settle = Instant::now() + DESK_SETTLE;
-    let eval_reply = loop {
-        let generation = state.desk_generation();
-        let reply = eval_control::eval_on_worker(state, eval_req.clone());
-        let Some(miss) = reply.diagnostics.iter().find_map(desk_transient) else {
-            break reply;
-        };
-        if !await_desk(state, generation, miss, settle) {
-            break reply;
-        }
-    };
-    if mode == ReplayMode::Exact
-        && let Some(why) = eval_reply
-            .diagnostics
-            .iter()
-            .find_map(|d| exact_head_gone(d, record.pre_call_version))
+        history,
+    });
+    let eval_reply = eval_control::eval_on_worker(state, eval_req);
+    if let Some(lease) = &lease
+        && !state
+            .history()
+            .is_some_and(|history| history.holds(lease, Instant::now()))
     {
-        return refused_reply(mode, Some(&record), old_outcome, why);
+        let why = "the Store was restored or reset while the replay ran; its result is discarded"
+            .to_owned();
+        return refused_reply(mode, Some(&record), requested_head, old_outcome, why);
     }
+    let effective_head = lease.as_ref().map(|lease| lease.image().head());
+    drop(lease);
 
     ReplayWireReply {
         exit_code: eval_reply.exit_code,
@@ -239,8 +289,8 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
         entry_path: record.entry_path,
         entry_kind: record.entry_kind,
         mode,
-        requested_head: record.pre_call_version,
-        effective_head: eval_reply.desk_head,
+        requested_head,
+        effective_head,
         old_outcome,
         new_value: eval_reply.value,
         new_json: eval_reply.json,
@@ -250,56 +300,6 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
         causes: eval_reply.causes,
         receipt: eval_reply.receipt,
     }
-}
-
-#[derive(Clone, Copy)]
-enum DeskMiss {
-    Slow,
-    Absent,
-}
-
-fn desk_transient(d: &EvalDiagnostic) -> Option<DeskMiss> {
-    if d.rule != "DESK" {
-        return None;
-    }
-    if d.message.starts_with("temporarily unavailable") || d.message.starts_with("refused: Busy:") {
-        Some(DeskMiss::Slow)
-    } else if d.message == "refused: Conflict: no serving Place in dev session"
-        || d.message == "refused: Conflict: dev Place stopped"
-    {
-        Some(DeskMiss::Absent)
-    } else {
-        None
-    }
-}
-
-fn await_desk(state: &State, failed_on: u64, miss: DeskMiss, settle: Instant) -> bool {
-    loop {
-        if Instant::now() >= settle {
-            return false;
-        }
-        match state.desk_phase(failed_on) {
-            DeskPhase::Replaced => return true,
-            DeskPhase::Unchanged => return matches!(miss, DeskMiss::Slow),
-            DeskPhase::Stopped => return false,
-            DeskPhase::Restarting => thread::sleep(Duration::from_millis(50)),
-        }
-    }
-}
-
-fn exact_head_gone(d: &EvalDiagnostic, requested: Option<u64>) -> Option<String> {
-    let gone = d.rule == "DESK"
-        && ["BelowFloor", "VersionAbsent", "SnapshotExpired"]
-            .iter()
-            .any(|reason| d.message.contains(reason));
-    let head = requested.map_or_else(|| "?".to_owned(), |v| v.to_string());
-    gone.then(|| {
-        format!(
-            "exact replay unavailable: pre-call head v{head} is no longer in the dev timeline ({}); \
-             rerun with --latest to replay against the latest head",
-            d.message
-        )
-    })
 }
 
 fn exchange_socket(

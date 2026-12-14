@@ -115,6 +115,7 @@ pub struct DevEndpoint {
     pub(super) stream: UnixStream,
     input: Vec<u8>,
     pub(super) closed: bool,
+    pub(super) history: Option<Box<history::Route>>,
 }
 
 impl DevEndpoint {
@@ -124,7 +125,23 @@ impl DevEndpoint {
             stream,
             input: Vec::new(),
             closed: false,
+            history: None,
         })
+    }
+
+    pub(super) fn history_turn(&mut self) {
+        while let Some(frame) = self.frame() {
+            if let Some(route) = &mut self.history
+                && let Ok(HostReply::History(ask, body)) = HostReply::decode(&frame)
+            {
+                route.answer(ask, &body);
+            }
+        }
+        if !self.closed
+            && let Some(command) = self.history.as_mut().and_then(|route| route.issue())
+        {
+            self.closed = write_frame(&mut self.stream, &command).is_err();
+        }
     }
 
     pub(super) fn fill(&mut self) {
@@ -190,6 +207,11 @@ fn exchange_child(
             match HostReply::decode(&raw) {
                 Ok(HostReply::Desk(got_ask, answered, reply, _)) if got_ask == ask => {
                     return Ok((answered, reply));
+                }
+                Ok(HostReply::History(ask, body)) => {
+                    if let Some(route) = &mut conn.history {
+                        route.answer(ask, &body);
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {

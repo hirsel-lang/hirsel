@@ -1,0 +1,727 @@
+type HistoryLeaf: send {
+    id: u32,
+    stamp: u64,
+    first: u64,
+    next: u64,
+    visibility: u8,
+    serial: u64,
+    block: u64,
+}
+
+type HistorySource: send {
+    head: u64,
+    at: u64,
+    image: u64,
+}
+
+pub opaque type DeskTimeline: send {
+    store: StoreId,
+    opened: u64,
+    domain: u64,
+    leaves: List[HistoryLeaf],
+    raw: Bytes,
+    scratch: u64,
+    serial: u64,
+    recorded: Option[u64],
+    sources: List[HistorySource],
+    image: u64,
+    proof_key: Bytes,
+    missed: bool,
+}
+
+pub fn desk_timeline(grant: u64) -> DeskTimeline {
+    let scratch = grant / 4
+    let spans = grant / 2048
+    let key_room = if grant >= 512 {
+        96u64
+    } else {
+        0u64
+    }
+    DeskTimeline(
+        store: StoreId(hi: 0, lo: 0),
+        opened: 0,
+        domain: 0,
+        leaves: list.with_capacity(spans),
+        raw: list.with_capacity(
+            grant - scratch - spans * (bytes[HistoryLeaf] + bytes[HistorySource]) - key_room,
+        ),
+        scratch,
+        serial: 0,
+        recorded: None,
+        sources: list.with_capacity(spans),
+        image: 0,
+        proof_key: list.with_capacity(key_room),
+        missed: false,
+    )
+}
+
+fn history_room(raw: Bytes, need: u64) -> Result[(), Error] {
+    if need > list.capacity(raw) - list.len(raw) {
+        return Error(Limit(Value))
+    }
+    Ok(())
+}
+
+fn history_bytes(mut raw: Bytes, data: Bytes) -> Result[(), Error] {
+    history_room(raw, 4 + list.len(data))?
+    std.codec.put_bytes(mut raw, data) ?=> |_| Limit(Value)
+    Ok(())
+}
+
+fn history_key(
+    records: List[(CatalogEntry, CatalogSchemas)],
+    entry: CatalogEntry,
+) -> Result[Bytes, Error] {
+    match entry.form {
+        IndexForm(_) | AggregateForm => {
+            for (parent, _) in records {
+                if parent.name == entry.table {
+                    return failure_result_from_rep(catalog.catalog_index_key(parent.id, entry.name))
+                }
+            }
+            Error(Foreign)
+        },
+        SeqTableForm => failure_result_from_rep(catalog.named_key(SequencePrefix, entry.name)),
+        _ => failure_result_from_rep(catalog.table_key(entry.name)),
+    }
+}
+
+type HistoryRange {
+    id: u32,
+    first: u64,
+    next: u64,
+    visibility: u8,
+    blocks: u64,
+    rows: u64,
+}
+
+fn history_block(mut raw: Bytes, stamp: u64, rows: u64, tag: u8) -> Result[u64, Error] {
+    history_room(raw, 22)?
+    list.push(mut raw, tag)
+    list.push(mut raw, 0u8)
+    list.put_word_le(mut raw, stamp)
+    list.put_word_le(mut raw, rows)
+    let at = list.len(raw)
+    list.put_word_le(mut raw, 0u32)
+    Ok(at)
+}
+
+fn history_seal_block(mut raw: Bytes, at: u64) {
+    let width: u32 = int.narrow(list.len(raw) - at - 4)
+    list.set_word_le(mut raw, at, width)
+}
+
+fn history_tree(
+    mut tl: DeskTimeline,
+    mut span: HistoryRange,
+    page: Arc[page_layout.Page],
+) -> Result[(), Error] {
+    let image = page_layout.image_of(page)
+    let n = page_layout.count(image)
+    if page_layout.level(image) != 0 {
+        for i in 0 .. n {
+            let Some(HotPage(child)) = page_layout.child_slot(page, i) else {
+                return Error(Foreign)
+            }
+            history_tree(mut tl, mut span, child)?
+        }
+        return Ok(())
+    }
+    if n == 0 {
+        return Ok(())
+    }
+    let stamp = page_layout.stamp(image)
+    let index = span.blocks
+    span.blocks += 1
+    span.rows += n
+    if stamp != 0 {
+        for prior in tl.leaves {
+            if prior.id == span.id
+                && prior.stamp == stamp
+                && prior.first == span.first
+                && prior.next == span.next
+                && prior.visibility == span.visibility
+                && prior.serial <= tl.serial {
+                let at = history_block(mut tl.raw, stamp, n, 1)?
+                history_room(tl.raw, 28)?
+                list.put_word_le(mut tl.raw, prior.serial)
+                list.put_word_le(mut tl.raw, prior.id)
+                list.put_word_le(mut tl.raw, prior.block)
+                list.put_word_le(mut tl.raw, 1u64)
+                history_seal_block(mut tl.raw, at)
+                return Ok(())
+            }
+        }
+    }
+    let at = history_block(mut tl.raw, stamp, n, 0)?
+    for i in 0 .. n {
+        let (prefix, suffix) = page_inline.leaf_key_parts(image, i)
+        let Some(ResidentValue(value)) = page_inline.read_row(page, i) else {
+            return Error(Foreign)
+        }
+        let length = list.len(prefix) + list.len(suffix)
+        history_room(tl.raw, length + 4)?
+        std.codec.put_u32(mut tl.raw, int.narrow(length))
+        list.append(mut tl.raw, prefix)
+        list.append(mut tl.raw, suffix)
+        history_bytes(mut tl.raw, value)?
+    }
+    history_seal_block(mut tl.raw, at)
+    if stamp != 0 && list.len(tl.leaves) < list.capacity(tl.leaves) {
+        list.push(
+            mut tl.leaves,
+            HistoryLeaf(
+                id: span.id,
+                stamp,
+                first: span.first,
+                next: span.next,
+                visibility: span.visibility,
+                serial: tl.serial + 1,
+                block: index,
+            ),
+        )
+    }
+    Ok(())
+}
+
+type HistoryPlan {
+    prefix: Bytes,
+    metadata: Bytes,
+    span: HistoryRange,
+    rows: u64,
+    cell: bool,
+}
+
+// Only planning allocates. The walk below borrows the source and writes directly
+// into the caller's fixed grant, including for large values.
+fn history_plan(
+    roots: pages.Roots,
+    records: List[(CatalogEntry, CatalogSchemas)],
+    entry: CatalogEntry,
+    desk: desk_frame.Collection,
+) -> Result[HistoryPlan, Error] {
+    let mut metadata: Bytes = list.new()
+    let key = history_key(records, entry)?
+    let Some(raw) = pages.get_page_row(roots.catalog, key) else {
+        return Error(Foreign)
+    }
+    let stored = failure_result_from_rep(indexes.decode_catalog_row(key, raw))?
+    let prefix = failure_result_from_rep(catalog.prefix(entry.id))?
+    let Some(
+        (HotPage(page), descriptor),
+    ) = page_layout.collection_slot(roots.collections.root, prefix) else {
+        return Error(Foreign)
+    }
+    if stored.id != entry.id || entry.tiered {
+        return Error(Foreign)
+    }
+    let visibility = if reserved_table_name(entry.name) || reserved_table_name(entry.table) {
+        1u8
+    } else {
+        0u8
+    }
+
+    list.push(mut metadata, visibility)
+    list.put_word_le(mut metadata, entry.id)
+    if let CatalogSeqTable(counter) = stored.record {
+        list.put_word_le(mut metadata, counter)
+        let counter_key = failure_result_from_rep(catalog.prefix(counter))?
+        let Some(
+            (HotPage(_), desc),
+        ) = page_layout.collection_slot(roots.collections.root, counter_key) else {
+            return Error(Foreign)
+        }
+        if pages.collection_descriptor(desc).kind != CellCollection {
+            return Error(Foreign)
+        }
+        match pages.get_page_row(roots.collections, counter_key) {
+            Some(data) => std.codec.put_bytes(mut metadata, data) ?=> |_| Limit(Value),
+            None => std.codec.put_bytes(mut metadata, b"") ?=> |_| Limit(Value),
+        }
+    } else {
+        list.put_word_le(mut metadata, 0u32)
+        std.codec.put_bytes(mut metadata, b"") ?=> |_| Limit(Value)
+    }
+    let limits = if entry.form == LogForm {
+        pager.descriptor_bounds(descriptor)
+    } else {
+        pages.LogBoundsRep(first: 0, next: 0)
+    }
+
+    list.put_word_le(mut metadata, limits.first)
+    list.put_word_le(mut metadata, limits.next)
+    std.codec.put_bytes(mut metadata, key) ?=> |_| Limit(Value)
+    std.codec.put_bytes(mut metadata, raw) ?=> |_| Limit(Value)
+    std.codec.encode(std.codec.of(), mut metadata, desk) ?=> |_| Limit(Value)
+    Ok(HistoryPlan(
+        prefix: take prefix,
+        metadata: take metadata,
+        span: HistoryRange(
+            id: entry.id,
+            first: limits.first,
+            next: limits.next,
+            visibility,
+            blocks: 0,
+            rows: 0,
+        ),
+        rows: entry.rows,
+        cell: entry.form == CellForm,
+    ))
+}
+
+fn history_plans(roots: pages.Roots) -> Result[List[HistoryPlan], Error] {
+    let records = catalog_from_roots(roots, true)?
+    let descriptions = desk_collections(records)
+    let mut plans: List[HistoryPlan] = list.with_capacity(list.len(records))
+    for i in 0 .. list.len(records) {
+        let (entry, schemas) = view records[i]
+        if !desk_reserved(records, entry, schemas) {
+            let item = history_plan(roots, records, entry, descriptions[i])?
+            list.push(mut plans, take item)
+        }
+    }
+    Ok(take plans)
+}
+
+fn history_collection(
+    mut tl: DeskTimeline,
+    roots: pages.Roots,
+    plan: HistoryPlan,
+) -> Result[(), Error] {
+    let Some(
+        (HotPage(page), descriptor),
+    ) = page_layout.collection_slot(roots.collections.root, plan.prefix) else {
+        return Error(Foreign)
+    }
+    history_room(tl.raw, list.len(plan.metadata) + 8)?
+    list.append(mut tl.raw, plan.metadata)
+    let start = list.len(tl.raw)
+    list.put_word_le(mut tl.raw, 0u64)
+    if plan.cell {
+        if let Some(value) = pages.inline_cell(descriptor) {
+            let at = history_block(mut tl.raw, 0, 1, 0)?
+            history_bytes(mut tl.raw, b"")?
+            history_bytes(mut tl.raw, value)?
+            history_seal_block(mut tl.raw, at)
+            list.set_word_le(mut tl.raw, start, 1u64)
+            return Ok(())
+        }
+    }
+    let mut span = plan.span
+    history_tree(mut tl, mut span, page)?
+    if span.rows != plan.rows {
+        return Error(Foreign)
+    }
+    list.set_word_le(mut tl.raw, start, span.blocks)
+    Ok(())
+}
+
+fn history_image(mut tl: DeskTimeline, tip: pages.Head) -> Result[(), Error] {
+    let roots = view tip.roots
+    if option.is_some(roots.collections.checkpoint)
+        || option.is_some(roots.collections.replay)
+        || option.is_some(roots.catalog.checkpoint)
+        || option.is_some(roots.catalog.replay) {
+        return Error(Foreign)
+    }
+    let plans = disk_allocation(
+        scoped fn() -> Result[List[HistoryPlan], Error] {
+            history_plans(roots)
+        },
+    )?
+    history_room(tl.raw, 44)?
+    list.put_word_le(mut tl.raw, tl.store.hi)
+    list.put_word_le(mut tl.raw, tl.store.lo)
+    list.put_word_le(mut tl.raw, tip.id)
+    list.put_word_le(mut tl.raw, tip.head)
+    list.put_word_le(mut tl.raw, tip.at)
+    list.put_word_le(mut tl.raw, list.len(plans))
+    for plan in plans {
+        history_collection(mut tl, roots, plan)?
+    }
+    Ok(())
+}
+
+fn history_finish(mut tl: DeskTimeline, start: u64, kind: u8) {
+    tl.serial += 1
+    let width = list.len(tl.raw) - start - 8
+    list.set_word_le(mut tl.raw, start, width)
+    list.set_word_le(mut tl.raw, start + 8, tl.serial)
+    tl.raw[start + 16] = kind
+}
+
+fn history_gap(mut tl: DeskTimeline, tip: pages.Head) {
+    if list.capacity(tl.raw) - list.len(tl.raw) < 38 || tl.serial == int.U64_MAX {
+        tl.missed = true
+        return
+    }
+    let start = list.len(tl.raw)
+    list.fill(mut tl.raw, 17, 0u8)
+    list.put_word_le(mut tl.raw, tip.id)
+    list.put_word_le(mut tl.raw, tip.head)
+    list.put_word_le(mut tl.raw, tip.at)
+    list.push(mut tl.raw, 7u8)
+    history_finish(mut tl, start, 2)
+}
+
+pub fn desk_timeline_record(mut tl: DeskTimeline, db: Db) {
+    let heads = pages.holder_heads(db.holders)
+    let tip = view heads[0]
+    if tl.missed {
+        return
+    }
+    if option.is_none(tl.recorded) {
+        tl.store = db.store
+        tl.opened = open_number(db)
+        tl.domain = open_domain(db)
+    }
+    if tl.store != db.store || tl.opened != open_number(db) || tl.domain != open_domain(db) {
+        tl.missed = true
+        tl.image = 0
+        list.clear(mut tl.leaves)
+        list.clear(mut tl.sources)
+        return
+    }
+    if let Some(previous) = tl.recorded {
+        if previous == tip.head {
+            return
+        }
+        if int.saturating_add(previous, 1) != tip.head {
+            history_gap(mut tl, tip)
+        }
+    }
+    tl.recorded = Some(tip.head)
+    tl.image = 0
+    if tl.serial == int.U64_MAX
+        || list.capacity(tl.raw) - list.len(tl.raw) < 17
+        || option.is_some(pages.holder_bases(db.holders)) {
+        history_gap(mut tl, tip)
+        return
+    }
+    let start = list.len(tl.raw)
+    let spans = list.len(tl.leaves)
+    list.fill(mut tl.raw, 17, 0u8)
+    let scratch = tl.scratch
+    match (
+        bound bytes scratch {
+            history_image(mut tl, tip)
+        }
+    ) {
+        Ok(Ok(())) => {
+            history_finish(mut tl, start, 0)
+            tl.image = tl.serial
+            let source = HistorySource(head: tip.head, at: tip.at, image: tl.serial)
+            if list.len(tl.sources) < list.capacity(tl.sources) {
+                list.push(mut tl.sources, source)
+            } else if list.len(tl.sources) != 0 {
+                tl.sources[tip.head % list.len(tl.sources)] = source
+            }
+        },
+        _ => {
+            list.truncate(mut tl.raw, start)
+            list.truncate(mut tl.leaves, spans)
+            history_gap(mut tl, tip)
+        },
+    }
+}
+
+pub fn desk_timeline_read(tl: DeskTimeline) -> (View[Bytes], u64, bool) in tl {
+    (view tl.raw, tl.serial, tl.missed)
+}
+
+pub fn desk_timeline_ack(mut tl: DeskTimeline, length: u64, serial: u64) -> bool {
+    if length == 0 || length > list.len(tl.raw) {
+        return false
+    }
+    let mut at = 0u64
+    while at < length limit int.saturating_sub(length, at) {
+        let width: u64 = list.word_le(tl.raw, at)
+        let current: u64 = list.word_le(tl.raw, at + 8)
+        at += 8 + width
+        if at == length && serial == current {
+            let keep = list.len(tl.raw) - length
+            list.copy_within(mut tl.raw, length, 0, keep)
+            list.truncate(mut tl.raw, keep)
+            list.clear(mut tl.leaves)
+            return true
+        }
+    }
+    false
+}
+
+pub opaque type DeskAttempt {
+    start: u64,
+    head: u64,
+    position: u64,
+    digest: Option[RequestDigest],
+    ordered: bool,
+    trace: Option[std.telemetry.Context],
+}
+
+fn history_stream(db: Db, key: Bytes) -> Option[View[Bytes]] in db {
+    let batch = view db.turn_batch
+    let prefix = list.len(batch.stream_edits) - map.len(batch.stream_index)
+    if let Some(i) = turn_stream_slot(batch, key, prefix) {
+        let Some(value) = view batch.stream_edits[i].value else {
+            return None
+        }
+        return Some(format.staged_bytes(value))
+    }
+    pages.get_page_row(pages.holder_heads(db.holders)[0].roots.streams, key)
+}
+
+pub fn desk_attempt(
+    mut tl: DeskTimeline,
+    db: Db,
+    activation: u64,
+    connection: u64,
+    ordinal: u64,
+    position: u64,
+    entry: Bytes,
+    args: Bytes,
+    caller: Caller,
+    stream: Bytes,
+    digest: Option[RequestDigest],
+    ordered: bool,
+    scope: Option[std.telemetry.Scope],
+) -> Option[DeskAttempt] {
+    desk_timeline_record(mut tl, db)
+    let heads = pages.holder_heads(db.holders)
+    let tip = view heads[0]
+    if tl.image == 0
+        || tl.missed
+        || tl.serial == int.U64_MAX
+        || tip.head == int.U64_MAX
+        || call_captures_tiered(db, 0)
+        || tl.recorded != Some(tip.head)
+        || connection == 0
+        || ordinal == 0
+        || list.len(entry) <= 17
+        || list.len(stream) > 82
+        || list.capacity(tl.proof_key) < 96
+        || list.capacity(tl.raw) - list.len(tl.raw)
+            < 130 + list.len(entry) + list.len(args) + list.len(caller.subject) {
+        return None
+    }
+    list.clear(mut tl.proof_key)
+    if option.is_some(digest) {
+        if ordered {
+            list.append(mut tl.proof_key, b"\xff\xff")
+        }
+        list.append(mut tl.proof_key, stream)
+        if ordered {
+            list.put_word_be(mut tl.proof_key, position)
+            list.put_word_be(mut tl.proof_key, 0u32)
+        }
+        if let Some(prior) = history_stream(db, tl.proof_key) {
+            if ordered || !format.valid_stream_reply(prior) || list.word_le(prior, 1) >= position {
+                return None
+            }
+        }
+    }
+    let start = list.len(tl.raw)
+    list.fill(mut tl.raw, 17, 0u8)
+    list.put_word_le(mut tl.raw, tl.image)
+    list.put_word_le(mut tl.raw, tl.store.hi)
+    list.put_word_le(mut tl.raw, tl.store.lo)
+    list.put_word_le(mut tl.raw, tip.id)
+    list.put_word_le(mut tl.raw, tip.head)
+    list.put_word_le(mut tl.raw, activation)
+    list.put_word_le(mut tl.raw, connection)
+    list.put_word_le(mut tl.raw, ordinal)
+    list.push(
+        mut tl.raw,
+        if option.is_some(digest) {
+            0u8
+        } else {
+            1u8
+        },
+    )
+    list.put_word_le(mut tl.raw, position)
+    result.unwrap(history_bytes(mut tl.raw, list.slice(entry, 0, list.len(entry) - 17)))
+    result.unwrap(history_bytes(mut tl.raw, args))
+    list.push(mut tl.raw, caller.issuer)
+    result.unwrap(history_bytes(mut tl.raw, caller.subject))
+    Some(DeskAttempt(
+        start,
+        head: tip.head,
+        position,
+        digest,
+        ordered,
+        trace: attempt_scope(scope, 1),
+    ))
+}
+
+// Read only the matching result. A deferred queue entry may be in the active
+// turn, so resolving it through the published streams tree alone is unsound.
+fn history_result(db: Db, key: Bytes, attempt: DeskAttempt) -> Option[View[Bytes]] in db {
+    let digest = attempt.digest?
+    let row = history_stream(db, key)?
+    let offset = if attempt.ordered {
+        if !format.valid_window_entry(row)
+            || list.slice(row, 1, 33) != bytebuf.view_inline(digest.b, 0, 32)
+            || format.read_le(row, 45, 4) > format.STREAM_CHUNK_BYTES {
+            return None
+        }
+        format.WINDOW_ENTRY_HEADER + format.read_le(row, 41, 4)
+    } else {
+        if !format.valid_stream_reply(row)
+            || list.word_le(row, 1) != attempt.position
+            || list.slice(row, 9, 41) != bytebuf.view_inline(digest.b, 0, 32) {
+            return None
+        }
+        format.STREAM_REPLY_HEADER + format.read_le(row, 49, 4)
+    }
+    let reply = list.slice(row, offset, list.len(row))
+    if list.len(reply) < 8 || list.word_le(reply, 0) != 0u32 {
+        return None
+    }
+    let n: u32 = list.word_le(reply, 4)
+    if int.widen(n) != list.len(reply) - 8 {
+        return None
+    }
+    Some(list.slice(reply, 8, list.len(reply)))
+}
+
+pub fn desk_discard(mut tl: DeskTimeline, attempt: DeskAttempt) {
+    list.truncate(mut tl.raw, attempt.start)
+}
+
+pub fn desk_decided(
+    mut tl: DeskTimeline,
+    db: Db,
+    attempt: DeskAttempt,
+    local: Option[View[Bytes]],
+) {
+    let heads = pages.holder_heads(db.holders)
+    let tip = view heads[0]
+    let value = if option.is_some(attempt.digest) {
+        history_result(db, tl.proof_key, attempt)
+    } else {
+        local
+    }
+    if let Some(result_bytes) = value {
+        if tip.head == attempt.head + 1
+            && tip.id == 0
+            && db.store == tl.store
+            && open_domain(db) == tl.domain
+            && open_number(db) == tl.opened
+            && list.capacity(tl.raw) - list.len(tl.raw) >= 61 + list.len(result_bytes) {
+            let ci = call_info(db.store, tip.id, attempt.head + 1, tip.at, tip.at)
+            list.put_word_le(mut tl.raw, ci.id.version)
+            list.put_word_le(mut tl.raw, ci.at)
+            list.put_word_le(mut tl.raw, ci.seed)
+            let width = list.len(tl.raw)
+            list.put_word_le(mut tl.raw, 0u32)
+            if let Error(
+                _,
+            ) = std.codec.encode_bounded(std.codec.of(), mut tl.raw, attempt.trace, 29) {
+                desk_discard(mut tl, attempt)
+                return
+            }
+            history_seal_block(mut tl.raw, width)
+            result.unwrap(history_bytes(mut tl.raw, result_bytes))
+            history_finish(mut tl, attempt.start, 1)
+            return
+        }
+    }
+    desk_discard(mut tl, attempt)
+}
+
+pub opaque type DeskQuery: send {
+    domain: u64,
+    opened: u64,
+    store: StoreId,
+    head: u64,
+    clock: u64,
+    raw: Bytes,
+}
+
+pub fn desk_query_buffer(room: u64) -> DeskQuery {
+    DeskQuery(
+        domain: 0,
+        opened: 0,
+        store: StoreId(hi: 0, lo: 0),
+        head: 0,
+        clock: 0,
+        raw: list.with_capacity(room),
+    )
+}
+
+pub fn desk_query_observed(
+    mut query: DeskQuery,
+    s: Snapshot,
+    connection: u64,
+    ordinal: u64,
+    sub: u32,
+    entry: Bytes,
+    args: Bytes,
+    caller: Caller,
+    value: Bytes,
+) -> bool {
+    let Some(clock) = s.clock else {
+        return false
+    }
+    if s.branch != 0
+        || option.is_some(s.shared)
+        || option.is_some(s.bases)
+        || connection == 0
+        || ordinal == 0
+        || list.len(entry) <= 17
+        || list.capacity(query.raw)
+            < 128 + list.len(entry) + list.len(args) + list.len(caller.subject) + list.len(value) {
+        return false
+    }
+    query.domain = s.domain
+    query.opened = s.open
+    query.store = s.store
+    query.head = s.head
+    query.clock = clock
+    list.clear(mut query.raw)
+    list.put_word_le(mut query.raw, connection)
+    list.put_word_le(mut query.raw, ordinal)
+    list.push(mut query.raw, 3u8)
+    list.put_word_le(mut query.raw, (int.widen(sub) : u64))
+    result.unwrap(history_bytes(mut query.raw, list.slice(entry, 0, list.len(entry) - 17)))
+    result.unwrap(history_bytes(mut query.raw, args))
+    list.push(mut query.raw, caller.issuer)
+    result.unwrap(history_bytes(mut query.raw, caller.subject))
+    list.put_word_le(mut query.raw, s.head)
+    list.put_word_le(mut query.raw, clock)
+    list.put_word_le(mut query.raw, 0u64)
+    result.unwrap(history_bytes(mut query.raw, b"\x00\x00\x00\x00"))
+    result.unwrap(history_bytes(mut query.raw, value))
+    true
+}
+
+pub fn desk_query_decided(mut tl: DeskTimeline, query: DeskQuery, activation: u64) {
+    if tl.missed
+        || tl.serial == int.U64_MAX
+        || tl.store != query.store
+        || tl.opened != query.opened
+        || tl.domain != query.domain
+        || list.len(query.raw) == 0
+        || list.capacity(tl.raw) - list.len(tl.raw) < 61 + list.len(query.raw) {
+        return
+    }
+    let mut image = 0u64
+    for source in tl.sources {
+        if source.head == query.head && source.at == query.clock {
+            image = source.image
+            break
+        }
+    }
+    if image == 0 {
+        return
+    }
+    let start = list.len(tl.raw)
+    list.fill(mut tl.raw, 17, 0u8)
+    list.put_word_le(mut tl.raw, image)
+    list.put_word_le(mut tl.raw, tl.store.hi)
+    list.put_word_le(mut tl.raw, tl.store.lo)
+    list.put_word_le(mut tl.raw, 0u32)
+    list.put_word_le(mut tl.raw, query.head)
+    list.put_word_le(mut tl.raw, activation)
+    list.append(mut tl.raw, query.raw)
+    history_finish(mut tl, start, 1)
+}

@@ -1,25 +1,29 @@
 use super::super::calls::{CallRecord, SharedCallRing};
+use super::super::history::{CallJoin, DevHistory, EntryIdentity};
 use crate::call::decode;
 use hirsel_core_ids::hex;
 use hirsel_sdk::{Describe, EntryKind, Schema, entry_path};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-struct SlotMeta {
+struct SlotMeta<H: Capture> {
+    identity: H::Entry,
     entry_path: String,
     entry_kind: String,
     args_schema: Option<Schema>,
     result_schema: Option<Schema>,
 }
 
-struct PendingCall {
+struct PendingCall<H: Capture> {
     slot: u32,
     args_hex: String,
     trace_hex: Option<String>,
     started: Instant,
+    join: H::Join,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,16 +44,21 @@ impl ReplyKey {
 }
 
 #[derive(Default)]
-pub(super) struct CallTracker {
+pub(super) struct CallTracker<H: Capture> {
     ring: Option<SharedCallRing>,
     caller: (u8, String),
-    slots: BTreeMap<u32, SlotMeta>,
+    slots: BTreeMap<u32, SlotMeta<H>>,
+    capture: H,
     last_version: Option<u64>,
     next_send: u64,
-    pending: BTreeMap<ReplyKey, (u64, PendingCall)>,
+    pending: BTreeMap<ReplyKey, (u64, PendingCall<H>)>,
     pieces: BTreeMap<u64, (ReplyKey, u64)>,
-    pending_subs: BTreeMap<u32, PendingCall>,
+    pending_subs: BTreeMap<u32, PendingCall<H>>,
 }
+
+const ORDERED: u8 = 0;
+const LOCAL: u8 = 1;
+const SUBSCRIPTION: u8 = 3;
 
 fn entry_kind_label(kind: EntryKind) -> &'static str {
     match kind {
@@ -88,11 +97,122 @@ fn trace_hex_from_option(val: &Value) -> Option<String> {
     Some(hex::encode(&bytes))
 }
 
-impl CallTracker {
-    pub(super) fn new(ring: Option<SharedCallRing>) -> Self {
+pub(super) trait Capture: Default {
+    type Join: Default;
+    type Entry: Clone;
+    const ENABLED: bool;
+    fn link(&mut self, join: Option<(u64, u64)>);
+    fn identity(&self, bytes: Vec<u8>) -> Self::Entry;
+    fn advance(
+        &mut self,
+        entry: impl FnOnce() -> Option<Self::Entry>,
+        kind: Option<u8>,
+        position: Option<u64>,
+    ) -> Self::Join;
+    fn correlate(&self, seq: u64, join: Self::Join);
+}
+
+impl Capture for () {
+    type Join = ();
+    type Entry = ();
+    const ENABLED: bool = false;
+    fn link(&mut self, _: Option<(u64, u64)>) {}
+    fn identity(&self, _: Vec<u8>) {}
+    fn advance(&mut self, _: impl FnOnce() -> Option<()>, _: Option<u8>, _: Option<u64>) {}
+    fn correlate(&self, _: u64, _: ()) {}
+}
+
+#[derive(Default)]
+pub(super) struct Tracking {
+    pub(super) history: Option<Arc<DevHistory>>,
+    link: Option<(u64, u64, u64)>,
+    ordinal: u64,
+}
+
+impl Tracking {
+    pub(super) fn new(history: Arc<DevHistory>) -> Self {
         Self {
+            history: Some(history),
+            ..Self::default()
+        }
+    }
+}
+
+impl Capture for Tracking {
+    type Join = Option<CallJoin>;
+    type Entry = Option<Arc<EntryIdentity>>;
+    const ENABLED: bool = true;
+
+    fn link(&mut self, join: Option<(u64, u64)>) {
+        self.ordinal = 0;
+        self.link = join.and_then(|(open, connection)| {
+            let history = self.history.as_ref()?;
+            history
+                .claim(open, connection)
+                .then_some((history.session(), open, connection))
+        });
+    }
+
+    fn identity(&self, bytes: Vec<u8>) -> Self::Entry {
+        self.history.as_ref()?.identity(bytes)
+    }
+
+    fn advance(
+        &mut self,
+        entry: impl FnOnce() -> Option<Self::Entry>,
+        kind: Option<u8>,
+        position: Option<u64>,
+    ) -> Self::Join {
+        let Some(ordinal) = self.ordinal.checked_add(1) else {
+            self.link = None;
+            return None;
+        };
+        self.ordinal = ordinal;
+        let (session, open, connection) = self.link?;
+        Some(CallJoin {
+            session,
+            open,
+            connection,
+            ordinal,
+            kind,
+            position,
+            entry: entry()??,
+        })
+    }
+
+    fn correlate(&self, seq: u64, join: Self::Join) {
+        if let (Some(history), Some(join)) = (&self.history, join) {
+            history.correlate(seq, join);
+        }
+    }
+}
+
+impl<H: Capture> CallTracker<H> {
+    pub(super) fn new(ring: Option<SharedCallRing>, capture: H) -> Self {
+        Self {
+            capture,
             ring,
             ..Self::default()
+        }
+    }
+
+    pub(super) fn link(&mut self, join: Option<(u64, u64)>) {
+        self.capture.link(join);
+    }
+
+    fn advance(&mut self, slot: Option<u32>, kind: Option<u8>, position: Option<u64>) -> H::Join {
+        self.capture.advance(
+            || Some(self.slots.get(&slot?)?.identity.clone()),
+            kind,
+            position,
+        )
+    }
+
+    pub(super) fn resubscribed(&mut self, sub: u32) {
+        let slot = self.pending_subs.get(&sub).map(|call| call.slot);
+        let join = self.advance(slot, Some(SUBSCRIPTION), Some(sub.into()));
+        if let Some(call) = self.pending_subs.get_mut(&sub) {
+            call.join = join;
         }
     }
 
@@ -105,7 +225,10 @@ impl CallTracker {
             return;
         };
         for (idx, want) in wants.iter().enumerate() {
-            let Some(id_bytes) = want["identity"].as_str().and_then(hex::decode) else {
+            let Some(identity_hex) = want["identity"].as_str() else {
+                continue;
+            };
+            let Some(id_bytes) = hex::decode(identity_hex) else {
                 continue;
             };
             let matched = describe.and_then(|desc| {
@@ -118,6 +241,7 @@ impl CallTracker {
                     .map(|p| p.to_owned())
                     .unwrap_or_else(|_| format!("slot:{idx}"));
                 SlotMeta {
+                    identity: self.capture.identity(id_bytes),
                     entry_path: path,
                     entry_kind: entry_kind_label(entry.kind()).to_owned(),
                     args_schema: Some(entry.args().clone()),
@@ -128,6 +252,7 @@ impl CallTracker {
                     .map(|p| p.to_owned())
                     .unwrap_or_else(|_| format!("slot:{idx}"));
                 SlotMeta {
+                    identity: self.capture.identity(id_bytes),
                     entry_path: path,
                     entry_kind: "Unknown".into(),
                     args_schema: None,
@@ -176,18 +301,25 @@ impl CallTracker {
             let send = self.next_send;
             self.next_send = self.next_send.saturating_add(1);
             let item = &start["values"][1];
+            let slot = item["slot"].as_u64().and_then(|v| u32::try_from(v).ok());
             let key = match start["tag"].as_str() {
                 Some("StreamStart") => ReplyKey::stream(item),
                 Some("LocalStart") => item["id"].as_u64().map(ReplyKey::Local),
                 Some("NumberedStart" | "OnceStart") => Some(ReplyKey::Queue(send)),
                 _ => None,
             };
-            let (Some(key), Some(slot), Some(arg), Some(length)) = (
-                key,
-                item["slot"].as_u64().and_then(|v| u32::try_from(v).ok()),
-                item["arg"].as_str(),
-                start["values"][0].as_u64(),
-            ) else {
+            let join = if H::ENABLED {
+                match key {
+                    Some(ReplyKey::Stream(_, _, p)) => self.advance(slot, Some(ORDERED), Some(p)),
+                    Some(ReplyKey::Local(id)) => self.advance(slot, Some(LOCAL), Some(id)),
+                    _ => self.advance(slot, None, None),
+                }
+            } else {
+                H::Join::default()
+            };
+            let (Some(key), Some(slot), Some(arg), Some(length)) =
+                (key, slot, item["arg"].as_str(), start["values"][0].as_u64())
+            else {
                 continue;
             };
             if let Some((old, _)) = self.pending.insert(
@@ -199,6 +331,7 @@ impl CallTracker {
                         args_hex: arg.to_owned(),
                         trace_hex: trace_hex_from_option(&item["trace"]),
                         started: Instant::now(),
+                        join,
                     },
                 ),
             ) {
@@ -217,12 +350,18 @@ impl CallTracker {
         }
     }
 
-    pub(super) fn on_subscribe(&mut self, sub: u32, frame: &Value) {
+    pub(super) fn on_subscribe(&mut self, sub: u32, frame: &Value, sent: bool) {
         if self.ring.is_none() {
             return;
         }
         let values = &frame["values"];
-        let Some(slot) = values[1].as_u64().and_then(|v| u32::try_from(v).ok()) else {
+        let slot = values[1].as_u64().and_then(|v| u32::try_from(v).ok());
+        let join = if H::ENABLED && sent {
+            self.advance(slot, Some(SUBSCRIPTION), Some(sub.into()))
+        } else {
+            H::Join::default()
+        };
+        let Some(slot) = slot else {
             return;
         };
         let args_hex = values[2].as_str().unwrap_or("").to_owned();
@@ -234,6 +373,7 @@ impl CallTracker {
                 args_hex,
                 trace_hex,
                 started: Instant::now(),
+                join,
             },
         );
     }
@@ -315,7 +455,7 @@ impl CallTracker {
     fn emit_record(
         &self,
         ring: &SharedCallRing,
-        pending: PendingCall,
+        pending: PendingCall<H>,
         post_version: Option<u64>,
         outcome_tag: String,
         outcome_hex: Option<String>,
@@ -362,7 +502,9 @@ impl CallTracker {
             recorded_at_ms: now_unix_ms(),
             trace_hex: pending.trace_hex,
         };
-        ring.lock().unwrap().record(record);
+        let mut ring = ring.lock().unwrap();
+        let seq = ring.record(record);
+        self.capture.correlate(seq, pending.join);
     }
 }
 

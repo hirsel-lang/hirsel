@@ -488,7 +488,7 @@ Bounds the wait for a Place open reply. Only the expected reply proves readiness
 
 Accepts a `u64` in bytes from 0 through 1073741824. Defaults to 16777216 bytes.
 
-Bounds the bytes retained by a hirsel dev Place's in-memory session timeline across commits. Oldest entries evict first so retained bytes never exceed the bound. Zero disables the dev timeline; production hosts always retain zero timeline.
+Bounds in-memory history for one dev session across active and draining Places. Capture grants, transfers, retained snapshots and receipts share the bound. Oldest entries evict first. Zero disables history. Production hosts retain no history.
 
 <a id="host-compiler-cpu-seconds"></a>
 

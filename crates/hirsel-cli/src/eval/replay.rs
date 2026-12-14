@@ -10,6 +10,18 @@ pub(crate) struct EvalReplaySpec {
     pub(crate) args_hex: String,
     pub(crate) caller_issuer: u8,
     pub(crate) caller_subject_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) history: Option<EvalHistory>,
+}
+
+/// The dev history reader lease a replay reads through, and the call context it replays with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct EvalHistory {
+    pub(crate) token: u64,
+    pub(crate) version: u64,
+    pub(crate) at: u64,
+    pub(crate) seed: u64,
+    pub(crate) trace_hex: String,
 }
 
 pub(crate) struct ReplayTarget {
@@ -129,6 +141,23 @@ fn bytes_literal(var: &str, raw: &[u8]) -> String {
     out
 }
 
+fn history_call(spec: &EvalReplaySpec, body: &mut String) -> Result<String, String> {
+    let history = spec
+        .history
+        .as_ref()
+        .ok_or("replaying a Store call needs its captured Store state")?;
+    let trace = hex::decode(&history.trace_hex)
+        .ok_or_else(|| format!("malformed captured trace hex `{}`", history.trace_hex))?;
+    body.push_str(
+        "    let __db = desk.Db(id: 0u64)\n    let __history = desk.history_image(__db)\n",
+    );
+    body.push_str(&bytes_literal("__replay_trace", &trace));
+    Ok(format!(
+        "{}u64, {}u64, {}u64, __replay_trace",
+        history.version, history.at, history.seed
+    ))
+}
+
 pub(crate) fn build_replay_wrapper(
     spec: &EvalReplaySpec,
     target: &ReplayTarget,
@@ -165,8 +194,9 @@ pub(crate) fn build_replay_wrapper(
                 "could not locate a `fn(mut store.Declare) -> Result[_, store.Error]` schema function in this package".to_owned()
             })?;
             body.push_str(&bytes_literal("__replay_subject", &subject_bytes));
+            let call = history_call(spec, &mut body)?;
             body.push_str(&format!(
-                "    let __db = desk.Db(id: 0u64)\n    let __caller = store.Caller(issuer: {}u8, subject: take __replay_subject)\n    {sink_fn}(store.dev_replay_transact(__db, {schema}, {}, __caller, __replay_arg))\n",
+                "    let __caller = store.Caller(issuer: {}u8, subject: take __replay_subject)\n    {sink_fn}(store.dev_replay_transact(__db, __history, {call}, {schema}, {}, __caller, __replay_arg))\n",
                 spec.caller_issuer, target.func
             ));
         }
@@ -174,15 +204,16 @@ pub(crate) fn build_replay_wrapper(
             let schema = target.schema_ref.as_deref().ok_or_else(|| {
                 "could not locate a `fn(mut store.Declare) -> Result[_, store.Error]` schema function in this package".to_owned()
             })?;
+            let call = history_call(spec, &mut body)?;
             if target.query_takes_caller {
                 body.push_str(&bytes_literal("__replay_subject", &subject_bytes));
                 body.push_str(&format!(
-                    "    let __db = desk.Db(id: 0u64)\n    let __caller = store.Caller(issuer: {}u8, subject: take __replay_subject)\n    {sink_fn}(store.dev_replay_query_as(__db, {schema}, {}, __caller, __replay_arg))\n",
+                    "    let __caller = store.Caller(issuer: {}u8, subject: take __replay_subject)\n    {sink_fn}(store.dev_replay_query_as(__history, {call}, {schema}, {}, __caller, __replay_arg))\n",
                     spec.caller_issuer, target.func
                 ));
             } else {
                 body.push_str(&format!(
-                    "    let __db = desk.Db(id: 0u64)\n    {sink_fn}(store.dev_replay_query(__db, {schema}, {}, __replay_arg))\n",
+                    "    {sink_fn}(store.dev_replay_query(__history, {call}, {schema}, {}, __replay_arg))\n",
                     target.func
                 ));
             }
@@ -225,35 +256,40 @@ pub(crate) fn inject_store_replay_helper(packages: &mut [PackageManifest], desk_
 }
 
 const DEV_REPLAY_STORE_HIRSEL: &str = r#"
-fn dev_replay_declare[H](
-    db: desk.Db,
+fn dev_history_declare[H](
+    raw: Bytes,
     schema: fn(mut Declare) -> Result[H, Error],
-) -> Result[(H, pages.Roots, indexes.IndexRegistry, Map[u32, String]), String] {
-    let empty = pages.empty_roots()
-    let store_id = StoreId(hi: 0u64, lo: 0u64)
+) -> Result[(H, StoreId, pages.Roots, indexes.IndexRegistry, Map[u32, String]), String] {
+    let roots = dev_history_import(raw) ?=> |_| "the captured Store state does not import"
+    let mut at = 0u64
+    let hi = std.codec.take_u64(raw, mut at) ?=> |_| "malformed captured Store state"
+    let lo = std.codec.take_u64(raw, mut at) ?=> |_| "malformed captured Store state"
+    let _branch = std.codec.take_u32(raw, mut at) ?=> |_| "malformed captured Store state"
+    let head = std.codec.take_u64(raw, mut at) ?=> |_| "malformed captured Store state"
+    let stamp = pages.tree_stamp(roots.collections)
     let base = catalog.DeclarationBase(
-        store: types.StoreKey(hi: 0u64, lo: 0u64),
+        store: types.StoreKey(hi: hi, lo: lo),
         opened: 0u64,
-        version: 0u64,
-        stamp: 0u64,
+        version: head,
+        stamp: stamp,
         changes: 0u64,
         live: 0u64,
     )
     let plan = SchemaPlan(
-        first_table: 1u32,
+        first_table: 0u32,
         row_builds: None,
         read_indexes: map.new(),
         minimum_at: 0u64,
         schema: catalog.schema_plan(
-            pages.share_roots(empty),
-            1u64,
-            1u32,
+            pages.share_roots(roots),
+            stamp,
+            0u32,
             0u64,
-            1074790400u64,
+            0u64,
             false,
             VALUE_LIMIT,
         ),
-        store: store_id,
+        store: StoreId(hi: hi, lo: lo),
         bindings: indexes.empty_bindings(),
         chunk_freed: None,
         step_rows: list.new(),
@@ -261,62 +297,63 @@ fn dev_replay_declare[H](
         migrate_sources: list.new(),
         pending_indexes: list.new(),
         evolution: no_evolution(),
-        staged_map: pages.share_page_tree(empty.collections),
+        staged_map: pages.share_page_tree(roots.collections),
     )
-    let mut declared = new_declaration(Migrate, base, take plan, false)
-    declared.describing = true
-    let handles = schema(mut declared) ?=> |_| "replay schema failed"
-    complete_declaration(declared) ?=> |_| "replay schema incomplete"
-    let descriptions = catalog_descriptions(declared.plan.schema.roots.catalog)
-        ?=> |_| "replay catalog failed"
-    let mut roots = pages.share_roots(declared.plan.schema.roots)
+    let mut declared = new_declaration(Open, base, take plan, true)
+    let handles = schema(mut declared) ?=> |_| "the schema does not bind to the captured catalog"
+    complete_declaration(declared) ?=> |_| "the schema does not bind to the captured catalog"
+    if declared.plan.schema.changed {
+        return Error("the schema changed the catalog since the call")
+    }
+    let descriptions = catalog_descriptions(roots.catalog)
+        ?=> |_| "the captured catalog does not describe"
     let registry = indexes.declared_index_registry(
         replace(mut declared.plan.bindings, indexes.empty_bindings()),
     )
     let mut names: Map[u32, String] = map.new()
-    let mut next_stamp = 1000u64
     for col in descriptions {
         map.insert(mut names, col.id, clone(col.name))
-        match desk.scan_raw(db, col.name, 100000u64) {
-            Ok(take rows) => {
-                for take row in take rows {
-                    let logical = failure_result_from_rep(catalog.logical_key(col.id, row.key))
-                        ?=> |_| "replay key failed"
-                    let _ = failure_result_from_rep(pages.put_page_row(
-                        mut roots.collections,
-                        logical,
-                        row.value,
-                        1u64,
-                        mut next_stamp,
-                    )) ?=> |_| "replay seed failed"
-                }
-            },
-            Error(_) => (),
-        }
     }
-    Ok((take handles, take roots, take registry, take names))
+    Ok((take handles, StoreId(hi: hi, lo: lo), take roots, take registry, take names))
+}
+
+fn dev_history_call(
+    store: StoreId,
+    version: u64,
+    at: u64,
+    seed: u64,
+    trace: Bytes,
+) -> Result[CallInfo, String] {
+    let context: Option[std.telemetry.Context] = std.codec.decode(std.codec.of(), trace)
+        ?=> |_| "malformed captured trace context"
+    Ok(CallInfo(
+        id: CallId(store: store, branch: 0u32, version: version),
+        at: at,
+        seed: seed,
+        trace: take context,
+    ))
 }
 
 pub fn dev_replay_transact[H, A: codec, R, E](
     db: desk.Db,
+    history: Bytes,
+    version: u64,
+    at: u64,
+    seed: u64,
+    trace: Bytes,
     schema: fn(mut Declare) -> Result[H, Error],
     entry: fn(mut Tx, H, Caller, take A) -> Result[R, E],
     caller: Caller,
     arg_bytes: Bytes,
 ) -> Result[Result[R, E], String] {
-    let (take handles, take roots, take registry, take names) = dev_replay_declare(db, schema)?
+    let (take handles, store, take roots, take registry, take names) = dev_history_declare(history, schema)?
+    let ci = dev_history_call(store, version, at, seed, trace)?
     let bank = match head_directory.build(roots.collections.root) {
         Some(take b) => take b,
         None => head_directory.empty(),
     }
-    let ci = CallInfo(
-        id: CallId(store: StoreId(hi: 0u64, lo: 0u64), branch: 0u32, version: 0u64),
-        at: 0u64,
-        seed: 0u64,
-        trace: None,
-    )
     let start = txn.TxStart(
-        store: types.StoreKey(hi: 0u64, lo: 0u64),
+        store: types.StoreKey(hi: store.hi, lo: store.lo),
         ids: 100000u64,
         resident: 0u64,
         retain_old: false,
@@ -398,12 +435,17 @@ pub fn dev_replay_transact[H, A: codec, R, E](
 }
 
 pub fn dev_replay_query[H, A: codec, R](
-    db: desk.Db,
+    history: Bytes,
+    version: u64,
+    at: u64,
+    seed: u64,
+    trace: Bytes,
     schema: fn(mut Declare) -> Result[H, Error],
     entry: fn(Tx, H, take A) -> Result[R, Capacity],
     arg_bytes: Bytes,
 ) -> Result[R, String] {
-    let (take handles, take roots, _, _) = dev_replay_declare(db, schema)?
+    let (take handles, store, take roots, _, _) = dev_history_declare(history, schema)?
+    let ci = dev_history_call(store, version, at, seed, trace)?
     let arg: A = std.codec.decode(std.codec.of(), arg_bytes) ?=> |_| "replay arg decode failed"
     let issued: core.Cell[u64] = cell.new(0u64)
     let observed_info: core.Cell[bool] = cell.new(false)
@@ -421,7 +463,7 @@ pub fn dev_replay_query[H, A: codec, R](
         pins: view pins,
     )
     let start = txn.TxStart(
-        store: types.StoreKey(hi: 0u64, lo: 0u64),
+        store: types.StoreKey(hi: store.hi, lo: store.lo),
         ids: 0u64,
         resident: 0u64,
         retain_old: false,
@@ -432,12 +474,7 @@ pub fn dev_replay_query[H, A: codec, R](
     let tx = Tx(
         inner: txn.begin_tx(scope, pages.no_tail_bases(), start),
         indexes: None,
-        info: CallInfo(
-            id: CallId(store: StoreId(hi: 0u64, lo: 0u64), branch: 0u32, version: 0u64),
-            at: 0u64,
-            seed: 0u64,
-            trace: None,
-        ),
+        info: ci,
         reply_room: None,
         sent_by: None,
         clock: None,
@@ -450,13 +487,18 @@ pub fn dev_replay_query[H, A: codec, R](
 }
 
 pub fn dev_replay_query_as[H, A: codec, R](
-    db: desk.Db,
+    history: Bytes,
+    version: u64,
+    at: u64,
+    seed: u64,
+    trace: Bytes,
     schema: fn(mut Declare) -> Result[H, Error],
     entry: fn(Tx, H, Caller, take A) -> Result[R, Capacity],
     caller: Caller,
     arg_bytes: Bytes,
 ) -> Result[R, String] {
-    let (take handles, take roots, _, _) = dev_replay_declare(db, schema)?
+    let (take handles, store, take roots, _, _) = dev_history_declare(history, schema)?
+    let ci = dev_history_call(store, version, at, seed, trace)?
     let arg: A = std.codec.decode(std.codec.of(), arg_bytes) ?=> |_| "replay arg decode failed"
     let issued: core.Cell[u64] = cell.new(0u64)
     let observed_info: core.Cell[bool] = cell.new(false)
@@ -474,7 +516,7 @@ pub fn dev_replay_query_as[H, A: codec, R](
         pins: view pins,
     )
     let start = txn.TxStart(
-        store: types.StoreKey(hi: 0u64, lo: 0u64),
+        store: types.StoreKey(hi: store.hi, lo: store.lo),
         ids: 0u64,
         resident: 0u64,
         retain_old: false,
@@ -485,12 +527,7 @@ pub fn dev_replay_query_as[H, A: codec, R](
     let tx = Tx(
         inner: txn.begin_tx(scope, pages.no_tail_bases(), start),
         indexes: None,
-        info: CallInfo(
-            id: CallId(store: StoreId(hi: 0u64, lo: 0u64), branch: 0u32, version: 0u64),
-            at: 0u64,
-            seed: 0u64,
-            trace: None,
-        ),
+        info: ci,
         reply_room: None,
         sent_by: None,
         clock: None,

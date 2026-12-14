@@ -41,6 +41,11 @@ pub(crate) mod compiler;
 pub(crate) mod control;
 #[path = "dev_directory.rs"]
 mod directory;
+#[path = "dev_history.rs"]
+pub(crate) mod history;
+#[cfg(test)]
+#[path = "dev_history_tests.rs"]
+mod history_tests;
 #[path = "dev_link.rs"]
 mod link;
 #[path = "dev_proxy.rs"]
@@ -186,6 +191,7 @@ struct Supervisor<'a> {
     admission: std::cell::RefCell<hirsel_core_driver::code_admission::DevFrames>,
     superseded: Option<([Option<u64>; 3], u64)>,
     attempt: Option<cycle::Attempt>,
+    history: Option<history::History>,
 }
 
 impl<'a> Supervisor<'a> {
@@ -904,6 +910,12 @@ fn serve_place(
     let call_ring = calls::open_shared(&directory.root);
     current.lock().unwrap().set_calls(Arc::clone(&call_ring));
     control.set_calls(call_ring);
+    let history = history::DevHistory::start(options.timing.desk_timeline_bytes, &options.name)
+        .map(|(ledger, history)| {
+            current.lock().unwrap().set_history(Arc::clone(&ledger));
+            control.set_history(ledger);
+            history
+        });
     let compiler_handle = control.compiler_handle();
     let telemetry = telemetry::Session::start(
         &directory.root,
@@ -947,6 +959,7 @@ fn serve_place(
         admission: Default::default(),
         superseded: None,
         attempt: None,
+        history,
     };
     let mut result = watch(&mut dev, discovery);
     dev.prune_superseded();

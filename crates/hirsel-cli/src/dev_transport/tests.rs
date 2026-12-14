@@ -40,7 +40,7 @@ fn an_idle_client_and_a_slow_reply_wait_past_the_handshake_bound() {
     let request = Request::read(stream).unwrap().expect("the request arrives");
     assert!(
         request
-            .forward(backend, &super::Current::default(), false)
+            .forward(backend, &super::Current::default(), false, false)
             .unwrap()
             .is_none()
     );

@@ -570,8 +570,12 @@ impl Request {
         backend: SocketAddr,
         current: &Current,
         inject_dev: bool,
+        history: bool,
     ) -> Result<Option<Upgrade>, Error> {
-        let Self { mut reader, head } = self;
+        let Self {
+            mut reader,
+            mut head,
+        } = self;
         if !is_websocket(&head) {
             let request = String::from_utf8(head)?;
             if request.starts_with("GET ") {
@@ -581,7 +585,11 @@ impl Request {
             }
             return Ok(None);
         }
-        let (mut upstream, response) = upstream_upgrade(backend, &head, None)?;
+        if history {
+            take_header(&mut head, HISTORY_HEADER);
+        }
+        let (mut upstream, mut response) = upstream_upgrade(backend, &head, None)?;
+        let join = history.then(|| history_join(&mut response)).flatten();
         reader.stream.write_all(&response)?;
         if !response.starts_with(b"HTTP/1.1 101 ") {
             reader.stream.write_all(&upstream.buffered)?;
@@ -596,6 +604,7 @@ impl Request {
             request: head,
             bell,
             wait,
+            join,
         }))
     }
 }
@@ -606,6 +615,46 @@ pub(super) struct Upgrade {
     pub(super) request: Vec<u8>,
     pub(super) bell: Arc<Bell>,
     pub(super) wait: mpsc::Receiver<()>,
+    pub(super) join: Option<(u64, u64)>,
+}
+
+const HISTORY_HEADER: &[u8] = b"x-hirsel-dev-history";
+
+fn take_header(head: &mut Vec<u8>, name: &[u8]) -> Vec<Vec<u8>> {
+    let mut values = Vec::new();
+    let mut kept = Vec::with_capacity(head.len());
+    for (index, line) in head.split_inclusive(|&byte| byte == b'\n').enumerate() {
+        let field = line.strip_suffix(b"\r\n").unwrap_or(line);
+        if index > 0
+            && let Some(colon) = field.iter().position(|&byte| byte == b':')
+            && field[..colon].eq_ignore_ascii_case(name)
+        {
+            values.push(field[colon + 1..].trim_ascii().to_vec());
+            continue;
+        }
+        kept.extend_from_slice(line);
+    }
+    *head = kept;
+    values
+}
+
+fn history_join(response: &mut Vec<u8>) -> Option<(u64, u64)> {
+    let values = take_header(response, HISTORY_HEADER);
+    if !response.starts_with(b"HTTP/1.1 101 ") {
+        return None;
+    }
+    let [value] = values.as_slice() else {
+        return None;
+    };
+    let text = std::str::from_utf8(value).ok()?;
+    let (open, connection) = text.split_once(':')?;
+    let digits = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u64>().ok())
+            .flatten()
+            .filter(|&n| n != 0)
+    };
+    Some((digits(open)?, digits(connection)?))
 }
 
 fn upstream_upgrade(
@@ -667,13 +716,15 @@ impl Socket {
         request: &[u8],
         bell: Arc<Bell>,
         rejoin: &Rejoin<'_>,
-    ) -> Result<Self, Error> {
-        let (reader, response) = upstream_upgrade(backend, request, Some(rejoin))?;
+        history: bool,
+    ) -> Result<(Self, Option<(u64, u64)>), Error> {
+        let (reader, mut response) = upstream_upgrade(backend, request, Some(rejoin))?;
+        let join = history.then(|| history_join(&mut response)).flatten();
         if !response.starts_with(b"HTTP/1.1 101 ") {
             return Err("the place refused the WebSocket upgrade".into());
         }
         rejoin.remaining()?;
-        Self::new(reader, true, bell)
+        Ok((Self::new(reader, true, bell)?, join))
     }
 
     pub(super) fn send(&self, raw: &[u8]) -> Result<(), Error> {

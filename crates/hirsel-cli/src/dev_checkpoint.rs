@@ -77,6 +77,11 @@ impl Supervisor<'_> {
         drop(self.packed.take());
         let image = self.retained(image).map_err(failed)?;
         let fleet = self.directory.store.join("fleet");
+        if job.restore
+            && let Some(history) = self.control.history()
+        {
+            history.rotate();
+        }
         let copied = if job.restore {
             restore(&saved, &fleet)
         } else {

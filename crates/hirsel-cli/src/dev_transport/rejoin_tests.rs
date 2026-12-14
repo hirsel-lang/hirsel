@@ -27,8 +27,15 @@ fn rejoin_keeps_one_deadline_for_both_upgrade_routes_and_replies() {
             wait: &wait,
             stopped: &|| false,
         };
-        let socket =
-            Socket::open(backend, request.as_bytes(), Arc::new(Bell(bell)), &budget).unwrap();
+        let socket = Socket::open(
+            backend,
+            request.as_bytes(),
+            Arc::new(Bell(bell)),
+            &budget,
+            false,
+        )
+        .unwrap()
+        .0;
         assert!(matches!(budget.receive(&socket).unwrap(), Incoming::Binary(raw) if raw == b"a"));
         thread::sleep(budget.deadline.saturating_duration_since(Instant::now()));
         let error = budget.receive(&socket).err().unwrap();

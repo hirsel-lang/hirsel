@@ -17,6 +17,8 @@ mod catalog;
 mod desk;
 pub(super) use catalog::CatalogLink;
 use desk::PackedDesk;
+#[path = "dev_history.rs"]
+pub mod history;
 #[path = "dev_images.rs"]
 mod images;
 pub use desk::{DeskEndpoint, DevEndpoint};
@@ -54,6 +56,7 @@ pub struct DevIngress {
     _staged: Option<tempfile::TempDir>,
     held: Option<u64>,
     key: Option<String>,
+    history: Option<history::History>,
 }
 
 impl DevIngress {
@@ -78,7 +81,12 @@ impl DevIngress {
             _staged: staged,
             held: None,
             key: key.map(str::to_owned),
+            history: None,
         })
+    }
+
+    pub fn set_history(&mut self, history: history::History) {
+        self.history.get_or_insert(history);
     }
 
     fn turn(&mut self, wait: Duration) -> io::Result<(bool, Vec<Notice>)> {
@@ -198,23 +206,59 @@ impl DevChild {
             && let Some(endpoint) = guard.as_mut()
         {
             endpoint.fill();
-            while endpoint.frame().is_some() {}
+            endpoint.history_turn();
         }
         if self.child.status.is_none() && self.child.process.exited() {
             self.child.reap_leader()?;
+            self.end_history();
         }
         self.drain_telemetry();
         Ok(self.child.status)
     }
 
+    fn end_history(&self) {
+        if self.timing.desk_timeline_bytes == 0 {
+            return;
+        }
+        if let Some(endpoint) = self
+            .endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            && let Some(mut route) = endpoint.history.take()
+        {
+            route.teardown();
+        }
+    }
+
     pub fn stop(&self) {
+        if self.timing.desk_timeline_bytes != 0
+            && let Ok(mut guard) = self.endpoint.try_lock()
+            && let Some(endpoint) = guard.as_mut()
+            && let Some(route) = &mut endpoint.history
+        {
+            route.drain();
+            let deadline = Instant::now() + self.timing.stop_grace;
+            while !endpoint.closed && Instant::now() < deadline {
+                endpoint.fill();
+                endpoint.history_turn();
+                if endpoint.history.as_ref().is_none_or(|r| r.released()) {
+                    break;
+                }
+                std::thread::sleep(
+                    self.timing
+                        .poll
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
         let _ = self.child.signal(libc::SIGTERM);
     }
 }
 
 impl Drop for DevChild {
     fn drop(&mut self) {
-        let _ = self.child.signal(libc::SIGTERM);
+        self.stop();
         let deadline = Instant::now() + self.timing.stop_grace;
         while matches!(self.exited(), Ok(None)) && Instant::now() < deadline {
             std::thread::sleep(
@@ -224,7 +268,9 @@ impl Drop for DevChild {
             );
         }
         let _ = self.child.signal(libc::SIGKILL);
-        let _ = self.child.reap_leader();
+        if self.child.reap_leader().is_ok() {
+            self.end_history();
+        }
         self.drain_telemetry();
     }
 }
@@ -404,6 +450,18 @@ pub fn open(
     telemetry: Option<dev_telemetry::Session>,
     stopped: impl Fn() -> bool,
 ) -> io::Result<Open> {
+    if timing.desk_timeline_bytes != 0 {
+        history::allowed(
+            timing,
+            command.get_envs().any(|(key, value)| {
+                value.is_some()
+                    && matches!(
+                        key.to_str(),
+                        Some("HIRSEL_RECORD" | "HIRSEL_RECORD_ID" | "HIRSEL_REPLAY")
+                    )
+            }),
+        )?;
+    }
     let mut child = spawn_child(
         command,
         workdir,
@@ -439,11 +497,19 @@ pub fn open(
                             )),
                         )?;
                         write_frame(&mut endpoint.stream, &accepted)?;
-                        if timing.desk_timeline_bytes > 0 {
-                            write_frame(
-                                &mut endpoint.stream,
-                                &HostCommand::DeskTimeline(timing.desk_timeline_bytes),
-                            )?;
+                        if timing.desk_timeline_bytes != 0
+                            && let Some(history) = &ingress.history
+                        {
+                            endpoint.history = history.open(
+                                ingress.key.as_deref().unwrap_or_default(),
+                                &ready,
+                                timing,
+                            );
+                            if let Some(command) =
+                                endpoint.history.as_mut().and_then(|route| route.issue())
+                            {
+                                write_frame(&mut endpoint.stream, &command)?;
+                            }
                         }
                         endpoint.stream.set_nonblocking(true)?;
                     }

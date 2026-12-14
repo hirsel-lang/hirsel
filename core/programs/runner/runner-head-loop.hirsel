@@ -50,8 +50,8 @@ pub type HeadInput: send =
     | ClockWake(u64)
     | SnapshotCommand(Sender[Result[Bytes, store.Error]])
     | DeskCommand(u64, store.DeskTarget, Sender[Result[DeskGrant, store.desk_frame.Refusal]])
-    | DeskTimelineCommand(u64)
-    | DeskTimelineStats(Sender[(u64, u64, u64)])
+    | HistoryCommand(Box[HistoryWork])
+    | HistoryConnectCommand(Box[HistoryConnect])
     | EventMetaCommand(u64, u64, Sender[Result[Bytes, EventMetaRefusal]])
     | LiveWriterCommand(Box[LiveWriterOp])
     | ManagerLinkScope(Bytes, Sender[u8])
@@ -133,7 +133,7 @@ pub opaque type ReaderHoldAdmission: send {
     request: store.ReaderHoldRequest,
 }
 
-type HeadWait = AwaitInput | AwaitHeld | HeadDone(bool)
+type HeadWait = AwaitInput | AwaitHeld | HeadDone(bool) | HistoryChanged
 
 fn head_stream_time(db: store.Db) -> StreamTime {
     let branch = store.main_branch(db)
@@ -221,19 +221,38 @@ fn serve_generations[G: send, H: shareable + inert + send, A: send](
     let mut input: Option[HeadInput] = None
     head.upkeep.project_checked = store.main_commit_version(head.db)
     loop {
-        let wait = match head_until_wait(
-            mut head,
-            inbox,
-            orders,
-            drain,
-            mut tables,
-            mut failed_cleanup,
-            mut state,
-            mut input,
-            generations,
-            mut staged,
-            mailbox_to,
-        ) {
+        let result = if head.desk.timeline_active {
+            head_until_wait(
+                1u64,
+                mut head,
+                inbox,
+                orders,
+                drain,
+                mut tables,
+                mut failed_cleanup,
+                mut state,
+                mut input,
+                generations,
+                mut staged,
+                mailbox_to,
+            )
+        } else {
+            head_until_wait(
+                (),
+                mut head,
+                inbox,
+                orders,
+                drain,
+                mut tables,
+                mut failed_cleanup,
+                mut state,
+                mut input,
+                generations,
+                mut staged,
+                mailbox_to,
+            )
+        }
+        let wait = match take result {
             Ok(w) => w,
             Error(take problem) => {
                 abandon_parked_spans(mut head.parked)
@@ -241,6 +260,7 @@ fn serve_generations[G: send, H: shareable + inert + send, A: send](
             },
         }
         match wait {
+            HistoryChanged => continue,
             HeadDone(done) => {
                 abandon_parked_spans(mut head.parked)
                 return Ok(done)
@@ -283,7 +303,8 @@ fn head_await_finish(inbox: Receiver[HeadInput], orders: Latest[PlaceOrder]) -> 
     }
 }
 
-fn head_until_wait[G: send, H: shareable + inert + send, A: send](
+fn head_until_wait[G: send, H: shareable + inert + send, A: send, M](
+    mode: M,
     mut head: Head[G, H],
     inbox: Receiver[HeadInput],
     orders: Latest[PlaceOrder],
@@ -313,9 +334,10 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             if head.desk.pins_active {
                 store.desk_pins_sweep(mut head.desk.pins, head.db)
             }
-            // A dev session records each new commit into its bounded timeline; production is O(1) no-op.
-            if head.desk.timeline_active {
-                store.desk_timeline_record(mut head.desk.timeline, head.db)
+            if bytes[M] != bytes[()] {
+                if let Some(mut history) = head.desk.history {
+                    store.desk_timeline_record(mut history.outbox, head.db)
+                }
             }
             report_attention(head.db, head.upkeep, drain, mut state.reported)
         }
@@ -430,7 +452,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 || drain_active
                 || option.is_some(head.trigger_drive)
                 || head.desk.pins_active
-                || head.desk.timeline_active
+                || bytes[M] != bytes[()]
                 || list.len(head.ports.hub_flights) != 0u64
                 || state.project_left == 0u64
                 || trigger_progress
@@ -457,7 +479,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
         }
         if head.r.event_width != 0u64 && held_events(head.held) != 0u64 {
             match next {
-                Some(RunRequests(_)) => (),
+                Some(RunRequests(_)) | Some(HistoryCommand(_)) => (),
                 Some(OwnerLeft(_)) => (),
                 Some(HoldReaderCapture(_)) => (),
                 Some(SyncWake) => (),
@@ -472,7 +494,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
         }
         if turn {
             let batch = option.unwrap(deque.pop_front(mut state.waiting))
-            run_requests_turn(mut head, mut state, take batch)?
+            run_requests_turn(mode, mut head, mut state, take batch)?
             if option.is_none(state.pause) {
                 continue
             }
@@ -762,22 +784,50 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 let _ = channel.try_send(host_result, head_desk(mut head, pin, target))
                 continue
             },
-            Some(DeskTimelineCommand(budget)) => {
-                store.desk_timeline_set_budget(mut head.desk.timeline, budget, head.db)
-                head.desk.timeline_active = budget != 0u64
+            Some(HistoryConnectCommand(take command)) => {
+                history_query_attach(
+                    mut head.desk,
+                    head.r.activation,
+                    head.out,
+                    box.unbox(take command),
+                )
                 continue
             },
-            Some(DeskTimelineStats(take host_result)) => {
-                store.desk_timeline_record(mut head.desk.timeline, head.db)
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(
-                    host_result,
-                    (
-                        store.desk_timeline_len(head.desk.timeline),
-                        store.desk_timeline_retained_bytes(head.desk.timeline),
-                        store.desk_timeline_budget(head.desk.timeline),
-                    ),
+            Some(HistoryCommand(take work)) => {
+                let HistoryWork(
+                    request,
+                    funded: take funded,
+                    answer: take answer,
+                ) = box.unbox(take work)
+                let cutting = state.closed
+                    || option.is_some(state.pause)
+                    || option.is_some(state.hold)
+                let serving = if let Some(active) = view head.desk.history {
+                    active.scope.activation
+                } else if store.is_disk(head.db) {
+                    match activation_version(head.db) {
+                        Ok(version) => version,
+                        Error(_) => int.U64_MAX,
+                    }
+                } else {
+                    head.r.activation
+                }
+                if let Some(mut history) = head.desk.history {
+                    history_query_drain(mut history, head.r.activation)
+                }
+                let response = history_control(
+                    mut head.desk,
+                    head.db,
+                    serving,
+                    cutting,
+                    request,
+                    take funded,
                 )
+                // try_send-drop-ok: a lost acknowledgement leaves the supervisor grant charged
+                let _ = channel.try_send(answer, take response)
+                if head.desk.timeline_active != (bytes[M] != bytes[()]) {
+                    return Ok(HistoryChanged)
+                }
                 continue
             },
             Some(EventMetaCommand(want, most, take host_result)) => {
@@ -1491,7 +1541,8 @@ fn run_request_item[G: send, H: shareable + inert + send](
     Ok(true)
 }
 
-fn run_requests_turn_body[G: send, H: shareable + inert + send](
+fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
+    mode: M,
     mut head: Head[G, H],
     mut state: HeadLoop,
     mut batch: HeadBatch,
@@ -1525,6 +1576,11 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send](
                 }
             }
         }
+        let start = if bytes[M] != bytes[()] {
+            history_start(mut head, mut batch.to, item)
+        } else {
+            None
+        }
         let _ = run_requests_turn_item(
             mut head,
             mut queued_batch,
@@ -1535,13 +1591,19 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send](
             has_sink,
             mut cached_owner,
         )?
+        if bytes[M] != bytes[()] {
+            if let Some(saved) = start {
+                history_decide(mut head, saved)
+            }
+        }
         ran_any = true
         state.project_left = int.saturating_sub(state.project_left, 1u64)
     }
     Ok(())
 }
 
-fn run_requests_turn[G: send, H: shareable + inert + send](
+fn run_requests_turn[G: send, H: shareable + inert + send, M](
+    mode: M,
     mut head: Head[G, H],
     mut state: HeadLoop,
     take incoming: HeadBatch,
@@ -1557,6 +1619,11 @@ fn run_requests_turn[G: send, H: shareable + inert + send](
         let item = next_head_item(mut batch)
         let mut queued_batch: List[QueueDelivery] = list.new()
         let mut cached_owner = TurnOwner(number: 0u64, queue: None)
+        let start = if bytes[M] != bytes[()] {
+            history_start(mut head, mut batch.to, item)
+        } else {
+            None
+        }
         let res = run_requests_turn_item(
             mut head,
             mut queued_batch,
@@ -1567,6 +1634,11 @@ fn run_requests_turn[G: send, H: shareable + inert + send](
             has_sink,
             mut cached_owner,
         )
+        if bytes[M] != bytes[()] {
+            if let Some(saved) = start {
+                history_decide(mut head, saved)
+            }
+        }
         flush_queued_batch(mut head, mut queued_batch)
         state.project_left = int.saturating_sub(state.project_left, 1u64)
         let batch_done = list.len(batch.items) == 0u64
@@ -1580,7 +1652,14 @@ fn run_requests_turn[G: send, H: shareable + inert + send](
         return Ok(())
     }
     let mut queued_batch: List[QueueDelivery] = list.new()
-    let res = run_requests_turn_body(mut head, mut state, mut batch, mut queued_batch, has_sink)
+    let res = run_requests_turn_body(
+        mode,
+        mut head,
+        mut state,
+        mut batch,
+        mut queued_batch,
+        has_sink,
+    )
     flush_queued_batch(mut head, mut queued_batch)
     let flush_res = store.flush_turn_batch(mut head.db)
     if list.len(batch.items) != 0u64 {

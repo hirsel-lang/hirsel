@@ -1,0 +1,270 @@
+type HistoryCollection: codec {
+    visibility: u8,
+    id: u32,
+    counter_id: u32,
+    counter: Bytes,
+    first: u64,
+    next: u64,
+    catalog_key: Bytes,
+    catalog_record: Bytes,
+    desk: desk_frame.Collection,
+    blocks: u64,
+}
+
+fn history_row_valid(stored: indexes.Catalog, key: Bytes, value: Bytes, sequence: u64) -> bool {
+    match view stored.record {
+        CatalogIndex(meta) => {
+            if let Entry(UniqueEntry, _) = view meta.form {
+                return result.is_ok(indexes.unique_owner_end(value))
+            }
+            return true
+        },
+        CatalogBlobs => return true,
+        CatalogSeqTable(_) => {
+            if list.len(key) != 8 || list.word_be(key, 0) >= sequence {
+                return false
+            }
+        },
+        CatalogCell => if list.len(key) != 0 {
+            return false
+        },
+        CatalogLog => if list.len(key) != 8 || list.word_be(key, 0) != sequence {
+            return false
+        },
+        _ => (),
+    }
+    if list.len(value) < 2 {
+        return false
+    }
+    let number: u16 = list.word_le(value, 0)
+    for schema in stored.schemas {
+        if schema.number == number {
+            return true
+        }
+    }
+    false
+}
+
+fn history_rows(
+    raw: Bytes,
+    mut at: u64,
+    item: HistoryCollection,
+    stored: indexes.Catalog,
+    counter: u64,
+) -> Result[List[page_layout.Row], Error] {
+    let count = item.desk.rows
+    if count > (list.len(raw) - at) / 8 || item.blocks > count {
+        return Error(Foreign)
+    }
+    let mut rows: List[page_layout.Row] = list.with_capacity(count)
+    let mut charge = 0u64
+    for _ in 0 .. item.blocks {
+        let tag = std.codec.take_u8(raw, mut at) ?=> Decode
+        let level = std.codec.take_u8(raw, mut at) ?=> Decode
+        let _stamp = std.codec.take_u64(raw, mut at) ?=> Decode
+        let n = std.codec.take_u64(raw, mut at) ?=> Decode
+        let data = std.codec.take_bytes_view(raw, mut at) ?=> Decode
+        if tag != 0 || level != 0 || n == 0 || n > count - list.len(rows) {
+            return Error(Foreign)
+        }
+        let mut pos = 0u64
+        for _ in 0 .. n {
+            let key = std.codec.take_bytes(data, mut pos) ?=> Decode
+            let value = std.codec.take_bytes(data, mut pos) ?=> Decode
+            let index = list.len(rows)
+            let sequence = if let CatalogLog = stored.record {
+                item.first + index
+            } else {
+                counter
+            }
+            if (index != 0 && rows[index - 1].key >= key)
+                || !history_row_valid(stored, key, value, sequence) {
+                return Error(Foreign)
+            }
+            let cost = page_layout.row_charge(4 + list.len(key), list.len(value))
+            charge = int.saturating_add(charge, cost)
+            list.push(mut rows, page_layout.Row(key: take key, value: take value, charge: cost))
+        }
+        if pos != list.len(data) {
+            return Error(Foreign)
+        }
+    }
+    if list.len(rows) != count || charge != item.desk.charge {
+        return Error(Foreign)
+    }
+    Ok(take rows)
+}
+
+fn history_install(
+    mut tree: pages.PageTree,
+    id: u32,
+    kind: page_descriptor.CollectionKind,
+    rows: List[page_layout.Row],
+    first: u64,
+    next: u64,
+    mut stamp: u64,
+) -> Result[(), Error] {
+    let prefix = failure_result_from_rep(catalog.prefix(id))?
+    if id == 0 || option.is_some(page_layout.collection_slot(tree.root, prefix)) {
+        return Error(Foreign)
+    }
+    let Some(empty) = view tree.empty_collection else {
+        return Error(Foreign)
+    }
+    let inline = kind == CellCollection
+        && list.len(rows) == 1
+        && list.len(rows[0].value) <= txn.CELL_INLINE
+    let page = if inline || list.len(rows) == 0 {
+        arc.share(empty)
+    } else {
+        let Some(
+            take built,
+        ) = failure_result_from_rep(pages
+            .page_result(page_layout.bulk(rows, Collection, tree.inline, mut stamp)))? else {
+            return Error(Foreign)
+        }
+        take built
+    }
+    let descriptor = match kind {
+        CellCollection => {
+            if list.len(rows) > 1 {
+                return Error(Foreign)
+            }
+            let value = if inline {
+                Some(view rows[0].value)
+            } else {
+                None
+            }
+            failure_result_from_rep(pages.cell_record(page, value))?
+        },
+        LogCollection => failure_result_from_rep(pages.log_record(
+            page,
+            first,
+            next,
+            ResidentMemory,
+            true,
+        ))?,
+        _ => failure_result_from_rep(pages.rooted_collection_record(
+            page,
+            pages.descriptor_kind_byte(kind),
+            ResidentMemory,
+            true,
+        ))?,
+    }
+    failure_result_from_rep(pages
+        .page_result(page_layout.insert(
+        mut tree.root,
+        prefix,
+        descriptor,
+        Some(take page),
+        tree.inline,
+        1,
+        mut stamp,
+    )))
+}
+
+fn history_import_item(
+    mut roots: pages.Roots,
+    raw: Bytes,
+    mut at: u64,
+    item: HistoryCollection,
+    mut stamp: u64,
+) -> Result[(), Error] {
+    if item.visibility != 0
+        || item.desk.tiered
+        || reserved_table_name(item.desk.name)
+        || reserved_table_name(item.desk.table)
+        || desk_credentials(item.desk.name)
+        || desk_credentials(item.desk.table)
+        || option.is_some(pages.get_page_row(roots.catalog, item.catalog_key)) {
+        return Error(Foreign)
+    }
+    let stored = failure_result_from_rep(indexes.decode_catalog_row(
+        item.catalog_key,
+        item.catalog_record,
+    ))?
+    let kind = indexes.catalog_kind(stored.record)
+    if stored.id != item.id
+        || item.next < item.first
+        || (kind == LogCollection && item.next - item.first != item.desk.rows)
+        || (kind != LogCollection && (item.first != 0 || item.next != 0)) {
+        return Error(Foreign)
+    }
+    let mut next_id = 0u64
+    if let CatalogSeqTable(id) = stored.record {
+        if item.counter_id != id {
+            return Error(Foreign)
+        }
+        let mut counter: List[page_layout.Row] = list.new()
+        if list.len(item.counter) != 0 {
+            next_id = decode_seq_counter(item.counter)?
+            list.push(
+                mut counter,
+                page_layout.Row(
+                    key: list.new(),
+                    value: clone(item.counter),
+                    charge: page_layout.row_charge(4, list.len(item.counter)),
+                ),
+            )
+        }
+        history_install(mut roots.collections, id, CellCollection, counter, 0, 0, mut stamp)?
+    } else if item.counter_id != 0 || list.len(item.counter) != 0 {
+        return Error(Foreign)
+    }
+    let rows = history_rows(raw, mut at, item, stored, next_id)?
+    history_install(mut roots.collections, item.id, kind, rows, item.first, item.next, mut stamp)?
+    failure_result_from_rep(pages.put_page_row(
+        mut roots.catalog,
+        item.catalog_key,
+        item.catalog_record,
+        1,
+        mut stamp,
+    ))
+}
+
+fn dev_history_import(raw: Bytes) -> Result[pages.Roots, Error] {
+    let mut at = 0u64
+    let _hi = std.codec.take_u64(raw, mut at) ?=> Decode
+    let _lo = std.codec.take_u64(raw, mut at) ?=> Decode
+    let branch = std.codec.take_u32(raw, mut at) ?=> Decode
+    let _version = std.codec.take_u64(raw, mut at) ?=> Decode
+    let _clock = std.codec.take_u64(raw, mut at) ?=> Decode
+    let count = std.codec.take_u64(raw, mut at) ?=> Decode
+    if branch != 0 || count > list.len(raw) / 37 {
+        return Error(Foreign)
+    }
+    let mut roots = pages.empty_roots()
+    let mut stamp = 1u64
+    let mut declarations: List[(u32, Bytes)] = list.new()
+    let codec: std.codec.Codec[HistoryCollection] = std.codec.of()
+    for _ in 0 .. count {
+        let item = std.codec.take_with(raw, mut at, codec) ?=> Decode
+        history_import_item(mut roots, raw, mut at, item, mut stamp)?
+        let mut desk: Bytes = list.new()
+        std.codec.encode(std.codec.of(), mut desk, item.desk) ?=> |_| Limit(Value)
+        list.push(mut declarations, (item.id, take desk))
+    }
+    if at != list.len(raw) {
+        return Error(Foreign)
+    }
+    failure_result_from_rep(pages.canonical_tree(mut roots.collections))?
+    failure_result_from_rep(pages.canonical_tree(mut roots.catalog))?
+    let records = catalog_from_roots(roots, true)?
+    let checked = desk_collections(records)
+    if list.len(records) != count {
+        return Error(Foreign)
+    }
+    for i in 0 .. count {
+        let (entry, schemas) = view records[i]
+        let mut desk: Bytes = list.new()
+        std.codec.encode(std.codec.of(), mut desk, checked[i]) ?=> |_| Limit(Value)
+        if entry.id != declarations[i].0
+            || desk != declarations[i].1
+            || desk_reserved(records, entry, schemas)
+            || reserved_table_name(entry.name)
+            || reserved_table_name(entry.table) {
+            return Error(Foreign)
+        }
+    }
+    Ok(take roots)
+}

@@ -474,3 +474,198 @@ fn desk_pin_reads_its_snapshot() -> Result[(), Error] waits {
     }
     Ok(())
 }
+
+@test
+fn desk_history_detaches_complete_application_state(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut schema = declare(db, Migrate)?
+    let sequence = law_bind_seq(mut schema, "allocations")?
+    let balance = declare_cell(mut schema, "balance", std.codec.of_u64())?
+    let events = declare_log(mut schema, "events", std.codec.of_u64(), Forever)?
+    let hidden = declare_cell(mut schema, "platform.classes", std.codec.of_bytes())?
+    let _ = seal(mut db, take schema)?
+    let outcome = run(
+        mut db,
+        None,
+        (clone(sequence), clone(balance), clone(events), hidden),
+        fn(
+            mut tx: Tx,
+            env: (SeqTable[u64], Cell[u64], Log[u64], Cell[Bytes]),
+        ) -> Result[(), Error] {
+            let _ = put_next(mut tx, env.0, 7u64)?
+            let _ = put_next(mut tx, env.0, 8u64)?
+            let _ = seq_delete(mut tx, env.0, 1)?
+            cell_set(mut tx, env.1, 41u64)?
+            for i in 0u64 .. 7 {
+                let _ = append(mut tx, env.2, i)?
+            }
+            trim_before(mut tx, env.2, 7u64)?
+            cell_set(mut tx, env.3, b"private-canary")
+        },
+    )?
+    if let Committed(_) = outcome {} else {
+        fail("fixture commit")
+    }
+    let mut tl = desk_timeline(1048576)
+    desk_timeline_record(mut tl, db)
+    let mut query = desk_query_buffer(4096)
+    let caller = Caller(issuer: 2, subject: b"dev")
+    assert(desk_query_observed(
+        mut query,
+        snapshot(db),
+        9,
+        3,
+        5,
+        b"query-identity-01234567890123456",
+        b"args",
+        caller,
+        b"result",
+    ))
+    let first = list.len(tl.raw)
+    assert(first > 17 && tl.raw[16] == 0 && !tl.missed)
+    for i in 0 .. first - 13 {
+        assert(list.slice(tl.raw, i, i + 14) != b"private-canary")
+    }
+    let roots = dev_history_import(list.slice(tl.raw, 17, first))?
+    assert(list.len(catalog_from_roots(roots, false)?) == 3)
+    let Some(value) = seq_counter_value(roots, sequence.counter.key)? else {
+        fail("missing counter")
+    }
+    assert(decode_seq_counter(value)? == 2)
+    let Some(
+        (_, desc),
+    ) = page_layout.collection_slot(
+        roots.collections.root,
+        failure_result_from_rep(catalog.prefix(events.binding.id))?,
+    ) else {
+        fail("missing log")
+    }
+    let limits = pager.descriptor_bounds(desc)
+    assert(limits.first == 7 && limits.next == 7)
+    let Some(cell_value) = pages.get_page_row(roots.collections, balance.key) else {
+        fail("missing cell")
+    }
+    assert(list.len(cell_value) == 10 && list.word_le(cell_value, 2) == 41u64)
+    assert(result.is_err(dev_history_import(list.slice(tl.raw, 17, first - 1))))
+    let mut bad = clone(list.slice(tl.raw, 17, first))
+    bad[44] = 1u8
+    assert(result.is_err(dev_history_import(bad)))
+    bad[44] = 0u8
+    list.push(mut bad, 0u8)
+    assert(result.is_err(dev_history_import(bad)))
+    let _ = run(
+        mut db,
+        None,
+        balance,
+        fn(mut tx: Tx, key: Cell[u64]) -> Result[(), Error] {
+            cell_set(mut tx, key, 42u64)
+        },
+    )?
+    desk_timeline_record(mut tl, db)
+    assert(tl.serial == 2 && tl.raw[first + 16] == 0)
+    let second = list.len(tl.raw)
+    assert(list.len(tl.leaves) == 1)
+    let old_domain = query.domain
+    query.domain = old_domain ^ 1u64
+    desk_query_decided(mut tl, query, 6)
+    assert(list.len(tl.raw) == second)
+    query.domain = old_domain
+    desk_query_decided(mut tl, query, 6)
+    assert(tl.serial == 3 && tl.raw[second + 16] == 1)
+    assert(list.word_le(tl.raw, second + 17) == 1u64)
+    assert(list.word_le(tl.raw, second + 45) == query.head)
+    assert(list.word_le(tl.raw, second + 61) == 9u64)
+    assert(tl.raw[second + 77] == 3)
+    assert(!desk_timeline_ack(mut tl, first - 1, 1))
+    assert(!desk_timeline_ack(mut tl, first, 2))
+    assert(desk_timeline_ack(mut tl, first, 1))
+    assert(list.len(tl.leaves) == 0)
+    tl.opened = tl.opened ^ 1u64
+    desk_timeline_record(mut tl, db)
+    assert(tl.missed && list.len(tl.sources) == 0 && tl.image == 0)
+    let mut tiny = desk_timeline(128)
+    desk_timeline_record(mut tiny, db)
+    assert(list.len(tiny.raw) == 38 && tiny.raw[16] == 2)
+    Ok(())
+}
+
+@test
+fn desk_history_import_rebinds_private_indexes(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let key = std.codec.key_u64()
+    let mut schema = declare(db, Migrate)?
+    let mut table = declare_table_with(mut schema, "rows", key, std.codec.of_u64())?
+    let _ = index(mut schema, mut table, "by_value", Unique, backfill_keys, key)?
+    let live = finish(mut schema, take table)?
+    let mut hidden = declare_table_with(mut schema, "platform.classes", key, std.codec.of_u64())?
+    let _ = index(mut schema, mut hidden, "hidden_index", Unique, backfill_keys, key)?
+    let private = finish(mut schema, take hidden)?
+    let _ = seal(mut db, take schema)?
+    let saved = run(
+        mut db,
+        None,
+        (copy_env(live), private),
+        fn(mut tx: Tx, pair: (Table[u64, u64], Table[u64, u64])) -> Result[(), Error] {
+            put(mut tx, pair.0, 7, 42)?
+            put(mut tx, pair.1, 8, 999)
+        },
+    )?
+    if let Committed(_) = saved {} else {
+        fail("initial rows")
+    }
+    let mut tl = desk_timeline(1048576)
+    desk_timeline_record(mut tl, db)
+    assert(tl.image == 1)
+    let roots = dev_history_import(list.slice(tl.raw, 17, list.len(tl.raw)))?
+    assert(list.len(catalog_from_roots(roots, false)?) == 2)
+    let mut plan = schema_plan(db)
+    plan.schema.roots = pages.share_roots(roots)
+    plan.staged_map = pages.share_page_tree(roots.collections)
+    let mut binding = new_declaration(Open, declaration_base(db), take plan, false)
+    let mut row = declare_table_with(mut binding, "rows", key, std.codec.of_u64())?
+    let ix = index(mut binding, mut row, "by_value", Unique, backfill_keys, key)?
+    let table_handle = finish(mut binding, take row)?
+    complete_declaration(binding)?
+    let Declare(plan: SchemaPlan(bindings: take bindings, ..), ..) = take binding
+    let registry = indexes.declared_index_registry(take bindings)
+    let issued: core.Cell[u64] = cell.new(0)
+    let keep: Option[fn(Error) -> bool] = None
+    let pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+    let attempt = draft_with(
+        tx_start(db),
+        None,
+        0,
+        registry,
+        roots,
+        head_directory.absent(),
+        next_call_info(db),
+        keep,
+        None,
+        issued,
+        None,
+        pins,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    assert(fetch(tx, table_handle, 7)? == Some(42u64))
+                    {
+                        let mut found = lookup(tx, ix, Included(42), Included(42))?
+                        assert(next_indexed(mut found)? == Some((7u64, 42u64)))
+                    }
+                    put(mut tx, table_handle, 7, 43)?
+                    assert(fetch(tx, table_handle, 7)? == Some(43u64))
+                    let mut after = lookup(tx, ix, Included(43), Included(43))?
+                    assert(next_indexed(mut after)? == Some((7u64, 43u64)))
+                    Ok(())
+                },
+            )
+        },
+    )
+    if let Prepared(_, _) = attempt {} else {
+        fail("private draft")
+    }
+    assert(get(reader(db)?, snapshot(db), live, 7)? == Some(42u64))
+    Ok(())
+}

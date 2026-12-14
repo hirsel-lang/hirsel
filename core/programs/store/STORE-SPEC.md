@@ -6981,15 +6981,26 @@ On a Bucket Place source (`@place.json`), every selector resolves against the Pl
 HORIZON window via the §15.3 Replay mount. A Directory source and a served `group:` source have no
 history window: they answer `latest` only and refuse any historical selector or `--since` with
 `hirsel store: refused: NoWindow` before a row is read. On a `dev` source, `version:` and `at:`
-resolve against the Place's in-memory dev timeline window
+resolve against the dev session’s bounded history of complete logical captures
 ([RUNNER-SPEC §14.13](../runner/RUNNER-SPEC.md#1413-the-host-desk-service)), while `boundary:` and
 `--since` refuse `NoWindow`.
+
+**Dev captures.** The writer exports the ordered logical rows and catalog of each
+permitted collection, including its incarnation, schemas, indexes, sequence allocation
+counter and log window. Credential collections and indexes on them, internal replies
+and keyed claims are excluded. Application replay also excludes desk-only collections
+and their indexes. The worker binds its declaration against complete private roots and
+discards draft writes. A missing dependency refuses the binding. Each capture owns
+its complete directory after transfer. Within a single writer open a retained block
+can be reused when the source domain, collection incarnation, visibility, window,
+level and nonzero published stamp agree. The writer recomputes metadata and drops
+all stamp evidence on reopen. A dev capture keeps no live Store reader.
 
 **Session base.** A session may carry a base Snapshot beside the one it answers at.
 `ChangesPage` is then `changes_page(base, snapshot, lo, hi, limits)`. Stamps name a subtree's
 content only within one replay (AP6, §11.3), so a base is admitted only when it was taken from
 the same replay or live history as the session's Snapshot (such as two boundaries sharing one
-retained base of a Place Replay mount, or two commits in a `dev` session timeline).
+retained base of a Place Replay mount).
 Two Snapshots from unrelated opens are never passed to `changes_page`, although both carry the same StoreId.
 
 **`hirsel store diff SOURCE (--from SELECTOR --to SELECTOR | --last) [COLLECTION] [--kind added|removed|changed] [--explain] [--json]`.**
@@ -6999,12 +7010,12 @@ Both selectors resolve first, and either refusal refuses the verb before reading
 rows. There are two plans, and they print the same lines:
 
 - `changes`: both boundaries share one retained base of a Place mount (replayed once into two
-  Snapshots) or one `dev` session timeline ("Session base"). The client follows
+  Snapshots). The client follows
   the `--to` session's `ChangesPage` through `next`, O(k log n) for k changed rows, and reads
   each changed key's `--from` value, and the rows of a `Trimmed` range, from the `--from`
   session. A collection whose id differs at the two boundaries (dropped and declared again
   under one name) is not passed to `changes_page`: its two sessions are merged by key.
-- `merge`: two independent sessions (different bases of a Place mount, or two captures) merged by
+- `merge`: two independent sessions (different bases of a Place mount, or two dev captures) merged by
   key-ordered `Page` scans, O(n).
 
 `--explain` prints `plan changes` or `plan merge` first, and with `--json` the object `{"plan":"changes"}` or `{"plan":"merge"}`. A row is compared by its stored bytes.

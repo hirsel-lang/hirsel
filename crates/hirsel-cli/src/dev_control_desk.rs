@@ -63,6 +63,17 @@ pub(super) fn serve(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Res
             return Ok(());
         }
     };
+    if target != DeskTarget::Latest {
+        let frame = &body[frame_offset..];
+        let (answered, reply) = match state.history() {
+            Some(history) => history.desk(pin, target, frame, std::time::Instant::now()),
+            None => (0, no_window()),
+        };
+        peer.write_all(&[0u8])?;
+        peer.write_all(&answered.to_be_bytes())?;
+        peer.write_all(&reply)?;
+        return Ok(());
+    }
     let endpoint = state.desk.lock().unwrap().clone();
     let Some(endpoint) = endpoint else {
         peer.write_all(&[1u8])?;
@@ -83,4 +94,10 @@ pub(super) fn serve(mut peer: UnixStream, state: &State, body: &[u8]) -> io::Res
         }
     }
     Ok(())
+}
+
+fn no_window() -> Vec<u8> {
+    use crate::eval::desk_frame::{DeskReply, Refusal};
+    hirsel_client::codec::encode(&DeskReply::Refused(Refusal::Store("NoWindow".into())))
+        .unwrap_or_default()
 }

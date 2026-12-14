@@ -88,7 +88,7 @@ pub enum HostCommand {
     Published,
     Snapshot,
     Desk(u64, DeskAsker, u64, Vec<u8>),
-    DeskTimeline(u64),
+    History(u64, DeskAsker, Vec<u8>),
     DeskAt(u64, DeskAsker, u64, DeskTarget, Vec<u8>),
     Drain,
     StoreAcceptedFront,
@@ -206,6 +206,7 @@ pub enum HostReply {
     OwnedPin(HubTicket, PinResult),
     OwnedClosing(HubTicket),
     OwnedFinished(HubTicket, bool),
+    History(u64, Vec<u8>),
 }
 
 pub use super::places::InstallRefusal;

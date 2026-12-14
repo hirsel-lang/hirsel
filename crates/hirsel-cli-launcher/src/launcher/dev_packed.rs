@@ -26,6 +26,7 @@ pub enum PackedStage {
 pub struct Packed {
     launcher: Launcher<DevImages>,
     images: DevImages,
+    history: Option<history::History>,
     members: BTreeMap<String, Serving>,
     /// Members whose serving child ended while no wait of theirs observed it, with its
     /// status, until [`Packed::ended`] takes it.
@@ -40,6 +41,7 @@ struct Serving {
     /// The serving child, once a start of it opened.
     child: Option<Child>,
     desk: Option<PackedDesk>,
+    history: Option<Box<history::Route>>,
 }
 
 impl Packed {
@@ -55,6 +57,7 @@ impl Packed {
         retired_code_bytes: u64,
         telemetry: dev_telemetry::Session,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        history::allowed(timing, false)?;
         let (staged, program) = match program {
             Some(program) => (None, std::path::absolute(program)?),
             None => match embedded_host::stage()? {
@@ -101,11 +104,18 @@ impl Packed {
         Ok(Self {
             launcher,
             images,
+            history: None,
             members: BTreeMap::new(),
             ended: BTreeMap::new(),
             timing,
             _staged: staged,
         })
+    }
+
+    pub fn set_history(&mut self, history: history::History) {
+        if self.timing.desk_timeline_bytes != 0 && self.history.is_none() {
+            self.history = Some(history);
+        }
     }
 
     /// Register `member`, whose group serves on `listener` and whose Place runs in `workdir`
@@ -173,6 +183,23 @@ impl Packed {
         let mut kept = Vec::new();
         for event in events {
             match event {
+                Event::Placed(child, HostReply::History(ask, body)) => {
+                    if let Some(serving) = self.members.get_mut(&child.group.name)
+                        && serving.child.as_ref() == Some(&child)
+                        && let Some(route) = &mut serving.history
+                    {
+                        route.answer(ask, &body);
+                    }
+                }
+                Event::Placed(child, reply @ (HostReply::Staged(..) | HostReply::Published)) => {
+                    if let Some(serving) = self.members.get_mut(&child.group.name)
+                        && serving.child.as_ref() == Some(&child)
+                        && let Some(route) = &mut serving.history
+                    {
+                        route.replacement(&reply);
+                    }
+                    kept.push(Event::Placed(child, reply));
+                }
                 Event::Placed(child, HostReply::Desk(ask, pin, reply, _)) => {
                     if let Some(desk) = self
                         .members
@@ -185,7 +212,12 @@ impl Packed {
                 }
                 Event::Ended(child, end) => {
                     if let Some(member) = self.member_of(&child) {
-                        self.members.insert(member.clone(), Serving::default());
+                        if let Some(mut old) =
+                            self.members.insert(member.clone(), Serving::default())
+                            && let Some(route) = &mut old.history
+                        {
+                            route.teardown();
+                        }
                         self.ended.insert(member, end.status);
                     }
                     kept.push(Event::Ended(child, end));
@@ -199,6 +231,11 @@ impl Packed {
     /// Turn the launcher once without waiting.
     pub fn turn(&mut self) -> io::Result<()> {
         for serving in self.members.values_mut() {
+            if let (Some(child), Some(route)) = (&serving.child, &mut serving.history)
+                && let Some(command) = route.issue()
+            {
+                self.launcher.supervisor.send_command(child, &command);
+            }
             if let (Some(child), Some(desk)) = (&serving.child, &mut serving.desk) {
                 desk.forward(|command| self.launcher.supervisor.send_command(child, command));
             }
@@ -241,7 +278,10 @@ impl Packed {
                         answer.get_or_insert(Ok(reply));
                     }
                     Event::Refused(c, why) if &c == child => {
-                        self.serving(member)?.child = None;
+                        let serving = self.serving(member)?;
+                        if serving.history.is_none() {
+                            serving.child = None;
+                        }
                         answer.get_or_insert_with(|| Err(format!("start refused: {why:?}")));
                     }
                     Event::Ended(c, end) if &c == child => {
@@ -274,6 +314,7 @@ impl Packed {
         validate: impl FnOnce(&PlaceReady) -> Result<(), Box<dyn std::error::Error>>,
         stopped: impl Fn() -> bool,
     ) -> io::Result<Packing> {
+        history::allowed(self.timing, image.recording)?;
         self.stop(member)?;
         let digest = image.digest;
         let packed = image.place().is_some();
@@ -415,11 +456,13 @@ impl Packed {
             self.timing,
             stopped,
         )?;
-        if self.timing.desk_timeline_bytes > 0 {
-            self.launcher.supervisor.send_command(
-                child,
-                &HostCommand::DeskTimeline(self.timing.desk_timeline_bytes),
-            );
+        if let Some(history) = &self.history
+            && let Some(mut route) = history.catalogued(member, ready, self.timing)
+        {
+            if let Some(command) = route.issue() {
+                self.launcher.supervisor.send_command(child, &command);
+            }
+            self.serving(member)?.history = Some(route);
         }
         self.serving(member)?.desk = Some(PackedDesk::new());
         Ok(())
@@ -435,6 +478,7 @@ impl Packed {
         (store, activation, predecessor): (StoreId, u64, [u8; 32]),
         stopped: impl Fn() -> bool,
     ) -> io::Result<PackedStage> {
+        history::allowed(self.timing, image.recording)?;
         let child = self
             .serving(member)?
             .child
@@ -493,6 +537,31 @@ impl Packed {
         let Some(child) = serving.child.clone() else {
             return Ok(());
         };
+        if let Some(route) = &mut serving.history {
+            route.drain();
+            let deadline = Instant::now() + self.timing.stop_grace;
+            while self
+                .serving(member)?
+                .history
+                .as_ref()
+                .is_some_and(|r| !r.released())
+                && Instant::now() < deadline
+            {
+                self.turn()?;
+                if self.ended.remove(member).is_some() {
+                    return Ok(());
+                }
+                self.launcher.wait_turn(Some(
+                    self.timing
+                        .poll
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                ))?;
+                self.events();
+                if self.ended.remove(member).is_some() {
+                    return Ok(());
+                }
+            }
+        }
         self.launcher.handle(Request::Stop(child.clone()));
         let deadline = Instant::now() + self.timing.stop_grace;
         while self.serving(member)?.child.is_some() && Instant::now() < deadline {
@@ -502,7 +571,7 @@ impl Packed {
             }
             self.launcher.wait_turn(Some(self.timing.poll))?;
         }
-        if let Some(child) = self.serving(member)?.child.take() {
+        if let Some(child) = self.serving(member)?.child.clone() {
             self.launcher.handle(Request::Kill(child.clone()));
             let deadline = Instant::now() + self.timing.stop_grace;
             while Instant::now() < deadline {
@@ -516,6 +585,9 @@ impl Packed {
                     break;
                 }
             }
+        }
+        if self.serving(member)?.child.is_some() {
+            return Err(io::Error::other("the serving Place did not end"));
         }
         Ok(())
     }
@@ -574,3 +646,24 @@ impl Packed {
             .unwrap_or(0)
     }
 }
+
+impl Drop for Packed {
+    fn drop(&mut self) {
+        if self.history.is_some() {
+            while let Some(member) = self
+                .members
+                .iter()
+                .find(|(_, s)| s.child.is_some() && s.history.is_some())
+                .map(|(name, _)| name.clone())
+            {
+                if self.stop(&member).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "dev_history_laws.rs"]
+mod history_laws;

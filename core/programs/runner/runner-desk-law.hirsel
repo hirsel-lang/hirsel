@@ -463,6 +463,19 @@ fn desk_timeline_put(
     Ok(k)
 }
 
+fn desk_history_trace(
+    mut tx: store.Tx,
+    table: store.Table[u64, Bytes],
+    author: Caller,
+    take input: (u64, Bytes),
+) -> Result[u64, u32] {
+    let _ = desk_timeline_put(mut tx, table, author, take input)?
+    let Some(context) = store.info(mut tx).trace else {
+        return Ok(0)
+    }
+    Ok(std.telemetry.span_id(context).id)
+}
+
 fn desk_timeline_commit(
     to_head: Sender[HeadInput],
     key: Bytes,
@@ -555,7 +568,8 @@ type TimelineDriveArg: send {
 fn desk_law_run_timeline(
     random: Random,
     tasks: Tasks,
-    trace_sink: Telemetry,
+    trace_sink: Option[Telemetry],
+    trace_result: bool,
     drive: fn(take TimelineDriveArg) -> Result[(), String] waits,
 ) -> Result[(), store.Error] waits {
     let (time, take clock_ctl) = provide.clock(1000000000u64, 1000u64)
@@ -602,7 +616,11 @@ fn desk_law_run_timeline(
         fail("timeline fixture did not commit")
     }
     let _granted = result.unwrap(secret.seal(desk_law_canary(), "verify"))
-    let defn = code.describe(desk_timeline_put)
+    let defn = if trace_result {
+        code.describe(desk_history_trace)
+    } else {
+        code.describe(desk_timeline_put)
+    }
     let arg_codec: std.codec.Codec[(u64, Bytes)] = std.codec.of()
     let res_codec: std.codec.Codec[Result[u64, u32]] = std.codec.of()
     let key = result.unwrap(transact_key(defn, Recovered, arg_codec, res_codec))
@@ -636,7 +654,7 @@ fn desk_law_run_timeline(
         session: None,
         desk: take desk,
         upkeep: upkeep(operator.upkeep_defaults()),
-        tel: head_telemetry(trace_sink, random, 1000000),
+        tel: place_telemetry(trace_sink, random, 1000000),
     )
     let driving = task.spawn(
         tasks,
@@ -660,123 +678,135 @@ fn desk_law_run_timeline(
     Ok(())
 }
 
+fn history_law_request(open: u64, op: u8, value: u64, offset: u64) -> Bytes {
+    let request = HistoryRequest(
+        session: 11,
+        member: 12,
+        epoch: 13,
+        open,
+        activation: 0,
+        serial: 1,
+        op,
+        value,
+        offset,
+    )
+    let mut body: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut body, request))
+    take body
+}
+
 fn drive_dev_timeline(take arg: TimelineDriveArg) -> Result[(), String] waits {
     let TimelineDriveArg(to_head: take to_head, entry_key: take key, hand: take hand_raw) = take arg
     let mut clk = take hand_raw
-    let budget = 4096u64
-    desk_set_timeline(to_head, budget)
-    clock.set_wall(mut clk, 2000u64)
-    let v1 = desk_timeline_commit(to_head, key, 1u64, 1u64, desk_timeline_payload(11u8, 64u64))?
-    clock.set_wall(mut clk, 7000u64)
-    let v2 = desk_timeline_commit(to_head, key, 2u64, 1u64, desk_timeline_payload(22u8, 64u64))?
-    clock.set_wall(mut clk, 12000u64)
-    let v3 = desk_timeline_commit(to_head, key, 3u64, 2u64, desk_timeline_payload(33u8, 64u64))?
-    let at_v1 = desk_timeline_get_bytes(to_head, DeskVersion(0u32, v1), 1u64)
-    let at_v2 = desk_timeline_get_bytes(to_head, DeskVersion(0u32, v2), 1u64)
-    let at_latest = desk_timeline_get_bytes(to_head, DeskLatest, 2u64)
-    let v1_key2 = desk_timeline_get_bytes(to_head, DeskVersion(0u32, v1), 2u64)
-    let at_t1 = desk_timeline_get_bytes(to_head, DeskAt(0u32, 2000u64), 1u64)
-    if !desk_expect_payload(at_v1, Some(desk_timeline_payload(11u8, 64u64))) {
-        return Error("dev timeline at v1 did not return commit 1 payload")
-    }
-    if !desk_expect_payload(at_t1, Some(desk_timeline_payload(11u8, 64u64))) {
-        return Error("dev timeline at wall_ms 2000 did not return commit 1 payload")
-    }
-    if !desk_expect_payload(at_v2, Some(desk_timeline_payload(22u8, 64u64))) {
-        return Error("dev timeline at v2 did not return commit 2 payload")
-    }
-    if !desk_expect_payload(v1_key2, None)
-        || !desk_expect_payload(at_latest, Some(desk_timeline_payload(33u8, 64u64))) {
-        return Error("dev timeline leaked newer key into older snapshot")
-    }
-    let (
-        _,
-        cls_reply,
-        cls_note,
-    ) = desk_law_ask_at(
+    let mut control = HistoryControl(last: 0, room: 0)
+    let budget = 33554432u64
+    let caller = store.Caller(issuer: 2, subject: b"dev")
+    let denied = history_exchange(mut control, to_head, DeskCaller(take caller), b"malformed")
+    assert(denied.status == 1 && list.len(denied.data) == 0)
+    assert(history_exchange(mut control, to_head, DeskOperator, b"malformed").status == 2)
+    let initial = history_exchange(
+        mut control,
         to_head,
         DeskOperator,
-        0u64,
-        DeskVersion(0u32, v1),
-        Page(
-            source: "platform.classes",
-            lo: desk_law_all(),
-            hi: desk_law_all(),
-            limits: store.desk_frame.PageLimits(rows: 1024, byte_limit: 1048576),
-            resume: None,
-        ),
+        history_law_request(14, 0, budget, 0),
     )
-    match cls_reply {
-        Refused(Reserved(name)) if name == "platform.classes" && cls_note.refused => (),
-        _ => {
-            return Error("dev timeline did not refuse platform.classes as Reserved")
-        },
-    }
-    let mut seen: Bytes = list.new()
-    let (
-        _,
-        wrap_reply,
-        wrap_note,
-    ) = desk_law_ask_at(
+    assert(
+        initial.status == 0 && initial.grant == budget && initial.first == 1 && initial.last == 1,
+    )
+    assert(control.room > 0 && control.room < budget)
+    assert(
+        history_exchange(mut control, to_head, DeskOperator, history_law_request(14, 0, budget, 0))
+            .status
+            == 5,
+    )
+    let wrong = history_exchange(
+        mut control,
         to_head,
         DeskOperator,
-        0u64,
-        DeskVersion(0u32, v2),
-        Page(
-            source: "wrapped",
-            lo: desk_law_all(),
-            hi: desk_law_all(),
-            limits: store.desk_frame.PageLimits(rows: 1024, byte_limit: 1048576),
-            resume: None,
-        ),
+        history_law_request(15, 2, 1, 0),
     )
-    result.unwrap(store.desk_frame.put_reply(mut seen, wrap_reply))
-    let note_codec: std.codec.Codec[DeskNote] = std.codec.of()
-    result.unwrap(std.codec.encode(note_codec, mut seen, wrap_note))
-    if desk_law_holds(seen, desk_law_canary()) || !desk_law_holds(seen, desk_law_wrapped()) {
-        return Error("dev timeline leaked canary or missed wrapped row")
-    }
-    let mut last_v = v3
-    for i in 4 .. 12u64 {
-        clock.set_wall(mut clk, 12000u64 + i * 1000u64)
-        last_v = desk_timeline_commit(
+    assert(wrong.status == 3 && list.len(wrong.data) == 0)
+    let mut versions: List[u64] = list.new()
+    for i in 1u64 .. 4 {
+        clock.set_wall(mut clk, i * 2000)
+        let version = desk_timeline_commit(
             to_head,
             key,
             i,
-            100u64 + i,
-            desk_timeline_payload(int.narrow(i), 1024u64),
+            1,
+            desk_timeline_payload(int.narrow(i), 64),
         )?
-        let Some((entries, retained, cap)) = desk_timeline_stats(to_head) else {
-            return Error("missing timeline stats")
-        }
-        if cap != budget || retained > budget || entries == 0u64 {
-            return Error("dev timeline exceeded budget: retained \(retained) > \(budget)")
-        }
+        list.push(mut versions, version)
     }
-    match desk_timeline_get_bytes(to_head, DeskVersion(0u32, v1), 1u64) {
-        Error(Store(name)) if name == "BelowFloor" => (),
-        _ => {
-            return Error("evicted dev timeline version was not refused BelowFloor")
-        },
+    let status = history_exchange(
+        mut control,
+        to_head,
+        DeskOperator,
+        history_law_request(14, 1, 0, 0),
+    )
+    assert(status.last == 4 && status.first == 1 && status.total <= budget)
+    let page = history_exchange(
+        mut control,
+        to_head,
+        DeskOperator,
+        history_law_request(14, 2, 65536, 0),
+    )
+    assert(page.status == 0 && list.len(page.data) == status.total)
+    assert(
+        !desk_law_holds(page.data, desk_law_canary())
+            && desk_law_holds(page.data, desk_law_wrapped()),
+    )
+    let mut start = initial.total
+    for i in 0u64 .. 3 {
+        let width: u64 = list.word_le(page.data, start)
+        assert(page.data[start + 16] == 0)
+        assert(list.word_le(page.data, start + 37) == versions[i])
+        assert(list.word_le(page.data, start + 45) == (i + 1) * 2000)
+        let image = list.slice(page.data, start + 17, start + 8 + width)
+        assert(desk_law_holds(image, desk_timeline_payload(int.narrow(i + 1), 64)))
+        start += 8 + width
     }
-    match desk_timeline_get_bytes(to_head, DeskAt(0u32, 2000u64), 1u64) {
-        Error(Store(name)) if name == "Past" => (),
-        _ => {
-            return Error("evicted dev timeline timestamp was not refused Past")
-        },
+    assert(start == status.total)
+    let partial = history_exchange(
+        mut control,
+        to_head,
+        DeskOperator,
+        history_law_request(14, 3, start - 1, 4),
+    )
+    assert(partial.status == 5)
+    let consumed = history_exchange(
+        mut control,
+        to_head,
+        DeskOperator,
+        history_law_request(14, 3, start, 4),
+    )
+    assert(consumed.status == 0 && consumed.total == 0)
+    assert(
+        history_exchange(mut control, to_head, DeskOperator, history_law_request(14, 3, start, 4))
+            .status
+            == 5,
+    )
+    let closed = history_exchange(
+        mut control,
+        to_head,
+        DeskOperator,
+        history_law_request(14, 4, 0, 0),
+    )
+    assert(closed.status == 0 && closed.grant == 0 && closed.open == 14)
+    assert(
+        history_exchange(mut control, to_head, DeskOperator, history_law_request(14, 0, budget, 0))
+            .status
+            == 5,
+    )
+    match desk_timeline_get_bytes(to_head, DeskVersion(0u32, versions[0]), 1u64) {
+        Error(Store(name)) if name == "NoWindow" => (),
+        _ => return Error("the Place answered a historical selector"),
     }
     if !desk_expect_payload(
-        desk_timeline_get_bytes(to_head, DeskVersion(0u32, last_v), 111u64),
-        Some(desk_timeline_payload(11u8, 1024u64)),
+        desk_timeline_get_bytes(to_head, DeskLatest, 1),
+        Some(desk_timeline_payload(3, 64)),
     ) {
-        return Error("newest retained dev timeline version did not return its row")
-    }
-    let _ = desk_timeline_commit(to_head, key, 12u64, 999u64, desk_timeline_payload(99u8, 6144u64))?
-    let Some((after_entries, after_retained, _)) = desk_timeline_stats(to_head) else {
-        return Error("missing timeline stats after oversize commit")
-    }
-    if after_entries != 0u64 || after_retained != 0u64 {
-        return Error("oversize commit retained \(after_retained) bytes over budget")
+        return Error("latest lost the live value")
     }
     Ok(())
 }
@@ -798,16 +828,8 @@ fn drive_prod_zero_timeline(take arg: TimelineDriveArg) -> Result[(), String] wa
             v1 = v
         }
     }
-    let Some((entries, retained, budget)) = desk_timeline_stats(to_head) else {
-        return Error("missing production timeline stats")
-    }
     let hist = desk_timeline_get_bytes(to_head, DeskVersion(0u32, v1), 1u64)
     let latest = desk_timeline_get_bytes(to_head, DeskLatest, 1u64)
-    if entries != 0u64 || retained != 0u64 || budget != 0u64 {
-        return Error(
-            "production desk retained non-zero timeline: (\(entries), \(retained), \(budget))",
-        )
-    }
     match hist {
         Error(Store(name)) if name == "NoWindow" => (),
         _ => return Error("production desk did not refuse historical version with NoWindow"),
@@ -825,7 +847,7 @@ fn runner_desk_dev_timeline_commits_and_eviction(
     trace_sink: Telemetry,
 ) -> Result[(), store.Error] waits {
     let drive: fn(take TimelineDriveArg) -> Result[(), String] waits = drive_dev_timeline
-    desk_law_run_timeline(random, tasks, trace_sink, drive)
+    desk_law_run_timeline(random, tasks, Some(trace_sink), false, drive)
 }
 
 @test
@@ -835,5 +857,247 @@ fn runner_desk_production_retains_zero_timeline(
     trace_sink: Telemetry,
 ) -> Result[(), store.Error] waits {
     let drive: fn(take TimelineDriveArg) -> Result[(), String] waits = drive_prod_zero_timeline
-    desk_law_run_timeline(random, tasks, trace_sink, drive)
+    desk_law_run_timeline(random, tasks, Some(trace_sink), false, drive)
+}
+
+fn drive_history_batch(take arg: TimelineDriveArg) -> Result[(), String] waits {
+    let TimelineDriveArg(to_head: take head, entry_key: take key, hand: take hand_raw) = take arg
+    let mut clk = take hand_raw
+    clock.set_wall(mut clk, 5000)
+    let mut control = HistoryControl(last: 0, room: 0)
+    let opened = history_exchange(
+        mut control,
+        head,
+        DeskOperator,
+        history_law_request(14, 0, 1048576, 0),
+    )
+    assert(opened.status == 0 && opened.last == 1)
+    let mut front = HistoryFront(open: 14, markers: None, points: list.with_capacity(12))
+    history_arrived(mut front, 2, b"\x01\x00\x00\x00\x02\x00\x00\x00")
+    history_arrived(mut front, 2, b"\x02\x00\x00\x00")
+    history_arrived(mut front, 2, b"\x18\x00\x00\x00")
+    history_arrived(mut front, 2, b"\x01\x00\x00\x00\x02\x00\x00\x00")
+    history_arrived(mut front, 3, b"\x01\x00\x00\x00\x01\x00\x00\x00")
+    assert(history_ordinal(front, 2, 0) == 1 && history_ordinal(front, 2, 1) == 2)
+    assert(history_ordinal(front, 2, 2) == 4 && history_ordinal(front, 2, 3) == 5)
+    assert(history_ordinal(front, 3, 0) == 1 && history_ordinal(front, 3, 1) == 0)
+    let mut response: Bytes = clone(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+    history_header(mut response, 14, 2)
+    assert(response == b"HTTP/1.1 101 Switching Protocols\r\nX-Hirsel-Dev-History: 14:3\r\n\r\n")
+    let (
+        to,
+        _inbox,
+    ): (
+        core.Client[HeadToServe],
+        Inbox[HeadToServe],
+    ) = result.unwrap(conn.new(4u64, bytes 65536u64))
+    let mut items: List[HeadIn] = list.new()
+    for i in [1u64, 2u64, 3u64, 3u64] {
+        let mut args: Bytes = list.new()
+        let codec: std.codec.Codec[(u64, Bytes)] = std.codec.of()
+        result
+            .unwrap(std.codec.encode(
+            codec,
+            mut args,
+            (i, desk_timeline_payload(int.narrow(i), 64)),
+        ))
+        let req = head_request(
+            store.Caller(issuer: 2, subject: b"dev"),
+            store.StreamId(t: 100, n: i),
+            0,
+            clone(key),
+            take args,
+            CrossPort(2, conn.client(to)),
+        )
+        let Requests(items: take one, ..) = take req
+        for take single in one {
+            list.push(mut items, take single)
+        }
+    }
+    let port = HistoryPort(HistoryRoute(row: 2, port: take to, open: 14, next: 1, omitted: 4))
+    result.unwrap(channel.send(head, RunRequests(Requests(to: Some(take port), items: take items))))
+    for _ in 0u64 .. 4 {
+        let _ = desk_law_ask_at(head, DeskOperator, 0, DeskLatest, Catalog)
+    }
+    let page = history_exchange(
+        mut control,
+        head,
+        DeskOperator,
+        history_law_request(14, 2, 65536, 0),
+    )
+    assert(page.status == 0 && page.last == 7)
+    let mut cursor = 0u64
+    let mut prior = 0u64
+    let mut seen = 0u64
+    for i in 0 .. 7u64 {
+        let width: u64 = list.word_le(page.data, cursor)
+        let at = cursor + 17
+        if i % 2 == 0 {
+            assert(page.data[cursor + 16] == 0)
+            let base: u64 = list.word_le(page.data, at + 20)
+            if i != 0 {
+                assert(base == prior + 1)
+            }
+            prior = base
+        } else {
+            assert(page.data[cursor + 16] == 1)
+            assert(list.word_le(page.data, at) == i)
+            assert(list.word_le(page.data, at + 28) == prior)
+            assert(list.word_le(page.data, at + 44) == 3u64)
+            let ordinal: u64 = list.word_le(page.data, at + 52)
+            assert(
+                ordinal
+                    == (
+                        if i == 5 {
+                            4u64
+                        } else {
+                            i / 2 + 1
+                        }
+                    ),
+            )
+            assert(page.data[at + 60] == 0)
+            let mut field = at + 69
+            let _ = result.unwrap(std.codec.take_bytes_view(page.data, mut field))
+            let _ = result.unwrap(std.codec.take_bytes_view(page.data, mut field))
+            field += 1
+            let _ = result.unwrap(std.codec.take_bytes_view(page.data, mut field))
+            assert(list.word_le(page.data, field) == prior + 1)
+            assert(list.word_le(page.data, field + 8) == 5000u64)
+            field += 24
+            let trace = result.unwrap(std.codec.take_bytes_view(page.data, mut field))
+            let context: Option[
+                std.telemetry.Context,
+            ] = result.unwrap(std.codec.decode(std.codec.of(), trace))
+            let outcome = result.unwrap(std.codec.take_bytes_view(page.data, mut field))
+            let returned: Result[
+                u64,
+                u32,
+            ] = result.unwrap(std.codec.decode(std.codec.of(), outcome))
+            let span = match context {
+                Some(observed) => std.telemetry.span_id(observed).id,
+                None => 0u64,
+            }
+            assert(result.unwrap(returned) == span && field == cursor + 8 + width)
+            seen += 1
+        }
+        cursor += width + 8
+    }
+    assert(cursor == list.len(page.data) && seen == 3)
+    Ok(())
+}
+
+@test
+fn runner_history_batch_binds_each_base_and_skips_duplicate(
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    desk_law_run_timeline(random, tasks, None, true, drive_history_batch)
+}
+
+@test
+fn runner_history_receipt_carries_observed_span(
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), store.Error] waits {
+    desk_law_run_timeline(random, tasks, Some(trace_sink), true, drive_history_batch)
+}
+
+fn history_law_connect(take head: Sender[HeadInput]) -> Option[core.Client[HistoryMarker]] waits {
+    result.unwrap(history_query_connect(head, 14, 131072))
+}
+
+@test
+fn runner_history_query_uses_the_published_root(
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let (time, take hand) = provide.clock(1000000000u64, 5000u64)
+    let mut db = store.memory(
+        time,
+        random,
+        store.writer_opening(Memory, 1073741824u64, store.default_settings()),
+    )?
+    let handles = install_subs_data(mut db)?
+    set(mut db, handles.t, 0, 1)
+    set(mut db, handles.t, 1, 41)
+    let base = store.snapshot(db)
+    let version = store.version(base)
+    let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
+    let scope = result.unwrap(std.codec.decode(codec, history_law_request(14, 0, 1048576, 0)))
+    let mut desk = no_desk()
+    let grant = box.new(HistoryGrant(scope, outbox: store.desk_timeline(524288), queries: None))
+    let installed = history_control(mut desk, db, 0, false, scope, Some(take grant))
+    assert(installed.status == 0 && installed.last == 1)
+    let (head, receive): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let connecting = task.spawn(tasks, bytes 1048576u64, take head, history_law_connect)
+    let Ok(HistoryConnectCommand(take connection)) = channel.receive(receive) else {
+        fail("missing history connection")
+    }
+    let Mailbox(
+        to: take out,
+        from: take inbox,
+        rounds: take reserved,
+    ) = result.unwrap(mailbox(8u64, RowsOnly))
+    history_query_attach(mut desk, 7, out, box.unbox(take connection))
+    let Ok(
+        Command(HistoryWatch(take observer, take ack)),
+    ) = channel.try_receive(plain_messages(inbox)) else {
+        fail("missing publisher observer")
+    }
+    result.unwrap(channel.send(ack, true))
+    let markers = result.unwrap(task.join(take connecting))
+    assert(option.is_some(markers))
+    let mut front = HistoryFront(open: 14, markers: take markers, points: list.with_capacity(12))
+    history_arrived(mut front, 2, b"\x01\x00\x00\x00\x02\x00\x00\x00")
+    history_arrived(mut front, 2, b"\x02\x00\x00\x00\x0b\x00\x00\x00")
+    let mut registered = result.unwrap(placed(subs_place, 1048576u64))
+    result.unwrap(bind_query_slots(mut registered, handles))
+    let mut tick = take hand
+    clock.set_wall(mut tick, 7000)
+    set(mut db, handles.t, 1, 99)
+    let mut b = Board(
+        r: take registered,
+        h: arc.new(take handles),
+        read_handle: store.reader(db)?,
+        reads: publisher_reads(),
+        base: RowsAt(take base),
+        newest: None,
+        subs: subscriptions(),
+    )
+    b.subs.observer = take observer
+    let mut rounds = take reserved
+    let mut joined: List[Joiner] = list.new()
+    let _owner = failed_read_owner(mut joined, mut rounds, 1u64)
+    let (
+        to,
+        _events,
+    ): (
+        core.Client[HeadToServe],
+        Inbox[HeadToServe],
+    ) = result.unwrap(conn.new(4u64, bytes 65536u64))
+    joined[0].to = CrossPort(2, take to)
+    let mut owes = owes_new()
+    publish_wire_subscription(mut b, mut joined, mut owes, 1, 11, 1, failed_read_sub())
+    history_joined(mut b, joined, 1, 11, 1)
+    history_joined(mut b, joined, 1, 11, 1)
+    let mut history = option.unwrap(replace(mut desk.history, None))
+    store.desk_timeline_record(mut history.outbox, db)
+    history_query_drain(mut history, 7)
+    let (raw, last, missed) = store.desk_timeline_read(history.outbox)
+    assert(last == 3 && !missed)
+    let next = installed.total
+    let width: u64 = list.word_le(raw, next)
+    let at = next + 8 + width + 17
+    assert(raw[at - 1] == 1 && list.word_le(raw, at) == 1u64)
+    assert(list.word_le(raw, at + 28) == version && version < store.main_commit_version(db))
+    assert(list.word_le(raw, at + 44) == 3u64 && list.word_le(raw, at + 52) == 3u64)
+    assert(raw[at + 60] == 3 && list.word_le(raw, at + 61) == 11u64)
+    let mut field = at + 69
+    let _ = result.unwrap(std.codec.take_bytes_view(raw, mut field))
+    assert(result.unwrap(std.codec.take_bytes_view(raw, mut field)) == no_arg())
+    field += 1
+    let _ = result.unwrap(std.codec.take_bytes_view(raw, mut field))
+    assert(list.word_le(raw, field) == version && list.word_le(raw, field + 8) == 5000u64)
+    Ok(())
 }
