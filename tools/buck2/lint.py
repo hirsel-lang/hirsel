@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import check_boundaries
 import check_bug_classes
 import check_doc_refs
+import check_engine_free
 import check_env_vars
 import check_file_lengths
 import check_pool_budgets
@@ -79,6 +80,8 @@ def checks(changes):
         ('file lengths', full or bool(paths), lambda: check_file_lengths.check_changed(ROOT, full_tree=full)),
         ('repo hygiene', full or bool(paths), lambda: check_repo_hygiene.check(ROOT, None if full else paths)),
         ('boundaries', full or rust, lambda: check_boundaries.check(ROOT)),
+        ('engine-free workers', full or any(Path(path).name in ('Cargo.toml', 'Cargo.lock') for path in paths)
+         or touches('tools/check_engine_free.py'), lambda: check_engine_free.check(ROOT)),
         ('bug classes', full or rust, lambda: check_bug_classes.check(ROOT)),
         ('developer environment', full or rust, lambda: check_env_vars.check(ROOT)),
         ('unreachable rationale', full or rust, lambda: check_unreachable_rationale.check(ROOT)),
