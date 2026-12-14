@@ -1,11 +1,11 @@
 //! Module generation: the module worker that emits native code. Evaluation
 //! runs in the engine-free `hirsel-worker`.
 use hirsel_compiler::grant::module::Submission;
+use hirsel_compiler_worker::module::{Failure, Serve, checked, prepare, serve};
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::{
     Driver, Meter, NativeStop, native::Backend, native::Link, native::NativeOptions,
 };
-use hirsel_worker::module::{Failure, Serve, checked, prepare, serve};
 use std::path::PathBuf;
 
 pub(super) fn run_worker(compiler: hirsel_core_ids::CompilerIdentity) -> i32 {

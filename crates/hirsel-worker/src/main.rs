@@ -15,11 +15,12 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let status = match args.as_slice() {
         [arg] if arg == read_source::WORKER_ARG => hirsel_pkg::read_source::run_worker(),
-        [arg] if arg == module::EVALUATE_WORKER => {
-            hirsel_worker::module::serve(compiler, hirsel_worker::module::Serve::Evaluate)
-        }
+        [arg] if arg == module::EVALUATE_WORKER => hirsel_compiler_worker::module::serve(
+            compiler,
+            hirsel_compiler_worker::module::Serve::Evaluate,
+        ),
         [arg] if arg == check_library::WORKER_ARG => {
-            hirsel_worker::check_library::run_worker(compiler)
+            hirsel_compiler_worker::check_library::run_worker(compiler)
         }
         _ => {
             let _ = std::io::Write::write_all(

@@ -6,28 +6,13 @@
 //! layering; dev edges (test-only) are reported and allowed.
 hirsel_guard::install!();
 
-use serde_json::Value;
-use std::process::Command;
-
 #[path = "layering/registry.rs"]
 mod registry;
 use registry::{CRATES, Class, NO_EXTERNAL_PRODUCTION, NOT_IN_HIRSEL};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Kind {
-    Production,
-    Dev,
-    Build,
-}
-
-#[derive(Clone, Debug)]
-struct EdgeRow {
-    from: String,
-    to: String,
-    kind: Kind,
-    workspace: bool,
-    from_library: bool,
-}
+#[path = "layering/edges.rs"]
+mod edges;
+use edges::{Kind, TEST_FEATURE_EDGES, edges, metadata};
 
 fn class(name: &str) -> Option<Class> {
     CRATES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
@@ -163,6 +148,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     from,
                     "hirsel-cli"
                         | "hirsel-cli-package"
+                        | "hirsel-core-check"
                         | "hirsel-core-driver"
                         | "hirsel-core-program-tests"
                 )
@@ -180,6 +166,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-client"
                         | "hirsel-code"
                         | "hirsel-compiler"
+                        | "hirsel-compiler-worker"
                         | "hirsel-config-schema"
                         | "hirsel-core-contained"
                         | "hirsel-core-diag"
@@ -232,6 +219,8 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-core-driver"
                         | "hirsel-core-ids"
                         | "hirsel-core-ir"
+                        | "hirsel-core-syntax"
+                        | "hirsel-data"
                         | "hirsel-distribution"
                         | "hirsel-durable-publish"
                         | "hirsel-envelope"
@@ -352,6 +341,39 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-intern"
                 )
         }
+        _ if from == "hirsel-worker" => {
+            kind == Kind::Production
+                && matches!(
+                    to,
+                    "hirsel-compiler"
+                        | "hirsel-compiler-id"
+                        | "hirsel-compiler-worker"
+                        | "hirsel-core-check"
+                        | "hirsel-core-eval"
+                        | "hirsel-core-ids"
+                        | "hirsel-guard"
+                        | "hirsel-host-tools"
+                        | "hirsel-pkg"
+                )
+        }
+        _ if from == "hirsel-compiler-worker" => {
+            kind == Kind::Production
+                && matches!(
+                    to,
+                    "hirsel-compiler"
+                        | "hirsel-core-check"
+                        | "hirsel-core-eval"
+                        | "hirsel-core-ids"
+                        | "hirsel-core-syntax"
+                        | "hirsel-guard"
+                        | "hirsel-pkg"
+                )
+        }
+        _ if to == "hirsel-core-check" => from == "hirsel-core-driver" && kind == Kind::Production,
+        _ if to == "hirsel-contained-admission" => {
+            matches!(from, "hirsel-code-admission" | "hirsel-core-contained")
+                && kind == Kind::Production
+        }
         _ if to == "hirsel-cli" => from == "hirsel-core-contract-eval" && kind == Kind::Production,
         _ if from == "hirsel-compiler-id" => {
             kind == Kind::Production && to == "hirsel-core-ids"
@@ -387,6 +409,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-core-ir"
                     | "hirsel-core-layout"
                     | "hirsel-guard"
+                    | "hirsel-macho-input"
                     | "hirsel-mod"
                     | "hirsel-observation-format"
             ) && kind == Kind::Production
@@ -413,6 +436,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-core-resolve"
                     | "hirsel-core-syntax"
                     | "hirsel-data"
+                    | "hirsel-durable-publish"
                     | "hirsel-guard"
                     | "hirsel-http"
                     | "hirsel-dirs"
@@ -437,7 +461,8 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
         _ if to == "hirsel-host-tools" => {
             matches!(
                 from,
-                "hirsel-core-driver"
+                "hirsel-core-check"
+                    | "hirsel-core-driver"
                     | "hirsel-llvm-lazy"
                     | "hirsel-meter"
                     | "hirsel-store"
@@ -448,7 +473,8 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
         _ if to == "hirsel-pkg" => {
             matches!(
                 from,
-                "hirsel-core-driver"
+                "hirsel-core-check"
+                    | "hirsel-core-driver"
                     | "hirsel-core-program-tests"
                     | "hirsel-code-admission"
                     | "hirsel-store-retain"
@@ -465,8 +491,10 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
         ),
         _ if to == "hirsel-bundled" => {
             from == "hirsel-core-driver" && matches!(kind, Kind::Production | Kind::Build)
-                || matches!(from, "hirsel-core-contract-eval" | "hirsel-prof")
-                    && kind == Kind::Production
+                || matches!(
+                    from,
+                    "hirsel-core-check" | "hirsel-core-contract-eval" | "hirsel-prof"
+                ) && kind == Kind::Production
         }
         // Only the runtime archive links the contained engine, and the engine
         // alone loads Wasmtime artifacts: it sees the kernel, never the runtime.
@@ -525,6 +553,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                 "hirsel-core-rt"
                     | "hirsel-rt-host"
                     | "hirsel-rt-sim"
+                    | "hirsel-core-check"
                     | "hirsel-core-driver"
                     | "hirsel-pack"
                     | "hirsel-store-retain"
@@ -533,7 +562,10 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
         _ if to == "hirsel-sdk" => {
             matches!(
                 from,
-                "hirsel-core-driver" | "hirsel-core-contract-eval" | "hirsel-compute"
+                "hirsel-core-check"
+                    | "hirsel-core-driver"
+                    | "hirsel-core-contract-eval"
+                    | "hirsel-compute"
             ) && kind == Kind::Production
         }
         _ if from == "hirsel-sdk" => {
@@ -545,7 +577,12 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-durable-publish"
             ) && kind == Kind::Production
         }
-        _ if to == "hirsel-rt-crash-model" => from == "hirsel-core-rt" && kind == Kind::Production,
+        _ if TEST_FEATURE_EDGES
+            .iter()
+            .any(|(owner, fixture, _)| (*owner, *fixture) == (from, to)) =>
+        {
+            kind == Kind::Production
+        }
         (_, Class::TestFixture) => false,
         _ if from == "hirsel-rt-crash-model" => false,
         _ if from == "hirsel-rt-sim" => {
@@ -586,6 +623,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-pkg"
                     | "hirsel-zstd"
                     | "hirsel-host-tools"
+                    | "hirsel-macho-input"
                     | "hirsel-native-link"
             ) && kind == Kind::Production
         }
@@ -709,86 +747,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
             "{kind:?} edge {from} ({source:?}) -> {to} ({target:?})"
         ))
     }
-}
-
-fn metadata() -> Value {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    let prepared = std::path::Path::new(root).join("tools/buck2/workspace-metadata.json");
-    if prepared.is_file() {
-        return serde_json::from_slice(&std::fs::read(prepared).unwrap())
-            .expect("prepared Cargo metadata JSON");
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let output = Command::new(cargo)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--no-deps",
-            "--offline",
-        ])
-        .current_dir(root)
-        .output()
-        .expect("run cargo metadata");
-    assert!(
-        output.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("cargo metadata JSON")
-}
-
-fn edges(metadata: &Value) -> (Vec<String>, Vec<EdgeRow>) {
-    let mut members = Vec::new();
-    let mut edges = Vec::new();
-    for package in metadata["packages"].as_array().expect("packages") {
-        let from = package["name"].as_str().expect("package name").to_string();
-        let from_library = package["targets"]
-            .as_array()
-            .expect("targets")
-            .iter()
-            .flat_map(|target| target["kind"].as_array().expect("target kinds"))
-            .any(|kind| {
-                matches!(
-                    kind.as_str(),
-                    Some("lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro")
-                )
-            });
-        for dependency in package["dependencies"].as_array().expect("dependencies") {
-            let kind = match dependency["kind"].as_str() {
-                None => Kind::Production,
-                Some("dev") => Kind::Dev,
-                Some("build") => Kind::Build,
-                Some(other) => panic!("unknown dependency kind {other}"),
-            };
-            if from == "hirsel-core-rt" && dependency["name"] == "hirsel-rt-crash-model" {
-                assert_eq!(dependency["optional"], true);
-                let owners: Vec<_> = package["features"]
-                    .as_object()
-                    .expect("features")
-                    .iter()
-                    .filter(|(_, features)| {
-                        features
-                            .as_array()
-                            .expect("feature list")
-                            .iter()
-                            .any(|feature| feature == "dep:hirsel-rt-crash-model")
-                    })
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                assert_eq!(owners, ["testing"]);
-            }
-            edges.push(EdgeRow {
-                from: from.clone(),
-                to: dependency["name"].as_str().expect("dependency name").into(),
-                kind,
-                workspace: dependency.get("path").is_some_and(|p| !p.is_null()),
-                from_library,
-            });
-        }
-        members.push(from);
-    }
-    (members, edges)
 }
 
 #[test]

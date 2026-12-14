@@ -574,7 +574,7 @@ def write_first_party(meta: dict, out_root: pathlib.Path, resolution: Resolution
     packages = [{"name": p["name"], "features": p["features"],
         "targets": [{"kind": target["kind"]} for target in p["targets"]], "dependencies": [
         {key: (str(pathlib.Path(value).relative_to(ROOT)) if key == "path" and value else value)
-         for key, value in dependency.items() if key in ("name", "kind", "path", "req", "optional", "uses_default_features")}
+         for key, value in dependency.items() if key in ("name", "kind", "path", "req", "optional", "target", "uses_default_features")}
         for dependency in p["dependencies"]]} for p in meta["packages"] if p["id"] in workspace]
     contents = {
         "tools/buck2/workspace-metadata.json": json.dumps({"packages": packages}, indent=2, sort_keys=True) + "\n",
