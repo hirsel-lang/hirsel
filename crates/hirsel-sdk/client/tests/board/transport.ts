@@ -144,6 +144,8 @@ export interface ReceiveLimit {
 export interface WireCounters {
   readonly max_record_bytes_offered: number;
   readonly ended_reason: string | null;
+  readonly record_bytes?: number | null;
+  readonly piece_frames?: number;
   readonly piece_frames_for_refused_sub: number;
   readonly reset_count: number;
   readonly close_count: number;

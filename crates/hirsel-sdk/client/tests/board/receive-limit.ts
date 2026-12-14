@@ -4,21 +4,19 @@
 import assert from 'node:assert/strict';
 import {writeFileSync} from 'node:fs';
 import {after, afterEach, test} from 'node:test';
+import {pathToFileURL} from 'node:url';
 import {local} from '../../client/local.js';
 import {boardRules, cardAt, cardIds, tallyRules, tallyValue, type Card, type Move, type Rename} from './board.ts';
 import {Loopback} from './real-client.ts';
-import {Hirsel17, served} from './hirsel17.ts';
+import {assertServed, Hirsel17, served} from './hirsel17.ts';
 import {CEILING, Synthetic, type Mutants} from './synthetic.ts';
 import {ROOM, type Installation, type LimitedInstallation, type LimitedTransport, type Seed} from './transport.ts';
 
-// `real` is the real client against the in-process Place, which reads `max_record_bytes` from each Hello and
-// sends Deltas to an image a connection holds. The modelled kernel runs the mutant controls, and the zero
-// offer: the real client offers its hard byte budget less reserve, which it refuses to open at zero, and which
-// also bounds its buffered input, so it cannot offer less than its Welcome.
+const place = served();
 type Open = (s: Seed, mutants?: Mutants) => LimitedTransport;
 const opened: LimitedTransport[] = [];
 const track = (net: LimitedTransport) => (opened.push(net), net);
-const real: Open = s => track(new Loopback(s, undefined, true));
+const loopback: Open = s => track(new Loopback(s, undefined, true));
 const synthetic: Open = (s, mutants) => track(new Synthetic(s, mutants));
 const restart = (i: LimitedInstallation) => i.restart() as Promise<LimitedInstallation>;
 afterEach(async () => { for (const t of opened.splice(0)) await t.close(); });
@@ -37,14 +35,14 @@ function quiet<P extends Promise<unknown>>(call: P): P {
 const submit = (i: Installation, edit: Move | Rename) =>
   quiet('column' in edit ? i.api.moveCard(edit) : i.api.renameCard(edit));
 function ready<T>(answer: {readonly tag: string; readonly observation?: {readonly value: T}}): T {
-  if (answer.tag !== 'Ready') assert.fail(`expected Ready, got ${answer.tag}`);
+  if (answer.tag !== 'Ready') assert.fail(`expected Ready, got ${JSON.stringify(answer, (_, v) => typeof v === 'bigint' ? String(v) : v)}`);
   return answer.observation!.value;
 }
 async function idle(i: Installation) {
   assert.deepEqual(await i.resources(), {subscriptions: 0, interests: 0, observers: 0, leases: 0, stagedBytes: 0, outbox: 0});
 }
 
-const counted: object[] = [];
+const counted: {case: string; source: string; area: string; executed: boolean; subs: object[]}[] = [];
 /** Records the counters of each named instance, for the run that is not a mutant control. */
 function record(net: LimitedTransport, id: string, mutants: Mutants | undefined,
   subs: Readonly<Record<string, readonly [LimitedInstallation, object]>>) {
@@ -53,7 +51,14 @@ function record(net: LimitedTransport, id: string, mutants: Mutants | undefined,
     subs: Object.entries(subs).map(([sub, [i, handle]]) => ({sub, installation: i.name, ...i.counters(handle)}))});
 }
 after(() => {
+  if (place) assertServed();
   const path = process.env.BOARD_LIMITS;
+  if (!path && import.meta.url !== pathToFileURL(process.argv[1]!).href) return;
+  assert.ok(counted.length, 'No receive-limit cases executed');
+  if (place) {
+    assert.deepEqual(counted.map(c => c.case).sort(), ['RL-B1', 'RL-B2', 'RL-B4']);
+    assert.ok(counted.every(c => c.source === 'hirsel.17'));
+  }
   if (path) writeFileSync(path, counted.map(o => JSON.stringify(o) + '\n').join(''));
 });
 
@@ -111,8 +116,6 @@ async function boundary(limited: Open, mutants?: Mutants) {
   }
 }
 
-test('[hirsel.17-loopback] receive limit: a Complete one byte over the offer is refused, at and under it arrives, in one frame and in Pieces', () => boundary(real));
-
 async function mixed(limited: Open, mutants?: Mutants) {
   const net = limited(await sized(limited, 300 * KiB), mutants);
   const small = await net.install('S', 'A', 256 * KiB), large = await net.install('L', 'B');
@@ -162,8 +165,6 @@ async function mixed(limited: Open, mutants?: Mutants) {
   await idle(small);
 }
 
-test('[hirsel.17-loopback] receive limit: a 300 KiB image ends only the 256 KiB receiver\'s subscription; a funded peer takes it whole', () => mixed(real));
-
 async function zero(limited: Open) {
   const net = limited(seed());
   const funded = await net.install('F', 'B');
@@ -197,8 +198,6 @@ async function zero(limited: Open) {
   await idle(z);
 }
 
-test('[synthetic] receive limit: a zero offer admits no Complete, not even an empty one, and calls still decide', () => zero(synthetic));
-
 async function beside(limited: Open, mutants?: Mutants) {
   const S = 300 * KiB;
   const net = limited(await sized(limited, S), mutants);
@@ -229,8 +228,6 @@ async function beside(limited: Open, mutants?: Mutants) {
   record(net, 'RL-B2', mutants, {exact_beside_round: [e, handle]});
   for (const v of [view, tally, measured.view, measured.tally]) v.close();
 }
-
-test('[hirsel.17-loopback] receive limit: an image exactly at the offer still arrives beside a nonempty Round and a sibling Complete', () => beside(real));
 
 async function growth(limited: Open, mutants?: Mutants) {
   const net = limited(seed(), mutants);
@@ -300,23 +297,36 @@ async function growth(limited: Open, mutants?: Mutants) {
   await idle(large);
 }
 
-test('[hirsel.17-loopback] receive limit: Deltas grow past the offer, a forced repair is refused, a cancelled Piece transfer and a smaller restart show nothing stale', () => growth(real));
-
-test('[synthetic] receive-limit kernels that admit off by one, pack a Round beside, close, retry or keep a stale image each fail a law', async () => {
-  await assert.rejects(boundary(synthetic, {offByOne: true}), assert.AssertionError);
-  await assert.rejects(beside(synthetic, {packed: true}), assert.AssertionError);
-  await assert.rejects(mixed(synthetic, {closeOnRoom: true}), assert.AssertionError);
-  await assert.rejects(mixed(synthetic, {retryRoom: true}), assert.AssertionError);
-  await assert.rejects(growth(synthetic, {staleOnRoom: true}), assert.AssertionError);
-});
-
-const place = served();
-if (place && process.env.BOARD_LIMITS) {
+// A zero offer cannot open a real TS client. Keep it and the injected delivery controls offline.
+if (!place) {
+  test('[hirsel.17-loopback] receive limit: a Complete one byte over the offer is refused, at and under it arrives, in one frame and in Pieces', () => boundary(loopback));
+  test('[hirsel.17-loopback] receive limit: a 300 KiB image ends only the 256 KiB receiver\'s subscription; a funded peer takes it whole', () => mixed(loopback));
+  test('[synthetic] receive limit: a zero offer admits no Complete, not even an empty one, and calls still decide', () => zero(synthetic));
+  test('[hirsel.17-loopback] receive limit: an image exactly at the offer still arrives beside a nonempty Round and a sibling Complete', () => beside(loopback));
+  test('[hirsel.17-loopback] receive limit: Deltas grow past the offer, a forced repair is refused, a cancelled Piece transfer and a smaller restart show nothing stale', () => growth(loopback));
+  test('[synthetic] receive-limit kernels that admit off by one, pack a Round beside, close, retry or keep a stale image each fail a law', async () => {
+    await assert.rejects(boundary(synthetic, {offByOne: true}), assert.AssertionError);
+    await assert.rejects(beside(synthetic, {packed: true}), assert.AssertionError);
+    await assert.rejects(mixed(synthetic, {closeOnRoom: true}), assert.AssertionError);
+    await assert.rejects(mixed(synthetic, {retryRoom: true}), assert.AssertionError);
+    await assert.rejects(growth(synthetic, {staleOnRoom: true}), assert.AssertionError);
+  });
+} else {
   const live = await Hirsel17.load(place);
   test('[hirsel.17] receive limit: live mixed peers, exact Piece boundary and reconnect after Deltas', async t => {
     const net = live(seed());
+    assert.ok(net instanceof Hirsel17);
     track(net);
     const size = 300 * KiB;
+    const check = (i: LimitedInstallation, handle: object, offer: number, refused: boolean) => {
+      const c = i.counters(handle);
+      assert.equal(c.max_record_bytes_offered, offer);
+      assert.equal(c.ended_reason, refused ? ROOM : null);
+      assert.deepEqual([c.piece_frames_for_refused_sub, c.reset_count, c.close_count, c.retry_count], [0, 0, 0, 0]);
+      assert.equal(c.record_bytes, refused ? null : size);
+      if (refused) assert.equal(c.piece_frames, 0);
+      else assert.ok(c.piece_frames! >= 2);
+    };
     const small = await net.install('S', 'A', 256 * KiB);
     const writer = await net.install('W', 'B');
     const board = (i: LimitedInstallation) => {
@@ -349,13 +359,8 @@ if (place && process.env.BOARD_LIMITS) {
     small.connect();
     await settled(small);
     assert.deepEqual([small.ended(initial.handle), initial.view.read(cardIds, undefined).tag], [ROOM, 'Ended']);
-    assert.equal(small.counters(initial.handle).close_count, 0);
-    record(net, 'RL-B4', undefined, {small_repair: [small, initial.handle]});
+    check(small, initial.handle, 256 * KiB, true);
 
-    const counts = new Map<string, number>();
-    net.batch = (i, batch, pieces) => {
-      if (pieces) counts.set(i.name, (counts.get(i.name) ?? 0) + pieces);
-    };
     const funded = await net.install('L', 'B');
     const sibling = small.api.boardTally(1n);
     const tally = local(sibling, tallyRules(small.api));
@@ -373,13 +378,17 @@ if (place && process.env.BOARD_LIMITS) {
     assert.deepEqual([small.outbox(), small.failures()], [[], []]);
     assert.ok(sizes.every(n => n === 'Pending' || n === ids.length));
     assert.deepEqual(ready(shared.view.read(cardIds, undefined)), ids);
-    assert.equal(funded.recordBytes(shared.handle), size);
-    assert.ok(counts.get('L')! >= 2);
+    check(small, refused.handle, 256 * KiB, true);
+    check(funded, shared.handle, 8387584, false);
     await funded.api.increment({counter: 1n, by: 1n});
     await settled(small, funded);
     assert.equal(ready(tally.read(tallyValue, 1n)), 6n);
     assert.equal(small.logs.connects.length, 1);
-    record(net, 'RL-B1', undefined, {small_board: [small, refused.handle], small_tally: [small, sibling],
+    const fresh = board(small);
+    await settled(small);
+    check(small, fresh.handle, 256 * KiB, true);
+    assert.equal(fresh.view.read(cardIds, undefined).tag, 'Ended');
+    record(net, 'RL-B1', undefined, {small_board: [small, refused.handle], small_tally: [small, sibling], small_fresh: [small, fresh.handle],
       large_board: [funded, shared.handle]});
 
     const peers = await Promise.all([size - 1, size, size + 1].map((offer, i) => net.install('B' + i, 'A', offer)));
@@ -387,21 +396,42 @@ if (place && process.env.BOARD_LIMITS) {
     await settled(...peers);
     for (const [i, peer] of peers.entries()) {
       const {handle, view} = boards[i]!;
-      assert.equal(peer.counters(handle).max_record_bytes_offered, size - 1 + i);
+      check(peer, handle, size - 1 + i, i === 0);
       if (i === 0) {
         assert.deepEqual([peer.ended(handle), view.read(cardIds, undefined).tag], [ROOM, 'Ended']);
-        assert.equal(counts.has(peer.name), false);
       } else {
-        assert.equal(peer.recordBytes(handle), size);
-        assert.ok(counts.get(peer.name)! >= 2);
         assert.deepEqual(ready(view.read(cardIds, undefined)), ids);
       }
     }
     record(net, 'RL-B2', undefined, Object.fromEntries(['under', 'exact', 'over'].map((k, i) =>
       [k, [peers[i]!, boards[i]!.handle] as const])));
-    t.diagnostic(JSON.stringify({size, pieces: Object.fromEntries(counts), sizes}));
+    // Pause the actual Piece stream after one fragment, then reopen the same storage with less room.
+    const receiver = await net.install('R', 'B');
+    receiver.hold(true);
+    const partial = board(receiver);
+    await settled(receiver);
+    const staged = (await receiver.resources()).stagedBytes;
+    assert.ok(receiver.counters(partial.handle).piece_frames! >= 2);
+    receiver.send(1);
+    await settled(receiver);
+    const remaining = (await receiver.resources()).stagedBytes;
+    assert.ok(remaining > 0 && remaining < staged);
+    assert.equal(partial.view.read(cardIds, undefined).tag, 'Pending');
+    assert.equal((await receiver.footprint()).assemblyBytes, size);
+    receiver.disconnect();
+    assert.equal((await receiver.resources()).stagedBytes, 0);
+    receiver.offer(256 * KiB);
+    const smaller = await receiver.restart();
+    smaller.connect();
+    const restarted = board(smaller);
+    await settled(smaller);
+    check(smaller, restarted.handle, 256 * KiB, true);
+    assert.equal(restarted.view.read(cardIds, undefined).tag, 'Ended');
+    assert.equal((await smaller.footprint()).assemblyBytes, 0);
+    record(net, 'RL-B4', undefined, {small_repair: [small, initial.handle], large_smaller_reconnect: [smaller, restarted.handle]});
+    t.diagnostic(JSON.stringify({protocol: net.source, size, sizes, cases: counted}));
     stop();
-    for (const b of [initial, probe, refused, shared, ...boards]) b.view.close();
+    for (const b of [initial, probe, refused, shared, fresh, restarted, ...boards]) b.view.close();
     tally.close();
   });
 }

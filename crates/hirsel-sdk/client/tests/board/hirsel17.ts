@@ -1,8 +1,8 @@
 // A `BoardTransport` whose installations connect to a served `board.hirsel` Place over `hirsel.17`. Each
 // installation is the same real `Client` glue as `Loopback` (`real-client.ts`), on its own crash-durable
 // `NodeStorage` directory, with the generated bindings' codecs and a credential the dev issuer signs.
-// `produce.py` serves the Place and names it in `BOARD_PLACE`; every transport restores the Place's empty
-// checkpoint, then seeds it as `owner`.
+// `produce.py` serves the Place and names it in `BOARD_PLACE`; the suite restores an empty checkpoint between tests.
+// The standalone receive-limit test gets a fresh Place of its own.
 //
 // The only glue between the client and the Place is `Relay`, which forwards frames unchanged unless a law
 // holds or drops delivery. A held Batch splits into its content part (groups and round) and its fate part
@@ -38,10 +38,21 @@ const ISSUER = 2;
 const QUIET_MS = 150, QUIET_LIMIT_MS = 20000;
 
 /** Where `produce.py` serves the Place: the kit's `hirsel`, the package, its WebSocket and the generated bindings. */
-export interface Served { readonly hirsel: string; readonly board: string; readonly url: string; readonly sdk: string; readonly state: string }
+export interface Served { readonly hirsel: string; readonly board: string; readonly url: string; readonly sdk: string; readonly state: string; readonly singleUse?: boolean }
 export function served(): Served | undefined {
   const raw = process.env.BOARD_PLACE;
-  return raw ? JSON.parse(raw) as Served : undefined;
+  const mode = process.env.BOARD_MODE ?? (raw === undefined ? 'loopback' : 'served');
+  if (mode === 'loopback') {
+    if (raw !== undefined || process.env.BOARD_PRESSURE) throw new Error('Loopback cannot serve BOARD_PLACE or BOARD_PRESSURE');
+    return undefined;
+  }
+  if (mode !== 'served') throw new Error(`Unknown BOARD_MODE: ${mode}`);
+  if (!raw) throw new Error('Served board requires BOARD_PLACE');
+  const place = JSON.parse(raw);
+  for (const key of ['hirsel', 'board', 'url', 'sdk', 'state'])
+    if (typeof place?.[key] !== 'string' || !place[key]) throw new Error(`Missing BOARD_PLACE.${key}`);
+  if (new URL(place.url).protocol !== 'ws:') throw new Error('Expected a board WebSocket URL');
+  return place;
 }
 
 // --- The generated bindings ------------------------------------------------------------------------------
@@ -127,12 +138,19 @@ type Batch = Extract<Frame, {tag: 'Batch'}>['values'];
 interface Unit { readonly kind: 'content' | 'fate'; readonly publisher: number; readonly version: bigint; readonly batch: Batch }
 interface Sent { readonly caller: string; readonly entry: string; readonly label: string; refused?: boolean }
 
+let exchanges = 0;
+export function assertServed() {
+  assert.ok(exchanges > 0, 'No served hirsel.17 Hello/Welcome exchange');
+}
+
 class Relay implements Wire {
   readonly socket: Socket;
   private readonly ws: WebSocket;
   private units: Unit[] = [];
+  private readonly heldPieces: Uint8Array[] = [];
   private delivered = 0n;
-  private offer = 0;
+  private offer?: number;
+  private welcomed = false;
   private assembly?: {transfer: bigint; bytes: Uint8Array; at: number; pieces: number};
   private closed = false;
   private readonly calls = new Map<string, Sent>();
@@ -178,8 +196,9 @@ class Relay implements Wire {
   }
 
   get stagedBytes() {
+    const pieces = this.heldPieces.reduce((n, data) => n + data.length, 0);
     return this.units.reduce((n, u) => n + u.batch[3].reduce((m, g) => m + Group.encode(g).length, 0)
-      + u.batch[6].reduce((m, r) => m + QueueReply.encode(r).length, 0), 0);
+      + u.batch[6].reduce((m, r) => m + QueueReply.encode(r).length, 0), pieces);
   }
 
   hangUp(code = 1006) {
@@ -192,6 +211,8 @@ class Relay implements Wire {
   private forget() {
     this.closed = true;
     this.units = [];
+    this.heldPieces.length = 0;
+    this.assembly = undefined;
     this.calls.clear();
     this.subs.clear();
     this.subscribed.clear();
@@ -201,8 +222,13 @@ class Relay implements Wire {
   private out(data: Uint8Array, caller: string) {
     this.net.touch();
     const frame = Frame.decode(data);
-    if (frame.tag === 'Hello') this.offer = frame.values[3];
+    if (frame.tag === 'Hello') {
+      assert.equal(this.offer, undefined);
+      assert.equal(frame.values.length, 4);
+      this.offer = frame.values[3];
+    }
     if (frame.tag === 'Subscribe') {
+      assert.ok(this.welcomed && this.offer !== undefined);
       this.install.subscribed(frame.values[0], this.offer);
       this.subs.add(frame.values[0]);
       this.subscribed.add(frame.values[0]);
@@ -224,6 +250,11 @@ class Relay implements Wire {
   // Observe the original records before the relay can split or combine held Batches.
   private observe(frame: Frame, size: number) {
     let pieces = 0;
+    if (frame.tag === 'Welcome') {
+      assert.ok(this.offer !== undefined && !this.welcomed);
+      this.welcomed = true;
+      exchanges++;
+    }
     if (frame.tag === 'Reset') {
       this.install.reset();
       this.assembly = undefined;
@@ -235,7 +266,7 @@ class Relay implements Wire {
     }
     if (frame.tag === 'Piece') {
       const [transfer, total, offset, part] = frame.values;
-      assert.ok(total <= this.offer && part.length > 0);
+      assert.ok(this.offer !== undefined && total <= this.offer && part.length > 0);
       const a = this.assembly ??= {transfer, bytes: new Uint8Array(total), at: 0, pieces: 0};
       assert.deepEqual([transfer, total, offset], [a.transfer, a.bytes.length, a.at]);
       a.bytes.set(part, offset);
@@ -254,7 +285,7 @@ class Relay implements Wire {
       this.subs.delete(id);
       if (group.tag === 'Complete') this.install.served(id, {record: size, pieces});
     }
-    this.net.batch?.(this.install, frame.values, pieces);
+    this.net.batch?.(this.install, frame.values);
   }
 
   private in(data: Uint8Array) {
@@ -262,6 +293,10 @@ class Relay implements Wire {
     const publisher = now();
     const frame = Frame.decode(data);
     this.observe(frame, data.length);
+    if (frame.tag === 'Piece' && this.install.holding) {
+      this.heldPieces.push(data);
+      return;
+    }
     if (frame.tag === 'Ended') this.ended(frame.values[0]);
     if (frame.tag !== 'Batch') { this.socket.onmessage?.({data}); return; }
     const [version, server, base, groups, done, localDone, replies, credit, round] = frame.values;
@@ -313,13 +348,19 @@ class Relay implements Wire {
     return Math.max(...units.map(u => u.publisher));
   }
 
+  send(count: number) {
+    for (const data of this.heldPieces.splice(0, count)) this.socket.onmessage?.({data});
+  }
+
   release(what: Release): number | undefined {
+    if (what !== 'fate') this.send(this.heldPieces.length);
     if (what === 'all') return this.emit(this.units.splice(0));
     const i = this.units.findIndex(u => u.kind === what);
     return i < 0 ? undefined : this.emit(this.units.splice(i, 1));
   }
 
   drain(): number | undefined {
+    this.send(this.heldPieces.length);
     let publisher: number | undefined;
     while (this.units.length) publisher = this.emit(this.units.splice(0, 1));
     return publisher;
@@ -330,7 +371,7 @@ class Relay implements Wire {
 
 export class Hirsel17 implements BoardTransport, Net {
   readonly source = 'hirsel.17';
-  batch?: (install: RealInstallation, batch: Batch, pieces: number) => void;
+  batch?: (install: RealInstallation, batch: Batch) => void;
   readonly crashDurable = true;
   // The served SDK's generated module is the code each installation boots offline.
   readonly release: readonly Artifact[];
@@ -366,7 +407,7 @@ export class Hirsel17 implements BoardTransport, Net {
   get url() { return this.place.url; }
 
   private async start(seed: Seed) {
-    await run(this.place.hirsel, ['dev', 'restore', 'empty', this.place.board]);
+    if (!this.place.singleUse) await run(this.place.hirsel, ['dev', 'restore', 'empty', this.place.board]);
     const b = this.binding;
     const client = await Client.open({url: this.url, storage: new MemoryStorage(), wants: b.wants, kinds: b.kinds,
       stubs: b.stubs, identity: b.identity, credential: () => this.credential(OWNER),

@@ -866,7 +866,7 @@ export class RealInstallation implements LimitedInstallation {
     const served = this.instances.get(sub);
     if (!served) this.instances.set(sub, {offered, retries: 0, pieces: 0});
     else if (served.ended) served.retries++;
-    else Object.assign(served, {offered, pieces: 0});
+    else Object.assign(served, {offered, pieces: 0, record: undefined});
   }
   served(wire: number, what: {readonly record?: number; readonly ended?: string; readonly pieces?: number}) {
     const sub = this.instance(wire), served = sub && this.instances.get(sub);
@@ -886,6 +886,7 @@ export class RealInstallation implements LimitedInstallation {
     const served = this.servedOf(handle);
     if (!served) throw new Error('UnknownHandle');
     return {max_record_bytes_offered: served.offered, ended_reason: served.ended ?? null,
+      record_bytes: served.record ?? null, piece_frames: served.pieces,
       piece_frames_for_refused_sub: served.ended ? served.pieces : 0, reset_count: this.resets, close_count: this.closes,
       retry_count: served.retries};
   }
