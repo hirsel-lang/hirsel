@@ -236,7 +236,7 @@ fn p6_s1_foreign_shared_nested_stride_parallel_and_across() {
             "{backend:?} tape verify json:\n{vj_out}\n{vj_err}"
         );
         let vj_env: serde_json::Value = serde_json::from_str(&vj_out).unwrap();
-        assert_eq!(vj_env["result"]["consistent"], true, "{vj_env}");
+        assert_eq!(vj_env["result"]["verdict"], "Consistent", "{vj_env}");
         assert_eq!(vj_env["result"]["sealed"], 7, "{vj_env}");
 
         let program = dir.path().join(format!("p6s1-foreign-{backend:?}"));

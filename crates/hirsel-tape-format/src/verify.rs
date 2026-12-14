@@ -4,8 +4,8 @@ mod register;
 mod tests;
 mod types;
 
-pub use register::{PostedRegisterVerifier, RegisterVerifier};
-pub use types::{RegisterWitness, Violation};
+pub use register::{PostedRegisterVerifier, RegisterFindings, RegisterVerifier};
+pub use types::{Gap, GapKind, RegisterWitness, Verdict, VerifyReport, Violation};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -33,21 +33,6 @@ pub struct CausalEdge {
     pub kind: &'static str,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VerifyReport {
-    pub sealed: usize,
-    pub opaque: usize,
-    pub pruned: usize,
-    pub blobs: usize,
-    pub violations: Vec<Violation>,
-}
-
-impl VerifyReport {
-    pub fn is_consistent(&self) -> bool {
-        self.violations.is_empty()
-    }
-}
-
 #[derive(Debug)]
 pub enum VerifyError<E> {
     Source(E),
@@ -73,42 +58,38 @@ pub fn verify_with<E>(
         }
         Err(ReadError::Format(Stop::Damaged(block))) => {
             return Ok(VerifyReport {
-                sealed: 0,
-                opaque: 0,
-                pruned: 0,
-                blobs: 0,
                 violations: vec![Violation::DamagedBlock { block }],
+                ..VerifyReport::default()
             });
         }
         Err(ReadError::Format(Stop::Truncated | Stop::Missing)) => {
             return Ok(VerifyReport {
-                sealed: 0,
-                opaque: 0,
-                pruned: 0,
-                blobs: 0,
-                violations: vec![Violation::TruncatedStream {
+                gaps: vec![Gap {
+                    kind: GapKind::Truncated,
                     unit: String::from("root"),
                     stream: 0,
                     frame: 0,
                 }],
+                ..VerifyReport::default()
             });
         }
         Err(ReadError::Format(Stop::Corrupt)) => {
             return Ok(VerifyReport {
-                sealed: 0,
-                opaque: 0,
-                pruned: 0,
-                blobs: 0,
                 violations: vec![Violation::CorruptStream {
                     unit: String::from("root"),
                     stream: 0,
                     frame: 0,
                 }],
+                ..VerifyReport::default()
             });
         }
     };
 
     let mut violations = Vec::new();
+    let mut unproven = Vec::new();
+    let mut gaps = Vec::new();
+    // Recorded streams whose history stops early (truncated or unreadable).
+    let mut cut_streams: BTreeSet<u32> = BTreeSet::new();
     let paths: Vec<(u32, String)> = index.paths().collect();
     let stream_names: BTreeMap<u32, String> = paths.iter().cloned().collect();
     let mut stream_states: BTreeMap<u32, StreamState> = BTreeMap::new();
@@ -117,13 +98,26 @@ pub fn verify_with<E>(
     let mut opaque = 0usize;
     let mut pruned = 0usize;
 
-    for &(id, _) in &paths {
+    for (id, unit_name) in &paths {
+        let id = *id;
         if let Some(st) = index.stream_state(id) {
+            let tombstone = |kind| Gap {
+                kind,
+                unit: unit_name.clone(),
+                stream: id,
+                frame: 0,
+            };
             match &st {
                 StreamState::Recorded { ended: true, .. } => sealed += 1,
                 StreamState::Recorded { .. } => {}
-                StreamState::Opaque { .. } => opaque += 1,
-                StreamState::Pruned { .. } => pruned += 1,
+                StreamState::Opaque { .. } => {
+                    opaque += 1;
+                    gaps.push(tombstone(GapKind::Opaque));
+                }
+                StreamState::Pruned { .. } => {
+                    pruned += 1;
+                    gaps.push(tombstone(GapKind::Pruned));
+                }
             }
             stream_states.insert(id, st);
         }
@@ -133,8 +127,10 @@ pub fn verify_with<E>(
     }
 
     let tape_id = index.tape_id();
-    if index.is_blob_truncated() {
-        violations.push(Violation::TruncatedStream {
+    let mut blob_cut = index.is_blob_truncated();
+    if blob_cut {
+        gaps.push(Gap {
+            kind: GapKind::Truncated,
             unit: String::from("BLOB_STREAM"),
             stream: BLOB_STREAM,
             frame: 0,
@@ -161,14 +157,12 @@ pub fn verify_with<E>(
                         Ok(payload) => {
                             let nested = payload.value.shared_digests();
                             for &d in &nested {
-                                if !blob_entries.contains_key(&d) {
-                                    violations.push(Violation::MissingBlob {
-                                        unit: String::from("BLOB_STREAM"),
-                                        stream: BLOB_STREAM,
-                                        frame: entry.chunks.first().map_or(0, |c| c.block_number),
-                                        digest: d,
-                                    });
-                                }
+                                referenced_blobs.push((
+                                    String::from("BLOB_STREAM"),
+                                    BLOB_STREAM,
+                                    entry.chunks.first().map_or(0, |c| c.block_number),
+                                    d,
+                                ));
                             }
                             blob_deps.insert(digest, nested);
                         }
@@ -185,6 +179,7 @@ pub fn verify_with<E>(
             Err(ReadError::Source(e)) => return Err(VerifyError::Source(e)),
             Err(ReadError::Format(Stop::Damaged(block))) => {
                 violations.push(Violation::DamagedBlock { block });
+                blob_cut = true;
             }
             Err(ReadError::Format(_)) => {
                 violations.push(Violation::CorruptStream {
@@ -192,6 +187,7 @@ pub fn verify_with<E>(
                     stream: BLOB_STREAM,
                     frame: entry.chunks.first().map_or(0, |c| c.block_number),
                 });
+                blob_cut = true;
             }
         }
     }
@@ -236,11 +232,21 @@ pub fn verify_with<E>(
         let Some(mut blocks) = index.take(*id) else {
             continue;
         };
+        let cut = |kind, frame, cut_streams: &mut BTreeSet<u32>, gaps: &mut Vec<Gap>| {
+            cut_streams.insert(*id);
+            gaps.push(Gap {
+                kind,
+                unit: unit_name.clone(),
+                stream: *id,
+                frame,
+            });
+        };
         let mut decoder = match blocks.decoder(&mut read) {
             Ok(d) => d,
             Err(ReadError::Source(e)) => return Err(VerifyError::Source(e)),
             Err(ReadError::Format(Stop::Damaged(block))) => {
                 violations.push(Violation::DamagedBlock { block });
+                cut(GapKind::Unreadable, 0, &mut cut_streams, &mut gaps);
                 continue;
             }
             Err(ReadError::Format(_)) => {
@@ -249,6 +255,7 @@ pub fn verify_with<E>(
                     stream: *id,
                     frame: 0,
                 });
+                cut(GapKind::Unreadable, 0, &mut cut_streams, &mut gaps);
                 continue;
             }
         };
@@ -271,15 +278,12 @@ pub fn verify_with<E>(
                 Err(ReadError::Source(e)) => return Err(VerifyError::Source(e)),
                 Err(ReadError::Format(Stop::Damaged(block))) => {
                     violations.push(Violation::DamagedBlock { block });
+                    cut(GapKind::Unreadable, at, &mut cut_streams, &mut gaps);
                     saw_end = true;
                     break;
                 }
                 Err(ReadError::Format(Stop::Truncated | Stop::Missing)) => {
-                    violations.push(Violation::TruncatedStream {
-                        unit: unit_name.clone(),
-                        stream: *id,
-                        frame: at,
-                    });
+                    cut(GapKind::Truncated, at, &mut cut_streams, &mut gaps);
                     saw_end = true;
                     break;
                 }
@@ -289,6 +293,7 @@ pub fn verify_with<E>(
                         stream: *id,
                         frame: at,
                     });
+                    cut(GapKind::Unreadable, at, &mut cut_streams, &mut gaps);
                     saw_end = true;
                     break;
                 }
@@ -302,6 +307,7 @@ pub fn verify_with<E>(
                         stream: *id,
                         frame: at + 1,
                     });
+                    cut(GapKind::Unreadable, at, &mut cut_streams, &mut gaps);
                     saw_end = true;
                     break;
                 }
@@ -495,23 +501,25 @@ pub fn verify_with<E>(
             }
         }
         if !saw_end {
-            violations.push(Violation::TruncatedStream {
-                unit: unit_name.clone(),
-                stream: *id,
-                frame: at,
-            });
+            cut(GapKind::Truncated, at, &mut cut_streams, &mut gaps);
         }
         stream_max_frame.insert(*id, at);
     }
 
     for (unit, stream_id, frame, digest) in referenced_blobs {
         if !blob_entries.contains_key(&digest) {
-            violations.push(Violation::MissingBlob {
+            let missing = Violation::MissingBlob {
                 unit,
                 stream: stream_id,
                 frame,
                 digest,
-            });
+            };
+            // A cut BLOB_STREAM may have lost the blob.
+            if blob_cut {
+                unproven.push(missing);
+            } else {
+                violations.push(missing);
+            }
         }
     }
 
@@ -610,12 +618,18 @@ pub fn verify_with<E>(
                 .any(|sp| sp.spawn_index == spawn_idx && sp.child_stream == child_id)
         });
         if !matched {
-            violations.push(Violation::SpawnEntryMismatch {
+            let mismatch = Violation::SpawnEntryMismatch {
                 parent: name_of(parent_id),
                 spawn_frame: 0,
                 child: name_of(child_id),
                 child_stream: child_id,
-            });
+            };
+            // A cut parent may have lost the spawn.
+            if cut_streams.contains(&parent_id) {
+                unproven.push(mismatch);
+            } else {
+                violations.push(mismatch);
+            }
         }
     }
 
@@ -668,13 +682,18 @@ pub fn verify_with<E>(
                 };
                 let Some((end_frame, ending)) = child_ends.get(&sp.child_stream) else {
                     if *ended {
-                        violations.push(Violation::HelperEndMismatch {
+                        let mismatch = Violation::HelperEndMismatch {
                             parent: parent_name.clone(),
                             take_frame: take.frame,
                             child: name_of(sp.child_stream),
                             child_end_frame: 0,
                             field: "missing_child_end",
-                        });
+                        };
+                        if cut_streams.contains(&sp.child_stream) {
+                            unproven.push(mismatch);
+                        } else {
+                            violations.push(mismatch);
+                        }
                     }
                     continue;
                 };
@@ -755,13 +774,21 @@ pub fn verify_with<E>(
             item.send_seq,
         );
         match accepted_sends.get(&send_key) {
-            None => violations.push(Violation::UnmatchedTake {
-                receiver: name_of(item.receiver),
-                take_frame: item.frame,
-                conn: item.conn_ord,
-                sender: name_of(item.sender_stream),
-                send_seq: item.send_seq,
-            }),
+            None => {
+                let unmatched = Violation::UnmatchedTake {
+                    receiver: name_of(item.receiver),
+                    take_frame: item.frame,
+                    conn: item.conn_ord,
+                    sender: name_of(item.sender_stream),
+                    send_seq: item.send_seq,
+                };
+                // A cut sender may have lost the send.
+                if cut_streams.contains(&item.sender_stream) {
+                    unproven.push(unmatched);
+                } else {
+                    violations.push(unmatched);
+                }
+            }
             Some((send_frame, send_args)) => {
                 if *send_args != item.canonical_args {
                     violations.push(Violation::SendTakePayloadMismatch {
@@ -788,11 +815,11 @@ pub fn verify_with<E>(
         }
     }
 
-    let (reg_edges, reg_witnesses) = register_verifier.collect_edges(&stream_names, &stream_states);
-    causal_edges.extend(reg_edges);
-    for w in reg_witnesses {
-        violations.push(Violation::RegisterViolation(w));
-    }
+    let history_gap = gaps.iter().any(|g| g.stream != BLOB_STREAM);
+    let reg = register_verifier.collect_edges(&stream_names, history_gap);
+    causal_edges.extend(reg.edges);
+    violations.extend(reg.violations.into_iter().map(Violation::RegisterViolation));
+    unproven.extend(reg.unproven.into_iter().map(Violation::RegisterViolation));
 
     let mut stream_points: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
     for &stream_id in stream_max_frame.keys() {
@@ -925,5 +952,7 @@ pub fn verify_with<E>(
         pruned,
         blobs: blobs_count,
         violations,
+        unproven,
+        gaps,
     })
 }

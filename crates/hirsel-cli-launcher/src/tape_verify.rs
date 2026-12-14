@@ -57,6 +57,16 @@ pub fn verify_file(path: &Path) -> Result<format::verify::VerifyReport, VerifyCl
     })
 }
 
+pub fn gap_json(g: &format::verify::Gap) -> Value {
+    json!({
+        "kind": g.kind.name(),
+        "message": g.to_string(),
+        "unit": g.unit,
+        "stream": g.stream,
+        "frame": g.frame,
+    })
+}
+
 pub fn violation_json(v: &format::verify::Violation) -> Value {
     use format::verify::{RegisterWitness, Violation};
     let message = v.to_string();
@@ -72,17 +82,6 @@ pub fn violation_json(v: &format::verify::Violation) -> Value {
             frame,
         } => json!({
             "kind": "CorruptStream",
-            "message": message,
-            "unit": unit,
-            "stream": stream,
-            "frame": frame,
-        }),
-        Violation::TruncatedStream {
-            unit,
-            stream,
-            frame,
-        } => json!({
-            "kind": "TruncatedStream",
             "message": message,
             "unit": unit,
             "stream": stream,

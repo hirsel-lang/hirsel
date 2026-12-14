@@ -146,17 +146,25 @@ fn check_bounded_tape(
         ],
         work_dir,
     );
+    // Pruned epochs are missing history: no violation remains, but the tape is incomplete.
     assert_eq!(
         v_code,
-        Some(0),
-        "{label}: tape verify human failed:\n{v_out}\n{v_err}"
+        Some(1),
+        "{label}: tape verify human:\n{v_out}\n{v_err}"
+    );
+    assert!(
+        v_err.starts_with("verify: incomplete (sealed: 3, opaque: 0, pruned: 14, blobs: 4)\n"),
+        "{label}: unexpected verify output: {v_err}"
     );
     assert_eq!(
-        v_out.trim(),
-        "verify: consistent (sealed: 3, opaque: 0, pruned: 14, blobs: 4)",
-        "{label}: unexpected verify line: {v_out}"
+        v_err
+            .lines()
+            .filter(|l| l.starts_with("verify: gap: Pruned "))
+            .count(),
+        14,
+        "{label}: {v_err}"
     );
-    assert!(v_err.is_empty(), "{label}: verify stderr: {v_err}");
+    assert_eq!(v_err.lines().count(), 15, "{label}: {v_err}");
 
     let (vj_code, vj_out, vj_err) = request(
         &[
@@ -169,12 +177,19 @@ fn check_bounded_tape(
     );
     assert_eq!(
         vj_code,
-        Some(0),
-        "{label}: tape verify json failed:\n{vj_out}\n{vj_err}"
+        Some(1),
+        "{label}: tape verify json:\n{vj_out}\n{vj_err}"
     );
     let vj_env: serde_json::Value = serde_json::from_str(&vj_out).unwrap();
-    assert_eq!(vj_env["outcome"]["kind"], "Consistent", "{label}: {vj_env}");
-    assert_eq!(vj_env["result"]["consistent"], true, "{label}: {vj_env}");
+    assert_eq!(
+        vj_env["result"]["verdict"], "Incomplete",
+        "{label}: {vj_env}"
+    );
+    assert_eq!(
+        vj_env["result"]["violations"],
+        serde_json::json!([]),
+        "{label}: {vj_env}"
+    );
     assert_eq!(vj_env["result"]["sealed"], 3, "{label}: {vj_env}");
     assert_eq!(vj_env["result"]["opaque"], 0, "{label}: {vj_env}");
     assert_eq!(vj_env["result"]["pruned"], 14, "{label}: {vj_env}");

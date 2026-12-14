@@ -218,11 +218,7 @@ fn verify_valid_posted_tape_passes_c1_through_c7() {
     ];
     let tape = build_two_stream_posted_tape(&root_frames, &child_frames, &[(d1, b1), (d2, b2)]);
     let report = verify(read_slice(&tape)).unwrap();
-    assert!(
-        report.is_consistent(),
-        "violations: {:?}",
-        report.violations
-    );
+    assert_eq!(report.verdict(), Verdict::Consistent, "{report:?}");
     assert_eq!(
         (report.sealed, report.opaque, report.pruned, report.blobs),
         (2, 0, 0, 2)

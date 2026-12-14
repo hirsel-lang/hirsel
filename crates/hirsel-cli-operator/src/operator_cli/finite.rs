@@ -217,52 +217,63 @@ fn tape_verify(req: Request<cli::TapeOption>) -> i32 {
         return env.render(json);
     };
     match crate::tape_cli::verify_file(source.as_ref()) {
-        Ok(report) if report.is_consistent() => {
-            if json {
-                env.set_result(json!({
-                    "consistent": true,
-                    "sealed": report.sealed,
-                    "opaque": report.opaque,
-                    "pruned": report.pruned,
-                    "blobs": report.blobs,
-                    "violations": [],
-                }));
-                env.set_outcome("Consistent", Effect::None);
-                env.render(true)
-            } else {
-                hirsel_cli_output::println!(
-                    "verify: consistent (sealed: {}, opaque: {}, pruned: {}, blobs: {})",
-                    report.sealed,
-                    report.opaque,
-                    report.pruned,
-                    report.blobs,
-                );
-                0
-            }
-        }
         Ok(report) => {
+            use crate::tape_cli::Verdict;
+            let verdict = report.verdict();
+            let counts = format!(
+                "sealed: {}, opaque: {}, pruned: {}, blobs: {}",
+                report.sealed, report.opaque, report.pruned, report.blobs
+            );
             if json {
-                let witnesses: Vec<serde_json::Value> = report
-                    .violations
-                    .iter()
-                    .map(crate::tape_cli::violation_json)
-                    .collect();
+                let witnesses = |list: &[crate::tape_cli::Violation]| {
+                    list.iter()
+                        .map(crate::tape_cli::violation_json)
+                        .collect::<Vec<_>>()
+                };
                 env.set_result(json!({
-                    "consistent": false,
+                    "verdict": verdict.name(),
                     "sealed": report.sealed,
                     "opaque": report.opaque,
                     "pruned": report.pruned,
                     "blobs": report.blobs,
-                    "violations": witnesses,
+                    "violations": witnesses(&report.violations),
+                    "unproven": witnesses(&report.unproven),
+                    "gaps": report.gaps.iter().map(crate::tape_cli::gap_json).collect::<Vec<_>>(),
                 }));
-                env.fail(Failure::negative(
-                    RefusalCode::Failed,
-                    &format!("{} consistency violation(s)", report.violations.len()),
-                ));
+                match verdict {
+                    Verdict::Consistent => env.set_outcome("Consistent", Effect::None),
+                    Verdict::Violated => env.fail(Failure::negative(
+                        RefusalCode::Failed,
+                        &format!("{} consistency violation(s)", report.violations.len()),
+                    )),
+                    Verdict::Incomplete => env.fail(Failure::negative(
+                        RefusalCode::DataIncomplete,
+                        &format!(
+                            "{} gap(s) leave {} check(s) unproven",
+                            report.gaps.len(),
+                            report.unproven.len()
+                        ),
+                    )),
+                }
                 env.render(true)
+            } else if verdict == Verdict::Consistent {
+                hirsel_cli_output::println!("verify: consistent ({counts})");
+                0
             } else {
+                let word = if verdict == Verdict::Violated {
+                    "violated"
+                } else {
+                    "incomplete"
+                };
+                hirsel_cli_output::eprintln!("verify: {word} ({counts})");
                 for v in &report.violations {
                     hirsel_cli_output::eprintln!("verify: {v}");
+                }
+                for v in &report.unproven {
+                    hirsel_cli_output::eprintln!("verify: unproven: {v}");
+                }
+                for g in &report.gaps {
+                    hirsel_cli_output::eprintln!("verify: gap: {g}");
                 }
                 1
             }

@@ -258,10 +258,18 @@ fn verify_valid_multi_unit_with_opaque_and_pruned_peers() {
     tape.extend(block(&tape_id, END, 1, &encode_frames(&root_frames)));
 
     let report = verify(read_slice(&tape)).unwrap();
-    assert!(
-        report.is_consistent(),
-        "expected valid multi-unit + opaque + pruned tape, got: {:?}",
-        report.violations
+    // Every recorded check passes, but the opaque and pruned units' histories are
+    // missing, so the whole tape cannot be cleared.
+    assert_eq!(report.verdict(), Verdict::Incomplete, "{report:?}");
+    assert!(report.violations.is_empty(), "{report:?}");
+    assert!(report.unproven.is_empty(), "{report:?}");
+    assert_eq!(
+        report
+            .gaps
+            .iter()
+            .map(|g| (g.kind, g.stream))
+            .collect::<Vec<_>>(),
+        [(GapKind::Opaque, 2), (GapKind::Pruned, 3)]
     );
     assert_eq!(
         (report.sealed, report.opaque, report.pruned, report.blobs),
@@ -323,16 +331,15 @@ fn verify_catches_c1_through_c6_witnesses() {
         ));
         tape.extend(block(&tape_id, END, 1, &encode_frames(&[root_end.clone()])));
         let rep = verify(read_slice(&tape)).unwrap();
-        assert!(
-            rep.violations.iter().any(|v| matches!(
-                v,
-                Violation::TruncatedStream {
-                    stream,
-                    ..
-                } if *stream == BLOB_STREAM
-            )),
-            "expected BLOB_STREAM TruncatedStream, got {:?}",
-            rep.violations
+        assert_eq!(rep.verdict(), Verdict::Incomplete, "{rep:?}");
+        assert_eq!(
+            rep.gaps,
+            [Gap {
+                kind: GapKind::Truncated,
+                unit: String::from("BLOB_STREAM"),
+                stream: BLOB_STREAM,
+                frame: 0,
+            }]
         );
     }
 
@@ -722,4 +729,119 @@ fn verify_catches_c1_through_c6_witnesses() {
             "cycle witness Display must render edge path: {display}"
         );
     }
+}
+
+/// A truncated sender explains a take with no matching send and a read with no
+/// matching publication, so neither proves a violation. An independent duplicate
+/// publication in intact history still does.
+#[test]
+fn truncated_sender_leaves_takes_unproven_without_hiding_an_intact_contradiction() {
+    let tape_id = [0x63u8; 16];
+    let (d2, b2) = u64_shared_blob(20);
+    let (d3, b3) = u64_shared_blob(30);
+    let spawn = |child: u64| Frame::Op {
+        task: 0,
+        op: op::UNIT_SPAWN,
+        object: 0,
+        args: spawn_args_for_empty(),
+        out: Out {
+            status: Status::Ok,
+            value: child,
+            ..Out::default()
+        },
+    };
+    let root_end = Frame::End {
+        gap: 0,
+        ending: Ending::returned(&0u32.to_le_bytes()),
+    };
+    let receiver_frames = [
+        Frame::Take {
+            gap: 0,
+            point: TakePoint::Operation,
+            count: 0,
+            body: TakeBody::encode(&Arrival::Item(1, 2, 0, empty_value())),
+        },
+        posted_read_frame(1, 0, 1, PostedReadKind::Read, 3, Some(d3), 1),
+        Frame::HelperEnd {
+            gap: 0,
+            ending: HelperEnding::encode(
+                &HelperOutcome::Returned(crate::CanonicalValue::decode(&[0, 0]).unwrap()),
+                0,
+                0,
+            ),
+        },
+    ];
+    let build = |root_frames: &[Frame]| {
+        let mut tape = test_header(tape_id);
+        let mut blob_seq = 0u64;
+        for (digest, body) in [(d2, &b2), (d3, &b3)] {
+            for payload in encode_blob_payloads(digest, BlobKind::SharedPayload, body) {
+                tape.extend(stream_block(&tape_id, 0, BLOB_STREAM, blob_seq, &payload));
+                blob_seq += 1;
+            }
+        }
+        tape.extend(helper_entry_block(tape_id, 1, 0, 0));
+        tape.extend(stream_block(
+            &tape_id,
+            END,
+            1,
+            1,
+            &encode_frames(&receiver_frames),
+        ));
+        // The sender's stream stops after its entry: the recording lost the rest.
+        tape.extend(helper_entry_block(tape_id, 2, 0, 1));
+        tape.extend(block(&tape_id, END, 1, &encode_frames(root_frames)));
+        tape
+    };
+
+    let gap_only = build(&[spawn(1), spawn(2), root_end.clone()]);
+    let rep = verify(read_slice(&gap_only)).unwrap();
+    assert_eq!(rep.verdict(), Verdict::Incomplete, "{rep:?}");
+    assert!(rep.violations.is_empty(), "{rep:?}");
+    assert_eq!(
+        rep.gaps
+            .iter()
+            .map(|g| (g.kind, g.stream))
+            .collect::<Vec<_>>(),
+        [(GapKind::Truncated, 2)]
+    );
+    assert!(
+        rep.unproven
+            .iter()
+            .any(|v| matches!(v, Violation::UnmatchedTake { send_seq: 0, .. })),
+        "{rep:?}"
+    );
+    assert!(
+        rep.unproven.iter().any(|v| matches!(
+            v,
+            Violation::RegisterViolation(RegisterWitness::UnmatchedRead { version: 3, .. })
+        )),
+        "{rep:?}"
+    );
+
+    let with_duplicate = build(&[
+        spawn(1),
+        spawn(2),
+        post_publish_frame(2, 0, 1, 2, d2),
+        post_publish_frame(2, 0, 1, 2, d2),
+        root_end,
+    ]);
+    let rep = verify(read_slice(&with_duplicate)).unwrap();
+    assert_eq!(rep.verdict(), Verdict::Violated, "{rep:?}");
+    assert!(
+        matches!(
+            rep.violations.as_slice(),
+            [Violation::RegisterViolation(
+                RegisterWitness::DuplicatePublishVersion { version: 2, .. }
+            )]
+        ),
+        "{rep:?}"
+    );
+    assert!(
+        rep.unproven
+            .iter()
+            .any(|v| matches!(v, Violation::UnmatchedTake { send_seq: 0, .. })),
+        "{rep:?}"
+    );
+    assert_eq!(rep.gaps.len(), 1, "{rep:?}");
 }

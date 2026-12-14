@@ -1,22 +1,31 @@
 use std::collections::BTreeMap;
 
 use super::{CausalEdge, FramePos, RegisterWitness};
-use crate::{Arrival, Frame, PostedRead, StreamState, op};
+use crate::{Arrival, Frame, PostedRead, op};
 
 pub trait RegisterVerifier {
     fn observe_frame(&mut self, stream: u32, frame_pos: u64, frame: &Frame);
 
+    /// Returns causal edges, witnesses proven by intact evidence, and witnesses that
+    /// `history_gap` (some unit's history is missing) could explain.
     fn collect_edges(
         &mut self,
         stream_names: &BTreeMap<u32, String>,
-        stream_states: &BTreeMap<u32, StreamState>,
-    ) -> (Vec<CausalEdge>, Vec<RegisterWitness>);
+        history_gap: bool,
+    ) -> RegisterFindings;
 
     fn check_linearizability(
         &self,
         stream_names: &BTreeMap<u32, String>,
         happens_before: &dyn Fn(FramePos, FramePos) -> bool,
     ) -> Vec<RegisterWitness>;
+}
+
+#[derive(Default)]
+pub struct RegisterFindings {
+    pub edges: Vec<CausalEdge>,
+    pub violations: Vec<RegisterWitness>,
+    pub unproven: Vec<RegisterWitness>,
 }
 
 #[derive(Default)]
@@ -69,19 +78,17 @@ impl RegisterVerifier for PostedRegisterVerifier {
     fn collect_edges(
         &mut self,
         stream_names: &BTreeMap<u32, String>,
-        stream_states: &BTreeMap<u32, StreamState>,
-    ) -> (Vec<CausalEdge>, Vec<RegisterWitness>) {
+        history_gap: bool,
+    ) -> RegisterFindings {
         let name_of = |s: u32| {
             stream_names
                 .get(&s)
                 .cloned()
                 .unwrap_or_else(|| format!("stream.{s}"))
         };
-        let has_external_peer = stream_states
-            .values()
-            .any(|st| matches!(st, StreamState::Opaque { .. } | StreamState::Pruned { .. }));
         let mut edges = Vec::new();
         let mut witnesses = Vec::new();
+        let mut unproven = Vec::new();
 
         for &(hs, hr, ver, s1, f1, s2, f2) in &self.early_duplicates {
             witnesses.push(RegisterWitness::DuplicatePublishVersion {
@@ -176,8 +183,9 @@ impl RegisterVerifier for PostedRegisterVerifier {
                         kind: "posted_read",
                     });
                 }
-            } else if !has_external_peer {
-                witnesses.push(RegisterWitness::UnmatchedRead {
+            } else {
+                // The publication may sit in a unit whose history is missing.
+                let witness = RegisterWitness::UnmatchedRead {
                     reader_unit,
                     reader_stream: *reader_stream,
                     frame: *frame_pos,
@@ -185,11 +193,20 @@ impl RegisterVerifier for PostedRegisterVerifier {
                     home_reg_ord: pr.home_reg_ord,
                     version: pr.version,
                     digest: pr.blob_digest,
-                });
+                };
+                if history_gap {
+                    unproven.push(witness);
+                } else {
+                    witnesses.push(witness);
+                }
             }
         }
 
-        (edges, witnesses)
+        RegisterFindings {
+            edges,
+            violations: witnesses,
+            unproven,
+        }
     }
 
     fn check_linearizability(

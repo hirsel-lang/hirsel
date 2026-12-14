@@ -482,7 +482,8 @@ mod tests {
     use crate::tape::format::{
         Args, BlobKind, CanonicalValue, Chooser, END, Encoder, Ending, Entry, Frame, Grants,
         Header, HelperEnding, HelperOutcome, Index, Out, Status, TapeKind, Value, blob_digest,
-        block, encode_shared_payload, op, put_varint, stream_block, verify::verify,
+        block, encode_shared_payload, op, put_varint, stream_block,
+        verify::{Verdict, verify},
     };
 
     fn make_blob(raw: &[u8]) -> ([u8; 32], Vec<u8>) {
@@ -658,7 +659,11 @@ mod tests {
         assert!(idx.blobs().contains_key(&live_d));
 
         let rep = verify(|off, buf| read_at_retry(&f, off, buf)).unwrap();
-        assert!(rep.is_consistent(), "{:?}", rep.violations);
+        assert_eq!(rep.verdict(), Verdict::Incomplete, "{rep:?}");
+        assert!(
+            rep.violations.is_empty() && rep.unproven.is_empty(),
+            "{rep:?}"
+        );
         assert_eq!(rep.sealed, 3); // root, root.3, root.4
         assert_eq!(rep.pruned, 3); // root.0, root.1, root.2
         assert_eq!(rep.blobs, 1); // only live_d

@@ -1,6 +1,6 @@
 use super::*;
 use crate::blobs::{blob_digest, encode_shared_payload};
-use crate::verify::verify;
+use crate::verify::{Verdict, verify};
 use crate::{
     Args, CanonicalValue, Chooser, Encoder, Ending, Entry, Grants, Header, HelperEnding, OPAQUE,
     Out, PostPublishMeta, PostedRead, PostedReadKind, Status, TakeBody, TakePoint, TapeKind, Value,
@@ -411,7 +411,7 @@ fn prune_transitive_blob_gc_posted_and_grandchild_preservation() {
     tape.extend(block(&tape_id, END, 1, &r_payload));
 
     let before = verify(reader(&tape)).unwrap();
-    assert!(before.is_consistent(), "{:?}", before.violations);
+    assert_eq!(before.verdict(), Verdict::Consistent, "{before:?}");
     assert_eq!(before.sealed, 5);
     assert_eq!(before.blobs, 4);
 
@@ -455,7 +455,13 @@ fn prune_transitive_blob_gc_posted_and_grandchild_preservation() {
     assert!(idx.blobs().contains_key(&posted_d));
 
     let after = verify(reader(&pruned)).unwrap();
-    assert!(after.is_consistent(), "{:?}", after.violations);
+    // The dropped epochs' histories are gone, so the pruned tape is incomplete with no
+    // violation in what remains.
+    assert_eq!(after.verdict(), Verdict::Incomplete, "{after:?}");
+    assert!(
+        after.violations.is_empty() && after.unproven.is_empty(),
+        "{after:?}"
+    );
     assert_eq!(after.sealed, 3);
     assert_eq!(after.opaque, 0);
     assert_eq!(after.pruned, 2);

@@ -203,6 +203,9 @@ fn tape_verify_cli_emits_human_and_validated_json_envelopes() {
     *damaged_bytes.last_mut().unwrap() ^= 0xff;
     let bad_path = dir.path().join("bad.tape");
     std::fs::write(&bad_path, &damaged_bytes).unwrap();
+    let cut_bytes = &crate::tape_cli::minimal_valid_tape_for_test()[..damaged_bytes.len() - 1];
+    let cut_path = dir.path().join("cut.tape");
+    std::fs::write(&cut_path, cut_bytes).unwrap();
     let missing_path = dir.path().join("missing.tape");
 
     let run = |args: &[&str]| -> (i32, String, String) {
@@ -233,23 +236,39 @@ fn tape_verify_cli_emits_human_and_validated_json_envelopes() {
     hirsel_envelope::schema::validate_envelope(&env).unwrap();
     assert_eq!(env["command"], "tape verify");
     assert_eq!(env["outcome"]["kind"], "Consistent");
-    assert_eq!(env["result"]["consistent"], true);
+    assert_eq!(env["result"]["verdict"], "Consistent");
     assert_eq!(env["result"]["sealed"], 1);
     assert_eq!(env["result"]["violations"], json!([]));
 
     let (code, out, err) = run(&["tape", "verify", bad_path.to_str().unwrap()]);
     assert_eq!(code, 1, "{out}\n{err}");
     assert!(out.is_empty(), "{out}");
-    assert_eq!(err.trim(), "verify: DamagedBlock at block 1");
+    assert!(err.starts_with("verify: violated ("), "{err}");
+    assert!(
+        err.lines().any(|l| l == "verify: DamagedBlock at block 1"),
+        "{err}"
+    );
 
     let (code, out, err) = run(&["tape", "verify", bad_path.to_str().unwrap(), "--json"]);
     assert_eq!(code, 1, "{out}\n{err}");
     let env: serde_json::Value = serde_json::from_str(&out).unwrap();
     hirsel_envelope::schema::validate_envelope(&env).unwrap();
     assert_eq!(env["exit"], 1);
-    assert_eq!(env["result"]["consistent"], false);
+    assert_eq!(env["result"]["verdict"], "Violated");
     assert_eq!(env["result"]["violations"][0]["kind"], "DamagedBlock");
     assert_eq!(env["result"]["violations"][0]["block"], 1);
+
+    // A recording cut short proves nothing either way and must not pass.
+    let (code, out, err) = run(&["tape", "verify", cut_path.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.starts_with("verify: incomplete ("), "{err}");
+    let (code, out, err) = run(&["tape", "verify", cut_path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let env: serde_json::Value = serde_json::from_str(&out).unwrap();
+    hirsel_envelope::schema::validate_envelope(&env).unwrap();
+    assert_eq!(env["result"]["verdict"], "Incomplete");
+    assert_eq!(env["result"]["violations"], json!([]));
+    assert_eq!(env["result"]["gaps"][0]["kind"], "Truncated");
 
     let (code, out, err) = run(&["tape", "verify", missing_path.to_str().unwrap()]);
     assert_eq!(code, 2, "{out}\n{err}");

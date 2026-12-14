@@ -1484,12 +1484,27 @@ requiring a compiler or binary, or printing payload bytes. It accepts both raw `
 and sealed `.htseal` recordings (using `HIRSEL_TAPE_KEY_FILE` when sealed) and requires no
 `--include-credentials` flag because every violation witness is redacted.
 
-Checks performed in one linear index/stream pass plus graph verification (`C1`â€“`C7`):
+Checks performed in one linear index/stream pass plus graph verification (`C1`â€“`C7`).
+The scope is the whole tape. The report has one verdict, taking the first that applies:
+
+1. **Violated:** intact evidence proves a contradiction, even when other parts are missing.
+   Two publications of one register version stay a violation beside a missing stream.
+2. **Incomplete:** at least one **gap** exists, so missing evidence could hide a violation.
+   A gap is a recorded stream that stops early (`Truncated`: a `TRUNCATED` block, no end, or
+   a truncated index or `BLOB_STREAM`; `Unreadable`: reading stops at a damaged or corrupt
+   block), or a stream whose history is absent (`Opaque`, `Pruned`).
+3. **Consistent:** no gap, and every check passes.
+
+A failed check that a gap could explain is reported as **unproven**, not as a violation:
+a take whose sender stream was cut, a child whose cut parent lost its spawn, a helper end
+missing from a cut child, a read whose publication could sit in any gap, and a blob missing
+from a cut `BLOB_STREAM`. Checks over intact evidence still report their violations
+whatever else is missing.
 
 - **C1 (Block & index integrity):** Every block header, sequence number, and `xxh3` check
-  passes; stream `0` is present; no parent cycles or orphan streams with missing parents; no
-  `TRUNCATED` or unended recorded streams or truncated `BLOB_STREAM`. `OPAQUE` and `PRUNED`
-  blocks are valid single-block stream tombstones.
+  passes; stream `0` is present; no parent cycles or orphan streams with missing parents.
+  Truncated or unended recorded streams and a truncated `BLOB_STREAM` are gaps. `OPAQUE` and
+  `PRUNED` blocks are valid single-block stream tombstones and gaps.
 - **C2 (`BLOB_STREAM` integrity & acyclicity):** Every blob hashes to its 32-byte `SHA-256`
   digest, every `BlobKind::SharedPayload` decodes cleanly, every digest referenced by an
   `Entry`, `Arrival::Item`, `Settlement::Closed`, `Arrival::HelperEnd`, `Frame::HelperEnd`,
@@ -1509,8 +1524,9 @@ Checks performed in one linear index/stream pass plus graph verification (`C1`â€
   `0, 1, 2, ...` per `(sender_stream, receiver, conn_ordinal)`, matches an accepted
   `CONN_SEND` / `CONN_TRY_SEND` (`OP` with outcome `0` or `ISSUE` settled with
   `Settlement::Accepted`), and matches the canonical payload digest (`Args::of`). Items from
-  `Opaque` or `Pruned` senders are unconstrained external peers (blob digests still verified by
-  C2); items naming an absent stream ID fail with `UnmatchedTake`.
+  `Opaque` or `Pruned` senders are unconstrained (blob digests still verified by C2), and the
+  sender's gap makes the tape incomplete. An item with no matching send from a cut sender is
+  unproven. Items naming an absent stream ID fail with `UnmatchedTake`.
 - **C5 (Release uniqueness & survivor adoption):** Across `LastRelease`, `SharedRelease`, and
   `PostedRelease` (`SurvivorKind::Posted` = tag 8), each `(kind, home_stream, home_ordinal)`
   releases at most once across the entire tape, and any release by a unit other than
@@ -1521,18 +1537,22 @@ Checks performed in one linear index/stream pass plus graph verification (`C1`â€
   `Opaque` or `Pruned` streams are omitted.
 - **C7 (`RegisterVerifier` / `PostedRegisterVerifier`):** Every `Arrival::PostedRead` has
   `repeat_count >= 1`, is monotonic per `(reader_stream, reader_ordinal, home_stream,
-  home_reg_ord)`, matches a recorded `POST_PUBLISH` (or initial version 1, or an
-  `Opaque`/`Pruned` publisher), has no duplicate publish versions, and satisfies
-  happens-before linearizability (`publish(v1)` happens-before `read(v2)` implies `v2 >= v1`).
+  home_reg_ord)`, matches a recorded `POST_PUBLISH` (or initial version 1), has no duplicate
+  publish versions, and satisfies happens-before linearizability (`publish(v1)`
+  happens-before `read(v2)` implies `v2 >= v1`). When any stream has a gap, a read with no
+  matching publication is unproven, since the publication may sit in the gap.
 
 **Exit codes and output:**
 
-- Exit `0` (consistent): prints `verify: consistent (sealed: n, opaque: k, pruned: p, blobs: b)`
-  on stdout (or JSON envelope with `outcome.kind = "Consistent"`, `result.consistent = true`,
-  counts, and empty `violations`).
-- Exit `1` (inconsistent or damaged/truncated): prints one `verify: <witness>` line per
-  violation on stderr (or JSON envelope with `result.consistent = false` and structured
-  redacted `result.violations` entries carrying `kind`, `message`, and structural fields).
+- Exit `0` (Consistent): prints `verify: consistent (sealed: n, opaque: k, pruned: p, blobs: b)`
+  on stdout (or JSON envelope with `outcome.kind = "Consistent"`, `result.verdict =
+  "Consistent"`, counts, and empty `violations`, `unproven` and `gaps`).
+- Exit `1` (Violated or Incomplete): prints `verify: violated (counts)` or
+  `verify: incomplete (counts)` on stderr, then one `verify: <witness>` line per violation,
+  one `verify: unproven: <witness>` line per unproven check and one `verify: gap: <gap>` line
+  per gap. The JSON envelope carries `result.verdict`, refusal code `failed` (Violated) or
+  `data_incomplete` (Incomplete), and redacted `result.violations`, `result.unproven` and
+  `result.gaps` entries carrying `kind`, `message`, and structural fields.
 - Exit `2` (refused): missing/unreadable file, missing tape key for `.htseal`, or
   `UnsupportedFormat`, printing `verify: refused: <reason>` on stderr (or invalid-input JSON
   envelope).
@@ -1572,7 +1592,8 @@ recording size both offline and live without breaking replay or offline consiste
 - **Law P6-EPOCH:** For 16 sequential epoch units `root.0` .. `root.15` where `root.0` allocates
   a 256 KiB `Shared[Bytes]` passed to `root.15` and another returned to `root`, both
   `hirsel tape prune --keep-last-epochs 2` and live `HIRSEL_RECORD_KEEP_EPOCHS=2` produce tapes
-  that pass `hirsel tape verify` (`Consistent`, `sealed: 3`, `pruned: 14`), drop dead blobs from
+  that `hirsel tape verify` reports `Incomplete` with no violation and no unproven check
+  (`sealed: 3`, `pruned: 14`, one `Pruned` gap per dropped epoch), drop dead blobs from
   `root.0` .. `root.13` while retaining live blobs referenced by `root` and `root.15`, seal full
   replay with `replay: sealed: 3 of 17 units; opaque: 0; pruned: 14` (exit `0`), and seal
   standalone `--unit root.15` (exit `0`).

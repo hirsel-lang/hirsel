@@ -225,7 +225,15 @@ mod tests {
         assert_eq!(rep.blobs_dropped, 1);
 
         let verified = super::super::verify_file(&dest).unwrap();
-        assert!(verified.is_consistent(), "{:?}", verified.violations);
+        assert_eq!(
+            verified.verdict(),
+            format::verify::Verdict::Incomplete,
+            "{verified:?}"
+        );
+        assert!(
+            verified.violations.is_empty() && verified.unproven.is_empty(),
+            "{verified:?}"
+        );
         assert_eq!(verified.sealed, 2);
         assert_eq!(verified.pruned, 1);
         assert_eq!(verified.blobs, 1);

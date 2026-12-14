@@ -124,10 +124,11 @@ mod prune_cli;
 #[path = "tape_verify.rs"]
 mod verify_cli;
 
+pub use format::verify::{Verdict, Violation};
 pub use prune_cli::{PruneCliError, PruneOptions, prune_file};
 #[cfg(feature = "host-test-fixtures")]
 pub use verify_cli::minimal_valid_tape_for_test;
-pub use verify_cli::{VerifyCliError, verify_file, violation_json};
+pub use verify_cli::{VerifyCliError, gap_json, verify_file, violation_json};
 
 pub(super) fn write_staged_noclobber(
     destination: &Path,
@@ -670,7 +671,11 @@ mod tests {
         let valid_bytes = minimal_tape_bytes();
         std::fs::write(&tape, &valid_bytes).unwrap();
         let report = verify_file(&tape).unwrap();
-        assert!(report.is_consistent(), "{:?}", report.violations);
+        assert_eq!(
+            report.verdict(),
+            format::verify::Verdict::Consistent,
+            "{report:?}"
+        );
         assert_eq!(report.sealed, 1);
         assert_eq!(report.blobs, 0);
 
@@ -679,7 +684,7 @@ mod tests {
         let corrupt = root.path().join("corrupt.tape");
         std::fs::write(&corrupt, &bad_bytes).unwrap();
         let bad_report = verify_file(&corrupt).unwrap();
-        assert!(!bad_report.is_consistent());
+        assert_eq!(bad_report.verdict(), format::verify::Verdict::Violated);
         assert!(matches!(
             bad_report.violations.as_slice(),
             [format::verify::Violation::DamagedBlock { block: 1 }]
@@ -693,10 +698,10 @@ mod tests {
         let sealed_ok = root.path().join("valid.htseal");
         portable::seal(minimal_tape_bytes().as_slice(), &sealed_ok, None).unwrap();
         let sealed_report = verify_file(&sealed_ok).unwrap();
-        assert!(
-            sealed_report.is_consistent(),
-            "{:?}",
-            sealed_report.violations
+        assert_eq!(
+            sealed_report.verdict(),
+            format::verify::Verdict::Consistent,
+            "{sealed_report:?}"
         );
         assert_eq!(sealed_report.sealed, 1);
 

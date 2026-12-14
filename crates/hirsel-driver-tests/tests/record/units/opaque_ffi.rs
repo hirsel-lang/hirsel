@@ -330,16 +330,13 @@ pub fn main(tasks: Tasks, f: Foreign[NativeI], out: Stdout) -> Result[(), Exit] 
         &["tape".into(), "verify".into(), tape.display().to_string()],
         &pkg,
     );
+    // The opaque helper's history is not recorded, so the whole tape is incomplete.
+    assert_eq!(v_code, Some(1), "tape verify human:\n{v_out}\n{v_err}");
+    assert!(v_out.is_empty(), "{v_out}");
     assert_eq!(
-        v_code,
-        Some(0),
-        "tape verify human failed:\n{v_out}\n{v_err}"
+        v_err.trim(),
+        "verify: incomplete (sealed: 2, opaque: 1, pruned: 0, blobs: 1)\nverify: gap: Opaque root.1"
     );
-    assert_eq!(
-        v_out.trim(),
-        "verify: consistent (sealed: 2, opaque: 1, pruned: 0, blobs: 1)"
-    );
-    assert!(v_err.is_empty(), "{v_err}");
 
     let (vj_code, vj_out, vj_err) = request(
         &[
@@ -350,14 +347,19 @@ pub fn main(tasks: Tasks, f: Foreign[NativeI], out: Stdout) -> Result[(), Exit] 
         ],
         &pkg,
     );
-    assert_eq!(
-        vj_code,
-        Some(0),
-        "tape verify json failed:\n{vj_out}\n{vj_err}"
-    );
+    assert_eq!(vj_code, Some(1), "tape verify json:\n{vj_out}\n{vj_err}");
     let vj_env: serde_json::Value = serde_json::from_str(&vj_out).unwrap();
-    assert_eq!(vj_env["outcome"]["kind"], "Consistent", "{vj_env}");
-    assert_eq!(vj_env["result"]["consistent"], true, "{vj_env}");
+    assert_eq!(vj_env["result"]["verdict"], "Incomplete", "{vj_env}");
+    assert_eq!(
+        vj_env["result"]["violations"],
+        serde_json::json!([]),
+        "{vj_env}"
+    );
+    assert_eq!(
+        vj_env["result"]["unproven"],
+        serde_json::json!([]),
+        "{vj_env}"
+    );
     assert_eq!(vj_env["result"]["sealed"], 2, "{vj_env}");
     assert_eq!(vj_env["result"]["opaque"], 1, "{vj_env}");
     assert_eq!(vj_env["result"]["pruned"], 0, "{vj_env}");
@@ -416,7 +418,7 @@ pub fn main(tasks: Tasks, f: Foreign[NativeI], out: Stdout) -> Result[(), Exit] 
         "tampered verify json:\n{tvj_out}\n{tvj_err}"
     );
     let tvj_env: serde_json::Value = serde_json::from_str(&tvj_out).unwrap();
-    assert_eq!(tvj_env["result"]["consistent"], false, "{tvj_env}");
+    assert_eq!(tvj_env["result"]["verdict"], "Violated", "{tvj_env}");
     assert_eq!(
         tvj_env["result"]["violations"][0]["kind"], "BlobDigestMismatch",
         "{tvj_env}"

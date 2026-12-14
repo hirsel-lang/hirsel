@@ -125,11 +125,6 @@ pub enum Violation {
         stream: u32,
         frame: u64,
     },
-    TruncatedStream {
-        unit: String,
-        stream: u32,
-        frame: u64,
-    },
     MissingBlob {
         unit: String,
         stream: u32,
@@ -214,9 +209,6 @@ impl fmt::Display for Violation {
             Self::DamagedBlock { block } => write!(f, "DamagedBlock at block {block}"),
             Self::CorruptStream { unit, frame, .. } => {
                 write!(f, "CorruptStream in {unit} at frame {frame}")
-            }
-            Self::TruncatedStream { unit, frame, .. } => {
-                write!(f, "TruncatedStream in {unit} at frame {frame}")
             }
             Self::MissingBlob {
                 unit,
@@ -341,6 +333,100 @@ impl fmt::Display for Violation {
                 Ok(())
             }
             Self::RegisterViolation(w) => write!(f, "RegisterViolation: {w}"),
+        }
+    }
+}
+
+/// Missing evidence: a part of the recording whose history the verifier cannot read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GapKind {
+    /// The recording stops before the stream's end.
+    Truncated,
+    /// A damaged or corrupt block stops reading; the rest of the stream is unknown.
+    Unreadable,
+    /// The unit ran live and wrote no frames.
+    Opaque,
+    /// The stream was removed and only its tombstone remains.
+    Pruned,
+}
+
+impl GapKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Truncated => "Truncated",
+            Self::Unreadable => "Unreadable",
+            Self::Opaque => "Opaque",
+            Self::Pruned => "Pruned",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Gap {
+    pub kind: GapKind,
+    pub unit: String,
+    pub stream: u32,
+    /// Frames read before the gap starts; 0 for opaque and pruned streams.
+    pub frame: u64,
+}
+
+impl fmt::Display for Gap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            GapKind::Truncated | GapKind::Unreadable => write!(
+                f,
+                "{} {} after frame {}",
+                self.kind.name(),
+                self.unit,
+                self.frame
+            ),
+            GapKind::Opaque | GapKind::Pruned => write!(f, "{} {}", self.kind.name(), self.unit),
+        }
+    }
+}
+
+/// Whole-tape verdict, strongest first: intact evidence of a contradiction outranks missing
+/// evidence, and only a tape with no gap and every check passing is consistent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    Violated,
+    Incomplete,
+    Consistent,
+}
+
+impl Verdict {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Violated => "Violated",
+            Self::Incomplete => "Incomplete",
+            Self::Consistent => "Consistent",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VerifyReport {
+    pub sealed: usize,
+    pub opaque: usize,
+    pub pruned: usize,
+    pub blobs: usize,
+    /// Contradictions proven by intact evidence.
+    pub violations: Vec<Violation>,
+    /// Failed checks that a gap could explain, such as a take whose truncated sender lost
+    /// the send.
+    pub unproven: Vec<Violation>,
+    /// Missing evidence; any gap leaves the whole tape unproven.
+    pub gaps: Vec<Gap>,
+}
+
+impl VerifyReport {
+    pub fn verdict(&self) -> Verdict {
+        if !self.violations.is_empty() {
+            Verdict::Violated
+        } else if !self.gaps.is_empty() || !self.unproven.is_empty() {
+            Verdict::Incomplete
+        } else {
+            Verdict::Consistent
         }
     }
 }

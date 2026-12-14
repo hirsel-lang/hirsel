@@ -143,10 +143,10 @@ fn posted_records_coalesces_replays_and_verifies_format_36() {
     let recorded = store.file().to_vec();
 
     let report = format::verify::verify(read_slice(&recorded)).unwrap();
-    assert!(
-        report.is_consistent(),
-        "expected consistent Format 36 tape, got {:?}",
-        report.violations
+    assert_eq!(
+        report.verdict(),
+        format::verify::Verdict::Consistent,
+        "{report:?}"
     );
     assert_eq!(report.sealed, 1);
     assert_eq!(report.blobs, 2);

@@ -236,10 +236,10 @@ fn p2_s4_posted_law5_fanout_workers_single_unit_coalesce_verify_and_tamper() {
         let file = std::fs::File::open(&tape_path).unwrap();
         let read_at = |at: u64, buf: &mut [u8]| file.read_at(buf, at);
         let report = verify::verify(read_at).unwrap();
-        assert!(
-            report.is_consistent(),
-            "{backend:?} verify violations: {:?}",
-            report.violations
+        assert_eq!(
+            report.verdict(),
+            verify::Verdict::Consistent,
+            "{backend:?} verify: {report:?}"
         );
         assert_eq!(report.sealed, 5, "{backend:?}: 1 writer + 4 readers");
         assert_eq!(report.opaque, 0);
@@ -272,7 +272,7 @@ fn p2_s4_posted_law5_fanout_workers_single_unit_coalesce_verify_and_tamper() {
         );
         assert_eq!(vjc, Some(0), "{backend:?} cli verify json:\n{vjo}\n{vje}");
         let vj: serde_json::Value = serde_json::from_str(&vjo).unwrap();
-        assert_eq!(vj["result"]["consistent"], true, "{vj}");
+        assert_eq!(vj["result"]["verdict"], "Consistent", "{vj}");
         assert_eq!(vj["result"]["sealed"], 5, "{vj}");
         assert_eq!(vj["result"]["blobs"], 100, "{vj}");
 
@@ -389,7 +389,7 @@ fn p2_s4_posted_law5_fanout_workers_single_unit_coalesce_verify_and_tamper() {
             "{backend:?} tampered cli verify json:\n{tvjo}\n{tvje}"
         );
         let tvj: serde_json::Value = serde_json::from_str(&tvjo).unwrap();
-        assert_eq!(tvj["result"]["consistent"], false, "{tvj}");
+        assert_eq!(tvj["result"]["verdict"], "Violated", "{tvj}");
         assert_eq!(
             tvj["result"]["violations"][0]["kind"], "BlobDigestMismatch",
             "{tvj}"
@@ -436,10 +436,10 @@ fn p2_s4_posted_crossing_publisher_and_survivor_handover() {
 
         let file = std::fs::File::open(&tape_path).unwrap();
         let report = verify::verify(|at, buf| file.read_at(buf, at)).unwrap();
-        assert!(
-            report.is_consistent(),
-            "{backend:?} survivor verify violations: {:?}",
-            report.violations
+        assert_eq!(
+            report.verdict(),
+            verify::Verdict::Consistent,
+            "{backend:?} survivor verify: {report:?}"
         );
         assert_eq!(report.sealed, 2);
 
