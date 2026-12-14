@@ -1496,8 +1496,11 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     await reset.send(reset.piece(7n,held,0,100));
     await reset.send({tag:'Reset',values:[50n,{tag:'Holder'},0n,[],[],[]]});
     assert.equal(reset.incompatible(),false);
-    await reset.send(reset.piece(7n,held,100));
-    assert.equal(reset.incompatible(),true,'a Reset discards the open transfer');
+    const again=reset.h.server.sent.filter(f=>f.tag==='Subscribe'&&f.values[2][0]===1).at(-1).values[0];
+    const fresh=reset.h.server.codec.encode(batch(51n,[complete(again,[],new Uint8Array(4000).fill(0x5a))]));
+    for(let at=0;at<fresh.length;at+=1000)await reset.send(reset.piece(8n,fresh,at,at+1000));
+    assert.equal(reset.incompatible(),false,'a Reset discards the open transfer');
+    assert.deepEqual(reset.seen,[reset.subs[0].id],'the transfer after a Reset completes');
 
     const lost=await session(), cut=lost.h.server.codec.encode(lost.image(lost.wires[0],4096));
     await lost.send(lost.piece(7n,cut,0,100));

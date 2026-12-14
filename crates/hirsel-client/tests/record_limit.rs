@@ -420,13 +420,13 @@ fn malformed_transfers_end_the_session() {
 
 #[test]
 fn a_reset_or_a_loss_discards_the_open_transfer() {
-    // Bug: a half-assembled record survives a Reset or a reconnect and its tail completes it.
+    // Bug: a half-assembled record survives a Reset or a reconnect, so its tail completes it or
+    // the next transfer is refused as out of order.
     // Oracle: CLIENT-SPEC Pieces: Reset or loss discards an incomplete transfer.
     let mut session = Session::open();
     let wire = session.subscribe(1);
     let bytes = encode(&session.complete(wire, 4096)).unwrap();
     let total = bytes.len() as u32;
-    let tail = Frame::Piece(7, total, 100, bytes[100..].to_vec());
     session.send(&Frame::Piece(7, total, 0, bytes[..100].to_vec()));
     session.version += 1;
     let reset = Frame::Reset(
@@ -439,7 +439,12 @@ fn a_reset_or_a_loss_discards_the_open_transfer() {
     );
     session.send(&reset);
     assert!(!session.ended());
-    assert!(malformed(&session.send(&tail)));
+    let again = *session.peer.lock().unwrap().subscribed.last().unwrap();
+    let fresh = session.complete(again, 4096);
+    let units = session.pieces(8, &fresh, 1000);
+    assert_eq!(completes(&units), [1], "{units:?}");
+    assert!(!malformed(&units));
+    assert!(!session.ended());
 
     let mut session = Session::open();
     let wire = session.subscribe(1);
