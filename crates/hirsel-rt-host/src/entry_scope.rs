@@ -20,7 +20,7 @@ pub(crate) struct Scope<'a> {
     pub(crate) skip: usize,
     /// Main receives inert designations and no authority.
     pub(crate) describe: bool,
-    /// An install with no predecessor. It resolves no names.
+    /// An install, fresh or over a predecessor. It resolves no names.
     pub(crate) install: bool,
     /// A prepare or Store operation's directory, given in place of every Dir.
     pub(crate) isolated_store: Option<PathBuf>,
@@ -430,7 +430,7 @@ impl OsProcess {
                     args,
                     skip: if dry_run { 2 } else { 0 },
                     describe: describe_mode,
-                    install: installing && install_predecessor.is_none(),
+                    install: installing,
                     isolated_store,
                     inherited_store,
                     entries: None,

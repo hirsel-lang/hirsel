@@ -47,7 +47,7 @@ fn head(state: &std::path::Path, prior: Option<&std::path::Path>) -> super::Stor
     let assignment = node
         .assignments
         .iter()
-        .find(|row| row.group == "dev")
+        .find(|row| row.group == "runner")
         .unwrap();
     let bucket = node.seed.unwrap().bucket;
     let key = format!("{}place/{}/head", bucket.prefix, assignment.place);

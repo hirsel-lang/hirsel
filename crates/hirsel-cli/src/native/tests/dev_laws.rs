@@ -1,5 +1,6 @@
 use super::PackageLaw;
 use crate::launcher::store_open::StoreId;
+use epochs::{activate_release_two, logged_version, restore_predecessor, seed_old};
 #[cfg(hirsel_fault_laws)]
 use hirsel_test_platform::fault::{Action, CONTROLLER_FLAG, Controller, InstallScope, Plan, Point};
 use serde_json::Value;
@@ -24,6 +25,8 @@ mod checkpoint_law;
 mod commit_law;
 #[path = "dev_diff_law.rs"]
 mod diff_law;
+#[path = "dev_epochs.rs"]
+mod epochs;
 #[path = "dev_eval_law.rs"]
 mod eval_law;
 #[path = "dev_loopback_law.rs"]
@@ -50,7 +53,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A loopback UDP bind grant selects the dedicated executor for install laws.
+    /// A loopback UDP bind grant selects the dedicated executor for install laws. Its
+    /// `Resolve` rule is the serving one: an install, fresh or over a predecessor, must
+    /// start without the resolver that the rule obliges a serving launch to receive.
     fn dedicated() -> Self {
         Self::new().with_dedicated_grant()
     }
@@ -59,7 +64,7 @@ impl Fixture {
         Self {
             dev_args: &[
                 "--grant",
-                "Net=Listen 127.0.0.1/32 0-65535;UdpBind 127.0.0.1/32 32000-32000",
+                "Net=Listen 127.0.0.1/32 0-65535;UdpBind 127.0.0.1/32 32000-32000;Resolve localhost",
             ],
             ..self
         }
@@ -412,75 +417,6 @@ impl Drop for Dev {
     }
 }
 
-fn logged_version(log: &str) -> u64 {
-    log.lines()
-        .find(|line| line.starts_with("hirsel dev: serving generation"))
-        .unwrap()
-        .split_once(", activation ")
-        .unwrap()
-        .1
-        .split_once(',')
-        .unwrap()
-        .0
-        .parse()
-        .unwrap()
-}
-
-fn seed_old(fixture: &Fixture) -> (Value, StoreId) {
-    let mut old = fixture.dev("old", &[]);
-    old.wait_for(PUBLIC);
-    let old_ref = fixture.state()[2]["active"].clone();
-    let address = diff_law::dev_public_address(&old);
-    diff_law::dev_call_entry(fixture, &address, "runner/dev_fixture_seed", &[]);
-    let id = fixture.probe(&old, 1, 271828);
-    old.stop();
-    (old_ref, id)
-}
-
-fn activate_release_two(fixture: &Fixture, old_ref: &Value, id: StoreId) -> (Value, Vec<u8>, u64) {
-    fixture.release(2);
-    let mut changed = fixture.dev("changed", &[]);
-    changed.wait_for(PUBLIC);
-    let new_ref = fixture.state()[2]["active"].clone();
-    let new_image = fs::read(fixture.executable(&new_ref)).unwrap();
-    assert_ne!(old_ref["identity"], new_ref["identity"]);
-    let log = changed.log();
-    let version = logged_version(&log);
-    assert!(version > 1);
-    assert!(log.contains(&format!("installed activation {version}\n")));
-    assert_eq!(fixture.probe(&changed, version, 271830), id);
-    changed.stop();
-    (new_ref, new_image, version)
-}
-
-fn restore_predecessor(
-    fixture: &Fixture,
-    outside: Fixture,
-    old_ref: &Value,
-    id: StoreId,
-    activation: u64,
-) -> u64 {
-    let store = fixture.store();
-    let mut dev = outside.dev("outside-writer", &["--store", store.to_str().unwrap()]);
-    dev.wait_for(PUBLIC);
-    let log = dev.log();
-    let old_version = logged_version(&log);
-    assert!(old_version > activation);
-    assert!(log.contains(&format!("installed activation {old_version}\n")));
-    let active = &outside.state()[2]["active"];
-    assert_eq!(active["identity"], old_ref["identity"]);
-    assert_eq!(loopback_law::store_id(&store), id);
-    let read = diff_law::dev_call_entry(
-        &outside,
-        &diff_law::dev_public_address(&dev),
-        "runner/dev_fixture_read",
-        &[],
-    );
-    assert_eq!(read["value"].as_u64(), Some(271828));
-    dev.stop();
-    old_version
-}
-
 #[test]
 #[cfg(hirsel_fault_laws)]
 fn release_cli_refuses_the_private_controller() {
@@ -599,6 +535,10 @@ fn package_dev_s1_persistence_and_fencing() {
     let mut same = fixture.dev("same", &[]);
     same.wait_for(PUBLIC);
     assert_eq!(fixture.probe(&same, version, 271830), id);
+    assert_eq!(
+        fixture.state()[2]["active"]["identity"],
+        new_ref["identity"]
+    );
     let same = same.stop();
     assert!(same.contains(&format!("activation {version},")));
     assert!(!same.contains("installed activation"));
@@ -621,6 +561,29 @@ fn package_dev_s1_persistence_and_fencing() {
     assert!(new_version > outside);
     assert_eq!(fixture.probe(&recovered, new_version, 271830), id);
     assert!(recovered.stop().contains("installed activation"));
+
+    let mut reopened = fixture.dev("recovered-reopened", &[]);
+    reopened.wait_for(PUBLIC);
+    assert_eq!(
+        fixture.state()[2]["active"]["identity"],
+        new_ref["identity"]
+    );
+    assert_eq!(fixture.probe(&reopened, new_version, 271830), id);
+    let reopened = reopened.stop();
+    assert_eq!(logged_version(&reopened), new_version);
+    assert!(!reopened.contains("installed activation"));
+
+    let unbrokered = Command::new(fixture.executable(&fixture.state()[2]["active"]))
+        .current_dir(fixture.law.path("runner"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let refusal = String::from_utf8_lossy(&unbrokered.stderr);
+    assert_eq!(unbrokered.status.code(), Some(103), "{refusal}");
+    assert!(
+        refusal.contains("needs the launcher's resolver"),
+        "{refusal}"
+    );
 }
 
 #[test]
