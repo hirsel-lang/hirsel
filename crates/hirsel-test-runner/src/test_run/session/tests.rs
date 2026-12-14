@@ -82,7 +82,7 @@ fn sim_unit_in_run_phase(
         sealed_creds: Vec::new(),
         test,
         seed: Some(seed),
-        engine: Engine::Native(hirsel_core_driver::Backend::Cranelift),
+        engine: Engine::Native(hirsel_core_driver::native::Backend::Cranelift),
         sweep_jobs: 1,
         memory_budget: 0,
         phase: Phase::Run(
@@ -115,7 +115,7 @@ fn report_single_outcome(
             hirsel_compiler_id::IDENTITY,
             hirsel_core_driver::host::HOST_TARGET.triple().into(),
             dir.join("rt.a"),
-            hirsel_core_driver::Link::Driver(dir.join("cc")),
+            hirsel_core_driver::native::Link::Driver(dir.join("cc")),
             dir.join("program"),
             dir.join("cas"),
         ),
@@ -137,7 +137,7 @@ fn report_single_outcome(
         instances: vec![(
             test,
             Some(seed),
-            Engine::Native(hirsel_core_driver::Backend::Cranelift),
+            Engine::Native(hirsel_core_driver::native::Backend::Cranelift),
         )],
         engines: false,
         building: BTreeMap::new(),
