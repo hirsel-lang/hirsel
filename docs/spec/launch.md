@@ -4712,8 +4712,8 @@ The public `hirsel` command (the `hirsel-launcher-<host>` release asset) serves 
 It needs no installed toolchain and no manager home, so a host that only runs built programs ships that one file.
 An image that designates a compiler worker is the exception: it runs under the selected toolchain.
 `hirsel run`, `hirsel dev` and `hirsel test` also supply the resolver for programs
-with these grants. A raw `./image` whose grants need it does not start ("Launcher
-services"). See [NET-11](net.md#net-11-name-resolution).
+with these grants. A raw `./image` whose grants need it does not start ([launcher
+services](#launcher-services)). See [NET-11](net.md#net-11-name-resolution).
 
 ### Child environments
 

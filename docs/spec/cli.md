@@ -173,6 +173,11 @@ before contacting a resident. The managed home defaults to `~/.hirsel`.
 Invoking a physical compiler directly runs that compiler. The launcher passes
 compiler and guest arguments to exec with their original boundaries and
 preserves the working directory, standard streams, signals and exit status.
+`hirsel launcher run IMAGE [-- arguments...]` is served by the public launcher
+itself without an installed toolchain or manager home, supplying the resolver
+ceiling declared in `IMAGE` ([launcher services](launch.md#launcher-services),
+[NET-11](net.md#net-11-name-resolution)); only an image that designates a
+compiler worker selects a toolchain.
 
 Selection uses the first available source in this order.
 

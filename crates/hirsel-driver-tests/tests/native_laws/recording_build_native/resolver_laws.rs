@@ -228,3 +228,177 @@ pub fn main(n: Net, key: Secret, out: Stdout) -> Result[(), Exit] waits {
     );
     assert_eq!(hirsel_core_ids::hex::encode(&output.stdout), MAC_OF_X);
 }
+
+#[test]
+fn standalone_net_resolve_refuses_without_launcher_and_malformed_channel() {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+    let resolve_source = r#"
+pub fn main(n: Net, out: Stdout) -> Result[(), Exit] waits {
+    let mut ips: List[Ip] = list.with_capacity(4)
+    match host.resolve(n, "localhost", mut ips, Never) {
+        Ok(count) => if count == 0 { return Error(Exit(status: 41)) },
+        Error(_) => return Error(Exit(status: 43)),
+    }
+    result.unwrap(stdout.write(out, "resolved\n"))
+    Ok(())
+}
+"#;
+    let plain_source = r#"
+pub fn main(out: Stdout) -> Result[(), Exit] waits {
+    result.unwrap(stdout.write(out, "plain\n"))
+    Ok(())
+}
+"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/core");
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+
+    let mut request = source_request(resolve_source, dir.path());
+    request.inputs.packages[1] = PackageManifest::directory(&root, package("core"), true).unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(
+        product.accepted(),
+        "{:?} {:?}",
+        product.diagnostics,
+        product.incomplete
+    );
+    let mut options = native_options(Backend::Cranelift, dir.path());
+    options.standalone = true;
+    options.grant_mask = (1 << grant_kind("Net").unwrap()) | (1 << grant_kind("Stdout").unwrap());
+    options
+        .net_rules
+        .push(hirsel_core_net::GrantRule::parse("Resolve localhost").unwrap());
+    options.output = dir.path().join("standalone-resolve");
+    let build = product.build(&entry, &options).unwrap();
+    crate::test_fixtures::assert_no_place_resolver(&build.executable);
+
+    let env = hirsel_core_net::resolver::INSTANCE_ENV;
+    let slot = hirsel_core_net::resolver::SLOT;
+    let start = "; start it with `hirsel launcher run IMAGE`\n";
+    let valid_instance = "0123456789abcdef0123456789abcdef";
+
+    hirsel_driver_fixtures::assert_not_started(
+        &Command::new(&build.executable)
+            .env_remove(env)
+            .output()
+            .unwrap(),
+        &format!("not started: grant `n` needs the launcher's resolver{start}"),
+    );
+
+    hirsel_driver_fixtures::assert_not_started(
+        &Command::new(&build.executable)
+            .env(env, "x")
+            .output()
+            .unwrap(),
+        &format!(
+            "not started: the launcher's resolver is malformed: {env} is not 32 hexadecimal digits{start}"
+        ),
+    );
+
+    let mut closed_fd = Command::new(&build.executable);
+    closed_fd.env(env, valid_instance);
+    // SAFETY: close is async-signal-safe.
+    unsafe {
+        closed_fd.pre_exec(move || {
+            let _ = libc::close(slot);
+            Ok(())
+        });
+    }
+    hirsel_driver_fixtures::assert_not_started(
+        &closed_fd.output().unwrap(),
+        &format!(
+            "not started: the launcher's resolver is malformed: descriptor 4 is not open{start}"
+        ),
+    );
+
+    let dev_null = std::fs::File::open("/dev/null").unwrap();
+    let mut non_socket = Command::new(&build.executable);
+    non_socket.env(env, valid_instance);
+    // SAFETY: fcntl and dup2 are async-signal-safe; dev_null stays alive until spawn returns.
+    unsafe {
+        non_socket.pre_exec(move || {
+            let fd = dev_null.as_raw_fd();
+            let rc = if fd == slot {
+                libc::fcntl(fd, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, slot)
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    hirsel_driver_fixtures::assert_not_started(
+        &non_socket.output().unwrap(),
+        &format!(
+            "not started: the launcher's resolver is malformed: descriptor 4 is not a Unix stream socket{start}"
+        ),
+    );
+
+    let launcher = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(std::env::var_os("HIRSEL_RUNTIME_LAUNCHER").unwrap())
+        .canonicalize()
+        .unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let launched = Command::new(&launcher)
+        .args(["launcher", "run"])
+        .arg(&build.executable)
+        .env_clear()
+        .env("PATH", &empty)
+        .current_dir(&empty)
+        .output()
+        .unwrap();
+    assert_eq!(
+        launched.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&launched.stderr)
+    );
+    assert_eq!(launched.stdout, b"resolved\n");
+
+    let mut plain_req = source_request(plain_source, dir.path());
+    plain_req.inputs.packages[1] =
+        PackageManifest::directory(&root, package("core"), true).unwrap();
+    let plain_prod = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(plain_req, &mut Meter::new(false))
+        .unwrap();
+    assert!(
+        plain_prod.accepted(),
+        "{:?} {:?}",
+        plain_prod.diagnostics,
+        plain_prod.incomplete
+    );
+    let mut plain_opts = native_options(Backend::Cranelift, dir.path());
+    plain_opts.standalone = true;
+    plain_opts.grant_mask = 1 << grant_kind("Stdout").unwrap();
+    plain_opts.output = dir.path().join("standalone-plain");
+    let plain_build = plain_prod.build(&entry, &plain_opts).unwrap();
+
+    hirsel_driver_fixtures::assert_not_started(
+        &Command::new(&plain_build.executable)
+            .env(env, valid_instance)
+            .output()
+            .unwrap(),
+        &format!(
+            "not started: the launcher's resolver is malformed: {env} is set, but this program has no grant that uses it{start}"
+        ),
+    );
+    let plain_ok = Command::new(&plain_build.executable)
+        .env_remove(env)
+        .output()
+        .unwrap();
+    assert_eq!(
+        plain_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&plain_ok.stderr)
+    );
+    assert_eq!(plain_ok.stdout, b"plain\n");
+}
