@@ -544,6 +544,9 @@ pub(super) fn run(
         }
         Invocation::Lsp(_) => conclude(Outcome::Exit(crate::lsp::run(compiler)?)),
         Invocation::Eval(request) => conclude(Outcome::Exit(crate::eval::run(compiler, request)?)),
+        Invocation::Compiler(request) if remote_build::requested(&request) => {
+            run_compiler(compiler, request, None, sdk_describe)
+        }
         Invocation::Compiler(mut request) if request.options.contains(&Opt::Watch) => {
             request.options.retain(|option| *option != Opt::Watch);
             request.typed.retain(|(option, _)| *option != Opt::Watch);
@@ -572,6 +575,15 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
         && worker == remote_test::WORKER
     {
         let status = match remote_test::worker(compiler, Path::new(spool)) {
+            Ok(()) => 0,
+            Err(error) => report_request_error(error.as_ref()),
+        };
+        std::process::exit(status);
+    }
+    if let [worker, spool] = args.as_slice()
+        && worker == remote_test::BUILD_WORKER
+    {
+        let status = match remote_test::build_worker(compiler, Path::new(spool)) {
             Ok(()) => 0,
             Err(error) => report_request_error(error.as_ref()),
         };
@@ -669,6 +681,7 @@ pub(in crate::request) fn run_compiler(
     dev: Option<compiler::BuildRequest<'_, '_>>,
     sdk_describe: bool,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let remote_build = remote_build::admit(&invocation)?;
     let show_settings = invocation.options.contains(&Opt::ShowSettings);
     if invocation.command.name == "replay" {
         return conclude(Outcome::Exit(replay::run(compiler, invocation)?));
@@ -803,13 +816,21 @@ pub(in crate::request) fn run_compiler(
             emit_recipe,
         );
     }
+    let cache = super::remote_test::leaf_reader(config.and_then(|c| c.cache))?;
+    let builder = remote_build
+        .as_ref()
+        .map(|_| remote_build::builder(cache.as_ref()))
+        .transpose()?;
     let (remote, verdict_epochs) = flags::remote_session(
         &transport,
-        super::remote_test::leaf_reader(config.and_then(|c| c.cache))?,
+        cache,
         &invocation.options,
         remote_settings,
         compiler,
     )?;
+    if let (Some(origin), Some(builder)) = (&remote_build, builder) {
+        remote_build::install(origin, builder, remote.as_deref(), compiler)?;
+    }
     let name = invocation.command.name;
     let store = PackageSources::with_transport;
     let result = if matches!(command, "lock" | "fetch" | "pack") {
@@ -904,6 +925,10 @@ pub(in crate::request) fn run_compiler(
             dev,
             None,
         )
+    };
+    let result = match remote_build {
+        Some(_) => remote_build::outcome(result, json),
+        None => result,
     };
     envelope::compiler_result(name, json, result)
 }

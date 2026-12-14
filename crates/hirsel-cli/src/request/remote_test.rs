@@ -1,3 +1,4 @@
+use super::remote_runner::CUSTODY_REMAINING_MS;
 use super::{Opt, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,13 +11,12 @@ mod worker;
 
 pub(super) use self::client::client;
 pub(crate) use self::worker::leaf_reader;
-pub(super) use self::worker::{TargetRequest, WORKER, worker};
+pub(super) use self::worker::{BUILD_WORKER, TargetRequest, WORKER, build_worker, worker};
 
 type Error = Box<dyn std::error::Error>;
 type Selection = (String, Option<u64>);
 
 const ROUTE: &str = "/v1/test-attempts";
-const CUSTODY_REMAINING_MS: &str = "Hirsel-Custody-Remaining-Ms";
 const TOKEN: &str = "HIRSEL_TEST_REMOTE_TOKEN";
 const ROWS: usize = 8192;
 const PAGE_BYTES: usize = 2 << 20;
@@ -25,10 +25,11 @@ pub(super) const ARTIFACT_BYTES: usize = 32 << 20;
 pub(super) const ARTIFACT_TOTAL: usize = 128 << 20;
 
 pub(super) fn requested(request: &Request<Opt>) -> bool {
-    request
-        .options
-        .iter()
-        .any(|option| matches!(option, Opt::TestRemote(_)))
+    request.command.name == "test"
+        && request
+            .options
+            .iter()
+            .any(|option| matches!(option, Opt::Remote(_)))
 }
 
 pub(super) fn admit_plan(tests: usize, rounds: u64) -> Result<(), Error> {

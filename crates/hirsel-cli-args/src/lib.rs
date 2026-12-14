@@ -161,7 +161,7 @@ commands! {
         [Test] Compiler(CompilerOption), One: Setting as Repeatable, ShowSettings, Watch as Once,
             PackageStore, Locked, Offline, Frozen, Replay, Tape, ExpectVerdict, Laws, TestDoc, TestDebug, DebugReportBytes as Once, HELP,
             Workspace, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, RebindDir as Repeatable, Grant as Repeatable, Filter, TestExact as Repeatable, Entry as Repeatable, TestJobs,
-            LinkOnly, TestTimeout, Rerun, TestFailed, TestRemote as Once, TestFixture as Repeatable, FailFast, FailEach, ListTests, TestCache, NoCacheWrite, TestOutputs, ExplainTests, TestSince, PropertyCorpus, Sim, SimSeeds, SimSeed, SimSkew as Once, SimStrategy as Once, SimMinimize as Once, NoSimMinimize as Once, SimReplay as Once, AllowBuildDrift as Once, AllowHostGrants as Once, Release, OptGoal as Once,
+            LinkOnly, TestTimeout, Rerun, TestFailed, Remote as Once, TestFixture as Repeatable, FailFast, FailEach, ListTests, TestCache, NoCacheWrite, TestOutputs, ExplainTests, TestSince, PropertyCorpus, Sim, SimSeeds, SimSeed, SimSkew as Once, SimStrategy as Once, SimMinimize as Once, NoSimMinimize as Once, SimReplay as Once, AllowBuildDrift as Once, AllowHostGrants as Once, Release, OptGoal as Once,
             DebugLines, TestBackend, Runtime, LogicalChargeReport, Cc, Target, Emulator, Sysroot, Output,
             Libraries, Store, Inputs, Metrics, Image, Coverage, CoverageOut, CoverageBase, CoverageTargets,
             CoverageRuns, SeedBase, Emit;
@@ -365,12 +365,13 @@ commands! {
         Simple(NoOption), Namespace: HELP;
     "compute parity", "compute parity [package-dir] [--export DEFINITION]... [--state DEFINITION] (--input HEX... | --inputs FILE)", "Compare encoded calls on native and Wasm32.";
         ComputeParity(ComputeParityOption), One: HELP, ComputeExport as Repeatable, ComputeInput as Repeatable, ComputeInputs as Once, ComputeState as Once;
-    "build", "build [package-dir | --workspace [DIR] | --recipe HASH] [options]", "Build native or freestanding Wasm output, or publish a release recipe.";
+    "build", "build [package-dir | --workspace [DIR] | --recipe HASH] [--release [--remote HTTPS_URL]] [options]", "Build native or freestanding Wasm output, or publish a release recipe.";
         [Build] Compiler(CompilerOption), One: Setting as Repeatable, ShowSettings,
-            PackageStore, Locked, Offline, Frozen, Recipe, CodeStore, ReleaseManifest,
+            PackageStore, Locked, Offline, Frozen, Recipe, CodeStore, ReleaseManifest, Remote as Once,
             HELP, Workspace, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, Grant as Repeatable, Release, OptGoal as Once,
             DebugLines, Backend, Runtime, LogicalChargeReport, Cc, Target, Output, Entry, Libraries,
             Store, Inputs, Metrics, ProfileFront, Image, Emit, ComputeState, NoDebugBundle;
+        exits Finite [Interrupted];
     "manifest", "manifest <show>", "Read a release manifest.";
         Simple(NoOption), Namespace: HELP;
     "manifest show", "manifest show PATH", "Print a release manifest.";
@@ -399,9 +400,9 @@ commands! {
         Simple(NoOption), Namespace: HELP;
     "front add", "front add (NAME... | --manifest PATH) --address A[,AAAA] [--ttl N] [--proxied] [--provider NAME] [--settings FILE] [--context NAME | --state DIR] [--json]", "Idempotently upsert A and AAAA DNS records for front names using the host's configured DNS provider.";
         [FrontEdit] Front(FrontOption), Many: HELP, FrontAddress as Once, FrontTtl as Once, FrontProxied as Once, FrontProvider as Once, FrontManifest as Once, SettingsFile as Once, HostState as Once, Context as Once, Json as Once;
-    "up", "up [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--fleet-listen IP:PORT] [--invitation FILE] [--join TOKEN | --role runner [--runner-profile FILE]]", "Install a serving host or a dedicated remote test runner.";
+    "up", "up [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--fleet-listen IP:PORT] [--invitation FILE] [--join TOKEN | --role runner [--runner-profile FILE]]", "Install a serving host or a dedicated test or build runner.";
         Up(UpOption), None: HostState as Once, UpUnits as Once, UpPorts as Once, UpFleetListen as Once, Invitation as Once, Join as Once, HostRole as Once, RunnerProfile as Once, HELP;
-    "host test-runner", "host test-runner PROFILE", "Run the installed dedicated HTTPS test service.";
+    "host test-runner", "host test-runner PROFILE", "Run the installed HTTPS test or build service.";
         Simple(NoOption), One: HELP;
     "host", "host <command>", "Manage a Hirsel host.";
         Simple(NoOption), Namespace: HELP;

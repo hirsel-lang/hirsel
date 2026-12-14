@@ -21,6 +21,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub(in crate::request) const WORKER: &str = "--remote-test-worker";
+pub(in crate::request) const BUILD_WORKER: &str = "--remote-build-worker";
 
 pub(in crate::request) const DEPOT: &str = "HIRSEL_TEST_DEPOT";
 pub(in crate::request) const TRUST: &str = "trust.hcfg";
@@ -176,6 +177,55 @@ pub(in crate::request) fn worker(compiler: CompilerIdentity, spool: &Path) -> Re
         _ => return Err("the remote test request produced no execution session".into()),
     }
     let _ = hirsel_store::commit_all();
+    Ok(())
+}
+
+/// Compile one admitted build request from stdin. The worker holds no
+/// signing key and runs no requested code: the supervisor publishes its
+/// result after the attempt cgroup empties.
+pub(in crate::request) fn build_worker(
+    compiler: CompilerIdentity,
+    spool: &Path,
+) -> Result<(), Error> {
+    use super::server::build::{DIAGNOSTIC, DIAGNOSTIC_BYTES, REQUEST_BYTES, RESULT, RESULT_BYTES};
+    let spool = fs::canonicalize(spool)?;
+    let mut request = Vec::new();
+    io::stdin()
+        .lock()
+        .take(REQUEST_BYTES as u64 + 1)
+        .read_to_end(&mut request)?;
+    let built = if request.is_empty() || request.len() > REQUEST_BYTES {
+        Err(io::Error::other(
+            "the build request is empty or exceeds its byte limit",
+        ))
+    } else {
+        hirsel_core_driver::remote::build::compile(compiler, &request)
+    }
+    .and_then(|result| {
+        if result.len() > RESULT_BYTES {
+            return Err(io::Error::other("the build result exceeds its byte limit"));
+        }
+        Ok(result)
+    });
+    match built {
+        Ok(result) => spool_file(&spool, RESULT, &result),
+        Err(error) => {
+            let mut text = error.to_string();
+            if text.len() > DIAGNOSTIC_BYTES {
+                text = "build diagnostics exceed the remote reporting limit".to_owned();
+            }
+            spool_file(&spool, DIAGNOSTIC, text.as_bytes())?;
+            Err(error.into())
+        }
+    }
+}
+
+fn spool_file(spool: &Path, name: &str, bytes: &[u8]) -> Result<(), Error> {
+    let staging = spool.join(format!("{name}.partial"));
+    let mut file = File::create_new(&staging)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    hirsel_durable_publish::durable_publish(&staging, &spool.join(name))?;
     Ok(())
 }
 
@@ -459,10 +509,5 @@ fn keep_tape(directory: &Path, original: &Path, remaining: &mut usize) -> Result
 }
 
 fn write_terminal(spool: &Path, terminal: Terminal) -> Result<(), Error> {
-    let staging = spool.join("terminal.partial");
-    let mut file = File::create_new(&staging)?;
-    serde_json::to_writer(&mut file, &terminal)?;
-    file.flush()?;
-    hirsel_durable_publish::durable_publish(&staging, &spool.join("terminal.json"))?;
-    Ok(())
+    spool_file(spool, "terminal.json", &serde_json::to_vec(&terminal)?)
 }

@@ -1,6 +1,6 @@
 use super::{
-    ATTEMPT, CONFIG, Error, SUPERVISOR, SYSTEMCTL, VOLUME, fs, provision_users, read_system_tool,
-    run,
+    BUILD_ATTEMPT, CONFIG, Error, SUPERVISOR, SYSTEMCTL, TEST_ATTEMPT, VOLUME, fs, provision_users,
+    read_system_tool, run,
 };
 use crate::launcher::up::{is_hirsel_managed_unit, publish_install_file};
 use hirsel_durable_publish::sync_dir;
@@ -20,13 +20,15 @@ const BUSY: &str = "RunnerBusy: runner installation or attempt custody is active
 const LEGACY: &str =
     "RunnerBusy: drain and explicitly stop the pre-profile hirsel-runner.service before conversion";
 
-type Files<'a> = [(&'a Path, &'static str, u32); 5];
+type Files<'a> = [(&'a Path, &'static str, u32); 6];
+/// Each installed file, or `None` where this role installs none.
+type Desired = [Option<String>; 6];
 
 #[derive(Serialize, Deserialize)]
 struct Revision {
     units: PathBuf,
     was_active: bool,
-    contents: [Option<Vec<u8>>; 5],
+    contents: [Option<Vec<u8>>; 6],
 }
 
 fn open_fence(dir: &Path) -> io::Result<File> {
@@ -102,22 +104,24 @@ fn replaceable() -> Result<bool, Error> {
 }
 
 fn require_empty_custody() -> Result<(), Error> {
-    for unit in [ATTEMPT, VOLUME] {
+    for unit in [TEST_ATTEMPT, BUILD_ATTEMPT, VOLUME] {
         if !matches!(property(unit, "ActiveState")?.trim(), "inactive" | "failed")
             || !property(unit, "Job")?.trim().is_empty()
         {
             return Err(BUSY.into());
         }
     }
-    let cgroup = "/sys/fs/cgroup/system.slice/hirsel-test-attempt.service/cgroup.events";
-    match fs::read_to_string(cgroup) {
-        Ok(events) if events.lines().any(|line| line == "populated 0") => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Ok(_) => return Err(BUSY.into()),
-        Err(e) => return Err(e.into()),
+    for unit in [TEST_ATTEMPT, BUILD_ATTEMPT] {
+        match fs::read_to_string(format!("/sys/fs/cgroup/system.slice/{unit}/cgroup.events")) {
+            Ok(events) if events.lines().any(|line| line == "populated 0") => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(BUSY.into()),
+            Err(e) => return Err(e.into()),
+        }
     }
     for path in [
         "/run/hirsel-runner/input",
+        "/run/hirsel-runner/build-input",
         "/var/lib/hirsel-runner/collected",
     ] {
         if Path::new(path).try_exists()? {
@@ -138,13 +142,13 @@ fn require_empty_custody() -> Result<(), Error> {
     Ok(())
 }
 
-fn snapshot(files: &Files<'_>, desired: &[String; 5]) -> Result<[Option<Vec<u8>>; 5], Error> {
+fn snapshot(files: &Files<'_>, desired: &Desired) -> Result<[Option<Vec<u8>>; 6], Error> {
     let mut previous = std::array::from_fn(|_| None);
     for (i, ((dir, name, _), desired)) in files.iter().zip(desired).enumerate() {
         let path = dir.join(name);
         let old = present(&path)?;
         if let Some(bytes) = &old
-            && bytes != desired.as_bytes()
+            && Some(bytes.as_slice()) != desired.as_deref().map(str::as_bytes)
             && !is_hirsel_managed_unit(name, bytes)
         {
             if *name != PROFILE {
@@ -161,11 +165,11 @@ fn snapshot(files: &Files<'_>, desired: &[String; 5]) -> Result<[Option<Vec<u8>>
     Ok(previous)
 }
 
-fn unchanged(previous: &[Option<Vec<u8>>; 5], desired: &[String; 5]) -> bool {
+fn unchanged(previous: &[Option<Vec<u8>>; 6], desired: &Desired) -> bool {
     previous
         .iter()
         .zip(desired)
-        .all(|(old, new)| old.as_deref() == Some(new.as_bytes()))
+        .all(|(old, new)| old.as_deref() == new.as_deref().map(str::as_bytes))
 }
 
 fn remove(dir: &Path, name: &str) -> io::Result<()> {
@@ -218,12 +222,13 @@ fn restore(files: &Files<'_>, old: &Revision) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn install(units: &Path, desired: [String; 5]) -> Result<(), Error> {
+pub(super) fn install(units: &Path, desired: Desired) -> Result<(), Error> {
     let units = units.canonicalize()?;
     let config = Path::new(CONFIG);
     let files = [
         (units.as_path(), SUPERVISOR, 0o644),
-        (units.as_path(), ATTEMPT, 0o644),
+        (units.as_path(), TEST_ATTEMPT, 0o644),
+        (units.as_path(), BUILD_ATTEMPT, 0o644),
         (units.as_path(), VOLUME, 0o644),
         (config, PROFILE, 0o600),
         (Path::new(RULES), POLICY, 0o644),
@@ -287,10 +292,19 @@ pub(super) fn install(units: &Path, desired: [String; 5]) -> Result<(), Error> {
         }
         for ((dir, name, mode), contents) in files.iter().zip(&desired) {
             let path = dir.join(name);
-            publish_install_file(dir, name, contents.as_bytes(), *mode, path.try_exists()?)?;
+            match contents {
+                Some(contents) => {
+                    publish_install_file(dir, name, contents.as_bytes(), *mode, path.try_exists()?)?
+                }
+                None => remove(dir, name)?,
+            }
         }
         run(SYSTEMCTL, &["daemon-reload"])?;
-        for unit in [SUPERVISOR, ATTEMPT, VOLUME] {
+        for ((_, unit, _), _) in files[..4]
+            .iter()
+            .zip(&desired)
+            .filter(|(_, contents)| contents.is_some())
+        {
             let loaded = property(unit, "FragmentPath")?;
             if Path::new(loaded.trim()).canonicalize()? != units.join(unit) {
                 return Err(format!("systemd did not load {unit} from --units").into());

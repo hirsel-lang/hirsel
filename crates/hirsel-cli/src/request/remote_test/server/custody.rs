@@ -1,35 +1,83 @@
 use super::{
-    Key, Reply, results,
+    Key, Reply, build, results,
     signing::{Signer, Submission},
 };
 use crate::request::remote_test::Error;
 use hirsel_config_schema::runner_profile::RunnerProfileV1;
+use hirsel_pkg::package_files::{open_directory, walk};
 use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-const ATTEMPT: &str = "hirsel-test-attempt.service";
-const GROUP: &str = "/sys/fs/cgroup/system.slice/hirsel-test-attempt.service/cgroup.events";
+const TEST_ATTEMPT: &str = "hirsel-test-attempt.service";
+const BUILD_ATTEMPT: &str = "hirsel-build-attempt.service";
 const VOLUME: &str = "run-hirselwork.mount";
 const RUNTIME: &str = "/run/hirsel-runner";
 const STATE: &str = "/var/lib/hirsel-runner";
 const RECORDS: usize = 1 << 20;
 
+pub(super) type Publisher = Arc<dyn Fn(&[u8], &[u8]) -> io::Result<()> + Send + Sync>;
+type Publication = Receiver<io::Result<()>>;
+
+/// A runner serves one role. Its attempt unit and input name never
+/// overlap with the other role's.
+pub(super) enum Role {
+    Test(Option<Signer>),
+    Build(Publisher),
+}
+
+impl Role {
+    fn unit(&self) -> &'static str {
+        match self {
+            Role::Test(_) => TEST_ATTEMPT,
+            Role::Build(_) => BUILD_ATTEMPT,
+        }
+    }
+
+    fn input(&self) -> &'static str {
+        match self {
+            Role::Test(_) => "input",
+            Role::Build(_) => "build-input",
+        }
+    }
+}
+
+enum Done {
+    Results,
+    Published,
+    Failed(Vec<u8>),
+}
+
 enum Phase {
     Upload,
     Running(Instant),
-    Ready,
-    Retiring { upload_open: bool },
+    Publishing(Publication),
+    Ready(Done),
+    Retiring {
+        upload_open: bool,
+        publication: Option<Publication>,
+    },
 }
+
+enum Work {
+    Pending,
+    Test(Submission),
+    /// The supervisor's own descriptor for the admitted request, so the
+    /// bytes it publishes are the bytes the worker compiled.
+    Build(File),
+}
+
 struct Slot {
     _installation: File,
     key: Key,
     phase: Phase,
-    submission: Option<Submission>,
+    work: Work,
     expires: Instant,
 }
 
@@ -42,18 +90,49 @@ impl Slot {
     }
 
     fn retire(&mut self) {
-        self.phase = Phase::Retiring {
-            upload_open: matches!(
-                self.phase,
-                Phase::Upload | Phase::Retiring { upload_open: true }
-            ),
+        self.phase = match std::mem::replace(&mut self.phase, Phase::Upload) {
+            Phase::Upload => Phase::Retiring {
+                upload_open: true,
+                publication: None,
+            },
+            Phase::Publishing(publication) => Phase::Retiring {
+                upload_open: false,
+                publication: Some(publication),
+            },
+            retiring @ Phase::Retiring { .. } => retiring,
+            Phase::Running(_) | Phase::Ready(_) => Phase::Retiring {
+                upload_open: false,
+                publication: None,
+            },
         };
+    }
+
+    /// A retiring slot stays admitted until its upload closes and any
+    /// publication finishes: a cancelled build can still publish, but never
+    /// overlaps the next attempt.
+    fn held(&mut self) -> bool {
+        let Phase::Retiring {
+            upload_open,
+            publication,
+        } = &mut self.phase
+        else {
+            return true;
+        };
+        if let Some(pending) = publication {
+            match pending.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(Err(error)) => eprintln!("runner build publication: {error}"),
+                _ => {}
+            }
+            *publication = None;
+        }
+        *upload_open
     }
 }
 
 pub(super) struct Custody {
     _lock: File,
-    signer: Option<Signer>,
+    role: Role,
     journal: File,
     used: HashSet<Key>,
     slot: Option<Slot>,
@@ -88,20 +167,21 @@ fn manager(args: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-fn retire() -> io::Result<()> {
-    manager(&["stop", ATTEMPT])?;
-    match fs::read_to_string(GROUP) {
+fn retire(unit: &str) -> io::Result<()> {
+    manager(&["stop", unit])?;
+    match fs::read_to_string(format!("/sys/fs/cgroup/system.slice/{unit}/cgroup.events")) {
         Ok(events) if events.lines().any(|line| line == "populated 0") => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err(io::Error::other("test attempt cgroup has not emptied")),
+        _ => Err(io::Error::other("attempt cgroup has not emptied")),
     }
 }
 
-fn discard() -> io::Result<()> {
-    retire()?;
+fn discard(unit: &str) -> io::Result<()> {
+    retire(unit)?;
     manager(&["stop", VOLUME])?;
     for path in [
         Path::new(RUNTIME).join("input"),
+        Path::new(RUNTIME).join("build-input"),
         Path::new(STATE).join("collected"),
     ] {
         match fs::remove_file(path) {
@@ -112,7 +192,7 @@ fn discard() -> io::Result<()> {
     Ok(())
 }
 
-fn worker() -> Result<Worker, Error> {
+fn worker(unit: &str) -> Result<Worker, Error> {
     #[expect(
         clippy::disallowed_methods,
         reason = "a fixed system tool, run in the operator's own session"
@@ -130,7 +210,7 @@ fn worker() -> Result<Worker, Error> {
             "-p",
             "Result",
             "--",
-            ATTEMPT,
+            unit,
         ])
         .output()?;
     if !output.status.success() {
@@ -153,15 +233,57 @@ fn worker() -> Result<Worker, Error> {
     }
 }
 
+fn spool(scratch: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Error> {
+    Ok(walk(&open_directory(scratch)?, Path::new(name))
+        .and_then(|entry| entry.read_vec(limit))
+        .map_err(|e| e.explain("build attempt", name))?
+        .0)
+}
+
+fn retained(request: &File) -> io::Result<Vec<u8>> {
+    let length = usize::try_from(request.metadata()?.len())
+        .ok()
+        .filter(|length| (1..=build::REQUEST_BYTES).contains(length))
+        .ok_or_else(|| io::Error::other("retained build request changed size"))?;
+    let mut bytes = vec![0; length];
+    request.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
+}
+
+/// Only after the attempt cgroup is empty: nothing can still write the
+/// result the supervisor signs.
+fn built(scratch: &Path, work: &Work, exited: bool) -> Result<(Vec<u8>, Vec<u8>), Vec<u8>> {
+    if !exited {
+        return Err(spool(scratch, build::DIAGNOSTIC, build::DIAGNOSTIC_BYTES)
+            .unwrap_or_else(|_| b"the build worker stopped without a diagnostic".to_vec()));
+    }
+    let Work::Build(request) = work else {
+        return Err(b"the runner retained no build request".to_vec());
+    };
+    let request = retained(request).map_err(|e| build::bounded(e.to_string()))?;
+    let result = spool(scratch, build::RESULT, build::RESULT_BYTES)
+        .map_err(|e| build::bounded(format!("the build worker left no admissible result: {e}")))?;
+    Ok((request, result))
+}
+
+fn publish(publisher: &Publisher, request: Vec<u8>, result: Vec<u8>) -> Publication {
+    let (done, publication) = mpsc::sync_channel(1);
+    let publisher = publisher.clone();
+    // A failed spawn drops the sender, which reads as a failed publication.
+    let _ = std::thread::Builder::new()
+        .name("build-publisher".into())
+        .spawn(move || {
+            let _ = done.send(publisher(&request, &result));
+        });
+    publication
+}
+
 impl Custody {
-    pub(super) fn recover(
-        signer: Option<Signer>,
-        profile: &RunnerProfileV1,
-    ) -> Result<Self, Error> {
+    pub(super) fn recover(role: Role, profile: &RunnerProfileV1) -> Result<Self, Error> {
         let state = Path::new(STATE);
         let lock = File::open(state)?;
         lock.try_lock()?;
-        discard()?;
+        discard(role.unit())?;
         let journal = File::options()
             .create(true)
             .read(true)
@@ -184,7 +306,7 @@ impl Custody {
         }
         Ok(Self {
             _lock: lock,
-            signer,
+            role,
             journal,
             used,
             slot: None,
@@ -235,20 +357,23 @@ impl Custody {
             _installation: installation,
             key,
             phase: Phase::Upload,
-            submission: None,
+            work: Work::Pending,
             expires,
         });
         Ok((file, expires))
     }
 
+    /// `upload` is the server's verdict on the received body: 400 when it
+    /// is incomplete, 422 when a build request fails validation.
     pub(super) fn uploaded(
         &mut self,
         key: Key,
         input: tempfile::NamedTempFile,
-        complete: bool,
+        upload: Result<(), u16>,
     ) -> Result<Instant, u16> {
-        let started = self.start(key, input, complete, Instant::now, || {
-            manager(&["start", "--no-block", ATTEMPT])
+        let unit = self.role.unit();
+        let started = self.start(key, input, upload, Instant::now, || {
+            manager(&["start", "--no-block", unit])
         });
         if started.is_err() {
             self.cancel(key)?;
@@ -260,22 +385,27 @@ impl Custody {
         &mut self,
         key: Key,
         input: tempfile::NamedTempFile,
-        complete: bool,
+        upload: Result<(), u16>,
         now: impl Fn() -> Instant,
         launch: impl FnOnce() -> io::Result<()>,
     ) -> Result<Instant, u16> {
         let slot = self.slot.as_mut().filter(|s| s.key == key).ok_or(409u16)?;
         let uploading = matches!(slot.phase, Phase::Upload);
-        slot.phase = Phase::Retiring { upload_open: false };
+        slot.phase = Phase::Retiring {
+            upload_open: false,
+            publication: None,
+        };
         if !uploading || now() >= slot.expires {
             return Err(503);
         }
-        if !complete {
-            return Err(400);
-        }
-        if self.signer.is_some() {
-            slot.submission = Some(Submission::read(input.as_file()).map_err(|_| 400u16)?);
-        }
+        upload?;
+        slot.work = match &self.role {
+            Role::Test(Some(_)) => {
+                Work::Test(Submission::read(input.as_file()).map_err(|_| 400u16)?)
+            }
+            Role::Test(None) => Work::Pending,
+            Role::Build(_) => Work::Build(input.as_file().try_clone().map_err(|_| 503u16)?),
+        };
         input
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o640))
@@ -285,7 +415,7 @@ impl Custody {
             reason = "/run is tmpfs: publishes nothing a reader trusts after a crash"
         )]
         input
-            .persist(self.runtime.join("input"))
+            .persist(self.runtime.join(self.role.input()))
             .map_err(|_| 503u16)?;
         let started = now();
         if started >= slot.expires {
@@ -298,7 +428,13 @@ impl Custody {
     }
 
     pub(super) fn refresh(&mut self) -> Result<(), Error> {
-        self.refresh_at(Instant::now, worker, retire, discard)
+        let unit = self.role.unit();
+        self.refresh_at(
+            Instant::now,
+            || worker(unit),
+            || retire(unit),
+            || discard(unit),
+        )
     }
 
     fn refresh_at(
@@ -314,8 +450,22 @@ impl Custody {
         if now() >= slot.deadline() {
             slot.retire();
         }
-        match slot.phase {
+        match &slot.phase {
             Phase::Retiring { .. } => return self.finish_retiring(cleanup).map_err(Into::into),
+            Phase::Publishing(publication) => {
+                let done = match publication.try_recv() {
+                    Err(TryRecvError::Empty) => return Ok(()),
+                    Ok(Ok(())) => Done::Published,
+                    Ok(Err(error)) => {
+                        Done::Failed(build::bounded(format!("build publication failed: {error}")))
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        Done::Failed(b"build publication stopped".to_vec())
+                    }
+                };
+                slot.phase = Phase::Ready(done);
+                return Ok(());
+            }
             Phase::Running(_) => {}
             _ => return Ok(()),
         }
@@ -324,26 +474,45 @@ impl Custody {
             slot.retire();
             return self.finish_retiring(cleanup).map_err(Into::into);
         }
-        if matches!(worker, Worker::Pending) {
-            return Ok(());
-        }
-        if matches!(worker, Worker::Exited) {
-            reap()?;
-            if let (Some(signer), Some(submission)) = (&self.signer, slot.submission.take()) {
-                if let Err(error) = signer.completed(submission) {
-                    eprintln!("runner withheld tester signature: {error}");
+        let exited = match worker {
+            Worker::Pending => return Ok(()),
+            Worker::Exited => true,
+            Worker::Failed => false,
+        };
+        match &self.role {
+            Role::Build(publisher) => {
+                reap()?;
+                let work = std::mem::replace(&mut slot.work, Work::Pending);
+                slot.phase = match built(&self.scratch, &work, exited) {
+                    Ok((request, result)) => Phase::Publishing(publish(publisher, request, result)),
+                    Err(diagnostic) => Phase::Ready(Done::Failed(diagnostic)),
+                };
+                if now() >= slot.expires {
+                    slot.retire();
+                    self.finish_retiring(cleanup)?;
                 }
-                let _ = fs::remove_file(Path::new(STATE).join("collected"));
             }
-            if now() < slot.expires {
-                slot.phase = Phase::Ready;
-            } else {
+            Role::Test(signer) if exited => {
+                reap()?;
+                if let (Some(signer), Work::Test(submission)) =
+                    (signer, std::mem::replace(&mut slot.work, Work::Pending))
+                {
+                    if let Err(error) = signer.completed(submission) {
+                        eprintln!("runner withheld tester signature: {error}");
+                    }
+                    let _ = fs::remove_file(Path::new(STATE).join("collected"));
+                }
+                if now() < slot.expires {
+                    slot.phase = Phase::Ready(Done::Results);
+                } else {
+                    slot.retire();
+                    self.finish_retiring(cleanup)?;
+                }
+            }
+            Role::Test(_) => {
                 slot.retire();
                 self.finish_retiring(cleanup)?;
             }
-        } else {
-            slot.retire();
-            self.finish_retiring(cleanup)?;
         }
         Ok(())
     }
@@ -361,8 +530,8 @@ impl Custody {
     fn finish_retiring(&mut self, cleanup: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         if self
             .slot
-            .as_ref()
-            .is_some_and(|s| matches!(s.phase, Phase::Retiring { upload_open: false }))
+            .as_mut()
+            .is_some_and(|s| matches!(s.phase, Phase::Retiring { .. }) && !s.held())
         {
             cleanup()?;
             self.slot = None;
@@ -371,9 +540,14 @@ impl Custody {
     }
 
     pub(super) fn cancel(&mut self, key: Key) -> Result<(), u16> {
+        let unit = self.role.unit();
+        self.cancel_at(key, || discard(unit))
+    }
+
+    fn cancel_at(&mut self, key: Key, cleanup: impl FnOnce() -> io::Result<()>) -> Result<(), u16> {
         if let Some(slot) = self.slot.as_mut().filter(|s| s.key == key) {
             slot.retire();
-            self.finish_retiring(discard).map_err(|_| 503u16)?;
+            self.finish_retiring(cleanup).map_err(|_| 503u16)?;
         } else if !self.used.contains(&key) {
             return Err(404);
         }
@@ -399,15 +573,22 @@ impl Custody {
         if now >= deadline || matches!(slot.phase, Phase::Retiring { .. }) {
             return Err(503);
         }
-        let reply = if matches!(slot.phase, Phase::Ready) {
-            results::read(resource, &self.scratch)
-        } else if resource
-            .strip_prefix("results?after=")
-            .is_some_and(|n| n.parse::<usize>().is_ok())
-        {
-            Ok((204, vec![]))
-        } else {
-            Err(404)
+        let reply = match (&self.role, &slot.phase) {
+            (Role::Build(_), _) if !resource.is_empty() => Err(404),
+            (Role::Build(_), Phase::Ready(Done::Published)) => Ok((200, vec![])),
+            (Role::Build(_), Phase::Ready(Done::Failed(diagnostic))) => {
+                Ok((422, diagnostic.clone()))
+            }
+            (Role::Build(_), _) => Ok((202, vec![])),
+            (Role::Test(_), Phase::Ready(_)) => results::read(resource, &self.scratch),
+            (Role::Test(_), _)
+                if resource
+                    .strip_prefix("results?after=")
+                    .is_some_and(|n| n.parse::<usize>().is_ok()) =>
+            {
+                Ok((204, vec![]))
+            }
+            (Role::Test(_), _) => Err(404),
         };
         Ok((reply, deadline))
     }
@@ -423,7 +604,7 @@ fn runner_profile_absolute_deadline_covers_upload_execution_and_results() {
     let journal = path.join("admitted");
     let mut custody = Custody {
         _lock: File::open(path).unwrap(),
-        signer: None,
+        role: Role::Test(None),
         journal: File::create(&journal).unwrap(),
         used: HashSet::new(),
         slot: None,
@@ -443,7 +624,7 @@ fn runner_profile_absolute_deadline_covers_upload_execution_and_results() {
     ));
 
     let expires = custody
-        .start(key, input, true, || at(20), || Ok(()))
+        .start(key, input, Ok(()), || at(20), || Ok(()))
         .unwrap();
     let head = super::Response::new((202, vec![]), Some(expires))
         .head(at(20))
@@ -527,7 +708,7 @@ fn runner_profile_absolute_deadline_covers_upload_execution_and_results() {
         custody.start(
             [2; 32],
             input,
-            true,
+            Ok(()),
             || at(61),
             || panic!("expired upload must never start")
         ),
@@ -537,4 +718,242 @@ fn runner_profile_absolute_deadline_covers_upload_execution_and_results() {
     assert!(!path.join("input").exists());
     installer.try_lock().unwrap();
     assert_eq!(custody.reserve(key, at(61)).unwrap_err(), 409);
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct Bench {
+        _dir: tempfile::TempDir,
+        custody: Custody,
+        seen: Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>,
+        release: mpsc::Sender<io::Result<()>>,
+        start: Instant,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_owned();
+            File::create(path.join("admission.lock")).unwrap();
+            fs::create_dir(path.join("scratch")).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (release, gate) = mpsc::channel();
+            let gate = Mutex::new(gate);
+            let record = seen.clone();
+            let publisher: Publisher = Arc::new(move |request: &[u8], result: &[u8]| {
+                record
+                    .lock()
+                    .unwrap()
+                    .push((request.to_vec(), result.to_vec()));
+                gate.lock().unwrap().recv().unwrap()
+            });
+            let custody = Custody {
+                _lock: File::open(&path).unwrap(),
+                role: Role::Build(publisher),
+                journal: File::create(path.join("admitted")).unwrap(),
+                used: HashSet::new(),
+                slot: None,
+                runtime: path.clone(),
+                scratch: path.join("scratch"),
+                execution: Duration::from_secs(30),
+                custody: Duration::from_secs(60),
+            };
+            Self {
+                _dir: dir,
+                custody,
+                seen,
+                release,
+                start: Instant::now(),
+            }
+        }
+
+        fn at(&self, seconds: u64) -> Instant {
+            self.start + Duration::from_secs(seconds)
+        }
+
+        fn admit(&mut self, key: Key, request: &[u8]) {
+            let (mut input, _) = self.custody.reserve(key, self.at(0)).unwrap();
+            input.write_all(request).unwrap();
+            let at = self.at(1);
+            self.custody
+                .start(key, input, Ok(()), || at, || Ok(()))
+                .unwrap();
+        }
+
+        fn get(&self, key: Key, seconds: u64) -> Result<(u16, Vec<u8>), u16> {
+            self.custody.read_slot(key, "", self.at(seconds))?.0
+        }
+
+        fn exited(&mut self, seconds: u64, reap: io::Result<()>) -> Result<(), Error> {
+            let at = self.at(seconds);
+            self.custody.refresh_at(
+                || at,
+                || Ok(Worker::Exited),
+                || reap,
+                || panic!("a finished build keeps custody"),
+            )
+        }
+
+        fn settle(&mut self, key: Key, seconds: u64) -> (u16, Vec<u8>) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let at = self.at(seconds);
+                self.custody
+                    .refresh_at(
+                        || at,
+                        || panic!("publishing"),
+                        || panic!("publishing"),
+                        || Ok(()),
+                    )
+                    .unwrap();
+                match self.get(key, seconds) {
+                    Ok((202, _)) if Instant::now() < deadline => std::thread::yield_now(),
+                    reply => return reply.unwrap(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_publishes_the_retained_request_only_after_its_cgroup_empties() {
+        let mut bench = Bench::new();
+        let key = [7; 32];
+        bench.admit(key, b"admitted request");
+        let path = bench.custody.runtime.join("build-input");
+        assert_eq!(fs::read(&path).unwrap(), b"admitted request");
+        let swapped = bench.custody.runtime.join("swapped");
+        fs::write(&swapped, b"replacement request").unwrap();
+        fs::rename(&swapped, &path).unwrap();
+        fs::write(
+            bench.custody.scratch.join(build::RESULT),
+            b"compiled result",
+        )
+        .unwrap();
+
+        let refused = bench.exited(5, Err(io::Error::other("attempt cgroup has not emptied")));
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "attempt cgroup has not emptied"
+        );
+        assert!(bench.seen.lock().unwrap().is_empty());
+        assert_eq!(bench.get(key, 5), Ok((202, vec![])));
+
+        bench.exited(6, Ok(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while bench.seen.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "publisher never ran");
+            std::thread::yield_now();
+        }
+        assert_eq!(bench.get(key, 7), Ok((202, vec![])));
+        bench.release.send(Ok(())).unwrap();
+        assert_eq!(bench.settle(key, 8), (200, vec![]));
+        assert_eq!(
+            *bench.seen.lock().unwrap(),
+            [(b"admitted request".to_vec(), b"compiled result".to_vec())]
+        );
+        assert_eq!(bench.get(key, 60), Err(503));
+    }
+
+    #[test]
+    fn build_failures_answer_422_and_only_a_compiled_result_publishes() {
+        let mut bench = Bench::new();
+        bench.admit([1; 32], b"refused request");
+        fs::write(
+            bench.custody.scratch.join(build::DIAGNOSTIC),
+            b"unknown partition",
+        )
+        .unwrap();
+        let at = bench.at(5);
+        bench
+            .custody
+            .refresh_at(|| at, || Ok(Worker::Failed), || Ok(()), || panic!("kept"))
+            .unwrap();
+        assert_eq!(
+            bench.get([1; 32], 5),
+            Ok((422, b"unknown partition".to_vec()))
+        );
+        assert!(bench.seen.lock().unwrap().is_empty());
+        bench.custody.cancel_at([1; 32], || Ok(())).unwrap();
+        assert!(bench.custody.slot.is_none());
+
+        fs::remove_file(bench.custody.scratch.join(build::DIAGNOSTIC)).unwrap();
+        bench.admit([2; 32], b"request without result");
+        bench.exited(5, Ok(())).unwrap();
+        let (status, _) = bench.get([2; 32], 5).unwrap();
+        assert_eq!(status, 422);
+        assert!(bench.seen.lock().unwrap().is_empty());
+        bench.custody.cancel_at([2; 32], || Ok(())).unwrap();
+
+        bench.admit([3; 32], b"request");
+        fs::write(bench.custody.scratch.join(build::RESULT), b"result").unwrap();
+        bench.exited(5, Ok(())).unwrap();
+        bench
+            .release
+            .send(Err(io::Error::other("catalog moved")))
+            .unwrap();
+        let (status, diagnostic) = bench.settle([3; 32], 6);
+        assert_eq!(status, 422);
+        assert!(
+            String::from_utf8(diagnostic)
+                .unwrap()
+                .contains("catalog moved"),
+            "publication failure is reported"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_publishing_build_holds_the_slot_until_publication_ends() {
+        let mut bench = Bench::new();
+        let key = [9; 32];
+        bench.admit(key, b"request");
+        fs::write(bench.custody.scratch.join(build::RESULT), b"result").unwrap();
+        bench.exited(5, Ok(())).unwrap();
+        bench
+            .custody
+            .cancel_at(key, || panic!("cleanup before publication ended"))
+            .unwrap();
+        assert_eq!(bench.get(key, 6), Err(503));
+        assert_eq!(
+            bench.custody.reserve([10; 32], bench.at(6)).unwrap_err(),
+            429
+        );
+        let at = bench.at(7);
+        bench
+            .custody
+            .refresh_at(
+                || at,
+                || panic!("retiring"),
+                || panic!("retiring"),
+                || panic!("cleanup before publication ended"),
+            )
+            .unwrap();
+        assert!(bench.custody.slot.is_some());
+
+        bench.release.send(Ok(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while bench.custody.slot.is_some() {
+            assert!(Instant::now() < deadline, "publication never ended");
+            let at = bench.at(8);
+            bench
+                .custody
+                .refresh_at(
+                    || at,
+                    || panic!("retiring"),
+                    || panic!("retiring"),
+                    || Ok(()),
+                )
+                .unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(bench.seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            bench.custody.cancel_at(key, || panic!("already retired")),
+            Ok(())
+        );
+        bench.custody.reserve([10; 32], bench.at(9)).unwrap();
+        assert_eq!(bench.custody.reserve(key, bench.at(9)).unwrap_err(), 409);
+    }
 }

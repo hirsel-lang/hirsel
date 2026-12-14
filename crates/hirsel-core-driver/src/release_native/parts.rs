@@ -218,7 +218,7 @@ pub(super) struct Held {
 }
 
 impl Held {
-    fn stage(
+    pub(super) fn stage(
         spool: &Spool,
         key: ContentHash,
         bare: crate::store::Bare,

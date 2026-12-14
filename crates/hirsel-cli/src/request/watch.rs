@@ -289,7 +289,7 @@ fn run(args: &[String], request: &Request<Opt>) -> Result<i32, Box<dyn std::erro
         if matches!(
             option,
             Opt::ShowSettings
-                | Opt::TestRemote(_)
+                | Opt::Remote(_)
                 | Opt::TestSince(_)
                 | Opt::CheckAgainst(_)
                 | Opt::Tape(_)

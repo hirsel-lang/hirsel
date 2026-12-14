@@ -6,7 +6,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const SUPERVISOR: &str = "hirsel-runner.service";
-const ATTEMPT: &str = "hirsel-test-attempt.service";
+const TEST_ATTEMPT: &str = "hirsel-test-attempt.service";
+const BUILD_ATTEMPT: &str = "hirsel-build-attempt.service";
 const VOLUME: &str = "run-hirselwork.mount";
 const CONFIG: &str = "/etc/hirsel-runner";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -26,7 +27,10 @@ pub(super) fn check_role(dir: &Path, runner: bool) -> Result<(), Error> {
             ],
         )
     } else {
-        ("/var/lib/hirsel-runner", &[SUPERVISOR, ATTEMPT, VOLUME])
+        (
+            "/var/lib/hirsel-runner",
+            &[SUPERVISOR, TEST_ATTEMPT, BUILD_ATTEMPT, VOLUME],
+        )
     };
     if Path::new(state).try_exists()? {
         return Err(format!("host already has state for the other role at {state}").into());
@@ -89,17 +93,34 @@ pub(super) fn install(dir: &Path, exe: &Path, profile_path: Option<&Path>) -> Re
             }
         }
     }
-    let signing = Path::new("/etc/hirsel-runner/verdict.hcfg").try_exists()?;
-    let mut signing_files = Vec::new();
-    if signing {
-        signing_files.extend(["verdict.hcfg", "signing_key"]);
-        if Path::new("/etc/hirsel-runner/depot-token").try_exists()? {
-            signing_files.push("depot-token");
+    let config = Path::new(CONFIG);
+    let signing = config.join("verdict.hcfg").try_exists()?;
+    let building = config.join("builder.hcfg").try_exists()?;
+    if signing && building {
+        return Err(
+            "a runner serves tests (verdict.hcfg) or builds (builder.hcfg), not both".into(),
+        );
+    }
+    let mut credentials = Vec::new();
+    for (role, config_file, key, token) in [
+        (signing, "verdict.hcfg", "signing_key", "depot-token"),
+        (
+            building,
+            "builder.hcfg",
+            "builder_key",
+            "builder-depot-token",
+        ),
+    ] {
+        if role {
+            credentials.extend([config_file, key]);
+            if config.join(token).try_exists()? {
+                credentials.push(token);
+            }
         }
     }
     for name in ["tokens", "tls.pem", "tls.key"]
         .into_iter()
-        .chain(signing_files.iter().copied())
+        .chain(credentials.iter().copied())
     {
         let path = Path::new("/etc/hirsel-runner").join(name);
         let meta = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -111,28 +132,42 @@ pub(super) fn install(dir: &Path, exe: &Path, profile_path: Option<&Path>) -> Re
         }
     }
     let exe = unit_exe(exe)?;
-    let signing_credentials = if signing {
-        "LoadCredential=verdict.hcfg:/etc/hirsel-runner/verdict.hcfg\nLoadCredential=signing_key:/etc/hirsel-runner/signing_key"
-    } else {
-        ""
-    };
-    let signing_credentials = if signing_files.contains(&"depot-token") {
-        format!("{signing_credentials}\nLoadCredential=depot-token:/etc/hirsel-runner/depot-token")
-    } else {
-        signing_credentials.to_owned()
-    };
+    let credentials = credentials
+        .iter()
+        .map(|name| format!("LoadCredential={name}:{CONFIG}/{name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let supervisor = include_str!("supervisor.service")
-        .replace("@CREDENTIALS@", &signing_credentials)
+        .replace("@CREDENTIALS@", &credentials)
         .replace("@COMPILER@", &exe);
-    let (attempt, volume) = worker_units(&exe, signing, &profile);
+    let mut template = include_str!("attempt.service")
+        .replace("@ROLE@", if building { "build" } else { "test" })
+        .replace("@INPUT@", if building { "build-input" } else { "input" });
+    // RestrictSUIDSGID denies openat2, required for test Dir and tape I/O.
+    template = template.replace("@ISOLATION@", if building {
+        "RestrictSUIDSGID=yes\nRestrictRealtime=yes\nLockPersonality=yes\nSystemCallArchitectures=native\nInaccessiblePaths=-/var/cache/hirsel-runner"
+    } else { "" });
+    template = template.replace("@COLLECT@", if signing {
+        "Environment=HIRSEL_TEST_COLLECT_VERDICTS=1 HIRSEL_TEST_DEPOT=/var/cache/hirsel-runner\nOpenFile=/var/lib/hirsel-runner/collected:test-collection:append"
+    } else { "" });
+    let attempt = attempt_unit(&template, &exe, &profile);
+    let (test, build) = if building {
+        (None, Some(attempt))
+    } else {
+        (Some(attempt), None)
+    };
+    let volume = include_str!("volume.mount")
+        .replace("@SCRATCH_BYTES@", &profile.scratch_bytes.to_string())
+        .replace("@SCRATCH_INODES@", &profile.scratch_inodes.to_string());
     revision::install(
         dir,
         [
-            supervisor,
-            attempt,
-            volume,
-            runner_profile::canonical(&profile),
-            include_str!("supervisor.rules").into(),
+            Some(supervisor),
+            test,
+            build,
+            Some(volume),
+            Some(runner_profile::canonical(&profile)),
+            Some(include_str!("supervisor.rules").into()),
         ],
     )
 }
@@ -147,7 +182,7 @@ fn provision_users() -> Result<(), Error> {
         .stdin(Stdio::piped())
         .spawn()?;
     let wrote = add.stdin.take().unwrap().write_all(
-        b"u hirsel-test - \"Hirsel test compiler\"\nu hirsel-runner - \"Hirsel test supervisor\"\n",
+        b"u hirsel-test - \"Hirsel test compiler\"\nu hirsel-build - \"Hirsel build compiler\"\nu hirsel-runner - \"Hirsel runner supervisor\"\n",
     );
     let status = add.wait()?;
     wrote?;
@@ -157,10 +192,8 @@ fn provision_users() -> Result<(), Error> {
     Ok(())
 }
 
-fn worker_units(exe: &str, signing: bool, p: &RunnerProfileV1) -> (String, String) {
-    let mut attempt = include_str!("attempt.service").replace("@COLLECT@", if signing {
-        "Environment=HIRSEL_TEST_COLLECT_VERDICTS=1 HIRSEL_TEST_DEPOT=/var/cache/hirsel-runner\nOpenFile=/var/lib/hirsel-runner/collected:test-collection:append"
-    } else { "" });
+fn attempt_unit(template: &str, exe: &str, p: &RunnerProfileV1) -> String {
+    let mut attempt = template.to_owned();
     for (token, value) in [
         ("@EXECUTION_MS@", p.execution_ms),
         ("@STOP_MS@", p.stop_ms),
@@ -172,10 +205,7 @@ fn worker_units(exe: &str, signing: bool, p: &RunnerProfileV1) -> (String, Strin
     ] {
         attempt = attempt.replace(token, &value.to_string());
     }
-    let volume = include_str!("volume.mount")
-        .replace("@SCRATCH_BYTES@", &p.scratch_bytes.to_string())
-        .replace("@SCRATCH_INODES@", &p.scratch_inodes.to_string());
-    (attempt.replace("@COMPILER@", exe), volume)
+    attempt.replace("@COMPILER@", exe)
 }
 
 fn check_host_limits(profile: &RunnerProfileV1) -> Result<(), Error> {

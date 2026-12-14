@@ -62,20 +62,21 @@ fn publish_trust(verdict: &Path, root: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn bind_credential_auth(
+pub(super) fn bind_credential_auth(
     auth: &mut Option<hirsel_config_schema::user_v1::DepotAuth>,
     credentials: &Path,
+    token: &str,
 ) -> Result<(), Error> {
     use hirsel_config_schema::user_v1::{Binding, DepotAuth};
     if let Some(auth) = auth {
-        if !matches!(auth, DepotAuth::Bearer(Binding::File(name)) if name == "depot-token") {
+        if !matches!(auth, DepotAuth::Bearer(Binding::File(name)) if name == token) {
             return Err(
-                "verdict.hcfg depot auth requires the operator depot-token file credential".into(),
+                format!("runner Depot auth requires the operator {token} file credential").into(),
             );
         }
         *auth = DepotAuth::Bearer(Binding::File(
             credentials
-                .join("depot-token")
+                .join(token)
                 .to_str()
                 .ok_or("invalid credential path")?
                 .to_owned(),
@@ -123,8 +124,8 @@ impl Signer {
         let mut config = hirsel_config_schema::user_config::decode(File::open(&path)?)?
             .cache
             .ok_or("verdict.hcfg requires a tester Depot configuration")?;
-        bind_credential_auth(&mut config.read_auth, credentials)?;
-        bind_credential_auth(&mut config.write_auth, credentials)?;
+        bind_credential_auth(&mut config.read_auth, credentials, "depot-token")?;
+        bind_credential_auth(&mut config.write_auth, credentials, "depot-token")?;
         let key = credentials.join("signing_key");
         let pubkey = hirsel_core_net::key_wrap::ed25519_public(&std::fs::read(&key)?)
             .map_err(|_| "invalid runner tester key")?;
@@ -336,24 +337,31 @@ mod tests {
     }
 
     #[test]
-    fn bind_credential_auth_confines_file_to_depot_token() {
+    fn bind_credential_auth_confines_file_to_its_role_token() {
         use hirsel_config_schema::user_v1::{Binding, DepotAuth};
         let creds = Path::new("/run/credentials/hirsel-runner.service");
-        let mut ok = Some(DepotAuth::Bearer(Binding::File("depot-token".into())));
-        bind_credential_auth(&mut ok, creds).unwrap();
-        assert_eq!(
-            ok,
-            Some(DepotAuth::Bearer(Binding::File(
-                "/run/credentials/hirsel-runner.service/depot-token".into()
-            )))
-        );
-        for bad in [
-            DepotAuth::Bearer(Binding::File("/etc/hirsel-runner/depot-token".into())),
-            DepotAuth::Bearer(Binding::File("../tls.key".into())),
-            DepotAuth::Bearer(Binding::Environment("HIRSEL_DEPOT_TOKEN".into())),
+        for (token, other) in [
+            ("depot-token", "builder-depot-token"),
+            ("builder-depot-token", "depot-token"),
         ] {
-            let mut auth = Some(bad);
-            assert!(bind_credential_auth(&mut auth, creds).is_err());
+            let mut ok = Some(DepotAuth::Bearer(Binding::File(token.into())));
+            bind_credential_auth(&mut ok, creds, token).unwrap();
+            assert_eq!(
+                ok,
+                Some(DepotAuth::Bearer(Binding::File(format!(
+                    "/run/credentials/hirsel-runner.service/{token}"
+                ))))
+            );
+            for bad in [
+                DepotAuth::Bearer(Binding::File(other.into())),
+                DepotAuth::Bearer(Binding::File(format!("/etc/hirsel-runner/{token}"))),
+                DepotAuth::Bearer(Binding::File("../tls.key".into())),
+                DepotAuth::Bearer(Binding::File("builder_key".into())),
+                DepotAuth::Bearer(Binding::Environment("HIRSEL_DEPOT_TOKEN".into())),
+            ] {
+                let mut auth = Some(bad);
+                assert!(bind_credential_auth(&mut auth, creds, token).is_err());
+            }
         }
     }
 }

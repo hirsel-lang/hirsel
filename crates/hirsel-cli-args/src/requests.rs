@@ -763,7 +763,7 @@ pub enum CompilerOption {
     ReplayCandidate(String),
     Rerun,
     TestFailed,
-    TestRemote(String),
+    Remote(String),
     TestFixture(String),
     FailFast,
     FailEach(String),

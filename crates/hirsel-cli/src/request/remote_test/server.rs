@@ -5,20 +5,23 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub(super) mod build;
 mod custody;
 mod results;
 mod signing;
-use custody::Custody;
+use custody::{Custody, Role};
 
 struct Server {
     tls: Arc<rustls::ServerConfig>,
     profile: hirsel_tls::OwnedKex,
     principals: HashSet<[u8; 32]>,
+    builder: Option<Arc<build::Builder>>,
     custody: Mutex<Custody>,
     changed: Condvar,
 }
@@ -96,12 +99,23 @@ pub(in crate::request) fn serve(
     if principals.is_empty() || principals.len() > 1024 {
         return Err("configure between 1 and 1024 runner principals".into());
     }
+    let builder = build::Builder::open(compiler, &credentials)?.map(Arc::new);
+    let role = match &builder {
+        Some(builder) => {
+            let builder = builder.clone();
+            Role::Build(Arc::new(move |request: &[u8], result: &[u8]| {
+                builder.publish(request, result)
+            }))
+        }
+        None => Role::Test(signing::Signer::open(compiler, &credentials)?),
+    };
     let server = Arc::new(Server {
         tls: Arc::new(tls),
         profile,
         principals,
+        builder,
         custody: Mutex::new(Custody::recover(
-            signing::Signer::open(compiler, &credentials)?,
+            role,
             &hirsel_config_schema::runner_profile::load(Some(installed))?,
         )?),
         changed: Condvar::new(),
@@ -239,9 +253,13 @@ impl Server {
         if header("Transfer-Encoding")?.is_some() {
             return Err(400);
         }
+        let route = match self.builder {
+            Some(_) => build::ROUTE,
+            None => ROUTE,
+        };
         let path = request
             .path
-            .and_then(|p| p.strip_prefix(ROUTE)?.strip_prefix('/'))
+            .and_then(|p| p.strip_prefix(route)?.strip_prefix('/'))
             .ok_or(404u16)?;
         let (id, resource) = path.split_once('/').unwrap_or((path, ""));
         if !hex(id, 32) {
@@ -256,13 +274,46 @@ impl Server {
             .transpose()
             .map_err(|_| 400u16)?
             .unwrap_or(0);
+        let probe = request.method == Some("GET") && resource == "admission" && length == 0;
+        if let Some(builder) = &self.builder
+            && (probe || (request.method == Some("PUT") && resource.is_empty()))
+        {
+            let claim = build::Claim {
+                compiler: header("Hirsel-Compiler")?,
+                target: header("Hirsel-Target")?,
+                builder: header("Hirsel-Builder")?,
+            };
+            if let Err((status, body)) = builder.admit(&claim) {
+                return Ok(Response::new((status, body.to_vec()), None));
+            }
+            if probe {
+                return Ok(Response::new((204, Vec::new()), None));
+            }
+        }
         match (request.method, resource) {
             (Some("PUT"), "") => {
-                if header("Content-Type")? != Some("application/vnd.hirsel.test-workspace.v1") {
-                    return Err(415);
-                }
-                if length < 4 || length > snapshot::WIRE_BYTES as u64 {
-                    return Err(413);
+                match &self.builder {
+                    Some(_) => {
+                        if header("Content-Type")? != Some(build::CONTENT_TYPE) {
+                            return Err(415);
+                        }
+                        if length == 0 {
+                            return Err(400);
+                        }
+                        if length > build::REQUEST_BYTES as u64 {
+                            return Err(413);
+                        }
+                    }
+                    None => {
+                        if header("Content-Type")?
+                            != Some("application/vnd.hirsel.test-workspace.v1")
+                        {
+                            return Err(415);
+                        }
+                        if length < 4 || length > snapshot::WIRE_BYTES as u64 {
+                            return Err(413);
+                        }
+                    }
                 }
                 let (mut file, expires) =
                     self.custody.lock().unwrap().reserve(key, Instant::now())?;
@@ -272,9 +323,28 @@ impl Server {
                 let complete =
                     io::copy(&mut reader.by_ref().take(length), &mut file).ok() == Some(length);
                 reader.get_mut().sock.1 = request_deadline;
-                let started = self.custody.lock().unwrap().uploaded(key, file, complete);
+                let mut refusal = Vec::new();
+                let upload = match (&self.builder, complete) {
+                    (_, false) => Err(400),
+                    (None, true) => Ok(()),
+                    (Some(builder), true) => {
+                        let mut request = vec![0; length as usize];
+                        match file.as_file().read_exact_at(&mut request, 0) {
+                            Err(_) => Err(503),
+                            Ok(()) => builder.validate(&request).map_err(|error| {
+                                refusal = build::bounded(error.to_string());
+                                422
+                            }),
+                        }
+                    }
+                };
+                let started = self.custody.lock().unwrap().uploaded(key, file, upload);
                 self.changed.notify_one();
-                Ok(Response::new((202, vec![]), Some(started?)))
+                match started {
+                    Ok(expires) => Ok(Response::new((202, vec![]), Some(expires))),
+                    Err(422) => Ok(Response::new((422, refusal), None)),
+                    Err(status) => Err(status),
+                }
             }
             (Some("GET"), path) if length == 0 => {
                 let (reply, expires) = self.custody.lock().unwrap().read(key, path);

@@ -12,6 +12,8 @@
 //! once, whichever program and build reached it.
 use super::*;
 use hirsel_core_ids::dev_diag::DevDiag;
+#[path = "release_native/offload.rs"]
+pub(crate) mod offload;
 #[path = "release_partitioning.rs"]
 mod partitioning;
 #[path = "release_native/parts.rs"]
@@ -129,8 +131,19 @@ fn emit_release_image(
     std: &StdSide,
     memory: Option<(crate::assembly_memory::Probe, u64)>,
     spool: &super::object_product::Spool,
+    worker: Option<&offload::Worker<'_>>,
 ) -> Result<(ReleaseUnit, Parts, Vec<Held>), NativeStop> {
     let phase = crate::meter::trace::span("release plan program partitions");
+    let dispatch = offload::Dispatch::new(
+        options,
+        &joined,
+        entry_function,
+        entered,
+        closed_executable,
+        runtime,
+        std,
+        worker,
+    );
     joined.external_call_sites = !options.foreign_grants.is_empty();
     joined.law_observation = options.recording;
     joined.track_pack_owners = options.output_kind != hirsel_core_layout::OutputKind::Executable;
@@ -321,7 +334,7 @@ fn emit_release_image(
         .into_iter()
         .collect();
     let printed = DevDiag::LlvmPrintedOracle.is_set();
-    let cached = if printed {
+    let cached = if printed || worker.is_some() {
         None
     } else {
         load_parts(store, spool, unit, false)?
@@ -376,7 +389,11 @@ fn emit_release_image(
                         );
                     }
                     reused_partitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok::<_, NativeStop>(hit);
+                    return Ok::<_, NativeStop>(offload::Piece::Ready(hit.0, hit.1));
+                }
+                let output_key = key.unwrap_or(unit);
+                if let Some(piece) = dispatch.lookup(store, spool, output_key)? {
+                    return Ok(piece);
                 }
                 lowered_partitions.fetch_add(
                     usize::from(key.is_some()),
@@ -441,7 +458,7 @@ fn emit_release_image(
                 if let Some(key) = key {
                     store.put_keyed_value(key, &record)?;
                 }
-                Ok((record, held))
+                Ok(dispatch.generated(output_key, record, held)?)
             };
             let made = hirsel_llvm_lazy::lower_release(
                 module,
@@ -465,16 +482,15 @@ fn emit_release_image(
             RELEASE_LOWERED.set(RELEASE_LOWERED.get() + lowered);
             #[cfg(any(test, feature = "native-test-fixtures"))]
             RELEASE_PEAK.set(RELEASE_PEAK.get().max(peak.into_inner()));
-            let mut joined = Joined::default();
-            for (record, held) in made.map_err(|stop| match stop {
+            let made = made.map_err(|stop| match stop {
                 hirsel_llvm_lazy::ReleaseStop::Lower(message) => emit(message),
                 hirsel_llvm_lazy::ReleaseStop::Partition(stop) => stop,
-            })? {
-                joined.add(record, held);
-            }
-            let (mut record, held) = joined.finish();
+            })?;
+            let (mut record, held) = dispatch.finish(store, spool, made)?;
             record.remarks.sort_unstable();
-            store.put_keyed_value(unit, &record)?;
+            if worker.is_none() && remote.as_ref().is_none_or(|r| r.basis().is_empty()) {
+                store.put_keyed_value(unit, &record)?;
+            }
             (record, held)
         }
     };
@@ -538,6 +554,7 @@ pub(super) fn release_objects(
     store: &Store,
     closed_executable: bool,
 ) -> Result<Emitted, NativeStop> {
+    offload::check(options)?;
     let phase = crate::meter::trace::span("release program preparation and emission");
     let spool = super::object_product::Spool::new(store);
     let selection = codegen
@@ -718,6 +735,7 @@ fn prepare_release_unit(
         std,
         memory,
         spool,
+        None,
     )
 }
 
@@ -802,6 +820,7 @@ b0(v0: ptr(place t1)):
                 &std,
                 None,
                 &spool,
+                None,
             )
             .unwrap();
             store.commit().unwrap();

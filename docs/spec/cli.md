@@ -80,7 +80,7 @@ To stop an installed host and all its public sockets, run
 `sudo systemctl start hirsel.service`.
 
 `sudo hirsel up --role runner [--runner-profile FILE] [--units DIR]` installs
-a dedicated HTTPS test runner. The optional HCFG profile sets the installation's
+a dedicated HTTPS test or build runner. The optional HCFG profile sets the installation's
 resource limits and attempt custody. Serving and joined hosts reject
 `--runner-profile`. A changed installation refuses with `RunnerBusy` while a
 slot holds custody. See [Runner installation and profiles](launch.md#runner-installation).
@@ -1232,7 +1232,7 @@ whose `If-None-Match: *` or `If-Match` does not hold. The trust rules:
   fetches its entries by ranged `GET`s, those of one pack close together in one
   range.
 - The Depot carries release std sides (the side's records and blobs, in
-  one pack), object records (release program parts and the unit objects of a
+  one pack), signed release partitions, object records (release program parts and the unit objects of a
   development build), Cranelift development instances, package images and signed test
   passes. No kind exists for an executable, coverage or a `.hirsel-mod`
   ([PACK-1](packing.md#pack-1-trust));
@@ -1300,8 +1300,7 @@ whose `If-None-Match: *` or `If-Match` does not hold. The trust rules:
   and drops the rest; a request `hirsel serve` answers never waits for them. A
   401 or 403 on a write stops the request's writes and none of its reads. A
   received record is never signed again.
-- Received records never enter `keys/`. The launcher and the runner host open no
-  remote, so they reuse only mappings this host produced, and an executable
+- Received records never enter `keys/`. The launcher and the serving host reuse only mappings this host produced, and an executable
   linked over received content is stored under a link key apart from one
   linked over none. A recorded request answer names the builders and checkers
   whose records it rests on and is reused only while the request trusts every
@@ -1489,6 +1488,62 @@ is skipped for that request as if none were configured, with no connection attem
 lookup and no endpoint marked down. A `file://` remote cache needs no transport and is used as
 in any other request.
 
+### Remote compilation
+
+`hirsel build --release --remote HTTPS_URL [package-dir]` compiles the
+release partitions this host is missing on an authenticated builder and links
+the executable locally. It builds one ordinary executable for the host target
+with the running compiler. The request plans the build, takes every local and
+Depot hit first, and sends nothing when every partition hits. Otherwise it
+sends one batch containing the compiler identity, the sorted keys of the missing
+partitions (a single unit key for a smaller build) and the validated joined
+CoreIR they are lowered from. The batch carries no source tree, no launch
+record and no credential other than the bearer token. The joined program names
+definitions and holds literals, so treat it as source code.
+
+The builder publishes its results to the configured Depot, signed by its own
+key, before it answers. The client then reads the Depot again, verifies every
+received record like any other Depot hit ([Remote cache](#remote-cache)),
+joins the parts in plan order and links.
+
+The private user configuration's `cache` must be an `https://` remote whose
+`trusted` list holds exactly one key, the builder's, and no `namespace`.
+Set `HIRSEL_BUILD_REMOTE_TOKEN` to the builder's bearer token. `HTTPS_URL` is
+an origin without a path, query or user information. The request admits
+`-o`, `--entry`, `--locked`, `--package-store`, `--store`, `--dir`, `--grant`
+other than `Foreign=`, `--metrics`, `--no-debug-bundle`, `--json`,
+`--set build.root_limit=BYTES` and `--set host.remote.*`. Every other option is refused before any work,
+including `--offline`, `--frozen`, `--workspace`, `--recipe`, `--target`,
+`--emit`, `--backend`, `--opt-goal` and `--show-settings`. A package that
+turns on recording or grants a foreign interface is refused too.
+
+The client speaks to the builder under the same TLS policy as `test --remote`,
+and never follows a redirect. See the [builder guide](../remote-build-runner.md)
+for credentials, size limits and installation.
+
+- `GET /v1/build-attempts/<attempt>/admission`, under a fresh random 128-bit
+  attempt ID in lowercase hex, sends no program data. `Hirsel-Compiler` names
+  the compiler identity and `Hirsel-Builder` the trusted key, both in 64
+  lowercase hex digits, and `Hirsel-Target` the host target triple. The
+  builder answers 204 when it serves all three, or 412 naming the first that
+  differs.
+- `PUT /v1/build-attempts/<attempt>` sends the same headers,
+  `Content-Type: application/vnd.hirsel.build.v1` and the batch (at most
+  32 MiB) as the body. An accepted attempt answers 202 with
+  `Hirsel-Custody-Remaining-Ms`, which bounds the wait. A builder that omits
+  it fails the protocol.
+- `GET` on the same URL answers 202 while the attempt runs, 200 with an empty
+  body once its results are published to the Depot, and 422 with a short
+  diagnostic when the compilation failed.
+- `DELETE` on the same URL cancels the attempt. The client sends it whenever it
+  stops waiting, including after Ctrl-C, which exits 130.
+
+A 429, 502, 503 or 504, a transport failure or an expired wait exits 75 and
+names the builder as unavailable. A 422 or any other answer exits 2. The
+client never retries an attempt and never compiles a missing partition
+locally. Running the request again reads the Depot first, so it reuses
+whatever an earlier attempt published.
+
 ## Resident compiler
 
 `hirsel serve` keeps one compiler process per user and toolchain. That
@@ -1506,7 +1561,8 @@ If neither root is available, it uses `/tmp/hirsel-<uid>`.
 `hirsel check`, `hirsel build`, `hirsel run` and `hirsel test` send their
 request to their toolchain's resident compiler by default, starting one when
 none runs. `--workspace` runs its members in its own workspace session,
-`test --remote` dispatches to a remote runner without local compilation, and
+`test --remote` dispatches to a remote runner without local compilation,
+`build --remote` runs in the client process with the client's builder token, and
 structured `run --json` runs in the client process for its guest descriptors;
 `test --fixture` routes through the resident as an ordinary `test` session.
 Routing `check` through the resident does not change the received-image rule:

@@ -35,6 +35,7 @@ impl Offer {
             Self::Record(Kind::Image, _, key) | Self::Image(_, key, _) => (2, *key),
             Self::Side(_, key) => (3, *key),
             Self::Record(Kind::TestVerdict, _, key) => (4, *key),
+            Self::Record(Kind::Partition, _, key) => (5, *key),
         }
     }
 }
@@ -271,17 +272,33 @@ impl Remote {
         if matches!(catalog.base, CatalogBase::Unavailable) {
             return;
         }
+        let units = offers
+            .into_iter()
+            .filter_map(|offer| self.unit(offer, &depot));
+        if let Ok(packs) = self.write_packs(signer, units)
+            && !packs.is_empty()
+        {
+            let _ = self.list(signer, catalog, &packs);
+        }
+    }
+
+    /// Write `units` as new packs of at most `host.remote.blob_bytes` of
+    /// entries (or one entry); a whole unit over that bound is skipped. A
+    /// refused write stops before the rest, leaving the packs written so far
+    /// listed by no catalog.
+    pub(super) fn write_packs(
+        &self,
+        signer: &Signer,
+        units: impl IntoIterator<Item = Unit>,
+    ) -> io::Result<Vec<Listing>> {
         let mut packs = Vec::new();
         let mut current: Vec<Put<Entry>> = Vec::new();
         let mut filled = 0;
-        let mut flush = |current: &mut Vec<Put<Entry>>, filled: &mut u64| {
-            *filled = 0;
+        let mut flush = |current: &mut Vec<Put<Entry>>| -> io::Result<()> {
             if current.is_empty() {
-                return true;
+                return Ok(());
             }
-            let Ok((bytes, listing)) = signer.pack(std::mem::take(current)) else {
-                return false;
-            };
+            let (bytes, listing) = signer.pack(std::mem::take(current))?;
             match self.endpoint.put(
                 &depot::pack_path(self.root(), listing.0),
                 &bytes,
@@ -289,74 +306,82 @@ impl Remote {
             ) {
                 Wrote::Stored | Wrote::Conflict => {
                     packs.push(listing);
-                    true
+                    Ok(())
                 }
-                Wrote::Refused => false,
+                Wrote::Refused => Err(io::Error::other("the depot refused a pack")),
             }
         };
         let bound = self.policy.blob_bytes;
-        for offer in offers {
-            let Some(unit) = self.unit(offer, &depot) else {
-                continue;
-            };
-            let len = |put: &Put<Entry>| put.bytes.len() as u64;
+        let len = |put: &Put<Entry>| put.bytes.len() as u64;
+        for unit in units {
             if unit.whole {
                 let total = unit.puts.iter().map(len).sum::<u64>();
                 if total > bound {
                     continue;
                 }
-                if filled + total > bound && !flush(&mut current, &mut filled) {
-                    return;
+                if filled + total > bound {
+                    flush(&mut current)?;
+                    filled = 0;
                 }
                 filled += total;
                 current.extend(unit.puts);
             } else {
                 for put in unit.puts {
-                    if filled + len(&put) > bound && !flush(&mut current, &mut filled) {
-                        return;
+                    if filled + len(&put) > bound {
+                        flush(&mut current)?;
+                        filled = 0;
                     }
                     filled += len(&put);
                     current.push(put);
                 }
             }
         }
-        if !flush(&mut current, &mut filled) || packs.is_empty() {
-            return;
-        }
-        self.list(signer, catalog, &packs);
+        flush(&mut current)?;
+        Ok(packs)
     }
 
-    fn list(&self, signer: &Signer, mut catalog: Catalog, packs: &[Listing]) {
+    /// Extend the signer's catalog by `packs` in one conditional write, read
+    /// again and retried when another writer moved it first. `Ok` means the
+    /// depot's catalog lists every pack.
+    pub(super) fn list(
+        &self,
+        signer: &Signer,
+        mut catalog: Catalog,
+        packs: &[Listing],
+    ) -> io::Result<()> {
         let path = depot::catalog_path(self, self.root(), &signer.builder);
         for _ in 0..CATALOG_TRIES {
             let mut rows = catalog.packs.clone();
             rows.extend_from_slice(packs);
             rows.sort();
             rows.dedup_by_key(|row| row.0);
-            let Ok(bytes) = signer.catalog_pack(&rows) else {
-                return;
-            };
+            let bytes = signer.catalog_pack(&rows)?;
+            if bytes.len() as u64 > self.policy.work_bytes {
+                return Err(io::Error::other(
+                    "the catalog would exceed host.remote.work_bytes",
+                ));
+            }
             let condition = match &catalog.base {
                 CatalogBase::Verified(etag) => Condition::Matches(etag),
                 CatalogBase::Missing => Condition::Absent,
-                CatalogBase::Unavailable => return,
+                CatalogBase::Unavailable => {
+                    return Err(io::Error::other("the depot's catalog is unavailable"));
+                }
             };
             match self.endpoint.put(&path, &bytes, condition) {
-                Wrote::Stored | Wrote::Refused => return,
+                Wrote::Stored => return Ok(()),
+                Wrote::Refused => return Err(io::Error::other("the depot refused the catalog")),
                 Wrote::Conflict => {}
             }
-            let Ok(keep) = Store::cas(&self.cache) else {
-                return;
-            };
-            let Ok(current) = depot::catalog(self, Some(&keep), self.root(), &signer.builder)
-            else {
-                return;
-            };
-            catalog = current;
+            let keep = Store::cas(&self.cache)?;
+            catalog = depot::catalog(self, Some(&keep), self.root(), &signer.builder)?;
         }
+        Err(io::Error::other(
+            "the depot's catalog kept moving under concurrent writers",
+        ))
     }
 
-    fn unit(&self, offer: Offer, depot: &Depot) -> Option<Unit> {
+    pub(super) fn unit(&self, offer: Offer, depot: &Depot) -> Option<Unit> {
         let builder = &self.signer.as_ref()?.builder;
         let local = |origin: &[u8; 32]| *origin == hpack::LOCAL;
         match offer {

@@ -13,7 +13,7 @@ use crate::store::hpack::{self, Pack};
 use crate::store::{Bare, Store, checksum, kind};
 use hirsel_core_ids::ContentHash;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -484,6 +484,9 @@ pub(super) enum CatalogBase {
 pub(super) struct Catalog {
     pub(super) base: CatalogBase,
     pub(super) packs: Vec<Listing>,
+    /// Whether this read reached the depot's current catalog, rather than
+    /// falling back to the copy kept.
+    fresh: bool,
 }
 
 struct Listed {
@@ -494,6 +497,13 @@ struct Listed {
 pub(super) struct Depot {
     catalogs: HashMap<ContentHash, Catalog>,
     packs: HashMap<ContentHash, Vec<Listed>>,
+    unreached: HashSet<ContentHash>,
+}
+
+enum Indexed {
+    Open(Pack),
+    Refused,
+    Unreachable,
 }
 
 type Want<'a> = (&'a Listed, usize);
@@ -534,10 +544,14 @@ impl Depot {
         let mut depot = Self {
             catalogs: HashMap::new(),
             packs: HashMap::new(),
+            unreached: HashSet::new(),
         };
         let mut wanted = Vec::new();
         for ((root, builder), catalog) in pairs.into_iter().zip(catalogs) {
             let catalog = catalog?;
+            if !catalog.fresh {
+                depot.unreached.insert(builder.id);
+            }
             wanted.extend(
                 catalog
                     .packs
@@ -552,9 +566,15 @@ impl Depot {
             index(remote, keep.as_ref(), root, builder, *listing)
         });
         for ((root, builder, (name, ..)), pack) in wanted.into_iter().zip(indexes) {
-            if let Some(pack) = pack? {
-                let path = pack_path(root, name);
-                (depot.packs.entry(builder.id).or_default()).push(Listed { path, pack });
+            match pack? {
+                Indexed::Open(pack) => {
+                    let path = pack_path(root, name);
+                    (depot.packs.entry(builder.id).or_default()).push(Listed { path, pack });
+                }
+                Indexed::Refused => {}
+                Indexed::Unreachable => {
+                    depot.unreached.insert(builder.id);
+                }
             }
         }
         Ok(depot)
@@ -562,6 +582,12 @@ impl Depot {
 
     pub(super) fn catalog(&self, builder: &Builder) -> Catalog {
         self.catalogs.get(&builder.id).cloned().unwrap_or_default()
+    }
+
+    /// Whether this read reached `builder`'s current catalog and the index
+    /// of every pack it lists in every namespace read.
+    pub(super) fn reached(&self, builder: &Builder) -> bool {
+        !self.unreached.contains(&builder.id)
     }
 
     fn find(
@@ -862,6 +888,7 @@ pub(super) fn catalog(
                 return Ok(Catalog {
                     base: etag.map_or(CatalogBase::Unavailable, CatalogBase::Verified),
                     packs,
+                    fresh: true,
                 });
             }
         }
@@ -869,6 +896,7 @@ pub(super) fn catalog(
             return Ok(Catalog {
                 base: CatalogBase::Missing,
                 packs: Vec::new(),
+                fresh: true,
             });
         }
         Got::Unchanged => {
@@ -876,6 +904,7 @@ pub(super) fn catalog(
                 .map(|(etag, packs)| Catalog {
                     base: CatalogBase::Verified(etag),
                     packs,
+                    fresh: true,
                 })
                 .unwrap_or_default());
         }
@@ -885,6 +914,7 @@ pub(super) fn catalog(
     Ok(Catalog {
         base: CatalogBase::Unavailable,
         packs: kept.map(|(_, packs)| packs).unwrap_or_default(),
+        fresh: false,
     })
 }
 
@@ -894,7 +924,7 @@ fn index(
     root: &Root,
     builder: &Builder,
     (name, len, index_at): Listing,
-) -> io::Result<Option<Pack>> {
+) -> io::Result<Indexed> {
     let kept_store = keep.map(|keep| keep.clone().origin(builder.id));
     let opened = |index: Vec<u8>| {
         let pack =
@@ -905,23 +935,23 @@ fn index(
         && let Some(entry) = store.entry(kind::DEPOT, ContentHash(name))?
         && let Some(pack) = opened(entry.to_vec())
     {
-        return Ok(Some(pack));
+        return Ok(Indexed::Open(pack));
     }
     if index_at > len || len - index_at > remote.policy.work_bytes {
-        return Ok(None);
+        return Ok(Indexed::Refused);
     }
     let Some(index) = remote.endpoint.range(&pack_path(root, name), index_at, len) else {
-        return Ok(None);
+        return Ok(Indexed::Unreachable);
     };
     let Some(pack) = opened(index.clone()) else {
-        return Ok(None);
+        return Ok(Indexed::Refused);
     };
     if remote.persist_cache
         && let Some(store) = &kept_store
     {
         store.put_entry(kind::DEPOT, ContentHash(name), index.into())?;
     }
-    Ok(Some(pack))
+    Ok(Indexed::Open(pack))
 }
 
 pub(super) fn valid_entries(pack: &Pack) -> bool {

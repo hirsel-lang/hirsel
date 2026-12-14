@@ -18,7 +18,8 @@
 //! Any other origin is a release std side's key: the side's records and
 //! blobs, all in one pack. A package image is admitted only by
 //! `trusted_checkers`, a separate list: its signer and every contributor
-//! must be in it ([`Remote::package_image`]).
+//! must be in it ([`Remote::package_image`]). A remote build's partition
+//! response is admitted only from a `trusted` builder ([`Remote::partition`]).
 //!
 //! A session is opened by a build or test request (`request::run`) after the
 //! launcher, host and operator commands have returned. On its first local
@@ -41,6 +42,8 @@
 //! packs and one catalog update (`upload`); a request that exits waits for
 //! that up to `host.remote.drain_s` ([`Remote::finish_uploads`]), and a
 //! served request never waits.
+#[path = "remote_build.rs"]
+pub mod build;
 #[path = "remote_depot.rs"]
 mod depot;
 #[path = "remote_export.rs"]
@@ -48,6 +51,8 @@ mod export;
 pub use export::export;
 #[path = "remote_image.rs"]
 mod image;
+#[path = "remote_partitions.rs"]
+mod partitions;
 #[path = "remote_upload.rs"]
 mod upload;
 #[path = "remote_verdict.rs"]
@@ -69,7 +74,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use verdict::{Domain, Tier};
 
@@ -154,13 +159,16 @@ pub(crate) enum Kind {
     /// in `trusted_checkers` admits one.
     Image,
     TestVerdict,
+    /// A remote build's response for one partition key, under its record
+    /// name (`partitions::name`). Only a `trusted` builder's is admitted.
+    Partition,
 }
 
 impl Kind {
     fn blobs(self, store: &Store, builder: &Builder) -> Store {
         match self {
             Self::Image => store.clone().origin(builder.id),
-            Self::Object | Self::Instance | Self::TestVerdict => store.clone(),
+            Self::Object | Self::Instance | Self::TestVerdict | Self::Partition => store.clone(),
         }
     }
 }
@@ -176,6 +184,7 @@ fn blob_names(remote: &Remote, kind: Kind, payload: &[u8]) -> Option<Vec<Content
             .into_iter()
             .map(|(_, address)| address)
             .collect(),
+        Kind::Partition => partitions::Record::parse(payload)?.parts,
     };
     names.sort();
     names.dedup();
@@ -271,6 +280,7 @@ pub struct Remote {
     depot: Arc<Mutex<Option<Arc<Depot>>>>,
     uploads: Option<Arc<Uploads>>,
     owns_uploads: bool,
+    executor: OnceLock<Arc<dyn build::Executor>>,
     /// Whether depot reads persist catalogs, pack indexes and fetched verdicts
     /// into local stores (`false` under `--no-cache-write`).
     pub(crate) persist_cache: bool,
@@ -493,6 +503,7 @@ impl Remote {
             depot: self.depot.clone(),
             uploads: self.uploads.clone(),
             owns_uploads: false,
+            executor: self.executor.clone(),
             persist_cache: self.persist_cache,
         }
     }
@@ -516,6 +527,7 @@ impl Remote {
             depot: Arc::default(),
             uploads: None,
             owns_uploads: false,
+            executor: self.executor.clone(),
             persist_cache: false,
         }
     }
@@ -652,6 +664,7 @@ impl Remote {
             depot: Arc::default(),
             uploads,
             owns_uploads: true,
+            executor: OnceLock::new(),
             persist_cache: true,
         };
         let uploads = (signer.is_some())
@@ -690,6 +703,13 @@ impl Remote {
         if let Some(depot) = &*depot {
             return Ok(Arc::clone(depot));
         }
+        let opened = Arc::new(Depot::open(self, &self.listed())?);
+        *depot = Some(Arc::clone(&opened));
+        Ok(opened)
+    }
+
+    /// Every key whose catalog a depot read asks for.
+    fn listed(&self) -> Vec<Builder> {
         let mut builders = self.trusted.clone();
         for checker in &self.checkers {
             if !builders.iter().any(|b| b.id == checker.id) {
@@ -697,9 +717,7 @@ impl Remote {
             }
         }
         builders.extend_from_slice(&self.testers);
-        let opened = Arc::new(Depot::open(self, &builders)?);
-        *depot = Some(Arc::clone(&opened));
-        Ok(opened)
+        builders
     }
 
     pub(crate) fn object(
@@ -729,7 +747,7 @@ impl Remote {
         let listed = match kind {
             Kind::TestVerdict => &self.testers,
             Kind::Image => &self.checkers,
-            Kind::Object | Kind::Instance => &self.trusted,
+            Kind::Object | Kind::Instance | Kind::Partition => &self.trusted,
         };
         let mut found = None;
         for builder in listed {
@@ -751,7 +769,7 @@ impl Remote {
             }
         }
         if let Some((builder, _)) = &found
-            && matches!(kind, Kind::Instance | Kind::Object)
+            && matches!(kind, Kind::Instance | Kind::Object | Kind::Partition)
         {
             self.used.lock().unwrap().builders.insert(builder.id);
         }

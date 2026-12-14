@@ -293,6 +293,19 @@ hirsel build app --release --set build.root_limit=1048576 -o hello
 hirsel run app --dir . --grant Stdout -- input.txt normal
 ```
 
+For a remote release, configure [one trusted builder](spec/cli.md#remote-compilation)
+and its HTTPS Depot. Supply the runner token through `HIRSEL_BUILD_REMOTE_TOKEN`.
+The builder can see the checked program, including literals and names. Keep the
+[builder and Depot](remote-build-runner.md) private to the people who may read it.
+
+```sh
+hirsel build app --release --set build.root_limit=1048576 --remote https://builder.example -o hello
+```
+
+Checking and linking stay local. The runner compiles missing release partitions.
+A complete cache hit needs no runner. If the builder is unavailable, the command
+exits 75. Omit `--remote` to compile misses locally.
+
 `main` receives its authority as parameters ([entry grants](spec/capabilities.md#cap-4-entry-grants)).
 `--dir PATH` grants a confined directory, one per Dir parameter in order, and
 `--grant KIND` grants `Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Process`, or

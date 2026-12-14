@@ -95,7 +95,7 @@ pub(super) fn route(args: &[String]) -> Option<Route> {
     for option in &invocation.options {
         match option {
             Opt::Workspace => return None,
-            Opt::TestRemote(_) => return None,
+            Opt::Remote(_) => return None,
             Opt::Inputs(value) => manifest = Some(PathBuf::from(value)),
             Opt::Recipe(value) => recipe = Some(value.clone()),
             Opt::Entry(value) => entry = Some(value.clone()),

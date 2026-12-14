@@ -27,6 +27,8 @@ mod packages;
 mod publication;
 mod rebind;
 mod release;
+mod remote_build;
+mod remote_runner;
 pub(crate) mod remote_test;
 mod test_command;
 mod test_revision;
@@ -150,6 +152,7 @@ fn run_compiler_request(
         expect_verdict,
         diagnose,
         mut grants,
+        remote_build,
         json,
     } = flags;
     let diagnostic_paths = DiagnosticPaths::from_env(json)?;
@@ -427,6 +430,12 @@ fn run_compiler_request(
             .map(|kit| kit.platform_pack(compiler, &target))
             .transpose()?
             .flatten();
+        options.output_kind = output_kind;
+        options.standalone = standalone;
+        flags::bind_native_request(&mut options, &remote, &verdict_epochs, instance_limit);
+        options.debug_lines = debug_lines.unwrap_or(options.debug_lines);
+        options.workers = workers;
+        options.recording = needs_recording;
         Ok(options)
     };
     if let Some(publication) = stored_recipe {
@@ -437,18 +446,12 @@ fn run_compiler_request(
             store.clone(),
             true,
         )?;
-        options.output_kind = output_kind;
         options.require_entry_grants = output_kind == OutputKind::Executable;
-        options.standalone = standalone;
-        flags::bind_native_request(&mut options, &remote, &verdict_epochs, instance_limit);
         options.backend = output::recipe_backend(recipe.launch.backend, backend)?;
         options.codegen = hirsel_core_ids::CodegenProfile::native_default(
             release || (matches!(options.backend, Backend::Llvm) && backend.is_none()),
         );
-        options.debug_lines = debug_lines.unwrap_or(options.debug_lines);
         options.logical_charge_report = logical_charge_report;
-        options.recording = needs_recording;
-        options.workers = workers;
         let recipe = release_manifest.as_ref().map(|_| recipe.clone());
         let library = installed_std
             .as_ref()
@@ -565,6 +568,9 @@ fn run_compiler_request(
         CheckRequest::from_app(app, libraries, &store)?
     };
     let test_exact = test_schedule.resolve(&mut request, &mut package_owner, entry, test_exact)?;
+    if remote_build {
+        remote_build::admit_launch(needs_recording, &grants)?;
+    }
     if let Some((lock, workspace)) = pending_lock {
         package_stages.measure("lock publication", || lock.commit(&workspace))?;
     }
@@ -646,24 +652,19 @@ fn run_compiler_request(
                 request.store.clone(),
                 !test_schedule.no_rt(test_command, emit_recipe, output_kind),
             )?;
-            options.output_kind = output_kind;
             options.require_entry_grants =
                 recipe_command && !emit_recipe && output_kind == OutputKind::Executable;
-            options.standalone = standalone;
-            flags::bind_native_request(&mut options, &remote, &verdict_epochs, instance_limit);
             options.backend = native_backend;
             options.codegen = codegen;
             if native_backend == Backend::Llvm || test_schedule.runs_llvm() {
                 options.require_llvm_size_std(installed_std.as_deref())?;
             }
-            options.debug_lines = debug_lines.unwrap_or(options.debug_lines);
             options.sizing = sizing_entry.clone();
             options.root_limit =
                 settings::root_limit(root_limit, settings::RootLimit::Development)?;
             options.default_place_root = default_place_root.filter(|_| replay_plan.is_none());
             options.place_allowance = n_place;
             options.stack_reserve = stack_reserve.unwrap_or(options.stack_reserve);
-            options.workers = workers;
             options.apply_grants(&grants);
             flags::sim::apply_sim_world(&mut options, sim_world, &sim_flags);
             if !test_command {
@@ -671,7 +672,6 @@ fn run_compiler_request(
             }
             options.logical_charge_report = logical_charge_report;
             options.test_sweep = test_sweep;
-            options.recording = needs_recording;
             options.replay = replay_plan;
             Ok(options)
         };

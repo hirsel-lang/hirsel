@@ -23,12 +23,9 @@ pub(super) fn run(
     let command = invocation.command.name;
     let workspace = invocation.options.contains(&Opt::Workspace);
     let remote_test = crate::request::remote_test::requested(&invocation);
-    invocation.options.retain(|option| {
-        !matches!(
-            option,
-            Opt::ShowSettings | Opt::Workspace | Opt::TestRemote(_)
-        )
-    });
+    invocation
+        .options
+        .retain(|option| !matches!(option, Opt::ShowSettings | Opt::Workspace | Opt::Remote(_)));
     let flags = CompilerFlags::read(invocation.options, command)?;
     output::validate_target_and_flags(command, module::admitted_kind(output_kind), &flags)?;
     flags.admit_opt_goal(emit_recipe, output_kind)?;

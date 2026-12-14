@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the dedicated HTTPS runner law as root in a disposable Linux system manager."""
+import fcntl
 import http.client
 import json
 import os
@@ -75,7 +76,7 @@ def empty(pids):
     assert all(not Path("/proc", pid).exists() for pid in pids), pids
 
 
-def signing_depot(root):
+def signing_depot(root, *, build=False):
     import hashlib
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from threading import Thread
@@ -120,15 +121,25 @@ def signing_depot(root):
             self.reply(201)
 
     server = HTTPServer(("127.0.0.1", 0), Depot)
+    url = f"http://127.0.0.1:{server.server_port}"
+    if build:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(CONFIG / "tls.pem", CONFIG / "tls.key")
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        url = f"https://localhost:{server.server_port}"
     Thread(target=server.serve_forever, daemon=True).start()
-    run("openssl", "genpkey", "-algorithm", "ed25519", "-outform", "DER", "-out", CONFIG / "signing_key")
-    pub = run("openssl", "pkey", "-in", CONFIG / "signing_key", "-inform", "DER", "-pubout", "-outform", "DER")[-32:].hex()
-    settings = f'url: "http://127.0.0.1:{server.server_port}", trusted: [], trusted_checkers: [], trusted_testers: [Tester(key: "{pub}", tier: Sentinel)], verdict_epochs: [], settings: Some(RemoteSettings(record_bytes: Some(1048576), blob_bytes: Some(8388608), work_bytes: Some(16777216)))'
+    key, credential, policy = (("builder_key", "builder-depot-token", "builder.hcfg") if build
+                               else ("signing_key", "depot-token", "verdict.hcfg"))
+    run("openssl", "genpkey", "-algorithm", "ed25519", "-outform", "DER", "-out", CONFIG / key)
+    pub = run("openssl", "pkey", "-in", CONFIG / key, "-inform", "DER", "-pubout", "-outform", "DER")[-32:].hex()
+    builders = f'"{pub}"' if build else ""
+    testers = "" if build else f'Tester(key: "{pub}", tier: Sentinel)'
+    settings = f'url: "{url}", trusted: [{builders}], trusted_checkers: [], trusted_testers: [{testers}], verdict_epochs: [], settings: Some(RemoteSettings(record_bytes: Some(1048576), blob_bytes: Some(8388608), work_bytes: Some(16777216)))'
     def config(extra):
         return f'user_v1.Config(routes: [], cache: Some(Remote({settings}{extra})))\n'
-    (CONFIG / "depot-token").write_text(token)
-    (CONFIG / "verdict.hcfg").write_text(config(', write_auth: Some(Bearer(File("depot-token")))'))
-    for name in ("signing_key", "depot-token", "verdict.hcfg"):
+    (CONFIG / credential).write_text(token)
+    (CONFIG / policy).write_text(config(f', write_auth: Some(Bearer(File("{credential}")))'))
+    for name in (key, credential, policy):
         (CONFIG / name).chmod(0o600)
     reader = root / "reader-config/hirsel"
     reader.mkdir(parents=True)
@@ -138,7 +149,7 @@ def signing_depot(root):
 
 def signed_hit(driver, package, root, env, objects, reader):
     deadline = time.monotonic() + 10
-    while not any(path.startswith("/c/") for path in objects):
+    while not any(path.startswith("/m/c/") for path in objects):
         if time.monotonic() > deadline:
             raise AssertionError(f"runner did not publish a completed signed verdict: {list(objects)}")
         time.sleep(0.05)
@@ -193,6 +204,70 @@ def linked_seeds(driver, package, env):
         os.close(watch)
 
 
+def build_attempt(driver, root, token):
+    tls = UNITS / (SUPERVISOR + ".d")
+    tls.mkdir()
+    (tls / "depot.conf").write_text("[Service]\nEnvironment=SSL_CERT_FILE=%d/tls.pem\n")
+    depot, objects, reader = signing_depot(root, build=True)
+    try:
+        run(driver, "up", "--role", "runner")
+        assert not (UNITS / UNIT).exists()
+        build = "hirsel-build-attempt.service"
+        override = UNITS / (build + ".d")
+        override.mkdir()
+        (override / "isolation.conf").write_text(
+            "[Service]\nExecStartPre=/bin/sh -ec 'test ! -r /etc/hirsel-runner/builder_key; "
+            "test ! -r /run/credentials/hirsel-runner.service/builder_key; "
+            "test ! -r /run/credentials/hirsel-runner.service/builder-depot-token; "
+            "test -r /run/hirsel-runner/build-input; test ! -w /run/hirsel-runner/build-input'\n")
+        run("systemctl", "daemon-reload")
+        assert request(token, "GET", "0"*32) == 404
+        package = root / "app"
+        package.mkdir()
+        (package / "hirsel.hcfg").write_text('pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], build: Some(Build(root_limit: Some(67108864))), program: Some(Program(grants: Some([]))))\n')
+        (package / "main.hirsel").write_text("pub fn main() -> Result[(), Exit] { Error(Exit(status: 7u8)) }\n")
+        run(driver, "lock", package)
+        journal = Path("/var/lib/hirsel-runner/admitted")
+        completed = None
+        for arm in ("local", "remote", "reuse"):
+            env = dict(os.environ, SSL_CERT_FILE=str(CONFIG / "tls.pem"), HIRSEL_BUILD_REMOTE_TOKEN=token,
+                       XDG_CONFIG_HOME=str(root / "empty" if arm == "local" else reader),
+                       HIRSEL_CACHE_DIR=str(root / arm), XDG_CACHE_HOME=str(root / arm))
+            args = [] if arm == "local" else ["--remote", URL]
+            output = root / (arm + ".exe")
+            if arm == "remote":
+                policy = reader / "hirsel/config.hcfg"
+                original = policy.read_text()
+                wrong_key = run("openssl", "genpkey", "-algorithm", "ed25519", "-outform", "DER")
+                wrong = run("openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER", input=wrong_key)[-32:].hex()
+                trusted = original.split('trusted: ["')[1].split('"')[0]
+                policy.write_text(original.replace(trusted, wrong))
+                refused = subprocess.run([driver, "build", package, "--release", *args, "-o", output],
+                                         env=env, capture_output=True, timeout=100)
+                assert refused.returncode and b"different builder key" in refused.stderr, refused
+                assert not objects and not journal.stat().st_size and not output.exists()
+                policy.write_text(original)
+                with (CONFIG / "admission.lock").open() as fence:
+                    fcntl.flock(fence, fcntl.LOCK_EX)
+                    blocked = run(driver, "build", package, "--release", *args, "-o", output,
+                                  "--json", code=75, env=env)
+                    assert b"HTTP 429" in blocked, blocked
+                    assert not objects and not journal.stat().st_size and not output.exists()
+            run(driver, "build", package, "--release", *args, "-o", output, env=env)
+            run(output, code=7)
+            assert output.read_bytes() == (root / "local.exe").read_bytes()
+            if arm == "local":
+                assert not objects and not journal.stat().st_size
+            else:
+                assert journal.stat().st_size == 32
+                assert objects and (completed is None or completed == objects)
+                completed = dict(objects)
+        print("remote release matches local bytes and exit status, with one signed publication for two fresh clients")
+    finally:
+        depot.shutdown()
+        depot.server_close()
+
+
 def exercise(driver, root):
     if any(path.exists() for path in (CONFIG, UNITS / UNIT, UNITS / SUPERVISOR, Path("/var/lib/hirsel"), Path("/var/lib/hirsel-runner"))):
         raise ValueError("the runner law requires a fresh disposable system manager")
@@ -208,6 +283,8 @@ def exercise(driver, root):
     finally:
         serving.rmdir()
     token, stranger = credentials()
+    if sys.argv[2:] == ["--build"]:
+        return build_attempt(driver, root, token)
     depot, objects, reader = signing_depot(root)
     run(driver, "up", "--role", "runner")
     run(driver, "up", "--role", "runner")

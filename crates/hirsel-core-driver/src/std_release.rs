@@ -232,6 +232,22 @@ fn part_final_name(
     name
 }
 
+pub(crate) use stored::build_side;
+
+impl StdSide {
+    fn empty(key: ContentHash) -> Self {
+        Self {
+            key,
+            roots: BTreeSet::new(),
+            summaries: BTreeMap::new(),
+            points: BTreeMap::new(),
+            parts: StdParts::default(),
+            lent: Vec::new(),
+            lowered: 0,
+        }
+    }
+}
+
 pub(crate) fn std_side(
     units: &BTreeMap<Identity, Unit>,
     entry: &Identity,
@@ -241,15 +257,6 @@ pub(crate) fn std_side(
 ) -> Result<StdSide, NativeStop> {
     let generator = Generator::of(options);
     let kin = generator.kin(crate::tool_inputs::llvm_library()?)?;
-    let empty = |key| StdSide {
-        key,
-        roots: BTreeSet::new(),
-        summaries: BTreeMap::new(),
-        points: BTreeMap::new(),
-        parts: StdParts::default(),
-        lent: Vec::new(),
-        lowered: 0,
-    };
     // A coverage build of a library package flags its bodies in the
     // program's own module: a side lends its bodies, so it is cut per
     // definition and holds no records, and its key omits the switch.
@@ -259,7 +266,7 @@ pub(crate) fn std_side(
             .any(|i| self::library(&i.definition) && scope.contains(&i.definition.0.package))
     });
     if covered {
-        return Ok(empty(side_key(kin, false, &[], &[], &[], None)?));
+        return Ok(StdSide::empty(side_key(kin, false, &[], &[], &[], None)?));
     }
     if let Some(side) = prebuilt_side(units, library, kin, rows, options)? {
         return Ok(side);
@@ -272,7 +279,7 @@ pub(crate) fn std_side(
         select::program_side(units, entry)
     };
     if roots.is_empty() {
-        return Ok(empty(side_key(kin, false, &[], &[], &[], None)?));
+        return Ok(StdSide::empty(side_key(kin, false, &[], &[], &[], None)?));
     }
     let units: BTreeMap<_, _> = reached
         .into_iter()

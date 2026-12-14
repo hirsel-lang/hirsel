@@ -331,3 +331,34 @@ pub fn without_lent(std: StdSide) -> StdSide {
         ..std
     }
 }
+
+pub(crate) fn build_side(
+    options: &NativeOptions,
+    expected: ContentHash,
+    frames: &[ContentHash],
+) -> io::Result<StdSide> {
+    let kin = Generator::of(options).kin(crate::tool_inputs::llvm_library()?)?;
+    if frames.is_empty() && expected == side_key(kin, false, &[], &[], &[], None)? {
+        return Ok(StdSide::empty(expected));
+    }
+    let missing = || io::Error::other("remote build requires the same installed release std");
+    let installation =
+        crate::installation::Installed::discover(&hirsel_host_tools::compiler_executable()?)?
+            .ok_or_else(missing)?;
+    let image = installation
+        .product(options.compiler, "std")?
+        .ok_or_else(missing)?;
+    let store = Store::cas_artifact(&image.store_root().join(PREBUILT))?;
+    let (key, mut record) = installed_record(&store, kin)?.ok_or_else(missing)?;
+    if expected != key || record.dependencies.is_some() {
+        return Err(missing());
+    }
+    let mut wanted = frames.iter().peekable();
+    record
+        .lent
+        .retain(|blob| wanted.next_if_eq(&&blob.address).is_some());
+    if wanted.next().is_some() {
+        return Err(missing());
+    }
+    side(&store, key, record, 0).map_err(io::Error::other)
+}

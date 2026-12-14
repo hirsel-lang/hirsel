@@ -229,7 +229,7 @@ flags! {
     LinkOnly ["--link-only"] => "Link each selected test without running it. Check Mach-O structure for Darwin.";
     TestTimeout ["--test-timeout"] "SECONDS" => "Bound each test's execution, excluding build time.";
     Rerun ["--rerun"] => "Execute every selected test, reusing no recorded pass.";
-    TestRemote ["--remote"] "HTTPS_URL" => "Run tests on an authenticated target runner. Unavailable capacity exits 75.";
+    Remote ["--remote"] "HTTPS_URL" => "Run tests on an authenticated target runner, or compile a release build's missing partitions on an authenticated builder. Unavailable capacity exits 75.";
     TestFixture ["--fixture"] "NAME=DIR" => "Bind a read-only test fixture directory to NAME.";
     TestFailed ["--failed"] => "Select recorded failed test instances with their seeds. Honors name selectors; conflicts with seed options.";
     FailFast ["--fail-fast"] => "Start no further test after the first failure and report the tests left unrun.";

@@ -80,6 +80,7 @@ pub(super) struct CompilerFlags {
     pub(super) expect_verdict: Option<String>,
     pub(super) diagnose: bool,
     pub(super) grants: hirsel_pkg::package_dir::Grants,
+    pub(super) remote_build: bool,
     pub(super) json: bool,
 }
 
@@ -102,6 +103,7 @@ impl CompilerFlags {
             match option {
                 Opt::Emit(_) => unreachable!("request validates and removes --emit"),
                 Opt::Json => flags.json = true,
+                Opt::Remote(_) => flags.remote_build = true,
                 Opt::Recipe(value) => {
                     flags.recipe_root = Some(hirsel_core_driver::native::recipe_build::parse_root(
                         &value,
@@ -374,7 +376,6 @@ impl CompilerFlags {
                 | Opt::Watch
                 | Opt::Transitive
                 | Opt::Unused
-                | Opt::TestRemote(_)
                 | Opt::Workspace => unreachable!("CLI early command option"),
             }
         }

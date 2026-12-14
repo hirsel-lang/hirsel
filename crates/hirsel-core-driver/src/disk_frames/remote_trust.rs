@@ -449,7 +449,7 @@ fn signed_test_verdicts_require_the_original_tester() {
     };
     write_locked_app(&writer, root);
     std::fs::create_dir(root.join("lib")).unwrap();
-    std::fs::write(root.join("lib/hirsel.hcfg"), r#"pkg_v1.Package(name: "fixture.test/number", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("number.hirsel", "number")], dependencies: [])"#).unwrap();
+    std::fs::write(root.join("lib/hirsel.hcfg"), r#"pkg_v1.Package(name: "fixture.test/number", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("number.hirsel", "number")], dependencies: [])"#).unwrap();
     std::fs::write(
         root.join("lib/number.hirsel"),
         "pub fn value() -> u64 { 3u64 }\n",
@@ -458,7 +458,7 @@ fn signed_test_verdicts_require_the_original_tester() {
     let packed = tool(&["pack", "lib", "--output", "app/number.hpkg"]);
     let digest = packed.split_whitespace().last().unwrap();
     let manifest = root.join("app/hirsel.hcfg");
-    let text = std::fs::read_to_string(&manifest).unwrap().replace("min_hirsel: \"0.4.4\"", "min_hirsel: \"0.5.0\"").replace("dependencies: [", &format!(r#"tests: Some(Tests(sources: [], root_limit: Some(16777216), grants: [], runs: [])), dependencies: [("number", Published(package: "fixture.test/number", major: 1, root: "{digest}", locator: Archive("number.hpkg"), authority: [])), "#));
+    let text = std::fs::read_to_string(&manifest).unwrap().replace("min_hirsel: \"0.4.4\"", "min_hirsel: \"0.6.0\"").replace("dependencies: [", &format!(r#"tests: Some(Tests(sources: [], root_limit: Some(16777216), grants: [], runs: [])), dependencies: [("number", Published(package: "fixture.test/number", major: 1, root: "{digest}", locator: Archive("number.hpkg"), authority: [])), "#));
     std::fs::write(manifest, text).unwrap();
     std::fs::write(
         root.join("app/main.hirsel"),

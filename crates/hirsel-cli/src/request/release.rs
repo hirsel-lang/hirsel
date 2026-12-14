@@ -240,6 +240,14 @@ impl Report {
                 Some(*product),
                 Some(hirsel_core_driver::executable::output_stop(&error)),
             ),
+            Err(error @ NativeStop::Input(_))
+                if options
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.executor().is_some()) =>
+            {
+                return Err(error.into());
+            }
             Err(error) => {
                 let message = super::launch::handle_native_stop(&error, &mut module_unsupported)?;
                 (None, None, Some(message))

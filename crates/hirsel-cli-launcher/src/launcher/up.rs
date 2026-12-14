@@ -246,9 +246,13 @@ fn is_hirsel_managed_unit(name: &str, existing: &[u8]) -> bool {
                 && text.contains("\nUser=hirsel\n")
                 && text.contains(" fleet control ")
         }
-        "hirsel-runner.service" | "hirsel-test-attempt.service" | "run-hirselwork.mount" => {
-            text.starts_with("[Unit]\nDescription=Hirsel ")
-        }
+        "hirsel-runner.service"
+        | "hirsel-test-attempt.service"
+        | "hirsel-build-attempt.service"
+        | "run-hirselwork.mount" => text.starts_with("[Unit]\nDescription=Hirsel "),
+        "49-hirsel-runner.rules" => text.starts_with(
+            "polkit.addRule(function(action, subject) {\n    if (subject.user !== \"hirsel-runner\"",
+        ),
         _ => false,
     }
 }

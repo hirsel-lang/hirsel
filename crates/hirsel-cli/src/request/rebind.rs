@@ -21,7 +21,7 @@ pub(super) fn validate(request: &Request<Opt>) -> Result<(), String> {
     for option in &request.options {
         let flag = match option {
             Opt::Workspace => "--workspace",
-            Opt::TestRemote(_) => "--remote",
+            Opt::Remote(_) => "--remote",
             Opt::Replay => "--replay",
             Opt::LinkOnly => "--link-only",
             Opt::Output(_) => "-o",

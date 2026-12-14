@@ -2196,6 +2196,9 @@ trusts the same testers, tiers, epochs and namespace and holds no signing key
 or Depot token. The second attempt on an unchanged test is served from the
 mirror instead of starting cold. An attempt never writes to the mirror.
 
+A runner host with `builder.hcfg` in place of `verdict.hcfg` is a build
+runner instead; see [Remote build runner](../remote-build-runner.md).
+
 The launcher reads optional overrides from `/etc/hirsel/host.hcfg` (type `host_v1.Host`).
 The [launch settings](../launch-settings.md) specify bounds including `host.max_places`
 and `host.idle_ms`. Reopening a catalog refuses a live-group limit below its durable Dirty count.
