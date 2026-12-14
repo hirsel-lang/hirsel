@@ -1,0 +1,831 @@
+// Bounded one-allowance fixture law: proves no duplicate spend, no fresh budget
+// from a copy, and no automatic retry of an uncertain external action across two
+// clients, a lost reply, and a Store restart.
+
+type AllowanceRow: codec + send {
+    store_hi: u64,
+    store_lo: u64,
+    remaining: u64,
+    has_reservation: bool,
+    reserved_request: u64,
+}
+
+type RequestRow: codec + send {
+    caller_subject: Bytes,
+    target: u64,
+    run_id: triggers.Id,
+}
+
+type SpendRequest: codec + send {
+    request_id: u64,
+    target: u64,
+    expected_hi: u64,
+    expected_lo: u64,
+}
+
+type SpendOutcome: codec + send =
+    Reserved(triggers.Id)
+    | AlreadyReserved(triggers.Id)
+    | Exhausted
+    | Conflict
+    | StoreMismatch
+
+type DispatchArg: codec + send {
+    request_id: u64,
+    target: u64,
+}
+
+type ExternalError: codec + send = Unavailable()
+
+type ExternalEffect: send {
+    request_id: u64,
+    target: u64,
+    reply: Sender[u64],
+}
+
+type Control: send {
+    effects: Sender[ExternalEffect],
+    parked: Sender[steps.StepId],
+}
+
+type AllowanceHandles: shareable + send {
+    allowance: store.Table[u64, AllowanceRow],
+    requests: store.Table[u64, RequestRow],
+    triggers: triggers.Tables,
+    steps: steps.Tables,
+}
+
+type AllowanceGrants: send = Attempt(runner.TriggerContext, Control) | WireBind()
+
+fn allowance_schema(mut d: store.Declare) -> Result[AllowanceHandles, store.Error] {
+    let allowance_codec: std.codec.Codec[AllowanceRow] = std.codec.of()
+    let allowance = store.declare_table_with(
+        mut d,
+        "allowance.budget",
+        std.codec.key_u64(),
+        allowance_codec,
+    )?
+    let request_codec: std.codec.Codec[RequestRow] = std.codec.of()
+    let requests = store.declare_table_with(
+        mut d,
+        "allowance.requests",
+        std.codec.key_u64(),
+        request_codec,
+    )?
+    let pending = triggers.declare_tables(mut d)?
+    let step_handles = steps.declare_tables(mut d, clone(pending))?
+    Ok(AllowanceHandles(
+        allowance: store.finish(mut d, take allowance)?,
+        requests: store.finish(mut d, take requests)?,
+        triggers: take pending,
+        steps: take step_handles,
+    ))
+}
+
+fn allowance_trigger_tables(h: AllowanceHandles) -> triggers.Tables {
+    clone(h.triggers)
+}
+
+fn allowance_step_tables(h: AllowanceHandles) -> steps.Tables {
+    clone(h.steps)
+}
+
+fn copy_control(c: Control) -> Control {
+    Control(effects: channel.sender(c.effects), parked: channel.sender(c.parked))
+}
+
+fn make_grants(
+    seed: Control,
+    _handles: AllowanceHandles,
+    ctx: runner.TriggerContext,
+) -> Result[AllowanceGrants, Capacity] {
+    Ok(Attempt(runner.share_trigger_context(ctx), copy_control(seed)))
+}
+
+fn make_bind_grants(
+    _seed: Control,
+    _handles: AllowanceHandles,
+    _input: (),
+) -> Result[AllowanceGrants, Capacity] {
+    Ok(WireBind())
+}
+
+fn bind_caller(
+    _grant: AllowanceGrants,
+    supplied: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    ingress_fixture.caller((), supplied)
+}
+
+fn external_dispatch(control: Control, take arg: DispatchArg) -> Result[u64, ExternalError] waits {
+    let (reply, inbox): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    result
+        .unwrap(channel.send(
+        control.effects,
+        ExternalEffect(request_id: arg.request_id, target: arg.target, reply: take reply),
+    ))
+    match channel.receive(inbox) {
+        Ok(ack) => Ok(ack),
+        Error(_) => Error(Unavailable()),
+    }
+}
+
+fn dispatch_body(
+    mut ctx: steps.Ctx[Control],
+    take arg: DispatchArg,
+) -> Result[u64, steps.StepError[ExternalError]] waits {
+    steps.step(mut ctx, take arg, external_dispatch)
+}
+
+fn dispatch_once(
+    g: AllowanceGrants,
+    _caller: runner.Caller,
+    take arg: DispatchArg,
+) -> Result[u64, Capacity] waits {
+    let Attempt(ctx, control) = g else {
+        fail("one-allowance: dispatch_once received non-attempt grant")
+    }
+    let mut allowed: Map[u64, Control] = map.new()
+    map.insert(mut allowed, 0u64, copy_control(control))
+    match steps.run(ctx, take allowed, take arg, dispatch_body) {
+        Ok(ack) => Ok(ack),
+        Error(InDoubt(id)) => {
+            let _ = channel.try_send(control.parked, id)
+            Ok(0u64)
+        },
+        Error(_) => Ok(0u64),
+    }
+}
+
+fn reserve_allowance(
+    mut tx: store.Tx,
+    h: AllowanceHandles,
+    author: runner.Caller,
+    take req: SpendRequest,
+) -> Result[SpendOutcome, u32] {
+    let current_store = store.info(mut tx).id.store
+    if current_store.hi != req.expected_hi || current_store.lo != req.expected_lo {
+        return Ok(StoreMismatch)
+    }
+    let existing = match store.fetch(tx, h.requests, req.request_id) {
+        Ok(v) => v,
+        Error(_) => return Error(1u32),
+    }
+    if let Some(saved) = existing {
+        if saved.caller_subject != author.subject || saved.target != req.target {
+            return Ok(Conflict)
+        }
+        return Ok(AlreadyReserved(saved.run_id))
+    }
+    let current = match store.fetch(tx, h.allowance, 0u64) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(StoreMismatch),
+        Error(_) => return Error(2u32),
+    }
+    if current.store_hi != current_store.hi || current.store_lo != current_store.lo {
+        return Ok(StoreMismatch)
+    }
+    if current.remaining == 0u64 {
+        return Ok(Exhausted)
+    }
+    let target: triggers.Entry[DispatchArg] = result.unwrap(triggers.granted(dispatch_once))
+    let mut entries = triggers.empty_entries()
+    if let Error(_) = triggers.allow(mut entries, target) {
+        return Error(3u32)
+    }
+    let run_id = match steps.schedule(
+        mut tx,
+        h.steps,
+        entries,
+        target,
+        DispatchArg(request_id: req.request_id, target: req.target),
+        2u64,
+        AfterCommit,
+    ) {
+        Ok(id) => id,
+        Error(_) => return Error(4u32),
+    }
+    let next_row = AllowanceRow(
+        store_hi: current.store_hi,
+        store_lo: current.store_lo,
+        remaining: current.remaining - 1u64,
+        has_reservation: true,
+        reserved_request: req.request_id,
+    )
+    if let Error(_) = store.put(mut tx, h.allowance, 0u64, take next_row) {
+        return Error(5u32)
+    }
+    let req_row = RequestRow(caller_subject: clone(author.subject), target: req.target, run_id)
+    if let Error(_) = store.put(mut tx, h.requests, req.request_id, take req_row) {
+        return Error(6u32)
+    }
+    Ok(Reserved(run_id))
+}
+
+fn probe_remaining(
+    mut tx: store.Tx,
+    h: AllowanceHandles,
+    _author: runner.Caller,
+    take _unused: u64,
+) -> Result[u64, u32] {
+    match store.fetch(tx, h.allowance, 0u64) {
+        Ok(Some(row)) => Ok(row.remaining),
+        Ok(None) => Ok(0u64),
+        Error(_) => Error(1u32),
+    }
+}
+
+fn allowance_place(
+    mut r: runner.Registry[AllowanceGrants, AllowanceHandles],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(mut r, allowance_trigger_tables)
+    steps.register(mut r, allowance_step_tables, 131072u64, runner.DEFAULT_STEPS)?
+    runner.granted(mut r, dispatch_once, 131072u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, reserve_allowance, 262144u64, runner.DEFAULT_STEPS * 4u64)?
+    runner.transact_recovered(mut r, probe_remaining, 65536u64, runner.DEFAULT_STEPS)
+}
+
+fn commit_durable[R, E](
+    mut db: store.Db,
+    take attempted: Result[store.Outcome[R, E], store.Error],
+) -> R waits {
+    match take attempted {
+        Ok(Committed(store.Done(value: take value, ticket: ticket, ..))) => {
+            result.unwrap(store.durable(mut db, ticket))
+            take value
+        },
+        _ => fail("one-allowance: expected durable commit"),
+    }
+}
+
+fn allowance_store_options() -> store.Opening {
+    let mut o = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    o.settings.resident_limit = Some(1048576u64)
+    o.settings.checkpoint_bytes = Some(1048576u64)
+    o.settings.pack_bytes = Some(512u64)
+    o.settings.group_commits = Some(2u32)
+    o.settings.group_bytes = Some(1048576u64)
+    o
+}
+
+fn seed_allowance(
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    override_bound: Option[store.StoreId],
+) -> store.StoreId waits {
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, allowance_store_options()))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, allowance_schema))
+    let actual_store = store.identity(db)
+    let bound_store = match override_bound {
+        Some(other) => other,
+        None => actual_store,
+    }
+    let wrote = store.run(
+        mut db,
+        None,
+        (store.copy_env(h), bound_store.hi, bound_store.lo),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let row = AllowanceRow(
+                store_hi: env.1,
+                store_lo: env.2,
+                remaining: 1u64,
+                has_reservation: false,
+                reserved_request: 0u64,
+            )
+            store.put(mut tx, env.0.allowance, 0u64, take row)
+        },
+    )
+    commit_durable(mut db, take wrote)
+    result.unwrap(store.close(take db))
+    actual_store
+}
+
+type PlaceJob: send {
+    config: runner.PlaceConfig[AllowanceGrants, AllowanceHandles, Control, ()],
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]],
+}
+
+fn run_place(take job: PlaceJob) -> Result[runner.Ended, runner.StartError] waits {
+    let PlaceJob(
+        config: take config,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take job
+    runner.operate(take config, take stop, status, Some(take watch))
+}
+
+type RunningPlace {
+    handle: Task[Result[runner.Ended, runner.StartError]],
+    stop: Sender[()],
+    address: Addr,
+}
+
+fn start_allowance_place(
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    take control: Control,
+    trace_sink: Telemetry,
+) -> RunningPlace waits {
+    let target: triggers.Entry[DispatchArg] = result.unwrap(triggers.granted(dispatch_once))
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, target))
+    let trigger_config = runner.TriggerConfig(
+        entries: take entries,
+        author: store.Caller(issuer: 0u8, subject: list.new()),
+    )
+    let bind_control = copy_control(control)
+    let all_grants: runner.Grants[
+        AllowanceGrants,
+        AllowanceHandles,
+        Control,
+    ] = runner.Grants(
+        attempt: Some(runner.Mint(
+            seed: take control,
+            mint: make_grants,
+            mint_bytes: 65536u64,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+        call: None,
+        claim: None,
+        bind: Some(runner.Mint(
+            seed: take bind_control,
+            mint: make_bind_grants,
+            mint_bytes: 4096u64,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let mut wire = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    wire.n_pool = 4194304u64
+    let options = allowance_store_options()
+    let settings: runner.PlaceConfig[
+        AllowanceGrants,
+        AllowanceHandles,
+        Control,
+        (),
+    ] = runner.PlaceConfig(
+        startup: None,
+        backing: runner.disk_backing(dir),
+        sizes: clone(options.settings),
+        selection: Reopen,
+        place: code.describe(allowance_place),
+        n_place: 1048576u64,
+        schema: code.describe(allowance_schema),
+        session: wire,
+        max_sessions: 2u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net: n,
+        tasks: tasks,
+        clock: c,
+        random: r,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: Some(runner.wire(bind_caller, 4096u64, 65536u64)),
+        grants: Some(take all_grants),
+        triggers: Some(take trigger_config),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        watch,
+        watching,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
+    let status = result.unwrap(runner.status_root())
+    let allowance = result.unwrap(runner.operate_task_bytes(settings))
+    let job = PlaceJob(
+        config: take settings,
+        stop: take stopping,
+        status: latest.handle(status),
+        watch: take watch,
+    )
+    let handle = task.spawn(tasks, bytes allowance, take job, run_place)
+    let phases = result.unwrap(channel.receive(watching))
+    while let Ok(phase) = channel.receive(phases) {
+        if let Ready = phase {
+            let address = option.unwrap(latest.read(status).addr)
+            return RunningPlace(handle: take handle, stop: take stop, address)
+        }
+    }
+    fail("one-allowance: place did not reach Ready")
+}
+
+fn stop_allowance_place(take running: RunningPlace) waits {
+    let RunningPlace(handle: take handle, stop: take stop, ..) = take running
+    result.unwrap(channel.send(stop, ()))
+    match task.join(take handle) {
+        Ok(Ok(Stopped(_))) => (),
+        Ok(Ok(Forced(_))) => (),
+        _ => fail("one-allowance: place did not stop cleanly"),
+    }
+}
+
+fn open_client(
+    tasks: Tasks,
+    address: Addr,
+    clock: Clock,
+    random: Random,
+    net: Net,
+    take supplied: Bytes,
+) -> client.Client waits {
+    let wanted = result.unwrap(client.entry_keys(allowance_place))
+    let source: runner.credential.Credential = runner.credential.fixed(fixture.token(supplied))
+    result
+        .unwrap(client.open(
+        tasks,
+        client.worker_cost(SocketWithProvider),
+        Tcp(net, address, b"127.0.0.1", "/hirsel"),
+        4u32,
+        clock,
+        random,
+        wanted,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        take source,
+        None,
+        5000u64,
+    ))
+}
+
+fn receive_within[T: send](inbox: Receiver[T], c: Clock, within_ms: u64) -> Option[T] waits {
+    let deadline = int.saturating_add(host.mono_ns(c), within_ms * 1000000u64)
+    loop {
+        match channel.try_receive(inbox) {
+            Ok(take value) => return Some(take value),
+            Error(_) => (),
+        }
+        if host.mono_ns(c) >= deadline {
+            return None
+        }
+        host.sleep_until(c, int.saturating_add(host.mono_ns(c), 10000000u64))
+    }
+}
+
+fn spend_request(request_id: u64, target: u64, id: store.StoreId) -> SpendRequest {
+    SpendRequest(request_id, target, expected_hi: id.hi, expected_lo: id.lo)
+}
+
+fn call_spend(
+    mut c: client.Client,
+    entry: client.Callee[SpendRequest, Result[SpendOutcome, u32]],
+    take req: SpendRequest,
+) -> SpendOutcome waits {
+    let Ok(
+        client.Replied(answer: Returned(Ok(take outcome)), ..),
+    ) = client.call(mut c, entry, take req, 5000u32) else {
+        fail("one-allowance: spend call failed unexpectedly")
+    }
+    take outcome
+}
+
+fn call_remaining(mut c: client.Client, entry: client.Callee[u64, Result[u64, u32]]) -> u64 waits {
+    let Ok(
+        client.Replied(answer: Returned(Ok(remaining)), ..),
+    ) = client.call(mut c, entry, 0u64, 5000u32) else {
+        fail("one-allowance: probe_remaining call failed")
+    }
+    remaining
+}
+
+@test
+fn one_allowance_two_clients_lost_reply_and_restart(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let store_id = seed_allowance(dir, clock, random, tasks, None)
+    let (
+        effects_to,
+        effects_in,
+    ): (Sender[ExternalEffect], Receiver[ExternalEffect]) = channel.new(8u64)
+    let (parked_to, parked_in): (Sender[steps.StepId], Receiver[steps.StepId]) = channel.new(4u64)
+
+    let first_place = start_allowance_place(
+        dir,
+        clock,
+        random,
+        tasks,
+        net,
+        Control(effects: channel.sender(effects_to), parked: channel.sender(parked_to)),
+        trace_sink,
+    )
+    let reserve = client.transact_entry(reserve_allowance)
+    let probe = client.transact_entry(probe_remaining)
+    let cred_a = ingress_fixture.credential(random)
+    let cred_b = ingress_fixture.credential(random)
+
+    // Client A connects through a cuttable relay to induce a lost reply after durable commit.
+    let relay_a = result.unwrap(fixture.relay(tasks, net, first_place.address, clock, random))
+    let mut client_a = open_client(
+        tasks,
+        fixture.relay_address(relay_a),
+        clock,
+        random,
+        net,
+        clone(cred_a),
+    )
+    let mut client_b = open_client(tasks, first_place.address, clock, random, net, clone(cred_b))
+    let (note_a, ready_a): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    assert(client.notify(mut client_a, note_a, 1u64))
+
+    // Confirm Client A is live through the relay before arming the reply cut.
+    assert(call_remaining(mut client_a, probe) == 1u64)
+
+    // Cut Client A's reply path and submit the single-allowance spend.
+    fixture.relay_cut(relay_a)
+    let req_a = spend_request(1u64, 42u64, store_id)
+    result.unwrap(client.start(mut client_a, 0u64, reserve, take req_a, 5000u32, 1u64))
+
+    // External sink observes the first (and only) external dispatch, proving durable reservation.
+    let Some(first_effect) = receive_within(effects_in, clock, 5000u64) else {
+        fail("one-allowance: external action did not fire after durable reservation")
+    }
+    assert(first_effect.request_id == 1u64)
+    assert(first_effect.target == 42u64)
+    let mut effects_executed = 1u64
+
+    // Wait for Client A to observe the lost reply (Unsettled handle).
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64)
+    let mut pending_a: Option[client.Pending] = None
+    while option.is_none(pending_a) {
+        while let Some(take done) = client.finished(mut client_a) {
+            match client.outcome_of(reserve, take done) {
+                Error(Unsettled(take handle)) => {
+                    pending_a = Some(take handle)
+                },
+                _ => fail("one-allowance: expected Unsettled on lost client reply"),
+            }
+        }
+        if option.is_none(pending_a) {
+            if let Error(_) = channel.receive_until(ready_a, At(clock, until)) {
+                fail("one-allowance: cut client call did not land")
+            }
+        }
+    }
+    let handle_a = option.unwrap(take pending_a)
+    client.close(take client_a)
+    fixture.relay_end(take relay_a)
+
+    // Client B attempts to spend with a fresh request ID: must be refused (Exhausted).
+    let outcome_b = call_spend(mut client_b, reserve, spend_request(2u64, 99u64, store_id))
+    if let Exhausted = outcome_b {} else {
+        fail("one-allowance: second client must see Exhausted")
+    }
+
+    // Negative check: reusing request_id 1 with a different caller/input must be refused (Conflict).
+    let conflict_b = call_spend(mut client_b, reserve, spend_request(1u64, 42u64, store_id))
+    if let Conflict = conflict_b {} else {
+        fail("one-allowance: foreign caller reusing request_id must see Conflict")
+    }
+
+    // Copied credential on a second connection cannot mint fresh budget, and conflicting target fails.
+    let mut client_a_copy = open_client(
+        tasks,
+        first_place.address,
+        clock,
+        random,
+        net,
+        clone(cred_a),
+    )
+    let conflict_target = call_spend(
+        mut client_a_copy,
+        reserve,
+        spend_request(1u64, 777u64, store_id),
+    )
+    if let Conflict = conflict_target {} else {
+        fail("one-allowance: reusing request_id with different target must see Conflict")
+    }
+    let copy_spend = call_spend(mut client_a_copy, reserve, spend_request(3u64, 55u64, store_id))
+    if let Exhausted = copy_spend {} else {
+        fail("one-allowance: copied client connection must see Exhausted")
+    }
+    assert(call_remaining(mut client_a_copy, probe) == 0u64)
+
+    client.close(take client_b)
+    client.close(take client_a_copy)
+
+    // Leave first_effect unanswered (lost external reply) and restart the Place from disk.
+    stop_allowance_place(take first_place)
+    let _ = take first_effect
+
+    let reopened_place = start_allowance_place(
+        dir,
+        clock,
+        random,
+        tasks,
+        net,
+        Control(effects: channel.sender(effects_to), parked: channel.sender(parked_to)),
+        trace_sink,
+    )
+
+    // On restart, attempt 2 must park the uncertain step in InDoubt without retrying external_dispatch.
+    let Some(parked_step) = receive_within(parked_in, clock, 5000u64) else {
+        fail("one-allowance: uncertain external action did not park in InDoubt after restart")
+    }
+    if let Ok(_) = channel.try_receive(effects_in) {
+        effects_executed += 1u64
+        fail("one-allowance: uncertain external action was automatically retried after restart")
+    }
+    assert(effects_executed == 1u64)
+
+    // Settle Client A's lost reply across restart: returns the original reservation, no second spend.
+    let mut client_a_after = open_client(
+        tasks,
+        reopened_place.address,
+        clock,
+        random,
+        net,
+        clone(cred_a),
+    )
+    let Ok(
+        client.Replied(answer: Returned(Ok(Reserved(settled_run))), ..),
+    ) = client.settle(mut client_a_after, reserve, take handle_a, 5000u32) else {
+        fail("one-allowance: settling lost client reply did not return original reservation")
+    }
+    assert(settled_run == parked_step.run)
+
+    // Repeating Client A's identical request returns AlreadyReserved without re-spending.
+    let replay_a = call_spend(mut client_a_after, reserve, spend_request(1u64, 42u64, store_id))
+    if let AlreadyReserved(id) = replay_a {
+        assert(id == settled_run)
+    } else {
+        fail("one-allowance: identical retry did not return AlreadyReserved")
+    }
+
+    // Both clients attempting new spends after restart must see Exhausted.
+    let post_a = call_spend(mut client_a_after, reserve, spend_request(4u64, 100u64, store_id))
+    if let Exhausted = post_a {} else {
+        fail("one-allowance: client A must see Exhausted after restart")
+    }
+    let mut client_b_after = open_client(
+        tasks,
+        reopened_place.address,
+        clock,
+        random,
+        net,
+        clone(cred_b),
+    )
+    let post_b = call_spend(mut client_b_after, reserve, spend_request(5u64, 101u64, store_id))
+    if let Exhausted = post_b {} else {
+        fail("one-allowance: client B must see Exhausted after restart")
+    }
+    assert(call_remaining(mut client_b_after, probe) == 0u64)
+
+    client.close(take client_a_after)
+    client.close(take client_b_after)
+    stop_allowance_place(take reopened_place)
+
+    // Verify durable InDoubt hold mark and zero automatic retries on reopened Store.
+    let mut verify_options = allowance_store_options()
+    verify_options.settings.create = Some(false)
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, verify_options))
+    let h = result.unwrap(store.bind_declaration(mut db, Open, allowance_schema))
+    let snap = store.snapshot(db)
+    let rdr = result.unwrap(store.reader(db))
+    let held = result.unwrap(triggers.hold_mark(rdr, snap, h.triggers, settled_run))
+    let ended = result.unwrap(triggers.outcome(rdr, snap, h.triggers, settled_run))
+    if let Some(InDoubt(2u64, 0u64, _)) = held {} else {
+        fail("one-allowance: trigger is not durably held in InDoubt(2, 0)")
+    }
+    if let None = ended {} else {
+        fail("one-allowance: uncertain trigger must not have a terminal outcome")
+    }
+    if let Ok(_) = channel.try_receive(effects_in) {
+        fail("one-allowance: unexpected second external action observed")
+    }
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
+
+type LocalSpendAsk: send {
+    client_id: u64,
+    reply: Sender[bool],
+}
+
+pub opaque type AllowanceHandle: send {
+    inbox: Sender[LocalSpendAsk],
+}
+
+fn copy_allowance_handle(h: AllowanceHandle) -> AllowanceHandle {
+    AllowanceHandle(inbox: channel.sender(h.inbox))
+}
+
+fn local_allowance_owner(take rx: Receiver[LocalSpendAsk]) -> u64 waits {
+    let mut remaining = 1u64
+    let mut dispatches = 0u64
+    while let Ok(take ask) = channel.receive(rx) {
+        if remaining > 0u64 {
+            remaining -= 1u64
+            dispatches += 1u64
+            let _ = channel.send(ask.reply, true)
+        } else {
+            let _ = channel.send(ask.reply, false)
+        }
+    }
+    dispatches
+}
+
+fn spend_via_handle(take work: (AllowanceHandle, u64)) -> bool waits {
+    let (take handle, client_id) = take work
+    let (reply, rx): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    result.unwrap(channel.send(handle.inbox, LocalSpendAsk(client_id, reply: take reply)))
+    result.unwrap(channel.receive(rx))
+}
+
+@test
+fn one_allowance_copy_cannot_mint_fresh_budget(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    // Part 1: Copying an in-run client handle draws from one shared allowance (never mints a second).
+    let (to, rx): (Sender[LocalSpendAsk], Receiver[LocalSpendAsk]) = channel.new(4u64)
+    let owner = task.spawn(tasks, bytes 65536u64, take rx, local_allowance_owner)
+    let original = AllowanceHandle(inbox: take to)
+    let copied = copy_allowance_handle(original)
+    let t1 = task.spawn(tasks, bytes 65536u64, (take original, 1u64), spend_via_handle)
+    let t2 = task.spawn(tasks, bytes 65536u64, (take copied, 2u64), spend_via_handle)
+    let r1 = result.unwrap(task.join(take t1))
+    let r2 = result.unwrap(task.join(take t2))
+    let dispatches = result.unwrap(task.join(take owner))
+    assert((r1 && !r2) || (!r1 && r2))
+    assert(dispatches == 1u64)
+
+    // Part 2: A copied/restored state under a fresh StoreId cannot silently spend the allowance.
+    let mut name_a = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_a = result.unwrap(host.mkdtemp(parent, mut name_a))
+    let store_a = seed_allowance(dir_a, clock, random, tasks, None)
+
+    let mut name_b = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_b = result.unwrap(host.mkdtemp(parent, mut name_b))
+    // Seed Store B with Store A's bound_store (simulating a copied state on a fresh StoreId).
+    let store_b = seed_allowance(dir_b, clock, random, tasks, Some(store_a))
+    assert(store_a != store_b)
+
+    let (
+        effects_to,
+        effects_in,
+    ): (Sender[ExternalEffect], Receiver[ExternalEffect]) = channel.new(4u64)
+    let (parked_to, _parked_in): (Sender[steps.StepId], Receiver[steps.StepId]) = channel.new(4u64)
+    let forked_place = start_allowance_place(
+        dir_b,
+        clock,
+        random,
+        tasks,
+        net,
+        Control(effects: channel.sender(effects_to), parked: channel.sender(parked_to)),
+        trace_sink,
+    )
+    let reserve = client.transact_entry(reserve_allowance)
+    let probe = client.transact_entry(probe_remaining)
+    let mut c = open_client(
+        tasks,
+        forked_place.address,
+        clock,
+        random,
+        net,
+        ingress_fixture.credential(random),
+    )
+
+    // Claiming Store A's identity against Store B is refused.
+    let with_a_id = call_spend(mut c, reserve, spend_request(1u64, 42u64, store_a))
+    if let StoreMismatch = with_a_id {} else {
+        fail("one-allowance: fresh StoreId accepted original store_id claim")
+    }
+
+    // Claiming Store B's own identity against Store A's copied allowance row is also refused.
+    let with_b_id = call_spend(mut c, reserve, spend_request(2u64, 42u64, store_b))
+    if let StoreMismatch = with_b_id {} else {
+        fail("one-allowance: fresh StoreId spent copied allowance bound to another store")
+    }
+
+    // Zero external effects fired on the forked Store.
+    if let Ok(_) = channel.try_receive(effects_in) {
+        fail("one-allowance: forked Store triggered an external action")
+    }
+    assert(call_remaining(mut c, probe) == 1u64)
+
+    client.close(take c)
+    stop_allowance_place(take forked_place)
+    result.unwrap(std.dir.remove_all(parent, name_a))
+    result.unwrap(std.dir.remove_all(parent, name_b))
+    Ok(())
+}
