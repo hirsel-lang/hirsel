@@ -239,8 +239,8 @@ fn store_id(r: Random) -> Bytes {
 ```
 
 File reads preserve the existing prefix. `host.read` and `host.read_at` append into spare
-capacity and return the count. With no spare capacity they return `Error(Other(22))`
-(EINVAL) before issue. With room available, `Ok(0)` means EOF. Clear the buffer to reuse
+capacity and return the count. With no spare capacity they return `Error(NoSpace)`
+before issue, even at EOF, and the cursor and buffer are unchanged. With room available, `Ok(0)` means EOF. Clear the buffer to reuse
 its storage, or reserve more space to continue appending.
 
 `host.stopped(p: Process) waits` completes after the process receives its first

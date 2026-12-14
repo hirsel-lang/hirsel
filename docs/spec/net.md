@@ -43,7 +43,16 @@ pub fn write_info(w: WriteHalf) -> Result[TcpInfo, NetError] waits noalloc
 ```
 
 Receive appends at most `max_receive` bytes and cannot exceed the caller's
-spare capacity. Send attempts the concatenation of its two borrowed slices
+spare capacity. A stream receive with no room, either no spare capacity or a
+`max_receive` of 0, returns `NoSpace` before issue, even at end of stream. It
+reads nothing, consumes no pending byte and does not wait, and its deadline
+plays no part. A withdrawn, cancelled or ungranted receive reports that first,
+and so does a refusal of the receive itself, such as `recv_stamped` on a
+socket without receive stamps. With room, `Ok(0)` means end of stream. The
+same rules hold for `recv_stamped`, `shared_take`, `shared_take_stamped`, a TLS
+stream and an Exec pipe. `NoSpace` is never delivered after issue: a served
+Net or Exec provider that answers a receive with it fails with `Fail`. Datagram
+receives and `recv_ready` take no part. Send attempts the concatenation of its two borrowed slices
 and returns the number of prefix bytes committed across both. Each operation
 keeps one absolute deadline through readiness retries.
 
@@ -61,7 +70,7 @@ ready at once and the next receive waits.
 
 An address argument outside the grant returns `Denied` before issue.
 `listen` and `listen_with` take a backlog, with no `Until` parameter.
-`NetError = Denied | Refused | Unreachable | InUse | Reset | TimedOut | Aborted | Other(u32) | Tls(TlsFailure) | BoundNotListening(u32) | Oversize(max: u32) | Exhausted`.
+`NetError = Denied | Refused | Unreachable | InUse | Reset | TimedOut | Aborted | Other(u32) | Tls(TlsFailure) | BoundNotListening(u32) | Oversize(max: u32) | Exhausted | NoSpace`.
 [TLS-1](tls.md#tls-1-client-handshake) defines `Tls`. On a TLS stream, receive and send
 move plaintext ([TLS-2](tls.md#tls-2-plaintext-on-a-tls-stream)).
 

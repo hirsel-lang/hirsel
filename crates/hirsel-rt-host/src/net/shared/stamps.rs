@@ -26,7 +26,7 @@ pub unsafe extern "C" fn hirsel_core_host_shared_take_stamped(
         let buffer = (*operand).appendable();
         let room = buffer.capacity.saturating_sub(buffer.len);
         if room == 0 {
-            return crate::os_net::error(libc::ENOBUFS);
+            return crate::net::NO_SPACE;
         }
         let out = std::slice::from_raw_parts_mut(buffer.data.add(buffer.len), room);
         let (taken, stamp) = match set.take_served_stamped(out) {

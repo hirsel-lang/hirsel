@@ -25,6 +25,14 @@ fn request(operation: u8, mode: u8, site: u64, buffer: Buffer) -> Request {
 /// # Safety
 /// The context belongs to the currently running task.
 pub(crate) unsafe fn refused(context: *mut Context, site: u64, errno: i32) -> Outcome {
+    unsafe { refused_with(context, site, IoError::from_errno(errno)) }
+}
+
+/// Refuse a checked operation at entry with `error`.
+///
+/// # Safety
+/// The context belongs to the currently running task.
+pub(crate) unsafe fn refused_with(context: *mut Context, site: u64, error: IoError) -> Outcome {
     // SAFETY: the caller owns this task's entry and context.
     unsafe {
         hirsel_rt_kernel::process::deny_describe_capability(context);
@@ -34,7 +42,7 @@ pub(crate) unsafe fn refused(context: *mut Context, site: u64, errno: i32) -> Ou
         }
     }
     Outcome {
-        error: IoError::from_errno(errno),
+        error,
         ..Outcome::default()
     }
 }

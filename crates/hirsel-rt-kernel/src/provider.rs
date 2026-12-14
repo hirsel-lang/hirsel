@@ -8,6 +8,8 @@ pub struct IoError {
 }
 impl IoError {
     pub const OK: Self = Self { tag: 0, code: 0 };
+    /// A file read with no room to append a byte.
+    pub const NO_SPACE: Self = Self { tag: 6, code: 0 };
     #[inline]
     pub fn from_errno(code: i32) -> Self {
         let tag = match code {

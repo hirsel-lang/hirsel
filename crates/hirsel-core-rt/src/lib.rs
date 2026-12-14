@@ -132,6 +132,8 @@ mod net_idle_tests;
 #[cfg(test)]
 mod net_permits_connect_tests;
 #[cfg(test)]
+mod net_room_tests;
+#[cfg(test)]
 mod net_tests;
 #[cfg(test)]
 mod shared_detach_tests;

@@ -236,7 +236,7 @@ pub unsafe extern "C" fn hirsel_core_host_shared_take(
         let buffer = (*operand).appendable();
         let room = buffer.capacity.saturating_sub(buffer.len);
         if room == 0 {
-            return crate::os_net::error(libc::ENOBUFS);
+            return crate::net::NO_SPACE;
         }
         #[cfg(any(feature = "charge-observation", feature = "unit-check"))]
         if hirsel_rt_kernel::io_sweep::synchronous(SHARED_TAKE, _site) {

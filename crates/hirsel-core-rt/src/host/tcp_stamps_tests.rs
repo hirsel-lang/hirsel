@@ -18,6 +18,7 @@ use hirsel_test_platform::process as test_process;
 
 const CHILD_TEST: &str = "host::tcp_stamps_tests::p3_s3_child";
 const EXHAUSTED: IoError = IoError { tag: 13, code: 0 };
+const NO_SPACE: IoError = IoError { tag: 14, code: 0 };
 const INVALID: IoError = IoError {
     tag: 8,
     code: libc::EINVAL as u32,
@@ -179,6 +180,18 @@ unsafe fn run_default_and_recv_stamped(
             1,
         );
         assert_eq!(bad.error, INVALID);
+        let unstamped_no_room = hirsel_core_host_recv_stamped(
+            context,
+            split_plain.value,
+            &mut rx_buf,
+            0,
+            0,
+            0,
+            0,
+            &mut stamp_out,
+            1,
+        );
+        assert_eq!(unstamped_no_room.error, INVALID);
         hirsel_core_socket_drop(context, split_plain.value);
         hirsel_core_socket_drop(context, split_plain.written);
         hirsel_core_socket_drop(context, c_plain.value);
@@ -236,9 +249,35 @@ unsafe fn run_default_and_recv_stamped(
             assert_eq!(sent.error, IoError::OK);
             assert_eq!(sent.value as usize, payload.len());
 
+            let mut full = *b"!";
+            let mut stamp_out = RxStampAbi::default();
+            for (capacity, max) in [(1, 64), (0, 64), (2, 0)] {
+                let mut no_room = Buffer {
+                    data: full.as_mut_ptr(),
+                    len: 1,
+                    capacity,
+                };
+                let refused = hirsel_core_host_recv_stamped(
+                    context,
+                    as_.value,
+                    &mut no_room,
+                    max,
+                    0,
+                    0,
+                    0,
+                    &mut stamp_out,
+                    1,
+                );
+                assert_eq!(
+                    (refused.error, refused.value, no_room.len),
+                    (NO_SPACE, 0, 1)
+                );
+                assert_eq!(stamp_out.decode().unwrap(), None);
+            }
+            assert_eq!(full, *b"!");
+
             let mut storage = Vec::with_capacity(64);
             let mut rx_buf = buf_from_vec(&mut storage);
-            let mut stamp_out = RxStampAbi::default();
             let got = hirsel_core_host_recv_stamped(
                 context,
                 as_.value,
@@ -263,6 +302,27 @@ unsafe fn run_default_and_recv_stamped(
 
             // Drop client write half -> server EOF returns Ok((0, None)).
             hirsel_core_socket_drop(context, cs.written);
+            let mut at_end = Buffer {
+                data: full.as_mut_ptr(),
+                len: 1,
+                capacity: 1,
+            };
+            let refused = hirsel_core_host_recv_stamped(
+                context,
+                as_.value,
+                &mut at_end,
+                64,
+                0,
+                0,
+                0,
+                &mut stamp_out,
+                1,
+            );
+            assert_eq!(
+                (refused.error, at_end.len),
+                (NO_SPACE, 1),
+                "no room is refused at end"
+            );
             let mut eof_storage = Vec::with_capacity(64);
             let mut eof_buf = buf_from_vec(&mut eof_storage);
             let mut eof_stamp = RxStampAbi::default();

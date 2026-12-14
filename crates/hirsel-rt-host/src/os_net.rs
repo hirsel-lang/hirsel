@@ -615,20 +615,15 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                         }
                         return stream.send(fd, zc, &[], &[]);
                     }
-                    let spare = if b.capacity <= b.len {
-                        &mut [][..]
-                    } else {
-                        std::slice::from_raw_parts_mut(b.data.add(b.len), b.capacity - b.len)
-                    };
+                    let spare =
+                        std::slice::from_raw_parts_mut(b.data.add(b.len), b.capacity - b.len);
                     let result = stream.receive(fd, spare);
                     if let Some(outcome) = result {
                         b.len += outcome.value as usize;
                     }
                     return result;
                 }
-                if (receiving && b.len >= b.capacity)
-                    || tail.is_some_and(|tail| b.len == 0 && tail.len == 0)
-                {
+                if tail.is_some_and(|tail| b.len == 0 && tail.len == 0) {
                     return Some(Outcome::default());
                 }
                 if !receiving && (sockets.reset(key) || sockets.terminal(key) && sockets.ended(key))
@@ -772,9 +767,7 @@ pub unsafe fn step(request: *mut Request, token: u64, first: bool) -> Step {
             return finish(request, n, signal(6));
         }
         let drained = first
-            && (request.operation == RECV_READY
-                || (matches!(request.operation, RECV_BOUNDED | RECV_STAMPED)
-                    && request.buffer.len < request.buffer.capacity))
+            && matches!(request.operation, RECV_READY | RECV_BOUNDED | RECV_STAMPED)
             && (*n.sockets).read_drained(request.handle)
             && n.tls
                 .as_ref()

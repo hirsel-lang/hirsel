@@ -9,7 +9,7 @@
 //! `Other(OPTION_UNSUPPORTED)`.
 use hirsel_core_net::{
     Rule, RuleView,
-    tcp_options::{OPTION_UNSUPPORTED, TcpOptions, TcpOptionsAbi},
+    tcp_options::{OPTION_UNSUPPORTED, RxStampAbi, TcpOptions, TcpOptionsAbi},
 };
 use hirsel_rt_host::{entry::*, host_file::Files, net::*};
 use hirsel_rt_kernel::{
@@ -35,6 +35,8 @@ use std::{
     },
     thread,
 };
+
+const NO_SPACE: IoError = IoError { tag: 14, code: 0 };
 
 fn scalar_u64_layout() -> ValueLayout {
     ValueLayout {
@@ -375,6 +377,29 @@ unsafe extern "C" fn detach_errors_and_done_root(
             IoError::OK
         );
 
+        let mut full = *b"!";
+        let mut no_room = |capacity| {
+            let mut buf = Buffer {
+                data: full.as_mut_ptr(),
+                len: 1,
+                capacity,
+            };
+            let got = hirsel_core_host_shared_take(context, sr, &mut buf, 6);
+            let mut stamp = RxStampAbi::default();
+            let stamped =
+                hirsel_core_host_shared_take_stamped(context, sr, &mut buf, &mut stamp, 6);
+            (
+                got.error,
+                got.written,
+                stamped.error,
+                stamped.written,
+                buf.len,
+            )
+        };
+        for capacity in [0, 1] {
+            assert_eq!(no_room(capacity), (NO_SPACE, 0, NO_SPACE, 0, 1));
+        }
+
         // Drain through EOF so `Member.done == Some(0)`.
         let mut got_bytes = Vec::new();
         let mut piece = [0u8; 32];
@@ -396,6 +421,11 @@ unsafe extern "C" fn detach_errors_and_done_root(
             }
         }
         assert_eq!(got_bytes, b"goodbye");
+        assert_eq!(
+            no_room(1),
+            (NO_SPACE, 0, NO_SPACE, 0, 1),
+            "no room is refused at end"
+        );
 
         // Detaching a `Member.done` EOF reader returns `NetError::Reset` (tag 5), not a ReadHalf.
         let mut residual = Buffer {

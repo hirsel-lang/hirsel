@@ -795,6 +795,9 @@ pub unsafe extern "C" fn hirsel_core_host_recv_stamped(
             if !crate::port::socket_live(&provider, key) {
                 return crate::provider::withdrawn(context, site);
             }
+            if super::no_room(&*operand, max_receive) {
+                return super::refuse_no_room(context, site);
+            }
             let mut buffer = *operand;
             let max = usize::try_from(max_receive).unwrap_or(usize::MAX);
             buffer.capacity = buffer.capacity.min(buffer.len.saturating_add(max));
@@ -823,6 +826,9 @@ pub unsafe extern "C" fn hirsel_core_host_recv_stamped(
         }
         #[cfg(feature = "sim-world")]
         if (*files).sim_sockets.contains_key(&(key & !3)) {
+            if super::no_room(&*operand, max_receive) {
+                return super::refuse_no_room(context, site);
+            }
             let mut buffer = *operand;
             let max = usize::try_from(max_receive).unwrap_or(usize::MAX);
             buffer.capacity = buffer.capacity.min(buffer.len.saturating_add(max));
@@ -865,6 +871,9 @@ pub unsafe extern "C" fn hirsel_core_host_recv_stamped(
         let provider = socket_provider(context, key);
         if !crate::os::is_os_provider(&provider) {
             return other_code(OPTION_UNSUPPORTED);
+        }
+        if super::no_room(&*operand, max_receive) {
+            return super::refuse_no_room(context, site);
         }
         let mut buffer = *operand;
         let max = usize::try_from(max_receive).unwrap_or(usize::MAX);

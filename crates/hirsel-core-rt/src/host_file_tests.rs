@@ -8,6 +8,7 @@ struct Track {
     provider: Provider,
     opens: usize,
     closes: usize,
+    reads: usize,
     fd: i32,
     mode: String,
     sentinel: Option<File>,
@@ -16,6 +17,7 @@ unsafe extern "C" fn legacy_issue(state: *mut u8, request: *mut Request) -> Outc
     // SAFETY: fixture owns the tracker and OS provider throughout the run.
     unsafe {
         let t = &mut *state.cast::<Track>();
+        t.reads += usize::from(matches!((*request).operation, READ | READ_AT));
         let out = (t.provider.issue)(t.provider.state, request, 0).outcome;
         if (*request).operation == OPEN && out.error == IoError::OK {
             t.opens += 1;
@@ -122,6 +124,26 @@ unsafe extern "C" fn entry(ctx: *mut Context, cfg: *const Config, _: *mut MainRe
         let mut lock = request(TRY_LOCK);
         let locked = hirsel_core_host_file(ctx, file, &mut lock);
         assert_eq!((locked.error, locked.value), (IoError::OK, 1));
+        // A read with no room is NoSpace before issue, borrowed or full.
+        let mut full = *b"!!";
+        let offset = 0u64.to_le_bytes();
+        for (op, path) in [(READ, &[][..]), (READ_AT, &offset[..])] {
+            for capacity in [0, 2] {
+                let mut read = request(op);
+                (read.path, read.path_len) = (path.as_ptr(), path.len());
+                read.buffer = Buffer {
+                    data: full.as_mut_ptr(),
+                    len: 2,
+                    capacity,
+                };
+                let refused = hirsel_core_host_file(ctx, file, &mut read);
+                assert_eq!(
+                    (refused.error, refused.value, read.buffer.len),
+                    (IoError { tag: 6, code: 0 }, 0, 2)
+                );
+            }
+        }
+        assert_eq!(((*track).reads, full), (0, *b"!!"));
         if mode == "stop" {
             assert_eq!((*track).closes, 0);
             libc::write(2, b"open; cleanup skipped\n".as_ptr().cast(), 22);
@@ -252,6 +274,7 @@ fn native_host_file_child() {
             provider: *(*cfg).provider,
             opens: 0,
             closes: 0,
+            reads: 0,
             fd: -1,
             mode: std::env::var("HIRSEL_HOST_FILE_MODE").unwrap(),
             sentinel: None,

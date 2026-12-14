@@ -33,18 +33,18 @@ unsafe fn drain_pipe(context: &mut hirsel_rt_kernel::Context, pipe: u64, site: u
             len: 0,
             capacity: chunk.len(),
         };
-        let got = unsafe {
+        let mut recv = |buffer: &mut Buffer, max| unsafe {
             hirsel_rt_host::net::hirsel_core_host_recv_bounded(
-                context,
-                pipe,
-                &mut buffer,
-                chunk.len() as u64,
-                0,
-                0,
-                0,
-                site,
+                context, pipe, buffer, max, 0, 0, 0, site,
             )
         };
+        // A pipe receive with no room is NoSpace and keeps every byte, even at end.
+        let refused = recv(&mut buffer, 0);
+        assert_eq!(
+            (refused.error, refused.value, buffer.len),
+            (IoError { tag: 14, code: 0 }, 0, 0)
+        );
+        let got = recv(&mut buffer, chunk.len() as u64);
         assert_eq!(got.error, IoError::OK);
         if got.value == 0 {
             break;

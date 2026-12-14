@@ -1,3 +1,4 @@
+use crate::net_room_tests::{NO_SPACE, recv_probe};
 use hirsel_rt_host::{entry::*, host_file::Files, net::*, provider::*};
 use hirsel_rt_kernel::{
     Context, Joined, causes, channel::*, context, entry, host::sys, process, provider::*, tasks,
@@ -605,6 +606,10 @@ unsafe fn socket_law(law: &str, context: *mut Context, n: u64, clock: u64) {
                     hirsel_core_host_recv_ready(context, s.value, 0, 0, 0, 6).error,
                     IoError::OK
                 );
+                // No room is refused before any attempt and ahead of an expired
+                // deadline; the pending bytes stay for the reads below.
+                let no_room = recv_probe(context, s.value, &mut input, 0, (1, clock), 6);
+                assert_eq!(no_room, (NO_SPACE, 0, 0, 0));
                 // The bounded receive appends only the requested prefix even
                 // when the whole payload is ready at an expired deadline.
                 let got =
@@ -639,23 +644,11 @@ unsafe fn socket_law(law: &str, context: *mut Context, n: u64, clock: u64) {
                     0,
                     7,
                 );
-                assert_eq!((out.error, out.value), (IoError::OK, 0));
+                assert_eq!((out.error, out.value), (NO_SPACE, 0));
                 assert_eq!((view.len, view.capacity, borrowed), (2, 0, [0xa5; 2]));
-                // Full buffer and empty send issue/deliver without touching the host.
-                assert_eq!(
-                    hirsel_core_host_recv_bounded(
-                        context,
-                        s.value,
-                        &mut input,
-                        u64::MAX,
-                        0,
-                        0,
-                        0,
-                        7
-                    )
-                    .value,
-                    0
-                );
+                let full = recv_probe(context, s.value, &mut input, u64::MAX, (0, 0), 7);
+                assert_eq!(full, (NO_SPACE, 0, 6, 0));
+                // An empty send delivers without touching the host.
                 input.len = 0;
                 assert_eq!(
                     hirsel_core_host_send_pair(
@@ -723,6 +716,13 @@ unsafe fn socket_law(law: &str, context: *mut Context, n: u64, clock: u64) {
                 assert_eq!(timeout.error.tag, 6, "silent recv times out");
                 assert!(after >= now + wait, "fired {} ns early", now + wait - after);
                 hirsel_core_socket_drop(context, c.written);
+                let mut one = [0x5a];
+                let at_end = recv_probe(context, s.value, &mut carrier(&mut one, 1), 1, (0, 0), 9);
+                assert_eq!(
+                    at_end,
+                    (NO_SPACE, 0, 1, 0),
+                    "no room is refused even at end"
+                );
                 assert_eq!(
                     hirsel_core_host_recv_bounded(
                         context,

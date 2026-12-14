@@ -497,12 +497,12 @@ fn tls12_round_trip(run: &mut Run) {
         )
     };
     assert_eq!((out.error, out.value), (IoError::OK, 5));
+    let no_room = |run: &mut Run| read_tls_law(run, key, &mut []).0.error;
     let mut bytes = [0; 8];
     let (out, n) = read_tls_law(run, key, &mut bytes);
-    assert_eq!(
-        (out.error, out.value, &bytes[..n]),
-        (IoError::OK, 5, b"world".as_slice())
-    );
+    assert_eq!((out.error, out.value, n), (IoError::OK, 5, 5));
+    assert_eq!(&bytes[..n], b"world");
+    assert_eq!(no_room(run), IoError { tag: 14, code: 0 });
     let (eof, n) = read_tls_law(run, key, &mut bytes);
     assert_eq!((eof.error, eof.value, n), (IoError::OK, 0, 0));
     run.release_halves(key);

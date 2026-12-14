@@ -403,6 +403,12 @@ impl OwnedNet {
                     Address::default(),
                 ));
             }
+            if op == RECV_BOUNDED && no_room(&*operand, max_receive) {
+                return Err(AddressOutcome::new(
+                    refuse_no_room(context, site),
+                    Address::default(),
+                ));
+            }
             if op == SEND_PAIR && write_spent(files, key) {
                 return Err(AddressOutcome::new(RESET, Address::default()));
             }
@@ -682,22 +688,6 @@ pub unsafe extern "C" fn hirsel_core_host_send_pair(
         .outcome()
     }
 }
-pub(crate) const RESET: Outcome = Outcome {
-    error: IoError { tag: 5, code: 0 },
-    value: 0,
-    written: 0,
-    status: 0,
-    kind: 0,
-};
-
-unsafe fn write_spent(files: *mut host_file::Files, key: u64) -> bool {
-    unsafe {
-        (*files)
-            .tls_writes
-            .get(&(key & !3))
-            .is_some_and(|write| write.spent)
-    }
-}
 
 /// Whether `key` is part of a TLS stream.
 unsafe fn tls_stream(context: *mut Context, key: u64) -> bool {
@@ -927,10 +917,13 @@ pub(crate) use crossing::CrossedSocket;
 mod parts;
 mod release;
 pub use release::hirsel_core_socket_drop;
+mod refusals;
 pub(crate) mod shared;
 mod tcp_info;
 mod tcp_options;
 pub use parts::{hirsel_core_net_join, hirsel_core_net_split};
+pub(crate) use refusals::{NO_SPACE, RESET};
+use refusals::{no_room, refuse_no_room, write_spent};
 pub use shared::*;
 pub use tcp_options::*;
 

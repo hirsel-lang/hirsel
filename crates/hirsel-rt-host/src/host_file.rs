@@ -922,7 +922,7 @@ pub unsafe extern "C" fn hirsel_core_host_file(
         if matches!((*request).operation, READ | READ_AT)
             && (*request).buffer.capacity <= (*request).buffer.len
         {
-            return crate::host_ops::refused(context, (*request).site, libc::EINVAL);
+            return crate::host_ops::refused_with(context, (*request).site, IoError::NO_SPACE);
         }
         (*request).handle = owned.handle;
         #[cfg(feature = "record")]
