@@ -1,0 +1,93 @@
+type Operation: codec + send {
+    owner: store.Caller,
+    runs: List[runner.triggers.Id]
+}
+
+type Tables: shareable + send {
+    operations: store.Table[u64, Operation],
+    triggers: runner.triggers.Tables,
+    steps: runner.steps.Tables
+}
+
+fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let row: std.codec.Codec[Operation] = std.codec.of()
+    let operations = store.declare_table_with(mut d, "operations", std.codec.key_u64(), row)?
+    let triggers = runner.triggers.declare_tables(mut d)?
+    let steps = runner.steps.declare_tables(mut d, clone(triggers))?
+    Ok(Tables(
+        operations: store.finish(mut d, take operations)?,
+        triggers: take triggers,
+        steps: take steps,
+    ))
+}
+
+type State: codec + send =
+    Pending
+    | Parked(runner.triggers.Hold)
+    | Terminal(runner.triggers.Terminal)
+    | MissingEvidence
+
+type Run: codec + send {
+    id: runner.triggers.Id,
+    state: State
+}
+
+type Status: codec + send = Visible(List[Run]) | Withheld | Unavailable
+
+fn state(
+    tx: store.Tx,
+    t: runner.triggers.Tables,
+    id: runner.triggers.Id,
+) -> Result[State, store.Error] {
+    if let Some(take receipt) = runner.triggers.fetch_outcome(tx, t, id)? {
+        return Ok(Terminal(take receipt))
+    }
+    let Some(p) = runner.triggers.fetch_pending(tx, t, id)? else {
+        return Ok(MissingEvidence)
+    }
+    match runner.triggers.parked_by(p) {
+        Some(take reason) => Ok(Parked(take reason)),
+        None => Ok(Pending),
+    }
+}
+
+fn lookup(tx: store.Tx, h: Tables, caller: runner.Caller, op: u64) -> Result[Status, store.Error] {
+    let Some(row) = store.fetch(tx, h.operations, op)? else {
+        return Ok(Withheld)
+    }
+    if row.owner != caller {
+        return Ok(Withheld)
+    }
+    let mut runs: List[Run] = list.new()
+    for id in row.runs {
+        list.push(mut runs, Run(id, state: state(tx, h.triggers, id)?))
+    }
+    Ok(Visible(take runs))
+}
+
+fn operation_status(
+    tx: store.Tx,
+    h: Tables,
+    caller: runner.Caller,
+    take op: u64,
+) -> Result[runner.Answer[Status], Capacity] {
+    let value = match lookup(tx, h, caller, op) {
+        Ok(take status) => take status,
+        Error(Full(cause)) => return Error(
+            match cause {
+                Journal(c) => c,
+                Resident(c) => c,
+                Allocation(c) => c,
+                Cache(c) => c,
+                Slots(c) => c,
+                Pins(c) => c,
+                Register(c) => c,
+                OpeningShare(c) => c,
+                Workspace(c) => c,
+                Lanes(c) => c,
+            },
+        ),
+        Error(_) => Unavailable,
+    }
+    Ok(runner.Answer(value: take value, covers: runner.covers()))
+}

@@ -1,0 +1,588 @@
+const EFFECT_BYTES: u64 = 167772160
+
+const WAIT_MS: u64 = 5000
+
+type Plan: codec + key + send = Chain | Siblings | External
+
+type Request: codec + send {
+    op: u64,
+    plan: Plan
+}
+
+type Effect: codec + send {
+    op: u64,
+    slot: u64,
+    parent: bool
+}
+
+type Completion: codec + send = Completed(u64) | Uncertain(runner.steps.StepId)
+
+type Event: send =
+    Entered(runner.triggers.Id)
+    | Settled(Sender[()])
+    | Dispatched(Effect, Sender[()])
+
+type Events: send {
+    calls: Sender[Event]
+}
+
+fn entries() -> runner.triggers.Entries {
+    let mut allowed = runner.triggers.empty_entries()
+    result
+        .unwrap(runner.triggers.allow(
+        mut allowed,
+        result.unwrap(runner.triggers.granted_attempt(code.describe(perform))),
+    ))
+    take allowed
+}
+
+fn schedule(
+    mut tx: store.Tx,
+    h: Tables,
+    op: u64,
+    mut row: Operation,
+    count: u64,
+    parent: bool,
+) -> Result[(), store.Error] {
+    let target = result.unwrap(runner.triggers.granted_attempt(code.describe(perform)))
+    for _i in 0u64 .. count {
+        let effect = Effect(op, slot: list.len(row.runs), parent)
+        let id = runner.steps.schedule(
+            mut tx,
+            h.steps,
+            entries(),
+            target,
+            effect,
+            1u64,
+            AfterCommit,
+        )
+            ?=> |_| Missing("effect")
+        list.push(mut row.runs, id)
+    }
+    store.put(mut tx, h.operations, op, clone(row))
+}
+
+fn begin(
+    mut tx: store.Tx,
+    h: Tables,
+    caller: runner.Caller,
+    take request: Request,
+) -> Result[runner.triggers.Id, u32] {
+    if let Some(_) = store.fetch(tx, h.operations, request.op) ?=> |_| 1u32 {
+        return Error(2u32)
+    }
+    let mut row = Operation(owner: clone(caller), runs: list.new())
+    let count = if request.plan == Siblings {
+        3u64
+    } else {
+        1u64
+    }
+    schedule(mut tx, h, request.op, mut row, count, request.plan == Chain) ?=> |_| 3u32
+    Ok(row.runs[0])
+}
+
+fn settle(
+    mut tx: store.Tx,
+    h: Tables,
+    attempt: runner.triggers.Attempt,
+    take op: u64,
+    _env: (),
+) -> Result[u64, store.Error] {
+    let mut row = store.fetch(tx, h.operations, op)? ?=> |_| Missing("operation")
+    assert(row.runs[0] == runner.triggers.run_id(attempt))
+    schedule(mut tx, h, op, mut row, 2u64, false)?
+    runner.triggers.finish(mut tx, h.triggers, attempt, Returned(completed(0u64)))
+        ?=> |_| Missing("parent")
+    Ok(op)
+}
+
+fn completed(slot: u64) -> Bytes {
+    let c: std.codec.Codec[Completion] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(c, mut raw, Completed(slot)))
+    take raw
+}
+
+fn encoded(value: u64) -> Bytes {
+    let mut raw: Bytes = list.new()
+    std.codec.put_u64(mut raw, value)
+    take raw
+}
+
+fn dispatch(events: Events, _key: Bytes, take effect: Effect) -> Option[Result[u64, u32]] waits {
+    let slot = effect.slot
+    let (ack, reply): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result.unwrap(channel.send(events.calls, Dispatched(take effect, take ack)))
+    match channel.receive(reply) {
+        Ok(()) => Some(Ok(slot)),
+        Error(_) => None,
+    }
+}
+
+fn perform(
+    events: Events,
+    ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take effect: Effect,
+) -> Result[Completion, Capacity] waits {
+    result
+        .unwrap(channel.send(
+        events.calls,
+        Entered(runner.triggers.run_id(runner.trigger_attempt(ctx))),
+    ))
+    if effect.parent {
+        let c = std.codec.of_u64()
+        let key = result.unwrap(runner.attempt_key(code.describe(settle), c, c))
+        let Ok(Returned(_)) = runner.trigger_call(ctx, take key, encoded(effect.op)) else {
+            fail("parent did not settle")
+        }
+        // Keep the settled watcher charged until the client observes both children pending.
+        let (release, gate): (Sender[()], Receiver[()]) = channel.new(1u64)
+        result.unwrap(channel.send(events.calls, Settled(take release)))
+        result.unwrap(channel.receive(gate))
+        return Ok(Completed(effect.slot))
+    }
+    match runner.steps.deliver(ctx, events, take effect, code.describe(dispatch), None) {
+        Ok(slot) => Ok(Completed(slot)),
+        Error(InDoubt(id)) => Ok(Uncertain(id)),
+        Error(_) => fail("unexpected step error"),
+    }
+}
+
+fn place(mut r: runner.Registry[Events, Tables]) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut r,
+        fn(h: Tables) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    runner.steps.register(
+        mut r,
+        fn(h: Tables) -> runner.steps.Tables {
+            clone(h.steps)
+        },
+        262144u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.register_attempt(
+        mut r,
+        code.describe(settle),
+        (),
+        settle,
+        1048576u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.granted_attempt(mut r, code.describe(perform), EFFECT_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(begin), 1048576u64, runner.DEFAULT_STEPS)?
+    runner.query_as(
+        mut r,
+        code.describe(operation_status),
+        runner.slots(),
+        524288u64,
+        runner.DEFAULT_STEPS,
+    )
+}
+
+fn bind(
+    _events: Events,
+    supplied: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    let subject = runner.fixture.presented(supplied)
+    if subject != b"owner" && subject != b"other" {
+        return Error(Rejected)
+    }
+    Ok(Named(runner.BoundCaller(
+        caller: store.Caller(issuer: 2u8, subject: take subject),
+        expires_at_ms: None,
+    )))
+}
+
+fn mint(seed: Events, _h: Tables, _ctx: runner.TriggerContext) -> Result[Events, Capacity] {
+    Ok(Events(calls: channel.sender(seed.calls)))
+}
+
+fn bind_mint(seed: Events, _h: Tables, _input: ()) -> Result[Events, Capacity] {
+    Ok(Events(calls: channel.sender(seed.calls)))
+}
+
+type Environment {
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    telemetry: Telemetry
+}
+
+fn opening() -> store.Opening {
+    let mut o = runner.triggers.law_options()
+    o.settings.checkpoint_bytes = Some(1048576u64)
+    o
+}
+
+fn start(env: Environment, calls: Sender[Event]) -> runner.fixture.Fixture waits {
+    let grants: runner.Grants[
+        Events,
+        Tables,
+        Events,
+    ] = runner.Grants(
+        attempt: Some(runner.Mint(
+            seed: Events(calls: channel.sender(calls)),
+            mint: mint,
+            mint_bytes: 65536u64,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+        call: None,
+        claim: None,
+        bind: Some(runner.Mint(
+            seed: Events(calls: channel.sender(calls)),
+            mint: bind_mint,
+            mint_bytes: 4096u64,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let mut wire = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    wire.n_pool = 4194304u64
+    let config: runner.PlaceConfig[
+        Events,
+        Tables,
+        Events,
+        (),
+    ] = runner.PlaceConfig(
+        startup: None,
+        backing: runner.disk_backing(env.dir),
+        sizes: opening().settings,
+        selection: Reopen,
+        place: code.describe(place),
+        n_place: 1048576u64,
+        schema: code.describe(schema),
+        session: wire,
+        max_sessions: 2u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net: env.net,
+        tasks: env.tasks,
+        clock: env.clock,
+        random: env.random,
+        telemetry: env.telemetry,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: Some(runner.wire(bind, 4096u64, 65536u64)),
+        grants: Some(take grants),
+        triggers: Some(runner.TriggerConfig(
+            entries: entries(),
+            author: store.Caller(issuer: 0u8, subject: list.new()),
+        )),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    // The fixture adds working space to the Place reservation. Only one watcher fits.
+    let need = result.unwrap(runner.operate_task_bytes(config))
+    let working = 67108864u64
+    assert(need + working < 2u64 * EFFECT_BYTES)
+    result.unwrap(runner.fixture.start(take config, WAIT_MS))
+}
+
+fn connect(
+    env: Environment,
+    server: runner.fixture.Fixture,
+    user: Bytes,
+) -> runner.client.Client waits {
+    let wanted = result.unwrap(runner.client.entry_keys(code.describe(place)))
+    let address = option.unwrap(runner.fixture.status(server).addr)
+    result
+        .unwrap(runner.client.open(
+        env.tasks,
+        runner.client.worker_cost(SocketWithProvider),
+        Tcp(env.net, address, b"127.0.0.1", "/hirsel"),
+        4u32,
+        env.clock,
+        env.random,
+        wanted,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        runner.credential.fixed(runner.fixture.token(user)),
+        None,
+        WAIT_MS,
+    ))
+}
+
+fn submit(mut c: runner.client.Client, op: u64, plan: Plan) -> runner.triggers.Id waits {
+    let entry = runner.client.transact_entry(code.describe(begin))
+    let Ok(
+        runner.client.Replied(answer: Returned(Ok(id)), ..),
+    ) = runner.client.call(mut c, entry, Request(op, plan), 5000u32) else {
+        fail("operation did not commit")
+    }
+    id
+}
+
+fn read(mut c: runner.client.Client, tasks: Tasks, op: u64) -> Status waits {
+    let entry = runner.client.query_as_entry(code.describe(operation_status), runner.slots())
+    let seen = result.unwrap(runner.client.fence(mut c, entry, op, tasks, WAIT_MS))
+    assert(list.len(seen.rows) == 0u64)
+    let runner.client.Seen(value: take value, ..) = take seen
+    take value
+}
+
+fn next_call(
+    inbox: Receiver[Event],
+    clock: Clock,
+    id: runner.triggers.Id,
+    op: u64,
+    slot: u64,
+) -> Sender[()] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), WAIT_MS)
+    let Ok(Entered(actual)) = channel.receive_until(inbox, At(clock, deadline)) else {
+        fail("missing or duplicate effect")
+    }
+    assert(actual == id)
+    let Ok(Dispatched(effect, take ack)) = channel.receive_until(inbox, At(clock, deadline)) else {
+        fail("expected dispatch did not arrive")
+    }
+    assert(effect.op == op && effect.slot == slot)
+    take ack
+}
+
+fn visible(take status: Status) -> List[Run] {
+    let Visible(take runs) = take status else {
+        fail("owner could not read operation")
+    }
+    take runs
+}
+
+fn watch(mut c: runner.client.Client, op: u64) -> runner.client.Subscription[Status] waits {
+    let entry = runner.client.query_as_entry(code.describe(operation_status), runner.slots())
+    result.unwrap(runner.client.subscribe(mut c, entry, op, WAIT_MS))
+}
+
+fn wait_for(
+    mut c: runner.client.Client,
+    clock: Clock,
+    sub: runner.client.Subscription[Status],
+    slot: u64,
+) -> List[Run] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), WAIT_MS)
+    let mut image = option.unwrap(result.unwrap(runner.client.current(c, sub, 0u64)))
+    loop {
+        let runner.client.Seen(version, value: take status, rows: take rows) = take image
+        assert(list.len(rows) == 0u64)
+        let runs = visible(take status)
+        if let Pending = runs[slot].state {
+            let now = host.mono_ns(clock)
+            if now >= deadline {
+                fail("effect remained pending")
+            }
+            image = result
+                .unwrap(runner.client.changed(
+                mut c,
+                sub,
+                version,
+                (deadline - now + 999999u64) / 1000000u64,
+            ))
+        } else {
+            return take runs
+        }
+    }
+}
+
+fn returned(run: Run, slot: u64) {
+    let Terminal(Returned(raw)) = run.state else {
+        fail("effect failed to return")
+    }
+    assert(raw == completed(slot))
+}
+
+fn refusal(run: Run) -> (u64, u64) {
+    let Terminal(OutOfBytes(requested, available)) = run.state else {
+        fail("missing launch refusal")
+    }
+    assert(requested >= EFFECT_BYTES && requested > available)
+    (requested, available)
+}
+
+fn dependent(
+    mut c: runner.client.Client,
+    env: Environment,
+    inbox: Receiver[Event],
+) -> List[Run] waits {
+    let parent = submit(mut c, 1u64, Chain)
+    let deadline = At(env.clock, std.clock.deadline_after_ms(host.mono_ns(env.clock), WAIT_MS))
+    let Ok(Entered(entered)) = channel.receive_until(inbox, deadline) else {
+        fail("parent did not start")
+    }
+    assert(entered == parent)
+    let Ok(Settled(take release)) = channel.receive_until(inbox, deadline) else {
+        fail("parent did not finish its transaction")
+    }
+    let sub = watch(mut c, 1u64)
+    let before = wait_for(mut c, env.clock, sub, 0u64)
+    assert(list.len(before) == 3u64 && before[0].id == parent)
+    returned(before[0], 0u64)
+    assert(before[1].id.version > parent.version && before[1].id.version == before[2].id.version)
+    assert(before[1].id != before[2].id)
+    for i in 1u64 .. 3u64 {
+        if let Pending = before[i].state {} else {
+            fail("dependent advanced before the parent watcher joined")
+        }
+    }
+    assert(channel.depth(inbox) == 0u64)
+    result.unwrap(channel.send(release, ()))
+    let ack = next_call(inbox, env.clock, before[1].id, 1u64, 1u64)
+    let held = wait_for(mut c, env.clock, sub, 2u64)
+    let amounts = refusal(held[2])
+    result.unwrap(channel.send(ack, ()))
+    let done = wait_for(mut c, env.clock, sub, 1u64)
+    returned(done[1], 1u64)
+    assert(refusal(done[2]) == amounts)
+    for i in 0u64 .. 3u64 {
+        assert(done[i].id == before[i].id)
+    }
+    runner.client.unsubscribe(mut c, sub)
+    take done
+}
+
+fn siblings(
+    mut c: runner.client.Client,
+    env: Environment,
+    inbox: Receiver[Event],
+) -> List[Run] waits {
+    let first = submit(mut c, 2u64, Siblings)
+    let ack = next_call(inbox, env.clock, first, 2u64, 0u64)
+    let sub = watch(mut c, 2u64)
+    let held = wait_for(mut c, env.clock, sub, 2u64)
+    assert(list.len(held) == 3u64 && held[0].id == first)
+    if let Pending = held[0].state {} else {
+        fail("admitted sibling did not await acknowledgement")
+    }
+    for i in 1u64 .. 3u64 {
+        assert(held[i].id.version == first.version && held[i].id.index == first.index + i)
+        let _ = refusal(held[i])
+    }
+    assert(channel.depth(inbox) == 0u64)
+    result.unwrap(channel.send(ack, ()))
+    let done = wait_for(mut c, env.clock, sub, 0u64)
+    returned(done[0], 0u64)
+    for i in 1u64 .. 3u64 {
+        assert(done[i].id == held[i].id && refusal(done[i]) == refusal(held[i]))
+    }
+    runner.client.unsubscribe(mut c, sub)
+    take done
+}
+
+fn check_receipt(db: store.Db, h: Tables, run: Run) waits {
+    let reader = result.unwrap(store.reader(db))
+    let snapshot = store.snapshot(db)
+    let Some(
+        OutOfBytes(requested, available),
+    ) = result.unwrap(runner.triggers.outcome(reader, snapshot, h.triggers, run.id)) else {
+        fail("no durable refusal")
+    }
+    assert(refusal(run) == (requested, available))
+    assert(option
+        .is_none(result.unwrap(runner.triggers.pending_at(reader, snapshot, h.triggers, run.id))))
+}
+
+fn image(runs: List[Run]) -> Bytes {
+    let codec: std.codec.Codec[List[Run]] = std.codec.of_list()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, runs))
+    take raw
+}
+
+@test
+fn effect_budget_over_wire(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    telemetry: Telemetry,
+) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let env = Environment(dir, clock, random, tasks, net, telemetry)
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening()))
+    let _ = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    result.unwrap(store.close(take db))
+    let (calls, inbox): (Sender[Event], Receiver[Event]) = channel.new(16u64)
+    let server = start(env, calls)
+    let mut c = connect(env, server, b"owner")
+    let chain = dependent(mut c, env, inbox)
+    let group = siblings(mut c, env, inbox)
+    let mut other = connect(env, server, b"other")
+    if let Withheld = read(mut other, tasks, 2u64) {} else {
+        fail("foreign caller saw another operation")
+    }
+    runner.client.close(take other)
+    let external = submit(mut c, 3u64, External)
+    let lost = next_call(inbox, clock, external, 3u64, 0u64)
+    let pending = visible(read(mut c, tasks, 3u64))
+    assert(pending[0].id == external)
+    if let Pending = pending[0].state {} else {
+        fail("unacknowledged effect was already settled")
+    }
+    runner.client.close(take c)
+    let _ = result.unwrap(runner.fixture.end(take server, WAIT_MS))
+    let _ = take lost
+
+    let mut reopened = result.unwrap(store.open(tasks, dir, clock, random, opening()))
+    let h = result.unwrap(store.bind_declaration(mut reopened, Open, schema))
+    check_receipt(reopened, h, chain[2])
+    check_receipt(reopened, h, group[1])
+    check_receipt(reopened, h, group[2])
+    result.unwrap(store.close(take reopened))
+
+    let restarted = start(env, calls)
+    let mut fresh = connect(env, restarted, b"owner")
+    assert(image(visible(read(mut fresh, tasks, 1u64))) == image(chain))
+    assert(image(visible(read(mut fresh, tasks, 2u64))) == image(group))
+    let sub = watch(mut fresh, 3u64)
+    let uncertain = wait_for(mut fresh, clock, sub, 0u64)
+    runner.client.unsubscribe(mut fresh, sub)
+    assert(list.len(uncertain) == 1u64 && uncertain[0].id == external)
+    let Parked(InDoubt(attempt, index, _)) = uncertain[0].state else {
+        fail("lost acknowledgement did not park")
+    }
+    assert(attempt == 2u64 && index == 0u64)
+    let Ok(Entered(recovered)) = channel.try_receive(inbox) else {
+        fail("expected recovery without redispatch")
+    }
+    assert(recovered == external)
+    assert(image(visible(read(mut fresh, tasks, 3u64))) == image(uncertain))
+    runner.client.close(take fresh)
+    let _ = result.unwrap(runner.fixture.end(take restarted, WAIT_MS))
+    assert(channel.depth(inbox) == 0u64)
+    let mut retained = result.unwrap(store.open(tasks, dir, clock, random, opening()))
+    let tables = result.unwrap(store.bind_declaration(mut retained, Open, schema))
+    let pruned = store.run(
+        mut retained,
+        None,
+        (store.copy_env(tables.triggers), external.version),
+        fn(mut tx, args) -> Result[u64, runner.triggers.Error] {
+            runner.triggers.prune_outcomes(mut tx, args.0, args.1, 6u64)
+        },
+    )
+    let Ok(Committed(done)) = pruned else {
+        fail("outcome pruning failed")
+    }
+    assert(done.value == 6u64)
+    result.unwrap(store.durable(mut retained, done.ticket))
+    result.unwrap(store.close(take retained))
+
+    let after = start(env, calls)
+    let mut reader = connect(env, after, b"owner")
+    let expired = visible(read(mut reader, tasks, 2u64))
+    assert(list.len(expired) == 3u64)
+    for i in 0u64 .. 3u64 {
+        assert(expired[i].id == group[i].id)
+        if let MissingEvidence = expired[i].state {} else {
+            fail("pruned outcome was treated as live or settled")
+        }
+    }
+    assert(image(visible(read(mut reader, tasks, 3u64))) == image(uncertain))
+    runner.client.close(take reader)
+    let _ = result.unwrap(runner.fixture.end(take after, WAIT_MS))
+    assert(channel.depth(inbox) == 0u64)
+    result.unwrap(std.dir.remove_all(parent, name))
+}
