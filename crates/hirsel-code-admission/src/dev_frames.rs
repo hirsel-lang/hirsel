@@ -7,6 +7,8 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
+mod installed;
+
 type Key = (ContentHash, u64);
 type PairKey = (Key, Key);
 
@@ -41,18 +43,8 @@ struct CachedGroup {
 }
 
 struct CachedInstalledBody {
-    identity: Identity,
-    signature: ContentHash,
-    slots: Arc<[SlotContract]>,
-    pack_export: bool,
-    has_pack_exports: bool,
-    function_count: usize,
-    has_error_desc: bool,
-    export_decl: Option<hirsel_core_ir::normal::ExportDeclaration>,
-    requirements: Box<[u16]>,
-    members_debit: usize,
-    slots_debit: usize,
-    bytes_debit: usize,
+    member: crate::prepared::Member,
+    summary: BodySummary,
     ids: OnceLock<IdentityIds>,
 }
 
@@ -174,8 +166,8 @@ impl<'a> Frames<'a> {
                     .then(|| {
                         let pair_key = (key(&pair.body), key(&pair.annex));
                         let installed = next.installed_bodies.get(&pair_key).and_then(|row| {
-                            (Arc::ptr_eq(&row.slots, &summary.slots)
-                                && row.identity == summary.identity)
+                            (Arc::ptr_eq(&row.summary.slots, &summary.slots)
+                                && row.summary.identity == summary.identity)
                                 .then_some(&row.ids)
                         });
                         installed.or_else(|| {
@@ -362,9 +354,6 @@ impl<'a> Frames<'a> {
         first_wf_err: &mut Option<AdmissionError>,
         entry_candidate: &mut Option<(usize, DecodedBody, Arc<Annex>)>,
     ) -> Result<BodySummary, AdmissionError> {
-        let wire_scratch = budget.scratch();
-        let body_bytes =
-            packed::unpack_verified_body(root, pack, pack_entry, &pair.body, &wire_scratch)?;
         let annex_bytes = pack.annex_bytes(pack_entry);
         if annex_bytes.len() as u64 != pair.annex.len {
             return Err(AdmissionError::Hash(pair.annex.hash));
@@ -382,6 +371,9 @@ impl<'a> Frames<'a> {
         )? {
             return Ok(summary);
         }
+        let wire_scratch = budget.scratch();
+        let body_bytes =
+            packed::unpack_verified_body(root, pack, pack_entry, &pair.body, &wire_scratch)?;
         // A repacked member can keep its verified pair. Authenticate its
         // current bytes before using the facts from its previous pack.
         if let Some(cached) = self.reusable(pair) {
@@ -604,6 +596,7 @@ impl<'a> Frames<'a> {
             has_error_desc,
             export_decl,
             values: Vec::new(),
+            installed: None,
         })
     }
 
@@ -676,6 +669,7 @@ impl<'a> Frames<'a> {
             has_error_desc: annex.has_error_desc,
             export_decl: annex.export_decl.clone(),
             values: Vec::new(),
+            installed: None,
         })
     }
 
@@ -783,134 +777,6 @@ impl<'a> Frames<'a> {
             self.next.values.insert(k, value.clone());
         }
         Ok(value)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn installed_body(
-        &mut self,
-        root: ContentHash,
-        pair: &BodyRef,
-        recipe: &Recipe,
-        budget: &Debit<'_>,
-        prepared: Option<PreparedEvidence<'_>>,
-        supports_tag: &mut impl FnMut(EngineTag) -> bool,
-        seen_tags: &mut [u8; engine::ROW],
-        first_engine_err: &mut Option<AdmissionError>,
-    ) -> Result<Option<BodySummary>, AdmissionError> {
-        let Some(prepared) = prepared else {
-            return Ok(None);
-        };
-        if budget.limit_depth() < hirsel_core_ir::decode::NESTING {
-            return Ok(None);
-        }
-        let pair_key = (key(&pair.body), key(&pair.annex));
-        if let Some(hit) = self
-            .previous
-            .and_then(|prior| prior.installed_bodies.get(&pair_key))
-            && prepared.covers_installed_pair(pair)
-        {
-            let ctx = |e: AdmissionError| {
-                e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
-            };
-            budget
-                .charge_members(hit.members_debit)
-                .map_err(|e| ctx(AdmissionError::from(e)))?;
-            budget
-                .charge_slots(hit.slots_debit)
-                .map_err(|e| ctx(AdmissionError::from(e)))?;
-            budget
-                .charge_bytes(hit.bytes_debit)
-                .map_err(|e| ctx(AdmissionError::from(e)))?;
-            for &code in &hit.requirements {
-                check_requirement(
-                    engine::Requirement::from_code(code)?,
-                    &hit.identity,
-                    recipe,
-                    budget,
-                    supports_tag,
-                    seen_tags,
-                    first_engine_err,
-                )?;
-            }
-            self.next.installed_bodies.insert(pair_key, Arc::clone(hit));
-            hirsel_meter::trace::count("admission installed pairs", 1);
-            return Ok(Some(BodySummary {
-                identity: hit.identity.clone(),
-                signature: hit.signature,
-                slots: Arc::clone(&hit.slots),
-                constant_slots: Vec::new(),
-                pack_export: hit.pack_export,
-                has_pack_exports: hit.has_pack_exports,
-                function_count: hit.function_count,
-                has_entry_params: false,
-                has_error_desc: hit.has_error_desc,
-                export_decl: hit.export_decl.clone(),
-                values: Vec::new(),
-            }));
-        }
-        let before = budget.held_bytes();
-        let Some((abi, requirements, members_debit, slots_debit)) =
-            prepared.member_abi(pair, budget).map_err(|error| {
-                error.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
-            })?
-        else {
-            return Ok(None);
-        };
-        let bytes_debit = budget.held_bytes().saturating_sub(before);
-        let mut req_codes = if self.previous.is_some() {
-            Vec::with_capacity(requirements.len() / 2)
-        } else {
-            Vec::new()
-        };
-        for code in requirements.as_chunks::<2>().0 {
-            let raw = u16::from_le_bytes(*code);
-            if self.previous.is_some() {
-                req_codes.push(raw);
-            }
-            check_requirement(
-                engine::Requirement::from_code(raw)?,
-                &abi.identity,
-                recipe,
-                budget,
-                supports_tag,
-                seen_tags,
-                first_engine_err,
-            )?;
-        }
-        let slots: Arc<[SlotContract]> = abi.slots.into();
-        if self.previous.is_some() {
-            self.next.installed_bodies.insert(
-                pair_key,
-                Arc::new(CachedInstalledBody {
-                    identity: abi.identity.clone(),
-                    signature: abi.signature,
-                    slots: Arc::clone(&slots),
-                    pack_export: abi.pack_export,
-                    has_pack_exports: abi.has_pack_exports,
-                    function_count: abi.function_count,
-                    has_error_desc: abi.has_error_desc,
-                    export_decl: abi.export_decl.clone(),
-                    requirements: req_codes.into_boxed_slice(),
-                    members_debit,
-                    slots_debit,
-                    bytes_debit,
-                    ids: OnceLock::new(),
-                }),
-            );
-        }
-        hirsel_meter::trace::count("admission installed pairs", 1);
-        Ok(Some(BodySummary {
-            identity: abi.identity,
-            signature: abi.signature,
-            slots,
-            constant_slots: Vec::new(),
-            pack_export: abi.pack_export,
-            has_pack_exports: abi.has_pack_exports,
-            function_count: abi.function_count,
-            has_entry_params: false,
-            has_error_desc: abi.has_error_desc,
-            export_decl: abi.export_decl,
-            values: Vec::new(),
-        }))
     }
 }
 

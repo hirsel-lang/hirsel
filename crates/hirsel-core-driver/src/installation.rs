@@ -55,7 +55,7 @@ pub(crate) mod profiles;
 #[cfg(test)]
 mod supply_laws;
 pub use platform::PlatformPack;
-pub(crate) use prepared::{PreparedLibrary, PreparedObjects};
+pub(crate) use prepared::{Bound, PreparedLibrary, PreparedObjects, prepared_suppliers};
 
 const EXECUTABLE: &str = "hirsel";
 

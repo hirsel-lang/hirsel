@@ -23,8 +23,7 @@ pub(super) fn bind_constant_slots(
     frames: &mut dev_frames::Frames<'_>,
     load_body: &mut impl FnMut(usize, &Debit<'_>) -> Result<DecodedBody, AdmissionError>,
 ) -> Result<(), AdmissionError> {
-    use hirsel_core_ir::static_data::{fits, value_closure, value_hash};
-    use hirsel_core_ir::{Static, StaticValue};
+    use hirsel_core_ir::StaticValue;
     use std::collections::BTreeMap;
     let mut by_hash: BTreeMap<ContentHash, (ContentHash, std::sync::Arc<StaticValue>)> =
         BTreeMap::new();
@@ -63,6 +62,29 @@ pub(super) fn bind_constant_slots(
         let body = &mut bodies[at];
         let pair = &recipe.bodies[at];
         let function_slots = body.slots.len();
+        let bound = member.slots.get(function_slots..).unwrap_or_default();
+        if let Some(rows) = body.installed.clone()
+            && rows.len() == bound.len()
+            && rows.iter().zip(bound).all(|(&(value, object), binding)| {
+                *binding == hirsel_core_ir::address::Binding::Value(value)
+                    && by_hash.get(&value).is_some_and(|row| row.0 == object)
+            })
+        {
+            hirsel_meter::trace::count("admission prepared constant pairs", 1);
+            for &(value, object) in rows.iter() {
+                require_object(closure, ObjectKind::Value, object)?;
+                budget.reserve(&mut body.values, 1).map_err(|e| {
+                    AdmissionError::from(e).with_limit_context(
+                        Some(root),
+                        Some(ObjectKind::Value),
+                        Some(object),
+                    )
+                })?;
+                body.values.push(by_hash[&value].1.clone());
+            }
+            bind_entry_constants(entry_candidate, at, body);
+            continue;
+        }
         // A pair that bound these exact value objects and passed WF before
         // binds again without its decode: the checks below read only those
         // bytes. A changed or missing row takes the full path and its refusal.
@@ -131,26 +153,7 @@ pub(super) fn bind_constant_slots(
                 )
             })?;
             body.values.push(value.clone());
-            for row in 0..module.statics.len() {
-                let Static::Computed { ty, constant } = &module.statics[row] else {
-                    continue;
-                };
-                if constant != path {
-                    continue;
-                }
-                let closure = value_closure(module, ty).ok_or(AdmissionError::Malformed(
-                    "a constant slot's type holds no value",
-                ))?;
-                if !fits(ty, value, &module.types, &recipes)
-                    || value_hash(closure, ty, value, &module.types, &recipes) != hash
-                {
-                    return Err(AdmissionError::Binding(
-                        "a value object differs from the value its slot binds",
-                    ));
-                }
-                module.statics[row] =
-                    hirsel_core_ir::static_data::bound_static(ty, value.as_ref().clone());
-            }
+            bind_value(module, &recipes, path, hash, value)?;
         }
         match verify_core.check(
             pair,
@@ -195,4 +198,39 @@ fn bind_entry_constants(
             .collect();
         bind_module_constants(&mut entry_decoded.module, &pairs);
     }
+}
+
+/// Bind `value` to every computed static of `path` after checking its layout,
+/// fit and hash. Returns the value closure of the bound type.
+pub fn bind_value(
+    module: &mut hirsel_core_ir::Module,
+    recipes: &[hirsel_core_layout::RecipeRow],
+    path: &hirsel_core_ids::DefPath,
+    hash: ContentHash,
+    value: &hirsel_core_ir::StaticValue,
+) -> Result<Option<ContentHash>, AdmissionError> {
+    use hirsel_core_ir::Static;
+    use hirsel_core_ir::static_data::{bound_static, fits, value_closure, value_hash};
+    let mut bound = None;
+    for row in 0..module.statics.len() {
+        let Static::Computed { ty, constant } = &module.statics[row] else {
+            continue;
+        };
+        if constant != path {
+            continue;
+        }
+        let closure = value_closure(module, ty).ok_or(AdmissionError::Malformed(
+            "a constant slot's type holds no value",
+        ))?;
+        if !fits(ty, value, &module.types, recipes)
+            || value_hash(closure, ty, value, &module.types, recipes) != hash
+        {
+            return Err(AdmissionError::Binding(
+                "a value object differs from the value its slot binds",
+            ));
+        }
+        module.statics[row] = bound_static(ty, value.clone());
+        bound = Some(closure);
+    }
+    Ok(bound)
 }

@@ -189,6 +189,7 @@ impl PrebuildSteps for CheckProduct {
             self.compiler.0,
             image.identity,
             &options.target,
+            crate::installation::prepared_suppliers(&*image.directory()?),
         );
         let mut items = Vec::new();
         for identity in &instances {
@@ -201,6 +202,10 @@ impl PrebuildSteps for CheckProduct {
             prepared.verify_unit(
                 &instance.code.shared(),
                 instance.annex(&positions)?.encode(),
+                crate::installation::Bound {
+                    values: instance.values.as_deref().unwrap_or_default(),
+                    hashes: &instance.signatures.values,
+                },
             )?;
         }
         let (objects, _) =

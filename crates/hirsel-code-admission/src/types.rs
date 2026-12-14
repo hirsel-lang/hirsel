@@ -201,6 +201,7 @@ pub struct BodySummary {
     pub(super) has_error_desc: bool,
     pub export_decl: Option<hirsel_core_ir::normal::ExportDeclaration>,
     pub values: Vec<Arc<hirsel_core_ir::StaticValue>>,
+    pub(super) installed: Option<Arc<[(ContentHash, ContentHash)]>>,
 }
 
 pub fn bind_module_constants(

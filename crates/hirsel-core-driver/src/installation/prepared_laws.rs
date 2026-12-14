@@ -5,7 +5,42 @@ use crate::code_admission::{
 use crate::code_store::CodeStore;
 use crate::prelude::*;
 use crate::test_fixtures::admission::{Fixture, TARGET, limits};
+use hirsel_code_admission::prepared::Supplier;
 use hirsel_compiler_id::IDENTITY as COMPILER;
+use hirsel_core_ir::release_recipe::BodyRef;
+
+/// The package every admission fixture body is defined in.
+pub(super) fn app_supply(toolchain: bool) -> Supplier {
+    Supplier {
+        package: crate::test_fixtures::admission::identity("app")
+            .definition
+            .0
+            .package
+            .clone(),
+        toolchain,
+    }
+}
+
+pub(super) const UNBOUND: Bound<'static> = Bound {
+    values: &[],
+    hashes: &[],
+};
+
+pub(super) fn verify(
+    library: &mut PreparedLibrary,
+    fixture: &Fixture,
+    pair: &BodyRef,
+    bound: Bound<'_>,
+) {
+    let object = |kind, hash| fixture.objects[&ObjectKey { kind, hash }].clone();
+    library
+        .verify_unit(
+            &std::sync::Arc::from(object(ObjectKind::Body, pair.body.hash).as_slice()),
+            object(ObjectKind::Annex, pair.annex.hash),
+            bound,
+        )
+        .unwrap();
+}
 
 #[test]
 fn installed_record_checks_the_selected_digest_and_body() {
@@ -25,13 +60,8 @@ fn installed_record_checks_the_selected_digest_and_body() {
         hash: fixture.recipe.bodies[0].annex.hash,
     };
     let image = ContentHash::of_bytes(b"checked image");
-    let mut record = PreparedLibrary::new(COMPILER.0, image, TARGET);
-    record
-        .verify_unit(
-            &std::sync::Arc::from(fixture.objects[&key].as_slice()),
-            fixture.objects[&annex].clone(),
-        )
-        .unwrap();
+    let mut record = PreparedLibrary::new(COMPILER.0, image, TARGET, vec![app_supply(false)]);
+    verify(&mut record, &fixture, &fixture.recipe.bodies[0], UNBOUND);
     let digest = record.publish(prefix.path()).unwrap();
     let mut registration = Registration::default();
     registration.select(
@@ -163,7 +193,7 @@ fn installed_group_refuses_rebinding_even_when_all_bodies_are_installed() {
         0,
     );
     let image = ContentHash::of_bytes(b"checked mutually recursive definitions");
-    let mut library = PreparedLibrary::new(COMPILER.0, image, TARGET);
+    let mut library = PreparedLibrary::new(COMPILER.0, image, TARGET, vec![app_supply(false)]);
     let mut imported = Vec::new();
     for pair in &fixture.recipe.bodies {
         let body = ObjectKey {
@@ -174,12 +204,7 @@ fn installed_group_refuses_rebinding_even_when_all_bodies_are_installed() {
             kind: ObjectKind::Annex,
             hash: pair.annex.hash,
         };
-        library
-            .verify_unit(
-                &std::sync::Arc::from(fixture.objects[&body].as_slice()),
-                fixture.objects[&annex].clone(),
-            )
-            .unwrap();
+        verify(&mut library, &fixture, pair, UNBOUND);
         imported.extend([body, annex]);
     }
     let digest = library.publish(dir.path()).unwrap();
@@ -315,21 +340,8 @@ fn multiple_prepared_libraries_cover_disjoint_packages_and_refuse_unused_or_tamp
 
     let publish_one = |label: &[u8], f: &Fixture, pair: hirsel_core_ir::release_recipe::BodyRef| {
         let image = ContentHash::of_bytes(label);
-        let mut record = PreparedLibrary::new(COMPILER.0, image, TARGET);
-        let body_key = ObjectKey {
-            kind: ObjectKind::Body,
-            hash: pair.body.hash,
-        };
-        let annex_key = ObjectKey {
-            kind: ObjectKind::Annex,
-            hash: pair.annex.hash,
-        };
-        record
-            .verify_unit(
-                &std::sync::Arc::from(f.objects[&body_key].as_slice()),
-                f.objects[&annex_key].clone(),
-            )
-            .unwrap();
+        let mut record = PreparedLibrary::new(COMPILER.0, image, TARGET, vec![app_supply(false)]);
+        verify(&mut record, f, &pair, UNBOUND);
         let digest = record.publish(prefix.path()).unwrap();
         (image, digest)
     };
@@ -497,4 +509,123 @@ fn prepared_selection_matches_sources_without_shipping_the_check_store() {
             .select_prepared_library(&install, TARGET, &mut request)
             .is_err()
     );
+}
+
+fn leaf_library(root: &Path) -> (BodyRef, ContentHash, ContentHash) {
+    let mut fixture = Fixture::new("entry");
+    let leaf = fixture.body(
+        "caller",
+        "()",
+        "inst n1 = app@1/main/leaf [] []\nfn f1 = n1 g0 extern\n",
+        "step\ncall f1 g0 ()\nreturn",
+    );
+    let image = ContentHash::of_bytes(b"checked image");
+    let mut library = PreparedLibrary::new(COMPILER.0, image, TARGET, vec![app_supply(false)]);
+    verify(&mut library, &fixture, &leaf, UNBOUND);
+    (leaf, image, library.publish(root).unwrap())
+}
+
+fn open(path: &Path, digest: ContentHash, image: ContentHash) -> Result<(), AdmissionError> {
+    use hirsel_code_admission::prepared::PreparedIndex;
+    let budget = hirsel_core_ir::decode::DecodeBudget::fixture();
+    PreparedIndex::read(path, COMPILER.0, TARGET, digest, image, &budget.debit()).map(|_| ())
+}
+
+#[test]
+fn installed_members_charge_exactly_their_recorded_decode_debits() {
+    use hirsel_code_admission::prepared::{PreparedEvidence, PreparedIndex};
+    use hirsel_core_ir::decode::{DecodeBudget, DecodeLimits, NESTING};
+    let prefix = tempfile::tempdir().unwrap();
+    let (leaf, image, digest) = leaf_library(prefix.path());
+    let fixture = DecodeBudget::fixture();
+    let path = hirsel_code_admission::prepared::path(prefix.path(), digest);
+    let library =
+        PreparedIndex::read(&path, COMPILER.0, TARGET, digest, image, &fixture.debit()).unwrap();
+    let libraries = [library];
+    let debits = libraries[0].member(&leaf).unwrap().debits;
+    assert!(debits.slots > 0 && debits.bytes > 0, "{debits:?}");
+    let exact = [
+        debits.members as usize,
+        debits.slots as usize,
+        debits.bytes as usize,
+    ];
+    let installed = |[members, slots, bytes]: [usize; 3], depth| {
+        let budget = DecodeBudget::new(DecodeLimits {
+            bytes,
+            members,
+            slots,
+            depth,
+            deadline: None,
+        });
+        PreparedEvidence(&libraries)
+            .installed(&leaf, &budget.debit())
+            .map(|member| member.is_some())
+    };
+    assert!(matches!(installed(exact, NESTING), Ok(true)));
+    for short in (0..3).filter(|&debit| exact[debit] > 0) {
+        let mut limits = exact;
+        limits[short] -= 1;
+        assert!(
+            matches!(installed(limits, NESTING), Err(AdmissionError::Limit(..))),
+            "one short of debit {short} is refused"
+        );
+    }
+    assert!(
+        matches!(installed(exact, NESTING - 1), Ok(false)),
+        "a shallower budget leaves the pair to the body decoder"
+    );
+}
+
+#[test]
+fn malformed_and_earlier_version_records_are_refused() {
+    let prefix = tempfile::tempdir().unwrap();
+    let (_, image, digest) = leaf_library(prefix.path());
+    let path = hirsel_code_admission::prepared::path(prefix.path(), digest);
+    let bytes = std::fs::read(&path).unwrap();
+    open(&path, digest, image).unwrap();
+    let tampered = prefix.path().join("tampered");
+    let resealed = |bytes: &[u8]| {
+        std::fs::write(&tampered, bytes).unwrap();
+        let digest = hirsel_code_admission::prepared::digest(COMPILER.0, TARGET, bytes);
+        open(&tampered, digest, image)
+    };
+    let layout = || Err(AdmissionError::Binding("prepared library layout"));
+    let counts = 4 + 32 + 32 + 2 + TARGET.len();
+    let mut cases: Vec<(&str, Vec<u8>, Result<(), AdmissionError>)> = Vec::new();
+    let mut earlier = bytes.clone();
+    earlier[..4].copy_from_slice(&5u32.to_le_bytes());
+    cases.push((
+        "earlier version",
+        earlier,
+        Err(AdmissionError::Unsupported("prepared library version")),
+    ));
+    let mut longer = bytes.clone();
+    longer.push(0);
+    cases.push(("trailing byte", longer, layout()));
+    cases.push(("truncated", bytes[..bytes.len() - 1].to_vec(), layout()));
+    let mut members = bytes.clone();
+    members[counts + 4..counts + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    cases.push(("member count", members, layout()));
+    let mut annexes = bytes.clone();
+    annexes[counts + 8..counts + 12].copy_from_slice(&2u32.to_le_bytes());
+    cases.push(("annex count", annexes, layout()));
+    let mut other = bytes.clone();
+    other[4] ^= 1;
+    cases.push(("other image", other, layout()));
+    for (name, bytes, expected) in cases {
+        let actual = resealed(&bytes);
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected:?}"),
+            "{name} record"
+        );
+    }
+    let earlier_digest = ContentHash::of_parts(
+        "hirsel.prepared-library.v5",
+        [COMPILER.0.0.as_slice(), TARGET.as_bytes(), bytes.as_slice()],
+    );
+    assert!(matches!(
+        open(&path, earlier_digest, image),
+        Err(AdmissionError::Binding("prepared library digest"))
+    ));
 }

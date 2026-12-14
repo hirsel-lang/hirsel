@@ -1,6 +1,7 @@
 mod archives;
 mod closure;
 mod constants;
+pub use constants::bind_value;
 pub mod contained;
 mod dev_frames;
 pub mod engine;

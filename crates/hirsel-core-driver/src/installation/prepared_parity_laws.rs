@@ -37,25 +37,16 @@ impl BackendSemantics for Observe {
     }
 }
 
-fn make_install(root: &Path, fixture: &Fixture, fixed: &[BodyRef]) -> ContentHash {
+fn make_install(root: &Path, fixture: &Fixture, fixed: &[(BodyRef, Bound<'_>)]) -> ContentHash {
     let image = ContentHash::of_bytes(b"checked fixed dependencies");
-    let mut library = PreparedLibrary::new(COMPILER.0, image, TARGET);
-    for pair in fixed {
-        library
-            .verify_unit(
-                &fixture.objects[&ObjectKey {
-                    kind: ObjectKind::Body,
-                    hash: pair.body.hash,
-                }]
-                    .as_slice()
-                    .into(),
-                fixture.objects[&ObjectKey {
-                    kind: ObjectKind::Annex,
-                    hash: pair.annex.hash,
-                }]
-                    .clone(),
-            )
-            .unwrap();
+    let supply = vec![super::prepared_laws::app_supply(false)];
+    let mut library = PreparedLibrary::new(COMPILER.0, image, TARGET, supply);
+    for (pair, bound) in fixed {
+        let bound = Bound {
+            values: bound.values,
+            hashes: bound.hashes,
+        };
+        super::prepared_laws::verify(&mut library, fixture, pair, bound);
     }
     let record = library.publish(root).unwrap();
     let mut registration = Registration::default();
@@ -104,7 +95,7 @@ fn run(
 ) -> (
     Result<crate::code_admission::VerifiedParts, AdmissionError>,
     BTreeSet<EngineTag>,
-    [u64; 4],
+    [u64; 5],
 ) {
     let root = store
         .put(ObjectKind::Recipe, &recipe.encode())
@@ -122,6 +113,7 @@ fn run(
         "admission pairs decoded",
         "admission body WF checks",
         "admission installed pairs",
+        "admission pack bodies unpacked",
     ]
     .map(crate::meter::trace::work);
     (result, semantics.tags.into_inner(), counts)
@@ -175,7 +167,12 @@ fn f1 = n1 g0 extern
     );
     let value = |value| static_data::encode_value_object(claim, &StaticValue::Bits(value));
     fixture.recipe.values = vec![fixture.object(ObjectKind::Value, value(5))];
-    let record = make_install(prefix.path(), &fixture, &[leaf, fixed]);
+    let unbound = || super::prepared_laws::UNBOUND;
+    let record = make_install(
+        prefix.path(),
+        &fixture,
+        &[(leaf, unbound()), (fixed, unbound())],
+    );
     let installed = Installed::at(prefix.path()).unwrap().unwrap();
     let store = CodeStore::new(prefix.path().join("producer"));
     let mut limits = limits();
@@ -218,8 +215,8 @@ fn f1 = n1 g0 extern
     };
     let (result, full, mixed) = both(&fixture.recipe, &limits, None);
     result.unwrap();
-    assert_eq!(full, [1, 3, 3, 0]);
-    assert_eq!(mixed, [1, 1, 1, 2]);
+    assert_eq!(full, [1, 3, 3, 0, 1]);
+    assert_eq!(mixed, [1, 1, 1, 2, 1]);
 
     let mut loose = fixture.recipe.clone();
     loose.packs.clear();
@@ -228,8 +225,8 @@ fn f1 = n1 g0 extern
     }
     let (result, full, mixed) = both(&loose, &limits, None);
     result.unwrap();
-    assert_eq!(full, [0, 3, 3, 0]);
-    assert_eq!(mixed, [0, 1, 1, 2]);
+    assert_eq!(full, [0, 3, 3, 0, 0]);
+    assert_eq!(mixed, [0, 1, 1, 2, 0]);
 
     let mut prepared = fixture.recipe.clone();
     prepared.prepared = vec![record];
@@ -335,6 +332,106 @@ fn f1 = n1 g0 extern
     fixture.publish_object(&store, ObjectKind::Body, fixture.recipe.packs[0]);
     let (result, full, mixed) = both(&fixture.recipe, &limits, None);
     result.unwrap();
-    assert_eq!(full, [1, 3, 3, 0]);
-    assert_eq!(mixed, [1, 2, 1, 2]);
+    assert_eq!(full[..4], [1, 3, 3, 0]);
+    assert_eq!(mixed[..4], [1, 2, 1, 2]);
+    assert_eq!(
+        (full[4], mixed[4]),
+        (2, 1),
+        "only the uncovered entry unpacks"
+    );
+
+    pack(&mut fixture, &[leaf.body.hash, fixed.body.hash]);
+    fixture.publish_object(&store, ObjectKind::Body, fixture.recipe.packs[0]);
+    let (result, full, mixed) = both(&fixture.recipe, &limits, None);
+    result.unwrap();
+    assert_eq!(
+        (full[4], mixed[4]),
+        (2, 0),
+        "a fully installed pack unpacks no body"
+    );
+    assert_eq!(mixed[2], 1, "only the uncovered entry is checked");
+}
+
+/// A recipe whose entry calls `limited`, a library body reading the
+/// constant `app@1/main/limit` bound to `value`.
+fn constant_fixture(value: u64) -> (Fixture, BodyRef, ContentHash, hirsel_core_ids::DefPath) {
+    use hirsel_core_ir::static_data::{self, StaticValue};
+    let mut fixture = Fixture::new("entry");
+    let module = hirsel_core_ir::text::parse(
+        r#"core v1
+static d0 = computed u64 app@1/main/limit
+sig g0 = () -> ()
+inst n0 = app@1/main/limited [] []
+fn f0 = n0 g0 {
+b0:
+  step
+  v0: ptr(static d0) = static d0
+  return
+}
+"#,
+    )
+    .unwrap();
+    let hirsel_core_ir::Static::Computed { ty, constant } = &module.statics[0] else {
+        panic!("computed value")
+    };
+    let recipes = hirsel_core_layout::compute(&module.types).unwrap();
+    let closure = static_data::value_closure(&module, ty).unwrap();
+    let bits = StaticValue::Bits(value);
+    let hash = static_data::value_hash(closure, ty, &bits, &module.types, &recipes);
+    let path = constant.clone();
+    let limited = fixture.module_body("limited", module, vec![]);
+    let limited_addr = fixture.group(&[(limited, vec![Binding::Value(hash)])], 0);
+    let entry = fixture.body(
+        "entry",
+        "()",
+        "inst n1 = app@1/main/limited [] []\nfn f1 = n1 g0 extern\n",
+        "step\ncall f1 g0 ()\nreturn",
+    );
+    fixture.recipe.exports[0].address =
+        fixture.group(&[(entry, vec![Binding::External(limited_addr)])], 0);
+    fixture.recipe.values = vec![fixture.object(
+        ObjectKind::Value,
+        static_data::encode_value_object(hash, &bits),
+    )];
+    (fixture, limited, hash, path)
+}
+
+#[test]
+fn fixed_constants_install_and_changed_values_reverify() {
+    use hirsel_core_ir::static_data::StaticValue;
+    let prefix = tempfile::tempdir().unwrap();
+    let (fixture, limited, five, path) = constant_fixture(5);
+    let values = [(path, StaticValue::Bits(5))];
+    let bound = Bound {
+        values: &values,
+        hashes: &[five],
+    };
+    let record = make_install(prefix.path(), &fixture, &[(limited, bound)]);
+    let installed = Installed::at(prefix.path()).unwrap().unwrap();
+    let mut limits = limits();
+    limits.nesting = hirsel_core_ir::decode::NESTING;
+    let admit = |fixture: &Fixture| {
+        let store = CodeStore::new(prefix.path().join("producer"));
+        for (key, bytes) in &fixture.objects {
+            store.put(key.kind, bytes).unwrap();
+        }
+        let mut recipe = fixture.recipe.clone();
+        recipe.prepared = vec![record];
+        let (result, _, work) = run(&installed, &store, &recipe, &limits, None);
+        result.unwrap();
+        let replayed = crate::meter::trace::work("admission prepared constant pairs");
+        (work[2], work[3], replayed)
+    };
+    assert_eq!(
+        admit(&fixture),
+        (1, 1, 1),
+        "the fixed value binds without a body check"
+    );
+    let (changed, changed_limited, ..) = constant_fixture(6);
+    assert_eq!(changed_limited, limited, "the body does not hold its value");
+    assert_eq!(
+        admit(&changed),
+        (2, 1, 0),
+        "a changed value checks the body it binds"
+    );
 }

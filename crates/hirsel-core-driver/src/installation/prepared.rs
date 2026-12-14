@@ -1,28 +1,46 @@
-//! Install-time Core verification for canonical bodies with no app-bound constants.
+//! Install-time Core verification of canonical library bodies and their
+//! fixed constants.
 use super::*;
-use crate::code_admission::engine;
 use crate::code_admission::{AdmissionError, ObjectKind};
 use crate::code_store::CodeStore;
-use hirsel_code_admission::prepared::{PreparedIndex, digest, load_index, path};
+use hirsel_code_admission::prepared::{
+    GroupRow, Member, MemberRow, PreparedIndex, Supplier, digest, load_index, path,
+};
+use hirsel_core_ids::PackageId;
 use hirsel_core_ir::{FuncId, Identity};
 use hirsel_core_ir::{decode::Debit, normal};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 mod contracts;
-mod projections;
+mod member;
+pub(crate) use member::Bound;
+
+/// The packages of an image with whether the toolchain supplies each.
+pub(crate) fn prepared_suppliers(
+    directory: &hirsel_core_check::image::ImageDirectory,
+) -> Vec<Supplier> {
+    (directory.inputs.packages.iter())
+        .map(|package| Supplier {
+            package: package.package.clone(),
+            toolchain: package.toolchain,
+        })
+        .collect()
+}
 
 struct PreparedBody {
     code: Option<Arc<[u8]>>,
     code_len: u64,
     annex: ContentHash,
     annex_len: u64,
-    abi: Vec<u8>,
+    supplier: PackageId,
+    member: Member,
 }
 
 pub(crate) struct PreparedLibrary {
     compiler: ContentHash,
     image: ContentHash,
     target: String,
+    suppliers: Vec<Supplier>,
     store: Option<CodeStore>,
     bodies: BTreeMap<ContentHash, PreparedBody>,
     annexes: BTreeMap<ContentHash, Option<Vec<u8>>>,
@@ -30,11 +48,17 @@ pub(crate) struct PreparedLibrary {
 }
 
 impl PreparedLibrary {
-    pub(crate) fn new(compiler: ContentHash, image: ContentHash, target: &str) -> Self {
+    pub(crate) fn new(
+        compiler: ContentHash,
+        image: ContentHash,
+        target: &str,
+        suppliers: Vec<Supplier>,
+    ) -> Self {
         Self {
             compiler,
             image,
             target: target.to_owned(),
+            suppliers,
             store: None,
             bodies: BTreeMap::new(),
             annexes: BTreeMap::new(),
@@ -49,66 +73,64 @@ impl PreparedLibrary {
         compiler: ContentHash,
         image: ContentHash,
         target: &str,
+        suppliers: Vec<Supplier>,
         root: &Path,
     ) -> Self {
         Self {
             store: Some(object_store(root)),
-            ..Self::new(compiler, image, target)
+            ..Self::new(compiler, image, target, suppliers)
         }
     }
 
+    /// Verify one canonical body under the constant values its instance
+    /// binds. A body with a constant left to the application stays out of
+    /// the library.
     pub(crate) fn verify_unit(
         &mut self,
         code: &Arc<[u8]>,
         annex: Vec<u8>,
+        bound: Bound<'_>,
     ) -> Result<(), AdmissionError> {
         let limits = crate::code_admission::limits::local_budget();
         let budget = limits.debit();
         let mut decoded = normal::decode(code, &budget)?;
-        if decoded.constant_slots.is_empty() {
-            let hash = ObjectKind::Body.hash(code);
-            let identity = decoded.identity(FuncId(0), &budget)?;
-            let contract = contracts::Contract::read(&mut decoded, hash, &budget)?;
-            let verified_annex = normal::Annex::decode(&annex, &decoded.module, &budget)?;
-            hirsel_core_ir::wf::metering_with_budget(&decoded.module, &budget.scratch())?;
-            let mut requirements = Vec::new();
-            let mut seen = [false; engine::ROW * 8];
-            engine::visit(&decoded.module, |requirement| {
-                let code = requirement.code();
-                if !std::mem::replace(&mut seen[usize::from(code)], true) {
-                    requirements.push(code);
-                }
-                Ok(())
-            })?;
-            let mut abi = vec![u8::from(verified_annex.1.is_some())];
-            abi.extend_from_slice(&(limits.used_members() as u64).to_le_bytes());
-            abi.extend_from_slice(&(limits.used_slots() as u64).to_le_bytes());
-            abi.extend_from_slice(&(requirements.len() as u16).to_le_bytes());
-            for code in requirements {
-                abi.extend_from_slice(&code.to_le_bytes());
-            }
-            abi.extend_from_slice(
-                &normal::MemberAbi {
-                    identity: identity.clone(),
-                    signature: contract.signature,
-                    slots: contract.slots.clone(),
-                    pack_export: decoded.module.functions[0].pack_export,
-                    has_pack_exports: decoded
-                        .module
-                        .functions
-                        .iter()
-                        .any(|f| f.pack_export && f.body.is_some()),
-                    function_count: decoded.module.functions.len(),
-                    has_error_desc: verified_annex.2.is_some(),
-                    export_decl: verified_annex.3,
-                }
-                .encode(),
-            );
-            let annex_hash = ObjectKind::Annex.hash(&annex);
-            let annex_len = annex.len() as u64;
-            let code_len = code.len() as u64;
-            self.contracts.insert(identity, contract);
-            if let Some(store) = &self.store {
+        let Some(fixed) = member::fixed(&decoded, &bound) else {
+            return Ok(());
+        };
+        let hash = ObjectKind::Body.hash(code);
+        let identity = decoded.identity(FuncId(0), &budget)?;
+        let contract = contracts::Contract::read(&mut decoded, hash, &budget, &bound)?;
+        let verified_annex = normal::Annex::decode(&annex, &decoded.module, &budget)?;
+        let abi = normal::MemberAbi {
+            identity: identity.clone(),
+            signature: contract.signature,
+            slots: contract.slots.clone(),
+            pack_export: decoded.module.functions[0].pack_export,
+            has_pack_exports: decoded
+                .module
+                .functions
+                .iter()
+                .any(|f| f.pack_export && f.body.is_some()),
+            function_count: decoded.module.functions.len(),
+            has_error_desc: verified_annex.2.is_some(),
+            export_decl: verified_annex.3.clone(),
+        };
+        let used = (limits.used_members(), limits.used_slots());
+        let member = member::record(
+            &mut decoded,
+            &verified_annex,
+            &abi,
+            &fixed,
+            &self.target,
+            used,
+        )?;
+        let annex_hash = ObjectKind::Annex.hash(&annex);
+        let annex_len = annex.len() as u64;
+        let code_len = code.len() as u64;
+        let supplier = identity.definition.0.package.clone();
+        self.contracts.insert(identity, contract);
+        let code = match &self.store {
+            Some(store) => {
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     self.annexes.entry(annex_hash)
                 {
@@ -120,75 +142,69 @@ impl PreparedLibrary {
                     install_file(code, &store.path(ObjectKind::Body, hash), 0o444)
                         .map_err(AdmissionError::Io)?;
                 }
-                self.bodies.insert(
-                    hash,
-                    PreparedBody {
-                        code: None,
-                        code_len,
-                        annex: annex_hash,
-                        annex_len,
-                        abi,
-                    },
-                );
-            } else {
-                self.annexes.entry(annex_hash).or_insert(Some(annex));
-                self.bodies.insert(
-                    hash,
-                    PreparedBody {
-                        code: Some(code.clone()),
-                        code_len,
-                        annex: annex_hash,
-                        annex_len,
-                        abi,
-                    },
-                );
+                None
             }
-        }
+            None => {
+                self.annexes.entry(annex_hash).or_insert(Some(annex));
+                Some(code.clone())
+            }
+        };
+        self.bodies.insert(
+            hash,
+            PreparedBody {
+                code,
+                code_len,
+                annex: annex_hash,
+                annex_len,
+                supplier,
+                member,
+            },
+        );
         Ok(())
     }
 
     pub(super) fn publish(&self, root: &Path) -> io::Result<ContentHash> {
-        let mut bytes = self.image.0.to_vec();
         let store = object_store(root);
         let groups = contracts::groups(&self.contracts)?;
-        bytes.extend_from_slice(&(groups.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&(self.bodies.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&(self.annexes.len() as u64).to_le_bytes());
-        for (hash, group) in groups
-            .iter()
-            .map(|(hash, bytes)| (hash, bytes))
-            .collect::<BTreeMap<_, _>>()
-        {
-            install_file(group, &store.path(ObjectKind::Group, *hash), 0o444)?;
-            bytes.extend_from_slice(&hash.0);
-        }
-        for (&body, unit) in &self.bodies {
-            if let Some(code) = &unit.code {
-                install_file(code, &store.path(ObjectKind::Body, body), 0o444)?;
-            }
-            bytes.extend_from_slice(&body.0);
+        for (hash, bytes) in &groups.objects {
+            install_file(bytes, &store.path(ObjectKind::Group, *hash), 0o444)?;
         }
         for (&hash, annex) in &self.annexes {
             if let Some(annex) = annex {
                 install_file(annex, &store.path(ObjectKind::Annex, hash), 0o444)?;
             }
-            bytes.extend_from_slice(&hash.0);
         }
-        for unit in self.bodies.values() {
-            bytes.extend_from_slice(&unit.annex.0);
+        let ordinals: BTreeMap<_, _> = self
+            .bodies
+            .keys()
+            .enumerate()
+            .map(|(i, h)| (*h, i))
+            .collect();
+        let mut members = Vec::with_capacity(self.bodies.len());
+        for (&body, unit) in &self.bodies {
+            if let Some(code) = &unit.code {
+                install_file(code, &store.path(ObjectKind::Body, body), 0o444)?;
+            }
+            let mut record = unit.member.clone();
+            record.bindings = groups.bindings(body, &ordinals);
+            members.push(MemberRow {
+                body,
+                body_len: unit.code_len,
+                annex: unit.annex,
+                annex_len: unit.annex_len,
+                supplier: Some(&unit.supplier),
+                record,
+            });
         }
-        let mut offset = 0u64;
-        for unit in self.bodies.values() {
-            bytes.extend_from_slice(&offset.to_le_bytes());
-            offset += 16 + unit.abi.len() as u64;
-        }
-        bytes.extend_from_slice(&offset.to_le_bytes());
-        projections::write(&groups, &mut bytes)?;
-        for unit in self.bodies.values() {
-            bytes.extend_from_slice(&unit.code_len.to_le_bytes());
-            bytes.extend_from_slice(&unit.annex_len.to_le_bytes());
-            bytes.extend_from_slice(&unit.abi);
-        }
+        let rows: Vec<GroupRow> = groups.rows()?;
+        let bytes = hirsel_code_admission::prepared::encode(
+            self.image,
+            self.compiler,
+            &self.target,
+            &self.suppliers,
+            members,
+            rows,
+        )?;
         let digest = digest(self.compiler, &self.target, &bytes);
         install_file(&bytes, &path(root, digest), 0o444)?;
         Ok(digest)
@@ -233,31 +249,6 @@ impl Installed {
             .flatten()
             .map(|selection| (selection.image, selection.record))
             .collect()
-    }
-
-    /// Whether the toolchain supplies each package of the input image
-    /// registered for `record`.
-    pub(crate) fn prepared_supply(
-        &self,
-        compiler: hirsel_core_ids::CompilerIdentity,
-        target: &str,
-        record: ContentHash,
-    ) -> io::Result<BTreeMap<hirsel_core_ids::PackageId, bool>> {
-        let row = (self.registration.prepared.get(target).into_iter().flatten())
-            .find(|row| row.record == record)
-            .ok_or_else(|| io::Error::other("prepared library digest is not registered"))?;
-        let image = CoreImage::open(compiler, &self.root.join(&row.directory))?
-            .filter(|image| image.identity == row.image)
-            .ok_or_else(|| {
-                io::Error::other("registered prepared library image missing or damaged")
-            })?;
-        Ok(image
-            .directory()?
-            .inputs
-            .packages
-            .iter()
-            .map(|package| (package.package.clone(), package.toolchain))
-            .collect())
     }
 
     pub(crate) fn prepared_objects(

@@ -634,20 +634,18 @@ impl ReleasePublicationSteps for CheckProduct {
             }
             drop(own);
             for digest in candidates {
-                let supply = installed.prepared_supply(options.compiler, &launch.target, digest)?;
+                let library =
+                    installed.prepared_coverage(options.compiler, &launch.target, digest)?;
+                let [index] = library.libraries.as_slice() else {
+                    unreachable!("one prepared digest")
+                };
                 let same_supply = |body: &&BodyRef| {
                     owners.get(&body.body.hash).is_some_and(|packages| {
                         packages.iter().all(|package| {
-                            supply.get(package) == Some(&self.index.supplied_by_toolchain(package))
+                            index.supplied(package)
+                                == Some(self.index.supplied_by_toolchain(package))
                         })
                     })
-                };
-                let library =
-                    installed.prepared_coverage(options.compiler, &launch.target, digest)?;
-                // Each selected digest has one index. Both recipe maps and
-                // its directories are already in hash order.
-                let [index] = library.libraries.as_slice() else {
-                    unreachable!("one prepared digest")
                 };
                 let covered: rustc_hash::FxHashSet<_> = index
                     .covered_pairs(bodies.values().filter(same_supply))

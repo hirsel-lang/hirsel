@@ -18,7 +18,14 @@ pub(super) fn lock(root: &Path) -> io::Result<File> {
 
 struct Walked {
     reads: Vec<Identity>,
-    unit: Option<(std::sync::Arc<[u8]>, Vec<u8>)>,
+    unit: Option<Unit>,
+}
+
+struct Unit {
+    code: std::sync::Arc<[u8]>,
+    annex: Vec<u8>,
+    values: crate::instances::Bindings,
+    hashes: Vec<ContentHash>,
 }
 
 impl Installed {
@@ -150,10 +157,12 @@ impl Installed {
         };
         let checked = Driver::new(compiler).check(check_request, &mut Meter::new(false))?;
         drop(check_scratch);
-        let mut library = PreparedLibrary::with_store(compiler.0, image_id, triple, &root);
+        let image_directory = image.directory()?;
+        let suppliers = super::prepared_suppliers(&image_directory);
+        let mut library =
+            PreparedLibrary::with_store(compiler.0, image_id, triple, suppliers, &root);
         let mut resolver = hirsel_core_materialize::Resolver::default();
         let mut verified = BTreeSet::new();
-        let image_directory = image.directory()?;
         let definitions: Vec<_> = image_directory
             .definitions
             .iter()
@@ -217,7 +226,12 @@ impl Installed {
                             return Err(InstanceStop::OutsideReached(id.definition.clone()));
                         }
                     };
-                    let unit = Some((instance.code.shared(), annex));
+                    let unit = Some(Unit {
+                        code: instance.code.shared(),
+                        annex,
+                        values: instance.values.clone(),
+                        hashes: instance.signatures.values.clone(),
+                    });
                     walked.insert(
                         id.clone(),
                         Some(Walked {
@@ -241,9 +255,13 @@ impl Installed {
                     .get_mut(&identity)
                     .and_then(Option::as_mut)
                     .and_then(|w| w.unit.take());
-                if let Some((code, annex)) = unit {
+                if let Some(unit) = unit {
+                    let bound = super::Bound {
+                        values: unit.values.as_deref().unwrap_or_default(),
+                        hashes: &unit.hashes,
+                    };
                     library
-                        .verify_unit(&code, annex)
+                        .verify_unit(&unit.code, unit.annex, bound)
                         .map_err(io::Error::other)?;
                     verified.insert(identity);
                 }

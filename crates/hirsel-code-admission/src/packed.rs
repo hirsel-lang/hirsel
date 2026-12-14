@@ -340,6 +340,7 @@ pub(super) fn unpack_verified_body(
     body: &ObjectRef,
     wire: &Debit<'_>,
 ) -> Result<Vec<u8>, AdmissionError> {
+    hirsel_meter::trace::count("admission pack bodies unpacked", 1);
     let bytes = pack
         .unpack_body(entry, body.len, wire)
         .map_err(|e| {

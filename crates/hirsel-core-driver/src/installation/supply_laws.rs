@@ -150,6 +150,8 @@ fn a_prepared_provider_name_without_toolchain_supply_grants_no_authority() {
                 .unwrap();
             let image = image.unwrap();
             let identity = image.identity;
+            let mut supply = prepared_suppliers(&image.directory().unwrap());
+            supply.push(super::prepared_laws::app_supply(false));
             image
                 .publish_prepared_inputs(&prefix.path().join("inputs"))
                 .unwrap();
@@ -161,14 +163,13 @@ fn a_prepared_provider_name_without_toolchain_supply_grants_no_authority() {
                 code.put(key.kind, bytes).unwrap();
             }
             let pair = fixture.recipe.bodies[0];
-            let object = |kind, hash| fixture.objects[&ObjectKey { kind, hash }].clone();
-            let mut record = PreparedLibrary::new(COMPILER.0, identity, TARGET);
-            record
-                .verify_unit(
-                    &std::sync::Arc::from(object(ObjectKind::Body, pair.body.hash).as_slice()),
-                    object(ObjectKind::Annex, pair.annex.hash),
-                )
-                .unwrap();
+            let mut record = PreparedLibrary::new(COMPILER.0, identity, TARGET, supply);
+            super::prepared_laws::verify(
+                &mut record,
+                &fixture,
+                &pair,
+                super::prepared_laws::UNBOUND,
+            );
             let digest = record.publish(prefix.path()).unwrap();
             let installed = register(prefix.path(), identity, digest);
             let admit = |recipe: &hirsel_core_ir::release_recipe::Recipe| {
@@ -186,6 +187,19 @@ fn a_prepared_provider_name_without_toolchain_supply_grants_no_authority() {
             fixture.recipe.prepared = vec![digest];
             admit(&fixture.recipe).unwrap();
             fixture.recipe.toolchain = vec![PackageId::v1(name)];
+            let budget = crate::code_admission::limits::local_budget();
+            let resolved = hirsel_code_admission::prepared::resolve_in(
+                &installed.root,
+                &installed.registration,
+                COMPILER,
+                &fixture.recipe,
+                &budget.debit(),
+            );
+            assert_eq!(
+                resolved.is_ok(),
+                supplied,
+                "{name}: out-of-process resolution"
+            );
             let claimed = admit(&fixture.recipe);
             if supplied {
                 claimed.unwrap();
