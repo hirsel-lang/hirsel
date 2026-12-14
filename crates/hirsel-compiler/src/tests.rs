@@ -181,7 +181,11 @@ fn a_worker_s_end_is_classified_and_its_module_is_checked() {
         "/bin/cp {}/module \"${{10}}\" && echo '\"Built\"'",
         dir.path().display()
     );
-    let service = service(dir.path(), &copy, caps(), 1, 0);
+    let fits = Caps {
+        output_bytes: bytes.len() as u64,
+        ..caps()
+    };
+    let service = service(dir.path(), &copy, fits, 1, 0);
     let built = service.compile(&request(Target::X86_64Linux)).unwrap();
     assert_eq!(built.bytes, bytes);
     assert_eq!(built.digest, hirsel_mod::digest(&bytes));
