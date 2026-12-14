@@ -559,10 +559,10 @@ fn slot(
             I8,
             &[ctx, descriptor, words, result, site],
         )?,
-        // A contained call's host state is unit, so null (FFI-15).
+        // Unit host state and the task's instance are both null (FFI-15).
         Runtime::Contained => {
-            let state = f.constant(0);
-            let args = [ctx, descriptor, state, words, result, site];
+            let null = f.constant(0);
+            let args = [ctx, descriptor, null, null, words, result, site];
             f.value_call(v3::CALL_SYMBOL, I8, &args)?
         }
     };

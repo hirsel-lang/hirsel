@@ -1352,7 +1352,7 @@ runtime's ordinary action.
 x86-64 Linux, AArch64 Linux and Apple Silicon macOS. iOS and constant
 evaluation refuse contained calls. The separate compute ABI refuses imports.
 
-**Image ABI.** `hirsel_core_contained_call_v3(ctx, call, state, args, out, site)`
+**Image ABI.** `hirsel_core_contained_call_v3(ctx, call, state, instance, args, out, site)`
 and each reverse wrapper `invoke(ctx, state, memory_token, words, out, site)`
 use the target C ABI, machine pointers and a `u64` site. Unit state is null.
 The wrapper calls its checked specialization directly with one `u64` carrier
@@ -1360,9 +1360,24 @@ per lane and space for one result. Both return a byte, 0 for success, 1 for
 an existing cause, 2 for a typed stop in the frame. Read a result only on
 success and only for a non-unit result. No unwind crosses either boundary.
 
-The 64-byte call descriptor points to a 56-byte module descriptor. After
+The module's mode byte selects the instance a call enters, and `instance` is
+null unless the mode is 2. Mode 0 enters the calling task's instance (FFI-13)
+and is the only mode a build emits. Mode 1 enters a fresh instance of the image
+for that call alone, dropped at return, and refuses a handle result with
+`Fail("contained handle requires an owned instance")`. Mode 2 enters the owned
+instance named by the 16-byte key at `instance`, its `u64` id at byte 0 and
+generation at byte 8. `hirsel_core_contained_instantiate_v3(ctx, module, out, site)`
+makes one and writes its key. `hirsel_core_contained_drop_v3(ctx, module, instance, site)`
+drops it, refunds its memory and consumes its live handles with no release.
+A key of a dropped or discarded instance, of another generation or of another
+module fails with `Fail("foreign instance discarded")`. Any other pairing of
+mode and key, an unknown mode, and a drop of another module's instance fail
+with `Fail("contained instance mode mismatch")`. These refusals enter nothing.
+
+The 64-byte call descriptor points to a 64-byte module descriptor. After
 artifact address and length, loan-area name address and length and operations
-address come the immutable import table address at byte 40 and count at 48.
+address come the immutable import table address at byte 40 and count at 48,
+then the mode byte at 56 and seven zero bytes.
 Each 64-byte row aligned to 8 bytes holds namespace address and length, field address
 and length, lane-byte address and parameter count, result tag at 48, seven
 zero bytes and relocated wrapper address at 56. Lengths and counts are `u64`.

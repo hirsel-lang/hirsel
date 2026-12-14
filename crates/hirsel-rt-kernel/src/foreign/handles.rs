@@ -23,6 +23,7 @@ pub const DISCARDED: u8 = 7;
 pub const WRONG_INSTANCE: u8 = 8;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+#[repr(C)]
 pub struct InstanceKey {
     pub id: u64,
     pub generation: u64,

@@ -1,6 +1,6 @@
 //! FFI-12 to FFI-15: the contained engine, its bound imports and the calling
 //! task's instances. Generated code reaches it only through the
-//! `hirsel_core_contained_*` symbols here and in `imports`.
+//! `hirsel_core_contained_*` symbols here, in `imports` and in `owned`.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![deny(clippy::disallowed_methods)]
 
@@ -43,6 +43,7 @@ mod imports;
 mod loans;
 #[cfg(test)]
 mod measure;
+mod owned;
 #[cfg(test)]
 mod proof;
 mod slots;
@@ -573,6 +574,13 @@ unsafe fn stopped(
         unsafe { operands.rollback() }
     }
     // SAFETY: as above.
+    unsafe { report(context, stop, site, quiet) }
+}
+
+/// # Safety
+/// The current task owns its prepaid cause cell.
+unsafe fn report(context: *mut Context, stop: Stop, site: u64, quiet: bool) -> u8 {
+    // SAFETY: as above.
     unsafe {
         match stop {
             Stop::Trap(error) => {
@@ -593,10 +601,17 @@ unsafe fn stopped(
     1
 }
 
+/// The instance a call enters: the task's binding of a static module, a fresh
+/// instance of its image for this call alone, an owned instance, or a fresh
+/// instance of a replaceable image.
 enum Target<'a> {
+    Task,
+    PerCall,
     Owned(InstanceKey),
     Fresh(&'a Image),
 }
+
+const MODE_MISMATCH: &[u8] = b"contained instance mode mismatch";
 
 /// The contained call. Zero on success, with the result written; one on
 /// failure, with the cause recorded unless `quiet`.
@@ -610,7 +625,7 @@ unsafe fn call(
     result: *mut u64,
     site: u64,
     quiet: bool,
-    target: Option<Target<'_>>,
+    target: Target<'_>,
 ) -> u8 {
     // SAFETY: the generated slot pins the run, descriptor and operands.
     unsafe {
@@ -626,23 +641,26 @@ unsafe fn call(
         // SAFETY: a v3 call descriptor names a v3 module (FFI-15).
         let module = &*call.module.cast::<ModuleV3>();
         let pinned = std::ptr::from_ref(module);
-        let per_call = matches!(target, Some(Target::Fresh(_)));
-        let target = match target {
-            Some(target) => target,
-            None => match Instances::of(&mut *context, module)
+        let per_call = matches!(target, Target::PerCall | Target::Fresh(_));
+        let image = move || unwrap_host(host(site, || RunEngine::of(context).pinned(module)));
+        let (key, fresh) = match target {
+            Target::Owned(key) => (key, None),
+            Target::Fresh(image) => (image.instance(), Some(image)),
+            Target::PerCall => {
+                let image = image();
+                (image.instance(), Some(image))
+            }
+            Target::Task => match Instances::of(&mut *context, module)
                 .pinned
                 .get(&pinned)
                 .copied()
             {
-                Some(key) => Target::Owned(key),
-                None => Target::Fresh(unwrap_host(host(site, || {
-                    RunEngine::of(context).pinned(module)
-                }))),
+                Some(key) => (key, None),
+                None => {
+                    let image = image();
+                    (image.instance(), Some(image))
+                }
             },
-        };
-        let (key, fresh) = match target {
-            Target::Owned(key) => (key, None),
-            Target::Fresh(image) => (image.instance(), Some(image)),
         };
         let refuse = move |text: &'static [u8]| {
             if !quiet {
@@ -765,7 +783,7 @@ unsafe fn release(context: *mut Context, release: &Call, ordinal: u64, key: Inst
             &raw mut result,
             0,
             true,
-            Some(Target::Owned(key)),
+            Target::Owned(key),
         )
     };
 }
@@ -790,6 +808,7 @@ pub static hirsel_core_contained_ops: Operations = Operations { release, end_tas
 /// The Hirsel-side entry to a contained call, FFI-12's protocol over
 /// FFI-6's handle table. A contained call's host state is unit: the image
 /// passes null for `_state` and every reverse wrapper receives null (FFI-15).
+/// `instance` selects an owned instance and is null in every other mode.
 ///
 /// # Safety
 /// Context belongs to the current foreign-enabled run. The checked
@@ -801,14 +820,27 @@ pub unsafe extern "C" fn hirsel_core_contained_call_v3(
     context: *mut Context,
     descriptor: *const Call,
     _state: *mut std::ffi::c_void,
+    instance: *const InstanceKey,
     arguments: *mut Argument,
     result: *mut u64,
     site: u64,
 ) -> u8 {
+    use abi::contained_v3 as v3;
     // SAFETY: as above.
     unsafe {
         hirsel_rt_kernel::process::deny_describe_capability(context);
-        call(context, &*descriptor, arguments, result, site, false, None)
+        let call = &*descriptor;
+        let module = &*call.module.cast::<ModuleV3>();
+        let target = match (module.mode, instance.as_ref()) {
+            (v3::MODE_TASK, None) => Target::Task,
+            (v3::MODE_PER_CALL, None) => Target::PerCall,
+            (v3::MODE_OWNED, Some(&key)) => Target::Owned(key),
+            _ => {
+                foreign::fail(context, site, MODE_MISMATCH);
+                return 1;
+            }
+        };
+        self::call(context, call, arguments, result, site, false, target)
     }
 }
 

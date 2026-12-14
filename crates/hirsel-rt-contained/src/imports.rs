@@ -28,6 +28,8 @@ pub(crate) struct ModuleV3 {
     pub base: Module,
     imports: *const Row,
     import_count: usize,
+    pub mode: u8,
+    reserved: [u8; 7],
 }
 
 /// The reverse wrapper `(ctx, state, memory_token, words, out, site) -> u8`.
@@ -60,6 +62,11 @@ const _: () = {
     assert!(offset_of!(ModuleV3, base) == 0);
     assert!(offset_of!(ModuleV3, imports) == v3::MODULE_IMPORTS as usize);
     assert!(offset_of!(ModuleV3, import_count) == v3::MODULE_IMPORT_COUNT);
+    assert!(offset_of!(ModuleV3, mode) == v3::MODULE_MODE);
+    assert!(offset_of!(ModuleV3, reserved) == v3::MODULE_RESERVED);
+    assert!(size_of::<super::InstanceKey>() == v3::INSTANCE_BYTES);
+    assert!(offset_of!(super::InstanceKey, id) == v3::INSTANCE_ID);
+    assert!(offset_of!(super::InstanceKey, generation) == v3::INSTANCE_GENERATION);
     assert!(abi::CONTAINED_CALL_BYTES == v3::CALL_BYTES);
     assert!(abi::CONTAINED_CALL_MODULE == v3::CALL_MODULE);
     assert!(abi::CONTAINED_CALL_NAME == v3::CALL_NAME);

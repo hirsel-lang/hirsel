@@ -1,5 +1,7 @@
 use super::{Module, ModuleV3};
+use crate::owned::{hirsel_core_contained_drop_v3, hirsel_core_contained_instantiate_v3};
 use crate::{proof::root, *};
+use hirsel_core_layout::abi_layout::contained_v3 as v3;
 use hirsel_rt_kernel::provider::{Outcome, Provider, Request, Step, Wait};
 use hirsel_rt_kernel::{
     code::CodePin,
@@ -95,25 +97,35 @@ impl Slab {
             assert!(held.swap(false, Ordering::SeqCst));
         }
         assert!(!self.held.swap(true, Ordering::SeqCst));
-        assert!(bytes.len() <= LEN);
-        let at = self.base.map_addr(|n| n.next_multiple_of(65536));
         // SAFETY: no image has a live code pin. Publish only trusted precompiler output.
         unsafe {
-            assert_eq!(
-                libc::mprotect(at.cast(), LEN, libc::PROT_READ | libc::PROT_WRITE),
-                0
-            );
-            ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
-            assert_eq!(
-                libc::mprotect(at.cast(), LEN, libc::PROT_READ | libc::PROT_EXEC),
-                0
-            );
+            let at = publish(self.base, bytes);
             let pin = CodePin::from_raw(Arc::into_raw(self.held.clone()).cast(), unpin);
             runtime
                 .prepare(std::slice::from_raw_parts(at, bytes.len()), module, pin)
                 .unwrap()
         }
     }
+}
+
+/// # Safety
+/// `base` reserves `2 * LEN` bytes that no live code pin covers.
+unsafe fn publish(base: *mut u8, bytes: &[u8]) -> *mut u8 {
+    assert!(bytes.len() <= LEN);
+    let at = base.map_addr(|n| n.next_multiple_of(65536));
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(
+            libc::mprotect(at.cast(), LEN, libc::PROT_READ | libc::PROT_WRITE),
+            0
+        );
+        ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+        assert_eq!(
+            libc::mprotect(at.cast(), LEN, libc::PROT_READ | libc::PROT_EXEC),
+            0
+        );
+    }
+    at
 }
 
 impl Drop for Slab {
@@ -135,6 +147,8 @@ fn with_run(mut f: impl FnMut(*mut Context, &Run, &'static ModuleV3)) {
         },
         imports: ptr::null(),
         import_count: 0,
+        mode: v3::MODE_TASK,
+        reserved: [0; 7],
     }));
     let run = foreign::Plan::new(false, &[], Default::default())
         .unwrap()
@@ -182,7 +196,7 @@ unsafe fn invoke(ctx: *mut Context, export: &Call, target: Target<'_>, arg: u64)
             &raw mut result,
             73,
             false,
-            Some(target),
+            target,
         )
     };
     (status, result)
@@ -268,5 +282,187 @@ fn same_kind_same_address_wrong_instance_refuses_before_guest_entry() {
             invoke(ctx, &descriptor(module, b"next"), Target::Owned(x), 0),
             (0, 3)
         );
+    });
+}
+
+/// A static module whose artifact the executable keeps mapped for the run.
+fn published(guest: &[u8], mode: u8) -> &'static ModuleV3 {
+    // SAFETY: the leaked reservation is never unmapped.
+    let artifact = unsafe { publish(Slab::new().leak(), guest) };
+    Box::leak(Box::new(ModuleV3 {
+        base: Module {
+            artifact,
+            len: guest.len(),
+            loan_area: ptr::null(),
+            loan_area_len: 0,
+            operations: &hirsel_core_contained_ops,
+        },
+        imports: ptr::null(),
+        import_count: 0,
+        mode,
+        reserved: [0; 7],
+    }))
+}
+
+impl Slab {
+    fn leak(self) -> *mut u8 {
+        std::mem::ManuallyDrop::new(self).base
+    }
+}
+
+unsafe fn enter(
+    ctx: *mut Context,
+    export: &Call,
+    instance: Option<&InstanceKey>,
+    arg: u64,
+) -> (u8, u64) {
+    let mut result = u64::MAX;
+    let mut args = [arg, 0];
+    let instance = instance.map_or(ptr::null(), ptr::from_ref);
+    let status = unsafe {
+        hirsel_core_contained_call_v3(
+            ctx,
+            export,
+            ptr::null_mut(),
+            instance,
+            &raw mut args,
+            &raw mut result,
+            73,
+        )
+    };
+    (status, result)
+}
+
+unsafe fn make(ctx: *mut Context, module: &ModuleV3) -> (u8, InstanceKey) {
+    let mut key = InstanceKey::default();
+    let status =
+        unsafe { hirsel_core_contained_instantiate_v3(ctx, &module.base, &raw mut key, 73) };
+    (status, key)
+}
+
+unsafe fn close(ctx: *mut Context, module: &ModuleV3, key: InstanceKey) -> u8 {
+    unsafe { hirsel_core_contained_drop_v3(ctx, &module.base, &key, 73) }
+}
+
+unsafe fn cause(ctx: *mut Context) -> Vec<u8> {
+    unsafe {
+        let cell = (*ctx).causes.take_first().unwrap();
+        let message = cell.cause().message().unwrap();
+        let text = std::slice::from_raw_parts(message.data, message.len as usize).to_vec();
+        (*ctx).primary = Some(cell);
+        text
+    }
+}
+
+fn producer(module: &ModuleV3) -> Call {
+    let kind = &*Box::leak(Box::new(Kind {
+        release: hirsel_core_contained_thunk,
+        waits: false,
+        interface: 0,
+        contained: ptr::null(),
+    }));
+    let mut make = descriptor(module, b"make");
+    make.new_kind = kind;
+    make.result = abi::CONTAINED_RESULT_NEW;
+    make
+}
+
+#[test]
+fn owned_instances_keep_their_state_until_explicitly_dropped() {
+    let module = published(&counter(1), v3::MODE_OWNED);
+    with_run(|ctx, run, _| unsafe {
+        let before = (*ctx).available();
+        let ((sx, x), (sy, y)) = (make(ctx, module), make(ctx, module));
+        assert_eq!((sx, sy), (0, 0));
+        assert_eq!(x.generation, y.generation);
+        assert_ne!(x.id, y.id);
+        assert_eq!(before - (*ctx).available(), 2 * 65536);
+        let next = &descriptor(module, b"next");
+        let step = |key| enter(ctx, next, Some(&key), 0);
+        assert_eq!([step(x), step(x), step(y)], [(0, 1), (0, 2), (0, 1)]);
+        let (status, handle) = enter(ctx, &producer(module), Some(&x), 0);
+        assert_eq!(status, 0);
+        assert_eq!(run.handles.owner(handle).unwrap().1, x);
+        assert_eq!(close(ctx, module, x), 0);
+        assert!(run.handles.owner(handle).is_none());
+        assert_eq!(before - (*ctx).available(), 65536);
+        assert_eq!(step(x), (1, u64::MAX));
+        assert_eq!(cause(ctx), b"foreign instance discarded");
+        let stale = InstanceKey {
+            generation: y.generation + 1,
+            ..y
+        };
+        assert_eq!(step(stale), (1, u64::MAX));
+        assert_eq!(cause(ctx), b"foreign instance discarded");
+        assert_eq!(step(y), (0, 2));
+        assert_eq!([close(ctx, module, y), close(ctx, module, y)], [0, 0]);
+        assert_eq!((*ctx).available(), before);
+        assert!((*ctx).causes.is_empty());
+    });
+}
+
+#[test]
+fn task_and_per_call_modes_enter_without_a_key() {
+    let task = published(&counter(1), v3::MODE_TASK);
+    let fresh = published(&counter(1), v3::MODE_PER_CALL);
+    with_run(|ctx, _, _| unsafe {
+        let before = (*ctx).available();
+        let (t, f) = (&descriptor(task, b"next"), &descriptor(fresh, b"next"));
+        assert_eq!(
+            [enter(ctx, t, None, 0), enter(ctx, t, None, 0)],
+            [(0, 1), (0, 2)]
+        );
+        assert_eq!(before - (*ctx).available(), 65536);
+        assert_eq!(
+            [enter(ctx, f, None, 0), enter(ctx, f, None, 0)],
+            [(0, 1), (0, 1)]
+        );
+        assert_eq!(before - (*ctx).available(), 65536);
+        assert_eq!(enter(ctx, &producer(fresh), None, 0), (1, u64::MAX));
+        assert_eq!(cause(ctx), b"contained handle requires an owned instance");
+        assert_eq!(before - (*ctx).available(), 65536);
+        assert!((*ctx).causes.is_empty());
+    });
+}
+
+#[test]
+fn a_selection_outside_its_module_mode_refuses_and_changes_nothing() {
+    let owned = published(&counter(1), v3::MODE_OWNED);
+    let other = published(&counter(7), v3::MODE_OWNED);
+    let task = published(&counter(1), v3::MODE_TASK);
+    let fresh = published(&counter(1), v3::MODE_PER_CALL);
+    let unknown = published(&counter(1), 3);
+    const MISMATCH: &[u8] = b"contained instance mode mismatch";
+    with_run(|ctx, _, _| unsafe {
+        let (_, x) = make(ctx, owned);
+        let before = (*ctx).available();
+        for (module, key) in [
+            (owned, None),
+            (task, Some(&x)),
+            (fresh, Some(&x)),
+            (unknown, None),
+            (unknown, Some(&x)),
+        ] {
+            assert_eq!(
+                enter(ctx, &descriptor(module, b"next"), key, 0),
+                (1, u64::MAX)
+            );
+            assert_eq!(cause(ctx), MISMATCH);
+        }
+        for module in [task, fresh, unknown] {
+            assert_eq!(make(ctx, module), (1, InstanceKey::default()));
+            assert_eq!(cause(ctx), MISMATCH);
+        }
+        for module in [other, task] {
+            assert_eq!(close(ctx, module, x), 1);
+            assert_eq!(cause(ctx), MISMATCH);
+        }
+        let foreign_key = enter(ctx, &descriptor(other, b"next"), Some(&x), 0);
+        assert_eq!(foreign_key, (1, u64::MAX));
+        assert_eq!(cause(ctx), b"foreign instance discarded");
+        assert_eq!((*ctx).available(), before);
+        assert_eq!(enter(ctx, &descriptor(owned, b"next"), Some(&x), 0), (0, 1));
+        assert_eq!(close(ctx, owned, x), 0);
+        assert!((*ctx).causes.is_empty());
     });
 }

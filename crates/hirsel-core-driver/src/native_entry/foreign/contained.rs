@@ -67,6 +67,7 @@ pub(super) fn module_data(
     ] {
         bytes[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
     }
+    bytes[v3::MODULE_MODE] = v3::MODE_TASK;
     let mut data = DataDescription::new();
     data.define(bytes.into_boxed_slice());
     data.set_align(8);

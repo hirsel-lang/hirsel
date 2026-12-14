@@ -105,6 +105,8 @@ pub mod contained_v3 {
         pub operations: u64,
         pub imports: u64,
         pub import_count: u64,
+        pub mode: u8,
+        pub reserved: [u8; 7],
     }
 
     #[repr(C, align(8))]
@@ -121,6 +123,12 @@ pub mod contained_v3 {
     }
 
     #[repr(C, align(8))]
+    pub struct ContainedInstanceV3 {
+        pub id: u64,
+        pub generation: u64,
+    }
+
+    #[repr(C, align(8))]
     pub struct ContainedImportRowV3 {
         pub mod_ptr: u64,
         pub mod_len: u64,
@@ -133,7 +141,7 @@ pub mod contained_v3 {
         pub fn_ptr: u64,
     }
 
-    pub const MODULE_BYTES: usize = 56;
+    pub const MODULE_BYTES: usize = 64;
     pub const MODULE_ARTIFACT: u32 = 0;
     pub const MODULE_LEN: usize = 8;
     pub const MODULE_LOAN_AREA: u32 = 16;
@@ -141,6 +149,16 @@ pub mod contained_v3 {
     pub const MODULE_OPERATIONS: u32 = 32;
     pub const MODULE_IMPORTS: u32 = 40;
     pub const MODULE_IMPORT_COUNT: usize = 48;
+    pub const MODULE_MODE: usize = 56;
+    pub const MODULE_RESERVED: usize = 57;
+
+    pub const MODE_TASK: u8 = 0;
+    pub const MODE_PER_CALL: u8 = 1;
+    pub const MODE_OWNED: u8 = 2;
+
+    pub const INSTANCE_BYTES: usize = 16;
+    pub const INSTANCE_ID: usize = 0;
+    pub const INSTANCE_GENERATION: usize = 8;
 
     pub const CALL_BYTES: usize = 64;
     pub const CALL_MODULE: u32 = 0;
@@ -173,6 +191,8 @@ pub mod contained_v3 {
     pub const LANE_F64: u8 = 6;
 
     pub const CALL_SYMBOL: &str = "hirsel_core_contained_call_v3";
+    pub const INSTANTIATE_SYMBOL: &str = "hirsel_core_contained_instantiate_v3";
+    pub const DROP_SYMBOL: &str = "hirsel_core_contained_drop_v3";
     pub const GUEST_EXIT_SYMBOL: &str = "hirsel_core_contained_guest_exit";
     pub const GUEST_TRAP_SYMBOL: &str = "hirsel_core_contained_guest_trap";
     pub const INVOKE_OK: u8 = 0;
@@ -254,6 +274,14 @@ pub mod contained_v3 {
         assert!(offset_of!(Module, operations) == MODULE_OPERATIONS as usize);
         assert!(offset_of!(Module, imports) == MODULE_IMPORTS as usize);
         assert!(offset_of!(Module, import_count) == MODULE_IMPORT_COUNT);
+        assert!(offset_of!(Module, mode) == MODULE_MODE);
+        assert!(offset_of!(Module, reserved) == MODULE_RESERVED);
+        assert!(MODE_TASK == 0 && MODE_PER_CALL == 1 && MODE_OWNED == 2);
+
+        type Instance = ContainedInstanceV3;
+        assert!(size_of::<Instance>() == INSTANCE_BYTES && align_of::<Instance>() == 8);
+        assert!(offset_of!(Instance, id) == INSTANCE_ID);
+        assert!(offset_of!(Instance, generation) == INSTANCE_GENERATION);
 
         assert!(size_of::<Call>() == CALL_BYTES && align_of::<Call>() == 8);
         assert!(offset_of!(Call, module) == CALL_MODULE as usize);
