@@ -175,6 +175,15 @@ fn probe(secret: u32, table: Inline[u32, 4], mut scratch: Inline[u32, 4]) -> u32
     }
 }
 
+fn erase_observer(memcheck: bool) -> Command {
+    let mut cc = host_compiler(memcheck);
+    // GNU ld skips --wrap for calls in the same object as the erase definition.
+    cc.arg("-B")
+        .arg(input_path("LLVM_SYS_231_PREFIX").join("bin"))
+        .args(["-fuse-ld=lld", "-Wl,--wrap=hirsel_core_ct_erase"]);
+    cc
+}
+
 #[test]
 fn pqc_private_storage_released_on_every_exit() {
     let source = r#"
@@ -268,9 +277,7 @@ int main(void) {{
     ] {
         let scratch = NativeArtifacts::new();
         fs::write(scratch.path().join("input.o"), object).unwrap();
-        let mut cc = host_compiler(false);
-        cc.arg("-Wl,--wrap=hirsel_core_ct_erase");
-        let binary = link_program_with(&scratch, &caller, cc);
+        let binary = link_program_with(&scratch, &caller, erase_observer(false));
         let run = native_command(&binary, false).output().unwrap();
         assert!(
             run.status.success(),
@@ -391,10 +398,9 @@ fn pqc_private_kernel_mlkem_vectors() {
         let scratch = NativeArtifacts::new();
         fs::write(scratch.path().join("input.o"), object).unwrap();
         let valgrind = input_path("HIRSEL_VALGRIND");
-        let mut cc = host_compiler(true);
+        let mut cc = erase_observer(true);
         cc.arg("-I")
             .arg(valgrind.parent().unwrap().parent().unwrap().join("include"));
-        cc.arg("-Wl,--wrap=hirsel_core_ct_erase");
         let binary = link_program_with(&scratch, &caller, cc);
         for trace in [false, true] {
             let mut command = native_command(&binary, trace);
@@ -535,4 +541,227 @@ fn make() -> u64 {
     );
     let rows = private_rows(&app);
     assert_eq!(rows.get("app@1/main/Pad"), Some(&false), "{rows:?}");
+}
+
+#[test]
+fn private_resource_custody_and_cleanup() {
+    let source = r#"
+resource type Expansion: cross {
+    seed: Inline[u8, 32],
+    public_part: Inline[u8, 32],
+    private_part: Inline[u8, 32],
+    state: Inline[u64, 25],
+    row: Inline[u64, 5]
+}
+
+fn expand(take byte: u8) -> Result[Expansion, Capacity] {
+    match Expansion(seed: [0; 32], public_part: [0; 32], private_part: [0; 32],
+                    state: [0; 25], row: [0; 5]) {
+        Error((c, _)) => Error(c),
+        Ok(take slot) => {
+            let mut w = take slot
+            for i in 0u64 .. 32 { w.seed[i] = byte }
+            mlkem_hash.expand_seed(view w.seed, mut w.public_part, mut w.private_part,
+                                   mut w.state, mut w.row)
+            Ok(take w)
+        },
+    }
+}
+
+fn produce(take byte: u8) -> Expansion { result.unwrap(expand(byte)) }
+
+fn room() -> u64 {
+    let probe: Result[(Client[u64], Inbox[u64]), Capacity] = conn.new(1, bytes 4320)
+    match probe {
+        Ok(take pair) => { drop(take pair); 4392 },
+        Error(c) => c.available,
+    }
+}
+
+fn custody(tasks: Tasks, mut out: Bytes) -> u64 waits {
+    result.unwrap(bound bytes 4392 {
+        let h = result.unwrap(task.spawn_unit(tasks, bytes 4096, 0x53u8, produce))
+        let w = result.unwrap(task.join(take h))
+        let held = room()
+        let _ = bytebuf.append_inline(mut out, w.public_part, 0, 32)
+        drop(take w)
+        assert(room() == 4392)
+        held
+    })
+}
+
+fn discard() -> u64 waits {
+    result.unwrap(bound bytes 4392 {
+        let (c, i): (Client[Expansion], Inbox[Expansion]) = result.unwrap(conn.new(1, bytes 0))
+        let w = produce(0x53)
+        result.unwrap(conn.send(c, take w))
+        drop(take c)
+        drop(take i)
+        room()
+    })
+}
+
+fn deliver(take c: Client[Expansion]) -> u64 waits {
+    result.unwrap(conn.send(c, produce(0x53)))
+    1
+}
+
+fn bounce(take w: Expansion) -> Expansion { take w }
+
+fn forward(tasks: Tasks) -> u64 waits {
+    result.unwrap(bound bytes 4392 {
+        let (c, i): (Client[Expansion], Inbox[Expansion]) = result.unwrap(conn.new(1, bytes 0))
+        let h = result.unwrap(task.spawn_unit(tasks, bytes 2048, take c, deliver))
+        assert(result.unwrap(task.join(take h)) == 1)
+        let w = result.unwrap(conn.receive(i))
+        drop(take i)
+        assert(room() == 4024)
+        let again = result.unwrap(task.spawn_unit(tasks, bytes 2048, take w, bounce))
+        let returned = result.unwrap(task.join(take again))
+        assert(room() == 4024 && returned.public_part[0] == 0x59)
+        drop(take returned)
+        room()
+    })
+}
+
+fn local_case(mode: u64) -> u64 {
+    let w = produce(0x53)
+    if mode == 1 { fail("live expansion") }
+    let remaining = match expand(0x54) {
+        Error(c) => { assert(c.requested == 368); c.available },
+        Ok(_) => fail("double allocation"),
+    }
+    drop(take w)
+    remaining
+}
+"#;
+    let (program, names) = hirsel_core_program_tests::SourceProgram::core_fixture_entries(
+        &[
+            "core@1/ct/custody",
+            "core@1/ct/local_case",
+            "core@1/ct/discard",
+            "core@1/ct/forward",
+        ],
+        Some(("ct", source)),
+    );
+    let [custody, local, discard, forward] =
+        ["custody", "local_case", "discard", "forward"].map(|name| names[name]);
+    for (f, args) in [(discard, &[][..]), (forward, &[0][..])] {
+        let report = eval::run(&program, f, args, 1_000_000);
+        assert_eq!(report.outcome, eval::Outcome::Returned(vec![4392]));
+        assert_eq!(report.used, 0);
+    }
+    let symbol = |f: hirsel_core_ir::FuncId| {
+        program
+            .identity(program.functions[f.index()].instance)
+            .symbol()
+    };
+    let caller = format!(
+        r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "hirsel_core_rt.h"
+{sites}
+typedef struct {{uint64_t value; uint8_t status;}} Word;
+extern Word {custody}(HirselCoreContext *,uint64_t,HirselCoreBuffer *,uint64_t);
+extern Word {forward}(HirselCoreContext *,uint64_t,uint64_t);
+extern Word {discard}(HirselCoreContext *,uint64_t);
+extern Word {local}(HirselCoreContext *,uint64_t,uint64_t);
+extern HirselCoreContext *hirsel_core_test_context_new(uint64_t);
+extern uint64_t hirsel_core_test_available(const HirselCoreContext *);
+extern int hirsel_core_test_launch_units(int (*)(void));
+extern uint8_t hirsel_core_test_run(HirselCoreContext *,uint8_t (*)(HirselCoreContext*,void*,void*),void*,void*,size_t,size_t);
+static unsigned wipes;
+extern void __real_hirsel_core_ct_erase(uint8_t *,uint64_t);
+void __wrap_hirsel_core_ct_erase(uint8_t *p,uint64_t n) {{
+    assert(n == 336);
+    unsigned nonzero = 0;
+    for (unsigned i=0; i<n; ++i) nonzero |= p[i];
+    assert(nonzero);
+    __real_hirsel_core_ct_erase(p,n);
+    for (unsigned i=0; i<n; ++i) assert(!p[i]);
+    ++wipes;
+}}
+static uint8_t transfer(HirselCoreContext *ctx,void *out,void *in) {{
+    *(Word*)out = {custody}(ctx,0,in,0);
+    assert(((HirselCoreBuffer*)in)->len == 32);
+    return 0;
+}}
+static uint8_t abandon(HirselCoreContext *ctx,void *out,void *in) {{
+    *(Word*)out = {discard}(ctx,0);
+    return 0;
+}}
+static uint8_t bounce(HirselCoreContext *ctx,void *out,void *in) {{
+    *(Word*)out = {forward}(ctx,0,0);
+    return 0;
+}}
+static int run_cases(void) {{
+    for (unsigned mode=0; mode<2; ++mode) {{
+        HirselCoreContext *ctx=hirsel_core_test_context_new(368);
+        Word result={local}(ctx,mode,0);
+        assert(mode ? result.status != 0 : result.status == 0 && result.value == 0);
+        assert(wipes == mode+1);
+        assert(hirsel_core_test_available(ctx) == 368);
+        hirsel_core_context_free(ctx);
+    }}
+    HirselCoreContext *ctx=hirsel_core_test_context_new(1u<<20);
+    Word result;
+    uint8_t buf[33] = {{0}};
+    HirselCoreBuffer out = {{buf,0,sizeof buf}};
+    assert(hirsel_core_test_run(ctx,transfer,&out,&result,sizeof out,sizeof result)==0);
+    assert(result.status == 0);
+    // First half of SHA3-512(0x53 repeated 32 times || 0x03).
+    const uint8_t expected[] = {{
+        0x59,0x35,0x84,0x0f,0xf1,0x28,0x62,0xdc,0xf8,0x38,0x6e,0x49,0xc7,0x68,0x5d,0xff,
+        0x83,0x85,0x54,0x78,0x78,0xd3,0xa8,0x9b,0x78,0x92,0xb1,0x84,0xb9,0xc9,0x17,0x6d
+    }};
+    assert(!memcmp(buf,expected,32) && buf[32] == 0);
+    assert(wipes == 3);
+    hirsel_core_context_free(ctx);
+    uint64_t held = result.value;
+    ctx=hirsel_core_test_context_new(1u<<20);
+    assert(hirsel_core_test_run(ctx,abandon,&out,&result,sizeof out,sizeof result)==0);
+    assert(result.status == 0);
+    hirsel_core_context_free(ctx);
+    fprintf(stderr,"room at join: %lu, after discard: %lu, wipes: %u\n",held,result.value,wipes);
+    assert(held == 4024 && result.value == 4392 && wipes == 4);
+    ctx=hirsel_core_test_context_new(1u<<20);
+    assert(hirsel_core_test_run(ctx,bounce,&out,&result,sizeof out,sizeof result)==0);
+    assert(result.status == 0 && result.value == 4392 && wipes == 5);
+    hirsel_core_context_free(ctx);
+    return 0;
+}}
+int main(void) {{ return hirsel_core_test_launch_units(run_cases); }}
+"#,
+        sites = program.site_bindings(),
+        custody = symbol(custody),
+        local = symbol(local),
+        discard = symbol(discard),
+        forward = symbol(forward),
+    );
+    let mut failures = Vec::new();
+    for (backend, object) in [
+        (
+            "Cranelift",
+            program.cranelift_object(NATIVE_TARGET, true, false, false),
+        ),
+        (
+            "LLVM",
+            program.llvm_program(NATIVE, false, false, &[custody, local, discard, forward]),
+        ),
+    ] {
+        let scratch = NativeArtifacts::new();
+        fs::write(scratch.path().join("input.o"), object).unwrap();
+        let binary = link_program_with(&scratch, &caller, erase_observer(false));
+        let run = native_command(&binary, false).output().unwrap();
+        if !run.status.success() {
+            failures.push(format!(
+                "{backend}: {}",
+                String::from_utf8_lossy(&run.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

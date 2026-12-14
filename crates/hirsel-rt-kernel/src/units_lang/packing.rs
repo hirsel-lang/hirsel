@@ -2,6 +2,39 @@
 use super::*;
 use crate::unit::packing::{hirsel_core_media_drop, hirsel_core_socket_drop, seq_charge};
 use hirsel_core_layout::abi_layout;
+pub(super) fn check_recording(_owners: &[[u64; 4]]) {
+    #[cfg(feature = "record")]
+    if let Some(group) = tasks::running::current_group()
+        && _owners.iter().any(|o| o[1] == RESOURCE)
+    {
+        if group.replaying() {
+            crate::recording::units::replay::refuse_take(Some(group), "a resource crossing");
+        }
+        stop_static(b"RecordingUnsupported");
+    }
+}
+
+/// # Safety
+/// The sender exclusively owns the live rows until publication.
+pub(super) unsafe fn cross_resources(unit: &mut LangUnit, value: *const u8, owners: &[[u64; 4]]) {
+    for &[at, kind, storage, grant] in owners {
+        if kind != RESOURCE {
+            continue;
+        }
+        if grant != 0 {
+            stop_static(b"UnitLedger");
+        }
+        let bytes = charge::resource(storage, grant).unwrap_or_else(|| stop_static(b"UnitLedger"));
+        // SAFETY: this live holder owns a resource with mechanical cleanup only.
+        unsafe {
+            let p = ptr::NonNull::new_unchecked(word(value.add(at as usize)) as *mut u8);
+            if let Some(charge) = causes::cross_resource(p, bytes) {
+                unit.charges().track_resource(charge);
+            }
+        }
+    }
+}
+
 /// Free the seq buffers of a value whose content has been copied out; its
 /// clients have moved and are not touched. `context` is the running task's
 /// when the caller has it.
@@ -121,6 +154,12 @@ pub unsafe fn drop_packed_owners(
             let h = unsafe { word(flat.add(o[0] as usize)) } as *mut ClientH;
             if !h.is_null() {
                 unit.drop_client(unsafe { ClientH::take(h) });
+            }
+        } else if o[1] == RESOURCE {
+            // SAFETY: the packed holder owns this block and has no field cleanup.
+            unsafe {
+                let p = ptr::NonNull::new_unchecked(word(flat.add(o[0] as usize)) as *mut u8);
+                causes::resource_free_with(p, o[2], context.as_ref());
             }
         } else if o[1] == MEDIA {
             // SAFETY: the packed item still owns the live media word.

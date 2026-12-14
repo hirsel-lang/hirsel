@@ -615,6 +615,10 @@ fn helper_end(
                 return;
             }
         };
+        let rb = layout.bytes;
+        let ro = &layout.owners;
+        let rl = live_rows(homes.result(), if failed == 0 { ro } else { &[] });
+        packing::cross_resources(lu, homes.result(), &rl);
         // The owner carries the surviving connection and Shared node charges
         // until their last release.
         let mut kept = lu
@@ -637,9 +641,6 @@ fn helper_end(
             .as_ref()
             .and_then(|r| r.grant.as_deref())
             .map_or(0, crate::steps::residual);
-        let rb = layout.bytes;
-        let ro = &layout.owners;
-        let rl = live_rows(homes.result(), if failed == 0 { ro } else { &[] });
         // The END writes each socket in the result as it leaves: detached first.
         let sockets = if failed == 0 {
             detach_sockets(&mut context, homes.result(), socket_offsets(&rl))
@@ -661,6 +662,7 @@ fn helper_end(
                 0
             },
             survivors,
+            resources: kept.resources,
             run_grants,
             charges,
             residual,

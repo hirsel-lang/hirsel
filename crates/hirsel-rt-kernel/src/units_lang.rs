@@ -29,7 +29,7 @@ use crate::{
 use crate::{limit::Capacity, readiness::Readies, run_stop::stop_static};
 use hirsel_core_layout::{
     charge::{self, CONNECTION_MAX_CAPACITY as MAX_CAP, CONNECTION_MAX_ROOM as MAX_ROOM},
-    cross::{CLIENT, MEDIA, POSTED_PUBLISHER, POSTED_READER, SEQ, SHARED, SOCKET},
+    cross::{CLIENT, MEDIA, POSTED_PUBLISHER, POSTED_READER, RESOURCE, SEQ, SHARED, SOCKET},
 };
 use std::{collections::HashMap, mem::MaybeUninit, ptr, sync::Arc};
 
@@ -332,6 +332,7 @@ pub unsafe extern "C" fn hirsel_core_conn_new(
 ) -> ConnNew {
     // SAFETY: the task owns its context; the descriptor lives for the call.
     unsafe {
+        packing::check_recording((*item).owners());
         let refused = |available| ConnNew {
             client: ptr::null_mut(),
             inbox: ptr::null_mut(),
@@ -488,6 +489,9 @@ unsafe fn conn_send<const REC: bool>(
             if wait && tasks::check_cancel_for(context, site, task) != 0 {
                 return failed;
             }
+            let rows = live.as_deref().unwrap_or(client.rows());
+            packing::check_recording(rows);
+            packing::cross_resources(&mut *tasks::lang_unit_for(task), value, rows);
             let charge = item_charge(value, owners);
             let sockets = if offsets().next().is_none() {
                 None
@@ -733,6 +737,7 @@ struct Ended {
     /// The cleaned connections it left behind with clients elsewhere: each
     /// one's key and its retained charge, part of `n`.
     survivors: Vec<(usize, u64)>,
+    resources: Vec<crate::funding::charge::ResourceCharge>,
     run_grants: u64,
     /// Live charges for Secret designations and UDP pools paid by this helper.
     /// Its owner pays them from the end take on.
@@ -798,6 +803,8 @@ unsafe fn spawn_unit_inner(
         let entry = &*entry;
         let (body, layout) = (entry.bridge, entry.layout);
         let x = &entry.x;
+        packing::check_recording(x.owners());
+        packing::check_recording(entry.r.owners());
         let refused = |requested, available| SpawnUnit {
             task: ptr::null_mut(),
             requested,
@@ -824,6 +831,7 @@ unsafe fn spawn_unit_inner(
         }
         tasks::before_commit();
         let u = unit();
+        packing::cross_resources(u, input, &xl);
         // MEM-30: the helper's private grant, debited now that it is admitted.
         let (donor, steps) = crate::steps::grant(&mut *context).unzip();
         // The entry writes each socket as it leaves: detached first.

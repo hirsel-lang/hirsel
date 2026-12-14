@@ -14,7 +14,10 @@ pub use owner::{
     hirsel_core_static_string,
 };
 
-use crate::funding::{Funding, Payer};
+use crate::funding::{
+    Funding, Payer,
+    charge::{ChargeCell, ResourceCharge},
+};
 use crate::limit::Capacity;
 use crate::{
     Context,
@@ -99,6 +102,7 @@ const _: () = {
 #[path = "causes_storage.rs"]
 mod storage;
 use storage::DisplayBytes;
+pub(crate) use storage::cross_resource;
 pub use storage::{OwnedCell, ReservedStorage, assert_detail};
 
 impl Cell {
@@ -697,6 +701,7 @@ pub struct Resource {
     observer: &'static dyn crate::funding::Operations,
     pub cell: Option<OwnedCell>,
     pub(crate) private_bytes: usize,
+    custody: Option<std::sync::Arc<ChargeCell>>,
     free_unused: unsafe fn(&Context, std::ptr::NonNull<u8>, *mut Resource, u64),
     grant: Option<Funding>,
     creator: u64,
@@ -742,6 +747,7 @@ pub unsafe fn resource_new(
         observer: payer.operations(),
         cell: Some(Cell::prepaid(payer)),
         private_bytes: 0,
+        custody: None,
         free_unused: free_unused_resource,
         grant: Some(payer.prepaid(grant)),
         creator: context.running_id(),
@@ -833,7 +839,7 @@ pub unsafe fn resource_free(pointer: std::ptr::NonNull<u8>, storage: u64) {
 
 /// # Safety
 /// As [`resource_free`]; `context` (if any) is the running task's.
-unsafe fn resource_free_with(
+pub(crate) unsafe fn resource_free_with(
     pointer: std::ptr::NonNull<u8>,
     storage: u64,
     context: Option<&Context>,
@@ -955,8 +961,8 @@ unsafe fn free_unused_resource(
 ) {
     // SAFETY: the caller has exclusive custody of the resource and its grant.
     unsafe {
-        #[expect(clippy::unwrap_used, reason = "the caller holds the grant")]
-        let storage = charge - 32 - (*resource).grant.as_ref().unwrap().available();
+        let storage =
+            charge - charge::CAUSE_CELL - (*resource).grant.as_ref().map_or(0, Funding::available);
         resource_free_with(pointer, storage, Some(context));
     }
 }

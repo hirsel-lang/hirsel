@@ -310,6 +310,12 @@ fn client(live: &mut Live, c: &mut format::Cursor<'_>) -> Result<u64, Unpacked> 
     for _ in 0..rows {
         owners.push([c.varint()?, c.varint()?, c.varint()?, c.varint()?]);
     }
+    if owners
+        .iter()
+        .any(|o| o[1] == hirsel_core_layout::cross::RESOURCE)
+    {
+        return Err(Unpacked::Unsupported("a resource crossing"));
+    }
     if ordinal != live.unit_object() {
         return Err(Unpacked::Layout);
     }

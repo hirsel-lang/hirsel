@@ -18,6 +18,8 @@ pub const MEDIA: u64 = 128;
 /// Non-flag tag avoiding `ELEMENT | CASE | OTHER | PADDING`.
 pub const POSTED_PUBLISHER: u64 = 129;
 pub const POSTED_READER: u64 = 130;
+/// A resource crosses as one holder. A nonzero last word requires guest cleanup.
+pub const RESOURCE: u64 = 131;
 
 pub fn owners(shapes: &[Row], recipes: &[RecipeRow], ty: TypeRef) -> Vec<[u64; 4]> {
     let mut out = Vec::new();
@@ -115,7 +117,17 @@ fn row(shapes: &[Row], recipes: &[RecipeRow], ty: TypeRef, at: u64, out: &mut Ve
     let Layout::Fixed(fixed) = &recipes[ty.index()].layout else {
         return;
     };
-    match &shapes[ty.index()].body {
+    let shape = &shapes[ty.index()];
+    if shape.repr == crate::Repr::Resource {
+        let recipe = &recipes[ty.index()];
+        let guest = recipe.drop.as_ref().is_some_and(|d| {
+            d.finalizer.is_some() || d.fields.iter().any(|fields| !fields.is_empty())
+        });
+        let storage = recipe.logical_size.expect("fixed resource storage");
+        out.push([at, RESOURCE, storage, shape.grant | u64::from(guest)]);
+        return;
+    }
+    match &shape.body {
         Body::Record(fields) => {
             fields_at(shapes, recipes, fields, fixed, 0, at, out);
         }
@@ -242,6 +254,61 @@ mod tests {
     use super::*;
     use crate::{Carried, Field, Repr, Shape, compute, show::Presentation};
     use std::sync::Arc;
+
+    #[test]
+    fn resource_crossing_holds_the_pointer_and_guards_the_active_case() {
+        use crate::{Case, Scalar};
+        let resource = Arc::new(Shape {
+            name: "Buffer".into(),
+            presentation: Presentation::default(),
+            repr: Repr::Resource,
+            carried: Carried::Address,
+            body: Body::Record(vec![Field {
+                name: "bytes".into(),
+                ty: FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U8)), 336),
+            }]),
+            finalizer: None,
+            clone: None,
+            codec: None,
+            key_codec: None,
+            grant: 0,
+            send: true,
+            held: None,
+        });
+        let wrapper = Arc::new(Shape {
+            name: "Message".into(),
+            repr: Repr::Own,
+            body: Body::Variant(vec![
+                Case {
+                    name: "Empty".into(),
+                    fields: vec![],
+                },
+                Case {
+                    name: "Full".into(),
+                    fields: vec![Field {
+                        name: "slot".into(),
+                        ty: FieldTy::Inline(TypeRef(0)),
+                    }],
+                },
+            ]),
+            ..(*resource).clone()
+        });
+        let shapes = [resource, wrapper];
+        let recipes = compute(&shapes).unwrap();
+        assert_eq!(RESOURCE & (ELEMENT | CASE | OTHER | PADDING), 0);
+        assert_eq!(
+            owners(&shapes, &recipes, TypeRef(0)),
+            [[0, RESOURCE, 336, 0]]
+        );
+        let rows = owners(&shapes, &recipes, TypeRef(1));
+        let count = |tag| {
+            live(&rows, &|_, _| tag)
+                .iter()
+                .filter(|o| o[1] == RESOURCE)
+                .count()
+        };
+        assert_eq!((count(0), count(1)), (0, 1));
+    }
 
     #[test]
     fn posted_cross_tags_are_non_flag_and_emitted_in_owners() {

@@ -296,3 +296,16 @@ impl Cell {
         assert_eq!(std::mem::offset_of!(Cell, owner), 40);
     }
 }
+
+/// # Safety
+/// The sender exclusively owns a resource with no grant, finalizer or owned fields.
+pub(crate) unsafe fn cross_resource(pointer: NonNull<u8>, bytes: u64) -> Option<ResourceCharge> {
+    // SAFETY: the owner still holds the block before publication.
+    let resource = unsafe { &mut *resource_state_checked(pointer) };
+    // Funding is Unit-local. Close the unused zero grant in its own Unit.
+    let grant = resource.grant.take()?;
+    unsafe { grant.end() };
+    let (charge, custody) = ResourceCharge::new(bytes);
+    resource.custody = Some(custody);
+    Some(charge)
+}

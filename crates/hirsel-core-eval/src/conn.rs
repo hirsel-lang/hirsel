@@ -1,5 +1,7 @@
 use super::*;
-use hirsel_core_layout::cross::{self, CLIENT, POSTED_PUBLISHER, POSTED_READER, SEQ, SOCKET};
+use hirsel_core_layout::cross::{
+    self, CLIENT, POSTED_PUBLISHER, POSTED_READER, RESOURCE, SEQ, SOCKET,
+};
 
 pub(super) const CONN_BASE: u64 = 0x80_0000;
 pub(super) const POSTED_BASE: u64 = 0x90_0000;
@@ -162,6 +164,9 @@ impl Machine<'_> {
         let mut bytes = self.get(at, size).to_vec();
         self.clear_cross_padding(at, &mut bytes, owners, false);
         let owners = self.live_owners(at, owners);
+        if owners.iter().any(|o| o[1] == RESOURCE && o[3] != 0) {
+            std::panic::resume_unwind(Box::new(RunStop("UnitLedger")));
+        }
         let mut seqs = Vec::new();
         for (&[offset, _, stride, logical], rows) in cross::sequences(&owners) {
             if stride == 0 {
@@ -234,14 +239,17 @@ impl Machine<'_> {
             word[..width as usize].copy_from_slice(&item.bytes[at..at + width as usize]);
             u64::from_le_bytes(word)
         });
-        for o in owners
-            .iter()
-            .filter(|o| matches!(o[1], CLIENT | SOCKET | POSTED_PUBLISHER | POSTED_READER))
-        {
+        for o in owners.iter().filter(|o| {
+            matches!(
+                o[1],
+                CLIENT | SOCKET | POSTED_PUBLISHER | POSTED_READER | RESOURCE
+            )
+        }) {
             let at = o[0] as usize;
             let key = u64::from_le_bytes(item.bytes[at..at + 8].try_into().unwrap());
             match o[1] {
                 CLIENT => self.client_drop(key),
+                RESOURCE => self.free_as(key, charge::resource(o[2], o[3]), None, "a resource"),
                 SOCKET => self.socket_drop(key),
                 POSTED_PUBLISHER | POSTED_READER => self.posted_drop_detached(key),
                 _ => unreachable!(),

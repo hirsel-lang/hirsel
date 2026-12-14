@@ -145,6 +145,15 @@ unsafe fn open(
             format_verdict(fault, 0, &unit)
         )));
     };
+    if spawned
+        .x
+        .owners()
+        .iter()
+        .chain(spawned.r.owners())
+        .any(|o| o[1] == hirsel_core_layout::cross::RESOURCE)
+    {
+        return Err(Opened::Refused("a resource crossing"));
+    }
     let mut live = fresh(run.tape_id, run.chooser, Mode::Replay);
     live.replay_abort = Some(abort);
     let cell = cell();

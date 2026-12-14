@@ -19,6 +19,7 @@ pub struct UnitCharges {
     homed_by_key: Map<usize, SimEventSeq>,
     /// Run-owned grants paid from helper reservations, held until this unit ends.
     pub(super) run_grants: Vec<Held>,
+    pub(super) resources: Vec<crate::funding::charge::ResourceCharge>,
 }
 
 impl Default for UnitCharges {
@@ -30,11 +31,20 @@ impl Default for UnitCharges {
             homed: BTreeMap::new(),
             homed_by_key: map(),
             run_grants: Vec::new(),
+            resources: Vec::new(),
         }
     }
 }
 
 impl UnitCharges {
+    pub(super) fn track_resource(&mut self, resource: crate::funding::charge::ResourceCharge) {
+        if self.resources.len() == self.resources.capacity() {
+            self.resources.retain(|r| r.live());
+            self.resources.reserve(self.resources.len());
+        }
+        self.resources.push(resource);
+    }
+
     fn alloc_seq(&mut self) -> SimEventSeq {
         let seq = SimEventSeq(self.next_seq);
         self.next_seq += 1;

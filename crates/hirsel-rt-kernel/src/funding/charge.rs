@@ -57,8 +57,12 @@ unsafe impl Sync for ChargeCell {}
 
 impl ChargeCell {
     pub fn new(charge: Charge) -> Arc<Self> {
+        Self::with_charge(Some(charge))
+    }
+
+    fn with_charge(charge: Option<Charge>) -> Arc<Self> {
         Arc::new(Self {
-            charge: Mutex::new(Some(charge)),
+            charge: Mutex::new(charge),
             #[cfg(feature = "record")]
             retirement: Mutex::new(None),
             #[cfg(feature = "record")]
@@ -289,6 +293,33 @@ impl Charge {
     fn retire(self, retirement: crate::recording::Retirement) {
         let charge = std::mem::ManuallyDrop::new(self);
         charge.0.post_retirement(charge.1, retirement);
+    }
+}
+
+/// The block and prepaid cell retain their original payer until release.
+/// Each ended helper's owner pays from its reservation only while the holder lives.
+pub(crate) struct ResourceCharge(Weak<ChargeCell>, u64);
+
+impl ResourceCharge {
+    pub(crate) fn new(bytes: u64) -> (Self, Arc<ChargeCell>) {
+        let cell = ChargeCell::with_charge(None);
+        (Self(Arc::downgrade(&cell), bytes), cell)
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+
+    pub(crate) fn adopt(&self, payer: impl FnOnce(u64) -> Payer) -> bool {
+        let Some(cell) = self.0.upgrade() else {
+            return false;
+        };
+        let mut charge = cell
+            .charge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *charge = Some(Charge(payer(self.1), self.1));
+        true
     }
 }
 

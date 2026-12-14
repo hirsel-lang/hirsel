@@ -58,6 +58,12 @@ pub(in crate::tape) fn packed_body(
     owners: &[[u64; 4]],
     word: &mut dyn FnMut(u64, &mut format::Cursor<'_>) -> Result<u64, Unpacked>,
 ) -> Result<Vec<u8>, Unpacked> {
+    if owners
+        .iter()
+        .any(|o| o[1] == hirsel_core_layout::cross::RESOURCE)
+    {
+        return Err(Unpacked::Unsupported("a resource crossing"));
+    }
     if plain.len() != len {
         return Err(Unpacked::Layout);
     }

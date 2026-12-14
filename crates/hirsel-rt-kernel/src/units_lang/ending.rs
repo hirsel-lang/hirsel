@@ -13,10 +13,10 @@ use crate::Context;
 pub unsafe fn end_take(u: &mut LangUnit, h: &mut HelperH) {
     #[cfg(feature = "record")]
     let key = std::ptr::from_ref(h).expose_provenance();
-    let JoinState::Ended(outcome) = &h.state else {
+    let JoinState::Ended(outcome) = &mut h.state else {
         unreachable!("published helper end")
     };
-    let ended = &outcome.ended;
+    let ended = &mut outcome.ended;
     let held = &mut h.charge;
     // The charges taken over are the survivors the take lists: one still held
     // at the hand-over may have been released since. A refund or `RETIRED`
@@ -28,6 +28,11 @@ pub unsafe fn end_take(u: &mut LangUnit, h: &mut HelperH) {
         takes::end_take(u, key, ended, &taken.indices, u.files)
     };
     drop(taken);
+    for resource in std::mem::take(&mut ended.resources) {
+        if resource.adopt(|bytes| held.partition(bytes)) {
+            u.charges().track_resource(resource);
+        }
+    }
     for &(key, bytes) in &ended.survivors {
         u.charges().insert_retained(key, held.split(bytes));
     }

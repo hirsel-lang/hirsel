@@ -140,6 +140,12 @@ pub(in crate::tape) unsafe fn value(
     content: Option<*const u8>,
     handle: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, &'static str>,
 ) -> Result<Vec<u8>, &'static str> {
+    if x.owners()
+        .iter()
+        .any(|o| o[1] == hirsel_core_layout::cross::RESOURCE)
+    {
+        return Err(HANDLE);
+    }
     let mut plain = Vec::new();
     let bytes = x.len as usize;
     // SAFETY: the span contains the live fields described by the rows. The
@@ -294,4 +300,104 @@ fn word_part(
         _ => return Err(HANDLE),
     }
     Ok(())
+}
+
+#[test]
+fn resource_crossings_refuse_before_handle_resolution() {
+    use crate::tape::units::replay::{Unpacked, packed};
+    use hirsel_core_layout::cross::RESOURCE;
+    let rows = [[0, CLIENT, 0, 0], [8, RESOURCE, 336, 0]];
+    let desc = Cross {
+        bytes: 16,
+        owners: rows.as_ptr(),
+        count: 2,
+        at: 0,
+        len: 16,
+    };
+    let flat = [0x53; 16];
+    // SAFETY: the two words are initialized and handle resolution must never run.
+    let recorded = unsafe {
+        value(flat.as_ptr(), &desc, None, &mut |_, _| {
+            panic!("resolved a handle")
+        })
+    };
+    assert_eq!(recorded, Err(HANDLE));
+    let mut incoming = vec![16];
+    incoming.extend([0; 16]);
+    incoming.extend([2, 1, 1]);
+    let restored = packed(&incoming, vec![0; 16], (0, 16), &rows, &mut |_, _| {
+        panic!("installed a handle")
+    });
+    assert!(matches!(
+        restored,
+        Err(Unpacked::Unsupported("a resource crossing"))
+    ));
+}
+
+#[test]
+fn resource_connection_refuses_before_issue() {
+    use crate::tape::tests::{REVISION, Store, ending, expect, header};
+    use hirsel_rt_kernel::{
+        Context, causes, context,
+        recording::group::Group,
+        run_stop::{EndReason, Execution, ExecutionScope},
+        units_lang::hirsel_core_conn_new,
+    };
+    unsafe extern "C" fn body(c: *mut Context, _: *mut u8, input: *mut u8) -> u8 {
+        // SAFETY: the test passes a pinned recording group as the root argument.
+        tasks::attach_tape(unsafe { input.cast::<Group>().read_unaligned() });
+        let rows = [[0, hirsel_core_layout::cross::RESOURCE, 336, 0]];
+        let desc = Cross {
+            bytes: 8,
+            owners: rows.as_ptr(),
+            count: 1,
+            at: 0,
+            len: 8,
+        };
+        // SAFETY: the descriptor lives through the call.
+        unsafe { hirsel_core_conn_new(c, 1, 0, &desc, 8, 0) };
+        1
+    }
+    let mut store = Box::<Store>::default();
+    for mode in [Mode::Record, Mode::Replay] {
+        let execution = Execution::contained();
+        // SAFETY: the execution and tape store outlive the root.
+        let _scope = unsafe { ExecutionScope::enter(&execution) };
+        let (tape, _) = unsafe {
+            Tape::open(
+                REVISION,
+                store.dir(),
+                b"t",
+                mode,
+                &header(REVISION),
+                &expect(),
+            )
+        }
+        .unwrap();
+        let mut group = tape.group();
+        let mut ctx = context::new(1 << 20);
+        causes::task_start(&mut ctx).unwrap();
+        // SAFETY: the root copies the group and writes no result.
+        let stopped = unsafe {
+            tasks::run_root_contained(
+                &mut ctx,
+                body,
+                (&raw mut group).cast(),
+                ptr::null_mut(),
+                size_of::<Group>(),
+                0,
+                Default::default(),
+            )
+        };
+        assert!(
+            matches!(stopped, Err(EndReason::RunStop(stop)) if stop.name() == "RecordingUnsupported"),
+            "{stopped:?}"
+        );
+        let expected = if mode == Mode::Replay {
+            Err(Fault::Corrupt)
+        } else {
+            Ok(())
+        };
+        assert_eq!(tape.end(&ending()), expected);
+    }
 }
