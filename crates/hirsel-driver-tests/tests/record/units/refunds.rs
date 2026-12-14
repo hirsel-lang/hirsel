@@ -57,6 +57,37 @@ pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
 }
 "#;
 
+const RL9_SECRET_TASK_LAST: &str = r#"
+fn keeper(take k: Secret) -> u64 {
+    drop(take k)
+    7
+}
+
+fn dropper(take s: Secret) -> u64 waits {
+    drop(take s)
+    7
+}
+
+fn mid(take tasks: Tasks) -> u64 waits {
+    let mut b: Bytes = list.with_capacity(1)
+    list.push(mut b, 5)
+    let s = result.unwrap(secret.seal(take b, "mac"))
+    let t = secret.share(s)
+    let h = result.unwrap(task.spawn_unit(tasks, bytes 65536, take t, keeper))
+    let got = result.unwrap(task.join(take h))
+    let d = task.spawn(tasks, bytes 16384, take s, dropper)
+    if result.unwrap(task.join(take d)) != got { return 0 }
+    got
+}
+
+pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    let h = result.unwrap(task.spawn_unit(tasks, bytes 262144, tasks, mid))
+    if result.unwrap(task.join(take h)) != 7 { return Error(Exit(status: 3)) }
+    result.unwrap(stdout.write(out, "secret"))
+    Ok(())
+}
+"#;
+
 const RL9_SECRET_RETURNED: &str = r#"
 fn maker(take n: u64) -> Secret {
     let mut b: Bytes = list.with_capacity(1)
@@ -375,6 +406,12 @@ fn u5_survivors_and_refunds_replay() {
         (
             RL9_SECRET_ROOT_LAST,
             "u5s-secret-root",
+            "secret",
+            &["Tasks", "Stdout"][..],
+        ),
+        (
+            RL9_SECRET_TASK_LAST,
+            "u5s-secret-task",
             "secret",
             &["Tasks", "Stdout"][..],
         ),

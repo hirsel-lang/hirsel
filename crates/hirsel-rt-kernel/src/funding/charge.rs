@@ -133,23 +133,23 @@ impl ChargeCell {
     }
 
     /// A counted release (recording.md, "Charges released by a run-wide
-    /// count"): refund the charge if `local`'s unit pays it, and give the
-    /// credit its `refund` take names at this drop. A charge another unit pays
-    /// is left to the cell's drop, which posts it there.
+    /// count"): if `local`'s unit pays the charge, write its `refund` take in
+    /// `group` at this drop, then refund it. A charge another unit pays is
+    /// left to the cell's drop, which posts it there.
     #[cfg(feature = "record")]
-    pub fn release_paid(&self, local: Payer) -> Option<hirsel_tape_format::Credit> {
+    pub fn release_paid(&self, local: Payer, group: crate::recording::group::Group) {
         let mut charge = self
             .charge
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !charge.as_ref().is_some_and(|c| c.0.same_domain(local)) {
-            return None;
+            return;
         }
-        let previous = charge.take()?;
+        let Some(previous) = charge.take() else {
+            return;
+        };
         drop(charge);
-        let credit = previous.credit(self.is_counted());
-        drop(previous);
-        Some(credit)
+        previous.release_at_take(group, self.is_counted());
     }
 
     #[cfg(feature = "record")]
@@ -255,6 +255,16 @@ impl Charge {
         }
     }
 
+    /// Write the `refund` take that names this charge, then refund it. A
+    /// replay refunds a counted charge only once it took that take, and a
+    /// refund to a payer another task owns commits an event: the take comes
+    /// first in both modes, so that event follows it in both.
+    #[cfg(feature = "record")]
+    fn release_at_take(self, group: crate::recording::group::Group, counted: bool) {
+        group.take_refund(self.credit(counted));
+        drop(self);
+    }
+
     /// A counted charge's release where no site released it first: in the
     /// recording paying unit's running task, its counted `refund` take at
     /// the take point the release reached (a key object's drop); elsewhere a
@@ -271,10 +281,7 @@ impl Charge {
                 if !context.is_null()
                     && charge.0.same_domain(unsafe { (*context).current.payer() }) =>
             {
-                let charge = std::mem::ManuallyDrop::into_inner(charge);
-                let credit = charge.credit(true);
-                drop(charge);
-                group.take_refund(credit);
+                std::mem::ManuallyDrop::into_inner(charge).release_at_take(group, true);
             }
             _ if charge.1 != 0 => charge.0.settle_counted(charge.1),
             _ => {}

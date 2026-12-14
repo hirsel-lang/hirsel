@@ -650,32 +650,33 @@ pub unsafe extern "C" fn hirsel_core_secret_drop(context: *mut Context, handle: 
     // SAFETY: the running task pins its context and its limit.
     #[cfg(feature = "record")]
     let local = unsafe { (*context).current.payer() };
-    // A replay releases what this drop refunds only at its `refund` takes,
-    // from the charges the unit keeps counted.
-    #[cfg(feature = "record")]
-    if let Some(group) = group.filter(|group| group.replaying()) {
-        group.replay_counted();
-    }
     let result = run
         .secrets()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .try_release(handle);
-    match result {
-        Ok(Some(entry)) => {
-            if let Some(cache) = crate::os_tls::Cache::existing(run) {
-                cache.on_secret_released(entry.designation, entry.identity_id, entry.unwrap_cached);
-            }
-            #[cfg(feature = "record")]
-            if let Some(group) = group.filter(|group| !group.replaying()) {
-                record_release(group, local, entry);
-                return;
-            }
-            drop(entry);
-        }
-        Ok(None) => {}
+    let entry = match result {
+        Ok(entry) => entry,
         Err(stop) => hirsel_rt_kernel::run_stop::raise(stop),
+    };
+    if let Some(entry) = &entry
+        && let Some(cache) = crate::os_tls::Cache::existing(run)
+    {
+        cache.on_secret_released(entry.designation, entry.identity_id, entry.unwrap_cached);
     }
+    // The recording writes this drop's `refund` takes after the cache
+    // eviction, whose refunds can commit events; a replay takes them there.
+    #[cfg(feature = "record")]
+    if let Some(group) = group {
+        if !group.replaying() {
+            if let Some(entry) = entry {
+                record_release(group, local, entry);
+            }
+            return;
+        }
+        group.replay_counted();
+    }
+    drop(entry);
 }
 
 /// The last holder's release while recording: the designation's charge,
@@ -693,9 +694,7 @@ fn record_release(group: hirsel_rt_kernel::recording::group::Group, local: Payer
         .into_iter()
         .flatten()
     {
-        if let Some(credit) = cell.release_paid(local) {
-            group.take_refund(credit);
-        }
+        cell.release_paid(local, group);
     }
 }
 

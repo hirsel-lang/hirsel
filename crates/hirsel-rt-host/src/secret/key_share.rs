@@ -60,9 +60,7 @@ impl Drop for RegistryTicket {
                     // SAFETY: the running task pins its context and its limit.
                     let local = unsafe { (*context).current.payer() };
                     for payment in retired {
-                        if let Some(credit) = payment.release_paid(local) {
-                            group.take_refund(credit);
-                        }
+                        payment.release_paid(local, group);
                     }
                 }
                 _ => drop(retired),
