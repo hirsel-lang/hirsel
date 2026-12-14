@@ -30,6 +30,16 @@ pub(super) enum Permission {
     Frozen,
 }
 
+pub(super) fn lends_view_words(
+    m: &Module,
+    ats: &[Walked],
+    places: &[Permission],
+    a: usize,
+) -> bool {
+    ats[a].carrier(m) == Some(super::places::CarrierAccess::View)
+        || places[a] == Permission::ViewCarrier
+}
+
 pub(super) fn shared_places(
     m: &Module,
     b: &Body,

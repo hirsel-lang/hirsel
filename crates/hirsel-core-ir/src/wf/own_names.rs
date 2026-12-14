@@ -538,6 +538,7 @@ pub(super) fn loans(
     m: &Module,
     b: &Body,
     ats: &[places::Walked],
+    permissions: &[super::permission::Permission],
     layouts: &mut Layouts<'_, '_>,
     scratch: &Debit<'_>,
 ) -> Result<Names, Error> {
@@ -606,7 +607,7 @@ pub(super) fn loans(
     };
     let mut n = spread(b, vals, true, &edges, &spans, Some(&holders), scratch)?;
     let view = fine.as_ref().unwrap_or(&n);
-    let (found, mut fills) = origins(m, b, view, ats, scratch)?;
+    let (found, mut fills) = origins(m, b, view, ats, permissions, scratch)?;
     rows::check(m, b, view, &found, &fills, scratch)?;
     fills.coarsen();
     n.origins = found;

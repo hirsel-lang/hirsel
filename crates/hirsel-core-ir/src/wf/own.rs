@@ -457,7 +457,9 @@ pub(super) fn prepare<'a>(
     let l = if b.calls.is_empty() && !stale && !fills_rows(b) {
         None
     } else {
-        Some(loans(m, b, ats, layouts, scratch)?)
+        let permissions =
+            super::permission::shared_places(m, b, ats, &modes, entry, &views, scratch)?;
+        Some(loans(m, b, ats, &permissions, layouts, scratch)?)
     };
     for i in &b.insts {
         if let (Inst::Call { call }, Some(l)) = (i, &l) {

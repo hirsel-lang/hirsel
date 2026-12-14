@@ -7001,6 +7001,130 @@ set_option maxRecDepth 100000 in
 theorem «copying_a_region_free_result_payload_does_not_keep_its_siblings_region».«return_labelled_error».accepted : Accepted «copying_a_region_free_result_payload_does_not_keep_its_siblings_region».«return_labelled_error» :=
   ⟨«copying_a_region_free_result_payload_does_not_keep_its_siblings_region».«return_labelled_error».start, by decide +kernel⟩
 
+/-- `a_view_result_lets_a_region_free_error_payload_leave_its_region/found_scalar_error`: accepted. -/
+def «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_scalar_error» : Prog where
+  slots := 3
+  roots := 4
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨3, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | 2 => [⟨1, [], false⟩]
+    | 3 => [⟨1, [(1, 1, 0)], false⟩]
+    | 4 => [⟨1, [(1, 1, 0)], false⟩]
+    | 5 => [⟨2, [], false⟩]
+    | 6 => [⟨2, [(1, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := [⟨1, [(1, 1, 0)], false⟩, ⟨2, [], false⟩, ⟨1, [], false⟩]
+  cells := [.pair ⟨1, [(1, 1, 0)], false⟩ none,
+    .pair ⟨2, [], false⟩ none,
+    .pair ⟨1, [], false⟩ none]
+  borrows := [⟨[⟨1, [], false⟩], [⟨0, [], false⟩]⟩]
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.write 2, .use 1, .lend 0], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 2], none, false⟩,
+      ⟨[.write 5], none, false⟩,
+      ⟨[.use 4, .write 6], none, false⟩,
+      ⟨[.use 5, .write 0], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_scalar_error».start : Nat → Option AState := table «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_scalar_error» [
+    some ⟨[3, 3, 3], [false], [], [false, false, false], [], []⟩,
+    some ⟨[3, 3, 3], [true], [], [false, false, false], [], []⟩,
+    some ⟨[3, 3, 3], [true], [], [false, false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_scalar_error».accepted : Accepted «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_scalar_error» :=
+  ⟨«a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_scalar_error».start, by decide +kernel⟩
+
+/-- `a_view_result_lets_a_region_free_error_payload_leave_its_region/found_labelled_error`: accepted. -/
+def «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_labelled_error» : Prog where
+  slots := 3
+  roots := 4
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨3, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | 2 => [⟨1, [], false⟩]
+    | 3 => [⟨1, [(1, 1, 0)], false⟩]
+    | 4 => [⟨1, [(1, 1, 0)], false⟩]
+    | 5 => [⟨2, [], false⟩]
+    | 6 => [⟨2, [(1, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := [⟨1, [(1, 1, 0)], false⟩, ⟨2, [], false⟩, ⟨1, [], false⟩]
+  cells := [.pair ⟨1, [(1, 1, 0)], false⟩ none,
+    .pair ⟨2, [], false⟩ none,
+    .pair ⟨1, [], false⟩ none]
+  borrows := [⟨[⟨1, [], false⟩], [⟨0, [], false⟩]⟩]
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.write 2, .use 1, .lend 0], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 2], none, false⟩,
+      ⟨[.write 5], none, false⟩,
+      ⟨[.use 4, .drop 4, .write 6], none, false⟩,
+      ⟨[.use 5, .drop 5, .write 0], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_labelled_error».start : Nat → Option AState := table «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_labelled_error» [
+    some ⟨[3, 3, 3], [false], [], [false, false, false], [], []⟩,
+    some ⟨[3, 3, 3], [true], [], [false, false, false], [], []⟩,
+    some ⟨[3, 3, 3], [true], [], [false, false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_labelled_error».accepted : Accepted «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_labelled_error» :=
+  ⟨«a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_labelled_error».start, by decide +kernel⟩
+
 /-- `a_buffer_transfers_its_storage_and_keeps_its_region/second_install`: refused at `b1`, faulting [.doubleConsume]. -/
 def «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» : Prog where
   slots := 2
@@ -8503,6 +8627,54 @@ set_option maxRecDepth 100000 in
 theorem «invalidate_respects_join_binding».«invalidate_bound_join».rejected : ¬ Accepted «invalidate_respects_join_binding».«invalidate_bound_join» :=
   rejected_of_faults (ks := [.useAfterDrop, .danglingView]) (fuel := 40) (by decide +kernel)
 
+/-- `relending_a_view_field_borrows_what_the_view_borrows/view_halves`: accepted. -/
+def «relending_a_view_field_borrows_what_the_view_borrows».«view_halves» : Prog where
+  slots := 3
+  roots := 4
+  views := [true]
+  joins := []
+  under := fun
+    | 0 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨3, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | 2 => [⟨1, [], false⟩]
+    | 3 => [⟨1, [(0, 1, 0)], false⟩]
+    | 4 => [⟨1, [(0, 1, 0)], false⟩]
+    | 5 => [⟨2, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨2, [], false⟩].contains p
+  tracked := [⟨1, [], false⟩]
+  cells := [.pair ⟨1, [], false⟩ none]
+  borrows := [⟨[⟨1, [], false⟩], [⟨0, [], false⟩]⟩, ⟨[⟨1, [], false⟩], [⟨2, [], false⟩]⟩]
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 0, .write 1], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.write 2, .use 1, .lend 0], none, false⟩,
+      ⟨[.begin 2], none, false⟩,
+      ⟨[.use 4, .write 5], none, false⟩,
+      ⟨[.write 2, .use 5, .lend 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «relending_a_view_field_borrows_what_the_view_borrows».«view_halves».start : Nat → Option AState := table «relending_a_view_field_borrows_what_the_view_borrows».«view_halves» [
+    some ⟨[3], [false, false], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «relending_a_view_field_borrows_what_the_view_borrows».«view_halves».accepted : Accepted «relending_a_view_field_borrows_what_the_view_borrows».«view_halves» :=
+  ⟨«relending_a_view_field_borrows_what_the_view_borrows».«view_halves».start, by decide +kernel⟩
+
 /-- `a_rows_borrow_words_are_proven_apart_where_they_are_filled/ro_overlap`: accepted. -/
 def «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap» : Prog where
   slots := 2
@@ -8775,6 +8947,7 @@ theorem «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend
 * `retagging_preserves_only_the_selected_payloads_region_hold/same_case_region`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
 * `copying_a_region_free_result_payload_does_not_keep_its_siblings_region/return_token_error`: refused by a check the model does not have: b1: leaves a view of a block given up in a place the caller keeps
 * `copying_a_region_free_result_payload_does_not_keep_its_siblings_region/return_closed_region`: refused by a check the model does not have: b1: leaves a view of a block given up in a place the caller keeps
+* `a_view_result_lets_a_region_free_error_payload_leave_its_region/found_token_error`: refused by a check the model does not have: b1: leaves a view of a block given up in a place the caller keeps
 * `a_buffer_transfers_its_storage_and_keeps_its_region/closed`: refused by a check the model does not have: b1: a3: reads a word that may hold a stale borrow
 * `a_buffer_transfers_its_storage_and_keeps_its_region/second_install_2`: refused by a check the model does not have: b1: v2: used where it may be consumed
 * `a_buffer_transfers_its_storage_and_keeps_its_region/closed_2`: refused by a check the model does not have: b1: a3: reads a word that may hold a stale borrow
@@ -8799,6 +8972,7 @@ theorem «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend
 * `a_lend_copy_of_a_view_is_shared_until_it_is_refilled/lent_list`: refused by a check the model does not have: b1: a1: writes through shared storage
 * `a_sealed_blob_data_word_cannot_recover_write_authority/frozen_write`: refused by a check the model does not have: b1: a2: writes through shared storage
 * `a_sealed_blob_data_word_cannot_recover_write_authority/frozen_raw_write`: a2: a storage pointer is walked from its carrier
+* `relending_a_view_field_borrows_what_the_view_borrows/owned_halves`: refused before the analysis has tables: a2: a mut place overlaps argument 1
 * `mutable_call_compares_byte_windows_of_one_record/apart`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_compares_byte_windows_of_one_record/shared`: refused before the analysis has tables: v2: a mut place overlaps argument 1
 * `mutable_call_compares_byte_windows_of_one_record/shared_2`: refused before the analysis has tables: v2: a mut place overlaps argument 1
@@ -9059,6 +9233,8 @@ theorem verdicts :
     Accepted «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region» ∧
     Accepted «copying_a_region_free_result_payload_does_not_keep_its_siblings_region».«return_scalar_error» ∧
     Accepted «copying_a_region_free_result_payload_does_not_keep_its_siblings_region».«return_labelled_error» ∧
+    Accepted «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_scalar_error» ∧
+    Accepted «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_labelled_error» ∧
     refuses «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».start 1 = true ∧
     ¬ Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» ∧
     Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder» ∧
@@ -9091,6 +9267,7 @@ theorem verdicts :
     Accepted «invalidate_respects_join_binding».«invalidate_unbound_join» ∧
     refuses «invalidate_respects_join_binding».«invalidate_bound_join» «invalidate_respects_join_binding».«invalidate_bound_join».start 4 = true ∧
     ¬ Accepted «invalidate_respects_join_binding».«invalidate_bound_join» ∧
+    Accepted «relending_a_view_field_borrows_what_the_view_borrows».«view_halves» ∧
     Accepted «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap» ∧
     Accepted «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart» ∧
     Accepted «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart» ∧
@@ -9273,6 +9450,8 @@ theorem verdicts :
     «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region».accepted,
     «copying_a_region_free_result_payload_does_not_keep_its_siblings_region».«return_scalar_error».accepted,
     «copying_a_region_free_result_payload_does_not_keep_its_siblings_region».«return_labelled_error».accepted,
+    «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_scalar_error».accepted,
+    «a_view_result_lets_a_region_free_error_payload_leave_its_region».«found_labelled_error».accepted,
     «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».refused,
     «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».rejected,
     «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder».accepted,
@@ -9305,6 +9484,7 @@ theorem verdicts :
     «invalidate_respects_join_binding».«invalidate_unbound_join».accepted,
     «invalidate_respects_join_binding».«invalidate_bound_join».refused,
     «invalidate_respects_join_binding».«invalidate_bound_join».rejected,
+    «relending_a_view_field_borrows_what_the_view_borrows».«view_halves».accepted,
     «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap».accepted,
     «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart».accepted,
     «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart».accepted,

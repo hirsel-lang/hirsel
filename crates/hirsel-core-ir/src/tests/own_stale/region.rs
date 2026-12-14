@@ -313,6 +313,80 @@ fn f1 = n1 g1 extern
 }
 
 #[test]
+pub(in crate::tests) fn a_view_result_lets_a_region_free_error_payload_leave_its_region() {
+    const SCALAR: &str = r#"own "Error" | Overflow { } | Syntax { index: u64 }"#;
+    const LABEL: &str = r#"own "Error" { status: u8, label: seq u8 }"#;
+    const TOKENS: &str = r#"own "Error" { tokens: seq t3 }"#;
+    let source = |error: &str| {
+        format!(
+            r#"core v1
+type t0 = scoped "View" {{ data: view seq u8 }}
+type t1 = {error}
+type t2 = scoped "Found" | Ok {{ value: t0 }} | Error {{ error: t1 }}
+type t3 = own "Token" {{ text: locator text }}
+type t4 = own "Doc" {{ root: locator text }}
+type t5 = own "Outcome" | Ok {{ }} | Error {{ error: t1 }}
+pointee p0 = token region
+sig g0 = () -> () dest t5
+sig g1 = (borrow view p0) -> () dest t4 keep (result from region 0)
+sig g2 = (&view t4) -> () dest view t2 in (0)
+inst n0 = app@1/main/caller [] []
+inst n1 = app@1/main/parse [] []
+inst n2 = app@1/main/find [] []
+fn f0 = n0 g0 {{
+  slot s0 = t4
+  slot s1 = t2
+  slot s2 = t5
+  addr a0 = v0 : t5
+  addr a1 = s0 : t4
+  addr a2 = s1 : t2
+  addr a3 = a2 case 1 0 : t1
+  addr a4 = v5 : t1
+  addr a5 = s2 : t5
+  addr a6 = a5 case 1 0 : t1
+b0(v0: ptr(place t5)):
+  live s0
+  address a1
+  v1: ptr p0 = region_open
+  call f1 g1 (&a1, v1)
+  live s1
+  address a2
+  call f2 g2 (&a2, &a1)
+  v2: u32 = case a2
+  v3: u32 = const 1
+  v4: bool = eq v2, v3
+  branch v4, b1, b2
+b1:
+  address a3
+  v5: ptr(place t1) = pointer a3
+  address a4
+  live s2
+  address a5
+  set_case a5, 1
+  address a6
+  copy a6, a4, whole move
+  address a0
+  copy a0, a5, whole move
+  region_close v1
+  return
+b2:
+  region_close v1
+  raise bounds
+}}
+fn f1 = n1 g1 extern
+fn f2 = n2 g2 extern
+"#
+        )
+    };
+    assert_eq!(refusal("found_scalar_error", &source(SCALAR)), Ok(()));
+    assert_eq!(refusal("found_labelled_error", &source(LABEL)), Ok(()));
+    assert_eq!(
+        refusal("found_token_error", &source(TOKENS)),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
+}
+
+#[test]
 pub(in crate::tests) fn a_buffer_transfers_its_storage_and_keeps_its_region() {
     let source = |dst, work: &str| {
         format!(

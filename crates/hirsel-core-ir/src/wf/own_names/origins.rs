@@ -138,6 +138,7 @@ pub(super) fn origins(
     b: &Body,
     n: &Names,
     ats: &[places::Walked],
+    permissions: &[crate::wf::permission::Permission],
     scratch: &Debit<'_>,
 ) -> Result<(Vec<Vec<Pl>>, Fills), Error> {
     let slots = b.slots.len();
@@ -213,6 +214,19 @@ pub(super) fn origins(
             } => {
                 let ty = b.addresses[to.index()].ty;
                 match transfer {
+                    Transfer::Lend
+                        if crate::wf::permission::lends_view_words(
+                            m,
+                            ats,
+                            permissions,
+                            from.index(),
+                        ) =>
+                    {
+                        scratch.reserve(&mut fills.copies, 1)?;
+                        fills
+                            .copies
+                            .push((to.index(), from.index(), may_carry_borrow(m, ty)));
+                    }
                     Transfer::Lend if may_carry_borrow(m, ty) => {
                         scratch.reserve(&mut fills.lends, 1)?;
                         fills.lends.push((to.index(), from.index(), false));

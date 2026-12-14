@@ -18,7 +18,7 @@ pub(super) fn intern(
     places.sort_unstable();
     places.dedup();
     if let Some(to) = to
-        && places == l.addrs[to]
+        && places == address(l, extra, to)
     {
         return Ok(to);
     }
@@ -168,7 +168,7 @@ pub(super) fn copied(
             } else {
                 &[]
             };
-            for t in &l.addrs[to] {
+            for t in address(l, extra, to) {
                 scratch.reserve(&mut places, 1)?;
                 places.push(extend(t, tail, false));
             }

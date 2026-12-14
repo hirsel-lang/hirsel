@@ -222,13 +222,21 @@ pub(super) fn call(
             };
             let region_only = matches!(keep.from, KeptFrom::RegionOf(_));
             if let (Some(Arg::Address(to)), Some(Arg::Address(from))) = (out, arg(j)) {
-                let to = projection::fields(
-                    ctx.l,
-                    &mut ctx.projected,
-                    to.index(),
-                    &keep.fields,
-                    scratch,
-                )?;
+                let to = if keep.into == Held::Result
+                    && keep.fields.is_empty()
+                    && let Some(result) = sig.dest
+                    && let Some(payload) = projection::region_payload(m, result, scratch)?
+                {
+                    projection::part(ctx.l, &mut ctx.projected, to.index(), &[payload], scratch)?
+                } else {
+                    projection::fields(
+                        ctx.l,
+                        &mut ctx.projected,
+                        to.index(),
+                        &keep.fields,
+                        scratch,
+                    )?
+                };
                 scratch.reserve(copies, 1)?;
                 copies.push((index, to, from.index(), region_only));
             }

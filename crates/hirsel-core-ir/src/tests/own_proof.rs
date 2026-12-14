@@ -358,6 +358,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
     ),
     (
         "own_stale/region",
+        "a_view_result_lets_a_region_free_error_payload_leave_its_region",
+        own_stale::region::a_view_result_lets_a_region_free_error_payload_leave_its_region,
+    ),
+    (
+        "own_stale/region",
         "a_buffer_transfers_its_storage_and_keeps_its_region",
         own_stale::region::a_buffer_transfers_its_storage_and_keeps_its_region,
     ),
@@ -435,6 +440,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         "own_view",
         "invalidate_respects_join_binding",
         own_view::invalidate_respects_join_binding,
+    ),
+    (
+        "own_view",
+        "relending_a_view_field_borrows_what_the_view_borrows",
+        own_view::relending_a_view_field_borrows_what_the_view_borrows,
     ),
     (
         "own_windows",

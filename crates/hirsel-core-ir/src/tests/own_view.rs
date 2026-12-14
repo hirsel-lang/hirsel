@@ -314,3 +314,61 @@ fn f3 = n3 g3 extern
     let err = wf::module(&bad).unwrap_err();
     assert!(err.contains("*v4 is used where it may be dropped"), "{err}");
 }
+
+#[test]
+pub(super) fn relending_a_view_field_borrows_what_the_view_borrows() {
+    let source = |halves: &str, split: &str| {
+        format!(
+            r#"core v1
+type t0 = own "p@0/m/Text" held seq u8 {{ bytes: seq u8 }}
+type t1 = {halves}
+sig g0 = (&view t0) -> ()
+sig g1 = (&view t0) -> () dest {split}
+inst n0 = p@0/m/walk [] []
+inst n1 = p@0/m/split [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  slot s1 = t1
+  slot s2 = t0
+  addr a0 = v0 : t0
+  addr a1 = s0 : t0
+  addr a2 = s1 : t1
+  addr a3 = a2 field 1 : t0
+  addr a4 = v1 : t0
+  addr a5 = s2 : t0
+b0(v0: ptr(place t0)):
+  address a0
+  live s0
+  address a1
+  copy a1, a0, whole lend
+  live s1
+  address a2
+  call f1 g1 (&a2, &a1)
+  address a3
+  v1: ptr(place t0) = pointer a3
+  address a4
+  live s2
+  address a5
+  copy a5, a4, whole lend
+  call f1 g1 (&a2, &a5)
+  return
+}}
+fn f1 = n1 g1 extern
+"#
+        )
+    };
+    wf::module(&load(
+        "view_halves",
+        &source(
+            r#"scoped "p@0/m/Halves" { 0: view seq u8, 1: view seq u8 }"#,
+            "view t1 in (0)",
+        ),
+    ))
+    .expect("the relent half borrows the text, not the halves");
+    let err = wf::module(&load(
+        "owned_halves",
+        &source(r#"own "p@0/m/Halves" { 0: t0, 1: t0 }"#, "t1"),
+    ))
+    .unwrap_err();
+    assert!(err.contains("a2: a mut place overlaps argument 1"), "{err}");
+}
