@@ -139,7 +139,16 @@ b0:
         objects: &BTreeMap<ObjectKey, Vec<u8>>,
         verify_core: VerifyCore<'_>,
     ) -> Result<(), AdmissionError> {
-        let budget = limits::budget(&limits::control_limits(), None);
+        self.verify_under(objects, verify_core, &limits::control_limits())
+    }
+
+    fn verify_under(
+        &self,
+        objects: &BTreeMap<ObjectKey, Vec<u8>>,
+        verify_core: VerifyCore<'_>,
+        limits: &crate::AdmissionLimits,
+    ) -> Result<(), AdmissionError> {
+        let budget = limits::budget(limits, None);
         let held = budget.debit();
         verify_release(
             self.root,
@@ -245,4 +254,38 @@ fn fresh_admission_rejects_mutated_body_under_stale_digest_and_preserves_normal_
         release.verify(&mutated_longer, VerifyCore::Runtime(&verdicts)),
         Err(AdmissionError::Hash(hash)) if hash == release.body_ref.hash
     ));
+}
+
+#[test]
+fn dev_admission_under_local_limits_refuses_each_changed_remembered_object() {
+    let release = MinimalRelease::build();
+    let local = limits::local_admission_limits();
+    let mut frames = DevFrames::default();
+    fn dev(frames: &mut DevFrames) -> VerifyCore<'_> {
+        VerifyCore::Dev {
+            frames,
+            reread: true,
+            hold: false,
+        }
+    }
+    release
+        .verify_under(&release.objects, dev(&mut frames), &local)
+        .expect("first dev admission must pass");
+    for key in release.objects.keys() {
+        let mut changed = release.objects.clone();
+        let bytes = changed.get_mut(key).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        assert!(
+            matches!(
+                release.verify_under(&changed, dev(&mut frames), &local),
+                Err(AdmissionError::Hash(hash)) if hash == key.hash
+            ),
+            "a changed remembered {:?} must refuse the request",
+            key.kind
+        );
+        release
+            .verify_under(&release.objects, dev(&mut frames), &local)
+            .expect("the unchanged store must pass after a refusal");
+    }
 }

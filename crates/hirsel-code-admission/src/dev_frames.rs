@@ -78,18 +78,25 @@ struct RetainedEntry {
 
 pub(super) struct Frames<'a> {
     previous: Option<&'a DevFrames>,
-    /// Read and hash-check a remembered object again before replaying its
-    /// facts. A durable store's files can change between requests; a cache
-    /// store checks each row once per process.
-    reread: bool,
+    reread: Reread<'a>,
     pub(super) next: DevFrames,
     pub(super) replayed_packed_pairs: u64,
     // Speculative workers must not prime the runtime cache for a serial fallback.
     pub(super) deferred: Option<Vec<ContentHash>>,
 }
 
+/// Whether a remembered object is read and hash-checked again before its facts
+/// are replayed, here or on the request's recheck worker. A durable store's
+/// files can change between requests; a cache store checks each row once.
+#[derive(Clone, Copy)]
+pub(super) enum Reread<'a> {
+    Never,
+    Inline,
+    Queued(&'a std::sync::mpsc::Sender<(ObjectKind, ObjectRef)>),
+}
+
 impl<'a> Frames<'a> {
-    pub(super) fn new(previous: Option<&'a DevFrames>, reread: bool) -> Self {
+    pub(super) fn new(previous: Option<&'a DevFrames>, reread: Reread<'a>) -> Self {
         Self {
             previous,
             reread,
@@ -101,6 +108,22 @@ impl<'a> Frames<'a> {
             },
             replayed_packed_pairs: 0,
             deferred: None,
+        }
+    }
+
+    fn recheck(
+        &self,
+        kind: ObjectKind,
+        object: &ObjectRef,
+        load: impl FnOnce() -> Result<Vec<u8>, AdmissionError>,
+    ) -> Result<(), AdmissionError> {
+        match self.reread {
+            Reread::Never => Ok(()),
+            Reread::Inline => load().map(drop),
+            Reread::Queued(queue) => {
+                let _ = queue.send((kind, *object));
+                Ok(())
+            }
         }
     }
 
@@ -125,7 +148,7 @@ impl<'a> Frames<'a> {
         let k = key(&pair.body);
         let retained = self
             .previous
-            .filter(|_| !self.reread)
+            .filter(|_| matches!(self.reread, Reread::Never))
             .and_then(|prior| prior.decoded.get(&k));
         let (body, bytes) = match retained {
             Some((body, bytes)) => {
@@ -229,10 +252,8 @@ impl<'a> Frames<'a> {
         let k = key(object);
         let cached = match self.previous.and_then(|prior| prior.groups.get(&k)) {
             Some(cached) => {
-                if self.reread
-                    && !trusted.is_some_and(|p| p.contains(ObjectKind::Group, object.hash))
-                {
-                    load()?;
+                if !trusted.is_some_and(|p| p.contains(ObjectKind::Group, object.hash)) {
+                    self.recheck(ObjectKind::Group, object, load)?;
                 }
                 Arc::clone(cached)
             }
@@ -287,14 +308,12 @@ impl<'a> Frames<'a> {
             return Ok(summary);
         }
         if let Some(cached) = self.reusable(pair) {
-            if self.reread {
-                let wire_scratch = budget.scratch();
-                load(ObjectKind::Body, &pair.body, &wire_scratch).map_err(|e| {
-                    e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
-                })?;
-                load(ObjectKind::Annex, &pair.annex, &wire_scratch).map_err(|e| {
-                    e.with_limit_context(Some(root), Some(ObjectKind::Annex), Some(pair.annex.hash))
-                })?;
+            for (kind, object) in [
+                (ObjectKind::Body, &pair.body),
+                (ObjectKind::Annex, &pair.annex),
+            ] {
+                self.recheck(kind, object, || load(kind, object, &budget.scratch()))
+                    .map_err(|e| e.with_limit_context(Some(root), Some(kind), Some(object.hash)))?;
             }
             hirsel_meter::trace::count("admission pairs reused", 1);
             return self.replay(
@@ -714,11 +733,10 @@ impl<'a> Frames<'a> {
         {
             return Ok(false);
         }
-        if self.reread {
-            load(ObjectKind::Body, pack, &budget.scratch()).map_err(|e| {
-                e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack.hash))
-            })?;
-        }
+        self.recheck(ObjectKind::Body, pack, || {
+            load(ObjectKind::Body, pack, &budget.scratch())
+        })
+        .map_err(|e| e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack.hash)))?;
         for &idx in members {
             let pair = &recipe.bodies[idx];
             budget.check().map_err(|e| {
@@ -762,9 +780,7 @@ impl<'a> Frames<'a> {
         let k = key(object);
         let value = match self.previous.and_then(|prior| prior.values.get(&k)) {
             Some(value) => {
-                if self.reread {
-                    load()?;
-                }
+                self.recheck(ObjectKind::Value, object, load)?;
                 value.clone()
             }
             None => {

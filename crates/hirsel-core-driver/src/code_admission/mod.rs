@@ -340,7 +340,7 @@ fn verify_release<const ASSEMBLY: bool>(
     verify_core: VerifyCore<'_>,
     prepared: Option<&PreparedObjects>,
     source: std::sync::Arc<BodySource>,
-    load: impl FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
+    load: impl Fn(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError> + Sync,
 ) -> Result<VerifiedRelease, AdmissionError> {
     let (checked, link_archives) = hirsel_code_admission::verify_release(
         root,

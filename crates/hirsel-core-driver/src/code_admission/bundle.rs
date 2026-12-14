@@ -163,7 +163,7 @@ fn publication_entries(
         .map_err(|e| e.with_limit_context(Some(root), None, None))?;
     let listing = listed_objects(root, &recipe, limits, &held)?;
     let root_key = bundle_key(ObjectKind::Recipe, root);
-    let mut entries: BTreeMap<Key, Vec<u8>> = BTreeMap::new();
+    let entries: std::sync::Mutex<BTreeMap<Key, Vec<u8>>> = Default::default();
     let verified = verify_release::<true>(
         root,
         bytes,
@@ -176,7 +176,7 @@ fn publication_entries(
         std::sync::Arc::new(BodySource::none()),
         |kind, object, budget| {
             let key = bundle_key(kind, object.hash);
-            if let Some(bytes) = entries.get(&key) {
+            if let Some(bytes) = entries.lock().unwrap().get(&key) {
                 return copy(bytes);
             }
             let file = match open_object(store, kind, object.hash) {
@@ -191,10 +191,11 @@ fn publication_entries(
                 Err(err) => return Err(err),
             };
             let bytes = read_verified(file, kind, object, budget)?;
-            entries.insert(key, copy(&bytes)?);
+            entries.lock().unwrap().insert(key, copy(&bytes)?);
             Ok(bytes)
         },
     )?;
+    let mut entries = entries.into_inner().unwrap();
     entries.insert(root_key, verified.recipe_bytes);
     Ok(entries)
 }

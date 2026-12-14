@@ -194,13 +194,13 @@ pub fn verify_release<A>(
     semantics: &impl BackendSemantics,
     verify_core: VerifyCore<'_>,
     prepared: Option<PreparedEvidence<'_>>,
-    mut load: impl FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
+    load: impl Fn(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError> + Sync,
     link: impl FnOnce(
         &Debit<'_>,
         &mut dyn FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
     ) -> Result<A, AdmissionError>,
 ) -> Result<(VerifiedCore, A), AdmissionError> {
-    let mut load = |kind: ObjectKind, object: &ObjectRef, debit: &Debit<'_>| {
+    let load = |kind: ObjectKind, object: &ObjectRef, debit: &Debit<'_>| {
         let bytes = load(kind, object, debit)?;
         if bytes.len() as u64 != object.len {
             return Err(AdmissionError::Hash(object.hash));
@@ -208,6 +208,141 @@ pub fn verify_release<A>(
         check_hash(kind.hash(&bytes), object.hash)?;
         Ok(bytes)
     };
+    let previous = match &verify_core {
+        VerifyCore::Dev { frames, .. } => Some(&**frames),
+        _ => None,
+    };
+    let checked = match recheck_worker(&verify_core, recipe, budget) {
+        None => {
+            let reread = match &verify_core {
+                VerifyCore::Dev { reread: true, .. } => dev_frames::Reread::Inline,
+                _ => dev_frames::Reread::Never,
+            };
+            verify_frames(
+                root,
+                recipe,
+                objects,
+                budget,
+                semantics,
+                &verify_core,
+                prepared,
+                dev_frames::Frames::new(previous, reread),
+                &load,
+                link,
+            )?
+        }
+        Some((limits, reserved)) => {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let (queue, queued) = std::sync::mpsc::channel();
+            let checked = std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .name("hirsel-recheck".into())
+                    .stack_size(hirsel_guard::JOB_STACK)
+                    .spawn_scoped(scope, || recheck_queued(root, limits, queued, &stop, &load))
+                    .unwrap_or_else(|e| hirsel_guard::spawn_failed(hirsel_guard::JOB_STACK, e));
+                let checked = verify_frames(
+                    root,
+                    recipe,
+                    objects,
+                    budget,
+                    semantics,
+                    &verify_core,
+                    prepared,
+                    dev_frames::Frames::new(previous, dev_frames::Reread::Queued(&queue)),
+                    &load,
+                    link,
+                );
+                if checked.is_err() {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                drop(queue);
+                let rechecked = worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                let checked = checked?;
+                rechecked?;
+                Ok::<_, AdmissionError>(checked)
+            });
+            drop(reserved);
+            checked?
+        }
+    };
+    let (core, linked, next, live) = checked;
+    if let VerifyCore::Dev { frames: prior, .. } = verify_core {
+        *prior = if next.outgrown(live) {
+            dev_frames::DevFrames::default()
+        } else {
+            next
+        };
+    }
+    Ok((core, linked))
+}
+
+fn recheck_worker<'b>(
+    verify_core: &VerifyCore<'_>,
+    recipe: &Recipe,
+    budget: &Debit<'b>,
+) -> Option<(hirsel_core_ir::decode::DecodeLimits, Debit<'b>)> {
+    if !matches!(verify_core, VerifyCore::Dev { reread: true, .. }) || hirsel_guard::jobs() < 2 {
+        return None;
+    }
+    let largest = recipe
+        .groups
+        .iter()
+        .chain(&recipe.values)
+        .chain(&recipe.packs)
+        .chain(
+            recipe
+                .bodies
+                .iter()
+                .flat_map(|pair| [&pair.body, &pair.annex]),
+        )
+        .map(|object| usize::try_from(object.len).unwrap_or(usize::MAX))
+        .max()?;
+    let limits = budget
+        .local_worker_limits(largest)
+        .filter(|limits| limits.bytes == largest)?;
+    let reserved = budget.scratch();
+    reserved.charge_bytes(largest).ok()?;
+    Some((limits, reserved))
+}
+
+fn recheck_queued(
+    root: ContentHash,
+    limits: hirsel_core_ir::decode::DecodeLimits,
+    queued: std::sync::mpsc::Receiver<(ObjectKind, ObjectRef)>,
+    stop: &std::sync::atomic::AtomicBool,
+    load: &impl Fn(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
+) -> Result<(), AdmissionError> {
+    let budget = hirsel_core_ir::decode::DecodeBudget::new(limits);
+    for (kind, object) in queued {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        load(kind, &object, &budget.debit())
+            .map_err(|e| e.with_limit_context(Some(root), Some(kind), Some(object.hash)))?;
+    }
+    Ok(())
+}
+
+type Checked<A> = (VerifiedCore, A, dev_frames::DevFrames, usize);
+
+#[allow(clippy::too_many_arguments)]
+fn verify_frames<A>(
+    root: ContentHash,
+    recipe: &Recipe,
+    objects: impl ExactSizeIterator<Item = ObjectKey>,
+    budget: &Debit<'_>,
+    semantics: &impl BackendSemantics,
+    verify_core: &VerifyCore<'_>,
+    prepared: Option<PreparedEvidence<'_>>,
+    mut frames: dev_frames::Frames<'_>,
+    mut load: &impl Fn(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
+    link: impl FnOnce(
+        &Debit<'_>,
+        &mut dyn FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
+    ) -> Result<A, AdmissionError>,
+) -> Result<Checked<A>, AdmissionError> {
     let inventory_memory = budget.scratch();
     charge_map::<ObjectKey, bool>(&inventory_memory, objects.len().saturating_add(1))
         .map_err(|e| e.with_limit_context(Some(root), Some(ObjectKind::Recipe), Some(root)))?;
@@ -217,10 +352,6 @@ pub fn verify_release<A>(
     };
     let mut closure = Closure::new(objects.chain([root_key]));
     closure.require(root_key);
-    let mut frames = match &verify_core {
-        VerifyCore::Dev { frames, reread, .. } => dev_frames::Frames::new(Some(frames), *reread),
-        _ => dev_frames::Frames::new(None, false),
-    };
     let trusted = match verify_core {
         VerifyCore::Admission | VerifyCore::Runtime(_) | VerifyCore::Dev { .. } => prepared,
         VerifyCore::Strict => None,
@@ -250,7 +381,7 @@ pub fn verify_release<A>(
         &mut frames,
         budget,
         semantics,
-        &verify_core,
+        verify_core,
         trusted,
         &mut first_engine_err,
         &mut first_wf_err,
@@ -314,7 +445,7 @@ pub fn verify_release<A>(
         values,
         budget,
         &mut closure,
-        &verify_core,
+        verify_core,
         &mut first_wf_err,
         &mut entry_candidate,
         &mut frames,
@@ -348,14 +479,6 @@ pub fn verify_release<A>(
         .map(|ids| 1 + ids.slots.len())
         .sum::<usize>();
     drop(identity_ids);
-    let next = frames.next.capped();
-    if let VerifyCore::Dev { frames: prior, .. } = verify_core {
-        *prior = if next.outgrown(live) {
-            dev_frames::DevFrames::default()
-        } else {
-            next
-        };
-    }
     let (entry_idx, entry_decoded, entry_annex) =
         entry_candidate.expect("checked Serve entry carries startup parameters");
     Ok((
@@ -369,6 +492,8 @@ pub fn verify_release<A>(
             place_groups: export_groups.place,
         },
         link_archives,
+        frames.next.capped(),
+        live,
     ))
 }
 

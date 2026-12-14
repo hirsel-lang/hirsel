@@ -133,7 +133,7 @@ pub(super) fn verify_packs<'a>(
                 let pack = decode_pack(compressed, pack_ref.hash, &chunk_scratch).map_err(|e| {
                     e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pack_ref.hash))
                 })?;
-                let mut frames = dev_frames::Frames::new(previous, false);
+                let mut frames = dev_frames::Frames::new(previous, dev_frames::Reread::Never);
                 let mut tags = Vec::new();
                 let scratch = held.scratch();
                 if runtime {
@@ -352,7 +352,7 @@ pub(super) fn verify_chunk(
         |range: &[usize]| {
             let local = DecodeBudget::new(limits);
             let held = local.debit();
-            let mut frames = dev_frames::Frames::new(previous, false);
+            let mut frames = dev_frames::Frames::new(previous, dev_frames::Reread::Never);
             let mut tags = Vec::new();
             // stream_packed_body asks about each distinct tag at most once.
             let scratch = held.scratch();
