@@ -483,14 +483,15 @@ impl Custody {
             Role::Build(publisher) => {
                 reap()?;
                 let work = std::mem::replace(&mut slot.work, Work::Pending);
-                slot.phase = match built(&self.scratch, &work, exited) {
+                let outcome = built(&self.scratch, &work, exited);
+                if now() >= slot.expires {
+                    slot.retire();
+                    return self.finish_retiring(cleanup).map_err(Into::into);
+                }
+                slot.phase = match outcome {
                     Ok((request, result)) => Phase::Publishing(publish(publisher, request, result)),
                     Err(diagnostic) => Phase::Ready(Done::Failed(diagnostic)),
                 };
-                if now() >= slot.expires {
-                    slot.retire();
-                    self.finish_retiring(cleanup)?;
-                }
             }
             Role::Test(signer) if exited => {
                 reap()?;
@@ -905,22 +906,59 @@ mod build_tests {
     }
 
     #[test]
+    fn custody_expiring_during_reap_never_starts_publication() {
+        let mut bench = Bench::new();
+        let (published, calls) = mpsc::channel();
+        bench.custody.role = Role::Build(Arc::new(move |_, _| {
+            published.send(()).unwrap();
+            Ok(())
+        }));
+        let key = [8; 32];
+        bench.admit(key, b"request");
+        fs::write(bench.custody.scratch.join(build::RESULT), b"result").unwrap();
+        let now = std::cell::Cell::new(bench.at(5));
+        let expires = bench.at(60);
+        bench
+            .custody
+            .refresh_at(
+                || now.get(),
+                || Ok(Worker::Exited),
+                || {
+                    now.set(expires);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(bench.get(key, 60), Err(503));
+        drop(bench);
+        assert_eq!(calls.recv(), Err(mpsc::RecvError));
+    }
+
+    #[test]
     fn cancelling_a_publishing_build_holds_the_slot_until_publication_ends() {
+        retire_during_publication(true);
+    }
+
+    #[test]
+    fn custody_expiry_holds_the_slot_until_publication_ends() {
+        retire_during_publication(false);
+    }
+
+    fn retire_during_publication(cancel: bool) {
         let mut bench = Bench::new();
         let key = [9; 32];
         bench.admit(key, b"request");
         fs::write(bench.custody.scratch.join(build::RESULT), b"result").unwrap();
         bench.exited(5, Ok(())).unwrap();
-        bench
-            .custody
-            .cancel_at(key, || panic!("cleanup before publication ended"))
-            .unwrap();
-        assert_eq!(bench.get(key, 6), Err(503));
-        assert_eq!(
-            bench.custody.reserve([10; 32], bench.at(6)).unwrap_err(),
-            429
-        );
-        let at = bench.at(7);
+        let custody = &mut bench.custody;
+        if cancel {
+            custody.cancel_at(key, || panic!("early cleanup")).unwrap();
+        }
+        let seconds = if cancel { 6 } else { 60 };
+        let at = bench.at(seconds);
+        assert_eq!(bench.get(key, seconds), Err(503));
+        assert_eq!(bench.custody.reserve([10; 32], at).unwrap_err(), 429);
         bench
             .custody
             .refresh_at(
@@ -936,7 +974,7 @@ mod build_tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         while bench.custody.slot.is_some() {
             assert!(Instant::now() < deadline, "publication never ended");
-            let at = bench.at(8);
+            let at = bench.at(seconds + 1);
             bench
                 .custody
                 .refresh_at(
@@ -953,7 +991,8 @@ mod build_tests {
             bench.custody.cancel_at(key, || panic!("already retired")),
             Ok(())
         );
-        bench.custody.reserve([10; 32], bench.at(9)).unwrap();
-        assert_eq!(bench.custody.reserve(key, bench.at(9)).unwrap_err(), 409);
+        let next = bench.at(seconds + 2);
+        bench.custody.reserve([10; 32], next).unwrap();
+        assert_eq!(bench.custody.reserve(key, next).unwrap_err(), 409);
     }
 }

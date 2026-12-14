@@ -121,7 +121,9 @@ appended and the three identity headers below. A matching runner returns
    may be at most 32 MiB.
 5. When the worker exits, the supervisor stops the attempt unit. It confirms
    the attempt cgroup is empty before it reads anything the worker wrote.
-   It then publishes on a fresh Depot session, using the request bytes from its
+   After reading the result, it checks custody again. If the deadline has
+   arrived, it discards the result without starting publication. Otherwise it
+   publishes on a fresh Depot session, using the request bytes from its
    retained descriptor and the worker's result. The supervisor checks the request
    digest, ordered keys and lengths against the retained request. It trusts
    the installed compiler to derive keys and produce the matching objects.
@@ -137,7 +139,7 @@ reused. A client that loses a reply should check the Depot, which is
 authoritative, and use a new nonce for any new attempt.
 
 Cancelling a running worker reaps its cgroup and publishes nothing.
-Cancelling during publication allows the Depot write to finish. A
+Cancellation or custody expiry during publication allows the Depot write to finish. A
 committed publication remains valid. The slot stays busy (429) until that
 write ends.
 
