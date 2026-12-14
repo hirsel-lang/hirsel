@@ -300,6 +300,10 @@ def python_gates(out, reads, root):
     for target, script, inputs in python_units:
         files_env = perf_test_git if target == "test-perf-nightly" else exporter if product[0] in inputs else {}
         out.append("\n" + call("hirsel_script_test", name=target, script=script, data=inputs, files_env=files_env))
+    out.append("\n" + call("hirsel_script_test", name="test-pinned-workspace",
+                           script="tools/tests/test_pinned_workspace.py", needs_llvm=False, files_env=exporter,
+                           data=Raw('glob(["core/programs/realtime_cohort/**", "core/vendor/**"]) + '
+                                    '["core/tools/external_pins.py", "core/tools/pinned_workspace.py"]')))
     workflow_tools = ["tools/check_workflows.py", "tools/check_ci_reach.py", "tools/ci/cadence.py", "tools/ci/tiers.py"]
     out.append("\n" + call("hirsel_script_test", name="test-check-workflows", script="tools/test_check_workflows.py",
                            data=Raw('glob([".github/workflows/*.yml", ".github/workflows/*.yaml"]) + '

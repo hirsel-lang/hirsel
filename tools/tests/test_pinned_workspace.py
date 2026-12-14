@@ -36,6 +36,8 @@ class PinnedWorkspace(unittest.TestCase):
     def test_missing_or_corrupt_vendor_entry_stops_before_checkout(self):
         digest = self.dtls['root'][7:]
         entry = self.vendor / digest[:2] / digest[2:]
+        entry.parent.chmod(0o700)
+        entry.chmod(0o600)
         with patch.object(pins, 'checkout_revision') as checkout:
             entry.write_bytes(entry.read_bytes() + b'!')
             with self.assertRaisesRegex(ValueError, 'vendored content does not match'):
