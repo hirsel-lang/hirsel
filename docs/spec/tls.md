@@ -2147,15 +2147,20 @@ only within one cipher. A schedule enforces this for every key it holds:
   reserves the pair (agreed value, `side`) across all units. A live reservation
   of that pair gives a delivered `Issued`, consumes the share and refunds all
   admissions. Opposite sides may each succeed. This applies even when different
-  peer public keys produce the same agreed value. A valid `secret.agree` reserves
-  the agreed value for both sides: a live reservation of the value for either side
-  gives it a delivered `Denied`, and its own reservation gives either side's
-  constructor `Issued`.
-- **Reservation lifetime.** Only a fingerprint is retained. When every share
-  issued by the time of reservation has been dropped or its consuming constructor
-  has decided its verdict, erase the fingerprint and refund the registry charge
-  to its original limit. In-flight constructors count through validation and
-  reservation. The registry itself never crosses the replay point.
+  peer public keys produce the same agreed value. A valid `secret.agree` is an
+  ordinary agreement. It reserves the agreed value against both sides' schedules:
+  a live schedule reservation of the value for either side gives it a delivered
+  `Denied`, and its own reservation gives either side's constructor `Issued`.
+  Ordinary agreements of equal values each succeed, and each reserves and pays
+  for its own entry.
+- **Reservation lifetime.** Only a fingerprint is retained. A reservation lives
+  while a share issued by the time of reservation could still request a use it
+  excludes: until each such share has been dropped or its consuming constructor
+  has decided its verdict. Then erase the fingerprint and refund the registry
+  charge to its original limit, or its successor. In-flight constructors count
+  through validation and reservation. Retirement and lookup do work proportional
+  to the reservations they release, not to the reservations held. The registry
+  itself never crosses the replay point.
 - **SFrame send keys.** For valid-length send imports the run atomically reserves
   the base-key value across units. Equal bytes from separate sources give one
   success and a delivered `Spent`, even if the first schedule has been dropped.
