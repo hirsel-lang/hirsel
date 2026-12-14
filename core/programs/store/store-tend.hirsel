@@ -47,6 +47,8 @@ type RemovalName = RemovePack(seq: u64) | RemoveSegment(seq: u64)
 // the published names not yet unlinked, and TEND-9's rotation.
 type TendState {
     flight: Option[CutFlight],
+    last_tend_bytes: u64,
+    largest_gap: u64,
     removals: List[RemovalName],
     removed: u64,
     // Names a live lease covered at their Remove quantum (TEND-7). The next
@@ -83,6 +85,8 @@ type TendState {
 fn tend_state() -> TendState {
     TendState(
         flight: None,
+        last_tend_bytes: 0,
+        largest_gap: 0,
         removals: list.new(),
         removed: 0,
         held: list.new(),
@@ -331,6 +335,8 @@ fn pin_cut(
             )
         },
     )
+    db.tend.last_tend_bytes = 0
+    db.tend.largest_gap = 0
     let started = host.mono_ns(db.clock)
     let final_item = Ticket(
         store: db.store,
@@ -577,12 +583,12 @@ fn plan_quantum(
         WorkFrames(plan: take plan, attempt: take attempt) => {
             match plan_cut_frames(plan.base, plan.holders, attempt.marks) {
                 Ok(take emission) => {
-                    let draft = manifest.pack_draft(1, plan.staged.next_pack, flight.pack_bytes)
-                    Ok(WorkLayout(
-                        plan: take plan,
-                        attempt: take attempt,
-                        layout: Drafting(emission: take emission, draft: take draft, blobs: None),
-                    ))
+                    let layout = start_layout(
+                        take emission,
+                        plan.staged.next_pack,
+                        flight.pack_bytes,
+                    )
+                    Ok(WorkLayout(plan: take plan, attempt: take attempt, layout: take layout))
                 },
                 Error(
                     take problem,
@@ -834,6 +840,19 @@ fn attempt_refused(
     Error(cut_io_error(mut db, take problem))
 }
 
+fn start_layout(take emission: manifest.CutFrames, first: u64, cap: u64) -> LayoutWork {
+    let draft = manifest.pack_draft(1, first, cap)
+    if list.len(emission.blobs) == 0 {
+        let manifest.PackDraft(run: take empty, ..) = take draft
+        return Drafting(
+            emission: take emission,
+            draft: manifest.pack_draft(0, first, cap),
+            blobs: Some(take empty),
+        )
+    }
+    Drafting(emission: take emission, draft: take draft, blobs: None)
+}
+
 // One layout quantum (TEND-2): at most `units` frames drafted into packs, or
 // at most `units` frames placed in the candidate, and at least one.
 fn layout_quantum(
@@ -886,9 +905,13 @@ fn layout_quantum(
                     take laid,
                 ) => Ok(Placing(
                     candidate: manifest.share_page_locations(base.locations),
+                    run: if list.len(laid.frames) == 0 {
+                        1
+                    } else {
+                        0
+                    },
                     blobs: take laid,
                     data_pages: take finished,
-                    run: 0,
                     at: manifest.layout_placing(),
                 )),
             }
@@ -938,11 +961,7 @@ fn plan_cut_layout(
     first_pack: u64,
     cap: u64,
 ) -> Result[(manifest.PageLocations, manifest.PackRun, manifest.PackRun), Error] {
-    let mut work = Drafting(
-        emission: take emission,
-        draft: manifest.pack_draft(1, first_pack, cap),
-        blobs: None,
-    )
+    let mut work = start_layout(take emission, first_pack, cap)
     // Bounded: each pass drafts or places every frame of a run.
     loop forever {
         match layout_quantum(base, take work, cap, 18446744073709551615u64)? {
@@ -1332,7 +1351,10 @@ fn tend_cut_ready(db: Db) -> bool {
     }
     let queue = queue_accounting(disk_state(db))
     let high = journal_high_water(db)
-    queue.since_cut == queue.uncovered && queue.since_cut > high - high / 4
+    // A single draft and placement with two emits takes 16 turns including Pin.
+    // Leave one more gap for a turn that crosses the threshold.
+    let lead = order.min(high / 4, int.saturating_mul(db.tend.largest_gap, 17))
+    queue.since_cut == queue.uncovered && queue.since_cut > high - lead
 }
 
 // TEND-9: the class after `served` that owes a quantum, or None.
@@ -1658,7 +1680,12 @@ pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]] wai
     if limits.postings == 0 {
         return Error(Store(Missing("postings")))
     }
-    // No task yield primitive exists, so the quantum yields by returning to the owner's loop.
+    if directory_journal(db) {
+        let since = queue_accounting(disk_state(db)).since_cut
+        let gap = int.saturating_sub(since, db.tend.last_tend_bytes)
+        db.tend.largest_gap = order.max(db.tend.largest_gap, gap)
+        db.tend.last_tend_bytes = since
+    }
     let Some(class) = tend_class(db) else {
         // TEND-1: a quiet Follower projector's source moves with no call on
         // this Db, so a tend with no debt still lets one of them look.
