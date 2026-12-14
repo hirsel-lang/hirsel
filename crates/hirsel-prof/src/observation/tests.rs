@@ -298,3 +298,64 @@ fn bounded_streaming_assembly_handles_large_out_of_order_stream_within_budget() 
     assert_eq!(tail.quality["verdict"], "healthy");
     assert_eq!(tail.result["completed"], workers);
 }
+
+#[test]
+fn samples_take_the_task_of_the_covering_running_slice_on_their_thread() {
+    // Task 7 runs on thread 1, waits, then migrates to thread 2 and is
+    // dispatched there again without the dispatch ever closing. Task 8 runs
+    // on thread 1 while task 7 runs on thread 2.
+    let mut stream = Stream::new(64 * 1024);
+    stream.record(1, 10, Kind::Task, &[1, 7, 0, 0]);
+    stream.record(1, 10, Kind::Task, &[1, 8, 0, 0]);
+    stream.record(1, 100, Kind::DispatchBegin, &[1, 7, 1]);
+    stream.record(1, 200, Kind::DispatchEnd, &[1, 7, 1]);
+    stream.record(1, 200, Kind::State, &[1, 7, 2, 1, 0]);
+    stream.record(2, 300, Kind::DispatchBegin, &[1, 7, 2]);
+    stream.record(1, 300, Kind::DispatchBegin, &[1, 8, 1]);
+    stream.record(1, 350, Kind::DispatchEnd, &[1, 8, 1]);
+    stream.record(2, 400, Kind::DispatchEnd, &[1, 7, 2]);
+    stream.record(2, 500, Kind::DispatchBegin, &[1, 7, 2]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("migrate.observations");
+    std::fs::write(&raw, stream.finish()).unwrap();
+    let writer = ProfileWriter::create(&dir.path().join("migrate.hprof")).unwrap();
+    let db = writer.connection();
+    db.execute_batch(
+        "INSERT INTO thread VALUES (1,1,1,'w1',0,NULL), (2,1,2,'w2',0,NULL);
+         INSERT INTO function VALUES (1,NULL,'f','f','hirsel');
+         INSERT INTO frame VALUES (1,NULL,NULL,1,NULL,NULL,NULL,0);
+         INSERT INTO callsite VALUES (1,NULL,1,0);",
+    )
+    .unwrap();
+    let samples = [
+        (100, 1, Some(7)),
+        (150, 1, Some(7)),
+        (250, 1, None),
+        (320, 1, Some(8)),
+        (320, 2, Some(7)),
+        (400, 2, None),
+        (550, 2, None),
+    ];
+    for (ts, thread, _) in samples {
+        db.execute(
+            "INSERT INTO cpu_sample(ts_ns,thread_id,callsite_id,raw_pc_hex,event,period,stack_root,unwind_status)
+             VALUES (?1,?2,1,'0x1','cycles',1,'fiber','fiber_root')",
+            (ts, thread),
+        )
+        .unwrap();
+    }
+    Observation::read(&raw).unwrap().store(db).unwrap();
+
+    let found = db
+        .prepare(
+            "SELECT s.ts_ns, s.thread_id, k.runtime_id FROM cpu_sample s
+             LEFT JOIN task k ON k.id = s.task_id ORDER BY s.id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<(i64, i64, Option<i64>)>>>()
+        .unwrap();
+    assert_eq!(found, samples);
+}

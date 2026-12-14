@@ -576,8 +576,8 @@ fn join_records_refuse_codes_outside_their_vocabulary() {
     for (kind, words, message) in [
         (
             Kind::Mark,
-            vec![20, 0, 1, 1, 1, 0, 0],
-            "invalid observed stage 20",
+            vec![23, 0, 1, 1, 1, 0, 0],
+            "invalid observed stage 23",
         ),
         (Kind::Link, vec![9, 1, 1, 1], "invalid observed entity 9"),
         (
@@ -943,3 +943,6 @@ fn truncated_stream_is_surfaced_in_loss_ledger_and_quality() {
         "expected stream|truncated row in {rows:?}"
     );
 }
+
+#[path = "joins_wait_tests.rs"]
+mod waits;

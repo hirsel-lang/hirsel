@@ -478,7 +478,11 @@ Import refuses every unassigned kind. A new record kind needs a new stream
 version, because an older reader refuses it.
 
 For a host-stack sample, import pairs the thread ID and monotonic timestamp
-with the calling task and source site in `host_stack_interval`. The launch
+with the calling task and source site in `host_stack_interval`. Every other
+sample takes the task of the `running` `task_slice` that covers its
+timestamp on the same thread, so a task that moves between workers is
+attributed on each worker it ran on. A sample outside every closed running
+slice keeps a null `task_id`. The launch
 records executable mappings from `/proc/self/maps` before program operations.
 Live profiles use perf mapping records for libraries loaded by audited C.
 If sampling fails, the profiler tries a mapping-only perf event. If that also
@@ -525,6 +529,15 @@ reported as `missing_begin` followed by `open`, never as an interval.
 group in the sync that made it durable, a sync in the durable prefix it
 released, a reply in its request. A request can join several groups, for
 example after a rollback, and one sync can release many groups.
+
+Three wait stages cover the time a request spends between its own stages.
+`seal_wait` on a batch runs from the flush of the batch, or from the start
+of a turn outside a batch, until a sealed journal group takes it. While a
+cut runs on the Head, `cut_wait` covers each batch staged since the last
+seal other than the batch whose commit owns the cut, so a request held back
+by another commit's cut joins that cut explicitly rather than by
+overlapping it. `release_wait` on a sync runs from the Log Unit's
+acknowledgement until the Head takes it.
 
 `stage_busy` holds each stage's busy time as the union of its closed
 intervals, so overlapping intervals of one stage count once, with their

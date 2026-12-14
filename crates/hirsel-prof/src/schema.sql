@@ -236,6 +236,7 @@ CREATE INDEX peak_snapshot_scope ON peak_snapshot(scope_id, metric);
 
 CREATE INDEX task_slice_by_start ON task_slice(task_id, start_ns);
 CREATE INDEX task_slice_by_end ON task_slice(task_id, end_ns);
+CREATE INDEX task_slice_running_at ON task_slice(tid, start_ns) WHERE state = 'running';
 CREATE INDEX causal_edge_by_destination ON causal_edge(dst_task_id, ts_ns);
 
 CREATE VIEW task_wait_episode AS

@@ -625,7 +625,13 @@ fn attribute_host_samples(db: &Connection) -> Result<()> {
          ) WHERE s.stack_root = 'host';
          UPDATE cpu_sample SET task_id = (
              SELECT task_id FROM host_stack_interval WHERE id = cpu_sample.host_stack_interval_id
-         ) WHERE host_stack_interval_id IS NOT NULL;",
+         ) WHERE host_stack_interval_id IS NOT NULL;
+         UPDATE cpu_sample AS s SET task_id = (
+             SELECT r.task_id FROM task_slice r JOIN thread t ON t.id = s.thread_id
+             WHERE r.state = 'running' AND r.tid = t.tid
+               AND s.ts_ns >= r.start_ns AND s.ts_ns < r.end_ns
+             ORDER BY r.start_ns DESC LIMIT 1
+         ) WHERE s.task_id IS NULL;",
     )?;
     Ok(())
 }

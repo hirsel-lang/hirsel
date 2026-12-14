@@ -160,6 +160,12 @@ vocabulary! {
         Receipt = 17 => "receipt",
         Resolve = 18 => "resolve",
         Refill = 19 => "refill",
+        // A batch from its last staged turn until a sealed journal group takes it.
+        SealWait = 20 => "seal_wait",
+        // A batch staged before an inline cut, for as long as the cut runs.
+        CutWait = 21 => "cut_wait",
+        // A sync from its acknowledgement until the Head takes that acknowledgement.
+        ReleaseWait = 22 => "release_wait",
     }
     Edge {
         Point = 0 => "point",
