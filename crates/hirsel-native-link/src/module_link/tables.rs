@@ -131,6 +131,7 @@ pub(super) struct Placement {
     pub(super) row_count: u32,
     pub(super) pointers: FxHashMap<Target, u64>,
     pub(super) row_stubs: Vec<u64>,
+    pub(super) veneers: super::veneer::Veneers,
 }
 
 pub(super) fn resolve_symbol<'a>(
@@ -234,6 +235,7 @@ impl Placement {
             row_count: 0,
             pointers: FxHashMap::default(),
             row_stubs: Vec::new(),
+            veneers: Default::default(),
         }
     }
 

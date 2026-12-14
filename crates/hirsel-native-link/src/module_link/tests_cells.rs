@@ -420,8 +420,8 @@ fn edit_text_stores_only_live_bytes_and_reads_across_trap_gaps() {
     };
     let end = section.buf_start + section.len + 6;
     for arch in [Arch::X86_64, Arch::Aarch64] {
-        let mut sparse = TextBuffer::new(arch, end, &[section], 16, true);
-        let mut dense = TextBuffer::new(arch, end, &[section], 16, false);
+        let mut sparse = TextBuffer::new(arch, end, &[section], 16, 0..0, true);
+        let mut dense = TextBuffer::new(arch, end, &[section], 16, 0..0, false);
         assert_eq!(sparse.bytes.len(), 16 + section.len);
         for band in [&mut dense, &mut sparse] {
             let at = band.packed_start(section.buf_start);

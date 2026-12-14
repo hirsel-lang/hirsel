@@ -206,6 +206,21 @@ pub fn fill(
         .file_range()
         .ok_or_else(|| Error::other("empty atom host data"))?;
     let data_file = data_file as usize;
+    // Every check on the entry and the reservation runs before a fixup or a
+    // copy changes a byte.
+    let entry = file
+        .section_by_name(ENTRY)
+        .ok_or_else(|| Error::other("missing atom host entry"))?;
+    let at = entry
+        .file_range()
+        .ok_or_else(|| Error::other("missing host entry bytes"))?
+        .0 as usize;
+    let delta = (t + image.entry as usize) as i64 - entry.address() as i64;
+    let jump = entry_jump(image.target.arch(), delta).map_err(Error::other)?;
+    let data_len = image.imports.len() * 8 + image.data.len();
+    if data_len as u64 > capacity || d % image.data_align as usize != 0 {
+        return Err(Error::other("atom host data reservation does not fit"));
+    }
     let mut data = vec![0; image.imports.len() * 8];
     data.append(&mut image.data);
     hirsel_mod::fixup::apply(
@@ -216,20 +231,8 @@ pub fn fill(
         image.data_fixups.iter().copied(),
     )
     .map_err(|at| Error::other(format!("executable atom fixup {at} out of range")))?;
-    let entry = file
-        .section_by_name(ENTRY)
-        .ok_or_else(|| Error::other("missing atom host entry"))?;
-    let at = entry
-        .file_range()
-        .ok_or_else(|| Error::other("missing host entry bytes"))?
-        .0 as usize;
-    let delta = (t + image.entry as usize) as i64 - entry.address() as i64;
-    let jump = entry_jump(image.target.arch(), delta).map_err(Error::other)?;
     out[at..at + jump.len()].copy_from_slice(&jump);
     out.extend_from_slice(&image.text);
-    if data.len() as u64 > capacity || d % image.data_align as usize != 0 {
-        return Err(Error::other("atom host data reservation does not fit"));
-    }
     out[data_file..data_file + data.len()].copy_from_slice(&data);
     pad(&mut out, page);
     let ro = out.len();

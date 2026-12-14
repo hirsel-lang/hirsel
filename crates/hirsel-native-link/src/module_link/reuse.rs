@@ -505,7 +505,9 @@ pub(super) fn init_pass2(
     if let (Some(prior_layout), Some(objects)) = (prior, loaded)
         && imports == Imports::Rows
         && prior_layout.linked.as_ref().is_some_and(|link| {
-            link.image.header.target == header.target && link.image.header.density == header.density
+            link.image.header.target == header.target
+                && link.image.header.density == header.density
+                && link.at.veneers.targets.is_empty()
         })
     {
         return prepare_reuse(

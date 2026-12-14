@@ -10,7 +10,7 @@ enum To {
 /// The linked section starts on page 2: its first byte is text address 8192.
 const A: u64 = 8192;
 
-fn words(words: &[u32]) -> Vec<u8> {
+pub(super) fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
@@ -47,13 +47,13 @@ fn arm(
     Ok((linked.text[A as usize..A as usize + 8192].to_vec(), fixups))
 }
 
-fn word(text: &[u8], at: u64) -> u32 {
+pub(super) fn word(text: &[u8], at: u64) -> u32 {
     u32::from_le_bytes(text[at as usize..at as usize + 4].try_into().unwrap())
 }
 
 /// The address an ADRP at `pc` paired with a low-12 field of `scale` forms,
 /// decoded per the Arm ARM rather than by the linker's encoder.
-fn paired(pc: u64, adrp: u32, low: u32, scale: u32) -> u64 {
+pub(super) fn paired(pc: u64, adrp: u32, low: u32, scale: u32) -> u64 {
     let imm = i64::from((adrp >> 5 & 0x7_ffff) << 2 | adrp >> 29 & 3);
     let pages = imm << 43 >> 43;
     (pc & !0xfff).wrapping_add_signed(pages << 12) + (u64::from(low >> 10 & 0xfff) << scale)

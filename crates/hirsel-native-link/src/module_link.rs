@@ -36,6 +36,7 @@ use relocation::Use;
 mod pass2;
 use pass2::{KeptSectionSpec, emit_stubs, relocate_pass};
 mod reuse;
+mod veneer;
 
 pub fn link(
     header: Header,
@@ -632,6 +633,48 @@ where
     for &row in &ordered_row_stubs {
         at.row_stubs[row as usize] = 16 * u64::from(at.row_slot(row));
     }
+    // Only an AArch64 text band of 128 MiB or more can hold a branch out of reach.
+    let far = match arch {
+        Arch::X86_64 => false,
+        Arch::Aarch64 => new_text_len as i128 >= veneer::REACH,
+    };
+    let new_text_len = if far {
+        let mut entries: Vec<u64> = spans
+            .iter()
+            .map(|&(start, _, _)| u64::from(start))
+            .chain(ordered_row_stubs.iter().map(|&row| at.row_stub(row)))
+            .collect();
+        entries.sort_unstable();
+        at.veneers = veneer::plan_link(
+            headers,
+            |obj, sym, addend| {
+                resolve_symbol(
+                    headers,
+                    |name| globals.get(&name).map(|&(other, index, _)| (other, index)),
+                    imports,
+                    |name| {
+                        *hosts
+                            .get(&name)
+                            .expect("Pass 1 recorded every reached host import")
+                    },
+                    obj,
+                    sym,
+                    addend,
+                )
+            },
+            &at,
+            &kept_sections,
+            &entries,
+            new_text_len as u64,
+        )?;
+        match at.veneers.targets.is_empty() {
+            true => new_text_len,
+            false => offset32(at.veneers.island + at.veneers.len(), "text")? as usize,
+        }
+    } else {
+        new_text_len
+    };
+    let island = at.veneers.island as usize..(at.veneers.island + at.veneers.len()) as usize;
 
     let stub_fixups = match arch {
         Arch::X86_64 => ordered_row_stubs.len(),
@@ -661,6 +704,7 @@ where
             new_text_len,
             &kept_sections,
             16 * at.row_count as usize,
+            island.clone(),
             retain_layout,
         ),
         new_data_len,
@@ -668,7 +712,8 @@ where
         pointer_count,
         text_fixups_cap,
         data_fixups_cap,
-        prior,
+        // A reused section may branch into the island, which moves with the last cell.
+        prior.filter(|_| at.veneers.targets.is_empty()),
     );
     let mut words = Vec::new();
 
@@ -681,6 +726,10 @@ where
         &mut text.bytes,
         &mut text_fixups,
     )?;
+    if !island.is_empty() {
+        let start = text.packed_start(island.start);
+        at.veneers.emit(&mut text.bytes, start)?;
+    }
 
     let mut new_pointer_ranges = Vec::new();
     for (cell, &start) in data_cells.iter().zip(&cell_starts) {
@@ -749,6 +798,9 @@ where
     }
     text_align_4k_parts.extend(pass_align_4k);
     text_align = text_align.max(pass_align);
+    if !resolved.at.veneers.targets.is_empty() {
+        text_align = text_align.max(4096);
+    }
     if !text_align_4k_parts.is_empty() {
         text_align = text_align.max(4096);
     }

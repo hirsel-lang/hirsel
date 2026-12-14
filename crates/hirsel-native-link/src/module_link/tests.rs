@@ -968,3 +968,6 @@ mod cells_laws;
 
 #[path = "tests_aarch64.rs"]
 mod aarch64;
+
+#[path = "tests_veneer.rs"]
+mod veneers;

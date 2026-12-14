@@ -14,6 +14,7 @@ impl TextBuffer {
         len: usize,
         sections: &[KeptSectionSpec],
         stub_len: usize,
+        island: std::ops::Range<usize>,
         retained: bool,
     ) -> Self {
         let mut extents = Vec::new();
@@ -26,6 +27,9 @@ impl TextBuffer {
             );
             if stub_len != 0 {
                 extents.push((0, 0, stub_len));
+            }
+            if !island.is_empty() {
+                extents.push((island.start, 0, island.len()));
             }
             extents.sort_unstable_by_key(|extent| extent.0);
         } else {

@@ -365,22 +365,10 @@ impl Placement {
                         out.bytes[field..field + 4].copy_from_slice(&value.to_le_bytes());
                     }
                     (Band::Text, Arch::Aarch64) => {
-                        let distance = i128::from(offset) + i128::from(addend) - i128::from(at);
+                        let to = i128::from(offset) + i128::from(addend);
                         let word =
                             u32::from_le_bytes(out.bytes[field..field + 4].try_into().unwrap());
-                        if at % 4 != 0 {
-                            return refuse("a misaligned AArch64 instruction");
-                        }
-                        if word & 0x7c00_0000 != 0x1400_0000 {
-                            return refuse(format_args!("a branch relocation on {word:#010x}"));
-                        }
-                        if distance % 4 != 0 {
-                            return refuse("a misaligned branch");
-                        }
-                        if !(-(1 << 27)..1 << 27).contains(&distance) {
-                            return refuse("a branch farther than 128 MiB");
-                        }
-                        let word = word & 0xfc00_0000 | (distance >> 2) as u32 & 0x03ff_ffff;
+                        let word = veneer::branch(word, at, to, |to| self.veneers.at(to))?;
                         out.bytes[field..field + 4].copy_from_slice(&word.to_le_bytes());
                     }
                 }
