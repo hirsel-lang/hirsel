@@ -203,13 +203,9 @@ fn resolve_engine() -> Result<PathBuf, String> {
     let origin = executable
         .parent()
         .ok_or("compiler has no installation directory")?;
-    let bundled = origin.join("lib").join(LLVM_LIBRARY);
-    let prefix = origin.join("../lib").join(LLVM_LIBRARY);
     let buck = BUCK_ENGINE.map(|path| origin.join(path));
-    let (path, expected) = if bundled.exists() {
-        (bundled, LLVM_BUILD_ID.into())
-    } else if origin.file_name().is_some_and(|name| name == "bin") && prefix.exists() {
-        (prefix, LLVM_BUILD_ID.into())
+    let (path, expected) = if let Some(installed) = installed_engine(origin) {
+        (installed, LLVM_BUILD_ID.into())
     } else if let Some(buck) = buck.filter(|path| path.is_file()) {
         let expected = std::env::var("HIRSEL_LLVM_EXPERIMENT_BUILD_ID")
             .unwrap_or_else(|_| LLVM_BUILD_ID.into());
@@ -230,6 +226,24 @@ fn resolve_engine() -> Result<PathBuf, String> {
         .map_err(|error| format!("LLVM engine {}: {error}", path.display()))?;
     check_engine(&path, &expected)?;
     Ok(path)
+}
+
+fn installed_engine(origin: &Path) -> Option<PathBuf> {
+    let named = |dir: Option<&Path>, name: &str| {
+        dir.and_then(Path::file_name)
+            .is_some_and(|actual| actual == name)
+    };
+    let root = if named(Some(origin), "bin") {
+        Some("..")
+    } else if named(Some(origin), "hirsel") && named(origin.parent(), "libexec") {
+        Some("../..")
+    } else {
+        None
+    };
+    std::iter::once(origin.to_path_buf())
+        .chain(root.map(|up| origin.join(up)))
+        .map(|dir| dir.join("lib").join(LLVM_LIBRARY))
+        .find(|path| path.exists())
 }
 
 fn check_engine(path: &Path, expected: &str) -> Result<(), String> {
@@ -920,5 +934,33 @@ pub(crate) fn generate(
             &mut output,
         );
         take_output(output, backend.free).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn installed_engine_resolves_only_the_shipped_layouts() {
+        let scratch =
+            std::env::temp_dir().join(format!("llvm-lazy-installed-{}", std::process::id()));
+        let kit = scratch.join("kit");
+        let engine = kit.join("lib").join(super::LLVM_LIBRARY);
+        std::fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        std::fs::write(&engine, b"").unwrap();
+        let resolve = |origin: &Path| {
+            std::fs::create_dir_all(origin).unwrap();
+            super::installed_engine(origin).map(|path| path.canonicalize().unwrap())
+        };
+        let expected = Some(engine.canonicalize().unwrap());
+        assert_eq!(resolve(&kit), expected);
+        assert_eq!(resolve(&kit.join("bin")), expected);
+        assert_eq!(resolve(&kit.join("libexec/hirsel")), expected);
+        assert_eq!(resolve(&kit.join("other/hirsel")), None);
+        assert_eq!(resolve(&kit.join("libexec/other")), None);
+        assert_eq!(resolve(&kit.join("other")), None);
+        assert_eq!(resolve(&kit.join("bin/hirsel")), None);
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 }
