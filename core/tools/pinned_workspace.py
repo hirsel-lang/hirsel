@@ -1,5 +1,7 @@
+import hashlib
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,22 +15,49 @@ except ModuleNotFoundError:
 
 REALTIME = ROOT / 'core/programs/realtime_cohort'
 
+# Store content omits tests, vectors and runners. These commits supply them, subject to
+# reproducing the cohort's library roots with the same v7 bindings as core/vendor.
+REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', 'fa5f7fee6a959fc45a05a0ee17d7adde206101bb')
+QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', '39175b05d82033e2730594c55887d6438989ac36')
+
+
+def verify_vendor(vendor, root):
+    digest = root.removeprefix('sha256:')
+    path = vendor / digest[:2] / digest[2:]
+    identity = hashlib.sha256()
+    for data in (b'hirsel.library-root.v1', path.read_bytes()):
+        identity.update(len(data).to_bytes(8, 'little'))
+        identity.update(data)
+    if identity.hexdigest() != digest:
+        raise ValueError(f'{path}: vendored content does not match {root}')
+
 
 def repositories(pinset, compiler):
     groups = {}
-    for alias, pin in hcfg.package(pinset, compiler)['dependencies'].items():
-        if 'root' not in pin:
+    package = hcfg.read(pinset / 'hirsel.hcfg', 'pkg_v1.Package', compiler)
+    for alias, binding in package['dependencies']:
+        if binding['case'] == 'Toolchain':
             continue
-        locator = pin.get('locator', {})
-        if locator.get('case') != 'Git':
-            raise ValueError(f'{pinset}: {alias} is not one exact Git member binding')
-        fields = locator['fields']
-        url, rev = fields['url'], fields['rev']
-        if not re.fullmatch(r'[0-9a-f]{40}', rev) or hcfg.option(fields['reference']) is not None:
-            raise ValueError(f'{pinset}: {alias} must name a full commit without a reference')
-        member = hcfg.option(fields['dir'])
+        pin = binding['fields']
+        if binding['case'] != 'Published' or not re.fullmatch(r'sha256:[0-9a-f]{64}', pin.get('root', '')):
+            raise ValueError(f'{pinset}: {alias} needs an exact published root')
+        locator = pin['locator']
+        if locator['case'] == 'Store':
+            if pin['package'] != f'hirsel.ai/{alias}' or not re.fullmatch(r'[a-z][a-z0-9_]*', alias):
+                raise ValueError(f'{pinset}: {alias} does not match {pin["package"]}')
+            verify_vendor(pinset.parents[1] / 'vendor', pin['root'])
+            url, rev = QUIC_SOURCE if alias == 'quic' else REALTIME_SOURCE
+            member = None if alias == 'quic' else alias
+        elif locator['case'] == 'Git':
+            fields = locator['fields']
+            url, rev = fields['url'], fields['rev']
+            if not re.fullmatch(r'[0-9a-f]{40}', rev) or hcfg.option(fields['reference']) is not None:
+                raise ValueError(f'{pinset}: {alias} must name a full commit without a reference')
+            member = hcfg.option(fields['dir'])
+        else:
+            raise ValueError(f'{pinset}: {alias} is not an exact Git or Store binding')
         revision = f'git:{url}#{rev}' + (f'/{member}' if member is not None else '')
-        groups.setdefault((url, rev), {})[alias] = {
+        groups.setdefault((url, rev, locator['case']), {})[alias] = {
             'package': f'{pin["package"]}@{pin["major"]}',
             'root': pin['root'],
             'revision': revision,
@@ -51,29 +80,104 @@ def checkout_revision(stage, url, rev, *, env=None):
         raise ValueError(f'{url}#{rev}: the workspace has no lock')
 
 
-def stage_members(stage, revision, members, compiler):
-    checkout_revision(stage, *revision)
+def store_manifests(pinset, stage, members, compiler):
+    lock = hcfg.read(pinset.parent / 'hirsel.lock', 'pkg_v1.Lock', compiler)
+    roots = {key: row['kind']['fields']['root'] for key, row in lock['packages']
+             if row['kind']['case'] == 'Published'}
+
+    def binding(match):
+        key = f'{match[2]}@{match[3]}'
+        if key not in roots:
+            raise ValueError(f'{pinset}: no locked root for {key}')
+        return f'{match[1]}root: "{roots[key]}", locator: Store, authority:'
+
+    for source in members.values():
+        if roots.get(source['package']) != source['root']:
+            raise ValueError(f'{pinset}: {source["package"]} does not match the locked root')
+        path = stage / source['member'] / 'hirsel.hcfg'
+        text = path.read_text().replace('min_hirsel: "0.5.0"', 'min_hirsel: "0.6.0"')
+        text = re.sub(r'(Published\(\s*package: "([^"]+)",\s*major: (\d+),\s*)'
+                      r'root: "sha256:[0-9a-f]{64}",\s*locator: .*?authority:', binding, text, flags=re.S)
+        path.write_text(text)
+
+
+def check_members(stage, members, compiler):
     for source in members.values():
         source['directory'] = stage / source['member']
         manifest = source['manifest'] = hcfg.package(source['directory'], compiler)
         found = f'{manifest["name"]}@{manifest["version"].split(".")[0]}'
         if found != source['package']:
             raise ValueError(f'{source["revision"]} holds {found}, but the pinset binds {source["package"]}')
-    return members
+
+
+def verify_store(work, members, compiler):
+    lock = hcfg.read(work / 'hirsel.lock', 'pkg_v1.Lock', compiler)
+    rows = {key: row['kind']['fields'] for key, row in lock['packages'] if row['kind']['case'] == 'Member'}
+    for source in members.values():
+        row = rows.get(source['package'])
+        if (not row or row['dir'] != str(Path('source') / source['member'])
+                or hcfg.option(row['exact_root']) != source['root']):
+            raise ValueError(f'{source["revision"]} did not reproduce {source["package"]} at {source["root"]}')
+
+
+def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, env=None, package_store=None):
+    url, rev, locator = revision
+    options = ['--package-store', package_store] if package_store else []
+    if locator == 'Git':
+        checkout_revision(stage, url, rev, env=env)
+        check_members(stage, members, compiler)
+        if fetch:
+            fetch_workspace(compiler, stage, *options, env=env)
+        return
+
+    stage.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=stage.parent) as scratch:
+        work = Path(scratch)
+        source = work / 'source'
+        checkout_revision(source, url, rev, env=env)
+        store_manifests(pinset, source, members, compiler)
+        check_members(source, members, compiler)
+        if (url, rev) == REALTIME_SOURCE:
+            (source / 'hirsel.hcfg').unlink()
+
+        # Resolve the source members alongside the exact published bindings. The
+        # resolver computes each member's canonical root before coalescing them.
+        shutil.copytree(pinset, work / 'pins')
+        shutil.copytree(pinset.parents[1] / 'vendor', work / 'store')
+        paths = [str(Path('source') / item['member']) for item in members.values()]
+        hcfg.workspace(work, ['pins', *paths])
+        offline = ['--offline', '--package-store', work / 'store']
+        subprocess.run([compiler, 'lock', work, *offline], check=True, env=env, stdout=sys.stderr)
+        verify_store(work, members, compiler)
+
+        (work / 'hirsel.hcfg').unlink()
+        if (url, rev) == REALTIME_SOURCE:
+            hcfg.workspace(source, members)
+        subprocess.run([compiler, 'lock', source, *offline], check=True, env=env, stdout=sys.stderr)
+        # A test-only binding needs a separate hirsel.test.lock for frozen consumers.
+        for item in members.values():
+            if item['manifest']['tests']['dependencies']:
+                subprocess.run([compiler, 'check', item['directory'], *offline], check=True, env=env,
+                               stdout=sys.stderr)
+                break
+        if fetch:
+            fetch_workspace(compiler, source, '--frozen', *options, env=env)
+        source.rename(stage)
+        for item in members.values():
+            item['directory'] = stage / item['member']
 
 
 def fetch_workspace(compiler, checkout, *options, env=None):
     subprocess.run([compiler, 'fetch', checkout, *options], check=True, env=env, stdout=sys.stderr)
 
 
-def stage(pinset, stage, compiler=None, *, fetch=False):
+def stage(pinset, stage, compiler=None, *, fetch=False, env=None, package_store=None):
     sources = {}
     for index, (revision, members) in enumerate(repositories(pinset, compiler).items()):
         checkout = stage / str(index)
-        staged = stage_members(checkout, revision, members, compiler)
-        if fetch:
-            fetch_workspace(compiler, checkout)
-        for alias, source in staged.items():
+        stage_members(pinset, checkout, revision, members, compiler, fetch=fetch, env=env,
+                      package_store=package_store)
+        for alias, source in members.items():
             member = source['member']
             key = alias if member == '.' else member
             if key in sources:
@@ -89,14 +193,14 @@ def stage_repository(directory, compiler, name, alias, cohort):
         raise ValueError(f'{cohort}: missing {alias} pin')
     (revision, members), = matches
     member = members[alias]['member']
-    checkout = directory / f'{name}-{revision[1]}'
-    if not checkout.is_dir():
-        directory.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=f'{name}-', dir=directory) as scratch:
-            staged = Path(scratch) / 'source'
-            stage_members(staged, revision, members, compiler)
-            fetch_workspace(compiler, staged)
-            staged.rename(checkout)
+    checkout = directory / (name if revision[2] == 'Store' else f'{name}-{revision[1]}')
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f'{name}-', dir=directory) as scratch:
+        staged = Path(scratch) / 'source'
+        stage_members(cohort, staged, revision, members, compiler, fetch=True)
+        if checkout.exists():
+            checkout = Path(scratch).with_suffix('.ready')
+        staged.rename(checkout)
     return checkout, checkout / member
 
 

@@ -1,17 +1,12 @@
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-try:
-    from tools.lib import hcfg
-except ModuleNotFoundError:
-    sys.path.insert(0, str(ROOT))
-    from tools.lib import hcfg
-
 sys.path.insert(0, str(ROOT / "core/tools"))
-from pinned_workspace import REALTIME, checkout_revision, fetch_workspace  # noqa: E402
+from pinned_workspace import REALTIME, repositories, stage  # noqa: E402
 
 COHORTS = {"realtime": REALTIME}
 
@@ -38,20 +33,10 @@ class Member:
 def pinned_members(compiler, cohorts=COHORTS):
     found = []
     for pinset, directory in sorted(cohorts.items()):
-        package = hcfg.read(directory / "hirsel.hcfg", "pkg_v1.Package", compiler)
-        for alias, binding in package["dependencies"]:
-            if binding["case"] == "Toolchain":
-                continue
-            fields = binding["fields"]
-            locator = fields["locator"]
-            if binding["case"] != "Published" or locator["case"] != "Git":
-                raise PinError(f"{pinset}: {alias} is not an exact Git binding")
-            git = locator["fields"]
-            directory = hcfg.option(git["dir"]) or "."
-            if hcfg.option(git["reference"]) is not None:
-                raise PinError(f"{pinset}: {alias} needs a commit without a reference")
-            found.append(Member(pinset, alias, fields["package"], fields["root"],
-                                git["url"], git["rev"], directory))
+        for (url, rev, _), sources in repositories(directory, compiler).items():
+            for alias, source in sources.items():
+                found.append(Member(pinset, alias, source["package"].split("@")[0], source["root"],
+                                    url, rev, source["member"]))
     return found
 
 
@@ -65,13 +50,18 @@ def run(command, **options):
 
 
 def materialize(compiler, members, scratch, package_store, env, cohorts=COHORTS):
+    sources = {}
+    if not package_store.exists():
+        shutil.copytree(ROOT / "core/vendor", package_store)
     for pinset in sorted({member.pinset for member in members}):
         run([compiler, "fetch", cohorts[pinset], "--locked", "--libraries", ROOT / "core",
              "--package-store", package_store], env=env)
-    checkouts = {}
-    for url, rev in sorted({(member.url, member.rev) for member in members}):
-        checkout = scratch / rev
-        checkout_revision(checkout, url, rev, env=env)
-        fetch_workspace(compiler, checkout, "--package-store", package_store, env=env)
-        checkouts[url, rev] = checkout
-    return [(member, checkouts[member.url, member.rev] / member.dir) for member in members]
+        sources[pinset] = stage(cohorts[pinset], scratch / pinset, compiler, fetch=True,
+                                env=env, package_store=package_store)
+    located = []
+    for member in members:
+        source = sources[member.pinset][member.alias if member.dir == "." else member.dir]
+        if source["root"] != member.root or source["manifest"]["name"] != member.package:
+            raise PinError(f"{member.label}: staged package differs from the selected pin")
+        located.append((member, source["directory"]))
+    return located
