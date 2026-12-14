@@ -415,3 +415,545 @@ fn test_sim_release_uses_strongest(
     }
     Ok(())
 }
+
+type SimSeatStreamNet: send {
+    port: Served[NetOp],
+    network: Net,
+    clock: Clock,
+    tasks: Tasks
+}
+
+fn serve_sim_seat_streams(take setup: SimSeatStreamNet) waits {
+    let SimSeatStreamNet(port: take port, network, clock, tasks) = take setup
+    let mut plan = std.sim.world.plan_from(
+        std.sim.world.Script(tail: Some(9272), streams: list.new()),
+        4,
+    )
+    let mut links = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 4096, latency_ns: 0))
+    std.sim.net.set_source(mut links, std.net.LOCALHOST_V4)
+    let _ = std.sim.net.serve(tasks, network, links, mut plan, clock, take port)
+}
+
+fn sim_seat_pair(net: Net) -> (Socket, Socket) waits {
+    let (take listening, address) = result.unwrap(host.listen(net, std.net.localhost(0), 1))
+    let mut listener = take listening
+    let outside = result.unwrap(host.connect(net, address, Never))
+    let (take child, _) = result.unwrap(host.accept(mut listener, Never))
+    (take child, take outside)
+}
+
+fn sim_seat_hash(byte: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32)
+    list.fill(mut out, 32, byte)
+    take out
+}
+
+fn sim_seat_attempt(tag: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16)
+    for i in 0u64 .. 16 {
+        list.push(mut out, tag + int.narrow(i))
+    }
+    take out
+}
+
+fn sim_seat_envelope(auth: store.ClaimAuth) -> Bytes {
+    let codec: std.codec.Codec[store.ClaimAuth] = std.codec.of()
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut out, auth))
+    take out
+}
+
+fn sim_seat_send_cmd(mut output: WriteHalf, command: HostCommand) waits {
+    let codec: std.codec.Codec[HostCommand] = std.codec.of()
+    let mut body: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut body, command))
+    assert(send_frame(mut output, body, 1048576, Never))
+}
+
+fn sim_seat_read_reply(mut input: ReadHalf) -> Option[HostReply] waits {
+    let Some(raw) = read_frame(mut input, 1048576, Never) else {
+        return None
+    }
+    let codec: std.codec.Codec[HostReply] = std.codec.of()
+    Some(result.unwrap(std.codec.decode(codec, raw)))
+}
+
+fn sim_seat_accept_and_sync(mut rd: ReadHalf, mut wr: WriteHalf) waits {
+    sim_seat_send_cmd(mut wr, HostStoreAccepted)
+    sim_seat_send_cmd(mut wr, HostSnapshot)
+    loop {
+        match sim_seat_read_reply(mut rd) {
+            Some(PlaceSnapshot(_)) => return,
+            Some(PlaceMailboxDepth(_, _)) => continue,
+            _ => fail("accepted seat did not return PlaceSnapshot"),
+        }
+    }
+}
+
+type SimSeatJob: send {
+    launch: SeatStartup,
+    config: PlaceConfig[(), (), (), ()],
+    stop: Receiver[()]
+}
+
+fn run_sim_seat_job(take job: SimSeatJob) -> Result[Ended, StartError] waits {
+    let SimSeatJob(launch: take launch, config: take config, stop: take stop) = take job
+    serve_simulated_seat(take launch, take config, take stop)
+}
+
+fn sim_seat_spawn(
+    endpoint: s3.sim.Endpoint,
+    network: Net,
+    scratch: Dir,
+    time: Clock,
+    tasks: Tasks,
+    tel: Telemetry,
+    seed: u64,
+    wake: bool,
+    generation: u64,
+    activation: u64,
+    store_id: Option[(u64, u64)],
+    take move_envelope: Bytes,
+) -> (Socket, ReadHalf, WriteHalf, Sender[()], Task[Result[Ended, StartError]]) waits {
+    let raw = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let key = result.unwrap(secret.seal(take raw, "kdf"))
+    let bucket = s3.Bucket(
+        endpoint: "http://s3.test:8080",
+        aws_region: "us-east-1",
+        bucket: "bucket",
+        prefix: "",
+        style: Virtual,
+    )
+    let source = ServedSeat(
+        endpoint,
+        bucket: take bucket,
+        credentials: std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take key, ""),
+    )
+    let (take front, take front_outside) = sim_seat_pair(network)
+    let (take lifecycle, take control) = sim_seat_pair(network)
+    let fields = ServingFields(
+        n_place: 262144u64,
+        n_place_explicit: true,
+        revision: sim_seat_hash(7u8),
+        image_digests: sim_seat_hash(19u8),
+        target: "x86_64-unknown-linux-gnu",
+        wake,
+        idle_ms: 0u64,
+        store_id,
+        witness: 0u64,
+        move_envelope: take move_envelope,
+        generation,
+        seated: true,
+        has_places: false,
+        classes: list.new(),
+        retention: list.new(),
+        source_window: 8u32,
+        hub_bindings: None,
+        out_slots: list.new(),
+        child_in: None,
+    )
+    let startup = SeatStartup(
+        front_sockets: ProvidedSockets,
+        places: None,
+        fields: take fields,
+        front: take front,
+        lifecycle: take lifecycle,
+        scratch,
+        seat: take source,
+    )
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(1048576)
+    sizes.pack_bytes = Some(65536)
+    sizes.checkpoint_bytes = Some(65536)
+    sizes.group_bytes = Some(65536)
+    sizes.group_commits = Some(1)
+    sizes.head_poll_ms = Some(600000)
+    let mut cfg: PlaceConfig[
+        (),
+        (),
+        (),
+        (),
+    ] = PlaceConfig(
+        startup: None,
+        backing: seat(SeatTuning(
+            lanes: s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576),
+            level: FLEET_BUCKET_LEVEL,
+            op_ms: 30000,
+            cache: None,
+        )),
+        sizes: take sizes,
+        selection: Current(activation),
+        place: code.describe(empty_place),
+        n_place: 262144u64,
+        schema: code.describe(empty_schema),
+        session: wire_defaults(65536, std.http_origin.native_origin()),
+        max_sessions: 1u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0)),
+        net: network,
+        tasks,
+        clock: time,
+        random: provide.random(seed),
+        telemetry: tel,
+        stop: Stop(lag_ms: 0, grace_ms: 1000),
+        wire: None,
+        grants: None,
+        triggers: None,
+        idle: None,
+        http: None,
+        members: None,
+    )
+    cfg.session = match place_wire_for_root(cfg, 134217728u64) {
+        Ok(take resolved) => take resolved,
+        Error(why) => fail(start_text(why)),
+    }
+    let (stop, from): (Sender[()], Receiver[()]) = channel.new(1)
+    let job = task.spawn(
+        tasks,
+        bytes 134217728u64,
+        SimSeatJob(launch: take startup, config: take cfg, stop: take from),
+        run_sim_seat_job,
+    )
+    let (take input, take output) = net.split(take control)
+    (take front_outside, take input, take output, take stop, take job)
+}
+
+fn sim_seat_marker(
+    endpoint: s3.sim.Endpoint,
+    c: Clock,
+    tasks: Tasks,
+    rnd: Random,
+    key: String,
+) waits {
+    let mut client = sim_release_client(endpoint, c, tasks, rnd)
+    let due = clock.deadline_after_ms(host.mono_ns(c), 30000)
+    let (res, _) = s3.fetch(mut client, key, list.new(), due)
+    if let Error(NotFound) = res {} else {
+        fail("sim seat marker GET did not return NotFound")
+    }
+    let _ = take client
+}
+
+fn sim_seat_puts_after(report: s3.sim.Report, marker: String) -> u64 {
+    let mut after = false
+    let mut puts = 0u64
+    for req in report.requests {
+        if req.method == "GET" && req.key == marker {
+            after = true
+            continue
+        }
+        if after && req.method == "PUT" && req.key == "head" {
+            puts += 1
+        }
+    }
+    assert(after)
+    puts
+}
+
+@test
+fn test_sim_seat_superseded_permit_reports_deposed(
+    real: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    scratch: Dir,
+    tel: Telemetry,
+) -> Result[(), ()] waits {
+    let bucket = s3.bucket.start(tasks, real, s3.bucket.spec(9272))
+    let endpoint = bucket.endpoint
+    let time = bucket.time
+    let (net, take port) = provide.net(bytes 1048576)
+    let net_task = task.spawn(
+        tasks,
+        bytes 16777216,
+        SimSeatStreamNet(port: take port, network: net, clock: time, tasks),
+        serve_sim_seat_streams,
+    )
+    let (
+        take front1,
+        take rd1_in,
+        take wr1_out,
+        take stop1,
+        take job1,
+    ) = sim_seat_spawn(endpoint, net, scratch, time, tasks, tel, 101, true, 1, 0, None, list.new())
+    let mut rd1 = take rd1_in
+    let mut wr1 = take wr1_out
+    let Some(PlaceOpened(proof1)) = sim_seat_read_reply(mut rd1) else {
+        fail("genesis seat did not emit PlaceOpened")
+    }
+    assert(proof1.version > 0)
+    let read_codec: std.codec.Codec[PlaceRead] = std.codec.of()
+    let read1 = result.unwrap(std.codec.decode(read_codec, proof1.read))
+    let claim1 = option.unwrap(clone(read1.claim))
+    assert(claim1.epoch == 1)
+    sim_seat_send_cmd(mut wr1, HostSnapshot)
+    let Some(PlaceRefused(early_why)) = sim_seat_read_reply(mut rd1) else {
+        fail("genesis seat answered HostSnapshot before HostStoreAccepted")
+    }
+    assert(early_why == "Store acceptance required")
+    sim_seat_accept_and_sync(mut rd1, mut wr1)
+    result.unwrap(channel.send(stop1, ()))
+    let end1 = result.unwrap(task.join(take job1))
+    let Ok(Stopped(_)) = view end1 else {
+        fail("genesis seat did not stop cleanly")
+    }
+    let out1: Result[Ended, MainError] = match take end1 {
+        Ok(take e) => Ok(take e),
+        Error(take p) => Error(Start(take p)),
+    }
+    assert(hosted_exit(take out1, None) == Ok(()))
+    drop(take front1)
+    drop(take rd1)
+    drop(take wr1)
+    let store_id = Some((proof1.store_hi, proof1.store_lo))
+    let att_b = sim_seat_attempt(0x41)
+    let claim1_pair = store.Claim(epoch: claim1.epoch, holder: clone(claim1.holder))
+    let permit_b = store.ClaimAuth(
+        expect: Some(clone(claim1_pair)),
+        expect_progress: None,
+        attempt: clone(att_b),
+        class: Permit,
+    )
+    let (
+        take front2,
+        take rd2_in,
+        take wr2_out,
+        take stop2,
+        take job2,
+    ) = sim_seat_spawn(
+        endpoint,
+        net,
+        scratch,
+        time,
+        tasks,
+        tel,
+        102,
+        true,
+        2,
+        proof1.version,
+        store_id,
+        sim_seat_envelope(take permit_b),
+    )
+    let mut rd2 = take rd2_in
+    let mut wr2 = take wr2_out
+    let Some(PlaceOpened(proof2)) = sim_seat_read_reply(mut rd2) else {
+        fail("permit winner did not emit PlaceOpened")
+    }
+    let read2 = result.unwrap(std.codec.decode(read_codec, proof2.read))
+    let claim2 = option.unwrap(clone(read2.claim))
+    assert(claim2.epoch == 2 && claim2.holder != claim1.holder)
+    let claim2_pair = store.Claim(epoch: claim2.epoch, holder: clone(claim2.holder))
+    sim_seat_accept_and_sync(mut rd2, mut wr2)
+    result.unwrap(channel.send(stop2, ()))
+    let Ok(Stopped(_)) = result.unwrap(task.join(take job2)) else {
+        fail("permit winner did not stop cleanly")
+    }
+    drop(take front2)
+    drop(take rd2)
+    drop(take wr2)
+    sim_seat_marker(endpoint, time, tasks, rnd, "before-superseded")
+    let stale_permit = store.ClaimAuth(
+        expect: Some(take claim1_pair),
+        expect_progress: None,
+        attempt: sim_seat_attempt(0x42),
+        class: Permit,
+    )
+    let (
+        take front3,
+        take rd3_in,
+        take wr3_out,
+        take stop3,
+        take job3,
+    ) = sim_seat_spawn(
+        endpoint,
+        net,
+        scratch,
+        time,
+        tasks,
+        tel,
+        103,
+        true,
+        3,
+        proof1.version,
+        store_id,
+        sim_seat_envelope(take stale_permit),
+    )
+    let mut rd3 = take rd3_in
+    let Some(
+        PlaceDeposed(dep_epoch, dep_holder, Some(dep_origin)),
+    ) = sim_seat_read_reply(mut rd3) else {
+        fail("superseded permit did not emit PlaceDeposed with origin")
+    }
+    assert(
+        dep_epoch == 2
+            && dep_holder == claim2.holder
+            && dep_origin.class == Permit
+            && dep_origin.epoch == 2
+            && dep_origin.attempt == att_b,
+    )
+    let end3 = result.unwrap(task.join(take job3))
+    {
+        let Ok(Deposed(dep_pair, Some(end_origin))) = view end3 else {
+            fail("superseded seat did not return Ok(Deposed(..))")
+        }
+        assert(dep_pair == claim2_pair && end_origin == dep_origin)
+    }
+    let out3: Result[Ended, MainError] = match take end3 {
+        Ok(take e) => Ok(take e),
+        Error(take p) => Error(Start(take p)),
+    }
+    assert(hosted_exit(take out3, None) == Error(Exit(status: 1u8)))
+    drop(take front3)
+    drop(take rd3)
+    drop(take wr3_out)
+    drop(take stop3)
+    let _ = task.cancel_join(take net_task)
+    let report = s3.bucket.finish(take bucket)
+    assert(sim_seat_puts_after(report, "before-superseded") == 0)
+    Ok(())
+}
+
+@test
+fn test_sim_seat_reader_gates_front_on_store_acceptance(
+    real: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    scratch: Dir,
+    tel: Telemetry,
+) -> Result[(), ()] waits {
+    let bucket = s3.bucket.start(tasks, real, s3.bucket.spec(9273))
+    let endpoint = bucket.endpoint
+    let time = bucket.time
+    let (network, take port) = provide.net(bytes 1048576)
+    let net_task = task.spawn(
+        tasks,
+        bytes 16777216,
+        SimSeatStreamNet(port: take port, network, clock: time, tasks),
+        serve_sim_seat_streams,
+    )
+    let (
+        take front1,
+        take rd1_in,
+        take wr1_out,
+        take stop1,
+        take job1,
+    ) = sim_seat_spawn(
+        endpoint,
+        network,
+        scratch,
+        time,
+        tasks,
+        tel,
+        201,
+        true,
+        1,
+        0,
+        None,
+        list.new(),
+    )
+    let mut rd1 = take rd1_in
+    let mut wr1 = take wr1_out
+    let Some(PlaceOpened(proof1)) = sim_seat_read_reply(mut rd1) else {
+        fail("writer seat did not emit PlaceOpened")
+    }
+    sim_seat_accept_and_sync(mut rd1, mut wr1)
+    result.unwrap(channel.send(stop1, ()))
+    let Ok(Stopped(_)) = result.unwrap(task.join(take job1)) else {
+        fail("writer seat did not stop cleanly")
+    }
+    drop(take front1)
+    drop(take rd1)
+    drop(take wr1)
+    sim_seat_marker(endpoint, time, tasks, rnd, "before-readers")
+    let (
+        take r1_front,
+        take r1_rd_in,
+        take r1_wr_out,
+        take r1_stop,
+        take r1_job,
+    ) = sim_seat_spawn(
+        endpoint,
+        network,
+        scratch,
+        time,
+        tasks,
+        tel,
+        202,
+        false,
+        10,
+        proof1.version,
+        None,
+        list.new(),
+    )
+    let mut r1_rd = take r1_rd_in
+    let Some(PlaceOpened(r1_proof)) = sim_seat_read_reply(mut r1_rd) else {
+        fail("unaccepted reader did not emit PlaceOpened")
+    }
+    let read_codec: std.codec.Codec[PlaceRead] = std.codec.of()
+    let r1_read = result.unwrap(std.codec.decode(read_codec, r1_proof.read))
+    assert(
+        r1_proof.version == proof1.version
+            && r1_proof.store_hi == proof1.store_hi
+            && r1_proof.store_lo == proof1.store_lo
+            && option.is_none(r1_read.claim),
+    )
+    drop(take r1_wr_out)
+    let (take r1_from, take r1_to) = net.split(take r1_front)
+    let mut r1_front_in = take r1_from
+    assert(option.is_none(read_frame(mut r1_front_in, 262144, Never)))
+    let Error(StopLost) = result.unwrap(task.join(take r1_job)) else {
+        fail("reader closed before HostStoreAccepted did not return StopLost")
+    }
+    drop(take r1_to)
+    drop(take r1_front_in)
+    drop(take r1_rd)
+    drop(take r1_stop)
+    let (
+        take r2_front,
+        take r2_rd_in,
+        take r2_wr_out,
+        take r2_stop,
+        take r2_job,
+    ) = sim_seat_spawn(
+        endpoint,
+        network,
+        scratch,
+        time,
+        tasks,
+        tel,
+        203,
+        false,
+        11,
+        proof1.version,
+        None,
+        list.new(),
+    )
+    let mut r2_rd = take r2_rd_in
+    let mut r2_wr = take r2_wr_out
+    let Some(PlaceOpened(r2_proof)) = sim_seat_read_reply(mut r2_rd) else {
+        fail("accepted reader did not emit PlaceOpened")
+    }
+    assert(r2_proof.version == proof1.version)
+    sim_seat_send_cmd(mut r2_wr, HostStoreAccepted)
+    let (take r2_from, take r2_to) = net.split(take r2_front)
+    let mut r2_front_in = take r2_from
+    let Some(routes_frame) = read_frame(mut r2_front_in, 262144, Never) else {
+        fail("accepted reader did not publish Front Routes")
+    }
+    assert(list.word_le(routes_frame, 0u64) == 23u32)
+    drop(take r2_to)
+    drop(take r2_front_in)
+    let Ok(Stopped(_)) = result.unwrap(task.join(take r2_job)) else {
+        fail("accepted reader did not stop cleanly on Front close")
+    }
+    drop(take r2_rd)
+    drop(take r2_wr)
+    drop(take r2_stop)
+    let _ = task.cancel_join(take net_task)
+    let report = s3.bucket.finish(take bucket)
+    assert(sim_seat_puts_after(report, "before-readers") == 0)
+    Ok(())
+}
