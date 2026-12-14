@@ -421,7 +421,7 @@ export class Client extends Session {
                 if (this.kernel.attempt !== attempt || (this.phase.tag !== 'Ready' && this.phase.tag !== 'Placing'))
                     return false;
                 if (this.window?.applyRaw(wireEpoch, calls, byteCount, shareCalls, shareBytes))
-                    this.schedulePump();
+                    this.scheduleIssue();
                 return true;
             } : undefined,
             invalid: () => this.incompatible(1007, epoch),

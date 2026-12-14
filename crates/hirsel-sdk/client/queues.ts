@@ -65,6 +65,7 @@ interface Host {
   expired(item: Item): Promise<void>;
   timeout(call: QueuedCall): Promise<void>;
   pump(): void;
+  issue(): void;
   leaseLost(): Promise<void>;
 }
 
@@ -258,7 +259,7 @@ export class Queues {
     }
     this.tally(queue);
     const head = queue.items.first;
-    if (head && this.waiting(head)) this.host.pump();
+    if (head && this.waiting(head)) this.host.issue();
   }
 
   private failStore(items: Item[], error: unknown): never {
@@ -313,7 +314,7 @@ export class Queues {
           this.tally(queue);
           this.schedule(item);
           const head = queue.items.first;
-          if (head && this.waiting(head)) this.host.pump();
+          if (head && this.waiting(head)) this.host.issue();
           empty(items);
           this.spareItems = items;
           return;

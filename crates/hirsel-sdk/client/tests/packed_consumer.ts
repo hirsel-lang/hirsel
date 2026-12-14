@@ -4,7 +4,7 @@ import {createInterface} from 'node:readline';
 import {Client, type Installation, type Socket, type Storage, type Subscription} from './client/live.js';
 import {MemoryStorage} from './client/memory.js';
 import {NodeStorage} from './client/node.js';
-import {Frame, type Part, type RoomUpdate} from './client/protocol/frame.js';
+import {Frame, type Part, type RoomUpdate, type Want} from './client/protocol/frame.js';
 import {signals, type Projection} from './client/signals.js';
 import {reopenItem, watchItem} from './subscription-cache.ts';
 
@@ -164,6 +164,116 @@ function openSocket(captured?: SentCall[], onSend?: () => void): Socket {
   return socket;
 }
 
+// A refill on a claimed queue reaches the socket in the host turn its caller submits it, or in the
+// turn the credit it waits for arrives. As at the Place, a completed call returns its credit and a
+// standing want is topped up again. FIFO keeps order; send-once keeps one call in flight.
+async function refillWithinTurn() {
+  const fifo = want[3];
+  const once: Want = {...fifo, identity: Uint8Array.of(...fifo.identity, 1), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const wants = [fifo, once];
+  const held = 200, rounds = 4;
+  type Sent = {once: boolean; arg: number; position: bigint; turn: number; credit: number};
+  const sent: Sent[] = [];
+  const submitted = new Map<number, number>();
+  const unanswered = new Set<bigint>();
+  let turn = 0, creditTurn = -1, release: (() => void) | undefined;
+  const socket = (): Socket => {
+    let credit = grant, version = 1n, nextSend = 0n, handles = 0n, windowEpoch = 0n, wanted = false;
+    const grantTo = (calls: bigint) => {
+      credit = {...grant, calls, byte_count: calls * 4096n};
+      creditTurn = turn;
+      deliver({tag: 'Credit', values: [windowEpoch, credit]});
+    };
+    const deliver = (frame: Frame, answered?: bigint) => {
+      const data = Frame.encode(frame);
+      queueMicrotask(() => { if (answered !== undefined) unanswered.delete(answered); s.onmessage?.({data}); });
+    };
+    const s: Socket = {
+      binaryType: '', onopen: null, onmessage: null, onclose: null, onerror: null, close() {},
+      send(data) {
+        const frame = Frame.decode(data);
+        if (frame.tag === 'Hello') {
+          deliver(welcome);
+          wants.forEach((_, i) => deliver({tag: 'Placed', value: {tag: 'Ready', value: i}}));
+        } else if (frame.tag === 'Ping') {
+          deliver({tag: 'Pong', value: frame.value});
+        } else if (frame.tag === 'QueueResume') {
+          const {stream, epoch, settled, allocated} = frame.value;
+          deliver({tag: 'QueueReady', values: [stream, epoch, {tag: 'Owned', values: [++handles, settled, allocated]}]});
+        } else if (frame.tag === 'Window') {
+          const [epoch, requested, usedCalls] = frame.values;
+          windowEpoch = epoch;
+          nextSend = usedCalls;
+          wanted = requested.calls > 0;
+          const calls = usedCalls + BigInt(requested.calls);
+          if (calls > credit.calls) grantTo(calls);
+        } else {
+          assert.equal(frame.tag, 'Call');
+          for (const start of frame.values[0]) {
+            if (start.tag !== 'NumberedStart' && start.tag !== 'OnceStart') assert.fail(`unexpected call start: ${start.tag}`);
+            const [, {handle, epoch, position, arg}] = start.values;
+            const isOnce = start.tag === 'OnceStart';
+            if (isOnce) {
+              assert.ok(!unanswered.has(handle), 'a send-once queue keeps one call in flight');
+              unanswered.add(handle);
+            }
+            sent.push({once: isOnce, arg: arg[0], position, turn, credit: creditTurn});
+            const reply = {send_id: nextSend++, handle, epoch, position,
+              result: isOnce ? {tag: 'OnceDecided' as const, value: {tag: 'Returned' as const, value: arg.slice()}}
+                : {tag: 'Decided' as const, value: {tag: 'Returned' as const, value: arg.slice()}}};
+            const answer = () => {
+              deliver({tag: 'Batch', values: [++version, {tag: 'Holder'}, 0n, [], [], [], [reply], {tag: 'None'}, {tag: 'None'}]},
+                isOnce ? handle : undefined);
+              if (wanted) grantTo(credit.calls + 1n);
+            };
+            if (arg[0] === held) release = answer;
+            else answer();
+          }
+        }
+      },
+    };
+    queueMicrotask(() => s.onopen?.());
+    return s;
+  };
+  const client = await Client.open({url: 'ws://scripted', frame: Frame, wants, kinds: [kind[3], kind[3]], identity,
+    socket, storage: new MemoryStorage()});
+  try {
+    await client.whenReady();
+    const call = (w: Want, arg: number, queue: string) => {
+      submitted.set(arg, turn);
+      return client.call(w, Uint8Array.of(arg), bytes => bytes[0], {queue});
+    };
+    const queues = [[fifo, 'f1', 0], [fifo, 'f2', 32], [once, 'o1', 64], [once, 'o2', 96]] as const;
+    for (const [w, queue, base] of queues) assert.deepEqual(await call(w, base, queue), {tag: 'Returned', value: base});
+    const heldCall = call(fifo, held, 'held');
+    while (!release) await new Promise(resolve => setImmediate(resolve));
+    sent.length = 0;
+    let ticking = true;
+    const tick = () => { turn++; if (ticking) setImmediate(tick); };
+    setImmediate(tick);
+    await Promise.all(queues.map(async ([w, queue, base]) => {
+      for (let i = 1; i <= rounds; i++) assert.deepEqual(await call(w, base + i, queue), {tag: 'Returned', value: base + i});
+    }));
+    const pair = [call(once, 64 + rounds + 1, 'o1'), call(once, 64 + rounds + 2, 'o1')];
+    assert.deepEqual(await Promise.all(pair), [1, 2].map(i => ({tag: 'Returned', value: 64 + rounds + i})));
+    ticking = false;
+    release();
+    assert.deepEqual(await heldCall, {tag: 'Returned', value: held});
+    for (const [w, , base] of queues) {
+      const mine = sent.filter(item => item.arg > base && item.arg <= base + rounds);
+      assert.deepEqual(mine.map(item => item.arg), Array.from({length: rounds}, (_, i) => base + i + 1), 'calls leave in submission order');
+      if (w === fifo) mine.forEach((item, i) => assert.equal(item.position, mine[0].position + BigInt(i), 'FIFO positions are consecutive'));
+      for (const item of mine) {
+        const ready = Math.max(submitted.get(item.arg)!, item.credit);
+        assert.equal(item.turn, ready,
+          `${w === once ? 'send-once' : 'FIFO'} call ${item.arg} waited ${item.turn - ready} host turn(s) after it became ready`);
+      }
+    }
+  } finally {
+    await client.close();
+  }
+}
+
 const wireCounts = {callEncodes: 0, batchDecodes: 0, sends: 0};
 let logicalWrites = 0;
 class CountedNodeStorage extends NodeStorage {
@@ -289,6 +399,7 @@ try {
     assert.equal((await result).tag, 'Returned');
     assert.deepEqual(captured[0]?.args, new Uint8Array([7]), 'mutating submitted args must not alter the wire request');
     await raw.close();
+    await refillWithinTurn();
 
     // A write failed after an earlier commit leaves that earlier committed state intact: the
     // rolled-back in-flight mutation is never half-visible in MemoryStorage.

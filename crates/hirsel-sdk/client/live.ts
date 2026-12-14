@@ -250,7 +250,7 @@ export class Client extends Session implements EventTransport {
       frame: frame => this.advance({tag: 'Received', values: [attempt, frame]}),
       credit: this.plainReduce ? (wireEpoch, calls, byteCount, shareCalls, shareBytes) => {
         if (this.kernel.attempt !== attempt || (this.phase.tag !== 'Ready' && this.phase.tag !== 'Placing')) return false;
-        if (this.window?.applyRaw(wireEpoch, calls, byteCount, shareCalls, shareBytes)) this.schedulePump();
+        if (this.window?.applyRaw(wireEpoch, calls, byteCount, shareCalls, shareBytes)) this.scheduleIssue();
         return true;
       } : undefined,
       invalid: () => this.incompatible(1007, epoch),

@@ -390,7 +390,7 @@ export class Session {
             recordOrdered: (call, intent, outcome, version, position) => this.publications.recordOrdered(call, intent, outcome, version, position),
             withdrawn: () => this.intentsChanged(),
             enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
-            pump: () => this.schedulePump(), expired: item => this.expire(item),
+            pump: () => this.schedulePump(), issue: () => this.scheduleIssue(), expired: item => this.expire(item),
             timeout: call => this.drop(call, {}),
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
         this.ordered = new OrderedDispatch({
@@ -441,7 +441,7 @@ export class Session {
             incompatible: (code, epoch) => this.incompatible(code, epoch),
             resubscribe: () => this.subscribeAll(),
             applyCredit: grant => { if (this.window?.apply(this.window.epoch, grant))
-                this.schedulePump(); },
+                this.scheduleIssue(); },
             pump: () => this.schedulePump(),
             queueOf: handle => this.ordered.queueOf(handle),
             published: subs => this.snapshots.published(subs),
@@ -926,7 +926,7 @@ export class Session {
         const first = actions[0];
         if (actions.length === 1 && first.tag === 'Credit') {
             if (this.window?.apply(...first.frame.values))
-                this.schedulePump();
+                this.scheduleIssue();
             return;
         }
         if (actions.length)
@@ -1132,6 +1132,23 @@ export class Session {
      * @returns {void}
      */
     schedulePump() { return absent(); }
+    /**
+     * @returns {void}
+     */
+    scheduleIssue() {
+        if (!this.issueQueued && this.queues.width > 1) {
+            this.issueQueued = true;
+            this.enqueueVoid(this.runIssue);
+        }
+        this.schedulePump();
+    }
+    issueQueued = false;
+    runIssue = () => {
+        this.issueQueued = false;
+        if (this.phase.tag !== 'Ready' || !this.window || this.queues.deadlines.dueClock(this.clock))
+            return;
+        return this.ordered.pump(this.window);
+    };
     /**
      * @param {QueuedCall} _call
      * @param {{error?: unknown}} _why

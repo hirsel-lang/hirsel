@@ -68,6 +68,7 @@ interface Host {
     expired(item: Item): Promise<void>;
     timeout(call: QueuedCall): Promise<void>;
     pump(): void;
+    issue(): void;
     leaseLost(): Promise<void>;
 }
 export declare class Queues {

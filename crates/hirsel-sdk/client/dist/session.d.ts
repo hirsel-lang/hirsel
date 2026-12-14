@@ -160,6 +160,9 @@ export declare abstract class Session {
     protected subscribeAll(): Promise<void>;
     protected send(_frame: Frame, _epoch: number, _operation?: bigint): Promise<void>;
     protected schedulePump(): void;
+    protected scheduleIssue(): void;
+    private issueQueued;
+    private readonly runIssue;
     protected drop(_call: QueuedCall, _why: {
         error?: unknown;
     }): Promise<void>;

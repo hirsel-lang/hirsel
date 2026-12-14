@@ -170,7 +170,7 @@ export abstract class Session {
       recordOrdered: (call, intent, outcome, version, position) => this.publications.recordOrdered(call, intent, outcome, version, position),
       withdrawn: () => this.intentsChanged(),
       enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
-      pump: () => this.schedulePump(), expired: item => this.expire(item),
+      pump: () => this.schedulePump(), issue: () => this.scheduleIssue(), expired: item => this.expire(item),
       timeout: call => this.drop(call, {}),
       leaseLost: () => this.apply({tag: 'LeaseLost', value: this.kernel.lease ?? 0n})});
     this.ordered = new OrderedDispatch({
@@ -225,7 +225,7 @@ export abstract class Session {
       finishLocal: (id, outcome, version) => this.finishLocal(id, outcome, version),
       incompatible: (code, epoch) => this.incompatible(code, epoch),
       resubscribe: () => this.subscribeAll(),
-      applyCredit: grant => { if (this.window?.apply(this.window.epoch, grant)) this.schedulePump(); },
+      applyCredit: grant => { if (this.window?.apply(this.window.epoch, grant)) this.scheduleIssue(); },
       pump: () => this.schedulePump(),
       queueOf: handle => this.ordered.queueOf(handle),
       published: subs => this.snapshots.published(subs),
@@ -496,7 +496,7 @@ export abstract class Session {
     const {state, actions} = this.reduce(input);
     const first = actions[0];
     if (actions.length === 1 && first.tag === 'Credit') {
-      if (this.window?.apply(...first.frame.values)) this.schedulePump();
+      if (this.window?.apply(...first.frame.values)) this.scheduleIssue();
       return;
     }
     if (actions.length) return this.effects(state.phase, actions);
@@ -582,6 +582,19 @@ export abstract class Session {
   protected subscribeAll(): Promise<void> { return absent(); }
   protected send(_frame: Frame, _epoch: number, _operation?: bigint): Promise<void> { return absent(); }
   protected schedulePump(): void { return absent(); }
+  protected scheduleIssue(): void {
+    if (!this.issueQueued && this.queues.width > 1) {
+      this.issueQueued = true;
+      this.enqueueVoid(this.runIssue);
+    }
+    this.schedulePump();
+  }
+  private issueQueued = false;
+  private readonly runIssue = () => {
+    this.issueQueued = false;
+    if (this.phase.tag !== 'Ready' || !this.window || this.queues.deadlines.dueClock(this.clock)) return;
+    return this.ordered.pump(this.window);
+  };
   protected drop(_call: QueuedCall, _why: {error?: unknown}): Promise<void> { return absent(); }
   protected expire(_item: Item): Promise<void> { return absent(); }
   protected bindCaller(_state: Installation, _caller: Caller): Promise<void> { return absent(); }
