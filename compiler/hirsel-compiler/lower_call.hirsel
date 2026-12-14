@@ -2,7 +2,8 @@
 // and the address of a block holding the words of the locals a literal captures, or zero;
 // a literal is the function after the source functions at its index in `lifted`, taking
 // that address first. A call through a callable switches on the index over every literal
-// and named function of its type and calls the chosen one directly.
+// and named function of its type and calls the chosen one directly. Byte limits and
+// `isolate`, which calls a literal with its failures caught, are here too.
 
 fn marshal(
     mut l: Lower,
@@ -207,4 +208,165 @@ fn call_value(
         list.push(mut out, v)
     }
     Ok(Some(out))
+}
+
+// The word at `native.LIMIT` counts the bytes taken from the current byte limit, so its
+// complement is the room left and the zero page is an unbounded root.
+fn limit_word(mut l: Lower) -> ir.ValueId {
+    let p = constant(mut l, native.LIMIT)
+    read_word(mut l, p, 0)
+}
+
+fn set_limit(mut l: Lower, v: ir.ValueId) {
+    let p = constant(mut l, native.LIMIT)
+    store_word(mut l, p, 0, v)
+}
+
+// `bound bytes size { body }`: admit `size` against the current limit, then run the body
+// under a limit of `size` whose unused room goes back to the parent on the way out.
+fn bound(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    s: source.syntax.ExprId,
+    b: source.syntax.ExprId,
+    ty: u32,
+) -> Result[Values, String] {
+    let n = one(sub(m, c, mut l, s)?)
+    if l.cur == None {
+        return Ok(None)
+    }
+    let w = limit_word(mut l)
+    let max = constant(mut l, 18446744073709551615)
+    let room = binary_op(mut l, ir.BitXor, types.U64, w, max)
+    let fits = compare(mut l, ir.Le, types.U64, n, room)
+    let admitted = block(mut l, 0)
+    let refused = block(mut l, 0)
+    let join = block(mut l, words(m, c, ty))
+    branch(mut l, fits, admitted, refused)
+    l.cur = Some(refused)
+    let no = variant_value(m, c, mut l, ty, 1, [n, room])
+    jump(mut l, join, no)
+    l.cur = Some(admitted)
+    let saved = wrapping(mut l, ir.Add, w, n)
+    let fresh = binary_op(mut l, ir.BitXor, types.U64, n, max)
+    set_limit(mut l, fresh)
+    list.push(mut l.bounds, saved)
+    let v = sub(m, c, mut l, b)?
+    let _ = list.pop(mut l.bounds)
+    if l.cur != None {
+        leave_bound(mut l, saved)
+        let yes = variant_value(m, c, mut l, ty, 0, v)
+        jump(mut l, join, yes)
+    }
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
+}
+
+// Leave a byte limit whose parent word with its size taken is `saved`: the parent keeps
+// what the scope used.
+fn leave_bound(mut l: Lower, saved: ir.ValueId) {
+    let now = limit_word(mut l)
+    let max = constant(mut l, 18446744073709551615)
+    let room = binary_op(mut l, ir.BitXor, types.U64, now, max)
+    let parent = wrapping(mut l, ir.Sub, saved, room)
+    set_limit(mut l, parent)
+}
+
+// Leave every byte limit opened after the first `depth`, innermost first.
+fn leave_bounds(mut l: Lower, depth: u64) {
+    let mut i = list.len(l.bounds)
+    while i > depth {
+        i -= 1
+        let saved = l.bounds[i]
+        leave_bound(mut l, saved)
+    }
+}
+
+// `isolate(literal)`: admit a cause cell of 32 bytes, then call the literal with its
+// failures continuing in a catch that puts the byte limit back as it was after the
+// admission. A return gives the cell back.
+fn isolate(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    ty: u32,
+) -> Result[Values, String] {
+    let Some((inner, _)) = result_parts(c, ty) else {
+        return refuse(m, x, "`isolate` without its result type")
+    }
+    let Some((r, _)) = result_parts(c, inner) else {
+        return refuse(m, x, "`isolate` without its result type")
+    }
+    let callee = sub(m, c, mut l, x)?
+    if l.cur == None {
+        return Ok(None)
+    }
+    let n = if r == types.NEVER {
+        0u64
+    } else {
+        words(m, c, r)
+    }
+    let base = if n > 2 {
+        slots_for(mut l, n)
+    } else {
+        check.NONE
+    }
+    let held = if n > 2 {
+        0u64
+    } else {
+        n
+    }
+    let cell = constant(mut l, 32)
+    let w = limit_word(mut l)
+    let max = constant(mut l, 18446744073709551615)
+    let room = binary_op(mut l, ir.BitXor, types.U64, w, max)
+    let fits = compare(mut l, ir.Le, types.U64, cell, room)
+    let admitted = block(mut l, 0)
+    let refused = block(mut l, 0)
+    let caught = block(mut l, 0)
+    let join = block(mut l, words(m, c, ty))
+    branch(mut l, fits, admitted, refused)
+    l.cur = Some(refused)
+    let no = variant_value(m, c, mut l, ty, 1, [cell, room])
+    jump(mut l, join, no)
+    l.cur = Some(admitted)
+    let saved = wrapping(mut l, ir.Add, w, cell)
+    set_limit(mut l, saved)
+    let mut passed: List[ir.Arg] = list.new()
+    marshal(
+        mut l,
+        [[callee[1]]],
+        [Place(local: 0, at: None, offset: 0, byte: false)],
+        [false],
+        base,
+        mut passed,
+    )?
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: caught))
+    let target: u32 = int.narrow(list.len(m.functions) + int.widen(c.target[int.widen(x.index)]))
+    let mut out = call(mut l, ir.Direct(target), take passed, held, true)
+    l.fail = outer
+    if n > 2 {
+        out = list.new()
+        for j in 0u64 .. n {
+            let a = slot_address(mut l, base - int.narrow(j))
+            let v = load(mut l, a)
+            list.push(mut out, v)
+        }
+    }
+    let now = limit_word(mut l)
+    let back = wrapping(mut l, ir.Sub, now, cell)
+    set_limit(mut l, back)
+    let ok = variant_value(m, c, mut l, inner, 0, out)
+    let yes = variant_value(m, c, mut l, ty, 0, ok)
+    jump(mut l, join, yes)
+    l.cur = Some(caught)
+    set_limit(mut l, saved)
+    let causes = variant_value(m, c, mut l, inner, 1, list.new())
+    let failed = variant_value(m, c, mut l, ty, 0, causes)
+    jump(mut l, join, failed)
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
 }
