@@ -20,7 +20,6 @@ struct PendingCall {
     args_hex: String,
     trace_hex: Option<String>,
     started: Instant,
-    pre_version: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,7 +199,6 @@ impl CallTracker {
                         args_hex: arg.to_owned(),
                         trace_hex: trace_hex_from_option(&item["trace"]),
                         started: Instant::now(),
-                        pre_version: self.last_version,
                     },
                 ),
             ) {
@@ -236,7 +234,6 @@ impl CallTracker {
                 args_hex,
                 trace_hex,
                 started: Instant::now(),
-                pre_version: self.last_version,
             },
         );
     }
@@ -348,21 +345,13 @@ impl CallTracker {
             ),
         };
 
-        let is_transact = entry_kind == "Transact";
-        let pre_call_version = pending.pre_version.or_else(|| {
-            if is_transact && outcome_tag == "Returned" {
-                post_version.and_then(|v| v.checked_sub(1))
-            } else {
-                post_version
-            }
-        });
         let record = CallRecord {
             seq: 0,
             entry_path,
             entry_kind,
             args_hex: pending.args_hex,
             args_json,
-            pre_call_version,
+            pre_call_version: None,
             post_call_version: post_version,
             caller_issuer: self.caller.0,
             caller_subject_hex: self.caller.1.clone(),

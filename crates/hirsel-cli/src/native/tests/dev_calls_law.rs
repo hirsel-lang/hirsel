@@ -1,6 +1,7 @@
 use super::{
-    Fixture, PUBLIC,
+    Fixture, PUBLIC, PackageLaw,
     diff_law::{dev_call_entry, dev_public_address, write_dev_diff_fixture},
+    place_starter::{address, start_dev, starter},
 };
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +10,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
+    time::SystemTime,
 };
 
 fn run_json(fixture: &Fixture, args: &[&str]) -> (i32, Value) {
@@ -71,10 +73,6 @@ fn package_dev_calls_ring_and_replay_watch() {
         .unwrap_or_else(|| panic!("missing Transact call for k=7: {calls_doc}"));
     let transact_seq = transact_rec["seq"].as_u64().unwrap();
     assert_eq!(transact_rec["entry_kind"], "Transact");
-    assert!(
-        transact_rec["pre_call_version"].as_u64().is_some(),
-        "expected pre_call_version: {transact_rec}"
-    );
 
     let query_rec = calls
         .iter()
@@ -89,11 +87,25 @@ fn package_dev_calls_ring_and_replay_watch() {
 
     let seq_arg = transact_seq.to_string();
     let (rep_code, rep_doc) = run_json(&fixture, &["dev", "replay", &seq_arg, "runner", "--json"]);
-    assert_eq!(rep_code, 0, "{rep_doc}");
+    assert_eq!(rep_code, 1, "{rep_doc}");
     assert_eq!(rep_doc["seq"], transact_seq);
     assert_eq!(rep_doc["mode"], "exact");
-    assert_eq!(rep_doc["requested_head"], transact_rec["pre_call_version"]);
-    assert_eq!(rep_doc["effective_head"], transact_rec["pre_call_version"]);
+    assert_eq!(rep_doc["requested_head"], Value::Null);
+    assert_eq!(rep_doc["effective_head"], Value::Null);
+    assert!(rep_doc.get("new_value").is_none(), "{rep_doc}");
+    assert!(
+        rep_doc["refused"]
+            .as_str()
+            .is_some_and(|r| r.contains("no recorded pre-call head") && r.contains("--latest")),
+        "{rep_doc}"
+    );
+
+    let (rep_code, rep_doc) = run_json(
+        &fixture,
+        &["dev", "replay", &seq_arg, "runner", "--latest", "--json"],
+    );
+    assert_eq!(rep_code, 0, "{rep_doc}");
+    assert_eq!(rep_doc["mode"], "latest");
     assert_eq!(rep_doc["entry_kind"], "Transact");
     assert!(
         rep_doc["new_value"]
@@ -101,14 +113,11 @@ fn package_dev_calls_ring_and_replay_watch() {
             .is_some_and(|v| v.contains("70")),
         "expected replayed value 70: {rep_doc}"
     );
-    let diff = rep_doc["diff"].as_array().expect("replay diff array");
-    assert!(
-        diff.iter()
-            .any(|d| d["collection"] == "dev_data" && d["kind"] == "added"),
-        "expected added diff entry on dev_data at pre-call snapshot: {rep_doc}"
-    );
 
-    let (q_code, q_doc) = run_json(&fixture, &["dev", "replay", "last", "runner", "--json"]);
+    let (q_code, q_doc) = run_json(
+        &fixture,
+        &["dev", "replay", "last", "runner", "--latest", "--json"],
+    );
     assert_eq!(q_code, 0, "{q_doc}");
     assert_eq!(q_doc["seq"], query_seq);
     assert_eq!(q_doc["entry_kind"], "Query");
@@ -154,7 +163,9 @@ fn package_dev_calls_ring_and_replay_watch() {
     }
 
     let mut watch_child = Command::new(&fixture.compiler)
-        .args(["dev", "replay", &seq_arg, "runner", "--watch", "--json"])
+        .args([
+            "dev", "replay", &seq_arg, "runner", "--latest", "--watch", "--json",
+        ])
         .current_dir(fixture.law.dir.path())
         .env("XDG_RUNTIME_DIR", fixture.law.path("run"))
         .stdout(Stdio::piped())
@@ -184,31 +195,15 @@ fn package_dev_calls_ring_and_replay_watch() {
     let second_json: Value = serde_json::from_str(second_line.trim())
         .unwrap_or_else(|e| panic!("invalid watch line 2 `{second_line}`: {e}"));
     assert_eq!(second_json["seq"], transact_seq);
-    assert_eq!(second_json["mode"], "exact");
-    assert_eq!(
-        second_json["requested_head"],
-        transact_rec["pre_call_version"]
-    );
-    assert_eq!(second_json["effective_head"], Value::Null);
+    assert_eq!(second_json["mode"], "latest");
     assert!(
-        second_json["refused"]
-            .as_str()
-            .is_some_and(|r| r.contains("BelowFloor") && r.contains("--latest")),
-        "a restarted Place no longer holds the pre-call head: {second_json}"
-    );
-    assert_eq!(watch_child.wait().unwrap().code(), Some(1));
-    let (code, edited) = run_json(
-        &fixture,
-        &["dev", "replay", &seq_arg, "runner", "--latest", "--json"],
-    );
-    assert_eq!(code, 0, "{edited}");
-    assert_eq!(edited["mode"], "latest");
-    assert!(
-        edited["new_value"]
+        second_json["new_value"]
             .as_str()
             .is_some_and(|v| v.contains("71")),
-        "{edited}"
+        "{second_json}"
     );
+    let _ = watch_child.kill();
+    let _ = watch_child.wait();
 
     let wait_out = Command::new(&fixture.compiler)
         .args(["dev", "wait", "runner"])
@@ -279,16 +274,13 @@ fn edit_source(path: &Path, from: &str, to: &str) {
 }
 
 #[test]
-fn dev_replay_refuses_an_evicted_head_unless_latest_is_requested() {
+fn dev_replay_refuses_an_unbound_head_unless_latest_is_requested() {
     let fixture = Fixture::dedicated();
     write_dev_diff_fixture(&fixture);
-    let mut dev = fixture.dev(
-        "replay-floor",
-        &["--fresh", "--set", "host.dev.desk.timeline_bytes=2048"],
-    );
+    let mut dev = fixture.dev("replay-unbound", &["--fresh"]);
     dev.wait_for(PUBLIC);
     let address = dev_public_address(&dev);
-    for k in 1u64..=12u64 {
+    for k in 1u64..=3u64 {
         let (ks, vs) = (k.to_string(), (k * 10).to_string());
         dev_call_entry(
             &fixture,
@@ -304,25 +296,28 @@ fn dev_replay_refuses_an_evicted_head_unless_latest_is_requested() {
         .find(|c| c["args_json"]["k"] == 1)
         .unwrap_or_else(|| panic!("missing the k=1 call: {calls_doc}"));
     let seq = first["seq"].as_u64().unwrap().to_string();
-    let requested = first["pre_call_version"].as_u64().unwrap();
-    // The session's own commit replies name the latest head, independent of the desk.
+    // The session sees reply heads only; neither the last one nor a reply head minus one
+    // names the snapshot a call read, so no call carries a pre-call head.
+    assert!(
+        calls.iter().all(|c| c.get("pre_call_version").is_none()),
+        "{calls_doc}"
+    );
     let latest = calls
         .iter()
         .filter_map(|c| c["post_call_version"].as_u64())
         .max()
         .unwrap();
-    assert!(latest > requested, "{calls_doc}");
 
     let (code, refused) = run_json(&fixture, &["dev", "replay", &seq, "runner", "--json"]);
     assert_eq!(code, 1, "{refused}");
     assert_eq!(refused["mode"], "exact");
-    assert_eq!(refused["requested_head"], requested);
+    assert_eq!(refused["requested_head"], Value::Null);
     assert_eq!(refused["effective_head"], Value::Null);
     assert!(refused.get("new_value").is_none(), "{refused}");
     let reason = refused["refused"].as_str().unwrap();
     assert!(
         reason.starts_with("exact replay unavailable: ")
-            && reason.contains("BelowFloor")
+            && reason.contains("no recorded pre-call head")
             && reason.contains("--latest"),
         "{refused}"
     );
@@ -345,7 +340,7 @@ fn dev_replay_refuses_an_evicted_head_unless_latest_is_requested() {
     );
     assert_eq!(code, 0, "{doc}");
     assert_eq!(doc["mode"], "latest");
-    assert_eq!(doc["requested_head"], requested);
+    assert_eq!(doc["requested_head"], Value::Null);
     assert_eq!(doc["effective_head"], latest);
     assert!(
         doc["new_value"].as_str().is_some_and(|v| v.contains("10")),
@@ -363,12 +358,9 @@ fn dev_replay_refuses_an_evicted_head_unless_latest_is_requested() {
         &[&watch[..], &["--json"]].concat(),
     );
     let (mut human, mut text) = replay_child(cwd, &fixture.compiler, &run, &watch);
-    let heads = format!("requested v{requested} effective v{latest} (latest)");
+    let heads = format!("requested - effective v{latest} (latest)");
     let one = line_json(&mut lines);
-    assert_eq!(
-        (&one["requested_head"], &one["effective_head"]),
-        (&json!(requested), &json!(latest))
-    );
+    assert_eq!(one["effective_head"], latest, "{one}");
     assert!(
         one["new_value"].as_str().is_some_and(|v| v.contains("10")),
         "{one}"
@@ -378,15 +370,16 @@ fn dev_replay_refuses_an_evicted_head_unless_latest_is_requested() {
 
     edit_source(&source, "    Ok(input.v)\n", "    Ok(input.v + 1u64)\n");
     let two = line_json(&mut lines);
-    assert_eq!(two["requested_head"], requested);
     assert_eq!(two["mode"], "latest");
     assert!(
         two["new_value"].as_str().is_some_and(|v| v.contains("11")),
         "{two}"
     );
     let two_text = line_text(&mut text);
-    // A live call after the replays observes the head the restarted Place serves; replays
-    // left it unmoved, and activating the edit committed past the pre-edit latest.
+    // Activating the edit committed past the pre-edit latest, and the replays left the head
+    // for the next live call, which commits strictly after it.
+    let effective = two["effective_head"].as_u64().unwrap();
+    assert!(effective > latest, "{two}");
     dev_call_entry(
         &fixture,
         &address,
@@ -400,10 +393,11 @@ fn dev_replay_refuses_an_evicted_head_unless_latest_is_requested() {
         .iter()
         .find(|c| c["args_json"]["k"] == 13)
         .unwrap();
-    let after = probe["pre_call_version"].as_u64().unwrap();
-    assert!(after > latest, "{probe}");
-    assert_eq!(two["effective_head"], after);
-    let heads = format!("requested v{requested} effective v{after} (latest)");
+    assert!(
+        probe["post_call_version"].as_u64().unwrap() > effective,
+        "{probe}"
+    );
+    let heads = format!("requested - effective v{effective} (latest)");
     assert!(
         two_text.contains(&heads) && two_text.contains("11"),
         "{two_text}"
@@ -412,5 +406,114 @@ fn dev_replay_refuses_an_evicted_head_unless_latest_is_requested() {
         let _ = child.kill();
         let _ = child.wait();
     }
+    dev.stop();
+}
+
+#[test]
+fn dev_replay_of_the_starter_note_save_refuses_without_a_second_call() {
+    let law = PackageLaw::new();
+    let command = starter(&law);
+    let dev = start_dev(&law, command("dev"), false);
+    let output = fs::read_to_string(&dev.output).unwrap();
+    let public = address(&output, PUBLIC);
+    let token = command("dev").arg("token").output().unwrap();
+    assert!(
+        token.status.success(),
+        "{}",
+        String::from_utf8_lossy(&token.stderr)
+    );
+    let token = hirsel_core_ids::hex::encode(
+        std::str::from_utf8(&token.stdout)
+            .unwrap()
+            .trim()
+            .as_bytes(),
+    );
+    fs::write(
+        law.path("app/write.jsonl"),
+        format!("{}\n", json!({"id": 1, "text": "hello"})),
+    )
+    .unwrap();
+    let birth = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let written = command("call")
+        .args([
+            "--url",
+            &format!("ws://{public}/hirsel"),
+            "--credential-env",
+            "HIRSEL_TEST_PLACE_CREDENTIAL",
+            "--stream",
+            &format!("{birth:016x}0000000000000001"),
+            "--each",
+            "write.jsonl",
+            "--",
+            "main/write_note",
+        ])
+        .env("HIRSEL_TEST_PLACE_CREDENTIAL", token)
+        .output()
+        .unwrap();
+    let receipt = String::from_utf8_lossy(&written.stdout);
+    assert!(written.status.success(), "{receipt}\n{}", dev.log());
+    assert!(
+        receipt.contains(r#""value":{"tag":"Ok","value":1}"#),
+        "{receipt}"
+    );
+
+    let ring = || -> Value {
+        let calls = command("dev").args(["calls", "--json"]).output().unwrap();
+        serde_json::from_slice(&calls.stdout).unwrap()
+    };
+    let before = ring();
+    let calls = before["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1, "{before}");
+    let save = &calls[0];
+    assert!(
+        save["entry_path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("main/write_note")),
+        "{before}"
+    );
+    assert_eq!(save["entry_kind"], "Transact", "{before}");
+    let seq = save["seq"].as_u64().unwrap().to_string();
+
+    let replay = |extra: &[&str]| -> (Option<i32>, Value) {
+        let replayed = command("dev")
+            .args(["replay", &seq, "--json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let doc = serde_json::from_slice(&replayed.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{e}: {}\n{}",
+                String::from_utf8_lossy(&replayed.stdout),
+                String::from_utf8_lossy(&replayed.stderr)
+            )
+        });
+        (replayed.status.code(), doc)
+    };
+    let (code, doc) = replay(&[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["mode"], "exact", "{doc}");
+    assert_eq!(doc["requested_head"], Value::Null, "{doc}");
+    assert!(
+        doc["refused"]
+            .as_str()
+            .is_some_and(|r| r.contains("no recorded pre-call head")),
+        "{doc}"
+    );
+    let (code, doc) = replay(&["--latest"]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["mode"], "latest", "{doc}");
+    assert!(doc.get("new_value").is_none(), "{doc}");
+    assert!(doc.get("diff").is_none(), "{doc}");
+    assert!(
+        doc["diagnostics"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|d| {
+                d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("event-emitting writer"))
+            })),
+        "{doc}"
+    );
+    assert_eq!(ring(), before, "replay touched the call ring");
     dev.stop();
 }

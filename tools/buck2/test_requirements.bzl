@@ -212,6 +212,7 @@ NATIVE_EXEC_TEST_CASES = [
 # Dev builds launch a Place with a real Dir. The process must use openat2
 # even when the fixture's input and content stores come from the pool.
 DEV_TEST_CASES = ["native::tests::dev_laws::" + case for case in [
+    "calls_law::dev_replay_of_the_starter_note_save_refuses_without_a_second_call",
     "commit_law::dev_save_pack_commit_budget",
     "checkpoint_law::package_dev_checkpoint_restore_round_trip",
     "dedicated_first_build_skips_packed_publication",

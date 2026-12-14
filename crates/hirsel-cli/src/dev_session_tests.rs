@@ -871,7 +871,7 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
     assert_eq!(rec.entry_path, "pkg/main/put_row");
     assert_eq!(rec.entry_kind, "Transact");
     assert_eq!(rec.args_hex, "aabb");
-    assert_eq!(rec.pre_call_version, Some(4));
+    assert_eq!(rec.pre_call_version, None);
     assert_eq!(rec.post_call_version, Some(5));
     assert_eq!(rec.caller_issuer, 1);
     assert_eq!(rec.outcome_tag, "Returned");

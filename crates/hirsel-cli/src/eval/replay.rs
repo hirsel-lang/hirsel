@@ -17,6 +17,7 @@ pub(crate) struct ReplayTarget {
     pub(crate) func: String,
     pub(crate) schema_ref: Option<String>,
     pub(crate) query_takes_caller: bool,
+    pub(crate) emitting: bool,
 }
 
 pub(crate) fn split_entry_path(entry_path: &str) -> Result<(String, String), String> {
@@ -36,6 +37,7 @@ pub(crate) fn discover_replay_target(
     let (module, func) = split_entry_path(&spec.entry_path)?;
     let mut schema_ref: Option<String> = None;
     let mut query_takes_caller = false;
+    let mut emitting = false;
 
     for src in &head.sources {
         let Some(captured) = &src.captured else {
@@ -54,10 +56,17 @@ pub(crate) fn discover_replay_target(
                 format!("{src_mod}.{name}")
             });
         }
-        if src_mod == module && spec.entry_kind == "Query" {
-            if fn_signature_has_caller(text, &func) {
-                query_takes_caller = true;
-            }
+        if src_mod == module
+            && spec.entry_kind == "Query"
+            && fn_signature_has(text, &func, "Caller")
+        {
+            query_takes_caller = true;
+        }
+        if src_mod == module
+            && spec.entry_kind == "Transact"
+            && fn_signature_has(text, &func, "EventTx")
+        {
+            emitting = true;
         }
     }
 
@@ -66,6 +75,7 @@ pub(crate) fn discover_replay_target(
         func,
         schema_ref,
         query_takes_caller,
+        emitting,
     })
 }
 
@@ -95,7 +105,7 @@ fn find_schema_fn(source: &str) -> Option<String> {
     None
 }
 
-fn fn_signature_has_caller(source: &str, func: &str) -> bool {
+fn fn_signature_has(source: &str, func: &str, needle_type: &str) -> bool {
     let needle = format!("fn {func}(");
     let Some(pos) = source.find(&needle) else {
         return false;
@@ -105,7 +115,7 @@ fn fn_signature_has_caller(source: &str, func: &str) -> bool {
         return false;
     };
     let params = &rest[..close];
-    params.contains("Caller")
+    params.contains(needle_type)
 }
 
 fn bytes_literal(var: &str, raw: &[u8]) -> String {
@@ -143,6 +153,12 @@ pub(crate) fn build_replay_wrapper(
                 "    match take __decoded {{\n        Ok(take __a) => {sink_fn}({}(take __a)),\n        Error(_) => {sink_fn}(\"replay arg decode failed\"),\n    }}\n",
                 target.func
             ));
+        }
+        "Transact" if target.emitting => {
+            return Err(
+                "replaying an event-emitting writer needs the serving Place's registered event limits and feeds, which this session cannot provide"
+                    .to_owned(),
+            );
         }
         "Transact" => {
             let schema = target.schema_ref.as_deref().ok_or_else(|| {
