@@ -736,11 +736,6 @@ fn packed_span_fixture(
     else {
         panic!("span by address");
     };
-    let blob = module
-        .types
-        .iter()
-        .position(|row| row.name == "core@1/core/$blob_carrier")
-        .expect("packed span blob carrier");
     let sequence = !source.contains("FixedSpan[");
     let tuple = source.contains("Span[(u8,u64)]") || source.contains("FixedSpan[Entry]");
     let variant = source.contains("FixedSpan[Choice]");
@@ -757,6 +752,7 @@ fn packed_span_fixture(
     let mut write = |at: usize, bits: u64, size: usize| {
         bytes[at..at + size].copy_from_slice(&bits.to_le_bytes()[..size]);
     };
+    write(0, 112, 8);
     write(8, width as u64, 8);
     write(16, 3, width);
     let stride = if tuple { 9 } else { 8 };
@@ -808,19 +804,13 @@ inst n{instance} = app@1/fixture/entry [] []
 fn f{entry} = n{instance} g{signature_index} {{
  slot s0 = t{span}
  addr a0 = s0 : t{span}
- addr a1 = a0 field 0 field 0 : t{blob}
- addr a2 = a0 field 0 field 1 : u64
 b0:
  live s0
  address a0
- address a1
- carrier a1 static d{data} len 128
- address a2
- v0: u64 = const 16
- store a2, v0
- v1: u64 = call f{target} g{target_sig} (&a0) fail b1
+ carrier a0 static_locator d{data} offset 0
+ v0: u64 = call f{target} g{target_sig} (&a0) fail b1
  dead s0
- return v1
+ return v0
 b1:
  dead s0
  propagate
