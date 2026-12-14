@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -47,10 +48,11 @@ def stage(hirsel, package, work, node_modules):
     return root
 
 
-def serve(hirsel, platform, package, jwks, log):
+def serve(hirsel, platform, package, jwks, log, origin=None):
     out = log.open('w')
     dev = subprocess.Popen([hirsel, 'dev', '.', '--fresh', '--no-reload', '--platform-host', platform, '--', '--jwks',
-                            jwks], cwd=package, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+                            jwks, *(['--origin', origin] if origin else [])], cwd=package, stdout=out,
+                           stderr=subprocess.STDOUT, start_new_session=True)
     limit = time.monotonic() + 600
     while time.monotonic() < limit:
         found = LISTEN.search(log.read_text())
@@ -92,11 +94,15 @@ def main():
     p.add_argument('--platform-host', required=True, type=Path, help="the kit's platform_main binary")
     p.add_argument('--node-modules', required=True, type=Path, help='a node_modules holding typescript and @types/node')
     p.add_argument('--observed', required=True, type=Path, help='where to write the BOARD_OBSERVED JSONL records')
+    p.add_argument('--traces', type=Path, help='separate JSONL for tally delivery examples')
+    p.add_argument('--playwright', type=Path, help='Playwright module entry point for the Chromium offline check')
     p.add_argument('--node', default='node')
     a = p.parse_args()
     hirsel, platform = a.hirsel.resolve(), a.platform_host.resolve()
     observed = a.observed.resolve()
-    with tempfile.TemporaryDirectory(prefix='local-board-') as tmp:
+    if a.traces and a.traces.resolve() == observed:
+        p.error('--traces and --observed require distinct files')
+    with tempfile.TemporaryDirectory(prefix='local-board-') as tmp, socket.socket() as page:
         work = Path(tmp)
         package = work / 'board'
         package.mkdir()
@@ -106,7 +112,11 @@ def main():
         root = stage(hirsel, package, work, a.node_modules.resolve())
         subprocess.run([a.node, root / 'node_modules/typescript/bin/tsc', '-p', 'tests/board/tsconfig.json'],
                        cwd=root, check=True, timeout=300)
-        dev, url = serve(hirsel, platform, package, jwks, work / 'dev.log')
+        origin = None
+        if a.playwright:
+            page.bind(('127.0.0.1', 0))
+            origin = f'http://127.0.0.1:{page.getsockname()[1]}'
+        dev, url = serve(hirsel, platform, package, jwks, work / 'dev.log', origin)
         try:
             subprocess.run([hirsel, 'dev', 'checkpoint', 'empty', package], stdout=subprocess.DEVNULL, check=True,
                            timeout=120)
@@ -115,8 +125,13 @@ def main():
             place = {'hirsel': str(hirsel), 'board': str(package), 'url': url, 'sdk': str(root / 'generated'),
                      'state': str(state)}
             env = {**os.environ, 'BOARD_PLACE': json.dumps(place), 'BOARD_OBSERVED': str(observed)}
+            if a.traces:
+                env['BOARD_TRACES'] = str(a.traces.resolve())
             laws = subprocess.run([a.node, '--test', '--test-concurrency=1', 'tests/board/board.test.ts'], cwd=root,
                                   env=env, timeout=1800)
+            if a.playwright:
+                subprocess.run([a.node, 'tests/board/browser.mjs', a.playwright.resolve(), str(page.fileno())],
+                               cwd=root, env=env, pass_fds=(page.fileno(),), check=True, timeout=180)
         finally:
             shut(hirsel, package, dev)
     records = observed.read_text().splitlines() if observed.exists() else []

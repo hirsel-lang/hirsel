@@ -14,7 +14,8 @@ import {local, rule, type Answer, type Coverage, type Mode, type Scope} from '..
 import {boardRules, cardAt, cardIds, commentBodies, commentsIn, countByColumn, idsBetween, search, tallyRules, tallyValue,
   type BoardQuery, type Card, type Move, type Rename, type WindowQuery} from './board.ts';
 import {Hirsel16, served} from './hirsel16.ts';
-import {Loopback, artifact, type RealInstallation} from './real-client.ts';
+import {Loopback, artifact, RealInstallation} from './real-client.ts';
+import {BatchTrace, checkDisplay, type Visible} from './trace.ts';
 import {Synthetic, type Mutants} from './synthetic.ts';
 import type {BoardTransport, Installation, Seed} from './transport.ts';
 
@@ -29,11 +30,12 @@ const synthetic: Open = (s, mutants) => track(new Synthetic(s, mutants));
 // The real client on crash-durable storage that boots a verified release: the Place's own source.
 const roots: string[] = [];
 const release = [await artifact('place.ts', readFileSync(new URL('./place.ts', import.meta.url)))];
-const durable: Open = hirsel16 ? real : s => {
+const durableLoopback: Open = s => {
   const root = mkdtempSync(join(tmpdir(), 'board-kept-'));
   roots.push(root);
   return track(new Loopback(s, {root, release}));
 };
+const durable: Open = hirsel16 ? real : durableLoopback;
 after(() => { for (const root of roots.splice(0)) rmSync(root, {recursive: true, force: true}); });
 afterEach(async () => { for (const t of opened.splice(0)) await t.close(); });
 const settled = (...is: Installation[]) => Promise.all(is.map(i => i.settle())).then(() => {});
@@ -625,3 +627,134 @@ async function cleanup(open: Open) {
 }
 
 test('[hirsel.16] CO06 cleanup: a rule fault leaves the intent pending and writes nothing out of scope; close releases everything', () => cleanup(durable));
+
+type Input = 'submit' | 'peer' | 'fate' | 'content' | 'image' | 'all' | 'defer';
+const examples: Record<string, readonly Input[]> = {
+  direct: ['submit'],
+  together: ['submit', 'all'],
+  'reply first': ['submit', 'fate', 'image'],
+  'image first': ['submit', 'image', 'fate'],
+  'peer first': ['peer', 'submit', 'content', 'all'],
+  'peer last': ['submit', 'all', 'peer', 'content'],
+  'progress only': ['submit'],
+  'due then repair': ['submit', 'defer', 'content', 'fate', 'image'],
+};
+
+const traces: object[] = [];
+after(() => {
+  const path = process.env.BOARD_TRACES;
+  if (path) writeFileSync(path, traces.map(t => JSON.stringify(t, (_, x) => typeof x === 'bigint' ? String(x) : x)).join('\n') + '\n');
+});
+
+for (const [name, inputs] of Object.entries(examples)) {
+  const runner = place && !inputs.includes('defer');
+  test(`[${runner ? 'hirsel.16' : 'loopback'}] tally: ${name}`, () => tally(runner ? durable : durableLoopback, name, inputs));
+}
+
+async function tally(open: Open, name: string, inputs: readonly Input[]) {
+  const net = open(seed());
+  const live = await net.install('A', 'A'), b = await net.install('B', 'B');
+  assert.ok(live instanceof RealInstallation);
+  const original = local(live.api.boardTally(1n), tallyRules(live.api));
+  await settled(live, b);
+  assert.equal(ready(original.read(tallyValue, 1n)), 4n);
+  const pin = await original.pin();
+  assert.equal(pin.tag, 'Ready');
+  original.close();
+  const wire = new BatchTrace();
+  const a = await live.restart(wire);
+  const handle = a.api.boardTally(1n);
+  const view = local(handle, tallyRules(a.api));
+  await settled(a);
+  const saved = view.read(tallyValue, 1n);
+  assert.equal(saved.tag, 'Ready');
+  assert.equal(saved.observation.basis.freshness, 'saved');
+  const bump = {counter: 1n, by: name === 'progress only' ? 0n : 1n};
+  a.phase('draft');
+  const rows: Visible[] = [];
+  const stop = view.watch(tallyValue, 1n, answer => {
+    if (rows.length === 128) throw new Error('Tally callback limit');
+    rows.push(wire.callback(handle, view, answer));
+  });
+  const before = a.logs.frames.length;
+  const draft = view.read(tallyValue, 1n, {with: [[a.api.increment, bump]]});
+  assert.equal(draft.tag, 'Ready');
+  assert.equal(draft.observation.mode, 'scenario');
+  assert.equal(draft.observation.value, 4n + bump.by);
+  assert.equal(ready(view.read(tallyValue, 1n)), 4n);
+  assert.equal(a.logs.frames.length, before);
+  assert.deepEqual(a.logs.connects, []);
+  assert.deepEqual(a.logs.outbox_appends, []);
+  assert.deepEqual(a.logs.sends, []);
+
+  assert.equal(rows.length, 1);
+  a.connect();
+  await settled(a);
+  assert.equal(ready(view.read(tallyValue, 1n)), 4n);
+  const held = inputs.length > 1;
+  a.hold(held);
+  const attempts = [];
+  for (const input of inputs) {
+    const start = rows.length;
+    a.phase(input);
+    if (input === 'peer') quiet(b.api.increment(bump));
+    else if (input === 'submit') quiet(a.api.increment(bump));
+    else if (input === 'defer') a.deferImage();
+    else if (input === 'image') {
+      // The queue claim can publish a progress-only Round before the image.
+      a.release('content');
+      await settled(a);
+      if (!rows.slice(start).some(r => r.batch?.groups.length)) a.release('content');
+    } else a.release(input);
+    await settled(a, b);
+    const delivered = rows.slice(start).flatMap(r => r.batch ? [r.batch] : []);
+    if (input === 'image') assert.ok(delivered.some(d => d.groups.length && !d.replies.length));
+    if (input === 'fate') assert.ok(delivered.some(d => d.replies.length && !d.round && !d.groups.length));
+    if (input === 'all') assert.ok(delivered.some(d => d.replies.length && d.groups.length));
+    if (input === 'content') {
+      if (inputs.includes('defer')) assert.ok(delivered.some(d => !d.groups.length && d.round?.due.length));
+      else assert.ok(delivered.some(d => d.groups.length && !d.replies.length));
+    }
+    const effects = input === 'peer' || input === 'submit' ? await net.effects() : undefined;
+    if (effects) assert.equal(effects.at(-1)?.intent, input === 'peer' ? 'b1' : 'a1');
+    attempts.push({input, start, end: rows.length, effects});
+  }
+  a.hold(false);
+  await settled(a, b);
+  const effects = await net.effects();
+  const total = effects.reduce((n, e) => n + BigInt(e.op), 4n);
+  const delivery = net.source === 'hirsel.16-loopback' ? 'injected' : held ? 'relay' : 'runner';
+  const record = {name, source: net.source, delivery, attempts, calls: wire.calls, rows, effects};
+  traces.push(record);
+  assert.deepEqual(effects, inputs.filter(i => i === 'submit' || i === 'peer').map(i =>
+    ({intent: i === 'peer' ? 'b1' : 'a1', op: Number(bump.by)})));
+  assert.deepEqual(a.logs.outbox_appends, [{phase: 'submit', intent: 'a1'}]);
+  assert.deepEqual(a.logs.sends, [{phase: 'submit', intent: 'a1'}]);
+  assert.equal(ready(view.committed(tallyValue, 1n)), total);
+  assert.equal(ready(view.read(tallyValue, 1n)), total);
+  wire.check(rows);
+  const start = attempts.find(t => t.input === 'submit')!.start;
+  for (const row of rows.slice(0, start)) {
+    if (row.status === 'Ready') assert.deepEqual([row.displayed, row.committed, row.mode], [4n, 4n, 'committed']);
+    else assert.ok(row.status === 'Pending' || row.status === 'Unavailable');
+  }
+  const submitted = rows.slice(start);
+  assert.ok(submitted.some(r => r.mode === 'predicted' && r.committed === 4n));
+  checkDisplay(submitted, effects);
+  if (name === 'progress only') {
+    assert.ok(submitted.some(r => r.batch && !r.batch.groups.length && r.batch.round?.advances.some(([, p]) => p.tag === 'Some')));
+  }
+  if (name === 'reply first' || name === 'image first') {
+    const bad = name === 'reply first' ? 4n : 6n;
+    const at = submitted.findIndex(r => bad === 4n ? r.batch?.replies.length : r.batch?.groups.length);
+    assert.ok(at > 0 && at < submitted.length - 1);
+    const planted = submitted.map((r, i) => i === at ? {...r, displayed: bad} : r);
+    assert.throws(() => checkDisplay(planted, effects), new RegExp(`${bad === 4n ? 'lost' : 'duplicate'} increment at callback ${at}`));
+  }
+  stop();
+  view.close();
+  await pin.unpin();
+  await settled(a);
+  await idle(a);
+  await idle(b);
+}

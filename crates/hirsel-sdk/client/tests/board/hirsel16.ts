@@ -196,7 +196,7 @@ class Relay implements Wire {
         if (start.tag !== 'NumberedStart' && start.tag !== 'OnceStart') continue;
         const item = start.values[1];
         const label = this.install.labelAt(item.position, start.tag === 'OnceStart' ? item.arg : undefined);
-        this.install.sent(label);
+        this.install.sent(label, item.handle, item.position);
         this.calls.set(`${item.handle}:${item.position}`, this.net.sent(caller, this.net.binding.names[item.slot] ?? '?', label));
       }
       this.install.log('out', undefined);
@@ -206,6 +206,7 @@ class Relay implements Wire {
 
   private in(data: Uint8Array) {
     this.net.touch();
+    const publisher = now();
     const frame = Frame.decode(data);
     if (frame.tag === 'Ended') this.subs.delete(frame.values[0]);
     if (frame.tag !== 'Batch') { this.socket.onmessage?.({data}); return; }
@@ -218,7 +219,13 @@ class Relay implements Wire {
       if (sent && outcome) sent.refused = outcome.tag !== 'Returned' || this.net.binding.refusal(sent.entry, outcome.value) !== undefined;
     }
     const kept = this.install.lossy ? [] : replies;
-    const publisher = now();
+    if (this.install.trace && !this.install.holding && !this.install.lossy) {
+      this.delivered = version;
+      this.install.trace.publishers.push(publisher);
+      this.socket.onmessage?.({data});
+      this.install.log('in', undefined);
+      return;
+    }
     const rest: Batch = [version, server, base, groups, done, localDone, [], credit, round];
     // A Batch with neither content nor a kept reply carries only credit or other fates: it is never held.
     if (groups.length === 0 && round.tag === 'None' && kept.length === 0) {
@@ -247,6 +254,7 @@ class Relay implements Wire {
     batch[0] = this.delivered = version;
     batch[7] = credit;
     batch[8] = round ? {tag: 'Some', value: round} : {tag: 'None'};
+    this.install.trace?.publishers.push(Math.max(...units.map(u => u.publisher)));
     this.socket.onmessage?.({data: Frame.encode({tag: 'Batch', values: batch})});
     this.install.log('in', undefined);
     return Math.max(...units.map(u => u.publisher));

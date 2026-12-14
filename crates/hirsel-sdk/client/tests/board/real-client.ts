@@ -22,10 +22,11 @@ import type {Storage} from '../../client/persistence.js';
 import {NodeStorage} from '../../client/node.js';
 import type {Artifact} from '../../client/kept.js';
 import {Frame, Group, QueueReply, type Caller, type Coverage as WireCoverage, type Outcome as WireOutcome,
-  type Round, type Want} from '../../client/protocol/frame.js';
+  Round, type Want} from '../../client/protocol/frame.js';
 import {subscriptionReader, type Sub, type SubscriptionCodec, type SubscriptionControl} from '../../client/image.js';
 import type {Clock, Socket} from '../../client/browser.js';
 import type {EntryDescriptor, LocalCodec, QueryDescriptor} from '../../client/local.js';
+import type {BatchTrace} from './trace.ts';
 import type {BoardApi} from './board.ts';
 import {COMMANDS, ENTRIES, LAST, Place, QUERIES, codec as localCodec, encodeKey, print, tuple, u64, type Answer,
   type CommandName, type Query} from './place.ts';
@@ -130,9 +131,9 @@ const equalBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.
 // --- The Place's side of the wire ------------------------------------------------------------------------
 
 interface Stream { through: bigint | undefined; readonly replies: Map<bigint, WireOutcome> }
-type Unit = {readonly kind: 'content'; readonly publisher: number; readonly group: Group; readonly round: Round}
+type Unit = {readonly kind: 'content'; readonly publisher: number; readonly group?: Group; readonly round: Round}
   | {readonly kind: 'fate'; readonly publisher: number; readonly reply: QueueReply};
-interface ServedSub { readonly id: number; readonly query: Query; last?: string }
+interface ServedSub { readonly id: number; readonly query: Query; last?: string; progress?: string }
 const GRANT = {calls: 0n, byte_count: 0n, share_calls: 16, share_bytes: 262144n};
 const STORE = {hi: 0x169n, lo: 1n};
 
@@ -195,7 +196,8 @@ class Conn implements Wire {
 
 get serving() { return this.subs.size; }
   get stagedBytes() {
-    return this.units.reduce((n, u) => n + (u.kind === 'content' ? Group.encode(u.group).length : QueueReply.encode(u.reply).length), 0);
+    return this.units.reduce((n, u) => n + (u.kind === 'fate' ? QueueReply.encode(u.reply).length
+      : Round.encode(u.round).length + (u.group ? Group.encode(u.group).length : 0)), 0);
   }
 
   hangUp(code = 1006) {
@@ -279,7 +281,7 @@ get serving() { return this.subs.size; }
     if (!claim || claim.epoch !== epoch) throw new Error('call on an unclaimed queue');
     const stream = this.net.stream(claim.stream);
     const label = this.install.labelAt(position, once ? arg : undefined);
-    this.install.sent(label);
+    this.install.sent(label, handle, position);
     let outcome = stream.replies.get(position);
     if (!outcome) {
       const name = NAMES[slot] as CommandName;
@@ -293,7 +295,7 @@ get serving() { return this.subs.size; }
       result: once ? {tag: 'OnceDecided', value: outcome} : {tag: 'Decided', value: outcome}}});
   }
 
-  /** The Place finished a round: queue a Complete for every served query whose answer or proof moved. */
+  /** Changed rows need a Complete. Queue progress alone needs only a Round. */
   round() { for (const sub of this.subs.values()) this.refresh(sub); }
 
   private refresh(sub: ServedSub) {
@@ -302,10 +304,19 @@ get serving() { return this.subs.size; }
       const through = this.net.stream(stream).through;
       return [handle, through === undefined ? {tag: 'None'} : {tag: 'Some', value: through}];
     }), due: []};
-    const mark = `${answer.print}@${print(round.advances)}`;
-    if (mark === sub.last) return;
-    sub.last = mark;
-    this.units.push({kind: 'content', publisher: now(), group: complete(sub, answer), round});
+    const progress = print(round.advances);
+    if (answer.print === sub.last && progress === sub.progress) return;
+    const group = answer.print === sub.last ? undefined : complete(sub, answer);
+    sub.last = answer.print;
+    sub.progress = progress;
+    this.units.push({kind: 'content', publisher: now(), group, round});
+  }
+
+  deferImage() {
+    const next = this.units.find(u => u.kind === 'content');
+    if (!next?.group) throw new Error('Missing Complete');
+    const due = [next.group.values[0]];
+    this.units.unshift({kind: 'content', publisher: now(), round: {...next.round, due}});
   }
 
   release(what: Release): number | undefined {
@@ -317,8 +328,9 @@ get serving() { return this.subs.size; }
     const groups: Group[] = [], replies: QueueReply[] = [];
     let round: Round | undefined;
     for (const u of units) {
-      if (u.kind === 'content') { groups.push(u.group); round = u.round; } else replies.push(u.reply);
+      if (u.kind === 'content') { if (u.group) groups.push(u.group); round = u.round; } else replies.push(u.reply);
     }
+    this.install.trace?.publishers.push(Math.max(...units.map(u => u.publisher)));
     this.emit({tag: 'Batch', values: [++this.version, {tag: 'Holder'}, 0n, groups, [], [], replies, {tag: 'None'},
       round ? {tag: 'Some', value: round} : {tag: 'None'}]});
     this.install.log('in', undefined);
@@ -482,6 +494,7 @@ let installs = 0;
 export class RealInstallation implements Installation {
   readonly api: BoardApi;
   private client!: Client;
+  trace?: BatchTrace;
   private conn?: Wire;
   private online: boolean;
   private held = false;
@@ -544,6 +557,7 @@ export class RealInstallation implements Installation {
     this.client = await Client.open({
       url: net.url, storage: net.storage(this.durable.id, reopen), crashDurable: net.crashDurable, wants: b.wants,
       kinds: b.kinds, stubs: b.stubs, identity: b.identity, clock,
+      frame: this.trace?.codec,
       returnedError: (want, bytes) => b.refusal(name(want), bytes) !== undefined,
       socket: (_, protocols) => this.socket(protocols),
       ...(net.credential && {credential: () => net.credential!(this.caller)}),
@@ -575,7 +589,10 @@ export class RealInstallation implements Installation {
   }
 
   log(dir: 'in' | 'out', phase: string | undefined) { this.logs.frames.push({dir, phase: phase ?? this.durable.phase}); }
-  sent(label: string) { this.logs.sends.push({intent: label, phase: this.durable.phase}); }
+  sent(label: string, handle: bigint, position: bigint) {
+    this.trace?.calls.push({label, handle, position});
+    this.logs.sends.push({intent: label, phase: this.durable.phase});
+  }
 
   /** The label of the intent a call start carries: a numbered start by its queue position, a send-once by its arguments. */
   labelAt(position: bigint, once?: Uint8Array): string {
@@ -595,6 +612,7 @@ export class RealInstallation implements Installation {
   }
 
   private published(unit: Publication) {
+    if (unit.tag === 'Batch') this.trace?.published(unit);
     if (unit.tag === 'Batch' && unit.content.length) this.last = {publisher: this.pendingPublisher, decoder: now()};
     if (unit.tag !== 'Room' && unit.tag !== 'Latest') for (const fate of unit.fates) this.fated(fate);
     this.changed();
@@ -680,9 +698,15 @@ export class RealInstallation implements Installation {
       stagedBytes: this.conn?.stagedBytes ?? 0, outbox: this.outbox().length};
   }
 
-  async restart(): Promise<Installation> {
+  deferImage() {
+    if (!(this.conn instanceof Conn)) throw new Error('Only Loopback can inject a due subscription');
+    this.conn.deferImage();
+  }
+
+  async restart(trace?: BatchTrace): Promise<RealInstallation> {
     await this.stop();
     const next = new RealInstallation(this.net, this.durable, this.caller, false);
+    next.trace = trace;
     await next.open(true);
     return next;
   }

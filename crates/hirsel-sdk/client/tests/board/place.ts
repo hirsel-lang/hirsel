@@ -167,5 +167,5 @@ const PINNABLE = Object.freeze({tag: 'Pinnable', maxBytes: 1n << 20n} as const);
 export const QUERIES: Record<Query['kind'], QueryDescriptor> = {
   window: {want: ENTRIES.board_window.want, slots: BOARD_SLOTS, retention: PINNABLE},
   all: {want: ENTRIES.board_all.want, slots: BOARD_SLOTS, retention: PINNABLE},
-  tally: {want: ENTRIES.board_tally.want, slots: [Object.freeze({name: 'tallies', kind: 'table', disclosed: true})]},
+  tally: {want: ENTRIES.board_tally.want, retention: PINNABLE, slots: [Object.freeze({name: 'tallies', kind: 'table', disclosed: true})]},
 };
