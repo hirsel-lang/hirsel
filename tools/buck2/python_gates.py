@@ -128,7 +128,8 @@ def python_gates(out, reads, root):
                            host=True, needs_llvm=False, data=qualification))
     out.append("\n" + call("hirsel_script_test", name="test-ci-dispatch", script="tools/tests/ci_dispatch.py",
                            host=True, needs_llvm=False,
-                           data=["tools/ci-dispatch", "//tools/toolchain-dist:release_version.py"]))
+                           data=["tools/ci-dispatch", "//tools/toolchain-dist:release_version.py",
+                                 "//tools/toolchain-dist:release_decision.py", "//tools/toolchain-dist:fixtures/verification.py"]))
     out.append("\n" + call("hirsel_script_test", name="test-bb9-accept", script="tools/bb9/test_accept.py",
                            needs_llvm=False, data=["tools/bb9/accept.py", "tools/bb9/observe.py"]))
     out.append("\n" + call("hirsel_script_test", name="test-external-dx-drill",
@@ -341,6 +342,7 @@ def python_gates(out, reads, root):
                             script="//tools/toolchain-dist:test_canary.py", needs_llvm=False,
                             files_env={"HIRSEL_TEST_GIT": "//tools/buck2/native-toolchain:git"},
                             data=["//tools/toolchain-dist:canary", "//tools/toolchain-dist:linux_cut.py",
+                                  "//tools/toolchain-dist:release_decision.py",
                                   "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:release_version.py",
                                   "//tools/toolchain-dist:product.py", "//tools/toolchain-dist:hcfg.py",
                                   "deploy/toolchain-canary/hirsel-canary.service", "deploy/toolchain-canary/hirsel-canary.timer"]))
@@ -356,8 +358,10 @@ def python_gates(out, reads, root):
                             script="//tools/toolchain-dist:test_catalog.py",
                             data=product + ["//tools/toolchain-dist:catalog", "//tools/toolchain-dist:sign-release",
                                   "//tools/toolchain-dist:canary", "//tools/toolchain-dist:linux_cut.py",
+                                  "//tools/toolchain-dist:release_decision.py",
                                   "//tools/toolchain-dist:release_version.py",
                                   "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py",
+                                  "//tools/toolchain-dist:fixtures/verification.py",
                                   "tools/native-toolchain/apple-targets.json",
                                   "crates/hirsel-distribution/src/statements/fixtures/corpus.json"],
                             files_env={**exporter, "HIRSEL_RELEASE_TOOL": "//:hirsel-distribution-bin-hirsel-release"},

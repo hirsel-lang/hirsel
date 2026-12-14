@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import time
 
 import linux_cut
+import release_decision
 from release_failure import build_failure, remember
 from release_queue import read_json, sync_directory, sync_files, write_bytes, write_json
 from release_record import check, decode, sha
@@ -184,9 +185,8 @@ def build_candidate(queue, directory, request, *, docs_signing_key=None):
     return ready
 
 
-def evidence(directory, request):
-    ready = read_json(directory / "ready.json")
-    check(ready is not None, f"{request['tag']} is still awaiting qualification")
+def prepared(directory, request):
+    ready = release_decision.read_ready(directory)
     record = (directory / "candidate/candidate.json").read_bytes()
     checksums = directory / "release/SHA256SUMS"
     check(decode(record) == ready["candidate"] and ready["candidate"]["sums_sha256"] == sha(checksums),
@@ -195,4 +195,11 @@ def evidence(directory, request):
           and ready["candidate"]["class"] == request["kind"], "ready evidence names another candidate")
     proof = ready["gates"]
     check(proof["release_gates"] == "passed", "release gates did not pass")
+    return ready
+
+
+def evidence(directory, request):
+    ready = prepared(directory, request)
+    release_decision.validate(ready.get("verification"), request["tag"], request["commit"],
+                              darwin=(directory / "darwin/receipt.json").is_file())
     return ready

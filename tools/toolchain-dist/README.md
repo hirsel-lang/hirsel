@@ -147,6 +147,47 @@ runtime objects, libstdc++ 8 libraries, and the pinned LLD. The LLVM bridge uses
 the existing pinned libstdc++ 13 headers against those sysroots. The ARM64 link
 also takes the outlined atomic routines from the pinned Arm GNU toolchain.
 
+### Release decision
+
+Verification reviews the original results and resolves the applicable release holds.
+A green main build or a prepared candidate alone cannot authorize a tag, signing,
+publication or promotion. Keep the signing account and writes to the hosted
+decision under Verification's control. The tools trust that owner to judge the
+scope, independence and contents of the cited evidence. Recording the decision
+does not execute or authorize a live cut.
+
+On the signing host, pipe the reviewed JSON object to
+`tools/toolchain-dist/cut record-decision TAG --commit SHA`. This writes only
+the `verification` field of the private `candidates/TAG/ready.json` evidence.
+For a controller build, finish preparation first. A cut awaiting approval stops
+after preparation and retains both smokes. Resume the same command after approval.
+For a hosted build or standalone signer, record the decision for its exact tag
+and source before the first release action. Use the same state directory throughout
+(default `~/.local/share/hirsel-release`, `cut --state-dir DIR` and
+`HIRSEL_RELEASE_STATE=DIR` for direct tools). For stable and editor tags, supply
+that same JSON object as the repository Actions variable `HIRSEL_RELEASE_DECISION`
+before pushing. Use public-safe scope descriptions and digests, keeping private
+reports on the host. Missing or expired decisions block publication even on retries.
+
+The object contains `owner` (`Verification`), `result` (`approved`), `holds`
+(`cleared` for this release only), `tag`, full `commit`, `configuration`, affected
+`scope`, `decided_at`, `expires_at` and `rows`. Use Unix seconds and the validity
+windows of the reviewed evidence. Use `linux-pgo` for stable, `linux` for
+prerelease and rolling builds, append `+darwin` for a Mac attachment, or use
+`editor` for the extension.
+
+`rows` maps `focused`, `safety`, `integration`, `migrations`, `performance` and
+`independent` to results. Each carries the same `commit`, `configuration` and
+`scope`, the original report's lowercase `evidence_sha256`, `finished_at`,
+`expires_at`, `result` (`passed`) and equal positive `executed` and `expected`
+counts. Only `migrations` can instead use `result` of `unaffected` with a
+`reason` in place of counts. Cite the scoped compatibility assessment explaining
+why no consumer needs a change. Reuse valid results for matching inputs. Refresh
+only affected evidence and record the revised decision if its scope changes.
+The [local fixture](test_ready_cut.py) exercises recording, refusal and reuse.
+
+### Channel qualification
+
 The stable release workflow starts with a fast `plan` job for the version,
 host matrix, notices, installer and compute size gates. It runs the full Linux
 suite and calls `_dist-pipeline.yml` for the Linux build, assembly and smoke.
@@ -163,7 +204,7 @@ gates at SHA, builds both Linux hosts and smokes each through a clean
 install-and-run, in about 15 to 20 minutes. It does not wait on a main
 sentinel test cycle, a nightly delta or the workspace law board; those keep
 judging main continuously, and the hosted Release workflow runs the full Linux
-suite for stable tags, where every red fails. Only a green verdict pushes the
+suite for stable tags, where every red fails. Only an approved candidate pushes the
 annotated tag, through `tools/ci-dispatch release.yml TAG --push-tag` from the
 builder checkout at SHA, so the tag records a passed gate and a red never burns
 a version. Without `--key` the cut stops after pushing the tag.

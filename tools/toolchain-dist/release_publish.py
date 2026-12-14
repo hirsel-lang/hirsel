@@ -12,6 +12,7 @@ import time
 from urllib.request import Request, urlopen
 
 import linux_cut
+import release_decision
 from release_queue import read_json, sync_directory, sync_files, version_core, write_bytes
 from release_record import check, checksums, encode, sha
 
@@ -200,6 +201,8 @@ def github_publish(queue, directory, request, ready):
     metadata, expected = github_stage(queue, directory, request, ready)
     if metadata["draft"]:
         check(tag_on_origin(queue, tag) == commit, f"origin tag {tag} changed before publication")
+        release_decision.require_release(tag, commit, directory=directory,
+                                         darwin=(directory / "darwin/receipt.json").is_file())
         metadata = json.loads(output("gh", "api", "--method", "PATCH", f"{RELEASES_API}/{metadata['id']}",
                                      "-F", "draft=false", "-f", "make_latest=false"))
     check(not metadata["draft"] and github_inventory(metadata, expected) == expected.keys(),

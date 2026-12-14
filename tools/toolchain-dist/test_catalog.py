@@ -11,6 +11,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from fixtures.verification import decision
+import release_decision
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -44,6 +46,56 @@ class Store:
 
 
 class CatalogTest(unittest.TestCase):
+    def test_hosted_publication_requires_the_exact_current_owner_decision(self):
+        tag, commit = "v1.2.3", "a" * 40
+        verdict = decision(tag, commit)
+        env = dict(os.environ, GITHUB_REF_NAME=tag, GITHUB_SHA=commit)
+
+        def hosted(value):
+            return subprocess.run([sys.executable, HERE / "release_decision.py"],
+                                  env=dict(env, RELEASE_DECISION=json.dumps(value)), capture_output=True, text=True)
+
+        self.assertEqual(hosted(verdict).returncode, 0)
+        for missing in ("focused", "safety", "integration", "migrations", "performance", "independent"):
+            partial = decision(tag, commit)
+            del partial["rows"][missing]
+            with self.subTest(missing=missing):
+                self.assertIn("all six", hosted(partial).stderr)
+        for change in (dict(owner="builder"), dict(result="pending"), dict(holds="blocked"),
+                       dict(tag=tag + "-pre"), dict(commit="b" * 40), dict(configuration="linux+darwin"),
+                       dict(scope=""), dict(expires_at=verdict["decided_at"]), dict(decided_at=2**40)):
+            with self.subTest(change=change):
+                self.assertNotEqual(hosted(dict(verdict, **change)).returncode, 0)
+
+    def test_incomplete_unexecuted_or_unrelated_receipts_are_refused(self):
+        tag, commit = "v1.2.3-pre", "a" * 40
+        for change in (dict(executed=2), dict(complete=False), dict(executed=0, expected=0), dict(executed=True, expected=1),
+                       dict(result="unaffected", reason="skip"), dict(result="failed"), dict(finished_at=2**40),
+                       dict(expires_at=1), dict(scope="other"), dict(commit="b" * 40),
+                       dict(configuration="other"), dict(evidence_sha256="")):
+            verdict = decision(tag, commit)
+            verdict["rows"]["safety"].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "safety"):
+                release_decision.validate(verdict, tag, commit)
+        verdict = decision(tag, commit)
+        migration = verdict["rows"]["migrations"]
+        migration.update(result="unaffected", reason=" ")
+        del migration["expected"], migration["executed"]
+        with self.assertRaisesRegex(ValueError, "scoped reason"):
+            release_decision.validate(verdict, tag, commit)
+
+    def test_signed_prerelease_still_needs_owner_clearance_at_promotion(self):
+        tag, commit = "v1.2.3-pre", "a" * 40
+        record = SOURCE["Record"](b"fixture", {"tag": tag, "class": "pre", "commit": commit, "hosts": []}, "a" * 64)
+        with TemporaryDirectory() as raw, patch.dict(os.environ, HIRSEL_RELEASE_STATE=raw), \
+             patch.dict(Catalog.promote.__globals__, check_assets=lambda *a, **k: None):
+            catalog = Catalog(Store({}), None, Path(raw), 1)
+            with patch.object(catalog, "check_exact"), patch.object(catalog, "plan", return_value={"pre": 1}), \
+                 patch.object(catalog, "apply") as write:
+                with self.assertRaisesRegex(ValueError, "missing release evidence"):
+                    catalog.promote(record, None, 60)
+                write.assert_not_called()
+
     def test_stable_qualification_refuses_an_incomplete_or_failed_run_before_receipt_use(self):
         source = runpy.run_path(str(HERE / "sign-release"))
         evidence = source["evidence"]
@@ -236,7 +288,8 @@ class CatalogTest(unittest.TestCase):
             with patch.dict(sign.__globals__, TRUST=work), \
                  patch.dict(main.__globals__, R2=lambda *args: store, public=public, TRUST=work), \
                  patch.object(main.__globals__["time"], "time", return_value=receipt["published_at"]), \
-                 patch.dict(os.environ, XDG_CACHE_HOME=str(work / "cache"), XDG_STATE_HOME=str(work / "state")), \
+                 patch.dict(os.environ, XDG_CACHE_HOME=str(work / "cache"), XDG_STATE_HOME=str(work / "state"),
+                            HIRSEL_RELEASE_STATE=str(work / "host")), \
                  patch.dict(publish.__globals__, KEY=key, catalog_env=dict, run=run):
                 stale = dict(proof, install_run=dict(proof["install_run"], **{linux[0]: hosts[1]["sha256"]}))
                 catalog.file("qualified.json", SOURCE["encode"](stale))
@@ -252,6 +305,17 @@ class CatalogTest(unittest.TestCase):
                 archive.write_bytes(qualified_body)
                 self.assertFalse(out.exists())
 
+                with self.assertRaisesRegex(ValueError, "missing release evidence"):
+                    sign(args)
+                self.assertFalse(out.exists())
+                with self.assertRaisesRegex(ValueError, "missing release evidence"):
+                    invoke("upload", tag, release)
+                self.assertEqual(set(store.objects), {SOURCE["KEYS"]})
+                directory = release_decision.candidate_directory(tag)
+                directory.mkdir(mode=0o700, parents=True)
+                ready = directory / "ready.json"
+                ready.write_bytes(SOURCE["encode"](dict(verification=decision(tag, receipt["commit"]))))
+                ready.chmod(0o600)
                 with self.assertRaisesRegex(ValueError, f"wrong served digest for {bad_name}"):
                     invoke("upload", tag, release)
                 self.assertEqual(set(store.objects), {SOURCE["KEYS"], corrupt})
@@ -276,6 +340,13 @@ class CatalogTest(unittest.TestCase):
                 local.write_bytes(good_body)
 
                 corrupt = None
+                original = ready.read_bytes()
+                ready.write_bytes(SOURCE["encode"](dict(verification=dict(decision(tag, receipt["commit"]),
+                                                                          expires_at=receipt["published_at"]))))
+                with self.assertRaisesRegex(ValueError, "stale"):
+                    invoke("publish", tag, envelope, "--key", key)
+                self.assertTrue(all(store.get(path) is None for path in pointers))
+                ready.write_bytes(original)
                 publish(tag, work, tool, published)
 
             self.assertEqual(fetched, Counter({path: 1 for path in asset_paths}))
@@ -299,8 +370,13 @@ class CatalogTest(unittest.TestCase):
                 checked.append((old, new))
                 return False
 
-            with self.assertRaisesRegex(ValueError, "older or divergent commit"):
-                catalog.publish(stale, key, lifetime=60, retention=120, ancestry=ancestry)
+            with patch.dict(os.environ, HIRSEL_RELEASE_STATE=str(work / "host")):
+                later_ready = release_decision.candidate_directory(later) / "ready.json"
+                later_ready.parent.mkdir(mode=0o700)
+                later_ready.write_bytes(SOURCE["encode"](dict(verification=decision(later, newer["commit"]))))
+                later_ready.chmod(0o600)
+                with self.assertRaisesRegex(ValueError, "older or divergent commit"):
+                    catalog.publish(stale, key, lifetime=60, retention=120, ancestry=ancestry)
             self.assertEqual(checked, [(receipt["commit"], stale.fields["commit"])])
             self.assertEqual({path: store.get(path) for path in pointers}, before)
 

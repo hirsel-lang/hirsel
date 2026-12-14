@@ -254,6 +254,16 @@ the compiler and uses the same ring Ed25519 verifier as `hirsel-core-net`.
 
 ## Qualification
 
+Before a release tag, signing, publication or promotion, Verification must approve
+the exact version, source commit, configuration and affected scope in the
+[release evidence](../../tools/toolchain-dist/README.md#release-decision).
+Compilation and focused tests, memory safety and authority and data integrity,
+broad integration, consumer migrations, performance qualification and independent
+verification each require current evidence. A scoped compatibility finding can
+establish that no consumer migration is needed. The decision must also clear the
+applicable holds. Channel checks below remain additional requirements. Candidate
+builds and installer smokes can run before approval.
+
 A prerelease allows zero waivers. On the exact checkout to be tagged, the signing host runs
 the release gates, builds both Linux hosts, and installs and smokes the sealed candidate on
 each through a clean install-and-run. A missing, skipped or failed result blocks the tag and

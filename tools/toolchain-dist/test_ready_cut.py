@@ -1,5 +1,6 @@
 """Exercise the ready-candidate controller with Git and scripted release services."""
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from archive_members import pack
+from fixtures.verification import decision
 import linux_cut
 import release_failure
 import release_prepare
@@ -81,7 +83,8 @@ class ReadyCutTest(unittest.TestCase):
         candidate.mkdir()
         record = {"tag": tag, "commit": self.first, "class": kind, "sums_sha256": sha(sums)}
         write_json(candidate / "candidate.json", record)
-        write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"}})
+        write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"},
+                                              "verification": decision(tag, self.first)})
         return directory, request
 
     def test_exact_request_survives_interruption_and_rejects_bad_identity(self):
@@ -176,6 +179,65 @@ class ReadyCutTest(unittest.TestCase):
         self.assertEqual(self.queue.get(tag)[1], request)
         self.assertEqual(read_json(directory / "preparation.json")["result"], "ready")
 
+    def test_fast_prepare_and_probe_need_no_approval_then_reuse_the_same_candidate(self):
+        tag = self.tag(self.first)
+        key = self.root / "key"
+        key.touch()
+        smokes = {"host": {"finished_at": time.time()}}
+
+        def build(queue, directory, request):
+            (directory / "candidate").mkdir()
+            (directory / "release").mkdir()
+            sums = directory / "release/SHA256SUMS"
+            sums.write_bytes(b"fixture")
+            record = {"tag": tag, "commit": self.first, "class": "canary", "sums_sha256": sha(sums)}
+            write_json(directory / "candidate/candidate.json", record)
+            return dict(candidate=record, gates={"release_gates": "passed"})
+
+        with patch.object(release_prepare, "build_candidate", side_effect=build) as builder, \
+             patch.object(release_publish, "publish") as publish, \
+             patch.object(release_publish, "measure_hosts", return_value=smokes) as smoke:
+            self.main("prepare", self.first, tag)
+            self.main("probe", tag)
+            path = self.queue.candidates / tag / "ready.json"
+            ready = read_json(path)
+            self.assertNotIn("verification", ready)
+            with self.assertRaisesRegex(ValueError, "missing Verification"):
+                self.main("canary", "--commit", self.first, "--key", str(key))
+            for missing in ("focused", "safety", "integration", "migrations", "performance", "independent"):
+                verdict = decision(tag, self.first)
+                del verdict["rows"][missing]
+                write_json(path, dict(ready, verification=verdict))
+                with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "all six"):
+                    self.main("promote", tag, "--key", str(key), "--bootstrap-format-cutover")
+            publish.assert_not_called()
+            verdict = decision(tag, self.first)
+            migration = verdict["rows"]["migrations"]
+            del migration["expected"], migration["executed"]
+            migration.update(result="unaffected", reason="SDK ABI and package format unchanged")
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(verdict))):
+                self.main("record-decision", tag, "--commit", self.first)
+            self.assertEqual(read_json(path), dict(ready, verification=verdict))
+            self.main("canary", "--commit", self.first, "--key", str(key))
+            self.main("promote", tag, "--key", str(key))
+            self.assertEqual(builder.call_count, 1)
+            self.assertEqual([call.kwargs["public"] for call in smoke.call_args_list], [False, True])
+            self.assertEqual(publish.call_count, 1)
+            self.assertEqual(publish.call_args.args[3]["verification"], verdict)
+
+    def test_recorded_stable_decision_transfers_to_the_hosted_publisher(self):
+        tag = "v1.2.3"
+        proof = decision(tag, self.first)
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(proof))):
+            self.main("record-decision", tag, "--commit", self.first)
+        path = self.queue.candidates / tag / "ready.json"
+        value = json.dumps(read_json(path)["verification"])
+        env = dict(os.environ, GITHUB_REF_NAME=tag, RELEASE_DECISION=value)
+        for sha, code in ((self.first, 0), ("a" * 40, 1)):
+            check = subprocess.run([sys.executable, HERE / "release_decision.py"],
+                                   env=dict(env, GITHUB_SHA=sha), capture_output=True)
+            self.assertEqual(check.returncode, code, check.stderr)
+
     def test_interrupted_public_install_resumes_once_with_original_clock(self):
         directory, request = self.ready()
         promote = self.controller["promote"]
@@ -265,7 +327,22 @@ class ReadyCutTest(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.main("pre", tag, "--commit", self.first)
             self.assertEqual(self.git("ls-remote", "--tags", "origin", f"refs/tags/{tag}*"), "")
-            self.main("pre", tag, "--commit", self.first)
+            with self.assertRaisesRegex(ValueError, "missing Verification"):
+                self.main("pre", tag, "--commit", self.first)
+            path = self.queue.candidates / tag / "ready.json"
+            ready = read_json(path)
+            self.assertEqual(ready["gates"]["release_gates"], "passed")
+            with patch.object(release_prepare, "build_candidate", side_effect=AssertionError("duplicate build")):
+                for missing in ("focused", "safety"):
+                    verdict = decision(tag, self.first)
+                    del verdict["rows"][missing]
+                    write_json(path, dict(ready, verification=verdict))
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "all six"):
+                        self.main("pre", tag, "--commit", self.first)
+                    self.assertIsNone(release_publish.origin_tag(self.queue, tag))
+                with patch.object(sys, "stdin", io.StringIO(json.dumps(decision(tag, self.first)))):
+                    self.main("record-decision", tag, "--commit", self.first)
+                self.main("pre", tag, "--commit", self.first)
         self.assertEqual(self.git("ls-remote", "--tags", "origin", f"refs/tags/{tag}^{{}}").split()[0], self.first)
 
     def test_a_builder_daemon_outliving_the_build_lock_does_not_hold_it(self):
@@ -288,6 +365,7 @@ class ReadyCutTest(unittest.TestCase):
         self.addCleanup(stop_daemon)
 
         directory = self.root / "candidate-dir"
+        directory.mkdir(mode=0o700)
         (directory / "release").mkdir(parents=True)
         (directory / "candidate").mkdir()
         (directory / "release/SHA256SUMS").write_bytes(b"fixture")
@@ -296,7 +374,8 @@ class ReadyCutTest(unittest.TestCase):
         del record["kind"]
         record["class"] = "pre"
         write_json(directory / "candidate/candidate.json", record)
-        write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"}})
+        write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"},
+                                              "verification": decision(tag, self.first)})
         with patch.object(release_prepare, "checkout_at", return_value=checkout):
             self.controller["push_tag"](self.queue, directory, request)
 
@@ -341,6 +420,7 @@ class ReadyCutTest(unittest.TestCase):
         tag = "v0.4.5-pre"
         self.git("tag", "-a", tag, "-m", tag)
         directory = self.root / "candidate-dir"
+        directory.mkdir(mode=0o700)
         (directory / "release").mkdir(parents=True)
         (directory / "candidate").mkdir()
         (directory / "release/SHA256SUMS").write_bytes(b"fixture")
@@ -349,7 +429,8 @@ class ReadyCutTest(unittest.TestCase):
                       published_at=1, hosts=[])
         record["class"] = "pre"
         write_json(directory / "candidate/candidate.json", record)
-        write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"}})
+        write_json(directory / "ready.json", {"candidate": record, "gates": {"release_gates": "passed"},
+                                              "verification": decision(tag, self.first)})
         catalog, smokes = [], []
 
         def sign(*args, stdout=None, **kwargs):
@@ -520,6 +601,10 @@ class ReadyCutTest(unittest.TestCase):
             release_publish.github_stage(self.queue, self.root, commits, ready)
             self.assertTrue(metadata["draft"])
             self.assertEqual(calls, ["upload"])
+            with self.assertRaisesRegex(ValueError, "missing release evidence"):
+                release_publish.github_publish(self.queue, self.root, commits, ready)
+            self.assertTrue(metadata["draft"])
+            write_json(self.root / "ready.json", dict(verification=decision(tag, self.first)))
             published = release_publish.github_publish(self.queue, self.root, commits, ready)
             self.assertEqual(release_publish.github_publish(self.queue, self.root, commits, ready), published)
             self.assertEqual(calls, ["upload", "edit"])

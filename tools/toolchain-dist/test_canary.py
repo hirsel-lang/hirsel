@@ -184,6 +184,24 @@ class CanaryTest(unittest.TestCase):
         self.assertNotIn("last_green", json.loads(self.state.read_text()))
         self.assertFalse(local_signature.exists())
 
+    def test_green_build_alone_cannot_sign_or_publish_a_canary(self):
+        self.git("tag", "v0.4.3-pre")
+
+        def built(tag, commit, work, timings):
+            work.mkdir(parents=True)
+            (work / "hirsel-release").write_bytes(b"fixture")
+            return work
+
+        def refused(*args):
+            self.fail("unsigned preparation reached signing or publication")
+
+        with patch.dict(os.environ, HIRSEL_RELEASE_STATE=str(self.home / "state")):
+            self.assertEqual(self.tick("--publish", "--sign-into", str(self.home / "signed"),
+                                       build=built, sign_record=refused, publish=refused,
+                                       maintain=lambda *args: None, nightly_age=lambda now: 0), 1)
+        self.assertIn("missing release evidence", self.attempt()["reason"])
+        self.assertFalse((self.home / "signed").exists())
+
     def test_install_live_disables_the_timer_without_starting_the_service(self):
         calls = []
 

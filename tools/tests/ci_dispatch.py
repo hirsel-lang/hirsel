@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise manual dispatch and tag cuts against a scratch origin."""
 
+import json
 from pathlib import Path
 import os
 import shutil
@@ -8,6 +9,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+
+DIST = Path(__file__).resolve().parents[1] / "toolchain-dist"
+sys.path.insert(0, str(DIST))
+from fixtures.verification import decision
 
 
 class Dispatch(unittest.TestCase):
@@ -22,6 +28,7 @@ class Dispatch(unittest.TestCase):
         self.runs = self.top / 'runs.json'
         self.env = {**os.environ, 'HOME': str(self.home),
                     'PATH': f'{self.top / "bin"}:{os.environ["PATH"]}'}
+        self.env['HIRSEL_RELEASE_STATE'] = str(self.home / 'state')
         self.git('init', '-q', '--bare', '-b', 'main', self.origin)
         self.git('init', '-q', '-b', 'main')
         self.git('config', 'user.name', 'Fixture')
@@ -37,8 +44,8 @@ class Dispatch(unittest.TestCase):
                         'if [ "$1" = api ]; then echo \'{"content": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6Cg=="}\'; fi')
         tools = Path(__file__).resolve().parents[1]
         shutil.copyfile(tools / 'ci-dispatch', self.root / 'tools/ci-dispatch')
-        shutil.copyfile(tools / 'toolchain-dist/release_version.py',
-                        self.root / 'tools/toolchain-dist/release_version.py')
+        for name in ('release_version.py', 'release_decision.py'):
+            shutil.copyfile(DIST / name, self.root / 'tools/toolchain-dist' / name)
         self.file('docs/spec/package-minimum-base', '1.2.0\n')
         self.git('add', '.')
         self.git('commit', '-qm', 'candidate')
@@ -91,8 +98,21 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('candidate_commit must equal', result.stderr)
 
-    def test_red_sentinel_does_not_block_release_tag(self):
+    def test_release_tag_requires_owner_decision_even_on_green_main(self):
         self.git('push', '-q', 'origin', 'HEAD:release/1.2.3')
+        self.file('../home/.local/share/hirsel-main-sentinel/state.json',
+                  json.dumps(dict(state="green", sha=self.head)))
+        result = subprocess.run([sys.executable, '-B', 'tools/ci-dispatch', 'release.yml', 'v1.2.3', '--push-tag'],
+                                cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('missing release evidence', result.stderr)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/*'), '')
+        self.file('../home/.local/share/hirsel-main-sentinel/state.json',
+                  json.dumps(dict(state="red", sha=self.head)))
+        path = self.file('../home/state/candidates/v1.2.3/ready.json',
+                         json.dumps(dict(verification=decision('v1.2.3', self.head))))
+        path.chmod(0o600)
+        path.parent.chmod(0o700)
         self.dispatch('release.yml', 'v1.2.3', '--push-tag')
         self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v1.2.3^{}'),
                          f'{self.head}\trefs/tags/v1.2.3^{{}}')

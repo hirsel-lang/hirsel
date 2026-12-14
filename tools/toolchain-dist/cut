@@ -3,7 +3,7 @@
 
 `cut pre TAG --commit SHA` is the one prerelease path. It prepares and qualifies SHA before any
 tag exists on the fast path canary shares (release gates, then both Linux host builds and their
-clean install-and-run smokes), and only a green verdict pushes the annotated TAG through
+clean install-and-run smokes), and only Verification approval pushes the annotated TAG through
 tools/ci-dispatch. The tag is the record of a passed gate. With `--key` it also publishes.
 The main sentinel's test cycles, the nightly delta and the workspace law board judge main and
 stable tags, not prereleases.
@@ -19,6 +19,7 @@ import time
 
 sys.dont_write_bytecode = True
 
+import release_decision
 import release_failure
 import release_prepare
 import release_publish
@@ -143,6 +144,23 @@ def select(queue, kind, commit, tag, verifier):
         return queue.request(kind, commit, queue.rolling_tag(commit, now, floor), heads)
 
 
+def record_decision(queue, tag, commit, decision):
+    directory = release_decision.candidate_directory(tag)
+    check(not directory.is_symlink(), "linked candidate directory")
+    with queue.lock("promote"), queue.lock("queue"):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if (directory / "request.json").exists():
+            _, request = queue.get(tag)
+            check(request["commit"] == commit, "decision names another request")
+            ready = release_prepare.prepared(directory, request)
+            darwin = (directory / "darwin/receipt.json").is_file()
+        else:
+            ready = {}
+            darwin = isinstance(decision, dict) and decision.get("configuration") in ("linux+darwin", "linux-pgo+darwin")
+        release_decision.validate(decision, tag, commit, darwin=darwin)
+        write_json(directory / "ready.json", dict(ready, verification=decision))
+
+
 def begin_promotion(directory, received_at):
     path = directory / "promotion.json"
     if progress := read_json(path):
@@ -211,6 +229,9 @@ def parse_args():
     exact.add_argument("commit", help="full source commit")
     exact.add_argument("tag", help="exact version, including rolling timestamp and short commit")
     commands.add_parser("warm", help="coalesce main updates into a warm canary builder pass")
+    record = commands.add_parser("record-decision", help="retain Verification's release decision from stdin")
+    record.add_argument("tag")
+    record.add_argument("--commit", required=True)
     promotion = commands.add_parser("promote", help="publish a ready candidate and verify public installs")
     promotion.add_argument("tag")
     promotion.add_argument("--key", type=Path, required=True)
@@ -251,7 +272,11 @@ def main():
     state = args.state_dir.resolve()
     check(not state.is_relative_to(ROOT), "candidate state must be outside the controller checkout")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.environ["HIRSEL_RELEASE_STATE"] = str(state)
     queue = Queue(state, ROOT)
+    if args.command == "record-decision":
+        record_decision(queue, args.tag, args.commit, json.load(sys.stdin, object_pairs_hook=release_decision.unique))
+        return
     tmp = Path(os.environ.get("HIRSEL_RELEASE_TMPDIR") or "/dev/shm/hirsel-release-prepare")
     tmp.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(tmp)
@@ -289,7 +314,7 @@ def main():
                 bootstrap_format_cutover=args.bootstrap_format_cutover)
     elif args.command == "stage-darwin":
         check(request["kind"] == "pre", "Darwin staging requires a prerelease")
-        release_prepare.evidence(directory, request)
+        release_prepare.prepared(directory, request)
         with queue.lock("promote"):
             display(release_publish.prepare_darwin(directory, request, args.run))
     elif args.command == "stage-assets":
@@ -299,7 +324,7 @@ def main():
                 require_darwin(directory, request, ready)
             release_publish.stage_assets(queue, directory, request, ready)
     elif args.command == "probe":
-        ready = release_prepare.evidence(directory, request)
+        ready = release_prepare.prepared(directory, request)
         hosts = release_publish.measure_hosts(directory, request, ready, public=False)
         timing = release_publish.result(request, received_at, hosts)
         write_json(directory / "local-install.json", timing)
