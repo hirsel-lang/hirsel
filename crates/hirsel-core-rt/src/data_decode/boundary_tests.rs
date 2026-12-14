@@ -152,7 +152,17 @@ struct Seen {
 
 /// Decode with `stub` inside a byte bound of `bytes` and a step scope of
 /// `steps`, then free whatever was published and report what each observer saw.
-fn decode(mut stub: Stub, w: Witness<'static>, bytes: u64, steps: u64) -> Seen {
+fn decode(stub: Stub, w: Witness<'static>, bytes: u64, steps: u64) -> Seen {
+    decode_with(stub, w, bytes, steps, |s| s.ran)
+}
+
+fn decode_with<C: Component + 'static>(
+    mut stub: C,
+    w: Witness<'static>,
+    bytes: u64,
+    steps: u64,
+    ran: fn(&C) -> Option<bool>,
+) -> Seen {
     in_task(move |cx| unsafe {
         let mut out = [0xAAAA_AAAA_AAAA_AAAA_u64; 2];
         let entered = (*cx).limit_enter(bytes).is_ok() && (*cx).available() == bytes;
@@ -200,7 +210,7 @@ fn decode(mut stub: Stub, w: Witness<'static>, bytes: u64, steps: u64) -> Seen {
             held,
             output: out,
             mark,
-            ran: stub.ran,
+            ran: ran(&stub),
         }
     })
 }
@@ -400,4 +410,142 @@ fn a_malformed_plan_is_refused_before_any_admission() {
         (seen.steps, seen.held, seen.output),
         (WORK + VALIDATOR, 0, UNTOUCHED)
     );
+}
+
+mod native_abi {
+    use super::*;
+    use crate::data_decode::native::{
+        Bytes, CAPACITY, Capacity, Host, Native, NativeBlock, NativeCall, NativeReturn, OK, ROOT,
+        SUCCESS,
+    };
+
+    /// Push `image` through the host table; false once the host refuses.
+    unsafe fn push(host: &Host, image: &Image) -> bool {
+        image.blocks.iter().all(|b| {
+            let nb = NativeBlock {
+                bytes: Bytes {
+                    data: b.bytes.as_ptr(),
+                    len: b.bytes.len() as u64,
+                },
+                align: b.align,
+                charge: b.charge,
+                graph: u8::from(b.graph),
+                parent: b.parent.map_or(ROOT, |p| p.0 as u64),
+                offset: b.parent.map_or(0, |p| p.1 as u64),
+            };
+            unsafe { (host.block)(host.state, &nb) == OK }
+        })
+    }
+
+    /// The stub's behaviour over the C ABI, honouring every refusal. A call
+    /// whose borrowed parts do not arrive intact returns an unknown status.
+    unsafe extern "C" fn faithful(
+        call: *const NativeCall,
+        host: *const Host,
+        ret: *mut NativeReturn,
+    ) {
+        unsafe {
+            let (call, host, ret) = (&*call, &*host, &mut *ret);
+            ret.validator_steps = VALIDATOR;
+            let part = |b: Bytes| std::slice::from_raw_parts(b.data, b.len as usize);
+            if part(call.plan) != PLAN
+                || part(call.ops) != b"ops"
+                || part(call.input) != INPUT
+                || call.execute != 1
+                || call.limits != [1000, 64, 1000, 1000, 1 << 20, 1 << 20, 16, 1000, 4096]
+            {
+                ret.status = 9;
+                return;
+            }
+            for n in SCRATCH {
+                let mut c = Capacity::default();
+                if (host.admit)(host.state, n, &mut c) != OK {
+                    ret.status = CAPACITY;
+                    ret.capacity = c;
+                    return;
+                }
+            }
+            ret.status = if push(host, &plan()) { SUCCESS } else { 1 };
+        }
+    }
+
+    /// Ignores every refusal and reports success.
+    unsafe extern "C" fn deaf(_: *const NativeCall, host: *const Host, ret: *mut NativeReturn) {
+        unsafe {
+            let (host, ret) = (&*host, &mut *ret);
+            for n in SCRATCH {
+                (host.admit)(host.state, n, std::ptr::null_mut());
+            }
+            (host.reserve)(host.state, u64::MAX);
+            push(host, &plan());
+            *ret = NativeReturn {
+                status: SUCCESS,
+                validator_steps: VALIDATOR,
+                capacity: Capacity::default(),
+            };
+        }
+    }
+
+    fn native(entry: crate::data_decode::native::Entry, bytes: u64, steps: u64) -> Seen {
+        let c = Native {
+            digest: LINKED,
+            entry,
+        };
+        decode_with(c, witness(LINKED, b"ops"), bytes, steps, |_| None)
+    }
+
+    /// What a run is observed to do, addresses aside.
+    fn shape(s: Seen) -> (Settled, u64, u64, bool, Option<u64>) {
+        (s.settled, s.steps, s.held, s.output == UNTOUCHED, s.mark)
+    }
+
+    #[test]
+    fn the_c_abi_component_settles_exactly_as_the_pinned_stub_at_every_limit_edge() {
+        let bytes = SCRATCH.iter().sum::<u64>() + OUTPUT;
+        let steps = WORK + VALIDATOR;
+        let edges = [
+            (bytes - 1, ROOM),
+            (bytes, ROOM),
+            (bytes + 1, ROOM),
+            (SCRATCH[0] + 1, ROOM),
+            (ROOM, steps - 1),
+            (ROOM, steps),
+        ];
+        for (b, s) in edges {
+            let stub = decode(Stub::new(), witness(LINKED, b"ops"), b, s);
+            assert_eq!(
+                shape(native(faithful, b, s)),
+                shape(stub),
+                "{b} bytes, {s} steps"
+            );
+        }
+    }
+
+    #[test]
+    fn a_component_that_drops_a_host_refusal_is_refused_with_it() {
+        // 40 admitted, then 24 against 10 left: the first refusal stands.
+        let seen = native(deaf, 50, ROOM);
+        assert_eq!(
+            seen.settled,
+            Settled::Refused(ErrorKind::Capacity {
+                requested: 24,
+                available: 10
+            })
+        );
+        assert_eq!(
+            (seen.steps, seen.held, seen.output),
+            (steps(), 0, UNTOUCHED)
+        );
+        // Room for every admission: the dropped workspace refusal stands.
+        let seen = native(deaf, ROOM, ROOM);
+        assert_eq!(seen.settled, Settled::Refused(ErrorKind::HostMemory));
+        assert_eq!(
+            (seen.steps, seen.held, seen.output),
+            (steps(), 0, UNTOUCHED)
+        );
+    }
+
+    fn steps() -> u64 {
+        WORK + VALIDATOR
+    }
 }

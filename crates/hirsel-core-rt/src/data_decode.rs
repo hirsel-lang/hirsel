@@ -8,6 +8,9 @@ use std::{mem::ManuallyDrop, ptr::NonNull};
 pub mod boundary;
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod entry_stop_tests;
+pub mod native;
 pub mod witness;
 
 use boundary::{Admit, Call, Component, Product, Settled};
@@ -138,24 +141,28 @@ pub unsafe extern "C" fn hirsel_core_data_decode(
     };
     let mut component = CoreIr { rules };
     // SAFETY: as this entry's own contract.
-    match unsafe { boundary::decode(cx, &mut component, witness, bytes, limits, output, site) } {
+    let settled =
+        unsafe { boundary::decode(cx, &mut component, witness, bytes, limits, output, site) };
+    status(unsafe { &mut *cx }, settled, site)
+}
+
+/// The FORM status of a settled decode.
+fn status(cx: &mut Context, settled: Settled, site: u64) -> u8 {
+    match settled {
         Settled::Committed => 0,
         Settled::Stopped => 1,
-        Settled::Refused(kind) => refusal(unsafe { &mut *cx }, kind, site),
-        settled @ (Settled::Witness(_) | Settled::Plan(_)) => linked(settled),
+        Settled::Refused(kind) => refusal(cx, kind, site),
+        Settled::Witness(_) | Settled::Plan(_) => mismatched(),
     }
 }
 
+/// A witness or plan the linked component cannot run, which no program built
+/// from source carries: the run stops before anything is published.
 #[cold]
-#[expect(
-    clippy::unreachable,
-    reason = "CoreIr binds its own witness and builds its plans with hirsel-data's Builder"
-)]
-fn linked(settled: Settled) -> ! {
-    unreachable!("the linked component refused its own witness or plan: {settled:?}")
+fn mismatched() -> ! {
+    hirsel_rt_kernel::run_stop::stop_static(b"DataWitness")
 }
 
-#[expect(clippy::unreachable, reason = "document errors are guest values")]
 fn refusal(cx: &mut Context, kind: ErrorKind, site: u64) -> u8 {
     match kind {
         ErrorKind::HostMemory => hirsel_rt_kernel::run_stop::stop_static(b"HostMemory"),
@@ -176,6 +183,7 @@ fn refusal(cx: &mut Context, kind: ErrorKind, site: u64) -> u8 {
             }
             1
         }
-        _ => unreachable!("document errors are guest values"),
+        // Document errors are guest values: a reader fault is the witness's.
+        ErrorKind::Invalid(_) | ErrorKind::Limit(_) => mismatched(),
     }
 }

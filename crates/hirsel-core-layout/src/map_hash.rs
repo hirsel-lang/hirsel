@@ -25,6 +25,12 @@ impl PreparedKey {
         ])
     }
 
+    /// The prepared lanes, for a component that hashes across the decode ABI.
+    #[inline]
+    pub fn words(self) -> [u64; 4] {
+        self.0
+    }
+
     #[inline]
     pub fn state(self) -> State {
         let [v0, v1, v2, v3] = self.0;
