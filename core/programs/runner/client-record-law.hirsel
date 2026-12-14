@@ -1,0 +1,198 @@
+type RecordPeer: send {
+    inbox: Inbox[std.wsock.Dial],
+    clock: Clock
+}
+
+const NATIVE_RECORD_OFFER: u64 = 262144u64
+
+const RECORD_FRAME: u64 = 262144u64
+
+fn frame_size(f: runner.Frame) -> u64 {
+    list.len(result.unwrap(encoded((std.codec.of() : std.codec.Codec[runner.Frame]), f)))
+}
+
+// A Batch whose one Complete holds a single row and encodes to exactly `whole` bytes.
+fn record_batch(id: u32, whole: u64, mark: u8) -> runner.Frame {
+    let shaped = fn(width: u64) -> runner.Frame {
+        let mut raw: Bytes = list.new()
+        list.fill(mut raw, width, mark)
+        let mut groups: List[runner.Group] = list.new()
+        list.push(
+            mut groups,
+            Complete(id, [mark], changed_rows(b"\x00\x00\x00\x01R", take raw), list.new()),
+        )
+        Batch(1u64, Holder, 0u64, take groups, list.new(), list.new(), list.new(), None, None)
+    }
+    let base = frame_size(shaped(0u64))
+    let batch = shaped(whole - base)
+    if frame_size(batch) != whole {
+        fail("the record Batch missed its size")
+    }
+    batch
+}
+
+fn record_peer(take seed: RecordPeer) waits {
+    let config = std.wsock.defaults(std.http_origin.native_origin())
+    let pool = result.unwrap(std.wsock.pending(config))
+    let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
+    let dial = result.unwrap(conn.receive(seed.inbox))
+    let std.wsock.Upgraded(
+        reader: take input,
+        writer: take writer,
+        pending: take opening,
+        ..,
+    ) = result.unwrap(std.wsock.local_server(take dial, take pending, config, seed.clock))
+    let mut incoming = take input
+    let mut outgoing = take writer
+    let mut output = result.unwrap(std.wsock.outbound(Server, config, None))
+    let Hello(
+        _,
+        _,
+        _,
+        offer,
+    ) = result
+        .unwrap(wire_client.receive(
+        mut incoming,
+        mut outgoing,
+        mut output,
+        seed.clock,
+        Never,
+    )) else {
+        fail("expected Hello")
+    }
+    if int.widen(offer) != NATIVE_RECORD_OFFER {
+        fail("the native client offered another record bound")
+    }
+    std.wsock.hello_accepted(take opening)
+    let credit = runner.CallCredit(
+        calls: 0u64,
+        byte_count: 0u64,
+        share_calls: 0u32,
+        share_bytes: 0u64,
+    )
+    event_client_send(
+        mut outgoing,
+        mut output,
+        seed.clock,
+        Welcome(
+            store.Caller(issuer: 2u8, subject: b"record"),
+            1u64,
+            credit,
+            int.narrow(RECORD_FRAME),
+            65536u64,
+            b"",
+            "record",
+            1048576u64,
+            1u64,
+            10000u64,
+            store.StoreId(hi: 0u64, lo: 0u64),
+            0u32,
+            runner.QueueLimits(item_bytes: 4096u32, positions: 64u32, retained_bytes: 16777216u64),
+        ),
+    )
+    event_client_send(mut outgoing, mut output, seed.clock, Placed(Ready(0u32)))
+    let mut transfer = 0u64
+    for _ in 0 .. 2u64 {
+        let Subscribe(
+            id,
+            0u32,
+            _,
+            None,
+            _,
+            _,
+        ) = result
+            .unwrap(wire_client.receive(
+            mut incoming,
+            mut outgoing,
+            mut output,
+            seed.clock,
+            Never,
+        )) else {
+            fail("expected a query Subscribe")
+        }
+        transfer += 1u64
+        let record = result
+            .unwrap(encoded(
+            (std.codec.of() : std.codec.Codec[runner.Frame]),
+            record_batch(id, NATIVE_RECORD_OFFER, int.narrow(id)),
+        ))
+        let total = list.len(record)
+        let header = frame_size(Piece(transfer, int.narrow(total), 0u32, list.new()))
+        let first = RECORD_FRAME - header
+        let mut at = 0u64
+        while at < total {
+            let end = order.min(total, at + first)
+            let piece: runner.Frame = Piece(
+                transfer,
+                int.narrow(total),
+                int.narrow(at),
+                clone(list.slice(record, at, end)),
+            )
+            if at == 0u64 && frame_size(piece) != RECORD_FRAME {
+                fail("the first Piece does not fill its frame")
+            }
+            event_client_send(mut outgoing, mut output, seed.clock, take piece)
+            at = end
+        }
+    }
+}
+
+// The native client offers a 256 KiB record. An image whose Batch is exactly that bound, sent as
+// one Piece filling a whole 256 KiB frame and its tail back to back, is taken by its fixed reader
+// and surfaces intact, and so is a second one on the same connection.
+@test
+fn native_record_pieces_back_to_back(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (dialer, inbox) = result.unwrap(std.wsock.dials(1u64))
+    let peer = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        RecordPeer(inbox: take inbox, clock: clock),
+        record_peer,
+    )
+    let query = query_entry(client_snapshot_query, law_slots())
+    let mut keys: List[Bytes] = list.new()
+    list.push(mut keys, view_entry_key(query))
+    let mut connected = result
+        .unwrap(client_dial(
+        tasks,
+        worker_cost(SocketWorkers),
+        dialer,
+        clock,
+        random,
+        keys,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        Anonymous,
+        None,
+    ))
+    let mut handles: List[Subscription[u8]] = list.new()
+    for argument in [1u8, 2u8] {
+        match subscribe(mut connected, query, argument, 5000u64) {
+            Ok(take handle) => list.push(mut handles, take handle),
+            Error(_) => return Error("an image at the native record bound was not delivered"),
+        }
+    }
+    for handle in handles {
+        let mark: u8 = int.narrow(handle.id)
+        let expected = record_batch(handle.id, NATIVE_RECORD_OFFER, mark)
+        let Batch(_, _, _, groups, ..) = view expected else {
+            return Error("the expected record is not a Batch")
+        }
+        let Complete(_, _, rows, _) = view groups[0u64] else {
+            return Error("the expected record lost its Complete")
+        }
+        let image = match current(connected, handle, 1u64) {
+            Ok(Some(take image)) => take image,
+            _ => return Error("an image at the native record bound is missing"),
+        }
+        if list.len(image.rows) != 1u64 || image.rows[0u64].value != rows[0u64].value {
+            return Error("an image at the native record bound arrived altered")
+        }
+    }
+    close(take connected)
+    result.unwrap(task.join(take peer))
+    Ok(())
+}
