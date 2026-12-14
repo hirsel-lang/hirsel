@@ -1,0 +1,458 @@
+// The compiler's schema and construction plan, as a decode witness carries
+// them. The carrier is the compiler's: decimal words each ending in `\n`, a
+// text as its byte length then its bytes, a list as its count then its rows,
+// an option as 0 or 1 then its value, a variant as its tag then its fields.
+// Rows in order: the canonical schema text, its digest, the document alias,
+// the descriptor's nominals (root first), then the plan's construction rows,
+// result row and hooks.
+//
+// Opening checks every index, offset and width against the rows it names, so
+// construction never writes outside a block. A shape this component does not
+// construct yet is refused here, before any document is read.
+
+/// Where the carrier stopped making sense, as a byte offset.
+pub type Malformed: send + key = Malformed(u64)
+
+/// A well-formed plan naming a shape this component does not construct.
+pub type Unsupported: send + key =
+    SumNominal(u32)
+    | Positional(u32)
+    | FieldDefault(u32)
+    | ScalarShape(String)
+    | UnitShape
+    | TupleShape
+    | MapShape
+
+pub type Refusal: send + key = Carrier(Malformed) | Shape(Unsupported) | Layout(u32)
+
+/// A numeric scalar the plan writes as one little-endian word of its row's size.
+pub type Scalar: send + key = Bool | Char | U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64 | F32 | F64
+
+/// A niche-encoded tag: case `c != dataful` is `start + (c - first)`.
+pub type Niche: send + key {
+    dataful: u32,
+    first: u32,
+    last: u32,
+    start: u64,
+}
+
+pub type Tag: send + key {
+    offset: u64,
+    width: u64,
+    niche: Option[Niche],
+}
+
+pub type Field: send {
+    offset: u64,
+    name: String,
+    node: u32,
+}
+
+pub type Case: send {
+    name: String,
+    fields: List[Field],
+}
+
+pub type Body: send =
+    Unit
+    | Number(Scalar)
+    | Text
+    | Sequence(item: u32, graph: bool)
+    | Record(List[Field])
+    | Sum(tag: Option[Tag], cases: List[Case])
+
+/// One construction row: the physical size and alignment of its slot and the
+/// logical size its storage is charged at.
+pub type Node: send {
+    size: u64,
+    logical: u64,
+    align: u64,
+    body: Body,
+}
+
+/// A hooked nominal and the rows of its hook's value and issue sink.
+pub type Hook: send + key {
+    nominal: u32,
+    value: u32,
+    check: u32,
+}
+
+/// The validation schema, the construction rows, the row of
+/// `Result[T, data.Report]` and the hooks in descriptor order. `hooks[k]`
+/// runs function `k` of the witness's validator operations.
+pub type Plan: send {
+    schema: validate.Schema,
+    nodes: List[Node],
+    result: u32,
+    hooks: List[Hook],
+}
+
+type Reader {
+    data: Bytes,
+    at: u64,
+}
+
+fn bad(r: Reader) -> Refusal {
+    Carrier(Malformed(r.at))
+}
+
+fn word(mut r: Reader) -> Result[u64, Refusal] {
+    let start = r.at
+    let mut n: u64 = 0
+    while r.at < list.len(r.data) {
+        let c = r.data[r.at]
+        if c == b'\n' {
+            if r.at == start {
+                return Error(bad(r))
+            }
+            r.at += 1
+            return Ok(n)
+        }
+        if c < b'0' || c > b'9' || r.at - start >= 20 {
+            return Error(bad(r))
+        }
+        let digit: u64 = int.widen(c - b'0')
+        let Some(m) = int.checked_mul(n, 10u64) else {
+            return Error(bad(r))
+        }
+        let Some(next) = int.checked_add(m, digit) else {
+            return Error(bad(r))
+        }
+        n = next
+        r.at += 1
+    }
+    Error(bad(r))
+}
+
+fn small(mut r: Reader) -> Result[u32, Refusal] {
+    let n = word(mut r)?
+    let Some(v) = int.try_narrow::[u64, u32](n) else {
+        return Error(bad(r))
+    }
+    Ok(v)
+}
+
+fn flag(mut r: Reader) -> Result[bool, Refusal] {
+    match word(mut r)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Error(bad(r)),
+    }
+}
+
+fn text(mut r: Reader) -> Result[String, Refusal] {
+    let n = word(mut r)?
+    if n > list.len(r.data) - r.at {
+        return Error(bad(r))
+    }
+    let mut out: Bytes = list.new()
+    list.append(mut out, list.slice(r.data, r.at, r.at + n))
+    match string.from_utf8(take out) {
+        Ok(s) => {
+            r.at += n
+            Ok(s)
+        },
+        Error(_) => Error(bad(r)),
+    }
+}
+
+fn scalar(take name: String) -> Result[Option[Scalar], Refusal] {
+    let known: List[
+        (String, Scalar),
+    ] = [
+        ("bool", Bool),
+        ("char", Char),
+        ("u8", U8),
+        ("u16", U16),
+        ("u32", U32),
+        ("u64", U64),
+        ("i8", I8),
+        ("i16", I16),
+        ("i32", I32),
+        ("i64", I64),
+        ("f32", F32),
+        ("f64", F64),
+    ]
+    for (spelled, s) in known {
+        if spelled == name {
+            return Ok(Some(s))
+        }
+    }
+    if name == "String" || name == "Bytes" {
+        return Ok(None)
+    }
+    Error(Shape(ScalarShape(name)))
+}
+
+/// One descriptor shape, interned into `shapes`; its index.
+fn shape(mut r: Reader, mut shapes: List[validate.Shape]) -> Result[u32, Refusal] {
+    let s: validate.Shape = match word(mut r)? {
+        0 => {
+            let name = text(mut r)?
+            if name == "u64" {
+                U64
+            } else if name == "String" {
+                Str
+            } else if name == "bool" {
+                Bool
+            } else {
+                return Error(Shape(ScalarShape(name)))
+            }
+        },
+        1 => {
+            return Error(Shape(UnitShape))
+        },
+        2 => ListOf(shape(mut r, mut shapes)?),
+        3 => {
+            return Error(Shape(MapShape))
+        },
+        4 => OptionOf(shape(mut r, mut shapes)?),
+        5 => {
+            return Error(Shape(TupleShape))
+        },
+        6 => Record(small(mut r)?),
+        _ => {
+            return Error(bad(r))
+        },
+    }
+    list.push(mut shapes, s)
+    Ok(int.narrow(list.len(shapes) - 1))
+}
+
+/// The descriptor's nominals as validation records; hooked ones in order.
+fn descriptor(
+    mut r: Reader,
+    mut shapes: List[validate.Shape],
+) -> Result[List[validate.Record], Refusal] {
+    let count = word(mut r)?
+    let mut records: List[validate.Record] = list.new()
+    let mut hooks: u32 = 0
+    let mut i: u64 = 0
+    while i < count {
+        let nominal: u32 = int.narrow(i)
+        let _module = text(mut r)?
+        let name = text(mut r)?
+        if word(mut r)? != 0 {
+            return Error(Shape(SumNominal(nominal)))
+        }
+        let n = word(mut r)?
+        let mut fields: List[validate.Field] = list.new()
+        let mut f: u64 = 0
+        while f < n {
+            let field = text(mut r)?
+            let s = shape(mut r, mut shapes)?
+            if flag(mut r)? {
+                return Error(Shape(FieldDefault(nominal)))
+            }
+            list.push(mut fields, validate.Field(name: field, shape: s))
+            f += 1
+        }
+        let hook = if flag(mut r)? {
+            let _function = text(mut r)?
+            hooks += 1
+            Some(hooks - 1)
+        } else {
+            None
+        }
+        list.push(mut records, validate.Record(name: name, fields: take fields, hook: hook))
+        i += 1
+    }
+    if count == 0 {
+        return Error(bad(r))
+    }
+    Ok(records)
+}
+
+fn fields(mut r: Reader) -> Result[List[Field], Refusal] {
+    let n = word(mut r)?
+    let mut out: List[Field] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        let offset = word(mut r)?
+        let name = text(mut r)?
+        let node = small(mut r)?
+        list.push(mut out, Field(offset: offset, name: name, node: node))
+        i += 1
+    }
+    Ok(out)
+}
+
+fn body(mut r: Reader) -> Result[Body, Refusal] {
+    let b: Body = match word(mut r)? {
+        0 => Unit,
+        1 => {
+            match scalar(text(mut r)?)? {
+                Some(s) => Number(s),
+                None => {
+                    return Error(bad(r))
+                },
+            }
+        },
+        2 => Text,
+        3 => {
+            let item = small(mut r)?
+            Sequence(item: item, graph: flag(mut r)?)
+        },
+        4 => {
+            return Error(Shape(MapShape))
+        },
+        5 => Record(fields(mut r)?),
+        6 => {
+            let tag = if flag(mut r)? {
+                let offset = word(mut r)?
+                let width = word(mut r)?
+                let niche = match word(mut r)? {
+                    0 => None,
+                    1 => {
+                        let dataful = small(mut r)?
+                        let first = small(mut r)?
+                        let last = small(mut r)?
+                        Some(Niche(dataful: dataful, first: first, last: last, start: word(mut r)?))
+                    },
+                    _ => {
+                        return Error(bad(r))
+                    },
+                }
+                Some(Tag(offset: offset, width: width, niche: niche))
+            } else {
+                None
+            }
+            let n = word(mut r)?
+            let mut cases: List[Case] = list.new()
+            let mut i: u64 = 0
+            while i < n {
+                let name = text(mut r)?
+                list.push(mut cases, Case(name: name, fields: fields(mut r)?))
+                i += 1
+            }
+            Sum(tag: tag, cases: take cases)
+        },
+        _ => {
+            return Error(bad(r))
+        },
+    }
+    Ok(b)
+}
+
+/// Open a plan carrier.
+pub fn open(carrier: Bytes) -> Result[Plan, Refusal] {
+    let mut owned: Bytes = list.new()
+    list.append(mut owned, carrier)
+    let mut r = Reader(data: take owned, at: 0)
+    let _canonical = text(mut r)?
+    let _digest = text(mut r)?
+    let module = text(mut r)?
+    let mut shapes: List[validate.Shape] = list.new()
+    let records = descriptor(mut r, mut shapes)?
+    let n = word(mut r)?
+    let mut nodes: List[Node] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        let size = word(mut r)?
+        let logical = word(mut r)?
+        let align = word(mut r)?
+        list.push(mut nodes, Node(size: size, logical: logical, align: align, body: body(mut r)?))
+        i += 1
+    }
+    let result = small(mut r)?
+    let h = word(mut r)?
+    let mut hooks: List[Hook] = list.new()
+    let mut k: u64 = 0
+    while k < h {
+        let nominal = small(mut r)?
+        let value = small(mut r)?
+        list.push(mut hooks, Hook(nominal: nominal, value: value, check: small(mut r)?))
+        k += 1
+    }
+    if r.at != list.len(r.data) {
+        return Error(bad(r))
+    }
+    let plan = Plan(
+        schema: validate.Schema(
+            module: module,
+            root: 0,
+            shapes: take shapes,
+            records: take records,
+        ),
+        nodes: take nodes,
+        result: result,
+        hooks: take hooks,
+    )
+    layout(plan)?
+    Ok(plan)
+}
+
+fn within(nodes: List[Node], size: u64, offset: u64, node: u32) -> bool {
+    let i: u64 = int.widen(node)
+    if i >= list.len(nodes) {
+        return false
+    }
+    match int.checked_add(offset, nodes[i].size) {
+        Some(end) => end <= size,
+        None => false,
+    }
+}
+
+fn place_fields(nodes: List[Node], size: u64, fs: List[Field]) -> bool {
+    for f in fs {
+        if !within(nodes, size, f.offset, f.node) {
+            return false
+        }
+    }
+    true
+}
+
+fn power_of_two(n: u64) -> bool noalloc {
+    n != 0 && n & (n - 1) == 0
+}
+
+/// Refuse a row that names a missing row, writes outside its slot, or has a
+/// word, tag or alignment the builder cannot write. The schema's own indices
+/// are `validate.check`'s, once the hooks are bound to their functions.
+fn layout(p: Plan) -> Result[(), Refusal] {
+    let count = list.len(p.nodes)
+    let mut i: u64 = 0
+    while i < count {
+        let n = view p.nodes[i]
+        let ok = power_of_two(n.align)
+            && match n.body {
+                Unit => true,
+                Number(_) => n.size == 1 || n.size == 2 || n.size == 4 || n.size == 8,
+                Text => n.size >= 24,
+                Sequence(item: item, ..) => n.size >= 24 && int.widen::[u32, u64](item) < count,
+                Record(fs) => place_fields(p.nodes, n.size, fs),
+                Sum(tag, cases) => {
+                    let mut fits = true
+                    if let Some(t) = tag {
+                        let width = t.width == 1 || t.width == 2 || t.width == 4 || t.width == 8
+                        fits = width
+                            && match int.checked_add(t.offset, t.width) {
+                                Some(end) => end <= n.size,
+                                None => false,
+                            }
+                    }
+                    for c in cases {
+                        if !place_fields(p.nodes, n.size, c.fields) {
+                            fits = false
+                        }
+                    }
+                    fits
+                },
+            }
+        if !ok {
+            return Error(Layout(int.narrow(i)))
+        }
+        i += 1
+    }
+    let rows = int.widen::[u32, u64](p.result) < count
+    let mut hooks_ok = rows
+    for h in p.hooks {
+        if int.widen::[u32, u64](h.value) >= count || int.widen::[u32, u64](h.check) >= count {
+            hooks_ok = false
+        }
+    }
+    if !hooks_ok {
+        return Error(Layout(p.result))
+    }
+    Ok(())
+}

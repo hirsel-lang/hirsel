@@ -1,0 +1,633 @@
+// The `std.data.decode` component: one call from the runtime's boundary
+// reads a document against an opened witness and returns the blocks of
+// `Result[T, data.Report]` for the runtime to commit, or a fault.
+//
+// The runtime opens and binds the envelope (`witness.open` is the same
+// contract), debits the work steps `meter.decode_steps(plan, input, limit)`
+// itself, then calls `run`. Every scratch row goes to `admit` before the work
+// it pays for, in this order: the witness opening `16 * plan`, the result
+// block `size + 96`, then validation's rows (`validate`), `validation_bytes`
+// before the first hook of a hooked plan, then one `size + 96` per block
+// built, parent before child. A refused admission stops the call with
+// `Refused`; the runtime reports the fault its own account recorded. The
+// product's `validator_steps` are the steps the hooks spent, settled by the
+// runtime once, on every outcome, a validator fault included.
+
+/// Why no image was produced.
+pub type Fault: send + key =
+    Refused
+    | Cancelled
+    | Plan(plan.Refusal)
+    | Ops(witness.Refusal)
+    | Rules(validate.Refusal)
+    | Unbound
+    | Sites
+
+/// A place in the image: a block and a byte offset in it.
+pub type Place: send + key {
+    block: u32,
+    offset: u64,
+}
+
+/// One block of the image: its bytes, alignment, the storage it is charged,
+/// whether it holds graph references, and the slot of its parent that the
+/// runtime patches with its address (`None` for the result block).
+pub type Block: send {
+    bytes: Bytes,
+    align: u64,
+    charge: u64,
+    graph: bool,
+    parent: Option[Place],
+}
+
+pub type Product: send {
+    validator_steps: u64,
+    result: Result[List[Block], Fault],
+}
+
+type Built {
+    blocks: List[Block],
+}
+
+fn fault(steps: u64, take f: Fault) -> Product {
+    Product(validator_steps: steps, result: Error(f))
+}
+
+/// Decode `input` with the plan carrier and operations section of an opened,
+/// bound witness. `execute` is the runtime's binding: true exactly when the
+/// operations section is present.
+pub fn run(
+    carrier: Bytes,
+    ops: Bytes,
+    execute: bool,
+    take input: Bytes,
+    limits: validate.Limits,
+    admit: scoped fn(u64) -> bool,
+    cancel: scoped[view] fn(u64) -> bool,
+) -> Product {
+    let encoding = list.len(carrier)
+    if !admit(meter.witness_scratch(encoding)) {
+        return fault(0, Refused)
+    }
+    let p = match plan.open(carrier) {
+        Ok(p) => p,
+        Error(r) => {
+            return fault(0, Plan(r))
+        },
+    }
+    let hooked = list.len(p.hooks) != 0
+    if hooked != execute || execute != (list.len(ops) != 0) {
+        return fault(0, Unbound)
+    }
+    let decoded = if execute {
+        match witness.decode(ops) {
+            Ok(o) => o,
+            Error(r) => {
+                return fault(0, Ops(r))
+            },
+        }
+    } else {
+        witness.Ops(
+            rules: exec.Program(functions: list.new(), shapes: list.new(), revision: 0),
+            findings: list.new(),
+            sites: list.new(),
+        )
+    }
+    let mut schema = clone(p.schema)
+    if !bind_hooks(mut schema, p, decoded.sites) {
+        return fault(0, Sites)
+    }
+    let w = validate.Witness(
+        schema: take schema,
+        rules: clone(decoded.rules),
+        findings: clone(decoded.findings),
+        encoding: encoding,
+    )
+    if let Error(r) = validate.check(w) {
+        return fault(0, Rules(r))
+    }
+    let mut out = Built(blocks: list.new())
+    let root = view p.nodes[int.widen::[u32, u64](p.result)]
+    if !block(mut out, admit, None, root.size, root.align, 0, false) {
+        return fault(0, Refused)
+    }
+    let mut checked = validate.validate(w, limits, take input, admit, cancel)
+    let steps = checked.report.validator
+    let at = Place(block: 0, offset: 0)
+    let built = match checked.report.verdict {
+        Refused => false,
+        Cancelled => {
+            return fault(steps, Cancelled)
+        },
+        Valid => {
+            let Some(doc) = replace(mut checked.document, None) else {
+                return fault(steps, Refused)
+            }
+            let f = case(mut out, p, at, p.result, "Ok")
+            value(mut out, admit, p, doc, source.hcfg.root(), offset(at, f.offset), f.node)
+        },
+        _ => {
+            let f = case(mut out, p, at, p.result, "Error")
+            report(mut out, admit, p, decoded, checked.report, offset(at, f.offset), f.node)
+        },
+    }
+    if !built {
+        return fault(steps, Refused)
+    }
+    Product(validator_steps: steps, result: Ok(replace(mut out.blocks, list.new())))
+}
+
+/// Point each hooked record at its hook's function: hook `k` of the plan is
+/// the `k`-th hooked nominal and runs `sites[k].function`.
+fn bind_hooks(mut s: validate.Schema, p: plan.Plan, sites: List[witness.Site]) -> bool {
+    if list.len(sites) != list.len(p.hooks) {
+        return false
+    }
+    let mut k: u64 = 0
+    while k < list.len(p.hooks) {
+        let r: u64 = int.widen(p.hooks[k].nominal)
+        if r >= list.len(s.records) || s.records[r].hook != Some(int.narrow::[u64, u32](k)) {
+            return false
+        }
+        s.records[r].hook = Some(sites[k].function)
+        k += 1
+    }
+    true
+}
+
+fn offset(at: Place, n: u64) -> Place {
+    Place(block: at.block, offset: at.offset + n)
+}
+
+fn block(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    parent: Option[Place],
+    size: u64,
+    align: u64,
+    charge: u64,
+    graph: bool,
+) -> bool {
+    let Some(price) = int.checked_add(size, 96u64) else {
+        return false
+    }
+    if !admit(price) {
+        return false
+    }
+    let mut zeros: Bytes = list.with_capacity(size)
+    list.fill(mut zeros, size, 0u8)
+    list.push(
+        mut out.blocks,
+        Block(bytes: take zeros, align: align, charge: charge, graph: graph, parent: parent),
+    )
+    true
+}
+
+fn word(mut out: Built, at: Place, size: u64, w: u64) {
+    let b: u64 = int.widen(at.block)
+    let mut j: u64 = 0
+    while j < size {
+        out.blocks[b].bytes[at.offset + j] = int.truncate(w >> (8 * j))
+        j += 1
+    }
+}
+
+fn length(mut out: Built, at: Place, n: u64) {
+    word(mut out, offset(at, 8), 8, n)
+    word(mut out, offset(at, 16), 8, n)
+}
+
+fn last(out: Built) -> u32 {
+    int.narrow(list.len(out.blocks) - 1)
+}
+
+/// A text or byte string: a child block of its bytes when non-empty, then
+/// its length words.
+fn text(mut out: Built, admit: scoped fn(u64) -> bool, at: Place, s: Bytes) -> bool {
+    let n = list.len(s)
+    if n != 0 {
+        let Some(charge) = meter.seq(n, 1) else {
+            return false
+        }
+        if !block(mut out, admit, Some(at), n, 1, charge, false) {
+            return false
+        }
+        let b: u64 = int.widen(last(out))
+        let mut i: u64 = 0
+        while i < n {
+            out.blocks[b].bytes[i] = s[i]
+            i += 1
+        }
+    }
+    length(mut out, at, n)
+    true
+}
+
+/// Write the tag of case `name` of sum row `node` and return its first field.
+fn case(mut out: Built, p: plan.Plan, at: Place, node: u32, name: String) -> plan.Field {
+    let Sum(tag: tag, cases: cases) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a sum")
+    }
+    let mut i: u64 = 0
+    while i < list.len(cases) {
+        if cases[i].name == name {
+            if let Some(t) = tag {
+                if let Some(w) = case_word(t, int.narrow(i)) {
+                    word(mut out, offset(at, t.offset), t.width, w)
+                }
+            }
+            return match list.len(cases[i].fields) {
+                0 => plan.Field(offset: 0, name: "", node: node),
+                _ => clone(cases[i].fields[0]),
+            }
+        }
+        i += 1
+    }
+    fail("plan: missing case")
+}
+
+/// The tag word of case `i`: its index, or under a niche nothing for the
+/// dataful case and `start + (i - first)` within the tag's width otherwise.
+fn case_word(t: plan.Tag, i: u32) -> Option[u64] {
+    match t.niche {
+        None => Some(int.widen(i)),
+        Some(n) => {
+            if i == n.dataful {
+                return None
+            }
+            let raw = int.wrapping_add(n.start, int.widen::[u32, u64](int.wrapping_sub(i, n.first)))
+            Some(
+                if t.width >= 8 {
+                    raw
+                } else {
+                    raw & ((1u64 << (8 * t.width)) - 1)
+                },
+            )
+        },
+    }
+}
+
+fn rows(p: plan.Plan, node: u32) -> List[plan.Field] {
+    match p.nodes[int.widen::[u32, u64](node)].body {
+        Record(fs) => clone(fs),
+        _ => fail("plan: not a record"),
+    }
+}
+
+/// A sequence of `n` items of row `node`: one child block, then the length
+/// words; `fill` writes item `i` at its place.
+fn sequence(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: plan.Plan,
+    at: Place,
+    node: u32,
+    n: u64,
+    fill: scoped fn(mut Built, Place, u32, u64) -> bool,
+) -> bool {
+    let Sequence(item: item, graph: graph) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a sequence")
+    }
+    let child = view p.nodes[int.widen::[u32, u64](item)]
+    if n != 0 && child.size != 0 {
+        let Some(physical) = int.checked_mul(n, child.size) else {
+            return false
+        }
+        let Some(charge) = meter.seq(n, child.logical) else {
+            return false
+        }
+        if !block(mut out, admit, Some(at), physical, child.align, charge, graph) {
+            return false
+        }
+        let b = last(out)
+        let mut i: u64 = 0
+        while i < n {
+            if !fill(mut out, Place(block: b, offset: i * child.size), item, i) {
+                return false
+            }
+            i += 1
+        }
+    }
+    length(mut out, at, n)
+    if child.size == 0 {
+        word(mut out, offset(at, 16), 8, 18446744073709551615)
+    }
+    true
+}
+
+fn unwrap_groups(doc: source.hcfg.Document, at: source.hcfg.NodeId) -> source.hcfg.NodeId {
+    let mut id = at
+    while source.hcfg.node(doc, id).kind == source.hcfg.GROUP {
+        id = source.hcfg.child(doc, id, 0)
+    }
+    id
+}
+
+fn labelled(
+    doc: source.hcfg.Document,
+    id: source.hcfg.NodeId,
+    name: String,
+) -> Option[source.hcfg.NodeId] {
+    let n = source.hcfg.node(doc, id)
+    for k in 0u32 .. n.count {
+        let arg = source.hcfg.child(doc, id, k)
+        let label = source.hcfg.token(doc, source.hcfg.node(doc, arg).token).span
+        if source.lex.spelled(doc.source, label, name) {
+            return Some(source.hcfg.child(doc, arg, 0))
+        }
+    }
+    None
+}
+
+/// Build the value of a valid document node at `at` as construction row `node`.
+fn value(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: plan.Plan,
+    doc: source.hcfg.Document,
+    at_node: source.hcfg.NodeId,
+    at: Place,
+    node: u32,
+) -> bool {
+    let id = unwrap_groups(doc, at_node)
+    let n = source.hcfg.node(doc, id)
+    let row = view p.nodes[int.widen::[u32, u64](node)]
+    match row.body {
+        Unit => true,
+        Number(scalar) => {
+            let w: u64 = match scalar {
+                Bool => if source.lex.spelled(doc.source, n.span, "true") {
+                    1
+                } else {
+                    0
+                },
+                _ => {
+                    let t = source.hcfg.token(doc, n.token)
+                    let Ok(
+                        i,
+                    ) = source.number.integer(doc.source, t, source.number.U64, false) else {
+                        fail("validated integer")
+                    }
+                    i.magnitude
+                },
+            }
+            word(mut out, at, row.size, w)
+            true
+        },
+        Text => {
+            let mut s: Bytes = list.new()
+            if !source.lex.decode(
+                doc.source,
+                source.hcfg.token(doc, n.token),
+                mut s,
+                18446744073709551615,
+            ) {
+                fail("validated string")
+            }
+            text(mut out, admit, at, s)
+        },
+        Sequence(
+            ..,
+        ) => sequence(
+            mut out,
+            admit,
+            p,
+            at,
+            node,
+            int.widen(n.count),
+            scoped fn(mut o: Built, place: Place, item: u32, i: u64) -> bool {
+                value(mut o, admit, p, doc, source.hcfg.child(doc, id, int.narrow(i)), place, item)
+            },
+        ),
+        Record(fs) => {
+            for f in fs {
+                let place = offset(at, f.offset)
+                let ok = match labelled(doc, id, f.name) {
+                    Some(v) => value(mut out, admit, p, doc, v, place, f.node),
+                    None => {
+                        let _ = case(mut out, p, place, f.node, "None")
+                        true
+                    },
+                }
+                if !ok {
+                    return false
+                }
+            }
+            true
+        },
+        Sum(..) => {
+            if n.kind == source.hcfg.NAME {
+                let _ = case(mut out, p, at, node, "None")
+                true
+            } else {
+                let f = case(mut out, p, at, node, "Some")
+                value(
+                    mut out,
+                    admit,
+                    p,
+                    doc,
+                    source.hcfg.child(doc, id, 0),
+                    offset(at, f.offset),
+                    f.node,
+                )
+            }
+        },
+    }
+}
+
+fn label(kind: validate.LimitKind) -> String {
+    match kind {
+        InputBytes => "input bytes",
+        Depth => "depth",
+        Nodes => "nodes",
+        Collection => "collection length",
+        DecodedBytes => "decoded bytes",
+        ComparisonBytes => "key comparisons",
+        Diagnostics => "diagnostics",
+        ValidationSteps => "validation_steps",
+        ValidationBytes => "validation_bytes",
+    }
+}
+
+/// An issue's `data` code and message, and the role of its primary origin.
+fn describe(o: witness.Ops, code: validate.Code) -> (String, String, String) {
+    match code {
+        Syntax(_) => ("data.syntax", "data syntax", "Value"),
+        Root => ("data.root", "wrong nominal root", "Value"),
+        Label => ("data.field", "expected a labelled field", "Value"),
+        UnknownField => ("data.unknown_field", "unknown field", "Label"),
+        DuplicateField => ("data.duplicate_field", "duplicate field", "Label"),
+        MissingField => ("data.missing_field", "missing required field", "Omitted"),
+        Type => ("data.structure", "wrong value shape", "Value"),
+        Scalar => ("data.scalar", "expected scalar literal", "Value"),
+        MapPair => ("data.map_pair", "expected a string-key pair", "Value"),
+        MapKey => ("data.map_key", "expected string key", "MapKey"),
+        DuplicateKey => ("data.duplicate_key", "duplicate map key", "MapKey"),
+        Rule(k) => {
+            let f = view o.findings[int.widen::[u32, u64](k)]
+            (clone(f.code), clone(f.message), "Value")
+        },
+    }
+}
+
+fn span(mut out: Built, p: plan.Plan, at: Place, node: u32, s: source.lex.Span) {
+    let fs = rows(p, node)
+    word(mut out, offset(at, fs[0].offset), 8, int.widen(s.start))
+    word(mut out, offset(at, fs[1].offset), 8, source.lex.end(s))
+}
+
+fn origin(mut out: Built, p: plan.Plan, at: Place, node: u32, role: String, s: source.lex.Span) {
+    for f in rows(p, node) {
+        let dest = offset(at, f.offset)
+        if f.name == "role" {
+            let _ = case(mut out, p, dest, f.node, role)
+        } else {
+            span(mut out, p, dest, f.node, s)
+        }
+    }
+}
+
+fn issue(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: plan.Plan,
+    o: witness.Ops,
+    found: validate.Issue,
+    at: Place,
+    node: u32,
+) -> bool {
+    let (code, message, role) = describe(o, found.code)
+    for f in rows(p, node) {
+        let dest = offset(at, f.offset)
+        let ok = if f.name == "code" {
+            text(mut out, admit, dest, string.as_bytes(code))
+        } else if f.name == "message" {
+            text(mut out, admit, dest, string.as_bytes(message))
+        } else if f.name == "path" {
+            sequence(
+                mut out,
+                admit,
+                p,
+                dest,
+                f.node,
+                list.len(found.path),
+                scoped fn(mut b: Built, place: Place, _: u32, i: u64) -> bool {
+                    text(mut b, admit, place, string.as_bytes(found.path[i]))
+                },
+            )
+        } else if f.name == "primary" {
+            origin(mut out, p, dest, f.node, role, found.primary)
+            true
+        } else {
+            match found.related {
+                Some(r) => {
+                    let arg = case(mut out, p, dest, f.node, "Some")
+                    origin(mut out, p, offset(dest, arg.offset), arg.node, role, r)
+                },
+                None => {
+                    let _ = case(mut out, p, dest, f.node, "None")
+                },
+            }
+            true
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn report(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: plan.Plan,
+    o: witness.Ops,
+    r: validate.Report,
+    at: Place,
+    node: u32,
+) -> bool {
+    for f in rows(p, node) {
+        let dest = offset(at, f.offset)
+        let ok = if f.name == "outcome" {
+            match r.verdict {
+                Limit(kind) => {
+                    let arg = case(mut out, p, dest, f.node, "Limit")
+                    text(mut out, admit, offset(dest, arg.offset), string.as_bytes(label(kind)))
+                },
+                ValidatorFault(function) => {
+                    let arg = case(mut out, p, dest, f.node, "ValidatorFault")
+                    let site = rule_site(o, function)
+                    let place = offset(dest, arg.offset)
+                    let mut ok = true
+                    for g in rows(p, arg.node) {
+                        if g.name == "source" {
+                            ok = ok
+                                && text(
+                                    mut out,
+                                    admit,
+                                    offset(place, g.offset),
+                                    string.as_bytes(site.source),
+                                )
+                        } else {
+                            let s = rows(p, g.node)
+                            word(
+                                mut out,
+                                offset(place, g.offset + s[0].offset),
+                                8,
+                                int.widen(site.start),
+                            )
+                            word(
+                                mut out,
+                                offset(place, g.offset + s[1].offset),
+                                8,
+                                int.widen(site.end),
+                            )
+                        }
+                    }
+                    ok
+                },
+                _ => {
+                    let _ = case(mut out, p, dest, f.node, "Invalid")
+                    true
+                },
+            }
+        } else if f.name == "issues" {
+            sequence(
+                mut out,
+                admit,
+                p,
+                dest,
+                f.node,
+                list.len(r.issues),
+                scoped fn(mut b: Built, place: Place, item: u32, i: u64) -> bool {
+                    issue(mut b, admit, p, o, r.issues[i], place, item)
+                },
+            )
+        } else {
+            word(
+                mut out,
+                dest,
+                1,
+                if r.truncated {
+                    1
+                } else {
+                    0
+                },
+            )
+            true
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn rule_site(o: witness.Ops, function: u32) -> witness.Site {
+    for s in o.sites {
+        if s.function == function {
+            return clone(s)
+        }
+    }
+    witness.Site(function: function, source: "", start: 0, end: 0)
+}

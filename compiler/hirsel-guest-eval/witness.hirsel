@@ -1,0 +1,383 @@
+// The decode witness: the compiler's plan carrier sealed with this
+// component's closed validator operations under one envelope the runtime
+// opens and binds before it runs anything.
+//
+// Envelope, little-endian, 64-byte header:
+//   "HDW\x01" | version u32 = 1 | component digest [32] | slot size u64 |
+//   slot align u64 | plan length u64 | plan | operations
+// Operations section v1 (absent, zero bytes, when the plan has no hooks; the
+// digest is then all zeros and no component code runs a hook):
+//   version u32 = 1 | revision u64 | functions u32, each
+//     frame u64 | site u32 | slots u32 | ops u32, each tag u8 then its operand
+//     (Const i64, Jump/Branch/Call/Issue/Fail u32, Alloc u64)
+//   | findings u32, each code text | message text | field 0 or 1 then u32
+//   | hooks u32, each function u32 | source text | span start u32 | end u32
+// A text is its length u32 then its UTF-8 bytes. Every count is bounded by
+// the section's remaining bytes before anything is allocated for it.
+//
+// The component digest is the SHA-256 of `TABLE`, the operation table and
+// schedule the executor prices by, so a component with another table or
+// price is refused by digest before it is called.
+
+pub const MAGIC: u32 = 0x01574448
+
+pub const VERSION: u32 = 1
+
+pub const HEADER: u64 = 64
+
+pub const OPS_VERSION: u32 = 1
+
+/// The operation table: one row per operation, tag, name, steps. Then the
+/// schedule's workspace prices. Hook code uses tags 0 to 17.
+pub const TABLE: String =
+    "hirsel.ai/guest_eval data.decode operations v1\n0 Const 1\n1 Arg 1\n2 Input 1\n3 InputLen 1\n4 Add 1\n5 Sub 1\n6 Mul 1\n7 Less 1\n8 Equal 1\n9 Dup 1\n10 Pop 1\n11 Jump 1\n12 Branch 1\n13 Call 1\n14 Return 1\n15 Alloc 1\n16 Issue 1\n17 Fail 1\noperand 8\nalloc round8\nactivations 64\ntransfer 1 step 8 bytes per value\n"
+
+/// The component digest the envelope binds: SHA-256 of `TABLE`.
+pub fn digest() -> Bytes {
+    let d = std.sha256.hash(string.as_bytes(TABLE))
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut out, d[i])
+    }
+    out
+}
+
+/// The slot the runtime patches with the result's address.
+pub type Slot: send + key {
+    size: u64,
+    align: u64,
+}
+
+/// An envelope refused before any component code runs, in the runtime's
+/// order; `Ops` is an operations section this component cannot decode.
+pub type Refusal: send + key = Truncated | Magic | Version(u32) | Digest | SlotShape | Ops(u64)
+
+/// One hook's rule site, reported by a validator fault.
+pub type Site: send {
+    function: u32,
+    source: String,
+    start: u32,
+    end: u32,
+}
+
+/// The decoded operations section.
+pub type Ops: send {
+    rules: exec.Program,
+    findings: List[validate.Finding],
+    sites: List[Site],
+}
+
+/// An opened envelope: its digest, slot, plan carrier and operation bytes.
+pub type Opened: send {
+    digest: Bytes,
+    slot: Slot,
+    plan: Bytes,
+    ops: Bytes,
+}
+
+fn put_text(mut out: Bytes, s: String) {
+    list.put_word_le(mut out, int.narrow::[u64, u32](string.byte_len(s)))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn tag(op: exec.Op) -> u8 {
+    match op {
+        Const(_) => 0,
+        Arg => 1,
+        Input => 2,
+        InputLen => 3,
+        Add => 4,
+        Sub => 5,
+        Mul => 6,
+        Less => 7,
+        Equal => 8,
+        Dup => 9,
+        Pop => 10,
+        Jump(_) => 11,
+        Branch(_) => 12,
+        Call(_) => 13,
+        Return => 14,
+        Alloc(_) => 15,
+        Issue(_) => 16,
+        Fail(_) => 17,
+        Div => 18,
+        Unwrap => 19,
+        Make(_) => 20,
+        Store(_) => 21,
+        Take(_) => 22,
+    }
+}
+
+/// Encode an operations section. Hook code only: `check` refuses the rest.
+pub fn encode(o: Ops) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, OPS_VERSION)
+    list.put_word_le(mut out, o.rules.revision)
+    list.put_word_le(mut out, int.narrow::[u64, u32](list.len(o.rules.functions)))
+    for f in o.rules.functions {
+        list.put_word_le(mut out, f.frame)
+        list.put_word_le(mut out, f.site)
+        list.put_word_le(mut out, f.slots)
+        list.put_word_le(mut out, int.narrow::[u64, u32](list.len(f.ops)))
+        for op in f.ops {
+            list.push(mut out, tag(op))
+            match op {
+                Const(v) => list.put_word_le(mut out, v),
+                Jump(i) | Branch(i) | Call(i) | Issue(i) | Fail(i) => list.put_word_le(mut out, i),
+                Alloc(n) => list.put_word_le(mut out, n),
+                _ => {},
+            }
+        }
+    }
+    list.put_word_le(mut out, int.narrow::[u64, u32](list.len(o.findings)))
+    for found in o.findings {
+        put_text(mut out, found.code)
+        put_text(mut out, found.message)
+        match found.field {
+            Some(f) => {
+                list.push(mut out, 1u8)
+                list.put_word_le(mut out, f)
+            },
+            None => list.push(mut out, 0u8),
+        }
+    }
+    list.put_word_le(mut out, int.narrow::[u64, u32](list.len(o.sites)))
+    for s in o.sites {
+        list.put_word_le(mut out, s.function)
+        put_text(mut out, s.source)
+        list.put_word_le(mut out, s.start)
+        list.put_word_le(mut out, s.end)
+    }
+    out
+}
+
+type Cursor {
+    data: Bytes,
+    at: u64,
+}
+
+fn need(c: Cursor, n: u64) -> Result[(), Refusal] {
+    if n > list.len(c.data) - c.at {
+        return Error(Ops(c.at))
+    }
+    Ok(())
+}
+
+fn u8_at(mut c: Cursor) -> Result[u8, Refusal] {
+    need(c, 1)?
+    let v = c.data[c.at]
+    c.at += 1
+    Ok(v)
+}
+
+fn u32_at(mut c: Cursor) -> Result[u32, Refusal] {
+    need(c, 4)?
+    let v: u32 = list.word_le(c.data, c.at)
+    c.at += 4
+    Ok(v)
+}
+
+fn u64_at(mut c: Cursor) -> Result[u64, Refusal] {
+    need(c, 8)?
+    let v: u64 = list.word_le(c.data, c.at)
+    c.at += 8
+    Ok(v)
+}
+
+/// A count of rows each at least `least` bytes long, refused when the
+/// section cannot hold that many.
+fn count(mut c: Cursor, least: u64) -> Result[u64, Refusal] {
+    let n: u64 = int.widen(u32_at(mut c)?)
+    let Some(room) = int.checked_mul(n, least) else {
+        return Error(Ops(c.at))
+    }
+    need(c, room)?
+    Ok(n)
+}
+
+fn text_at(mut c: Cursor) -> Result[String, Refusal] {
+    let n: u64 = int.widen(u32_at(mut c)?)
+    need(c, n)?
+    let mut out: Bytes = list.new()
+    list.append(mut out, list.slice(c.data, c.at, c.at + n))
+    match string.from_utf8(take out) {
+        Ok(s) => {
+            c.at += n
+            Ok(s)
+        },
+        Error(_) => Error(Ops(c.at)),
+    }
+}
+
+fn op_at(mut c: Cursor) -> Result[exec.Op, Refusal] {
+    let at = c.at
+    let op: exec.Op = match u8_at(mut c)? {
+        0 => {
+            need(c, 8)?
+            let v: i64 = list.word_le(c.data, c.at)
+            c.at += 8
+            Const(v)
+        },
+        1 => Arg,
+        2 => Input,
+        3 => InputLen,
+        4 => Add,
+        5 => Sub,
+        6 => Mul,
+        7 => Less,
+        8 => Equal,
+        9 => Dup,
+        10 => Pop,
+        11 => Jump(u32_at(mut c)?),
+        12 => Branch(u32_at(mut c)?),
+        13 => Call(u32_at(mut c)?),
+        14 => Return,
+        15 => Alloc(u64_at(mut c)?),
+        16 => Issue(u32_at(mut c)?),
+        17 => Fail(u32_at(mut c)?),
+        _ => {
+            return Error(Ops(at))
+        },
+    }
+    Ok(op)
+}
+
+/// Decode an operations section exactly; trailing bytes are refused.
+pub fn decode(section: Bytes) -> Result[Ops, Refusal] {
+    let mut owned: Bytes = list.new()
+    list.append(mut owned, section)
+    let mut c = Cursor(data: take owned, at: 0)
+    if u32_at(mut c)? != OPS_VERSION {
+        return Error(Ops(0))
+    }
+    let revision = u64_at(mut c)?
+    let nf = count(mut c, 20)?
+    let mut functions: List[exec.Function] = list.new()
+    let mut i: u64 = 0
+    while i < nf {
+        let frame = u64_at(mut c)?
+        let site = u32_at(mut c)?
+        let slots = u32_at(mut c)?
+        let n = count(mut c, 1)?
+        let mut ops: List[exec.Op] = list.new()
+        let mut k: u64 = 0
+        while k < n {
+            list.push(mut ops, op_at(mut c)?)
+            k += 1
+        }
+        list.push(
+            mut functions,
+            exec.Function(ops: take ops, frame: frame, site: site, slots: slots),
+        )
+        i += 1
+    }
+    let nfind = count(mut c, 9)?
+    let mut findings: List[validate.Finding] = list.new()
+    let mut j: u64 = 0
+    while j < nfind {
+        let code = text_at(mut c)?
+        let message = text_at(mut c)?
+        let field = match u8_at(mut c)? {
+            0 => None,
+            1 => Some(u32_at(mut c)?),
+            _ => {
+                return Error(Ops(c.at - 1))
+            },
+        }
+        list.push(mut findings, validate.Finding(code: code, message: message, field: field))
+        j += 1
+    }
+    let ns = count(mut c, 16)?
+    let mut sites: List[Site] = list.new()
+    let mut s: u64 = 0
+    while s < ns {
+        let function = u32_at(mut c)?
+        let source = text_at(mut c)?
+        let start = u32_at(mut c)?
+        let end = u32_at(mut c)?
+        list.push(mut sites, Site(function: function, source: source, start: start, end: end))
+        s += 1
+    }
+    if c.at != list.len(c.data) {
+        return Error(Ops(c.at))
+    }
+    Ok(Ops(
+        rules: exec.Program(functions: take functions, shapes: list.new(), revision: revision),
+        findings: take findings,
+        sites: take sites,
+    ))
+}
+
+/// Seal a plan carrier and an operations section (empty for a plan without
+/// hooks, which binds the all-zero digest).
+pub fn seal(slot: Slot, plan: Bytes, ops: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(HEADER + list.len(plan) + list.len(ops))
+    list.put_word_le(mut out, MAGIC)
+    list.put_word_le(mut out, VERSION)
+    if list.len(ops) == 0 {
+        for _ in 0u64 .. 32 {
+            list.push(mut out, 0u8)
+        }
+    } else {
+        list.append(mut out, digest())
+    }
+    list.put_word_le(mut out, slot.size)
+    list.put_word_le(mut out, slot.align)
+    list.put_word_le(mut out, list.len(plan))
+    list.append(mut out, plan)
+    list.append(mut out, ops)
+    out
+}
+
+fn power_of_two(n: u64) -> bool noalloc {
+    n != 0 && n & (n - 1) == 0
+}
+
+/// Open and bind an envelope as the runtime does: an empty operations
+/// section must carry the all-zero digest, any other this component's.
+pub fn open(envelope: Bytes) -> Result[Opened, Refusal] {
+    let total = list.len(envelope)
+    if total < 8 {
+        return Error(Truncated)
+    }
+    if list.word_le::[u32](envelope, 0) != MAGIC {
+        return Error(Magic)
+    }
+    let version: u32 = list.word_le(envelope, 4)
+    if version != VERSION {
+        return Error(Version(version))
+    }
+    if total < HEADER {
+        return Error(Truncated)
+    }
+    let mut d: Bytes = list.new()
+    list.append(mut d, list.slice(envelope, 8, 40))
+    let size: u64 = list.word_le(envelope, 40)
+    let align: u64 = list.word_le(envelope, 48)
+    if size == 0 || !power_of_two(align) {
+        return Error(SlotShape)
+    }
+    let len: u64 = list.word_le(envelope, 56)
+    if len > total - HEADER {
+        return Error(Truncated)
+    }
+    let mut plan: Bytes = list.new()
+    list.append(mut plan, list.slice(envelope, HEADER, HEADER + len))
+    let mut ops: Bytes = list.new()
+    list.append(mut ops, list.slice(envelope, HEADER + len, total))
+    let mut zero = true
+    for b in d {
+        if b != 0 {
+            zero = false
+        }
+    }
+    let bound = if list.len(ops) == 0 {
+        zero
+    } else {
+        d == digest()
+    }
+    if !bound {
+        return Error(Digest)
+    }
+    Ok(Opened(digest: take d, slot: Slot(size: size, align: align), plan: take plan, ops: take ops))
+}

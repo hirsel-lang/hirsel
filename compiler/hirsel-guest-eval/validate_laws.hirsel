@@ -14,6 +14,10 @@ fn never(_: u64) -> bool {
     false
 }
 
+fn always(_: u64) -> bool {
+    true
+}
+
 fn b(s: String) -> Bytes {
     let mut out: Bytes = list.new()
     list.append(mut out, string.as_bytes(s))
@@ -94,6 +98,7 @@ fn server() -> validate.Witness {
             ],
         ),
         rules: exec.Program(functions: list.new(), shapes: list.new(), revision: 1),
+        findings: list.new(),
         encoding: ENCODING,
     )
 }
@@ -101,7 +106,29 @@ fn server() -> validate.Witness {
 const DOC: String = "app.Server(port: 80, name: \"ab\", tags: [\"x\", \"yz\"], env: [(\"k\", 1)])"
 
 fn run(w: validate.Witness, limits: validate.Limits, text: String) -> validate.Report {
-    validate.validate(w, limits, b(text), never)
+    clone(validate.validate(w, limits, b(text), always, never).report)
+}
+
+/// The report and every admission asked for, in order; the admission at
+/// index `refuse` (if any) is refused.
+fn admitted(
+    w: validate.Witness,
+    limits: validate.Limits,
+    text: String,
+    refuse: u64,
+) -> (validate.Report, List[u64]) {
+    let mut rows: List[u64] = list.new()
+    let checked = validate.validate(
+        w,
+        limits,
+        b(text),
+        scoped fn(n: u64) -> bool {
+            list.push(mut rows, n)
+            list.len(rows) != refuse + 1
+        },
+        never,
+    )
+    (clone(checked.report), rows)
 }
 
 /// The span of the `nth` occurrence of `needle` in `text`, found by byte search.
@@ -172,21 +199,24 @@ fn limits_one_less_exact_one_more() -> Result[(), ()] {
 }
 
 /// bug: The decode charge counts a refused document's bytes, drops the
-/// witness opening, or scratch rows are admitted out of order or mispriced.
+/// witness opening, scratch rows are admitted out of order or mispriced, or
+/// work continues past a refused admission.
 /// oracle: steps = ceil(100 / 32) + input + 1, input counted only when
-/// admitted; rows = witness 100 * 16, node table 128 * (input + 1), Server
-/// 5 * 128 + 4 * 48, tags 2 * 96, env 1 * 96, in entry order.
+/// admitted; rows = node table 128 * (input + 1), Server 5 * 128 + 4 * 48,
+/// tags 2 * 96, env 1 * 96, in entry order; a refused input asks for none.
+/// Refusing the Server row (index 1) asks for nothing after it.
 @test
 fn decode_charge_and_scratch_rows_are_exact() -> Result[(), ()] {
     let n = string.byte_len(DOC)
-    let ok = run(server(), roomy(), DOC)
+    let (ok, rows) = admitted(server(), roomy(), DOC, LOTS)
     assert(ok.verdict == Valid && ok.steps == OPENED + n + 1)
-    assert(list.len(ok.rows) == 5)
-    assert(ok.rows[0] == 1600 && ok.rows[1] == 128 * (n + 1))
-    assert(ok.rows[2] == 832 && ok.rows[3] == 192 && ok.rows[4] == 96)
-    let refused = run(server(), with(InputBytes, n - 1), DOC)
-    assert(refused.verdict == Limit(InputBytes) && refused.steps == OPENED + 1)
-    assert(list.len(refused.rows) == 1 && refused.rows[0] == 1600)
+    assert(rows == [128 * (n + 1), 832, 192, 96])
+    let (cut, rows) = admitted(server(), with(InputBytes, n - 1), DOC, LOTS)
+    assert(cut.verdict == Limit(InputBytes) && cut.steps == OPENED + 1)
+    assert(list.len(rows) == 0)
+    let (refused, rows) = admitted(server(), roomy(), DOC, 1)
+    assert(refused.verdict == Refused && refused.steps == OPENED + n + 1)
+    assert(rows == [128 * (n + 1), 832] && list.len(refused.issues) == 0)
     Ok(())
 }
 
@@ -284,36 +314,42 @@ fn cancellation_at_every_checkpoint() -> Result[(), ()] {
     let checkpoints: u64 = 9
     let mut k: u64 = 0
     while k < checkpoints {
-        let r = validate.validate(
-            server(),
-            roomy(),
-            b(DOC),
-            fn(at: u64) -> bool {
-                at == k
-            },
-        )
+        let r = run_cancelled(k)
         assert(r.verdict == Cancelled && r.steps == steps && r.held == 0)
         k += 1
     }
-    let past = validate.validate(
-        server(),
-        roomy(),
-        b(DOC),
-        fn(at: u64) -> bool {
-            at == checkpoints
-        },
-    )
+    let past = run_cancelled(checkpoints)
     assert(past.verdict == Valid && past.steps == steps)
     Ok(())
+}
+
+fn run_cancelled(at: u64) -> validate.Report {
+    clone(
+        validate.validate(
+            server(),
+            roomy(),
+            b(DOC),
+            always,
+            fn(now: u64) -> bool {
+                now == at
+            },
+        )
+            .report,
+    )
 }
 
 fn rule(take ops: List[exec.Op]) -> exec.Function {
     exec.Function(ops: take ops, frame: 16, site: 4, slots: 0)
 }
 
+fn finding(take code: String, field: Option[u32]) -> validate.Finding {
+    validate.Finding(code: code, message: "", field: field)
+}
+
 /// `app.Pair(a: Inner, b: Inner)` with hook `hook` on Pair and hook 0 on Inner.
 /// Rules: 0 files issue 7 unless n < 10 (7 operations when it passes, 8 when
-/// it files); 1 fails; 2 files issue 9 and returns (3 operations).
+/// it files); 1 fails; 2 files issue 9 and returns (3 operations). Finding 7
+/// names Inner's field `n`, finding 9 the hooked record itself.
 fn pair(hook: u32) -> validate.Witness {
     validate.Witness(
         schema: validate.Schema(
@@ -338,6 +374,18 @@ fn pair(hook: u32) -> validate.Witness {
             shapes: list.new(),
             revision: 2,
         ),
+        findings: [
+            finding("f0", None),
+            finding("f1", None),
+            finding("f2", None),
+            finding("f3", None),
+            finding("f4", None),
+            finding("f5", None),
+            finding("f6", None),
+            finding("inner.range", Some(0)),
+            finding("f8", None),
+            finding("pair.whole", None),
+        ],
         encoding: ENCODING,
     )
 }
@@ -348,11 +396,12 @@ const PAIR: String = "app.Pair(a: Inner(n: 3), b: Inner(n: 12))"
 /// origin, the shared validation budget admits one step too many or too few,
 /// or a stopped hook keeps validation workspace.
 /// oracle: transfers 1 + 1 + 2 steps plus 7 + 8 + 3 operations = 22; the
-/// Inner(n: 12) hook files 7 at its span, then Pair files 9 at the document.
+/// Inner(n: 12) hook files 7 at its field `n`'s value `12` with path b.n,
+/// then Pair files 9 at the whole document with the empty path.
 @test
 fn validation_steps_one_less_exact_one_more() -> Result[(), ()] {
     let decode = OPENED + string.byte_len(PAIR) + 1
-    let b12 = find(PAIR, "Inner(n: 12)", 0)
+    let b12 = find(PAIR, "12", 0)
     let whole = source.lex.span(0, string.byte_len(PAIR))
     let less = run(pair(2), with(ValidationSteps, 21), PAIR)
     assert(less.verdict == Limit(ValidationSteps) && less.steps == decode + 21 && less.held == 0)
@@ -361,7 +410,9 @@ fn validation_steps_one_less_exact_one_more() -> Result[(), ()] {
     assert(
         list.len(exact.issues) == 2
             && issue(exact, 0, Rule(7), b12, None)
-            && issue(exact, 1, Rule(9), whole, None),
+            && issue(exact, 1, Rule(9), whole, None)
+            && exact.issues[0].path == ["b", "n"]
+            && list.len(exact.issues[1].path) == 0,
     )
     let more = run(pair(2), with(ValidationSteps, 23), PAIR)
     assert(more.verdict == Invalid && more.steps == decode + 22 && more.held == 0)
@@ -391,7 +442,7 @@ fn validator_failure_is_a_fault() -> Result[(), ()] {
     let r = run(pair(1), roomy(), PAIR)
     assert(r.verdict == ValidatorFault(1) && r.held == 0)
     assert(r.steps == OPENED + string.byte_len(PAIR) + 1 + 20)
-    assert(list.len(r.issues) == 1 && issue(r, 0, Rule(7), find(PAIR, "Inner(n: 12)", 0), None))
+    assert(list.len(r.issues) == 1 && issue(r, 0, Rule(7), find(PAIR, "12", 0), None))
     Ok(())
 }
 
@@ -439,16 +490,9 @@ fn stopped_validations_release_their_memory() -> Result[(), ()] {
             let fits = bound bytes 262144 {
                 let mut k: u64 = 0
                 while k < 300 {
-                    let cut = validate.validate(
-                        server(),
-                        roomy(),
-                        b(DOC),
-                        fn(at: u64) -> bool {
-                            at == 5
-                        },
-                    )
-                    let deep = validate.validate(server(), with(Depth, 2), b(DOC), never)
-                    let wrong = validate.validate(pair(1), roomy(), b(PAIR), never)
+                    let cut = run_cancelled(5)
+                    let deep = run(server(), with(Depth, 2), DOC)
+                    let wrong = run(pair(1), roomy(), PAIR)
                     if cut.verdict != Cancelled
                         || deep.verdict != Limit(Depth)
                         || wrong.verdict != ValidatorFault(1) {

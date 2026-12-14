@@ -3,20 +3,22 @@
 // depth and node limits; this module checks it against a compiled witness
 // under the other six, collects issues with their origins, then runs the
 // witness's validator hooks children before parent on the shared executor.
-// Nothing here debits a task: the report carries the logical steps and the
-// ordered scratch admissions for the runtime to settle once.
+// Nothing here debits a task: the report carries the logical steps for the
+// runtime to settle once, and each scratch admission goes to the caller's
+// `admit` before the work it pays for. A refused admission stops validation.
 //
-// Accounting v1:
+// Accounting v2:
 // - steps = `meter.decode_steps(witness.encoding, input, input_bytes)`, fixed at
-//   admission, plus the validation steps the hooks spent;
-// - rows, in admission order: the witness scratch, the node table
-//   `128 * (input + 1)`, then as each is entered a record's
-//   `fields * 128 + arguments * 48`, a list's or map's `n * 96`, and 128 per
-//   issue;
+//   admission, plus the validation steps the hooks spent (`validator`);
+// - admissions, in order (the caller, which opens the witness, admits its
+//   scratch first): the node table `128 * (input + 1)`, then as each is entered a record's
+//   `fields * 128 + arguments * 48`, a list's or map's `n * 96`, an issue's
+//   `128 + sum(24 + name)` over its schema path, and, on a valid document of a
+//   hooked schema, `validation_bytes` before the first hook;
 // - depth and nodes are the reader's: open delimiters, the root's included,
 //   and node table rows;
 // - decoded bytes: a string's decoded length, 8 per integer, 1 per bool, a map
-//   key's decoded length, 128 per issue;
+//   key's decoded length, an issue's admission;
 // - comparison bytes: `1 + min(label, name)` per field name tried; map keys
 //   pay the reader's `1 + shorter` per key comparison;
 // - a hook transfer debits one validation step per input value, then needs
@@ -78,11 +80,22 @@ pub type Schema: send {
     records: List[Record],
 }
 
+/// What a hook's `Issue(k)` files: entry `k` of the witness's finding table.
+/// `field` names a field of the hooked record as the primary origin and the
+/// last path step; `None` names the record itself.
+pub type Finding: send {
+    code: String,
+    message: String,
+    field: Option[u32],
+}
+
 /// What validation consumes from the compiled package: the schema, the rules
-/// program its hooks name, and the private encoding size that prices opening it.
+/// program its hooks name, the findings its issues file, and the private
+/// encoding size that prices opening it.
 pub type Witness: send {
     schema: Schema,
     rules: exec.Program,
+    findings: List[Finding],
     encoding: u64,
 }
 
@@ -93,6 +106,7 @@ pub type Refusal: send + key =
     | FieldShape(record: u32, field: u32)
     | HookIndex(u32)
     | Rules(exec.Malformed)
+    | FindingIndex(function: u32, op: u32)
 
 /// `Syntax` carries the reader's refusal code (`source.lex`).
 pub type Code: send + key =
@@ -109,34 +123,55 @@ pub type Code: send + key =
     | DuplicateKey
     | Rule(u32)
 
-/// One issue. A duplicate's primary origin is the later occurrence and its
+/// One issue and its schema path: the field names from the root to the
+/// occurrence. A duplicate's primary origin is the later occurrence and its
 /// related origin the first.
 pub type Issue: send {
     code: Code,
+    path: List[String],
     primary: source.lex.Span,
     related: Option[source.lex.Span],
 }
 
-pub type Verdict: send + key = Valid | Invalid | Limit(LimitKind) | ValidatorFault(u32) | Cancelled
+/// `Refused`: the caller refused a scratch admission. `Cancelled` is not a
+/// canonical stop.
+pub type Verdict: send + key =
+    Valid
+    | Invalid
+    | Limit(LimitKind)
+    | ValidatorFault(u32)
+    | Refused
+    | Cancelled
 
 /// The verdict, issues in discovery order, whether the issue cap cut them, the
-/// logical steps, the ordered scratch admissions, and the validation workspace
-/// still held when the hooks stopped.
+/// logical steps (`validator` of them spent by hooks), and the validation
+/// workspace still held when the hooks stopped.
 pub type Report: send {
     verdict: Verdict,
     issues: List[Issue],
     truncated: bool,
     steps: u64,
-    rows: List[u64],
+    validator: u64,
     held: u64,
 }
 
-type Stop = Full | Over(LimitKind) | Halt
+/// The report and, on a valid document, the node table construction reads.
+pub type Checked {
+    report: Report,
+    document: Option[source.hcfg.Document],
+}
 
+type Stop = Full | Over(LimitKind) | Halt | Denied
+
+/// A hooked occurrence: its projection, its record's span and each field's
+/// value span (the record's for an omitted field), and its schema path.
 type Pending {
     hook: u32,
+    record: u32,
     span: source.lex.Span,
     input: List[i64],
+    fields: List[source.lex.Span],
+    path: List[String],
 }
 
 type State {
@@ -145,7 +180,7 @@ type State {
     comparison: u64,
     limits: Limits,
     issues: List[Issue],
-    rows: List[u64],
+    path: List[String],
     pending: List[Pending],
 }
 
@@ -199,27 +234,63 @@ pub fn check(w: Witness) -> Result[(), Refusal] {
             },
         }
     }
+    let mut g: u64 = 0
+    while g < functions {
+        let ops = view w.rules.functions[g].ops
+        let mut i: u64 = 0
+        while i < list.len(ops) {
+            if let Issue(k) = ops[i] {
+                if int.widen::[u32, u64](k) >= list.len(w.findings) {
+                    return Error(FindingIndex(function: int.narrow(g), op: int.narrow(i)))
+                }
+            }
+            i += 1
+        }
+        g += 1
+    }
     Ok(())
 }
 
-fn report(mut r: State, verdict: Verdict, truncated: bool, steps: u64, held: u64) -> Report {
+fn hooked(s: Schema) -> bool {
+    for rec in s.records {
+        if rec.hook != None {
+            return true
+        }
+    }
+    false
+}
+
+fn report(
+    mut r: State,
+    verdict: Verdict,
+    truncated: bool,
+    steps: u64,
+    validator: u64,
+    held: u64,
+) -> Report {
     Report(
         verdict: verdict,
         issues: replace(mut r.issues, list.new()),
         truncated: truncated,
         steps: steps,
-        rows: replace(mut r.rows, list.new()),
+        validator: validator,
         held: held,
     )
 }
 
+fn stop(mut r: State, verdict: Verdict, truncated: bool, steps: u64) -> Checked {
+    Checked(report: report(mut r, verdict, truncated, steps, 0, 0), document: None)
+}
+
 /// Validate `text` against a witness `check` accepted, within `limits`.
+/// `admit` reserves each scratch row before the work it pays for.
 pub fn validate(
     w: Witness,
     limits: Limits,
     take text: Bytes,
+    admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
-) -> Report {
+) -> Checked {
     let input = list.len(text)
     let decode = meter.decode_steps(w.encoding, input, limits.input_bytes)
     let mut r = State(
@@ -228,17 +299,18 @@ pub fn validate(
         comparison: limits.comparison_bytes,
         limits: limits,
         issues: list.new(),
-        rows: list.new(),
+        path: list.new(),
         pending: list.new(),
     )
-    list.push(mut r.rows, meter.witness_scratch(w.encoding))
     if input > limits.input_bytes {
-        return report(mut r, Limit(InputBytes), false, decode, 0)
+        return stop(mut r, Limit(InputBytes), false, decode)
     }
-    list.push(mut r.rows, option.unwrap_or(int.checked_mul(128u64, input + 1), MAX))
-    if let Error(stop) = poll(mut r, cancel) {
-        let (verdict, truncated) = stopped(r, stop)
-        return report(mut r, verdict, truncated, decode, 0)
+    if !admit(option.unwrap_or(int.checked_mul(128u64, input + 1), MAX)) {
+        return stop(mut r, Refused, false, decode)
+    }
+    if let Error(halt) = poll(mut r, cancel) {
+        let (verdict, truncated) = stopped(r, halt)
+        return stop(mut r, verdict, truncated, decode)
     }
     let bounds = source.hcfg.Limits(
         bytes: limits.input_bytes,
@@ -248,31 +320,47 @@ pub fn validate(
     let doc = match source.hcfg.read(take text, bounds) {
         Ok(d) => d,
         Error(refused) => {
-            let (verdict, truncated) = refusal(mut r, refused)
-            return report(mut r, verdict, truncated, decode, 0)
+            let (verdict, truncated) = refusal(mut r, refused, admit)
+            return stop(mut r, verdict, truncated, decode)
         },
     }
-    let walked = document(doc, w.schema, mut r, cancel)
+    let walked = document(doc, w.schema, mut r, admit, cancel)
     let (verdict, truncated) = match walked {
         Ok(valid) => if valid && list.len(r.issues) == 0 {
             (Valid, false)
         } else {
             (Invalid, false)
         },
-        Error(stop) => stopped(r, stop),
+        Error(halt) => stopped(r, halt),
     }
     if verdict != Valid {
-        return report(mut r, verdict, truncated, decode, 0)
+        return stop(mut r, verdict, truncated, decode)
+    }
+    if hooked(w.schema) && !admit(limits.validation_bytes) {
+        return stop(mut r, Refused, false, decode)
     }
     let mut v = meter.steps(limits.validation_steps)
     let mut held: u64 = 0
-    let (ruled, cut) = hooks(w.rules, mut r, mut v, mut held, cancel)
-    report(mut r, ruled, cut, option.unwrap_or(int.checked_add(decode, v.spent), MAX), held)
+    let (ruled, cut) = hooks(w, mut r, mut v, mut held, admit, cancel)
+    let steps = option.unwrap_or(int.checked_add(decode, v.spent), MAX)
+    let done = report(mut r, ruled, cut, steps, v.spent, held)
+    Checked(
+        report: done,
+        document: if ruled == Valid {
+            Some(doc)
+        } else {
+            None
+        },
+    )
 }
 
 /// A reader refusal: a budget it enforces is that limit, anything else is one
 /// syntax issue.
-fn refusal(mut r: State, refused: source.lex.Refusal) -> (Verdict, bool) {
+fn refusal(
+    mut r: State,
+    refused: source.lex.Refusal,
+    admit: scoped fn(u64) -> bool,
+) -> (Verdict, bool) {
     let code = refused.code
     if code == source.lex.TOO_LARGE {
         return (Limit(InputBytes), false)
@@ -283,9 +371,9 @@ fn refusal(mut r: State, refused: source.lex.Refusal) -> (Verdict, bool) {
     if code == source.lex.TOO_MANY_NODES {
         return (Limit(Nodes), false)
     }
-    match emit(mut r, Syntax(code), refused.span, None) {
+    match emit(mut r, Syntax(code), refused.span, None, admit) {
         Ok(()) => (Invalid, false),
-        Error(stop) => stopped(r, stop),
+        Error(halt) => stopped(r, halt),
     }
 }
 
@@ -298,15 +386,17 @@ fn stopped(r: State, stop: Stop) -> (Verdict, bool) {
         },
         Over(kind) => (Limit(kind), false),
         Halt => (Cancelled, false),
+        Denied => (Refused, false),
     }
 }
 
 /// Run each pending hook, children before parent, on one validation account.
 fn hooks(
-    rules: exec.Program,
+    w: Witness,
     mut r: State,
     mut v: meter.Steps,
     mut held: u64,
+    admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
 ) -> (Verdict, bool) {
     let room = r.limits.validation_bytes
@@ -325,15 +415,27 @@ fn hooks(
         let Some(cap) = cap else {
             return (Limit(ValidationBytes), false)
         }
-        let run = exec.run(rules, p.hook, p.input, meter.left(v), cap, cancel)
+        let run = exec.run(w.rules, p.hook, p.input, meter.left(v), cap, cancel)
         held += run.held
         let _ = meter.debit(mut v, run.taken)
         let mut k: u64 = 0
         while k < list.len(run.issues) {
-            match emit(mut r, Rule(run.issues[k]), p.span, None) {
+            let found = view w.findings[int.widen::[u32, u64](run.issues[k])]
+            let mut at = p.span
+            r.path = clone(p.path)
+            if let Some(f) = found.field {
+                let slot: u64 = int.widen(f)
+                if slot >= list.len(p.fields) {
+                    return (ValidatorFault(p.hook), false)
+                }
+                at = p.fields[slot]
+                let rec = view w.schema.records[int.widen::[u32, u64](p.record)]
+                list.push(mut r.path, string.from(rec.fields[slot].name))
+            }
+            match emit(mut r, Rule(run.issues[k]), at, None, admit) {
                 Ok(()) => {},
-                Error(stop) => {
-                    return stopped(r, stop)
+                Error(halt) => {
+                    return stopped(r, halt)
                 },
             }
             k += 1
@@ -370,18 +472,32 @@ fn spend(mut left: u64, n: u64, kind: LimitKind) -> Result[(), Stop] {
     Ok(())
 }
 
+/// An issue's admission: 128 plus `24 + name` per step of its schema path.
+fn issue_price(path: List[String]) -> u64 {
+    let mut n: u64 = 128
+    for name in path {
+        n = option.unwrap_or(int.checked_add(n, 24 + string.byte_len(name)), MAX)
+    }
+    n
+}
+
 fn emit(
     mut r: State,
     code: Code,
     primary: source.lex.Span,
     related: Option[source.lex.Span],
+    admit: scoped fn(u64) -> bool,
 ) -> Result[(), Stop] {
     if list.len(r.issues) >= r.limits.diagnostics {
         return Error(Full)
     }
-    spend(mut r.decoded, 128, DecodedBytes)?
-    list.push(mut r.rows, 128)
-    list.push(mut r.issues, Issue(code: code, primary: primary, related: related))
+    let price = issue_price(r.path)
+    spend(mut r.decoded, price, DecodedBytes)?
+    pay(admit, price)?
+    list.push(
+        mut r.issues,
+        Issue(code: code, path: clone(r.path), primary: primary, related: related),
+    )
     Ok(())
 }
 
@@ -393,15 +509,18 @@ fn poll(mut r: State, cancel: scoped[view] fn(u64) -> bool) -> Result[(), Stop] 
     Ok(())
 }
 
-fn admit(r: State, n: u64) -> Result[(), Stop] {
+fn collection(r: State, n: u64) -> Result[(), Stop] {
     if n > r.limits.collection {
         return Error(Over(Collection))
     }
     Ok(())
 }
 
-fn row(mut r: State, n: u64) {
-    list.push(mut r.rows, n)
+fn pay(admit: scoped fn(u64) -> bool, n: u64) -> Result[(), Stop] {
+    if !admit(n) {
+        return Error(Denied)
+    }
+    Ok(())
 }
 
 fn price(count: u64, each: u64) -> u64 noalloc {
@@ -432,6 +551,7 @@ fn document(
     doc: source.hcfg.Document,
     s: Schema,
     mut r: State,
+    admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
 ) -> Result[bool, Stop] {
     poll(mut r, cancel)?
@@ -442,10 +562,10 @@ fn document(
     let at = source.lex.span(int.widen(module.start), source.lex.end(name))
     let rec = view s.records[int.widen::[u32, u64](s.root)]
     if !lex_spelled(doc, module, s.module) || !lex_spelled(doc, name, rec.name) {
-        emit(mut r, Root, at, None)?
+        emit(mut r, Root, at, None, admit)?
         return Ok(false)
     }
-    Ok(record(doc, s, mut r, root, s.root, at, cancel)? != None)
+    Ok(record(doc, s, mut r, root, s.root, at, admit, cancel)? != None)
 }
 
 /// One value node of `shape`; `Some` carries its hook projection.
@@ -455,6 +575,7 @@ fn value(
     mut r: State,
     at: source.hcfg.NodeId,
     shape: u32,
+    admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
 ) -> Result[Option[i64], Stop] {
     poll(mut r, cancel)?
@@ -473,7 +594,7 @@ fn value(
             if literal == source.lex.INTEGER {
                 let t = source.hcfg.token(doc, n.token)
                 let Ok(i) = source.number.integer(doc.source, t, source.number.U64, false) else {
-                    emit(mut r, Scalar, n.span, None)?
+                    emit(mut r, Scalar, n.span, None, admit)?
                     return Ok(None)
                 }
                 spend(mut r.decoded, 8, DecodedBytes)?
@@ -509,12 +630,12 @@ fn value(
         },
         ListOf(e) => {
             if n.kind == source.hcfg.LIST {
-                return items(doc, s, mut r, id, e, cancel)
+                return items(doc, s, mut r, id, e, admit, cancel)
             }
         },
         MapOf(e) => {
             if n.kind == source.hcfg.LIST {
-                return pairs(doc, s, mut r, id, e, cancel)
+                return pairs(doc, s, mut r, id, e, admit, cancel)
             }
         },
         OptionOf(e) => {
@@ -524,18 +645,27 @@ fn value(
             if n.kind == source.hcfg.CALL && n.count == 1 && spelled(doc, n, "Some") {
                 let inner = source.hcfg.child(doc, id, 0)
                 if kind(doc, inner) != source.hcfg.LABELLED {
-                    return value(doc, s, mut r, inner, e, cancel)
+                    return value(doc, s, mut r, inner, e, admit, cancel)
                 }
             }
         },
         Record(i) => {
             if n.kind == source.hcfg.CALL
                 && spelled(doc, n, s.records[int.widen::[u32, u64](i)].name) {
-                return record(doc, s, mut r, id, i, source.hcfg.token(doc, n.token).span, cancel)
+                return record(
+                    doc,
+                    s,
+                    mut r,
+                    id,
+                    i,
+                    source.hcfg.token(doc, n.token).span,
+                    admit,
+                    cancel,
+                )
             }
         },
     }
-    emit(mut r, Type, n.span, None)?
+    emit(mut r, Type, n.span, None, admit)?
     Ok(None)
 }
 
@@ -545,15 +675,16 @@ fn items(
     mut r: State,
     id: source.hcfg.NodeId,
     e: u32,
+    admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
 ) -> Result[Option[i64], Stop] {
     let count = source.hcfg.node(doc, id).count
     let n: u64 = int.widen(count)
-    admit(r, n)?
-    row(mut r, price(n, 96))
+    collection(r, n)?
+    pay(admit, price(n, 96))?
     let mut valid = true
     for k in 0u32 .. count {
-        if value(doc, s, mut r, source.hcfg.child(doc, id, k), e, cancel)? == None {
+        if value(doc, s, mut r, source.hcfg.child(doc, id, k), e, admit, cancel)? == None {
             valid = false
         }
     }
@@ -572,12 +703,13 @@ fn pairs(
     mut r: State,
     id: source.hcfg.NodeId,
     e: u32,
+    admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
 ) -> Result[Option[i64], Stop] {
     let count = source.hcfg.node(doc, id).count
     let n: u64 = int.widen(count)
-    admit(r, n)?
-    row(mut r, price(n, 96))
+    collection(r, n)?
+    pay(admit, price(n, 96))?
     let mut budget = source.hcfg.Budget(comparisons: r.comparison, decoded: r.decoded)
     let found = source.hcfg.map_keys(doc, id, mut budget)
     r.comparison = budget.comparisons
@@ -601,17 +733,18 @@ fn pairs(
                 },
                 refused.span,
                 None,
+                admit,
             )?
             return Ok(None)
         },
     }
     let mut valid = list.len(repeats) == 0
     for d in repeats {
-        emit(mut r, DuplicateKey, d.later, Some(d.first))?
+        emit(mut r, DuplicateKey, d.later, Some(d.first), admit)?
     }
     for k in 0u32 .. count {
         let pair = source.hcfg.child(doc, id, k)
-        if value(doc, s, mut r, source.hcfg.child(doc, pair, 1), e, cancel)? == None {
+        if value(doc, s, mut r, source.hcfg.child(doc, pair, 1), e, admit, cancel)? == None {
             valid = false
         }
     }
@@ -632,13 +765,14 @@ fn record(
     id: source.hcfg.NodeId,
     index: u32,
     at: source.lex.Span,
+    admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
 ) -> Result[Option[i64], Stop] {
     let rec = view s.records[int.widen::[u32, u64](index)]
     let node = source.hcfg.node(doc, id)
     let fields = list.len(rec.fields)
     let kids: u64 = int.widen(node.count)
-    admit(
+    collection(
         r,
         if kids > fields {
             kids
@@ -646,13 +780,15 @@ fn record(
             fields
         },
     )?
-    row(mut r, option.unwrap_or(int.checked_add(price(fields, 128), price(kids, 48)), MAX))
+    pay(admit, option.unwrap_or(int.checked_add(price(fields, 128), price(kids, 48)), MAX))?
     let mut seen: List[Option[source.lex.Span]] = list.new()
     let mut values: List[i64] = list.new()
+    let mut spans: List[source.lex.Span] = list.new()
     let mut f: u64 = 0
     while f < fields {
         list.push(mut seen, None)
         list.push(mut values, 0)
+        list.push(mut spans, node.span)
         f += 1
     }
     let mut valid = true
@@ -660,7 +796,7 @@ fn record(
         let arg_id = source.hcfg.child(doc, id, k)
         let arg = source.hcfg.node(doc, arg_id)
         if arg.kind != source.hcfg.LABELLED {
-            emit(mut r, Label, arg.span, None)?
+            emit(mut r, Label, arg.span, None, admit)?
             valid = false
             continue
         }
@@ -688,27 +824,25 @@ fn record(
             g += 1
         }
         let Some(g) = found else {
-            emit(mut r, UnknownField, label, None)?
+            emit(mut r, UnknownField, label, None, admit)?
             valid = false
             continue
         }
         match seen[g] {
             Some(first) => {
-                emit(mut r, DuplicateField, label, Some(first))?
+                emit(mut r, DuplicateField, label, Some(first), admit)?
                 valid = false
             },
             None => {
                 seen[g] = Some(label)
             },
         }
-        match value(
-            doc,
-            s,
-            mut r,
-            source.hcfg.child(doc, arg_id, 0),
-            rec.fields[g].shape,
-            cancel,
-        )? {
+        let written = source.hcfg.child(doc, arg_id, 0)
+        spans[g] = source.hcfg.node(doc, written).span
+        list.push(mut r.path, string.from(rec.fields[g].name))
+        let read = value(doc, s, mut r, written, rec.fields[g].shape, admit, cancel)
+        let _ = list.pop(mut r.path)
+        match read? {
             Some(v) => {
                 values[g] = v
             },
@@ -725,7 +859,7 @@ fn record(
                 _ => false,
             }
             if !optional {
-                emit(mut r, MissingField, at, None)?
+                emit(mut r, MissingField, at, None, admit)?
                 valid = false
             }
         }
@@ -735,7 +869,17 @@ fn record(
         return Ok(None)
     }
     if let Some(hook) = rec.hook {
-        list.push(mut r.pending, Pending(hook: hook, span: node.span, input: take values))
+        list.push(
+            mut r.pending,
+            Pending(
+                hook: hook,
+                record: index,
+                span: node.span,
+                input: take values,
+                fields: take spans,
+                path: clone(r.path),
+            ),
+        )
     }
     Ok(Some(0))
 }
