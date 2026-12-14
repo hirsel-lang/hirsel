@@ -395,12 +395,38 @@ impl Program<'_> {
     }
 }
 
-pub(super) fn checks_private_operands(path: &DefPath, private_kernel: bool) -> bool {
-    private_kernel || path.is_core("sha3.keccak_f")
-}
-
-impl FnDecl {
-    pub(crate) fn checks_private_operands(&self) -> bool {
-        checks_private_operands(&self.path, self.private_kernel)
+impl Program<'_> {
+    pub(crate) fn close_private_operands(&mut self) {
+        let mut work: Vec<usize> = (self.fns.base_len()..self.fns.len())
+            .filter(|&f| self.fns[f].private_operands)
+            .collect();
+        while let Some(f) = work.pop() {
+            if !self.fns[f].path.package_is("core", "1") {
+                continue;
+            }
+            let at = self.fns[f].at;
+            for u in &self.items[at.module as usize][at.item as usize]
+                .resolution
+                .names
+            {
+                let hirsel_core_resolve::Target::Definition(id) = u.target else {
+                    continue;
+                };
+                let Some(Def::Fn(callee)) = self.by_definition[id.0 as usize] else {
+                    continue;
+                };
+                let callee = callee as usize;
+                let g = &self.fns[callee];
+                if callee >= self.fns.base_len()
+                    && !g.private_operands
+                    && g.body.is_some()
+                    && g.generics.is_empty()
+                    && g.path.package_is("core", "1")
+                {
+                    self.fns[callee].private_operands = true;
+                    work.push(callee);
+                }
+            }
+        }
     }
 }

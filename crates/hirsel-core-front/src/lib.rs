@@ -627,6 +627,7 @@ impl<'a> Program<'a> {
         p.lower_headers(first, cache);
         p.bind_codec_makers();
         p.compute_key_of_uses();
+        p.close_private_operands();
         if within_limits {
             p.validate_headers();
             p.prepare_constant_branches(all_branches);

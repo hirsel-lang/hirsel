@@ -47,12 +47,12 @@ impl Cx<'_, '_, '_> {
                 patterns::erase_arms(&self.e.module.types, &mut self.b, &self.patterns.erasures);
                 scalar_abi::finish_closed(&self.e.module, &mut self.b, self.has_work_code);
             }
-            if self.fd.checks_private_operands() {
+            if self.fd.private_operands {
                 let checked = |path: &DefPath| {
                     self.p
                         .fns
                         .iter()
-                        .any(|callee| callee.checks_private_operands() && &callee.path == path)
+                        .any(|callee| callee.private_operands && &callee.path == path)
                 };
                 if let Err(message) = hirsel_core_ir::wf::private_kernel::check(
                     &self.e.module,

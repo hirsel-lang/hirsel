@@ -253,6 +253,8 @@ pub struct FnDecl {
     pub codec_value: bool,
     pub private_kernel: bool,
     #[serde(default)]
+    pub private_operands: bool,
+    #[serde(default)]
     pub cold: bool,
     pub path: DefPath,
     pub site: Site,
@@ -491,14 +493,8 @@ impl Program<'_> {
                             .iter()
                             .copied()
                             .find(|&c| item.tree.node(c).kind == NodeKind::Block);
-                        if signatures::checks_private_operands(&path, private_kernel)
-                            && (body.is_none()
-                                && !(path.package_is("core", "1")
-                                    && path.0.modules == ["ct"]
-                                    && matches!(
-                                        path.0.name.as_str(),
-                                        "opaque_word" | "require_shape"
-                                    ))
+                        if private_kernel
+                            && (body.is_none() && !path.package_is("core", "1")
                                 || !generics.is_empty())
                         {
                             self.refusals.push(refusal(
@@ -512,6 +508,7 @@ impl Program<'_> {
                             is_test,
                             codec_value,
                             private_kernel,
+                            private_operands: private_kernel,
                             cold,
                             path,
                             result_site: site,
@@ -555,6 +552,7 @@ impl Program<'_> {
                         is_test: false,
                         codec_value: false,
                         private_kernel: false,
+                        private_operands: false,
                         cold: false,
                         path: path.clone(),
                         result_site: site,
@@ -673,6 +671,7 @@ impl Program<'_> {
             is_test: false,
             codec_value: false,
             private_kernel: false,
+            private_operands: false,
             cold: false,
             path,
             result_site: site,

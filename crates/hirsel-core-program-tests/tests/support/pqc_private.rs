@@ -765,3 +765,93 @@ int main(void) {{ return hirsel_core_test_launch_units(run_cases); }}
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn pqc_private_kernel_callees_are_checked_where_kernels_reach_them() {
+    use hirsel_core_program_tests::{Checked, package};
+    let real = hirsel_core_program_tests::repo().join("core/core");
+    let rename = |file: &str, source: String| match file {
+        "sha3.hirsel" | "mlkem_hash.hirsel" => source.replace("keccak_f", "permute_lanes"),
+        _ => source,
+    };
+    let divide = |file: &str, source: String| {
+        if file != "sha3.hirsel" {
+            return source;
+        }
+        let from = "    let mut a00 = a[0]\n";
+        assert_eq!(source.matches(from).count(), 1);
+        source.replacen(from, "    let mut a00 = a[0] / 3\n", 1)
+    };
+    let unreached = |file: &str, source: String| {
+        if file != "sha3.hirsel" {
+            return source;
+        }
+        format!(
+            "{source}\npkg fn spread(mut a: Inline[u64, 25]) noalloc {{\n    a[0] = a[0] / 3\n}}\n"
+        )
+    };
+    type Edit<'a> = &'a dyn Fn(&str, String) -> String;
+    let cases: [(&str, &[Edit], usize); 5] = [
+        ("unchanged", &[], 0),
+        ("renamed", &[&rename], 0),
+        ("division in a reached callee", &[&divide], 1),
+        (
+            "division in a renamed reached callee",
+            &[&rename, &divide],
+            1,
+        ),
+        ("division in an unreached callee", &[&unreached], 0),
+    ];
+    for (name, edits, expected) in cases {
+        let core = tempfile::tempdir().unwrap();
+        for entry in fs::read_dir(&real).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "hirsel") {
+                let file = path.file_name().unwrap().to_str().unwrap();
+                let source = edits
+                    .iter()
+                    .fold(fs::read_to_string(&path).unwrap(), |s, edit| edit(file, s));
+                fs::write(core.path().join(file), source).unwrap();
+            }
+        }
+        let checked = Checked::source_with_core("fn main() {}", None, core.path());
+        let found: Vec<_> = checked
+            .product
+            .diagnostics
+            .iter()
+            .filter(|r| {
+                checked.product.index.module_path(r.primary.module).package == package("core")
+            })
+            .collect();
+        assert_eq!(found.len(), expected, "{name}: {found:?}");
+        for refusal in found {
+            assert_eq!(refusal.rule, "CT-1", "{name}: {refusal:?}");
+            assert_eq!(
+                checked
+                    .product
+                    .index
+                    .module_path(refusal.primary.module)
+                    .modules,
+                ["sha3"],
+                "{name}: {refusal:?}"
+            );
+        }
+    }
+
+    let app = Checked::source(
+        "@private_kernel\nfn k(x: u64) -> u64 noalloc { mix(x) }\nfn mix(x: u64) -> u64 noalloc { x ^ 1 }",
+        None,
+    );
+    let refusals: Vec<_> = app
+        .product
+        .diagnostics
+        .iter()
+        .filter(|r| app.product.index.module_path(r.primary.module).package == package("app"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].rule, "CT-1");
+    assert!(
+        refusals[0].message.contains("unchecked operation"),
+        "{refusals:?}"
+    );
+}
