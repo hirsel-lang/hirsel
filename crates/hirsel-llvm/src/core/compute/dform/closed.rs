@@ -118,13 +118,11 @@ impl Dfn<'_, '_> {
                     && needs_drop(self.module(), self.input.recipes, t)
                 {
                     if self.plan.classes.hook_drops.contains(&(self.f, self.at)) {
-                        let element = crate::core::compute::drop::cut_element(
-                            self.module(),
-                            &self.plan.classes,
-                            t,
-                        );
+                        use crate::core::compute::drop::{cut_carrier, cut_number};
+                        let edge = cut_carrier(self.module(), self.body, carrier);
+                        let number = cut_number(self.module(), &self.plan.classes, edge);
                         let data = self.data(&at);
-                        self.hook_cut(element, data, (to, old), t, fail);
+                        self.hook_cut(number, data, (to, old), t, fail);
                     } else {
                         let shape = self.carrier_shape(carrier);
                         self.cut(&at, &to, &old, &shape, t, fail);

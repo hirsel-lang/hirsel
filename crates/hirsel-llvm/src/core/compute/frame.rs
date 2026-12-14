@@ -715,12 +715,12 @@ impl Dfn<'_, '_> {
     }
 
     /// A `seq.truncate` whose rows can reach a hook cuts elements `[to, old)` in
-    /// the drop step, as one range item of drop function `element` (ascending,
-    /// FAIL-12). A cut of nothing transfers nothing, since a range item's limit
-    /// is never 0.
+    /// the drop step, as one range item of its carrier's cut function `number`
+    /// over `data` (ascending, FAIL-12). A cut of nothing transfers nothing,
+    /// since a range item's limit is never 0.
     pub(super) fn hook_cut(
         &mut self,
-        element: u64,
+        number: u64,
         data: Value,
         (to, old): (Value, Value),
         t: TypeId,
@@ -730,7 +730,7 @@ impl Dfn<'_, '_> {
         let (cut, done) = (self.label("hook_cut"), self.label("hook_cut_done"));
         self.cond(&more, cut, done);
         self.block(cut);
-        self.drop_step("TYPED", element, data, (to, old));
+        self.drop_step("TYPED", number, data, (to, old));
         if !self.input.failures.drop_is_mechanical(t) {
             self.failed_test(fail);
         }

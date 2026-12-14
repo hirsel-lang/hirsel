@@ -4,8 +4,9 @@
 //! `TYPED` item names a number, and `hirsel_drop_dispatch` calls the one drop
 //! function that number names, by symbol. Numbers below the module's type count
 //! are type numbers: their function drops the one value of that type at the
-//! address. The element, map-entry and column-row numbers follow, in that order;
-//! their functions drop element `index` of the range the item covers. A drop
+//! address. The cut, element, map-entry and column-row numbers follow, in that
+//! order; their functions drop element `index` of the range the item covers,
+//! a cut's as its sequence or map carrier's own drop does. A drop
 //! function reads guest memory, pushes items and returns; it never runs user
 //! code, so the worklist keeps constant stack. A type with a finalizer returns
 //! the hook's step entry, and its fields drop after the hook, under a number of
@@ -43,6 +44,7 @@ fn intern<T: PartialEq + Clone>(list: &mut Vec<T>, x: &T) -> usize {
 #[derive(Default)]
 struct Plan {
     types: BTreeSet<TypeRef>,
+    cuts: Vec<FieldTy>,
     elements: Vec<FieldTy>,
     maps: Vec<(FieldTy, FieldTy)>,
     rows: Vec<FieldTy>,
@@ -50,27 +52,36 @@ struct Plan {
     finalized: Vec<TypeRef>,
 }
 
-/// The rows of every `seq.truncate` that can reach a hook, in `hook_drops`
-/// order: each cuts as one range item of an element drop function, and these
-/// lead the element numbers so a partition names one from classification alone.
-fn cut_rows(module: &Module, classes: &classify::Classification) -> Vec<FieldTy> {
-    let mut rows = Vec::new();
+/// The carrier of every `seq.truncate` that can reach a hook, in `hook_drops`
+/// order: each cuts as one range item of its carrier's cut function, and these
+/// lead the numbers after the types, so a partition names one from
+/// classification alone.
+fn cut_carriers(module: &Module, classes: &classify::Classification) -> Vec<FieldTy> {
+    let mut carriers = Vec::new();
     for &(f, i) in &classes.hook_drops {
         let body = module.functions[f.index()].body.as_ref().unwrap();
-        if let Some(t) = hirsel_core_ir::cut_row(&body.insts[i]) {
-            intern(&mut rows, &FieldTy::Inline(TypeRef(t.0)));
+        if let Inst::SeqTruncate { carrier, .. } = body.insts[i] {
+            intern(&mut carriers, cut_carrier(module, body, carrier));
         }
     }
-    rows
+    carriers
 }
 
-/// The number of the element drop function a hook-reaching cut of rows `t`
-/// runs over its range.
-pub(super) fn cut_element(module: &Module, classes: &classify::Classification, t: TypeId) -> u64 {
-    let row = FieldTy::Inline(TypeRef(t.0));
-    let k = cut_rows(module, classes)
+pub(super) fn cut_carrier<'m>(module: &'m Module, body: &Body, carrier: AddressId) -> &'m FieldTy {
+    hirsel_core_ir::closed_edge(&module.types, body.addresses[carrier.index()].ty)
+        .expect("a seq.truncate cuts a closed collection")
+}
+
+/// The number of the drop function a hook-reaching cut of `carrier` runs
+/// over its range.
+pub(super) fn cut_number(
+    module: &Module,
+    classes: &classify::Classification,
+    carrier: &FieldTy,
+) -> u64 {
+    let k = cut_carriers(module, classes)
         .iter()
-        .position(|e| *e == row)
+        .position(|e| e == carrier)
         .expect("a hook-reaching cut is in hook_drops");
     module.types.len() as u64 + k as u64
 }
@@ -78,11 +89,11 @@ pub(super) fn cut_element(module: &Module, classes: &classify::Classification, t
 impl Plan {
     fn of(input: &Input<'_>, classes: &classify::Classification) -> Lower<Self> {
         let mut plan = Self {
-            elements: cut_rows(input.module, classes),
+            cuts: cut_carriers(input.module, classes),
             ..Self::default()
         };
-        for row in plan.elements.clone() {
-            plan.visit_field(input, &row)?;
+        for carrier in plan.cuts.clone() {
+            plan.visit_field(input, &carrier)?;
         }
         let functions = &input.module.functions;
         for body in super::live(input, classes)
@@ -203,7 +214,8 @@ struct Drops<'a> {
     input: &'a Input<'a>,
     frame: &'a dform::Plan,
     plan: Plan,
-    /// The first element, map-entry, column-row and finalized-fields numbers.
+    /// The first cut, element, map-entry, column-row and finalized-fields numbers.
+    cuts: u64,
     elements: u64,
     maps: u64,
     rows: u64,
@@ -231,6 +243,7 @@ impl Drops<'_> {
         plan.types
             .iter()
             .map(|t| u64::from(t.0))
+            .chain((0..plan.cuts.len() as u64).map(|i| self.cuts + i))
             .chain((0..plan.elements.len() as u64).map(|i| self.elements + i))
             .chain((0..plan.maps.len() as u64).map(|i| self.maps + i))
             .chain((0..plan.rows.len() as u64).map(|i| self.rows + i))
@@ -494,7 +507,7 @@ impl Drops<'_> {
         let module = self.input.module;
         let at = c.coerce(&Local::Param(1).into(), &Type::I32, &Type::I64);
         let plan = &self.plan;
-        if number < self.elements {
+        if number < self.cuts {
             let t = TypeRef(number as u32);
             let resource = module.types[t.index()].repr == Repr::Resource;
             // A resource's value is its block; its fields are there.
@@ -513,27 +526,17 @@ impl Drops<'_> {
         } else if number >= self.fields {
             let t = self.plan.finalized[(number - self.fields) as usize];
             self.push_fields(c, t, &at)?;
+        } else if number < self.elements {
+            match &plan.cuts[(number - self.cuts) as usize] {
+                FieldTy::Seq(e) => self.element_body(c, e, &at)?,
+                FieldTy::Map(k, v) => self.entry_body(c, k, v, &at)?,
+                carrier => unreachable!("FAIL-8 keeps hooks out of {carrier:?}"),
+            }
         } else if number < self.maps {
-            let e = &plan.elements[(number - self.elements) as usize];
-            let stride = self.size(e);
-            let p = self.element(c, &at, stride);
-            self.push_field(c, e, &p)?;
+            self.element_body(c, &plan.elements[(number - self.elements) as usize], &at)?;
         } else if number < self.rows {
             let (k, v) = &plan.maps[(number - self.maps) as usize];
-            let entry = PHYSICAL.map_entry(&module.types, self.input.recipes, k, v);
-            let p = self.element(c, &at, entry.stride);
-            let meta = Self::offset(c, &p, entry.meta);
-            let meta = self.load(c, &Type::I64, &meta, 8);
-            // A removed entry's key and value were dropped when it was removed.
-            let removed = c.cmp(Predicate::Eq, &Type::I64, &meta, &int(0));
-            let live = Label::new("live", c.counter());
-            c.cond(&removed, DONE, live);
-            c.block(live);
-            // The key drops before the value (SEM-9).
-            let value = Self::offset(c, &p, entry.value);
-            self.push_field(c, v, &value)?;
-            let key = Self::offset(c, &p, entry.key);
-            self.push_field(c, k, &key)?;
+            self.entry_body(c, k, v, &at)?;
         } else {
             // A columns item names its carrier: each column is a run of `cap`
             // cells after the one before, rounded up to 8 bytes.
@@ -560,6 +563,28 @@ impl Drops<'_> {
         c.br(DONE);
         Ok(())
     }
+
+    fn element_body(&self, c: &mut Code<'_>, e: &FieldTy, at: &Value) -> Lower<()> {
+        let p = self.element(c, at, self.size(e));
+        self.push_field(c, e, &p)
+    }
+
+    fn entry_body(&self, c: &mut Code<'_>, k: &FieldTy, v: &FieldTy, at: &Value) -> Lower<()> {
+        let entry = PHYSICAL.map_entry(&self.input.module.types, self.input.recipes, k, v);
+        let p = self.element(c, at, entry.stride);
+        let meta = Self::offset(c, &p, entry.meta);
+        let meta = self.load(c, &Type::I64, &meta, 8);
+        // A removed entry's key and value were dropped when it was removed.
+        let removed = c.cmp(Predicate::Eq, &Type::I64, &meta, &int(0));
+        let live = Label::new("live", c.counter());
+        c.cond(&removed, DONE, live);
+        c.block(live);
+        // The key drops before the value (SEM-9).
+        let value = Self::offset(c, &p, entry.value);
+        self.push_field(c, v, &value)?;
+        let key = Self::offset(c, &p, entry.key);
+        self.push_field(c, k, &key)
+    }
 }
 
 fn attrs() -> FnAttrs {
@@ -579,7 +604,8 @@ pub(super) fn dispatch(
     unit: &mut Unit,
 ) -> Lower<()> {
     let plan = Plan::of(input, &frame.classes)?;
-    let elements = input.module.types.len() as u64;
+    let cuts = input.module.types.len() as u64;
+    let elements = cuts + plan.cuts.len() as u64;
     let maps = elements + plan.elements.len() as u64;
     let rows = maps + plan.maps.len() as u64;
     let fields = rows + plan.rows.len() as u64;
@@ -587,6 +613,7 @@ pub(super) fn dispatch(
         input,
         frame,
         plan,
+        cuts,
         elements,
         maps,
         rows,

@@ -105,10 +105,10 @@ pub const PIPELINE: Pipeline = Pipeline {
 /// How [`sites`] ranks a module's sites. A partition names a site by
 /// its rank, so a change to the ranking changes this and every key.
 pub const SITE_RANK: u32 = 1;
-/// How drop functions are numbered: by type index, then the elements,
-/// led by the rows of hook-reaching cuts. A partition names a drop by its
+/// How drop functions are numbered: by type index, then the carriers of
+/// hook-reaching cuts, then the elements. A partition names a drop by its
 /// number, so a change to the numbering changes this and every key.
-pub const DROP_NUMBERING: u32 = 2;
+pub const DROP_NUMBERING: u32 = 3;
 
 /// What an object's key hashes: its constructed module printed, the target,
 /// the pipeline, the toolchain, and by value or version the module-wide
