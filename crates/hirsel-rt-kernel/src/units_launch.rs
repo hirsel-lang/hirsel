@@ -3,10 +3,14 @@ use super::{
     *,
 };
 
-/// How long an idle worker spins before it parks. Sized to catch immediate
-/// intra-process cross-Unit handoffs (~0.3–1.5 us) while avoiding excessive
-/// SMT PAUSE burn on idle hyperthread siblings.
+/// How long an idle worker spins before it parks while spins keep finding
+/// work. Sized to catch immediate intra-process cross-Unit handoffs
+/// (~0.3–1.5 us) while avoiding excessive SMT PAUSE burn on idle hyperthread
+/// siblings.
 pub(super) const IDLE_SPIN_NS: u64 = 2_000;
+#[path = "units_idle.rs"]
+mod idle;
+use idle::idle_search;
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(super) struct Installation;
@@ -777,46 +781,13 @@ pub(super) fn new_pool_with_dedicated(
         net_used: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         spin_ns,
+        spin_misses: CachePadded(AtomicU32::new(0)),
     })
 }
 
 pub(super) fn pool_done(p: &Pool) -> bool {
     crate::run_stop::is_ended()
         || (p.stop.load(Ordering::SeqCst) && p.work.queued(Ordering::SeqCst) == 0)
-}
-
-#[inline(always)]
-fn idle_search(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
-    // Poll ready slot completions once before spinning so an already-posted
-    // CQE is claimed immediately without burning PAUSE iterations.
-    check_slot(p, ix);
-    if p.work.queued(Ordering::Relaxed) > 0
-        && let Some(u) = find(p, ix)
-    {
-        return Some(u);
-    }
-    let t0 = now();
-    let mut i = 0u32;
-    loop {
-        if p.work.queued(Ordering::Relaxed) > 0
-            && let Some(u) = find(p, ix)
-        {
-            return Some(u);
-        }
-        i = i.wrapping_add(1);
-        if i & 15 == 0 {
-            if now() - t0 > p.spin_ns
-                || p.stop.load(Ordering::Relaxed)
-                || crate::run_stop::is_ended()
-            {
-                return None;
-            }
-            if i & 63 == 0 {
-                check_slot(p, ix);
-            }
-        }
-        std::hint::spin_loop();
-    }
 }
 
 pub(super) struct ClearPoolTls;

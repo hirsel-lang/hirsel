@@ -378,6 +378,8 @@ pub struct Pool {
     net_used: AtomicBool,
     pub stop: AtomicBool,
     spin_ns: u64,
+    /// Consecutive idle searches without work (`launch::idle`).
+    spin_misses: CachePadded<AtomicU32>,
 }
 
 /// One worker slot's poller and timers. The slot's thread owns both: it
