@@ -111,6 +111,10 @@ pub(super) fn write_kernel(frame: &[u8], parent: &Path) -> Result<String, Error>
             include_str!("Playout.swift"),
         ),
         (
+            "Sources/HirselCore/Image.swift",
+            include_str!("remote/Image.swift"),
+        ),
+        (
             "Sources/HirselCore/Kernel.swift",
             include_str!("remote/Kernel.swift"),
         ),

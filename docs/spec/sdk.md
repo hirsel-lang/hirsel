@@ -61,6 +61,15 @@ follow `.Modules` again for a nested module.
 A room `Send` with no [send credit](../../core/programs/runner/RUNNER-SPEC.md#send-credit) left
 is refused with `Capacity` and not written. The host submits it again after a later publication.
 
+`QueryImage.apply(previous, version:, group)` folds one Batch group into the subscription's
+image. A Complete replaces every slot's boundary, and a slot it does not list is opaque. A Delta
+replaces only the boundaries it lists. `image.scope(binding.slots, arguments:)` returns an
+`ImageScope` whose `point`, `range`, `tail`, `cell` and `rows` take a typed `QuerySlot`. A slot's
+disclosure fixes which reads it accepts at compile time. A read answers `.known` only where the
+image's rows and boundary prove it, and `.needsData` with the slot otherwise. `scope` throws for a
+boundary on an opaque slot, a tail on a slot that is not a log, or a slot the query does not
+declare. `localCapability` reports scoped reads, and no offline reopen or local execution.
+
 ## Rust remote
 
 Run `hirsel sdk rust-remote <program> --output remote_place` with a native Place or its
@@ -88,6 +97,13 @@ the session. `release(page)` returns the held page. `next` and `wait` are the bl
 for a host without a frame loop. The driver allocates its session storage and page slots at
 `Open`. A room `Send` with no [send credit](../../core/programs/runner/RUNNER-SPEC.md#send-credit)
 left is refused with `Capacity` and not written. The host submits it again after a later frame.
+
+`hirsel_client::image::Image::apply(previous, version, &group)` folds one Batch group into the
+subscription's image with the same rules, and `image.scope(&binding.slots, &arguments)` returns
+an `ImageScope` that implements `Scope`. Its reads return `Read::Known` or `Read::NeedsData`, and
+a key or row that does not round-trip through the slot's codec is a `CodecError`. The Rust and
+Swift scopes, and the TypeScript `ReadScope`, answer the shared corpus in
+`crates/hirsel-sdk/client/tests/local-reads.json` alike.
 
 The Rust profile is session-memory and Live. `Open` refuses `CrashDurable` with
 `CapabilityUnavailable`. The built-in transport is a `ws://` WebSocket. A host that needs TLS or
@@ -1252,7 +1268,11 @@ change print a `Cut` with the Batch `version`, the `complete` flag and the
 Cut applies changes to the preceding image. Each row has a slot name in
 `slot`, the hex key without its collection prefix in `key`, and `value` as
 `Some` of the decoded row or `None` for a deletion. The Cut's query `value`
-is omitted when the delta carries no value change.
+is omitted when the delta carries no value change. `coverage` gives each slot's boundary in the
+same key space: `{"slot", "tag": "Opaque"}`, or `{"slot", "tag": "Covered", "spans", "tail"}` where
+each span has hex `lo` and `hi`, `null` for unbounded. A complete Cut lists every declared slot. A
+non-complete Cut lists only the slots whose boundary changed. A boundary on an opaque slot is
+refused.
 
 A `Reset` invalidates the image. Its `version` is the session's version when
 the client reads the reset. The client subscribes

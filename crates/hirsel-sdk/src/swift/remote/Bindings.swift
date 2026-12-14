@@ -156,17 +156,18 @@ public enum ScopedRead<T> {
     case needsData(ScopeDemand)
 }
 
-/// Reads over one immutable query image, each answered only within the published domain.
+/// Reads over one immutable query image, each answered only within the published domain. A key
+/// that does not encode, or a row that does not decode, throws.
 public protocol QueryScope {
     associatedtype Arguments
     var arguments: Arguments { get }
-    func rows<Key, Row, Access>(_ slot: QuerySlot<Key, Row, Access>) -> ScopedRead<[Row]>
-    func point<Key, Row, Access: OrderedSlotAccess>(_ slot: QuerySlot<Key, Row, Access>, _ key: Key) -> ScopedRead<Row?>
+    func rows<Key, Row, Access>(_ slot: QuerySlot<Key, Row, Access>) throws -> ScopedRead<[Row]>
+    func point<Key, Row, Access: OrderedSlotAccess>(_ slot: QuerySlot<Key, Row, Access>, _ key: Key) throws -> ScopedRead<Row?>
     func range<Key, Row, Access: OrderedSlotAccess>(
         _ slot: QuerySlot<Key, Row, Access>, _ lo: ScopeBound<Key>, _ hi: ScopeBound<Key>
-    ) -> ScopedRead<[Row]>
-    func tail<Key, Row, Access: SuffixSlotAccess>(_ slot: QuerySlot<Key, Row, Access>, _ n: UInt64) -> ScopedRead<[Row]>
-    func cell<Key, Row, Access: UnitSlotAccess>(_ slot: QuerySlot<Key, Row, Access>) -> ScopedRead<Row?>
+    ) throws -> ScopedRead<[Row]>
+    func tail<Key, Row, Access: SuffixSlotAccess>(_ slot: QuerySlot<Key, Row, Access>, _ n: UInt64) throws -> ScopedRead<[Row]>
+    func cell<Key, Row, Access: UnitSlotAccess>(_ slot: QuerySlot<Key, Row, Access>) throws -> ScopedRead<Row?>
 }
 
 /// What this client does with a local view of a query.
@@ -176,9 +177,9 @@ public struct LocalCapability: Sendable, Equatable {
     public let execution: Bool
 }
 
-/// This client keeps no local view: it answers no scoped read, reopens nothing offline and
-/// runs no local rule. A pin on it is unsupported.
-public let localCapability = LocalCapability(scopedReads: false, offlineReopen: false, execution: false)
+/// This client answers scoped reads over a ``QueryImage`` it holds in memory. It reopens nothing
+/// offline and runs no local rule, so a pin on it is unsupported.
+public let localCapability = LocalCapability(scopedReads: true, offlineReopen: false, execution: false)
 
 public struct QueryBinding<Arguments: WireValue, Value: WireValue>: Sendable {
     public let want: Want

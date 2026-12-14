@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {normalizeSpans, slotCover} from '../client/cover.js';
+import {normalizeSpans, slotCover, slotKey} from '../client/cover.js';
 import {all, attachLocalFeed, local, replace, rule} from '../client/local.js';
+import {frame, inputOf, ReadScope} from '../client/local-domain.js';
 
 const utf8 = new TextEncoder();
 function encodeKey([text, n]) {
@@ -450,4 +452,53 @@ test('ownership survives failure paths without depending on collection', async (
   assert.equal(h3.counts.unsubscribe, 1);
   assert.throws(() => replace(Object.assign(() => {}, {entry: {kind: 'transact', want: want(1)}}), 'cards', m => m, move), /EntryDescriptorRequired/);
   assert.throws(() => replace(Object.assign(() => {}, {entry: descriptor(1, 'query')}), 'cards', m => m, move), /EntryDescriptorRequired/);
+});
+
+const fromHex = text => Uint8Array.from(text.match(/../g) ?? [], pair => parseInt(pair, 16));
+const u64Key = n => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n)); return out; };
+const u64Row = bytes => Number(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true));
+const corpusBound = b => b.tag === 'Unbounded' ? b : {tag: b.tag, key: b.key};
+function corpusCoverage({tag, spans, tail}) {
+  if (tag === 'Opaque') return {tag};
+  const cover = slotCover({tag, spans: spans.map(([lo, hi]) => [lo === null ? null : fromHex(lo), hi === null ? null : fromHex(hi)]), tail}, 4);
+  return {tag: 'Covered', spans: cover.spans.map(([lo, hi]) => ({
+    lo: lo === null ? {tag: 'Unbounded'} : {tag: 'Included', key: lo},
+    hi: hi === null ? {tag: 'Unbounded'} : {tag: 'Excluded', key: hi}})),
+    ...(cover.tail !== null && {tail: cover.tail})};
+}
+function corpusApply(slots, previous, group) {
+  const image = new Map(slots.map(s => [s.name, new Map(group.tag === 'Delta' ? previous.image.get(s.name) : [])]));
+  const coverage = group.tag === 'Delta' ? {...previous.coverage} : {};
+  const name = slot => slots[slot]?.name ?? `#${slot}`;
+  for (const row of group.rows) {
+    if (!image.has(name(row.slot))) image.set(name(row.slot), new Map());
+    const key = toHex(slotKey(fromHex(row.key), 4));
+    if (row.value === null) image.get(name(row.slot)).delete(key);
+    else image.get(name(row.slot)).set(key, u64Row(fromHex(row.value)));
+  }
+  for (const {slot, cover} of group.covers) coverage[name(slot)] = corpusCoverage(cover);
+  return {image, coverage};
+}
+function corpusRead(base, c) {
+  const scope = new ReadScope(base, {key: (_slot, key) => u64Key(key)}, undefined);
+  const s = scope.facade();
+  const input = c.op === 'rows' ? s.rows(c.slot) : c.op === 'point' ? s.point(c.slot, c.key) : c.op === 'cell' ? s.cell(c.slot)
+    : c.op === 'tail' ? s.tail(c.slot, c.n) : s.range(c.slot, corpusBound(c.lo), corpusBound(c.hi));
+  const {known, value} = inputOf(scope, input);
+  return known ? {tag: 'Known', value: value === undefined ? null : Array.isArray(value) ? [...value] : value} : {tag: 'NeedsData'};
+}
+
+test('scoped reads answer the shared local-read corpus', () => {
+  const corpus = JSON.parse(readFileSync(new URL('./local-reads.json', import.meta.url), 'utf8'));
+  let state;
+  for (const [i, step] of corpus.steps.entries()) {
+    state = corpusApply(corpus.slots, state, step.group);
+    const base = frame(corpus.slots, state.image, state.coverage);
+    for (const c of step.reads) assert.deepEqual(corpusRead(base, c), c.answer, `step ${i}: ${JSON.stringify(c)}`);
+  }
+  const refusals = {CoverOnOpaqueSlot: /CoverageOnOpaqueSlot/, TailOnNonLog: /InvalidTail/, UnknownSlot: /UnknownSlot/};
+  for (const c of corpus.refused) {
+    const refused = corpusApply(corpus.slots, undefined, c.group);
+    assert.throws(() => frame(corpus.slots, refused.image, refused.coverage), refusals[c.error], c.error);
+  }
 });

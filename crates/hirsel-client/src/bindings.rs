@@ -207,7 +207,8 @@ pub enum Read<T> {
     NeedsData(Demand),
 }
 
-/// Reads over one immutable query image, each answered only within the published domain.
+/// Reads over one immutable query image, each answered only within the published domain. A key
+/// that does not encode, or a row that does not decode, is a codec error.
 pub trait Scope {
     type Arguments;
 
@@ -215,27 +216,27 @@ pub trait Scope {
     fn rows<Key: Wire, Value: Wire, Access>(
         &self,
         slot: Slot<Key, Value, Access>,
-    ) -> Read<Vec<Value>>;
+    ) -> Result<Read<Vec<Value>>, CodecError>;
     fn point<Key: Wire, Value: Wire, Access: access::Ordered>(
         &self,
         slot: Slot<Key, Value, Access>,
         key: &Key,
-    ) -> Read<Option<Value>>;
+    ) -> Result<Read<Option<Value>>, CodecError>;
     fn range<Key: Wire, Value: Wire, Access: access::Ordered>(
         &self,
         slot: Slot<Key, Value, Access>,
         lo: Bound<Key>,
         hi: Bound<Key>,
-    ) -> Read<Vec<Value>>;
+    ) -> Result<Read<Vec<Value>>, CodecError>;
     fn tail<Key: Wire, Value: Wire, Access: access::Suffix>(
         &self,
         slot: Slot<Key, Value, Access>,
         n: u64,
-    ) -> Read<Vec<Value>>;
+    ) -> Result<Read<Vec<Value>>, CodecError>;
     fn cell<Key: Wire, Value: Wire, Access: access::Unit>(
         &self,
         slot: Slot<Key, Value, Access>,
-    ) -> Read<Option<Value>>;
+    ) -> Result<Read<Option<Value>>, CodecError>;
 }
 
 /// What this client does with a local view of a query.
@@ -246,10 +247,10 @@ pub struct LocalCapability {
     pub execution: bool,
 }
 
-/// This client keeps no local view: it answers no scoped read, reopens nothing offline and
-/// runs no local rule. A pin on it is `Unsupported`.
+/// This client answers scoped reads over an [`Image`](crate::image::Image) it holds in memory. It
+/// reopens nothing offline and runs no local rule, so a pin on it is `Unsupported`.
 pub const LOCAL_CAPABILITY: LocalCapability = LocalCapability {
-    scoped_reads: false,
+    scoped_reads: true,
     offline_reopen: false,
     execution: false,
 };

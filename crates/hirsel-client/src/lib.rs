@@ -6,6 +6,7 @@
 pub mod bindings;
 pub mod codec;
 pub mod frame;
+pub mod image;
 pub mod kernel;
 mod lanes;
 pub mod live;

@@ -25,6 +25,10 @@ const KERNEL: &[(&str, &str)] = &[
         include_str!("../../hirsel-client/src/bindings.rs"),
     ),
     (
+        "src/image.rs",
+        include_str!("../../hirsel-client/src/image.rs"),
+    ),
+    (
         "src/kernel.rs",
         include_str!("../../hirsel-client/src/kernel.rs"),
     ),
