@@ -116,12 +116,12 @@ macro_rules! multiplicity {
 }
 
 macro_rules! commands {
-    ($($(#[$group:ident])? $name:literal, $usage:literal, $description:literal;
+    ($($(#[$group:ident])? $name:literal, $($usage:literal)+, $description:literal;
         $([$contract:ident])? $request:ident($ty:ident), $positionals:ident: $($option:ident $(as $rule:ident)?),*;
         $(exits $base:ident [$($exit:ident),*] $($forwards:ident)?;)?)*) => {
         pub static COMMANDS: &[CommandSpec] = &[$(CommandSpec {
             name: $name,
-            usage: $usage,
+            usage: concat!($($usage),+),
             description: $description,
             first_day: commands!(@first_day $($group)?),
             contract: commands!(@contract $($contract)?),
@@ -178,10 +178,25 @@ commands! {
         [PackageEdit] Add(AddOption), Many: Setting as Repeatable, AddAs, AddAllow, AddRoot, AddWorkspace, PackagePlan, PackageStore, Libraries, Locked, Offline, Frozen, HELP, Json;
         exits Finite [NeedsFlag];
     #[first_day]
-    "dev", "dev [DIR] [--member NAME] [--port PORT] [--link] [--no-reload] [--json] [options] [-- arguments...]", "Serve local Places, rebuild on edits and restore open subscriptions.";
-        [DevStream] Dev(DevOption), Tail: DevMember as Repeatable, DevPort as Once, Setting as Repeatable, SettingsFile as Once,
+    "dev", "dev [DIR]"
+        " [--member NAME]"
+        " [--port PORT]"
+        " [--link]"
+        " [--no-reload]"
+        " [--json]"
+        " [options] [-- arguments...]",
+        "Serve local Places, rebuild on edits and restore open subscriptions.";
+        [DevStream] Dev(DevOption), Tail:
+            DevMember as Repeatable,
+            DevPort as Once,
+            Setting as Repeatable, SettingsFile as Once,
             HELP, SourceCore, SourceStd, Dir as Repeatable, Grant as Repeatable, Backend, Runtime, Libraries, Fresh,
-            Store, Link, DevRecord, NoReload, PlatformHost, Json;
+            Store,
+            Link,
+            DevRecord,
+            NoReload,
+            PlatformHost,
+            Json;
         exits Finite [Interrupted] forwards;
     #[first_day]
     "deploy", "deploy [DIR|FILE] [--source ROOT | --recipe R] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]", "Submit a release to a pinned group, or propose its creation.";
@@ -365,12 +380,23 @@ commands! {
         Simple(NoOption), Namespace: HELP;
     "compute parity", "compute parity [package-dir] [--export DEFINITION]... [--state DEFINITION] (--input HEX... | --inputs FILE)", "Compare encoded calls on native and Wasm32.";
         ComputeParity(ComputeParityOption), One: HELP, ComputeExport as Repeatable, ComputeInput as Repeatable, ComputeInputs as Once, ComputeState as Once;
-    "build", "build [package-dir | --workspace [DIR] | --recipe HASH] [--release [--remote HTTPS_URL]] [options]", "Build native or freestanding Wasm output, or publish a release recipe.";
-        [Build] Compiler(CompilerOption), One: Setting as Repeatable, ShowSettings,
-            PackageStore, Locked, Offline, Frozen, Recipe, CodeStore, ReleaseManifest, Remote as Once,
-            HELP, Workspace, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, Grant as Repeatable, Release, OptGoal as Once,
+    "build", "build [package-dir"
+        " | --workspace [DIR]"
+        " | --recipe HASH]"
+        " [--release [--remote HTTPS_URL]]"
+        " [options]",
+        "Build native or freestanding Wasm output, or publish a release recipe.";
+        [Build] Compiler(CompilerOption), One:
+            Setting as Repeatable, ShowSettings,
+            PackageStore, Locked, Offline, Frozen,
+            Recipe, CodeStore, ReleaseManifest,
+            Remote as Once,
+            HELP, Workspace, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, Grant as Repeatable,
+            Release, OptGoal as Once,
             DebugLines, Backend, Runtime, LogicalChargeReport, Cc, Target, Output, Entry, Libraries,
-            Store, Inputs, Metrics, ProfileFront, Image, Emit, ComputeState, NoDebugBundle;
+            Store, Inputs, Metrics, ProfileFront, Image, Emit,
+            ComputeState,
+            NoDebugBundle;
         exits Finite [Interrupted];
     "manifest", "manifest <show>", "Read a release manifest.";
         Simple(NoOption), Namespace: HELP;
@@ -636,11 +662,25 @@ commands! {
         [TapePrune] Tape(TapeOption), One: TapeOut, TapeDropUnit as Repeatable, TapeKeepLastEpochs as Once, Json, HELP;
     "tape verify", "tape verify TAPE [--json]", "Verify block, blob and cross-unit history consistency of a recording.";
         [TapeVerify] Tape(TapeOption), One: Json, HELP;
-    "inspect", "inspect [package-dir | ARCHIVE.hpkg | DEPENDENCY | --core | --std] [--interface [--module MODULE] [--filter TEXT] [--json] | --foreign-header MODULE | --foreign-abi MODULE | --dependents DEF [--transitive] | --unused [--library]]", "Inspect a package's declarations and dependencies. The default is --interface.";
+    "inspect", "inspect [package-dir"
+        " | ARCHIVE.hpkg"
+        " | DEPENDENCY"
+        " | --core | --std]"
+        " [--interface [--module MODULE] [--filter TEXT] [--json]"
+        " | --foreign-header MODULE"
+        " | --foreign-abi MODULE"
+        " | --dependents DEF [--transitive]"
+        " | --unused [--library]]",
+        "Inspect a package's declarations and dependencies. The default is --interface.";
         [InspectInterface] Compiler(CompilerOption), One:
-            PackageStore, Locked, Offline, Frozen, Interface, InspectModule, InspectFilter, ForeignHeader, ForeignAbi,
-            Dependents, Transitive, Unused, InspectLibrary, InspectStd, InspectCore, HELP,
-            Json, SourceCore, Libraries, Store;
+            PackageStore, Locked, Offline, Frozen,
+            Interface, InspectModule, InspectFilter,
+            ForeignHeader,
+            ForeignAbi,
+            Dependents, Transitive,
+            Unused, InspectLibrary,
+            InspectStd, InspectCore,
+            HELP, Json, SourceCore, Libraries, Store;
     "image", "image [library-root] [options]", "Publish checked core and std source libraries.";
         [ProductBuild] Compiler(CompilerOption), One: HELP, Json, Libraries, Store, Inputs, Metrics;
     "core-product", "core-product [options]", "Produce or inspect the published core package.";
