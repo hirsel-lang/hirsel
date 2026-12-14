@@ -974,11 +974,16 @@ fn same_worker_route(left: Origin, right: Origin) -> bool {
     }
 }
 
-fn capture_queue_issue(db: store.Db, mut q: Request) -> Result[(), store.Error] {
-    if let Ordered(mut route) = q.origin {
-        route.decision = SelectedIssue(store.queue_issue(db, route.owner, q.p)?)
+fn duplicate_queue_answer(
+    db: store.Db,
+    take q: Request,
+    take exact: Bytes,
+) -> Result[CallAnswer, store.Error] {
+    let Request(origin: Ordered(take recipient), p, ..) = take q else {
+        fail("runner: missing queue recipient")
     }
-    Ok(())
+    let issue = store.queue_issue(db, recipient.owner, p)?
+    Ok(ordered_queue_bytes(take recipient, take exact, Some(take issue)))
 }
 
 fn begin_ordered[G: send, H: shareable + inert + send](
@@ -1032,14 +1037,8 @@ fn begin_ordered[G: send, H: shareable + inert + send](
             if list.len(exact) + DONE_POSITION_BYTES > bound {
                 return commitless(mut hd, take q, Refused(Overloaded))
             }
-            capture_queue_issue(hd.db, mut q)?
-            let Request(origin: Ordered(take recipient), ..) = take q else {
-                fail("runner: missing queue recipient")
-            }
-            publish_selected_answer(
-                mut hd,
-                ordered_answer(take recipient, EncodedOutcome(take exact)),
-            )
+            let answer = duplicate_queue_answer(hd.db, take q, take exact)?
+            publish_selected_answer(mut hd, take answer)
         },
         QueueSettled(cursor) => {
             if let Ordered(mut target) = q.origin {
@@ -1048,7 +1047,7 @@ fn begin_ordered[G: send, H: shareable + inert + send](
             let Request(origin: Ordered(take recipient), ..) = take q else {
                 fail("runner: missing queue recipient")
             }
-            publish_selected_answer(mut hd, ordered_queue_bytes(take recipient, list.new()))
+            publish_selected_answer(mut hd, ordered_queue_bytes(take recipient, list.new(), None))
         },
         QueueLost => commitless(mut hd, take q, Refused(NotAllowed)),
         QueueMismatch => commitless(mut hd, take q, Refused(RequestMismatch)),
@@ -1092,19 +1091,15 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
         p: p,
         digest: digest,
         deadline: deadline,
-        origin: Ordered(take first_raw),
+        origin: Ordered(take first),
         ..,
     ) = take q else {
         fail("runner: expected queue worker")
     }
-    let mut first = take first_raw
     store.record_wait_call(hd.db, version, ticket, flight.dispatched)
     flight_complete(mut hd.ports.recorder, flight, deadline, true, false)
+    let raw = ordered_payload(take value)
     if list.len(hd.waiting) == 0u64 {
-        let raw = match take value {
-            EncodedOutcome(take payload) => take payload,
-            Immediate(outcome) => result.unwrap(encode_runner_reply(outcome)),
-        }
         list.push(
             mut hd.group,
             LocalReply(OrderedAnswer(ordered_delivery_committed(take first, p, ticket, take raw))),
@@ -1113,8 +1108,6 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
         return Ok(())
     }
     let issue = store.queue_issue(hd.db, first.owner, p)?
-    let owner = clone(first.owner)
-    first.decision = SelectedIssue(clone(issue))
     let mut last = take first
     let mut i = 0u64
     while i < list.len(hd.waiting) {
@@ -1131,7 +1124,7 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
                     && item.stream == stream
                     && item.p == p
                     && item.digest == digest
-                    && owner == route.owner,
+                    && last.owner == route.owner,
                 _ => false,
             }
         }
@@ -1140,15 +1133,15 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
             continue
         }
         let Waiting(req: take waiting, ..) = list.remove(mut hd.waiting, i)
-        let Request(origin: Ordered(take joined_raw), ..) = take waiting else {
+        let Request(origin: Ordered(take joined), ..) = take waiting else {
             fail("runner: missing queue join")
         }
-        let mut joined = take joined_raw
-        joined.decision = SelectedIssue(clone(issue))
         let previous = replace(mut last, take joined)
-        list.push(mut hd.group, LocalReply(ordered_answer(take previous, clone(value))))
+        let answer = ordered_queue_bytes(take previous, clone(raw), Some(clone(issue)))
+        list.push(mut hd.group, LocalReply(take answer))
     }
-    list.push(mut hd.group, LocalReply(ordered_answer(take last, take value)))
+    let answer = ordered_queue_bytes(take last, take raw, Some(take issue))
+    list.push(mut hd.group, LocalReply(take answer))
     hd.last = Some(ticket)
     Ok(())
 }
@@ -1322,37 +1315,29 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         store.flush_turn_batch(mut hd.db)?
         return commitless(mut hd, take q, Refused(Deadline))
     }
-    let is_transact = match ordinal_entry(hd.r, ordinal) {
-        Some(Checked(Transact(..))) => true,
-        _ => false,
-    }
-    if !is_transact {
-        flush_queued_batch(mut hd, mut queued_batch)
-        store.flush_turn_batch(mut hd.db)?
-        return begin_ordered(mut hd, take q, ordinal, maximum)
-    }
-    flight_worker(hd.ports.recorder, mut q.flight)
     let mut span: Option[CallSpan] = None
-    let facts = if has_sink {
-        call_facts(ordinal, q)
-    } else {
-        CallFacts(entry: 0xFFFFFFFFu32, arg_bytes: 0u64, deadline: 0u64)
-    }
-    let trace = if has_sink {
-        match hd.tel.t {
-            Some(sink) => {
-                let at = trace_root(mut hd.tel.ids)
-                span = open_span(Some(sink), at, WIRE_CALL)
-                Some(std.telemetry.scope(sink, Some(at)))
-            },
-            None => None,
-        }
-    } else {
-        None
-    }
+    let mut facts = CallFacts(entry: 0xFFFFFFFFu32, arg_bytes: 0u64, deadline: 0u64)
     let served = {
         let Some(Checked(Transact(n, s, _, go))) = ordinal_entry(hd.r, ordinal) else {
-            fail("runner: ordered transact entry")
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            return begin_ordered(mut hd, take q, ordinal, maximum)
+        }
+        flight_worker(hd.ports.recorder, mut q.flight)
+        if has_sink {
+            facts = call_facts(ordinal, q)
+        }
+        let trace = if has_sink {
+            match hd.tel.t {
+                Some(sink) => {
+                    let at = trace_root(mut hd.tel.ids)
+                    span = open_span(Some(sink), at, WIRE_CALL)
+                    Some(std.telemetry.scope(sink, Some(at)))
+                },
+                None => None,
+            }
+        } else {
+            None
         }
         let plan = store.Plan(n_e: n, s_e: s, reply_max: maximum, trace)
         let handles = arc.share(hd.h)
@@ -1446,14 +1431,8 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             if list.len(exact) + DONE_POSITION_BYTES > bound {
                 commitless(mut hd, take q, Refused(Overloaded))?
             } else {
-                capture_queue_issue(hd.db, mut q)?
-                let Request(origin: Ordered(take recipient), ..) = take q else {
-                    fail("runner: missing queue recipient")
-                }
-                publish_selected_answer(
-                    mut hd,
-                    ordered_answer(take recipient, EncodedOutcome(take exact)),
-                )?
+                let answer = duplicate_queue_answer(hd.db, take q, take exact)?
+                publish_selected_answer(mut hd, take answer)?
             }
         },
         Ok(TurnSettled(cursor)) => {
@@ -1465,7 +1444,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             let Request(origin: Ordered(take recipient), ..) = take q else {
                 fail("runner: missing queue recipient")
             }
-            publish_selected_answer(mut hd, ordered_queue_bytes(take recipient, list.new()))?
+            publish_selected_answer(mut hd, ordered_queue_bytes(take recipient, list.new(), None))?
         },
         Ok(TurnLost) => {
             flush_queued_batch(mut hd, mut queued_batch)
