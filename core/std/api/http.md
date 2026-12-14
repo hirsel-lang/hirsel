@@ -383,6 +383,46 @@ catching it cannot restore reuse. The decoder does not retain the initial head
 or any unrequested value. Decoding, including into an attached prepaid capture,
 allocates nothing and performs no I/O.
 
+## Reading requests from a socket
+
+`request_reader(ReadLimits(head_max, fields_max, body_max), carried)` reads
+requests from a borrowed `ReadHalf` outside `serve`. `carried` holds bytes
+already received for the first request. `read_request_head(mut q, mut r,
+until)` receives until one head and its framing are known. It shares the
+server's head scan, so limits give the same statuses: 414 for a long request
+line, 431 for a long head or too many fields, 400 for bad syntax or EOF inside
+a head, and 413 when `Content-Length` exceeds `body_max`. A clean EOF before
+any byte of the request gives `PeerClosed`; a transport failure gives
+`Network(e)` with the socket's error, before or inside the head. `until` is
+one absolute deadline for the whole request. It is checked before every
+receive, so slow delivery cannot extend it, and an expired deadline gives
+`Refused(408)`.
+
+`reader_head(q)`, `reader_wire(q)` and `reader_framing(q)` expose the parsed
+head, the bytes its spans index and the body framing.
+`read_request_body(mut q, mut r, until, mut into)` appends decoded body bytes
+within `into`'s spare capacity and returns zero at the framed end. It uses the
+server's decoder, so chunk extensions, trailers and their limits behave as
+above. Receives go to one fixed 8 KiB buffer that always has room, so a head
+that ends exactly at a receive boundary still reads its body. Errors are
+`RequestBodyError`. An `into` with no spare capacity gives `NoSpace` before
+any receive or decode, so nothing is consumed and the next read with room
+continues where the body stands. A transport failure inside a body, including
+a reset, gives `Network(e)` with the socket's error. `Refused(status)` gives
+408 for the deadline, 413 past `body_max`, 431 for excess trailers, and 400
+for bad framing or EOF inside a body. `Network` and `Refused` are sticky:
+every later body read returns the same error.
+
+`read_ahead(q)` views received bytes that no read has consumed, such as a
+pipelined request or the first bytes of an upgraded stream. `into_wire(take
+q)` returns `Ok((wire, head))`, the head bytes followed by the read-ahead,
+for a handoff that forwards the request as received. It refuses with
+`Error(q)`, handing the reader back unchanged, before a head is read or once
+a body read has consumed a byte, received or faulted, so a handed-off wire
+always holds the whole received request. A `NoSpace` read consumes nothing
+and leaves the handoff available. After a body ends,
+`next_request(mut q)` starts the next request from the read-ahead.
+
 ## Multipart form data
 
 Call `std.http.multipart` with the request's Content-Type value and

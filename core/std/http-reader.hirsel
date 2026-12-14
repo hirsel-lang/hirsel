@@ -1,0 +1,320 @@
+/// Wire bounds for one request read from a socket, in bytes and fields.
+pub type ReadLimits: key + send {
+    head_max: u64,
+    fields_max: u64,
+    body_max: u64
+}
+
+/// PeerClosed: the stream ended cleanly before any byte of this request.
+/// Network: the transport failed, before or inside the head.
+/// Refused carries the status a server answers with before closing.
+pub type HeadError: send = PeerClosed | Network(NetError) | Refused(u16)
+
+/// NoSpace: `into` had no spare capacity; nothing was read or consumed, so a retry
+/// with room continues. Network and Refused latch: every later body read repeats them.
+pub type RequestBodyError: send = NoSpace | Network(NetError) | Refused(u16)
+
+type ReadPhase: key + send = AwaitingHead | ReadingBody | BodyEnded
+
+const READ_WINDOW: u64 = 8192
+
+/// Reads one request at a time from a borrowed `ReadHalf`. The head and its
+/// read-ahead stay in one buffer; body refills use a second, so head views stay valid.
+pub opaque type RequestReader: send {
+    limits: ReadLimits,
+    input: Bytes,
+    input_at: u64,
+    scratch: Bytes,
+    scratch_at: u64,
+    head: http1.Head,
+    cursor: http1.Cursor,
+    frame: Framing,
+    decoder: Decoder,
+    phase: ReadPhase,
+    fault: Option[RequestBodyError]
+}
+
+type HeadScan: key = HeadComplete | HeadNeeds | HeadRefused(u16)
+
+fn scan_head(
+    b: Bytes,
+    mut h: http1.Head,
+    mut cur: http1.Cursor,
+    head_max: u64,
+    fields_max: u64,
+) -> HeadScan noalloc {
+    let view_end = order.min(head_max, list.len(b))
+    let outcome = http1.resume(list.slice(b, 0, view_end), mut h, mut cur)
+    if h.count > fields_max {
+        return HeadRefused(431)
+    }
+    match outcome {
+        Complete => return HeadComplete,
+        Bad => return HeadRefused(400),
+        _ => {},
+    }
+    if outcome == TooLarge || view_end == head_max {
+        return HeadRefused(
+            if http1.line_too_large(cur) {
+                414
+            } else {
+                431
+            },
+        )
+    }
+    HeadNeeds
+}
+
+fn staged_piece(
+    mut d: Decoder,
+    input: Bytes,
+    mut input_at: u64,
+    scratch: Bytes,
+    mut scratch_at: u64,
+    max: u64,
+) -> BodyPiece noalloc {
+    let in_input = input_at < list.len(input)
+    let start = if in_input {
+        input_at
+    } else {
+        scratch_at
+    }
+    let result = if in_input {
+        let limit = start + order.min(max, list.len(input) - start)
+        decode(mut d, list.slice(input, start, limit))
+    } else {
+        let limit = start + order.min(max, list.len(scratch) - start)
+        decode(mut d, list.slice(scratch, start, limit))
+    }
+    if in_input {
+        input_at += d.used
+    } else {
+        scratch_at += d.used
+    }
+    match result {
+        Data(s) => {
+            let span = http1.Span(start: start + s.start, end: start + s.end)
+            if in_input {
+                Buffered(span)
+            } else {
+                Received(span)
+            }
+        },
+        Done => BodyDone,
+        Failed(e) => BodyFailed(e),
+        More => NeedBytes,
+    }
+}
+
+fn receive_staged(
+    mut r: ReadHalf,
+    mut scratch: Bytes,
+    mut scratch_at: u64,
+    max: u64,
+    until: Until,
+) -> Result[u64, NetError] waits {
+    list.clear(mut scratch)
+    scratch_at = 0
+    host.recv_bounded(mut r, mut scratch, max, until)
+}
+
+fn until_passed(until: Until) -> bool noalloc {
+    match until {
+        At(c, end) => host.mono_ns(c) >= end,
+        Never => false,
+    }
+}
+
+/// Starts a reader whose first bytes are `carried`, such as a previous reader's read-ahead.
+pub fn request_reader(limits: ReadLimits, carried: Bytes) -> RequestReader {
+    let room = int.saturating_add(limits.head_max, READ_WINDOW)
+    let mut input: Bytes = list.with_capacity(order.max(room, list.len(carried)))
+    list.append(mut input, carried)
+    let scratch: Bytes = list.with_capacity(READ_WINDOW)
+    RequestReader(
+        limits,
+        input: take input,
+        input_at: 0,
+        scratch: take scratch,
+        scratch_at: 0,
+        head: http1.head(),
+        cursor: http1.cursor(),
+        frame: Empty,
+        decoder: decoder(Empty, http1.head(), 0, limits.head_max),
+        phase: AwaitingHead,
+        fault: None,
+    )
+}
+
+/// Receives until one complete head and its framing are known, checking `until` before
+/// every receive so slow delivery cannot extend it. Bytes past the head stay in read-ahead.
+/// EOF after a byte of the request has arrived gives `Refused(400)`.
+pub fn read_request_head(
+    mut q: RequestReader,
+    mut r: ReadHalf,
+    until: Until,
+) -> Result[(), HeadError] waits {
+    if q.phase != AwaitingHead {
+        return Error(Refused(500))
+    }
+    loop {
+        match scan_head(q.input, mut q.head, mut q.cursor, q.limits.head_max, q.limits.fields_max) {
+            HeadComplete => break,
+            HeadRefused(status) => return Error(Refused(status)),
+            HeadNeeds => {},
+        }
+        if until_passed(until) {
+            return Error(Refused(408))
+        }
+        match host.recv_bounded(mut r, mut q.input, READ_WINDOW, until) {
+            Ok(0) => return Error(
+                if list.len(q.input) == 0 {
+                    PeerClosed
+                } else {
+                    Refused(400)
+                },
+            ),
+            Ok(_) => {},
+            Error(TimedOut) => return Error(Refused(408)),
+            Error(e) => return Error(Network(e)),
+        }
+    }
+    let frame = framing(q.input, view q.head, q.limits.body_max) ?=> |e| Refused(e.status)
+    let mut d = decoder(frame, q.head, q.limits.body_max, q.limits.head_max)
+    d.fields_max = q.limits.fields_max
+    q.frame = frame
+    q.decoder = take d
+    q.input_at = q.head.end
+    q.phase = ReadingBody
+    Ok(())
+}
+
+pub fn reader_head(q: RequestReader) -> View[http1.Head] in q noalloc {
+    view q.head
+}
+
+/// The received bytes the head's spans index, from the first byte of the request.
+pub fn reader_wire(q: RequestReader) -> View[Bytes] in q noalloc {
+    view q.input
+}
+
+pub fn reader_framing(q: RequestReader) -> Framing noalloc {
+    q.frame
+}
+
+/// Appends decoded body bytes within spare capacity. Zero means the framed end.
+/// Faults latch: `Network` for a transport failure, `Refused` with 408 when `until`
+/// passes, 413 past `body_max`, 431 for excess trailers and 400 for bad framing or EOF.
+pub fn read_request_body(
+    mut q: RequestReader,
+    mut r: ReadHalf,
+    until: Until,
+    mut into: Bytes,
+) -> Result[u64, RequestBodyError] waits {
+    match q.phase {
+        AwaitingHead => return Error(Refused(500)),
+        BodyEnded => return Ok(0),
+        ReadingBody => {},
+    }
+    if let Some(e) = q.fault {
+        return Error(e)
+    }
+    let room = list.capacity(into) - list.len(into)
+    if room == 0 {
+        return Error(NoSpace)
+    }
+    loop {
+        match staged_piece(
+            mut q.decoder,
+            q.input,
+            mut q.input_at,
+            q.scratch,
+            mut q.scratch_at,
+            room,
+        ) {
+            Buffered(s) => {
+                list.append(mut into, part(q.input, s))
+                return Ok(s.end - s.start)
+            },
+            Received(s) => {
+                list.append(mut into, part(q.scratch, s))
+                return Ok(s.end - s.start)
+            },
+            BodyDone => {
+                q.phase = BodyEnded
+                return Ok(0)
+            },
+            BodyFailed(e) => return Error(latch(mut q, Refused(e.status))),
+            NeedBytes => {},
+        }
+        if q.input_at < list.len(q.input) || q.scratch_at < list.len(q.scratch) {
+            continue
+        }
+        if until_passed(until) {
+            return Error(latch(mut q, Refused(408)))
+        }
+        match receive_staged(mut r, mut q.scratch, mut q.scratch_at, READ_WINDOW, until) {
+            Ok(0) => {
+                if let Error(e) = body_eof(mut q.decoder) {
+                    return Error(latch(mut q, Refused(e.status)))
+                }
+                q.phase = BodyEnded
+                return Ok(0)
+            },
+            Ok(_) => {},
+            Error(TimedOut) => return Error(latch(mut q, Refused(408))),
+            Error(e) => return Error(latch(mut q, Network(e))),
+        }
+    }
+}
+
+fn latch(mut q: RequestReader, e: RequestBodyError) -> RequestBodyError noalloc {
+    q.fault = Some(e)
+    e
+}
+
+/// Received bytes no head scan or body read has consumed: a pipelined request,
+/// or the first bytes of an upgraded or tunnelled stream.
+pub fn read_ahead(q: RequestReader) -> View[Bytes] in q noalloc {
+    if q.input_at < list.len(q.input) || q.scratch_at == list.len(q.scratch) {
+        list.slice(q.input, q.input_at, list.len(q.input))
+    } else {
+        list.slice(q.scratch, q.scratch_at, list.len(q.scratch))
+    }
+}
+
+/// Returns the request head bytes followed by the read-ahead, for a handoff that
+/// forwards the request as received. Refuses, handing the reader back unchanged,
+/// before a head or once a body read has consumed a byte, received or faulted.
+/// A body read refused with `NoSpace` consumed nothing and does not prevent it.
+pub fn into_wire(take q: RequestReader) -> Result[(Bytes, http1.Head), RequestReader] {
+    let mut held = take q
+    if held.phase == AwaitingHead
+        || held.input_at != held.head.end
+        || list.len(held.scratch) != 0
+        || option.is_some(held.fault) {
+        return Error(take held)
+    }
+    let input = replace(mut held.input, list.new())
+    let head = replace(mut held.head, http1.head())
+    Ok((take input, take head))
+}
+
+/// Starts the next request on the same stream from the read-ahead once this body has ended.
+pub fn next_request(mut q: RequestReader) -> Result[(), BodyError] {
+    if q.phase != BodyEnded {
+        return Error(failure(400))
+    }
+    let mut carried: Bytes = list.with_capacity(list.len(read_ahead(q)))
+    list.append(mut carried, read_ahead(q))
+    list.clear(mut q.input)
+    list.append(mut q.input, carried)
+    list.clear(mut q.scratch)
+    q.input_at = 0
+    q.scratch_at = 0
+    q.head = http1.head()
+    q.cursor = http1.cursor()
+    q.frame = Empty
+    q.phase = AwaitingHead
+    Ok(())
+}
