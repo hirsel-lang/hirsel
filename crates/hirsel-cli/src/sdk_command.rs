@@ -403,7 +403,7 @@ mod tests {
             r#"pkg_v1.Package(
     name: "fixture.test/app",
     version: "1.0.0",
-    min_hirsel: "0.5.0",
+    min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [("app.hirsel", "app")],
     dependencies: [],

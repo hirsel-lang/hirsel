@@ -33,7 +33,7 @@ def library(hirsel, env, work, name, source):
     directory = work / name
     directory.mkdir()
     (directory / "hirsel.hcfg").write_text(f'''pkg_v1.Package(
-        name: "fixture.test/{name.split('-')[0]}", version: "1.0.0", min_hirsel: "0.5.0",
+        name: "fixture.test/{name.split('-')[0]}", version: "1.0.0", min_hirsel: "0.6.0",
         charge: ChargeV1, sources: [("api.hirsel", "api")], dependencies: [])''')
     (directory / "api.hirsel").write_text(source)
     archive = work / f"{name}.hpkg"
@@ -46,7 +46,7 @@ def mixed_tree(hirsel, env, work, version, guest, approved):
     local = directory / "local"
     local.mkdir(parents=True)
     (local / "hirsel.hcfg").write_text('''pkg_v1.Package(
-        name: "fixture.test/local", version: "1.0.0", min_hirsel: "0.5.0",
+        name: "fixture.test/local", version: "1.0.0", min_hirsel: "0.6.0",
         charge: ChargeV1, sources: [("api.hirsel", "api")], dependencies: [])''')
     (local / "api.hirsel").write_text("pub const part: u64 = 20u64\n")
     shutil.copyfile(FIXTURE / "child.hirsel", directory / "main.hirsel")

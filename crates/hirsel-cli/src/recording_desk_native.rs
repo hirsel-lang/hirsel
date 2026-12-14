@@ -673,7 +673,7 @@ fn telemetry_export_preserves_journal_and_checkpoint_bytes() {
     )
     .unwrap();
     std::fs::write(app.join("hirsel.hcfg"), r#"pkg_v1.Package(
-        name: "local/telemetry_persistence", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1,
+        name: "local/telemetry_persistence", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
         sources: [("main.hirsel", "main")], dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
             ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random, Tasks, Telemetry])),
