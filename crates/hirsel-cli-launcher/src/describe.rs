@@ -1,3 +1,7 @@
+#[path = "inspection.rs"]
+mod inspection;
+pub(crate) use inspection::Inspection;
+
 use std::{
     fmt,
     io::{self, Read},

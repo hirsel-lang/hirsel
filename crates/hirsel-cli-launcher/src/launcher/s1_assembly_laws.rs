@@ -130,23 +130,48 @@ fn s1_assembly_cache_key_and_artifact_separation_law() {
         fs::set_permissions(&mod_path, perms).unwrap();
     }
     fs::write(&mod_path, b"corrupted-module-bytes").unwrap();
-    assert!(
+    assert_eq!(
         records
-            .find_cached(
-                recipe.hash,
-                toolchain_a,
-                ContentHash::default(),
-                false,
-                true
-            )
+            .cached_packed(recipe.hash, toolchain_a, decoded_limit)
+            .err()
             .unwrap()
-            .is_none(),
-        "corrupted packed module must not hit cache"
+            .kind(),
+        std::io::ErrorKind::InvalidData,
+        "a damaged retained module cannot authorize a rebuild or replacement"
     );
+    assert_eq!(fs::read(&mod_path).unwrap(), b"corrupted-module-bytes");
     records
         .put_assembly(&packed, AssembledArtifact::Packed(mod_bytes))
         .unwrap();
-    assert_eq!(fs::read(mod_path).unwrap(), mod_bytes);
+    assert_eq!(fs::read(&mod_path).unwrap(), mod_bytes);
+    let incompatible = b"another packed output";
+    let conflicting = AssemblyRecord::new_packed(recipe, toolchain_a, decoded_limit, incompatible);
+    records
+        .put_assembly(&conflicting, AssembledArtifact::Packed(incompatible))
+        .unwrap();
+    let lookup = || {
+        records.find_cached(
+            recipe.hash,
+            toolchain_a,
+            ContentHash::default(),
+            false,
+            true,
+        )
+    };
+    assert_eq!(
+        lookup().unwrap_err().to_string(),
+        "conflicting packed assembly"
+    );
+    let conflict_path = objects
+        .join("assemblies")
+        .join(conflicting.identity.to_string());
+    fs::remove_file(&conflict_path).unwrap();
+    fs::write(&conflict_path, b"damaged").unwrap();
+    assert_eq!(lookup().unwrap_err().to_string(), "assembly record length");
+    assert_eq!(fs::read(&mod_path).unwrap(), mod_bytes);
+    fs::remove_file(&conflict_path).unwrap();
+    fs::remove_file(records.module_path(conflicting.identity)).unwrap();
+    assert_eq!(lookup().unwrap().unwrap().identity, packed.identity);
 
     let exe_plain = b"fake-dedicated-elf-plain";
     let exe_rec = b"fake-dedicated-elf-recording";

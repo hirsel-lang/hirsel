@@ -53,6 +53,7 @@ mod native {
 #[cfg(test)]
 use hirsel_test_platform::openat2_required;
 
+pub use hirsel_cli_launcher::run_packed_writer;
 #[doc(hidden)]
 pub use launcher::pack_host::WorkspaceSettings as PackWorkspace;
 pub use launcher::pack_host::run_worker as serve_packed_places;

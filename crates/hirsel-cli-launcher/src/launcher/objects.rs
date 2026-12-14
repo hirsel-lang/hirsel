@@ -85,6 +85,7 @@ impl Records {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        let mut found: Option<AssemblyRecord> = None;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -97,8 +98,10 @@ impl Records {
             else {
                 continue;
             };
-            let Ok(record) = self.assembly(key) else {
-                continue;
+            let record = match self.assembly(key) {
+                Ok(record) => record,
+                Err(error) if packed => return Err(error),
+                Err(_) => continue,
             };
             if record.recipe != recipe
                 || record.toolchain != toolchain
@@ -108,16 +111,45 @@ impl Records {
             {
                 continue;
             }
-            let valid = if packed {
-                self.open_module(record.identity, record.digest).is_ok()
-            } else {
-                self.open_image(record.digest).is_ok()
-            };
-            if valid {
+            if packed {
+                if found
+                    .as_ref()
+                    .is_some_and(|prior| prior.digest != record.digest)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "conflicting packed assembly",
+                    ));
+                }
+                found = Some(record);
+            } else if self.open_image(record.digest).is_ok() {
                 return Ok(Some(record));
             }
         }
-        Ok(None)
+        Ok(found)
+    }
+
+    pub(crate) fn cached_packed(
+        &self,
+        recipe: ContentHash,
+        toolchain: ContentHash,
+        limit: u64,
+    ) -> io::Result<Option<(AssemblyRecord, File, crate::checked_file::ReadBytes)>> {
+        let Some(record) =
+            self.find_cached(recipe, toolchain, ContentHash::default(), false, true)?
+        else {
+            return Ok(None);
+        };
+        let file = File::open(self.module_path(record.identity))?;
+        let len = file.metadata()?.len();
+        if len > limit {
+            return Err(io::Error::from_raw_os_error(libc::EFBIG));
+        }
+        let bytes = crate::checked_file::ReadBytes::open(&file, len)?;
+        if hirsel_mod::digest(&bytes.bytes) != record.digest {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "module digest"));
+        }
+        Ok(Some((record, file, bytes)))
     }
 
     pub fn assembly(&self, identity: ContentHash) -> io::Result<AssemblyRecord> {
@@ -213,8 +245,9 @@ impl Records {
         digest: ContentHash,
     ) -> io::Result<PathBuf> {
         let path = self.module_path(assembly);
-        let bytes = fs::read(&path)?;
-        if hirsel_mod::digest(&bytes) != digest {
+        let file = File::open(&path)?;
+        let bytes = crate::checked_file::ReadBytes::open(&file, file.metadata()?.len())?;
+        if hirsel_mod::digest(&bytes.bytes) != digest {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "module digest"));
         }
         Ok(path)

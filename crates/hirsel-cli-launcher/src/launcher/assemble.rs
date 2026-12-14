@@ -50,10 +50,10 @@ fn beside_publication<T: Send>(
     })
 }
 
-fn cached_assembly(
+fn cached_assembly<T>(
     publish: &Mutex<()>,
-    lookup: impl FnOnce() -> io::Result<Option<AssemblyRecord>>,
-) -> io::Result<Option<(AssemblyRecord, std::sync::MutexGuard<'_, ()>)>> {
+    lookup: impl FnOnce() -> io::Result<Option<T>>,
+) -> io::Result<Option<(T, std::sync::MutexGuard<'_, ()>)>> {
     let guard = publish.lock().unwrap_or_else(|e| e.into_inner());
     let Some(record) = lookup()? else {
         return Ok(None);
@@ -85,7 +85,8 @@ pub(super) fn assemble<'a>(
     hub: Option<open_publish::Hub<'_>>,
     deadline: Instant,
     recovery: Option<&super::super::recovery::Verified>,
-    describe: Option<&AtomicBool>,
+    cancel: &AtomicBool,
+    describe: bool,
     note: impl FnOnce(
         &AssemblyRecord,
         Option<open_publish::Image>,
@@ -108,6 +109,9 @@ pub(super) fn assemble<'a>(
     }
 
     let within_deadline = || {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Failure::Invalid("assembly was cancelled".into()));
+        }
         if Instant::now() >= deadline {
             return Err(Failure::Invalid(
                 "the admission deadline passed during assembly".into(),
@@ -161,135 +165,151 @@ pub(super) fn assemble<'a>(
         let _publishing = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
         publish()
     };
-    let describe_template = |image: &File, record: &AssemblyRecord| {
-        describe
-            .map(|cancel| {
-                describe_packed_template(
-                    &verified,
-                    &lease,
-                    record,
-                    image,
-                    &installed.libexec("pack_host"),
-                    staging.path(),
-                    cancel,
-                    deadline,
-                    ad.diagnostics_bytes as usize,
-                )
-            })
-            .transpose()
-    };
-    let describe_hub = |image: &Path, packed, digest, decoded_bytes| {
-        hub.as_ref()
-            .map(|hub| {
-                let (image_bytes, describe) = hub.describe(
-                    &installed.libexec("pack_host"),
-                    &ad.state.join("code"),
-                    hirsel_core_ir::release_recipe::ObjectRef {
-                        hash: root,
-                        len: recipe_bytes,
-                    },
-                    decoded_bytes,
-                    image,
-                    packed,
-                    digest,
-                    staging.path(),
-                    launch_allowance,
-                    ad.diagnostics_bytes,
-                )?;
-                Ok::<_, Failure>((image_bytes, recipe_bytes, describe))
-            })
-            .transpose()
-    };
-
     if wants_packed {
-        let packed_toolchain = verified
+        use hirsel_core_driver::native::recipe_build::packed_build_key;
+        let toolchain = verified
             .packed_toolchain(&native)
             .map_err(native_assembly_failure)?;
-        if let Some((record, guard)) = cached_assembly(&ad.publish, || {
+        let key = packed_build_key(root, toolchain).map_err(native_assembly_failure)?;
+        let cached = cached_assembly(&ad.publish, || {
             ad.records
-                .find_cached(root, packed_toolchain, ContentHash::default(), false, true)
+                .cached_packed(root, toolchain, ad.limits.object_bytes)
         })
-        .map_err(|e| unassembled(&e))?
-        {
-            publish()?;
-            check(&record)?;
-            let module_path = ad.records.module_path(record.identity);
-            let hub_image = describe_hub(&module_path, true, record.digest, record.decoded_bytes)?;
-            let (description, guard) = if describe.is_some() {
-                let mut module = File::open(&module_path).map_err(|why| unassembled(&why))?;
-                drop(guard);
-                let description = describe_template(&module, &record)?;
-                let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
-                within_deadline()?;
-                match ad.records.assembly(record.identity) {
-                    Ok(_) => (),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        let mut bytes = Vec::new();
-                        module
-                            .read_to_end(&mut bytes)
-                            .map_err(|why| unassembled(&why))?;
-                        ad.records
-                            .put_assembly(&record, AssembledArtifact::Packed(&bytes))
-                            .map_err(|why| unassembled(&why))?;
-                    }
-                    Err(error) => return Err(unassembled(&error)),
+        .map_err(|e| unassembled(&e))?;
+        let (file, module, record, mut guard) =
+            if let Some(((record, file, module), guard)) = cached {
+                if record.recipe_len != recipe_bytes {
+                    return Err(Failure::Unassembled("packed recipe length mismatch".into()));
                 }
-                (description, guard)
+                publish()?;
+                (file, module, record, Some(guard))
             } else {
-                (None, guard)
-            };
-            within_deadline()?;
-            drop(lease);
-            return Ok((note(&record, hub_image, description)?, guard));
-        }
-        let mut module_native = native.clone();
-        module_native.output = staging.path().join("module");
-        within_deadline()?;
-        let built = beside_publication(publish_locked, || {
-            verified.assemble_place_module(&ad.code, &lease, &module_native)
-        })?;
-        within_deadline()?;
-        match built {
-            Ok(product) => {
-                let module_bytes = fs::read(&product.executable).map_err(|e| unassembled(&e))?;
-                let decoded_bytes = ad.limits.decoded_bytes as u64;
+                within_deadline()?;
+                let built = beside_publication(publish_locked, || {
+                    let writer = ad
+                        .writer
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("no installed packed compiler"))?;
+                    crate::packed_writer::build(
+                        writer.connect()?,
+                        root,
+                        &ad.limits,
+                        deadline,
+                        cancel,
+                        |stream| {
+                            crate::packed_writer::send_lease(
+                                stream, &ad.code, &verified, &lease, &ad.limits, deadline,
+                            )
+                        },
+                    )
+                })?;
+                within_deadline()?;
+                let product = built.map_err(native_assembly_failure)?.ok_or_else(|| {
+                    Failure::Denied("the release has no packed serving image".into())
+                })?;
+                if product.meta.recipe != root
+                    || product.meta.toolchain != toolchain
+                    || product.meta.key != key
+                {
+                    return Err(Failure::Unassembled(
+                        "packed compiler product identity mismatch".into(),
+                    ));
+                }
+                hirsel_meter::trace::count("packed compiler builds", u64::from(product.meta.built));
+                hirsel_meter::trace::count("packed compiler hits", u64::from(!product.meta.built));
+                let module = crate::checked_file::ReadBytes::open(&product.file, product.meta.len)
+                    .map_err(|e| unassembled(&e))?;
                 let record = AssemblyRecord::new_packed(
                     hirsel_core_ir::release_recipe::ObjectRef {
                         hash: root,
                         len: recipe_bytes,
                     },
-                    packed_toolchain,
-                    decoded_bytes,
-                    &module_bytes,
+                    toolchain,
+                    ad.limits.decoded_bytes as u64,
+                    &module.bytes,
                 );
-                check(&record)?;
-                let hub_image =
-                    describe_hub(&product.executable, true, record.digest, decoded_bytes)?;
-                let description = if describe.is_some() {
-                    let module =
-                        File::open(&product.executable).map_err(|why| unassembled(&why))?;
-                    describe_template(&module, &record)?
-                } else {
-                    None
-                };
-                let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
-                within_deadline()?;
-                ad.records
-                    .put_assembly(&record, AssembledArtifact::Packed(&module_bytes))
-                    .map_err(|e| unassembled(&e))?;
-                within_deadline()?;
-                drop(lease);
-                return Ok((note(&record, hub_image, description)?, guard));
-            }
-            Err(NativeStop::Module(_)) => {
-                return Err(Failure::Denied(
-                    "the release has no packed serving image".into(),
-                ));
-            }
-            Err(stop) => return Err(native_assembly_failure(stop)),
+                if record.digest != product.meta.digest {
+                    return Err(Failure::Unassembled("packed module digest mismatch".into()));
+                }
+                (product.file, module, record, None)
+            };
+        let len = module.bytes.len() as u64;
+        verified
+            .validate_packed_module(&native, &module.bytes, &ad.limits)
+            .map_err(native_assembly_failure)?;
+        check(&record)?;
+        within_deadline()?;
+        let mut inspect = |hub: Option<&open_publish::Hub<'_>>| {
+            drop(guard.take());
+            describe_template(
+                verified
+                    .describe_view(&lease, &record, &file)
+                    .map_err(native_assembly_failure)?,
+                root,
+                record.digest,
+                launch_allowance,
+                &installed.libexec("pack_host"),
+                staging.path(),
+                cancel,
+                deadline,
+                ad.diagnostics_bytes as usize,
+                hub,
+                ad.limits.decoded_bytes as u64,
+            )
+        };
+        let hub_image = hub
+            .as_ref()
+            .map(|hub| {
+                if len > hub.image_bytes {
+                    return Err(Failure::ImageFull(hub.image_bytes));
+                }
+                Ok((len, recipe_bytes, inspect(Some(hub))?))
+            })
+            .transpose()?;
+        let description = describe.then(|| inspect(None)).transpose()?;
+        let publish_module = guard.is_none();
+        let guard = guard.unwrap_or_else(|| ad.publish.lock().unwrap_or_else(|e| e.into_inner()));
+        within_deadline()?;
+        if publish_module {
+            ad.records
+                .put_assembly(&record, AssembledArtifact::Packed(&module.bytes))
+                .map_err(|e| unassembled(&e))?;
         }
+        within_deadline()?;
+        drop(lease);
+        return Ok((note(&record, hub_image, description)?, guard));
     }
 
+    let executable = hub
+        .as_ref()
+        .map(|_| verified.describe_executable(&lease))
+        .transpose()
+        .map_err(native_assembly_failure)?;
+    let describe_hub = |image: &Path, digest| {
+        hub.as_ref()
+            .zip(executable)
+            .map(|(hub, bind)| {
+                let len = image.metadata().map_err(|why| unassembled(&why))?.len();
+                if len > hub.image_bytes {
+                    return Err(Failure::ImageFull(hub.image_bytes));
+                }
+                let answer = describe_template(
+                    bind(digest),
+                    root,
+                    digest,
+                    launch_allowance,
+                    &installed.libexec("pack_host"),
+                    staging.path(),
+                    cancel,
+                    deadline,
+                    ad.diagnostics_bytes as usize,
+                    Some(hub),
+                    ad.limits.decoded_bytes as u64,
+                )?;
+                Ok::<_, Failure>((len, recipe_bytes, answer))
+            })
+            .transpose()
+    };
     publish_locked()?;
     within_deadline()?;
     let audit = hirsel_core_driver::foreign_archive::late_load::selected(verified.recipe())
@@ -310,13 +330,7 @@ pub(super) fn assemble<'a>(
                 .map_err(|e| unassembled(&e))?;
         }
         within_deadline()?;
-        drop(lease);
-        let hub_image = describe_hub(
-            &ad.records.image_path(record.digest),
-            false,
-            record.digest,
-            record.decoded_bytes,
-        )?;
+        let hub_image = describe_hub(&ad.records.image_path(record.digest), record.digest)?;
         return Ok((note(&record, hub_image, None)?, guard));
     }
     let library = if native.codegen.optimized() {
@@ -352,13 +366,7 @@ pub(super) fn assemble<'a>(
                     .map_err(|e| unassembled(&e))?;
             }
             within_deadline()?;
-            drop(lease);
-            let hub_image = describe_hub(
-                &ad.records.image_path(record.digest),
-                false,
-                record.digest,
-                record.decoded_bytes,
-            )?;
+            let hub_image = describe_hub(&ad.records.image_path(record.digest), record.digest)?;
             Ok((note(&record, hub_image, None)?, guard))
         }
         Err(product) => {
@@ -372,12 +380,7 @@ pub(super) fn assemble<'a>(
                     .map_err(|e| unassembled(&e))?;
             }
             let image = fs::read(&product.executable).map_err(|e| unassembled(&e))?;
-            let hub_image = describe_hub(
-                &product.executable,
-                false,
-                record.digest,
-                record.decoded_bytes,
-            )?;
+            let hub_image = describe_hub(&product.executable, record.digest)?;
             let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
             within_deadline()?;
             ad.records
@@ -394,20 +397,25 @@ pub(super) fn assemble<'a>(
     clippy::too_many_arguments,
     reason = "packed Describe inspection context"
 )]
-fn describe_packed_template(
-    release: &RuntimeRelease,
-    lease: &hirsel_core_driver::code_admission::ReleaseLease<'_>,
-    record: &AssemblyRecord,
-    module: &File,
+fn describe_template(
+    mut view: hirsel_core_driver::native::recipe_build::DescribeView,
+    root: ContentHash,
+    digest: ContentHash,
+    n_place: u64,
     pack_host: &Path,
     scratch: &Path,
     cancel: &AtomicBool,
     deadline: Instant,
     diagnostics_bytes: usize,
+    hub: Option<&open_publish::Hub<'_>>,
+    decoded_bytes: u64,
 ) -> Result<Vec<u8>, Failure> {
-    let _phase = hirsel_meter::trace::span("admitted packed Describe");
+    let _phase = hirsel_meter::trace::span("admitted Describe");
+    let deadline = hub.map_or(deadline, |hub| deadline.min(hub.deadline));
     let checkpoint = || {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed)
+            || hub.is_some_and(|hub| hub.cancel.load(Ordering::Relaxed))
+        {
             Err(io::Error::other("describe was cancelled"))
         } else if Instant::now() >= deadline {
             Err(io::Error::new(
@@ -419,51 +427,45 @@ fn describe_packed_template(
         }
     };
     let failed = |e: &dyn std::fmt::Display| Failure::Invalid(format!("template describe: {e}"));
-    let snapshot = tempfile::NamedTempFile::new_in(scratch).map_err(|why| failed(&why))?;
-    release
-        .write_packed_describe(
-            lease,
-            record,
-            module,
-            io::BufWriter::new(snapshot.as_file()),
-            checkpoint,
-        )
-        .map_err(|why| failed(&why))?;
-    let bytes = snapshot
-        .as_file()
-        .metadata()
-        .map_err(|why| failed(&why))?
-        .len();
     let mut command = crate::child_env::command(pack_host, crate::child_env::Kind::Inspection);
-    command
-        .current_dir(scratch)
-        .arg("--describe-admitted")
-        .arg(snapshot.path())
-        .arg(record.recipe.to_string())
-        .arg(record.digest.to_string())
-        .arg(bytes.to_string());
+    command.current_dir(scratch);
+    let inspection = crate::describe::Inspection::new(&mut command, root, digest, decoded_bytes)
+        .map_err(|why| failed(&why))?;
     let left = deadline.saturating_duration_since(Instant::now());
-    let limits = PublishLimits {
-        cpu_seconds: left.as_secs().saturating_add(1),
-        memory_bytes: hirsel_guard::DEFAULT_LIMIT,
-        wall_ms: u64::try_from(left.as_millis())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1),
-    };
-    let n_place = release.recipe().launch.n_place;
-    // Tag, attempt, two 32-byte names, two timings and the byte count.
-    let answer_cap = n_place.min(super::super::session::MAX_FRAME as u64 - 112) as usize;
-    let got = bounded::run(
-        &mut command,
-        PublishChild::Describe,
-        limits,
-        cancel,
-        deadline,
-        Some(answer_cap),
-        diagnostics_bytes,
-        "describe template",
-    )
-    .ok_or_else(|| Failure::Invalid("describe was cancelled".into()))??;
+    let limits = hub.map_or_else(
+        || PublishLimits {
+            cpu_seconds: left.as_secs().saturating_add(1),
+            memory_bytes: hirsel_guard::DEFAULT_LIMIT,
+            wall_ms: u64::try_from(left.as_millis())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        },
+        |hub| hub.limits,
+    );
+    let overhead = if hub.is_some() { 76 } else { 112 };
+    let answer_cap = n_place.min(super::super::session::MAX_FRAME as u64 - overhead) as usize;
+    let (result, served) = inspection
+        .run(&mut view, checkpoint, move |input| {
+            bounded::run(
+                &mut command,
+                Some(input),
+                PublishChild::Describe,
+                limits,
+                cancel,
+                deadline,
+                Some(answer_cap),
+                diagnostics_bytes,
+                "describe template",
+            )
+        })
+        .map_err(|why| failed(&why))?;
+    let got = result.ok_or_else(|| {
+        if hub.is_some() {
+            Failure::GateLost("describe was cancelled".into())
+        } else {
+            Failure::Invalid("describe was cancelled".into())
+        }
+    })??;
     if !got.status.success() || got.stdout.is_empty() {
         let why = String::from_utf8_lossy(&got.stderr);
         let mut detail = format!(
@@ -474,8 +476,9 @@ fn describe_packed_template(
         bounded::truncate_diagnostic(&mut detail, diagnostics_bytes);
         return Err(Failure::Invalid(detail));
     }
+    served.map_err(|why| failed(&why))?;
     let description = hirsel_sdk::Describe::read(&got.stdout).map_err(|why| failed(&why))?;
-    if description.digest != record.digest.0 || description.n_place != n_place {
+    if description.digest != digest.0 || description.n_place != n_place {
         return Err(Failure::Invalid(
             "Describe names a different packed assembly or allowance".into(),
         ));

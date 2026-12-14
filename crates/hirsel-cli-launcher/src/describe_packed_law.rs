@@ -49,20 +49,21 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
     let manifest = include_str!("testdata/hosted_open_place/hirsel.hcfg")
         .replace("Dir(\".\"), Clock, Random, Tasks", "Clock");
     fs::write(source.join("hirsel.hcfg"), manifest).unwrap();
-    fs::write(
-        source.join("main.hirsel"),
-        include_str!("testdata/packed_describe.hirsel"),
-    )
-    .unwrap();
-
     for entry in ["main", "early"] {
+        let program = include_str!("testdata/packed_describe.hirsel");
+        let text = if entry == "early" {
+            program.replace("args.len(a) == 1024u64", "args.len(a) == 0u64")
+        } else {
+            program.to_owned()
+        };
+        fs::write(source.join("main.hirsel"), text).unwrap();
         let code = work.path().join(format!("{entry}-code"));
         let module = work.path().join(format!("{entry}.mod"));
         let built = Command::new(install.join("hirsel"))
             .arg("build")
             .arg(&source)
             .args(["--emit", "module", "--backend", "cranelift", "--entry"])
-            .arg(format!("local/hosted_open_place@1/main/{entry}"))
+            .arg("local/hosted_open_place@1/main/main")
             .arg("--code-store")
             .arg(&code)
             .arg("-o")
@@ -244,38 +245,59 @@ fn describe_held_release(
         &module_bytes,
     );
     let file = fs::File::open(module).unwrap();
-    let snapshot = tempfile::NamedTempFile::new_in(scratch).unwrap();
     let mut refused =
         hirsel_core_driver::AssemblyRecord::decode(record.identity, &record.encode()).unwrap();
     refused.digest.0[0] ^= 1;
-    let mut bytes = Vec::new();
-    let error = release
-        .write_packed_describe(&lease, &refused, &file, &mut bytes, || Ok(()))
-        .unwrap_err();
+    let view = |record| release.describe_view(&lease, record, &file);
+    let error = view(&refused).err().unwrap();
     assert!(
         error
             .to_string()
             .contains("does not match the admitted release"),
         "{error}"
     );
-    assert!(bytes.is_empty());
-    let error = release
-        .write_packed_describe(&lease, &record, &file, &mut bytes, || {
-            Err(std::io::Error::other("cancelled Describe"))
-        })
+    let mut cancelled = view(&record).unwrap();
+    let (reader, writer) = UnixStream::pair().unwrap();
+    let error = cancelled
+        .serve(writer, || Err(io::Error::other("cancelled Describe")))
         .unwrap_err();
     assert!(error.to_string().contains("cancelled Describe"), "{error}");
-    assert!(bytes.is_empty());
+    assert_eq!(cancelled.reads().members, 0);
+    drop((reader, cancelled));
 
-    release
-        .write_packed_describe(
-            &lease,
-            &record,
-            &file,
-            std::io::BufWriter::new(snapshot.as_file()),
-            || Ok(()),
-        )
-        .unwrap();
+    let inspect = |digest, max_frame| {
+        let mut command = Command::new(pack_host);
+        let mut view = view(&record).unwrap();
+        assert_eq!(view.reads().members, 0);
+        assert_eq!(view.reads().packs, 0);
+        let inspection = Inspection::new(&mut command, root, digest, max_frame).unwrap();
+        inspection
+            .run(
+                &mut view,
+                || Ok(()),
+                move |input| {
+                    command
+                        .env_clear()
+                        .stdin(Stdio::from(input))
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    run_bounded(command, n_place, Duration::from_secs(10))
+                },
+            )
+            .unwrap()
+    };
+    let header = view(&record).unwrap().header().len() as u64;
+    let error = inspect(record.digest, header - 1).0.unwrap_err();
+    assert!(error.to_string().contains("File too large"), "{error}");
+    let error = inspect(refused.digest, decoded_limit).0.unwrap_err();
+    assert!(
+        error.to_string().contains("different packed assembly"),
+        "{error}"
+    );
+    let (bytes, reads) = inspect(record.digest, decoded_limit);
+    let bytes = bytes.unwrap();
+    let reads = reads.unwrap();
+    assert!(reads.members > 0);
     drop((release, lease));
     assert!(
         fs::read_dir(staging.join("staging"))
@@ -283,26 +305,6 @@ fn describe_held_release(
             .next()
             .is_none()
     );
-    let inspect = |digest: hirsel_core_ids::ContentHash| {
-        let mut command = Command::new(pack_host);
-        command
-            .env_clear()
-            .arg("--describe-admitted")
-            .arg(snapshot.path())
-            .arg(root.to_string())
-            .arg(digest.to_string())
-            .arg(snapshot.as_file().metadata().unwrap().len().to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        run_bounded(command, n_place, Duration::from_secs(10))
-    };
-    let error = inspect(refused.digest).unwrap_err();
-    assert!(
-        error.to_string().contains("different packed assembly"),
-        "{error}"
-    );
-    let bytes = inspect(record.digest).unwrap();
     let actual = hirsel_sdk::Describe::read(&bytes).unwrap();
     let expected = hirsel_sdk::Describe::read(standalone).unwrap();
     assert_eq!(actual.digest, record.digest.0);

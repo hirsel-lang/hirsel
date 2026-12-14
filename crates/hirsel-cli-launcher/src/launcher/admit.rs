@@ -65,6 +65,7 @@ pub struct Admission {
     publish_limits: PublishLimits,
     store: AdmissionStore,
     passes: Verdicts,
+    pub(super) writer: Option<crate::packed_writer::Writer>,
     code: CodeStore,
     records: Arc<Records>,
     state: PathBuf,
@@ -115,6 +116,7 @@ impl Admission {
                 wall_ms: policy.place_publish_wall_ms,
             },
             passes: Verdicts::new(identity),
+            writer: None,
             store: AdmissionStore::open(&code, staging)?,
             code: CodeStore::new(code),
             records,
@@ -617,6 +619,7 @@ fn publish<'a>(
     let label = format!("publish source {unit}");
     let built = match bounded::run(
         &mut command,
+        None,
         PublishChild::Build,
         limits,
         cancel,

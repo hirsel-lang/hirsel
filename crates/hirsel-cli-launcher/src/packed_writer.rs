@@ -1,0 +1,367 @@
+use crate::fd_message::{read_bounded, write_message};
+use hirsel_core_driver::{
+    NativeStop,
+    code_admission::{
+        AdmissionLimits, AdmissionStore, ControlConnection, NativeSemantics, Verdicts,
+        send_release_until,
+    },
+    code_store::CodeStore,
+    installation::{Flavour, Installed},
+    native::recipe_build::{PackedSource, packed_product},
+};
+use hirsel_core_ids::{
+    CompilerIdentity, ContentHash,
+    encoding::{encode_fixed, read_fixed},
+};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[path = "host/packed_writer.rs"]
+mod host;
+pub(crate) use host::Writer;
+#[doc(hidden)]
+pub use host::run_packed_writer;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Request {
+    root: ContentHash,
+    deadline_ns: u64,
+    recipe: usize,
+    objects: usize,
+    bytes: u64,
+    decoded: usize,
+    members: usize,
+    edges: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Metadata {
+    pub(crate) recipe: ContentHash,
+    pub(crate) toolchain: ContentHash,
+    pub(crate) key: ContentHash,
+    pub(crate) digest: ContentHash,
+    pub(crate) len: u64,
+    pub(crate) built: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Reply {
+    Complete(Metadata),
+    Unsupported,
+    Pack7(u32),
+    Refused(String),
+}
+
+pub(crate) struct Product {
+    pub(crate) file: File,
+    pub(crate) meta: Metadata,
+}
+
+fn invalid(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+fn remaining(until: Instant) -> io::Result<Duration> {
+    until
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(io::ErrorKind::TimedOut.into())
+}
+
+fn readable(stream: &UnixStream, wait: Duration) -> io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: fd borrows the stream and stores one poll result.
+    let ready = unsafe {
+        libc::poll(
+            &mut fd,
+            1,
+            i32::try_from(wait.as_millis()).unwrap_or(i32::MAX),
+        )
+    };
+    if ready < 0 {
+        let why = io::Error::last_os_error();
+        if why.kind() != io::ErrorKind::Interrupted {
+            return Err(why);
+        }
+    }
+    Ok(ready > 0)
+}
+
+pub(crate) fn build(
+    mut stream: UnixStream,
+    root: ContentHash,
+    limits: &AdmissionLimits,
+    until: Instant,
+    cancel: &AtomicBool,
+    send: impl FnOnce(&mut UnixStream) -> Result<(), hirsel_core_driver::code_admission::AdmissionError>,
+) -> Result<Option<Product>, NativeStop> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "packed assembly cancelled").into());
+    }
+    let request = Request {
+        root,
+        deadline_ns: hirsel_host_tools::monotonic_ns()?
+            .saturating_add(remaining(until)?.as_nanos().try_into().unwrap_or(u64::MAX)),
+        recipe: limits.recipe_bytes,
+        objects: limits.closure_objects,
+        bytes: limits.object_bytes,
+        decoded: limits.decoded_bytes,
+        members: limits.members,
+        edges: limits.edges,
+    };
+    stream.set_write_timeout(Some(remaining(until)?))?;
+    write_message(&mut stream, &encode_fixed(&request)?, &[])?;
+    send(&mut stream)?;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "packed assembly cancelled").into(),
+            );
+        }
+        if readable(&stream, remaining(until)?.min(Duration::from_millis(20)))? {
+            break;
+        }
+    }
+    stream.set_read_timeout(Some(remaining(until)?))?;
+    let (frame, mut files) = read_bounded(&mut stream, crate::operator::MAX_FRAME as usize)?;
+    match read_fixed::<Reply>(&frame)? {
+        Reply::Complete(meta)
+            if files.len() == 1 && meta.recipe == root && meta.len <= limits.object_bytes =>
+        {
+            let file = File::from(files.remove(0));
+            if meta.key
+                != hirsel_core_driver::native::recipe_build::packed_build_key(root, meta.toolchain)?
+            {
+                return Err(invalid("invalid packed compiler build identity").into());
+            }
+            if !host::sealed(&file)? {
+                return Err(invalid("unsealed packed compiler product").into());
+            }
+            if file.metadata()?.len() != meta.len || meta.len == 0 {
+                return Err(invalid("packed compiler product length mismatch").into());
+            }
+            Ok(Some(Product { file, meta }))
+        }
+        Reply::Pack7(row) if files.is_empty() => {
+            let &(symbol, class) = hirsel_mod::ROWS
+                .get(row as usize)
+                .filter(|_| !hirsel_mod::Mask::PROVIDER.admits_row(row, true))
+                .ok_or_else(|| invalid("invalid PACK-7 row"))?;
+            Err(NativeStop::Pack7 {
+                row,
+                symbol,
+                class: hirsel_core_driver::module_placement::class_name(class),
+            })
+        }
+        Reply::Unsupported if files.is_empty() => Ok(None),
+        Reply::Refused(why) if files.is_empty() => Err(NativeStop::Entry(why)),
+        _ => Err(invalid("invalid packed compiler response").into()),
+    }
+}
+
+pub(crate) fn preflight(
+    installed: &Installed,
+    store: &CodeStore,
+    root: ContentHash,
+    limits: &AdmissionLimits,
+) -> Result<Option<Product>, NativeStop> {
+    let writer;
+    let stream = match host::connect(installed)? {
+        Some(stream) => stream,
+        None => {
+            writer = Writer::start(installed, false)?;
+            writer.connect()?
+        }
+    };
+    let timeout = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
+    let until = Instant::now() + limits.timeout.map_or(timeout, |d| d.min(timeout));
+    build(
+        stream,
+        root,
+        limits,
+        until,
+        &AtomicBool::new(false),
+        |stream| send_release_until(stream, store, root, limits, until),
+    )
+}
+
+struct Compiler {
+    identity: CompilerIdentity,
+    store: AdmissionStore,
+    passes: Verdicts,
+}
+
+impl Compiler {
+    fn request(&self, mut stream: UnixStream, private: bool) -> io::Result<()> {
+        let timeout = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
+        stream.set_read_timeout(Some(timeout))?;
+        let (bytes, fds) = read_bounded(&mut stream, std::mem::size_of::<Request>())?;
+        if !fds.is_empty() {
+            return Err(invalid("compiler build request contains descriptors"));
+        }
+        let request: Request = read_fixed(&bytes)?;
+        let duration = Duration::from_nanos(
+            request
+                .deadline_ns
+                .saturating_sub(hirsel_host_tools::monotonic_ns()?),
+        );
+        let duration = if private {
+            duration
+        } else {
+            duration.min(timeout)
+        };
+        let deadline = Instant::now()
+            .checked_add(duration)
+            .ok_or_else(|| invalid("invalid compiler deadline"))?;
+        let mut limits = hirsel_core_driver::code_admission::limits::control_limits();
+        limits.recipe_bytes = limits.recipe_bytes.min(request.recipe);
+        limits.object_bytes = limits.object_bytes.min(request.bytes);
+        limits.closure_objects = limits.closure_objects.min(request.objects);
+        limits.outstanding = limits.closure_objects;
+        limits.decoded_bytes = limits.decoded_bytes.min(request.decoded);
+        limits.members = limits.members.min(request.members);
+        limits.edges = limits.edges.min(request.edges);
+        let mut connection = ControlConnection::local(stream);
+        let admitted = self
+            .store
+            .admit_for_runtime(
+                &mut connection,
+                &limits,
+                deadline,
+                &NativeSemantics,
+                false,
+                None,
+                None,
+                Some(request.root),
+                None,
+                &self.passes,
+            )
+            .map_err(io::Error::other)?;
+        let mut stream = connection.into_stream()?;
+        let (release, lease) = admitted.into_parts();
+        let launch = &release.recipe().launch;
+        if launch.target != hirsel_core_driver::host::HOST_TARGET.triple() {
+            return Err(invalid("packed compiler requires a local target"));
+        }
+        let (installation, options) = crate::toolchain::assembly_options(
+            self.identity,
+            "packed assembly",
+            &launch.target,
+            launch.backend,
+            false,
+            PathBuf::new(),
+        )
+        .map_err(io::Error::other)?;
+        installation.check_registered_runtime(&launch.target, Flavour::PLAIN)?;
+        let cancel = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let (done, monitor) = std::sync::mpsc::channel::<()>();
+            let (socket, stopped) = (&stream, &cancel);
+            let watcher = scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    monitor.recv_timeout(Duration::from_millis(20))
+                {
+                    if Instant::now() >= deadline
+                        || readable(socket, Duration::ZERO).unwrap_or(true)
+                    {
+                        stopped.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            });
+            let result = packed_product(
+                PackedSource::Admitted(&release, &lease),
+                &limits,
+                &options,
+                Some(deadline),
+                Some(&cancel),
+            );
+            let _ = done.send(());
+            watcher.join().unwrap();
+            result
+        });
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        let reply = match result {
+            Ok(Some(product)) => {
+                hirsel_meter::trace::count("packed products built", u64::from(product.built()));
+                hirsel_meter::trace::count("packed products opened", u64::from(!product.built()));
+                let meta = Metadata {
+                    recipe: product.recipe(),
+                    toolchain: product.toolchain(),
+                    key: product.key(),
+                    digest: product.digest(),
+                    len: product.len(),
+                    built: product.built(),
+                };
+                return write_message(
+                    &mut stream,
+                    &encode_fixed(&Reply::Complete(meta))?,
+                    &[product.file().as_raw_fd()],
+                );
+            }
+            Ok(None) => Reply::Unsupported,
+            Err(NativeStop::Pack7 { row, .. }) => Reply::Pack7(row),
+            Err(stop) => Reply::Refused(crate::toolchain::diagnostic(&stop)),
+        };
+        write_message(&mut stream, &encode_fixed(&reply)?, &[])
+    }
+}
+
+pub(crate) fn send_lease(
+    stream: &mut UnixStream,
+    store: &CodeStore,
+    release: &hirsel_core_driver::code_admission::RuntimeRelease,
+    lease: &hirsel_core_driver::code_admission::ReleaseLease<'_>,
+    limits: &AdmissionLimits,
+    deadline: Instant,
+) -> Result<(), hirsel_core_driver::code_admission::AdmissionError> {
+    use hirsel_core_driver::code_admission::{ObjectKind, send_fetched_release};
+    use std::io::Read;
+    let staged: std::collections::BTreeMap<_, _> = lease.staged_objects().collect();
+    send_fetched_release(
+        stream,
+        release.root(),
+        release.recipe_bytes(),
+        limits,
+        deadline,
+        |key, len, out| {
+            let tag = match key.kind {
+                ObjectKind::Group => 1,
+                ObjectKind::Body => 2,
+                ObjectKind::Annex => 3,
+                ObjectKind::ForeignArchive => 4,
+                ObjectKind::Value => 5,
+                ObjectKind::Recipe => return Err(invalid("unexpected recipe in compiler Need")),
+            };
+            let path = staged
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| store.path(key.kind, key.hash));
+            let input = File::open(path)?;
+            if input.metadata()?.len() != len {
+                return Err(invalid("compiler input length mismatch"));
+            }
+            out.write_all(&[tag])?;
+            out.write_all(&key.hash.0)?;
+            out.write_all(&len.to_le_bytes())?;
+            if io::copy(&mut input.take(len), out)? != len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
+#[path = "packed_writer_laws.rs"]
+pub(crate) mod laws;

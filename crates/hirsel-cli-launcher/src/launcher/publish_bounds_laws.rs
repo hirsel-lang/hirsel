@@ -483,11 +483,7 @@ fn bound_launcher(
     (launcher, session)
 }
 
-#[test]
-fn open_publish_assembly_refuses_pack7_violation() {
-    use hirsel_pkg::package_content::{Id, toolchain_supply};
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_owned();
+fn isolated_install(root: &Path) -> std::path::PathBuf {
     let seed = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(std::env::var_os("HIRSEL_PLACE_TEST_INSTALL").unwrap())
@@ -507,6 +503,15 @@ fn open_publish_assembly_refuses_pack7_violation() {
         .output()
         .unwrap();
     assert!(copied.status.success(), "{copied:?}");
+    prefix
+}
+
+#[test]
+fn open_publish_assembly_refuses_pack7_violation() {
+    use hirsel_pkg::package_content::{Id, toolchain_supply};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let prefix = isolated_install(&root);
     let exe = prefix.join("hirsel");
     let cache = root.join("cache");
     let run_dir = root.join("run");
@@ -645,12 +650,9 @@ fn open_publish_assembly_refuses_pack7_violation() {
 fn offline_plan_refuses_pinned_template_violating_pack7() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
-    let executable = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(std::env::var_os("HIRSEL_PLACE_TEST_INSTALL").unwrap())
-        .join("hirsel")
-        .canonicalize()
-        .unwrap();
+    let install = isolated_install(work);
+    let executable = install.join("hirsel");
+    let state = super::super::private_dir(work.join("host")).unwrap();
     let command = |cwd: &Path| {
         let mut command = Command::new(&executable);
         command
@@ -659,7 +661,7 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
             .env("XDG_CACHE_HOME", work.join("cache"));
         command
     };
-    let code = work.join("code");
+    let code = state.join("code");
     let template = |name: &str, compute: &str| {
         let app = work.join(name);
         fs::create_dir_all(&app).unwrap();
@@ -753,8 +755,100 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
         )),
         "{refused:?}"
     );
+    assert!(!state.join("objects").exists());
+    let mut launch = command(work);
+    let trace = work.join("assembly.trace");
+    let diag = hirsel_core_ids::dev_diag::DevDiag::TraceRequestPhases
+        .key()
+        .unwrap();
+    launch
+        .env(diag, "1")
+        .stderr(fs::File::create(&trace).unwrap());
+    let (launcher, mut session) = bound_launcher(launch, &state);
     let planned = plan(&clean);
     assert!(planned.status.success(), "{planned:?}");
+    let root = hirsel_core_driver::native::recipe_build::parse_root(&clean).unwrap();
+    let offered = |session: &mut _, n, approvals| {
+        ask(
+            session,
+            Request::Admit(
+                group(),
+                attempt(n),
+                Input::Publication(root.0.to_vec()),
+                approvals,
+                super::super::admit::fixture_deadline_ms(),
+            ),
+        )
+    };
+    let refused = offered(
+        &mut session,
+        1,
+        Approvals {
+            recording: true,
+            room: Some(crate::operator::ClassRoom::ScopedPool(2)),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(refused, Event::AdmissionFailed(_, Failure::Denied(ref why)) if why == "recording requires room: Process"),
+        "{refused:?}"
+    );
+    for dir in ["assemblies", "modules", "images"] {
+        assert!(
+            fs::read_dir(state.join("objects").join(dir))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+    let publish = |session: &mut _, n| {
+        let admitted = offered(session, n, Approvals::default());
+        assert!(
+            matches!(&admitted, Event::Admitted(_, got, ..) if got == &root.0),
+            "{admitted:?}"
+        );
+        let assembled = ask(session, Request::Assemble(attempt(n), None));
+        let Event::Assembled(_, key, digest, ..) = assembled else {
+            panic!("{assembled:?}")
+        };
+        let records = super::super::objects::Records::read_only(&state.join("objects")).unwrap();
+        let record = records
+            .assembly(hirsel_core_ids::ContentHash(key.try_into().unwrap()))
+            .unwrap();
+        assert_eq!(record.digest.0.as_slice(), digest);
+        assert!(record.packed);
+        let module = fs::read(records.module_path(record.identity)).unwrap();
+        assert_eq!(hirsel_mod::digest(&module), record.digest);
+        assert_eq!(
+            hirsel_mod::Module::parse(&module).unwrap().header.coreir,
+            root
+        );
+        record.identity
+    };
+    let identity = publish(&mut session, 2);
+    let report = fs::read_to_string(trace).unwrap();
+    assert_eq!(
+        report.matches(r#""packed products built":1"#).count(),
+        1,
+        "{report}"
+    );
+    assert!(
+        report.contains(r#""packed compiler builds":0"#)
+            && report.contains(r#""packed compiler hits":1"#),
+        "{report}"
+    );
+    let records = super::super::objects::Records::read_only(&state.join("objects")).unwrap();
+    let digest = records.assembly(identity).unwrap().digest;
+    drop((launcher, session));
+    crate::packed_writer::laws::separate_receiver(&install, &code, root, digest);
+    let (_restarted, mut session) = bound_launcher(command(work), &state);
+    assert_eq!(publish(&mut session, 3), identity);
+    assert_eq!(
+        fs::read_dir(state.join("objects/assemblies"))
+            .unwrap()
+            .count(),
+        1
+    );
 }
 
 #[test]

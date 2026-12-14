@@ -206,23 +206,44 @@ pub fn template_pack7(
     if launch.target != hirsel_core_driver::host::HOST_TARGET.triple() {
         return Ok(false);
     }
-    let Ok(scratch) = tempfile::tempdir() else {
-        return Ok(false);
-    };
-    let Ok((_, options)) = assembly_options(
+    let Ok((installed, _)) = assembly_options(
         identity,
         "template audit",
         &launch.target,
         launch.backend,
         false,
-        scratch.path().join("module"),
+        PathBuf::new(),
     ) else {
         return Ok(false);
     };
-    match hirsel_core_driver::native::recipe_build::packed_module(store, recipe, limits, &options) {
+    if installed
+        .check_registered_runtime(&launch.target, Flavour::PLAIN)
+        .is_err()
+    {
+        return Ok(false);
+    }
+    match crate::packed_writer::preflight(&installed, store, recipe, limits) {
         Err(stop @ NativeStop::Pack7 { .. }) => Err(stop.to_string()),
-        Err(_) => Ok(false),
-        Ok(_) => Ok(true),
+        Err(_) | Ok(None) => Ok(false),
+        Ok(Some(product)) => {
+            let Ok(bytes) = crate::checked_file::ReadBytes::open(&product.file, product.meta.len)
+            else {
+                return Ok(false);
+            };
+            let Ok(module) = hirsel_mod::Module::parse(&bytes.bytes) else {
+                return Ok(false);
+            };
+            if module.header.coreir != recipe
+                || module.header.abi != hirsel_mod::abi()
+                || module.header.target.triple() != launch.target
+                || hirsel_mod::digest(&bytes.bytes) != product.meta.digest
+            {
+                return Ok(false);
+            }
+            hirsel_core_driver::module_placement::check_serving_pack7(&module)
+                .map_err(|why| why.to_string())?;
+            Ok(true)
+        }
     }
 }
 

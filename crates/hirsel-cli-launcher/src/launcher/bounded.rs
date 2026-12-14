@@ -136,6 +136,7 @@ fn format_limit_detail(
 #[expect(clippy::too_many_arguments, reason = "bounded child specification")]
 pub(in crate::launcher) fn run(
     command: &mut Command,
+    input: Option<std::fs::File>,
     child_kind: PublishChild,
     limits: PublishLimits,
     cancel: &AtomicBool,
@@ -172,7 +173,7 @@ pub(in crate::launcher) fn run(
     command
         .env("HIRSEL_MEMORY_LIMIT", limits.memory_bytes.to_string())
         .process_group(0)
-        .stdin(Stdio::null())
+        .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stderr(Stdio::piped());
     if stdout_cap.is_some() {
         command.stdout(Stdio::piped());

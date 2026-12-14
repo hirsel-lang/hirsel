@@ -177,6 +177,7 @@ pub fn gate(
         };
         bounded::run(
             &mut command,
+            None,
             PublishChild::Gate,
             limits,
             cancel,

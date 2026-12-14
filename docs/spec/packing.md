@@ -760,6 +760,12 @@ module with an import whose class is outside the mask is refused at load with
 `pure | metered | task`. The classes `foreign`, `exec` and `launch` are in no pack host's
 mask: a release that reaches them runs in its own process.
 
+Before submitting a pinned pooled template, the CLI checks the final linked
+imports when it can build locally. A forbidden row identifies the first
+affected class parameter, row number, symbol and import class. The launcher
+applies the same mask to the module bytes it will install, including on a
+compiler hit. A planning result carries no authority to install a module.
+
 The serving pool admits Runner-private startup getters in the Provider class. The toolchain
 Runner may take the Front stream, the lifecycle control stream, the scoped scratch
 directory, the typed serving launch fields and the opaque handle to this Place’s

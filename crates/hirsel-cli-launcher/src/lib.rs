@@ -4,8 +4,12 @@
 #[macro_use]
 extern crate hirsel_cli_output;
 
+mod checked_file;
 mod child_env;
+mod packed_writer;
 pub use child_env::compiler_command;
+#[doc(hidden)]
+pub use packed_writer::run_packed_writer;
 pub mod describe;
 pub mod dev_client;
 pub mod dev_telemetry;

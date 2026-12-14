@@ -50,6 +50,13 @@ pub(crate) fn write_part(
 }
 
 pub fn read_message(stream: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+    read_bounded(stream, u32::MAX as usize)
+}
+
+pub(crate) fn read_bounded(
+    stream: &mut UnixStream,
+    limit: usize,
+) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     let mut length = [0u8; 4];
     let mut control = vec![0u8; unsafe { libc::CMSG_SPACE(4 * 16) } as usize];
     let mut iov = libc::iovec {
@@ -88,7 +95,14 @@ pub fn read_message(stream: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     stream.read_exact(&mut length[got as usize..])?;
-    let mut bytes = vec![0; u32::from_le_bytes(length) as usize];
+    let len = u32::from_le_bytes(length) as usize;
+    if len > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized local message",
+        ));
+    }
+    let mut bytes = vec![0; len];
     stream.read_exact(&mut bytes)?;
     Ok((bytes, fds))
 }

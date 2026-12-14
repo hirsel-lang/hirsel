@@ -161,6 +161,26 @@ fn approved_publication_uses_the_held_closure() {
         !recipe.exists(),
         "approval alone must not publish the recipe"
     );
+    assert_eq!(
+        admit(
+            &mut admissions,
+            group(),
+            approved,
+            Input::ApprovedPublication(root.0.to_vec(), first),
+            Approvals::default()
+        ),
+        Some(Event::AdmissionFailed(
+            approved,
+            Failure::Invalid("the attempt is admitting".into())
+        ))
+    );
+    assert!(!recipe.exists());
+    assert!(
+        fs::read_dir(objects.join("assemblies"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
     admissions.cancel(approved);
     let staging = dir.path().join("code/staging");
     assert!(

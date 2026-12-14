@@ -247,14 +247,17 @@ and reports `PlaceTimedOut`; no generated output is written. The deadline
 covers entry through `main`, registration, encoding and child exit. Capacity,
 duplicate registration and timeout errors leave the output destination alone.
 
-For a Packed Place, `pack_host --describe` checks the module against its recipe
-and evaluates the admitted Serve entry in Describe mode. The launch metadata
-names the module digest and serving factory revision. It gives the entry
-inert capability designations, the requested Place allowance, and no serving
-startup record.
-Packed Preview evaluates the same entry in preview mode. The helper bounds the
-input from standard input by the Place allowance and returns the ordinary Preview
-response for that module digest and serving factory revision.
+For a Packed Place the admitting process checks the module against its recipe.
+It keeps the admitted release pinned and answers the inspector's requests over
+a private socket. The inspector receives the original addresses and revisions,
+the module digest, the serving factory revision and the Place allowance. A
+dedicated template binds its executable digest and entry revision instead.
+Only admitted members can be requested. Reading a shared compression block
+gives no authority to name another member. The inspector receives no code
+store path, serving startup record or live grants. It evaluates registration
+with inert capability designations, materializing bodies on demand. Preview
+has its own input bounded by the Place allowance and returns the ordinary
+Preview response for the same module and revision.
 
 The native launcher consumes the private prefix before constructing user `Args`. Every native
 executable recognises the same private options, place or not: `--hirsel-describe`<!-- doc-ref: external -->,
@@ -874,9 +877,14 @@ an immutable installation, so every file it loads is covered. Image bytes are ke
 digest, and any number of records may name one digest: two recipes that differ only in
 `n_place` give two records and one image, and one recipe assembled under two toolchains gives
 two records and two images. Native objects keep their own key (body, annex and emission
-environment) and the final link keeps its own (R and the toolchain fingerprint). The host
-reuses a cached mapping from such a key to bytes only when it produced that mapping itself under
-that exact key. Objects from any code store are verified content, never a cached mapping.
+environment) and the final link keeps its own (R and the toolchain fingerprint). The launcher may reuse a packed product made by its installed compiler
+writer. The writer admits recipe inputs and publishes only completed immutable
+products. Local preflight and assembly can share this writer. Neither a code
+store nor an operator supplies a native result. Following approval the launcher
+independently admits the release, checks current policy and limits, recomputes
+the key and verifies the returned handle's length, digest, module header,
+entries and imports. Only the launcher publishes an assembly record. Losing
+the compiler product affects neither an approval nor a published assembly.
 
 **Durable publication.** The host's code store, its image store and its records are written
 with the barriers the store uses (`host.sync` and `host.sync_dir`), in this order, so that after

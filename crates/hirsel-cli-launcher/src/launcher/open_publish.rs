@@ -1,10 +1,6 @@
-use super::{
-    Failure, PublishChild, PublishLimits, RuntimeRelease, Source, Tree, TreeLimits, bounded,
-    submitted,
-};
+use super::{Failure, PublishLimits, RuntimeRelease, Source, Tree, TreeLimits, submitted};
 use hirsel_core_driver::native::recipe_grants::EntryBinding;
 use hirsel_core_ids::launch::GrantKind;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -56,74 +52,6 @@ impl Hub<'_> {
             )));
         }
         Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "bounded template describe context"
-    )]
-    pub(super) fn describe(
-        &self,
-        pack_host: &Path,
-        code: &Path,
-        root: hirsel_core_ir::release_recipe::ObjectRef,
-        decoded_bytes: u64,
-        image: &Path,
-        packed: bool,
-        digest: hirsel_core_ids::ContentHash,
-        scratch: &Path,
-        n_place: u64,
-        diagnostics_bytes: u64,
-    ) -> Result<(u64, Vec<u8>), Failure> {
-        let image_bytes = image
-            .metadata()
-            .map_err(|why| Failure::Unassembled(why.to_string()))?
-            .len();
-        if image_bytes > self.image_bytes {
-            return Err(Failure::ImageFull(self.image_bytes));
-        }
-        let mut command = crate::child_env::command(pack_host, crate::child_env::Kind::Inspection);
-        command
-            .current_dir(scratch)
-            .arg(if packed {
-                "--describe"
-            } else {
-                "--describe-executable"
-            })
-            .arg(code)
-            .arg(root.hash.to_string())
-            .arg(root.len.to_string())
-            .arg(decoded_bytes.to_string());
-        if packed {
-            command.arg(image);
-        } else {
-            command.arg(digest.to_string());
-        }
-        command.arg(n_place.to_string());
-        let answer_cap = usize::try_from(n_place.min(super::super::session::MAX_FRAME as u64 - 76))
-            .expect("frame fits the host");
-        let got = bounded::run(
-            &mut command,
-            PublishChild::Describe,
-            self.limits,
-            self.cancel,
-            self.deadline,
-            Some(answer_cap),
-            diagnostics_bytes as usize,
-            "describe template",
-        )
-        .ok_or_else(|| Failure::GateLost("describe was cancelled".into()))??;
-        if !got.status.success() {
-            let mut reason = format!("template describe ended with {}", got.status);
-            let stderr = String::from_utf8_lossy(&got.stderr);
-            if !stderr.trim().is_empty() {
-                reason.push_str(": ");
-                reason.push_str(stderr.trim_end());
-            }
-            bounded::truncate_diagnostic(&mut reason, diagnostics_bytes as usize);
-            return Err(Failure::Invalid(reason));
-        }
-        Ok((image_bytes, got.stdout))
     }
 }
 

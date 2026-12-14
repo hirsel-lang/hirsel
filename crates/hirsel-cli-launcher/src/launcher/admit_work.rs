@@ -226,7 +226,8 @@ pub(super) fn work(
         hub,
         deadline,
         recovered.as_ref(),
-        describe.then_some(cancel),
+        cancel,
+        describe,
         |record, hub_image, description| {
             let recovered = recovered
                 .as_ref()

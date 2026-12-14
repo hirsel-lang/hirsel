@@ -1,0 +1,260 @@
+use super::*;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::SocketAddr;
+use std::process::Stdio;
+
+pub(super) fn address(installed: &Installed) -> io::Result<SocketAddr> {
+    let binary = installed.libexec("pack_host").metadata()?;
+    let uid = crate::operator::operator_uid();
+    let name = format!("hirsel-compiler-{uid}-{}-{}", binary.dev(), binary.ino());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt;
+        SocketAddr::from_abstract_name(name.as_bytes())
+    }
+    #[cfg(target_os = "macos")]
+    SocketAddr::from_pathname(std::path::Path::new("/tmp").join(name))
+}
+
+fn peer_image(pid: libc::pid_t) -> io::Result<std::fs::Metadata> {
+    #[cfg(target_os = "linux")]
+    return std::fs::metadata(format!("/proc/{pid}/exe"));
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: proc_pidpath writes at most the supplied length.
+        let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if len <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        std::fs::metadata(std::ffi::OsStr::from_bytes(&path[..len as usize]))
+    }
+}
+
+pub(super) fn sealed(file: &File) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        // SAFETY: F_GET_SEALS only queries this borrowed descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        Ok(flags >= 0 && flags & seals == seals)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(file.metadata()?.permissions().readonly())
+    }
+}
+
+pub(super) fn connect(installed: &Installed) -> io::Result<Option<UnixStream>> {
+    let stream = match UnixStream::connect_addr(&address(installed)?) {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let pid =
+        hirsel_host_tools::peer_pid(&stream).ok_or_else(|| invalid("unknown compiler peer"))?;
+    let peer = peer_image(pid)?;
+    let owner = installed.root.join("hirsel").metadata()?;
+    if hirsel_host_tools::peer_uid(&stream)? != crate::operator::operator_uid()
+        || (peer.dev(), peer.ino()) != (owner.dev(), owner.ino())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "compiler listener is not owned by this installation",
+        ));
+    }
+    Ok(Some(stream))
+}
+
+fn poll(control: &UnixStream, listener: Option<&UnixListener>) -> io::Result<Option<bool>> {
+    let mut fds = [
+        libc::pollfd {
+            fd: control.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: listener.map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: both descriptors remain borrowed for the duration of poll.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+            if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                return Ok(None);
+            }
+            return Ok(Some(fds[0].revents != 0));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+pub(crate) struct Writer {
+    channel: Mutex<UnixStream>,
+    owner: Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+
+impl Writer {
+    pub(crate) fn start(installed: &Installed, advertise: bool) -> io::Result<Self> {
+        let path = installed.libexec("pack_host");
+        let binary = File::open(&path)?;
+        let listener = if advertise {
+            match UnixListener::bind_addr(&address(installed)?) {
+                Ok(listener) => Some(listener),
+                Err(why) if why.kind() == io::ErrorKind::AddrInUse => None,
+                Err(why) => return Err(why),
+            }
+        } else {
+            None
+        };
+        let (client, control) = UnixStream::pair()?;
+        let owner = std::thread::Builder::new()
+            .name("hirsel-compiler".into())
+            .spawn(move || {
+                // The admitting process keeps custody of the listener. Only the installed
+                // compiler reads requests, even when the first contact is a local audit.
+                while poll(&control, listener.as_ref())?.is_some() {
+                    let scratch = tempfile::tempdir()?;
+                    let mut command = hirsel_host_tools::release_command(&binary, &path);
+                    command
+                        .env_clear()
+                        .arg("--packed-writer")
+                        .env("HOME", scratch.path())
+                        .env("TMPDIR", scratch.path())
+                        .env("HIRSEL_OFFLINE", "1")
+                        .current_dir(scratch.path())
+                        .stdin(Stdio::from(OwnedFd::from(control.try_clone()?)))
+                        .stdout(Stdio::null());
+                    for key in ["HIRSEL_MEMORY_LIMIT", "HIRSEL_JOBS"] {
+                        if let Some(value) = std::env::var_os(key) {
+                            command.env(key, value);
+                        }
+                    }
+                    if hirsel_meter::trace::enabled()
+                        && let Some(key) =
+                            hirsel_core_ids::dev_diag::DevDiag::TraceRequestPhases.key()
+                    {
+                        command.env(key, "1");
+                    }
+                    if let Some(socket) = &listener {
+                        command
+                            .arg("local")
+                            .stdout(Stdio::from(OwnedFd::from(socket.try_clone()?)));
+                    }
+                    let mut child = command.spawn()?;
+                    drop(command);
+                    let status = child.wait()?;
+                    if !status.success() && status.code().is_some() {
+                        return Err(io::Error::other(format!(
+                            "packed writer ended with {status}"
+                        )));
+                    }
+                }
+                if let Some(listener) = listener
+                    && let Some(path) = listener.local_addr()?.as_pathname()
+                {
+                    std::fs::remove_file(path)?;
+                }
+                Ok(())
+            })?;
+        Ok(Self {
+            channel: Mutex::new(client),
+            owner: Some(owner),
+        })
+    }
+
+    pub(crate) fn connect(&self) -> io::Result<UnixStream> {
+        let (stream, peer) = UnixStream::pair()?;
+        let mut channel = self.channel.lock().unwrap_or_else(|e| e.into_inner());
+        write_message(&mut channel, &[], &[peer.as_raw_fd()])?;
+        Ok(stream)
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self
+            .channel
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown(std::net::Shutdown::Both);
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+    }
+}
+
+pub fn run_packed_writer(
+    identity: CompilerIdentity,
+    args: &[std::ffi::OsString],
+) -> io::Result<()> {
+    crate::host::disable_pairing_core_dumps()?;
+    let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let listener = match args {
+        [] => None,
+        [arg] if arg == "local" => Some(UnixListener::from(
+            io::stdout().as_fd().try_clone_to_owned()?,
+        )),
+        _ => return Err(invalid("invalid compiler invocation")),
+    };
+    let dir = tempfile::tempdir()?;
+    let compiler = Arc::new(Compiler {
+        identity,
+        store: AdmissionStore::open(
+            dir.path(),
+            hirsel_core_driver::code_admission::limits::control_limits().object_bytes,
+        )?,
+        passes: Verdicts::new(identity),
+    });
+    let slots = hirsel_config_schema::host_v1::LAUNCHER_ADMISSION_SLOTS as usize;
+    while let Some(private) = poll(&control, listener.as_ref())? {
+        let stream = if private {
+            let (_, files) = read_bounded(&mut control, 0)?;
+            let [file]: [OwnedFd; 1] = files
+                .try_into()
+                .map_err(|_| invalid("expected compiler channel"))?;
+            UnixStream::from(file)
+        } else {
+            let (stream, _) = listener.as_ref().unwrap().accept()?;
+            if hirsel_host_tools::peer_uid(&stream)? != crate::operator::operator_uid() {
+                continue;
+            }
+            stream
+        };
+        if Arc::strong_count(&compiler) > slots {
+            continue;
+        }
+        let compiler = compiler.clone();
+        std::thread::Builder::new()
+            .name("hirsel-packed".into())
+            .spawn(move || {
+                let trace = hirsel_meter::trace::enabled();
+                if trace {
+                    hirsel_meter::trace::begin();
+                }
+                let requested = compiler.request(stream, private);
+                if trace {
+                    if let Err(why) = requested {
+                        eprintln!("packed compiler request: {why}");
+                    }
+                    hirsel_meter::trace::finish();
+                }
+                hirsel_core_driver::working_sets::release_unused_pages();
+            })?;
+    }
+    Ok(())
+}

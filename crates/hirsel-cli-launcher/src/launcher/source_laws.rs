@@ -64,6 +64,7 @@ fn source_tree_byte_and_content_limits_are_exact() {
         command.args(["-c", "printf xxxxxxxxxxxxxxxxxxxx >&2"]);
         let run = super::admit::bounded::run(
             &mut command,
+            None,
             PublishChild::Build,
             pipe_limits,
             &Default::default(),

@@ -483,6 +483,11 @@ pub(super) fn open_admission(
 ) -> io::Result<Admission> {
     let staging = envelope.object_bytes;
     let mut opened = Admission::open(compiler, state, records, envelope, staging, policy)?;
+    if let Some(installation) = hirsel_core_driver::installation::Installed::discover(
+        &hirsel_host_tools::compiler_executable()?,
+    )? {
+        opened.writer = Some(crate::packed_writer::Writer::start(&installation, true)?);
+    }
     if production {
         opened.tree_limits = super::admit::TreeLimits::admitted();
     }

@@ -4,28 +4,53 @@ use std::io::{Read, Write};
 #[doc(hidden)]
 pub fn inspect_admitted_place(args: &[std::ffi::OsString]) -> i32 {
     let result = (|| -> Result<_, Error> {
-        let [snapshot, root, digest, bytes] = args else {
-            return Err("expected a private Describe file and its assembly binding".into());
+        use std::os::fd::AsFd;
+        let [root, digest, bytes, extra @ ..] = args else {
+            return Err("expected an admitted Describe view and its assembly binding".into());
         };
         let hash = |hex: &std::ffi::OsStr| {
             hirsel_core_driver::native::recipe_build::parse_root(hex.to_str().unwrap_or(""))
         };
         let (root, digest) = (hash(root)?, hash(digest)?);
-        let bound = bytes.to_str().unwrap_or("").parse::<u64>()?;
-        let mut input = Vec::new();
-        File::open(snapshot)?
-            .take(bound.saturating_add(1))
-            .read_to_end(&mut input)?;
-        if input.len() as u64 > bound {
-            return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
-        }
-        Ok(
-            hirsel_core_driver::native::recipe_build::evaluate_packed_describe(
-                &input, root, digest,
-            )?,
-        )
+        use hirsel_core_driver::native::recipe_build::{StreamReader, evaluate_packed_describe};
+        let max_frame = bytes.to_str().unwrap_or("").parse::<u64>()?;
+        let mut socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let limit = hirsel_guard::limit().unwrap_or(u64::MAX);
+        let preview = match extra {
+            [] => None,
+            [len] => {
+                let len = len.to_str().unwrap_or("").parse::<u64>()?;
+                if len > limit {
+                    return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
+                }
+                let mut input = Vec::new();
+                (&mut socket).take(len).read_to_end(&mut input)?;
+                if input.len() as u64 != len {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+                Some(input)
+            }
+            _ => return Err("invalid inspection arguments".into()),
+        };
+        let mut reader = StreamReader::new(socket, max_frame.min(limit));
+        let header = reader.header()?;
+        Ok(evaluate_packed_describe(
+            &header,
+            root,
+            digest,
+            preview,
+            &mut reader,
+        )?)
     })();
-    print_result(result, "--describe-admitted", "Describe")
+    print_result(
+        result,
+        "--describe-admitted",
+        if args.len() == 4 {
+            "Preview"
+        } else {
+            "Describe"
+        },
+    )
 }
 
 #[doc(hidden)]
@@ -33,15 +58,8 @@ pub fn inspect_packed_place(
     compiler: hirsel_core_ids::CompilerIdentity,
     args: &[std::ffi::OsString],
     preview: bool,
-    executable: bool,
 ) -> i32 {
-    let (flag, answer) = if preview {
-        ("--preview", "Preview")
-    } else if executable {
-        ("--describe-executable", "Describe")
-    } else {
-        ("--describe", "Describe")
-    };
+    let flag = if preview { "--preview" } else { "--describe" };
     let [code, root, recipe_len, decoded_bytes, module, n_place] = args else {
         eprintln!(
             "hirsel pack host {flag} requires <code> <root> <recipe_len> <decoded_bytes> <module> <n_place>"
@@ -76,28 +94,21 @@ pub fn inspect_packed_place(
         eprintln!("hirsel pack host {flag}: invalid n_place");
         return 2;
     };
-    let result = if executable {
-        let digest = module
-            .to_str()
-            .and_then(|text| hirsel_core_driver::native::recipe_build::parse_root(text).ok());
-        match digest {
-            Some(digest) => {
-                inspect_executable(compiler, &code, root, decoded_bytes, digest, n_place)
-            }
-            None => Err("invalid executable digest".into()),
+    match inspect_packed_inner(
+        compiler,
+        &code,
+        root,
+        decoded_bytes,
+        &PathBuf::from(module),
+        n_place,
+        preview,
+    ) {
+        Ok(status) => status,
+        Err(why) => {
+            eprintln!("hirsel pack host {flag}: {why}");
+            70
         }
-    } else {
-        inspect_packed_inner(
-            compiler,
-            &code,
-            root,
-            decoded_bytes,
-            &PathBuf::from(module),
-            n_place,
-            preview,
-        )
-    };
-    print_result(result, flag, answer)
+    }
 }
 
 fn print_result(
@@ -143,8 +154,12 @@ fn inspect_packed_inner(
     module: &std::path::Path,
     n_place: u64,
     preview: bool,
-) -> Result<hirsel_core_driver::test_eval::Evaluated, Error> {
-    let (release, plan) = admit_packed(compiler, code, root, decoded_bytes, None)?;
+) -> Result<i32, Error> {
+    use hirsel_core_driver::native::recipe_build::DescribeProduct;
+    let (release, _) = admit_packed(compiler, code, root, decoded_bytes, None)?;
+    if release.recipe().launch.n_place != n_place {
+        return Err("the inspection allowance differs from the admitted release".into());
+    }
     let recipe = release.serving_recipe()?.ok_or("the release is no Place")?;
     let file = std::fs::File::open(module)?;
     let (_, digest) = hirsel_mod::named(&file).map_err(|refused| format!("module: {refused:?}"))?;
@@ -153,9 +168,12 @@ fn inspect_packed_inner(
     let image = PackedImage::open(installer, &recipe, &file, digest)
         .map_err(|refusal| format!("install: {refusal:?}"))?;
     drop((image, file));
-    let mut launch =
-        hirsel_core_ids::launch::Metadata::embedded(Some(digest.0), &plan.target, n_place, true)
-            .with_launch_identity(Some(recipe.factory.revision.0), true);
+    let mut view = release.describe_view(DescribeProduct::Packed(digest))?;
+    let mut command =
+        crate::child_env::command(std::env::current_exe()?, crate::child_env::Kind::Inspection);
+    hirsel_host_tools::die_with_parent(&mut command, libc::SIGKILL);
+    let mut inspection =
+        crate::describe::Inspection::new(&mut command, root.hash, digest, decoded_bytes)?;
     if preview {
         let mut input = Vec::new();
         io::stdin()
@@ -165,46 +183,16 @@ fn inspect_packed_inner(
         if input.len() as u64 > n_place {
             return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
         }
-        launch = launch.with_preview(input);
+        inspection.preview(&mut command, input);
     }
-    release
-        .describe_packed(&launch)
-        .map_err(|error| error.to_string().into())
-}
-
-fn inspect_executable(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    code: &std::path::Path,
-    root: ObjectRef,
-    decoded_bytes: u64,
-    digest: ContentHash,
-    n_place: u64,
-) -> Result<hirsel_core_driver::test_eval::Evaluated, Error> {
-    use hirsel_core_driver::code_admission::{AdmissionLimits, admit_local};
-    let limits = AdmissionLimits {
-        recipe_bytes: usize::try_from(root.len).map_err(|_| "recipe length exceeds the host")?,
-        decoded_bytes: usize::try_from(decoded_bytes)
-            .map_err(|_| "decoded length exceeds the host")?,
-        ..local_admission_limits()
-    };
-    let release = admit_local(
-        compiler,
-        &CodeStore::new(code),
-        root.hash,
-        &limits,
-        &NativeSemantics,
+    let (status, served) = inspection.run(
+        &mut view,
+        || Ok(()),
+        move |socket| command.stdin(socket).status(),
     )?;
-    let recipe = release.recipe();
-    let entry = recipe.serve().ok_or("the release has no Serve entry")?;
-    let revision = hirsel_core_ir::code_revision(entry.address);
-    let launch = hirsel_core_ids::launch::Metadata::embedded(
-        Some(digest.0),
-        &recipe.launch.target,
-        n_place,
-        true,
-    )
-    .with_launch_identity(Some(revision.0), true);
-    release
-        .describe_packed(&launch)
-        .map_err(|error| error.to_string().into())
+    let status = status?;
+    if status.success() {
+        served?;
+    }
+    Ok(status.code().unwrap_or(70))
 }
