@@ -21,6 +21,7 @@ import {Synthetic, type Mutants} from './synthetic.ts';
 import {coverWindowLaws} from './cover-window.ts';
 import type {BoardTransport, Installation, Seed} from './transport.ts';
 import './receive-limit.ts';
+import './pressure.ts';
 
 type Open = (s: Seed, mutants?: Mutants) => BoardTransport;
 const opened: BoardTransport[] = [];

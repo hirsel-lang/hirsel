@@ -7,6 +7,7 @@ import {after, afterEach, test} from 'node:test';
 import {local} from '../../client/local.js';
 import {boardRules, cardAt, cardIds, tallyRules, tallyValue, type Card, type Move, type Rename} from './board.ts';
 import {Loopback} from './real-client.ts';
+import {Hirsel17, served} from './hirsel17.ts';
 import {CEILING, Synthetic, type Mutants} from './synthetic.ts';
 import {ROOM, type Installation, type LimitedInstallation, type LimitedTransport, type Seed} from './transport.ts';
 
@@ -308,3 +309,96 @@ test('[synthetic] receive-limit kernels that admit off by one, pack a Round besi
   await assert.rejects(mixed(synthetic, {retryRoom: true}), assert.AssertionError);
   await assert.rejects(growth(synthetic, {staleOnRoom: true}), assert.AssertionError);
 });
+
+const place = served();
+if (place && process.env.BOARD_LIMITS) {
+  const live = await Hirsel17.load(place);
+  test('[hirsel.17] receive limit: live mixed peers, exact Piece boundary and reconnect after Deltas', async t => {
+    const net = live(seed());
+    track(net);
+    const size = 300 * KiB;
+    const small = await net.install('S', 'A', 256 * KiB);
+    const writer = await net.install('W', 'B');
+    const board = (i: LimitedInstallation) => {
+      const handle = i.api.boardAll({project: P});
+      return {handle, view: local(handle, boardRules(i.api))};
+    };
+    const initial = board(small);
+    await settled(small);
+    const first = small.recordBytes(initial.handle)!;
+    assert.ok(first < 256 * KiB);
+    // Keep each individual write within the board's transaction budget.
+    const extra = Array.from({length: 8}, (_, i) => BIG + BigInt(i));
+    for (const id of extra) await writer.api.addCard({project: P, card: card(id, 'todo', 'x'.repeat(37 * KiB))});
+    await settled(small, writer);
+    const ids = [...BOARD0.map(c => c.card), ...extra];
+    assert.deepEqual(ready(initial.view.read(cardIds, undefined)), ids);
+    assert.equal(small.recordBytes(initial.handle), first);
+
+    const probe = board(writer);
+    await settled(writer);
+    const title = 'x'.repeat(37 * KiB + size - writer.recordBytes(probe.handle)!);
+    await writer.api.renameCard({project: P, card: BIG, expected: 1n, title});
+    await settled(writer, small);
+    assert.equal(ready(initial.view.read(cardAt, BIG))?.title.length, title.length);
+    small.disconnect();
+    await settled(small);
+    small.connect();
+    await settled(small);
+    assert.deepEqual([small.ended(initial.handle), initial.view.read(cardIds, undefined).tag], [ROOM, 'Ended']);
+    assert.equal(small.counters(initial.handle).close_count, 0);
+    record(net, 'RL-B4', undefined, {small_repair: [small, initial.handle]});
+
+    const counts = new Map<string, number>();
+    net.batch = (i, batch, pieces) => {
+      if (pieces) counts.set(i.name, (counts.get(i.name) ?? 0) + pieces);
+    };
+    const funded = await net.install('L', 'B');
+    const sibling = small.api.boardTally(1n);
+    const tally = local(sibling, tallyRules(small.api));
+    await settled(small);
+    assert.equal(ready(tally.read(tallyValue, 1n)), 4n);
+    const call = quiet(small.api.increment({counter: 1n, by: 1n}));
+    const refused = board(small), shared = board(funded);
+    const sizes: (number | string)[] = [];
+    const stop = shared.view.watch(cardIds, undefined, a => sizes.push(a.tag === 'Ready' ? a.observation.value.length : a.tag));
+    await settled(small, funded);
+    await call;
+    assert.equal(small.ended(refused.handle), ROOM);
+    assert.equal(refused.view.read(cardIds, undefined).tag, 'Ended');
+    assert.equal(ready(tally.read(tallyValue, 1n)), 5n);
+    assert.deepEqual([small.outbox(), small.failures()], [[], []]);
+    assert.ok(sizes.every(n => n === 'Pending' || n === ids.length));
+    assert.deepEqual(ready(shared.view.read(cardIds, undefined)), ids);
+    assert.equal(funded.recordBytes(shared.handle), size);
+    assert.ok(counts.get('L')! >= 2);
+    await funded.api.increment({counter: 1n, by: 1n});
+    await settled(small, funded);
+    assert.equal(ready(tally.read(tallyValue, 1n)), 6n);
+    assert.equal(small.logs.connects.length, 1);
+    record(net, 'RL-B1', undefined, {small_board: [small, refused.handle], small_tally: [small, sibling],
+      large_board: [funded, shared.handle]});
+
+    const peers = await Promise.all([size - 1, size, size + 1].map((offer, i) => net.install('B' + i, 'A', offer)));
+    const boards = peers.map(board);
+    await settled(...peers);
+    for (const [i, peer] of peers.entries()) {
+      const {handle, view} = boards[i]!;
+      assert.equal(peer.counters(handle).max_record_bytes_offered, size - 1 + i);
+      if (i === 0) {
+        assert.deepEqual([peer.ended(handle), view.read(cardIds, undefined).tag], [ROOM, 'Ended']);
+        assert.equal(counts.has(peer.name), false);
+      } else {
+        assert.equal(peer.recordBytes(handle), size);
+        assert.ok(counts.get(peer.name)! >= 2);
+        assert.deepEqual(ready(view.read(cardIds, undefined)), ids);
+      }
+    }
+    record(net, 'RL-B2', undefined, Object.fromEntries(['under', 'exact', 'over'].map((k, i) =>
+      [k, [peers[i]!, boards[i]!.handle] as const])));
+    t.diagnostic(JSON.stringify({size, pieces: Object.fromEntries(counts), sizes}));
+    stop();
+    for (const b of [initial, probe, refused, shared, ...boards]) b.view.close();
+    tally.close();
+  });
+}

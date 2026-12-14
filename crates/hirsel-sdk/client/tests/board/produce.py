@@ -33,11 +33,11 @@ def issuer(node, package):
     return json.dumps({'keys': [{'kty': 'OKP', 'crv': 'Ed25519', 'kid': 'local', 'alg': 'EdDSA', 'x': jwk['x']}]})
 
 
-def stage(hirsel, package, work, node_modules, sdk=None):
+def stage(hirsel, package, work, node_modules, sdk=None, libraries=()):
     root = work / 'stage'
     root.mkdir()
     if sdk is None:
-        subprocess.run([hirsel, 'sdk', 'ts', package], cwd=root, check=True, timeout=600)
+        subprocess.run([hirsel, 'sdk', 'ts', package, *libraries], cwd=root, check=True, timeout=600)
         sdk = root / 'sdk'
     shutil.copytree(sdk / 'main', root / 'generated')
     # The runtime and its wire codec must agree even when the kit predates a frame.
@@ -50,9 +50,9 @@ def stage(hirsel, package, work, node_modules, sdk=None):
     return root
 
 
-def serve(hirsel, platform, package, jwks, log, origin=None):
+def serve(hirsel, platform, package, jwks, log, origin=None, libraries=()):
     out = log.open('w')
-    dev = subprocess.Popen([hirsel, 'dev', '.', '--fresh', '--no-reload', '--platform-host', platform, '--', '--jwks',
+    dev = subprocess.Popen([hirsel, 'dev', '.', '--fresh', '--no-reload', *libraries, '--platform-host', platform, '--', '--jwks',
                             jwks, *(['--origin', origin] if origin else [])], cwd=package, stdout=out,
                            stderr=subprocess.STDOUT, start_new_session=True)
     limit = time.monotonic() + 600
@@ -95,6 +95,7 @@ def main():
     p.add_argument('--hirsel', required=True, type=Path, help="the kit's hirsel binary")
     p.add_argument('--platform-host', required=True, type=Path, help="the kit's platform_main binary")
     p.add_argument('--node-modules', required=True, type=Path, help='a node_modules holding typescript and @types/node')
+    p.add_argument('--libraries', type=Path, help='source library root for a kit without packaged libraries')
     p.add_argument('--sdk', type=Path, help='reuse the sdk directory emitted by hirsel sdk ts for this board')
     p.add_argument('--observed', required=True, type=Path, help='where to write the BOARD_OBSERVED JSONL records')
     p.add_argument('--traces', type=Path, help='separate JSONL for tally delivery examples')
@@ -114,14 +115,15 @@ def main():
         shutil.copy(BOARD / 'board.hirsel', package / 'main.hirsel')
         shutil.copy(BOARD / 'board.hcfg', package / 'hirsel.hcfg')
         jwks = issuer(a.node, package)
-        root = stage(hirsel, package, work, a.node_modules.resolve(), a.sdk)
+        libraries = ('--libraries', a.libraries.resolve()) if a.libraries else ()
+        root = stage(hirsel, package, work, a.node_modules.resolve(), a.sdk, libraries)
         subprocess.run([a.node, root / 'node_modules/typescript/bin/tsc', '-p', 'tests/board/tsconfig.json'],
                        cwd=root, check=True, timeout=300)
         origin = None
         if a.playwright:
             page.bind(('127.0.0.1', 0))
             origin = f'http://127.0.0.1:{page.getsockname()[1]}'
-        dev, url = serve(hirsel, platform, package, jwks, work / 'dev.log', origin)
+        dev, url = serve(hirsel, platform, package, jwks, work / 'dev.log', origin, libraries)
         try:
             subprocess.run([hirsel, 'dev', 'checkpoint', 'empty', package], stdout=subprocess.DEVNULL, check=True,
                            timeout=120)

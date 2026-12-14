@@ -11,6 +11,7 @@
 // The effect ledger is the Place's own `effects` table, which only the owner may read. Each row names a
 // Caller and an entry; the k-th row for a pair is that Caller's k-th call of the entry the Place did not
 // refuse, counted in the order the relays saw the calls go out.
+import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {join} from 'node:path';
@@ -27,7 +28,7 @@ import type {Artifact} from '../../client/kept.js';
 import {COMMANDS, QUERIES, codec as boardCodec, type CommandName, type Query} from './place.ts';
 import {QUERY_KIND, type Binding, type BoardCodec, type QueryName} from './binding.ts';
 import {RealInstallation, artifact, type Net, type Wire} from './real-client.ts';
-import {OWNER, seeding, type BoardTransport, type Installation, type PlaceEffect, type Release, type Seed} from './transport.ts';
+import {OWNER, ROOM, seeding, type BoardTransport, type PlaceEffect, type Release, type Seed} from './transport.ts';
 
 const run = promisify(execFile);
 const utf8 = new TextEncoder(), text = new TextDecoder();
@@ -131,6 +132,8 @@ class Relay implements Wire {
   private readonly ws: WebSocket;
   private units: Unit[] = [];
   private delivered = 0n;
+  private offer = 0;
+  private assembly?: {transfer: bigint; bytes: Uint8Array; at: number; pieces: number};
   private closed = false;
   private readonly calls = new Map<string, Sent>();
   private readonly subs = new Set<number>();
@@ -148,10 +151,14 @@ class Relay implements Wire {
       send(data) { if (!self.closed) self.out(data, caller); },
       close() { self.hangUp(1000); },
     };
-    ws.onopen = () => { if (!this.closed) this.socket.onopen?.(); };
+    ws.onopen = () => {
+      assert.equal(ws.protocol, 'hirsel.17');
+      if (!this.closed) this.socket.onopen?.();
+    };
     ws.onerror = () => {};
     ws.onclose = event => {
       if (this.closed) return;
+      this.install.closed();
       this.forget();
       this.socket.onclose?.({code: event.code});
     };
@@ -194,7 +201,9 @@ class Relay implements Wire {
   private out(data: Uint8Array, caller: string) {
     this.net.touch();
     const frame = Frame.decode(data);
+    if (frame.tag === 'Hello') this.offer = frame.values[3];
     if (frame.tag === 'Subscribe') {
+      this.install.subscribed(frame.values[0], this.offer);
       this.subs.add(frame.values[0]);
       this.subscribed.add(frame.values[0]);
       this.install.log('out', 'subscribe');
@@ -212,14 +221,50 @@ class Relay implements Wire {
     this.ws.send(data);
   }
 
+  // Observe the original records before the relay can split or combine held Batches.
+  private observe(frame: Frame, size: number) {
+    let pieces = 0;
+    if (frame.tag === 'Reset') {
+      this.install.reset();
+      this.assembly = undefined;
+    }
+    if (frame.tag === 'Ended') {
+      const [id, outcome] = frame.values;
+      if (outcome.tag === 'Refused' && outcome.value.tag === 'Budget')
+        this.install.served(id, {ended: ROOM});
+    }
+    if (frame.tag === 'Piece') {
+      const [transfer, total, offset, part] = frame.values;
+      assert.ok(total <= this.offer && part.length > 0);
+      const a = this.assembly ??= {transfer, bytes: new Uint8Array(total), at: 0, pieces: 0};
+      assert.deepEqual([transfer, total, offset], [a.transfer, a.bytes.length, a.at]);
+      a.bytes.set(part, offset);
+      a.pieces++;
+      a.at += part.length;
+      if (a.at < total) return;
+      this.assembly = undefined;
+      frame = Frame.decode(a.bytes);
+      size = total;
+      pieces = a.pieces;
+      assert.equal(frame.tag, 'Batch');
+    }
+    if (frame.tag !== 'Batch') return;
+    for (const group of frame.values[3]) {
+      const id = group.values[0];
+      this.subs.delete(id);
+      if (group.tag === 'Complete') this.install.served(id, {record: size, pieces});
+    }
+    this.net.batch?.(this.install, frame.values, pieces);
+  }
+
   private in(data: Uint8Array) {
     this.net.touch();
     const publisher = now();
     const frame = Frame.decode(data);
+    this.observe(frame, data.length);
     if (frame.tag === 'Ended') this.ended(frame.values[0]);
     if (frame.tag !== 'Batch') { this.socket.onmessage?.({data}); return; }
     const [version, server, base, groups, done, localDone, replies, credit, round] = frame.values;
-    for (const group of groups) this.subs.delete(group.values[0]);
     for (const reply of replies) {
       const key = `${reply.handle}:${reply.position}`, sent = this.calls.get(key);
       this.calls.delete(key);
@@ -285,6 +330,7 @@ class Relay implements Wire {
 
 export class Hirsel17 implements BoardTransport, Net {
   readonly source = 'hirsel.17';
+  batch?: (install: RealInstallation, batch: Batch, pieces: number) => void;
   readonly crashDurable = true;
   // The served SDK's generated module is the code each installation boots offline.
   readonly release: readonly Artifact[];
@@ -358,9 +404,9 @@ export class Hirsel17 implements BoardTransport, Net {
       .map(([, row]) => row.decoded as {caller: Caller; entry: string; op: bigint});
   }
 
-  async install(name: string, caller: string): Promise<Installation> {
+  async install(name: string, caller: string, offer?: number): Promise<RealInstallation> {
     await this.ready;
-    return RealInstallation.install(this, name, caller);
+    return RealInstallation.install(this, name, caller, offer);
   }
 
   async effects(): Promise<readonly PlaceEffect[]> {
