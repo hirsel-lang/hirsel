@@ -1,14 +1,67 @@
-//! A witness or plan the linked component refuses stops the run by name; it
-//! never panics. The boundary has already left the destination untouched.
+//! A witness or plan the linked component refuses, and a plan carrier the
+//! compiler never writes, stop the run by name; none panics or aborts.
 use super::boundary::{PlanFault, Settled};
 use super::witness::Refusal;
 use crate::process::*;
+use hirsel_data::ErrorKind;
 use hirsel_rt_kernel::Context;
 use hirsel_rt_kernel::process::*;
+use hirsel_rt_kernel::provider::Buffer;
+
+fn buffer(bytes: &'static [u8]) -> Buffer {
+    Buffer {
+        data: bytes.as_ptr().cast_mut(),
+        len: bytes.len(),
+        capacity: bytes.len(),
+    }
+}
+
+/// The real entry with a plan the compiler never writes (F4: garbage,
+/// truncated, empty) and no rules.
+unsafe fn decode(context: *mut Context, plan: &'static [u8]) -> u8 {
+    let witness = [buffer(plan), buffer(b"")];
+    let input = buffer(b"x");
+    let mut out = [0u64; 4];
+    // SAFETY: both headers and the destination outlive the call.
+    unsafe {
+        super::hirsel_core_data_decode(
+            context,
+            witness.as_ptr(),
+            &input,
+            1 << 10,
+            64,
+            1 << 10,
+            1 << 10,
+            1 << 16,
+            1 << 16,
+            16,
+            1 << 10,
+            1 << 12,
+            out.as_mut_ptr().cast(),
+            0,
+        )
+    }
+}
 
 unsafe extern "C" fn entry(context: *mut Context, _: *const Config, _: *mut MainResult) -> u8 {
-    let refused = match std::env::var("HIRSEL_DATA_WITNESS").as_deref() {
-        Ok("plan") => Settled::Plan(PlanFault::Offset(1)),
+    let mode = std::env::var("HIRSEL_DATA_WITNESS").unwrap_or_default();
+    let carrier: Option<&'static [u8]> = match mode.as_str() {
+        "garbage" => Some(b"not a compiler plan"),
+        "truncated" => Some(b"64\nhirsel"),
+        "empty" => Some(b""),
+        _ => None,
+    };
+    if let Some(plan) = carrier {
+        // SAFETY: the run's entry owns its context.
+        let status = unsafe { decode(context, plan) };
+        // SAFETY: static diagnostic; a refused witness never returns here.
+        unsafe { libc::write(2, b"RETURNED\n".as_ptr().cast(), 9) };
+        return status;
+    }
+    let refused = match mode.as_str() {
+        "plan" => Settled::Plan(PlanFault::Offset(1)),
+        // A component's `WITNESS` status, as `native::Native` reports it.
+        "component" => Settled::Refused(ErrorKind::Invalid("data_decode witness")),
         _ => Settled::Witness(Refusal::Digest),
     };
     // SAFETY: the run's entry owns its context.
@@ -52,8 +105,15 @@ fn refused_witness_child() {
 }
 
 #[test]
-fn a_refused_witness_or_plan_stops_the_run_as_data_witness() {
-    for refusal in ["witness", "plan"] {
+fn every_refused_or_malformed_witness_stops_the_run_as_data_witness() {
+    for refusal in [
+        "witness",
+        "plan",
+        "component",
+        "garbage",
+        "truncated",
+        "empty",
+    ] {
         let result = hirsel_test_platform::process::command()
             .args([
                 "--ignored",

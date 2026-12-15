@@ -416,7 +416,7 @@ mod native_abi {
     use super::*;
     use crate::data_decode::native::{
         Bytes, CAPACITY, Capacity, Host, Native, NativeBlock, NativeCall, NativeReturn, OK, ROOT,
-        SUCCESS,
+        SUCCESS, WITNESS,
     };
 
     /// Push `image` through the host table; false once the host refuses.
@@ -543,6 +543,47 @@ mod native_abi {
             (seen.steps, seen.held, seen.output),
             (steps(), 0, UNTOUCHED)
         );
+    }
+
+    /// The compiler's export: reserve the whole workspace once, then decode.
+    unsafe extern "C" fn greedy(
+        call: *const NativeCall,
+        host: *const Host,
+        ret: *mut NativeReturn,
+    ) {
+        let l = limits();
+        let cap =
+            l.input_bytes as u64 + l.decoded_bytes as u64 + l.validation_bytes + WORKSPACE_FLOOR;
+        unsafe {
+            if ((*host).reserve)((*host).state, cap) != OK {
+                (*ret).status = 1;
+                return;
+            }
+            faithful(call, host, ret);
+            ((*host).release)((*host).state, cap);
+        }
+    }
+
+    /// Refuses the witness after binding, before any admission.
+    unsafe extern "C" fn refuses(_: *const NativeCall, _: *const Host, ret: *mut NativeReturn) {
+        unsafe { (*ret).status = WITNESS };
+    }
+
+    #[test]
+    fn a_component_holding_its_whole_workspace_still_commits_its_plan() {
+        let stub = decode(Stub::new(), witness(LINKED, b"ops"), ROOM, ROOM);
+        assert_eq!(stub.settled, Settled::Committed);
+        assert_eq!(shape(native(greedy, ROOM, ROOM)), shape(stub));
+    }
+
+    #[test]
+    fn a_witness_refused_after_binding_publishes_nothing_and_charges_only_the_work() {
+        let seen = native(refuses, ROOM, ROOM);
+        assert_eq!(
+            seen.settled,
+            Settled::Refused(ErrorKind::Invalid("data_decode witness"))
+        );
+        assert_eq!((seen.steps, seen.held, seen.output), (WORK, 0, UNTOUCHED));
     }
 
     fn steps() -> u64 {

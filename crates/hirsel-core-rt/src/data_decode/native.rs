@@ -6,6 +6,9 @@
 //! parent-before-child order (`block`). It returns its validator steps and a
 //! status. It never sees an address: native code commits the plan.
 //!
+//! The component may reserve its whole workspace at entry: block copies draw on
+//! a separate allowance of the same size, so they never compete with it.
+//!
 //! The first refusal the host gives poisons the call. Every later `admit`,
 //! `reserve` and `block` is refused, and the product is that refusal whatever
 //! status the component returns, so a component that drops a refusal cannot
@@ -85,6 +88,18 @@ pub struct Host {
 pub const SUCCESS: u8 = 0;
 pub const HOST_MEMORY: u8 = 1;
 pub const CAPACITY: u8 = 2;
+/// The component refused the witness after binding (unbound hooks, a plan,
+/// ops, rule or site it cannot run): the run stop `DataWitness`.
+pub const WITNESS: u8 = 3;
+
+/// The symbol the compiled `hirsel.ai/guest_eval` component exports.
+pub const SYMBOL: &str = "hirsel_data_decode_component";
+/// SHA-256 of `witness.TABLE` (closed ops v1) in
+/// `compiler/hirsel-guest-eval/witness.hirsel`, as the compiler seals it.
+pub const COMPONENT: Digest = [
+    0x2e, 0x9f, 0x21, 0x6a, 0xad, 0x54, 0xd2, 0x0d, 0x37, 0xa2, 0x5d, 0xbc, 0x30, 0x06, 0xfb, 0x98,
+    0x2c, 0xc2, 0xac, 0x1c, 0xd1, 0xda, 0x06, 0x1b, 0x64, 0x92, 0x11, 0xe2, 0x21, 0x75, 0xcc, 0x54,
+];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -107,6 +122,7 @@ pub struct Native {
 struct State<'c, 'a> {
     admit: &'c mut Admit<'a>,
     workspace: &'c mut Workspace,
+    copies: Workspace,
     blocks: Vec<BlockImage>,
     poisoned: Option<ReadFault>,
 }
@@ -192,8 +208,8 @@ unsafe extern "C" fn block(s: *mut c_void, b: *const NativeBlock) -> u8 {
     // SAFETY: the component passes a live block whose bytes it borrows for
     // this call only; they are copied before it returns.
     let b = unsafe { &*b };
-    // The copy is host memory held until commit: it draws on the workspace.
-    if let Err(fault) = s.workspace.reserve(b.bytes.len) {
+    // The copy is host memory held until commit: it draws on its own allowance.
+    if let Err(fault) = s.copies.reserve(b.bytes.len) {
         return s.refuse(fault);
     }
     let bytes = if b.bytes.len == 0 {
@@ -242,6 +258,7 @@ impl Component for Native {
         let mut s = State {
             admit: admit_fn,
             workspace: call.workspace,
+            copies: Workspace::for_limits(&l),
             blocks: Vec::new(),
             poisoned: None,
         };
@@ -264,6 +281,9 @@ impl Component for Native {
                 requested: ret.capacity.requested,
                 available: ret.capacity.available,
             })),
+            (None, WITNESS) => Err(ReadFault::resource(ErrorKind::Invalid(
+                "data_decode witness",
+            ))),
             (None, _) => Err(ReadFault::resource(ErrorKind::Invalid(
                 "data_decode component status",
             ))),

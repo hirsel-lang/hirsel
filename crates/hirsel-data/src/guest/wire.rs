@@ -11,28 +11,40 @@ use std::fmt::Write;
 
 type Result<T> = std::result::Result<T, data::ReadFault>;
 
+/// A carrier the compiler did not write: the runtime refuses it as its witness.
+fn malformed() -> data::ReadFault {
+    data::ReadFault::resource(data::ErrorKind::Invalid("compiler witness"))
+}
+
 struct Reader<'a>(&'a str);
 impl<'a> Reader<'a> {
-    fn word(&mut self) -> u64 {
-        let (digits, rest) = self.0.split_once('\n').unwrap();
+    fn word(&mut self) -> Result<u64> {
+        let (digits, rest) = self.0.split_once('\n').ok_or_else(malformed)?;
         self.0 = rest;
-        digits.parse().unwrap()
+        digits.parse().map_err(|_| malformed())
     }
-    fn text(&mut self) -> &'a str {
-        let n = self.word() as usize;
-        let (text, rest) = self.0.split_at(n);
+    /// A count or length, never more than the carrier has left.
+    fn count(&mut self) -> Result<usize> {
+        usize::try_from(self.word()?)
+            .ok()
+            .filter(|&n| n <= self.0.len())
+            .ok_or_else(malformed)
+    }
+    fn text(&mut self) -> Result<&'a str> {
+        let n = self.count()?;
+        let (text, rest) = self.0.split_at_checked(n).ok_or_else(malformed)?;
         self.0 = rest;
-        text
+        Ok(text)
     }
     fn string(&mut self) -> Result<String> {
-        let text = self.text();
+        let text = self.text()?;
         let mut s = String::new();
         s.try_reserve_exact(text.len()).map_err(|_| host_memory())?;
         s.push_str(text);
         Ok(s)
     }
     fn list<T>(&mut self, read: impl Fn(&mut Self) -> Result<T>) -> Result<Vec<T>> {
-        let n = self.word() as usize;
+        let n = self.count()?;
         let mut out = storage(n)?;
         for _ in 0..n {
             out.push(read(self)?);
@@ -73,10 +85,10 @@ macro_rules! variants {
     ($ty:ty { $($i:literal => $case:ident $(($arg:ident))? $({$($field:ident),*})?),* }) => {
         impl Wire for $ty {
             fn read(r:&mut Reader<'_>)->Result<Self> {
-                Ok(match r.word() {
+                Ok(match r.word()? {
                     $($i => Self::$case $( ({ let $arg = Wire::read(r)?; $arg }) )?
                         $({$($field: Wire::read(r)?),*})? ,)*
-                    _=>unreachable!("compiler witness tag"),
+                    _=>return Err(malformed()),
                 })
             }
             fn write(&self,w:&mut Writer) {
@@ -89,14 +101,18 @@ macro_rules! variants {
 }
 macro_rules! number {
     ($($t:ty),*) => { $(impl Wire for $t {
-        fn read(r:&mut Reader<'_>)->Result<Self> { Ok(r.word() as Self) }
+        fn read(r:&mut Reader<'_>)->Result<Self> { Self::try_from(r.word()?).map_err(|_| malformed()) }
         fn write(&self,w:&mut Writer) { w.word(*self as u64); }
     })* }
 }
 number!(u64, u32, usize);
 impl Wire for bool {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(r.word() != 0)
+        match r.word()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(malformed()),
+        }
     }
     fn write(&self, w: &mut Writer) {
         w.word(u64::from(*self));
@@ -132,7 +148,7 @@ impl<T: Wire> Wire for Box<T> {
 }
 impl<T: Wire> Wire for Option<T> {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
-        (r.word() != 0).then(|| T::read(r)).transpose()
+        bool::read(r)?.then(|| T::read(r)).transpose()
     }
     fn write(&self, w: &mut Writer) {
         self.is_some().write(w);
@@ -152,7 +168,7 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
 }
 impl Wire for Scalar {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self::parse(r.text()).unwrap())
+        Self::parse(r.text()?).ok_or_else(malformed)
     }
     fn write(&self, w: &mut Writer) {
         w.text(self.name());
@@ -160,12 +176,12 @@ impl Wire for Scalar {
 }
 impl Wire for Value {
     fn read(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(match r.word() {
+        Ok(match r.word()? {
             0 => Self::Bool(bool::read(r)?),
-            1 => Self::from(r.word() as i64),
+            1 => Self::from(r.word()? as i64),
             2 => Self::String(r.string()?),
             3 => Self::Array(r.list(Self::read)?),
-            _ => unreachable!("compiler scalar default"),
+            _ => return Err(malformed()),
         })
     }
     fn write(&self, w: &mut Writer) {
@@ -243,13 +259,17 @@ pub(super) fn encode(schema: &Descriptor, plan: &Plan) -> Vec<u8> {
     w.0.into_bytes()
 }
 pub(super) fn open(bytes: &[u8]) -> Result<(Descriptor, Plan)> {
-    let mut r = Reader(std::str::from_utf8(bytes).expect("compiler witness"));
-    let _canonical = r.text();
+    let mut r = Reader(std::str::from_utf8(bytes).map_err(|_| malformed())?);
+    let _canonical = r.text()?;
     let schema = Descriptor {
         digest: r.string()?,
         module: r.string()?,
         types: Vec::read(&mut r)?,
         validation: None,
     };
-    Ok((schema, Plan::read(&mut r)?))
+    let plan = Plan::read(&mut r)?;
+    if !r.0.is_empty() {
+        return Err(malformed());
+    }
+    Ok((schema, plan))
 }
