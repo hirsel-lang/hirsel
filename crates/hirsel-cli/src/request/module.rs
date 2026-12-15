@@ -1,4 +1,5 @@
 use super::{CheckRequest, Driver, Meter, NativeOptions, Outcome, conclude, output};
+use hirsel_compiler_worker::module::{Failure, Program, Serve, serve};
 use hirsel_core_driver::prelude::*;
 use hirsel_core_ids::module_build::{ExportSelection, ModuleBuild};
 use hirsel_core_layout::OutputKind;
@@ -105,4 +106,30 @@ pub(super) fn build(
         reply,
         ModuleBuild::Built
     ))))
+}
+
+/// Native source submissions and explicit module requests share the same
+/// checked export producer. Only the submission carries a pinned signature.
+pub(super) fn compile_source(compiler: hirsel_core_ids::CompilerIdentity) -> i32 {
+    serve(
+        compiler,
+        Program {
+            code: include_bytes!(concat!("../../submission.", "ir")),
+            digest: include_bytes!(concat!("../../submission.", "digest")),
+        },
+        Serve::Build(|compiler, product, selection, meter| {
+            let options = NativeOptions::module(
+                compiler,
+                hirsel_core_driver::host::HOST_TARGET.triple().into(),
+                hirsel_store::collect::user()?,
+            );
+            product
+                .build_pack_module(std::slice::from_ref(selection), &options, meter)
+                .map_err(|err| match err {
+                    hirsel_core_driver::NativeStop::Module(reason)
+                    | hirsel_core_driver::NativeStop::Entry(reason) => Failure::Unsupported(reason),
+                    other => Failure::Service(format!("{other:?}")),
+                })
+        }),
+    )
 }

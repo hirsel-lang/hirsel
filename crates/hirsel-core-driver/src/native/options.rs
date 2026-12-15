@@ -294,6 +294,40 @@ pub struct NativeOptions {
 }
 
 impl NativeOptions {
+    /// An in-process PACK module needs no runtime archive, link driver or output path.
+    pub fn module(
+        compiler: hirsel_core_ids::CompilerIdentity,
+        target: String,
+        cas: PathBuf,
+    ) -> Self {
+        let link = Link::Driver(PathBuf::new());
+        let mut options =
+            Self::development(compiler, target, PathBuf::new(), link, PathBuf::new(), cas);
+        options.output_kind = OutputKind::Module;
+        options
+    }
+
+    pub(crate) fn module_header(
+        &self,
+        target: hirsel_core_layout::Target,
+        coreir: ContentHash,
+    ) -> hirsel_mod::Header {
+        hirsel_mod::Header {
+            target,
+            backend: match self.backend {
+                Backend::Cranelift => hirsel_mod::Backend::Cranelift,
+                Backend::Llvm => hirsel_mod::Backend::Llvm,
+            },
+            policy: u64::from(self.recording),
+            abi: hirsel_mod::abi(),
+            compiler: self.compiler.0,
+            coreir,
+            text_align: 64,
+            data_align: 64,
+            density: self.backend.density(),
+        }
+    }
+
     /// Bind split inputs before observation. Rebinding discards any previous
     /// observations and selection, including the registered base digest.
     pub fn bind_runtime_pair(&mut self, base: RuntimeArchive, contained: Option<RuntimeArchive>) {

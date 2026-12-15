@@ -10,7 +10,7 @@ use hirsel_core_check::{
     Applicability, CheckProduct, CheckRequest, Driver, ExportSelection, Meter, SourceSite,
 };
 use hirsel_core_eval::validate::Evaluated;
-use hirsel_core_ids::{DefPath, encoding};
+use hirsel_core_ids::{CompilerIdentity, DefPath, encoding};
 use hirsel_pkg::package_content::{Binding, Id, Library, PACKAGE_LIMIT, PackageArchive, Source};
 use std::io::{self, Read, Write};
 
@@ -145,19 +145,29 @@ fn diagnostics(product: &CheckProduct) -> io::Result<Failure> {
     Ok(Failure::Diagnostics(rows))
 }
 
-fn submission(input: Vec<u8>) -> Result<Vec<u8>, Failure> {
-    crate::run_program(
-        "hirsel.guest-submission.v1",
-        include_bytes!(concat!("../submission.", "ir")),
-        include_bytes!(concat!("../submission.", "digest")),
-        input,
-    )
-    .map_err(Failure::Service)
+/// The sealed submission program supplied by the worker executable.
+#[derive(Clone, Copy)]
+pub struct Program {
+    pub code: &'static [u8],
+    pub digest: &'static [u8; 32],
+}
+
+impl Program {
+    fn run(self, input: Vec<u8>) -> Result<Vec<u8>, Failure> {
+        hirsel_core_eval::validate::run_program(
+            "hirsel.guest-submission.v1",
+            self.code,
+            self.digest,
+            input,
+        )
+        .map_err(Failure::Service)
+    }
 }
 
 /// The check request for submission `s`, the export it selects and, when
 /// `evaluate`, the adapter that calls it.
-pub fn prepare(
+fn prepare(
+    program: Program,
     s: &Submission<'_>,
     archive_limit: usize,
     evaluate: bool,
@@ -202,7 +212,7 @@ pub fn prepare(
             });
         encoding::write_fixed_vec(&mut facts, &(u64::from(occupied), id, toolchain))?;
     }
-    let plan: Result<String, (String, String)> = encoding::read_fixed(&submission(facts)?)?;
+    let plan: Result<String, (String, String)> = encoding::read_fixed(&program.run(facts)?)?;
     let adapter = plan.map_err(|(path, message)| issue("PACK-3", &path, message))?;
     for &(path, text) in &s.sources {
         let slot = head.files.entry(path.into()).or_insert_with(|| Source {
@@ -279,7 +289,8 @@ pub fn prepare(
 
 /// Check `request`, refusing unless `selection` is a public callable with the
 /// submission's pinned signature.
-pub fn checked(
+fn checked(
+    program: Program,
     driver: &mut Driver,
     request: CheckRequest,
     selection: &ExportSelection,
@@ -316,7 +327,7 @@ pub fn checked(
         s.signature.0,
         decl.map_or([0; 32], |d| d.signature.0),
     ))?;
-    let verdict: Result<(), (String, String)> = encoding::read_fixed(&submission(facts)?)?;
+    let verdict: Result<(), (String, String)> = encoding::read_fixed(&program.run(facts)?)?;
     if let Err((rule, message)) = verdict {
         let at = match declared {
             Some((_, declaration)) => span(&product, &product.source_site(&declaration.site)?),
@@ -336,7 +347,8 @@ pub fn checked(
 }
 
 fn evaluate(
-    compiler: hirsel_core_ids::CompilerIdentity,
+    program: Program,
+    compiler: CompilerIdentity,
     input: &[u8],
     cap: u64,
     meter: &mut Meter,
@@ -354,7 +366,7 @@ fn evaluate(
     let overhead = input.len() - request.archive.len();
     meter.finish("module/request");
     let (mut sources, selection, adapter) =
-        prepare(&request, cap as usize - overhead, true, meter)?;
+        prepare(program, &request, cap as usize - overhead, true, meter)?;
     let mut driver = Driver::new(compiler);
     let target = hirsel_core_check::host::HOST_TARGET.into();
     let cache = (|| {
@@ -375,13 +387,13 @@ fn evaluate(
     let code = if let Some(code) = cache.as_ref().and_then(|cache| cache.load(meter)) {
         code
     } else {
-        let product = checked(&mut driver, sources, &selection, &request, meter)?;
+        let product = checked(program, &mut driver, sources, &selection, &request, meter)?;
         let code = match product.evaluate_code(&adapter, target) {
             Ok(code) => code,
             Err(EvaluateRefused::Code(cause)) => {
                 let facts = encoding::encode_fixed(&(2u64, request.module, request.export, cause))?;
                 let verdict: Result<(), (String, String)> =
-                    encoding::read_fixed(&submission(facts)?)?;
+                    encoding::read_fixed(&program.run(facts)?)?;
                 let (rule, message) = verdict
                     .err()
                     .ok_or_else(|| Failure::Service("missing guest refusal".into()))?;
@@ -440,12 +452,8 @@ fn evaluate(
 }
 
 /// Generates a module from a checked submission.
-pub type Build = fn(
-    hirsel_core_ids::CompilerIdentity,
-    Submission<'_>,
-    usize,
-    &mut Meter,
-) -> Result<Vec<u8>, Failure>;
+pub type Build =
+    fn(CompilerIdentity, &CheckProduct, &ExportSelection, &mut Meter) -> Result<Vec<u8>, Failure>;
 
 /// What a module worker does with its request.
 #[derive(Clone, Copy)]
@@ -456,7 +464,7 @@ pub enum Serve {
     Build(Build),
 }
 
-pub fn serve(compiler: hirsel_core_ids::CompilerIdentity, mode: Serve) -> i32 {
+pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
     let evaluating = matches!(mode, Serve::Evaluate);
     let mut diagnostic_limit = 0usize;
     let mut meter = Meter::new(false);
@@ -477,13 +485,24 @@ pub fn serve(compiler: hirsel_core_ids::CompilerIdentity, mode: Serve) -> i32 {
             return Err(Failure::Input);
         }
         let module = match mode {
-            Serve::Evaluate => evaluate(compiler, &input, cap, &mut meter)?,
+            Serve::Evaluate => evaluate(program, compiler, &input, cap, &mut meter)?,
             Serve::Build(build) => {
                 let request = Submission::decode(&input)
                     .ok_or_else(|| Failure::Unsupported("malformed module request".into()))?;
                 let overhead = input.len() - request.archive.len();
                 meter.finish("module/request");
-                build(compiler, request, cap as usize - overhead, &mut meter)?
+                let limit = cap as usize - overhead;
+                let (sources, selection, _) = prepare(program, &request, limit, false, &mut meter)?;
+                let mut driver = Driver::new(compiler);
+                let product = checked(
+                    program,
+                    &mut driver,
+                    sources,
+                    &selection,
+                    &request,
+                    &mut meter,
+                )?;
+                build(compiler, &product, &selection, &mut meter)?
             }
         };
         hirsel_guard::output::stdout().lock().write_all(&module)?;

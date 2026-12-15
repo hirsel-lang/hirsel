@@ -1,4 +1,4 @@
-use super::{Outcome, compile_module};
+use super::Outcome;
 use crate::request::launch::dev::compiler;
 use std::path::Path;
 
@@ -25,7 +25,9 @@ pub(super) fn compiler_worker(
     let [arg] = args else { return None };
     match arg.as_str() {
         compiler::WORKER => Some(compiler::run_worker(compiler)),
-        hirsel_compiler::grant::module::WORKER => Some(compile_module::run_worker(compiler)),
+        hirsel_compiler::grant::module::WORKER => {
+            Some(crate::request::module::compile_source(compiler))
+        }
         hirsel_compiler::PUBLICATION_WORKER => {
             Some(hirsel_core_driver::native::recipe_build::run_publication_worker(compiler))
         }

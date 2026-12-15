@@ -45,6 +45,24 @@ pub enum Evaluated {
     Failed(Vec<String>),
 }
 
+/// Execute a closed compiler program after verifying its build-time pin.
+pub fn run_program(
+    domain: &str,
+    program: &[u8],
+    digest: &[u8; 32],
+    input: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    use hirsel_core_ids::{ContentHash, encoding};
+    if ContentHash::of_parts(domain, [program]).0 != *digest {
+        return Err(format!("invalid {domain} program"));
+    }
+    let (entry, module) = encoding::read_compact(program).map_err(|e| e.to_string())?;
+    match evaluate(module, entry, input, u64::MAX - 1, isize::MAX as u64).0 {
+        Evaluated::Returned(bytes) => Ok(bytes),
+        other => Err(format!("{domain} program: {other:?}")),
+    }
+}
+
 pub fn evaluate(
     module: Module,
     entry: FuncId,

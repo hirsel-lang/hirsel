@@ -221,6 +221,7 @@ pub(in crate::native) fn admit_handoff<'m>(
 pub(super) fn dependencies(
     product: &CheckProduct,
     decl: &PackExportDecl,
+    roots: &[hirsel_core_ir::FuncId],
     options: &NativeOptions,
     target: Target,
 ) -> Result<Dependencies, NativeStop> {
@@ -268,7 +269,7 @@ pub(super) fn dependencies(
         .revisions(&ids, None)
         .ok_or_else(|| build_error("missing export revisions"))?;
     let mut addresses = Vec::new();
-    for row in std::iter::once(decl.root).chain(decl.activation.map(|a| a.activator)) {
+    for row in roots {
         let instance = decl
             .module
             .identity(decl.module.functions[row.index()].instance);

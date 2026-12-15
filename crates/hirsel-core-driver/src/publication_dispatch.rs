@@ -43,7 +43,18 @@ fn prepare_publication_call(
         wire::Backend::Cranelift => Backend::Cranelift,
         wire::Backend::Llvm => Backend::Llvm,
     };
-    let options = module_options(compiler, backend, publication.recipe.launch.target.clone());
+    let options = NativeOptions {
+        backend,
+        keep_image: false,
+        debug_lines: true,
+        root_limit: 0,
+        instance_limit: 0,
+        ..NativeOptions::module(
+            compiler,
+            publication.recipe.launch.target.clone(),
+            PathBuf::new(),
+        )
+    };
     let sources = bind_annexes(
         &mut publication.units,
         &BTreeMap::new(),
@@ -111,20 +122,7 @@ fn prepare_publication_call(
         signature,
         waits: false,
     };
-    let header = hirsel_mod::Header {
-        target,
-        backend: match options.backend {
-            Backend::Cranelift => hirsel_mod::Backend::Cranelift,
-            Backend::Llvm => hirsel_mod::Backend::Llvm,
-        },
-        policy: 0,
-        abi: hirsel_mod::abi(),
-        compiler: compiler.0,
-        coreir: request.module_root(),
-        text_align: 64,
-        data_align: 64,
-        density: options.backend.density(),
-    };
+    let header = options.module_header(target, request.module_root());
     let site_bytes =
         crate::native_entry::encode_module_sources(&sources).map_err(NativeStop::Link)?;
     let inputs = objects.iter().map(Vec::as_slice).collect::<Vec<_>>();
@@ -164,70 +162,5 @@ pub fn run_publication_worker(compiler: hirsel_core_ids::CompilerIdentity) -> i3
             eprintln!("{error}");
             1
         }
-    }
-}
-
-fn module_options(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    backend: Backend,
-    target: String,
-) -> NativeOptions {
-    NativeOptions {
-        compiler,
-        backend,
-        target,
-        output_kind: OutputKind::Module,
-        require_entry_grants: false,
-        standalone: false,
-        codegen: hirsel_core_ids::CodegenProfile::Dev,
-        recording: false,
-        profiling: false,
-        store_teardown: false,
-        capture: false,
-        law_timing: false,
-        manifest_test_grants: false,
-        keep_image: false,
-        coverage: None,
-        replay: None,
-        debug_lines: true,
-        runtime: PathBuf::new(),
-        registered_runtime_digest: None,
-        contained_runtime: crate::native::RuntimeSlots::Supplied,
-        engine: None,
-        link: super::super::Link::Driver(PathBuf::new()),
-        cas: PathBuf::new(),
-        platform: None,
-        output: PathBuf::new(),
-        module_exports: Vec::new(),
-        root_limit: 0,
-        default_place_root: None,
-        stack_reserve: hirsel_core_layout::stack::RESERVATION,
-        workers: None,
-        place_allowance: None,
-        accepts_place_links: false,
-        instance_limit: 0,
-        directories: Vec::new(),
-        grant_mask: 0,
-        cores: None,
-        net_rules: Vec::new(),
-        unix_roots: BTreeMap::new(),
-        delegated_places: BTreeMap::new(),
-        hub_entries: BTreeMap::new(),
-        child_calls: BTreeMap::new(),
-        secret_grants: Vec::new(),
-        cred_grants: Vec::new(),
-        foreign_grants: BTreeSet::new(),
-        loader_pools: Vec::new(),
-        exec_grants: Vec::new(),
-        env_patterns: None,
-        entry_providers: Vec::new(),
-        sim_providers: hirsel_pkg::grant::SimProviders::default(),
-        sim_config: None,
-        logical_charge_report: None,
-        sizing: None,
-        test_sweep: None,
-        remote: None,
-        verdict_epochs: BTreeMap::new(),
-        observed: None,
     }
 }

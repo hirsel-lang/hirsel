@@ -16,6 +16,10 @@ fn main() {
     let status = match args.as_slice() {
         [arg] if arg == module::EVALUATE_WORKER => hirsel_compiler_worker::module::serve(
             compiler,
+            hirsel_compiler_worker::module::Program {
+                code: include_bytes!(concat!("../submission.", "ir")),
+                digest: include_bytes!(concat!("../submission.", "digest")),
+            },
             hirsel_compiler_worker::module::Serve::Evaluate,
         ),
         [arg] if arg == check_library::WORKER_ARG => hirsel_compiler_worker::Registry {

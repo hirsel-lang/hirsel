@@ -272,15 +272,18 @@ def _rust(rule, name, component = None, **attrs):
         trust = ["tools/toolchain-dist/release-trust/" + file for file in ["keys.json", "root.pub"]]
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}
-    if attrs.get("crate_root") == "crates/hirsel-compiler-worker/src/lib.rs":
+    root = attrs.get("crate_root", "")
+    programs = {
+        "crates/hirsel-core-driver/src/lib.rs": ["module-plan"],
+        "crates/hirsel-cli/src/lib.rs": ["submission"],
+        "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
+    }.get(root)
+    if programs:
+        directory = root.split("/src/")[0]
         attrs["mapped_srcs"] = {
-            "//:submission-package": "crates/hirsel-compiler-worker/submission.ir",
-            "//:submission-package[digest]": "crates/hirsel-compiler-worker/submission.digest",
-        }
-    if attrs.get("crate_root") == "crates/hirsel-worker/src/main.rs":
-        attrs["mapped_srcs"] = {
-            "//:registry-package": "crates/hirsel-worker/registry.ir",
-            "//:registry-package[digest]": "crates/hirsel-worker/registry.digest",
+            "//:" + program + "-package" + suffix: directory + "/" + program + extension
+            for program in programs
+            for suffix, extension in [("", ".ir"), ("[digest]", ".digest")]
         }
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-guest-eval/witness.hirsel"]
@@ -382,23 +385,22 @@ def _eval_producer(deps):
         exec_compatible_with = _compile_constraints("eval-package-producer"),
         target_compatible_with = ["root//tools/buck2:eval_generator"],
     )
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan"]}
     _eval_package(
         name = "eval-package",
         producer = ":eval-package-producer",
         sources = native.glob([
             "core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg",
             "compiler/hirsel-guest-eval/*.hirsel", "compiler/hirsel-source/*.hirsel",
-        ], exclude = ["core/core/tests/**", "core/std/tests/**", "compiler/**/*_laws.hirsel", "compiler/hirsel-guest-eval/submission.hirsel"]),
+        ], exclude = ["core/core/tests/**", "core/std/tests/**", "compiler/**/*_laws.hirsel"] + workers.values()),
     )
-    _eval_package(
-        name = "submission-package",
-        program = "submission",
-        producer = ":eval-package-producer",
-        sources = native.glob([
-            "core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel",
-            "compiler/hirsel-guest-eval/submission.hirsel",
-        ], exclude = ["core/core/tests/**"]),
-    )
+    for name, source in workers.items():
+        _eval_package(
+            name = name.replace("_", "-") + "-package",
+            program = name,
+            producer = ":eval-package-producer",
+            sources = native.glob(["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel", source], exclude = ["core/core/tests/**"]),
+        )
     _eval_package(
         name = "registry-package",
         program = "registry",

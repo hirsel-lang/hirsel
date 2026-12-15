@@ -35,25 +35,54 @@ fn build_error(error: impl std::fmt::Display) -> NativeStop {
     NativeStop::Link(format!("module: {error}"))
 }
 
-pub(crate) trait NativeModuleExport {
-    fn link_root(&self) -> link::Root<'_>;
+fn link_root(export: &PackExportDecl, activation: bool) -> link::Root<'_> {
+    link::Root {
+        role: if activation {
+            hirsel_mod::EntryRole::Activation
+        } else {
+            hirsel_mod::EntryRole::Callable
+        },
+        identity: Some(export.entry_identity),
+        symbol: &export.adapter_symbol,
+        descriptor: export.descriptor_symbol.as_deref(),
+        signature: export.signature,
+        waits: export.waits,
+    }
 }
 
-impl NativeModuleExport for PackExportDecl {
-    fn link_root(&self) -> link::Root<'_> {
-        link::Root {
-            role: if self.activation.is_some() {
-                hirsel_mod::EntryRole::Activation
-            } else {
-                hirsel_mod::EntryRole::Callable
-            },
-            identity: Some(self.entry_identity),
-            symbol: &self.adapter_symbol,
-            descriptor: self.descriptor_symbol.as_deref(),
-            signature: self.signature,
-            waits: self.waits,
-        }
+type Selected<T> = (T, Vec<hirsel_core_ir::FuncId>);
+
+fn module_plan<'a>(
+    product: &'a CheckProduct,
+    exports: &[crate::ExportSelection],
+) -> Result<Vec<Selected<&'a PackExportDecl>>, NativeStop> {
+    use hirsel_core_ids::encoding;
+    let mut facts = encoding::encode_fixed(&exports.len())?;
+    for path in exports {
+        let functions = product
+            .pack_exports
+            .get(path)
+            .map(|d| (d.root, d.activation.map(|a| a.activator)));
+        encoding::write_fixed_vec(&mut facts, &(path, functions))?;
     }
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.module-plan.v1",
+        include_bytes!(concat!("../module-plan.", "ir")),
+        include_bytes!(concat!("../module-plan.", "digest")),
+        facts,
+    )
+    .map_err(build_error)?;
+    let plan: Result<Vec<Selected<usize>>, String> = encoding::read_fixed(&bytes)?;
+    plan.map_err(NativeStop::Entry)?
+        .into_iter()
+        .map(|(index, roots)| {
+            let path = &exports[index];
+            let decl = product.pack_exports.get(path).ok_or_else(|| {
+                NativeStop::Entry(format!("no closed PACK-14 export available for {path:?}"))
+            })?;
+            Ok((decl, roots))
+        })
+        .collect()
 }
 
 fn emit_export_adapter(
@@ -182,20 +211,7 @@ pub(super) fn pack(
                 adapter_objects.push(emit_export_adapter(export, options, &mut glue)?);
             }
             adapter_objects.extend(glue.0.into_values().flatten());
-            let header = hirsel_mod::Header {
-                target,
-                backend: match options.backend {
-                    super::Backend::Cranelift => hirsel_mod::Backend::Cranelift,
-                    super::Backend::Llvm => hirsel_mod::Backend::Llvm,
-                },
-                policy: u64::from(options.recording),
-                abi: hirsel_mod::abi(),
-                compiler: options.compiler.0,
-                coreir: address,
-                text_align: 64,
-                data_align: 64,
-                density: options.backend.density(),
-            };
+            let header = options.module_header(target, address);
             let mut inputs: Vec<&[u8]> = vec![&support];
             inputs.extend(baseline_fma(target));
             inputs.extend(adapter_objects.iter().map(|b| b.as_slice()));
@@ -210,7 +226,10 @@ pub(super) fn pack(
                     waits: false,
                 }]
             } else {
-                exports.iter().map(|decl| decl.link_root()).collect()
+                exports
+                    .iter()
+                    .map(|decl| link_root(decl, decl.activation.is_some()))
+                    .collect()
             };
             let site_bytes =
                 crate::native_entry::encode_module_sources(&sources).map_err(build_error)?;
@@ -358,24 +377,7 @@ impl NativeModuleProduct for CheckProduct {
         options: &NativeOptions,
         meter: &mut crate::Meter,
     ) -> Result<Vec<u8>, NativeStop> {
-        if exports.is_empty() {
-            return Err(NativeStop::Entry(
-                "build_pack_module requires at least one export".into(),
-            ));
-        }
-        // A module's candidates form a set. Registration order belongs to the
-        // bound Place, so it must not change this realization's key or bytes.
-        let candidates: BTreeSet<_> = exports.iter().collect();
-        if candidates.len() != exports.len() {
-            return Err(NativeStop::Entry("duplicate module export".into()));
-        }
-        let mut decls = Vec::with_capacity(candidates.len());
-        for path in candidates {
-            let decl = self.pack_exports.get(path).ok_or_else(|| {
-                NativeStop::Entry(format!("no closed PACK-14 export available for {path:?}"))
-            })?;
-            decls.push(decl);
-        }
+        let plan = module_plan(self, exports)?;
         let target = Target::from_triple(&options.target)
             .ok_or_else(|| build_error(format_args!("no target {}", options.target)))?;
         target
@@ -385,11 +387,13 @@ impl NativeModuleProduct for CheckProduct {
         let mut all_revisions: BTreeMap<Identity, ContentHash> = BTreeMap::new();
         let mut all_items: BTreeSet<DefPath> = BTreeSet::new();
         let mut address_parts: Vec<ContentHash> = Vec::with_capacity(exports.len());
-        let mut adapter_objects = Vec::with_capacity(decls.len());
+        let mut adapter_objects = Vec::with_capacity(plan.len());
+        let mut roots = Vec::with_capacity(plan.len());
         let mut glue = super::glue::Transient::default();
         let mut binding = None;
-        for decl in &decls {
-            let deps = activation::dependencies(self, decl, options, target)?;
+        for (decl, functions) in plan {
+            roots.push(link_root(decl, functions.len() == 2));
+            let deps = activation::dependencies(self, decl, &functions, options, target)?;
             address_parts.extend(deps.addresses);
             all_revisions.extend(deps.revisions);
             all_items.extend(deps.items);
@@ -438,25 +442,11 @@ impl NativeModuleProduct for CheckProduct {
             "hirsel.pack-module-coreir.v1",
             address_parts.iter().map(|h| h.0.as_slice()),
         );
-        let header = hirsel_mod::Header {
-            target,
-            backend: match options.backend {
-                super::Backend::Cranelift => hirsel_mod::Backend::Cranelift,
-                super::Backend::Llvm => hirsel_mod::Backend::Llvm,
-            },
-            policy: u64::from(options.recording),
-            abi: hirsel_mod::abi(),
-            compiler: options.compiler.0,
-            coreir,
-            text_align: 64,
-            data_align: 64,
-            density: options.backend.density(),
-        };
+        let header = options.module_header(target, coreir);
         let mut inputs: Vec<&[u8]> = vec![&support];
         inputs.extend(baseline_fma(target));
         inputs.extend(adapter_objects.iter().map(|b| b.as_slice()));
         inputs.extend(seen_instances.values().map(AsRef::as_ref));
-        let roots: Vec<_> = decls.iter().map(|decl| decl.link_root()).collect();
         let site_bytes =
             crate::native_entry::encode_module_sources(&sources).map_err(build_error)?;
         let image =

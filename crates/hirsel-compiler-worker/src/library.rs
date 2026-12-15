@@ -20,9 +20,13 @@ pub struct Registry {
 impl Registry {
     fn call(&self, input: Vec<u8>, limit: usize) -> Result<Vec<u8>, Failure> {
         let invalid = || Failure::Unavailable("invalid registry check program".into());
-        let mut bytes =
-            crate::run_program("hirsel.registry-check.v1", self.program, self.digest, input)
-                .map_err(Failure::Unavailable)?;
+        let mut bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.registry-check.v1",
+            self.program,
+            self.digest,
+            input,
+        )
+        .map_err(Failure::Unavailable)?;
         match bytes.first() {
             Some(0) => {
                 bytes.remove(0);
