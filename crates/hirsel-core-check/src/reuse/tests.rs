@@ -367,3 +367,5 @@ fn shared_namespace_and_policy_changes_reach_each_consumer() {
     let limits = check(&mut driver, req);
     assert_eq!(checked(&limits), ["call", "independent", "read", "value"]);
 }
+
+mod cycles;
