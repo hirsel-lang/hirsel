@@ -1,0 +1,278 @@
+// The key bound can depend on a nominal type declared later. During field
+// resolution wait for the same finite-layout check as Inline.
+fn map_key(m: source.syntax.Module, c: Ctx, at: u32, k: u32) -> Result[(), Refusal] {
+    if !types.comparable(m, c.tys, c.field_ty, k, 0) {
+        return Error(refuse(m, at, "a Map key must satisfy `key`"))
+    }
+    Ok(())
+}
+
+fn map_type(m: source.syntax.Module, mut c: Ctx, at: u32, k: u32, v: u32) -> Result[u32, Refusal] {
+    require_key(m, mut c, at, k)?
+    Ok(intern(mut c, types.MapOf(k: k, v: v)))
+}
+
+fn require_key(m: source.syntax.Module, mut c: Ctx, at: u32, k: u32) -> Result[(), Refusal] {
+    if c.declaring {
+        list.push(mut c.map_keys, (at, k))
+        return Ok(())
+    }
+    map_key(m, c, at, k)
+}
+
+fn map_arguments(m: source.syntax.Module, r: source.syntax.Range) -> Result[(), Refusal] {
+    for i in low(r) .. high(r) {
+        let t = m.type_args[i]
+        if mentions_view(m, t) {
+            return Error(refuse(m, type_token(m, t), "a map cannot store a view"))
+        }
+    }
+    Ok(())
+}
+
+fn map_member(m: source.syntax.Module, n: u32) -> bool {
+    listed(
+        " new len is_empty get insert remove reserve try_reserve update update_or_insert ",
+        token_text(m, n),
+    )
+}
+
+// get borrows the value from the first argument. remove transfers it, and
+// insert and update_or_insert take both key and value.
+fn map_call(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    n: u32,
+    args: source.syntax.Range,
+    want: u32,
+    explicit: Option[(source.syntax.Range, u32)],
+) -> Result[u32, Refusal] {
+    let name = token_text(m, n)
+    let at: u64 = int.widen(e.index)
+    c.kind[at] = MAP_CALL
+    let update = name == "update" || name == "update_or_insert"
+    let insert = name == "insert" || name == "update_or_insert"
+    let mut hint = types.NO_TYPE
+    let mut output = types.NO_TYPE
+    if let Some((r, t)) = explicit {
+        if r.len
+            != (
+                if update {
+                    3u32
+                } else {
+                    2u32
+                }
+            ) {
+            return Error(refuse(m, t, "wrong number of map type arguments"))
+        }
+        map_arguments(m, r)?
+        let k = resolve_type(m, mut c, c.unit, m.type_args[low(r)])?
+        let v = resolve_type(m, mut c, c.unit, m.type_args[low(r) + 1])?
+        hint = map_type(m, mut c, t, k, v)?
+        if update {
+            output = resolve_type(m, mut c, c.unit, m.type_args[low(r) + 2])?
+        }
+    }
+    if name == "new" {
+        arity(m, n, args, 0)?
+        let ty = if hint == types.NO_TYPE {
+            want
+        } else {
+            hint
+        }
+        if types.map_parts(c.tys, ty) == None {
+            return Error(refuse(m, n, "`map.new` needs a map context"))
+        }
+        return Ok(ty)
+    }
+    let size = name == "len" || name == "is_empty"
+    let reserve = name == "reserve" || name == "try_reserve"
+    if insert || update || reserve {
+        no_alloc(m, c, n)?
+    }
+    let count: u64 = if size {
+        1
+    } else if name == "update_or_insert" {
+        4
+    } else if insert || update {
+        3
+    } else {
+        2
+    }
+    arity(m, n, args, count)?
+    let ty = if size || name == "get" {
+        plain_arg(m, mut c, args, 0, hint)?
+    } else {
+        let got = mut_arg(m, mut c, args, 0)?
+        expect(m, c, arg(m, args, 0).value, got, hint)?
+        got
+    }
+    let Some((k, v)) = types.map_parts(c.tys, ty) else {
+        return Error(refuse(m, n, "`map.\(name)` needs a map"))
+    }
+    if size {
+        return Ok(
+            if name == "len" {
+                types.U64
+            } else {
+                types.BOOL
+            },
+        )
+    }
+    if reserve {
+        let _ = plain_arg(m, mut c, args, 1, types.U64)?
+        if name == "reserve" {
+            return Ok(types.UNIT)
+        }
+        return Ok(intern(mut c, types.ResultOf(ok: types.UNIT, err: types.CAPACITY)))
+    }
+    let _ = plain_arg(m, mut c, args, 1, k)?
+    if insert {
+        let _ = plain_arg(m, mut c, args, 2, v)?
+        for i in 1u64 .. 3 {
+            let a = arg(m, args, i)
+            let t = c.types[int.widen(a.value.index)]
+            if owning_type(m, c, t)
+                && assigned(m, a.value) != None
+                && a.mode != source.syntax.TAKE {
+                return Error(refuse(m, token_of(m, a.value), "a moving place requires `take`"))
+            }
+        }
+        c.kind[at] = MAP_INSERT
+    }
+    if update {
+        let last = count - 1
+        let x = arg(m, args, last).value
+        if output == types.NO_TYPE {
+            if let Closure(result: res, ..) = source.syntax.expr(m, x) {
+                output = match res {
+                    Some(t) => resolve_type(m, mut c, c.unit, t)?,
+                    None => types.UNIT,
+                }
+            } else if insert {
+                output = want
+            } else if let Some(t) = types.option_of(c.tys, want) {
+                output = t
+            }
+        }
+        if output == types.NO_TYPE {
+            if let Name(token: t) = source.syntax.expr(m, x) {
+                if let Some(i) = local_of(m, c, t) {
+                    if let Some(
+                        (_, result),
+                    ) = types.callable_parts(c.tys, c.local_ty[int.widen(i)]) {
+                        output = result
+                    }
+                } else if let Some(i) = function_in(m, c.unit, t) {
+                    output = c.signatures[int.widen(i)].result
+                }
+            }
+        }
+        if output == types.NO_TYPE {
+            return Error(refuse(m, n, "a map update needs a callback result type"))
+        }
+        let cb = callable(m, mut c, n, [v], [source.syntax.MUT], output, false, false)?
+        let _ = passed(m, mut c, args, last, cb)?
+        disjoint(m, c, args)?
+        if insert {
+            return Ok(output)
+        }
+        return Ok(intern(mut c, types.OptionOf(output)))
+    }
+    if insert {
+        return Ok(types.UNIT)
+    }
+    if name == "get" {
+        c.kind[at] = MAP_GET
+        return Ok(intern(mut c, types.OptionViewOf(v)))
+    }
+    Ok(intern(mut c, types.OptionOf(v)))
+}
+
+// An unused template still has to justify every key parameter. Propagate
+// the requirement through structural keys, independently of instantiation.
+fn template_maps(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    unit: u32,
+    g: source.syntax.Range,
+    id: source.syntax.TypeId,
+    key: bool,
+) -> Result[(), Refusal] {
+    if key {
+        let mut unbound: List[u32] = list.new()
+        list.fill(mut unbound, int.widen(g.len), NONE)
+        if !open(m, g, unbound, id) {
+            let k = resolve_type(m, mut c, unit, id)?
+            return require_key(m, mut c, type_token(m, id), k)
+        }
+    }
+    let bad = "a Map key must satisfy `key`"
+    let mut map = false
+    let mut structural = key
+    let args = match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: r) => {
+            if key && r.len == 0 {
+                for i in low(g) .. high(g) {
+                    let p = m.generics[i]
+                    if same_name(m, p.name, n) {
+                        for j in low(p.bounds) .. high(p.bounds) {
+                            let b = type_token(m, m.type_args[j])
+                            if spelled(m, b, "key") || spelled(m, b, "integer") {
+                                return Ok(())
+                            }
+                        }
+                        return Error(refuse(m, n, take bad))
+                    }
+                }
+            }
+            map = spelled(m, n, "Map")
+            if map {
+                map_arguments(m, r)?
+            }
+            if map && r.len != 2 {
+                return Error(refuse(m, n, "Map takes two type arguments"))
+            }
+            if key {
+                if map || listed(" Deque Columns ", token_text(m, n)) {
+                    return Error(refuse(m, n, take bad))
+                }
+                if let Some(i) = record_in(m, unit, n) {
+                    if !m.records[int.widen(i)].key {
+                        return Error(refuse(m, n, take bad))
+                    }
+                }
+                if let Some(i) = sum_in(m, unit, n) {
+                    if !m.sums[int.widen(i)].key {
+                        return Error(refuse(m, n, take bad))
+                    }
+                }
+                structural = listed(" List Option Result Inline ", token_text(m, n))
+            }
+            r
+        }
+        Qualified(args: r, ..) => {
+            structural = false
+            r
+        }
+        TupleType(items: r, ..) => r,
+        FnType(params: r, result: x, token: n, ..) => {
+            if key {
+                return Error(refuse(m, n, take bad))
+            }
+            for j in low(r) .. high(r) {
+                template_maps(m, mut c, unit, g, m.params[j].ty, false)?
+            }
+            if let Some(t) = x {
+                template_maps(m, mut c, unit, g, t, false)?
+            }
+            return Ok(())
+        }
+        _ => return Ok(()),
+    }
+    for i in low(args) .. high(args) {
+        template_maps(m, mut c, unit, g, m.type_args[i], structural || map && i == low(args))?
+    }
+    Ok(())
+}

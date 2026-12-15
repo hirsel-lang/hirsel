@@ -211,15 +211,19 @@ fn walk(
             join(mut w, take after_yes, reached_yes, reached_no)
         }
         Block(stmts: r, tail: x, ..) => {
+            let mark = list.len(c.frozen)
+            let mut through = true
             for s in low(r) .. high(r) {
                 if !statement(m, mut c, mut w, s)? {
-                    return Ok(false)
+                    through = false
+                    break
                 }
             }
-            match x {
-                Some(x) => walk(m, mut c, mut w, x, moving)?,
-                None => true,
+            if let Some(tail) = x {
+                through = through && walk(m, mut c, mut w, tail, moving)?
             }
+            list.truncate(mut c.frozen, mark)
+            through
         }
         Return(value: v, ..) => {
             if let Some(x) = v {
@@ -248,7 +252,10 @@ fn walk(
             }
             repeated(m, mut c, mut w, b, true, take entry)?
         }
-        For(iter: x, body: b, ..) => {
+        For(pattern: p, iter: x, body: b, ..) => {
+            if types.map_parts(c.tys, c.types[int.widen(x.index)]) != None {
+                let _ = borrowed_pattern(m, c, mut w, p)?
+            }
             if !walk(m, mut c, mut w, x, false)? {
                 return Ok(false)
             }
@@ -300,11 +307,20 @@ fn walk(
                 if list.len(w.anchored) > 0 && anchored(m, c, w, x) {
                     anchor_pattern(m, c, mut w, a.pattern)
                 }
+                let at: u64 = int.widen(x.index)
+                let mut frozen = false
+                if let types.OptionViewOf(_) = c.tys[int.widen(c.types[at])] {
+                    let bound = borrowed_pattern(m, c, mut w, a.pattern)?
+                    frozen = bound && c.kind[at] == MAP_GET && freeze(m, mut c, x)
+                }
                 let mut through = match a.guard {
                     Some(g) => walk(m, mut c, mut w, g, false)?,
                     None => true,
                 }
                 through = through && walk(m, mut c, mut w, a.body, moving)?
+                if frozen {
+                    let _ = list.pop(mut c.frozen)
+                }
                 if through {
                     merged(mut after, w.state, reached)
                     reached = true
@@ -554,7 +570,8 @@ fn takes(c: Ctx, kind: u8, target: u32, i: u64) -> bool {
         let modes = types.callable_modes(c.tys, target)
         return i < list.len(modes) && modes[i] == source.syntax.TAKE
     }
-    (kind == UNWRAP || kind == FROM_UTF8) && i == 0
+    kind == MAP_INSERT && (i == 1 || i == 2)
+        || (kind == UNWRAP || kind == FROM_UTF8) && i == 0
         || (kind == LIST_PUSH || kind == REPLACE) && i == 1
         || (kind == LIST_INSERT || kind == LIST_SET) && i == 2
 }
@@ -570,6 +587,9 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             }
             if !walk(m, mut c, mut w, v, !by_view)? {
                 return Ok(false)
+            }
+            if c.kind[at] == MAP_GET {
+                let _ = freeze(m, mut c, v)
             }
             let local = c.binds[s]
             if local == NONE {
@@ -627,7 +647,9 @@ fn borrowed(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -
         ) => c.kind[at] == LOCAL
             && !w.owning[int.widen(c.target[at]) - w.base]
             && w.names[int.widen(c.target[at]) - w.base] != source.syntax.NO_TOKEN,
-        Call(..) => if c.kind[at] == FUNCTION {
+        Call(..) => if c.kind[at] == MAP_GET {
+            true
+        } else if c.kind[at] == FUNCTION {
             match m.functions[int.widen(c.target[at])].result {
                 Some(t) => mentions_view(m, t),
                 None => false,
@@ -686,6 +708,34 @@ fn returned(
     Ok(alive)
 }
 
+// Names bound by a lookup or map iteration borrow their storage. Mark them
+// like read parameters so a later move out of an owning payload is refused.
+fn borrowed_pattern(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: Flow,
+    p: source.syntax.PatId,
+) -> Result[bool, Refusal] {
+    let mut bound = false
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        Bind(name: n, mutable: mutable) => if c.pat_kind[at] == patterns.P_BIND {
+            if mutable || n > 0 && spelled(m, n - 1, "take") {
+                return Error(refuse(m, n, "a pattern cannot take through a view"))
+            }
+            bound = true
+            w.names[int.widen(c.pat_target[at]) - w.base] = n
+        },
+        Ctor(fields: r, ..)
+            | TuplePattern(items: r, ..)
+            | Alt(items: r) => for i in low(r) .. high(r) {
+            bound = borrowed_pattern(m, c, mut w, m.pat_fields[i].pattern)? || bound
+        },
+        _ => {}
+    }
+    Ok(bound)
+}
+
 fn anchor_pattern(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax.PatId) {
     let at: u64 = int.widen(p.index)
     match source.syntax.pattern_of(m, p) {
@@ -737,7 +787,11 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
                 }
                 return anchored(m, c, w, arg(m, r, i).value)
             }
-            if k == LIST_SLICE || k == STRING_SLICE || k == SAME_WORDS || k == LIBRARY_CALL {
+            if k == LIST_SLICE
+                || k == STRING_SLICE
+                || k == SAME_WORDS
+                || k == MAP_GET
+                || k == LIBRARY_CALL {
                 return r.len > 0 && anchored(m, c, w, arg(m, r, 0).value)
             }
             if k != VARIANT && !(k == RECORD && scoped_reader(m, c, c.types[at])) {

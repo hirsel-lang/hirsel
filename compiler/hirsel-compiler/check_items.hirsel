@@ -26,6 +26,78 @@ fn type_names(m: source.syntax.Module, c: Ctx) -> Result[(), Refusal] {
     Ok(())
 }
 
+fn declares_codec(m: source.syntax.Module, bounds: source.syntax.Range) -> bool {
+    for k in low(bounds) .. high(bounds) {
+        if spelled(m, type_token(m, m.type_args[k]), "codec") {
+            return true
+        }
+    }
+    false
+}
+
+// A default belongs to the decoder. Check the literal at the declared type
+// without emitting static data or supplying missing constructor arguments.
+fn field_default(m: source.syntax.Module, mut c: Ctx, at: u32, want: u32) -> Result[(), Refusal] {
+    if spelled(m, at, "None") {
+        if types.option_of(c.tys, want) == None {
+            return Error(refuse(m, at, "the None field default requires Option"))
+        }
+        return Ok(())
+    }
+    let kind = source.syntax.token(m, at).kind
+    let got = if spelled(m, at, "-") {
+        if !types.is_signed(want) {
+            return Error(refuse(m, at, "a negative field default requires a signed integer"))
+        }
+        let (ty, _) = integer_bits(m, c, at + 1, want, true)?
+        ty
+    } else if kind == source.lex.INTEGER {
+        let (ty, _) = integer_bits(m, c, at, want, false)?
+        ty
+    } else if kind == source.lex.FLOAT {
+        let (ty, _) = float_bits(m, c, at, want)?
+        ty
+    } else if kind == source.lex.BYTE {
+        let _ = byte_bits(m, at)?
+        types.U8
+    } else if kind == source.lex.CHAR {
+        let _ = char_bits(m, at)?
+        types.CHAR
+    } else if kind == source.lex.BYTES {
+        intern(mut c, types.ListOf(types.U8))
+    } else if kind == source.lex.STRING {
+        types.STRING
+    } else {
+        types.BOOL
+    }
+    if got != want {
+        return Error(refuse(m, at, "the field default differs from its declared type"))
+    }
+    Ok(())
+}
+
+// An open field cannot have a concrete literal default except None
+// on an Option. Closed fields are checked even on an unused template.
+fn template_default(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    r: source.syntax.Record,
+    f: source.syntax.FieldDef,
+) -> Result[(), Refusal] {
+    let mut unbound: List[u32] = list.new()
+    list.fill(mut unbound, int.widen(r.generics.len), NONE)
+    if !open(m, r.generics, unbound, f.ty) {
+        let ty = resolve_type(m, mut c, r.unit, f.ty)?
+        return field_default(m, mut c, f.default_value, ty)
+    }
+    if let Named(name: n, args: a) = source.syntax.type_expr_of(m, f.ty) {
+        if a.len == 1 && spelled(m, n, "Option") && spelled(m, f.default_value, "None") {
+            return Ok(())
+        }
+    }
+    Error(refuse(m, f.default_value, "the field default differs from its declared type"))
+}
+
 fn fields(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -45,6 +117,10 @@ fn fields(
         let ft = resolve_type(m, mut c, unit, m.fields[k].ty)?
         if types.is_stream(ft) {
             return Error(refuse(m, n, "field type outside the subset"))
+        }
+        let value = m.fields[k].default_value
+        if value != source.syntax.NO_TOKEN {
+            field_default(m, mut c, value, ft)?
         }
         c.field_ty[k] = ft
     }
@@ -123,6 +199,7 @@ fn context(
         column: NONE,
         declaring: true,
         inline_at: list.new(),
+        map_keys: list.new(),
         generic: Generic(
             instances: take generic,
             current: NONE,
@@ -187,23 +264,15 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
             }
             let _ = view_parameter(m, f)?
             for j in low(f.params) .. high(f.params) {
+                template_maps(m, mut c, f.unit, f.generics, m.params[j].ty, false)?
                 region_names(m, f, m.params[j].ty)?
             }
             if let Some(t) = f.result {
+                template_maps(m, mut c, f.unit, f.generics, t, false)?
                 region_names(m, f, t)?
             }
             let mut locals: List[TemplateLocal] = list.new()
-            template_operators(m, f, mut locals, f.body)?
-        }
-    }
-    for i in 0u64 .. list.len(m.fields) {
-        let wire = m.fields[i].wire
-        if wire != source.syntax.NO_TOKEN {
-            return Error(refuse(m, wire, "wire names are outside the subset"))
-        }
-        let value = m.fields[i].default_value
-        if value != source.syntax.NO_TOKEN {
-            return Error(refuse(m, value, "field defaults are outside the subset"))
+            template_operators(m, mut c, f, mut locals, f.body)?
         }
     }
     for i in 0u64 .. c.generic.records {
@@ -216,6 +285,25 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
     for i in 0u64 .. list.len(m.records) {
         let r = m.records[i]
         region_data(m, r.compact)?
+        for k in low(r.fields) .. high(r.fields) {
+            let f = m.fields[k]
+            if r.generics.len > 0 {
+                template_maps(m, mut c, r.unit, r.generics, f.ty, false)?
+                if f.default_value != source.syntax.NO_TOKEN {
+                    template_default(m, mut c, r, f)?
+                }
+            }
+            if f.wire != source.syntax.NO_TOKEN && !declares_codec(m, r.bounds) {
+                return Error(refuse(m, f.wire, "@wire requires a structural codec record"))
+            }
+            if f.default_value != source.syntax.NO_TOKEN && !declares_codec(m, r.bounds) {
+                return Error(refuse(
+                    m,
+                    f.default_value,
+                    "a field default requires a codec declaration",
+                ))
+            }
+        }
         if r.grant_bytes != source.syntax.NO_TOKEN {
             return Error(refuse(m, r.grant_bytes, "resource grants are outside the subset"))
         }
@@ -257,8 +345,13 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         }
         for j in low(x.variants) .. high(x.variants) {
             let v = m.variants[j]
-            if v.wire != source.syntax.NO_TOKEN {
-                return Error(refuse(m, v.wire, "wire names are outside the subset"))
+            if x.generics.len > 0 {
+                for k in low(v.fields) .. high(v.fields) {
+                    template_maps(m, mut c, x.unit, x.generics, m.fields[k].ty, false)?
+                }
+            }
+            if v.wire != source.syntax.NO_TOKEN && !declares_codec(m, x.bounds) {
+                return Error(refuse(m, v.wire, "@wire requires a tagged structural codec sum"))
             }
             if v.removed != source.syntax.NO_TOKEN || v.previous != source.syntax.NO_TOKEN {
                 return Error(refuse(m, v.name, "schema history is outside the subset"))
@@ -313,6 +406,10 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         let (at, t, k) = waiting[i]
         bounded(m, mut c, int.widen(k), t, at)?
     }
+    for i in 0u64 .. list.len(c.map_keys) {
+        let (at, k) = c.map_keys[i]
+        map_key(m, c, at, k)?
+    }
     for i in 0u64 .. list.len(c.inline_at) {
         let at = c.inline_at[i]
         if !types.plain(m, c.tys, c.field_ty, at.1) {
@@ -355,6 +452,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         if g.len > 0 {
             // A generic alias is checked at each use, with its arguments bound.
             known_bounds(m, g)?
+            template_maps(m, mut c, m.aliases[i].unit, g, m.aliases[i].ty, false)?
             continue
         }
         let _ = resolve_type(m, mut c, m.aliases[i].unit, m.aliases[i].ty)?
