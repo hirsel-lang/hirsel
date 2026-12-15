@@ -142,7 +142,7 @@ impl Heap {
             self.collect_returns();
             let bytes = self.pending_discardable_bytes();
             if bytes == 0 {
-                self.clear_noop_pending();
+                self.pending.set(false);
                 return None;
             }
             if bytes <= DEFERRED_TRIM_CAP_BYTES
@@ -164,86 +164,64 @@ impl Heap {
         }
     }
 
-    /// Upper bound on native-page bytes `trim()` can currently discard, pruning
-    /// listed pages that currently have nothing discardable (and arming their
-    /// `slots.watch` threshold so `release_slow` re-lists them as soon as a
-    /// native page can be freed again).
     /// # Safety
     /// Caller has exclusive custody of the open heap and already collected returns.
     unsafe fn pending_discardable_bytes(&self) -> usize {
-        let mut local = Local(self);
-        let Some(state) = local.pages() else {
-            return 0;
-        };
-        let native = page_bytes();
-        let mut total = 0usize;
-        let mut i = 0usize;
-        while i < state.listed.len() {
-            let page = state.listed[i];
-            // SAFETY: every listed page is a live slab owned by this heap.
-            let bytes = unsafe { release::discardable_bytes(page, native) };
-            if bytes == 0 {
-                state.listed.swap_remove(i);
-                // SAFETY: custodian owns both the removed page and any moved entry.
-                unsafe {
-                    if let Some(&moved) = state.listed.get(i) {
-                        (*moved.as_ref().spread.get()).listed = NonZeroUsize::new(i + 1);
-                    }
-                    let spread = &mut *page.as_ref().spread.get();
-                    spread.listed = None;
-                    if spread.spread {
-                        let slots = &mut *page.as_ref().slots.get();
-                        slots.watch =
-                            release::watch_for_spread(slots.bump, Page::class(page).stride, native);
-                    }
-                }
-            } else {
-                total = total.saturating_add(bytes);
-                i += 1;
-            }
-        }
+        let listed = self.listed_bytes.get();
         if crate::unit::untied() {
-            for head in state.heads.as_flattened() {
-                if let Some(page) = *head {
-                    // SAFETY: every head is a live slab owned by this heap.
-                    unsafe {
-                        let slots = &*page.as_ref().slots.get();
-                        if slots.live == 0 {
-                            let spread = &*page.as_ref().spread.get();
-                            if spread.listed.is_some() {
-                                // Non-header pages were already counted in `state.listed`.
-                                total = total.saturating_add(native);
-                            } else {
-                                let pages = (spread.touched as usize)
-                                    .div_ceil(native)
-                                    .clamp(1, SLAB / native);
-                                let discarded = (slots.discarded.count_ones() as usize)
-                                    .min(pages.saturating_sub(1));
-                                total =
-                                    total.saturating_add(pages.saturating_sub(discarded) * native);
-                            }
-                        }
-                    }
-                }
-            }
-            let slabs = self.cached_slabs.load(Ordering::Relaxed);
-            total = total.saturating_add(slabs.saturating_mul(SLAB));
+            listed + self.spare_bytes.get() + self.cached_slabs.load(Ordering::Relaxed) * SLAB
+        } else {
+            listed
         }
-        total
     }
 
-    /// Clear listed entries that have no discardable native pages without
-    /// issuing any discard syscalls.
-    /// # Safety
-    /// Caller has exclusive custody of the open heap.
-    unsafe fn clear_noop_pending(&self) {
-        self.pending.set(false);
-        let mut local = Local(self);
-        if let Some(state) = local.pages() {
-            for page in state.listed.drain(..) {
-                // SAFETY: every listed page is a live slab owned by this heap.
-                unsafe { (*page.as_ref().spread.get()).listed = None };
+    #[cfg(any(test, feature = "unit-check"))]
+    pub(super) unsafe fn check_trim_bytes(&self) -> usize {
+        let native = page_bytes();
+        let mut listed = 0;
+        let mut spare = 0;
+        // SAFETY: the test custodian holds this open heap throughout the scan.
+        unsafe {
+            if let Some(state) = Local(self).pages() {
+                for (i, &page) in state.listed.iter().enumerate() {
+                    let bytes = release::discardable_bytes(page, native);
+                    assert_ne!(bytes, 0);
+                    assert_eq!(
+                        (*page.as_ref().spread.get()).listed,
+                        NonZeroUsize::new(i + 1)
+                    );
+                    listed += bytes;
+                }
+                for &page in state.heads.as_flattened().iter().flatten() {
+                    let slots = &*page.as_ref().slots.get();
+                    if slots.live == 0 {
+                        let spread = &*page.as_ref().spread.get();
+                        spare += if spread.listed.is_some() {
+                            native
+                        } else {
+                            let touched = (spread.touched as usize)
+                                .div_ceil(native)
+                                .clamp(1, SLAB / native);
+                            (touched - slots.discarded.count_ones() as usize) * native
+                        };
+                    }
+                }
             }
+            assert_eq!(self.listed_bytes.get(), listed);
+            assert_eq!(self.spare_bytes.get(), spare);
+            let mut scanned = listed;
+            if crate::unit::untied() {
+                let cached = self.cache.get().map_or(0, |cache| {
+                    cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .slabs
+                        .len()
+                });
+                scanned += spare + cached * SLAB;
+            }
+            assert_eq!(self.pending_discardable_bytes(), scanned);
+            scanned
         }
     }
 
@@ -307,6 +285,7 @@ impl Heap {
             unsafe { trim_page(page) };
         }
         state.listed = listed;
+        self.listed_bytes.set(0);
     }
 
     /// Return attached size-class spares when the worker releases its idle caches.

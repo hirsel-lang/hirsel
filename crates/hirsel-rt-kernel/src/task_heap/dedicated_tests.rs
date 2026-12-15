@@ -308,6 +308,11 @@ fn doubling_reclaims_unusable_slack_and_reuses_both_large_extents() {
                 free_dedicated(&ctx, old, size);
             }
             assert_eq!(ctx.available(), LIMIT - bytes as u64);
+            // Dedicated growth and slack reclamation never charge the slab trim budget.
+            assert_eq!(
+                unsafe { ctx.existing_heap().unwrap().check_trim_bytes() },
+                0
+            );
             ptr
         });
         (pointers, previous.expect("nonempty growth sequence"))

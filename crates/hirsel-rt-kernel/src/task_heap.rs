@@ -9,7 +9,7 @@ mod idle;
 mod page;
 pub mod release;
 pub use idle::{DEFERRED_TRIM_CAP_BYTES, deferred_trim_bytes, has_retaining, purge};
-use release::{extend, list, release_local, trim_page};
+use release::{release_local, trim_page};
 mod custody;
 pub mod returns;
 use crate::extent as slabs;
@@ -129,6 +129,9 @@ struct Spread {
     touched: u32,
     /// `touched` reaches a third native page.
     spread: bool,
+    /// Contributions to the heap totals, retained across class changes.
+    listed_pages: u8,
+    spare_pages: u8,
     /// Index on the heap's trim list, if listed.
     listed: Option<NonZeroUsize>,
 }
@@ -154,6 +157,8 @@ struct Slots {
     #[cfg(feature = "memcheck")]
     checked_bytes: usize,
     discarded: u16,
+    /// Next live count at which taking a slot changes trim eligibility (zero if none).
+    take_watch: u16,
     /// Whether this page is first in its class's current list.
     head: bool,
 }
@@ -217,6 +222,11 @@ pub struct Heap {
     raw_storage: Option<std::sync::Weak<dyn crate::custody::Ledger>>,
     /// `State::listed` has slabs to trim, or `cached_slabs != 0`.
     pending: Cell<bool>,
+    listed_bytes: Cell<usize>,
+    /// Additional bytes reclaimed by disposing empty heads in untied mode.
+    spare_bytes: Cell<usize>,
+    #[cfg(test)]
+    page_accesses: Cell<usize>,
     /// Discardable bytes this heap currently reserves in `DEFERRED_TRIM_BYTES`.
     deferred_trim: Cell<usize>,
     /// Monotonic deadline (ns) after which a parked custodian must trim.
@@ -245,6 +255,10 @@ impl Heap {
             heads: Cell::new(empty_heads()),
             raw_storage,
             pending: Cell::new(false),
+            listed_bytes: Cell::new(0),
+            spare_bytes: Cell::new(0),
+            #[cfg(test)]
+            page_accesses: Cell::new(0),
             deferred_trim: Cell::new(0),
             deferred_trim_due: Cell::new(None),
             shard: crate::shards::next_shard(),
@@ -304,6 +318,8 @@ impl Local<'_> {
     }
 
     fn pages(&mut self) -> Option<&mut State> {
+        #[cfg(test)]
+        self.0.page_accesses.set(self.0.page_accesses.get() + 1);
         let heads = self.0.heads.get();
         if heads == empty_heads() {
             return None;
@@ -484,6 +500,7 @@ impl State {
             // wanted partial pages after it. The same bin keeps its stride.
             if Page::class(page).align != class.align {
                 Page::reuse(page, class, None);
+                release::refresh(self, page);
             }
             Page::set_head(page, true);
             let slots = &mut *page.as_ref().slots.get();
@@ -699,6 +716,9 @@ impl Heap {
                         slots.free = free.cast::<*mut u8>().read();
                         Page::payer_tag(free, payer_offset).write(payer);
                         slots.live += 1;
+                        if slots.live == usize::from(slots.take_watch) {
+                            release::refresh(Local(heap).private_pages(), page);
+                        }
                         return free;
                     }
                     if slots.live < slots.limit && !heap.returned.pending() {
@@ -730,7 +750,8 @@ impl Heap {
                 {
                     let slots = &*page.as_ref().slots.get();
                     if !slots.free.is_null() {
-                        let pointer = Self::take(page, payer, class, bytes);
+                        let pointer =
+                            Self::take(Local(heap).private_pages(), page, payer, class, bytes);
                         return finish_allocation(heap, pointer, class);
                     }
                     if slots.live < slots.limit && !heap.returned.pending() {
@@ -739,62 +760,6 @@ impl Heap {
                 }
                 Self::allocate_slow(heap, payer, bytes, align, kind, growable)
             }
-        }
-    }
-
-    /// Extend `page`'s empty free list, then take its head. A miss of the
-    /// inline path, called last with the page's own class so the hit
-    /// neither saves registers nor spills its class.
-    /// # Safety
-    /// As [`Self::take`], with the exclusive heap custody held as `state`.
-    #[cold]
-    #[inline(never)]
-    unsafe fn extend_take(
-        mut state: Local<'_>,
-        page: PagePointer,
-        payer: Payer,
-        bytes: usize,
-    ) -> NonNull<u8> {
-        // SAFETY: the caller's contract; the live page keeps its key.
-        unsafe {
-            let class = Page::class(page);
-            let heap = state.0;
-            let pages = state.private_pages();
-            extend(heap, pages, page, class);
-            let pointer = Self::take(page, payer, class, bytes);
-            finish_allocation(heap, pointer, class)
-        }
-    }
-
-    /// # Safety
-    /// The caller owns the heap and the page has a free slab slot or an unused dedicated slot.
-    #[inline(always)]
-    unsafe fn take(page: PagePointer, payer: Payer, class: Class, bytes: usize) -> NonNull<u8> {
-        // SAFETY: the caller owns the page's slots.
-        unsafe {
-            let slots = &mut *page.as_ref().slots.get();
-            let pointer = if class.slab {
-                let free = NonNull::new_unchecked(slots.free);
-                #[cfg(feature = "memcheck")]
-                allocation_check::link_access(free, true);
-                slots.free = free.cast::<*mut u8>().read();
-                Page::payer_tag(free, class.payer_offset).write(payer);
-                free
-            } else {
-                // A dedicated page has one slot. Its descriptor holds the
-                // address and payer without faulting in the payload.
-                slots.bump = 1;
-                slots.first
-            };
-            slots.live += 1;
-            #[cfg(feature = "memcheck")]
-            {
-                slots.checked_bytes = bytes;
-                allocation_check::allocated(pointer, bytes, class.kind);
-            }
-            #[cfg(not(feature = "memcheck"))]
-            let _ = bytes;
-            pointer
         }
     }
 
@@ -841,9 +806,6 @@ impl Heap {
                 page
             } else if let Some(page) = cached() {
                 Page::reuse(page, class, dedicated_payer);
-                if slab && (*page.as_ref().spread.get()).spread {
-                    list(heap, pages, page);
-                }
                 page
             } else {
                 Page::new(heap, class, dedicated_payer)
@@ -860,9 +822,9 @@ impl Heap {
                     .dedicated
                     .add_live(0, after, after > before);
             } else if (*page.as_ref().slots.get()).free.is_null() {
-                extend(heap, pages, page, class);
+                release::extend(page, class);
             }
-            let pointer = Self::take(page, payer, class, bytes);
+            let pointer = Self::take(pages, page, payer, class, bytes);
             let slots = &*page.as_ref().slots.get();
             if slots.live == slots.limit {
                 if ready.is_some() {
@@ -895,6 +857,8 @@ impl Heap {
         let mut local = Local(self);
         if let Some(state) = local.pages() {
             state.listed.clear();
+            self.listed_bytes.set(0);
+            self.spare_bytes.set(0);
             state.partial = HashMap::default();
             for head in state.heads.as_flattened_mut() {
                 if let Some(page) = *head {

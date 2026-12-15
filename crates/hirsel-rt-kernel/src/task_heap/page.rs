@@ -142,6 +142,7 @@ impl Page {
             live: 0,
             free: ptr::null_mut(),
             discarded: 0,
+            take_watch: 0,
             watch: 1,
             #[cfg(feature = "memcheck")]
             checked_bytes: 0,
@@ -176,14 +177,75 @@ impl Page {
     pub(super) unsafe fn set_head(page: PagePointer, head: bool) {
         // SAFETY: only the custodian accesses these fields while open.
         unsafe {
+            (*page.as_ref().slots.get()).head = head;
+        }
+    }
+}
+
+impl Heap {
+    /// Extend `page`'s empty free list, then take its head. A miss of the
+    /// inline path, called last with the page's own class so the hit
+    /// neither saves registers nor spills its class.
+    /// # Safety
+    /// As [`Self::take`], with the exclusive heap custody held as `state`.
+    #[cold]
+    #[inline(never)]
+    pub(super) unsafe fn extend_take(
+        mut state: Local<'_>,
+        page: PagePointer,
+        payer: Payer,
+        bytes: usize,
+    ) -> NonNull<u8> {
+        // SAFETY: the caller's contract; the live page keeps its key.
+        unsafe {
+            let class = Page::class(page);
+            let heap = state.0;
+            let pages = state.private_pages();
+            release::extend(page, class);
+            let pointer = Self::take(pages, page, payer, class, bytes);
+            finish_allocation(heap, pointer, class)
+        }
+    }
+
+    /// # Safety
+    /// The caller owns the heap and the page has a free slab slot or an unused dedicated slot.
+    #[inline(always)]
+    pub(super) unsafe fn take(
+        pages: &mut State,
+        page: PagePointer,
+        payer: Payer,
+        class: Class,
+        bytes: usize,
+    ) -> NonNull<u8> {
+        // SAFETY: the caller owns the page's slots.
+        unsafe {
             let slots = &mut *page.as_ref().slots.get();
-            slots.head = head;
-            if !(*page.as_ref().spread.get()).spread {
-                // An unspread head can become its own empty spare. In untied
-                // mode, watch `1` so emptying a head enters `release_slow` and
-                // arms park-time spare disposal.
-                slots.watch = usize::from(!head || crate::unit::untied());
+            let pointer = if class.slab {
+                let free = NonNull::new_unchecked(slots.free);
+                #[cfg(feature = "memcheck")]
+                allocation_check::link_access(free, true);
+                slots.free = free.cast::<*mut u8>().read();
+                Page::payer_tag(free, class.payer_offset).write(payer);
+                free
+            } else {
+                // A dedicated page has one slot. Its descriptor holds the
+                // address and payer without faulting in the payload.
+                slots.bump = 1;
+                slots.first
+            };
+            slots.live += 1;
+            let recheck = slots.live == usize::from(slots.take_watch);
+            #[cfg(feature = "memcheck")]
+            {
+                slots.checked_bytes = bytes;
+                allocation_check::allocated(pointer, bytes, class.kind);
             }
+            #[cfg(not(feature = "memcheck"))]
+            let _ = bytes;
+            if recheck {
+                release::refresh(pages, page);
+            }
+            pointer
         }
     }
 }

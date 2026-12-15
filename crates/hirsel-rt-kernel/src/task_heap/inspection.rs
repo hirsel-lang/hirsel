@@ -8,6 +8,7 @@ impl Heap {
     /// # Safety
     /// The fixture has exclusive custody of the open heap and its page lists.
     pub unsafe fn check_lists(&self) {
+        unsafe { self.check_trim_bytes() };
         let mut local = Local(self);
         let state = local.pages().unwrap();
         let mut seen = HashSet::new();

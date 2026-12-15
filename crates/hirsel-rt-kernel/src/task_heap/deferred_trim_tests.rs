@@ -122,7 +122,14 @@ fn cap_overflow_trims_immediately_and_never_exceeds_cap() {
         let probe = make_pending_spread_slab(&ctx);
         let heap = ctx.existing_heap().unwrap();
         // SAFETY: sole custodian of this test context's open heap.
+        let before = deferred_trim_bytes();
+        let expected = unsafe { heap.check_trim_bytes() };
         let due = unsafe { heap.park_trim() };
+        assert_eq!(due.is_some(), before + expected <= DEFERRED_TRIM_CAP_BYTES);
+        assert_eq!(
+            unsafe { heap.check_trim_bytes() },
+            if due.is_some() { expected } else { 0 }
+        );
         let used = deferred_trim_bytes();
         assert!(
             used <= DEFERRED_TRIM_CAP_BYTES,
@@ -209,4 +216,100 @@ fn unit_exit_cancel_and_helper_heaps_release_reservation_cleanly() {
     assert!(deferred_trim_bytes() > 0);
     drop(stock);
     assert_eq!(deferred_trim_bytes(), 0);
+}
+
+#[test]
+fn repeated_parks_reserve_the_scan_total_without_accessing_page_lists() {
+    let _guard = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = context::new(4 << 20);
+    let mut blocks = Vec::new();
+    for _ in 0..2048 {
+        blocks.push(block::Block::new(&ctx, Some(512), 512, 8).unwrap());
+    }
+    let heap = ctx.existing_heap().unwrap();
+    // SAFETY: sole custodian, returning exactly the odd slots before parking.
+    unsafe {
+        let mut live = Vec::new();
+        for (i, b) in blocks.into_iter().enumerate() {
+            if i % 2 == 0 {
+                live.push(b);
+            } else {
+                block::free_in(&ctx, b.into_raw(), 512);
+            }
+        }
+        let expected = heap.check_trim_bytes();
+        assert!(expected > 8 * SLAB && expected < DEFERRED_TRIM_CAP_BYTES);
+        let visits = heap.page_accesses.get();
+        for _ in 0..64 {
+            let due = heap.park_trim().unwrap();
+            assert_eq!(heap.deferred_trim.get(), expected);
+            heap.finish_park_trim_at(due - 1);
+            assert_eq!(heap.deferred_trim.get(), 0);
+        }
+        assert_eq!(heap.page_accesses.get(), visits);
+        let due = heap.park_trim().unwrap();
+        heap.finish_park_trim_at(due);
+        assert!(heap.page_accesses.get() > visits);
+        assert_eq!(heap.check_trim_bytes(), 0);
+        for b in live {
+            block::free_in(&ctx, b.into_raw(), 512);
+        }
+        heap.check_trim_bytes();
+    }
+}
+
+#[test]
+fn trim_totals_follow_holes_refill_spare_rebinding_and_detachment() {
+    let _guard = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = context::new(4 << 20);
+    let alloc = |align| {
+        let b = block::Block::new(&ctx, Some(512), 512, align).unwrap();
+        // SAFETY: this test is the sole custodian.
+        unsafe { ctx.existing_heap().unwrap().check_trim_bytes() };
+        b
+    };
+    let free = |b: block::Block| {
+        // SAFETY: sole custodian of the admitted slot and heap.
+        unsafe {
+            block::free_in(&ctx, b.into_raw(), 512);
+            ctx.existing_heap().unwrap().check_trim_bytes();
+        }
+    };
+    let first = alloc(8);
+    let heap = ctx.existing_heap().unwrap();
+    // SAFETY: the first block pins this slab and the test holds exclusive custody.
+    unsafe {
+        let page = release::page_of(first.pointer());
+        let limit = (*page.as_ref().slots.get()).limit;
+        let mut blocks = vec![first];
+        blocks.extend((1..limit).map(|_| alloc(8)));
+        let holes = limit / 2;
+        for b in blocks.drain(1..=holes) {
+            free(b);
+        }
+        assert_ne!(heap.check_trim_bytes(), 0);
+        heap.trim();
+        assert_ne!((*page.as_ref().slots.get()).discarded, 0);
+        assert_eq!(heap.check_trim_bytes(), 0);
+        blocks.extend((0..holes).map(|_| alloc(8)));
+        assert_eq!((*page.as_ref().slots.get()).discarded, 0);
+        assert_eq!(heap.check_trim_bytes(), 0);
+        assert!(heap.park_trim().is_none());
+        blocks.extend((0..2 * limit).map(|_| alloc(8)));
+        for b in blocks {
+            free(b);
+        }
+        assert_ne!(heap.check_trim_bytes(), 0);
+        for align in [16, 8, 32, 8] {
+            let blocks: Vec<_> = (0..limit + 1).map(|_| alloc(align)).collect();
+            for b in blocks.into_iter().rev() {
+                free(b);
+            }
+        }
+        heap.trim();
+        assert_eq!(heap.check_trim_bytes(), 0);
+        heap.release_spares();
+        assert_eq!(heap.check_trim_bytes(), 0);
+        assert_eq!(heap.spare_bytes.get(), 0);
+    }
 }

@@ -226,31 +226,85 @@ pub(super) unsafe fn push_free(slots: &mut Slots, payload: NonNull<u8>) {
     slots.free = payload.as_ptr();
 }
 
-/// Put a spread page on its heap's trim list.
-/// # Safety
-/// The context custodian owns `pages` and `page`.
-pub(super) unsafe fn list(heap: &Heap, pages: &mut State, page: PagePointer) {
-    // SAFETY: the context custodian owns the page's spread record.
-    let spread = unsafe { &mut *page.as_ref().spread.get() };
-    if spread.listed.is_none() {
-        pages.listed.push(page);
-        spread.listed = NonZeroUsize::new(pages.listed.len());
-        heap.pending.set(true);
+impl Spread {
+    fn account(&mut self, heap: &Heap, native: usize, listed: usize, spare: usize) {
+        heap.listed_bytes.set(
+            heap.listed_bytes.get() - usize::from(self.listed_pages) * native + listed * native,
+        );
+        heap.spare_bytes
+            .set(heap.spare_bytes.get() - usize::from(self.spare_pages) * native + spare * native);
+        self.listed_pages = listed as u8;
+        self.spare_pages = spare as u8;
     }
 }
 
 /// # Safety
-/// The context custodian owns `page` and every slab on the trim list.
-pub(super) unsafe fn unlist(pages: &mut State, page: PagePointer) {
-    // SAFETY: custody covers the removed slab and the entry that takes its place.
+/// The custodian owns this open slab and its heap's lists.
+#[inline(never)]
+pub(super) unsafe fn refresh(pages: &mut State, page: PagePointer) {
+    // SAFETY: only the custodian changes a slab's frontier, class or membership.
     unsafe {
-        if let Some(index) = (*page.as_ref().spread.get()).listed.take() {
-            let at = index.get() - 1;
-            pages.listed.swap_remove(at);
-            if let Some(moved) = pages.listed.get(at) {
-                (*moved.as_ref().spread.get()).listed = Some(index);
+        let header = page.as_ref();
+        let slots = &mut *header.slots.get();
+        let spread = &mut *header.spread.get();
+        let native = page_bytes();
+        let threshold = if spread.spread {
+            watch_for_spread(slots.bump, Page::class(page).stride, native)
+        } else {
+            1
+        };
+        let empty = slots.live == 0;
+        let eligible = spread.spread && slots.live < threshold;
+        let non_header = (spread.touched as usize)
+            .div_ceil(native)
+            .saturating_sub(1 + slots.discarded.count_ones() as usize);
+        let listed = if eligible { non_header } else { 0 };
+        let spare = if empty { 1 + non_header - listed } else { 0 };
+        spread.account(&header.heap, native, listed, spare);
+        slots.watch = if listed == 0 { threshold } else { 1 };
+        slots.take_watch = if empty {
+            1
+        } else if listed != 0 {
+            threshold as u16
+        } else {
+            0
+        };
+        if listed != 0 {
+            if spread.listed.is_none() {
+                pages.listed.push(page);
+                spread.listed = NonZeroUsize::new(pages.listed.len());
             }
+            header.heap.pending.set(true);
+        } else {
+            remove_entry(pages, spread);
         }
+        if empty && crate::unit::untied() {
+            header.heap.pending.set(true);
+        }
+    }
+}
+
+/// # Safety
+/// The custodian owns every slab on the trim list.
+unsafe fn remove_entry(pages: &mut State, spread: &mut Spread) {
+    if let Some(index) = spread.listed.take() {
+        let at = index.get() - 1;
+        pages.listed.swap_remove(at);
+        if let Some(moved) = pages.listed.get(at) {
+            // SAFETY: the moved entry is distinct from the removed slab.
+            unsafe { (*moved.as_ref().spread.get()).listed = Some(index) };
+        }
+    }
+}
+
+/// # Safety
+/// The custodian is detaching this slab from the open heap.
+pub(super) unsafe fn unlist(pages: &mut State, page: PagePointer) {
+    // SAFETY: the custodian owns this slab and any moved entry.
+    unsafe {
+        let spread = &mut *page.as_ref().spread.get();
+        spread.account(&page.as_ref().heap, page_bytes(), 0, 0);
+        remove_entry(pages, spread);
     }
 }
 
@@ -265,12 +319,11 @@ pub(super) fn watch_for_spread(bump: usize, stride: usize, native: usize) -> usi
 
 /// Thread fresh slots onto an empty free list.
 /// # Safety
-/// The context custodian owns `pages` and `page`. The page has a free
-/// slot of `class` and an empty free list.
+/// The custodian owns this slab with an empty free list and takes a slot immediately.
 #[cold]
 #[inline(never)]
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
-pub(super) unsafe fn extend(heap: &Heap, pages: &mut State, page: PagePointer, class: Class) {
+pub(super) unsafe fn extend(page: PagePointer, class: Class) {
     // SAFETY: the context custodian owns the slots. Every threaded slot lies in the
     // page's mapping below `limit`.
     unsafe {
@@ -279,6 +332,9 @@ pub(super) unsafe fn extend(heap: &Heap, pages: &mut State, page: PagePointer, c
         let header = page.as_ptr().addr();
         let region = slots.first.addr().get() - class.offset();
         let native = page_bytes();
+        // A refill changes the frontier or restores lost slots. Account for
+        // the new span after the immediately following take.
+        slots.take_watch = (slots.live + 1) as u16;
         if slots.bump == slots.limit {
             // Only lost slots remain, and none of them is live.
             for index in (0..slots.limit).rev() {
@@ -288,15 +344,6 @@ pub(super) unsafe fn extend(heap: &Heap, pages: &mut State, page: PagePointer, c
                 }
             }
             slots.discarded = 0;
-            if class.fits_slab() {
-                let spread = &*page.as_ref().spread.get();
-                if spread.spread && spread.listed.is_none() {
-                    slots.watch = watch_for_spread(slots.bump, stride, native);
-                    if slots.bump.saturating_sub(slots.live + 1) * stride >= native {
-                        list(heap, pages, page);
-                    }
-                }
-            }
             return;
         }
         let start = region + slots.bump * stride;
@@ -308,20 +355,12 @@ pub(super) unsafe fn extend(heap: &Heap, pages: &mut State, page: PagePointer, c
             push_free(slots, slots.first.add(index * stride));
         }
         slots.bump += count;
-        if class.fits_slab() {
-            let spread = &mut *page.as_ref().spread.get();
-            let end = (region + slots.bump * stride - header) as u32;
-            if end > spread.touched {
-                spread.touched = end;
-                if end as usize > 2 * native {
-                    spread.spread = true;
-                }
-            }
-            if spread.spread && spread.listed.is_none() {
-                slots.watch = watch_for_spread(slots.bump, stride, native);
-                if slots.bump.saturating_sub(slots.live + 1) * stride >= native {
-                    list(heap, pages, page);
-                }
+        let spread = &mut *page.as_ref().spread.get();
+        let end = (region + slots.bump * stride - header) as u32;
+        if end > spread.touched {
+            spread.touched = end;
+            if end as usize > 2 * native {
+                spread.spread = true;
             }
         }
     }
@@ -340,7 +379,7 @@ fn overlaps(mask: u16, start: usize, stride: usize, native: usize) -> bool {
 /// Returns `0` when `trim_page` would discard nothing.
 /// # Safety
 /// The context custodian owns this live slab page.
-#[inline(always)]
+#[cfg(any(test, feature = "unit-check"))]
 pub(super) unsafe fn discardable_bytes(page: PagePointer, native: usize) -> usize {
     // SAFETY: the context custodian owns the slots, class and spread record.
     unsafe {
@@ -370,16 +409,15 @@ pub(super) unsafe fn trim_page(page: PagePointer) {
     unsafe {
         let spread = &mut *page.as_ref().spread.get();
         spread.listed = None;
+        spread.listed_pages = 0;
         let class = Page::class(page);
         let slots = &mut *page.as_ref().slots.get();
         let native = page_bytes();
         let header = page.as_ptr().addr();
         let stride = class.stride;
         let region = slots.first.addr().get() - class.offset() - header;
-        // Too few free slots to cover a native page: nothing to return.
-        if slots.live != 0 && (slots.bump - slots.live) * stride < native {
-            return;
-        }
+        debug_assert!(slots.live == 0 || (slots.bump - slots.live) * stride >= native);
+        slots.take_watch = u16::from(slots.live == 0);
         let mut free = [0_u64; SLAB / 8 / 64];
         let mut cursor = slots.free;
         while let Some(slot) = NonNull::new(cursor) {
@@ -440,7 +478,7 @@ pub(super) unsafe fn trim_page(page: PagePointer) {
         spread.touched = (32 - keep.leading_zeros()) * native as u32;
         spread.spread = spread.touched as usize > 2 * native;
         if !spread.spread {
-            slots.watch = usize::from(!slots.head || crate::unit::untied());
+            slots.watch = 1;
         } else {
             slots.watch = watch_for_spread(slots.bump, stride, native);
         }
@@ -490,19 +528,12 @@ unsafe fn release_slow(mut state: Local<'_>, page: PagePointer, payload: NonNull
         }
         let pages = state.private_pages();
         push_free(slots, payload);
-        if (*page.as_ref().spread.get()).spread && slots.live <= slots.watch {
-            slots.watch = 1;
-            list(heap, pages, page);
-        }
         if slots.live != 0 {
             if was_out {
                 pages.link(page, class);
             }
         } else if !was_out && slots.head {
             // Already the queue head: it stays as the spare until park trim.
-            if crate::unit::untied() {
-                heap.pending.set(true);
-            }
         } else if pages.spare(class).is_none() {
             // The emptied page becomes the spare, its key the current list's.
             if !was_out {
@@ -510,9 +541,6 @@ unsafe fn release_slow(mut state: Local<'_>, page: PagePointer, payload: NonNull
             }
             pages.file_current(class);
             pages.link(page, class);
-            if crate::unit::untied() {
-                heap.pending.set(true);
-            }
         } else {
             if !was_out {
                 pages.unlink(page, class);
@@ -531,6 +559,8 @@ unsafe fn release_slow(mut state: Local<'_>, page: PagePointer, payload: NonNull
                 cache.list_retaining(&page.as_ref().heap);
                 heap.pending.set(true);
             }
+            return;
         }
+        refresh(pages, page);
     }
 }
