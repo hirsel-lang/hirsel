@@ -1177,15 +1177,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
             _ => "unmarked",
         }
     }
-    fn refuse_label(&mut self, a: NodeId, field: Option<&str>, message: String) {
-        let written = if self.kind(a) == NodeKind::LabelledArgument {
-            format!("{}:", self.token_text(a))
-        } else {
-            "positional".to_owned()
-        };
-        let required = field.map_or("positional".to_owned(), |f| format!("{f}:"));
-        self.refuse_compared("LANG-9", a, written, required, message);
-    }
     fn push_refusal(&mut self, mut r: Refusal) {
         crate::cost_scope!("phase", "diagnostics/gaps");
         self.attach_callee_refusal(&mut r);
@@ -1411,13 +1402,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
     fn prelude(&mut self, name: &str, n: NodeId) -> Option<crate::types::DeclId> {
         let found = self.p.core_decl(name);
         self.named(found, "a built-in without the core prelude is not built", n)
-    }
-    fn stored_at(&mut self, ty: TyId, what: &'static str, n: NodeId) -> Option<PlaceTy> {
-        let stored = self.rep_at(ty, n)?.stored();
-        if stored.is_none() {
-            self.gap(n, what);
-        }
-        stored
     }
     fn ir_ty(&mut self, ty: TyId) -> Option<Ty> {
         self.rep(ty).ok().and_then(|r| r.ty(self.e))

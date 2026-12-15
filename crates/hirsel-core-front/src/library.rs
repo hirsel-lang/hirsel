@@ -47,13 +47,6 @@ impl<T> Rows<T> {
     pub fn reserve(&mut self, additional: usize) {
         self.own.reserve(additional);
     }
-    pub(crate) fn extend_own(&mut self, rows: Vec<T>) {
-        if self.own.is_empty() {
-            self.own = rows;
-        } else {
-            self.own.extend(rows);
-        }
-    }
     pub fn truncate(&mut self, len: usize) {
         self.own.truncate(len - self.base_len);
     }

@@ -123,25 +123,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         )
     }
 
-    pub(super) fn call_lowered_in_region(
-        &mut self,
-        ty: TyId,
-        value: ValueId,
-        vals: &[Option<ValueId>],
-        region: ValueId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        self.call_lowered_with_fail(
-            ty,
-            value,
-            vals,
-            &[region],
-            n,
-            closures::CallFailure::Cleanup,
-            closures::Entry::Step,
-        )
-    }
-
     pub(super) fn call_lowered_entry(
         &mut self,
         ty: TyId,

@@ -717,45 +717,6 @@ impl<T: TyRead> Shapes<'_, T> {
             _ => None,
         }
     }
-    fn seq_index_block(&mut self, ty: TyId, elem: TyId) -> Option<TypeRef> {
-        self.demand(row_recipes::RowRequest::Index(ty, elem))
-    }
-
-    fn index_row(&mut self, ty: TyId, elem: TyId) -> Option<TypeRef> {
-        let name = if self.module {
-            format!(
-                "{} block",
-                crate::decls::canonical(self.decls, &*self.types, ty)
-            )
-        } else {
-            self.with_name(ty, |name| format!("{name} block"))
-        };
-        if let Some(&r) = self.of.get(&name) {
-            return Some(r);
-        }
-        let seq = FieldTy::Locator(Box::new(FieldTy::SeqSpan(Box::new(
-            self.field_in(elem, true)?,
-        ))));
-        let (r, _) = intern_shape(
-            self.shapes,
-            self.of,
-            Shape {
-                presentation: Default::default(),
-                name,
-                repr: LRepr::Region,
-                carried: Carried::Address,
-                body: record(vec![("seq", seq), ("count", FieldTy::Scalar(Scalar::U64))]),
-                finalizer: None,
-                clone: None,
-                codec: None,
-                key_codec: None,
-                grant: 0,
-                send: false,
-                held: None,
-            },
-        );
-        Some(r)
-    }
     fn map_field(&mut self, args: &[TyId]) -> Option<FieldTy> {
         let (k, v) = (self.field(args[0])?, self.field(args[1])?);
         Some(FieldTy::Map(Box::new(k), Box::new(v)))

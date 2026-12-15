@@ -123,10 +123,6 @@ impl Cx<'_, '_, '_> {
         );
         result
     }
-    pub(super) fn new_blob_buffer(&mut self, n: NodeId) -> AddressId {
-        let row = self.e.blob_buffer_row();
-        self.new_slot(PlaceTy::Declared(row), n)
-    }
     pub(super) fn add(&mut self, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
         let result = self.value(Ty::Scalar(Scalar::U64));
         self.inst(

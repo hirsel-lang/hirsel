@@ -20,7 +20,6 @@ pub(super) enum RowKey {
 pub(crate) enum RowRequest {
     Shape(TyId),
     Compact(TyId),
-    Index(TyId, TyId),
 }
 
 impl RowRequest {
@@ -28,7 +27,6 @@ impl RowRequest {
         let stable = |ty: TyId| (ty.0 as usize) < len;
         match self {
             Self::Shape(ty) | Self::Compact(ty) => stable(ty),
-            Self::Index(ty, elem) => stable(ty) && stable(elem),
         }
     }
 }
@@ -99,7 +97,6 @@ impl<'p, T: TyRead> Shapes<'p, T> {
         let row = match request {
             RowRequest::Shape(ty) => self.shape_row(ty),
             RowRequest::Compact(ty) => self.compact_row(ty),
-            RowRequest::Index(ty, elem) => self.index_row(ty, elem),
         };
         if let (Some(demands), Some(row)) = (&mut parent, row) {
             demands.push(Demand {

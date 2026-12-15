@@ -180,11 +180,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         });
         address
     }
-    pub(super) fn entry_const(&mut self, t: Ty, bits: u64) -> ValueId {
-        let result = self.value(t);
-        self.entry_setup.push(Inst::Const { result, bits });
-        result
-    }
     pub(super) fn entry_address(
         &mut self,
         base: AddressBase,

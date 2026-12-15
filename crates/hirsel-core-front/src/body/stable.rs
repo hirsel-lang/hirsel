@@ -60,16 +60,6 @@ impl Cx<'_, '_, '_> {
         );
         self.read_bits(a, Ty::Scalar(Scalar::U64), n)
     }
-    pub(super) fn blob_data(&mut self, blob: AddressId, n: NodeId) -> ValueId {
-        let ty = self.e.byte_storage_ptr();
-        let a = self.address(
-            AddressBase::Address(blob),
-            &[Step::Seq(SeqWord::Data)],
-            PlaceTy::Value(ty),
-            n,
-        );
-        self.read_bits(a, ty, n)
-    }
     pub(super) fn blob_get_u64(
         &mut self,
         blob: AddressId,
