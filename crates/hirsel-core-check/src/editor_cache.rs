@@ -156,20 +156,20 @@ impl Check {
         reusable: bool,
     ) {
         self.stats.body_checks += 1;
-        let bytes = rows.len() * std::mem::size_of::<EditorType>()
-            + rows
-                .iter()
-                .map(|row| row.1.capacity() + row.2.as_ref().map_or(0, path_bytes))
-                .sum::<usize>()
-            + std::mem::size_of::<(DefPath, ContentHash, Arc<[EditorType]>)>()
-            + path_bytes(path);
         let rows: Arc<[_]> = rows.into();
+        let bytes = body_charge(path, &rows);
         if reusable && bytes <= TYPE_BUDGET {
+            let key = (path.clone(), key);
+            // An equal key may hold different capacities, so release the
+            // retained pair's own charge and retain the key that was priced.
+            if let Some((old_key, old_rows)) = cache.bodies.remove_entry(&key) {
+                cache.body_bytes -= body_charge(&old_key.0, &old_rows);
+            }
             if cache.body_bytes + bytes > TYPE_BUDGET {
                 cache.bodies.clear();
                 cache.body_bytes = 0;
             }
-            cache.bodies.insert((path.clone(), key), Arc::clone(&rows));
+            cache.bodies.insert(key, Arc::clone(&rows));
             cache.body_bytes += bytes;
         }
         self.types.insert((module.source, ordinal), rows);
@@ -192,10 +192,125 @@ impl Check {
     }
 }
 
+fn body_charge(path: &DefPath, rows: &[EditorType]) -> usize {
+    std::mem::size_of_val(rows)
+        + rows
+            .iter()
+            .map(|row| row.1.capacity() + row.2.as_ref().map_or(0, path_bytes))
+            .sum::<usize>()
+        + std::mem::size_of::<(DefPath, ContentHash, Arc<[EditorType]>)>()
+        + path_bytes(path)
+}
+
 fn path_bytes(path: &DefPath) -> usize {
     path.0.modules.len() * std::mem::size_of::<String>()
         + path.0.modules.iter().map(String::capacity).sum::<usize>()
         + path.0.name.capacity()
         + path.0.package.name.capacity()
         + path.0.package.version.capacity()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hirsel_core_ids::{ItemPath, PackageId};
+    use hirsel_core_resolve::ModuleId;
+    use hirsel_core_syntax::SyntaxFile;
+
+    const KEY: ContentHash = ContentHash([7; 32]);
+
+    fn path(name: &str, spare: usize) -> DefPath {
+        let mut owned = String::with_capacity(name.len() + spare);
+        owned.push_str(name);
+        ItemPath {
+            package: PackageId::v1("app"),
+            modules: vec!["scratch".into()],
+            name: owned,
+        }
+        .into()
+    }
+
+    fn rows(text: usize) -> Vec<EditorType> {
+        vec![(Span { start: 0, end: 0 }, "x".repeat(text), None)]
+    }
+
+    fn put(cache: &mut Cache, path: &DefPath, text: usize) {
+        let module = ModuleInput {
+            id: ModuleId(0),
+            source: SourceId(0),
+            syntax: Arc::new(SyntaxFile::default()),
+        };
+        Check::default().checked(cache, path, KEY, &module, 0, rows(text), true);
+    }
+
+    fn alone(path: &DefPath, text: usize) -> usize {
+        let mut cache = Cache::default();
+        put(&mut cache, path, text);
+        cache.body_bytes
+    }
+
+    #[track_caller]
+    fn holds(cache: &Cache, live: &[&str]) {
+        let names: Vec<_> = cache.bodies.keys().map(|k| k.0.0.name.as_str()).collect();
+        assert_eq!(names, live);
+        let solo: usize = cache
+            .bodies
+            .iter()
+            .map(|((path, _), rows)| alone(path, rows[0].1.len()))
+            .sum();
+        assert_eq!(cache.body_bytes, solo, "charge drifted from live entries");
+    }
+
+    #[test]
+    fn body_charge_equals_live_entries_across_every_replacement() {
+        let mut cache = Cache::default();
+        put(&mut cache, &path("a", 0), 64);
+        let first = cache.body_bytes;
+        holds(&cache, &["a"]);
+        put(&mut cache, &path("a", 0), 64);
+        assert_eq!(cache.body_bytes, first, "equal replacement recharged");
+        put(&mut cache, &path("a", 4096), 64);
+        holds(&cache, &["a"]);
+        put(&mut cache, &path("a", 0), 64);
+        assert_eq!(cache.body_bytes, first, "capacity of a replaced key leaked");
+        put(&mut cache, &path("a", 0), 1000);
+        assert_eq!(cache.body_bytes, first + 936);
+        put(&mut cache, &path("a", 0), 10);
+        assert_eq!(cache.body_bytes, first - 54);
+        holds(&cache, &["a"]);
+
+        let a = alone(&path("a", 0), 64);
+        let hot = TYPE_BUDGET - a - alone(&path("hot", 0), 0);
+        let near_cap = |cache: &mut Cache| {
+            *cache = Cache::default();
+            put(cache, &path("hot", 0), hot);
+            put(cache, &path("a", 0), 64);
+            assert_eq!(cache.body_bytes, TYPE_BUDGET);
+            holds(cache, &["a", "hot"]);
+        };
+
+        near_cap(&mut cache);
+        for _ in 0..8 {
+            put(&mut cache, &path("a", 0), 64);
+            holds(&cache, &["a", "hot"]);
+        }
+        put(&mut cache, &path("a", 0), 0);
+        assert_eq!(cache.body_bytes, TYPE_BUDGET - 64);
+        put(&mut cache, &path("a", 0), 64);
+        assert_eq!(cache.body_bytes, TYPE_BUDGET);
+        holds(&cache, &["a", "hot"]);
+        put(&mut cache, &path("a", 0), 65);
+        holds(&cache, &["a"]);
+
+        near_cap(&mut cache);
+        put(&mut cache, &path("b", 0), 1);
+        holds(&cache, &["b"]);
+
+        near_cap(&mut cache);
+        put(&mut cache, &path("b", 0), TYPE_BUDGET);
+        holds(&cache, &["a", "hot"]);
+        put(&mut cache, &path("a", 0), TYPE_BUDGET);
+        holds(&cache, &["a", "hot"]);
+        assert_eq!(cache.body_bytes, TYPE_BUDGET);
+    }
 }
