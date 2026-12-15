@@ -1,0 +1,261 @@
+fn declares(m: source.syntax.Module, bounds: source.syntax.Range, word: String) -> bool {
+    for k in low(bounds) .. high(bounds) {
+        if spelled(m, type_token(m, m.type_args[k]), word) {
+            return true
+        }
+    }
+    false
+}
+
+fn formal_bound(
+    m: source.syntax.Module,
+    i: u32,
+    bounds: source.syntax.Range,
+    word: String,
+) -> bool {
+    declares(m, m.generics[int.widen(i)].bounds, word) || declares(m, bounds, word)
+}
+
+// Resolve open signatures without requesting concrete copies of their types.
+// A conversion may permute the owner's parameters but may not identify two.
+fn conversion_args(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    owner: u32,
+    formals: List[u32],
+    written: source.syntax.TypeId,
+) -> Result[Option[List[u32]], Refusal] {
+    let mut args: List[u32] = list.new()
+    let empty = source.syntax.Range(start: 0, len: 0)
+    for k in low(f.generics) .. high(f.generics) {
+        let t = intern(mut c, types.Formal(index: int.narrow(k), bounds: empty))
+        list.push(mut args, t)
+    }
+    let ty = substituted(m, mut c, f.generics, args, f.unit, written, false)?
+    let mut xs: List[u32] = list.new()
+    if ty != owner {
+        let types.Applied(base: b, args: a) = c.tys[int.widen(ty)] else {
+            return Ok(None)
+        }
+        if b != owner {
+            return Ok(None)
+        }
+        xs = types.items(c.tys, a)
+    }
+    if list.len(xs) != list.len(formals) {
+        return Ok(None)
+    }
+    let mut mapped: List[u32] = list.new()
+    list.fill(mut mapped, list.len(args), NONE)
+    for k in 0u64 .. list.len(xs) {
+        let types.Formal(index: i, bounds: bs) = c.tys[int.widen(formals[k])] else {
+            return Ok(None)
+        }
+        let mut found = false
+        for j in 0u64 .. list.len(args) {
+            if xs[k] == args[j] && mapped[j] == NONE {
+                let p = m.generics[low(f.generics) + j]
+                if p.is_region != m.generics[int.widen(i)].is_region {
+                    return Ok(None)
+                }
+                for v in low(p.bounds) .. high(p.bounds) {
+                    if !formal_bound(m, i, bs, token_text(m, type_token(m, m.type_args[v]))) {
+                        return Ok(None)
+                    }
+                }
+                mapped[j] = formals[k]
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Ok(None)
+        }
+    }
+    for j in 0u64 .. list.len(args) {
+        if mapped[j] == NONE {
+            if !m.generics[low(f.generics) + j].is_region {
+                return Ok(None)
+            }
+            mapped[j] = args[j]
+        }
+    }
+    Ok(Some(take mapped))
+}
+
+fn projection_type(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    param: u32,
+    root: u32,
+) -> Result[Option[u32], Refusal] {
+    match source.syntax.expr(m, e) {
+        Name(token: n) if same_name(m, n, param) => Ok(Some(root)),
+        Field(base: b, name: n) => {
+            let Some(t) = projection_type(m, mut c, b, param, root)? else {
+                return Ok(None)
+            }
+            if let types.TupleOf(..) = c.tys[int.widen(t)] {
+                let xs = types.items(c.tys, t)
+                if let Some(i) = position(m, n) {
+                    if i < list.len(xs) {
+                        return Ok(Some(xs[i]))
+                    }
+                }
+                return Ok(None)
+            }
+            let (base, args) = match c.tys[int.widen(t)] {
+                types.Applied(base: x, args: a) => (x, types.items(c.tys, a)),
+                _ => (t, list.new()),
+            }
+            let types.RecordOf(r) = c.tys[int.widen(base)] else {
+                return Ok(None)
+            }
+            let rec = m.records[int.widen(r)]
+            if opaque_from(m, c, base) {
+                return Ok(None)
+            }
+            for k in low(rec.fields) .. high(rec.fields) {
+                if same_name(m, n, m.fields[k].name) {
+                    return Ok(Some(
+                        substituted(m, mut c, rec.generics, args, rec.unit, m.fields[k].ty, false)?,
+                    ))
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn projection(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    root: u32,
+    wire: u32,
+) -> Result[bool, Refusal] {
+    let Block(stmts: s, tail: Some(t), ..) = source.syntax.expr(m, f.body) else {
+        return Ok(false)
+    }
+    let Moved(mode: mode, operand: x, ..) = source.syntax.expr(m, t) else {
+        return Ok(false)
+    }
+    if s.len != 0 || mode != source.syntax.VIEW {
+        return Ok(false)
+    }
+    let Field(..) = source.syntax.expr(m, x) else {
+        return Ok(false)
+    }
+    Ok(projection_type(m, mut c, x, m.params[low(f.params)].name, root)? == Some(wire))
+}
+
+fn conversion(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    unit: u32,
+    owner: u32,
+    formals: List[u32],
+    wire: u32,
+    name: u32,
+    encode: bool,
+) -> Result[(), Refusal] {
+    let why = if encode {
+        "via to requires a local fn(x: T) -> View[R] in x"
+    } else {
+        "via from requires a local fn(take R) -> Result[T, E]"
+    }
+    let Some(index) = function_in(m, unit, name) else {
+        return Error(refuse(m, name, take why))
+    }
+    let f = m.functions[int.widen(index)]
+    let Some(result) = f.result else {
+        return Error(refuse(m, name, take why))
+    }
+    if f.waits || f.params.len != 1 {
+        return Error(refuse(m, name, take why))
+    }
+    let p = m.params[low(f.params)]
+    let Named(name: n, args: a) = source.syntax.type_expr_of(m, result) else {
+        return Error(refuse(m, name, take why))
+    }
+    if encode {
+        if p.mode != source.syntax.PLAIN
+            || !spelled(m, n, "View")
+            || a.len != 1
+            || view_parameter(m, f)? != Some(0) {
+            return Error(refuse(m, name, take why))
+        }
+    } else if p.mode != source.syntax.TAKE
+        || !spelled(m, n, "Result")
+        || a.len != 2
+        || result.anchor != source.syntax.NO_TOKEN {
+        return Error(refuse(m, name, take why))
+    }
+    let first = m.type_args[low(a)]
+    let own = if encode {
+        p.ty
+    } else {
+        first
+    }
+    let rep = if encode {
+        first
+    } else {
+        p.ty
+    }
+    let Some(args) = conversion_args(m, mut c, f, owner, formals, own)? else {
+        return Error(refuse(m, name, take why))
+    }
+    if mentions_view(m, rep) || substituted(m, mut c, f.generics, args, unit, rep, false)? != wire {
+        return Error(refuse(m, name, take why))
+    }
+    if encode {
+        let root = substituted(m, mut c, f.generics, args, unit, own, false)?
+        if !projection(m, mut c, f, root, wire)? {
+            return Error(refuse(
+                m,
+                name,
+                "a codec via projection must return a field view of its argument",
+            ))
+        }
+    } else {
+        let _ = substituted(m, mut c, f.generics, args, unit, m.type_args[low(a) + 1], false)?
+    }
+    Ok(())
+}
+
+fn codec_via(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    unit: u32,
+    owner: u32,
+    g: source.syntax.Range,
+    bounds: source.syntax.Range,
+    via: source.syntax.CodecVia,
+) -> Result[(), Refusal] {
+    if !declares(m, bounds, "codec") {
+        return Error(refuse(m, via.token, "via requires a codec declaration"))
+    }
+    let start = list.len(c.tys)
+    let prev = c.unit
+    c.unit = unit
+    c.generic.schema = true
+    let mut formals: List[u32] = list.new()
+    for i in low(g) .. high(g) {
+        let t = intern(mut c, types.Formal(index: int.narrow(i), bounds: bounds))
+        list.push(mut formals, t)
+    }
+    let wire = substituted(m, mut c, g, formals, unit, via.wire, false)?
+    let mut seen: List[u32] = list.new()
+    if mentions_view(m, via.wire) || !has_bound(m, c, wire, "codec", mut seen) {
+        return Error(refuse(m, via.token, "via type R is not codec"))
+    }
+    conversion(m, mut c, unit, owner, formals, wire, via.to, true)?
+    conversion(m, mut c, unit, owner, formals, wire, via.from, false)?
+    list.truncate(mut c.tys, start)
+    c.unit = prev
+    c.generic.schema = false
+    Ok(())
+}

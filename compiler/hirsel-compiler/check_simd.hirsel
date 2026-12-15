@@ -1,0 +1,374 @@
+fn packet(mut c: Ctx, lane: u32, count: u64) -> u32 {
+    intern(mut c, types.SimdOf(lane: lane, count: count))
+}
+
+fn vector_type(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    n: u32,
+    lane: u32,
+    count: u64,
+) -> Result[u32, Refusal] {
+    let width = types.lane_width(lane)
+    if (!types.is_integer(lane) && !types.is_float(lane))
+        || (count != 128 / width && count != 256 / width) {
+        return Error(refuse(m, n, "a vector must have numeric lanes and occupy 16 or 32 bytes"))
+    }
+    Ok(packet(mut c, lane, count))
+}
+
+fn integer_vector(c: Ctx, ty: u32) -> bool {
+    if let Some((lane, _)) = types.simd_parts(c.tys, ty) {
+        return types.is_integer(lane)
+    }
+    false
+}
+
+fn vector_index(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    x: source.syntax.ExprId,
+    limit: u64,
+) -> Result[(), Refusal] {
+    if let Literal(token: t) = source.syntax.expr(m, x) {
+        if source.syntax.token(m, t).kind == source.lex.INTEGER {
+            let (ty, v) = integer_bits(m, c, t, types.U8, false)?
+            if ty == types.U8 && v < limit {
+                let _ = expr(m, mut c, x, types.U8)?
+                return Ok(())
+            }
+        }
+    }
+    Error(refuse(m, token_of(m, x), "lane index must be an in-range u8 literal"))
+}
+
+fn lanes_call(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    n: u32,
+    key: String,
+    args: source.syntax.Range,
+    want: u32,
+) -> Result[u32, Refusal] {
+    let put = key == "list.put_lanes"
+    let read = listed(" list.lanes columns.lanes inline.lanes ", key)
+    arity(
+        m,
+        n,
+        args,
+        if read {
+            2
+        } else {
+            3
+        },
+    )?
+    if put {
+        no_alloc(m, c, n)?
+    }
+    let old = c.column
+    let x = arg(m, args, 0).value
+    if key == "columns.lanes" || key == "columns.set_lanes" {
+        c.column = x.index
+    }
+    let data = if read {
+        plain_arg(m, mut c, args, 0, types.NO_TYPE)?
+    } else {
+        mut_arg(m, mut c, args, 0)?
+    }
+    c.column = old
+    let element = if key == "inline.lanes" || key == "inline.set_lanes" {
+        match types.inline_parts(c.tys, data) {
+            Some((el, _)) => Some(el),
+            None => None,
+        }
+    } else if key == "columns.lanes" || key == "columns.set_lanes" {
+        if c.kind[int.widen(x.index)] == COLUMN {
+            types.element(c.tys, data)
+        } else {
+            types.columns_row(c.tys, data)
+        }
+    } else {
+        types.element(c.tys, data)
+    }
+    let _ = plain_arg(
+        m,
+        mut c,
+        args,
+        if put {
+            2
+        } else {
+            1
+        },
+        types.U64,
+    )?
+    let vec = if read {
+        want
+    } else {
+        plain_arg(
+            m,
+            mut c,
+            args,
+            if put {
+                1
+            } else {
+                2
+            },
+            types.NO_TYPE,
+        )?
+    }
+    let Some((lane, _)) = types.simd_parts(c.tys, vec) else {
+        return Error(refuse(m, n, "lane access requires a vector type"))
+    }
+    if element != Some(lane) {
+        return Error(refuse(m, n, "lane type differs from the element type"))
+    }
+    disjoint(m, c, args)?
+    Ok(
+        if read {
+            vec
+        } else {
+            types.UNIT
+        },
+    )
+}
+
+fn vector_hint(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    op: String,
+    args: source.syntax.Range,
+    want: u32,
+) -> u32 {
+    if listed(" eq lt ne le gt ge dot narrow_pair ", op) {
+        if let Name(token: n) = source.syntax.expr(m, arg(m, args, 1).value) {
+            if let Some(i) = local_of(m, c, n) {
+                let ty = c.local_ty[int.widen(i)]
+                if types.simd_parts(c.tys, ty) != None {
+                    return ty
+                }
+            }
+        }
+    }
+    let Some((lane, count)) = types.simd_parts(c.tys, want) else {
+        return types.NO_TYPE
+    }
+    if op == "madd_i16" && lane == types.I32 {
+        return packet(mut c, types.I16, count * 2)
+    }
+    if op == "select" && types.is_float(lane) {
+        return packet(
+            mut c,
+            if lane == types.F32 {
+                types.U32
+            } else {
+                types.U64
+            },
+            count,
+        )
+    }
+    if listed(
+        " wrapping_add wrapping_sub wrapping_mul saturating_add saturating_sub mulhi_i16 mul_add shuffle ",
+        op,
+    )
+        || types.is_float(lane) && listed(" add sub mul div min max neg abs sqrt ", op)
+        || types.is_integer(lane) && (op == "eq" || op == "lt") {
+        return want
+    }
+    types.NO_TYPE
+}
+
+fn packet_result(
+    mut c: Ctx,
+    op: String,
+    input: u32,
+    lane: u32,
+    count: u64,
+    want: u32,
+) -> Option[u32] {
+    if types.is_integer(lane) {
+        if listed(
+            " wrapping_add wrapping_sub wrapping_mul saturating_add saturating_sub eq lt shuffle ",
+            op,
+        )
+            || op == "mulhi_i16" && lane == types.I16 {
+            return Some(input)
+        }
+        if op == "madd_i16" && lane == types.I16 {
+            return Some(packet(mut c, types.I32, count / 2))
+        }
+        if op == "any" {
+            return Some(types.BOOL)
+        }
+        if op == "bitmask" {
+            return Some(types.U64)
+        }
+        if op == "from_bits" || op == "select" {
+            if lane == types.U32 {
+                return Some(packet(mut c, types.F32, count))
+            }
+            if lane == types.U64 {
+                return Some(packet(mut c, types.F64, count))
+            }
+        }
+        if op == "cast" {
+            let (el, len) = types.simd_parts(c.tys, want)?
+            if types.is_integer(el) && types.width(el) * len == types.width(lane) * count {
+                return Some(want)
+            }
+        }
+        return None
+    }
+    if listed(" add sub mul div min max neg abs sqrt mul_add shuffle ", op) {
+        return Some(input)
+    }
+    if listed(" is_nan is_finite eq lt ne le gt ge to_bits ", op) {
+        return Some(packet(
+            mut c,
+            if lane == types.F32 {
+                types.U32
+            } else {
+                types.U64
+            },
+            count,
+        ))
+    }
+    if listed(" sum reduce_min reduce_max dot extract ", op) {
+        return Some(lane)
+    }
+    if op == "widen" && lane == types.F32 && count == 4 {
+        return Some(packet(mut c, types.F64, 4))
+    }
+    if op == "narrow" && lane == types.F64 && count == 4 {
+        return Some(packet(mut c, types.F32, 4))
+    }
+    if (op == "widen_low" || op == "widen_high") && lane == types.F32 {
+        return Some(packet(mut c, types.F64, count / 2))
+    }
+    if op == "narrow_pair" && lane == types.F64 {
+        return Some(packet(mut c, types.F32, count * 2))
+    }
+    if op == "to_int" {
+        let (ok, err) = types.result_parts(c.tys, want)?
+        let (el, len) = types.inline_parts(c.tys, ok)?
+        if types.is_integer(el) && len == count && err == types.FLOAT_ERROR {
+            return Some(want)
+        }
+    }
+    None
+}
+
+fn vector_call(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    n: u32,
+    args: source.syntax.Range,
+    want: u32,
+) -> Result[u32, Refusal] {
+    let op = token_text(m, n)
+    let size: u64 = if listed(" mul_add select shuffle ", op) {
+        3
+    } else if listed(
+        " wrapping_add wrapping_sub saturating_add saturating_sub wrapping_mul madd_i16 mulhi_i16 pack_saturating eq lt swizzle add sub mul div min max ne le gt ge dot narrow_pair extract ",
+        op,
+    ) {
+        2
+    } else {
+        1
+    }
+    arity(m, n, args, size)?
+    let expected = types.simd_parts(c.tys, want)
+    let bad = "invalid lane type or width for this packet operation"
+    if op == "splat" || op == "pack_saturating" {
+        let Some((lane, count)) = expected else {
+            return Error(refuse(m, n, "expected a vector result type"))
+        }
+        if op == "splat" {
+            let _ = plain_arg(m, mut c, args, 0, lane)?
+        } else {
+            let wide = if lane == types.I8 || lane == types.U8 {
+                types.I16
+            } else if lane == types.I16 || lane == types.U16 {
+                types.I32
+            } else {
+                return Error(refuse(m, n, take bad))
+            }
+            let t = packet(mut c, wide, count / 2)
+            let _ = plain_arg(m, mut c, args, 0, t)?
+            let _ = plain_arg(m, mut c, args, 1, t)?
+        }
+        return Ok(want)
+    }
+    if op == "from" {
+        let hint = match expected {
+            Some((el, len)) => intern(mut c, types.InlineOf(element: el, count: len)),
+            None => types.NO_TYPE,
+        }
+        let t = plain_arg(m, mut c, args, 0, hint)?
+        let Some((lane, count)) = types.inline_parts(c.tys, t) else {
+            return Error(refuse(m, n, "simd.from takes an Inline array of numeric lanes"))
+        }
+        return vector_type(m, mut c, n, lane, count)
+    }
+    let hint = vector_hint(m, mut c, op, args, want)
+    let input = expr(m, mut c, arg(m, args, 0).value, hint)?
+    if op == "from_int" {
+        let items = match types.simd_parts(c.tys, input) {
+            Some(x) => Some(x),
+            None => types.inline_parts(c.tys, input),
+        }
+        if let Some((el, len)) = items {
+            if let Some((out, count)) = expected {
+                if types.is_integer(el) && types.is_float(out) && len == count {
+                    return Ok(want)
+                }
+            }
+        }
+        return Error(refuse(m, n, take bad))
+    }
+    let Some((lane, count)) = types.simd_parts(c.tys, input) else {
+        return Error(refuse(m, n, "this operand must be a vector"))
+    }
+    if op == "swizzle" && (lane == types.U8 || lane == types.I8) {
+        let indices = match expected {
+            Some((_, len)) if len == 16 || len == 32 => packet(mut c, types.U8, len),
+            _ => types.NO_TYPE,
+        }
+        let ty = plain_arg(m, mut c, args, 1, indices)?
+        if let Some((el, len)) = types.simd_parts(c.tys, ty) {
+            if el == types.U8 {
+                return Ok(packet(mut c, lane, len))
+            }
+        }
+        return Error(refuse(m, n, take bad))
+    }
+    let Some(result) = packet_result(mut c, op, input, lane, count, want) else {
+        return Error(refuse(m, n, take bad))
+    }
+    if op == "extract" {
+        vector_index(m, mut c, arg(m, args, 1).value, count)?
+    } else if size > 1 {
+        let ty = if op == "select" {
+            result
+        } else {
+            input
+        }
+        let _ = plain_arg(m, mut c, args, 1, ty)?
+        if op == "shuffle" {
+            let x = arg(m, args, 2).value
+            let Elements(items: r, ..) = source.syntax.expr(m, x) else {
+                return Error(refuse(m, n, "shuffle requires one literal index per lane"))
+            }
+            if int.widen(r.len) != count {
+                return Error(refuse(m, n, "shuffle requires one literal index per lane"))
+            }
+            for i in low(r) .. high(r) {
+                vector_index(m, mut c, m.args[i].value, 2 * count)?
+            }
+            let arr = intern(mut c, types.InlineOf(element: types.U8, count: count))
+            let _ = set(mut c, x, arr)
+        } else if size == 3 {
+            let _ = plain_arg(m, mut c, args, 2, ty)?
+        }
+    }
+    Ok(result)
+}

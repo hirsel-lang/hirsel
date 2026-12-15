@@ -46,6 +46,7 @@ pub type Instances {
 /// source declares come first; the instances follow them. `current` is the instance being
 /// checked, or NONE.
 pub type Generic {
+    schema: bool,
     instances: Instances,
     current: u32,
     names: List[u32],
@@ -311,6 +312,24 @@ fn bounded(m: source.syntax.Module, mut c: Ctx, k: u64, t: u32, at: u32) -> Resu
 // Whether type `t` has bound `b`. A type met again while its own fields are read has it,
 // so far as that cycle goes.
 fn has_bound(m: source.syntax.Module, c: Ctx, t: u32, b: String, mut seen: List[u32]) -> bool {
+    if c.generic.schema {
+        if let types.Formal(index: i, bounds: bs) = c.tys[int.widen(t)] {
+            return formal_bound(m, i, bs, b)
+        }
+        if let types.Applied(base: base, args: a) = c.tys[int.widen(t)] {
+            let xs = types.items(c.tys, a)
+            for i in 0u64 .. list.len(xs) {
+                if !has_bound(m, c, xs[i], b, mut seen) {
+                    return false
+                }
+            }
+            return match c.tys[int.widen(base)] {
+                types.RecordOf(r) => declares(m, m.records[int.widen(r)].bounds, b),
+                types.SumOf(x) => declares(m, m.sums[int.widen(x)].bounds, b),
+                _ => false,
+            }
+        }
+    }
     if b == "streamable" {
         // Only scalar encodings are supported by this subset.
         return types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.CHAR
@@ -348,6 +367,7 @@ fn has_bound(m: source.syntax.Module, c: Ctx, t: u32, b: String, mut seen: List[
     }
     list.push(mut seen, t)
     match c.tys[int.widen(t)] {
+        types.SimdOf(..) => shared || b == "codec" || b == "inert" || b == "noalloc_drop",
         types.MapOf(
             k: k,
             v: v,
@@ -487,6 +507,10 @@ fn applied(
         let t = resolve_type(m, mut c, unit, args[k])?
         bounded(m, mut c, low(g) + k, t, type_token(m, args[k]))?
         list.push(mut tys, t)
+    }
+    if c.generic.schema {
+        let packed = tuple_of(mut c, tys)
+        return Ok(intern(mut c, types.Applied(base: found, args: packed)))
     }
     match instance_of(mut c, kind, template, tys, n) {
         Some(i) => if kind == GENERIC_RECORD {
@@ -1255,6 +1279,7 @@ fn operand_bound(
     locals: List[TemplateLocal],
     e: source.syntax.ExprId,
     op: u8,
+    negate: bool,
 ) -> Result[(), Refusal] {
     let Some(t) = template_type(m, f, locals, e) else {
         return Ok(())
@@ -1278,7 +1303,7 @@ fn operand_bound(
         }
         for j in low(g.bounds) .. high(g.bounds) {
             let b = type_token(m, m.type_args[j])
-            if spelled(m, b, "integer")
+            if !negate && spelled(m, b, "integer")
                 || spelled(m, b, "float") && (floats || op >= source.syntax.LT)
                 || equality && spelled(m, b, "key")
                 || op >= source.syntax.LT && spelled(m, b, "ordered") {
@@ -1288,7 +1313,9 @@ fn operand_bound(
         let n = token_of(m, e)
         let param = token_text(m, name)
         if arithmetic {
-            let needed = if floats {
+            let needed = if negate {
+                "`float`"
+            } else if floats {
                 "`integer` or `float`"
             } else {
                 "`integer`"
@@ -1317,6 +1344,35 @@ fn hide_pattern(m: source.syntax.Module, mut locals: List[TemplateLocal], p: sou
     }
 }
 
+fn template_pattern(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    locals: List[TemplateLocal],
+    p: source.syntax.PatId,
+    value: source.syntax.ExprId,
+    mut bindings: List[TemplateLocal],
+) {
+    match (source.syntax.pattern_of(m, p), source.syntax.expr(m, value)) {
+        (TuplePattern(items: ps, ..), Tuple(items: xs, ..)) if ps.len == xs.len => {
+            for j in 0u64 .. int.widen(ps.len) {
+                template_pattern(
+                    m,
+                    f,
+                    locals,
+                    m.pat_fields[low(ps) + j].pattern,
+                    m.args[low(xs) + j].value,
+                    mut bindings,
+                )
+            }
+        }
+        (Bind(name: n, ..), _) => {
+            let ty = template_type(m, f, locals, value)
+            list.push(mut bindings, TemplateLocal(name: n, ty: take ty))
+        }
+        _ => hide_pattern(m, mut bindings, p),
+    }
+}
+
 fn template_operators(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -1328,8 +1384,8 @@ fn template_operators(
     match source.syntax.expr(m, e) {
         Binary(op: op, left: a, right: b, ..) => {
             if op <= source.syntax.GE {
-                operand_bound(m, f, locals, a, op)?
-                operand_bound(m, f, locals, b, op)?
+                operand_bound(m, f, locals, a, op, false)?
+                operand_bound(m, f, locals, b, op, false)?
             }
             template_operators(m, mut c, f, mut locals, a)?
             template_operators(m, mut c, f, mut locals, b)?
@@ -1351,8 +1407,8 @@ fn template_operators(
                     Eval(x) => template_operators(m, mut c, f, mut locals, x)?,
                     Assign(op: op, target: x, value: v, ..) => {
                         if op != source.syntax.SET {
-                            operand_bound(m, f, locals, x, op)?
-                            operand_bound(m, f, locals, v, op)?
+                            operand_bound(m, f, locals, x, op, false)?
+                            operand_bound(m, f, locals, v, op, false)?
                         }
                         template_operators(m, mut c, f, mut locals, x)?
                         template_operators(m, mut c, f, mut locals, v)?
@@ -1367,7 +1423,11 @@ fn template_operators(
             template_operators(m, mut c, f, mut locals, v)?
             for i in low(r) .. high(r) {
                 let a = m.arms[i]
-                hide_pattern(m, mut locals, a.pattern)
+                let mut bindings: List[TemplateLocal] = list.new()
+                template_pattern(m, f, locals, a.pattern, v, mut bindings)
+                for j in 0u64 .. list.len(bindings) {
+                    list.push(mut locals, clone(bindings[j]))
+                }
                 if let Some(g) = a.guard {
                     template_operators(m, mut c, f, mut locals, g)?
                 }
@@ -1442,8 +1502,13 @@ fn template_operators(
             template_operators(m, mut c, f, mut locals, a)?
             template_operators(m, mut c, f, mut locals, b)?
         }
+        Unary(op: op, operand: x, ..) => {
+            if op == source.syntax.NEG {
+                operand_bound(m, f, locals, x, source.syntax.SUB, true)?
+            }
+            template_operators(m, mut c, f, mut locals, x)?
+        }
         Field(base: x, ..)
-            | Unary(operand: x, ..)
             | Moved(operand: x, ..)
             | Ascribe(value: x, ..)
             | Try(value: x, ..)
