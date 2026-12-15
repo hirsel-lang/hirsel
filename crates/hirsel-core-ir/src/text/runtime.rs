@@ -297,6 +297,21 @@ pub(super) fn task(name: &str) -> Option<RtOp> {
     })
 }
 
+pub(super) fn isolate(name: &str) -> Option<RtOp> {
+    Some(match name {
+        "isolate_enter" => RtOp::IsolateEnter { reserve: false },
+        "isolate_leave" => RtOp::IsolateLeave { reserve: false },
+        "isolate_catch" => RtOp::IsolateCatch { reserve: false },
+        "reserve_enter" => RtOp::IsolateEnter { reserve: true },
+        "reserve_leave" => RtOp::IsolateLeave { reserve: true },
+        "reserve_catch" => RtOp::IsolateCatch { reserve: true },
+        "reserve_new" => RtOp::ReserveNew,
+        "reserve_refill" => RtOp::ReserveRefill,
+        "reserve_drop" => RtOp::ReserveDrop,
+        _ => return None,
+    })
+}
+
 pub(super) fn step(name: &str) -> Option<RtOp> {
     Some(match name {
         "step_enter" => RtOp::StepEnter,
@@ -655,9 +670,15 @@ pub fn rt(op: RtOp) -> String {
             Wait::ConnSend { item } => format!("rt.conn_send_rec[t{}]", item.0),
             Wait::ConnReceive { item } => format!("rt.conn_receive_rec[t{}]", item.0),
         },
-        RtOp::IsolateEnter => "rt.isolate_enter".into(),
-        RtOp::IsolateLeave => "rt.isolate_leave".into(),
-        RtOp::IsolateCatch => "rt.isolate_catch".into(),
+        RtOp::IsolateEnter { reserve: false } => "rt.isolate_enter".into(),
+        RtOp::IsolateLeave { reserve: false } => "rt.isolate_leave".into(),
+        RtOp::IsolateCatch { reserve: false } => "rt.isolate_catch".into(),
+        RtOp::IsolateEnter { reserve: true } => "rt.reserve_enter".into(),
+        RtOp::IsolateLeave { reserve: true } => "rt.reserve_leave".into(),
+        RtOp::IsolateCatch { reserve: true } => "rt.reserve_catch".into(),
+        RtOp::ReserveNew => "rt.reserve_new".into(),
+        RtOp::ReserveRefill => "rt.reserve_refill".into(),
+        RtOp::ReserveDrop => "rt.reserve_drop".into(),
         RtOp::StepPaid => "rt.step_paid".into(),
         RtOp::StepRoom => "rt.step_room".into(),
         RtOp::StepEnter => "rt.step_enter".into(),

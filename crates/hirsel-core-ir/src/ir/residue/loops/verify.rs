@@ -56,9 +56,9 @@ fn settles(b: &Body, row: &Inst) -> bool {
                 | RtOp::StepLeave
                 | RtOp::StepCatch
                 | RtOp::WorkSteps
-                | RtOp::IsolateEnter
-                | RtOp::IsolateLeave
-                | RtOp::IsolateCatch,
+                | RtOp::IsolateEnter { .. }
+                | RtOp::IsolateLeave { .. }
+                | RtOp::IsolateCatch { .. },
             ) => true,
             Callee::Runtime(op) => op.fails(),
             Callee::Direct(_)

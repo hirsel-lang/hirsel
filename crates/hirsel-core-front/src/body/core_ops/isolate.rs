@@ -1,10 +1,103 @@
 use super::*;
 
 impl Cx<'_, '_, '_> {
+    /// FAIL-16 `isolate`, and std's prepared form (PACK-14) whose first argument is the
+    /// reserve word: the body may not capture a mutable place.
+    pub(super) fn pending_isolate(
+        &mut self,
+        f: usize,
+        types: &[TyId],
+        vals: &[Option<ValueId>],
+        prepared: bool,
+        result: TyId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let at = usize::from(prepared);
+        let args = self.kids(n);
+        let argument = args.get(at + 1).copied().unwrap_or(n);
+        let body = vals.get(at).copied().flatten();
+        let forbidden = body.is_some_and(|value| self.isolate_descriptor_forbidden(Some(value)))
+            || args.get(at + 1).is_some_and(|arg| {
+                self.p
+                    .target(self.at, *arg)
+                    .is_some_and(|target| match target {
+                        Target::Binder(slot) => {
+                            let var = self.var(*slot);
+                            matches!(var.origin, Origin::ViewParam | Origin::MutParam)
+                                && self.contains_callback_kind::<true>(var.ty)
+                        }
+                        _ => false,
+                    })
+            });
+        if forbidden {
+            self.refuse(
+                "FAIL-16",
+                argument,
+                "isolate's body may not capture a mutable place",
+            );
+            return None;
+        }
+        let body_ty = self.p.fns[f]
+            .params
+            .get(at)
+            .map(|p| subst(&mut self.t, p.ty, types))
+            .unwrap_or(ERROR);
+        let reserve = if prepared {
+            Some(vals.first().copied().flatten()?)
+        } else {
+            None
+        };
+        self.lower_isolate(body_ty, body?, reserve, result, n)
+    }
+
+    /// std's private reserve rows (PACK-14): a refused refill is `Capacity` for one
+    /// reserve, `charge::PREPARED_RESERVE`.
+    pub(super) fn reserve_kernel(
+        &mut self,
+        kernel: Kernel,
+        vals: &[Option<ValueId>],
+        result: TyId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        match kernel {
+            Kernel::ReserveNew => self.runtime_row(RtOp::ReserveNew, &[], n).map(|v| v[0]),
+            Kernel::ReserveRefill => {
+                let [ok, available, ..] =
+                    self.runtime_row(RtOp::ReserveRefill, &[Arg::Value(vals[0]?)], n)?;
+                let requested = self.konst(
+                    Ty::Scalar(Scalar::U64),
+                    hirsel_core_layout::charge::PREPARED_RESERVE,
+                    n,
+                )?;
+                self.runtime_result(
+                    result,
+                    ok,
+                    n,
+                    |_, _, _| {},
+                    |cx, to, error| {
+                        if let Some(at) =
+                            cx.runtime_field(to, &[Step::CaseField { case: 1, field: 0 }], error, n)
+                        {
+                            cx.runtime_capacity(at, requested, available, n);
+                        }
+                    },
+                )
+            }
+            Kernel::ReserveDrop => {
+                self.runtime_row(RtOp::ReserveDrop, &[Arg::Value(vals[0]?)], n);
+                None
+            }
+            _ => unreachable!("reserve kernel selected by runtime_kernel"),
+        }
+    }
+
+    /// FAIL-16 `isolate`, or with `reserve` a prepared step's isolate (PACK-14) whose
+    /// cell comes from that reserve: a spent reserve refuses with `Capacity`.
     pub(super) fn lower_isolate(
         &mut self,
         body_ty: TyId,
         body: ValueId,
+        reserve: Option<ValueId>,
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
@@ -33,7 +126,11 @@ impl Cx<'_, '_, '_> {
             })
             .is_none_or(|(_, _, fresh)| fresh);
         let to = self.result_place(result, result_id, n);
-        let [entered, room, ..] = match self.runtime_row(RtOp::IsolateEnter, &[], n) {
+        let word = reserve.map(Arg::Value);
+        let word = word.as_slice();
+        let prepared = reserve.is_some();
+        let enter = RtOp::IsolateEnter { reserve: prepared };
+        let [entered, room, ..] = match self.runtime_row(enter, word, n) {
             Some(values) => values,
             None => return None,
         };
@@ -79,7 +176,7 @@ impl Cx<'_, '_, '_> {
         let outer = std::mem::replace(&mut self.destination, payload_at.map(|at| (n, at, fresh)));
         let returned = self.call_lowered_fail(body_ty, body, n, handler);
         self.destination = outer;
-        self.runtime_row(RtOp::IsolateLeave, &[], n);
+        self.runtime_row(RtOp::IsolateLeave { reserve: prepared }, word, n);
         self.inst(
             Inst::SetCase {
                 address: to,
@@ -112,7 +209,8 @@ impl Cx<'_, '_, '_> {
         self.jump(join, &[], n);
 
         self.start(handler);
-        let [caught, ..] = match self.runtime_row(RtOp::IsolateCatch, &[], n) {
+        let [caught, ..] = match self.runtime_row(RtOp::IsolateCatch { reserve: prepared }, word, n)
+        {
             Some(values) => values,
             None => return None,
         };
@@ -158,11 +256,12 @@ impl Cx<'_, '_, '_> {
             PlaceTy::Declared(capacity_id),
             n,
         );
-        let requested = match self.konst(
-            Ty::Scalar(Scalar::U64),
-            hirsel_core_layout::charge::CAUSE_CELL,
-            n,
-        ) {
+        let charge = if prepared {
+            hirsel_core_layout::charge::PREPARED_RESERVE
+        } else {
+            hirsel_core_layout::charge::CAUSE_CELL
+        };
+        let requested = match self.konst(Ty::Scalar(Scalar::U64), charge, n) {
             Some(value) => value,
             None => return None,
         };

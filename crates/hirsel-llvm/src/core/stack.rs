@@ -41,7 +41,7 @@ pub(super) fn share_frame_check(body: &mut Body) {
         && !body.calls.iter().any(|c| {
             matches!(
                 c.callee,
-                Callee::Runtime(RtOp::IsolateCatch | RtOp::IsolateLeave)
+                Callee::Runtime(RtOp::IsolateCatch { .. } | RtOp::IsolateLeave { .. })
             )
         })
     {

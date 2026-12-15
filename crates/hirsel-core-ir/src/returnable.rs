@@ -100,9 +100,7 @@ fn refusal(module: &Module, f: &Function, body: &Body) -> Option<Refusal> {
                 Callee::Runtime(
                     RtOp::StepEnter | RtOp::StepEnterClamped | RtOp::StepLeave | RtOp::StepCatch,
                 ) => Some(Refusal::StepScope),
-                Callee::Runtime(RtOp::IsolateEnter | RtOp::IsolateLeave | RtOp::IsolateCatch) => {
-                    Some(Refusal::Isolate)
-                }
+                Callee::Runtime(op) if op.isolates() => Some(Refusal::Isolate),
                 _ => None,
             },
             _ => None,

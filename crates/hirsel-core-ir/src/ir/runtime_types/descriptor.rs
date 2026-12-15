@@ -37,6 +37,7 @@ impl RtOp {
         let byte_carrier = RtTy::Ptr(RtPtr::ByteCarrier);
         let u64_place = RtTy::Ptr(RtPtr::Place(PlaceTy::Value(Ty::Scalar(Scalar::U64))));
         let record = |t| RtTy::Ptr(RtPtr::Place(PlaceTy::Declared(t)));
+        let reserve_word = |reserve: bool| if reserve { vec![w(u64_)] } else { vec![] };
         let (params, results) = match self {
             RtOp::Spawn { x, r } => (
                 vec![
@@ -628,10 +629,14 @@ impl RtOp {
             RtOp::StepEnter => (vec![w(u64_)], vec![bool_, u64_]),
             RtOp::StepEnterClamped => (vec![w(u64_)], vec![u64_]),
             RtOp::WorkSteps => (vec![w(u64_), w(u64_), w(u64_)], vec![]),
-            RtOp::StepLeave | RtOp::IsolateLeave | RtOp::Closed(_) => (vec![], vec![]),
+            RtOp::StepLeave | RtOp::Closed(_) => (vec![], vec![]),
             RtOp::StepCatch => (vec![], vec![bool_, u64_]),
-            RtOp::IsolateEnter => (vec![], vec![bool_, u64_]),
-            RtOp::IsolateCatch => (vec![], vec![causes]),
+            RtOp::IsolateEnter { reserve } => (reserve_word(reserve), vec![bool_, u64_]),
+            RtOp::IsolateLeave { reserve } => (reserve_word(reserve), vec![]),
+            RtOp::IsolateCatch { reserve } => (reserve_word(reserve), vec![causes]),
+            RtOp::ReserveNew => (vec![], vec![u64_]),
+            RtOp::ReserveRefill => (vec![w(u64_)], vec![bool_, u64_]),
+            RtOp::ReserveDrop => (vec![w(u64_)], vec![]),
             RtOp::CodeBind => (
                 vec![w(RtTy::Ptr(RtPtr::PackDescriptor))],
                 vec![RtTy::Ptr(RtPtr::PackHandle)],

@@ -569,9 +569,12 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
         | RtOp::Returnable(_)
         | RtOp::ReceiveRec { .. }
         | RtOp::Transfer { .. } => "a wait or a task channel",
-        RtOp::IsolateEnter
-        | RtOp::IsolateLeave
-        | RtOp::IsolateCatch
+        RtOp::IsolateEnter { .. }
+        | RtOp::IsolateLeave { .. }
+        | RtOp::IsolateCatch { .. }
+        | RtOp::ReserveNew
+        | RtOp::ReserveRefill
+        | RtOp::ReserveDrop
         | RtOp::StepEnter
         | RtOp::StepRemaining
         | RtOp::StepEnterClamped

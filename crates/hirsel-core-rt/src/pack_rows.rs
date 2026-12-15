@@ -79,6 +79,7 @@ mod functions {
         hirsel_core_prof_count, hirsel_core_prof_link, hirsel_core_prof_mark,
         hirsel_core_prof_unit_state,
     };
+    pub(super) use hirsel_rt_kernel::reserve::*;
     pub(super) use hirsel_rt_kernel::shared::*;
     pub(super) use hirsel_rt_kernel::stack::*;
     pub(super) use hirsel_rt_kernel::steps::*;

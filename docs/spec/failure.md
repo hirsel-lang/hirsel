@@ -331,6 +331,12 @@ recovery boundary and undoes nothing:
   input reaches one through the depth of a value a generated walk visits: that walk ends
   with `OutOfTime` first (FAIL-15).
 
+A prepared step ([PACK-14](packing.md#pack-14-loading-and-calling-an-entry)) is an
+isolation whose cell was reserved ahead, by `code.prepare` or `code.refill`, instead of at
+entry. Its entry admits nothing and so is `noalloc`. When the reserve is spent the step
+returns `Spent` without calling its body. An unused reserve stays with its owner instead
+of being refunded at exit. Every other rule above applies unchanged.
+
 `body`'s type is not `waits`, so nothing in it waits ([LANG-8](language.md#lang-8-signatures)),
 and it takes no parameter, so it has no `mut` or `take` parameter; a callable that does
 not fit that type is refused by [LANG-13](language.md#lang-13-callables). `R` is a type

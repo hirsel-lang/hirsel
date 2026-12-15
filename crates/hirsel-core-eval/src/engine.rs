@@ -487,32 +487,42 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             RtOp::GuestExit | RtOp::GuestTrap => return Err(Stop::Run(PureStop::Foreign)),
             RtOp::CauseNext => vec![self.load(a[0] + CELL_NEXT, 8)],
             RtOp::CauseValue => vec![a[0]],
-            RtOp::IsolateEnter => {
+            RtOp::IsolateEnter { reserve } => {
                 assert!(
                     t.obligations.last().is_some_and(Option::is_some),
                     "isolate entered with its obligation's cell used"
                 );
-                if let Err(room) = self.guest_admission(cur, charge::CAUSE_CELL, false)? {
-                    return Ok(vec![0, room]);
-                }
-                let r = Reservation {
-                    limit: cur.clone(),
+                let (limit, reserve) = if reserve {
+                    match self.reserves.get(&a[0]).expect("a live reserve") {
+                        Some(limit) => (limit.clone(), Some(a[0])),
+                        None => return Ok(vec![0, 0]),
+                    }
+                } else {
+                    if let Err(room) = self.guest_admission(cur, charge::CAUSE_CELL, false)? {
+                        return Ok(vec![0, room]);
+                    }
+                    (cur.clone(), None)
+                };
+                t.reserved.push(Reservation {
+                    limit,
+                    reserve,
                     stack_released: t.stack_released,
                     chain: std::mem::take(&mut t.chain),
                     cells: std::mem::take(&mut t.cells),
-                };
-                t.reserved.push(r);
+                });
                 vec![1, 0]
             }
-            RtOp::IsolateLeave => {
+            RtOp::IsolateLeave { .. } => {
                 let r = t.reserved.pop().expect("isolate_leave with no reservation");
                 t.stack_released = r.stack_released;
                 assert!(t.chain.is_empty(), "isolate_leave during a failure");
-                self.refund(r.limit, charge::CAUSE_CELL);
+                if r.reserve.is_none() {
+                    self.refund(r.limit, charge::CAUSE_CELL);
+                }
                 (t.chain, t.cells) = (r.chain, r.cells);
                 vec![]
             }
-            RtOp::IsolateCatch => {
+            RtOp::IsolateCatch { .. } => {
                 let r = t.reserved.pop().expect("isolate_catch with no reservation");
                 t.stack_released = r.stack_released;
                 assert!(!t.chain.is_empty(), "isolate_catch with no failure");
@@ -523,7 +533,9 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                                 .iter()
                                 .any(|bound| cause.message[1] == bound.id))
                 }) {
-                    self.refund(r.limit, charge::CAUSE_CELL);
+                    if r.reserve.is_none() {
+                        self.refund(r.limit, charge::CAUSE_CELL);
+                    }
                     let (chain, cells) =
                         (std::mem::take(&mut t.chain), std::mem::take(&mut t.cells));
                     (t.chain, t.cells) = (r.chain, r.cells);
@@ -536,15 +548,45 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 let head = self.deliver(chain, cells)?;
                 let top = t.obligations.last_mut().expect("an obligation");
                 if top.is_none() {
+                    // The isolate's cell takes the used obligation's place and its
+                    // charge leaves with the delivered chain; a reserve is now spent.
+                    let amount = match r.reserve {
+                        Some(_) => charge::PREPARED_RESERVE,
+                        None => charge::CAUSE_CELL,
+                    };
                     *top = Some(Cell {
                         limit: r.limit,
-                        amount: charge::CAUSE_CELL,
+                        amount,
                         resource: false,
                     });
-                } else {
+                    if let Some(word) = r.reserve {
+                        self.reserves.insert(word, None);
+                    }
+                } else if r.reserve.is_none() {
                     self.refund(r.limit, charge::CAUSE_CELL);
                 }
                 vec![head]
+            }
+            RtOp::ReserveNew => {
+                self.reserves_made += 1;
+                self.reserves.insert(self.reserves_made, None);
+                vec![self.reserves_made]
+            }
+            RtOp::ReserveRefill => {
+                if self.reserves.get(&a[0]).expect("a live reserve").is_some() {
+                    return Ok(vec![1, 0]);
+                }
+                if let Err(room) = self.guest_admission(cur, charge::PREPARED_RESERVE, false)? {
+                    return Ok(vec![0, room]);
+                }
+                self.reserves.insert(a[0], Some(cur.clone()));
+                vec![1, 0]
+            }
+            RtOp::ReserveDrop => {
+                if let Some(limit) = self.reserves.remove(&a[0]).expect("a live reserve") {
+                    self.refund(limit, charge::PREPARED_RESERVE);
+                }
+                vec![]
             }
             RtOp::DestId => {
                 self.dests += 1;

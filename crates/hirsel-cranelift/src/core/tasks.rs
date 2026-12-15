@@ -4,6 +4,7 @@ mod entry_input;
 mod glue;
 mod guest;
 mod host;
+mod isolate;
 mod join;
 mod map_placement;
 mod pack_code;
@@ -145,24 +146,12 @@ impl Function<'_, '_, '_> {
                 outputs[1] = values[1];
                 2
             }
-            RtOp::IsolateEnter => {
-                let values =
-                    self.c_call(hirsel_core_isolate_enter, &[P], &[B, U], &[self.context])?;
-                outputs[0] = values[0];
-                outputs[1] = values[1];
-                2
-            }
-            RtOp::IsolateLeave => {
-                self.leave(hirsel_core_isolate_leave)?;
-                0
-            }
-            RtOp::IsolateCatch => {
-                let values =
-                    self.c_call(hirsel_core_isolate_catch, &[P], &[P, K], &[self.context])?;
-                self.call_failure(values[1], call.fail)?;
-                outputs[0] = values[0];
-                1
-            }
+            RtOp::IsolateEnter { .. }
+            | RtOp::IsolateLeave { .. }
+            | RtOp::IsolateCatch { .. }
+            | RtOp::ReserveNew
+            | RtOp::ReserveRefill
+            | RtOp::ReserveDrop => self.isolate_row(op, &args, call.fail, &mut outputs)?,
             RtOp::WriterPush { .. }
             | RtOp::WriterScalar
             | RtOp::BuildStream { .. }

@@ -333,16 +333,46 @@ impl FunctionEmitter<'_> {
             }
             RtOp::Closed(_) => Vec::new(),
             RtOp::StepCatch => self.native_call(hirsel_core_step_catch, &[B, U], &[ptr(CONTEXT)]),
-            RtOp::IsolateEnter => {
+            RtOp::IsolateEnter { reserve: false } => {
                 self.native_call(hirsel_core_isolate_enter, &[B, U], &[ptr(CONTEXT)])
             }
-            RtOp::IsolateLeave => {
+            RtOp::IsolateEnter { reserve: true } => self.native_call(
+                hirsel_core_reserve_enter,
+                &[B, U],
+                &[ptr(CONTEXT), word(args[0].clone())],
+            ),
+            RtOp::ReserveRefill => self.native_call(
+                hirsel_core_reserve_refill,
+                &[B, U],
+                &[ptr(CONTEXT), word(args[0].clone())],
+            ),
+            RtOp::IsolateLeave { reserve: false } => {
                 self.leave(hirsel_core_isolate_leave);
                 Vec::new()
             }
-            RtOp::IsolateCatch => {
+            RtOp::IsolateLeave { reserve: true } => {
+                self.runtime_void(
+                    hirsel_core_reserve_leave,
+                    &[ptr(CONTEXT), word(args[0].clone())],
+                );
+                Vec::new()
+            }
+            RtOp::ReserveDrop => {
+                self.runtime_void(
+                    hirsel_core_reserve_drop,
+                    &[ptr(CONTEXT), word(args[0].clone())],
+                );
+                Vec::new()
+            }
+            RtOp::IsolateCatch { reserve: false } => {
                 self.native_call(hirsel_core_isolate_catch, &[P, K], &[ptr(CONTEXT)])
             }
+            RtOp::IsolateCatch { reserve: true } => self.native_call(
+                hirsel_core_reserve_catch,
+                &[P, K],
+                &[ptr(CONTEXT), word(args[0].clone())],
+            ),
+            RtOp::ReserveNew => self.native_call(hirsel_core_reserve_new, &[U], &[ptr(CONTEXT)]),
             RtOp::WriterPush { .. }
             | RtOp::WriterScalar
             | RtOp::BuildStream { .. }

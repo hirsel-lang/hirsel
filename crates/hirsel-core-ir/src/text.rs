@@ -1689,10 +1689,8 @@ impl BodyParser {
                     "secret_share" => RtOp::SecretShare,
                     "describe_emit" => RtOp::DescribeEmit,
                     "launch_target" => RtOp::LaunchTarget { view: tys(1)?[0] },
-                    "isolate_enter" => RtOp::IsolateEnter,
-                    "isolate_leave" => RtOp::IsolateLeave,
-                    "isolate_catch" => RtOp::IsolateCatch,
                     name if let Some(op) = runtime::step(name) => op,
+                    name if let Some(op) = runtime::isolate(name) => op,
                     name if let Some(op) = runtime::parse_pack(name, &mut tys)? => op,
                     name if let Some(op) = hirsel_core_layout::flow::Op::ALL
                         .iter()

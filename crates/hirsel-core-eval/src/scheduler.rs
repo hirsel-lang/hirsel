@@ -584,6 +584,8 @@ impl<'m> Machine<'m> {
             peak_reserved: 0,
             regions: Vec::new(),
             causes: HashMap::new(),
+            reserves: HashMap::new(),
+            reserves_made: 0,
             arrays: Vec::new(),
             array_steps: Vec::new(),
             carriers: Vec::new(),

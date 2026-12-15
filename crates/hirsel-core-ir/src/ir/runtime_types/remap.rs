@@ -227,9 +227,12 @@ impl RtOp {
             | RtOp::DescribeEmit
             | RtOp::Flow(_)
             | RtOp::Host(_)
-            | RtOp::IsolateEnter
-            | RtOp::IsolateLeave
-            | RtOp::IsolateCatch
+            | RtOp::IsolateEnter { .. }
+            | RtOp::IsolateLeave { .. }
+            | RtOp::IsolateCatch { .. }
+            | RtOp::ReserveNew
+            | RtOp::ReserveRefill
+            | RtOp::ReserveDrop
             | RtOp::StepRoom
             | RtOp::StepPaid
             | RtOp::StepEnter

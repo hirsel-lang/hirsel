@@ -241,9 +241,20 @@ pub enum RtOp {
     ArgsLen,
     ArgsGet,
     Host(HostOp),
-    IsolateEnter,
-    IsolateLeave,
-    IsolateCatch,
+    /// FAIL-16 entry. With `reserve`, the first argument is a prepared reserve
+    /// (PACK-14) whose cell the isolate uses in place of a fresh admission.
+    IsolateEnter {
+        reserve: bool,
+    },
+    IsolateLeave {
+        reserve: bool,
+    },
+    IsolateCatch {
+        reserve: bool,
+    },
+    ReserveNew,
+    ReserveRefill,
+    ReserveDrop,
     StepEnter,
     StepLeave,
     StepCatch,

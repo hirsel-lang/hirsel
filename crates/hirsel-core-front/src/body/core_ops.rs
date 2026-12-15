@@ -116,6 +116,9 @@ pub(crate) enum Kernel {
     CodeCallable,
     CodeDescribe,
     CodeTypeText,
+    ReserveNew,
+    ReserveRefill,
+    ReserveDrop,
     Flow(FlowOp),
     Cell(cell::CellOp),
 }
@@ -150,45 +153,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<Option<ValueId>> {
-        let args = self.kids(n);
         match (entry.module, entry.name) {
-            ("core", "isolate") => {
-                let argument = args.get(1).copied().unwrap_or(n);
-                let forbidden = vals
-                    .first()
-                    .copied()
-                    .flatten()
-                    .is_some_and(|value| self.isolate_descriptor_forbidden(Some(value)))
-                    || args.get(1).is_some_and(|arg| {
-                        self.p
-                            .target(self.at, *arg)
-                            .is_some_and(|target| match target {
-                                Target::Binder(slot) => {
-                                    let var = self.var(*slot);
-                                    matches!(var.origin, Origin::ViewParam | Origin::MutParam)
-                                        && self.contains_callback_kind::<true>(var.ty)
-                                }
-                                _ => false,
-                            })
-                    });
-                if forbidden {
-                    self.refuse(
-                        "FAIL-16",
-                        argument,
-                        "isolate's body may not capture a mutable place",
-                    );
-                } else {
-                    let body_ty = self.p.fns[f]
-                        .params
-                        .first()
-                        .map(|p| subst(&mut self.t, p.ty, types))
-                        .unwrap_or(ERROR);
-                    if let Some(body) = vals.first().copied().flatten() {
-                        return Some(self.lower_isolate(body_ty, body, result, n));
-                    }
-                }
-                Some(None)
-            }
+            ("core", "isolate") => Some(self.pending_isolate(f, types, vals, false, result, n)),
+            ("code", "isolate_in") => Some(self.pending_isolate(f, types, vals, true, result, n)),
             ("target", "unsupported") => self.target_unsupported(n),
             _ => None,
         }
@@ -349,6 +316,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     "code.describe requires the name of a top-level function",
                 );
                 None
+            }
+            Kernel::ReserveNew | Kernel::ReserveRefill | Kernel::ReserveDrop => {
+                self.reserve_kernel(kernel, vals, result, n)
             }
             Kernel::Flow(op) => self.runtime_flow(op, types, vals, result, n),
             Kernel::Cell(op) => self.runtime_cell(op, types, vals, result, n),

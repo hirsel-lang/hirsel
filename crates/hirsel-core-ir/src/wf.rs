@@ -700,7 +700,7 @@ fn handler(b: &Body, bi: usize) -> bool {
     insts.iter().position(|i| catch(b, i)) == Some(0)
 }
 fn catch(b: &Body, i: &Inst) -> bool {
-    matches!(*i, Inst::Call { call } if b.calls[call.index()].callee == Callee::Runtime(RtOp::IsolateCatch))
+    matches!(*i, Inst::Call { call } if matches!(b.calls[call.index()].callee, Callee::Runtime(RtOp::IsolateCatch { .. })))
 }
 
 fn step_catch(b: &Body, bi: usize) -> Option<ValueId> {

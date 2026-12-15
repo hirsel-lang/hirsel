@@ -302,14 +302,14 @@ impl Dfn<'_, '_> {
             })
         };
         match op {
-            RtOp::IsolateEnter => {
+            RtOp::IsolateEnter { reserve: false } => {
                 let r = self.rt("hirsel_rt_isolate_enter", &[]).unwrap();
                 result(self, 0, r, Type::I32);
                 let room = self.code.result_word(0);
                 result(self, 1, room, Type::I64);
                 self.stop_test();
             }
-            RtOp::IsolateLeave => {
+            RtOp::IsolateLeave { reserve: false } => {
                 self.rt("hirsel_rt_isolate_leave", &[]);
             }
             RtOp::FailCauses => {
@@ -317,7 +317,7 @@ impl Dfn<'_, '_> {
                 let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
                 self.branch_failure(&failed, fail, None);
             }
-            RtOp::IsolateCatch => {
+            RtOp::IsolateCatch { reserve: false } => {
                 let r = self.rt("hirsel_rt_isolate_catch", &[]).unwrap();
                 result(self, 0, r.clone(), Type::I32);
                 let caught = self.cmp(Predicate::Eq, &Type::I32, &r, &int(0));

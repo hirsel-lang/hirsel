@@ -381,9 +381,12 @@ impl FastReachState<'_, '_> {
             | RtOp::ArgsLen
             | RtOp::ArgsGet
             | RtOp::Host(_)
-            | RtOp::IsolateEnter
-            | RtOp::IsolateLeave
-            | RtOp::IsolateCatch
+            | RtOp::IsolateEnter { .. }
+            | RtOp::IsolateLeave { .. }
+            | RtOp::IsolateCatch { .. }
+            | RtOp::ReserveNew
+            | RtOp::ReserveRefill
+            | RtOp::ReserveDrop
             | RtOp::StepEnter
             | RtOp::WriterEmitLeaf(_)
             | RtOp::WriterCloseText

@@ -291,6 +291,9 @@ struct Cell {
 }
 struct Reservation {
     limit: Limit,
+    /// The prepared reserve (PACK-14) whose cell this isolate uses, which keeps the
+    /// cell's charge when the isolate ends without a caught failure taking it.
+    reserve: Option<u64>,
     stack_released: bool,
     chain: Vec<Cause>,
     cells: Vec<(Limit, u64)>,
@@ -385,6 +388,10 @@ struct Machine<'m, H = WorldHost<'m>> {
     peak_reserved: u64,
     regions: Vec<Vec<usize>>,
     causes: HashMap<u64, DeliveredCauses>,
+    /// Prepared reserves by word: the limit holding the reserve's cell charge, or
+    /// `None` while spent.
+    reserves: HashMap<u64, Option<Limit>>,
+    reserves_made: u64,
     arrays: Vec<(FieldTy, u64)>,
     array_steps: Vec<(u64, At)>,
     /// Index 0 is always `Seq(u8)`.

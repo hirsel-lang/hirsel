@@ -151,9 +151,12 @@ fn no_callback(op: RtOp) -> bool {
             | GuestTrap
             | CauseNext
             | CauseValue
-            | IsolateEnter
-            | IsolateLeave
-            | IsolateCatch
+            | IsolateEnter { .. }
+            | IsolateLeave { .. }
+            | IsolateCatch { .. }
+            | ReserveNew
+            | ReserveRefill
+            | ReserveDrop
             | StepRoom
             | StepPaid
             | StepEnter

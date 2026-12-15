@@ -1175,6 +1175,27 @@ identity equality and its role in codec derivation stay as specified. It cannot
 denote an entry looked up by key, nor can an unloadable descriptor or bare callable
 escape its image's lifetime, including inside another value.
 
+**Prepared steps.** `code.prepare[M, I, O](take entry, step_limit)`, with
+`entry: Code[fn(M, I) -> (M, O) noalloc]` and `M`, `I`, `O` plain and inert, returns
+`Result[Prepared[M, I, O], Capacity]`. It pays everything a step can need before any step
+runs: the owner value and one isolation reserve, charged as ordinary memory
+([MEM-24](budgets.md#mem-24-logical-charges)) at the size of a cause cell and admitted from
+the current limit. A refused admission returns `Error(c)` and makes no owner.
+`code.step(mut p, mut memory, input)` is `noalloc` and returns
+`Result[O, PreparedError]`, with `PreparedError = Spent | Compute(OutOfTime) | Failed(Causes)`.
+It calls the entry once with a view of `memory` and `input`, under `bound steps` of the
+step limit, inside an isolation ([FAIL-16](failure.md#fail-16-isolation)) whose cell is the
+owner's reserve instead of one admitted at entry; entering admits nothing. Only a return
+commits: `memory` takes the entry's next state and the step returns its reply together. A
+step bound that runs out returns `Compute(OutOfTime)`, and a failure returns
+`Failed(causes)`; both leave `memory` unchanged and release no reply. A failure that used
+the reserve spends it: the reserve becomes the cell after the step, and every later step
+returns `Spent` without calling the entry or changing `memory` until
+`code.refill(mut p)` admits a new reserve outside the step, returning `Result[(), Capacity]`.
+Refill on an unspent reserve admits nothing and returns `Ok(())`. `code.replace(mut p, take next)`
+installs another entry of the same type between steps and returns the previous one; it
+changes neither the reserve nor the step limit. Dropping the owner refunds an unspent reserve.
+
 **Selecting a generation.** `code.slot[F](loader)` creates an empty version-0 slot.
 `code.activate(slot, expected, c)` requires write authority to that slot and a handle
 of its pool and type. Pool identity is checked before mutation. A foreign pool gives

@@ -38,7 +38,7 @@ pub struct Frame {
 /// stay first in its block, and no task is suspended at it.
 fn opens_handler(body: &Body, k: usize) -> bool {
     matches!(body.insts[k], Inst::Call { call }
-        if body.calls[call.index()].callee == Callee::Runtime(RtOp::IsolateCatch))
+        if matches!(body.calls[call.index()].callee, Callee::Runtime(RtOp::IsolateCatch { .. })))
 }
 
 pub fn sites(body: &Body) -> BTreeSet<usize> {

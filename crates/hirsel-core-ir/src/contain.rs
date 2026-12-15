@@ -63,7 +63,8 @@ fn leave(body: &Body, inst: &Inst) -> Option<Layer> {
         Inst::LimitExit => Some(Layer::Bytes),
         Inst::Call { call } => match body.calls.get(call.index())?.callee {
             Callee::Runtime(RtOp::StepLeave) => Some(Layer::Steps),
-            Callee::Runtime(RtOp::IsolateLeave) => Some(Layer::Isolate),
+            // A reserve leave names its reserve, which the shared leave row cannot carry.
+            Callee::Runtime(RtOp::IsolateLeave { reserve: false }) => Some(Layer::Isolate),
             _ => None,
         },
         _ => None,
@@ -331,7 +332,7 @@ mod tests {
         assert_eq!(plan.entered, BTreeMap::from([(op(RtOp::StepEnter), head)]));
         assert_eq!(
             plan.leaves,
-            BTreeMap::from([(op(RtOp::IsolateLeave), 0x123)])
+            BTreeMap::from([(op(RtOp::IsolateLeave { reserve: false }), 0x123)])
         );
         assert_eq!(
             plan.left,

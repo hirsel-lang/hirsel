@@ -114,6 +114,8 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             root: Some(Limit::new(limit, None, 0)),
             regions: Vec::new(),
             causes: HashMap::new(),
+            reserves: HashMap::new(),
+            reserves_made: 0,
             arrays: Vec::new(),
             array_steps: Vec::new(),
             carriers: Vec::new(),

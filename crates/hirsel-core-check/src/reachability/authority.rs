@@ -127,9 +127,12 @@ impl Node {
             | RtOp::GuestTrap
             | RtOp::CauseNext
             | RtOp::CauseValue
-            | RtOp::IsolateEnter
-            | RtOp::IsolateLeave
-            | RtOp::IsolateCatch
+            | RtOp::IsolateEnter { .. }
+            | RtOp::IsolateLeave { .. }
+            | RtOp::IsolateCatch { .. }
+            | RtOp::ReserveNew
+            | RtOp::ReserveRefill
+            | RtOp::ReserveDrop
             | RtOp::StepRoom
             | RtOp::StepPaid
             | RtOp::StepEnter

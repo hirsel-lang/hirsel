@@ -58,8 +58,8 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::CtBarrier
         | RtOp::CauseNext
         | RtOp::CauseValue
-        | RtOp::IsolateEnter
-        | RtOp::IsolateLeave
+        | RtOp::IsolateEnter { reserve: false }
+        | RtOp::IsolateLeave { reserve: false }
         | RtOp::StepEnter
         | RtOp::StepRemaining
         | RtOp::StepEnterClamped
@@ -106,7 +106,7 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::WriterFieldValue { .. }
         | RtOp::WriterFinishRecord { .. }
         | RtOp::FailCauses
-        | RtOp::IsolateCatch
+        | RtOp::IsolateCatch { reserve: false }
         | RtOp::WorkSteps => Ok(Runtime::MayFail),
         RtOp::MapHashBytes
         | RtOp::MapHashWord
@@ -236,7 +236,14 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::Crc64Nvme
         | RtOp::GuestExit
         | RtOp::GuestTrap
-        | RtOp::Mldsa65Verify => Err(format!("unavailable runtime operation {op:?}")),
+        | RtOp::Mldsa65Verify
+        // A prepared step's reserve lives in the native kernel (PACK-14).
+        | RtOp::IsolateEnter { reserve: true }
+        | RtOp::IsolateLeave { reserve: true }
+        | RtOp::IsolateCatch { reserve: true }
+        | RtOp::ReserveNew
+        | RtOp::ReserveRefill
+        | RtOp::ReserveDrop => Err(format!("unavailable runtime operation {op:?}")),
     }
 }
 

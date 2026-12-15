@@ -475,9 +475,9 @@ tags!(RtOp {
     20 => ArgsLen,
     21 => ArgsGet,
     22 => Host(part0),
-    27 => IsolateEnter,
-    28 => IsolateLeave,
-    29 => IsolateCatch,
+    27 => IsolateEnter { reserve },
+    28 => IsolateLeave { reserve },
+    29 => IsolateCatch { reserve },
     30 => StepEnter,
     31 => StepLeave,
     32 => StepCatch,
@@ -630,6 +630,9 @@ tags!(RtOp {
     192 => ProfLink,
     193 => ProfUnitState,
     194 => ProfCount,
+    195 => ReserveNew,
+    196 => ReserveRefill,
+    197 => ReserveDrop,
 });
 
 tags!(Wait {
