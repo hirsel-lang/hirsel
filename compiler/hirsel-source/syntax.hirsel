@@ -99,13 +99,14 @@ pub const NO_TOKEN: u32 = 4294967295
 /// qualified type's path runs from token `module` to token `name`, the dots between them
 /// included. An integer argument, such as an `Inline` length, is a `Named` integer token.
 /// A callable type's parameter types are a range of `Module.type_args`; its `scope` is
-/// PLAIN for `fn`, SCOPED for `scoped fn` and VIEW for `scoped[view] fn`.
+/// PLAIN for `fn`, SCOPED for `scoped fn` and VIEW for `scoped[view] fn`, and `noalloc`
+/// is whether its header ends with `noalloc`.
 pub type TypeExpr: key =
     Named(name: u32, args: Range)
     | Qualified(module: u32, name: u32, args: Range)
     | UnitType(token: u32)
     | TupleType(items: Range, token: u32)
-    | FnType(scope: u8, params: Range, result: Option[TypeId], token: u32)
+    | FnType(scope: u8, params: Range, result: Option[TypeId], noalloc: bool, token: u32)
 
 /// Tokens are indexes into `Module.tokens`, which holds no comment rows.
 pub type Expr: key =
@@ -122,8 +123,9 @@ pub type Expr: key =
     // Statements are a range of `Module.stmts`.
     | Block(stmts: Range, tail: Option[ExprId], token: u32)
     | Return(value: Option[ExprId], token: u32)
-    | Loop(body: ExprId, token: u32)
-    | While(condition: ExprId, body: ExprId, token: u32)
+    // `limit` is the `n` of `loop limit n` or `while c limit n`.
+    | Loop(body: ExprId, limit: Option[ExprId], token: u32)
+    | While(condition: ExprId, body: ExprId, limit: Option[ExprId], token: u32)
     | For(pattern: PatId, iter: ExprId, body: ExprId, token: u32)
     // `low .. high`, or `low ..= high` when `inclusive`.
     | Interval(low: ExprId, high: ExprId, inclusive: bool, token: u32)
@@ -143,8 +145,16 @@ pub type Expr: key =
     | Moved(mode: u8, operand: ExprId, token: u32)
     // A direct path with explicit call types, a range of `Module.type_args`.
     | Explicit(callee: ExprId, types: Range, token: u32)
-    // A function literal: its parameters, a range of `Module.params`.
-    | Closure(params: Range, result: Option[TypeId], body: ExprId, token: u32)
+    // A function literal: its parameters, a range of `Module.params`; `scope` is PLAIN,
+    // SCOPED or VIEW as for a callable type.
+    | Closure(
+        scope: u8,
+        params: Range,
+        result: Option[TypeId],
+        noalloc: bool,
+        body: ExprId,
+        token: u32,
+    )
     // `bound bytes size { body }`: the body under a new byte limit of `size`.
     | Bound(size: ExprId, body: ExprId, token: u32)
     | SizeOf(ty: TypeId, token: u32)
@@ -487,20 +497,7 @@ fn type_expr(mut p: Parser) -> Result[TypeId, Fault] {
 // `fn(A, ..) -> R`, `scoped fn(..)` or `scoped[view] fn(..)`; no result is `()`.
 fn fn_type(mut p: Parser) -> Result[TypeId, Fault] {
     let at = here(p)
-    let mut scope = PLAIN
-    if keyword_is(p, "scoped") {
-        p.at += 1
-        scope = SCOPED
-        if kind_is(p, lex.LBRACKET) {
-            p.at += 1
-            if !keyword_is(p, "view") {
-                return Error(refuse(p, UNSUPPORTED))
-            }
-            p.at += 1
-            expect_kind(mut p, lex.RBRACKET)?
-            scope = VIEW
-        }
-    }
+    let scope = callable_scope(mut p)?
     if !keyword_is(p, "fn") {
         return Error(refuse(p, EXPECTED_TYPE))
     }
@@ -526,8 +523,46 @@ fn fn_type(mut p: Parser) -> Result[TypeId, Fault] {
         p.at += 1
         result = Some(type_expr(mut p)?)
     }
+    let noalloc = word_is(p, lex.IDENT, "noalloc")
+    if noalloc {
+        p.at += 1
+    }
     let params = type_range(mut p, items)
-    Ok(push_type(mut p, FnType(scope: scope, params: params, result: result, token: at)))
+    Ok(push_type(
+        mut p,
+        FnType(scope: scope, params: params, result: result, noalloc: noalloc, token: at),
+    ))
+}
+
+// The scope a callable type or literal starts with: PLAIN, `scoped` or `scoped[view]`.
+fn callable_scope(mut p: Parser) -> Result[u8, Fault] {
+    if !keyword_is(p, "scoped") {
+        return Ok(PLAIN)
+    }
+    p.at += 1
+    if !kind_is(p, lex.LBRACKET) {
+        return Ok(SCOPED)
+    }
+    p.at += 1
+    if !keyword_is(p, "view") {
+        return Error(refuse(p, UNSUPPORTED))
+    }
+    p.at += 1
+    expect_kind(mut p, lex.RBRACKET)?
+    Ok(VIEW)
+}
+
+// `limit n` or `forever` after a loop's header: the expression of `n`, or None.
+fn loop_limit(mut p: Parser) -> Result[Option[ExprId], Fault] {
+    if word_is(p, lex.IDENT, "forever") {
+        p.at += 1
+        return Ok(None)
+    }
+    if !word_is(p, lex.IDENT, "limit") {
+        return Ok(None)
+    }
+    p.at += 1
+    Ok(Some(expression(mut p)?))
 }
 
 // `()`, a parenthesized type, or a tuple type `(A, B, ..)`; `(A,)` has one item.
@@ -954,9 +989,10 @@ fn primary(mut p: Parser) -> Result[ExprId, Fault] {
     if keyword_is(p, "loop") {
         p.at += 1
         enter(mut p)?
+        let limit = loop_limit(mut p)?
         let body = block(mut p)?
         leave(mut p)
-        return Ok(push(mut p, Loop(body: body, token: at)))
+        return Ok(push(mut p, Loop(body: body, limit: limit, token: at)))
     }
     if keyword_is(p, "while") {
         p.at += 1
@@ -965,9 +1001,10 @@ fn primary(mut p: Parser) -> Result[ExprId, Fault] {
         }
         enter(mut p)?
         let condition = expression(mut p)?
+        let limit = loop_limit(mut p)?
         let body = block(mut p)?
         leave(mut p)
-        return Ok(push(mut p, While(condition: condition, body: body, token: at)))
+        return Ok(push(mut p, While(condition: condition, body: body, limit: limit, token: at)))
     }
     if keyword_is(p, "for") {
         p.at += 1
@@ -985,19 +1022,8 @@ fn primary(mut p: Parser) -> Result[ExprId, Fault] {
         leave(mut p)
         return Ok(push(mut p, For(pattern: n, iter: iter, body: body, token: at)))
     }
-    if keyword_is(p, "fn") && next_is(p, lex.LPAREN) {
-        p.at += 1
-        let params = param_list(mut p)?
-        let mut result: Option[TypeId] = None
-        if operator_is(p, "->") {
-            p.at += 1
-            result = Some(type_expr(mut p)?)
-        }
-        if !kind_is(p, lex.LBRACE) {
-            return Error(refuse(p, UNSUPPORTED))
-        }
-        let body = block(mut p)?
-        return Ok(push(mut p, Closure(params: params, result: result, body: body, token: at)))
+    if (keyword_is(p, "fn") && next_is(p, lex.LPAREN)) || keyword_is(p, "scoped") {
+        return closure(mut p)
     }
     if t.kind == lex.CHAR || t.kind == lex.KEYWORD || t.kind == lex.LABEL {
         return Error(refuse(p, UNSUPPORTED))
@@ -1092,6 +1118,7 @@ fn while_let(mut p: Parser, at: u32) -> Result[ExprId, Fault] {
     }
     p.at += 1
     let value = expression(mut p)?
+    let limit = loop_limit(mut p)?
     let body = block(mut p)?
     leave(mut p)
     let stop = push(mut p, Break(value: None, token: at))
@@ -1101,7 +1128,43 @@ fn while_let(mut p: Parser, at: u32) -> Result[ExprId, Fault] {
     let m = push(mut p, Match(subject: value, arms: Range(start: start, len: 2), token: at))
     let stmts = Range(start: int.narrow(list.len(p.stmts)), len: 0)
     let inner = push(mut p, Block(stmts: stmts, tail: Some(m), token: at))
-    Ok(push(mut p, Loop(body: inner, token: at)))
+    Ok(push(mut p, Loop(body: inner, limit: limit, token: at)))
+}
+
+// A function literal: `fn(..) -> R { .. }`, after `scoped` or `scoped[view]` when scoped,
+// with `noalloc` after its header when written.
+fn closure(mut p: Parser) -> Result[ExprId, Fault] {
+    let at = here(p)
+    let scope = callable_scope(mut p)?
+    if !keyword_is(p, "fn") || !next_is(p, lex.LPAREN) {
+        return Error(refuse(p, UNSUPPORTED))
+    }
+    p.at += 1
+    let params = param_list(mut p)?
+    let mut result: Option[TypeId] = None
+    if operator_is(p, "->") {
+        p.at += 1
+        result = Some(type_expr(mut p)?)
+    }
+    let noalloc = word_is(p, lex.IDENT, "noalloc")
+    if noalloc {
+        p.at += 1
+    }
+    if !kind_is(p, lex.LBRACE) {
+        return Error(refuse(p, UNSUPPORTED))
+    }
+    let body = block(mut p)?
+    Ok(push(
+        mut p,
+        Closure(
+            scope: scope,
+            params: params,
+            result: result,
+            noalloc: noalloc,
+            body: body,
+            token: at,
+        ),
+    ))
 }
 
 fn empty_block(mut p: Parser, at: u32) -> ExprId {

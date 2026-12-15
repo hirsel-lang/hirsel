@@ -192,8 +192,9 @@ pub type Signature {
 /// matches (`pat_kind`, `pat_target`, `pat_bits`); per pattern field, the payload field
 /// it matches. Locals are numbered across the module: those of function `i` start at
 /// `local_base[i]`, its parameters first. Function literal `k` is function `n + k` of `n`
-/// source functions, its signature the captured words' address and then its parameters;
-/// `called` holds each function named as a value with its callable type.
+/// source functions, its signature the address of its captured places' addresses and then
+/// its parameters; `called` holds each function named as a value with its callable type.
+/// String literal `e` is a list header at address `bits[e]` in `statics`.
 pub type Checked {
     tys: List[types.TypeRow],
     types: List[u32],
@@ -214,6 +215,8 @@ pub type Checked {
     pat_field: List[u32],
     lifted: List[Lifted],
     called: List[(u32, u32)],
+    // The static text segment, at `STATIC`.
+    statics: List[u8],
     entry: Option[u32]
 }
 
@@ -261,9 +264,11 @@ pub type Ctx {
     lifted: List[Lifted],
     called: List[(u32, u32)],
     // Per enclosing function literal: the first local it binds and the outer locals it
-    // reads.
+    // reads and writes.
     floors: List[u32],
     captures: List[List[u32]],
+    writes: List[List[u32]],
+    statics: List[u8],
     // The argument expression being checked, or NONE.
     arg: u32,
     // The field expression an index is being checked on, which may name a column, or NONE.
@@ -341,6 +346,39 @@ pub fn text(m: source.syntax.Module, c: Ctx, t: u32) -> String {
     types.type_text(m, c.tys, t)
 }
 
+// The type of a parameter or `let` binding, which alone may be callable: a scoped
+// callable lives no longer than the call it is passed to, so no result, field or element
+// holds one.
+pub fn slot_type(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    unit: u32,
+    id: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    let FnType(
+        scope: s,
+        params: r,
+        result: res,
+        noalloc: na,
+        token: t,
+    ) = source.syntax.type_expr_of(m, id) else {
+        return resolve_type(m, mut c, unit, id)
+    }
+    if s == source.syntax.PLAIN {
+        return Error(refuse(m, t, "a plain `fn` type is outside the subset"))
+    }
+    let mut items: List[u32] = list.new()
+    for i in low(r) .. high(r) {
+        list.push(mut items, slot_type(m, mut c, unit, m.type_args[i])?)
+    }
+    let result = match res {
+        Some(x) => resolve_type(m, mut c, unit, x)?,
+        None => types.UNIT,
+    }
+    let params = tuple_of(mut c, items)
+    Ok(intern(mut c, types.CallableOf(params: params, result: result, noalloc: na)))
+}
+
 fn resolve_type(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -349,20 +387,8 @@ fn resolve_type(
 ) -> Result[u32, Refusal] {
     match source.syntax.type_expr_of(m, id) {
         UnitType(..) => Ok(types.UNIT),
-        FnType(scope: s, params: r, result: res, token: t) => {
-            if s == source.syntax.PLAIN {
-                return Error(refuse(m, t, "a plain `fn` type is outside the subset"))
-            }
-            let mut items: List[u32] = list.new()
-            for i in low(r) .. high(r) {
-                list.push(mut items, resolve_type(m, mut c, unit, m.type_args[i])?)
-            }
-            let result = match res {
-                Some(x) => resolve_type(m, mut c, unit, x)?,
-                None => types.UNIT,
-            }
-            let params = tuple_of(mut c, items)
-            Ok(intern(mut c, types.CallableOf(params: params, result: result)))
+        FnType(token: t, ..) => {
+            Error(refuse(m, t, "a callable type is only a parameter or `let` type"))
         }
         TupleType(items: r, ..) => {
             let mut items: List[u32] = list.new()
@@ -709,7 +735,10 @@ pub fn expect(
     got: u32,
     want: u32,
 ) -> Result[(), Refusal] {
-    if want != types.NO_TYPE && got != want && got != types.NEVER {
+    if want != types.NO_TYPE
+        && got != want
+        && got != types.NEVER
+        && !(types.same_callable(c.tys, got, want) && types.callable_noalloc(c.tys, got)) {
         return Error(refuse(
             m,
             token_of(m, e), "expected \(text(m, c, want)), found \(text(m, c, got))",
@@ -733,11 +762,8 @@ pub fn expr(
             } else if k.kind == source.lex.BYTES {
                 no_alloc(m, c, t)?
                 intern(mut c, types.ListOf(types.U8))
-            } else if k.kind == source.lex.STRING {
-                no_alloc(m, c, t)?
-                types.STRING
-            } else if k.kind == source.lex.RAW_LINE {
-                no_alloc(m, c, t)?
+            } else if k.kind == source.lex.STRING || k.kind == source.lex.RAW_LINE {
+                static_text(m, mut c, e, t)?
                 types.STRING
             } else if k.kind == source.lex.BOOL {
                 fold(
@@ -760,9 +786,7 @@ pub fn expr(
         }
         Unit(..) => types.UNIT,
         Name(token: t) => name(m, mut c, e, t, want)?,
-        Closure(params: ps, result: r, body: b, token: t) => {
-            closure(m, mut c, e, ps, r, b, t, want)?
-        }
+        Closure(..) => closure(m, mut c, e, want)?,
         Unary(op: op, operand: x, token: t) => {
             if op == source.syntax.NEG {
                 match source.syntax.expr(m, x) {
@@ -910,7 +934,8 @@ pub fn expr(
             }
             types.NEVER
         }
-        Loop(body: b, ..) => {
+        Loop(body: b, limit: n, ..) => {
+            loop_limit(m, mut c, n)?
             c.loops += 1
             list.push(mut c.breaks, types.NEVER)
             list.push(mut c.break_want, want)
@@ -923,7 +948,8 @@ pub fn expr(
             }
             broke
         }
-        While(condition: x, body: b, ..) => {
+        While(condition: x, body: b, limit: n, ..) => {
+            loop_limit(m, mut c, n)?
             let ct = expr(m, mut c, x, types.BOOL)?
             expect(m, c, x, ct, types.BOOL)?
             c.loops += 1
@@ -1533,6 +1559,18 @@ fn binary(
     )
 }
 
+fn loop_limit(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    n: Option[source.syntax.ExprId],
+) -> Result[(), Refusal] {
+    let Some(x) = n else {
+        return Ok(())
+    }
+    let got = expr(m, mut c, x, types.U64)?
+    expect(m, c, x, got, types.U64)
+}
+
 fn assigned(m: source.syntax.Module, x: source.syntax.ExprId) -> Option[u32] {
     match source.syntax.expr(m, x) {
         Name(token: n) => Some(n),
@@ -1556,7 +1594,7 @@ fn block(
         match m.stmts[s] {
             Let(name: n, mutable: mutable, ty: ty, value: v) => {
                 let declared = match ty {
-                    Some(tt) => resolve_type(m, mut c, c.unit, tt)?,
+                    Some(tt) => slot_type(m, mut c, c.unit, tt)?,
                     None => types.NO_TYPE,
                 }
                 let got = expr(m, mut c, v, declared)?
@@ -1595,6 +1633,7 @@ fn block(
                 if !c.local_mut[int.widen(local)] {
                     return Error(refuse(m, n, "assignment to an immutable binding"))
                 }
+                written(mut c, local)
                 let lt = expr(m, mut c, x, types.NO_TYPE)?
                 let float_arithmetic = types.is_float(lt)
                     && (
@@ -1714,6 +1753,8 @@ pub fn check(m: source.syntax.Module) -> Result[Checked, Refusal] {
         called: list.new(),
         floors: list.new(),
         captures: list.new(),
+        writes: list.new(),
+        statics: list.new(),
         arg: NONE,
         column: NONE,
         declaring: true,
@@ -1811,7 +1852,12 @@ pub fn check(m: source.syntax.Module) -> Result[Checked, Refusal] {
                     return Error(refuse(m, p.name, "parameter named twice"))
                 }
             }
-            let pt = resolve_type(m, mut c, f.unit, p.ty)?
+            let pt = slot_type(m, mut c, f.unit, p.ty)?
+            if types.callable_parts(c.tys, pt) != None
+                && p.mode != source.syntax.PLAIN
+                && p.mode != source.syntax.VIEW {
+                return Error(refuse(m, p.name, "a callable parameter is only read"))
+            }
             list.push(mut params, pt)
             list.push(mut modes, p.mode)
         }
@@ -1875,6 +1921,7 @@ pub fn check(m: source.syntax.Module) -> Result[Checked, Refusal] {
         pat_field: take pat_field,
         lifted: take lifted,
         called: take called,
+        statics: take statics,
         ..,
     ) = take c
     Ok(Checked(
@@ -1897,6 +1944,7 @@ pub fn check(m: source.syntax.Module) -> Result[Checked, Refusal] {
         pat_field: take pat_field,
         lifted: take lifted,
         called: take called,
+        statics: take statics,
         entry: entry,
     ))
 }
