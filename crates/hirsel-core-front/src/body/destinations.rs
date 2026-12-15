@@ -168,6 +168,10 @@ impl Cx<'_, '_, '_> {
         to: Option<AddressId>,
         fresh: bool,
     ) -> (TyId, Option<ValueId>) {
+        debug_assert!(
+            to.is_none_or(|at| matches!(self.b.addresses[at.index()].ty, PlaceTy::Declared(_))),
+            "only aggregate results have a destination"
+        );
         let outer = std::mem::replace(&mut self.destination, to.map(|to| (n, to, fresh)));
         let result = self.expr(n, want);
         self.destination = outer;

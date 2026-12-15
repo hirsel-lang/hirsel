@@ -381,7 +381,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             } else {
                 element_slot(self)
             };
-            let (_, value) = self.expr_into_field(child, expect(item), slot.map(|s| s.0), true);
+            let destination = match slot {
+                Some((at, Rep::Place(_))) => Some(at),
+                _ => None,
+            };
+            let (_, value) = self.expr_into_field(child, expect(item), destination, true);
             if let (Some(header), Some(length), true) = (header, length, self.live()) {
                 let pushed = !repeat
                     && closed
