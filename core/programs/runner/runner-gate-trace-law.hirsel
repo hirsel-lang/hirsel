@@ -540,3 +540,118 @@ fn test_runner_gate_trace(
     let _ = stdout.write(out, t.out)
     Ok(())
 }
+
+const RA_STREAMS: u32 = 4
+
+const RA_ROUNDS: u64 = 6
+
+// One Release per sealed Head group; each carries its group's call rows.
+fn ra_groups(rig: W3cRig, mut rows: List[Bytes]) -> u64 {
+    let mut groups = 0u64
+    while let Ok(Command(take message)) = channel.try_receive(plain_messages(rig.releases)) {
+        if let Released(Release(version: Some(_), owed: take owed, ..)) = take message {
+            groups += 1u64
+            for row in owed.outcomes {
+                let mut one: Bytes = list.new()
+                group_row(rig, row, mut one)
+                list.push(mut rows, take one)
+            }
+        }
+    }
+    groups
+}
+
+// Calls already waiting when the journal is free join the group it seals, and none
+// is acknowledged before that group is durable: each round's calls, all ready at
+// once, come back as one Release, and a crash after the last one keeps every reply.
+fn ready_arrivals_one_group(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(1048576u64)
+    let (dir, server) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(41u64))
+    let db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let mut rig = gt_rig(take db, None, tasks, clock, Migrate, trace_sink)
+    rig.head.wakes = true
+    let lease = result.unwrap(head_lease(copy_wire_head(rig.owner.head)))
+    let base = gt_version(rig)
+    let mut calls = 0u64
+    for round in 0 .. RA_ROUNDS {
+        let mut want: Bytes = list.new()
+        let (to_head, from_head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(8u64)
+        for s in 0 .. RA_STREAMS {
+            let value = 1000u32 * s + int.narrow(round)
+            let mut items: List[HeadIn] = list.new()
+            list.push(
+                mut items,
+                group_request(rig, lease, GroupCall(stream: s, p: round, value: value)),
+            )
+            calls += 1u64
+            group_expected(s, round, w3c_ok(base + calls), mut want)
+            if let Error(
+                _,
+            ) = channel.try_send(
+                to_head,
+                RunRequests(Requests(to: Some(copy_port(wire_me(rig.owner))), items: take items)),
+            ) {
+                return Error("ready arrivals: the inbox is full")
+            }
+        }
+        let _ = take to_head
+        let mut no_triggers: Option[triggers.Tables] = None
+        let mut failed_cleanup: Option[(SessionId, CloseCause)] = None
+        let _ = result
+            .unwrap(serve_head(
+            mut rig.head,
+            take from_head,
+            place_order(),
+            None,
+            mut no_triggers,
+            mut failed_cleanup,
+        ))
+        let mut rows: List[Bytes] = list.new()
+        let groups = ra_groups(rig, mut rows)
+        if groups != 1u64 || list.len(rows) != int.widen(RA_STREAMS) {
+            return Error(
+                "ready arrivals: round \(round) sealed \(groups) groups for \(list.len(rows)) replies",
+            )
+        }
+        let mut got: Bytes = list.new()
+        for row in rows {
+            list.append(mut got, row)
+        }
+        if got != want {
+            return Error("ready arrivals: round \(round) replies differ")
+        }
+    }
+    let _ = take lease
+    drop(take rig)
+    let (take image, _) = fate_crash_unmount(take dir, take server)
+    let mut cut = take image
+    let mut plan = std.sim.world.plan(43u64)
+    std.sim.fs.crash(mut cut, mut plan)
+    let (again, again_server) = fate_crash_mount(tasks, clock, take cut, std.sim.world.plan(47u64))
+    options.settings.create = Some(false)
+    let reopened = result.unwrap(store.open(tasks, again, clock, random, options))
+    let at = store.snapshot(reopened)
+    let kept = store.version(at)
+    drop(take reopened)
+    let _ = fate_crash_unmount(take again, take again_server)
+    if kept != base + calls {
+        return Error("ready arrivals: reopen kept \(kept), acknowledged \(base + calls)")
+    }
+    Ok(())
+}
+
+@test
+fn ready_arrivals_join_the_free_group(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    ready_arrivals_one_group(tasks, clock, random, trace_sink)
+}
