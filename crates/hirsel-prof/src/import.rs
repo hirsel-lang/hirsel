@@ -820,10 +820,10 @@ mod tests {
     fn runtime_observation_refuses_unassigned_kind() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runtime.observations");
-        let mut wire = b"HIRSOBS4".to_vec();
+        let mut wire = b"HIRSOBS5".to_vec();
         // Both frames have no words or bytes. Kind 30 is unassigned; 65,534 is END.
         for kind in [30u16, 65_534] {
-            let mut header = [0; 20];
+            let mut header = [0; hirsel_observation_format::HEADER_BYTES];
             header[12..14].copy_from_slice(&kind.to_le_bytes());
             wire.extend_from_slice(&header);
         }
@@ -834,7 +834,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unassigned runtime observation kind 30 in HIRSOBS4"
+            "unassigned runtime observation kind 30 in HIRSOBS5"
         );
     }
 
@@ -842,22 +842,32 @@ mod tests {
     fn runtime_observation_preserves_received_loss_footers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runtime.observations");
-        let mut wire = b"HIRSOBS4".to_vec();
-        let mut record = |ts: u64, tid: u32, kind: u16, words: &[u64]| {
+        let mut wire = b"HIRSOBS5".to_vec();
+        let mut record = |ts: u64, tid: u32, sequence: u64, kind: u16, words: &[u64]| {
             wire.extend_from_slice(&ts.to_le_bytes());
             wire.extend_from_slice(&tid.to_le_bytes());
             wire.extend_from_slice(&kind.to_le_bytes());
             wire.extend_from_slice(&(words.len() as u16).to_le_bytes());
             wire.extend_from_slice(&0u32.to_le_bytes());
+            wire.extend_from_slice(&sequence.to_le_bytes());
             for word in words {
                 wire.extend_from_slice(&word.to_le_bytes());
             }
             wire.len()
         };
-        record(30, 41, 65_535, &[0, 12]);
-        record(10, 99, 65_535, &[7, 19]);
-        let no_end = record(20, 41, 65_535, &[5, 23]);
-        let end = record(40, 0, 65_534, &[]);
+        let mut footer = |ts, tid, id, lost, emitted| {
+            for n in 0..emitted {
+                record(ts, tid, id, 16, &[1, n, 0, 0, 0, n]);
+            }
+            if lost != 0 {
+                record(ts, tid, id, 28, &[1, lost, 1, ts, 1]);
+            }
+            record(ts, tid, id, 65_535, &[lost, emitted, 0, emitted + lost, 1])
+        };
+        footer(30, 41, 0, 0, 12);
+        footer(10, 99, 1, 7, 19);
+        let no_end = footer(20, 41, 2, 5, 23);
+        let end = record(40, 0, u64::MAX, 65_534, &[3, 1, 1]);
 
         let footers = [(0, 0, 41, 0, 12), (0, 1, 99, 7, 19), (0, 2, 41, 5, 23)];
         for (length, expected, lost, emitted, complete) in [

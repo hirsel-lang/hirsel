@@ -8,16 +8,6 @@ pub(super) fn loss_ledger_quality(
     db: &Connection,
     warnings: &mut Vec<&'static str>,
 ) -> Result<Option<(u64, u64)>> {
-    let has_loss_ledger = db
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'loss_ledger'",
-            [],
-            |_| Ok(()),
-        )
-        .is_ok();
-    if !has_loss_ledger {
-        return Ok(None);
-    }
     let mut stmt =
         db.prepare("SELECT source, cause, count FROM loss_ledger ORDER BY source, cause")?;
     let mut entries = 0u64;
@@ -31,6 +21,7 @@ pub(super) fn loss_ledger_quality(
         total_loss = total_loss.saturating_add(n);
         let label = match (source.as_str(), cause.as_str()) {
             ("writer", "lost") => Some("lost_runtime_events"),
+            ("writer", "evicted") => Some("evicted_runtime_events"),
             ("writer", "omitted") => Some("omitted_runtime_events"),
             ("interval", _) => Some("incomplete_stage_intervals"),
             ("unit", "open") => Some("open_unit_slices"),
@@ -224,7 +215,7 @@ pub(super) fn losses(db: &Connection, limit: usize) -> Result<Value> {
     )?;
     let gaps = select_result(
         db,
-        "SELECT id, tid, cause, count, first_ns, last_ns
+        "SELECT id, tid, cause, count, first_ns, last_ns, sequence, category
          FROM runtime_gap
          ORDER BY first_ns, id LIMIT ?1",
         [limit_sql],
@@ -239,24 +230,17 @@ pub(super) fn losses(db: &Connection, limit: usize) -> Result<Value> {
         [limit_sql],
         limit,
     )?;
-    let mut result = json!({
+    Ok(json!({
         "ledger": ledger,
         "gaps": gaps,
         "footers": footers,
-    });
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='worker_coverage')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        result["workers"] = select_result(
+        "workers": select_result(
             db,
             "SELECT * FROM worker_coverage ORDER BY sequence LIMIT ?1",
             [limit_sql],
             limit,
-        )?;
-    }
-    Ok(result)
+        )?,
+    }))
 }
 
 #[cfg(test)]

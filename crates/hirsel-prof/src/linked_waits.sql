@@ -33,7 +33,7 @@ evidence AS (
                 WHEN EXISTS (SELECT 1 FROM linked l WHERE l.root=r.id AND l.boundary IS NOT NULL)
                     THEN 'incomplete_dependency'
                 WHEN EXISTS (SELECT 1 FROM runtime_gap g
-                             WHERE g.category IN ('joins','unknown') AND g.first_ns <= r.end_ns)
+                             WHERE g.category='link' AND g.first_ns <= r.end_ns)
                     THEN 'possible_missing_link'
                 ELSE 'observed' END AS status
     FROM requests r

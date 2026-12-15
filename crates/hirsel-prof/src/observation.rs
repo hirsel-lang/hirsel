@@ -13,6 +13,9 @@ use crate::memory::{MemoryEvent, MemoryImport};
 use crate::profile::{Result, Timestamp, Unsigned};
 use crate::record::parse_mappings;
 
+mod evidence;
+pub(super) use evidence::writer_id;
+use evidence::{Evidence, Snapshot};
 mod runs;
 use runs::{DEFAULT_MAX_FANIN, DEFAULT_RUN_BUDGET_BYTES, RunWriter, SortedRuns};
 
@@ -93,9 +96,12 @@ pub(crate) enum RecordKind {
         stack: Vec<u8>,
     },
     Join(JoinRecord),
-    End(Option<Coverage>),
+    End(Coverage),
+    Snapshot(Snapshot),
     Loss {
-        sequence: Option<u64>,
+        evicted: u64,
+        attempts: u64,
+        retired: bool,
         lost: u64,
         memory_emitted: u64,
     },
@@ -103,15 +109,16 @@ pub(crate) enum RecordKind {
 
 impl RecordKind {
     fn decode_parts(
+        sequence: u64,
         wire: u16,
         words: &[u64],
         bytes_len: usize,
         bytes: Option<Vec<u8>>,
     ) -> Result<Self> {
         let kind = Kind::from_wire(wire)
-            .ok_or_else(|| format!("unassigned runtime observation kind {wire} in HIRSOBS4"))?;
+            .ok_or_else(|| format!("unassigned runtime observation kind {wire} in HIRSOBS5"))?;
         let bytes_empty = bytes_len == 0;
-        if bytes_empty && let Some(join) = JoinRecord::decode(kind, words)? {
+        if bytes_empty && let Some(join) = JoinRecord::decode(kind, words, sequence)? {
             return Ok(Self::Join(join));
         }
         let record = match (kind, words, bytes_empty) {
@@ -232,25 +239,22 @@ impl RecordKind {
                 event: MemoryEvent::decode(kind, words)?,
                 stack: bytes.unwrap_or_default(),
             },
-            (Kind::End, [], true) => Self::End(None),
-            (Kind::End, &[expected, tasks @ 0..=1, memory @ 0..=1], true) => {
-                Self::End(Some(Coverage {
-                    expected,
-                    tasks: tasks == 1,
-                    memory: memory == 1,
-                }))
+            (Kind::End, &[expected, tasks @ 0..=1, memory @ 0..=1], true) => Self::End(Coverage {
+                expected,
+                tasks: tasks == 1,
+                memory: memory == 1,
+            }),
+            (Kind::Loss, &[lost, memory_emitted, evicted, attempts, retired @ 0..=1], true) => {
+                Self::Loss {
+                    lost,
+                    memory_emitted,
+                    evicted,
+                    attempts,
+                    retired: retired == 1,
+                }
             }
-            (Kind::Loss, &[lost, memory_emitted, sequence], true) => Self::Loss {
-                sequence: Some(sequence),
-                lost,
-                memory_emitted,
-            },
-            (Kind::Loss, &[lost, memory_emitted], true) => Self::Loss {
-                sequence: None,
-                lost,
-                memory_emitted,
-            },
-            (Kind::End | Kind::Loss, _, _) => {
+            (Kind::Snapshot, _, true) => Self::Snapshot(Snapshot::decode(words)?),
+            (Kind::End | Kind::Loss | Kind::Snapshot, _, _) => {
                 return Err("invalid runtime observation footer".into());
             }
             (
@@ -287,6 +291,7 @@ impl RecordKind {
 }
 
 pub(crate) struct Record {
+    sequence: u64,
     pub ts: u64,
     pub tid: u32,
     pub kind: RecordKind,
@@ -299,13 +304,6 @@ pub(crate) struct Coverage {
     memory: bool,
 }
 
-struct LossFooter {
-    sequence: Option<u64>,
-    tid: u32,
-    lost: u64,
-    memory_emitted: u64,
-}
-
 pub(crate) struct ImportOptions {
     pub seed_mappings: bool,
     pub runtime_samples: bool,
@@ -315,7 +313,7 @@ pub(crate) struct ImportOptions {
 
 pub(crate) struct Observation {
     runs: SortedRuns,
-    loss_footers: Vec<LossFooter>,
+    evidence: Evidence,
     coverage: Option<Coverage>,
     runtime_events: u64,
     has_mappings: bool,
@@ -338,10 +336,10 @@ impl Observation {
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if magic != MAGIC {
-            return Err("invalid runtime observation header".into());
+            return Err("unsupported runtime observation header, expected HIRSOBS5".into());
         }
         let mut writer = RunWriter::new(budget_bytes, max_fanin);
-        let mut loss_footers = Vec::new();
+        let mut evidence = Evidence::default();
         let mut runtime_events = 0u64;
         let mut has_mappings = false;
         let mut lost = 0u64;
@@ -368,17 +366,36 @@ impl Observation {
                 break;
             }
             decode_words(&payload[..words_len * 8], &mut words_buf);
-            match RecordKind::decode_parts(kind, &words_buf, bytes_len, None)? {
+            let sequence = u64::from_le_bytes(header[20..].try_into()?);
+            match RecordKind::decode_parts(sequence, kind, &words_buf, bytes_len, None)? {
                 RecordKind::End(meta) => {
-                    coverage = meta;
+                    if sequence != u64::MAX || tid != 0 {
+                        return Err("invalid runtime end identity".into());
+                    }
+                    coverage = Some(meta);
+                    evidence.validate(meta)?;
                     if file.read(&mut [0])? != 0 {
                         return Err("data after runtime observation end".into());
                     }
                     complete = true;
                     break;
                 }
+                RecordKind::Snapshot(mut snapshot) => {
+                    if seq != 0
+                        || evidence.snapshot.is_some()
+                        || !evidence.order.is_empty()
+                        || sequence != u64::MAX
+                        || tid != 0
+                    {
+                        return Err("misplaced rolling snapshot header".into());
+                    }
+                    snapshot.at = ts;
+                    evidence.snapshot = Some(snapshot);
+                }
                 RecordKind::Loss {
-                    sequence,
+                    evicted,
+                    attempts,
+                    retired,
                     lost: worker_lost,
                     memory_emitted: worker_mem,
                 } => {
@@ -388,20 +405,23 @@ impl Observation {
                     memory_emitted = memory_emitted
                         .checked_add(worker_mem)
                         .ok_or("runtime memory record count overflows")?;
-                    loss_footers.push(LossFooter {
-                        tid,
+                    evidence.footer(
                         sequence,
-                        lost: worker_lost,
-                        memory_emitted: worker_mem,
-                    });
+                        tid,
+                        ts,
+                        [worker_lost, worker_mem, evicted, attempts],
+                        retired,
+                    )?;
                 }
                 decoded => {
+                    evidence.observe(sequence, tid, ts, &decoded)?;
                     has_mappings |= matches!(decoded, RecordKind::Mapping(_));
                     if !matches!(
                         decoded,
                         RecordKind::Mapping(_)
                             | RecordKind::CpuSample { .. }
                             | RecordKind::CodeFrames { .. }
+                            | RecordKind::Join(JoinRecord::Gap { .. })
                     ) {
                         runtime_events += 1;
                     }
@@ -410,10 +430,13 @@ impl Observation {
                 }
             }
         }
+        if evidence.snapshot.is_some() && !complete {
+            return Err("interrupted rolling snapshot".into());
+        }
         Ok(Self {
             runs: writer.finish()?,
             coverage,
-            loss_footers,
+            evidence,
             runtime_events,
             has_mappings,
             lost,
@@ -448,8 +471,14 @@ impl Observation {
             let word_bytes = words_len * 8;
             decode_words(&payload[..word_bytes], &mut words_buf);
             let bytes = (bytes_len != 0).then(|| payload[word_bytes..].to_vec());
-            let kind = RecordKind::decode_parts(kind, &words_buf, bytes_len, bytes)?;
-            visit(Record { ts, tid, kind })
+            let sequence = u64::from_le_bytes(header[20..].try_into()?);
+            let kind = RecordKind::decode_parts(sequence, kind, &words_buf, bytes_len, bytes)?;
+            visit(Record {
+                sequence,
+                ts,
+                tid,
+                kind,
+            })
         })
     }
 
@@ -558,8 +587,15 @@ impl Observation {
             memory.finish(
                 db,
                 mode.as_str(),
-                db.query_row("SELECT coalesce(sum(count),0) FROM runtime_gap WHERE category IN ('memory','unknown')", [], |row| row.get::<_, Unsigned>(0))?.0,
-                self.coverage.filter(|meta| meta.expected == self.loss_footers.len() as u64).map(|_| self.memory_emitted),
+                db.query_row(
+                    "SELECT coalesce(sum(count),0) FROM runtime_gap WHERE category='memory'",
+                    [],
+                    |row| row.get::<_, Unsigned>(0),
+                )?
+                .0,
+                self.coverage
+                    .filter(|meta| meta.expected == self.evidence.order.len() as u64)
+                    .map(|_| self.memory_emitted),
                 unknown,
                 live,
             )?;
@@ -595,13 +631,6 @@ impl Observation {
                 "INSERT INTO run_meta VALUES ('runtime_workers_expected',?1)",
                 [i64::try_from(meta.expected)?],
             )?;
-            if self
-                .loss_footers
-                .iter()
-                .any(|f| f.sequence.is_none_or(|id| id >= meta.expected))
-            {
-                return Err("invalid runtime worker sequence".into());
-            }
         }
         if let Some((tasks, memory)) = self
             .coverage
@@ -610,15 +639,12 @@ impl Observation {
         {
             db.execute("INSERT INTO run_meta VALUES ('tasks_enabled',?1), ('joins_enabled',?1), ('memory_enabled',?2)", (tasks, memory))?;
         }
-        db.execute(
-            "INSERT INTO run_meta VALUES ('runtime_workers_retired',?1)",
-            [self.loss_footers.len() as i64],
-        )?;
+        self.evidence.store_meta(db)?;
         db.execute_batch(
-            "INSERT INTO run_meta SELECT 'runtime_tasks_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='tasks';
-             INSERT INTO run_meta SELECT 'runtime_joins_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='joins';
-             INSERT INTO run_meta SELECT 'runtime_memory_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='memory';
-             INSERT INTO run_meta SELECT 'runtime_cpu_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='cpu';
+            "INSERT INTO run_meta SELECT 'runtime_tasks_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category IN ('tasks','wake') AND cause!='evicted';
+             INSERT INTO run_meta SELECT 'runtime_joins_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category IN ('mark','link','unit','counter') AND cause!='evicted';
+             INSERT INTO run_meta SELECT 'runtime_memory_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='memory' AND cause!='evicted';
+             INSERT INTO run_meta SELECT 'runtime_cpu_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='cpu' AND cause!='evicted';
              INSERT INTO run_meta SELECT 'open_waits',count(*) FROM task_slice
                WHERE state IN ('waiting','provider') AND end_ns IS NULL;"
         )?;
@@ -637,25 +663,13 @@ impl Observation {
                 (key, Unsigned(value)),
             )?;
         }
+        evidence::qualify_timings(db)?;
         attribute_host_samples(db)?;
         Ok(())
     }
 
     pub(crate) fn store_loss_footers(&self, db: &Connection) -> Result<()> {
-        let mut insert = db.prepare(
-            "INSERT INTO runtime_loss_footer (stream_id, ordinal, tid, lost, memory_emitted, sequence)
-             VALUES (0, ?1, ?2, ?3, ?4, ?5)",
-        )?;
-        for (ordinal, footer) in self.loss_footers.iter().enumerate() {
-            insert.execute((
-                i64::try_from(ordinal)?,
-                footer.tid,
-                Unsigned(footer.lost),
-                Unsigned(footer.memory_emitted),
-                footer.sequence.map(i64::try_from).transpose()?,
-            ))?;
-        }
-        Ok(())
+        self.evidence.store(db)
     }
 }
 
@@ -680,7 +694,7 @@ fn attribute_host_samples(db: &Connection) -> Result<()> {
     db.execute_batch(
         "UPDATE cpu_sample AS s SET host_stack_interval_id = (
              SELECT h.id FROM host_stack_interval h JOIN thread t ON t.id = s.thread_id
-             WHERE h.tid = t.tid AND s.ts_ns >= h.start_ns AND s.ts_ns < h.end_ns
+             WHERE h.boundary IS NULL AND h.tid = t.tid AND s.ts_ns >= h.start_ns AND s.ts_ns < h.end_ns
              ORDER BY h.start_ns DESC LIMIT 1
          ) WHERE s.stack_root = 'host';
          UPDATE cpu_sample SET task_id = (
@@ -688,7 +702,7 @@ fn attribute_host_samples(db: &Connection) -> Result<()> {
          ) WHERE host_stack_interval_id IS NOT NULL;
          UPDATE cpu_sample AS s SET task_id = (
              SELECT r.task_id FROM task_slice r JOIN thread t ON t.id = s.thread_id
-             WHERE r.state = 'running' AND r.tid = t.tid
+             WHERE r.boundary IS NULL AND r.state = 'running' AND r.tid = t.tid
                AND s.ts_ns >= r.start_ns AND s.ts_ns < r.end_ns
              ORDER BY r.start_ns DESC LIMIT 1
          ) WHERE s.task_id IS NULL;",
@@ -708,8 +722,8 @@ struct Import<'a> {
     // The most recent non-running scheduler state and the active dispatch
     // have different end points. Dispatch is paired on its actual OS thread.
     states: HashMap<Task, i64>,
-    dispatches: HashMap<(Task, u32, Option<i64>), i64>,
-    host: HashMap<u32, (i64, Task, u64)>,
+    dispatches: HashMap<(Task, u64, Option<i64>), i64>,
+    host: HashMap<u64, (i64, Task, u64)>,
     io: HashMap<u64, Timing>,
     unpaired: u64,
 }
@@ -796,14 +810,14 @@ impl<'a> Import<'a> {
                 )?;
                 if self
                     .dispatches
-                    .insert((key, tid, worker), self.db.last_insert_rowid())
+                    .insert((key, record.sequence, worker), self.db.last_insert_rowid())
                     .is_some()
                 {
                     self.unpaired += 1;
                 }
             }
             RecordKind::DispatchEnd { task, worker } => {
-                match self.dispatches.remove(&(task, tid, worker)) {
+                match self.dispatches.remove(&(task, record.sequence, worker)) {
                     Some(id) => self.close_slice(id, time)?,
                     None => self.unpaired += 1,
                 }
@@ -831,13 +845,13 @@ impl<'a> Import<'a> {
                 )?;
                 if self
                     .host
-                    .insert(tid, (self.db.last_insert_rowid(), key, site))
+                    .insert(record.sequence, (self.db.last_insert_rowid(), key, site))
                     .is_some()
                 {
                     self.unpaired += 1;
                 }
             }
-            RecordKind::HostEnd { task, site } => match self.host.remove(&tid) {
+            RecordKind::HostEnd { task, site } => match self.host.remove(&record.sequence) {
                 Some((id, key, at)) if key == task && at == site => {
                     self.db.execute(
                         "UPDATE host_stack_interval SET end_ns=?2 WHERE id=?1",
@@ -905,6 +919,7 @@ impl<'a> Import<'a> {
             | RecordKind::CodeFrames { .. }
             | RecordKind::Memory { .. }
             | RecordKind::Join(_)
+            | RecordKind::Snapshot(_)
             | RecordKind::End(_)
             | RecordKind::Loss { .. } => {}
         }

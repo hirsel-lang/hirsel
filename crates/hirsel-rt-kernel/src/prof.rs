@@ -19,6 +19,7 @@ use {
 };
 
 mod coverage;
+mod rolling;
 use coverage::{Gaps, end, loss_footer, nested};
 
 const DEFAULT_CHUNK_BYTES: usize = RECORD_BYTES;
@@ -27,6 +28,7 @@ const LIVE_MEMORY_CHUNK_BYTES: usize = 512 * 1024;
 const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 thread_local! {
+    static ROLLING: RefCell<Option<rolling::Handle>> = const { RefCell::new(None) };
     static WRITER: RefCell<Option<Writer>> = const { RefCell::new(None) };
     static TASKS: Cell<bool> = const { Cell::new(false) };
 }
@@ -82,6 +84,7 @@ pub struct Thread {
     memory_emitted: AtomicU64,
     tid: u32,
     sequence: u64,
+    attempts: AtomicU64,
     tail: std::sync::OnceLock<Gaps>,
 }
 
@@ -94,6 +97,7 @@ impl Thread {
             memory_emitted: 0.into(),
             tid,
             sequence: 0,
+            attempts: 0.into(),
             tail: Default::default(),
         })
     }
@@ -108,6 +112,7 @@ pub struct Writer {
     lost: u64,
     memory_emitted: u64,
     gaps: Gaps,
+    attempts: u64,
     /// The drain of a live run, woken as each chunk seals.
     drain: Option<Arc<Shared>>,
 }
@@ -123,6 +128,7 @@ impl Writer {
             lost: 0,
             memory_emitted: 0,
             gaps: Gaps::default(),
+            attempts: 0,
             drain: None,
         }
     }
@@ -144,6 +150,7 @@ impl Writer {
     }
 
     pub fn append_at(&mut self, now: u64, kind: Kind, words: &[u64], bytes: &[u8]) {
+        self.attempts += 1;
         self.memory_emitted += u64::from(kind.is_memory());
         let cause = if self.flush_gaps(now) {
             match self.write(now, kind, words, bytes) {
@@ -186,6 +193,7 @@ impl Writer {
             kind as u16,
             words_len,
             bytes_len,
+            self.thread.sequence,
         ));
         for (dst, word) in dst[HEADER_BYTES..].chunks_exact_mut(8).zip(words) {
             dst.write_copy_of_slice(&word.to_le_bytes());
@@ -203,6 +211,7 @@ impl Drop for Writer {
             let _ = self.thread.tail.set(self.gaps);
         }
         self.seal();
+        self.thread.attempts.store(self.attempts, Ordering::Relaxed);
         self.thread.lost.store(self.lost, Ordering::Relaxed);
         self.thread
             .memory_emitted
@@ -211,19 +220,28 @@ impl Drop for Writer {
     }
 }
 
-fn header(ts: u64, tid: u32, kind: u16, words: u16, bytes: u32) -> [u8; HEADER_BYTES] {
+fn header(
+    ts: u64,
+    tid: u32,
+    kind: u16,
+    words: u16,
+    bytes: u32,
+    sequence: u64,
+) -> [u8; HEADER_BYTES] {
     let mut header = [0; HEADER_BYTES];
     header[..8].copy_from_slice(&ts.to_le_bytes());
     header[8..12].copy_from_slice(&tid.to_le_bytes());
     header[12..14].copy_from_slice(&kind.to_le_bytes());
     header[14..16].copy_from_slice(&words.to_le_bytes());
-    header[16..].copy_from_slice(&bytes.to_le_bytes());
+    header[16..20].copy_from_slice(&bytes.to_le_bytes());
+    header[20..].copy_from_slice(&sequence.to_le_bytes());
     header
 }
 
 /// A writer in use on this thread counts as present.
 pub(crate) fn enabled() -> bool {
-    WRITER.with(|slot| slot.try_borrow().map_or(true, |writer| writer.is_some()))
+    ROLLING.with(|slot| slot.borrow().is_some())
+        || WRITER.with(|slot| slot.try_borrow().map_or(true, |writer| writer.is_some()))
 }
 
 pub(crate) fn now_ns() -> u64 {
@@ -231,6 +249,16 @@ pub(crate) fn now_ns() -> u64 {
 }
 
 pub(crate) fn append(kind: Kind, words: &[u64], bytes: &[u8]) {
+    if ROLLING.with(|slot| {
+        if let Some(writer) = slot.borrow().as_ref() {
+            writer.append(kind, words, bytes);
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
     WRITER.with(|slot| {
         let Ok(mut slot) = slot.try_borrow_mut() else {
             return nested(kind);
@@ -256,6 +284,7 @@ pub(super) fn task_state([unit, id]: [u64; 2], state: State, reason: Reason, obj
 }
 
 struct Shared {
+    rolling: Option<Arc<rolling::Recorder>>,
     tasks: bool,
     chunk_bytes: usize,
     live_memory: bool,
@@ -285,6 +314,10 @@ impl Worker {
             return Self(false);
         };
         let tid = crate::host::sys::thread_id() as u32;
+        if let Some(recorder) = &shared.rolling {
+            ROLLING.set(Some(recorder.register(tid)));
+            return Self(true);
+        }
         let (mut thread, capacity) = match Thread::new(tid, shared.chunk_bytes) {
             Ok(thread) => (thread, shared.chunk_bytes),
             #[expect(clippy::unwrap_used, reason = "zero capacity allocates nothing")]
@@ -311,6 +344,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         if self.0 {
+            ROLLING.set(None);
             install(None);
         }
     }
@@ -379,6 +413,8 @@ impl Run {
 
     fn start_with(replay: bool) -> Option<Self> {
         let path = std::env::var_os("HIRSEL_PROFILE")?;
+        let rolling = std::env::var_os("HIRSEL_OBSERVER_RECORDER_BYTES");
+        let delay = std::env::var_os("HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS");
         let size = std::env::var_os("HIRSEL_PROFILE_CHUNK_BYTES");
         let memory = match crate::mem_prof::read_settings() {
             Ok(settings) => settings,
@@ -399,9 +435,22 @@ impl Run {
         // SAFETY: the generated executable calls this at process entry.
         unsafe {
             std::env::remove_var("HIRSEL_PROFILE");
+            std::env::remove_var("HIRSEL_OBSERVER_RECORDER_BYTES");
+            std::env::remove_var("HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS");
             std::env::remove_var("HIRSEL_PROFILE_CHUNK_BYTES");
             std::env::remove_var("HIRSEL_PROFILE_TASKS");
             std::env::remove_var("HIRSEL_PROFILE_CPU_HZ");
+        }
+        if rolling.is_some() || delay.is_some() {
+            if replay || !tasks || memory.is_some() || hz.is_some() || rolling.is_none() {
+                eprintln!("hirsel: rolling capture requires live runtime tasks only");
+                return None;
+            }
+            let budget = rolling.and_then(|s| s.to_str()?.parse().ok()).unwrap_or(0);
+            let threshold = delay.map(|s| s.to_str().and_then(|v| v.parse().ok()).unwrap_or(0));
+            return rolling::start(std::path::Path::new(&path), budget, threshold)
+                .map_err(|error| eprintln!("hirsel: cannot start rolling profile: {error}"))
+                .ok();
         }
         let hz = match hz {
             None => None,
@@ -479,12 +528,13 @@ impl Run {
                 .filter(|line| !line.is_empty())
             {
                 let len = u32::try_from(line.len()).map_err(io::Error::other)?;
-                output.write_all(&header(stamp, pid, Kind::Mapping as u16, 0, len))?;
+                output.write_all(&header(stamp, pid, Kind::Mapping as u16, 0, len, u64::MAX))?;
                 output.write_all(line)?;
             }
         }
         output.flush()?;
         let shared = Arc::new(Shared {
+            rolling: None,
             tasks,
             chunk_bytes,
             live_memory,
@@ -622,6 +672,7 @@ fn write_residency(
         Kind::ResidentSnapshot as u16,
         2,
         0,
+        u64::MAX,
     ))?;
     output.write_all(&label.to_le_bytes())?;
     output.write_all(&read.rss.to_le_bytes())?;
@@ -632,6 +683,7 @@ fn write_residency(
             Kind::ResidentMember as u16,
             3,
             0,
+            u64::MAX,
         ))?;
         output.write_all(&label.to_le_bytes())?;
         output.write_all(&id.to_le_bytes())?;
@@ -727,11 +779,13 @@ impl Drop for Callback {
 }
 
 pub(crate) fn timing_start() -> u64 {
-    if WRITER.with(|slot| {
-        slot.try_borrow().map_or(true, |writer| {
-            writer.as_ref().is_some_and(|writer| writer.tasks)
+    if ROLLING.with(|slot| slot.borrow().is_some())
+        || WRITER.with(|slot| {
+            slot.try_borrow().map_or(true, |writer| {
+                writer.as_ref().is_some_and(|writer| writer.tasks)
+            })
         })
-    }) {
+    {
         now_ns()
     } else {
         0
@@ -750,6 +804,7 @@ pub(crate) fn pending(token: u64, start: u64) {
 
 #[cfg(feature = "testing")]
 pub mod testing {
+    pub use super::rolling::harness;
     use super::*;
 
     /// Run `emit` while this thread's writer is in use, as code reached from

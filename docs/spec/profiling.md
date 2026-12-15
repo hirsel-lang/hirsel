@@ -82,7 +82,7 @@ the mapping and relative PC when neither source is available.
 The default path is `profile.hprof`.
 
 A `.hprof` is a self-contained SQLite database with `application_id =
-0x48505246` and `user_version = 7`. Readers open the current version
+0x48505246` and `user_version = 8`. Readers open the current version
 read-only and refuse other versions. A `cpu_sample` row's `cpu` is NULL when
 the host does not report which CPU ran the sampled thread.
 Source snippets and symbol names are recorded in the database so it can travel
@@ -249,6 +249,42 @@ and enables CPU sampling after recording the initial mappings.
 The profiler opens per-CPU events until the CPU count times the target's
 thread count plus one reaches 1000, when it uses one set of events per thread
 that follows the thread across CPUs.
+
+### Rolling capture
+
+Rolling capture keeps recent runtime task and join history for an explicitly
+profiled run, so an operator can save it while the program keeps running.
+
+```text
+hirsel prof run --tasks --set host.prof.recorder_bytes=BYTES [--set host.prof.snapshot_after_ns=NS] [--out FILE.hprof] ...
+hirsel prof snapshot FILE.hprof
+```
+
+`host.prof.recorder_bytes` selects rolling capture and caps all of its
+memory at that many bytes, at least 1048576. The cap covers producer buffers,
+retained history, bookkeeping and snapshot working space. Rolling capture
+requires `--tasks` and records no CPU samples or memory. It refuses `--mem`,
+`--pmu`, `--kernel`, `host.prof.cpu_hz`, `host.prof.stack_bytes`,
+`prof replay` and `prof attach`. Both settings come from `--set` only.
+
+`host.prof.snapshot_after_ns` saves one snapshot for each request observed
+open for that many nanoseconds, before the request finishes.
+`hirsel prof snapshot FILE.hprof` saves one manually. `FILE.hprof` is the
+running capture's `--out` path. Each snapshot is a separate, finished
+profile named `FILE.hprof.<n>.hprof`, numbered from 1, and the command prints its
+path on stdout. A snapshot that overlaps another is refused or coalesced, and
+a failed snapshot reports an error. The final retained window goes to
+`FILE.hprof` when the program exits.
+
+Read snapshots with the usual queries. After each rolling profile, a
+second stderr line gives `snapshot_trigger`, `snapshot_ns`,
+`trigger_request`, `retained_first_ns`, `retained_last_ns`, the attempted
+runtime events and their disjoint fates (`runtime_events_retained`,
+`runtime_events_evicted`, `runtime_events_dropped`,
+`runtime_events_omitted`), `runtime_workers_active`,
+`runtime_workers_pooled`, `trigger_tracking_gaps` and `verdict`. It uses
+the names in `quality`. A null value is unavailable. `prof losses` reports
+what the retained history cannot support.
 
 ## Memory and budgets
 
@@ -448,16 +484,16 @@ has a scheduler-local runtime ID and a profile-wide ID. A causal edge records
 the witnessed source, destination and object. Timer, external and unresolved
 wakes end the measured chain. Latest reads and publishes do not park.
 
-Each worker appends to two preallocated host chunks outside the program's
+In ordinary capture, each worker appends to two preallocated host chunks outside the program's
 memory budget. `HIRSEL_PROFILE_CHUNK_BYTES` sets each chunk's size in
-bytes for all runtime streams, from 65,536 bytes to 67,108,864 bytes.
+bytes for ordinary runtime streams, from 65,536 bytes to 67,108,864 bytes.
 Live memory defaults to 524,288 bytes. Other streams default to 65,536 bytes.
 A drain thread writes sealed chunks, and sealing a chunk wakes it. A full
 buffer drops the new record, and so does a record emitted while its
 thread's writer is already in use, such as from an allocation inside it.
 Each registration receives a zero-based sequence number. The drain writes
-one LOSS footer for each retired writer with its OS thread ID, drop count,
-memory record attempts and sequence. `runtime_loss_footer` retains every
+one LOSS footer for each retired writer. It carries the producer loss total,
+memory attempts, evictions, payload attempts and retirement bit. `runtime_loss_footer` retains every
 received footer, including zeroes, keyed by stream ID and file ordinal.
 `worker_coverage` separates losses by writer sequence and category even
 when a thread ID recurs. A gap on one sequence cannot pay down another
@@ -466,7 +502,8 @@ sequence's footer.
 END gives the registered writer count and the task and memory enable bits.
 The task switch controls join collection too. `runtime_trace_complete` says
 only whether END arrived. Compare `runtime_workers_expected` with
-`runtime_workers_retired` to check retirement. Missing END leaves the expected
+`runtime_workers_observed` for coverage and `runtime_workers_retired` for
+retirement. Missing END leaves the expected
 count unknown. Without a runtime stream, task, join and memory collection
 are disabled. `run_meta` and JSON quality expose `cpu_enabled`, `tasks_enabled`,
 `joins_enabled` and `memory_enabled`. CPU refers to the sampling event
@@ -481,7 +518,39 @@ from that sum. Otherwise only observed memory drops are reported and
 the attempt count is absent. Observations take no scheduler turn and add
 no tape event.
 
-The runtime stream starts with the magic `HIRSOBS4`. Its assigned record
+### Rolling evidence
+
+Rolling capture stores task and join payloads in fixed per-writer rings.
+The byte budget pays for those slots, worker identities, request watches,
+gap summaries, a writer census, the recorder thread stack and a separate
+serialized cut. A writer that cannot take its slot immediately records a
+drop. The reader copies only complete events under exclusive access to one
+slot at a time. It releases all slots before writing the cut. The offline
+profiler converts the finished stream to SQLite outside the target process.
+CPU, mappings and memory collection are disabled for rolling captures.
+
+A manual, threshold or exit cut records its trigger time. A threshold cut
+keeps the ID and begin time of the request that was open at the trigger,
+even when the ring no longer holds the begin. A request can end before
+its worker is observed. The recorder tracks one breach per observed begin.
+`trigger_tracking_gaps` counts begins it could not watch.
+
+`worker_coverage` reports active and retired writers as of the census.
+`observed_ns` timestamps the sample of each writer. Event bounds are
+null for empty rings. Different workers can be observed at different
+times. Neither the bounds nor a complete file imply continuous coverage.
+Retiring a writer preserves its ring until another registration needs the
+slot. Sequence −1 pools older writers and excess registrations with lost
+detail. `runtime_workers_pooled` counts them. Gap bounds are conservative
+extrema over each cause and category and survive reuse of the ring.
+With all writers observed, `runtime_events_attempted` equals retained plus
+evicted plus dropped plus omitted. A missing footer leaves attempts unknown. `runtime_events_lost` sums dropped and omitted. Unit totals remain
+cumulative since capture start. No window delta is inferred without a baseline.
+
+The runtime stream starts with the magic `HIRSOBS5`. Each little-endian
+header contains timestamp (u64), thread ID (u32), kind and word count
+(u16 each), byte count (u32) and writer sequence (u64). The all-ones
+sequence denotes stream metadata or pooled evidence. Its assigned record
 kinds are one table, `Kind` in `hirsel-observation-format`, which both the
 runtime writer and import use:
 
@@ -494,6 +563,7 @@ runtime writer and import use:
 | 13–14 | CpuSample, CodeFrames |
 | 16–23 | Alloc, Peak, BudgetScope, ScopeStack, MemoryMeta, SlackMember, ResidentSnapshot, ResidentMember |
 | 24–29 | Mark, Link, UnitState, Counter, Gap, UnitTime |
+| 31 | Snapshot (trigger, request, begin, threshold, budget, charge, pooled count, active pooled count, missed watches) |
 | 65 534 | END |
 | 65 535 | LOSS |
 
@@ -533,7 +603,7 @@ ordinary build pays no allocation, wake, timer or wire field for them.
 | Link | member kind and ID, container kind and ID |
 | UnitState | Unit, state, cause, pending eligible work |
 | Counter | counter, entity kind, entity ID, value |
-| Gap | drop cause, count, first and last drop time, writer sequence and category |
+| Gap | cause, count, first and last affected times, category |
 | UnitTime | Unit, state, cause, nanoseconds and entries since the capture began |
 
 A begin and the next end of the same stage and entity form one
@@ -542,7 +612,7 @@ A begin and the next end of the same stage and entity form one
 interval. A point is an interval of zero length. A begin without an end is
 `open`, a second begin before an end leaves the first `reopened`, and an end
 without an earlier begin is `missing_begin`. An interval spanning a window
-in which a writer lost or omitted join records is `gap`, because its edges may belong to
+in which a writer missed or evicted timing marks is `gap`, because its edges may belong to
 different intervals. Such rows have no duration and contribute to no
 summary. Import orders records by the per-process
 monotonic clock, so an end stamped before its begin on another worker is
@@ -582,7 +652,7 @@ every request it released and once in `stage_busy`.
 
 `prof stages` also returns three tables computed from the profile. Each
 [query](../../crates/hirsel-prof/src/linked_waits.sql) can run through
-`prof sql` on an existing v7 profile.
+`prof sql` on a v8 profile.
 
 - `linked_waits` follows membership from each request and its members to
   their containers. A wait reached through several paths appears once per
@@ -637,14 +707,16 @@ the time spent with eligible work pending. `counter_rate` gives each counter
 per second of the join window and per completed request.
 
 Writers keep separate gap windows by cause and category. `lost` means both
-chunks await the drain. `omitted` covers oversized and reentrant writes.
-The category tag is the kind number of Task, Mark, Alloc or CpuSample.
-Pending gaps precede the next record. At retirement the drain writes any
+chunks await the drain or a rolling slot is unavailable. `omitted` covers
+oversized and reentrant writes. `evicted` counts stored events
+removed by reuse. The category tag is the kind number of Task, Wake, Mark,
+Link, Counter, UnitState, Alloc or CpuSample. A missing Link can withhold
+attribution while leaving elapsed time intact.
+Ordinary capture writes pending gaps before the next record. At retirement the drain writes any
 remaining gaps before LOSS, even when both chunks were full. `runtime_gap`
 holds the windows. `loss_ledger` lists located gaps, interval boundaries,
 open waits and Unit observations, `unlocated` drops per footer,
-`missing_worker` counts and `truncated` streams. Chunks never
-overwrite stored records. Any non-empty `loss_ledger` degrades `quality.verdict`
+`missing_worker` counts and `truncated` streams. Ordinary capture never overwrites stored records. Any non-empty `loss_ledger` degrades `quality.verdict`
 with explicit warnings and surfaces in `prof summary`, `prof stages`,
 `prof units` and `prof losses`.
 
@@ -694,7 +766,10 @@ and object when both records carry one. A paired wake ends the blocked
 interval. `slice_end_ns` retains the following state timestamp. Missing
 or ambiguous wakes, timestamp ties, external wakes and capture loss appear
 in `boundary`. An open wait has a null end and `open_wait`. Task gaps
-intersecting the slice through its next state yield `event_loss`. A wake
+intersecting the slice through its next state yield `event_loss` or
+`evicted` and withhold the wait duration. The `boundary` on task slices,
+host intervals and I/O operations qualifies the observed endpoints.
+A wake
 can come from any worker. Missing retirement evidence or unlocated loss
 yields `incomplete_trace`. Neither boundary permits a causal hop.
 

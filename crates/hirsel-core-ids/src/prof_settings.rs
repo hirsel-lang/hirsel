@@ -49,6 +49,22 @@ pub const MEM_ENTRIES: Field = Field {
     max: 1048576,
 };
 
+/// A rolling capture holds producer buffers, retained history, bookkeeping and snapshot working space within this many bytes. Setting it selects rolling capture.
+pub const RECORDER_BYTES: Field = Field {
+    key: "host.prof.recorder_bytes",
+    default: 0,
+    min: 1048576,
+    max: isize::MAX as u64,
+};
+
+/// A rolling capture saves one snapshot for each request observed open this many nanoseconds.
+pub const SNAPSHOT_AFTER_NS: Field = Field {
+    key: "host.prof.snapshot_after_ns",
+    default: 0,
+    min: 1,
+    max: u64::MAX,
+};
+
 /// Transport of memory settings from an explicit observer to its own child.
 pub const MEMORY_ENV: [&str; 4] = [
     "HIRSEL_OBSERVER_RSS_MS",

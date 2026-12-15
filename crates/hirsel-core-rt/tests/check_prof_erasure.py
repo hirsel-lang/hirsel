@@ -20,7 +20,10 @@ RUNTIME = re.compile(
     r"|hirsel_rt_kernel::(?:code::frames|fiber::profile_stack_top|tasks::\w+::prof_)"
 )
 MARKERS = {"hirsel_core_prof_" + name for name in ("count", "link", "mark", "unit_state")}
-SIGNATURES = (b"hirsel_core_prof_", b"HIRSOBS4", b"HIRSEL_PROFILE", b"hirsel-sampler", b"hirsel-profile")
+SIGNATURES = (
+    b"hirsel_core_prof_", b"HIRSOBS5", b"HIRSEL_PROFILE", b"hirsel-sampler", b"hirsel-profile",
+    b"HIRSEL_OBSERVER_RECORDER_BYTES", b"HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS",
+)
 
 
 def check(path, mode):

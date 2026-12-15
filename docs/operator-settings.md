@@ -950,6 +950,18 @@ The native host binds this `u64` at startup. Default: 80. Replay memory includes
 
 The native host binds this `u64` at startup. Default: 65536. Explicit memory observation can track 1 through 1048576 entries. Exhaustion records lost state in the capture.
 
+<a id="host-prof-recorder-bytes"></a>
+
+## `host.prof.recorder_bytes`
+
+The native host binds this `u64` at startup. Default: 0. A rolling capture holds producer buffers, retained history, bookkeeping and snapshot working space within this many bytes. Setting it selects rolling capture.
+
+<a id="host-prof-snapshot-after-ns"></a>
+
+## `host.prof.snapshot_after_ns`
+
+The native host binds this `u64` at startup. Default: 0. A rolling capture saves one snapshot for each request observed open this many nanoseconds.
+
 <a id="host-embed-client-bytes"></a>
 
 ## `host.embed.client_bytes`

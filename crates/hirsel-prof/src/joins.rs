@@ -43,7 +43,7 @@ pub(crate) enum JoinRecord {
         value: u64,
     },
     Gap {
-        sequence: Option<u64>,
+        sequence: u64,
         category: &'static str,
         cause: GapCause,
         count: u64,
@@ -61,7 +61,7 @@ fn entity(kind: u64, id: u64) -> Result<EntityKey> {
 }
 
 impl JoinRecord {
-    pub(crate) fn decode(kind: Kind, words: &[u64]) -> Result<Option<Self>> {
+    pub(crate) fn decode(kind: Kind, words: &[u64], sequence: u64) -> Result<Option<Self>> {
         Ok(Some(match (kind, words) {
             (Kind::Mark, &[stage, edge, kind, id, width, bytes, reason]) => Self::Mark {
                 stage: code(Stage::from_wire, stage, "stage")?,
@@ -98,20 +98,17 @@ impl JoinRecord {
                 entity: entity(kind, id)?,
                 value,
             },
-            (Kind::Gap, &[cause, count, first, last, ref scope @ ..]) => {
-                let (sequence, category) = match scope {
-                    [] => (None, "unknown"),
-                    &[id, tag] => (
-                        Some(id),
-                        match u16::try_from(tag).ok().and_then(Kind::from_wire) {
-                            Some(Kind::Task) => "tasks",
-                            Some(Kind::Mark) => "joins",
-                            Some(Kind::Alloc) => "memory",
-                            Some(Kind::CpuSample) => "cpu",
-                            _ => return Err("invalid runtime gap category".into()),
-                        },
-                    ),
-                    _ => return Err("invalid runtime gap scope".into()),
+            (Kind::Gap, &[cause, count, first, last, tag]) => {
+                let category = match u16::try_from(tag).ok().and_then(Kind::from_wire) {
+                    Some(Kind::Task) => "tasks",
+                    Some(Kind::Mark) => "mark",
+                    Some(Kind::Link) => "link",
+                    Some(Kind::UnitState) => "unit",
+                    Some(Kind::Counter) => "counter",
+                    Some(Kind::Wake) => "wake",
+                    Some(Kind::Alloc) => "memory",
+                    Some(Kind::CpuSample) => "cpu",
+                    _ => return Err("invalid runtime gap category".into()),
                 };
                 if count == 0 || first > last {
                     return Err("invalid runtime gap window".into());
@@ -349,7 +346,7 @@ impl Joins {
                 first,
                 last,
             } => {
-                if matches!(category, "joins" | "unknown") {
+                if category == "mark" {
                     self.lost.push((first, last));
                 }
                 db.execute(
@@ -360,7 +357,7 @@ impl Joins {
                         Unsigned(count),
                         Timestamp(first),
                         Timestamp(last),
-                        sequence.map(i64::try_from).transpose()?, category,
+                        super::observation::writer_id(sequence)?, category,
                     ),
                 )?;
             }
@@ -449,6 +446,11 @@ impl Joins {
             "INSERT INTO run_meta VALUES ('join_window_ns', ?1)",
             [Unsigned(window.map_or(0, |(lo, hi)| hi - lo))],
         )?;
+        db.execute_batch(
+            "UPDATE unit_state_slice SET end_ns=NULL,duration_ns=NULL
+            WHERE EXISTS(SELECT 1 FROM runtime_gap g WHERE g.category='unit'
+            AND g.first_ns<=unit_state_slice.end_ns AND g.last_ns>=unit_state_slice.start_ns)",
+        )?;
         self.request_spans(db)
     }
 
@@ -479,6 +481,14 @@ impl Joins {
             .iter()
             .filter(|i| i.stage == Stage::Request && i.entity.0 == Entity::Request)
         {
+            let uncertain: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_gap WHERE category='link' AND first_ns<=?1)",
+                [Timestamp(request.end)],
+                |r| r.get(0),
+            )?;
+            if uncertain {
+                continue;
+            }
             let root = request.entity;
             let mut related = vec![root];
             related.extend(members.get(&root).into_iter().flatten().copied());

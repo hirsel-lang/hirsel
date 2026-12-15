@@ -1,5 +1,5 @@
 PRAGMA application_id = 0x48505246;
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;
 
 CREATE TABLE run_meta (
     key TEXT PRIMARY KEY,
@@ -12,7 +12,19 @@ CREATE TABLE runtime_loss_footer (
     tid INTEGER NOT NULL,
     lost ANY NOT NULL,
     memory_emitted ANY NOT NULL,
-    sequence INTEGER UNIQUE,
+    sequence INTEGER NOT NULL UNIQUE,
+    attempted INTEGER NOT NULL,
+    retained INTEGER NOT NULL,
+    evicted INTEGER NOT NULL,
+    retired INTEGER NOT NULL,
+    observed_ns ANY NOT NULL,
+    retained_first_ns ANY,
+    retained_last_ns ANY,
+    CHECK (retired IN (0,1) AND sequence >= -1 AND lost >= 0 AND evicted >= 0 AND retained >= 0),
+    CHECK (attempted = retained + evicted + lost),
+    CHECK ((retained = 0 AND retained_first_ns IS NULL AND retained_last_ns IS NULL)
+        OR (retained > 0 AND retained_first_ns IS NOT NULL AND retained_last_ns IS NOT NULL
+            AND retained_first_ns <= retained_last_ns)),
     PRIMARY KEY (stream_id, ordinal)
 ) STRICT, WITHOUT ROWID;
 
@@ -192,6 +204,7 @@ CREATE TABLE task_slice (
     wait_reason TEXT,
     object_id ANY,
     start_ns ANY NOT NULL,
+    boundary TEXT,
     end_ns ANY
 ) STRICT;
 
@@ -210,6 +223,7 @@ CREATE TABLE host_stack_interval (
     task_id INTEGER REFERENCES task,
     site ANY NOT NULL,
     start_ns ANY NOT NULL,
+    boundary TEXT,
     end_ns ANY
 ) STRICT;
 CREATE INDEX host_stack_at ON host_stack_interval(tid,start_ns);
@@ -220,6 +234,7 @@ CREATE TABLE io_op (
     operation INTEGER NOT NULL,
     site ANY NOT NULL,
     start_ns ANY NOT NULL,
+    boundary TEXT,
     end_ns ANY,
     wait_callback_ns ANY NOT NULL DEFAULT 0,
     issue_callback_ns ANY NOT NULL DEFAULT 0,
@@ -242,7 +257,7 @@ CREATE INDEX causal_edge_by_destination ON causal_edge(dst_task_id, ts_ns);
 
 CREATE VIEW task_wait_episode AS
 WITH waits AS (
-    SELECT id, task_id, state, wait_reason, object_id, start_ns, end_ns AS slice_end_ns
+    SELECT id, task_id, state, wait_reason, object_id, start_ns, end_ns AS slice_end_ns, boundary AS timing_gap
     FROM task_slice WHERE state IN ('waiting', 'provider')
 ), candidates AS (
     SELECT w.id AS episode_id, c.id, c.src_kind, c.src_id, c.ts_ns,
@@ -258,8 +273,8 @@ WITH waits AS (
                WHEN w.slice_end_ns IS NULL THEN 'open_wait'
                WHEN w.start_ns >= w.slice_end_ns THEN 'timestamp_tie'
                WHEN (SELECT value FROM run_meta WHERE key = 'tasks_enabled') = 0 THEN 'disabled'
-               WHEN EXISTS (SELECT 1 FROM runtime_gap g
-                            WHERE g.category IN ('tasks','unknown')
+               WHEN w.timing_gap IS NOT NULL THEN w.timing_gap
+               WHEN EXISTS (SELECT 1 FROM runtime_gap g WHERE g.category='wake'
                               AND g.last_ns >= w.start_ns AND g.first_ns <= w.slice_end_ns)
                     THEN 'event_loss'
                WHEN (SELECT value FROM run_meta WHERE key = 'runtime_workers_expected') IS NULL
@@ -281,7 +296,9 @@ WITH waits AS (
 )
 SELECT id, task_id, state, wait_reason, object_id, start_ns,
        CASE WHEN boundary IS NULL OR boundary IN ('timer','net','cancel','unknown','missing_source')
-            THEN wake_ns ELSE slice_end_ns END AS end_ns,
+            THEN wake_ns
+            WHEN timing_gap IS NOT NULL THEN NULL
+            ELSE slice_end_ns END AS end_ns,
        slice_end_ns, wake_id, wake_kind, source_task_id, wake_ns, boundary
 FROM paired;
 
@@ -291,14 +308,14 @@ episodes AS MATERIALIZED (SELECT * FROM task_wait_episode),
 sources AS (
     SELECT e.id, min(s.id) AS slice_id
     FROM episodes e JOIN task_slice s
-      ON e.boundary IS NULL AND s.task_id = e.source_task_id AND s.state = 'running'
+      ON e.boundary IS NULL AND s.boundary IS NULL AND s.task_id = e.source_task_id AND s.state = 'running'
      AND s.start_ns < e.wake_ns AND e.wake_ns < s.end_ns
     GROUP BY e.id HAVING count(*) = 1
 ),
 predecessors AS (
     SELECT s.id, min(p.id) AS slice_id
     FROM task_slice s JOIN task_slice p
-      ON p.task_id = s.task_id AND p.start_ns < s.start_ns AND p.end_ns >= s.start_ns
+      ON p.boundary IS NULL AND s.boundary IS NULL AND p.task_id = s.task_id AND p.start_ns < s.start_ns AND p.end_ns >= s.start_ns
     GROUP BY s.id HAVING count(*) = 1
 ),
 links AS (
@@ -429,23 +446,28 @@ CREATE TABLE runtime_counter (
 CREATE TABLE runtime_gap (
     id INTEGER PRIMARY KEY,
     tid INTEGER NOT NULL,
-    cause TEXT NOT NULL CHECK (cause IN ('lost', 'omitted')),
+    cause TEXT NOT NULL CHECK (cause IN ('lost', 'omitted','evicted')),
     count ANY NOT NULL,
     first_ns ANY NOT NULL,
     last_ns ANY NOT NULL,
-    sequence INTEGER,
-    category TEXT NOT NULL
+    sequence INTEGER NOT NULL CHECK (sequence >= -1),
+    category TEXT NOT NULL CHECK (category IN ('tasks','wake','link','mark','unit','counter','memory','cpu')),
+    CHECK (count > 0 AND first_ns <= last_ns)
 ) STRICT;
 CREATE INDEX runtime_gap_window ON runtime_gap(category,last_ns,first_ns);
 CREATE INDEX runtime_gap_sequence ON runtime_gap(sequence,tid);
 
 CREATE VIEW worker_coverage AS
 SELECT f.sequence, f.tid, f.lost,
-       coalesce(sum(g.count) FILTER (WHERE g.category = 'tasks'),0) AS lost_tasks,
-       coalesce(sum(g.count) FILTER (WHERE g.category = 'joins'),0) AS lost_joins,
-       coalesce(sum(g.count) FILTER (WHERE g.category = 'memory'),0) AS lost_memory,
-       coalesce(sum(g.count) FILTER (WHERE g.category = 'cpu'),0) AS lost_cpu,
-       f.lost - coalesce(sum(g.count),0) AS unlocated
+       coalesce(sum(g.count) FILTER (WHERE g.category IN ('tasks','wake') AND g.cause!='evicted'),0) AS lost_tasks,
+       coalesce(sum(g.count) FILTER (WHERE g.category IN ('mark','link','unit','counter') AND g.cause!='evicted'),0) AS lost_joins,
+       coalesce(sum(g.count) FILTER (WHERE g.category = 'memory' AND g.cause!='evicted'),0) AS lost_memory,
+       coalesce(sum(g.count) FILTER (WHERE g.category = 'cpu' AND g.cause!='evicted'),0) AS lost_cpu,
+       f.lost - coalesce(sum(g.count) FILTER (WHERE g.cause!='evicted'),0) AS unlocated,
+       f.attempted,f.retained,f.evicted,f.retired,f.observed_ns,f.retained_first_ns,f.retained_last_ns,
+       coalesce(sum(g.count) FILTER (WHERE g.cause='omitted'),0) AS omitted,
+       coalesce(sum(g.count) FILTER (WHERE g.cause='lost'),0) AS dropped,
+       f.sequence=-1 AS pooled
 FROM runtime_loss_footer f LEFT JOIN runtime_gap g
   ON g.sequence = f.sequence AND g.tid = f.tid
 GROUP BY f.stream_id, f.ordinal;
@@ -586,7 +608,7 @@ FROM runtime_counter GROUP BY counter;
 
 CREATE VIEW loss_ledger AS
 SELECT 'writer' AS source, cause, tid, sum(count) AS count, min(first_ns) AS first_ns, max(last_ns) AS last_ns
-FROM runtime_gap GROUP BY cause, tid
+FROM runtime_gap GROUP BY sequence, cause, tid
 UNION ALL
 SELECT 'interval', boundary, coalesce(begin_tid, end_tid), count(*),
        min(coalesce(start_ns, end_ns)), max(coalesce(end_ns, start_ns))
@@ -603,8 +625,8 @@ UNION ALL
 SELECT 'footer', 'unlocated', tid, unlocated, NULL, NULL
 FROM worker_coverage WHERE unlocated > 0
 UNION ALL
-SELECT 'stream', 'missing_worker', NULL, value - (SELECT count(*) FROM runtime_loss_footer), NULL, NULL
-FROM run_meta WHERE key = 'runtime_workers_expected' AND value > (SELECT count(*) FROM runtime_loss_footer)
+SELECT 'stream', 'missing_worker', NULL, value - (SELECT count(*) FROM runtime_loss_footer WHERE sequence>=0) - coalesce((SELECT value FROM run_meta WHERE key='runtime_workers_pooled'),0), NULL, NULL
+FROM run_meta WHERE key = 'runtime_workers_expected' AND value > (SELECT count(*) FROM runtime_loss_footer WHERE sequence>=0) + coalesce((SELECT value FROM run_meta WHERE key='runtime_workers_pooled'),0)
 UNION ALL
 SELECT 'stream', 'truncated', NULL, 1, NULL, NULL
 WHERE coalesce((SELECT value FROM run_meta WHERE key = 'runtime_trace_complete'), 1) = 0

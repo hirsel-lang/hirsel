@@ -165,6 +165,7 @@ pub enum Invocation {
     Attach(Request<AttachOption>),
     ProfileQuery(Request<ProfileQueryOption>),
     ProfileExport(Request<ProfileExportOption>),
+    ProfileSnapshot(Request<NoOption>),
     Symbolize(Request<NoOption>),
     Coverage(Request<CoverageOption>),
     Lean(Request<LeanOption>),

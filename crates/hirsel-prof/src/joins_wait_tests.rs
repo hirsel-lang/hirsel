@@ -168,7 +168,7 @@ fn linked_waits_keep_all_latest_ends_and_charge_shared_work_once() {
                     null,
                     null
                 ],
-                [15, "gap", null, null, null, null, null],
+                [15, "possible_missing_link", null, null, null, null, null],
                 [16, "possible_missing_link", null, null, null, null, null],
             ])
             .as_array()
@@ -200,7 +200,7 @@ fn linked_waits_keep_all_latest_ends_and_charge_shared_work_once() {
             sql(
                 "SELECT entity_id,duration_ns FROM stage_interval WHERE entity_id>=13 AND stage='request' ORDER BY entity_id"
             )["rows"],
-            json!([[13, null], [14, 50], [15, null], [16, 65]])
+            json!([[13, null], [14, 50], [15, 70], [16, 65]])
         );
     }
 }

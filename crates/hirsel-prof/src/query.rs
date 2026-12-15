@@ -191,6 +191,14 @@ pub(crate) fn quality(db: &Connection) -> Result<Value> {
     if header.get("runtime_unpaired_events").is_some() && count("runtime_unpaired_events")? != 0 {
         warnings.push("unpaired_runtime_events");
     }
+    for (field, warning) in [
+        ("runtime_workers_pooled", "pooled_writer_detail"),
+        ("trigger_tracking_gaps", "incomplete_trigger_tracking"),
+    ] {
+        if header.contains_key(field) && count(field)? != 0 {
+            warnings.push(warning);
+        }
+    }
     let loss_ledger_summary = joins::loss_ledger_quality(db, &mut warnings)?;
     let has_runtime = header.get("runtime_events").is_some() && count("runtime_events")? != 0;
     if header.contains_key("mem_mode") {
@@ -216,6 +224,10 @@ pub(crate) fn quality(db: &Connection) -> Result<Value> {
     }
     let received_and_lost = total as f64 + lost as f64;
     let lost_fraction = (received_and_lost > 0.0).then(|| lost as f64 / received_and_lost);
+    if header.contains_key("runtime_events_retained") {
+        header.entry("retained_first_ns").or_insert(Value::Null);
+        header.entry("retained_last_ns").or_insert(Value::Null);
+    }
     header.entry("sidecar_sha256").or_insert(Value::Null);
     header.insert("lost_fraction".into(), json!(lost_fraction));
     header.insert(

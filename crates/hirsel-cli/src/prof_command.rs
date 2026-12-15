@@ -28,6 +28,14 @@ struct Sampling {
     pmu: Option<String>,
     kernel: bool,
     stack_bytes: Option<u32>,
+    rolling: Option<prof_job::Rolling>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Observer {
+    Run,
+    Replay,
+    Attach,
 }
 
 impl Default for Sampling {
@@ -39,15 +47,24 @@ impl Default for Sampling {
             pmu: None,
             kernel: false,
             stack_bytes: None,
+            rolling: None,
         }
     }
 }
 
 impl Sampling {
-    fn bind(&mut self, mut cli: Assignments, replay: bool, mem: Option<MemMode>) -> Result<()> {
+    fn bind(
+        &mut self,
+        mut cli: Assignments,
+        observer: Observer,
+        mem: Option<MemMode>,
+    ) -> Result<()> {
         if std::env::var_os("HIRSEL_PROFILE_MEM_ENTRIES").is_some() {
             return Err("unknown observation setting HIRSEL_PROFILE_MEM_ENTRIES".into());
         }
+        let replay = observer == Observer::Replay;
+        self.rolling = self.bind_rolling(&mut cli, observer, mem)?;
+        let sampled = !replay && self.rolling.is_none();
         let config = hirsel_config_schema::user_config::load()?;
         let file = config
             .as_ref()
@@ -70,12 +87,12 @@ impl Sampling {
             }
             Ok(value.map(|n| field.check(n)).transpose()?)
         };
-        self.freq = read(prof::CPU_HZ, file.and_then(|f| f.cpu_hz), !replay)?
+        self.freq = read(prof::CPU_HZ, file.and_then(|f| f.cpu_hz), sampled)?
             .unwrap_or(prof::CPU_HZ.default);
         self.stack_bytes = read(
             prof::STACK_BYTES,
             file.and_then(|f| f.stack_bytes),
-            !replay && LINUX_SAMPLER,
+            sampled && LINUX_SAMPLER,
         )?
         .map(|n| n as u32);
         if self.stack_bytes.is_some_and(|n| !n.is_multiple_of(8)) {
@@ -104,6 +121,58 @@ impl Sampling {
         .check()?;
         cli.finish()?;
         Ok(())
+    }
+
+    /// Rolling capture records runtime tasks and joins only, so it refuses every
+    /// other observer and the CPU sampler's own flags.
+    fn bind_rolling(
+        &self,
+        cli: &mut Assignments,
+        observer: Observer,
+        mem: Option<MemMode>,
+    ) -> Result<Option<prof_job::Rolling>> {
+        let mut read = |field: hirsel_core_ids::setting::Field| -> Result<Option<u64>> {
+            cli.take(field.key)
+                .map(|text| {
+                    let value = text
+                        .parse::<u64>()
+                        .map_err(|_| format!("{} requires a u64", field.key))?;
+                    Ok(field.check(value)?)
+                })
+                .transpose()
+        };
+        let recorder_bytes = read(prof::RECORDER_BYTES)?;
+        let snapshot_after_ns = read(prof::SNAPSHOT_AFTER_NS)?;
+        let Some(recorder_bytes) = recorder_bytes else {
+            if snapshot_after_ns.is_some() {
+                return Err(format!(
+                    "{} requires {}",
+                    prof::SNAPSHOT_AFTER_NS.key,
+                    prof::RECORDER_BYTES.key
+                )
+                .into());
+            }
+            return Ok(None);
+        };
+        let refusal = match observer {
+            Observer::Replay => Some("prof replay"),
+            Observer::Attach => Some("prof attach"),
+            Observer::Run if mem.is_some() => Some("--mem"),
+            Observer::Run if self.pmu.is_some() => Some("--pmu"),
+            Observer::Run if self.kernel => Some("--kernel"),
+            Observer::Run => None,
+        };
+        if let Some(refusal) = refusal {
+            return Err(format!(
+                "{} is unavailable with {refusal}: a rolling capture records runtime tasks and joins only",
+                prof::RECORDER_BYTES.key
+            )
+            .into());
+        }
+        Ok(Some(prof_job::Rolling {
+            recorder_bytes,
+            snapshot_after_ns,
+        }))
     }
 
     fn job(&self) -> prof_job::Sampling {
@@ -155,7 +224,15 @@ impl Run {
                 _ => unreachable!("only profiling options are extracted"),
             }
         }
-        run.sampling.bind(settings, run.replay, run.mem)?;
+        let observer = if run.replay {
+            Observer::Replay
+        } else {
+            Observer::Run
+        };
+        run.sampling.bind(settings, observer, run.mem)?;
+        if run.sampling.rolling.is_some() && !run.tasks {
+            return Err(format!("{} requires --tasks", prof::RECORDER_BYTES.key).into());
+        }
         if run.replay {
             invocation.positional.get_or_insert_with(|| ".".into());
             if !invocation
@@ -180,6 +257,14 @@ impl Run {
 
     pub(crate) fn cleanup(&self) {
         drop(self.replay_executable.take());
+    }
+
+    fn mode(&self) -> prof_job::Mode {
+        match self.sampling.rolling {
+            _ if self.replay => prof_job::Mode::Replay(self.sampling.out.clone().into()),
+            Some(rolling) => prof_job::Mode::Rolling(rolling),
+            None => prof_job::Mode::Run,
+        }
     }
 
     pub(crate) fn observes(&self) -> bool {
@@ -212,9 +297,7 @@ impl Run {
                 }),
                 sources,
             },
-            replay: self
-                .replay
-                .then(|| self.sampling.out.clone().into_os_string()),
+            mode: self.mode(),
             sampling: self.sampling.job(),
             outcome: outcome.path().as_os_str().to_owned(),
         };
@@ -275,7 +358,7 @@ pub(crate) fn attach(invocation: Request<AttachOption>) -> Result<()> {
             AttachOption::ProfKernel => sampling.kernel = true,
         }
     }
-    sampling.bind(settings, false, None)?;
+    sampling.bind(settings, Observer::Attach, None)?;
     hand_off(&Job::Attach {
         pid,
         duration,
@@ -332,6 +415,11 @@ fn source_roots(directory: &Path, explicit: Option<PathBuf>) -> prof_job::Source
         workspace,
         foreign: None,
     }
+}
+
+pub(crate) fn snapshot(out: Option<&str>) -> Result<()> {
+    let out = out.ok_or("prof snapshot requires the running capture's --out profile")?;
+    hand_off(&Job::Snapshot { out: out.into() })
 }
 
 pub(crate) fn symbolize(trace: Option<&str>, arguments: &[String]) -> Result<()> {
@@ -475,8 +563,140 @@ mod tests {
     use std::path::Path;
 
     use hirsel_cli_args::{Action, Invocation, ProfileQueryOption, parse};
+    use hirsel_core_ids::prof_job::Mode;
 
-    use super::{raw_observation_dir, raw_observation_file};
+    use super::{Run, attach, raw_observation_dir, raw_observation_file};
+
+    fn invoke(args: &[&str]) -> Invocation {
+        let Action::Invoke(invocation) = parse(args.iter().map(|arg| (*arg).to_owned()))
+            .unwrap_or_else(|error| panic!("parse {args:?}: {error}"))
+        else {
+            panic!("expected an invocation for {args:?}");
+        };
+        invocation
+    }
+
+    fn read_run(args: &[&str]) -> Result<Run, String> {
+        let Invocation::Compiler(mut request) = invoke(args) else {
+            panic!("expected a compiler request for {args:?}");
+        };
+        Run::read(&mut request).map_err(|error| error.to_string())
+    }
+
+    /// Rolling capture records runtime tasks and joins only. Accepting it next
+    /// to another observer or a CPU sampler flag would drop that evidence
+    /// without saying so.
+    #[test]
+    fn rolling_capture_refuses_everything_it_cannot_record() {
+        const ROLLING: &str = "host.prof.recorder_bytes=1048576";
+        for (args, expected) in [
+            (&["prof", "run", "--set", ROLLING][..], "requires --tasks"),
+            (
+                &[
+                    "prof",
+                    "run",
+                    "--tasks",
+                    "--set",
+                    "host.prof.snapshot_after_ns=5",
+                ],
+                "host.prof.snapshot_after_ns requires host.prof.recorder_bytes",
+            ),
+            (
+                &[
+                    "prof",
+                    "run",
+                    "--tasks",
+                    "--set",
+                    "host.prof.recorder_bytes=1048575",
+                ],
+                "expected 1048576 through",
+            ),
+            (
+                &[
+                    "prof",
+                    "run",
+                    "--tasks",
+                    "--set",
+                    "host.prof.recorder_bytes=9223372036854775808",
+                ],
+                "expected 1048576 through 9223372036854775807",
+            ),
+            (
+                &[
+                    "prof",
+                    "run",
+                    "--tasks",
+                    "--set",
+                    ROLLING,
+                    "--set",
+                    "host.prof.snapshot_after_ns=0",
+                ],
+                "expected 1 through",
+            ),
+            (
+                &["prof", "run", "--tasks", "--mem", "--set", ROLLING],
+                "--mem",
+            ),
+            (
+                &["prof", "run", "--tasks", "--kernel", "--set", ROLLING],
+                "--kernel",
+            ),
+            (
+                &[
+                    "prof", "run", "--tasks", "--pmu", "cycles", "--set", ROLLING,
+                ],
+                "--pmu",
+            ),
+            (
+                &[
+                    "prof",
+                    "run",
+                    "--tasks",
+                    "--set",
+                    ROLLING,
+                    "--set",
+                    "host.prof.cpu_hz=99",
+                ],
+                "host.prof.cpu_hz is unavailable",
+            ),
+            (
+                &[
+                    "prof", "replay", "--tape", "t.htape", "--tasks", "--set", ROLLING,
+                ],
+                "prof replay",
+            ),
+        ] {
+            let error = read_run(args)
+                .err()
+                .unwrap_or_else(|| panic!("accepted {args:?}"));
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+        let Invocation::Attach(request) = invoke(&["prof", "attach", "1", "--set", ROLLING]) else {
+            panic!("expected an attach request");
+        };
+        let error = attach(request).unwrap_err().to_string();
+        assert!(error.contains("prof attach"), "{error}");
+
+        let run = read_run(&[
+            "prof",
+            "run",
+            "--tasks",
+            "--set",
+            ROLLING,
+            "--set",
+            "host.prof.snapshot_after_ns=250000000",
+        ])
+        .unwrap();
+        let Mode::Rolling(rolling) = run.mode() else {
+            panic!("expected a rolling capture");
+        };
+        assert_eq!(rolling.recorder_bytes, 1_048_576);
+        assert_eq!(rolling.snapshot_after_ns, Some(250_000_000));
+        assert!(matches!(
+            read_run(&["prof", "run", "--tasks"]).unwrap().mode(),
+            Mode::Run
+        ));
+    }
 
     #[test]
     fn prof_v7_query_subcommands_parse_limit_and_json() {

@@ -41,7 +41,7 @@ pub struct ObservationOptions<'a> {
 impl<'a> ObservationOptions<'a> {
     /// The runtime's observation settings, then the rate at which a runtime
     /// that samples its own threads does so.
-    pub(crate) const KEYS: [&str; 9] = [
+    pub(crate) const KEYS: [&str; 11] = [
         "HIRSEL_PROFILE",
         "HIRSEL_PROFILE_TASKS",
         "HIRSEL_PROFILE_MEM",
@@ -51,6 +51,8 @@ impl<'a> ObservationOptions<'a> {
         hirsel_core_ids::prof_settings::MEMORY_ENV[2],
         hirsel_core_ids::prof_settings::MEMORY_ENV[3],
         "HIRSEL_PROFILE_MEM_ENTRIES",
+        "HIRSEL_OBSERVER_RECORDER_BYTES",
+        "HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS",
     ];
 
     pub(crate) fn environment(
@@ -228,6 +230,7 @@ pub(crate) fn slab(script: &Path) -> Result<Option<Image>> {
     Ok(Some(Image::slab(&bytes, &image)))
 }
 
+#[derive(Clone)]
 pub(crate) struct Provenance {
     pub(crate) main: Rc<Image>,
     pub(crate) identity: Identity,

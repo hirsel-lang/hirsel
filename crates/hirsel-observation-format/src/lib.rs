@@ -6,8 +6,8 @@ pub mod outcome;
 pub const CODEGEN_REMARK_SECTION: &str = ".debug_hirsel_remarks";
 pub const SOURCE_DIGEST_SECTION: &str = ".debug_hirsel_source_digests";
 
-pub const MAGIC: [u8; 8] = *b"HIRSOBS4";
-pub const HEADER_BYTES: usize = 20;
+pub const MAGIC: [u8; 8] = *b"HIRSOBS5";
+pub const HEADER_BYTES: usize = 28;
 /// One whole record, including its header. This is a stream-format limit, not
 /// a transport chunk size.
 pub const RECORD_BYTES: usize = 64 * 1024;
@@ -77,6 +77,7 @@ kinds! {
     /// and entries. A later record replaces the earlier total for the same
     /// unit, state and cause.
     UnitTime = 29,
+    Snapshot = 31,
     End = u16::MAX - 1,
     Loss = u16::MAX,
 }
@@ -214,6 +215,7 @@ vocabulary! {
     GapCause {
         Lost = 1 => "lost",
         Omitted = 2 => "omitted",
+        Evicted = 3 => "evicted",
     }
 }
 

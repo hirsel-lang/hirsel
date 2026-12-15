@@ -168,6 +168,10 @@ pub(super) fn run(
         Invocation::ProfileQuery(request) => {
             conclude(crate::prof_command::query(request).map(|()| Outcome::Exit(0))?)
         }
+        Invocation::ProfileSnapshot(request) => {
+            crate::prof_command::snapshot(request.positional.as_deref())?;
+            conclude(Outcome::Exit(0))
+        }
         Invocation::Symbolize(request) => {
             crate::prof_command::symbolize(request.positional.as_deref(), &request.arguments)?;
             conclude(Outcome::Exit(0))

@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 use tempfile::NamedTempFile;
 
 const APPLICATION_ID: i64 = 0x48505246;
-const HPROF_VERSION: i64 = 7;
+const HPROF_VERSION: i64 = 8;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -232,6 +232,15 @@ impl Profile {
         }
         register_elapsed(&db)?;
         register_totals(&db)?;
+        if db.query_row(
+            "SELECT value='rolling' FROM run_meta WHERE key='capture_mode'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? && !db.query_row(include_str!("snapshot_valid.sql"), [], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Err("inconsistent rolling profile evidence".into());
+        }
         Ok(Self { db })
     }
 
@@ -407,9 +416,9 @@ mod tests {
     #[test]
     fn summary_degrades_only_above_the_truncation_limit() {
         let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
         db.execute_batch(
-            "CREATE TABLE run_meta(key TEXT PRIMARY KEY, value);
-             INSERT INTO run_meta VALUES ('samples_total', 200), ('samples_lost', 0),
+            "INSERT INTO run_meta VALUES ('samples_total', 200), ('samples_lost', 0),
                 ('unresolved_samples', 0), ('unwind_failed', 0),
                 ('host_root_samples', 0), ('stacks_truncated', 1);",
         )
@@ -520,15 +529,19 @@ mod tests {
             );
         }
 
-        let v1 = dir.path().join("v1.hprof");
-        Connection::open(&v1)
-            .unwrap()
-            .execute_batch("PRAGMA application_id = 0x48505246; PRAGMA user_version = 1;")
-            .unwrap();
-        let error = Profile::open(&v1).err().unwrap();
-        assert_eq!(
-            error.to_string(),
-            format!("unsupported .hprof version 1, expected {HPROF_VERSION}")
-        );
+        for version in [1, 7] {
+            let path = dir.path().join(format!("v{version}.hprof"));
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!(
+                    "PRAGMA application_id = 0x48505246; PRAGMA user_version = {version};"
+                ))
+                .unwrap();
+            let error = Profile::open(&path).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!("unsupported .hprof version {version}, expected {HPROF_VERSION}")
+            );
+        }
     }
 }

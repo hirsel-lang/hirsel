@@ -76,12 +76,14 @@ fn disabled_and_quiet_captures_are_distinct_from_missing_workers() {
     );
     assert_eq!(rows(&quiet, "SELECT * FROM loss_ledger"), json!([]));
 
-    let size = HEADER_BYTES + 3 * 8;
+    let size = HEADER_BYTES + 5 * 8;
     bytes.drain(8..8 + size);
     let missing = profile(&dir, "missing.hprof", Some(bytes));
     let quality = crate::capture_quality(&missing).unwrap();
     assert_eq!(quality["runtime_trace_complete"], 1);
     assert_eq!(quality["runtime_workers_retired"], 1);
+    assert_eq!(quality["runtime_workers_observed"], 1);
+    assert!(quality.get("runtime_events_attempted").is_none());
     assert_eq!(quality["warnings"], json!(["missing_worker_footers"]));
     assert_eq!(
         rows(&missing, "SELECT cause,count FROM loss_ledger"),
@@ -91,7 +93,7 @@ fn disabled_and_quiet_captures_are_distinct_from_missing_workers() {
 
 #[test]
 fn writer_loss_is_local_to_its_category_and_window_including_the_retirement_tail() {
-    let mut s = Stream::new(256);
+    let mut s = Stream::new(4 * (HEADER_BYTES + 5 * 8));
     for (i, start) in [(1, 10), (2, 40), (3, 70), (4, 100)] {
         s.record(7, start, Kind::State, &[1, i, 2, 4, 0]);
         if i != 4 {
@@ -138,5 +140,420 @@ fn writer_loss_is_local_to_its_category_and_window_including_the_retirement_tail
             .as_array()
             .unwrap()
             .contains(&json!("open_waits"))
+    );
+}
+
+#[test]
+fn same_endpoints_separate_membership_from_timing_across_writer_lifetimes() {
+    use hirsel_observation_format::{Edge, Entity, GapCause, Stage};
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("cut");
+    let mut wire = MAGIC.to_vec();
+    let mut record = |ts: u64, tid: u32, sequence: u64, kind: Kind, words: &[u64]| {
+        wire.extend(ts.to_le_bytes());
+        wire.extend(tid.to_le_bytes());
+        wire.extend((kind as u16).to_le_bytes());
+        wire.extend((words.len() as u16).to_le_bytes());
+        wire.extend(0u32.to_le_bytes());
+        wire.extend(sequence.to_le_bytes());
+        for word in words {
+            wire.extend(word.to_le_bytes());
+        }
+    };
+    record(
+        900,
+        0,
+        u64::MAX,
+        Kind::Snapshot,
+        &[1, 0, 0, 0, 1 << 20, 900000, 0, 0, 0],
+    );
+    record(901, 12, 0, Kind::Gap, &[1, 1, 310, 310, Kind::Link as u64]);
+    record(901, 12, 0, Kind::Loss, &[1, 0, 0, 1, 1]);
+    for (ts, edge) in [(10, Edge::Begin), (810, Edge::End)] {
+        record(
+            ts,
+            12,
+            1,
+            Kind::Mark,
+            &[
+                Stage::Request as u64,
+                edge as u64,
+                Entity::Request as u64,
+                41,
+                1,
+                0,
+                0,
+            ],
+        );
+    }
+    record(902, 12, 1, Kind::Loss, &[0, 0, 0, 2, 0]);
+    record(903, 0, u64::MAX, Kind::End, &[2, 1, 0]);
+    let gap = 8 + HEADER_BYTES + 9 * 8;
+    let footer = gap + HEADER_BYTES + 5 * 8;
+    let word =
+        |offset: usize, i: usize| offset + HEADER_BYTES + i * 8..offset + HEADER_BYTES + i * 8 + 8;
+    for (i, (cause, tag, status, elapsed)) in [
+        (
+            GapCause::Lost,
+            Kind::Link,
+            "possible_missing_link",
+            Some(800),
+        ),
+        (
+            GapCause::Omitted,
+            Kind::Link,
+            "possible_missing_link",
+            Some(800),
+        ),
+        (
+            GapCause::Evicted,
+            Kind::Link,
+            "possible_missing_link",
+            Some(800),
+        ),
+        (GapCause::Evicted, Kind::Mark, "gap", None),
+        (GapCause::Omitted, Kind::Alloc, "observed", Some(800)),
+        (GapCause::Evicted, Kind::CpuSample, "observed", Some(800)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bytes = wire.clone();
+        let evicted = u64::from(cause == GapCause::Evicted);
+        bytes[word(gap, 0)].copy_from_slice(&(cause as u64).to_le_bytes());
+        bytes[word(gap, 4)].copy_from_slice(&(tag as u64).to_le_bytes());
+        bytes[word(footer, 0)].copy_from_slice(&(1 - evicted).to_le_bytes());
+        bytes[word(footer, 2)].copy_from_slice(&evicted.to_le_bytes());
+        let path = profile(&dir, &format!("{i}.hprof"), Some(bytes));
+        let report = query(&path, Query::Stages, 10).unwrap();
+        assert_eq!(report.result["linked_waits"]["rows"][0][1], status);
+        assert_eq!(
+            rows(&path, "SELECT duration_ns FROM stage_interval"),
+            json!([[elapsed]])
+        );
+        assert_eq!(
+            rows(
+                &path,
+                "SELECT sequence,tid,retained,evicted,lost,unlocated FROM worker_coverage ORDER BY sequence"
+            ),
+            json!([[0, 12, 0, evicted, 1 - evicted, 0], [1, 12, 2, 0, 0, 0]])
+        );
+        assert_eq!(report.quality["retained_first_ns"], 10);
+        assert_eq!(report.quality["retained_last_ns"], 810);
+        assert_eq!(report.quality["runtime_events_attempted"], 3);
+    }
+    let mut absent = wire.clone();
+    absent[word(footer, 0)].fill(0);
+    absent[word(footer, 3)].fill(0);
+    absent.drain(gap..footer);
+    let path = profile(&dir, "absent.hprof", Some(absent));
+    assert_eq!(
+        query(&path, Query::Stages, 10).unwrap().result["linked_waits"]["rows"][0][1],
+        "observed"
+    );
+    assert_eq!(
+        rows(&path, "SELECT duration_ns FROM stage_interval"),
+        json!([[800]])
+    );
+    for (where_, message) in [
+        (word(footer, 3), "inconsistent runtime writer accounting"),
+        (word(footer, 0), "inconsistent runtime writer accounting"),
+    ] {
+        let mut bad = wire.clone();
+        bad[where_].fill(0);
+        std::fs::write(&raw, bad).unwrap();
+        assert_eq!(Observation::read(&raw).err().unwrap().to_string(), message);
+    }
+    let mut missing = wire.clone();
+    missing.drain(footer..footer + HEADER_BYTES + 5 * 8);
+    std::fs::write(&raw, missing).unwrap();
+    assert_eq!(
+        Observation::read(&raw).err().unwrap().to_string(),
+        "inconsistent rolling snapshot coverage"
+    );
+    wire.pop();
+    std::fs::write(&raw, wire).unwrap();
+    assert_eq!(
+        Observation::read(&raw).err().unwrap().to_string(),
+        "interrupted rolling snapshot"
+    );
+    std::fs::write(&raw, b"HIRSOBS4").unwrap();
+    assert_eq!(
+        Observation::read(&raw).err().unwrap().to_string(),
+        "unsupported runtime observation header, expected HIRSOBS5"
+    );
+}
+
+use hirsel_rt_kernel::prof::testing::harness::{Rolling, Worker};
+
+fn burst(h: &Worker) {
+    for i in 0..10_000 {
+        h.append(Kind::Counter, &[2, 2, 1, i]);
+    }
+}
+
+#[test]
+fn history_depth_scales_and_churn_reconciles_every_attempt() {
+    assert!(Rolling::new((1 << 20) - 1, None).is_err());
+    assert!(Rolling::new(1 << 20, Some(0)).is_err());
+    let depth = |budget| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rolling::new(budget, None).unwrap();
+        let h = r.register(1);
+        hirsel_guard::section(true);
+        h.append(Kind::Mark, &[0; 8]);
+        burst(&h);
+        for _ in 0..100 {
+            let other = r.register(1);
+            other.append(Kind::Link, &[1, 10, 4, 11]);
+        }
+        r.snapshot(&mut std::io::sink()).unwrap();
+        hirsel_guard::section(false);
+        let mut bytes = Vec::new();
+        r.snapshot(&mut bytes).unwrap();
+        let path = profile(&dir, "churn.hprof", Some(bytes));
+        let q = crate::capture_quality(&path).unwrap();
+        assert_eq!(q["runtime_events_attempted"], 10101);
+        assert_eq!(q["runtime_events_omitted"], 1);
+        assert_eq!(q["runtime_workers_active"], 1);
+        assert_eq!(q["runtime_workers_retired"], 100);
+        assert!(q["runtime_workers_pooled"].as_u64().unwrap() > 0);
+        assert!(q["recorder_charged_bytes"].as_u64().unwrap() <= budget as u64);
+        assert_eq!(
+            rows(
+                &path,
+                "SELECT sum(attempted),sum(retained+evicted+lost),sum(unlocated) FROM worker_coverage"
+            ),
+            json!([[10101, 10101, 0]])
+        );
+        let retained = rows(
+            &path,
+            "SELECT retained FROM worker_coverage WHERE sequence=0",
+        )[0][0]
+            .as_u64()
+            .unwrap();
+        eprintln!(
+            "budget {budget} bytes, charged {} bytes, retained {retained} of 10000 counters",
+            q["recorder_charged_bytes"]
+        );
+        retained
+    };
+    assert!(depth(16 << 20) > 2 * depth(1 << 20));
+}
+
+#[test]
+fn producer_progress_survives_reader_pressure_and_slow_output() {
+    use std::{io::Write, thread};
+    let mut r = Rolling::new(1 << 20, None).unwrap();
+    let mut h = r.register(7);
+    h = r.holding_first_slot(|| {
+        thread::spawn(move || {
+            burst(&h);
+            h
+        })
+        .join()
+        .unwrap()
+    });
+    burst(&h);
+    struct Slow(Option<Worker>, Vec<u8>);
+    impl Write for Slow {
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let worker = self.0.take().unwrap();
+            self.0 = Some(
+                thread::spawn(move || {
+                    burst(&worker);
+                    worker
+                })
+                .join()
+                .unwrap(),
+            );
+            self.1.extend_from_slice(b);
+            Ok(b.len())
+        }
+    }
+    let mut sink = Slow(Some(h), Vec::new());
+    r.snapshot(&mut sink).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let first = profile(&dir, "before.hprof", Some(sink.1));
+    let mut bytes = Vec::new();
+    r.snapshot(&mut bytes).unwrap();
+    let last = profile(&dir, "after.hprof", Some(bytes));
+    let gap = "SELECT cause,category,count,first_ns,last_ns FROM runtime_gap WHERE cause='lost'";
+    assert_eq!(rows(&first, gap), rows(&last, gap));
+    assert_eq!(rows(&first, gap)[0][2], 10000);
+    for (path, attempts) in [(&first, 20000), (&last, 30000)] {
+        let q = crate::capture_quality(path).unwrap();
+        assert_eq!(q["runtime_events_attempted"], attempts);
+        assert_eq!(q["runtime_events_lost"], 10000);
+        assert_eq!(
+            rows(
+                path,
+                "SELECT min(value),max(value),count(*)=count(DISTINCT value) FROM runtime_counter"
+            )[0][2],
+            1
+        );
+    }
+}
+
+#[test]
+fn unrelated_tracking_preserves_an_open_request_and_completion_cancels() {
+    use hirsel_observation_format::{Edge, Entity, Stage};
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+    let r = Arc::new(Rolling::new(1 << 20, Some(800)).unwrap());
+    let marker = |id, edge| {
+        [
+            Stage::Request as u64,
+            edge as u64,
+            Entity::Request as u64,
+            id,
+            1,
+            0,
+            0,
+        ]
+    };
+    r.track(10, &marker(41, Edge::Begin));
+    let barrier = Arc::new(Barrier::new(2));
+    let workers = [42, 43].map(|id| {
+        let other = r.clone();
+        let gate = barrier.clone();
+        thread::spawn(move || {
+            gate.wait();
+            for i in 0..10000 {
+                other.track(20 + i, &marker(id, Edge::Begin));
+                other.track(21 + i, &marker(id, Edge::End));
+            }
+        })
+    });
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert!(r.due(809).is_none());
+    assert_eq!(r.due(810), Some((41, 10)));
+    assert!(r.due(u64::MAX).is_none());
+    r.track(11, &marker(41, Edge::Begin));
+    r.track(810, &marker(41, Edge::End));
+    assert!(r.due(811).is_none());
+}
+
+#[test]
+fn wrapped_begin_keeps_trigger_evidence_and_no_fictitious_interval() {
+    use hirsel_observation_format::{Edge, Entity, Stage};
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rolling::new(1 << 20, Some(1)).unwrap();
+    let h = r.register(11);
+    h.append(
+        Kind::Mark,
+        &[
+            Stage::Request as u64,
+            Edge::Begin as u64,
+            Entity::Request as u64,
+            41,
+            1,
+            0,
+            0,
+        ],
+    );
+    burst(&h);
+    let mut bytes = Vec::new();
+    r.threshold_snapshot(&mut bytes).unwrap();
+    let path = profile(&dir, "wrapped.hprof", Some(bytes));
+    let q = crate::capture_quality(&path).unwrap();
+    assert_eq!(q["snapshot_trigger"], "threshold");
+    assert_eq!(q["trigger_request"], 41);
+    assert_eq!(
+        rows(
+            &path,
+            "SELECT first_ns FROM runtime_gap WHERE category='mark' AND cause='evicted'"
+        ),
+        json!([[q["trigger_begin_ns"]]])
+    );
+    assert_eq!(rows(&path, "SELECT * FROM stage_interval"), json!([]));
+}
+
+#[test]
+fn task_transition_eviction_crosses_workers_but_counter_eviction_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, transition) in [("tasks", true), ("counter", false)] {
+        let mut r = Rolling::new(1 << 20, None).unwrap();
+        let waiting = r.register(11);
+        let busy = r.register(12);
+        waiting.append(Kind::State, &[1, 1, 2, 4, 0]);
+        if transition {
+            busy.append(Kind::State, &[1, 1, 0, 0, 0]);
+        }
+        burst(&busy);
+        waiting.append(Kind::Wake, &[1, 1, 2, 0, 0, 0]);
+        waiting.append(Kind::State, &[1, 1, 0, 0, 0]);
+        let mut bytes = Vec::new();
+        r.snapshot(&mut bytes).unwrap();
+        let path = profile(&dir, name, Some(bytes));
+        assert_eq!(
+            rows(
+                &path,
+                "SELECT boundary,end_ns IS NULL FROM task_wait_episode"
+            ),
+            if transition {
+                json!([["evicted", 1]])
+            } else {
+                json!([["timer", 0]])
+            }
+        );
+    }
+}
+
+#[test]
+fn empty_census_and_interrupted_sink_keep_coverage_separate() {
+    use std::io::{self, Write};
+    struct Partial(bool);
+    impl Write for Partial {
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.0) {
+                Ok(8)
+            } else {
+                Err(io::Error::other("sink full"))
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rolling::new(1 << 20, None).unwrap();
+    let _idle = r.register(4);
+    let mut bytes = Vec::new();
+    r.snapshot(&mut bytes).unwrap();
+    let path = profile(&dir, "empty.hprof", Some(bytes));
+    let q = crate::capture_quality(&path).unwrap();
+    assert_eq!(q["runtime_trace_complete"], 1);
+    assert_eq!(q["runtime_workers_observed"], 1);
+    assert_eq!(q["runtime_workers_retired"], 0);
+    assert_eq!(q["runtime_events_retained"], 0);
+    assert_eq!(q["retained_first_ns"], json!(null));
+    assert_eq!(q["retained_last_ns"], json!(null));
+    let active = r.register(5);
+    burst(&active);
+    assert_eq!(
+        r.snapshot(&mut Partial(true)).unwrap_err().to_string(),
+        "sink full"
+    );
+    burst(&active);
+    let mut bytes = Vec::new();
+    r.snapshot(&mut bytes).unwrap();
+    let path = profile(&dir, "recovered.hprof", Some(bytes));
+    let q = crate::capture_quality(&path).unwrap();
+    assert_eq!(q["runtime_events_attempted"], 20_000);
+    assert_eq!(q["runtime_workers_observed"], 2);
+    assert_eq!(
+        rows(
+            &path,
+            "SELECT tid,retained_first_ns IS NULL FROM worker_coverage ORDER BY sequence"
+        ),
+        json!([[4, 1], [5, 0]])
     );
 }

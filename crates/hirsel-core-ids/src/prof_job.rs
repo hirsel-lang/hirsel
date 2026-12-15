@@ -11,9 +11,13 @@ use crate::prof_settings::{MemMode, Memory};
 pub enum Job {
     Capture {
         launch: Launch,
-        replay: Option<OsString>,
+        mode: Mode,
         sampling: Sampling,
         outcome: OsString,
+    },
+    /// Save the recent history of the rolling capture whose final profile is `out`.
+    Snapshot {
+        out: OsString,
     },
     Attach {
         pid: u32,
@@ -36,6 +40,23 @@ pub enum Job {
         trace: OsString,
         executable: OsString,
     },
+}
+
+/// How a launched program is observed.
+#[derive(Serialize, Deserialize)]
+pub enum Mode {
+    /// Capture from exec until exit into the sampling output.
+    Run,
+    /// Keep a rolling history of runtime tasks and joins within one memory cap.
+    Rolling(Rolling),
+    /// Serial tape replay writes its profile to this path.
+    Replay(OsString),
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Rolling {
+    pub recorder_bytes: u64,
+    pub snapshot_after_ns: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]

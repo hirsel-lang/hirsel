@@ -603,6 +603,8 @@ commands! {
             Cc, Target, Output, Entry, Libraries, Store, Inputs, Metrics, Image, Emit;
     "prof attach", "prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]", "Snapshot mappings, then sample a running Linux process without stopping it.";
         Attach(AttachOption), One: HELP, Setting as Repeatable, ProfOut, ProfPmu, ProfKernel, ProfDuration, ProfDebug, ProfSourceRoot, REFUSE_MEM;
+    "prof snapshot", "prof snapshot <FILE.hprof>", "Save a running rolling capture's recent history as its next numbered profile and print its path.";
+        ProfileSnapshot(NoOption), One: HELP;
     "prof tail", "prof tail <FILE.hprof> [--limit 20] [--json]", "Report completed and censored task latencies and the observed causal edges.";
         [ProfQuery] ProfileQuery(ProfileQueryOption), One: HELP, ProfRows, Json;
     "prof summary", "prof summary <FILE.hprof> [--json]", "Report capture quality and the five hottest functions per event.";

@@ -1,10 +1,23 @@
 use super::*;
 
-const CATEGORIES: [Kind; 4] = [Kind::Task, Kind::Mark, Kind::Alloc, Kind::CpuSample];
+const CATEGORIES: [Kind; 8] = [
+    Kind::Task,
+    Kind::Mark,
+    Kind::Alloc,
+    Kind::CpuSample,
+    Kind::Link,
+    Kind::UnitState,
+    Kind::Counter,
+    Kind::Wake,
+];
 
-fn category(kind: Kind) -> usize {
+pub(super) fn category(kind: Kind) -> usize {
     match kind {
-        Kind::Mark | Kind::Link | Kind::UnitTime | Kind::UnitState | Kind::Counter => 1,
+        Kind::Mark => 1,
+        Kind::Link => 4,
+        Kind::UnitTime | Kind::UnitState => 5,
+        Kind::Counter => 6,
+        Kind::Wake => 7,
         kind if kind.is_memory() => 2,
         Kind::CpuSample | Kind::CodeFrames => 3,
         _ => 0,
@@ -13,7 +26,7 @@ fn category(kind: Kind) -> usize {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Gaps {
-    windows: [[[u64; 3]; 4]; 2],
+    pub(super) windows: [[[u64; 3]; 8]; 3],
     pub(super) pending: bool,
 }
 
@@ -26,17 +39,15 @@ impl Gaps {
         self.pending = true;
     }
 
-    fn records(&self, sequence: u64) -> impl Iterator<Item = (usize, [u64; 6])> {
-        [GapCause::Lost, GapCause::Omitted]
+    pub(super) fn records(&self) -> impl Iterator<Item = (usize, [u64; 5])> {
+        [GapCause::Lost, GapCause::Omitted, GapCause::Evicted]
             .into_iter()
             .zip(&self.windows)
             .flat_map(move |(cause, windows)| {
                 CATEGORIES.into_iter().zip(windows).enumerate().filter_map(
                     move |(index, (kind, &[count, first, last]))| {
-                        (count != 0).then_some((
-                            index,
-                            [cause as u64, count, first, last, sequence, kind as u64],
-                        ))
+                        (count != 0)
+                            .then_some((index, [cause as u64, count, first, last, kind as u64]))
                     },
                 )
             })
@@ -72,6 +83,7 @@ impl Writer {
                     };
                     dst[0] += n;
                     dst[2] = dst[2].max(last);
+                    self.attempts += n;
                     self.lost += n;
                     if CATEGORIES[i].is_memory() {
                         self.memory_emitted += n;
@@ -87,12 +99,12 @@ impl Writer {
             return true;
         }
         let gaps = self.gaps;
-        for (category, words) in gaps.records(self.thread.sequence) {
+        for (category, words) in gaps.records() {
             match self.write(now, Kind::Gap, &words, &[]) {
                 Ok(()) => {
                     self.gaps.windows[words[0] as usize - 1][category] = [0; 3];
                 }
-                Err(GapCause::Lost) => return false,
+                Err(GapCause::Lost | GapCause::Evicted) => return false,
                 Err(GapCause::Omitted) => return true,
             }
         }
@@ -101,8 +113,22 @@ impl Writer {
     }
 }
 
-fn write_words(output: &mut impl Write, tid: u32, kind: Kind, words: &[u64]) -> io::Result<()> {
-    output.write_all(&header(now_ns(), tid, kind as u16, words.len() as u16, 0))?;
+pub(super) fn write_words(
+    output: &mut impl Write,
+    tid: u32,
+    sequence: u64,
+    ts: u64,
+    kind: Kind,
+    words: &[u64],
+) -> io::Result<()> {
+    output.write_all(&header(
+        ts,
+        tid,
+        kind as u16,
+        words.len() as u16,
+        0,
+        sequence,
+    ))?;
     for word in words {
         output.write_all(&word.to_le_bytes())?;
     }
@@ -111,18 +137,29 @@ fn write_words(output: &mut impl Write, tid: u32, kind: Kind, words: &[u64]) -> 
 
 pub(super) fn loss_footer(output: &mut impl Write, worker: &Thread) -> io::Result<()> {
     if let Some(gaps) = worker.tail.get() {
-        for (_, words) in gaps.records(worker.sequence) {
-            write_words(output, worker.tid, Kind::Gap, &words)?;
+        for (_, words) in gaps.records() {
+            write_words(
+                output,
+                worker.tid,
+                worker.sequence,
+                now_ns(),
+                Kind::Gap,
+                &words,
+            )?;
         }
     }
     write_words(
         output,
         worker.tid,
+        worker.sequence,
+        now_ns(),
         Kind::Loss,
         &[
             worker.lost.load(Ordering::Relaxed),
             worker.memory_emitted.load(Ordering::Relaxed),
-            worker.sequence,
+            0,
+            worker.attempts.load(Ordering::Relaxed),
+            1,
         ],
     )
 }
@@ -136,6 +173,8 @@ pub(super) fn end(
     write_words(
         output,
         0,
+        u64::MAX,
+        now_ns(),
         Kind::End,
         &[expected, u64::from(tasks), u64::from(memory)],
     )

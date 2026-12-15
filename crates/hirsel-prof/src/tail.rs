@@ -219,7 +219,7 @@ mod tests {
                 .unwrap();
             assert_eq!(incomplete, "incomplete_trace");
             db.execute(
-                "INSERT INTO runtime_loss_footer VALUES (0,0,9,0,0,0),(0,1,7,0,0,1)",
+                "INSERT INTO runtime_loss_footer VALUES (0,0,9,0,0,0,0,0,0,1,0,NULL,NULL),(0,1,7,0,0,1,0,0,0,1,0,NULL,NULL)",
                 [],
             )
             .unwrap();

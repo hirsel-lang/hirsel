@@ -13,7 +13,9 @@ mod pprof;
 mod profile;
 mod query;
 mod record;
+mod rolling;
 mod runtime_names;
+pub use rolling::{run_rolling, snapshot};
 mod tail;
 mod unwind;
 

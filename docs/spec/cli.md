@@ -2859,7 +2859,8 @@ does not show. It exits 2 when an export reaches a new kind, and reads no regist
 ```text
 hirsel prof run [package-dir] [build-opts] [--tasks] [--mem[=sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--json] [-- args...]
 hirsel prof replay [package-dir | --inputs MANIFEST] --tape TAPE [--entry DEFINITION] [--tasks] [--mem[=exact|sampled]] [--set KEY=VALUE] [--out FILE.hprof]
-hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--out FILE.hprof]
+hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
+hirsel prof snapshot <FILE.hprof>
 hirsel prof symbolize PANIC-LOG IMAGE
 hirsel prof residue MODULE --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...
 hirsel prof summary <FILE.hprof> [--json]
@@ -2868,6 +2869,9 @@ hirsel prof schema <FILE.hprof> [--json]
 hirsel prof top <FILE.hprof> [--by self|inclusive] [--event NAME] [--group def_path|instance] [--filter GLOB] [--limit N] [--json]
 hirsel prof annotate <FILE.hprof> <DEF_PATH|FILE:LINE> [--json]
 hirsel prof peak-mem <FILE.hprof> [--limit N] [--json]
+hirsel prof stages <FILE.hprof> [--limit N] [--json]
+hirsel prof units <FILE.hprof> [--limit N] [--json]
+hirsel prof losses <FILE.hprof> [--limit N] [--json]
 hirsel prof callers <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof callees <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct PCT] [--json]
@@ -2878,7 +2882,10 @@ hirsel prof export <FILE.hprof> --format pprof --out <PATH>
 `prof run` accepts the [native executable options](#output-kinds), including
 `--release`, `--opt-goal speed|size`, `--backend` and `--debug-lines`. Use
 `--out` for the profile and `-o` for the executable. Profiling requires a
-native executable and refuses emulation.
+native executable and refuses emulation. With `--tasks`, the
+`host.prof.recorder_bytes` setting makes `prof run` a
+[rolling capture](profiling.md#rolling-capture). `prof snapshot` saves that
+capture's recent history while the program runs.
 
 The residue command checks and links the named functions and writes a tab-separated
 report for their call closure. Each row identifies the function, enclosing natural
