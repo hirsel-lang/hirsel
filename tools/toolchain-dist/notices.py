@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from typing import NamedTuple
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -75,6 +76,11 @@ def host_target():
     return host_target(hcfg.product(SOURCES.with_name('product.hcfg'))['hosts'])
 
 
+class LinkGraph(NamedTuple):
+    roots: list[str]
+    nodes: dict
+
+
 def linked_crates(graph, root):
     """Follow link edges, not build scripts, proc macros or implicit toolchains.
 
@@ -87,7 +93,7 @@ def linked_crates(graph, root):
         if label in seen:
             return
         seen.add(label)
-        attrs = graph[label]
+        attrs = graph.nodes[label]
         if attrs.get('proc_macro'):
             return
         for dependency in attrs.get('buck.deps', []):
@@ -97,16 +103,21 @@ def linked_crates(graph, root):
         edges = attrs.get('deps', []) + attrs.get('exported_deps', [])
         edges += list(attrs.get('named_deps', {}).values())
         edges += [edge[0] for edge in attrs.get('flagged_deps', [])]
-        if not any(key in attrs for key in ('deps', 'named_deps', 'proc_macro')):
+        if isinstance(attrs.get('archives'), dict):
+            # Runtime and helper archive sets also depend on the tools that build them.
+            edges += list(attrs['archives'].values())
+        elif not any(key in attrs for key in ('deps', 'named_deps', 'proc_macro')):
             # Alias rules have only implicit buck.deps; stop at toolchain cells.
             edges = attrs.get('buck.deps', [])
         for dependency in edges:
             if dependency.startswith('root//'):
                 visit(dependency)
 
-    matches = [label for label in graph if label.startswith(root + ' (')]
+    matches = [label for label in graph.roots if label.startswith(root + ' (')]
     if len(matches) != 1:
         raise ValueError(f'expected one configured root {root}, found {len(matches)}')
+    if matches[0] not in graph.nodes:
+        raise ValueError(f'configured root missing from dependency graph: {matches[0]}')
     visit(matches[0])
     if not crates:
         raise ValueError('empty linked crate inventory')
@@ -679,15 +690,17 @@ def facts(mode='off', target=None):
     roots = [entry['crates'] for entry in sources['files'].values() if 'crates' in entry]
     # `dist` is the host's CPU; another Linux host's record is configured for its own CPU.
     platform = '//tools/buck2:dist' if target in (None, host_target()) else '//tools/buck2:dist-' + target.split('-')[0]
+    buck = str(ROOT / '.buck2/bin/buck2')
     configuration = ['--target-platforms', platform, '-c', 'hirsel.dist_pgo=' + mode]
-    graph = json.loads(subprocess.check_output([
-        str(ROOT / '.buck2/bin/buck2'), 'cquery', *configuration,
-        ' + '.join(f'deps({root})' for root in roots),
-        '--output-attribute', r'^(buck\.deps|deps|exported_deps|named_deps|flagged_deps|proc_macro)$', '--json'], cwd=ROOT))
+    # Even a bare cquery label includes the compiler under build-only transitions.
+    configured = subprocess.check_output([buck, 'ctargets', *configuration, *roots], cwd=ROOT, text=True).splitlines()
+    nodes = json.loads(subprocess.check_output([
+        buck, 'cquery', *configuration, f"deps(set({' '.join(roots)}))",
+        '--output-attribute', r'^(buck\.deps|deps|exported_deps|named_deps|flagged_deps|proc_macro|archives)$', '--json'], cwd=ROOT))
     # Unfiltered: the inventory names every locked crate, other platforms' included.
     metadata = json.loads(subprocess.check_output([
         os.environ.get('CARGO', 'cargo'), 'metadata', '--locked', '--format-version', '1'], cwd=ROOT))
-    return graph, metadata
+    return LinkGraph(configured, nodes), metadata
 
 
 def bundle_free_inventory(target=None):

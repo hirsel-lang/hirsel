@@ -63,12 +63,12 @@ class Notices(unittest.TestCase):
                             required_texts={}, adapted_source_notices=['third-party/NOTICES.md'], external=[])
         (self.root / 'llvm.lock').write_text('source_url https://example/llvm.tar.xz\nsource_sha256 0\n'
                                              f'static_lld {notices.hashlib.sha256(b"pinned linker").hexdigest()} 13 ld.lld\n')
-        self.graph = {
+        self.graph = notices.LinkGraph(['root//:compiler (dist#1)'], {
             'root//:compiler (dist#1)': {'deps': ['root//third-party:alias (dist#1)', 'root//:macro (host#2)']},
             'root//third-party:alias (dist#1)': {'buck.deps': ['root//third-party:library (dist#1)']},
             'root//third-party:library (dist#1)': {'deps': [], 'buck.deps': ['root//third-party:example-1.0.crate (dist#1)']},
             'root//:macro (host#2)': {'proc_macro': True, 'deps': ['absent macro-only crate']},
-        }
+        })
         for name in ['LICENSE', 'Cargo.toml', 'third-party/NOTICES.md', 'tools/toolchain-dist/notice-sources.json', 'tools/toolchain-dist/notices.py']:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -102,6 +102,24 @@ class Notices(unittest.TestCase):
     def test_inventory_uses_link_edges_and_excludes_proc_macro(self):
         self.assertEqual(notices.linked_crates(self.graph, 'root//:compiler'),
                          {'example-1.0': ['root//third-party:library']})
+
+    def test_build_compiler_is_neither_a_shipped_root_nor_a_runtime_link_input(self):
+        tool = 'root//:compiler (generator#2)'
+        runtime = 'root//:runtime (dist#1)'
+        library = 'root//third-party:library (dist#1)'
+        self.graph.roots.append(runtime)
+        self.graph.nodes[tool] = {'buck.deps': ['root//third-party:build-only-1.0.crate (generator#2)'], 'deps': []}
+        self.graph.nodes[runtime] = {'archives': {'linux': library}, 'buck.deps': [tool, library]}
+        for root in ('root//:compiler', 'root//:runtime'):
+            self.assertEqual(notices.linked_crates(self.graph, root), {'example-1.0': ['root//third-party:library']})
+
+    def test_configured_root_must_be_unique_and_present_with_its_exact_configuration(self):
+        root = 'root//:compiler'
+        other = 'root//:compiler (dist#2)'
+        for roots, error in [([], 'found 0'), ([*self.graph.roots, other], 'found 2'),
+                             ([other], 'configured root missing')]:
+            with self.subTest(roots=roots), self.assertRaisesRegex(ValueError, error):
+                notices.linked_crates(notices.LinkGraph(roots, self.graph.nodes), root)
 
     def test_determinism_and_relocation_preserve_objects_and_native_texts(self):
         before = notices.file_inventory(self.bundle)
