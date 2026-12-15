@@ -938,6 +938,10 @@ fn file_types_respect_the_host_boundary() -> Result[(), ()] {
 }
 
 fn image_only(text: String) -> Result[bool, ()] {
+    image_status(text, false)
+}
+
+fn image_status(text: String, all_bodies: bool) -> Result[bool, ()] {
     let mut raw: Bytes = list.new()
     list.append(mut raw, string.as_bytes(text))
     let Ok(take parsed) = check.read(take raw, 1048576) else {
@@ -947,7 +951,11 @@ fn image_only(text: String) -> Result[bool, ()] {
     let Ok(take c) = check.check(mut m) else {
         return Error(())
     }
-    if let Ok(_) = native.bodies(m, c) {
+    let lowered = match native.bodies(m, c) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+    if lowered != all_bodies {
         return Error(())
     }
     match native.image(m, c) {
@@ -958,7 +966,7 @@ fn image_only(text: String) -> Result[bool, ()] {
 
 @test
 fn a_native_entry_follows_references_but_checks_resources_globally() -> Result[(), ()] {
-    let lib = "fn prefix(x: String) -> bool { string.starts_with(x, x) }\n"
+    let lib = "fn prefix(x: String) -> bool { string.find(x, 0, x) == Some(0) }\n"
     let run = "fn run(f: scoped fn(i64) -> i64) -> i64 { f(41) }\n"
     let main =
         "fn main() -> i64 { let xs: List[String] = [\"a\"]\n let ys = clone(xs)\n run(fn(x) -> i64 { x + 1 }) }\n"
@@ -1157,6 +1165,7 @@ fn decimal_imports_preserve_addresses_results_and_failure_edges() -> Result[(), 
         }
     }
     assert(seen == 3)
+    assert(native.objects(m, c) == Ok((1, 2)))
     let Ok(_) = graph.parse(graph.print(b)) else {
         return Error(())
     }
@@ -1315,7 +1324,7 @@ fn projecting_a_small_field_does_not_load_the_enclosing_array() -> Result[(), ()
 @test
 fn a_single_byte_literal_search_has_native_selection() -> Result[(), ()] {
     let start =
-        "fn unrelated(x: String) -> bool { string.starts_with(x,x) }\nfn main() -> i64 { if string.find(\"a/b\",0,"
+        "fn unrelated(x: String) -> bool { string.find(x,0,x) == Some(0) }\nfn main() -> i64 { if string.find(\"a/b\",0,"
     let end = ") == None { 1 } else { 42 } }\n"
     assert(image_only("\(start)\"/\"\(end)") == Ok(true))
     assert(image_only("\(start)\"\\0\"\(end)") == Ok(true))
@@ -1398,7 +1407,7 @@ fn a_split_piece_borrows_the_input_for_the_match() -> Result[(), ()] {
         "fn f(a: String) -> String { match string.next_split(a,0,\"/\") { Some((x,n)) => clone(x), None => \"\" } }\n"
     assert(twins(swap(code, "clone(x)", "x"), code, "cannot move out of a view"))
     assert(twins(swap(code, "(x,n)", "(take x,n)"), code, "a pattern cannot take through a view"))
-    let app = "fn unused(x: String) -> bool { string.starts_with(x,x) }\n\(code)fn main() -> i64 { if f(\"a/b\") == \"a\" { 42 } else { 1 } }\n"
+    let app = "fn unused(x: String) -> bool { string.find(x,0,x) == Some(0) }\n\(code)fn main() -> i64 { if f(\"a/b\") == \"a\" { 42 } else { 1 } }\n"
     assert(image_only(app) == Ok(true))
     assert(image_only(swap(app, "\"/\"", "\"//\"")) == Ok(false))
     Ok(())
@@ -1423,5 +1432,185 @@ fn a_large_borrowed_argument_uses_a_snapshot() -> Result[(), ()] {
     assert(ir.names(bs[0]) < 16)
     assert(ir.names(bs[1]) < 32)
     assert(native.functions(m, c) == Ok(2))
+    Ok(())
+}
+
+@test
+fn scoped_fields_propagate_their_anchor_and_protect_storage() -> Result[(), ()] {
+    let head =
+        #|pub opaque scoped type Outer { inner: Inner, done: bool }
+        #|pub opaque scoped type Inner { data: View[Bytes], pos: u64 }
+        #|fn advance(mut i: Inner) { i.pos += 1 }
+        #|fn step(mut r: Outer) { advance(mut r.inner) }
+        #|
+    let code =
+        "\(head)fn make(a: Bytes, b: Bytes) -> Outer in a { Outer(inner: Inner(data: view a, pos: 0), done: false) }\n"
+    assert(twins(
+        swap(code, "view a", "view b"),
+        code,
+        "returned view is not derived from its anchor",
+    ))
+    assert(twins(swap(code, " in a", ""), code, "a scoped reader requires a borrow"))
+    assert(twins(
+        swap(code, "advance(mut r.inner)", "r.inner.data[0] = 9"),
+        code,
+        "cannot replace a scoped borrow",
+    ))
+    assert(twins(
+        "\(head)fn read(r: Outer) -> Bytes { r.inner.data }\n",
+        code,
+        "cannot move out of a scoped reader",
+    ))
+    assert(twins(
+        "\(head)type Saved { value: Outer }\n",
+        code,
+        "a scoped reader is only a parameter or anchored result",
+    ))
+    assert(image_only("\(code)fn main() -> i64 { 42 }\n") == Ok(false))
+    Ok(())
+}
+
+@test
+fn a_scoped_callback_field_keeps_its_signature() -> Result[(), ()] {
+    let code =
+        #|pub opaque scoped type Handler { apply: scoped fn(u64, scoped fn(mut Bytes)) }
+        #|fn run(h: Handler) { (h.apply)(2, scoped fn(mut x: Bytes) { list.push(mut x, 1) }) }
+        #|
+    assert(twins(swap(code, ")(2,", ")(false,"), code, "expected u64, found bool"))
+    assert(twins(
+        swap(code, "mut x: Bytes", "mut x: String"),
+        code,
+        "expected List[u8], found String",
+    ))
+    assert(twins(
+        "\(code)type Saved { value: Handler }\n",
+        code,
+        "a scoped reader is only a parameter or anchored result",
+    ))
+    assert(twins(
+        swap(code, "h: Handler)", "h: Handler) noalloc"),
+        code,
+        "a `noalloc` function calls one that may allocate",
+    ))
+    assert(image_only("\(code)fn main() -> i64 { 42 }\n") == Ok(false))
+    Ok(())
+}
+
+@test
+fn reserving_room_in_text_retains_a_fallible_growth_call() -> Result[(), ()] {
+    let code =
+        #|fn grow(mut s: String) { string.reserve(mut s, 9) }
+        #|fn main() -> i64 {
+        #|    let mut s = "é"
+        #|    grow(mut s)
+        #|    string.push(mut s, "x")
+        #|    if s == "éx" { 42 } else { 1 }
+        #|}
+        #|
+    assert(twins(swap(code, "mut s, 9", "s, 9"), code, "expected a `mut` argument"))
+    assert(twins(swap(code, "9", "false"), code, "expected u64, found bool"))
+    assert(twins(
+        swap(code, "String) {", "String) noalloc {"),
+        code,
+        "a `noalloc` function allocates here",
+    ))
+    let Ok(take parsed) = check.read(clone(string.as_bytes(code)), 1048576) else {
+        return Error(())
+    }
+    let mut m = take parsed
+    let Ok(c) = check.check(mut m) else {
+        return Error(())
+    }
+    let Ok(bs) = native.bodies(m, c) else {
+        return Error(())
+    }
+    let b = bs[0]
+    for i in 0u64 .. list.len(b.calls) {
+        let row = b.calls[i]
+        if let ir.Runtime(name) = row.callee {
+            if ir.spelled(b, name, "list_reserve") && row.fail != None {
+                return Ok(())
+            }
+        }
+    }
+    Error(())
+}
+
+@test
+fn large_owned_results_share_a_home_with_the_release_call() -> Result[(), ()] {
+    let code =
+        #|type Row { pad: Inline[u64, 256], name: String }
+        #|fn make() -> Row { Row(pad: [0; 256], name: clone("abc")) }
+        #|fn f(a: bool) -> bool {
+        #|    let mut r = make()
+        #|    if a { return r.name == "abc" }
+        #|    string.push(mut r.name, "d")
+        #|    r.name == "abcd"
+        #|}
+        #|
+    let Ok(take parsed) = check.read(clone(string.as_bytes(code)), 1048576) else {
+        return Error(())
+    }
+    let mut m = take parsed
+    let Ok(c) = check.check(mut m) else {
+        return Error(())
+    }
+    let Ok(bs) = native.bodies(m, c) else {
+        return Error(())
+    }
+    assert(ir.names(bs[1]) < 128)
+    assert(native.functions(m, c) == Ok(2))
+    Ok(())
+}
+
+@test
+fn borrowed_text_parts_keep_their_source() -> Result[(), ()] {
+    let code =
+        #|fn parts(a: String, b: String) -> Option[(View[String], View[String])] in a {
+        #|    match string.rsplit_once(a, ".") {
+        #|        Some((x,y)) => Some((x,y)),
+        #|        None => None,
+        #|    }
+        #|}
+        #|fn main() -> i64 {
+        #|    match parts("a.b.c", "z") {
+        #|        Some((x,y)) => if x == "a.b" && y == "c" { 42 } else { 1 },
+        #|        None => 2,
+        #|    }
+        #|}
+        #|
+    assert(twins(
+        swap(code, "Some((x,y)),", "Some((x,b)),"),
+        code,
+        "returned view is not derived from its anchor",
+    ))
+    assert(twins(
+        swap(code, " in a", ""),
+        code,
+        "a borrowed option requires a result anchor",
+    ))
+    assert(twins(
+        swap(code, "Some((x,y)) =>", "Some((take x,y)) =>"),
+        code,
+        "a pattern cannot take through a view",
+    ))
+    assert(image_status(code, true) == Ok(true))
+    assert(image_only(swap(code, "\".\"", "\"..\"")) == Ok(false))
+    Ok(())
+}
+
+@test
+fn text_scans_lower_with_checked_scalar_boundaries() -> Result[(), ()] {
+    let code =
+        #|fn main() -> i64 {
+        #|    let s = "aβ中😀"
+        #|    if !string.starts_with(s, "aβ") { return 1 }
+        #|    match string.next_scalar(s, 6) {
+        #|        Some((c,n)) => if char.to_u32(c) == 128512 && n == 10 { 42 } else { 2 },
+        #|        None => 3,
+        #|    }
+        #|}
+        #|
+    assert(image_status(code, true) == Ok(true))
     Ok(())
 }

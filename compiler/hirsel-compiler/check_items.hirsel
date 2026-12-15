@@ -94,6 +94,7 @@ fn fields(
     mut c: Ctx,
     unit: u32,
     fs: source.syntax.Range,
+    scoped_fields: bool,
 ) -> Result[(), Refusal] {
     let first: u64 = int.widen(fs.start)
     for k in first .. first + int.widen(fs.len) {
@@ -105,7 +106,11 @@ fn fields(
                 }
             }
         }
-        let ft = resolve_type(m, mut c, unit, m.fields[k].ty)?
+        let ft = if scoped_fields {
+            signature_type(m, mut c, unit, m.fields[k].ty, source.syntax.PLAIN, false)?
+        } else {
+            resolve_type(m, mut c, unit, m.fields[k].ty)?
+        }
         if types.is_stream(ft) {
             return Error(refuse(m, n, "field type outside the subset"))
         }
@@ -319,7 +324,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
             continue
         }
         enter_item(m, mut c, GENERIC_RECORD, int.narrow(i))
-        fields(m, mut c, r.unit, r.fields)?
+        fields(m, mut c, r.unit, r.fields, r.is_scoped)?
     }
     for i in 0u64 .. list.len(m.sums) {
         let x = m.sums[i]
@@ -360,7 +365,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
                     return Error(refuse(m, m.variants[v].name, "variant named twice"))
                 }
             }
-            fields(m, mut c, x.unit, m.variants[v].fields)?
+            fields(m, mut c, x.unit, m.variants[v].fields, false)?
         }
     }
     leave_items(mut c)
@@ -416,8 +421,11 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         if m.records[i].is_scoped {
             let r = m.records[i]
             for k in low(r.fields) .. high(r.fields) {
+                let t = c.field_ty[k]
                 if !mentions_view(m, m.fields[k].ty)
-                    && !types.plain(m, c.tys, c.field_ty, c.field_ty[k]) {
+                    && !scoped_reader(m, c, t)
+                    && types.callable_parts(c.tys, t) == None
+                    && !types.plain(m, c.tys, c.field_ty, t) {
                     return Error(refuse(
                         m,
                         m.fields[k].name,
@@ -493,12 +501,15 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
             list.push(mut params, pt)
             list.push(mut modes, p.mode)
         }
-        let _ = view_parameter(m, f)?
+        let anchor = view_parameter(m, f)?
         let result = match f.result {
             Some(r) => {
                 signature_type(m, mut c, f.unit, r, source.syntax.PLAIN, true)?
             }
             None => types.UNIT,
+        }
+        if is_view_option(c, result) && anchor == None {
+            return Error(refuse(m, f.name, "a borrowed option requires a result anchor"))
         }
         if f.codec_value {
             codec_signature(m, f, params, result)?
@@ -815,14 +826,24 @@ fn codec_arithmetic(
     Ok(())
 }
 
-// A concrete opaque reader can borrow byte storage and keep plain
-// position/state fields. No owned storage or captured callable is erased.
 fn reader_fields(m: source.syntax.Module, i: u64) -> Result[(), Refusal] {
     let r = m.records[i]
     let mut borrowed = false
     for j in low(r.fields) .. high(r.fields) {
         let t = m.fields[j].ty
+        if let FnType(scope: scope, ..) = source.syntax.type_expr_of(m, t) {
+            if scope != source.syntax.SCOPED {
+                return Error(refuse(m, r.name, "expected a scoped callable field"))
+            }
+            borrowed = true
+            continue
+        }
         if !mentions_view(m, t) {
+            if let Named(name: n, ..) = source.syntax.type_expr_of(m, t) {
+                if let Some(inner) = record_in(m, r.unit, n) {
+                    borrowed = borrowed || m.records[int.widen(inner)].is_scoped
+                }
+            }
             continue
         }
         let Named(name: n, args: a) = source.syntax.type_expr_of(m, t) else {
@@ -841,8 +862,7 @@ fn reader_fields(m: source.syntax.Module, i: u64) -> Result[(), Refusal] {
     Ok(())
 }
 
-// Scoped readers are not ordinary storage types. Only the declaring
-// unit's direct borrowed parameters and anchored results can name one.
+// Scoped fields and parameters borrow directly. A result also needs its anchor.
 fn signature_type(
     m: source.syntax.Module,
     mut c: Ctx,
