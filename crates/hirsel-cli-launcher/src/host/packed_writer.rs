@@ -247,13 +247,7 @@ pub fn run_packed_writer(
     };
     let dir = tempfile::tempdir()?;
     let cas = if session_cache {
-        let cas = tempfile::tempdir()?;
-        let store = hirsel_store::Store::cas(cas.path())?;
-        store.set_capacity(session_cache_capacity_for_memory_limit(
-            hirsel_guard::limit(),
-        ))?;
-        drop(store);
-        Some(cas)
+        Some(session_cas()?)
     } else {
         None
     };

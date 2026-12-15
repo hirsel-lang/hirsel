@@ -157,6 +157,41 @@ pub(crate) fn packed_product_in(
 }
 
 impl RuntimeRelease {
+    /// The offline planner owns a private writer. Its only product-free
+    /// success is a proof. Inconclusive bounds continue through the ordinary
+    /// assembler and sealed writer with the same admission, projection and
+    /// library selection. No other request can join a plan's flight.
+    pub fn offline_pack7(
+        &self,
+        lease: &ReleaseLease<'_>,
+        options: &NativeOptions,
+        deadline: Instant,
+    ) -> Result<Option<PackedProduct>, NativeStop> {
+        if self.serving_plan(options)?.1 != ServingExecutor::Packed {
+            return Err(NativeStop::Entry("not a packed serving release".into()));
+        }
+        let recipe = self.root();
+        let toolchain = self.packed_toolchain(options)?;
+        let writer = writer::ProductWriter::new(writer::WriterLimits::INSTALLED);
+        let product = writer.obtain(
+            packed_build_key(recipe, toolchain)?,
+            Provenance { recipe, toolchain },
+            Some(deadline),
+            None,
+            Box::new(|output| {
+                let mut options = options.clone();
+                options.output = output.to_owned();
+                let offline = self.recipe().launch.backend == wire::Backend::Llvm
+                    && !self.recipe().has_foreign();
+                match self.project_leased(lease, &options, offline)? {
+                    runtime::Output::Proved => Ok(None),
+                    runtime::Output::Product(product) => Ok(Some(product.identity)),
+                }
+            }),
+        )?;
+        Ok(product.map(PackedProduct))
+    }
+
     /// Check module bytes against this admitted release before they are
     /// installed: the header it selects, a well-formed module, the Place
     /// entry roots and the serving pool's PACK-7 import mask.

@@ -1,4 +1,5 @@
 use super::*;
+use hirsel_cli_launcher::toolchain::OfflinePreflight;
 
 fn registration_json(g: &Registration, spread: Option<&[String]>) -> Value {
     json!({
@@ -42,7 +43,7 @@ fn registration_json(g: &Registration, spread: Option<&[String]>) -> Value {
 }
 
 fn offline_resolve_member(
-    preflight: &mut TemplatePreflight,
+    preflight: &mut OfflinePreflight,
     inputs: &Inputs,
     bounds: &crate::operator::Bounds,
     group: config::GroupPlan,
@@ -66,7 +67,7 @@ fn offline_resolve_member(
     match inputs.resolve_submission(&group, bounds, None) {
         Ok(submission) => {
             let prepared = inputs.prepare_registration(
-                TemplateAudit::Deploy(preflight),
+                TemplateAudit::Offline(preflight),
                 bounds,
                 group,
                 submission,
@@ -151,7 +152,7 @@ pub(super) fn offline_plan(
         "target": bounds.target,
     }));
     env.set_outcome("Planned", super::super::finite::Effect::None);
-    let mut preflight = TemplatePreflight::new(compiler);
+    let mut preflight = OfflinePreflight::new(compiler);
     let mut unchecked = Vec::new();
     if declaration.is_stack() {
         if selected.is_some() {

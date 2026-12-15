@@ -236,3 +236,100 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
         1
     );
 }
+
+#[test]
+fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
+    use hirsel_core_driver::code_admission::{limits::control_limits, read_stored_recipe};
+    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_meter::trace;
+    let test = concat!(
+        module_path!(),
+        "::offline_bound_is_positive_only_and_never_a_submission_verdict"
+    );
+    if !super::super::admit::test_installation::in_installed_harness(
+        test.split_once("::").unwrap().1,
+    ) {
+        return;
+    }
+    hirsel_core_eval::validate::install();
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path();
+    let code = work.join("code");
+    let store = CodeStore::new(&code);
+    let limits = control_limits();
+    let build = |name: &str, body: &str| {
+        let app = work.join(name);
+        fs::create_dir(&app).unwrap();
+        fs::write(
+            app.join("hirsel.hcfg"),
+            include_str!("../testdata/hosted_open_place/hirsel.hcfg")
+                .replace("Dir(\".\"), Clock, Random, Tasks", "Clock")
+                .replace("hosted_open_place", name),
+        )
+        .unwrap();
+        fs::write(
+            app.join("main.hirsel"),
+            include_str!("../testdata/packed_describe.hirsel").replace("Ok(value + 1u64)", body),
+        )
+        .unwrap();
+        let built = Command::new(super::super::admit::test_installation::path().join("hirsel"))
+            .current_dir(&app)
+            .args(["build", "--release", "--emit", "recipe", "--code-store"])
+            .arg(&code)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        let root = hirsel_core_driver::native::recipe_build::parse_root(
+            String::from_utf8_lossy(&built.stdout).trim(),
+        )
+        .unwrap();
+        (
+            root,
+            read_stored_recipe(&store, root, &limits).unwrap().launch,
+        )
+    };
+    let clean = build("clean", "Ok(value + 1u64)");
+    let dead = build(
+        "dead",
+        "if (value ^ value) != 0u64 { return Ok(list.len(runner.secret_rights())) }\n    Ok(value)",
+    );
+    let live = build("live", "Ok(value + list.len(runner.secret_rights()))");
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let mut offline = crate::toolchain::OfflinePreflight::new(compiler);
+    trace::begin();
+    let check = |audit: &mut crate::toolchain::OfflinePreflight, (root, launch): &(_, _)| {
+        audit.pack7(&store, *root, launch, &limits)
+    };
+    assert_eq!(check(&mut offline, &clean), Ok(true));
+    let checks = trace::work("admission body WF checks");
+    assert!(checks > 0);
+    assert_eq!(check(&mut offline, &clean), Ok(true));
+    assert_eq!(trace::work("admission body WF checks"), checks);
+    let fast = match hirsel_core_driver::host::HOST_TARGET.object_format() {
+        hirsel_core_layout::ObjectFormat::Elf => 1,
+        hirsel_core_layout::ObjectFormat::MachO => 0,
+    };
+    assert_eq!(trace::work("offline PACK-7 proofs"), fast);
+    assert_eq!(trace::work("exact template preflights"), 1 - fast);
+    if fast == 1 {
+        assert_eq!(trace::work(trace::APP_OBJECTS_COMPILED), 0);
+    }
+    let mut submit = crate::toolchain::TemplatePreflight::new(compiler);
+    assert_eq!(submit.pack7(&store, clean.0, &clean.1, &limits), Ok(true));
+    assert_eq!(trace::work("exact template preflights"), 2 - fast);
+    assert_eq!(check(&mut offline, &dead), Ok(true));
+    assert_eq!(trace::work("exact template preflights"), 3 - fast);
+    let row = hirsel_mod::row("hirsel_core_ingress_right").unwrap();
+    let why = format!(
+        "PACK-7: serving pool refuses import row {row} (hirsel_core_ingress_right, class launch)"
+    );
+    assert_eq!(check(&mut offline, &live), Err(why.clone()));
+    assert_eq!(check(&mut offline, &live), Err(why));
+    assert_eq!(trace::work("exact template preflights"), 4 - fast);
+    let mut tiny = limits.clone();
+    tiny.recipe_bytes = 1;
+    assert_eq!(offline.pack7(&store, clean.0, &clean.1, &tiny), Ok(false));
+    assert_eq!(trace::work("exact template preflights"), 5 - fast);
+    assert_eq!(trace::work("offline PACK-7 proofs"), fast);
+    trace::finish();
+}

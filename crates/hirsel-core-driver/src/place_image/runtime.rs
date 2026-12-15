@@ -7,6 +7,20 @@ use crate::code_admission::{AdmittedModule, AssemblyUnit, BodySource, ExportClos
 #[path = "runtime_laws.rs"]
 mod laws;
 
+pub(super) enum Output {
+    Product(Box<BuildProduct>),
+    Proved,
+}
+
+impl Output {
+    pub(super) fn product(self) -> Result<BuildProduct, NativeStop> {
+        match self {
+            Self::Product(product) => Ok(*product),
+            Self::Proved => unreachable!("requested a packed product"),
+        }
+    }
+}
+
 impl crate::code_admission::RuntimeRelease {
     pub fn serves_place(&self) -> bool {
         let main = self.recipe.serve().expect("verified main");
@@ -64,6 +78,15 @@ impl crate::code_admission::RuntimeRelease {
         lease: &crate::code_admission::ReleaseLease<'_>,
         options: &NativeOptions,
     ) -> Result<BuildProduct, NativeStop> {
+        self.project_leased(lease, options, false)?.product()
+    }
+
+    pub(super) fn project_leased(
+        &self,
+        lease: &crate::code_admission::ReleaseLease<'_>,
+        options: &NativeOptions,
+        offline_plan: bool,
+    ) -> Result<Output, NativeStop> {
         if lease.root() != self.root() {
             return Err(
                 AdmissionError::Binding("Place assembly lease differs from its release").into(),
@@ -158,6 +181,7 @@ impl crate::code_admission::RuntimeRelease {
             Some(body_source),
             precomputed_facts,
             (library.as_deref(), &packed_libraries),
+            offline_plan,
         )
     }
 }

@@ -19,6 +19,24 @@ impl StdSide {
         options: &NativeOptions,
         (scratch, spool): (&Store, &crate::native::object_product::Spool),
     ) -> Result<Vec<ObjectProduct>, NativeStop> {
+        self.objects_for(options, (scratch, spool), |emit| {
+            let mut named = Vec::new();
+            for object in program {
+                let bytes = object.link_bytes()?.expect("a verified release object");
+                named.extend(
+                    hirsel_llvm_lazy::core::undefined_symbols(bytes.as_ref()).map_err(emit)?,
+                );
+            }
+            Ok(named)
+        })
+    }
+
+    pub(in crate::native) fn objects_for(
+        &self,
+        options: &NativeOptions,
+        (scratch, spool): (&Store, &crate::native::object_product::Spool),
+        named: impl FnOnce(&dyn Fn(String) -> NativeStop) -> Result<Vec<Vec<u8>>, NativeStop>,
+    ) -> Result<Vec<ObjectProduct>, NativeStop> {
         let Some(instance) = self.parts.iter().find_map(|parts| parts.instance.as_ref()) else {
             return Ok(Vec::new());
         };
@@ -74,14 +92,7 @@ impl StdSide {
                 .flat_map(|(source, parts)| (0..parts.parts.len()).map(move |i| (source, i)))
                 .collect()
         } else {
-            let mut named = Vec::new();
-            for object in program {
-                let bytes = object.link_bytes()?.expect("a verified release object");
-                named.extend(
-                    hirsel_llvm_lazy::core::undefined_symbols(bytes.as_ref()).map_err(emit)?,
-                );
-            }
-            reach(named)?
+            reach(named(&emit)?)?
         };
         let product = |store: &Store, key, bare: Bare, object: NativeObject| {
             let frame = spool.put(&object.bytes, bare.check)?;

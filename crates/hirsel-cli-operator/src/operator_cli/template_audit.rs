@@ -1,11 +1,12 @@
 use super::Upload;
 use crate::operator::{ClassRoom, Code, Registration};
-use hirsel_cli_launcher::toolchain::TemplatePreflight;
+use hirsel_cli_launcher::toolchain::{OfflinePreflight, TemplatePreflight};
 use hirsel_cli_output::Failure;
 use hirsel_core_ids::ContentHash;
 
 pub(super) enum TemplateAudit<'a> {
     Deploy(&'a mut TemplatePreflight),
+    Offline(&'a mut OfflinePreflight),
     Decision,
 }
 
@@ -34,17 +35,18 @@ impl TemplateAudit<'_> {
             let pooled = class.process_reason().is_none()
                 && !matches!(class.room, Some(ClassRoom::Process))
                 && registration.record.is_none();
-            if let Self::Deploy(preflight) = &mut self
-                && pooled
-            {
-                preflight
-                    .pack7(
-                        &proof.store,
-                        ContentHash(recipe),
-                        &template.launch,
-                        &proof.limits,
-                    )
-                    .map_err(refused)?;
+            if pooled {
+                let root = ContentHash(recipe);
+                match &mut self {
+                    Self::Deploy(check) => {
+                        check.pack7(&proof.store, root, &template.launch, &proof.limits)
+                    }
+                    Self::Offline(check) => {
+                        check.pack7(&proof.store, root, &template.launch, &proof.limits)
+                    }
+                    Self::Decision => continue,
+                }
+                .map_err(refused)?;
             }
         }
         Ok(())

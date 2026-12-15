@@ -243,6 +243,10 @@ pub fn assembly_options(
     Ok((installed, native))
 }
 
+#[path = "offline_preflight.rs"]
+mod offline_preflight;
+pub use offline_preflight::OfflinePreflight;
+
 /// The PACK-7 preflight of every pooled template one deployment plan proposes.
 /// A plan audits each distinct recipe once, and every audit shares one compiler,
 /// so templates built on the same libraries compile those units once.
@@ -273,6 +277,7 @@ impl TemplatePreflight {
         if let Some(verdict) = self.verdicts.get(&recipe) {
             return verdict.clone();
         }
+        hirsel_meter::trace::count("exact template preflights", 1);
         let verdict = template_pack7(
             self.identity,
             &mut self.session,
@@ -316,26 +321,39 @@ fn template_pack7(
     match crate::packed_writer::preflight(session, &installed, store, recipe, limits) {
         Err(stop @ NativeStop::Pack7 { .. }) => Err(stop.to_string()),
         Err(_) | Ok(None) => Ok(false),
-        Ok(Some(product)) => {
-            let Ok(bytes) = crate::checked_file::ReadBytes::open(&product.file, product.meta.len)
-            else {
-                return Ok(false);
-            };
-            let Ok(module) = hirsel_mod::Module::parse(&bytes.bytes) else {
-                return Ok(false);
-            };
-            if module.header.coreir != recipe
-                || module.header.abi != hirsel_mod::abi()
-                || module.header.target.triple() != launch.target
-                || hirsel_mod::digest(&bytes.bytes) != product.meta.digest
-            {
-                return Ok(false);
-            }
-            hirsel_core_driver::module_placement::check_serving_pack7(&module)
-                .map_err(|why| why.to_string())?;
-            Ok(true)
-        }
+        Ok(Some(product)) => check_template_product(
+            recipe,
+            launch,
+            &product.file,
+            product.meta.len,
+            product.meta.digest,
+        ),
     }
+}
+
+fn check_template_product(
+    recipe: hirsel_core_ids::ContentHash,
+    launch: &hirsel_core_ir::release_recipe::Launch,
+    file: &std::fs::File,
+    len: u64,
+    digest: hirsel_core_ids::ContentHash,
+) -> Result<bool, String> {
+    let Ok(bytes) = crate::checked_file::ReadBytes::open(file, len) else {
+        return Ok(false);
+    };
+    let Ok(module) = hirsel_mod::Module::parse(&bytes.bytes) else {
+        return Ok(false);
+    };
+    if module.header.coreir != recipe
+        || module.header.abi != hirsel_mod::abi()
+        || module.header.target.triple() != launch.target
+        || hirsel_mod::digest(&bytes.bytes) != digest
+    {
+        return Ok(false);
+    }
+    hirsel_core_driver::module_placement::check_serving_pack7(&module)
+        .map_err(|why| why.to_string())?;
+    Ok(true)
 }
 
 pub fn native_target(target: &str) -> Result<Target, String> {

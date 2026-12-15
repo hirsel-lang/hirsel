@@ -7,7 +7,7 @@ use hirsel_core_driver::{
     },
     code_store::CodeStore,
     installation::{Flavour, Installed},
-    native::recipe_build::{PackedSource, packed_product},
+    native::recipe_build::{PackedProduct, PackedSource, packed_product},
 };
 use hirsel_core_ids::{
     CompilerIdentity, ContentHash,
@@ -40,6 +40,42 @@ struct Request {
     edges: usize,
 }
 
+impl Request {
+    fn new(root: ContentHash, limits: &AdmissionLimits, until: Instant) -> io::Result<Self> {
+        Ok(Self {
+            root,
+            deadline_ns: hirsel_host_tools::monotonic_ns()?
+                .saturating_add(remaining(until)?.as_nanos().try_into().unwrap_or(u64::MAX)),
+            recipe: limits.recipe_bytes,
+            objects: limits.closure_objects,
+            bytes: limits.object_bytes,
+            decoded: limits.decoded_bytes,
+            members: limits.members,
+            edges: limits.edges,
+        })
+    }
+
+    fn limits(&self) -> AdmissionLimits {
+        let mut limits = hirsel_core_driver::code_admission::limits::control_limits();
+        limits.recipe_bytes = limits.recipe_bytes.min(self.recipe);
+        limits.object_bytes = limits.object_bytes.min(self.bytes);
+        limits.closure_objects = limits.closure_objects.min(self.objects);
+        limits.outstanding = limits.closure_objects;
+        limits.decoded_bytes = limits.decoded_bytes.min(self.decoded);
+        limits.members = limits.members.min(self.members);
+        limits.edges = limits.edges.min(self.edges);
+        limits
+    }
+}
+
+pub(crate) fn offline_limits(
+    root: ContentHash,
+    limits: &AdmissionLimits,
+    until: Instant,
+) -> io::Result<AdmissionLimits> {
+    Ok(Request::new(root, limits, until)?.limits())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Metadata {
     pub(crate) recipe: ContentHash,
@@ -49,6 +85,46 @@ pub(crate) struct Metadata {
     pub(crate) len: u64,
     pub(crate) built: bool,
     pub(crate) work: hirsel_meter::trace::AssemblyWork,
+}
+
+impl From<&PackedProduct> for Metadata {
+    fn from(product: &PackedProduct) -> Self {
+        Self {
+            recipe: product.recipe(),
+            toolchain: product.toolchain(),
+            key: product.key(),
+            digest: product.digest(),
+            len: product.len(),
+            built: product.built(),
+            work: product.work(),
+        }
+    }
+}
+
+impl Metadata {
+    pub(crate) fn check(&self, file: &File, root: ContentHash) -> Result<(), NativeStop> {
+        if self.key
+            != hirsel_core_driver::native::recipe_build::packed_build_key(root, self.toolchain)?
+        {
+            return Err(invalid("invalid packed compiler build identity").into());
+        }
+        if !host::sealed(file)? {
+            return Err(invalid("unsealed packed compiler product").into());
+        }
+        if file.metadata()?.len() != self.len || self.len == 0 {
+            return Err(invalid("packed compiler product length mismatch").into());
+        }
+
+        Ok(())
+    }
+}
+
+pub(crate) fn session_cas() -> io::Result<tempfile::TempDir> {
+    let cas = tempfile::tempdir()?;
+    hirsel_store::Store::cas(cas.path())?.set_capacity(
+        host::session_cache_capacity_for_memory_limit(hirsel_guard::limit()),
+    )?;
+    Ok(cas)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -109,17 +185,7 @@ pub(crate) fn build(
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "packed assembly cancelled").into());
     }
-    let request = Request {
-        root,
-        deadline_ns: hirsel_host_tools::monotonic_ns()?
-            .saturating_add(remaining(until)?.as_nanos().try_into().unwrap_or(u64::MAX)),
-        recipe: limits.recipe_bytes,
-        objects: limits.closure_objects,
-        bytes: limits.object_bytes,
-        decoded: limits.decoded_bytes,
-        members: limits.members,
-        edges: limits.edges,
-    };
+    let request = Request::new(root, limits, until)?;
     stream.set_write_timeout(Some(remaining(until)?))?;
     write_message(&mut stream, &encode_fixed(&request)?, &[])?;
     send(&mut stream)?;
@@ -140,17 +206,7 @@ pub(crate) fn build(
             if files.len() == 1 && meta.recipe == root && meta.len <= limits.object_bytes =>
         {
             let file = File::from(files.remove(0));
-            if meta.key
-                != hirsel_core_driver::native::recipe_build::packed_build_key(root, meta.toolchain)?
-            {
-                return Err(invalid("invalid packed compiler build identity").into());
-            }
-            if !host::sealed(&file)? {
-                return Err(invalid("unsealed packed compiler product").into());
-            }
-            if file.metadata()?.len() != meta.len || meta.len == 0 {
-                return Err(invalid("packed compiler product length mismatch").into());
-            }
+            meta.check(&file, root)?;
             Ok(Some(Product { file, meta }))
         }
         Reply::Pack7(row) if files.is_empty() => {
@@ -259,14 +315,7 @@ impl Compiler {
         let deadline = Instant::now()
             .checked_add(duration)
             .ok_or_else(|| invalid("invalid compiler deadline"))?;
-        let mut limits = hirsel_core_driver::code_admission::limits::control_limits();
-        limits.recipe_bytes = limits.recipe_bytes.min(request.recipe);
-        limits.object_bytes = limits.object_bytes.min(request.bytes);
-        limits.closure_objects = limits.closure_objects.min(request.objects);
-        limits.outstanding = limits.closure_objects;
-        limits.decoded_bytes = limits.decoded_bytes.min(request.decoded);
-        limits.members = limits.members.min(request.members);
-        limits.edges = limits.edges.min(request.edges);
+        let limits = request.limits();
         let mut connection = ControlConnection::local(stream);
         let admitted = self
             .store
@@ -348,15 +397,7 @@ impl Compiler {
             Ok(Some(product)) => {
                 hirsel_meter::trace::count("packed products built", u64::from(product.built()));
                 hirsel_meter::trace::count("packed products opened", u64::from(!product.built()));
-                let meta = Metadata {
-                    recipe: product.recipe(),
-                    toolchain: product.toolchain(),
-                    key: product.key(),
-                    digest: product.digest(),
-                    len: product.len(),
-                    built: product.built(),
-                    work: product.work(),
-                };
+                let meta = Metadata::from(&product);
                 return write_message(
                     &mut stream,
                     &encode_fixed(&Reply::Complete(meta))?,
