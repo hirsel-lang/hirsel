@@ -52,7 +52,7 @@ impl FunctionEmitter<'_> {
         let pair = Type::structure([Type::I64, Type::I64]);
         let result = self.emit(Operation::Call(
             &FnSig::plain(pair.clone(), [Type::I64, Type::I64, Type::I64]),
-            &Value::InlineAsm("divq $4", "={rax},={rdx},0,1,r,~{flags}"),
+            &Value::InlineAsm("divq $4", "={rax},={rdx},0,1,r,~{flags}", false),
             &[lo, hi, divisor],
             &CallAttrs::default(),
         ));

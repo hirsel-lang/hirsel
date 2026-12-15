@@ -104,6 +104,7 @@ pub(super) fn service(name: &str) -> bool {
 /// The C signature each service is called with.
 fn row(name: &str) -> Option<(&'static [Ty], &'static [Ty])> {
     Some(match name {
+        "hirsel_core_ct_barrier" => (&[U], &[U]),
         "hirsel_core_alloc" => (&[P, P, U, U, U, B, K], &[P, U, U]),
         "hirsel_core_free_value" => (&[P, P, U], &[]),
         "hirsel_core_compare_bytes" => (&[P, U, P, U], &[I]),
@@ -198,6 +199,9 @@ pub(super) fn define(
         }
         let mut s = Service::new(object, tables, scratch, &signature);
         match name {
+            // Cranelift compiles each function separately. The caller cannot
+            // see through this local call's argument and result registers.
+            "hirsel_core_ct_barrier" => s.ret(&[s.args[0]]),
             "hirsel_core_alloc" => s.alloc()?,
             "hirsel_core_free_value" => s.free_value()?,
             "hirsel_core_compare_bytes" => s.compare_bytes(),

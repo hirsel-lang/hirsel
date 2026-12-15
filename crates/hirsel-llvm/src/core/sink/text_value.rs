@@ -82,8 +82,9 @@ impl fmt::Display for Value {
                 f.write_char('"')
             }
             Self::RegisterName(name) => write!(f, "!{{!\"{name}\"}}"),
-            Self::InlineAsm(text, constraints) => {
-                write!(f, "asm \"{text}\", \"{constraints}\"")
+            Self::InlineAsm(text, constraints, side_effects) => {
+                let effect = if *side_effects { " sideeffect" } else { "" };
+                write!(f, "asm{effect} \"{text}\", \"{constraints}\"")
             }
             Self::Metadata(ids) => {
                 f.write_str("!{")?;

@@ -403,8 +403,8 @@ static LLVMMetadataRef di_lexical_block_file(HirselLlvmBuilder *u, LLVMMetadataR
     return wrap(DILexicalBlockFile::get(u->context, unwrap(scope), unwrap(file), 0));
 }
 static LLVMValueRef inline_asm(LLVMTypeRef result, LLVMTypeRef const *types, size_t n, const char *text, size_t len,
-                               const char *constraints, size_t constraints_len) {
-    return wrap(InlineAsm::get(signature(result, types, n), StringRef(text, len), StringRef(constraints, constraints_len), false));
+                               const char *constraints, size_t constraints_len, uint8_t side_effects) {
+    return wrap(InlineAsm::get(signature(result, types, n), StringRef(text, len), StringRef(constraints, constraints_len), side_effects));
 }
 static void preserve_most(LLVMValueRef value) {
     if (auto *f = dyn_cast<Function>(unwrap(value))) f->setCallingConv(CallingConv::PreserveMost);

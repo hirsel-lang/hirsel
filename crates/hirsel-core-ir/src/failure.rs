@@ -65,7 +65,7 @@ pub struct Failures {
 }
 impl Failures {
     pub fn new(module: &Module) -> Self {
-        Self::analyze(module, Vec::new(), |_| false)
+        Self::analyze(module, Vec::new(), |_| false, false)
     }
 
     pub fn with_recipes(
@@ -77,6 +77,18 @@ impl Failures {
             module,
             mechanical_drops(module, recipes),
             extra_runtime_failure,
+            false,
+        )
+    }
+
+    /// A guest null walk never returns. A component instead propagates a
+    /// fault through the same status edges as other failures.
+    pub fn native(module: &Module, recipes: &[RecipeRow], component: bool) -> Self {
+        Self::analyze(
+            module,
+            mechanical_drops(module, recipes),
+            |_| false,
+            component,
         )
     }
 
@@ -95,6 +107,7 @@ impl Failures {
         module: &Module,
         mechanical_drops: Vec<bool>,
         extra_runtime_failure: impl Fn(RtOp) -> bool,
+        component: bool,
     ) -> Self {
         let constants: Vec<_> = module
             .functions
@@ -115,6 +128,12 @@ impl Failures {
                     &module.instances[function.instance.index()].definition,
                 );
             let mut fails = injected_failure
+                || (component
+                    && crate::null_guard::NullGuard::may_stop(
+                        module,
+                        body,
+                        &module.signatures[function.signature.index()],
+                    ))
                 || body
                     .terminators
                     .iter()

@@ -93,8 +93,8 @@ pub(super) enum Value {
     Bytes(Vec<u8>),
     Metadata(Vec<usize>),
     RegisterName(&'static str),
-    /// A register-only `nounwind memory(none)` inline assembly callee.
-    InlineAsm(&'static str, &'static str),
+    /// Register-only assembly: template, constraints and LLVM's sideeffect flag.
+    InlineAsm(&'static str, &'static str, bool),
 }
 pub(super) const CONTEXT: Value = Value::Local(Local::CONTEXT);
 

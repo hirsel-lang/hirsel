@@ -141,6 +141,7 @@ pub(crate) struct Api {
         usize,
         *const c_char,
         usize,
+        u8,
     ) -> Raw,
 }
 

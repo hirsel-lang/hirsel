@@ -355,4 +355,308 @@ mod tests {
             assert_eq!(check(&DATA_DECODE, target, &bytes), verdict, "case {index}");
         }
     }
+
+    #[test]
+    fn closed_component_ct_barrier_preserves_opaque_words() {
+        check_component(
+            r#"sig g4 = (u64) -> (u64)
+inst n0 = samples@0/ops/root [] []
+fn f0 = n0 g0 {
+  addr a0 = v1 field 0 deref byte v10 : u8
+  addr a1 = v1 field 0 deref byte v11 : u8
+  addr a2 = v2 field 0 deref byte v10 : u8
+  addr a3 = v0 field 0 : u8
+  addr a4 = v0 field 1 : u64
+b0(v0: ptr(place t4), v1: ptr p0, v2: ptr p0, v3: ptr p0, v4: ptr p0, v5: ptr p0, v6: bool, v7: ptr(place t1), v8: ptr(place t2), v9: ptr(place t3)):
+  v10: u64 = const 0
+  v11: u64 = const 1
+  address a0
+  v12: u8 = read a0
+  v13: u64 = widen v12
+  v14: u64 = const 72623859790382857
+  v15: u64 = wrapping_mul v13, v14
+  v16: u64 = const 3623842945788247009
+  v17: u64 = wrapping_add v15, v16
+  v18: u64 = call rt.ct_barrier g4 (v17)
+  v19: u64 = wrapping_sub v18, v16
+  address a1
+  v20: u8 = read a1
+  v21: u64 = widen v20
+  v22: u64 = shr v19, v21
+  v23: u8 = truncate v22
+  address a2
+  store a2, v23
+  v24: u8 = const 0
+  address a3
+  store a3, v24
+  address a4
+  store a4, v10
+  return
+}
+"#,
+            r#"
+    unsigned char in[2];
+    call.plan = (struct Bytes){in, 2};
+    for (unsigned x = 0; x < 256; ++x) {
+        in[0] = x;
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+            in[1] = shift;
+            unsigned char expected = (x * 0x0102030405060709UL) >> shift;
+            result = ~expected;
+            if (kernel(&call) || result != expected) return 1;
+        }
+    }
+    return 0;
+"#,
+            |bytes| {
+                // In x86-64 code the add/sub pair needs a full-width constant.
+                // Looking through the barrier would cancel it completely.
+                let bias = 0x324a79f591837be1u64;
+                assert!(
+                    bytes.windows(8).any(|w| {
+                        w == bias.to_le_bytes() || w == bias.wrapping_neg().to_le_bytes()
+                    }),
+                    "the optimizer lost the opaque dependency"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn closed_component_null_walk_stops_callers_before_the_output_store() {
+        check_component(
+            r#"sig g4 = (borrow view(place u8)) -> (u8)
+inst n0 = samples@0/ops/root [] []
+inst n1 = samples@0/ops/forward [] []
+inst n2 = samples@0/ops/absolute [] []
+fn f0 = n0 g0 {
+  addr a0 = v1 field 0 deref byte v10 : u8
+  addr a1 = v2 field 0 deref byte v10 : u8
+  addr a2 = v0 field 0 : u8
+  addr a3 = v0 field 1 : u64
+b0(v0: ptr(place t4), v1: ptr p0, v2: ptr p0, v3: ptr p0, v4: ptr p0, v5: ptr p0, v6: bool, v7: ptr(place t1), v8: ptr(place t2), v9: ptr(place t3)):
+  v10: u64 = const 0
+  address a0
+  v11: ptr(place u8) = pointer a0
+  v12: u8 = call f1 g4 (v11)
+  address a1
+  store a1, v12
+  v13: u8 = const 0
+  address a2
+  store a2, v13
+  address a3
+  store a3, v10
+  return
+}
+fn f1 = n1 g4 {
+b0(v0: ptr(place u8)):
+  v1: u8 = call f2 g4 (v0)
+  return v1
+}
+fn f2 = n2 g4 {
+  addr a0 = v0 : u8
+b0(v0: ptr(place u8)):
+  address a0
+  v1: u8 = read a0
+  return v1
+}
+"#,
+            r#"
+    unsigned char input = 0x87;
+    call.plan = (struct Bytes){&input, 1};
+    if (kernel(&call) || result != input) return 1;
+    call.plan = (struct Bytes){0, 0};
+    result = 0x55;
+    if (kernel(&call) != 4 || result != 0x55) return 2;
+    input = 0x19;
+    call.plan = (struct Bytes){&input, 1};
+    return kernel(&call) || result != input;
+"#,
+            |_| {},
+        );
+    }
+
+    fn check_component(body: &str, probe: &str, check_x86: impl Fn(&[u8])) {
+        use super::Backend;
+        use hirsel_core_ids::CodegenProfile;
+        use hirsel_core_layout::{Arch, OutputKind};
+        use object::{Object as _, ObjectSection as _};
+
+        let header = r#"core v1
+type t0 = own "core@1/core/List[u8]" { items: seq u8 }
+type t1 = scoped "Admit" { f: scopedfn g1 }
+type t2 = scoped "Emit" { f: scopedfn g2 }
+type t3 = scoped "Mirror" { f: scopedfn g3 }
+type t4 = own "Settled" { status: u8, validator_steps: u64 }
+pointee p0 = place t0
+sig g0 = (&view t0, &mut t0, &view t0, &view t0, &view t0, bool, &view t1, &view t2, &view t3) -> () dest t4
+sig g1 = (borrow view(token env), u64) -> (bool)
+sig g2 = (borrow view(token env), &view t0, u64, u64, u8, u64, u64) -> (bool)
+sig g3 = (borrow view(token env), u64) -> ()
+"#;
+        let module = hirsel_core_ir::text::parse(&format!("{header}{body}")).unwrap();
+        let layouts = hirsel_core_layout::compute(&module.types).unwrap();
+        let root = hirsel_core_ir::FuncId(0);
+        let entry = DATA_DECODE.entry;
+        for target in Target::ALL {
+            for backend in [Backend::Cranelift, Backend::Llvm] {
+                for profile in [
+                    CodegenProfile::Dev,
+                    CodegenProfile::Speed,
+                    CodegenProfile::Size,
+                ] {
+                    let bytes = match backend {
+                        Backend::Cranelift => {
+                            use hirsel_cranelift::core::{Component, Options, emit_component};
+                            let options = Options {
+                                target: target.triple(),
+                                codegen: profile,
+                                debug_lines: false,
+                            };
+                            emit_component(
+                                module.clone(),
+                                &layouts,
+                                &options,
+                                Component { root, entry },
+                            )
+                            .unwrap()
+                        }
+                        Backend::Llvm => {
+                            use hirsel_llvm_lazy::core::{Component, emit_component};
+                            emit_component(
+                                module.clone(),
+                                target,
+                                profile,
+                                Component { root, entry },
+                            )
+                            .unwrap()
+                        }
+                    };
+                    // These roots do not allocate or call the provider thunks.
+                    if let Err(found) = check(&DATA_DECODE, target, &bytes) {
+                        assert!(
+                            found
+                                .iter()
+                                .all(|v| matches!(v, Violation::MissingProvider(_))),
+                            "{backend:?} {target:?} {profile:?}: {found:?}"
+                        );
+                    }
+                    if profile == CodegenProfile::Speed {
+                        match target.arch() {
+                            Arch::X86_64 => {
+                                let file = object::File::parse(&*bytes).unwrap();
+                                let text: Vec<u8> = file
+                                    .sections()
+                                    .filter(|s| s.kind() == SectionKind::Text)
+                                    .flat_map(|s| s.data().unwrap().iter().copied())
+                                    .collect();
+                                check_x86(&text);
+                            }
+                            Arch::Aarch64 => {}
+                        }
+                        if target.admits(OutputKind::Executable).is_ok() {
+                            link_and_check(target, &bytes, probe);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn link_and_check(target: Target, unit: &[u8], probe: &str) {
+        use object::{Object as _, ObjectSymbol as _};
+        use std::{fs, os::unix::process::CommandExt, path::PathBuf, process::Command};
+        let bin = PathBuf::from(std::env::var_os("LLVM_SYS_231_PREFIX").unwrap()).join("bin");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let macho = target.apple().is_some();
+        fs::write(root.join("unit.o"), unit).unwrap();
+        let mut positions = Vec::new();
+        for padding in [0, 8192] {
+            let code = format!(
+                r#"struct Bytes {{ unsigned char *data; unsigned long len; }};
+struct Call {{
+    void *state;
+    struct Bytes plan, ops, input;
+    unsigned long limits[9], key[4];
+    unsigned char execute;
+}};
+struct Return {{ unsigned char status; unsigned long steps, requested, available; }};
+extern void hirsel_data_decode_component(const struct Call *, struct Return *);
+unsigned char hirsel_data_decode_admit(void *s, unsigned long n, void *cap) {{ __builtin_trap(); }}
+unsigned char hirsel_data_decode_block(void *s, const void *b) {{ __builtin_trap(); }}
+static unsigned char kernel(const struct Call *call) {{
+    struct Return ret;
+    ret.status = 0xff;
+    hirsel_data_decode_component(call, &ret);
+    return ret.status;
+}}
+__asm__(".text\n.space {padding}\n");
+int probe(void) {{
+    unsigned char result = 0xff;
+    static struct Call call;
+    call.ops = (struct Bytes){{&result, 1}};
+    {probe}
+}}
+#ifdef __x86_64__
+__asm__(".text\n.global _start\n_start:\ncall probe\nmov %eax,%edi\nmov $60,%eax\nsyscall\n");
+#elif defined(__linux__) && defined(__aarch64__)
+__asm__(".text\n.global _start\n_start:\nbl probe\nmov x8,#93\nsvc #0\n");
+#endif
+"#
+            );
+            fs::write(root.join("app.c"), code).unwrap();
+            let compile = Command::new(bin.join("clang"))
+                .current_dir(root)
+                .arg(format!("--target={}", target.llvm_triple()))
+                .args([
+                    "-Os",
+                    "-ffreestanding",
+                    "-fno-stack-protector",
+                    "-c",
+                    "app.c",
+                    "-o",
+                    "app.o",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                compile.status.success(),
+                "{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let mut ld = Command::new(bin.join("ld.lld"));
+            if let Some(apple) = target.apple() {
+                ld.arg0("ld64.lld")
+                    .args(["-arch", "arm64"])
+                    .args(apple.platform_version_args())
+                    .args(["-adhoc_codesign", "-S", "-e", "_probe"]);
+            } else {
+                ld.args(["-static", "-e", "_start"]);
+            }
+            let linked = ld
+                .current_dir(root)
+                .args(["app.o", "unit.o", "-o", "program"])
+                .output()
+                .unwrap();
+            assert!(
+                linked.status.success(),
+                "{}",
+                String::from_utf8_lossy(&linked.stderr)
+            );
+            let path = root.join("program");
+            if !macho {
+                let image = fs::read(&path).unwrap();
+                let file = object::File::parse(&*image).unwrap();
+                positions.push(file.symbol_by_name(DATA_DECODE.entry).unwrap().address());
+                if target == crate::host::HOST_TARGET {
+                    let status = Command::new(path).status().unwrap();
+                    assert!(status.success(), "{status}");
+                }
+            }
+        }
+        if !macho {
+            assert_ne!(positions[0], positions[1]);
+        }
+    }
 }

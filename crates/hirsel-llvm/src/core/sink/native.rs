@@ -763,7 +763,7 @@ impl Sink for NativeSink {
                     let types: Vec<_> = sig.params.iter().map(|p| self.ty(&p.ty)).collect();
                     let asm = matches!(callee, Value::InlineAsm(..));
                     let callee = match callee {
-                        Value::InlineAsm(text, constraints) => (api.inline_asm)(
+                        Value::InlineAsm(text, constraints, side_effects) => (api.inline_asm)(
                             result,
                             types.as_ptr(),
                             types.len(),
@@ -771,6 +771,7 @@ impl Sink for NativeSink {
                             text.len(),
                             constraints.as_ptr().cast(),
                             constraints.len(),
+                            u8::from(*side_effects),
                         ),
                         callee => self.value(callee, &Type::Ptr),
                     };

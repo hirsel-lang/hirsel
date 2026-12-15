@@ -129,6 +129,7 @@ enum Kind {
     Zero,
     Steps,
     Compare,
+    CtBarrier,
     /// A stop the guest runtime would record: the component's fault, then
     /// the failure edge.
     Fault,
@@ -150,6 +151,7 @@ fn kind(name: &str) -> Option<Kind> {
         "zero_bytes" => Kind::Zero,
         "work_steps" => Kind::Steps,
         "memcmp" => Kind::Compare,
+        "ct_barrier" => Kind::CtBarrier,
         "stack_out" | "raise" | "raise_capacity" | "raise_string" | "raise_unwrap"
         | "null_walk" => Kind::Fault,
         _ => return None,
@@ -166,6 +168,7 @@ fn row(kind: Kind) -> Option<(&'static [Type], &'static [Type])> {
         Kind::Release => (&[P, P, W, P, P, W], &[Type::I8, Type::I1]),
         Kind::Enqueue => (&[P, P, W, P, P, W], &[Type::Void]),
         Kind::Compare => (&[P, P, W], &[Type::I32]),
+        Kind::CtBarrier => (&[W], &[W]),
         Kind::Steps | Kind::Fault => return None,
     })
 }
@@ -619,6 +622,17 @@ impl<'a> Runtime<'a> {
             Kind::Release => e.release_service(depth, &sig.result)?,
             Kind::Steps => e.answer(&sig.result, 0),
             Kind::Compare => e.compare_service(),
+            Kind::CtBarrier => {
+                // The tied register keeps every bit, but its output remains
+                // opaque even after LLVM inlines the service.
+                let value = e.emit(Operation::Call(
+                    sig,
+                    &Value::InlineAsm("", "=r,0", true),
+                    &[p(0)],
+                    &CallAttrs::default(),
+                ));
+                e.ret(&Type::I64, &value);
+            }
             Kind::Fault => {
                 e.sticky(&p(0), FAULT);
                 e.answer(&sig.result, 1);

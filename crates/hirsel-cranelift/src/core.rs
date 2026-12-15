@@ -709,7 +709,7 @@ fn emit_with(
     let native = c::extent::forward_moves(native, layouts);
     let native = c::specialize_stack_leaves(native, layouts);
     let input = native.as_ref();
-    let failures = c::failure::Failures::with_recipes(input, layouts, |_| false);
+    let failures = c::failure::Failures::native(input, layouts, component.is_some());
     let c_abi = target.c_abi();
     let isa = isas.module.clone();
     let fallback = isas.fallback.as_deref();

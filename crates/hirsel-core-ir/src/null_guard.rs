@@ -49,6 +49,12 @@ impl NullGuard {
         NullGuard { bases }
     }
 
+    pub(crate) fn may_stop(module: &Module, body: &Body, sig: &Signature) -> bool {
+        // Dereferences may guard a loaded pointer as well as the walk's base.
+        body.pools.steps.contains(&crate::Step::Deref)
+            || Self::new(module, body, sig).bases.contains(&true)
+    }
+
     pub fn base(&self, a: AddressId) -> bool {
         self.bases[a.index()]
     }
