@@ -139,13 +139,16 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
   perform zero heap allocations (`noalloc`), report `HintsOverflow(observed)` rather than
   ranking a truncated prefix, enforce
   `min(out_spare, member.credit, max_take_bytes, class_remaining)` before issuing
-  `host.shared_take_selected` via pre-allocated power-of-two scratch tiers with delta-only
-  length adjustment so excess bytes and credit stay intact on the socket, and refuse stale
-  decisions with `StaleDecision` after deferral, reclassification, rank or credit changes,
-  or consumption. Only a warm unchanged prefix writes 0 bytes; alternating different caps
-  that land on the same power-of-two tier (for example, 65,536 with prefix 0 and 32,769
-  with prefix 32,767 on the 65,536 tier) can still write up to `tier_cap - cap` bytes
-  (32,767 bytes) per host-take attempt, even on dry calls.
+  `host.shared_take_selected`, and refuse stale decisions with `StaleDecision` after
+  deferral, reclassification, rank or credit changes, or consumption. When `out` has more
+  spare room than the cap, the take reads into a pre-allocated staging buffer whose free
+  room is exactly the cap, so excess bytes and credit stay on the socket, and the bytes
+  read are appended to `out` once. The set reserves one staging buffer per distinct class
+  cap (`min(max_take_bytes, round_budget_bytes, 65,536)`) plus one per power of two below
+  the largest class cap. A take at its class's cap uses that cap's own buffer and never
+  repaints it, so classes with different caps no longer share a buffer. A cap reduced by
+  credit or remaining budget uses the smallest power-of-two buffer that holds it, padding
+  fewer than `cap` bytes once and nothing while the cap repeats.
 - **Pre-issue refusals.** Non-credit/unbounded, served, and simulated transports as well as
   recorded runs and zero-room buffers are refused before issuing host discovery or reads.
   Native credit-controlled TLS members surface incomplete-record `TimedOut` as
@@ -157,14 +160,15 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
   complete `host.shared_hints` check before returning `ReadyToPark` (or `WorkAvailable` if
   a racing arrival landed in the unarmed window).
 - **Separate-class-sets control.** `net.ClassSetControl` runs the same monotonic key,
-  round-budget, and shared power-of-two scratch tier policy across one `SharedReceive` per
-  class using ordinary FIFO takes. Because `net.class_set_take` falls through every
-  eligible class in one call and may run a second pass after refilling exhausted round
-  budgets, the `tier_cap - cap` prefix-write bound applies per class attempt rather than
-  per call: classes with different caps sharing a power-of-two tier repaint that shared
-  tier on every dry step even under steady traffic, and a single dry fall-through or
-  budget-rollover pass across classes sharing a tier can accumulate multiple repaints (each
-  transition to a smaller cap in the same tier writes up to `tier_cap - cap` bytes).
+  round-budget, and staging-buffer policy across one `SharedReceive` per class using
+  ordinary FIFO takes. `net.class_set_take` tries every class with budget left in priority
+  order, each with one host take, so every dry class rearms its note before the caller
+  parks. A class whose last take found nothing reads its next reduced cap through the
+  largest power-of-two buffer no bigger than the cap, which needs no padding and may return
+  fewer bytes than the cap; a class at its own cap reads through its own buffer. When every
+  class with budget left is dry and some class has spent its round budget, all budgets
+  refill and only the classes that had spent theirs are tried again, so a dry step or a
+  rollover pass writes no padding for classes at their cap.
 
 ## Full writes and exact reads
 
