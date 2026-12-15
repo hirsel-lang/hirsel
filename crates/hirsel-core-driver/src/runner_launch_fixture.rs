@@ -84,6 +84,47 @@ pub(super) fn run_runner_launch(
 }
 
 #[test]
+fn cached_activation_keeps_table_and_capture_layouts() {
+    use hirsel_mod::{BindingOperation, Module};
+    let directory = tempfile::tempdir().unwrap();
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let exports = [crate::ExportSelection::plain(
+        DefPath::from_full("runner@1/runner_launch/place").unwrap(),
+    )];
+    let product = Driver::new(compiler)
+        .check_pack_exports(
+            runner_request(directory.path(), None),
+            &exports,
+            &mut Meter::new(false),
+        )
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let options = crate::native::NativeOptions::module(
+        compiler,
+        hirsel_core_layout::Target::X86_64Linux.triple().into(),
+        directory.path().join("cas"),
+    );
+    let build = |meter: &mut Meter| {
+        product
+            .build_pack_module(&exports, &options, meter)
+            .unwrap()
+    };
+    let cold = build(&mut Meter::new(false));
+    let mut meter = Meter::new(true);
+    let warm = build(&mut meter);
+    let module = Module::parse(&warm).unwrap();
+    let table = module.binding_table().unwrap().unwrap();
+    assert!(table.size > 0 && table.align.is_power_of_two());
+    let rows: Vec<_> = module.binding_candidates().unwrap().unwrap().collect();
+    for op in [BindingOperation::Compute, BindingOperation::TransactLocal] {
+        let row = rows.iter().find(|row| row.operation == op).unwrap();
+        assert!(row.align.is_power_of_two() && row.size.is_multiple_of(row.align));
+    }
+    assert!(meter.result.cache.local_hits.native_objects >= rows.len() as u64);
+    assert_eq!(warm, cold);
+}
+
+#[test]
 fn launch_digest_static_analysis_distinguishes_metadata_from_digest_on_lowered_runner() {
     let directory = tempfile::tempdir().unwrap();
     let runner = include_str!("../../../core/programs/runner/runner.hirsel");

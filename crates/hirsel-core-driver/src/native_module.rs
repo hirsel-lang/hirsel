@@ -35,6 +35,19 @@ fn build_error(error: impl std::fmt::Display) -> NativeStop {
     NativeStop::Link(format!("module: {error}"))
 }
 
+pub(super) fn revision_symbols<K: std::borrow::Borrow<Identity>>(
+    rows: impl IntoIterator<Item = (K, ContentHash)>,
+) -> Vec<(String, [u8; 32])> {
+    rows.into_iter()
+        .map(|(id, hash)| {
+            (
+                hirsel_core_ir::revision_symbol(id.borrow().digest()),
+                hash.0,
+            )
+        })
+        .collect()
+}
+
 fn link_root(export: &PackExportDecl, activation: bool) -> link::Root<'_> {
     link::Root {
         role: if activation {
@@ -52,12 +65,23 @@ fn link_root(export: &PackExportDecl, activation: bool) -> link::Root<'_> {
 
 type Selected<T> = (T, Vec<hirsel_core_ir::FuncId>);
 
+pub(super) fn run_plan<T: serde::de::DeserializeOwned>(facts: Vec<u8>) -> Result<T, NativeStop> {
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.module-plan.v2",
+        include_bytes!(concat!("../module-plan.", "ir")),
+        include_bytes!(concat!("../module-plan.", "digest")),
+        facts,
+    )
+    .map_err(build_error)?;
+    hirsel_core_ids::encoding::read_fixed::<Result<T, String>>(&bytes)?.map_err(NativeStop::Entry)
+}
+
 fn module_plan<'a>(
     product: &'a CheckProduct,
     exports: &[crate::ExportSelection],
 ) -> Result<Vec<Selected<&'a PackExportDecl>>, NativeStop> {
     use hirsel_core_ids::encoding;
-    let mut facts = encoding::encode_fixed(&exports.len())?;
+    let mut facts = encoding::encode_fixed(&(0u8, exports.len()))?;
     for path in exports {
         let functions = product
             .pack_exports
@@ -65,15 +89,7 @@ fn module_plan<'a>(
             .map(|d| (d.root, d.activation.map(|a| a.activator)));
         encoding::write_fixed_vec(&mut facts, &(path, functions))?;
     }
-    let bytes = hirsel_core_eval::validate::run_program(
-        "hirsel.module-plan.v1",
-        include_bytes!(concat!("../module-plan.", "ir")),
-        include_bytes!(concat!("../module-plan.", "digest")),
-        facts,
-    )
-    .map_err(build_error)?;
-    let plan: Result<Vec<Selected<usize>>, String> = encoding::read_fixed(&bytes)?;
-    plan.map_err(NativeStop::Entry)?
+    run_plan::<Vec<Selected<usize>>>(facts)?
         .into_iter()
         .map(|(index, roots)| {
             let path = &exports[index];
@@ -176,10 +192,7 @@ pub(super) fn pack(
             let keys: Vec<_> = objects.iter().map(|o| (o.identity, o.check)).collect();
             let (sources, _) =
                 crate::native_entry::runtime_sources(&sources, sources_key, &members, &keys)?;
-            let mut revisions: Vec<_> = revisions()?
-                .into_iter()
-                .map(|(id, hash)| (hirsel_core_ir::revision_symbol(id.digest()), hash.0))
-                .collect();
+            let mut revisions = revision_symbols(revisions()?);
             for export in exports {
                 if let Some((idx, _)) = export
                     .module
@@ -332,11 +345,7 @@ impl NativeModuleProduct for CheckProduct {
         }
         let rows = self.link_rows(None, &[], &items.into_iter().collect::<Vec<_>>(), false)?;
         let sources = self.source_map(&rows)?;
-        let revisions = reached
-            .revisions()?
-            .into_iter()
-            .map(|(id, hash)| (hirsel_core_ir::revision_symbol(id.digest()), hash.0))
-            .collect::<Vec<_>>();
+        let revisions = revision_symbols(reached.revisions()?);
         let support =
             crate::native_entry::emit_store_retain_support(target, &sources, &revisions, layout)
                 .map_err(build_error)?;
@@ -430,10 +439,7 @@ impl NativeModuleProduct for CheckProduct {
         let item_refs: Vec<&DefPath> = all_items.iter().collect();
         let rows = self.link_rows(None, &[], &item_refs, false)?;
         let sources = self.source_map(&rows)?;
-        let revisions: Vec<_> = all_revisions
-            .into_iter()
-            .map(|(id, hash)| (hirsel_core_ir::revision_symbol(id.digest()), hash.0))
-            .collect();
+        let revisions = revision_symbols(all_revisions);
         let support =
             crate::native_entry::emit_module_support_with_sites(target, &sources, &[], &revisions)
                 .map_err(build_error)?;

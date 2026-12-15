@@ -38,9 +38,9 @@ mod worker;
 /// The worker that links no code-generation engine, beside the `hirsel` it
 /// serves.
 pub const ENGINE_FREE_WORKER: &str = "hirsel-worker";
-pub use publication::{PUBLICATION_UNSUPPORTED_EXIT, PUBLICATION_WORKER, PublishRequest};
-
-pub use hirsel_core_ids::module_build::ExportSelection;
+pub use hirsel_core_ids::module_build::{
+    ExportSelection, PUBLICATION_UNSUPPORTED_EXIT, PUBLICATION_WORKER, PublishRequest,
+};
 
 pub use check_library::{
     AuthorityCard, AuthorityVerdict, CanonicalError, CarriedAuthority, CheckLibraryCaps,

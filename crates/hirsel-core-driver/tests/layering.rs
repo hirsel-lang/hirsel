@@ -688,7 +688,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-llvm-lazy"
                     | "hirsel-launch"
                     | "hirsel-prof"
-                    | "hirsel-compiler"
                     | "hirsel-config-schema"
                     | "hirsel-data"
                     | "hirsel-dirs"
@@ -856,6 +855,8 @@ fn layering_controls() {
         )
         .is_err()
     );
+    assert!(check_edge("hirsel-core-driver", "hirsel-compiler", Kind::Production).is_err());
+    assert!(check_edge("hirsel-core-driver", "hirsel-compiler", Kind::Dev).is_ok());
     assert!(check_edge("hirsel-core-driver", "hirsel-core-front", Kind::Production).is_ok());
     assert!(check_edge("hirsel-core-driver", "hirsel-store", Kind::Production).is_ok());
     assert!(

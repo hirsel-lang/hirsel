@@ -1,6 +1,7 @@
 use super::*;
 use crate::code_admission::admit_bundle;
-use hirsel_compiler::{PUBLICATION_UNSUPPORTED_EXIT, PublishRequest};
+use hirsel_core_ids::encoding;
+use hirsel_core_ids::module_build::{PUBLICATION_UNSUPPORTED_EXIT, PublishRequest};
 use hirsel_native_link::module_link as link;
 use std::io::{BufRead, Read, Write};
 
@@ -13,24 +14,29 @@ fn prepare_publication_call(
     let release = admit_bundle(compiler, bundle, request.recipe, limits, &NativeSemantics)
         .map_err(|error| NativeStop::Entry(error.to_string()))?;
     let rows = &release.recipe().exports;
-    let index = rows
-        .binary_search_by(|export| export.name.cmp(&request.name))
-        .ok()
-        .filter(|&index| {
-            let row = &rows[index];
-            row.role == Role::Publish
-                && row.address == request.address
-                && row.signature == request.signature
-        })
-        .ok_or_else(|| NativeStop::Entry("requested hash is not a Publish export".into()))?;
+    let mut facts = encoding::encode_fixed(&(
+        1u8,
+        &request.name,
+        request.address,
+        request.signature,
+        rows.len(),
+    ))?;
+    for row in rows {
+        let role = match row.role {
+            Role::Serve(_) => 0u8,
+            Role::Replay => 1,
+            Role::Publish => 2,
+        };
+        encoding::write_fixed_vec(&mut facts, &(role, &row.name, row.address, row.signature))?;
+    }
+    let index: usize = crate::native::module::run_plan(facts)?;
     let triple = &release.recipe().launch.target;
     let target = hirsel_core_layout::Target::from_triple(triple)
         .ok_or_else(|| NativeStop::Module(format!("unsupported target {triple}")))?;
     target
         .admits(OutputKind::Module)
         .map_err(|reason| NativeStop::Module(reason.into()))?;
-    let export = &rows[index];
-    let identity = export.identity.clone();
+    let identity = rows[index].identity.clone();
     let adapter = crate::program_exports::adapter_identity(&identity);
     let mut publication = Publication::from_verified_export(release, index);
     let signature = publication.units[&identity]
@@ -65,16 +71,12 @@ fn prepare_publication_call(
     )?
     .sources
     .finish();
-    let revisions: Vec<_> = publication
-        .addresses
-        .iter()
-        .map(|(id, &address)| {
-            (
-                hirsel_core_ir::revision_symbol(id.digest()),
-                hirsel_core_ir::code_revision(address).0,
-            )
-        })
-        .collect();
+    let revisions = crate::native::module::revision_symbols(
+        publication
+            .addresses
+            .iter()
+            .map(|(id, &address)| (id, hirsel_core_ir::code_revision(address))),
+    );
     let support =
         crate::native_entry::emit_module_support_with_sites(target, &sources, &[], &revisions)
             .map_err(NativeStop::Link)?;
@@ -113,10 +115,9 @@ fn prepare_publication_call(
         objects.push(object.bytes);
     }
     objects.extend(cleanup.0.into_values().flatten());
-    let entry = request.address;
     let root = link::Root {
         role: hirsel_mod::EntryRole::Callable,
-        identity: Some(entry),
+        identity: Some(request.address),
         symbol: adapter_symbol.as_deref().expect("checked adapter"),
         descriptor: descriptor.as_deref(),
         signature,

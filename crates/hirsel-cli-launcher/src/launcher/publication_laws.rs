@@ -469,10 +469,6 @@ fn restored_publication_keeps_its_member_and_refuses_private_hashes() {
         address: private,
         ..old_request.clone()
     };
-    assert!(
-        matches!(compiler.compile_publication(&private_request, &bundle),
-        Err(Refusal::ToolRefusal(message)) if message.contains("requested hash is not a Publish export"))
-    );
     let main = recipe
         .exports
         .iter()
@@ -484,10 +480,17 @@ fn restored_publication_keeps_its_member_and_refuses_private_hashes() {
         signature: main.signature,
         ..old_request.clone()
     };
-    assert!(
-        matches!(compiler.compile_publication(&serve_request, &bundle),
-        Err(Refusal::ToolRefusal(message)) if message.contains("requested hash is not a Publish export"))
-    );
+    let mut wrong_signature = old_request.clone();
+    wrong_signature.signature.0[31] ^= 1;
+    let mut wrong_name = old_request.clone();
+    wrong_name.name.push('s');
+    for invalid in [private_request, serve_request, wrong_signature, wrong_name] {
+        assert!(
+            matches!(compiler.compile_publication(&invalid, &bundle),
+                Err(Refusal::ToolRefusal(message)) if message == "entry: requested hash is not a Publish export\n"),
+            "{invalid:?}"
+        );
+    }
     publications.release(&old_hold).unwrap();
     assert_eq!(
         publications

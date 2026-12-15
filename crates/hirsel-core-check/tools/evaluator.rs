@@ -78,7 +78,7 @@ fn main() -> io::Result<()> {
         } else {
             (
                 "module_plan",
-                "hirsel.module-plan.v1",
+                "hirsel.module-plan.v2",
                 &["hirsel.ai/guest_eval@1/module_plan/worker"],
             )
         };
