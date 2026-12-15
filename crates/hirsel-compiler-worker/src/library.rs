@@ -1,8 +1,6 @@
-use bytes::Bytes;
 use hirsel_core_check::checked::RejectedCheck;
 use hirsel_core_check::reachability::authority::card::{carried_names, names};
 use hirsel_core_check::{CheckProduct, CheckRequest, Driver, Meter};
-use hirsel_core_eval::validate::{Evaluated, evaluate};
 use hirsel_core_ids::{CompilerIdentity, ContentHash, encoding, jcs};
 use hirsel_pkg::package_content::{Binding, Content, Library, PackageArchive, Root};
 use hirsel_pkg::package_dir::PackageDir;
@@ -22,28 +20,21 @@ pub struct Registry {
 impl Registry {
     fn call(&self, input: Vec<u8>, limit: usize) -> Result<Vec<u8>, Failure> {
         let invalid = || Failure::Unavailable("invalid registry check program".into());
-        if ContentHash::of_parts("hirsel.registry-check.v1", [self.program]).0 != *self.digest {
-            return Err(invalid());
-        }
-        let (entry, module) = encoding::read_compact(self.program).map_err(|_| invalid())?;
-        let (outcome, _) = evaluate(module, entry, input, u64::MAX - 1, isize::MAX as u64);
-        match outcome {
-            Evaluated::Returned(mut bytes) => match bytes.first() {
-                Some(0) => {
-                    bytes.remove(0);
-                    Ok(bytes)
-                }
-                Some(1) => Err(Failure::Rejected(
-                    String::from_utf8(bytes.split_off(1)).map_err(|_| invalid())?,
-                )),
-                Some(2) if bytes.len() == 1 => Err(Failure::OutputLimit(format!(
-                    "canonical reply exceeds {limit} bytes"
-                ))),
-                _ => Err(invalid()),
-            },
-            other => Err(Failure::Unavailable(format!(
-                "registry check program: {other:?}"
+        let mut bytes =
+            crate::run_program("hirsel.registry-check.v1", self.program, self.digest, input)
+                .map_err(Failure::Unavailable)?;
+        match bytes.first() {
+            Some(0) => {
+                bytes.remove(0);
+                Ok(bytes)
+            }
+            Some(1) => Err(Failure::Rejected(
+                String::from_utf8(bytes.split_off(1)).map_err(|_| invalid())?,
+            )),
+            Some(2) if bytes.len() == 1 => Err(Failure::OutputLimit(format!(
+                "canonical reply exceeds {limit} bytes"
             ))),
+            _ => Err(invalid()),
         }
     }
 
@@ -96,7 +87,7 @@ impl Registry {
                 if entries.contains_key(&root) {
                     return Err(Failure::Rejected(format!("duplicate package root {root}")));
                 }
-                let raw = Bytes::from(raw);
+                let raw = raw.into();
                 let running = hirsel_pkg::installed::running_version()
                     .map_err(|e| Failure::Unavailable(format!("toolchain version: {e}")))?;
                 if let Some(minimum) = Content::unsatisfied_minimum(&raw, running) {
@@ -111,7 +102,7 @@ impl Registry {
                     root,
                     Library {
                         content,
-                        encoded: Bytes::new(),
+                        encoded: Default::default(),
                     },
                 );
                 Ok(())

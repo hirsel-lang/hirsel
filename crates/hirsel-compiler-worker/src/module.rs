@@ -1,18 +1,17 @@
-use bytes::Bytes;
 use hirsel_compiler::check_library::wire::STORE_ENV;
 use hirsel_compiler::grant::module::{
     Diagnostic, Fix, GUEST_CACHE, GUEST_IMAGE_LIMIT, GUEST_STAGING, METRICS, OUTPUT_STATUS, Span,
     Submission,
 };
+use hirsel_core_check::DiagnosticSpan;
 use hirsel_core_check::guest_cache::GuestCache;
 use hirsel_core_check::validation::EvaluateRefused;
 use hirsel_core_check::{
     Applicability, CheckProduct, CheckRequest, Driver, ExportSelection, Meter, SourceSite,
 };
 use hirsel_core_eval::validate::Evaluated;
-use hirsel_core_ids::DefPath;
-use hirsel_core_syntax::Span as SourceSpan;
-use hirsel_pkg::package_content::{Library, PACKAGE_LIMIT, PackageArchive, Source};
+use hirsel_core_ids::{DefPath, encoding};
+use hirsel_pkg::package_content::{Binding, Id, Library, PACKAGE_LIMIT, PackageArchive, Source};
 use std::io::{self, Read, Write};
 
 /// Why a module worker produced no reply.
@@ -39,23 +38,27 @@ impl From<io::Error> for Failure {
     }
 }
 
-fn issue(rule: &str, path: &str, message: impl Into<String>) -> Failure {
+fn start(path: &str) -> Span {
     let n = u64::from(!path.is_empty());
+    Span {
+        file: path.into(),
+        line: n,
+        column: n,
+        end_line: n,
+        end_column: n,
+    }
+}
+
+fn issue(rule: &str, path: &str, message: impl Into<String>) -> Failure {
     Failure::Diagnostics(vec![Diagnostic {
         rule: rule.into(),
-        at: Span {
-            file: path.into(),
-            line: n,
-            column: n,
-            end_line: n,
-            end_column: n,
-        },
+        at: start(path),
         message: message.into(),
         ..Diagnostic::default()
     }])
 }
 
-fn positions(product: &CheckProduct, file: &str, at: SourceSpan, start: [usize; 2]) -> Span {
+fn positions(product: &CheckProduct, file: &str, at: DiagnosticSpan, start: [usize; 2]) -> Span {
     let [line, column, end_line, end_column] = product
         .span_positions(file, at)
         .unwrap_or([start[0], start[1], start[0], start[1]])
@@ -71,15 +74,7 @@ fn positions(product: &CheckProduct, file: &str, at: SourceSpan, start: [usize; 
 
 fn span(product: &CheckProduct, site: &SourceSite) -> Span {
     let start = [site.line.unwrap_or(0), site.column.unwrap_or(0)];
-    positions(
-        product,
-        &site.module,
-        hirsel_core_syntax::Span {
-            start: site.span.start,
-            end: site.span.end,
-        },
-        start,
-    )
+    positions(product, &site.module, site.span, start)
 }
 
 fn diagnostics(product: &CheckProduct) -> io::Result<Failure> {
@@ -115,15 +110,7 @@ fn diagnostics(product: &CheckProduct) -> io::Result<Failure> {
                         .iter()
                         .map(|e| {
                             (
-                                positions(
-                                    product,
-                                    &e.module,
-                                    hirsel_core_syntax::Span {
-                                        start: e.span.start,
-                                        end: e.span.end,
-                                    },
-                                    [0, 0],
-                                ),
+                                positions(product, &e.module, e.span, [0, 0]),
                                 e.text.clone(),
                             )
                         })
@@ -158,45 +145,15 @@ fn diagnostics(product: &CheckProduct) -> io::Result<Failure> {
     Ok(Failure::Diagnostics(rows))
 }
 
-fn substitute(
-    head: &mut hirsel_pkg::package_content::Content,
-    s: &Submission<'_>,
-) -> Result<(), Failure> {
-    let mut seen = std::collections::BTreeSet::new();
-    for &(path, text) in &s.sources {
-        if !seen.insert(path) {
-            return Err(issue(
-                "PACK-3",
-                path,
-                format!("source {path} is submitted twice"),
-            ));
-        }
-        let bytes = Bytes::copy_from_slice(text.as_bytes());
-        if let Some(slot) = head.files.get_mut(path) {
-            if head.foreign.contains_key(&slot.module) {
-                return Err(issue(
-                    "PACK-3",
-                    path,
-                    format!("{path} is not a Hirsel source member"),
-                ));
-            }
-            slot.bytes = bytes;
-            continue;
-        }
-        hirsel_pkg::package_dir::path_rule(path, ".hirsel")
-            .map_err(|rule| issue("PACK-3", path, format!("bad source path {path}: {rule}")))?;
-        let module = path
-            .strip_suffix(".hirsel")
-            .unwrap()
-            .split('/')
-            .map(Into::into)
-            .collect();
-        head.files.insert(path.into(), Source { module, bytes });
-    }
-    Ok(())
+fn submission(input: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    crate::run_program(
+        "hirsel.guest-submission.v1",
+        include_bytes!(concat!("../submission.", "ir")),
+        include_bytes!(concat!("../submission.", "digest")),
+        input,
+    )
+    .map_err(Failure::Service)
 }
-
-const ADAPTER: &str = "hirsel_evaluate.hirsel";
 
 /// The check request for submission `s`, the export it selects and, when
 /// `evaluate`, the adapter that calls it.
@@ -216,54 +173,68 @@ pub fn prepare(
     ) = PackageArchive::read_bounded(s.archive, false, archive_limit, PACKAGE_LIMIT)
         .map_err(|message| issue("PACK-3", "", message))?;
     let mut head = entries.remove(&template).unwrap().content;
-    substitute(&mut head, s)?;
-    if evaluate {
-        if head.files.contains_key(ADAPTER) {
-            return Err(issue(
-                "PACK-3",
-                ADAPTER,
-                format!("{ADAPTER} is the evaluate adapter's path"),
-            ));
-        }
-        // The adapter calls the toolchain's std, whatever the guest binds.
-        let std = hirsel_pkg::package_content::Id {
-            name: "std".into(),
-            major: 1,
+    let mut facts = encoding::encode_fixed(&(
+        0u64,
+        s.module,
+        s.export,
+        u64::from(evaluate),
+        s.sources.len(),
+    ))?;
+    for &(path, _) in &s.sources {
+        let (foreign, rule) = match head.files.get(path) {
+            Some(slot) => (head.foreign.contains_key(&slot.module), String::new()),
+            None => (
+                false,
+                hirsel_pkg::package_dir::path_rule(path, ".hirsel")
+                    .err()
+                    .unwrap_or_default(),
+            ),
         };
-        match head.bindings.get("std") {
-            None => {
-                head.bindings.insert(
-                    "std".into(),
-                    (std, hirsel_pkg::package_content::Binding::Toolchain),
-                );
-            }
-            Some((id, hirsel_pkg::package_content::Binding::Toolchain)) if *id == std => {}
-            Some(_) => {
-                return Err(issue(
-                    "PACK-3",
-                    "",
-                    "the evaluate adapter needs the alias std bound to the toolchain's std@1",
-                ));
-            }
-        }
-        let text = format!(
-            "pub fn run(input: Bytes) -> Bytes {{\n    std.guest.adapt({}.{}, input)\n}}\n",
-            s.module.replace('/', "."),
-            s.export
-        );
+        encoding::write_fixed_vec(&mut facts, &(path, u64::from(foreign), rule))?;
+    }
+    if evaluate {
+        let occupied = head.files.contains_key("hirsel_evaluate.hirsel");
+        let (id, toolchain) = head
+            .bindings
+            .get("std")
+            .map_or_else(Default::default, |(id, binding)| {
+                (id.to_string(), u64::from(binding.root().is_none()))
+            });
+        encoding::write_fixed_vec(&mut facts, &(u64::from(occupied), id, toolchain))?;
+    }
+    let plan: Result<String, (String, String)> = encoding::read_fixed(&submission(facts)?)?;
+    let adapter = plan.map_err(|(path, message)| issue("PACK-3", &path, message))?;
+    for &(path, text) in &s.sources {
+        let slot = head.files.entry(path.into()).or_insert_with(|| Source {
+            module: path
+                .strip_suffix(".hirsel")
+                .unwrap()
+                .split('/')
+                .map(Into::into)
+                .collect(),
+            bytes: Default::default(),
+        });
+        slot.bytes = text.as_bytes().to_vec().into();
+    }
+    if evaluate {
+        head.bindings.entry("std".into()).or_insert_with(|| {
+            (
+                Id {
+                    name: "std".into(),
+                    major: 1,
+                },
+                Binding::Toolchain,
+            )
+        });
         head.files.insert(
-            ADAPTER.into(),
+            "hirsel_evaluate.hirsel".into(),
             Source {
                 module: vec!["hirsel_evaluate".into()],
-                bytes: Bytes::from(text),
+                bytes: adapter.into(),
             },
         );
     }
-    let package = head.id.compiler_id();
-    let full = format!(
-        "{}@{}/{}/{}",
-        package.name, package.version, s.module, s.export
-    );
+    let full = format!("{}/{}/{}", head.id, s.module, s.export);
     let path = DefPath::from_full(&full)
         .filter(|path| path.0.package == head.id.compiler_id())
         .ok_or_else(|| {
@@ -276,6 +247,7 @@ pub fn prepare(
                 ),
             )
         })?;
+    let adapter = DefPath::from_full(&format!("{}/hirsel_evaluate/run", head.id)).unwrap();
     let (root, encoded) = head
         .inventory()
         .and_then(|i| i.encode())
@@ -302,11 +274,6 @@ pub fn prepare(
     let mut request = CheckRequest::from_app(app, None, &store)?;
     request.entry = None;
     meter.finish("module/archive");
-    let adapter = DefPath::from_full(&format!(
-        "{}@{}/hirsel_evaluate/run",
-        package.name, package.version
-    ))
-    .expect("the adapter path");
     Ok((request, ExportSelection::plain(path), adapter))
 }
 
@@ -340,30 +307,25 @@ pub fn checked(
         .definitions()
         .find(|(id, _)| product.index.definition_path(*id) == selection.definition);
     let decl = product.pack_exports.get(selection);
-    if !declared.is_some_and(|(_, d)| d.visibility.is_public())
-        || !decl.is_some_and(|d| d.is_callable() && d.signature == s.signature)
-    {
+    let facts = encoding::encode_fixed(&(
+        1u64,
+        s.module,
+        s.export,
+        u64::from(declared.is_some_and(|(_, d)| d.visibility.is_public())),
+        u64::from(decl.is_some_and(|d| d.is_callable())),
+        s.signature.0,
+        decl.map_or([0; 32], |d| d.signature.0),
+    ))?;
+    let verdict: Result<(), (String, String)> = encoding::read_fixed(&submission(facts)?)?;
+    if let Err((rule, message)) = verdict {
         let at = match declared {
             Some((_, declaration)) => span(&product, &product.source_site(&declaration.site)?),
-            None => {
-                let file = s.sources.first().map_or("", |s| s.0);
-                let n = u64::from(!file.is_empty());
-                Span {
-                    file: file.into(),
-                    line: n,
-                    column: n,
-                    end_line: n,
-                    end_column: n,
-                }
-            }
+            None => start(s.sources.first().map_or("", |s| s.0)),
         };
         return Err(Failure::Diagnostics(vec![Diagnostic {
-            rule: "PACK-14".into(),
+            rule,
             at,
-            message: format!(
-                "export {}.{} must be a public callable with the pinned signature",
-                s.module, s.export
-            ),
+            message,
             declared: decl.and_then(|d| d.spelling.clone()),
             required: Some(s.spelling.into()),
             ..Diagnostic::default()
@@ -417,23 +379,24 @@ fn evaluate(
         let code = match product.evaluate_code(&adapter, target) {
             Ok(code) => code,
             Err(EvaluateRefused::Code(cause)) => {
-                let declared = product
+                let facts = encoding::encode_fixed(&(2u64, request.module, request.export, cause))?;
+                let verdict: Result<(), (String, String)> =
+                    encoding::read_fixed(&submission(facts)?)?;
+                let (rule, message) = verdict
+                    .err()
+                    .ok_or_else(|| Failure::Service("missing guest refusal".into()))?;
+                let at = product
                     .index
                     .definitions()
-                    .find(|(id, _)| product.index.definition_path(*id) == selection.definition);
-                let at = match declared {
-                    Some((_, declaration)) => {
-                        span(&product, &product.source_site(&declaration.site)?)
-                    }
-                    None => Span::default(),
-                };
+                    .find(|(id, _)| product.index.definition_path(*id) == selection.definition)
+                    .map(|(_, d)| product.source_site(&d.site))
+                    .transpose()?
+                    .map(|site| span(&product, &site))
+                    .unwrap_or_default();
                 return Err(Failure::Diagnostics(vec![Diagnostic {
-                    rule: "PACK-3".into(),
+                    rule,
                     at,
-                    message: format!(
-                        "export {}.{} cannot be evaluated: {cause}",
-                        request.module, request.export
-                    ),
+                    message,
                     ..Diagnostic::default()
                 }]));
             }
@@ -513,20 +476,16 @@ pub fn serve(compiler: hirsel_core_ids::CompilerIdentity, mode: Serve) -> i32 {
         if input.len() as u64 > cap {
             return Err(Failure::Input);
         }
-        let build = match mode {
-            Serve::Evaluate => {
-                let reply = evaluate(compiler, &input, cap, &mut meter)?;
-                hirsel_guard::output::stdout().lock().write_all(&reply)?;
-                meter.finish("module/reply");
-                return Ok(());
+        let module = match mode {
+            Serve::Evaluate => evaluate(compiler, &input, cap, &mut meter)?,
+            Serve::Build(build) => {
+                let request = Submission::decode(&input)
+                    .ok_or_else(|| Failure::Unsupported("malformed module request".into()))?;
+                let overhead = input.len() - request.archive.len();
+                meter.finish("module/request");
+                build(compiler, request, cap as usize - overhead, &mut meter)?
             }
-            Serve::Build(build) => build,
         };
-        let request = Submission::decode(&input)
-            .ok_or_else(|| Failure::Unsupported("malformed module request".into()))?;
-        let overhead = input.len() - request.archive.len();
-        meter.finish("module/request");
-        let module = build(compiler, request, cap as usize - overhead, &mut meter)?;
         hirsel_guard::output::stdout().lock().write_all(&module)?;
         meter.finish("module/reply");
         Ok(())

@@ -2,6 +2,7 @@
 use super::*;
 use hirsel_core_resolve::{CausalRole, ModulePath, Namespace, RefusalDetail};
 use hirsel_core_syntax::Span;
+pub use hirsel_envelope::Span as DiagnosticSpan;
 pub use hirsel_envelope::{
     Applicability, AvailableMember, Diagnostic, DiagnosticKind, DiagnosticSeverity, Edit,
     ExplainRef, Fix, RefusalCode, RepairFact, SecondaryRole, SecondarySpan, SourceSite,
@@ -227,7 +228,7 @@ impl CheckProduct {
     }
     /// The one-based line and scalar column of a span's start and of its end in
     /// the request file named `file`, as `hirsel check` names it.
-    pub fn span_positions(&self, file: &str, span: Span) -> Option<[usize; 4]> {
+    pub fn span_positions(&self, file: &str, span: hirsel_envelope::Span) -> Option<[usize; 4]> {
         let f = self
             .files
             .iter()

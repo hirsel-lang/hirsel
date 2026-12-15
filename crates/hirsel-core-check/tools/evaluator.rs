@@ -68,6 +68,20 @@ fn main() -> io::Result<()> {
             "hirsel.registry-check.v1",
             &["hirsel.ai/registry_check@1/manifest/worker"],
         )
+    } else if program == "submission" {
+        packages.insert(
+            0,
+            modules(
+                &sources.join("compiler/hirsel-guest-eval"),
+                "hirsel.ai/guest_eval",
+                &[("submission", "submission")],
+                &["core"],
+            ),
+        );
+        (
+            "hirsel.guest-submission.v1",
+            &["hirsel.ai/guest_eval@1/submission/worker"],
+        )
     } else if program == "evaluator" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(
