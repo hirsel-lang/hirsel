@@ -1,4 +1,4 @@
-use crate::cause_data::CauseData;
+use crate::{Context, cause_data::CauseData};
 use std::ptr::{self, NonNull};
 
 /// Pair `(data, meta)` returned by [`hirsel_core_static_frozen`].
@@ -10,14 +10,28 @@ pub struct StaticFrozen {
 
 /// Relocate a loaded image's owned static `String` literal `[ptr, ptr + len)`
 /// into its independent R/NX [`CauseData`] mapping and retain one count.
-/// Host/immortal pointers pass through unchanged.
+/// Host/immortal pointers, and every literal inside a prepared step, pass
+/// through unchanged and uncounted ([`static_frozen_in`]).
 ///
 /// # Safety
 /// `ptr` points to `len` valid immutable bytes (or is null when `len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_static_string(ptr: *const u8, len: usize) -> StaticFrozen {
+    // SAFETY: the running task pins its context; the caller's range is valid.
+    unsafe { static_string_in(crate::tasks::current_context(), ptr, len) }
+}
+
+/// [`hirsel_core_static_string`] for the task running on `context`.
+///
+/// # Safety
+/// As for [`static_frozen_in`].
+pub unsafe fn static_string_in(
+    context: *const Context,
+    ptr: *const u8,
+    len: usize,
+) -> StaticFrozen {
     // SAFETY: the two literal constructors take the same pinned byte range.
-    let mut pair = unsafe { hirsel_core_static_frozen(ptr, len) };
+    let mut pair = unsafe { static_frozen_in(context, ptr, len) };
     pair.meta = if pair.meta == hirsel_core_layout::FROZEN_STATIC_UNCHARGED {
         0
     } else {
@@ -49,17 +63,47 @@ fn string_owner_tags_exclude_zero_sized_list_capacity() {
 
 /// Relocate a loaded image's owned static `FrozenBytes` literal `[ptr, ptr + len)`
 /// into its independent R/NX [`CauseData`] mapping and return `(relocated, owner | 1)`.
-/// Host/immortal pointers return `(ptr, FROZEN_STATIC_UNCHARGED)`.
+/// Host/immortal pointers, and every literal inside a prepared step, return
+/// `(ptr, FROZEN_STATIC_UNCHARGED)` ([`static_frozen_in`]).
 ///
 /// # Safety
 /// `ptr` points to `len` valid immutable bytes (or is null when `len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_static_frozen(ptr: *const u8, len: usize) -> StaticFrozen {
-    if ptr.is_null() || len == 0 {
-        return StaticFrozen {
-            data: ptr.cast_mut(),
-            meta: hirsel_core_layout::FROZEN_STATIC_UNCHARGED,
-        };
+    // SAFETY: the running task pins its context; the caller's range is valid.
+    unsafe { static_frozen_in(crate::tasks::current_context(), ptr, len) }
+}
+
+/// [`hirsel_core_static_frozen`] for the task running on `context` (null
+/// outside a task).
+///
+/// Inside a prepared step (PACK-14) the literal is a borrow and nothing is
+/// counted: no lookup, retain, guest custody, lock or allocation. That is
+/// sound because a step runs only its owned entry's image, which its
+/// `Prepared` pins from `reserve_enter` to `reserve_leave`/`reserve_catch`,
+/// and a carrier cannot outlive the step: the entry's memory, input and
+/// output are `plain + inert`, and the only way out is a `Fail` message, which
+/// [`super::record`] relocates into the image's [`CauseData`] with its own
+/// count (lock-free `locate_literal`, one atomic retain), so the diagnostic
+/// survives `replace`, `reserve_drop` and the image. A run stop inside the
+/// step abandons borrows only, so its generation has nothing to release.
+///
+/// # Safety
+/// `ptr` points to `len` valid immutable bytes (or is null when `len == 0`);
+/// a non-null `context` is the calling task's live context.
+pub unsafe fn static_frozen_in(
+    context: *const Context,
+    ptr: *const u8,
+    len: usize,
+) -> StaticFrozen {
+    let uncharged = StaticFrozen {
+        data: ptr.cast_mut(),
+        meta: hirsel_core_layout::FROZEN_STATIC_UNCHARGED,
+    };
+    // SAFETY: a non-null context is the calling task's own.
+    if ptr.is_null() || len == 0 || unsafe { context.as_ref() }.is_some_and(crate::reserve::in_step)
+    {
+        return uncharged;
     }
     if let Some(hit) = crate::code::locate_literal(ptr.addr(), len) {
         // SAFETY: a successful lookup owns one count on this literal.
@@ -70,10 +114,7 @@ pub unsafe extern "C" fn hirsel_core_static_frozen(ptr: *const u8, len: usize) -
             meta: (hit.owner.expose_provenance() as u64) | 1,
         };
     }
-    StaticFrozen {
-        data: ptr.cast_mut(),
-        meta: hirsel_core_layout::FROZEN_STATIC_UNCHARGED,
-    }
+    uncharged
 }
 
 /// Release an owned loaded literal transferred by a String carrier.

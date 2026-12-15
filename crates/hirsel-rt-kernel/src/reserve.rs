@@ -34,7 +34,8 @@ fn funded(context: &mut Context) -> Result<OwnedCell, u64> {
 }
 
 /// Whether the innermost open isolate frame is a prepared step's: its own
-/// bound takes the room ordinary scopes keep, and restores none.
+/// bound takes the room ordinary scopes keep, and restores none, and the
+/// literals its entry materializes borrow the image its `Prepared` pins.
 pub(crate) fn in_step(context: &Context) -> bool {
     context.scratch.is_some_and(|scratch| {
         // SAFETY: the task's scratch and every frame linked on it are live.

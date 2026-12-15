@@ -3,17 +3,22 @@
 //! timeout, cancellation and refusal, and its cell's charge stays exact.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicPtr, Ordering},
+};
 
 use hirsel_rt_kernel::{
     Context,
     cause::{self, Cause, StringMessage},
     cause_data::{CauseData, CauseDataRef},
     causes::{self, Causes},
+    code::{self, LiteralOwner},
     context,
     isolate::*,
     lock_count,
     reserve::*,
-    run_stop::{Execution, ExecutionScope},
+    run_stop::{Execution, ExecutionScope, Stop},
     steps,
 };
 
@@ -324,62 +329,304 @@ fn a_step_under_a_bound_shared_with_a_child_stays_quiet() {
     drop_reserve(ctx, reserve);
 }
 
-/// A loaded literal's owner and its guest-held `Fail` message, as the
-/// `StaticString` row materializes it in loaded code.
-fn literal_message(owner: &CauseDataRef) -> StringMessage {
-    let raw = owner.as_ptr();
-    // SAFETY: the owner is live; the tagged word transfers the guest count taken.
-    unsafe { causes::hirsel_core_share_static_frozen(raw.expose_provenance() as u64 | 1) };
-    let (data, len) = owner.literals();
-    StringMessage {
-        data: data.cast_mut(),
-        len: len as u64,
-        capacity: hirsel_core_layout::STRING_LITERAL_TAG | (raw.addr() as u64 >> 2),
+/// A step takes and returns cells only through its reserve. A fresh thread's
+/// cell cache, empty on entry, would take the shared pool's lock for any cell a
+/// step reserved; full on release, it would take that lock for any cell a step
+/// gave back.
+#[test]
+fn a_step_on_a_fresh_thread_with_an_empty_or_full_cell_cache_stays_quiet() {
+    std::thread::spawn(|| {
+        let mut context = started(1 << 20);
+        let ctx = &mut context;
+        let reserve = prepared(ctx);
+        images();
+        for round in 0..3 {
+            for (cache, set) in [
+                ("empty cell cache", causes::empty_thread_cells as fn()),
+                ("full cell cache", causes::fill_thread_cells),
+            ] {
+                for body in [Body::Returns, Body::TimesOut, Body::Faults, Body::Returns] {
+                    set();
+                    let outcome = quiet(cache, || step(ctx, reserve, body));
+                    assert_ne!(outcome, Outcome::Refused, "{cache} {body:?} round {round}");
+                    if body == Body::Faults {
+                        assert_eq!(
+                            quiet(cache, || step(ctx, reserve, Body::Returns)),
+                            Outcome::Refused
+                        );
+                        assert!(refill(ctx, reserve).entered);
+                    }
+                }
+                set();
+                assert_eq!(
+                    quiet(cache, || literal_failure(ctx, reserve, 90)),
+                    Outcome::Failed(cause::FAIL)
+                );
+                assert!(refill(ctx, reserve).entered);
+                release_held();
+            }
+        }
+        causes::empty_thread_cells();
+        assert_eq!(
+            quiet("empty cell cache", || step(ctx, reserve, Body::Cancelled)),
+            Outcome::Cancelled
+        );
+        drop(std::mem::take(&mut ctx.causes));
+        drop_reserve(ctx, reserve);
+    })
+    .join()
+    .expect("the fresh thread's steps stay quiet");
+}
+
+/// Synthetic loaded images in a registered pool: each owns one copy of
+/// `TEXT` in the pool's data band, and the loader's real lookup resolves it.
+const IMAGES: usize = 96;
+const STRIDE: usize = 64;
+const TEXT: &[u8] = b"generic literal failure";
+
+struct Images {
+    data: Box<[u8]>,
+    /// The count each loaded image holds on its literal owner; null once dropped.
+    rows: Vec<AtomicPtr<CauseData>>,
+    /// The fixture's own handles, to read each owner's count after its image goes.
+    owners: Vec<CauseDataRef>,
+}
+
+impl Images {
+    fn literal(&self, image: usize) -> (*const u8, usize) {
+        (self.data[image * STRIDE..].as_ptr(), TEXT.len())
+    }
+
+    /// Drop a loaded image (`replace` retired it): the lookup no longer finds it.
+    fn unload(&self, image: usize) {
+        let row = self.rows[image].swap(std::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: the row held one count.
+        unsafe { CauseData::release(row) };
     }
 }
 
+unsafe fn resolve_literal(loader: *const (), ptr: usize, len: usize) -> Option<LiteralOwner> {
+    // SAFETY: the band was registered with the fixture's leaked images.
+    let images = unsafe { &*loader.cast::<Images>() };
+    let offset = ptr.checked_sub(images.data.as_ptr().addr())?;
+    let (image, inside) = (offset / STRIDE, offset % STRIDE);
+    let owner = images.rows.get(image)?.load(Ordering::Acquire);
+    if owner.is_null() || inside + len > TEXT.len() {
+        return None;
+    }
+    // SAFETY: the row's count keeps the owner live through the retain.
+    unsafe { CauseData::retain(owner) };
+    let (relocated, _) = images.owners[image].literals();
+    Some(LiteralOwner {
+        owner,
+        // SAFETY: inside the owner's copy of TEXT.
+        relocated: unsafe { relocated.add(inside) },
+    })
+}
+
+fn images() -> &'static Images {
+    static IMAGES_ONCE: OnceLock<&'static Images> = OnceLock::new();
+    IMAGES_ONCE.get_or_init(|| {
+        let mut data = vec![0; IMAGES * STRIDE].into_boxed_slice();
+        let mut rows = Vec::new();
+        let mut owners = Vec::new();
+        for image in 0..IMAGES {
+            data[image * STRIDE..][..TEXT.len()].copy_from_slice(TEXT);
+            let owner = CauseData::new(TEXT, &[]).expect("a literal owner");
+            rows.push(AtomicPtr::new(owner.clone().into_raw().cast_mut()));
+            owners.push(owner);
+        }
+        let images: &'static Images = Box::leak(Box::new(Images { data, rows, owners }));
+        let low = images.data.as_ptr().addr();
+        let band = Box::leak(Box::new(code::Band {
+            serving: false,
+            low: 0,
+            high: 0,
+            data_low: low,
+            data_high: low + images.data.len(),
+            loader: std::ptr::from_ref(images).cast(),
+            resolve: |_, _| None,
+            resolve_literal,
+            pin: |_, _| None,
+            bind: |_, _, _| std::ptr::null_mut(),
+            prelinked_bind: |_, _, _| None,
+        }));
+        code::register(band, || Ok::<(), ()>(())).expect("a test pool");
+        images
+    })
+}
+
+/// Fail a prepared step with `image`'s literal, materialized by the
+/// `StaticString` row as the entry's loaded code runs it.
+fn literal_failure(context: &mut Context, reserve: u64, image: usize) -> Outcome {
+    let (data, len) = images().literal(image);
+    // SAFETY: the fixture pairs the rows of one prepared step.
+    unsafe {
+        assert!(hirsel_core_reserve_enter(context, reserve).entered);
+        assert!(steps::hirsel_core_step_enter(context, LIMIT));
+        let literal = causes::static_string_in(context, data, len);
+        let message = StringMessage {
+            data: literal.data,
+            len: len as u64,
+            capacity: literal.meta,
+        };
+        causes::record(context, Cause::fail(message, 11));
+        steps::hirsel_core_step_leave(context);
+        held(hirsel_core_reserve_catch(context, reserve).causes)
+    }
+}
+
+/// Each held diagnostic reads `TEXT` from the image it names.
+fn held_literals() -> Vec<*const CauseData> {
+    HELD.with(|h| {
+        h.borrow()
+            .iter()
+            .map(|chain| {
+                let cell = chain.iter_cells().next().expect("a held cause");
+                assert_eq!(cell.detached_message_bytes().as_deref(), Some(TEXT));
+                cell.literal_owner()
+            })
+            .collect()
+    })
+}
+
+/// Bug class: a literal failing inside a prepared step reached a bounded
+/// guest-custody table and, past it, a mutex map. Many other live literal
+/// owners in the generation, then new and already-counted images fail inside
+/// steps: every step is quiet, each diagnostic survives its reserve and its
+/// image, and every count and charge returns exactly.
 #[test]
-fn a_literal_failure_in_a_step_takes_no_lock_and_outlives_its_image() {
-    const TEXT: &[u8] = b"generic literal failure";
-    let image = CauseData::new(TEXT, &[]).expect("a literal owner");
+fn a_literal_failure_past_many_live_literal_owners_stays_quiet() {
+    const OTHERS: usize = 70;
+    let images = images();
     let execution = Execution::new(false);
     // SAFETY: the execution outlives the scope on this thread.
     let scope = unsafe { ExecutionScope::enter(&execution) };
     let mut context = started(1 << 20);
     let ctx = &mut context;
     let before = ctx.available();
+    // Guest words outside any step hold literals of OTHERS distinct images.
+    let others: Vec<_> = (0..OTHERS)
+        .map(|image| {
+            let (data, len) = images.literal(image);
+            // SAFETY: a valid literal range; the fixture drops each carrier below.
+            unsafe { causes::hirsel_core_static_string(data, len) }
+        })
+        .collect();
+    for image in 0..OTHERS {
+        assert_eq!(images.owners[image].ref_count(), 3, "image {image}");
+    }
     let reserve = prepared(ctx);
-    for pass in 0..4 {
-        let outcome = quiet("literal failure", || {
-            // SAFETY: the fixture pairs the rows of one prepared step.
+    let failing = [OTHERS, OTHERS + 1, OTHERS + 2, 0, OTHERS];
+    for image in failing {
+        let outcome = quiet("literal failure", || literal_failure(ctx, reserve, image));
+        assert_eq!(outcome, Outcome::Failed(cause::FAIL), "image {image}");
+        assert!(refill(ctx, reserve).entered);
+    }
+    drop_reserve(ctx, reserve);
+    for image in OTHERS..OTHERS + 3 {
+        images.unload(image);
+    }
+    let expect: Vec<_> = failing.iter().map(|i| images.owners[*i].as_ptr()).collect();
+    assert_eq!(held_literals(), expect);
+    assert_eq!(
+        images.owners[OTHERS].ref_count(),
+        1 + 2,
+        "two held diagnostics"
+    );
+    release_held();
+    assert_eq!(ctx.available(), before, "every cell refunds once");
+    for (image, carrier) in others.into_iter().enumerate() {
+        // SAFETY: each carrier owns the count its materialization took.
+        unsafe { causes::hirsel_core_release_static_bytes(carrier.meta) };
+        assert_eq!(images.owners[image].ref_count(), 2, "image {image}");
+    }
+    for image in OTHERS..OTHERS + 3 {
+        assert_eq!(images.owners[image].ref_count(), 1, "image {image}");
+    }
+    drop(scope);
+}
+
+/// A run stop abandons a step after its literal was materialized: the
+/// generation releases exactly what guest words outside steps held, and
+/// nothing for the step.
+#[test]
+fn a_run_stop_inside_a_step_releases_each_literal_owner_exactly_once() {
+    const IMAGE: usize = 80;
+    let images = images();
+    let owner = &images.owners[IMAGE];
+    let base = owner.ref_count();
+    let execution = Execution::new(true);
+    {
+        // SAFETY: the execution outlives the scope on this thread.
+        let _scope = unsafe { ExecutionScope::enter(&execution) };
+        let (data, len) = images.literal(IMAGE);
+        // SAFETY: a guest word outside any step, abandoned by the stop.
+        let _outside = unsafe { causes::hirsel_core_static_string(data, len) };
+        assert_eq!(owner.ref_count(), base + 1);
+        let mut context = started(1 << 20);
+        let ctx = &mut context;
+        let reserve = prepared(ctx);
+        quiet("materialized inside the step", || {
+            // SAFETY: the step is abandoned with its frame open, as by a run stop.
             unsafe {
                 assert!(hirsel_core_reserve_enter(ctx, reserve).entered);
                 assert!(steps::hirsel_core_step_enter(ctx, LIMIT));
-                let message = literal_message(&image);
-                causes::record(ctx, Cause::fail(message, 11));
-                steps::hirsel_core_step_leave(ctx);
-                held(hirsel_core_reserve_catch(ctx, reserve).causes)
+                let _inside = causes::static_string_in(ctx, data, len);
             }
         });
-        assert_eq!(outcome, Outcome::Failed(cause::FAIL), "pass {pass}");
-        assert!(refill(ctx, reserve).entered);
+        assert_eq!(owner.ref_count(), base + 1, "a step's literal is a borrow");
+        assert!(execution.record_stop(Stop::from_static(b"Abort")));
+        let mut other = started(1 << 20);
+        drop(context);
+        drop_reserve(&mut other, reserve);
     }
-    // The image goes (a replaced entry) and the reserve drops: every held
-    // diagnostic still reads its literal.
-    drop_reserve(ctx, reserve);
-    assert_eq!(image.ref_count(), 1 + 4, "the image and each held cell");
-    let weak = image.as_ptr();
-    drop(image);
-    HELD.with(|h| {
-        for chain in h.borrow().iter() {
-            let cell = chain.iter_cells().next().expect("a held cause");
-            assert_eq!(cell.detached_message_bytes().as_deref(), Some(TEXT));
-            assert_eq!(cell.literal_owner(), weak);
+    drop(execution);
+    assert_eq!(owner.ref_count(), base, "released once, by the generation");
+}
+
+/// Steps on several threads at once, each with its own context and reserve,
+/// fail with one shared image's literal and with their own: each is quiet on
+/// its thread and every count returns.
+#[test]
+fn concurrent_literal_failures_on_shared_and_distinct_images_stay_quiet() {
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 32;
+    const SHARED: usize = 85;
+    let images = images();
+    let execution = Execution::new(false);
+    let start = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|threads| {
+        for thread in 0..THREADS {
+            let (execution, start) = (&execution, &start);
+            threads.spawn(move || {
+                // SAFETY: the execution outlives the scope on this thread.
+                let _scope = unsafe { ExecutionScope::enter(execution) };
+                let mut context = started(1 << 20);
+                let ctx = &mut context;
+                let before = ctx.available();
+                let reserve = prepared(ctx);
+                HELD.with(|h| h.borrow_mut().reserve(2 * ROUNDS));
+                start.wait();
+                for round in 0..ROUNDS {
+                    for image in [SHARED, SHARED + 1 + thread] {
+                        let outcome = quiet("concurrent literal failure", || {
+                            literal_failure(ctx, reserve, image)
+                        });
+                        assert_eq!(outcome, Outcome::Failed(cause::FAIL), "round {round}");
+                        assert!(refill(ctx, reserve).entered);
+                    }
+                }
+                assert_eq!(held_literals().len(), 2 * ROUNDS);
+                release_held();
+                drop_reserve(ctx, reserve);
+                assert_eq!(ctx.available(), before);
+            });
         }
     });
-    release_held();
-    assert_eq!(ctx.available(), before, "every cell refunds once");
-    drop(scope);
+    for image in SHARED..=SHARED + THREADS {
+        assert_eq!(images.owners[image].ref_count(), 2, "image {image}");
+    }
 }
 
 #[test]

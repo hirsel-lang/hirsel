@@ -11,7 +11,7 @@ use crate::cause_data::{CauseData, OwnerPair, PAIR_TAG};
 pub use owner::{
     StaticFrozen, drop_frozen_bytes, hirsel_core_drop_static_strings,
     hirsel_core_release_static_bytes, hirsel_core_share_static_frozen, hirsel_core_static_frozen,
-    hirsel_core_static_string,
+    hirsel_core_static_string, static_frozen_in, static_string_in,
 };
 
 use crate::funding::{
@@ -104,6 +104,8 @@ mod storage;
 use storage::DisplayBytes;
 pub(crate) use storage::cross_resource;
 pub use storage::{OwnedCell, ReservedStorage, assert_detail};
+#[cfg(feature = "unit-check")]
+pub use storage::{empty_thread_cells, fill_thread_cells};
 
 impl Cell {
     /// # Safety

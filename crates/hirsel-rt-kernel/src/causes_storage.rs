@@ -76,6 +76,39 @@ thread_local! {
     static CELL_CACHE: std::cell::UnsafeCell<CellCache> = const { std::cell::UnsafeCell::new(CellCache::new()) };
 }
 
+/// Return every slot this thread's cell cache holds to the shared pool, so the
+/// thread's next cell reservation takes the pool's lock.
+#[cfg(feature = "unit-check")]
+pub fn empty_thread_cells() {
+    CELL_CACHE.with(|cache| {
+        // SAFETY: thread-local access does not re-enter.
+        let cache = unsafe { &mut *cache.get() };
+        // SAFETY: `slots[..cache.len]` are initialized unowned slots.
+        let flush = unsafe {
+            std::slice::from_raw_parts(
+                cache.slots.as_ptr().cast::<NonNull<MaybeUninit<Cell>>>(),
+                cache.len,
+            )
+        };
+        cache.len = 0;
+        // SAFETY: every cached slot is uninitialized and exclusively owned by this cache.
+        unsafe { CELLS.release_batch(flush) };
+    });
+}
+
+/// Fill this thread's cell cache from the shared pool, so the thread's next
+/// cell release takes the pool's lock.
+#[cfg(feature = "unit-check")]
+pub fn fill_thread_cells() {
+    CELL_CACHE.with(|cache| {
+        // SAFETY: thread-local access does not re-enter.
+        let cache = unsafe { &mut *cache.get() };
+        let len = cache.len;
+        CELLS.reserve_batch(&mut cache.slots[len..]);
+        cache.len = CELL_CACHE_CAP;
+    });
+}
+
 /// Never inlined so a Unit migrating across worker threads never holds a
 /// stale TLS address across a stack switch.
 #[inline(never)]
