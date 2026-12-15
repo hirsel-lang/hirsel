@@ -482,6 +482,60 @@ mod rounds {
     }
 }
 
+/// The final check reads the files the run wrote back from disk. An edit
+/// made there after the write that introduces a diagnostic is kept, and the
+/// run reports that it did not converge; without the edit the run converges.
+#[test]
+fn the_final_check_of_written_files_reports_an_edit_made_since() {
+    use super::{Admit, Run, warm_check};
+    use hirsel_core_driver::{CheckRequest, Driver, Meter, SourceFiles};
+    let source = "fn eat(take xs: List[u64]) {}\nfn owned(take ys: List[u64]) { eat(mut ys) }\n";
+    let fixed = source.replace("eat(mut ys)", "eat(take ys)");
+    let edited = format!("{fixed}fn bad() -> u64 {{ missing }}\n");
+    for edit in [false, true] {
+        let law = PackageLaw::new();
+        law.app("app", "");
+        law.write("app/main.hirsel", source);
+        let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+        let mut meter = Meter::new(false);
+        let mut run = Run::new(
+            Admit {
+                maybe: true,
+                placeholder: false,
+            },
+            false,
+        );
+        let mut round = |run: &mut Run, driver: &mut Driver| {
+            let request =
+                CheckRequest::program(&law.path("app"), &law.libraries, &law.path("store"))
+                    .and_then(|mut request| request.capture_sources().map(|()| request));
+            let captured = run.capture(&request);
+            let mut sources = SourceFiles::of(request.as_ref().unwrap(), Default::default());
+            let mut checked = request.and_then(|request| warm_check(driver, request, &mut meter));
+            run.after(&mut checked, &mut sources, true, (driver, captured))
+                .unwrap()
+        };
+        assert!(round(&mut run, &mut driver));
+        let main = law.path("app/main.hirsel");
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), fixed);
+        if edit {
+            std::fs::write(&main, &edited).unwrap();
+        }
+        assert!(!round(&mut run, &mut driver));
+        let left = std::fs::read_to_string(&main).unwrap();
+        assert_eq!(&left, if edit { &edited } else { &fixed });
+        assert_eq!(run.report.rounds, 1);
+        assert_eq!(run.report.converged, !edit, "{:?}", run.terminal);
+        let missing = run.terminal.iter().any(|row| {
+            row.primary.as_ref().is_some_and(|site| {
+                let span = site.span.start as usize..site.span.end as usize;
+                left.get(span) == Some("missing")
+            })
+        });
+        assert_eq!(missing, edit, "{:?}", run.terminal);
+    }
+}
+
 const GRANTS_MANIFEST: &str = r#"sources: [("main.hirsel", "main")], dependencies: [],
     program: Some(Program(grants: Some([]))),
     tests: Some(Tests(
