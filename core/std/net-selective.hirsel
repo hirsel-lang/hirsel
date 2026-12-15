@@ -134,16 +134,17 @@ pub opaque type SelectScheduler {
     deferred_unpaused: u64,
     park_phase: SelectiveParkPhase,
     rounds_completed: u64,
-    pending_valid: bool,
-    pending_host_key: u64,
+    // Slot and class are valid only while pending_max_bytes is positive.
+    pending_slot: u64,
     pending_class_id: u8,
     pending_max_bytes: u64
 }
 
 type SelectiveScratchPool {
     tiers: List[Bytes],
-    class_tier: List[u64],
-    ladder: List[u64]
+    class_tier: Inline[u8, 8],
+    tail_tier: Inline[u8, 8],
+    ladder: Inline[u8, 17]
 }
 
 /// Live selective `SharedReceive` paired with its monotonic-key
@@ -173,7 +174,7 @@ pub opaque type ClassSetControl {
     host_key_logical: Map[u64, u64],
     logical_to_host: Map[u64, u64],
     rounds_completed: u64,
-    dry: u64,
+    exhausted: u64,
     scratch: SelectiveScratchPool
 }
 
@@ -221,9 +222,6 @@ fn selective_min_u64(a: u64, b: u64) -> u64 noalloc {
 }
 
 fn selective_clear_pending(mut sched: SelectScheduler) noalloc {
-    sched.pending_valid = false
-    sched.pending_host_key = 0
-    sched.pending_class_id = 0
     sched.pending_max_bytes = 0
 }
 
@@ -240,21 +238,20 @@ fn selective_ceil_log2(v: u64) -> u64 noalloc {
     }
 }
 
-// A take at its class's cap uses that cap's own tier; any other cap uses the
-// smallest power-of-two tier (or the top tier) that holds it.
-fn selective_scratch_tier_index(pool: SelectiveScratchPool, class_idx: u64, cap: u64) -> u64 noalloc {
-    let own = pool.class_tier[class_idx]
-    if list.capacity(pool.tiers[own]) == cap {
+fn selective_scratch_tier_index(
+    pool: SelectiveScratchPool,
+    class_idx: u64,
+    cap: u64,
+) -> u64 noalloc {
+    let own: u64 = int.widen(pool.class_tier[class_idx])
+    if list.capacity(pool.tiers[own]) <= cap {
         return own
     }
-    let last = list.len(pool.ladder) - 1
-    pool.ladder[selective_min_u64(selective_ceil_log2(cap), last)]
-}
-
-// The largest tier no bigger than `cap`, which needs no padding.
-fn selective_scratch_floor_tier(pool: SelectiveScratchPool, cap: u64) -> u64 noalloc {
-    let floor: u64 = 63u64 - (int.widen(int.leading_zeros(cap)) : u64)
-    pool.ladder[selective_min_u64(floor, list.len(pool.ladder) - 1)]
+    let tail: u64 = int.widen(pool.tail_tier[class_idx])
+    if list.capacity(pool.tiers[tail]) == cap {
+        return tail
+    }
+    int.widen(pool.ladder[selective_ceil_log2(cap)])
 }
 
 fn selective_scratch_tier_of(caps: List[u64], cap: u64) -> u64 noalloc {
@@ -265,11 +262,11 @@ fn selective_scratch_tier_of(caps: List[u64], cap: u64) -> u64 noalloc {
     i
 }
 
-// Tiers are the powers of two below the largest class cap, that cap, and every
-// other class cap.
+// A final partial take on the same tier gets its own buffer to avoid alternating prefixes.
 fn new_selective_scratch_pool(classes: List[ServiceClass]) -> SelectiveScratchPool {
     let count = list.len(classes)
-    let mut caps: List[u64] = list.with_capacity(count + 17)
+    let mut caps: List[u64] = list.with_capacity(count * 2 + 17)
+    let mut tails: Inline[u64, 8] = [1; 8]
     let mut target: u64 = 1
     for i in 0u64 .. count {
         let c = selective_class_scratch_cap(classes[i])
@@ -277,6 +274,11 @@ fn new_selective_scratch_pool(classes: List[ServiceClass]) -> SelectiveScratchPo
             target = c
         }
         list.push(mut caps, c)
+        let tail = classes[i].round_budget_bytes % c
+        if tail != 0 && selective_ceil_log2(tail) == selective_ceil_log2(c) {
+            tails[i] = tail
+            list.push(mut caps, tail)
+        }
     }
     let mut pow: u64 = 1
     while pow < target {
@@ -291,16 +293,19 @@ fn new_selective_scratch_pool(classes: List[ServiceClass]) -> SelectiveScratchPo
         let buf: Bytes = list.with_capacity(caps[i])
         list.push(mut tiers, take buf)
     }
-    let mut class_tier: List[u64] = list.with_capacity(count)
+    let mut class_tier: Inline[u8, 8] = [0; 8]
+    let mut tail_tier: Inline[u8, 8] = [0; 8]
     for i in 0u64 .. count {
-        list.push(mut class_tier, selective_scratch_tier_of(caps, selective_class_scratch_cap(classes[i])))
+        let cap = selective_class_scratch_cap(classes[i])
+        class_tier[i] = int.narrow(selective_scratch_tier_of(caps, cap))
+        tail_tier[i] = int.narrow(selective_scratch_tier_of(caps, tails[i]))
     }
-    let top = selective_ceil_log2(target)
-    let mut ladder: List[u64] = list.with_capacity(top + 1)
-    for k in 0u64 .. top + 1 {
-        list.push(mut ladder, selective_scratch_tier_of(caps, selective_min_u64(1u64 << k, target)))
+    let mut ladder: Inline[u8, 17] = [0; 17]
+    for k in 0u64 .. selective_ceil_log2(target) + 1 {
+        let cap = selective_min_u64(1u64 << k, target)
+        ladder[k] = int.narrow(selective_scratch_tier_of(caps, cap))
     }
-    SelectiveScratchPool(tiers: take tiers, class_tier: take class_tier, ladder: take ladder)
+    SelectiveScratchPool(tiers: take tiers, class_tier, tail_tier, ladder)
 }
 
 fn scratch_pool_reserved_bytes(pool: SelectiveScratchPool) -> u64 noalloc {
@@ -321,36 +326,30 @@ fn scratch_pool_resident_bytes(pool: SelectiveScratchPool) -> u64 noalloc {
     total
 }
 
-fn prepare_scratch_tier(mut pool: SelectiveScratchPool, tier_idx: u64, cap: u64) -> u64 noalloc {
-    let tier_cap = list.capacity(pool.tiers[tier_idx])
-    let prefix = if cap < tier_cap {
-        tier_cap - cap
-    } else {
-        0u64
-    }
-    let cur_len = list.len(pool.tiers[tier_idx])
+fn prepare_scratch_tier(mut buf: Bytes, cap: u64) -> u64 noalloc {
+    let prefix = int.saturating_sub(list.capacity(buf), cap)
+    let cur_len = list.len(buf)
     if cur_len > prefix {
-        list.truncate(mut pool.tiers[tier_idx], prefix)
+        list.truncate(mut buf, prefix)
     } else if cur_len < prefix {
-        let _ = list.fill_within(mut pool.tiers[tier_idx], prefix - cur_len, 0u8)
+        let _ = list.fill_within(mut buf, prefix - cur_len, 0u8)
     }
     prefix
 }
 
-fn scratch_tier_needs_fill(pool: SelectiveScratchPool, tier_idx: u64, cap: u64) -> bool noalloc {
-    let tier_cap = list.capacity(pool.tiers[tier_idx])
-    cap < tier_cap && list.len(pool.tiers[tier_idx]) < tier_cap - cap
-}
-
-fn scratch_deliver(
-    mut pool: SelectiveScratchPool,
-    tier_idx: u64,
-    prefix: u64,
-    n: u64,
-    mut out: Bytes,
-) noalloc {
-    let _ = bytebuf.append_within(mut out, list.slice(pool.tiers[tier_idx], prefix, prefix + n))
-    list.truncate(mut pool.tiers[tier_idx], prefix)
+fn scratch_deliver(mut buf: Bytes, prefix: u64, n: u64, mut out: Bytes) noalloc {
+    {
+        let data = list.slice(buf, prefix, prefix + n)
+        let _ = bytebuf.within(
+            mut out,
+            n,
+            scoped fn(mut tail: bytebuf.Tail) -> Result[(), ()] noalloc {
+                let _ = bytebuf.append(tail, data)
+                Ok(())
+            },
+        )
+    }
+    list.truncate(mut buf, prefix)
 }
 
 /// Construct a new selective-receive service-class scheduler.
@@ -402,8 +401,7 @@ pub fn new_select_scheduler(
         deferred_unpaused: 0,
         park_phase: ParkActive,
         rounds_completed: 0,
-        pending_valid: false,
-        pending_host_key: 0,
+        pending_slot: 0,
         pending_class_id: 0,
         pending_max_bytes: 0,
     ))
@@ -679,27 +677,8 @@ pub fn select_set_deferred(
     Ok(())
 }
 
-fn selective_is_better(
-    cand_class: u8,
-    cand_rank: u64,
-    best_found: bool,
-    best_class: u8,
-    best_rank: u64,
-) -> bool noalloc {
-    if !best_found {
-        return true
-    }
-    if cand_class != best_class {
-        return cand_class < best_class
-    }
-    cand_rank < best_rank
-}
-
 fn selective_refill_round(mut sched: SelectScheduler) noalloc {
-    let count: u64 = int.widen(sched.class_count)
-    for i in 0u64 .. count {
-        sched.class_remaining[i] = sched.class_budget[i]
-    }
+    sched.class_remaining = sched.class_budget
     sched.rounds_completed += 1
 }
 
@@ -720,55 +699,38 @@ pub fn select_next(
         return Ok(HintsOverflow(count))
     }
 
-    let mut budgeted_found = false
-    let mut budgeted_slot: u64 = 0
-    let mut budgeted_class: u8 = SELECTIVE_MAX_CLASSES
-    let mut budgeted_rank: u64 = SELECTIVE_MAX_RANK
-
-    let mut fallback_found = false
-    let mut fallback_slot: u64 = 0
-    let mut fallback_class: u8 = SELECTIVE_MAX_CLASSES
-    let mut fallback_rank: u64 = SELECTIVE_MAX_RANK
-
+    // A budgeted hint always outranks a spent one. Equal class and rank keep FIFO order.
+    let mut chosen_slot: u64 = 0
+    let mut best_class: u8 = SELECTIVE_MAX_CLASSES
+    let mut best_rank: u64 = SELECTIVE_MAX_RANK
+    let mut budgeted = false
     for i in 0u64 .. count {
         let hk = hints[i]
-        let Some(idx_view) = map.get(sched.by_host_key, hk) else {
+        let Some(idx) = map.get(sched.by_host_key, hk) else {
             continue
         }
-        let idx = idx_view
         let s = sched.slots[idx]
         if !s.live || s.host_key != hk || s.ended || s.credit == 0 || s.deferred {
             continue
         }
-        let c_idx: u64 = int.widen(s.class_id)
-        if sched.class_remaining[c_idx] > 0 {
-            if selective_is_better(
-                s.class_id,
-                s.rank,
-                budgeted_found,
-                budgeted_class,
-                budgeted_rank,
-            ) {
-                budgeted_found = true
-                budgeted_slot = idx
-                budgeted_class = s.class_id
-                budgeted_rank = s.rank
-            }
+        let has_budget = sched.class_remaining[(int.widen(s.class_id) : u64)] != 0
+        if budgeted && !has_budget {
+            continue
         }
-        if selective_is_better(s.class_id, s.rank, fallback_found, fallback_class, fallback_rank) {
-            fallback_found = true
-            fallback_slot = idx
-            fallback_class = s.class_id
-            fallback_rank = s.rank
+        if has_budget == budgeted
+            && (s.class_id > best_class || (s.class_id == best_class && s.rank >= best_rank)) {
+            continue
+        }
+        budgeted = has_budget
+        chosen_slot = idx
+        best_class = s.class_id
+        best_rank = s.rank
+        if budgeted && best_class == 0 && best_rank == 0 {
+            break
         }
     }
 
-    let chosen_slot = if budgeted_found {
-        budgeted_slot
-    } else if fallback_found {
-        selective_refill_round(mut sched)
-        fallback_slot
-    } else {
+    if best_class == SELECTIVE_MAX_CLASSES {
         if count == 0 && sched.deferred_unpaused == 0 {
             if let ParkRearmedAwaitingRecheck = sched.park_phase {
                 sched.park_phase = ParkArmedEmpty
@@ -780,14 +742,16 @@ pub fn select_next(
         }
         return Ok(EmptyDiscovery)
     }
+    if !budgeted {
+        selective_refill_round(mut sched)
+    }
 
     sched.park_phase = ParkActive
     let chosen = sched.slots[chosen_slot]
     let c_idx: u64 = int.widen(chosen.class_id)
     let class_cap = selective_min_u64(sched.class_max_take[c_idx], sched.class_remaining[c_idx])
     let max_bytes = selective_min_u64(chosen.credit, class_cap)
-    sched.pending_valid = true
-    sched.pending_host_key = chosen.host_key
+    sched.pending_slot = chosen_slot
     sched.pending_class_id = chosen.class_id
     sched.pending_max_bytes = max_bytes
     let ticket = SelectiveTicket(
@@ -807,9 +771,10 @@ pub fn select_decision_cap(
     out_spare: u64,
 ) -> Result[u64, SelectiveError] noalloc {
     select_check_issue(sched, out_spare)?
-    let info = select_member_info(sched, ticket)?
-    if !sched.pending_valid
-        || sched.pending_host_key != info.host_key
+    let idx = resolve_selective_slot(sched, ticket)?
+    let info = sched.slots[idx]
+    if sched.pending_max_bytes == 0
+        || sched.pending_slot != idx
         || sched.pending_class_id != info.class_id
         || info.deferred
         || info.ended
@@ -818,7 +783,7 @@ pub fn select_decision_cap(
     }
     let c_idx: u64 = int.widen(info.class_id)
     let class_cap = selective_min_u64(sched.class_max_take[c_idx], sched.class_remaining[c_idx])
-    if class_cap == 0 || sched.pending_max_bytes == 0 {
+    if class_cap == 0 {
         return Error(StaleDecision)
     }
     let member_cap = selective_min_u64(info.credit, class_cap)
@@ -833,6 +798,15 @@ pub fn select_on_take_bytes(
     bytes_taken: u64,
 ) -> Result[SelectiveTake, SelectiveError] noalloc {
     let idx = resolve_selective_slot(sched, ticket)?
+    finish_take_bytes(mut sched, ticket, idx, bytes_taken)
+}
+
+fn finish_take_bytes(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+    idx: u64,
+    bytes_taken: u64,
+) -> Result[SelectiveTake, SelectiveError] noalloc {
     let mut s = sched.slots[idx]
     let was_deferred_unpaused = s.deferred && s.credit != 0 && !s.ended
     s.credit = if bytes_taken >= s.credit {
@@ -863,6 +837,14 @@ pub fn select_on_take_end(
     ticket: SelectiveTicket,
 ) -> Result[SelectiveTake, SelectiveError] noalloc {
     let idx = resolve_selective_slot(sched, ticket)?
+    finish_take_end(mut sched, ticket, idx)
+}
+
+fn finish_take_end(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+    idx: u64,
+) -> Result[SelectiveTake, SelectiveError] noalloc {
     let mut s = sched.slots[idx]
     if s.deferred && s.credit != 0 && !s.ended {
         sched.deferred_unpaused -= 1
@@ -1094,24 +1076,40 @@ pub fn selective_take(
 ) -> Result[SelectiveTake, SelectiveError] noalloc {
     let out_spare = list.capacity(out) - list.len(out)
     let cap = select_decision_cap(set.sched, ticket, out_spare)?
-    let hk = selective_ticket_host_key(ticket)
+    take_pending(mut set, ticket, mut out, out_spare, cap)
+}
+
+fn take_pending(
+    mut set: SelectiveSet,
+    ticket: SelectiveTicket,
+    mut out: Bytes,
+    out_spare: u64,
+    cap: u64,
+) -> Result[SelectiveTake, SelectiveError] noalloc {
+    let idx = set.sched.pending_slot
+    let hk = ticket.host_key
     let taken = if out_spare <= cap {
         host.shared_take_selected(mut set.shared, hk, mut out)
     } else {
-        let tier_idx = selective_scratch_tier_index(set.scratch, int.widen(set.sched.pending_class_id), cap)
-        let prefix = prepare_scratch_tier(mut set.scratch, tier_idx, cap)
+        let i: u64 = int.widen(set.sched.pending_class_id)
+        let tier_idx = selective_scratch_tier_index(set.scratch, i, cap)
+        let prefix = prepare_scratch_tier(mut set.scratch.tiers[tier_idx], cap)
         let res = host.shared_take_selected(mut set.shared, hk, mut set.scratch.tiers[tier_idx])
         if let Ok(n) = res {
             if n != 0 {
-                scratch_deliver(mut set.scratch, tier_idx, prefix, n, mut out)
+                scratch_deliver(mut set.scratch.tiers[tier_idx], prefix, n, mut out)
             }
         }
         res
     }
     match taken {
-        Ok(0) => select_on_take_end(mut set.sched, ticket),
-        Ok(n) => select_on_take_bytes(mut set.sched, ticket, n),
-        Error(TimedOut) => select_on_take_would_block(mut set.sched, ticket),
+        Ok(0) => finish_take_end(mut set.sched, ticket, idx),
+        Ok(n) => finish_take_bytes(mut set.sched, ticket, idx, n),
+        Error(TimedOut) => {
+            let class_id = set.sched.pending_class_id
+            selective_clear_pending(mut set.sched)
+            Ok(SelectiveWouldBlock(ticket, class_id))
+        },
         Error(e) => {
             selective_clear_pending(mut set.sched)
             Error(SelectiveHost(e))
@@ -1129,7 +1127,10 @@ pub fn selective_step(
     match selective_discover_and_select(mut set)? {
         HintsOverflow(_) => Error(SelectiveHost(NoSpace)),
         EmptyDiscovery => Ok(None),
-        SelectMember(ticket, _, _, _) => Ok(Some(selective_take(mut set, ticket, mut out)?)),
+        SelectMember(ticket, _, _, max_bytes) => {
+            let cap = selective_min_u64(room, max_bytes)
+            Ok(Some(take_pending(mut set, ticket, mut out, room, cap)?))
+        },
     }
 }
 
@@ -1224,7 +1225,7 @@ pub fn new_class_set_control(
         host_key_logical: map.new(),
         logical_to_host: map.new(),
         rounds_completed: 0,
-        dry: 0,
+        exhausted: 0,
         scratch: take scratch,
     ))
 }
@@ -1311,69 +1312,6 @@ pub fn class_set_remove(
     }
 }
 
-fn try_take_from_class_set(
-    mut ctl: ClassSetControl,
-    class_id: u8,
-    mut out: Bytes,
-) -> Result[Option[SelectiveTake], SelectiveError] {
-    let c_idx: u64 = int.widen(class_id)
-    let rem_budget = ctl.class_remaining[c_idx]
-    if rem_budget == 0 {
-        return Ok(None)
-    }
-    let spare = list.capacity(out) - list.len(out)
-    if spare == 0 {
-        return Error(ZeroSelectiveRoom)
-    }
-    let class_cap = selective_min_u64(ctl.class_max_take[c_idx], rem_budget)
-    let cap = selective_min_u64(spare, class_cap)
-    let taken = if spare <= cap {
-        host.shared_take(mut ctl.sets[c_idx], mut out)
-    } else {
-        let mut tier_idx = selective_scratch_tier_index(ctl.scratch, c_idx, cap)
-        // A class whose last take found nothing reads without padding.
-        if ctl.dry & (1u64 << c_idx) != 0 && scratch_tier_needs_fill(ctl.scratch, tier_idx, cap) {
-            tier_idx = selective_scratch_floor_tier(ctl.scratch, cap)
-        }
-        let prefix = prepare_scratch_tier(mut ctl.scratch, tier_idx, cap)
-        let res = host.shared_take(mut ctl.sets[c_idx], mut ctl.scratch.tiers[tier_idx])
-        if let Ok((_, n)) = res {
-            if n != 0 {
-                scratch_deliver(mut ctl.scratch, tier_idx, prefix, n, mut out)
-            }
-        }
-        res
-    }
-    ctl.dry = ctl.dry & ~(1u64 << c_idx)
-    match taken {
-        Ok((hk, n)) => {
-            let logical_id: u64 = match map.get(ctl.host_key_logical, hk) {
-                Some(lid) => {
-                    let v: u64 = lid
-                    v
-                },
-                None => 0,
-            }
-            let ticket = SelectiveTicket(set_id: ctl.set_id, host_key: hk, logical_id)
-            if n == 0 {
-                return Ok(Some(SelectiveEnded(ticket, class_id)))
-            }
-            let rem = ctl.class_remaining[c_idx]
-            ctl.class_remaining[c_idx] = if n >= rem {
-                0
-            } else {
-                rem - n
-            }
-            Ok(Some(SelectiveBytes(ticket, class_id, n)))
-        },
-        Error(TimedOut) => {
-            ctl.dry = ctl.dry | (1u64 << c_idx)
-            Ok(None)
-        },
-        Error(e) => Error(SelectiveHost(e)),
-    }
-}
-
 /// Take one piece across class sets in priority + round-budget order.
 ///
 /// When every class with budget left is dry and some class has spent its round
@@ -1383,34 +1321,62 @@ pub fn class_set_take(
     mut ctl: ClassSetControl,
     mut out: Bytes,
 ) -> Result[Option[SelectiveTake], SelectiveError] {
-    if list.capacity(out) - list.len(out) == 0 {
+    let spare = list.capacity(out) - list.len(out)
+    if spare == 0 {
         return Error(ZeroSelectiveRoom)
     }
     let count: u64 = int.widen(ctl.class_count)
-    let mut exhausted: u64 = 0
-    for i in 0u64 .. count {
-        if ctl.class_remaining[i] == 0 {
-            exhausted = exhausted | (1u64 << i)
-            continue
+    let mut pending = ((1u64 << count) - 1) & ~ctl.exhausted
+    loop {
+        if pending == 0 {
+            if ctl.exhausted == 0 {
+                return Ok(None)
+            }
+            ctl.class_remaining = ctl.class_budget
+            ctl.rounds_completed += 1
+            pending = ctl.exhausted
+            ctl.exhausted = 0
         }
-        if let Some(outcome) = try_take_from_class_set(mut ctl, int.narrow(i), mut out)? {
-            return Ok(Some(outcome))
+        let i: u64 = int.widen(int.trailing_zeros(pending))
+        let rem = ctl.class_remaining[i]
+        let cap = selective_min_u64(ctl.class_max_take[i], rem)
+        let taken = if spare <= cap {
+            host.shared_take(mut ctl.sets[i], mut out)
+        } else {
+            let tier = selective_scratch_tier_index(ctl.scratch, i, cap)
+            let prefix = prepare_scratch_tier(mut ctl.scratch.tiers[tier], cap)
+            let res = host.shared_take(mut ctl.sets[i], mut ctl.scratch.tiers[tier])
+            if let Ok((_, n)) = res {
+                if n != 0 {
+                    scratch_deliver(mut ctl.scratch.tiers[tier], prefix, n, mut out)
+                }
+            }
+            res
+        }
+        match taken {
+            Ok((hk, n)) => {
+                let logical_id: u64 = match map.get(ctl.host_key_logical, hk) {
+                    Some(lid) => {
+                        let v: u64 = lid
+                        v
+                    },
+                    None => 0,
+                }
+                let ticket = SelectiveTicket(set_id: ctl.set_id, host_key: hk, logical_id)
+                let class_id: u8 = int.narrow(i)
+                if n == 0 {
+                    return Ok(Some(SelectiveEnded(ticket, class_id)))
+                }
+                ctl.class_remaining[i] = rem - n
+                if rem == n {
+                    ctl.exhausted = ctl.exhausted | (1u64 << i)
+                }
+                return Ok(Some(SelectiveBytes(ticket, class_id, n)))
+            },
+            Error(TimedOut) => {
+                pending = pending & (pending - 1)
+            },
+            Error(e) => return Error(SelectiveHost(e)),
         }
     }
-    if exhausted == 0 {
-        return Ok(None)
-    }
-    for i in 0u64 .. count {
-        ctl.class_remaining[i] = ctl.class_budget[i]
-    }
-    ctl.rounds_completed += 1
-    for i in 0u64 .. count {
-        if exhausted & (1u64 << i) == 0 {
-            continue
-        }
-        if let Some(outcome) = try_take_from_class_set(mut ctl, int.narrow(i), mut out)? {
-            return Ok(Some(outcome))
-        }
-    }
-    Ok(None)
 }

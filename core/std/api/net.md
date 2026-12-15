@@ -145,10 +145,12 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
   room is exactly the cap, so excess bytes and credit stay on the socket, and the bytes
   read are appended to `out` once. The set reserves one staging buffer per distinct class
   cap (`min(max_take_bytes, round_budget_bytes, 65,536)`) plus one per power of two below
-  the largest class cap. A take at its class's cap uses that cap's own buffer and never
-  repaints it, so classes with different caps no longer share a buffer. A cap reduced by
-  credit or remaining budget uses the smallest power-of-two buffer that holds it, padding
-  fewer than `cap` bytes once and nothing while the cap repeats.
+  the largest class cap. If the round budget leaves a nonzero remainder after full
+  class-cap takes and that remainder rounds up to the same power of two as the cap,
+  the pool also reserves its exact size. Equal sizes share storage across classes.
+  A take at the class cap or that remainder needs no padding. Other reduced caps use
+  the next power of two or the largest buffer, whichever is smaller. Only the missing
+  prefix is filled, always fewer than `cap` bytes.
 - **Pre-issue refusals.** Non-credit/unbounded, served, and simulated transports as well as
   recorded runs and zero-room buffers are refused before issuing host discovery or reads.
   Native credit-controlled TLS members surface incomplete-record `TimedOut` as
@@ -163,12 +165,9 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
   round-budget, and staging-buffer policy across one `SharedReceive` per class using
   ordinary FIFO takes. `net.class_set_take` tries every class with budget left in priority
   order, each with one host take, so every dry class rearms its note before the caller
-  parks. A class whose last take found nothing reads its next reduced cap through the
-  largest power-of-two buffer no bigger than the cap, which needs no padding and may return
-  fewer bytes than the cap; a class at its own cap reads through its own buffer. When every
-  class with budget left is dry and some class has spent its round budget, all budgets
-  refill and only the classes that had spent theirs are tried again, so a dry step or a
-  rollover pass writes no padding for classes at their cap.
+  parks. A dry take leaves the next read's allowance unchanged. When every class with
+  budget left is dry and some class has spent its round budget, all budgets refill.
+  Only the classes that had spent theirs are tried again, in priority order.
 
 ## Full writes and exact reads
 
