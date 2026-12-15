@@ -26,6 +26,9 @@ pub enum AbiResult {
 }
 
 pub struct AbiSignature {
+    pub path: DefPath,
+    /// The PROG-9 header, which a contained interface's host state reads.
+    pub header: String,
     pub name: String,
     pub waits: bool,
     pub params: Vec<(String, AbiParameter)>,
@@ -215,7 +218,10 @@ impl Program<'_> {
                         AbiType::Scalar(scalar) => AbiResult::Scalar(scalar),
                         _ => AbiResult::Unit,
                     };
+                    let (_, header) = self.foreign_function_header(fd)?;
                     Some(AbiSignature {
+                        path: fd.path.clone(),
+                        header,
                         name: fd.path.0.name.clone(),
                         waits: fd.waits,
                         params,

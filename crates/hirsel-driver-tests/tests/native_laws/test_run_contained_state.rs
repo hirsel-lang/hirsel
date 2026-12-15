@@ -460,3 +460,65 @@ fn a_contained_interface_lends_each_call_its_own_host_state() {
     );
     assert!(!image.exists());
 }
+
+// `inspect --foreign-header` reads a contained header's host state from the
+// import targets its bound namespaces name, as admission does, so a stateful
+// `mut s: Bytes` is no loan. The expected ABI text is `loan_module`'s own
+// section, which the build above admits for both interfaces.
+#[test]
+fn inspect_foreign_header_takes_host_state_from_the_bound_targets() {
+    let law = PackageLaw::new();
+    let module = format!("{GUEST}/guest");
+    let inspect = |print: &str| {
+        law.run(&[
+            "inspect",
+            law.path("g1_guest").to_str().unwrap(),
+            print,
+            &module,
+        ])
+    };
+    let abi = "g1_calls contained () -> u64\n\
+               g1_mark contained (mut list u8, u64) -> u64\n\
+               g1_read contained () -> u64\n";
+    for state in [false, true] {
+        let (headers, main, host) = bytes_sources(state);
+        stage_sources(&law, &loan_module(7), host, &headers, &program(&main));
+        assert_eq!(
+            PackageLaw::pass(inspect("--foreign-abi")),
+            abi,
+            "state {state}"
+        );
+        let header = PackageLaw::pass(inspect("--foreign-header"));
+        assert!(
+            header
+                .lines()
+                .any(|line| line == "uint64_t g1_mark(uint8_t *b_ptr, uint32_t b_len, uint64_t);"),
+            "state {state}: {header}"
+        );
+    }
+    // No header settles a state that rests on which targets the guest
+    // imports, so inspect names the targets instead of printing a loan.
+    let (headers, main, host) = bytes_sources(true);
+    let stateless = "pub fn other(mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 { acc }\n";
+    for (host, reason) in [
+        (
+            format!("{host}\n{stateless}"),
+            format!(
+                "FFI-12: the import targets of {module} take no host state and host state \
+                 core@1/core/List[u8], so its host state depends on which of them its module imports"
+            ),
+        ),
+        (
+            "pub type Unused { n: u64 }\n".to_owned(),
+            format!(
+                "FFI-12: {module} has no import target in its bound modules, so no header \
+                 can say whether it takes host state"
+            ),
+        ),
+    ] {
+        stage_sources(&law, &loan_module(7), &host, &headers, &program(&main));
+        for print in ["--foreign-abi", "--foreign-header"] {
+            PackageLaw::refuse(inspect(print), &reason);
+        }
+    }
+}

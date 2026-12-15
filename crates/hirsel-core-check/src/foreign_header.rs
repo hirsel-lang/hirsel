@@ -1,9 +1,10 @@
 //! FFI-3's C declaration and ABI text, derived from the checked headers.
-use hirsel_code_admission::foreign_header::c_scalar;
 pub use hirsel_code_admission::foreign_header::{Abi, Argument, Return};
+use hirsel_code_admission::foreign_header::{c_scalar, contained_state_refusal};
 use hirsel_core_front::{AbiParameter, AbiResult, ModuleInput, Program};
 use hirsel_core_ids::{DefPath, ForeignThread};
 use hirsel_core_resolve::{CorpusManifest, ModulePath, SourceId};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io;
 
@@ -13,11 +14,13 @@ pub enum Print {
     Abi,
 }
 
-/// A foreign module's symbol prefix, thread declaration, and whether it is contained (FFI-2, FFI-10).
+/// A foreign module's symbol prefix, thread declaration, whether it is
+/// contained, and a contained module's bound namespaces (FFI-2, FFI-10, FFI-11).
 pub struct Manifested {
     pub prefix: String,
     pub contained: bool,
     pub thread: ForeignThread,
+    pub imports: BTreeMap<String, Vec<String>>,
 }
 
 pub fn symbol_prefix<'a>(
@@ -33,6 +36,7 @@ pub fn symbol_prefix<'a>(
             prefix: foreign.symbols.clone(),
             contained: foreign.wasm().is_some(),
             thread: foreign.thread(),
+            imports: foreign.imports().cloned().unwrap_or_default(),
         })
         .ok_or_else(|| io::Error::other(format!("{module} is not a foreign module")))
 }
@@ -41,6 +45,50 @@ fn module_parts(module: &DefPath) -> Vec<String> {
     let mut parts = module.0.modules.clone();
     parts.push(module.0.name.clone());
     parts
+}
+
+/// FFI-12: a contained interface's host state, from the import targets its
+/// bound namespaces can name. Admission refuses targets that disagree on `S`
+/// and a bound namespace that the module does not import, so when every
+/// candidate takes one `S`, that is the state of any module that admits. With
+/// no namespace bound, no import binds and the state is unit. Otherwise the
+/// state rests on which targets the module imports, which no header says.
+fn host_state(
+    program: &Program<'_>,
+    module: &DefPath,
+    imports: &BTreeMap<String, Vec<String>>,
+) -> io::Result<Option<String>> {
+    if imports.is_empty() {
+        return Ok(None);
+    }
+    let bound: BTreeSet<&Vec<String>> = imports.values().collect();
+    let states: BTreeSet<Option<String>> = (program.fns.iter())
+        .filter(|function| {
+            function.path.0.package == module.0.package && bound.contains(&function.path.0.modules)
+        })
+        .filter_map(|function| program.contained_callback(function).ok())
+        .map(|lanes| lanes.state)
+        .collect();
+    let mut states = states.into_iter();
+    match (states.next(), states.next()) {
+        (Some(state), None) => Ok(state),
+        (None, _) => Err(io::Error::other(format!(
+            "FFI-12: {module} has no import target in its bound modules, so no header \
+             can say whether it takes host state"
+        ))),
+        (Some(first), Some(second)) => {
+            let takes = |state: Option<String>| {
+                state.map_or("no host state".to_owned(), |s| format!("host state {s}"))
+            };
+            let mut taken = vec![takes(first), takes(second)];
+            taken.extend(states.map(takes));
+            Err(io::Error::other(format!(
+                "FFI-12: the import targets of {module} take {}, so its host state \
+                 depends on which of them its module imports",
+                taken.join(" and ")
+            )))
+        }
+    }
 }
 
 pub fn header(
@@ -54,6 +102,7 @@ pub fn header(
         prefix,
         contained,
         thread,
+        imports,
     } = manifested;
     let corpus = inputs.load()?;
     let parsed = corpus.parse();
@@ -141,13 +190,31 @@ pub fn header(
         .foreign_abi(id)
         .ok_or_else(|| io::Error::other(format!("{module} is not a checked foreign module")))?;
     signatures.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let state = if *contained {
+        host_state(&program, module, imports)?
+    } else {
+        None
+    };
     let mut prototypes = String::from("#include <stdint.h>\n\n");
     let mut text = String::new();
     for signature in signatures {
         let symbol = format!("{prefix}{}", signature.name);
         let mut c_params = Vec::new();
         let mut abi_params = Vec::new();
-        for (name, parameter) in &signature.params {
+        // FFI-12: a contained header's `mut s: S` is its interface's host
+        // state, never an operand, whatever ABI form `S` also has.
+        let operands = if *contained {
+            let abi = Abi::parse(&signature.header, state.as_deref()).ok_or_else(|| {
+                let why = contained_state_refusal(&signature.header, state.as_deref())
+                    .unwrap_or_else(|| "is not a contained foreign header".into());
+                io::Error::other(format!("FFI-12: {} {why}", signature.path))
+            })?;
+            abi.arguments().count()
+        } else {
+            signature.params.len()
+        };
+        let skipped = signature.params.len() - operands;
+        for (name, parameter) in &signature.params[skipped..] {
             match parameter {
                 AbiParameter::Scalar(scalar) => {
                     c_params.push(c_scalar(*scalar).into());

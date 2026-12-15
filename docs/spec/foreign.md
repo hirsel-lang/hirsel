@@ -921,7 +921,11 @@ foreign: Some([
 The [Wasm fixture build](../../core/programs/wasm_laws/build.sh) shows how to produce
 a pinned module. The generated `hirsel inspect --foreign-header P` header uses 32-bit
 linear-memory addresses. `hirsel inspect --foreign-abi P` prints the exact text that
-the module supplies in its `hirsel_abi` custom section (FFI-11).
+the module supplies in its `hirsel_abi` custom section (FFI-11). Both take the
+interface's host state from the import targets of its bound modules (FFI-12): with no
+namespace bound it is unit, and when those targets all take one `S` it is `S`. When they
+take more than one state, or there is no target, the state rests on which targets the
+module imports, and both commands refuse rather than read `mut s: S` as a loan.
 
 **What containment promises.** A contained module runs in the program's process, beside its
 secrets (`Secret`, TLS keys). Containment promises that the module reads and writes only its
