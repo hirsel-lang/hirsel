@@ -671,6 +671,7 @@ impl TestSession {
                 finish::pre_emit_staged_objects(&mut units, shared);
                 hirsel_core_driver::link_batch::settle_for_link();
             }
+            finish::share_repeated_links(&mut units);
             None
         } else {
             (!prepare.explain).then_some(prepare.product)

@@ -278,7 +278,8 @@ impl From<Vec<u8>> for ImageBytes {
 ///
 /// Neither ever enters the content store. A build or run keeps its image in a
 /// link slot ([`slots`]) for the next request of the same link key; a test
-/// links into its session's scratch directory and keeps nothing.
+/// links into its session's scratch directory and keeps nothing past its
+/// request ([`LinkReuse`]).
 pub(crate) struct NativeImage {
     pub(crate) private_variants: usize,
     pub(crate) bytes: ImageBytes,
@@ -474,6 +475,100 @@ pub(crate) mod slots {
             reason = "retires a cache name before deleting it; publishes nothing a reader trusts after a crash"
         )]
         present(fs::rename(slot, aside)).map(|_| ())
+    }
+}
+
+/// The images one request linked, for its later links of the same slot key,
+/// as a test's seeds: held in memory, never in the store, and dropped with
+/// the request. Each is held until its last expected reuse. Images past
+/// [`LinkReuse::BUDGET`] bytes are not held, so a request that walks its
+/// tests once per seed reuses the images it holds first rather than none. A
+/// reuse checks the image against the checksums taken at its link; a changed
+/// image is dropped and its build links again.
+pub struct LinkReuse {
+    held: std::sync::Mutex<Vec<Reusable>>,
+    budget: usize,
+}
+
+struct Reusable {
+    key: ContentHash,
+    image: NativeImage,
+    sums: [u64; 2],
+    left: usize,
+}
+
+impl Default for LinkReuse {
+    fn default() -> Self {
+        Self::within(Self::BUDGET)
+    }
+}
+
+impl LinkReuse {
+    pub const BUDGET: usize = 256 << 20;
+
+    pub(crate) fn within(budget: usize) -> Self {
+        Self {
+            held: std::sync::Mutex::default(),
+            budget,
+        }
+    }
+
+    pub(crate) fn take(&self, key: ContentHash) -> Option<NativeImage> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let at = held.iter().position(|held| held.key == key)?;
+        let mut held_image = held.remove(at);
+        if held_image.image.sums() != held_image.sums {
+            return None;
+        }
+        held_image.left -= 1;
+        let image = held_image.image.share();
+        if held_image.left > 0 {
+            held.push(held_image);
+        }
+        Some(image)
+    }
+
+    pub(crate) fn keep(&self, key: ContentHash, image: &NativeImage, reuses: usize) {
+        if reuses == 0 {
+            return;
+        }
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        held.retain(|held| held.key != key);
+        let size = |image: &NativeImage| image.bytes.len() + image.debug.len();
+        if held.iter().map(|held| size(&held.image)).sum::<usize>() + size(image) > self.budget {
+            return;
+        }
+        held.push(Reusable {
+            key,
+            image: image.share(),
+            sums: image.sums(),
+            left: reuses,
+        });
+    }
+}
+
+impl NativeImage {
+    fn sums(&self) -> [u64; 2] {
+        [
+            crate::store::checksum(&self.bytes),
+            crate::store::checksum(&self.debug),
+        ]
+    }
+
+    fn share(&self) -> Self {
+        Self {
+            private_variants: self.private_variants,
+            bytes: self.bytes.clone(),
+            debug: self.debug.clone(),
+            assembly_digest: self.assembly_digest,
+            blobs: None,
+        }
     }
 }
 

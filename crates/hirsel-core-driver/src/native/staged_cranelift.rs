@@ -391,6 +391,7 @@ impl StagedCraneliftSteps for CheckProduct {
             entry_cleanup: None,
             staged_reach,
             counters,
+            reuse: None,
         }))
     }
 }

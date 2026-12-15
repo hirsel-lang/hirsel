@@ -2,6 +2,7 @@
 //! dropping `CheckProduct`, then emit LLVM development objects and link
 //! without keeping the checked product or decoded modules in memory.
 use super::*;
+use crate::native_debug::detached::LinkReuse;
 use crate::tool_inputs::system::source_link;
 use hirsel_core_ir::extent::ViewImports;
 use hirsel_core_ir::source::{ItemSource, SourceMap};
@@ -92,6 +93,7 @@ pub struct StagedObjectBuild {
     entry_cleanup: Option<Module>,
     staged_reach: Option<cranelift::StagedReach>,
     counters: crate::reach::ReachCounters,
+    reuse: Option<(Arc<LinkReuse>, usize)>,
 }
 
 fn emit_cache_key(
@@ -329,6 +331,12 @@ impl StagedObjects {
 }
 
 impl StagedObjectBuild {
+    /// Share this build's image with `reuses` later builds of the same link
+    /// in the request.
+    pub fn reuse_link(&mut self, reuse: Arc<LinkReuse>, reuses: usize) {
+        self.reuse = Some((reuse, reuses));
+    }
+
     pub fn build(self) -> Result<BuildProduct, NativeStop> {
         self.build_with_options().map(|(built, _)| built)
     }
@@ -553,6 +561,9 @@ impl StagedObjectBuild {
             self.address,
             || Ok(revisions),
             None,
+            self.reuse
+                .as_ref()
+                .map(|(reuse, reuses)| (&**reuse, *reuses)),
         )?;
         match linked {
             Linked::Built(product) => Ok((product, self.options)),
@@ -722,6 +733,7 @@ impl StagedProduct for CheckProduct {
             entry_cleanup,
             staged_reach: None,
             counters,
+            reuse: None,
         })
     }
 }

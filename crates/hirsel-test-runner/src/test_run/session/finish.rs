@@ -102,6 +102,38 @@ pub(super) fn pre_emit_staged_objects(
     }
 }
 
+/// The staged builds of one test on one engine, as its seeds, link once: the
+/// first to link holds its image in memory for the others, in any order.
+pub(super) fn share_repeated_links(units: &mut [Unit]) {
+    let staged = |unit: &Unit| match &unit.phase {
+        Phase::Staged(staged) => staged.object_build().is_some(),
+        _ => false,
+    };
+    let mut builds = BTreeMap::new();
+    for unit in units.iter().filter(|unit| staged(unit)) {
+        *builds.entry((&unit.test, unit.engine.name())).or_insert(0) += 1;
+    }
+    let reuses: Vec<usize> = units
+        .iter()
+        .map(|unit| match staged(unit) {
+            true => builds[&(&unit.test, unit.engine.name())] - 1,
+            false => 0,
+        })
+        .collect();
+    if reuses.iter().all(|&reuses| reuses == 0) {
+        return;
+    }
+    let reuse = Arc::new(hirsel_core_driver::native::LinkReuse::default());
+    for (unit, reuses) in units.iter_mut().zip(reuses) {
+        if let Phase::Staged(staged) = &mut unit.phase
+            && let Some(build) = staged.object_build_mut()
+            && reuses > 0
+        {
+            build.reuse_link(Arc::clone(&reuse), reuses);
+        }
+    }
+}
+
 impl TestSession {
     pub fn conclude(self) -> Result<i32, Box<dyn std::error::Error>> {
         self.drive_local()?;

@@ -846,6 +846,7 @@ impl Publication {
                     .collect())
             },
             Some(assembly),
+            None,
         )?;
         match result {
             Linked::Built(product) => {

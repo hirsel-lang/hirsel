@@ -66,6 +66,7 @@ pub fn link_objects(
         address,
         revisions,
         assembly,
+        None,
     )
 }
 

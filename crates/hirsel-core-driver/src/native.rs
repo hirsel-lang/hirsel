@@ -59,6 +59,7 @@ pub(crate) use request_tuple::native_tuple;
 pub use request_tuple::record_request;
 pub(crate) mod staged;
 pub(crate) mod variant_publish;
+pub use crate::native_debug::detached::LinkReuse;
 pub use options::BuildProduct;
 pub(crate) use options::RuntimeSlots;
 pub use options::{EntryProvider, Link, NativeOptions, ReplayPlan, RuntimeArchive, placement};

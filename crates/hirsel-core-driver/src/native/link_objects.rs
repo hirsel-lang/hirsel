@@ -24,6 +24,7 @@ pub(super) fn link_objects(
     address: ContentHash,
     revisions: impl FnOnce() -> Result<BTreeMap<Identity, ContentHash>, NativeStop>,
     assembly: Option<link::Assembly>,
+    reuse: Option<(&crate::native_debug::detached::LinkReuse, usize)>,
 ) -> Result<Linked, NativeStop> {
     let _ice = hirsel_core_ids::ice::enter(hirsel_core_ids::ice::Phase::Link, None);
     // The checked reach selects the one runtime archive this link takes.
@@ -136,6 +137,7 @@ pub(super) fn link_objects(
         Some(store) if !already_missed => slots::load(store.root(), slot_key)?,
         _ => None,
     };
+    let cached = cached.or_else(|| reuse.and_then(|(reuse, _)| reuse.take(slot_key)));
     let (binary, linked) = if let Some(binary) = cached {
         counters = counters.image_hit(standalone);
         (binary, false)
@@ -161,6 +163,9 @@ pub(super) fn link_objects(
         let private_variants = objects.iter().map(|o| o.private_variants).sum();
         let mut binary = NativeImage::new(script.into(), Vec::new(), private_variants);
         slots::keep(link_store, slot_key, &mut binary)?;
+        if let Some((reuse, reuses)) = reuse {
+            reuse.keep(slot_key, &binary, reuses);
+        }
         (binary, true)
     } else {
         let _phase = crate::meter::trace::span("executable link");
@@ -431,6 +436,9 @@ pub(super) fn link_objects(
             private_variants,
         )?;
         slots::keep(link_store, slot_key, &mut binary)?;
+        if let Some((reuse, reuses)) = reuse {
+            reuse.keep(slot_key, &binary, reuses);
+        }
         (binary, true)
     };
     // The reach record names the link key; an output failure leaves both reusable.

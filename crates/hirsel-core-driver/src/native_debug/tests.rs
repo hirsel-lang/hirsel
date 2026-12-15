@@ -734,3 +734,91 @@ fn elf_debug_object() -> Vec<u8> {
     object.append_section_data(section, b"line rows", 1);
     object.write().unwrap()
 }
+
+#[test]
+fn link_reuse_serves_only_the_linked_bytes_of_its_key() {
+    use super::detached::{ImageBytes, LinkReuse, NativeImage};
+    use hirsel_core_ids::ContentHash;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let linked: Vec<u8> = (0..8192u32).map(|n| (n % 251) as u8).collect();
+    let mapped = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &linked).unwrap();
+        (
+            NativeImage::new(ImageBytes::map(&path).unwrap(), Vec::new(), 0),
+            path,
+        )
+    };
+    let key = ContentHash::of_bytes(b"test link");
+    let reuse = LinkReuse::default();
+    let (image, _) = mapped("program");
+    reuse.keep(key, &image, 2);
+    assert!(reuse.take(ContentHash::of_bytes(b"other link")).is_none());
+
+    let output = dir.path().join("out/test");
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    reuse.take(key).unwrap().deliver(&output).unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), linked);
+    std::fs::File::options()
+        .write(true)
+        .open(&output)
+        .unwrap()
+        .set_len(16)
+        .unwrap();
+    reuse.take(key).unwrap().deliver(&output).unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), linked);
+    assert!(reuse.take(key).is_none(), "served past its expected reuses");
+
+    let (image, path) = mapped("changed");
+    reuse.keep(key, &image, 3);
+    let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(4096)).unwrap();
+    file.write_all(&[0xff]).unwrap();
+    drop(file);
+    assert!(reuse.take(key).is_none(), "served a changed image");
+    assert!(reuse.take(key).is_none(), "kept a changed image");
+}
+
+#[test]
+fn link_reuse_holds_within_its_budget_and_serves_each_reuse_once() {
+    use super::detached::{LinkReuse, NativeImage};
+    use hirsel_core_ids::ContentHash;
+
+    let key = |n: usize| ContentHash::of_bytes(&n.to_le_bytes());
+    let image = |n: usize| NativeImage::new(vec![0x7f, n as u8].into(), vec![n as u8], 0);
+    let reuse = LinkReuse::within(3 * 3);
+    for n in 0..3 {
+        reuse.keep(key(n), &image(n), 2);
+    }
+    reuse.keep(key(3), &image(3), 2);
+    assert!(reuse.take(key(3)).is_none(), "held past its budget");
+    for _ in 0..2 {
+        for n in 0..3 {
+            let served = reuse.take(key(n)).unwrap();
+            assert_eq!(
+                (&*served.bytes, &served.debug[..]),
+                (&[0x7f, n as u8][..], &[n as u8][..])
+            );
+        }
+    }
+    reuse.keep(key(3), &image(3), 1);
+    assert!(
+        reuse.take(key(3)).is_some(),
+        "a fully reused image still held its bytes"
+    );
+
+    let reuses = 4;
+    reuse.keep(key(0), &image(0), reuses);
+    let served = std::thread::scope(|scope| {
+        let takers: Vec<_> = (0..4 * reuses)
+            .map(|_| scope.spawn(|| reuse.take(key(0)).is_some()))
+            .collect();
+        takers
+            .into_iter()
+            .filter_map(|taker| taker.join().unwrap().then_some(()))
+            .count()
+    });
+    assert_eq!(served, reuses);
+}
