@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -248,50 +249,40 @@ def buck_outputs(*targets):
     ))
 
 
-def build_driver(destination, inputs):
-    with patched_cargo_home(os.environ) as env:
-        _build_driver_with_env(destination, inputs, env)
+UNIT_TESTS = {
+    "harness": DRIVER, "cli": "hirsel-cli", "launcher": "hirsel-cli-launcher",
+    "operator": "hirsel-cli-operator", "runner": "hirsel-test-runner", "grammar": "hirsel-cli-args",
+}
+INTEGRATION_TESTS = {
+    "command": COMMAND, "record": COMMAND, "native": COMMAND,
+    "check": "hirsel-check-tests", "link": "hirsel-check-tests",
+}
+DRIVER_PARTS = {
+    "unit": tuple(UNIT_TESTS),
+    "integration": tuple(INTEGRATION_TESTS),
+    "tools": ("compiler_identity", "compiler", "pack_host", "scripted_record", "libhirsel_store_retain.a"),
+    "fault": ("package", "fault-cli", "fault-compiler", "fault-resolver", "fault-runtime.a"),
+}
 
 
-def _build_driver_with_env(destination, inputs, env):
-    options = ["--locked", "--profile", "checked", "-p", DRIVER]
-    fault_env = dict(env, RUSTFLAGS=f"{env.get('RUSTFLAGS', '')} --cfg hirsel_fault_laws")
-    harness = cargo_executable(["cargo", "test", *options, "--lib", "--no-run"], env, test=True)
-    cli = ["--locked", "--profile", "checked", "-p", "hirsel-cli"]
-    cli_harness = cargo_executable(["cargo", "test", *cli, "--lib", "--no-run"], env, test=True)
-    package = cargo_executable(
-        ["cargo", "test", "--locked", "--profile", "checked", "-p", "hirsel-cli-package", "--lib", "--no-run"],
-        fault_env, test=True,
-    )
-    launcher = cargo_executable(
-        ["cargo", "test", "--locked", "--profile", "checked", "-p", "hirsel-cli-launcher", "--lib", "--no-run"],
-        env, test=True,
-    )
-    operator = cargo_executable(
-        ["cargo", "test", "--locked", "--profile", "checked", "-p", "hirsel-cli-operator", "--lib", "--no-run"],
-        env, test=True,
-    )
-    runner = cargo_executable(
-        ["cargo", "test", "--locked", "--profile", "checked", "-p", "hirsel-test-runner", "--lib", "--no-run"],
-        env, test=True,
-    )
-    grammar = cargo_executable(
-        ["cargo", "test", "--locked", "--profile", "checked", "-p", "hirsel-cli-args", "--lib", "--no-run"],
-        env, test=True,
-    )
-    cli_bin = ["--locked", "--profile", "checked", "-p", "hirsel-cli-bin"]
+def driver_cargo_outputs(part, env):
+    options = ["--locked", "--profile", "checked", "-p"]
+    if part in ("unit", "integration"):
+        suites = UNIT_TESTS if part == "unit" else INTEGRATION_TESTS
+        return {
+            name: cargo_executable(
+                ["cargo", "test", *options, package, *(["--lib"] if part == "unit" else ["--test", name]),
+                 "--no-run"], env, test=True,
+            )
+            for name, package in suites.items()
+        }
+    cli_bin = [*options, "hirsel-cli-bin"]
+    if part == "fault":
+        fault_env = dict(env, RUSTFLAGS=f"{env.get('RUSTFLAGS', '')} --cfg hirsel_fault_laws")
+        return fault_outputs(options, cli_bin, fault_env)
     identity = cargo_executable(
         ["cargo", "test", *cli_bin, "--test", "compiler_identity", "--no-run"], env, test=True,
     )
-    integrations = {
-        suite: cargo_executable(
-            ["cargo", "test", "--locked", "--profile", "checked", "-p", package,
-             "--test", suite, "--no-run"], env, test=True,
-        )
-        for package, suites in ((COMMAND, ("command", "record", "native")),
-                                ("hirsel-check-tests", ("check", "link")))
-        for suite in suites
-    }
     compiler = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel"], env, test=False)
     pack_host = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel-pack-host"], env, test=False)
     subprocess.run(
@@ -302,13 +293,91 @@ def _build_driver_with_env(destination, inputs, env):
     subprocess.run(["cargo", "build", "--locked", "--profile", "checked",
                     "-p", "hirsel-store-retain"], check=True, env=env)
     checked = Path(compiler).parent
-    destination.mkdir(parents=True)
-    files = {
-        "harness": harness, "cli": cli_harness, "launcher": launcher, "operator": operator, "package": package, "grammar": grammar, "runner": runner, **integrations, "compiler_identity": identity, "compiler": compiler,
-        "scripted_record": checked / "libhirsel_core_rt.a", "pack_host": pack_host,
+    return {
+        "compiler_identity": identity, "compiler": compiler, "pack_host": pack_host,
+        "scripted_record": checked / "libhirsel_core_rt.a",
+        "libhirsel_store_retain.a": checked / "libhirsel_store_retain.a",
     }
+
+
+def fault_outputs(options, cli_bin, fault_env):
+    cli = [*options, "hirsel-cli"]
+    package = cargo_executable(
+        ["cargo", "test", *options, "hirsel-cli-package", "--lib", "--no-run"], fault_env, test=True,
+    )
+    fault_cli = cargo_executable(["cargo", "test", *cli, "--lib", "--no-run"], fault_env, test=True)
+    fault_resolver = cargo_executable(
+        ["cargo", "test", "--locked", "--profile", "checked", "-p", COMMAND,
+         "--test", "native_laws", "--no-run"], fault_env, test=True,
+    )
+    fault_compiler = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel"], fault_env, test=False)
+    subprocess.run(
+        ["cargo", "rustc", "--locked", "--profile", "checked", "-p", "hirsel-core-rt", "--lib",
+         "--features", "contained,standalone", "--crate-type", "staticlib"], check=True, env=fault_env,
+    )
+    return {
+        "package": package, "fault-cli": fault_cli, "fault-compiler": fault_compiler,
+        "fault-resolver": fault_resolver, "fault-runtime.a": Path(fault_compiler).parent / "libhirsel_core_rt.a",
+    }
+
+
+def driver_manifest(directory, part):
+    digests = {}
+    for name in DRIVER_PARTS[part]:
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise SystemExit(f"Invalid Mac driver file: {path}")
+        with path.open("rb") as binary:
+            digests[name] = hashlib.file_digest(binary, "sha256").hexdigest()
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    return {"source": source, "part": part, "sha256": digests}
+
+
+def build_driver_part(destination, part):
+    with patched_cargo_home(os.environ) as env:
+        files = driver_cargo_outputs(part, env)
+        destination.mkdir(parents=True)
+        for name, path in files.items():
+            shutil.copyfile(path, destination / name)
+        manifest = driver_manifest(destination, part)
+        (destination / "manifest.json").write_text(json.dumps(manifest) + "\n")
+
+
+def collect_driver_parts(parts, destination):
+    # Keep downloads separate until every role and digest matches this checkout.
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "local")
+    directories = {f"mac-driver-part-{attempt}-{part}": part for part in DRIVER_PARTS}
+    if {path.name for path in parts.iterdir()} != directories.keys():
+        raise SystemExit("Unexpected Mac driver build parts")
+    files = {}
+    for folder, part in directories.items():
+        directory = parts / folder
+        expected = {*DRIVER_PARTS[part], "manifest.json"}
+        if directory.is_symlink() or {p.name for p in directory.iterdir()} != expected:
+            raise SystemExit(f"Unexpected Mac driver inventory: {part}")
+        manifest = directory / "manifest.json"
+        if manifest.is_symlink() or json.loads(manifest.read_text()) != driver_manifest(directory, part):
+            raise SystemExit(f"Invalid Mac driver manifest: {part}")
+        for name in DRIVER_PARTS[part]:
+            if name in files:
+                raise SystemExit(f"Duplicate Mac driver file: {name}")
+            files[name] = directory / name
+    archive = files.pop("libhirsel_store_retain.a")
+    destination.mkdir(parents=True)
     for name, path in files.items():
-        shutil.copy2(path, destination / name)
+        output = destination / name
+        shutil.copyfile(path, output)
+        # upload-artifact does not preserve executable permissions.
+        if name not in ("scripted_record", "fault-runtime.a"):
+            output.chmod(0o755)
+    return archive
+
+
+def build_driver(destination, inputs, parts):
+    archive = collect_driver_parts(parts, destination)
+    compiler = destination / "compiler"
+    pack_host = destination / "pack_host"
+    env = os.environ
     # The cross-built kit's linker is a Linux executable.
     llvm = Path(env["LLVM_SYS_231_PREFIX"])
     kit = inputs / "kit"
@@ -318,8 +387,8 @@ def _build_driver_with_env(destination, inputs, env):
     subprocess.run(
         ["python3", ROOT / "tools/toolchain-dist/store_retain.py", "link",
          compiler, ROOT / "tools/toolchain-dist/product.hcfg", ROOT / "core",
-         checked / "libhirsel_store_retain.a", kit, llvm / "bin/llvm-ar",
-         checked / "store-retain-work", destination / "store-retain"],
+         archive, kit, llvm / "bin/llvm-ar",
+         parts / "store-retain-work", destination / "store-retain"],
         check=True, env=dict(env, HIRSEL_JOBS="1"),
     )
     with tempfile.TemporaryDirectory(prefix="hirsel-ci-platform-host-") as scratch:
@@ -338,21 +407,6 @@ def _build_driver_with_env(destination, inputs, env):
                  ROOT / "core/programs/platform", work / folder, name, destination / folder],
                 check=True, env=helper_env,
             )
-
-    fault_cli = cargo_executable(["cargo", "test", *cli, "--lib", "--no-run"], fault_env, test=True)
-    fault_resolver = cargo_executable(
-        ["cargo", "test", "--locked", "--profile", "checked", "-p", COMMAND,
-         "--test", "native_laws", "--no-run"], fault_env, test=True,
-    )
-    fault_compiler = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel"], fault_env, test=False)
-    subprocess.run(
-        ["cargo", "rustc", "--locked", "--profile", "checked", "-p", "hirsel-core-rt", "--lib",
-         "--features", "contained,standalone", "--crate-type", "staticlib"], check=True, env=fault_env,
-    )
-    for name, file in (("fault-cli", fault_cli), ("fault-compiler", fault_compiler),
-                       ("fault-resolver", fault_resolver),
-                       ("fault-runtime.a", Path(fault_compiler).parent / "libhirsel_core_rt.a")):
-        shutil.copy2(file, destination / name)
 
 
 def seed_dev_cache(compiler, cache, env, *, dedicated=False):
@@ -568,19 +622,23 @@ def run_driver(source, inputs, shard=0, shards=1):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("build", "run", "export-driver-inputs",
-                                            "build-driver", "run-driver"))
+                                            "build-driver-part", "build-driver", "run-driver"))
     parser.add_argument("path", type=Path)
     parser.add_argument("inputs", type=Path, nargs="?")
     parser.add_argument("--release-runtimes", type=Path)
-    parser.add_argument("--part", choices=("packages", "runtimes"))
+    parser.add_argument("--part")
+    parser.add_argument("--parts", type=Path)
     parser.add_argument("--fast", action="store_true")
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--shards", type=int, default=1)
     args = parser.parse_args()
     if (args.command in ("build-driver", "run-driver")) != (args.inputs is not None):
         parser.error("build-driver and run-driver require a driver inputs directory")
-    if (args.part is not None) != (args.command == "export-driver-inputs"):
-        parser.error("export-driver-inputs requires --part, and only it takes one")
+    choices = {"export-driver-inputs": ("packages", "runtimes"), "build-driver-part": DRIVER_PARTS}
+    if args.part not in choices.get(args.command, (None,)):
+        parser.error(f"Invalid or missing --part for {args.command}")
+    if (args.parts is not None) != (args.command == "build-driver"):
+        parser.error("build-driver requires --parts, and only it takes one")
     if args.release_runtimes is not None and args.part != "runtimes":
         parser.error("--release-runtimes requires export-driver-inputs --part runtimes")
     if args.fast and args.command not in ("build", "run"):
@@ -594,8 +652,10 @@ def main():
             return run(args.path, FAST_SUITES if args.fast else SUITES)
         case "export-driver-inputs":
             export_driver_inputs(args.path, args.part, args.release_runtimes)
+        case "build-driver-part":
+            build_driver_part(args.path, args.part)
         case "build-driver":
-            build_driver(args.path, args.inputs)
+            build_driver(args.path, args.inputs, args.parts)
         case "run-driver":
             return run_driver(args.path, args.inputs, args.shard, args.shards)
     return 0

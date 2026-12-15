@@ -98,6 +98,8 @@ def plan(scope, release_cut, control, public, *, workflow=WORKFLOW):
         raise ValueError("Mac CI controls require the fast dispatch")
     if scope == "apfs-cycle" and not public:
         raise ValueError("APFS diagnostics require a public repository")
+    if (release_cut or scope == "driver") and not public:
+        raise ValueError("Mac driver jobs require a public repository")
     if release_cut:
         scope, roots = "release", RELEASE
     else:
@@ -184,6 +186,11 @@ def aggregate(jobs, *, scope="fast", release_cut=False, control="none", public=T
                 for step in sorted(mac_steps):
                     if outputs.get(step) != "success":
                         failures[f"mac-{step}"] = f"{MAC_STEPS[step]} lacks a successful outcome."
+            if job == "mac_driver_build":
+                if outputs.get("swift") != "success":
+                    failures["mac-swift"] = "Swift client qualification lacks a successful outcome."
+                if not re.fullmatch(r"[0-9a-f]{64}", outputs.get("sha256") or ""):
+                    failures["mac-driver-bundle"] = "Missing checked Mac driver bundle digest."
             if job == "mac_driver":
                 expected = {f"{shard}.sha": source_commit for shard in range(8)}
                 if not source_commit or driver_receipts != expected:

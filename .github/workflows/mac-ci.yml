@@ -51,6 +51,7 @@ jobs:
       cross_reason: ${{ steps.plan.outputs.cross_reason }}
       mac_reason: ${{ steps.plan.outputs.mac_reason }}
       mac_driver_inputs_reason: ${{ steps.plan.outputs.mac_driver_inputs_reason }}
+      mac_driver_parts_reason: ${{ steps.plan.outputs.mac_driver_parts_reason }}
       mac_driver_build_reason: ${{ steps.plan.outputs.mac_driver_build_reason }}
       packed_places_reason: ${{ steps.plan.outputs.packed_places_reason }}
       mac_driver_reason: ${{ steps.plan.outputs.mac_driver_reason }}
@@ -70,7 +71,7 @@ jobs:
           LANE: ${{ inputs.lane || 'fast' }}
           CONTROL: ${{ inputs.control || 'none' }}
           RELEASE_CUT: ${{ inputs.release_cut || false }}
-          PUBLIC_REPO: ${{ github.event.repository.private == false }}
+          PUBLIC_REPO: ${{ toJSON(github.event.repository.private) == 'false' }}
         run: python3 tools/ci/mac_aggregate.py >> "$GITHUB_OUTPUT"
 
   cross:
@@ -333,12 +334,46 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  mac_driver_parts:
+    name: Build checked Mac driver binaries (${{ matrix.part }})
+    needs: plan
+    if: ${{ needs.plan.outputs.mac_driver_parts_reason == '' }}
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [unit, integration, tools, fault]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_commit || github.sha }}
+      - name: Assert arm64 macOS 26
+        run: tools/ci/mac_assert.sh
+      - name: Build one checked driver part
+        env:
+          RUSTFLAGS: -C link-arg=-Wl,-rpath,${{ github.workspace }}/tools/buck2/toolchains/llvm-files/lib
+          PART: ${{ matrix.part }}
+        run: |
+          source tools/ci/mac_driver_setup.sh
+          python3 tools/ci/mac_native.py build-driver-part "$RUNNER_TEMP/driver-part" --part "$PART"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mac-driver-part-${{ github.run_attempt }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/driver-part
+          if-no-files-found: error
+          retention-days: 1
+
   mac_driver_build:
-    name: Build the checked Mac driver and test binaries
-    needs: [plan, mac_driver_inputs]
+    name: Assemble the checked Mac driver and qualify Swift
+    needs: [plan, mac_driver_inputs, mac_driver_parts]
     if: ${{ needs.plan.outputs.mac_driver_build_reason == '' }}
     runs-on: macos-26
     timeout-minutes: 90
+    outputs:
+      sha256: ${{ steps.bundle.outputs.sha256 }}
+      swift: ${{ steps.swift.outcome }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -351,22 +386,19 @@ jobs:
           pattern: mac-driver-inputs-*
           merge-multiple: true
           path: ${{ runner.temp }}/driver-inputs
-      - name: Build the checked driver and its unittest harness
-        env:
-          RUSTFLAGS: -C link-arg=-Wl,-rpath,${{ github.workspace }}/tools/buck2/toolchains/llvm-files/lib
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mac-driver-part-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/driver-parts
+      - name: Verify the checked binaries and build the native helpers
+        id: bundle
         run: |
-          apple=$(python3 tools/buck2/apple_records.py macos deployment_env floor)
-          read -r deployment_env floor <<< "$apple"
-          export "$deployment_env=$floor"
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/bootstrap_config_exporter.py --projections
-          python3 tools/buck2/bootstrap_llvm.py
-          sdk=$(xcrun --sdk macosx --show-sdk-path)
-          printf -- '-isysroot\n"%s"\n' "$sdk" > tools/buck2/toolchains/llvm-files/bin/clang.cfg
-          LLVM_SYS_231_PREFIX="$GITHUB_WORKSPACE/tools/buck2/toolchains/llvm-files" \
-            python3 tools/ci/mac_native.py build-driver "$RUNNER_TEMP/driver-binaries" "$RUNNER_TEMP/driver-inputs"
+          source tools/ci/mac_driver_setup.sh
+          python3 tools/ci/mac_native.py build-driver "$RUNNER_TEMP/driver-binaries" "$RUNNER_TEMP/driver-inputs" \
+            --parts "$RUNNER_TEMP/driver-parts"
           tar -cf "$RUNNER_TEMP/mac-driver-binaries.tar" -C "$RUNNER_TEMP/driver-binaries" .
+          digest=$(shasum -a 256 "$RUNNER_TEMP/mac-driver-binaries.tar")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mac-driver-binaries
@@ -375,6 +407,7 @@ jobs:
           retention-days: 3
 
       - name: Qualify the source-only Swift remote client
+        id: swift
         env:
           LLVM_SYS_231_PREFIX: ${{ github.workspace }}/tools/buck2/toolchains/llvm-files
           HIRSEL_LINK_KIT: ${{ runner.temp }}/driver-inputs/kit
@@ -494,7 +527,11 @@ jobs:
       - name: Bootstrap a throwaway keychain
         run: tools/ci/mac_keychain.sh
       - name: Prepare the runtime toolchain and the test executables
+        env:
+          DRIVER_SHA256: ${{ needs.mac_driver_build.outputs.sha256 }}
         run: |
+          digest=$(shasum -a 256 "$RUNNER_TEMP/mac-driver-binaries.tar")
+          test "${digest%% *}" = "$DRIVER_SHA256"
           rustup toolchain install --no-self-update
           cargo fetch --locked
           python3 tools/buck2/bootstrap_config_exporter.py --projections
@@ -566,7 +603,11 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/driver-inputs
       - name: Build freestanding Wasm with the installed compiler
+        env:
+          DRIVER_SHA256: ${{ needs.mac_driver_build.outputs.sha256 }}
         run: |
+          digest=$(shasum -a 256 "$RUNNER_TEMP/mac-driver-binaries.tar")
+          test "${digest%% *}" = "$DRIVER_SHA256"
           rustup toolchain install --no-self-update
           cargo fetch --locked
           python3 tools/buck2/bootstrap_config_exporter.py --projections
@@ -753,7 +794,7 @@ jobs:
 
   aggregate:
     name: Strict Mac CI result
-    needs: [plan, cross, mac, mac_driver_inputs, mac_driver_build, packed_places, mac_driver, mac_compute, nightly_cross, nightly_native, ios_inputs, ios_simulator]
+    needs: [plan, cross, mac, mac_driver_inputs, mac_driver_parts, mac_driver_build, packed_places, mac_driver, mac_compute, nightly_cross, nightly_native, ios_inputs, ios_simulator]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -780,7 +821,7 @@ jobs:
           LANE: ${{ inputs.lane || 'fast' }}
           CONTROL: ${{ inputs.control || 'none' }}
           RELEASE_CUT: ${{ inputs.release_cut || false }}
-          PUBLIC_REPO: ${{ github.event.repository.private == false }}
+          PUBLIC_REPO: ${{ toJSON(github.event.repository.private) == 'false' }}
           SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
           DRIVER_RECEIPTS: ${{ runner.temp }}/driver-receipts
           NEEDS: ${{ toJSON(needs) }}

@@ -190,6 +190,134 @@ class NativeDriverTest(unittest.TestCase):
                     mac_native.driver_cases(self.harness, {})
 
 
+class DriverBuildTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.parts = self.root / "parts"
+        self.bundle = self.root / "bundle"
+        self.enterContext(patch.dict(os.environ, GITHUB_RUN_ATTEMPT="3", LLVM_SYS_231_PREFIX=str(self.root)))
+        self.commands = []
+
+    def cargo(self, command, env, *, test=False, check=True):
+        self.assertTrue(check)
+        self.assertEqual(env["CARGO_HOME"], "patched")
+        self.assertEqual(env["RUSTFLAGS"], "rpath" + (" --cfg hirsel_fault_laws" if self.part == "fault" else ""))
+        self.assertEqual(command[2:6], ["--locked", "--profile", "checked", "-p"])
+        self.assertEqual(test, command[1] == "test")
+        if test:
+            self.assertIn("--no-run", command)
+        package = command[6]
+        if command[1] == "rustc":
+            self.assertEqual(package, "hirsel-core-rt")
+            features = ("contained,standalone" if self.part == "fault" else
+                        "contained,testing,memcheck,charge-observation,record")
+            self.assertEqual(command[-4:], ["--features", features, "--crate-type", "staticlib"])
+            target = "libhirsel_core_rt.a"
+        elif package == "hirsel-store-retain":
+            target = "libhirsel_store_retain.a"
+        elif "--lib" in command:
+            target = package
+        else:
+            target = command[8]
+        self.commands.append((self.part, target))
+        path = self.root / self.part / target
+        path.write_text(f"{self.part} {target}")
+        return str(path)
+
+    def test_cold_parts_supply_the_exact_driver_and_native_assembly_inputs(self):
+        @contextmanager
+        def patched(_env):
+            yield {"CARGO_HOME": "patched", "RUSTFLAGS": "rpath"}
+
+        run = subprocess.run
+
+        def execute(command, **kwargs):
+            if command[0] == "cargo":
+                return self.cargo(command, **kwargs)
+            return run(command, **kwargs)
+
+        with (patch.object(mac_native, "patched_cargo_home", patched),
+              patch.object(mac_native, "cargo_executable", self.cargo),
+              patch.object(subprocess, "run", execute)):
+            for part in ("unit", "integration", "tools", "fault"):
+                self.part = part
+                (self.root / part).mkdir()
+                path = self.parts / f"mac-driver-part-3-{part}"
+                with patch.object(sys, "argv", ["mac_native", "build-driver-part", str(path), "--part", part]):
+                    self.assertEqual(mac_native.main(), 0)
+        expected = {
+            "unit": {"harness": "hirsel-core-driver", "cli": "hirsel-cli", "launcher": "hirsel-cli-launcher",
+                     "operator": "hirsel-cli-operator", "runner": "hirsel-test-runner", "grammar": "hirsel-cli-args"},
+            "integration": {name: name for name in ("command", "record", "native", "check", "link")},
+            "tools": {"compiler_identity": "compiler_identity", "compiler": "hirsel", "pack_host": "hirsel-pack-host",
+                      "scripted_record": "libhirsel_core_rt.a", "libhirsel_store_retain.a": "libhirsel_store_retain.a"},
+            "fault": {"package": "hirsel-cli-package", "fault-cli": "hirsel-cli", "fault-compiler": "hirsel",
+                      "fault-resolver": "native_laws", "fault-runtime.a": "libhirsel_core_rt.a"},
+        }
+        self.assertCountEqual(self.commands, [(part, target) for part, files in expected.items()
+                                              for target in files.values()])
+        inputs = self.root / "inputs"
+        (inputs / "kit").mkdir(parents=True)
+        (inputs / "kit/ld.lld").touch()
+        links = []
+        helpers = []
+
+        def assemble(command, **kwargs):
+            if command[0] == "git":
+                return run(command, **kwargs)
+            if command[2] == "link":
+                self.assertEqual(command[3], self.bundle / "compiler")
+                self.assertEqual(command[6].read_text(), "tools libhirsel_store_retain.a")
+                links.append(command[-1])
+            elif command[2] == "helper":
+                helpers.append((command[-2], command[-1].name))
+            else:
+                self.fail(command)
+
+        argv = ["mac_native", "build-driver", str(self.bundle), str(inputs), "--parts", str(self.parts)]
+        with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", assemble),
+              patch.object(mac_native, "place_test_install") as install):
+            self.assertEqual(mac_native.main(), 0)
+        self.assertEqual(links, [self.bundle / "store-retain"])
+        self.assertEqual(install.call_args.args[0], self.bundle / "compiler")
+        self.assertEqual(install.call_args.args[-1], self.bundle / "pack_host")
+        self.assertCountEqual(helpers, [("platform_main", "platform-host"), ("supervisor", "supervisor"),
+                                        ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
+                                        ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")])
+        files = {name: f"{part} {target}" for part, outputs in expected.items() for name, target in outputs.items()
+                 if name != "libhirsel_store_retain.a"}
+        self.assertEqual({p.name: p.read_text() for p in self.bundle.iterdir()}, files)
+        for name in files:
+            self.assertEqual(os.access(self.bundle / name, os.X_OK), name not in ("fault-runtime.a", "scripted_record"))
+
+    def test_stale_mixed_or_damaged_parts_fail_before_assembly(self):
+        for part, files in mac_native.DRIVER_PARTS.items():
+            directory = self.parts / f"mac-driver-part-3-{part}"
+            directory.mkdir(parents=True)
+            for name in files:
+                (directory / name).write_text(name)
+            (directory / "manifest.json").write_text(json.dumps(mac_native.driver_manifest(directory, part)))
+        tools = self.parts / "mac-driver-part-3-tools"
+        manifest = tools / "manifest.json"
+        original = json.loads(manifest.read_text())
+
+        def refused(message):
+            with self.assertRaisesRegex(SystemExit, message):
+                mac_native.build_driver(self.bundle, self.root / "inputs", self.parts)
+            self.assertFalse(self.bundle.exists())
+
+        for field, value in (("source", "0" * 40), ("part", "fault")):
+            manifest.write_text(json.dumps(original | {field: value}))
+            refused("Invalid Mac driver manifest: tools")
+        manifest.write_text(json.dumps(original))
+        (tools / "compiler").write_text("wrong bytes")
+        refused("Invalid Mac driver manifest: tools")
+        (tools / "compiler").unlink()
+        refused("Unexpected Mac driver inventory: tools")
+        tools.rename(self.parts / "mac-driver-part-2-tools")
+        refused("Unexpected Mac driver build parts")
+
+
 class FastMacTest(unittest.TestCase):
     def test_build_uses_only_cli_and_asan_runtime_harnesses(self):
         @contextmanager

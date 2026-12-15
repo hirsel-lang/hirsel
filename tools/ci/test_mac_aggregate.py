@@ -9,7 +9,7 @@ from mac_aggregate import aggregate, plan
 
 
 RELEASE_JOBS = {
-    "plan", "cross", "mac", "mac_driver_inputs", "mac_driver_build", "mac_driver",
+    "plan", "cross", "mac", "mac_driver_inputs", "mac_driver_parts", "mac_driver_build", "mac_driver",
     "mac_compute", "nightly_cross", "nightly_native", "ios_inputs", "ios_simulator",
 }
 ROUTES = {
@@ -18,7 +18,7 @@ ROUTES = {
     "host-laws": {"plan", "mac"},
     "apfs-cycle": {"plan", "cross", "mac"},
     "packed-places": {"plan", "mac_driver_inputs", "packed_places"},
-    "driver": {"plan", "mac_driver_inputs", "mac_driver_build", "mac_driver"},
+    "driver": {"plan", "mac_driver_inputs", "mac_driver_parts", "mac_driver_build", "mac_driver"},
 }
 COMMON = {"platform", "hygiene"}
 IMAGES = {"download", "digests", "images"}
@@ -47,6 +47,8 @@ def run_state(scope="fast", *, release_cut=False, control="none", public=True):
     jobs["plan"]["outputs"] = plan(scope, release_cut, control, public)
     if "mac" in required:
         jobs["mac"]["outputs"] = dict.fromkeys(step_names, "success")
+    if "mac_driver_build" in required:
+        jobs["mac_driver_build"]["outputs"] = {"swift": "success", "sha256": "c" * 64}
     if "packed_places" in required:
         jobs["packed_places"]["outputs"] = {"tests": "success"}
     return jobs
@@ -102,6 +104,32 @@ class AggregateTest(unittest.TestCase):
                 with self.subTest(job=job, result=result):
                     changed = jobs | {job: {"result": result}}
                     self.assertIn(f"mac-{job}", aggregate(changed, driver_receipts=SHARDS, **kwargs)[0])
+
+    def test_driver_build_and_release_require_public_mac_swift_and_digest(self):
+        for scope, release in (("driver", False), ("fast", True)):
+            with self.assertRaisesRegex(ValueError, "public repository"):
+                plan(scope, release, "none", False)
+            for name, value, failure in (("swift", "skipped", "mac-swift"), ("sha256", "", "mac-driver-bundle")):
+                jobs = run_state(scope, release_cut=release)
+                jobs["mac_driver_build"]["outputs"][name] = value
+                failures, _ = aggregate(jobs, scope=scope, release_cut=release,
+                                        driver_receipts=SHARDS, source_commit=SOURCE)
+                self.assertEqual(set(failures), {failure})
+
+    def test_driver_workflow_keeps_the_cold_build_and_shard_limits(self):
+        workflow = mac_aggregate.WORKFLOW.read_text()
+        for job, limit in (("mac_driver_parts", 90), ("mac_driver_build", 90), ("mac_driver", 60),
+                           ("mac_compute", 90)):
+            block = workflow.split(f"\n  {job}:\n")[1].split("\n\n  ", 1)[0]
+            self.assertIn("    runs-on: macos-26\n", block)
+            self.assertIn("tools/ci/mac_assert.sh", block)
+            self.assertIn(f"    timeout-minutes: {limit}\n", block)
+            if job in ("mac_driver", "mac_compute"):
+                self.assertIn("DRIVER_SHA256: ${{ needs.mac_driver_build.outputs.sha256 }}", block)
+                self.assertLess(block.index('test "${digest%% *}" = "$DRIVER_SHA256"'), block.index("tar -xf"))
+        self.assertIn("part: [unit, integration, tools, fault]", workflow)
+        self.assertIn("shard: [0, 1, 2, 3, 4, 5, 6, 7]", workflow)
+        self.assertIn('core/tools/client_corpus.py --compiler "$RUNNER_TEMP/driver-binaries/compiler"', workflow)
 
     def test_driver_and_release_require_exact_shard_receipts(self):
         for scope, release in (("driver", False), ("fast", True)):
