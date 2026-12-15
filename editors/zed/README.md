@@ -25,8 +25,9 @@ To format Hirsel buffers when you save, add this to your Zed settings.
 }
 ```
 
-Run `scripts/stage-queries.sh` when the common highlights or injections change,
-and update the pinned grammar revision in `extension.toml` to the matching
-published commit. Use `scripts/stage-queries.sh --check` to compare the staged
-queries with the common files. Zed requires an injection capture when a query
-file exists, so the script omits the common comment-only injections file.
+To take a newer grammar, update the pinned revision in `extension.toml` to a
+published commit and run `scripts/stage-queries.sh`, which stages the common
+highlights and injections from that revision. Use `scripts/stage-queries.sh --check`
+to compare the staged queries with the pinned revision's files. Zed requires an
+injection capture when a query file exists, so the script omits a comment-only
+injections file.
