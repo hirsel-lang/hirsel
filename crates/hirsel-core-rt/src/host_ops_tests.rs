@@ -1,7 +1,7 @@
 mod fixture;
-use fixture::fixture;
-
+mod net_precedence;
 use crate::process::{hirsel_core_args_get, hirsel_core_args_len, hirsel_core_run};
+use fixture::fixture;
 use hirsel_rt_host::{abi_host::*, provider::*};
 use hirsel_rt_kernel::{Context, cause, entry::Grant, object_abi, process::*, provider::*};
 use hirsel_rt_kernel::{
