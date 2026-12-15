@@ -1871,6 +1871,63 @@ transaction as `add`.
 crosses a major: a new major is a new identity, which `add` binds. `--locked` and `--frozen`
 refuse; under `--offline` update fetches nothing. Update uses the same operator receipt and exit codes as add.
 
+### Editable releases and retained checks
+
+A consumer can take a complete local release of a single package as editable
+source. [Source review](cli.md#reviewing-an-editable-release) is opt-in. The
+ordinary resolver, authority ceilings, publication rules, archive encoding and
+command above still apply to ordinary workspaces.
+
+The owner keeps three independent inputs in a private directory.
+
+* `source/` contains the working app or library. Its local changes are all
+  differences from `base/`, including untracked files, modes, deletions,
+  configuration, generated inputs and assets. A rename can appear as a removal
+  and an addition. A passing test implies no file coverage.
+* `base/` holds the exact previous supplier bytes. The local
+  `.hirsel-origin.json` records their tree digest, selected directory, identity,
+  version and manifest. A moved tag or Git ancestor cannot replace those bytes.
+  A missing or mismatched base prevents retirement. Each accepted revision
+  records the incoming release here, including when a merge produced its source.
+* `consumer/` holds an independent ordinary package with its own tests,
+  helpers, fixtures and optional observations. The owner reserves the dependency
+  alias `subject` with an empty authority ceiling. The package editor binds it
+  to the source member. A distributor supplies only its ordinary release to
+  the next consumer under an authorized identity. Private inputs, proposals
+  and the base stay outside that release.
+
+For each selected complete release, resolve it independently of the active
+member. A return to a scoped stock package eligible for the current encoding
+binds its checked content through an ordinary exact `Published` archive and
+removes the editable member from the active graph. A local app or source
+release below the archive encoding minimum stays a source member. Never
+raise the declared minimum to manufacture an archive. Recompute the production
+and test graphs, check the workspace and execute the owner's tests on each
+candidate. An incoming test is never evidence for a consumer requirement.
+
+A proposal compares incoming stock first, previous supplier, local version and
+the three-way carry. It may also try dropping a changed file, applying checked
+source fixes or testing an independently edited draft. Identical inputs can
+share one trial. Search may end before all alternatives have been checked.
+Record failing checks, unavailable observations and remaining choices even
+when some draft passed. Require a nonempty, fully executed passing owner
+suite on the exact selected tree. Retirements, including replacements and
+edits now identical upstream, require explicit approval of the combined diff.
+
+Use the same concrete observations on each version. The local preservation
+policy proposes the changed answer when only one side changed. If both sides
+changed differently and multiple passing answers remain, present a choice.
+Missing or unstable observations are unknown. Choosing a revision never saves
+an expectation. Only the owner can edit the consumer suite. Recheck the
+competing outcomes and the final candidate after such an edit.
+
+Acceptance binds the checked source, actual resolutions, compiler, observer,
+working tree, supplier and expected Git state. Refuse stale inputs. Publish
+the source, lock, bindings, immediate supplier and retained checks together
+in a new directory or a private Git proposal commit. A plain resolver update
+cannot bypass review, even when the working source equals its supplier. No
+acceptance publishes a package, grants authority or activates a service.
+
 ### Removing dependencies
 
 `hirsel remove ALIAS [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]`

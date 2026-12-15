@@ -62,6 +62,8 @@ flags! {
     AddAs ["--as"] "ALIAS" => "Bind the dependency under this alias.";
     AddAllow ["--allow"] "KIND,..." => "Consent to these authority kinds and write them as the binding's ceiling; required when the package reaches any kind.";
     AddWorkspace ["--workspace"] => "Declare the binding in the workspace root's dependencies.";
+    ReviewSource ["--review"] "DIR" => "Inspect a saved proposal and check its source identity.";
+    DiscardSource ["--discard"] "DIGEST" => "Discard the unchanged proposal named by --review.";
     Customize ["--customize"] "DIR" => "Copy a complete supplier release into a new editable workspace.";
     Checks ["--checks"] "DIR" => "Use this private consumer package and its tests.";
     Incoming ["--incoming"] "DIR" => "Compare this complete release with the recorded supplier.";

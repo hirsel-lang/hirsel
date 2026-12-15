@@ -160,6 +160,8 @@ pub enum AddOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateOption {
+    ReviewSource(String),
+    DiscardSource(String),
     Customize(String),
     Checks(String),
     Incoming(String),

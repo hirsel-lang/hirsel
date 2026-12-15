@@ -2746,6 +2746,79 @@ requires a decision. Save its JSON receipt to pass it to
 Update refuses `--locked` and `--frozen`, takes `--offline`, and its exit statuses are
 `add`'s except 4. [Packages](packages.md#updating-dependencies)
 
+### Reviewing an editable release
+
+To keep a customization through an update, start with a complete release
+directory and your own single-package Hirsel consumer. Its ordinary tests
+call the supplier through the reserved `subject` alias. For example, a test
+can assert `subject.render(2u64) == 4u64`. Keep your fixtures here too.
+
+```sh
+hirsel update --customize release-1 --checks my-tests -o mine
+cd mine
+# Edit source/ with your usual editor.
+hirsel test consumer --offline
+hirsel update --incoming ../release-2 --plan
+hirsel update --incoming ../release-2 --try -o ../review --json
+hirsel update --review ../review
+hirsel update --incoming ../release-2 --draft ../review/source --accept DIGEST -o ../next
+```
+
+Supply the exact digest printed by the review. Add `--approve-removals` only
+after inspecting every listed removal and replacement. All outputs require a
+new directory outside the inputs. A failed operation leaves the old workspace
+usable. Retry with an absent destination. If a previous acceptance succeeded,
+inspect its output before requesting another one.
+
+| Action | What happens |
+|---|---|
+| `--customize DIR --checks DIR -o OWNER` | Copies the release, recoverable base and private consumer. Use the actual earlier release to establish a missing base, then copy your current edits into `source/`. |
+| `--plan [--incoming DIR]` | Shows the local inventory, retained checks, missing material and selected supplier. With a release, resolves the graphs in temporary directories. Runs no guest, tests, repair or agent. |
+| `--incoming DIR --try -o REVIEW` | Authorizes isolated workspace checks, uncached consumer tests on the evaluator and any fixed observations. Writes only the review directory. |
+| `--review REVIEW` | Reads the private `proposal.json` and verifies the draft identity. |
+| `--try --draft DIR` | Uses the same incoming and output options to check an ordinary edited source directory. A person or a different agent can supply it. `--repair` also tries safe `hirsel fix` rounds in a copy. Manifest or grant repairs require separate review. |
+| `--accept DIGEST --draft REVIEW/source --incoming DIR` | Revalidates the inputs and reruns the final checks. Promotes only that reviewed tree. No agent runs. |
+| `--review REVIEW --discard DIGEST` | Removes the unchanged proposal. A modified draft requires separate handling. |
+
+For a Git repository rooted at the owner directory, use
+`--git-ref refs/hirsel/next` on both trial and acceptance, omitting `-o` on
+acceptance. This creates a separate commit and compares the recorded HEAD and
+proposal ref before advancing the ref. It leaves the index and open files
+alone. Keep the owner repository private. Distribute only the intended
+package, never the whole owner directory.
+
+Optional `consumer/cases.json` is a JSON array of concrete pure expressions,
+for example `["subject.render(2u64)"]`. The preview evaluates each twice,
+shows the shortest open example by expression byte length and reports the
+observed answers. Inspect the remaining cases too. A display observation
+does not check storage or synchronization. To retain one result, add just
+that assertion to an ordinary test in `consumer/` and run a fresh trial.
+The previous digest no longer applies.
+
+This local workflow accepts `--offline` and never requests a remote release.
+Supply a complete source directory with a manifest and all listed inputs.
+Unresolved pins, symbolic links, special files, foreign modules and additional
+authority are refused. For an accepted archive binding, use
+`hirsel test consumer --frozen --package-store packages` in the output.
+See [editable releases](packages.md#editable-releases-and-retained-checks).
+
+`--budget N,WORK,SECONDS,BYTES` defaults to `16,128,300,67108864`. It bounds
+distinct trials, compiler invocations, elapsed trial time and bytes per
+captured tree or command output. An unfinished search can have a checked
+draft. A failed or empty test run cannot establish acceptance.
+
+With `--json`, read the v2 envelope's `result`. Source proposals use
+`schema: "source-review-v1"`. Exit 0 means the command produced its result.
+Inspect `state` (`editable`, `plan`, `checked`, `unchecked`, `accepted` or
+`discarded`), `checks_ran` and `search_unfinished`. A refusal exits 2.
+`supplier`, `local`, `incoming`, `consumer`, `compiler`, `workspace` and `git`
+identify inputs. `local_changes`, `supplier_changes`, `changes`,
+`proposed_diff`, `unresolved` and `removals` describe the review.
+`trials` contains roles, actual graphs, checks and observations or a reason
+a run was unavailable. `proposed_trial` selects a checked row by zero-based
+index. `candidate`, `location`, `example`, `next` and the digest of
+`proposal.json` let another client resume locally.
+
 ## Auditing dependencies
 
 `hirsel audit [DIR] [--release] [--libraries ROOT] [--json]` prints, for every package of the

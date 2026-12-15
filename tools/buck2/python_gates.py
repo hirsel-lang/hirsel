@@ -7,6 +7,8 @@ from starlark_emit import Raw, call, starlark
 
 
 def python_gates(out, reads, root):
+    out.append("\n" + call("hirsel_script_test", name="test-source-updates", script="tools/tests/source_updates.py",
+                            data=[], host=True, needs_llvm=False, files_env={"HIRSEL_PREPARED_INSTALL": "//:hirsel-repro"}))
     exporter = {"HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export"}
     perf_feed = ["tools/perf-board", "tools/perf_board/catalog.py", "tools/perf_board/store.py", "tools/perf_board/wire.py",
                  "tools/perf_board/projection.py", "tools/perf_board/reader.py",
