@@ -404,6 +404,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                          {"HIRSEL_CORE_RT_ARCHIVE": "//:core-native-runtime-fixture-pic"} if core_native
                           else {
                               "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic", "HIRSEL_STORE_RETAIN": "//:store-retain",
+                              "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:core-driver-base-runtime-pic",
                               "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
                               "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
                               "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:core-driver-observed-runtime-pic",
@@ -539,7 +540,10 @@ def generate(out_root: pathlib.Path, parts=tuple(generated.PARTS)) -> dict[str, 
     product_inputs = generated.Reads(ROOT)
     slots = archive_slots(product_inputs)
     runtime_features = [slot["features"] for slot in slots.values()]
-    runtime_features.extend([["standalone", "allocation-count"], ["record"], ["sim-world"], *NATIVE_RUNTIME_FIXTURES.values()])
+    # Each slot's base twin leaves out the contained Wasm runtime.
+    runtime_features.extend([f for f in features if f != "contained"] for features in list(runtime_features))
+    runtime_features.extend([["contained", "standalone", "allocation-count"], ["contained"], ["contained", "record"],
+                             ["contained", "sim-world"], *NATIVE_RUNTIME_FIXTURES.values()])
     env = rust_environment.environment(ROOT)
     cargo_home = rust_environment.cargo_home(ROOT, env)
     with tempfile.TemporaryDirectory(prefix="hirsel-sync-cargo-") as temporary:

@@ -104,20 +104,25 @@ def static_archive_rule(name: str, attrs: dict, runtime_deps, fixture_deps, slot
     rules = []
     # Test-only variants: allocation counting, and the embed slot with the Apple gate's
     # Pipe controls. Neither ships.
-    tests = {"-allocation-count": ["standalone", "allocation-count"], "-embed-gate": ["embed-gate"]}
-    for slot in [*slots.values(), *({"buck_suffix": s, "features": f} for s, f in tests.items())]:
-        suffix = slot["buck_suffix"]
-        standalone = "-standalone" if "standalone" in slot["features"] else ""
+    tests = {"-allocation-count": ["contained", "standalone", "allocation-count"],
+             "-embed-gate": ["contained", "embed-gate"]}
+    # Each shipped slot's base twin: the same slot without the contained Wasm runtime.
+    # Not shipped until the installation selects a variant from the checked program.
+    bases = {slot["buck_suffix"] + "-base": [f for f in slot["features"] if f != "contained"]
+             for slot in slots.values()}
+    for suffix, features in [*((s["buck_suffix"], s["features"]) for s in slots.values()),
+                             *tests.items(), *bases.items()]:
+        standalone = "-standalone" if "standalone" in features else ""
         library = f"{name}{standalone}{suffix}"
-        rules.append(call("hirsel_library", name=library, deps=runtime_deps(slot["features"]),
-                          **{**attrs, "features": slot["features"]}))
+        rules.append(call("hirsel_library", name=library, deps=runtime_deps(features),
+                          **{**attrs, "features": features}))
         if standalone:
-            rules.append(native_host_fn(call, Raw, library, slot["features"], fixture_deps))
+            rules.append(native_host_fn(call, Raw, library, features, fixture_deps))
             library += "-native-host"
+        shipped = suffix not in tests and suffix not in bases
         rules.append(call("hirsel_core_runtime_archives", name=f"{name}{suffix}-archives",
                           library=f"//:{library}", archive_name=archive, role="program",
-                          linux_dwarf=bool(standalone),
-                          host_bundle=suffix not in tests, shipped=suffix not in tests))
+                          linux_dwarf=bool(standalone), host_bundle=shipped, shipped=shipped))
     return "\n".join(rules)
 
 

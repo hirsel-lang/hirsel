@@ -261,6 +261,111 @@ fn contained_calls_run_in_the_tasks_own_instance() {
     }
 }
 
+/// The base runtime archive leaves out the contained Wasm runtime: a program
+/// without contained modules links it with no Wasm runtime symbol, and a contained
+/// program cannot link against it. The contained archive links and runs both.
+#[test]
+fn only_the_contained_runtime_links_contained_programs() {
+    use object::{Object, ObjectSymbol};
+
+    let Some(base) = std::env::var_os("HIRSEL_CORE_RT_BASE_ARCHIVE") else {
+        return; // The cross-target contained run has no base twin.
+    };
+    let law = PackageLaw::new();
+    stage_wasm_laws(&law);
+    let execution = ContainedExecution::new(&law);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(base)
+        .canonicalize()
+        .unwrap();
+    law.write(
+        "hirsel.hcfg",
+        "pkg_v1.Workspace(members: [\"wasm_laws\", \"checkbox_rules\", \"wasm_numbers\", \"plain\"])\n",
+    );
+    law.write(
+        "plain/hirsel.hcfg",
+        "pkg_v1.Package(name: \"hirsel.ai/plain\", version: \"1.0.0\", min_hirsel: \"0.4.4\", \
+         charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n",
+    );
+    law.write(
+        "plain/main.hirsel",
+        "pub fn main() -> Result[(), Exit] {\n    Ok(())\n}\n",
+    );
+    // Defined or undefined, in the static or dynamic symbol table.
+    let wasm_symbols = |image: &Path| {
+        let bytes = std::fs::read(image).unwrap();
+        let file = object::File::parse(&*bytes).unwrap();
+        file.symbols()
+            .chain(file.dynamic_symbols())
+            .filter_map(|symbol| symbol.name().ok().map(str::to_owned))
+            .filter(|name| name.contains("wasmtime") || name.contains("hirsel_core_contained_"))
+            .collect::<Vec<_>>()
+    };
+    let engine = ContainedExecution::engines()[0];
+    let build = |package: &str, entry: &str, runtime: &Path, out: &str| {
+        let image = law.path(out);
+        let mut request = [
+            "build",
+            package,
+            "--entry",
+            entry,
+            "--backend",
+            engine,
+            "--target",
+            execution.target,
+            "--libraries",
+            law.libraries.to_str().unwrap(),
+            "--store",
+            law.path("build").to_str().unwrap(),
+            "--package-store",
+            law.path("packages").to_str().unwrap(),
+            "-o",
+            image.to_str().unwrap(),
+            "--set",
+            "build.root_limit=268435456",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if package == "wasm_laws" {
+            request
+                .extend(["--grant", "Foreign=hirsel.ai/wasm_laws@1/laws/Box"].map(str::to_owned));
+        }
+        request.extend(execution.link_args(runtime).map(str::to_owned));
+        let (status, output, error) =
+            hirsel_native_fixtures::process::tape_request(&request, law.dir.path());
+        (status, format!("{output}\n{error}"), image)
+    };
+    let runs = |image: &Path| {
+        let out = execution.runner.command(image).unwrap().output().unwrap();
+        assert!(
+            out.status.success(),
+            "{image:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let wasm = "hirsel.ai/wasm_laws@1/main/main";
+    let plain = "hirsel.ai/plain@1/main/main";
+
+    let (status, log, image) = build("plain", plain, &base, "plain-base");
+    assert_eq!(status, Some(0), "plain on base\n{log}");
+    runs(&image);
+    assert_eq!(wasm_symbols(&image), Vec::<String>::new());
+
+    let (status, log, _) = build("wasm_laws", wasm, &base, "wasm-base");
+    assert_ne!(
+        status,
+        Some(0),
+        "a contained program linked the base runtime\n{log}"
+    );
+    assert!(log.contains("hirsel_core_contained_"), "{log}");
+
+    let (status, log, image) = build("wasm_laws", wasm, &execution.runtime, "wasm-contained");
+    assert_eq!(status, Some(0), "contained on contained\n{log}");
+    runs(&image);
+    assert!(!wasm_symbols(&image).is_empty(), "the symbol scan is blind");
+}
+
 include!("host/linux/contained_rlimit.rs");
 
 #[test]

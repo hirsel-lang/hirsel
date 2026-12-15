@@ -48,7 +48,7 @@ def toolchain() -> tuple[bool, str]:
 def build_runtime(target_dir: Path, jobs: int) -> Path:
     env = os.environ | {'RUSTFLAGS': '-Zsanitizer=address', 'CARGO_TARGET_DIR': str(target_dir / 'san-asan')}
     command = ['cargo', '+nightly', 'build', '--locked', '-j', str(jobs), '--target', sweep().TARGET_TRIPLE,
-               '-p', 'hirsel-core-rt', '--features', 'sanitizer-asan', '--lib']
+               '-p', 'hirsel-core-rt', '--features', 'contained,sanitizer-asan', '--lib']
     built = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
     archive = target_dir / 'san-asan' / sweep().TARGET_TRIPLE / 'debug/libhirsel_core_rt.a'
     if built.returncode != 0 or not archive.is_file():

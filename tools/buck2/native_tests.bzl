@@ -11,6 +11,7 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
         files_env = {
             "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
             "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+            "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:core-driver-base-runtime-pic",
             "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
             # A runtime that writes the logical charge report.
             "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:core-driver-observed-runtime-pic",

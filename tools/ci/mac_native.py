@@ -296,7 +296,7 @@ def _build_driver_with_env(destination, inputs, env):
     pack_host = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel-pack-host"], env, test=False)
     subprocess.run(
         ["cargo", "rustc", "--locked", "--profile", "checked", "-p", "hirsel-core-rt", "--lib",
-         "--features", "testing,memcheck,charge-observation,record", "--crate-type", "staticlib"],
+         "--features", "contained,testing,memcheck,charge-observation,record", "--crate-type", "staticlib"],
         check=True, env=env,
     )
     subprocess.run(["cargo", "build", "--locked", "--profile", "checked",
@@ -347,7 +347,7 @@ def _build_driver_with_env(destination, inputs, env):
     fault_compiler = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel"], fault_env, test=False)
     subprocess.run(
         ["cargo", "rustc", "--locked", "--profile", "checked", "-p", "hirsel-core-rt", "--lib",
-         "--features", "standalone", "--crate-type", "staticlib"], check=True, env=fault_env,
+         "--features", "contained,standalone", "--crate-type", "staticlib"], check=True, env=fault_env,
     )
     for name, file in (("fault-cli", fault_cli), ("fault-compiler", fault_compiler),
                        ("fault-resolver", fault_resolver),

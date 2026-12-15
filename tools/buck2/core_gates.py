@@ -7,7 +7,7 @@ from test_inputs import TEST_FILES_ENV
 
 
 # Buck resolves these feature sets against the same Cargo units it links.
-_NATIVE = ["testing", "memcheck", "charge-observation"]
+_NATIVE = ["contained", "testing", "memcheck", "charge-observation"]
 NATIVE_RUNTIME_FIXTURES = {
     "hirsel-core-rt-native-fixture": _NATIVE,
     "hirsel-core-rt-record-native-fixture": [*_NATIVE, "record"],
@@ -299,7 +299,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
         crate="embed_abi_fixture", crate_root="crates/hirsel-core-rt/testdata/embed_abi_fixture.rs",
         srcs=["crates/hirsel-core-rt/testdata/embed_abi_fixture.rs"], features=[],
         # The gate runtime: the race harness drives the Apple gate's Pipe controls too.
-        deps=fixture_deps("hirsel-core-rt-embed-gate", ["embed-gate"], "hirsel_core_ids", "hirsel_core_layout", "hirsel_rt_host", "hirsel_rt_kernel", "libc"),
+        deps=fixture_deps("hirsel-core-rt-embed-gate", ["contained", "embed-gate"], "hirsel_core_ids", "hirsel_core_layout", "hirsel_rt_host", "hirsel_rt_kernel", "libc"),
         manifest_dir="crates/hirsel-core-rt", package_name="hirsel-core-rt", version="0.1.0", edition="2024"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-embed-abi-fixture-pic", library=":core-embed-abi-fixture"))
     out.append("\n" + call("hirsel_script_test", name="core-embed-abi-laws", script="tools/tests/core_embed_abi_laws.py",
@@ -309,7 +309,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     out.append("\n" + call("hirsel_script_test", name="core-embed-abi-asan", script="tools/tests/core_embed_abi_asan.py", host=True,
         files_env={"HIRSEL_EMBED_ABI_FIXTURE": "//:core-embed-abi-fixture-pic"},
         data=Raw('["crates/hirsel-core-ids/src/embed.rs", "crates/hirsel-core-rt/testdata/embed_abi_asan.c"]')))
-    out.append("\n" + call("hirsel_pic_staticlib", name="core-embed-runtime-pic", library=":hirsel-core-rt"))
+    out.append("\n" + call("hirsel_pic_staticlib", name="core-embed-runtime-pic", library=":hirsel-core-rt-contained"))
     # host: compiles and runs a real Hirsel runner place on disk with openat2, dir_bases, and durability crash tests.
     out.append("\n" + call("hirsel_script_test", name="core-embed-place-laws", script="tools/tests/core_embed_place_laws.py", host=True,
         args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-embed-place-laws/hirsel"],
@@ -335,8 +335,9 @@ def native_host(call, Raw, library: str, features: list, fixture_deps) -> str:
 def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     for name, features in {
         **NATIVE_RUNTIME_FIXTURES,
-        "hirsel-core-rt-record": ["record"],
-        "hirsel-core-rt-sim-world": ["sim-world"],
+        "hirsel-core-rt-contained": ["contained"],
+        "hirsel-core-rt-record": ["contained", "record"],
+        "hirsel-core-rt-sim-world": ["contained", "sim-world"],
     }.items():
         out.append("\n" + call("hirsel_library", name=name, crate="hirsel_core_rt", crate_root="crates/hirsel-core-rt/src/lib.rs",
             srcs=Raw('glob(["crates/hirsel-core-rt/src/**"])'), features=features, deps=runtime_deps(features),
@@ -350,10 +351,13 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-scripted-runtime-archives", library=":hirsel-core-rt-native-fixture", archive_name="libhirsel_core_rt.a", role="program", shipped=False))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-native-runtime-fixture-pic", library=":core-llvm-runtime-fixture"))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt", [], fixture_deps))
+    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-contained", ["contained"], fixture_deps))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt-native-fixture", _NATIVE, fixture_deps))
-    out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-runtime-pic", library=":hirsel-core-rt-native-host"))
+    out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-runtime-pic", library=":hirsel-core-rt-contained-native-host"))
+    # The base archive: no contained Wasm runtime (core-rt without `contained`).
+    out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-base-runtime-pic", library=":hirsel-core-rt-native-host"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-fault-runtime-pic",
-                           library=":hirsel-core-rt-native-host", fault_laws=True))
+                           library=":hirsel-core-rt-contained-native-host", fault_laws=True))
     for name, runtime, fixture in (
         ("core-provider-m3-runtime", "hirsel-core-rt-native-fixture-native-host", "provider_m3.c"),
         ("core-rl8-runtime", "hirsel-core-rt-record-native-fixture", "recording_rl8.c"),
@@ -375,9 +379,9 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-disk-fault-runtime-archives",
                            library=":hirsel-core-rt-standalone-native-host",
                            archive_name="libhirsel_core_rt.a", role="program", shipped=False, fault_laws=True))
-    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-record", ["record"], fixture_deps))
+    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-record", ["contained", "record"], fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-record-runtime-pic", library=":hirsel-core-rt-record-native-host"))
-    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-sim-world", ["sim-world"], fixture_deps))
+    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-sim-world", ["contained", "sim-world"], fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-sim-world-runtime-pic", library=":hirsel-core-rt-sim-world-native-host"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-observed-runtime-pic", library=":hirsel-core-rt-standalone-observed-native-host"))
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-cranelift-runtime-fixtures", library=":core-llvm-runtime-fixture", archive_name="libcore_cranelift_fixture.a", role="program", shipped=False))
