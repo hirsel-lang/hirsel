@@ -239,6 +239,21 @@ fn repeated_parks_reserve_the_scan_total_without_accessing_page_lists() {
         }
         let expected = heap.check_trim_bytes();
         assert!(expected > 8 * SLAB && expected < DEFERRED_TRIM_CAP_BYTES);
+        // A parked heap must not consult even a populated extent cache.
+        let payer = ctx.current.payer();
+        let extents: Vec<_> = (0..24)
+            .map(|_| {
+                block::allocate(&ctx, payer, Some(SLAB as u64), SLAB, 8, block::PLAIN).unwrap()
+            })
+            .collect();
+        for ptr in extents {
+            block::free_in(&ctx, ptr, SLAB as u64);
+        }
+        let cache = heap
+            .cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(cache.dedicated.retained_bytes, 24 * SLAB);
         let visits = heap.page_accesses.get();
         for _ in 0..64 {
             let due = heap.park_trim().unwrap();
@@ -247,6 +262,7 @@ fn repeated_parks_reserve_the_scan_total_without_accessing_page_lists() {
             assert_eq!(heap.deferred_trim.get(), 0);
         }
         assert_eq!(heap.page_accesses.get(), visits);
+        drop(cache);
         let due = heap.park_trim().unwrap();
         heap.finish_park_trim_at(due);
         assert!(heap.page_accesses.get() > visits);

@@ -3,7 +3,8 @@
 
 use super::{DEDICATED_REUSE_MARGIN, DEDICATED_REUSE_WASTE, Page, PagePointer};
 use crate::block::own_prefix;
-use crate::extent::page_bytes;
+use crate::extent::{Extent, page_bytes};
+use crate::heap::SLAB;
 use crate::size_class::Class;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -25,6 +26,9 @@ pub(super) struct DedicatedCache {
     by_born: Shapes,
     /// Retained pages by shape and used bytes, newest first among equal sizes.
     by_used: Shapes,
+    // A replacement may need the old and new block simultaneously. Keep
+    // their disjoint tails reclaimable while the small heads are live.
+    tails: Vec<(PagePointer, Extent)>,
     next_retained: u64,
     pub(super) retained_bytes: usize,
     /// Backing that can be resident in live mappings, including reuse slack.
@@ -57,6 +61,9 @@ impl DedicatedCache {
             .next_multiple_of(page_bytes())
             .min(DEDICATED_REUSE_MARGIN);
         let room = self.peak_demand - self.demand + margin;
+        if self.retained_bytes > room {
+            self.purge_tails();
+        }
         while self.retained_bytes > room {
             #[expect(clippy::unwrap_used, reason = "the loop runs while pages are retained")]
             let oldest = self.remove_oldest().unwrap();
@@ -111,8 +118,47 @@ impl DedicatedCache {
                 needed,
                 false,
             )
+        });
+        if let Some((_, seq)) = candidate {
+            return Some(self.remove_retained(seq));
+        }
+        self.take_head(class, needed)
+    }
+
+    #[inline(never)]
+    fn take_head(&mut self, class: Class, needed: usize) -> Option<PagePointer> {
+        if class.growable
+            || own_prefix(class.kind) != 0
+            || class.align > SLAB
+            || self.tails.len() == 2
+            || self.retained.len() + self.tails.len() != 2
+        {
+            return None;
+        }
+        // A doubling sequence alternates between two claims. Pick the
+        // one an even number of doublings away so the other stays free
+        // for the next replacement, including the final full-sized one.
+        let (&(used, seq), _) = self.by_used[0].iter().find(|&(&(used, _), &page)| {
+            let ratio = used / class.stride;
+            used / DEDICATED_REUSE_WASTE > needed
+                && used.is_multiple_of(class.stride)
+                && ratio.is_power_of_two()
+                && ratio.trailing_zeros().is_multiple_of(2)
+                && !Self::retained_key(page).3
         })?;
-        Some(self.remove_retained(candidate.1))
+        let page = self.remove_retained(seq);
+        // SAFETY: the heap owns this empty, unprefixed, ungrown mapping.
+        let backing = unsafe { page.as_ref().backing.dedicated() };
+        let keep = needed.next_multiple_of(SLAB);
+        self.tails.push((page, backing.split_plain(keep)));
+        self.retained_bytes += used - keep;
+        Some(page)
+    }
+
+    pub(super) fn purge_tails(&mut self) {
+        for (_, tail) in self.tails.drain(..) {
+            self.retained_bytes -= tail.retention_key().1;
+        }
     }
 
     pub(super) fn return_to_pool(&mut self, page: PagePointer) {
@@ -122,6 +168,9 @@ impl DedicatedCache {
             page.backing.dedicated().backed((*page.slots.get()).first)
         };
         self.demand -= bytes;
+        if let Some(i) = self.tails.iter().position(|(head, _)| *head == page) {
+            self.retained_bytes -= self.tails.swap_remove(i).1.retention_key().1;
+        }
         self.purge(page);
     }
 
@@ -135,6 +184,21 @@ impl DedicatedCache {
         };
         self.demand -= bytes;
         self.retained_bytes += bytes;
+        // SAFETY: the slot is dead, the header stays boxed and the heap
+        // exclusively owns the head and any still-cached tail.
+        let backing = unsafe { page.as_ref().backing.dedicated() };
+        if let Some(i) = self.tails.iter().position(|(head, _)| *head == page) {
+            backing.rejoin(self.tails.swap_remove(i).1);
+        } else if self.demand == 0
+            && bytes >= 4 * SLAB
+            && backing.first_use()
+            && backing.prefix() == 0
+        {
+            // Keep the first granule hot. Limit the first refill to one
+            // granule of refaults and leave repeated uses fully resident.
+            let payload = unsafe { (*page.as_ref().slots.get()).first };
+            super::release::discard(payload.addr().get() + SLAB, SLAB);
+        }
         let seq = Reverse(self.next_retained);
         self.next_retained += 1;
         self.retained.insert((0, seq), page);

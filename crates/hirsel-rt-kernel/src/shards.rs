@@ -247,6 +247,27 @@ impl Span {
         })
     }
 
+    pub(crate) fn split_off(&self, keep: usize) -> Self {
+        let count = self.count.get();
+        assert!(keep > 0 && keep < count as usize);
+        // SAFETY: both disjoint parts stay claimed in the same range bitmap.
+        let base = unsafe { self.base.add(keep * SLAB) };
+        let keep = keep as u32;
+        self.count.set(keep);
+        Self {
+            range: self.range,
+            base,
+            start: self.start + keep,
+            count: Cell::new(count - keep),
+            shard: self.shard,
+        }
+    }
+
+    pub(crate) fn rejoin(&self, tail: Self) {
+        assert!(self.range == tail.range && self.start + self.count.get() == tail.start);
+        self.count.set(self.count.get() + tail.count.get());
+    }
+
     pub fn extend(&self, needed: usize) -> bool {
         let current = self.count.get() as usize;
         if needed <= current {

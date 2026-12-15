@@ -1,4 +1,5 @@
 use crate::extent::page_bytes;
+use crate::heap::SLAB;
 use crate::limit::Capacity;
 use crate::task_heap::{DEDICATED_REUSE_MARGIN, deferred_trim_bytes, purge};
 use crate::{block, context};
@@ -334,4 +335,120 @@ fn doubling_reclaims_unusable_slack_and_reuses_both_large_extents() {
     for ptr in second {
         assert!(!is_first_page_resident(ptr));
     }
+}
+
+fn alloc_fixed(ctx: &crate::Context, bytes: usize) -> NonNull<u8> {
+    let payer = unsafe { ctx.current.payer() };
+    block::allocate(ctx, payer, Some(bytes as u64), bytes, 8, block::PLAIN).unwrap()
+}
+
+fn resident(ptr: NonNull<u8>, bytes: usize) -> usize {
+    // SAFETY: mincore observes the aligned range without reading its contents.
+    unsafe { crate::host::resident_pages(ptr.addr().get(), bytes) }
+}
+
+#[test]
+fn first_large_drop_discards_one_granule_then_reuses_warm_pages() {
+    let _guard = DEDICATED_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const LIMIT: u64 = 8 << 20;
+    for bytes in [4 * SLAB, 16 * SLAB, 40 * SLAB] {
+        let ctx = context::new(LIMIT);
+        let first = alloc_fixed(&ctx, bytes);
+        // SAFETY: this test owns the entire admitted block.
+        unsafe { first.as_ptr().write_bytes(0x5a, bytes) };
+        let pages = bytes / page_bytes();
+        assert_eq!(resident(first, bytes), pages);
+        free_dedicated(&ctx, first, bytes);
+        assert_eq!(resident(first, bytes), pages - SLAB / page_bytes());
+        assert_eq!(retained_bytes(&ctx), bytes);
+        for _ in 0..16 {
+            let next = alloc_fixed(&ctx, bytes);
+            assert_eq!(first, next);
+            // SAFETY: the previous contents are dead and all bytes are writable.
+            unsafe { next.as_ptr().write_bytes(0x6b, bytes) };
+            free_dedicated(&ctx, next, bytes);
+            assert_eq!(resident(first, bytes), pages);
+            assert_eq!(ctx.available(), LIMIT);
+        }
+        purge();
+        assert_eq!(resident(first, bytes), 0);
+    }
+}
+
+#[test]
+fn replacement_restarts_on_two_claims_without_refill_growth() {
+    let _guard = DEDICATED_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for first in [40 << 10, 64 << 10] {
+        let sizes = [1, 2, 4, 8, 16, 32, 64].map(|n| n * first);
+        let peak = sizes[5] + sizes[6];
+        let ctx = context::new(peak as u64);
+        let mut pair: Option<[NonNull<u8>; 2]> = None;
+        for _ in 0..4 {
+            let mut last = None;
+            let ptrs = sizes.map(|size| {
+                let ptr = alloc_fixed(&ctx, size);
+                // SAFETY: the new block is writable and the previous one is
+                // still live until its contents have been checked.
+                unsafe { ptr.as_ptr().write_bytes(0x5a, size) };
+                if let Some((old, n)) = last.replace((ptr, size)) {
+                    assert_eq!(unsafe { old.as_ptr().add(n - 1).read() }, 0x5a);
+                    free_dedicated(&ctx, old, n);
+                }
+                assert_eq!(ctx.available(), (peak - size) as u64);
+                ptr
+            });
+            assert_eq!(retained_bytes(&ctx), sizes[5]);
+            if let Some([a, b]) = pair {
+                assert_eq!(ptrs, [a, b, a, b, a, b, a]);
+            }
+            pair = Some([ptrs[6], ptrs[5]]);
+            free_dedicated(&ctx, ptrs[6], sizes[6]);
+            assert_eq!(retained_bytes(&ctx), peak);
+            assert_eq!(ctx.available(), peak as u64);
+        }
+    }
+}
+
+#[test]
+fn purge_releases_both_tails_but_neither_live_head() {
+    let _guard = DEDICATED_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const LIMIT: u64 = 8 << 20;
+    let ctx = context::new(LIMIT);
+    let a = alloc_fixed(&ctx, 16 * SLAB);
+    let b = alloc_fixed(&ctx, 32 * SLAB);
+    // SAFETY: the test owns both full extents.
+    unsafe {
+        a.as_ptr().write_bytes(1, 16 * SLAB);
+        b.as_ptr().write_bytes(2, 32 * SLAB);
+    }
+    free_dedicated(&ctx, a, 16 * SLAB);
+    free_dedicated(&ctx, b, 32 * SLAB);
+    assert_eq!(alloc_fixed(&ctx, SLAB), a);
+    assert_eq!(alloc_fixed(&ctx, 2 * SLAB), b);
+    assert_eq!(retained_bytes(&ctx), 45 * SLAB);
+    // SAFETY: only the two smaller allocations are live.
+    unsafe {
+        a.as_ptr().write_bytes(3, SLAB);
+        b.as_ptr().write_bytes(4, 2 * SLAB);
+    }
+    purge();
+    assert_eq!(retained_bytes(&ctx), 0);
+    for (ptr, len, byte, total) in [(a, SLAB, 3, 16 * SLAB), (b, 2 * SLAB, 4, 32 * SLAB)] {
+        assert_eq!(resident(ptr, total), len / page_bytes());
+        // SAFETY: the live head still owns len initialized bytes.
+        assert!(
+            unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) }
+                .iter()
+                .all(|&x| x == byte)
+        );
+        free_dedicated(&ctx, ptr, len);
+    }
+    assert_eq!(ctx.available(), LIMIT);
+    assert_eq!(retained_bytes(&ctx), 3 * SLAB);
 }

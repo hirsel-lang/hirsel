@@ -42,6 +42,7 @@ pub fn purge() {
             cache.listed = false;
             cache.purge_slabs();
             heap.cached_slabs.store(0, Ordering::Relaxed);
+            cache.dedicated.purge_tails();
             while let Some(oldest) = cache.dedicated.remove_oldest() {
                 cache.dedicated.purge(oldest);
             }

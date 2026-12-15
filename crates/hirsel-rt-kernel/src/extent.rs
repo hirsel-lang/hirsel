@@ -84,10 +84,12 @@ pub struct Extent {
     born: Cell<usize>,
     /// Whether a live block grew in place since the last purge.
     grown: Cell<bool>,
+    reused: Cell<bool>,
 }
 
 impl Extent {
     pub fn start_allocation(&self, stride: usize) {
+        self.reused.set(self.born.get() != 0);
         if !self.grown.get() {
             self.born.set(stride);
         }
@@ -97,6 +99,34 @@ impl Extent {
     }
     pub fn retention_key(&self) -> (usize, usize, bool) {
         (self.born.get(), self.used.get(), self.grown.get())
+    }
+
+    pub(crate) fn first_use(&self) -> bool {
+        !self.reused.get() && !self.grown.get()
+    }
+
+    pub(crate) fn split_plain(&self, keep: usize) -> Self {
+        assert!(self.prefix == 0 && !self.grown.get() && keep < self.used.get());
+        let span = self.span.split_off(keep / SLAB);
+        Self {
+            span: std::mem::ManuallyDrop::new(span),
+            prefix: 0,
+            used: Cell::new(self.used.replace(keep) - keep),
+            born: self.born.clone(),
+            grown: Cell::new(false),
+            reused: Cell::new(true),
+        }
+    }
+
+    pub(crate) fn rejoin(&self, tail: Self) {
+        let mut tail = std::mem::ManuallyDrop::new(tail);
+        // SAFETY: the two disjoint claims become one. Only the head releases it.
+        self.span
+            .rejoin(unsafe { std::mem::ManuallyDrop::take(&mut tail.span) });
+        self.used.set(self.used.get() + tail.used.get());
+        if !self.grown.get() {
+            self.born.set(tail.born.get());
+        }
     }
 
     /// # Safety
@@ -140,6 +170,7 @@ impl Extent {
             used: Cell::new(0),
             born: Cell::new(0),
             grown: Cell::new(false),
+            reused: Cell::new(false),
         };
         (extent, payload)
     }
