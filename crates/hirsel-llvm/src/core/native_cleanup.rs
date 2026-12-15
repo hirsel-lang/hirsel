@@ -31,6 +31,7 @@ pub(crate) fn emit_native_module_in_context(
             release_sites: false,
             versions,
             no_jump_tables: module.pack_module,
+            component: false,
         },
     )?;
     native.share_cleanup(target);
@@ -38,7 +39,7 @@ pub(crate) fn emit_native_module_in_context(
 }
 
 #[cfg(hirsel_lazy_core)]
-pub(super) fn native_module(
+pub(crate) fn native_module(
     module: &Module,
     target: Target,
     context: std::rc::Rc<crate::construction::Context>,
@@ -159,4 +160,10 @@ pub fn emit_instance(
         .extract_cleanup(target, profile, cache)
         .map_err(Error::Llvm)?;
     crate::loader::compile_module(native, profile, target).map_err(Error::Llvm)
+}
+pub(crate) fn versioned_program(modules: &[&Module]) -> versions::Program {
+    versions::program(modules)
+}
+pub(crate) fn step_neutral_program(modules: &[&Module]) -> BTreeSet<hirsel_core_ids::ContentHash> {
+    steps::program_neutral(modules)
 }

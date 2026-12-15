@@ -12,8 +12,17 @@ impl FunctionEmitter<'_> {
         let nonnull = self.cmp(Predicate::Ne, &Type::Ptr, p, &Value::Null);
         self.likely(&nonnull, walk, stop);
         self.block(stop);
-        self.cold_void(hirsel_core_null_walk, &[]);
-        self.effect(Operation::Unreachable);
+        if self.items.component {
+            self.cold_void(hirsel_core_null_walk, &[ptr(CONTEXT)]);
+            if self.has_status {
+                self.propagate_to(None);
+            } else {
+                self.effect(Operation::Unreachable);
+            }
+        } else {
+            self.cold_void(hirsel_core_null_walk, &[]);
+            self.effect(Operation::Unreachable);
+        }
         self.block(walk);
     }
 }

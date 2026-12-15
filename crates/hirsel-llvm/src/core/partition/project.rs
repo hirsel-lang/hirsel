@@ -285,6 +285,7 @@ impl Projection {
                 release_sites: None,
                 direct: BTreeSet::new(),
                 inline_steps: Default::default(),
+                component: items.component,
             },
             failures: failure::Failures {
                 may_fail: by(&analyses.failures.may_fail),

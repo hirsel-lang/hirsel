@@ -93,6 +93,7 @@ fn with_prepared_bounded<R, E>(
         release_sites: number_sites,
         versions: versions.as_ref(),
         no_jump_tables: module.pack_module,
+        component: false,
     };
     let recipes = hirsel_core_layout::compute(&module.types).expect("producer layouts");
     let debug_items = number_sites.then(|| std::sync::Arc::<[_]>::from(module.items.clone()));

@@ -14,7 +14,7 @@ impl FunctionEmitter<'_> {
     /// Record the site owner (`*const CauseData`, or null for host/immortal) into
     /// `context.site_owner` before a call or raise that supplies a site ordinal.
     pub(super) fn store_site_owner(&mut self, own: bool) {
-        if !self.module.track_pack_owners {
+        if !self.module.track_pack_owners || self.items.component {
             return;
         }
         let owner = if own {
@@ -49,7 +49,7 @@ impl FunctionEmitter<'_> {
     /// Capture the caller's site owner at entry to a function or glue that inherits
     /// its caller's site (`PACK-9.7`).
     pub(super) fn capture_caller_site_owner(&mut self) {
-        if !self.module.track_pack_owners {
+        if !self.module.track_pack_owners || self.items.component {
             return;
         }
         let slot = self.offset(&CONTEXT, memory_layout::CONTEXT_SITE_OWNER as u64);
@@ -142,6 +142,9 @@ impl FunctionEmitter<'_> {
     }
 
     pub(super) fn site_word(&mut self) -> Value {
+        if self.items.component {
+            return int(0);
+        }
         let Some(word) = self.fixed_site_word() else {
             self.store_site_owner(false);
             return if self.function.is_none_or(|f| {
@@ -204,6 +207,9 @@ impl FunctionEmitter<'_> {
     }
 
     pub(super) fn fixed_site_word(&mut self) -> Option<Value> {
+        if self.items.component {
+            return Some(int(0));
+        }
         let anchor = self
             .anchor
             .filter(|a| !self.module.items[a.item.index()].package_is("core", "1"))?;

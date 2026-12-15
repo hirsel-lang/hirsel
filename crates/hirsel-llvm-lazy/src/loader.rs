@@ -412,11 +412,26 @@ pub(crate) fn compile_module(
     profile: hirsel_core_ids::CodegenProfile,
     target: hirsel_core_layout::Target,
 ) -> Result<Vec<u8>, String> {
+    compile_bounded(
+        module,
+        profile,
+        target,
+        hirsel_core_layout::stack::FRAME_CEILING,
+    )
+}
+
+pub(crate) fn compile_bounded(
+    module: crate::construction::NativeModule,
+    profile: hirsel_core_ids::CodegenProfile,
+    target: hirsel_core_layout::Target,
+    frame_limit: u64,
+) -> Result<Vec<u8>, String> {
     let mut program = emit(
         vec![ProgramUnit::Native(module)],
         &[],
         profile,
         target,
+        frame_limit,
         0,
         &mut crate::Unheld,
         None,
@@ -438,7 +453,17 @@ pub(crate) fn program(
     folds: Option<&mut crate::CounterRangeFolds>,
     lend: crate::Lend<'_>,
 ) -> Result<crate::Program, String> {
-    emit(units, exports, profile, target, jobs, held, folds, lend)
+    emit(
+        units,
+        exports,
+        profile,
+        target,
+        hirsel_core_layout::stack::FRAME_CEILING,
+        jobs,
+        held,
+        folds,
+        lend,
+    )
 }
 
 struct Receiver<'a> {
@@ -676,6 +701,7 @@ fn emit(
     exports: &[String],
     profile: hirsel_core_ids::CodegenProfile,
     target: hirsel_core_layout::Target,
+    frame_limit: u64,
     jobs: u32,
     held: &mut dyn crate::Held,
     folds: Option<&mut crate::CounterRangeFolds>,
@@ -745,7 +771,7 @@ fn emit(
             pointers.len(),
             profile as u8,
             VERIFY_IR,
-            hirsel_core_layout::stack::FRAME_CEILING,
+            frame_limit,
             triple.as_ptr(),
             cpu.as_ptr(),
             features.as_ptr(),

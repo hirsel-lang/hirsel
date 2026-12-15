@@ -805,35 +805,6 @@ impl FunctionEmitter<'_> {
         }
         self.allocation(name, &args)
     }
-    pub(super) fn step(&mut self, fail: Option<BlockId>) {
-        if self.unchecked_steps {
-            self.step_paid(&int(1));
-            return;
-        }
-        let counter = self.step_counter();
-        let before = self.load_steps(&counter);
-        let after = self.bin(Binary::Sub, &Type::I64, &before, &int(1));
-        self.store_steps(&after, &counter);
-        let positive = self.cmp(Predicate::Sgt, &Type::I64, &after, &int(0));
-        let n = self.counter();
-        let ready = Label::new("step_ready", n);
-        let slow = Label::new("step_out", n);
-        self.likely(&positive, ready, slow);
-        self.block(slow);
-        let site = self.site_word();
-        let status = self.runtime_bool(
-            hirsel_core_step_out,
-            &[ptr(CONTEXT), word(site)],
-            &CallAttrs {
-                cold: true,
-                ..CallAttrs::default()
-            },
-        );
-        let failed = self.cmp(Predicate::Ne, &Type::I8, &status, &int(0));
-        self.branch_failure(&failed, fail, None);
-        self.br(ready);
-        self.block(ready);
-    }
 
     pub(super) fn storage(&mut self, inst: &Inst, index: usize) -> Result<()> {
         match *inst {

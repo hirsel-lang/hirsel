@@ -145,12 +145,6 @@ pub(crate) fn emit(
         definition: definition.clone(),
         message,
     };
-    if options.backend != Backend::Cranelift {
-        return Err(NativeStop::Entry(format!(
-            "{}: the closed component profile is Cranelift's",
-            row.abi
-        )));
-    }
     let target = Target::from_triple(&options.target)
         .ok_or_else(|| stop(format!("{} is not a native target", options.target)))?;
     let root = Identity::plain(definition.clone());
@@ -161,21 +155,36 @@ pub(crate) fn emit(
     drop(units);
     hirsel_core_ir::wf::module(&module).map_err(|e| stop(format!("not well formed: {e}")))?;
     close::close(&mut module);
-    let layouts = hirsel_core_layout::compute(&module.types).map_err(|e| stop(format!("{e:?}")))?;
-    let object = hirsel_cranelift::core::emit_component(
-        module,
-        &layouts,
-        &hirsel_cranelift::core::Options {
-            target: &options.target,
-            codegen: options.codegen,
-            debug_lines: false,
-        },
-        hirsel_cranelift::core::Component {
-            root: function,
-            entry: row.entry,
-        },
-    )
-    .map_err(|e| stop(e.to_string()))?;
+    let object = match options.backend {
+        Backend::Cranelift => {
+            let layouts =
+                hirsel_core_layout::compute(&module.types).map_err(|e| stop(format!("{e:?}")))?;
+            hirsel_cranelift::core::emit_component(
+                module,
+                &layouts,
+                &hirsel_cranelift::core::Options {
+                    target: &options.target,
+                    codegen: options.codegen,
+                    debug_lines: false,
+                },
+                hirsel_cranelift::core::Component {
+                    root: function,
+                    entry: row.entry,
+                },
+            )
+            .map_err(|e| stop(e.to_string()))?
+        }
+        Backend::Llvm => hirsel_llvm_lazy::core::emit_component(
+            module,
+            target,
+            options.codegen,
+            hirsel_llvm_lazy::core::Component {
+                root: function,
+                entry: row.entry,
+            },
+        )
+        .map_err(|e| stop(e.to_string()))?,
+    };
     check(row, target, &object).map_err(|found| stop(format!("{found:?}")))?;
     Ok(object)
 }

@@ -61,8 +61,13 @@ impl Analyses {
                     .collect(),
             );
         }
+        items.component = provided.component;
         for (&f, free) in &module.step_free {
-            if free.dispatch && !items.is_versioned(f) && !module.functions[f.index()].pack_export {
+            if free.dispatch
+                && !items.component
+                && !items.is_versioned(f)
+                && !module.functions[f.index()].pack_export
+            {
                 items.step_dispatch[f.index()] = Some(free.body);
             }
         }
@@ -194,6 +199,7 @@ impl Analyses {
             release_sites: None,
             direct: BTreeSet::new(),
             inline_steps: Default::default(),
+            component: items.component,
         }
     }
 

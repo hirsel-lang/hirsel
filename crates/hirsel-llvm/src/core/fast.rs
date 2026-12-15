@@ -530,6 +530,24 @@ impl FunctionEmitter<'_> {
         }
         let i64 = Type::I64;
         let n = self.counter();
+        if self.items.component {
+            let overflow = overflow.map_or(FALSE, |v| {
+                let flag = self.numeric(v);
+                self.cmp(Predicate::Ne, &Type::I8, &flag, &int(0))
+            });
+            return Some(self.allocation(
+                hirsel_core_alloc,
+                &[
+                    ptr(CONTEXT),
+                    ptr(Value::Null),
+                    word(bytes.clone()),
+                    word(int(align)),
+                    word(charge.clone()),
+                    zeroext(Type::I1, overflow),
+                    zeroext(Type::I8, int(native_kind)),
+                ],
+            ));
+        }
         let payer = self.current_payer();
         let overflow = overflow.map_or(FALSE, |v| {
             let flag = self.numeric(v);

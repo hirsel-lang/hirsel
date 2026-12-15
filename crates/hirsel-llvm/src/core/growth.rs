@@ -27,7 +27,7 @@ impl FunctionEmitter<'_> {
         };
         let i64 = Type::I64;
         let stride = field_size(&self.module.types, self.recipes, item).0;
-        let dispatch = stride != 0;
+        let dispatch = stride != 0 && !self.items.component;
         let n = self.counter();
         let done = Label::new("grow_done", n);
         let refused_label = Label::new("grow_refused", n);
@@ -371,7 +371,7 @@ impl FunctionEmitter<'_> {
             ),
             None => (at.clone(), bytes.clone()),
         };
-        if sparse {
+        if sparse && !self.items.component {
             let large = self.cmp(
                 Predicate::Uge,
                 &Type::I64,

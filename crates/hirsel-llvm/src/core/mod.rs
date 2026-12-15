@@ -12,6 +12,10 @@ mod case;
 mod cleanup;
 mod closed;
 mod collections;
+#[cfg(hirsel_lazy_core)]
+mod component;
+#[cfg(hirsel_lazy_core)]
+pub use component::{Component, emit_component};
 pub mod compute;
 mod contain;
 mod context_reg;
@@ -33,9 +37,9 @@ pub use engine::{facts_enabled, partition_instructions, supports_target};
 #[cfg(hirsel_lazy_core)]
 pub use native_cleanup::emit_instance;
 #[cfg(hirsel_lazy_core)]
-pub(crate) use native_cleanup::emit_native_module_in_context;
-#[cfg(hirsel_lazy_core)]
-use native_cleanup::native_module;
+pub(crate) use native_cleanup::{
+    emit_native_module_in_context, native_module, step_neutral_program, versioned_program,
+};
 mod expose;
 mod fast;
 mod float_simd;
@@ -239,6 +243,7 @@ struct Items {
     release_sites: Option<ReleaseSites>,
     direct: BTreeSet<usize>,
     inline_steps: cleanup::InlineSteps,
+    component: bool,
 }
 #[derive(Default)]
 struct ReleaseSites {
@@ -265,6 +270,7 @@ impl Items {
             release_sites: None,
             direct: BTreeSet::new(),
             inline_steps: Default::default(),
+            component: false,
         }
     }
     fn is_versioned(&self, function: FuncId) -> bool {
@@ -344,14 +350,7 @@ struct EmissionFacts<'a> {
     release_sites: bool,
     versions: Option<&'a versions::Program>,
     no_jump_tables: bool,
-}
-#[cfg(hirsel_lazy_core)]
-pub(crate) fn versioned_program(modules: &[&Module]) -> versions::Program {
-    versions::program(modules)
-}
-#[cfg(hirsel_lazy_core)]
-pub(crate) fn step_neutral_program(modules: &[&Module]) -> BTreeSet<hirsel_core_ids::ContentHash> {
-    steps::program_neutral(modules)
+    component: bool,
 }
 
 /// Lower one CoreIR module, item by item in module order, into `sink`. Native
@@ -805,7 +804,7 @@ fn emit_prepared(
             if hirsel_core_ir::source::inherits_site(&module.instances[f.instance.index()]) {
                 e.capture_caller_site_owner();
             }
-            if body.insts.iter().any(|i| matches!(i, Inst::Step { .. })) {
+            if !e.items.component && body.insts.iter().any(|i| matches!(i, Inst::Step { .. })) {
                 let counter = Local::Named("hirsel.step.counter");
                 e.sink.alloca(counter, &Type::I64, 8);
                 e.step_counter = Some(counter.into());

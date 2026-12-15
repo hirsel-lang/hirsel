@@ -1,6 +1,38 @@
 use super::*;
 
 impl FunctionEmitter<'_> {
+    pub(in crate::core) fn step(&mut self, fail: Option<BlockId>) {
+        if self.items.component {
+            return;
+        }
+        if self.unchecked_steps {
+            self.step_paid(&int(1));
+            return;
+        }
+        let counter = self.step_counter();
+        let before = self.load_steps(&counter);
+        let after = self.bin(Binary::Sub, &Type::I64, &before, &int(1));
+        self.store_steps(&after, &counter);
+        let positive = self.cmp(Predicate::Sgt, &Type::I64, &after, &int(0));
+        let n = self.counter();
+        let ready = Label::new("step_ready", n);
+        let slow = Label::new("step_out", n);
+        self.likely(&positive, ready, slow);
+        self.block(slow);
+        let site = self.site_word();
+        let status = self.runtime_bool(
+            hirsel_core_step_out,
+            &[ptr(CONTEXT), word(site)],
+            &CallAttrs {
+                cold: true,
+                ..CallAttrs::default()
+            },
+        );
+        let failed = self.cmp(Predicate::Ne, &Type::I8, &status, &int(0));
+        self.branch_failure(&failed, fail, None);
+        self.br(ready);
+        self.block(ready);
+    }
     pub(in crate::core) fn step_counter(&mut self) -> Value {
         self.step_counter
             .clone()
@@ -21,6 +53,9 @@ impl FunctionEmitter<'_> {
         }
     }
     pub(in crate::core) fn step_paid(&mut self, count: &Value) {
+        if self.items.component {
+            return;
+        }
         let counter = self.step_counter();
         let before = self.load_steps(&counter);
         let after = self.bin(Binary::Sub, &Type::I64, &before, count);
@@ -31,6 +66,9 @@ impl FunctionEmitter<'_> {
     /// step-tree prepay pass accepts. The window never exceeds 2^62, so a
     /// count read at run time as negative is refused by a sign test.
     pub(in crate::core) fn step_room(&mut self, count: &Value) -> Value {
+        if self.items.component {
+            return true.into();
+        }
         let counter = self.step_counter();
         let window = self.load_steps(&counter);
         let fits = self.cmp(Predicate::Sgt, &Type::I64, &window, count);
@@ -62,6 +100,9 @@ impl FunctionEmitter<'_> {
         weight: &Value,
         fail: Option<BlockId>,
     ) {
+        if self.items.component {
+            return;
+        }
         let count = match (units, shift, weight) {
             (&Value::Int(u), &Value::Int(s), &Value::Int(w)) => {
                 let work = hirsel_core_ids::work_steps::Work::from_operands(s as u64, w as u64);
