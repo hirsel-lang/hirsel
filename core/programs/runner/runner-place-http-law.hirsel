@@ -1008,6 +1008,7 @@ fn start_overload_place(
     net: Net,
     trace_sink: Telemetry,
     reads_max: u64,
+    publisher_bytes: u64,
 ) -> Result[OverloadPlace, String] waits {
     let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
     session.n_pool = 4194304u64
@@ -1034,7 +1035,7 @@ fn start_overload_place(
         session: take session,
         max_sessions: 8u64,
         proxies: list.new(),
-        publisher_bytes: Some(8388608u64),
+        publisher_bytes: Some(publisher_bytes),
         listen: Network(std.net.localhost(0u16)),
         net,
         tasks,
@@ -1137,7 +1138,7 @@ fn dedicated_http_query_overload_recovers_after_burst_disconnect(
     net: Net,
     trace_sink: Telemetry,
 ) -> Result[(), String] waits {
-    let place = start_overload_place(clock, random, tasks, net, trace_sink, 2u64)?
+    let place = start_overload_place(clock, random, tasks, net, trace_sink, 2u64, 8388608u64)?
     let (baseline_status, _) = overload_http_get(net, clock, place.addr, "/projects")
     if baseline_status != 200u16 {
         let _ = stop_overload_place(take place)
@@ -1200,6 +1201,8 @@ type OverloadWireBurstJob: send {
     artifact_slot: u32,
     client_idx: u64,
     rounds: u64,
+    ready: Sender[()],
+    go: Receiver[()],
 }
 
 fn run_overload_wire_burst_client(take job: OverloadWireBurstJob) -> (u64, u64, u64) waits {
@@ -1214,13 +1217,15 @@ fn run_overload_wire_burst_client(take job: OverloadWireBurstJob) -> (u64, u64, 
         artifact_slot,
         client_idx,
         rounds,
+        ready: take ready,
+        go: take go,
     ) = take job
     let mut overloaded = 0u64
     let mut completed = 0u64
     let mut connect_errs = 0u64
-    // Phase A: keep an anchor subscription admitted so s.seat.joined stays live, then fire
-    // rapid waves of 32 concurrent Subscribe + Unsubscribe across 5 clients to saturate s2p,
-    // trigger Wire Refused(Overloaded), and exercise pending_pub_cleanup retries.
+    // Phase A: keep an anchor subscription admitted so s.seat.joined stays live, synchronize
+    // all 5 clients on the burst barrier, then fire waves of 60 concurrent Subscribe + Unsubscribe
+    // frames to saturate both s2p and the publisher byte cap regardless of execution speed.
     match wire_client.connect_for(
         tasks,
         client.worker_cost(SocketWorkers),
@@ -1263,10 +1268,13 @@ fn run_overload_wire_burst_client(take job: OverloadWireBurstJob) -> (u64, u64, 
                     Error(Closed) => break,
                 }
             }
+            let _ = channel.try_send(ready, ())
+            let go_until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+            let _ = channel.receive_until(go, go_until)
             let mut next_sub: u32 = 2u32
             for r in 0u64 .. rounds {
                 let wave_start = next_sub
-                for i in 0u64 .. 40u64 {
+                for i in 0u64 .. 60u64 {
                     let sub = next_sub
                     next_sub += 1u32
                     let alias_id = client_idx * 100000u64 + r * 64u64 + i + 10u64
@@ -1300,7 +1308,7 @@ fn run_overload_wire_burst_client(take job: OverloadWireBurstJob) -> (u64, u64, 
                         Error(Closed) => break,
                     }
                 }
-                for i in 0u64 .. 40u64 {
+                for i in 0u64 .. 60u64 {
                     let sub: u32 = wave_start + int.narrow(i)
                     wire_client.send_frame(conn, Unsubscribe(sub))
                 }
@@ -1308,6 +1316,7 @@ fn run_overload_wire_burst_client(take job: OverloadWireBurstJob) -> (u64, u64, 
             let _ = wire_client.close(take conn)
         },
         Error(_) => {
+            let _ = channel.try_send(ready, ())
             connect_errs += 1u64
         },
     }
@@ -1361,7 +1370,7 @@ fn dedicated_serve_wire_and_http_overload_recovers_after_burst_disconnect(
     net: Net,
     trace_sink: Telemetry,
 ) -> Result[(), String] waits {
-    let place = start_overload_place(clock, random, tasks, net, trace_sink, 2u64)?
+    let place = start_overload_place(clock, random, tasks, net, trace_sink, 2u64, 2097152u64)?
     let (baseline_status, _) = overload_http_get(net, clock, place.addr, "/projects")
     if baseline_status != 200u16 {
         let _ = stop_overload_place(take place)
@@ -1374,8 +1383,12 @@ fn dedicated_serve_wire_and_http_overload_recovers_after_burst_disconnect(
     list.push(mut keys, overload_artifact_key())
     let projects_slot = wire_client.slot(keys, overload_projects_key())
     let artifact_slot = wire_client.slot(keys, overload_artifact_key())
-    let mut workers: List[Task[(u64, u64, u64)]] = list.with_capacity(5u64)
-    for c_idx in 0u64 .. 5u64 {
+    let wire_clients = 5u64
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(wire_clients)
+    let mut go_txs: List[Sender[()]] = list.with_capacity(wire_clients)
+    let mut workers: List[Task[(u64, u64, u64)]] = list.with_capacity(wire_clients)
+    for c_idx in 0u64 .. wire_clients {
+        let (go_tx, go_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
         let job = OverloadWireBurstJob(
             n: net,
             clock,
@@ -1387,14 +1400,24 @@ fn dedicated_serve_wire_and_http_overload_recovers_after_burst_disconnect(
             artifact_slot,
             client_idx: c_idx,
             rounds: 4u64,
+            ready: channel.sender(ready_tx),
+            go: take go_rx,
         )
+        list.push(mut go_txs, take go_tx)
         list.push(
             mut workers,
             task.spawn(tasks, bytes 3145728u64, take job, run_overload_wire_burst_client),
         )
     }
-    let mut http_workers: List[Task[u16]] = list.with_capacity(8u64)
-    for i in 0u64 .. 8u64 {
+    let ready_until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    for _ in 0u64 .. wire_clients {
+        let _ = channel.receive_until(ready_rx, ready_until)
+    }
+    for go_tx in go_txs {
+        let _ = channel.try_send(go_tx, ())
+    }
+    let mut http_workers: List[Task[u16]] = list.with_capacity(12u64)
+    for i in 0u64 .. 12u64 {
         let job = OverloadHttpBurstJob(
             n: net,
             clock,
