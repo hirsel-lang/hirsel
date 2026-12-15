@@ -64,6 +64,7 @@ pub(super) fn member_test<T>(
 #[derive(Debug, Default)]
 pub(super) struct PassStore {
     pub(super) dir: Option<PathBuf>,
+    pub(super) explicit: bool,
     pub(super) no_write: bool,
 }
 
@@ -127,6 +128,7 @@ impl Request<'_> {
             test_cache:
                 PassStore {
                     dir: test_cache,
+                    explicit: explicit_test_cache,
                     no_write,
                 },
             test_sim,
@@ -270,19 +272,42 @@ impl Request<'_> {
             .filter(|_| !test_explain)
             .map(hirsel_test_runner::property_corpus::Corpus::open)
             .transpose()?;
+        let mut warned_non_private = false;
+        let mut warn_non_private = || {
+            if explicit_test_cache
+                && !warned_non_private
+                && let Some(message) = TestCache::non_private_diagnostic(&test_cache)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(hirsel_guard::output::stderr().lock(), "hirsel: {message}");
+                warned_non_private = true;
+            }
+        };
         let cache = if rebound.is_some() {
             None
         } else if test_explain {
-            TestCache::read_only(&test_cache)
+            let opened = TestCache::read_only(&test_cache);
+            if opened.is_none() {
+                warn_non_private();
+            }
+            opened
         } else if test_sweep.is_none()
             && corpus.is_none()
             && !test_replay
             && matches!(runner, hirsel_test_runner::test_run::Runner::Native)
         {
             let opened = if no_write {
-                TestCache::open_without_writes(&test_cache)
+                let opened = TestCache::open_without_writes(&test_cache);
+                if opened.as_ref().is_none_or(|cache| !cache.has_local_store()) {
+                    warn_non_private();
+                }
+                opened
             } else {
-                TestCache::open(&test_cache)
+                let opened = TestCache::open(&test_cache);
+                if opened.is_none() {
+                    warn_non_private();
+                }
+                opened
             };
             opened.map(|cache| {
                 if let Some(remote) = remote {

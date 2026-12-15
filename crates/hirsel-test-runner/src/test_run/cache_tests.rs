@@ -232,3 +232,43 @@ fn serve_records_opt_in_cache_hits_and_miss_reasons() {
     }
     assert_numeric_only(&value);
 }
+
+#[test]
+fn explicit_non_private_test_cache_reports_mode_and_chmod_remedy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-cache");
+    assert_eq!(TestCache::non_private_diagnostic(&missing), None);
+
+    let shared = dir.path().join("shared-cache");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+
+    assert!(
+        TestCache::open(&shared).is_none(),
+        "0775 test cache directory must remain refused"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&shared).unwrap().mode() & 0o7777,
+        0o775,
+        "TestCache::open must never chmod user directories"
+    );
+    let diagnostic = TestCache::non_private_diagnostic(&shared)
+        .expect("0775 directory owned by current user must produce a diagnostic");
+    assert!(diagnostic.contains("0775"), "{diagnostic}");
+    assert!(diagnostic.contains("0700"), "{diagnostic}");
+    assert!(
+        diagnostic.contains(&format!("chmod 0700 {}", shared.display())),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&shared).unwrap().mode() & 0o7777,
+        0o775,
+        "diagnostic check must never chmod user directories"
+    );
+
+    let private = dir.path().join("private-cache");
+    assert!(TestCache::open(&private).is_some());
+    assert_eq!(TestCache::non_private_diagnostic(&private), None);
+}

@@ -202,7 +202,10 @@ impl CompilerFlags {
                 Opt::CheckAgainst(_) => {}
                 Opt::ExplainTests => flags.test_explain = true,
                 Opt::TestSince(value) => flags.test_since = Some(value),
-                Opt::TestCache(value) => flags.test_cache.dir = Some(PathBuf::from(value)),
+                Opt::TestCache(value) => {
+                    flags.test_cache.dir = Some(PathBuf::from(value));
+                    flags.test_cache.explicit = true;
+                }
                 Opt::NoCacheWrite => flags.test_cache.no_write = true,
                 Opt::Coverage => flags.coverage.on = true,
                 Opt::CoverageOut(value) => flags.coverage.out = Some(PathBuf::from(value)),

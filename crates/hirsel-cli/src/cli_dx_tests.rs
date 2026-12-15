@@ -619,3 +619,61 @@ fn missing_tmpdir_wrapped_errors_guide_recovery_without_relabeling_unrelated_not
         );
     }
 }
+
+#[test]
+fn explicit_non_private_test_cache_warns_without_corrupting_json_or_chmodding() {
+    use hirsel_native_fixtures::process::{request_command_at, tape_request_output};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let exe = std::env::current_exe().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let app = scratch.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    new_package(app.to_str().unwrap(), Scaffold::Application).unwrap();
+
+    let cache = scratch.path().join("shared-passes");
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let cache_str = cache.display().to_string();
+
+    let args: Vec<String> = [
+        "test",
+        "app",
+        "--backend",
+        "eval",
+        "--test-cache",
+        &cache_str,
+        "--json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut command = request_command_at(&exe, &args, scratch.path());
+    command
+        .env("XDG_CACHE_HOME", scratch.path().join("xdg"))
+        .env("HIRSEL_NO_RESIDENT", "1");
+    let (status, stdout, stderr) = tape_request_output(command);
+
+    assert_eq!(status, Some(0), "{stdout}\n{stderr}");
+    let envelope: serde_json::Value =
+        serde_json::from_str(&stdout).expect("machine --json output must stay valid JSON");
+    assert_eq!(envelope["result"]["passed"], true, "{envelope}");
+    assert_eq!(
+        envelope["result"]["tests"][0]["source"], "executed",
+        "{envelope}"
+    );
+    assert!(
+        stderr.contains("0775") && stderr.contains(&format!("chmod 0700 {cache_str}")),
+        "expected non-0700 diagnostic with chmod 0700 remedy on stderr, got: {stderr}"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&cache).unwrap().mode() & 0o7777,
+        0o775,
+        "explicit --test-cache must never be chmodded"
+    );
+    assert_eq!(
+        std::fs::read_dir(&cache).unwrap().count(),
+        0,
+        "refused 0775 --test-cache directory must remain untouched"
+    );
+}

@@ -35,3 +35,24 @@ fn encoded_keyed_records_match_and_failed_writes_keep_the_previous_record() {
             .is_none()
     );
 }
+
+#[test]
+fn reopening_an_open_cache_store_sweeps_unheld_tmp_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let _held = Store::cas(&root).unwrap();
+
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let orphan = tmp.join("orphan-stage");
+    std::fs::create_dir(&orphan).unwrap();
+    std::fs::write(orphan.join("partial"), b"stale").unwrap();
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+
+    let _reopened = Store::cas(&root).unwrap();
+    assert_eq!(
+        std::fs::read_dir(&tmp).unwrap().count(),
+        0,
+        "reopening an already-open cache store must still sweep unheld tmp/ orphans"
+    );
+}

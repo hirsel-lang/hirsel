@@ -117,6 +117,29 @@ impl TestCache {
         private_directory(&cache.root).then_some(cache)
     }
 
+    /// Returns an actionable diagnostic when `root` exists as a directory owned by
+    /// the current user with group or other permission bits set (non-`0700`).
+    /// Never modifies directory permissions.
+    pub fn non_private_diagnostic(root: &Path) -> Option<String> {
+        let root = std::path::absolute(root).ok()?;
+        // SAFETY: geteuid has no arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let meta = fs::symlink_metadata(&root).ok()?;
+        if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 != 0 {
+            let mode = meta.mode() & 0o7777;
+            return Some(format!(
+                "ignoring --test-cache {}: directory mode is {mode:04o}, requires 0700 (run `chmod 0700 {}`)",
+                root.display(),
+                root.display(),
+            ));
+        }
+        None
+    }
+
+    pub fn has_local_store(&self) -> bool {
+        self.local_store
+    }
+
     pub fn for_attempt(mut self, collection: Option<super::candidate::Collection>) -> Self {
         self.collection = collection;
         self.attempt = true;

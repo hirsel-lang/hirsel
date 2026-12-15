@@ -350,18 +350,20 @@ impl Store {
         if trust == Trust::Cache {
             collect::claim(&store)?;
             const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-            let should_sweep = store.own.as_ref().is_none_or(|shared| {
+            let should_sweep_slab = store.own.as_ref().is_none_or(|shared| {
                 shared
                     .last_swept
                     .lock()
                     .unwrap()
                     .is_none_or(|at| at.elapsed() >= SWEEP_INTERVAL)
             });
-            if should_sweep {
+            if should_sweep_slab {
                 store.sweep()?;
                 if let Some(shared) = &store.own {
                     *shared.last_swept.lock().unwrap() = Some(std::time::Instant::now());
                 }
+            } else {
+                store.sweep_tmp()?;
             }
         } else {
             store.sweep()?;
@@ -424,6 +426,9 @@ impl Store {
             packs::Packs::sweep_product_tmp(&self.root.join(PACKS))
                 .map_err(|e| self.failed(&self.root.join(PACKS).join(TMP), e))?;
         }
+        self.sweep_tmp()
+    }
+    fn sweep_tmp(&self) -> io::Result<()> {
         let tmp = self.root.join(TMP);
         let entries = match fs::read_dir(&tmp) {
             Ok(entries) => entries,
