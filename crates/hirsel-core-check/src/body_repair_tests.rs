@@ -15,6 +15,33 @@ fn request(source: &str, dir: &Path) -> CheckRequest {
 }
 
 #[test]
+fn cold_body_probes_share_a_listing_and_recover_earlier_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::cas(&dir.path().join("store")).unwrap();
+    let check = |source: &str| {
+        Driver::new(hirsel_compiler_id::IDENTITY)
+            .check(request(source, dir.path()), &mut Meter::new(false))
+            .unwrap()
+    };
+    let source = (0..256)
+        .map(|i| format!("fn value{i}() -> u64 {{ {i}u64 }}\n"))
+        .collect::<String>();
+    let original = check(&source);
+    assert!(original.accepted(), "{:?}", original.diagnostics);
+    assert_eq!(original.rechecked.len(), 256);
+    assert!(store.pack_listings() <= 8, "{}", store.pack_listings());
+    store.commit().unwrap();
+
+    let other = check("fn value0() -> u64 { false }\n");
+    assert!(!other.accepted());
+    store.commit().unwrap();
+    let restored = check(&source);
+    assert!(restored.accepted(), "{:?}", restored.diagnostics);
+    assert!(restored.rechecked.is_empty());
+    assert_eq!(restored.root, original.root);
+}
+
+#[test]
 fn damaged_and_orphaned_body_records_self_heal_and_persist_tombstones() {
     const APP: &str = "fn helper(x: u8) -> u8 { x + 1u8 }\npub fn main() -> u8 { helper(6u8) }\n";
     let dir = tempfile::tempdir().unwrap();

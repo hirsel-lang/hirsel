@@ -99,12 +99,12 @@ pub fn key_pointer(path: &DefPath, key: ContentHash) -> io::Result<ContentHash> 
     })
 }
 /// The body record a request checked a body into, read through the body's
-/// [`key_pointer`]. The caller verifies the record's own path and key; a
-/// damaged pointer is a miss.
+/// [`key_pointer`]. Revisions repair this hint, but the caller checks the
+/// record's path and full key. Missing a concurrent repair only rechecks it.
 pub(crate) fn keyed_record(store: &Store, pointer: ContentHash) -> io::Result<Option<ContentHash>> {
     Ok(store
-        .get(pointer)?
-        .and_then(|bytes| Some(ContentHash(bytes.try_into().ok()?))))
+        .get_derived(pointer)?
+        .and_then(|bytes| bytes.as_ref().try_into().ok().map(ContentHash)))
 }
 fn path_hash(path: &DefPath) -> io::Result<[u8; 32]> {
     INDEX_ENCODE_BUF.with_borrow_mut(|buf| {

@@ -38,6 +38,11 @@ pub(crate) struct Made {
     body: InstanceBody,
 }
 impl InstanceSet {
+    fn build_target(&self) -> hirsel_core_layout::BuildTarget {
+        self.target
+            .unwrap_or_else(|| crate::reachability::default_target().into())
+    }
+
     pub(crate) fn merge(
         &mut self,
         resolver: &mut Resolver,
@@ -130,18 +135,19 @@ impl CheckProduct {
         records: Option<(&Records, Expand<'_>)>,
         resolver: &mut Resolver,
     ) -> Result<Vec<Identity>, InstanceStop> {
+        let views = view_results::ViewWalk::new(self, instances.build_target(), limit);
         let stepped =
-            self.instance_prepare(key, limit, instances, records, None, resolver, &|_, _| {})?;
+            self.instance_prepare(key, &views, instances, records, None, resolver, &|_, _| {})?;
         let Reads::Fresh(children) = instances.merge(resolver, key, stepped) else {
             unreachable!("a single instance has no prior recipe walk")
         };
         Ok(children)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn instance_prepare(
+    fn instance_prepare(
         &self,
         key: &Identity,
-        limit: InstanceLimit,
+        view_walk: &view_results::ViewWalk<'_>,
         instances: &InstanceSet,
         records: Option<(&Records, Expand<'_>)>,
         recipe_prior: Option<&RecipeWalk>,
@@ -268,9 +274,7 @@ impl CheckProduct {
                 }
                 Some(product)
             };
-            let target = instances
-                .target
-                .unwrap_or_else(|| crate::reachability::default_target().into());
+            let target = view_walk.target;
             // The values of the constants the body reads, on this target: a
             // changed value changes the instance's record, its memo and its group.
             let values = self.instance_constants(key, product.as_deref(), target)?;
@@ -344,11 +348,7 @@ impl CheckProduct {
                 views = self.shared.views(share, || {
                     let made = make()?;
                     let module = made.module.as_ref().expect("materialized module");
-                    let views = self.view_imports(
-                        &module.transient(&made.code, &made.values),
-                        target,
-                        limit,
-                    );
+                    let views = view_walk.imports(&module.transient(&made.code, &made.values));
                     prepared = Some(made);
                     views
                 })?;
@@ -502,6 +502,7 @@ impl CheckProduct {
         instances.teardown_constructor = store_teardown
             .then(|| DefPath::from_full(hirsel_core_ir::law::STORE_EMPTY_DB).unwrap());
         instances.recipe_prior = recipe_prior.cloned();
+        let view_walk = view_results::ViewWalk::new(self, instances.build_target(), limit);
         let mut walk = Walk {
             resolver: Resolver::default(),
             instances,
@@ -516,9 +517,7 @@ impl CheckProduct {
                 return Ok(None);
             }
             self.check_columns_instance(&key.definition)?;
-            let target = instances
-                .target
-                .unwrap_or_else(|| crate::reachability::default_target().into());
+            let target = view_walk.target;
             let entry = prior.entry(row as usize);
             if !self.recipe_entry_valid(key, entry, prior, instances, target)? {
                 return Ok(None);
@@ -533,7 +532,7 @@ impl CheckProduct {
         let prepare = |walk: &Walk<'_>, key: &Identity| {
             self.instance_prepare(
                 key,
-                limit,
+                &view_walk,
                 walk.instances,
                 records,
                 walk.recipe_prior,

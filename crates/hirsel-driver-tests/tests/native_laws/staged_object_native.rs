@@ -179,3 +179,67 @@ fn right() -> Result[(), ()] { if lib.api.apply(4) == 3 { Ok(()) } else { Error(
         assert_eq!(output.status.code(), Some(code), "{output:?}");
     }
 }
+
+#[test]
+fn shared_result_contracts_bind_to_each_callers_local_slots() {
+    use hirsel_meter::law_report;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = String::from(
+        "type Pair { a: u64, b: u64 }\n\
+         fn keep(take p: Pair) -> Pair { p }\n\
+         fn plus(x: u64) -> u64 { x + 1u64 }\n",
+    );
+    let mut previous = String::from("keep");
+    for i in 0..8 {
+        source.push_str(&format!(
+            "fn relay{i}(take p: Pair) -> Pair {{ {previous}(take p) }}\n"
+        ));
+        previous = format!("relay{i}");
+    }
+    let mut main = String::from("pub fn main() -> Result[(), Exit] {\n");
+    for i in 0..64 {
+        let value = if i % 2 == 0 { "x" } else { "plus(x)" };
+        source.push_str(&format!(
+            "fn row{i}(x: u64) -> u64 {{ let p = relay7(Pair(a: {value}, b: 5u64)); let q = keep(take p); q.a + q.b }}\n"
+        ));
+        main.push_str(&format!(
+            "    assert(row{i}({i}u64) == {}u64)\n",
+            i + i % 2 + 5
+        ));
+    }
+    source.push_str(&main);
+    source.push_str("    Ok(())\n}\n");
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(
+            object_request(&source, dir.path(), "store"),
+            &mut Meter::new(false),
+        )
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let options = standalone_options(Backend::Cranelift, dir.path());
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let reached = hirsel_guard::with_one_job(|| {
+        let report = law_report::Report::open(log.path()).unwrap();
+        let _scope = law_report::enter(Some(report));
+        let _span = law_report::span("compile_check");
+        product.reachable_objects(&entry, &options).unwrap()
+    });
+    let count = reached.require().unwrap().len();
+    assert_eq!(count, 75);
+    let report = std::fs::read_to_string(log.path()).unwrap();
+    let record: serde_json::Value = serde_json::from_str(report.lines().last().unwrap()).unwrap();
+    let hits = record["store"]["hit"]["count"].as_u64().unwrap();
+    assert!(
+        (75..=150).contains(&hits),
+        "{hits} reads for {count} instances"
+    );
+    let shared = hirsel_core_driver::native::StagedObjects::default();
+    let staged = product
+        .stage_cranelift_objects(&entry, reached, &options, &shared)
+        .unwrap();
+    shared.pre_emit_and_release(&[&staged]).unwrap();
+    let built = staged.build().unwrap();
+    assert!(Command::new(built.executable).status().unwrap().success());
+}

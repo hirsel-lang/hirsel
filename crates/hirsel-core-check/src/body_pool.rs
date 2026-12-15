@@ -50,6 +50,9 @@ impl Lookup<'_> {
         let ids: Vec<_> = scheduled
             .filter(|&f| self.program.fns[f].body.is_some())
             .collect();
+        if !ids.is_empty() {
+            self.store.begin_derived_reads()?;
+        }
         if threads <= 1 || ids.len() <= 1 {
             let mut scratch = crate::reuse::BodyKeyScratch::default();
             return ids

@@ -3,6 +3,8 @@
 use super::*;
 use hirsel_core_ir::extent::{ViewContracts, ViewImports, result_contract_candidate};
 use hirsel_core_materialize::{Unit, children_for_functions};
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 fn imports(module: &Module) -> impl Iterator<Item = FuncId> + '_ {
     module.functions.iter().enumerate().filter_map(|(i, f)| {
@@ -28,31 +30,98 @@ impl CheckProduct {
         target: hirsel_core_layout::BuildTarget,
         limit: InstanceLimit,
     ) -> Result<Views, InstanceStop> {
-        let children = |m: &Module| {
-            children_for_functions(m, imports(m))
-                .into_iter()
-                .filter(|c| !self.is_foreign(&c.identity.definition))
-                .collect::<Vec<_>>()
-        };
-        let initial = children(module);
-        let Some(root) = initial.first().map(|c| c.identity.clone()) else {
+        ViewWalk::new(self, target, limit).imports(module)
+    }
+}
+
+type Roots = Vec<(Identity, Vec<Arc<hirsel_core_ir::Closure>>)>;
+
+type Slot = Arc<Mutex<Option<Solution>>>;
+
+struct Solution {
+    contracts: ViewContracts,
+    reads: BTreeSet<DefPath>,
+}
+
+pub(super) struct ViewWalk<'a> {
+    product: &'a CheckProduct,
+    pub(super) target: hirsel_core_layout::BuildTarget,
+    limit: InstanceLimit,
+    solutions: Mutex<HashMap<Roots, Slot>>,
+}
+
+impl<'a> ViewWalk<'a> {
+    pub(super) fn new(
+        product: &'a CheckProduct,
+        target: hirsel_core_layout::BuildTarget,
+        limit: InstanceLimit,
+    ) -> Self {
+        Self {
+            product,
+            target,
+            limit,
+            solutions: Mutex::default(),
+        }
+    }
+
+    fn children(&self, module: &Module) -> Vec<Child> {
+        children_for_functions(module, imports(module))
+            .into_iter()
+            .filter(|c| !self.product.is_foreign(&c.identity.definition))
+            .collect()
+    }
+
+    pub(super) fn imports(&self, module: &Module) -> Result<Views, InstanceStop> {
+        let initial = self.children(module);
+        if initial.is_empty() {
             return Ok(Views::default());
+        }
+        let roots = initial
+            .iter()
+            .map(|c| (c.identity.clone(), c.closures.clone()))
+            .collect();
+        let slot = self
+            .solutions
+            .lock()
+            .unwrap()
+            .entry(roots)
+            .or_default()
+            .clone();
+        let mut slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let solution = match &*slot {
+            Some(solution) => solution,
+            None => slot.insert(self.solve(initial)?),
         };
+        // Function and destination type numbers belong to the importing module.
+        Ok(Views {
+            imports: solution.contracts.imports(module, &module.link_symbols()),
+            reads: solution.reads.clone(),
+        })
+    }
+
+    fn solve(&self, initial: Vec<Child>) -> Result<Solution, InstanceStop> {
+        let root = initial[0].identity.clone();
+        let target = self.target;
         let mut resolver = Resolver::default();
         resolver.add(&initial);
         let mut units = BTreeMap::new();
-        let paths = collect_instances(initial.into_iter().map(|c| c.identity), limit, |id| {
+        let paths = collect_instances(initial.into_iter().map(|c| c.identity), self.limit, |id| {
             let input = |message: String| InstanceStop::Input {
                 definition: id.definition.clone(),
                 message,
             };
             let product = self
+                .product
                 .demand_body(&id.definition)
                 .map_err(|e| input(e.to_string()))?;
             let mut ir = product
                 .transient_ir()
                 .map_err(|e| InstanceStop::from_io(id.definition.clone(), e))?;
-            let values = self.instance_constants(id, Some(&product), target)?;
+            let values = self
+                .product
+                .instance_constants(id, Some(&product), target)?;
             super::materialise::bind_witnesses(&mut ir, &values).map_err(input)?;
             let published = Published {
                 module: &ir,
@@ -79,7 +148,7 @@ impl CheckProduct {
                 })
                 .map_err(|e| input(format!("view import has no constant {e}")))?;
             }
-            let next = children(&ir);
+            let next = self.children(&ir);
             resolver.add(&next);
             units.insert(id.clone(), (ir, function));
             Ok(next.into_iter().map(|c| c.identity).collect())
@@ -100,8 +169,8 @@ impl CheckProduct {
             .map_err(input)?
             .0;
         let contracts = ViewContracts::resolve(joined).map_err(input)?;
-        Ok(Views {
-            imports: contracts.imports(module, &module.link_symbols()),
+        Ok(Solution {
+            contracts,
             reads: paths.into_iter().map(|id| id.definition).collect(),
         })
     }
