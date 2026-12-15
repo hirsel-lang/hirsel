@@ -1,0 +1,502 @@
+// Moves (OWN-5, OWN-16, OWN-17): a slot that owns its value is moved by a `let`, an
+// assignment, a `return` or `break` value, a `take` argument or a constructor payload, and
+// is unavailable until it is assigned again. Paths merge after an `if`, a `match` or a
+// short-circuit operand, and every `continue` and the end of a loop body leave each slot
+// declared before the loop as it was at the loop's head. A place a `for` views is moved by
+// none of these (OWN-10).
+
+const LIVE: u8 = 0
+
+const MOVED: u8 = 1
+
+const MAYBE: u8 = 2
+
+// The owning slots of one function, by local from `base`: whether each owns its value,
+// the token that names it, and whether it is available.
+type Flow {
+    base: u64,
+    owning: List[bool],
+    names: List[u32],
+    state: List[u8],
+    next: u64,
+    heads: List[Head]
+}
+
+// A loop being walked: how many slots were declared before it, their state at its head, and
+// the merged state of the exits that leave it by `break`.
+type Head {
+    outer: u64,
+    entry: List[u8],
+    exit: List[u8],
+    exits: bool
+}
+
+/// Whether a type expression names a `View` anywhere.
+pub fn mentions_view(m: source.syntax.Module, t: source.syntax.TypeId) -> bool {
+    match m.types[int.widen(t.index)] {
+        source.syntax.Named(name: n, args: r) => spelled(m, n, "View") || any_view(m, r),
+        source.syntax.Qualified(args: r, ..) => any_view(m, r),
+        source.syntax.TupleType(items: r, ..) => any_view(m, r),
+        _ => false,
+    }
+}
+
+fn any_view(m: source.syntax.Module, r: source.syntax.Range) -> bool {
+    for i in low(r) .. high(r) {
+        if mentions_view(m, m.type_args[i]) {
+            return true
+        }
+    }
+    false
+}
+
+// Refuse a use of a moved slot in the body of function `f`, whose first local is `base`, and
+// a loop that repeats with a slot declared before it in another state than at its head.
+fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64) -> Result[(), Refusal] {
+    let n = list.len(c.local_ty) - base
+    let mut w = Flow(
+        base: base,
+        owning: list.new(),
+        names: list.new(),
+        state: list.new(),
+        next: 0,
+        heads: list.new(),
+    )
+    list.fill(mut w.owning, n, false)
+    list.fill(mut w.names, n, source.syntax.NO_TOKEN)
+    list.fill(mut w.state, n, LIVE)
+    let def = m.functions[f]
+    for k in 0u64 .. int.widen(def.params.len) {
+        let p = m.params[low(def.params) + k]
+        w.owning[k] = p.mode == source.syntax.TAKE && owning_type(m, c, c.local_ty[base + k])
+        w.names[k] = p.name
+        w.next = k + 1
+    }
+    let _ = walk(m, mut c, mut w, def.body, true)?
+    Ok(())
+}
+
+fn owning_type(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    types.owns(m, c.tys, c.field_ty, t, 0)
+}
+
+// The state after one of two paths, given whether each reaches its end: `a` and `alive_a`
+// for the first, the flow's own state and `alive_b` for the second.
+fn join(mut w: Flow, take a: List[u8], alive_a: bool, alive_b: bool) -> bool {
+    if alive_a && alive_b {
+        for k in 0u64 .. list.len(a) {
+            if a[k] != w.state[k] {
+                w.state[k] = MAYBE
+            }
+        }
+    } else if alive_a {
+        w.state = take a
+    }
+    alive_a || alive_b
+}
+
+// Merge state `s` into `into`, which holds a state already when `held`.
+fn merged(mut into: List[u8], s: List[u8], held: bool) {
+    if !held {
+        into = clone(s)
+        return
+    }
+    for k in 0u64 .. list.len(s) {
+        if into[k] != s[k] {
+            into[k] = MAYBE
+        }
+    }
+}
+
+// Walk `e`, moving the slot it names whole when `moving`; whether control reaches its end.
+fn walk(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut w: Flow,
+    e: source.syntax.ExprId,
+    moving: bool,
+) -> Result[bool, Refusal] {
+    let at: u64 = int.widen(e.index)
+    let alive = match source.syntax.expr(m, e) {
+        Name(token: n) => {
+            if c.kind[at] == LOCAL {
+                used(m, c, mut w, e, c.target[at], n, moving)?
+            }
+            true
+        }
+        Field(base: b, ..) => {
+            moved_place(m, c, e, moving)?
+            walk(m, mut c, mut w, b, false)?
+        }
+        Index(base: b, index: x, ..) => {
+            moved_place(m, c, e, moving)?
+            walk(m, mut c, mut w, b, false)? && walk(m, mut c, mut w, x, false)?
+        }
+        Unary(operand: x, ..) => walk(m, mut c, mut w, x, false)?,
+        Binary(op: op, left: a, right: b, ..) => {
+            if !walk(m, mut c, mut w, a, false)? {
+                return Ok(false)
+            }
+            if op == source.syntax.AND || op == source.syntax.OR {
+                let before = clone(w.state)
+                let reached = walk(m, mut c, mut w, b, false)?
+                join(mut w, take before, true, reached)
+            } else {
+                walk(m, mut c, mut w, b, false)?
+            }
+        }
+        Call(callee: f, args: r, ..) => moving_call(m, mut c, mut w, e, f, r)?,
+        If(condition: x, yes: y, no: n, ..) => {
+            if !walk(m, mut c, mut w, x, false)? {
+                return Ok(false)
+            }
+            let before = clone(w.state)
+            let reached_yes = walk(m, mut c, mut w, y, moving)?
+            let after_yes = replace(mut w.state, take before)
+            let reached_no = match n {
+                Some(x) => walk(m, mut c, mut w, x, moving)?,
+                None => true,
+            }
+            join(mut w, take after_yes, reached_yes, reached_no)
+        }
+        Block(stmts: r, tail: x, ..) => {
+            for s in low(r) .. high(r) {
+                if !statement(m, mut c, mut w, s)? {
+                    return Ok(false)
+                }
+            }
+            match x {
+                Some(x) => walk(m, mut c, mut w, x, moving)?,
+                None => true,
+            }
+        }
+        Return(value: v, ..) => {
+            if let Some(x) = v {
+                let _ = walk(m, mut c, mut w, x, true)?
+            }
+            false
+        }
+        Loop(body: b, limit: x, ..) => {
+            if let Some(x) = x {
+                if !walk(m, mut c, mut w, x, false)? {
+                    return Ok(false)
+                }
+            }
+            let entry = clone(w.state)
+            repeated(m, mut c, mut w, b, false, take entry)?
+        }
+        While(condition: x, body: b, limit: k, ..) => {
+            if let Some(k) = k {
+                if !walk(m, mut c, mut w, k, false)? {
+                    return Ok(false)
+                }
+            }
+            let entry = clone(w.state)
+            if !walk(m, mut c, mut w, x, false)? {
+                return Ok(false)
+            }
+            repeated(m, mut c, mut w, b, true, take entry)?
+        }
+        For(iter: x, body: b, ..) => {
+            if !walk(m, mut c, mut w, x, false)? {
+                return Ok(false)
+            }
+            let entry = clone(w.state)
+            let frozen = freeze(m, mut c, x)
+            let reached = repeated(m, mut c, mut w, b, true, take entry)?
+            if frozen {
+                let _ = list.pop(mut c.frozen)
+            }
+            reached
+        }
+        Interval(low: a, high: b, ..) => {
+            walk(m, mut c, mut w, a, false)? && walk(m, mut c, mut w, b, false)?
+        }
+        Break(value: v, ..) => {
+            if let Some(x) = v {
+                if !walk(m, mut c, mut w, x, true)? {
+                    return Ok(false)
+                }
+            }
+            let top = list.len(w.heads) - 1
+            merged(mut w.heads[top].exit, w.state, w.heads[top].exits)
+            w.heads[top].exits = true
+            false
+        }
+        Continue(token: t) => {
+            repeats(m, w, t)?
+            false
+        }
+        Try(value: x, ..) => walk(m, mut c, mut w, x, false)?,
+        TryMap(value: x, mapper: f, ..) => {
+            if !walk(m, mut c, mut w, x, false)? {
+                return Ok(false)
+            }
+            let before = clone(w.state)
+            let reached = walk(m, mut c, mut w, f, true)?
+            join(mut w, take before, true, reached)
+        }
+        Match(subject: x, arms: r, ..) => {
+            if !walk(m, mut c, mut w, x, false)? {
+                return Ok(false)
+            }
+            let before = clone(w.state)
+            let mut after: List[u8] = list.new()
+            let mut reached = false
+            for i in low(r) .. high(r) {
+                w.state = clone(before)
+                let a = m.arms[i]
+                let mut through = match a.guard {
+                    Some(g) => walk(m, mut c, mut w, g, false)?,
+                    None => true,
+                }
+                through = through && walk(m, mut c, mut w, a.body, moving)?
+                if through {
+                    merged(mut after, w.state, reached)
+                    reached = true
+                }
+            }
+            if reached {
+                w.state = take after
+            }
+            reached
+        }
+        Elements(items: r, ..) | Tuple(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                if !walk(m, mut c, mut w, m.args[i].value, true)? {
+                    return Ok(false)
+                }
+            }
+            true
+        }
+        Repeat(value: x, ..) => walk(m, mut c, mut w, x, true)?,
+        Format(fields: r, ..) => {
+            for i in low(r) .. high(r) {
+                if !walk(m, mut c, mut w, m.args[i].value, false)? {
+                    return Ok(false)
+                }
+            }
+            true
+        }
+        Ascribe(value: x, ..) => walk(m, mut c, mut w, x, moving)?,
+        Moved(mode: md, operand: x, ..) => walk(m, mut c, mut w, x, md == source.syntax.TAKE)?,
+        Closure(token: t, ..) => {
+            let k: u64 = int.widen(c.target[at])
+            let caps = clone(c.lifted[k].captures)
+            for i in 0u64 .. list.len(caps) {
+                available(m, w, caps[i], t)?
+            }
+            true
+        }
+        Bound(size: x, body: b, ..) => {
+            walk(m, mut c, mut w, x, false)? && walk(m, mut c, mut w, b, moving)?
+        }
+        Entered(body: b, ..) => walk(m, mut c, mut w, b, moving)?,
+        _ => true,
+    }
+    Ok(alive && c.types[at] != types.NEVER)
+}
+
+// Walk a loop body `b` whose head state is `entry`; the loop also ends at its head when
+// `ends`, as a `while` or `for` does.
+fn repeated(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut w: Flow,
+    b: source.syntax.ExprId,
+    ends: bool,
+    take entry: List[u8],
+) -> Result[bool, Refusal] {
+    let at_head = clone(w.state)
+    list.push(mut w.heads, Head(outer: w.next, entry: take entry, exit: list.new(), exits: false))
+    if walk(m, mut c, mut w, b, false)? {
+        repeats(m, w, closing(m, b))?
+    }
+    let Some(h) = list.pop(mut w.heads) else {
+        return Ok(false)
+    }
+    let Head(exit: take exit, exits: exits, ..) = h
+    w.state = take at_head
+    if ends {
+        Ok(join(mut w, take exit, exits, true))
+    } else if exits {
+        w.state = take exit
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+// Refuse the edge at token `t` back to the innermost loop's head when a slot declared
+// before the loop is not in its state there.
+fn repeats(m: source.syntax.Module, w: Flow, t: u32) -> Result[(), Refusal] {
+    let top = list.len(w.heads) - 1
+    for k in 0u64 .. w.heads[top].outer {
+        if w.owning[k] && w.state[k] != w.heads[top].entry[k] {
+            let name = token_text(m, w.names[k])
+            return Error(refuse(
+                m,
+                t, "`\(name)` is not in its loop-entry state when the loop repeats",
+            ))
+        }
+    }
+    Ok(())
+}
+
+// The `}` that closes block `b`, or its first token when it is not a block.
+fn closing(m: source.syntax.Module, b: source.syntax.ExprId) -> u32 {
+    let Block(token: open, ..) = source.syntax.expr(m, b) else {
+        return token_of(m, b)
+    }
+    let mut depth = 0u64
+    for t in int.widen(open) .. list.len(m.tokens) {
+        let k = m.tokens[t].kind
+        if k == source.lex.LBRACE {
+            depth += 1
+        } else if k == source.lex.RBRACE {
+            depth -= 1
+            if depth == 0 {
+                return int.narrow(t)
+            }
+        }
+    }
+    open
+}
+
+// Refuse a use at token `t` of owning slot `local` once it is moved.
+fn available(m: source.syntax.Module, w: Flow, local: u32, t: u32) -> Result[(), Refusal] {
+    let k = int.widen(local) - w.base
+    if w.owning[k] && w.state[k] != LIVE {
+        return Error(refuse(m, t, "`\(token_text(m, w.names[k]))` was moved"))
+    }
+    Ok(())
+}
+
+// A use of slot `local` by name `e` at token `n`, which moves it when `moving`.
+fn used(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: Flow,
+    e: source.syntax.ExprId,
+    local: u32,
+    n: u32,
+    moving: bool,
+) -> Result[(), Refusal] {
+    available(m, w, local, n)?
+    moved_place(m, c, e, moving)?
+    let k = int.widen(local) - w.base
+    if moving && w.owning[k] {
+        w.state[k] = MOVED
+    }
+    Ok(())
+}
+
+// Refuse moving place `e`, of a type that owns storage, while a `for` views it.
+fn moved_place(
+    m: source.syntax.Module,
+    c: Ctx,
+    e: source.syntax.ExprId,
+    moving: bool,
+) -> Result[(), Refusal] {
+    if moving && owning_type(m, c, c.types[int.widen(e.index)]) {
+        unfrozen(m, c, e)?
+    }
+    Ok(())
+}
+
+// A call `e` of `f` with arguments `r`.
+fn moving_call(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut w: Flow,
+    e: source.syntax.ExprId,
+    f: source.syntax.ExprId,
+    r: source.syntax.Range,
+) -> Result[bool, Refusal] {
+    let at: u64 = int.widen(e.index)
+    let kind = c.kind[at]
+    if kind == CALL_VALUE && !walk(m, mut c, mut w, f, false)? {
+        return Ok(false)
+    }
+    for i in 0u64 .. int.widen(r.len) {
+        let a = arg(m, r, i)
+        let moving = a.mode != source.syntax.MUT
+            && (a.mode == source.syntax.TAKE || takes(c, kind, c.target[at], i))
+        if !walk(m, mut c, mut w, a.value, moving)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// Whether argument `i` of a call of `kind` to `target` is moved into it.
+fn takes(c: Ctx, kind: u8, target: u32, i: u64) -> bool {
+    if kind == RECORD || kind == VARIANT || kind == EXIT_VALUE {
+        return true
+    }
+    if kind == FUNCTION {
+        let modes = view c.signatures[int.widen(target)].modes
+        return i < list.len(modes) && modes[i] == source.syntax.TAKE
+    }
+    (kind == UNWRAP || kind == FROM_UTF8) && i == 0
+        || (kind == LIST_PUSH || kind == REPLACE) && i == 1
+        || (kind == LIST_INSERT || kind == LIST_SET) && i == 2
+}
+
+fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result[bool, Refusal] {
+    match m.stmts[s] {
+        Let(name: n, value: v, ..) => {
+            if !walk(m, mut c, mut w, v, true)? {
+                return Ok(false)
+            }
+            let local = c.binds[s]
+            if local == NONE {
+                return Ok(true)
+            }
+            let k = int.widen(local) - w.base
+            w.owning[k] = owning_type(m, c, c.local_ty[int.widen(local)]) && !borrowed(m, c, w, v)
+            w.names[k] = n
+            w.state[k] = LIVE
+            if k + 1 > w.next {
+                w.next = k + 1
+            }
+            Ok(true)
+        }
+        Eval(x) => walk(m, mut c, mut w, x, false),
+        Assign(op: op, target: x, value: v, ..) => {
+            if !walk(m, mut c, mut w, v, op == source.syntax.SET)? {
+                return Ok(false)
+            }
+            let at: u64 = int.widen(x.index)
+            if let Name(..) = source.syntax.expr(m, x) {
+                if c.kind[at] == LOCAL && op == source.syntax.SET {
+                    let k = int.widen(c.target[at]) - w.base
+                    w.state[k] = LIVE
+                    return Ok(true)
+                }
+            }
+            walk(m, mut c, mut w, x, false)
+        }
+    }
+}
+
+// Whether a `let` of value `v` names storage it does not own: a part of a place, a view, a
+// slot that owns nothing, or the view a function gives back.
+fn borrowed(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(v.index)
+    match source.syntax.expr(m, v) {
+        Field(..) | Index(..) => c.kind[at] != CONSTANT,
+        Moved(mode: md, operand: x, ..) => md == source.syntax.VIEW || borrowed(m, c, w, x),
+        Ascribe(value: x, ..) => borrowed(m, c, w, x),
+        Name(..) => c.kind[at] == LOCAL && !w.owning[int.widen(c.target[at]) - w.base],
+        Call(..) => if c.kind[at] == FUNCTION {
+            match m.functions[int.widen(c.target[at])].result {
+                Some(t) => mentions_view(m, t),
+                None => false,
+            }
+        } else {
+            false
+        },
+        _ => false,
+    }
+}
