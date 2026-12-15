@@ -595,6 +595,113 @@ fn run_logical_charge_report_selects_the_installed_observer() {
 }
 
 #[test]
+fn prof_run_refuses_invalid_or_incompatible_goals_before_capture() {
+    let law = PackageLaw::new();
+    law.write(
+        "app/main.hirsel",
+        "pub fn main() -> Result[(), Exit] { Ok(()) }",
+    );
+    for (extra, reason) in [
+        (
+            &["--opt-goal", "dev"][..],
+            "--opt-goal expects speed or size",
+        ),
+        (
+            &["--opt-goal", "speed", "--record", "run.htape"],
+            "--opt-goal is unavailable for recording builds",
+        ),
+        (
+            &[
+                "--opt-goal",
+                "size",
+                "--logical-charge-report",
+                "charge.json",
+            ],
+            "--opt-goal requires an ordinary source native executable",
+        ),
+        (
+            &["--opt-goal", "size", "--emit", "staticlib"],
+            "--emit staticlib is only supported by build",
+        ),
+    ] {
+        let mut args = vec!["prof", "run", "app", "--out", "run.hprof"];
+        args.extend_from_slice(extra);
+        let (code, _, error) = law.tool(&args);
+        assert_eq!(code, Some(2), "{args:?} {error}");
+        assert!(error.contains(reason), "{args:?} {error}");
+        assert!(!law.path("run.hprof").exists());
+    }
+}
+
+#[test]
+fn prof_run_keys_native_images_by_optimization_goal() {
+    use sha2::{Digest, Sha256};
+
+    let law = PackageLaw::new();
+    law.write(
+        "app/main.hirsel",
+        r#"
+fn mix(seed: u64) -> u64 {
+    let mut n = seed
+    for i in 0u64 .. 128u64 {
+        n = (n * 7u64 + i) % 2147483647u64
+    }
+    n
+}
+pub fn main() -> Result[(), Exit] {
+    if mix(5u64) == 0u64 { Error(Exit(status: 1u8)) } else { Ok(()) }
+}
+"#,
+    );
+    let runtime = hirsel_native_fixtures::workspace()
+        .join(std::env::var_os("HIRSEL_CORE_RT_PROF_ARCHIVE").unwrap())
+        .canonicalize()
+        .unwrap();
+    let store = law.path("store");
+    let capture = |goal: Option<&str>, hit: bool| {
+        let out = format!("{}-{hit}.hprof", goal.unwrap_or("default"));
+        let mut args = vec![
+            "prof", "run", "app", "--tasks", "--out", &out, "-o", "program",
+        ];
+        args.extend(["--release", "--set", "build.root_limit=67108864"]);
+        args.extend(["--libraries", law.libraries.to_str().unwrap()]);
+        args.extend(["--runtime", runtime.to_str().unwrap()]);
+        args.extend(["--store", store.to_str().unwrap()]);
+        args.extend(["--metrics", "metrics.json"]);
+        if let Some(goal) = goal {
+            args.extend(["--opt-goal", goal]);
+        }
+        PackageLaw::pass(law.tool(&args));
+        let metrics: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(law.path("metrics.json")).unwrap()).unwrap();
+        let stages = metrics["stages"].as_array().unwrap();
+        assert_eq!(
+            stages.iter().any(|s| s["name"] == "request record/hit"),
+            hit,
+            "{goal:?} {stages:?}"
+        );
+
+        let profile = hirsel_prof::Profile::open(&law.path(&out)).unwrap();
+        let digest: String = profile
+            .connection()
+            .query_row(
+                "SELECT value FROM run_meta WHERE key='image_digest'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let bytes = std::fs::read(law.path("program")).unwrap();
+        assert_eq!(digest, hirsel_core_ids::hex::encode(&Sha256::digest(bytes)));
+        digest
+    };
+    let speed = capture(None, false);
+    let size = capture(Some("size"), false);
+    assert_ne!(speed, size);
+    assert_eq!(speed, capture(Some("speed"), true));
+    assert_eq!(size, capture(Some("size"), true));
+}
+
+#[test]
 fn every_run_entry_binds_the_resolver_its_grants_need() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

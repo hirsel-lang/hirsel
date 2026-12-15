@@ -81,8 +81,7 @@ fn run_compiler_request(
     let flags = CompilerFlags::read(invocation.options, command)?;
     let test_recording = flags.test_recording();
     output::validate_target_and_flags(command, module::admitted_kind(output_kind), &flags)?;
-    let specialized = emit_recipe || sdk_describe || profile.is_some();
-    flags.admit_opt_goal(specialized, output_kind)?;
+    flags.admit_opt_goal(emit_recipe || sdk_describe, output_kind)?;
     let CompilerFlags {
         compiler_args,
         libraries,
@@ -332,7 +331,7 @@ fn run_compiler_request(
         None
     };
     let dir = app_directory;
-    let runner = flags::runner(emulator, sysroot, &target, profile.is_some())?;
+    let runner = flags::runner(emulator, sysroot, &target)?;
     let executable = hirsel_host_tools::compiler_executable()?;
     let installed = hirsel_core_driver::installation::Installed::discover(&executable)?;
     let observe = profile

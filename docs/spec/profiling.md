@@ -131,8 +131,16 @@ membership rule. Line summaries attribute self totals only.
 
 ### Run
 
-`hirsel prof run` takes native build options and passes arguments after `--`
-to the executable. The guest inherits standard streams by default.
+`hirsel prof run` takes [native build options](cli.md#native-build-options)
+and passes arguments after `--` to the executable. Use `--opt-goal speed` or
+`--opt-goal size` to select the same code generation goal as `hirsel build`.
+An explicit goal defaults to LLVM and also works with `--backend cranelift`.
+With `--release`, the default goal is `speed` and the release root requirements
+apply to both goals. Recording and logical charge reports refuse explicit goals.
+
+The executable must run natively on the profiling host. Use `-o PATH` to keep
+it and `--out FILE.hprof` to choose the profile path.
+The guest inherits standard streams by default.
 `prof run --json` uses [structured execution](cli.md#structured-execution).
 An unsuccessful guest exit gives command status 1. The command writes the
 profile after the guest exits.

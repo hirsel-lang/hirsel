@@ -804,11 +804,7 @@ pub(super) fn runner(
     emulator: Option<PathBuf>,
     sysroot: Option<PathBuf>,
     target: &str,
-    profiling: bool,
 ) -> Result<hirsel_test_runner::test_run::Runner, Box<dyn std::error::Error>> {
-    if profiling && (emulator.is_some() || sysroot.is_some()) {
-        return Err("profiling requires a native executable and cannot use an emulator".into());
-    }
     Ok(match (emulator, sysroot) {
         (None, None) => hirsel_test_runner::test_run::Runner::Native,
         (Some(emulator), Some(sysroot)) => {

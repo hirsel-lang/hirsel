@@ -748,6 +748,20 @@ fn opt_goal_separates_std_and_preserves_step_limits_and_failures() {
     let library = image.store_root();
     let shipped =
         Store::cas_artifact(&library.join(native_support::std_release::PREBUILT)).unwrap();
+    let refuse_size = |options: &NativeOptions, reason: &str| {
+        let error = options.require_llvm_size_std(Some(image)).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        let publication = product
+            .publish_release(&entry, &reached, options, &code, 16 << 20)
+            .unwrap();
+        let error = std_side(&publication, options, Some(&library))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
+        publication
+    };
+    options.codegen = Size;
+    refuse_size(&options, "missing LLVM size std product");
     let parse_uint =
         hirsel_core_ir::Identity::plain(DefPath::from_full("std@1/int/parse_uint").unwrap());
     prebuild_std_roots(
@@ -800,21 +814,7 @@ fn opt_goal_separates_std_and_preserves_step_limits_and_failures() {
         Store::cas_artifact(&library.join(native_support::std_release::PREBUILT)).unwrap();
     assert!(shipped.get(keys[1]).unwrap().is_none());
     assert!(shipped.get(keys[0]).unwrap().is_some());
-    let error = options.require_llvm_size_std(Some(image)).unwrap_err();
-    assert!(
-        error.to_string().contains("missing LLVM size std product"),
-        "{error}"
-    );
-    let publication = product
-        .publish_release(&entry, &reached, &options, &code, 16 << 20)
-        .unwrap();
-    let error = std_side(&publication, &options, Some(&library))
-        .err()
-        .unwrap();
-    assert!(
-        error.to_string().contains("missing LLVM size std product"),
-        "{error}"
-    );
+    let publication = refuse_size(&options, "an installed release std record is missing");
     options.codegen = Speed;
     assert_eq!(
         std_side(&publication, &options, Some(&library))

@@ -21,6 +21,7 @@ fn opt_goal_is_a_single_value_on_source_codegen_commands() {
     for command in [
         vec!["build"],
         vec!["run"],
+        vec!["prof", "run"],
         vec!["test"],
         vec!["sdk", "ts"],
         vec!["cache", "info"],
@@ -32,4 +33,58 @@ fn opt_goal_is_a_single_value_on_source_codegen_commands() {
         assert!(parse(&["--opt-goal", "size", "--opt-goal", "speed"]).is_err());
     }
     assert!(parse(["check", "--opt-goal", "speed"].map(str::to_owned)).is_err());
+}
+
+#[test]
+fn prof_run_shares_native_build_options_and_keeps_guest_arguments() {
+    use crate::{CompilerOption, describe, help, named};
+
+    let options = |name| {
+        describe(named(name).unwrap())["options"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let run = options("run");
+    let profile = options("prof run");
+    for flag in options("build") {
+        if run.contains(&flag) && flag["names"][0] != "--show-settings" {
+            assert!(profile.contains(&flag), "missing native option {flag}");
+        }
+    }
+    let text = help(Some(named("prof run").unwrap()));
+    assert!(text.contains("--opt-goal speed|size"));
+    for flag in ["--emulator", "--sysroot", "--remote", "--recipe"] {
+        assert!(!text.contains(flag));
+        assert!(parse(["prof", "run", flag, "value"].map(str::to_owned)).is_err());
+    }
+    assert!(parse(["prof", "replay", "--opt-goal", "size"].map(str::to_owned)).is_err());
+    let Action::Invoke(Invocation::Compiler(request)) = parse(
+        [
+            "prof",
+            "run",
+            "--opt-goal",
+            "size",
+            "-o",
+            "program",
+            "--out",
+            "run.hprof",
+            "--",
+            "--opt-goal",
+            "speed",
+        ]
+        .map(str::to_owned),
+    )
+    .unwrap() else {
+        panic!("expected a compiler request")
+    };
+    assert_eq!(
+        request.options,
+        [
+            CompilerOption::OptGoal("size".into()),
+            CompilerOption::Output("program".into()),
+            CompilerOption::ProfOut("run.hprof".into()),
+        ]
+    );
+    assert_eq!(request.arguments, ["--opt-goal", "speed"]);
 }

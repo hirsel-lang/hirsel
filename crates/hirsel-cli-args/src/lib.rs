@@ -115,6 +115,18 @@ macro_rules! multiplicity {
     };
 }
 
+macro_rules! options {
+    (CompilerOption: NativeBuild, $($extra:tt)*) => {
+        options!(CompilerOption: Setting as Repeatable, PackageStore, Locked, Offline, Frozen,
+            HELP, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, Grant as Repeatable,
+            Release, OptGoal as Once, DebugLines, Backend, Runtime, LogicalChargeReport, Cc, Target,
+            Output, Entry, Libraries, Store, Inputs, Metrics, ProfileFront, Image, Emit, $($extra)*)
+    };
+    ($ty:ident: $($option:ident $(as $rule:ident)?),*) => {
+        &[$(argument!($ty, $option, multiplicity!($option $(, $rule)?))),*]
+    };
+}
+
 macro_rules! commands {
     ($($(#[$group:ident])? $name:literal, $($usage:literal)+, $description:literal;
         $([$contract:ident])? $request:ident($ty:ident), $positionals:ident: $($option:ident $(as $rule:ident)?),*;
@@ -128,7 +140,7 @@ macro_rules! commands {
             exits: commands!(@exits $($base [$($exit),*] $($forwards)?)?),
             schema: &Schema::<$ty> {
                 positionals: Positionals::$positionals,
-                options: &[$(argument!($ty, $option, multiplicity!($option $(, $rule)?))),*],
+                options: options!($ty: $($option $(as $rule)?),*),
                 wrap: Invocation::$request,
             },
         }),*];
@@ -168,10 +180,8 @@ commands! {
         exits Finite [Interrupted];
     #[first_day]
     "run", "run [package-dir] [options] [-- arguments...]", "Build and run a native executable.";
-        [Execute] Compiler(CompilerOption), Tail: Setting as Repeatable, SettingsFile as Once, ShowSettings,
-            PackageStore, Locked, Offline, Frozen, Record, HELP, Json, SourceCore, SourceStd, CoreProduct,
-            Dir as Repeatable, RebindDir as Repeatable, Grant as Repeatable, Release, OptGoal as Once, DebugLines, Backend, Runtime, LogicalChargeReport, Cc, Target, Emulator,
-            Sysroot, Output, Entry, Libraries, Store, Inputs, Metrics, ProfileFront, Image, Emit;
+        [Execute] Compiler(CompilerOption), Tail: NativeBuild, SettingsFile as Once, ShowSettings,
+            Record, RebindDir as Repeatable, Emulator, Sysroot;
         exits Finite [] forwards;
     #[first_day]
     "add", "add SOURCE... [--as ALIAS] [--allow KIND,...] [--root sha256:HEX] [--workspace] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Bind verified libraries in the current package.";
@@ -386,17 +396,8 @@ commands! {
         " [--release [--remote HTTPS_URL]]"
         " [options]",
         "Build native or freestanding Wasm output, or publish a release recipe.";
-        [Build] Compiler(CompilerOption), One:
-            Setting as Repeatable, ShowSettings,
-            PackageStore, Locked, Offline, Frozen,
-            Recipe, CodeStore, ReleaseManifest,
-            Remote as Once,
-            HELP, Workspace, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, Grant as Repeatable,
-            Release, OptGoal as Once,
-            DebugLines, Backend, Runtime, LogicalChargeReport, Cc, Target, Output, Entry, Libraries,
-            Store, Inputs, Metrics, ProfileFront, Image, Emit,
-            ComputeState,
-            NoDebugBundle;
+        [Build] Compiler(CompilerOption), One: NativeBuild, ShowSettings, Recipe, CodeStore,
+            ReleaseManifest, Remote as Once, Workspace, ComputeState, NoDebugBundle;
         exits Finite [Interrupted];
     "manifest", "manifest <show>", "Read a release manifest.";
         Simple(NoOption), Namespace: HELP;
@@ -591,12 +592,9 @@ commands! {
         Symbolize(NoOption), Pair: HELP;
     "prof residue", "prof residue MODULE --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...", "List checked CoreIR operations, loop headers and the facts needed to discharge each check.";
         Lean(LeanOption), Tail: HELP, Output as Once, Store as Once, Inputs as Once;
-    "prof run", "prof run [package-dir] [build-opts] [--tasks] [--mem[=sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [-- args...]", "Build and sample a native executable from exec until exit.";
-        [Execute] Compiler(CompilerOption), Tail: Setting as Repeatable,
-            PackageStore, Locked, Offline, Frozen, Record, HELP, ProfTasks, ProfMem, ProfOut,
-            ProfPmu, ProfKernel, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, Grant as Repeatable, Release,
-            DebugLines, Backend, Runtime, LogicalChargeReport, Cc, Target, Emulator, Sysroot, Entry,
-            Libraries, Store, Inputs, Metrics, ProfileFront, Image, Emit;
+    "prof run", "prof run [package-dir] [build-opts] [--tasks] [--mem[=sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--json] [-- args...]", "Build and sample a native executable from exec until exit.";
+        [Execute] Compiler(CompilerOption), Tail: NativeBuild, Record, ProfTasks, ProfMem,
+            ProfOut, ProfPmu, ProfKernel;
         exits Finite [] forwards;
     "prof replay", "prof replay [package-dir | --inputs MANIFEST] --tape TAPE [--entry DEFINITION] [--tasks] [--mem[=exact|sampled]] [--set KEY=VALUE] [--out FILE.hprof]", "Profile serial replay through the recording and profiling runtime.";
         Compiler(CompilerOption), One: Setting as Repeatable,

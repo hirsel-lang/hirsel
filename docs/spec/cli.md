@@ -632,8 +632,8 @@ the job result receipt and catalog persistence.
 
 ## Output paths
 
-Build, pack, vendor, and SDK generation accept `-o` or `--output`. Use a file
-path for `build` and `pack`, and a directory for `vendor` and `sdk ts`.
+Use `-o` or `--output` with a file path for `build`, `run`, `prof run` and `pack`,
+or a directory for `vendor` and `sdk ts`.
 
 For native Place bindings, `sdk ts`, `sdk json`, `sdk swift-remote`, and
 `sdk rust-remote` accept a library package directory. The manifest's
@@ -648,11 +648,12 @@ Use `--entry DEFINITION` to choose among several registrations. See
 A native build emits an executable or a static library, chosen by `--emit exe` <!-- doc-ref: planned -->
 or `--emit staticlib` <!-- doc-ref: planned --> ([EMB-1](embed.md#emb-1-output-kinds)). Each target
 admits the kinds its row in EMB-1's table names. `hirsel build` takes either kind; a
-native command that runs what it builds (`run`, `test`, `sdk ts`, `sdk json`) takes only `exe`;
+native command that runs what it builds (`run`, `prof run`, `test`, `sdk ts`, `sdk json`) takes only `exe`;
 `sdk swift` <!-- doc-ref: planned --> builds static libraries itself and refuses `--emit` <!-- doc-ref: planned -->.
 Any other pair is refused at request validation, before installation lookup or work.
 
-Source executable builds, runs and native tests accept `--opt-goal speed|size`.
+Source executable builds, runs (including `prof run`) and native tests accept
+`--opt-goal speed|size` once. Release builds default to `speed`.
 An explicit goal selects LLVM unless the caller selects Cranelift. LLVM size
 uses size-aware inlining and a matching release std. Cranelift uses its
 `speed_and_size` optimization level. Release root requirements apply with
@@ -1115,8 +1116,8 @@ The build preview accepts native targets.
 
 ## Native build options
 
-`hirsel run` uses a temporary executable in the request's store by default.
-Pass `-o PATH` to keep the executable at a specific path. Linked executables
+`hirsel run` and `hirsel prof run` use a temporary executable in the request's
+store by default. Pass `-o PATH` to keep the executable at a specific path. Linked executables
 never enter the content store. `hirsel build` and `hirsel run` keep the
 executable and detached debug file in a link slot, `links/<link key>` inside the
 content store directory, and deliver a reflink of it, or a copy where the
@@ -2795,6 +2796,11 @@ hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_pa
 hirsel prof sql <FILE.hprof> "<SQL>" [--limit N] [--timeout-ms MS] [--json]
 hirsel prof export <FILE.hprof> --format pprof --out <PATH>
 ```
+
+`prof run` accepts the [native executable options](#output-kinds), including
+`--release`, `--opt-goal speed|size`, `--backend` and `--debug-lines`. Use
+`--out` for the profile and `-o` for the executable. Profiling requires a
+native executable and refuses emulation.
 
 The residue command checks and links the named functions and writes a tab-separated
 report for their call closure. Each row identifies the function, enclosing natural
