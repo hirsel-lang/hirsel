@@ -529,7 +529,13 @@ unsafe fn slow_alone(
         provider_outcome_opt!(
             token,
             Some(delivered(
-                context, &provider, request, token, outcome, delivery
+                context,
+                &provider,
+                request,
+                #[cfg(feature = "prof")]
+                token,
+                outcome,
+                delivery
             ))
         )
     }
@@ -569,7 +575,15 @@ unsafe fn slow(
                 }
                 Next::Done(outcome) => {
                     (*task).operation = ptr::null_mut();
-                    return delivered(context, &op.provider, request, token, outcome, delivery);
+                    return delivered(
+                        context,
+                        &op.provider,
+                        request,
+                        #[cfg(feature = "prof")]
+                        token,
+                        outcome,
+                        delivery,
+                    );
                 }
             }
         }
@@ -582,7 +596,7 @@ unsafe fn delivered(
     context: *mut Context,
     provider: &ProviderPort,
     request: *mut crate::provider::Request,
-    #[cfg_attr(not(feature = "prof"), allow(unused_variables))] token: u64,
+    #[cfg(feature = "prof")] token: u64,
     outcome: Option<crate::provider::Outcome>,
     delivery: ProviderDelivery<'_>,
 ) -> crate::provider::Outcome {
@@ -653,6 +667,7 @@ unsafe fn returnable(
                 context,
                 &(*op).provider,
                 request,
+                #[cfg(feature = "prof")]
                 token,
                 produced,
                 ProviderDelivery::default(),
@@ -684,6 +699,7 @@ pub unsafe fn resume_returnable(context: *mut Context) -> Option<crate::provider
                     context,
                     &(*op).provider,
                     request,
+                    #[cfg(feature = "prof")]
                     (*op).token,
                     produced,
                     ProviderDelivery::default(),

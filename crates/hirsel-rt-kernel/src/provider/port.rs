@@ -14,9 +14,6 @@ unsafe extern "Rust" {
     /// Issue a request the caller owns at its issue transition.
     #[link_name = "hirsel_rt_provider_issue"]
     fn issue(provider: &Provider, request: *mut Request, token: u64) -> Step;
-    /// As `issue`, after a parked task received its turn.
-    #[link_name = "hirsel_rt_provider_issue_parked"]
-    fn issue_parked(provider: &Provider, request: *mut Request, token: u64) -> Step;
     #[cfg(feature = "prof")]
     #[link_name = "hirsel_rt_provider_os_owns"]
     safe fn os_owns(provider: &Provider) -> bool;
@@ -154,13 +151,6 @@ impl ProviderPort {
         } else {
             unsafe { (self.0.deliver)(self.0.state, request, outcome) }
         }
-    }
-
-    /// # Safety
-    /// The task owns the pinned request and its right to issue this operation.
-    #[inline(always)]
-    pub unsafe fn issue_parked(&self, request: *mut Request, token: u64) -> Step {
-        unsafe { issue_parked(&self.0, request, token) }
     }
 }
 

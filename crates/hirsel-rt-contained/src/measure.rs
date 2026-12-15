@@ -194,9 +194,11 @@ fn import_floor() {
                             }
                             1 => {
                                 store.set_fuel(GRANT).unwrap();
-                                let out = super::host(73, || {
-                                    ready(call.call_async(&mut store, n as i32))
-                                });
+                                let out = super::host(
+                                    #[cfg(feature = "prof")]
+                                    73,
+                                    || ready(call.call_async(&mut store, n as i32)),
+                                );
                                 work.checksum = store.data().work.checksum;
                                 (out, store.get_fuel().unwrap())
                             }

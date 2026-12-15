@@ -322,9 +322,7 @@ fn engine_stop(error: &Error) -> Stop {
 
 /// # Safety
 /// The current task owns `context`; `call` runs on its host stack.
-unsafe fn host<T>(site: u64, call: impl FnOnce() -> T) -> T {
-    #[cfg(not(feature = "prof"))]
-    let _ = site;
+unsafe fn host<T>(#[cfg(feature = "prof")] site: u64, call: impl FnOnce() -> T) -> T {
     // SAFETY: the contained call is synchronous and pins its operands.
     unsafe {
         tasks::on_host_stack(
@@ -634,7 +632,13 @@ unsafe fn call(
         let module = &*call.module.cast::<ModuleV4>();
         let pinned = std::ptr::from_ref(module);
         let per_call = matches!(target, Target::PerCall | Target::Fresh(_));
-        let image = move || unwrap_host(host(site, || RunEngine::of(context).pinned(module)));
+        let image = move || {
+            unwrap_host(host(
+                #[cfg(feature = "prof")]
+                site,
+                || RunEngine::of(context).pinned(module),
+            ))
+        };
         let (key, fresh) = match target {
             Target::Owned(key) => (key, None),
             Target::Fresh(image) => (image.instance(), Some(image)),

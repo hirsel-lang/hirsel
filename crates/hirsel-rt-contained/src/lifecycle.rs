@@ -25,10 +25,6 @@ unsafe extern "C" fn hirsel_rt_provider_os_deliver(
 unsafe fn hirsel_rt_provider_issue(_: &Provider, _: *mut Request, _: u64) -> Step {
     panic!("unexpected provider issue")
 }
-#[unsafe(no_mangle)]
-unsafe fn hirsel_rt_provider_issue_parked(_: &Provider, _: *mut Request, _: u64) -> Step {
-    panic!("unexpected parked provider issue")
-}
 
 #[unsafe(no_mangle)]
 unsafe fn hirsel_rt_foreign_host_root(_: *const Context, _: u64) -> Option<(i32, bool)> {

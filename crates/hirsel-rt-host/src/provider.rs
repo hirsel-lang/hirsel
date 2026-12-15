@@ -101,17 +101,6 @@ fn os_owns(provider: &Provider) -> bool {
 }
 
 /// # Safety
-/// As for `issue`, after a parked task received its turn.
-#[unsafe(export_name = "hirsel_rt_provider_issue_parked")]
-#[inline]
-unsafe fn issue_parked(provider: &Provider, request: *mut Request, token: u64) -> Step {
-    #[cfg(feature = "prof")]
-    let _callback =
-        hirsel_rt_kernel::prof::Callback::begin(token, hirsel_rt_kernel::prof::Phase::Issue);
-    unsafe { issue(provider, request, token) }
-}
-
-/// # Safety
 /// Provider and request obey the pinned callback contract for a first issue.
 #[unsafe(export_name = "hirsel_rt_provider_issue")]
 #[inline]

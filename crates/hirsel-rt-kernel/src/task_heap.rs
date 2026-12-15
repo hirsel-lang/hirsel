@@ -209,6 +209,11 @@ impl Page {
 
 /// A serial dispatcher owns the local lists. Foreign workers may publish a
 /// page notification while its custodian runs, waits, or changes workers.
+#[cfg(any(
+    feature = "prof",
+    feature = "unit-check",
+    feature = "charge-observation"
+))]
 pub trait Observation: Sync {
     fn allocated(&self, pointer: NonNull<u8>, bytes: usize);
     fn resized(&self, pointer: NonNull<u8>, old: usize, bytes: usize);
@@ -249,7 +254,12 @@ pub struct Heap {
 impl Heap {
     pub fn new(
         raw_storage: Option<std::sync::Weak<dyn crate::custody::Ledger>>,
-        _observation: &'static dyn Observation,
+        #[cfg(any(
+            feature = "prof",
+            feature = "unit-check",
+            feature = "charge-observation"
+        ))]
+        observation: &'static dyn Observation,
     ) -> Self {
         Self {
             heads: Cell::new(empty_heads()),
@@ -269,7 +279,7 @@ impl Heap {
                 feature = "unit-check",
                 feature = "charge-observation"
             ))]
-            observation: _observation,
+            observation,
             returned: CachePadded(Queue::new()),
         }
     }

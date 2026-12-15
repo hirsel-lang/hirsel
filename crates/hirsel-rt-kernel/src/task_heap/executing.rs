@@ -1,24 +1,24 @@
 //! Heap access through the executing task's custody and allocation observers.
 pub(crate) mod custody;
 pub mod idle;
-use crate::{
-    Context,
-    task_heap::{Heap, Observation},
-};
+use crate::{Context, task_heap::Heap};
 pub(crate) use idle::idle_wait;
 use std::{ptr::NonNull, sync::Arc};
 
+#[cfg(any(
+    feature = "prof",
+    feature = "unit-check",
+    feature = "charge-observation"
+))]
 struct HeapObservation;
-impl Observation for HeapObservation {
+#[cfg(any(
+    feature = "prof",
+    feature = "unit-check",
+    feature = "charge-observation"
+))]
+impl super::Observation for HeapObservation {
     fn allocated(&self, _pointer: NonNull<u8>, _bytes: usize) {
-        #[cfg(all(
-            feature = "allocation-count",
-            any(
-                feature = "unit-check",
-                feature = "charge-observation",
-                feature = "prof"
-            )
-        ))]
+        #[cfg(feature = "allocation-count")]
         crate::allocation_count::allocated();
         crate::backing_observation::observe!(allocate, _pointer.as_ptr(), _bytes, TaskHeap);
     }
@@ -31,7 +31,15 @@ impl Observation for HeapObservation {
 }
 
 pub fn new_heap() -> Arc<Heap> {
-    Arc::new(Heap::new(custody::current(), &HeapObservation))
+    Arc::new(Heap::new(
+        custody::current(),
+        #[cfg(any(
+            feature = "prof",
+            feature = "unit-check",
+            feature = "charge-observation"
+        ))]
+        &HeapObservation,
+    ))
 }
 
 /// Allocator custody for helper turns in one Place. A heap can still have

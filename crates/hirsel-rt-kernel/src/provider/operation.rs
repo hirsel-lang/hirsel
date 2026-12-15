@@ -90,7 +90,10 @@ impl Operation {
                 Some(step) => step,
                 None => match self.state {
                     OperationState::ReadyToIssue => {
-                        self.provider.issue_parked(self.request, self.token)
+                        #[cfg(feature = "prof")]
+                        let _callback =
+                            crate::prof::Callback::begin(self.token, crate::prof::Phase::Issue);
+                        self.provider.issue(self.request, self.token)
                     }
                     OperationState::ReadyToDeliver(outcome) => return Next::Done(outcome),
                     #[expect(clippy::unreachable, reason = "a resume follows issue or delivery")]

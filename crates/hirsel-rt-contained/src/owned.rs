@@ -38,7 +38,11 @@ pub unsafe extern "C" fn hirsel_core_contained_instantiate_v4(
             }
             Err(_) => return 1,
         };
-        let image = unwrap_host(host(site, || RunEngine::of(context).pinned(module)));
+        let image = unwrap_host(host(
+            #[cfg(feature = "prof")]
+            site,
+            || RunEngine::of(context).pinned(module),
+        ));
         let key = image.instance();
         match instantiate(context, module, image, key, std::ptr::null_mut(), site) {
             Ok(()) => {

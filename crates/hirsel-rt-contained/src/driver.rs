@@ -95,16 +95,30 @@ impl<'a> Host for Task<'a> {
 
     fn on_stack<R>(&self, f: impl FnOnce() -> R) -> R {
         // SAFETY: only the synchronous poll of this entry runs here.
-        unsafe { host(self.site, f) }
+        unsafe {
+            host(
+                #[cfg(feature = "prof")]
+                self.site,
+                f,
+            )
+        }
     }
     fn access_poll(&self) -> impl Fn(&mut dyn FnMut()) + use<'a> {
-        let (owner, site) = (self.context, self.site);
+        let owner = self.context;
+        #[cfg(feature = "prof")]
+        let site = self.site;
         move |poll| {
             if hirsel_rt_kernel::tasks::current_context() != owner {
                 return;
             }
             // SAFETY: only the current task polls its parked import.
-            unsafe { host(site, poll) };
+            unsafe {
+                host(
+                    #[cfg(feature = "prof")]
+                    site,
+                    poll,
+                )
+            };
         }
     }
 
@@ -141,4 +155,18 @@ impl<'a> Host for Task<'a> {
             result
         }
     }
+}
+
+#[cfg(all(test, not(feature = "prof")))]
+#[test]
+fn parked_import_poll_carries_only_the_owner_pointer() {
+    let owner = Task {
+        context: std::ptr::null_mut(),
+        site: 37,
+        callback: None,
+    };
+    assert_eq!(
+        std::mem::size_of_val(&owner.access_poll()),
+        size_of::<*mut Context>()
+    );
 }
