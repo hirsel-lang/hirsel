@@ -220,11 +220,15 @@ type QueueOutputPosition: send =
     | AlreadySettled(store.QueueOwner, u64, u64)
     | InvalidQueueSend
 
+// `fence` is the revoke watch of the claim this `Numbered` row was issued under at release. The
+// Head publishes `false` in the step that retires the claim and never `true` again, so while it
+// reads `true` the session may write the row without `CheckQueueWrite`.
 type QueueStaged: send {
     position: QueueOutputPosition,
     version: u64,
     payload: Bytes,
-    credit: CreditPart
+    credit: CreditPart,
+    fence: Option[Latest[bool]]
 }
 
 type QueueWriting: send = QueueValue(QueueStaged) | QueueRevoked(u64, CreditPart)
@@ -331,6 +335,7 @@ type QueueRecipient: send {
     writer: Option[CreditPart],
     to: Option[Sender[QueueAnswer]],
     cross: Option[CrossQueueDeliveryMeta],
+    watch: Option[Latest[bool]],
 }
 
 type QueueDelivery: send {
@@ -343,6 +348,8 @@ type QueueDelivery: send {
     credit: Option[CreditPart],
     head: Option[CreditPart],
     cross: Option[CrossQueueDeliveryMeta],
+    watch: Option[Latest[bool]],
+    fence: Option[Latest[bool]],
 }
 
 fn queue_origin(
@@ -370,6 +377,7 @@ fn queue_origin(
         writer: Some(take writer),
         to: Some(take to),
         cross: None,
+        watch: None,
     ))
 }
 
@@ -422,7 +430,30 @@ fn ordered_queue_bytes(
         credit: take writer,
         head: take head,
         cross: take cross,
+        watch: None,
+        fence: None,
     ))
+}
+
+// The same status check `CheckQueueWrite` makes. An answer not issued now, or whose status
+// cannot be read, keeps no fence and goes through `CheckQueueWrite`.
+fn issue_local_deliveries(mut db: store.Db, mut queued: List[QueueDelivery]) {
+    let mut i = 0u64
+    while i < list.len(queued) {
+        if let Some(take watch) = replace(mut queued[i].watch, None) {
+            let issued = match view queued[i].position {
+                Numbered(issue) => match store.queue_issue_status(mut db, issue) {
+                    Ok(Issued) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+            if issued {
+                queued[i].fence = Some(take watch)
+            }
+        }
+        i += 1u64
+    }
 }
 
 fn queue_publish(mut queued: List[QueueDelivery], version: u64) {
@@ -442,6 +473,7 @@ fn queue_publish_cross(mut queued: List[QueueDelivery], version: u64, mut cross:
             credit: take credit,
             head: take head,
             cross: take cross_meta,
+            fence: take fence,
             ..,
         ) = take answer
         if let Some(meta) = cross_meta {
@@ -454,6 +486,7 @@ fn queue_publish_cross(mut queued: List[QueueDelivery], version: u64, mut cross:
                 version,
                 payload: take payload,
                 credit: take c,
+                fence: take fence,
             )
             // try_send-drop-ok: each funded send owns one slot in its session's answer inbox;
             // closure is departure
@@ -617,6 +650,14 @@ fn reclaim_queue_claims_with_ports(
         store.depart_queue(mut db, retired.owner)
     }
     Ok(())
+}
+
+// A Head's ordered claims end with it. Fencing them before the store closes keeps a session
+// from writing a row its Head issued once that Head is gone.
+fn fence_queue_claims(ports: HeadPorts) {
+    for (_, claim) in ports.queue_claims {
+        latest.publish(claim.watch, arc.new(false))
+    }
 }
 
 fn reclaim_queue_claims(

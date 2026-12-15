@@ -221,17 +221,42 @@ fn law_queue_send(
     Ok((take item, take reply))
 }
 
+fn ordered_law_claim_watched(
+    mut rig: W3cRig,
+    stream: StreamId,
+    epoch: u64,
+    take watch: Latest[bool],
+) -> store.QueueOwner waits {
+    let (to, ready): (Sender[store.QueueResume], Receiver[store.QueueResume]) = channel.new(1u64)
+    let binding = store.queue_binding([1u8; 16], [2u8; 16])
+    let cmd = result
+        .unwrap(wire_queue_claim(
+        rig.owner,
+        mut rig.work,
+        stream,
+        binding,
+        epoch,
+        None,
+        None,
+        epoch == 1u64,
+        None,
+        take watch,
+        take to,
+    ))
+    ordered_law_command(mut rig, ClaimOrderedQueue(take cmd))
+    let QueueReady(take owner, None, None) = result.unwrap(channel.try_receive(ready)) else {
+        fail("queue claim failed")
+    }
+    take owner
+}
+
+// The session holds the very watch the Head revokes its claim through, as a resumed queue does.
 fn inbox_law_rig(tasks: Tasks, clock: Clock, random: Random, sink: Telemetry) -> W3cRig waits {
     let mut rig = w3c_rig(tasks, clock, random, sink)
     let stream = w3c_stream(rig, 0u32)
-    let owner = ordered_law_claim(mut rig, stream, 1u64)
-    wire_install_queue(
-        mut rig.work,
-        stream,
-        1u64,
-        latest.new(arc.new(true)),
-        QueueReady(take owner, None, None),
-    )
+    let watch = latest.new(arc.new(true))
+    let owner = ordered_law_claim_watched(mut rig, stream, 1u64, latest.handle(watch))
+    wire_install_queue(mut rig.work, stream, 1u64, take watch, QueueReady(take owner, None, None))
     let _ = replace(mut rig.work.state.requests.queue_ready, None)
     take rig
 }
@@ -378,10 +403,18 @@ fn inbox_law_relayed(returned: Receiver[CreditRelease], want: List[u64], wait: b
     true
 }
 
-// The poll frees each arrived head part to the turn, and the sent write frees each writer part.
+// One poll frees each arrived head part to the turn and writes the answers the Head issued under
+// a claim that still stands, without asking the Head again. The sent write frees each writer part.
 fn inbox_law_deliver(mut rig: W3cRig, want: List[u64]) -> Result[(), String] waits {
-    let _ = wire_step(mut rig.owner, mut rig.work, WPoll(true))
-        ?=> |code| "answer poll closed with \(code)"
+    let Some(
+        Batch(_, _, _, _, _, _, replies, _, _),
+    ) = wire_step(mut rig.owner, mut rig.work, WPoll(true))
+        ?=> |code| "answer poll closed with \(code)" else {
+        return Error("the issued answers did not reach the writer in the poll that took them")
+    }
+    if result.is_ok(channel.try_receive(rig.requests)) {
+        return Error("writing issued answers under a standing claim asked the Head again")
+    }
     let freed = freed_calls(mut rig.work)
     if list.len(freed) != list.len(want) {
         return Error("the poll did not free one head part per answer")
@@ -390,13 +423,6 @@ fn inbox_law_deliver(mut rig: W3cRig, want: List[u64]) -> Result[(), String] wai
         if freed[i].sequence != want[i] || freed[i].epoch != 1u64 {
             return Error("head parts were freed out of answer order")
         }
-    }
-    cursor_backpressure_drain(mut rig)
-    let Some(
-        Batch(_, _, _, _, _, _, replies, _, _),
-    ) = wire_step(mut rig.owner, mut rig.work, WPoll(true))
-        ?=> |code| "reply drain closed with \(code)" else {
-        return Error("the answers did not reach the writer")
     }
     if list.len(replies) != list.len(want) {
         return Error("a taken answer is missing from the Batch")
@@ -520,4 +546,127 @@ fn ordered_answers_to_a_dropped_inbox_return_heads_once(
     ordered_law_finish(mut rig, take publishing)
     w3c_close(take rig)
     Ok(())
+}
+
+// Answers the Head issued under a claim it then revoked (`cut` 0: the stream is claimed again
+// at a later epoch; 1: the session's owner left) are not written on the issue the Head made at
+// release. The session asks the Head, which retires each one and returns its writer part once.
+fn revoked_claim_law(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+    cut: u64,
+) -> Result[(), String] waits {
+    let mut rig = inbox_law_rig(tasks, clock, random, sink)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (writers, written): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
+    let (heads, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
+    inbox_law_frame(mut rig, writers, heads, [(0u64, 0u32), (1u64, 0u32)], [])?
+    inbox_law_post(mut rig)?
+    ordered_answers_arrived(mut rig, 2u64)
+    if cut == 0u64 {
+        let stream = w3c_stream(rig, 0u32)
+        let binding = store.queue_binding([1u8; 16], [2u8; 16])
+        let (
+            to,
+            ready,
+        ): (Sender[store.QueueResume], Receiver[store.QueueResume]) = channel.new(1u64)
+        let fresh = latest.new(arc.new(true))
+        let cmd = wire_queue_claim(
+            rig.owner,
+            mut rig.work,
+            stream,
+            binding,
+            2u64,
+            None,
+            Some(1u64),
+            false,
+            None,
+            take fresh,
+            take to,
+        )
+            ?=> |code| "the later claim closed with \(code)"
+        ordered_law_command(mut rig, ClaimOrderedQueue(take cmd))
+        match result.unwrap(channel.try_receive(ready)) {
+            QueueReady(..) => (),
+            QueueFenced => return Error("the later claim was fenced"),
+            QueueUnavailable => return Error("the later claim was unavailable"),
+            QueueBadCursor => return Error("the later claim had a bad cursor"),
+            QueueCapacity(..) => return Error("the later claim hit capacity"),
+            QueueFull => return Error("the later claim found the queue full"),
+            QueueTooEarly(n) => return Error("the later claim was too early: \(n)"),
+        }
+        let _ = replace(mut rig.work.state.requests.queue_ready, None)
+    } else {
+        let identity = match view rig.work.state.retained.head {
+            PostedHead(lease) => latest.read(lease.identity).number,
+            _ => return Error("missing live lease"),
+        }
+        ordered_law_command(mut rig, OwnerLeft(identity))
+    }
+    if option.is_some(
+        wire_step(mut rig.owner, mut rig.work, WPoll(true))
+            ?=> |code| "answer poll closed with \(code)",
+    ) {
+        return Error("answers issued under a revoked claim were written without the Head")
+    }
+    let freed = freed_calls(mut rig.work)
+    if list.len(freed) != 2u64 || freed[0u64].sequence != 0u64 || freed[1u64].sequence != 1u64 {
+        return Error("the poll did not free one head part per answer")
+    }
+    let Ok(take check) = channel.try_receive(rig.requests) else {
+        return Error("the session did not ask the Head about answers under a revoked claim")
+    }
+    let CheckQueueWrite(_) = view check else {
+        return Error("the session sent the Head something other than a write check")
+    }
+    ordered_law_command(mut rig, take check)
+    for id in 0u64 .. 2u64 {
+        let Some(
+            Revoked(send_id),
+        ) = wire_step(mut rig.owner, mut rig.work, WPoll(true))
+            ?=> |code| "revoke poll closed with \(code)" else {
+            return Error("an answer under a revoked claim was not retired")
+        }
+        if send_id != id {
+            return Error("retired answers left out of send order")
+        }
+        wire_sent(mut rig.owner, mut rig.work)
+        let parts = freed_calls(mut rig.work)
+        if list.len(parts) != 1u64 || parts[0u64].sequence != id {
+            return Error("a retired answer did not free its writer part once")
+        }
+    }
+    if option.is_some(
+        wire_step(mut rig.owner, mut rig.work, WPoll(true))
+            ?=> |code| "final poll closed with \(code)",
+    )
+        || result.is_ok(channel.try_receive(returned))
+        || result.is_ok(channel.try_receive(written)) {
+        return Error("a retired answer was written or relayed its credit")
+    }
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
+@test
+fn ordered_reclaimed_stream_fences_issued_answers(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    revoked_claim_law(tasks, clock, random, sink, 0u64)
+}
+
+@test
+fn ordered_departed_owner_fences_issued_answers(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    revoked_claim_law(tasks, clock, random, sink, 1u64)
 }
