@@ -920,3 +920,75 @@ fn mutable_carry_revalidation_skips_already_scanned_packs_and_catches_new_supers
         "generation flip must retire carried key from removed generation"
     );
 }
+
+#[test]
+fn derived_misses_share_a_listing_and_keep_exact_origins_and_revisions() {
+    use crate::kind::RECORD;
+    use hirsel_core_ids::ContentHash;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("packs");
+    let process = || Packs::new(root.clone(), Key::of(&[13; 32]), CAPACITY);
+    let mut writer = process();
+    let key = |n: u32| ContentHash::of_bytes(&n.to_le_bytes()).0;
+    let origin = [9; 32];
+    for n in 0..80 {
+        writer
+            .publish_pack(vec![put_entry_for_test((RECORD, key(n)), origin, n as u8)])
+            .unwrap();
+    }
+    let mut reader = process();
+    for n in 80..200 {
+        assert!(reader.get_derived(key(n), origin, true).unwrap().is_none());
+    }
+    assert_eq!(reader.listings, 1);
+    assert!(reader.packs.iter().all(|listed| listed.records.is_some()));
+    for n in 0..80 {
+        let got = reader.get_derived(key(n), origin, true).unwrap().unwrap();
+        assert_eq!(&*got, &[n as u8]);
+        assert!(
+            reader
+                .get_derived(key(n), hpack::LOCAL, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(reader.listings, 1);
+
+    // A later batch sees peer publications. Ordinary misses and current
+    // mutable reads still refresh independently of any batch.
+    writer
+        .publish_pack(vec![put_entry_for_test((RECORD, key(80)), origin, 80)])
+        .unwrap();
+    reader.relist();
+    assert_eq!(
+        reader
+            .get_derived(key(80), origin, true)
+            .unwrap()
+            .as_deref(),
+        Some(&[80][..])
+    );
+    writer
+        .publish_pack(vec![put_entry_for_test((RECORD, key(81)), origin, 81)])
+        .unwrap();
+    assert_eq!(
+        reader.get((RECORD, key(81)), origin).unwrap().as_deref(),
+        Some(&[81][..])
+    );
+    for v in [1, 2] {
+        let mut item = put_entry_for_test((RECORD, key(90)), origin, v);
+        item.revision = Some(u64::from(v));
+        writer.publish_pack(vec![item]).unwrap();
+        assert_eq!(
+            reader
+                .get_current((RECORD, key(90)), origin, true)
+                .unwrap()
+                .as_deref(),
+            Some(&[v][..])
+        );
+    }
+
+    fn put_entry_for_test(name: Name, origin: [u8; 32], value: u8) -> Put<Entry> {
+        super::put((name, origin), Entry::Pending(Arc::from([value])), None)
+    }
+}

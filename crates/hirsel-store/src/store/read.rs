@@ -17,7 +17,41 @@ impl Store {
                 .is_some_and(|records| records.damaged())
     }
 
+    #[cfg(any(test, feature = "test-internals"))]
+    pub fn pack_listings(&self) -> usize {
+        self.own
+            .as_ref()
+            .unwrap()
+            .with(|packs| Ok(packs.listings()))
+            .unwrap()
+    }
+
+    /// Start a batch of reproducible, immutable record probes. Refresh once
+    /// on the next lookup even when another handle already holds the packs.
+    /// Local commits invalidate the listing and pending writes remain visible.
+    pub fn begin_derived_reads(&self) -> io::Result<()> {
+        if let Some(own) = &self.own {
+            own.with(|packs| {
+                packs.relist();
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Probe an optional derivation in the batch's listing. A concurrent
+    /// publisher after the listing can only cause redundant computation.
+    /// Selections, mutable records, and dependencies of hits (e.g. blobs)
+    /// must still use the ordinary read paths.
+    pub fn get_derived(&self, key: ContentHash) -> io::Result<Option<Entry>> {
+        crate::meter::law_report::store_read(|| self.read_entry(kind::RECORD, key, true))
+    }
+
     pub fn entry(&self, kind: u8, key: ContentHash) -> io::Result<Option<Entry>> {
+        self.read_entry(kind, key, false)
+    }
+
+    fn read_entry(&self, kind: u8, key: ContentHash, derived: bool) -> io::Result<Option<Entry>> {
         if let Some(records) = &self.records {
             let entry = records.read((kind, key.0))?.map(Entry::Pending);
             if entry.is_some() || !self.overlay {
@@ -31,10 +65,10 @@ impl Store {
             && let Some(own) = &self.own
         {
             entry = own.with(|packs| {
-                if self.overlay {
-                    packs.get_forwarding((kind, key.0), self.origin, false)
+                if derived {
+                    packs.get_derived(key.0, self.origin, !self.overlay)
                 } else {
-                    packs.get((kind, key.0), self.origin)
+                    packs.get_forwarding((kind, key.0), self.origin, !self.overlay)
                 }
             })?;
         }

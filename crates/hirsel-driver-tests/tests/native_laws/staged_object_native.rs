@@ -121,3 +121,61 @@ fn staged_cranelift_link_reads_objects_published_before_a_concurrent_flip() {
         Some(7)
     );
 }
+
+#[test]
+fn grouped_native_laws_share_derivations_and_bound_pack_listings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lib = String::new();
+    let mut body = String::from("pub fn apply(x: u64) -> u64 {\n    let v0 = x\n");
+    for i in 1..=48 {
+        lib.push_str(&format!(
+            "fn step{i}[T](take x: T) -> T {{ let _: List[Inline[String, {i}]] = list.with_capacity(1); x }}\n"
+        ));
+        body.push_str(&format!("    let v{i} = step{i}(v{})\n", i - 1));
+    }
+    lib.push_str(&body);
+    lib.push_str("    v48\n}\n");
+    let app = r#"
+@test
+fn left() -> Result[(), ()] { if lib.api.apply(3) == 3 { Ok(()) } else { Error(()) } }
+@test
+fn right() -> Result[(), ()] { if lib.api.apply(4) == 3 { Ok(()) } else { Error(()) } }
+"#;
+    let mut request = library_request(app, &lib, &core_sources(), dir.path(), "store");
+    request.entry = None;
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let options = standalone_options(Backend::Cranelift, dir.path());
+    let store = Store::cas(&options.cas).unwrap();
+    let shared = hirsel_core_driver::native::StagedObjects::default();
+    let stage = |name: &str, fresh| {
+        let entry = DefPath::from_full(&format!("app@1/main/{name}")).unwrap();
+        let before = store.pack_listings();
+        let reached = product.reachable_objects(&entry, &options).unwrap();
+        assert_eq!(reached.require().unwrap().len(), 50);
+        assert_eq!(reached.materialized.rows_len(), fresh);
+        let walked = store.pack_listings();
+        assert!(
+            walked - before <= 4,
+            "{name} reach listed {} times",
+            walked - before
+        );
+        let build = product
+            .stage_cranelift_objects(&entry, reached, &options, &shared)
+            .unwrap();
+        let listings = store.pack_listings() - walked;
+        assert!(listings <= 4, "{name} staging listed {listings} times");
+        build
+    };
+    let left = stage("left", 50);
+    let right = stage("right", 1);
+    drop(product);
+    shared.pre_emit_and_release(&[&left, &right]).unwrap();
+    for (build, code) in [(left, 0), (right, 1)] {
+        let built = build.build().unwrap();
+        let output = Command::new(&built.executable).output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+    }
+}

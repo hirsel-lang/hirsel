@@ -23,6 +23,7 @@ impl Packs {
             self.packs.insert(
                 0,
                 Listed {
+                    records: None,
                     generation: active,
                     stamp,
                     added_epoch: self.epoch,

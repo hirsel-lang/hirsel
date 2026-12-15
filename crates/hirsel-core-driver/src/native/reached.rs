@@ -139,6 +139,9 @@ impl ReachedProduct for CheckProduct {
             let Some(records) = inputs.records.as_ref() else {
                 return self.reachable_inner(entry, lim, None, None, target, td);
             };
+            // The request and library side share the same writable pack
+            // directory. Both instance and cleanup misses are rebuildable.
+            records.store.begin_derived_reads()?;
             let Some(selection) = selection(self, records, entry, options)? else {
                 return self.reachable_inner(
                     entry,

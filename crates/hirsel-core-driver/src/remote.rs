@@ -914,7 +914,11 @@ pub(crate) fn load_instance(
         return Ok(Some(record));
     }
     let store = records.store(location);
-    if let Some(record) = native_object::load_instance(store, key)? {
+    if let Some(record) = store
+        .get_derived(key)?
+        .as_deref()
+        .and_then(native_object::instance)
+    {
         crate::meter::cache::record(crate::meter::cache::CacheCount::NativeObjectLocalHit, 1);
         let record = std::sync::Arc::new(record);
         crate::link_batch::insert_instance(key, std::sync::Arc::clone(&record));

@@ -92,7 +92,12 @@ impl CleanupObjects for Stored<'_> {
             return Ok(());
         }
         let io = |e: io::Error| e.to_string();
-        let bare = match self.store.get_keyed_blob(key).map_err(io)? {
+        let stored = if self.batch.is_some() {
+            self.store.get_derived_blob(key)
+        } else {
+            self.store.get_keyed_blob(key)
+        };
+        let bare = match stored.map_err(io)? {
             Some((bare, _)) => bare,
             None => self.store.put_keyed_blob(key, &build()?).map_err(io)?,
         };

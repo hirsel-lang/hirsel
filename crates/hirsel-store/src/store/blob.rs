@@ -51,6 +51,12 @@ impl Store {
         };
         Ok(self.get_blob(bare)?.map(|bytes| (bare, bytes)))
     }
+    pub fn get_derived_blob(&self, key: ContentHash) -> io::Result<Option<(Bare, Entry)>> {
+        let Some(bare) = self.get_derived(key)?.as_deref().and_then(decode_bare) else {
+            return Ok(None);
+        };
+        Ok(self.get_blob(bare)?.map(|bytes| (bare, bytes)))
+    }
     pub fn has_keyed_blob(&self, key: ContentHash) -> io::Result<bool> {
         let Some(bare) = self.get(key)?.as_deref().and_then(decode_bare) else {
             return Ok(false);

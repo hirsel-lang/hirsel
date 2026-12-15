@@ -35,12 +35,46 @@ struct Listed {
     stamp: String,
     added_epoch: u64,
     pack: Pack,
+    records: Option<Box<[u64]>>,
 }
 
 impl Listed {
     fn get_revised(&self, name: Name, origin: [u8; 32]) -> Option<(Option<u64>, hpack::Bytes)> {
+        if name.0 == super::kind::RECORD
+            && let Some(words) = &self.records
+        {
+            let (index, bits) = Self::record_bits(&name.1, words.len());
+            if words[index] & bits != bits {
+                return None;
+            }
+        }
         self.pack
             .entry_revised(self.pack.find(name.0, &name.1, |id| *id == origin)?)
+    }
+
+    // A blocked Bloom filter over immutable index rows. A positive always
+    // goes through the full name, origin, revision and integrity checks.
+    fn record_bits(name: &[u8; 32], words: usize) -> (usize, u64) {
+        let block = u32::from_le_bytes(name[..4].try_into().unwrap()) as usize & (words - 1);
+        let bits = (1 << (name[4] & 63)) | (1 << (name[5] & 63)) | (1 << (name[6] & 63));
+        (block, bits)
+    }
+
+    fn index_records(&mut self, budget: &mut usize) {
+        let count = self.pack.rows().div_ceil(8).next_power_of_two().min(1024);
+        if count > *budget {
+            return;
+        }
+        let mut words = vec![0u64; count];
+        for i in 0..self.pack.rows() {
+            let row = self.pack.row(i);
+            if row.kind == super::kind::RECORD {
+                let (index, bits) = Self::record_bits(&row.name, count);
+                words[index] |= bits;
+            }
+        }
+        self.records = Some(words.into_boxed_slice());
+        *budget -= count;
     }
 
     fn has_entry(&self, name: Name, origin: [u8; 32]) -> bool {
@@ -77,6 +111,9 @@ pub struct Packs {
     key: Key,
     capacity: Option<u64>,
     listed: bool,
+    derived_misses: usize,
+    #[cfg(any(test, feature = "test-internals"))]
+    listings: usize,
     epoch: u64,
     active: Option<u64>,
     packs: Vec<Listed>,
@@ -109,6 +146,9 @@ impl Packs {
             key,
             capacity,
             listed: false,
+            derived_misses: 0,
+            #[cfg(any(test, feature = "test-internals"))]
+            listings: 0,
             epoch: 0,
             active: None,
             packs: Vec::new(),
@@ -186,13 +226,17 @@ impl Packs {
 
     fn list_packs(&mut self, current: bool) -> io::Result<usize> {
         self.listed = false;
-        let mut previous: FxHashMap<(u64, String), (Pack, u64)> = self
+        #[cfg(any(test, feature = "test-internals"))]
+        {
+            self.listings += 1;
+        }
+        let mut previous: FxHashMap<_, _> = self
             .packs
             .drain(..)
             .map(|listed| {
                 (
                     (listed.generation, listed.stamp),
-                    (listed.pack, listed.added_epoch),
+                    (listed.pack, listed.added_epoch, listed.records),
                 )
             })
             .collect();
@@ -226,11 +270,12 @@ impl Packs {
                     None if refused.contains(&name) => None,
                     None => self.open(generation, &name.1)?.map(|pack| {
                         opened_any = true;
-                        (pack, next_epoch)
+                        (pack, next_epoch, None)
                     }),
                 };
                 match pack {
-                    Some((pack, added_epoch)) => self.packs.push(Listed {
+                    Some((pack, added_epoch, records)) => self.packs.push(Listed {
+                        records,
                         generation,
                         stamp: name.1,
                         added_epoch,
@@ -252,7 +297,8 @@ impl Packs {
         let mut unlinked: Vec<_> = previous.into_iter().collect();
         unlinked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         self.packs.extend(unlinked.into_iter().map(
-            |((generation, stamp), (pack, added_epoch))| Listed {
+            |((generation, stamp), (pack, added_epoch, records))| Listed {
+                records,
                 generation,
                 stamp,
                 added_epoch,
@@ -367,6 +413,46 @@ impl Packs {
         origin: [u8; 32],
         forward: bool,
     ) -> io::Result<Option<Entry>> {
+        if let Some(entry) = self.get_listed(name, origin, forward)? {
+            return Ok(Some(entry));
+        }
+        self.list()?;
+        Ok(self.lookup(name, origin, forward)?.map(Entry::Packed))
+    }
+
+    #[cfg(any(test, feature = "test-internals"))]
+    pub(super) fn listings(&self) -> usize {
+        self.listings
+    }
+
+    pub(super) fn get_derived(
+        &mut self,
+        key: [u8; 32],
+        origin: [u8; 32],
+        forward: bool,
+    ) -> io::Result<Option<Entry>> {
+        let entry = self.get_listed((super::kind::RECORD, key), origin, forward)?;
+        // Pay for scanning the indexes only on a large, miss-heavy walk.
+        // At most 32 MiB per open store, 8 KiB per pack. Newly published
+        // packs without a filter simply use the ordinary search.
+        if entry.is_none() && self.packs.len() >= 64 && self.derived_misses < 32 {
+            self.derived_misses += 1;
+            if self.derived_misses == 32 {
+                let mut budget = (32 << 20) / size_of::<u64>();
+                for listed in &mut self.packs {
+                    listed.index_records(&mut budget);
+                }
+            }
+        }
+        Ok(entry)
+    }
+
+    fn get_listed(
+        &mut self,
+        name: Name,
+        origin: [u8; 32],
+        forward: bool,
+    ) -> io::Result<Option<Entry>> {
         let key = (name, origin);
         if let Some(bytes) = self
             .uncached
@@ -375,10 +461,6 @@ impl Packs {
         {
             return Ok(Some(Entry::Pending(bytes.clone())));
         }
-        if let Some(bytes) = self.lookup(name, origin, forward)? {
-            return Ok(Some(Entry::Packed(bytes)));
-        }
-        self.list()?;
         Ok(self.lookup(name, origin, forward)?.map(Entry::Packed))
     }
 
