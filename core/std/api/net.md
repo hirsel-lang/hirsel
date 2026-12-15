@@ -140,10 +140,12 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
   ranking a truncated prefix, enforce
   `min(out_spare, member.credit, max_take_bytes, class_remaining)` before issuing
   `host.shared_take_selected` via pre-allocated power-of-two scratch tiers with delta-only
-  length adjustment (O(1) with zero prefix writes on warm same-cap and dry calls, strictly
-  O(cap) worst-case prefix adjustment) so excess bytes and credit stay intact on the
-  socket, and refuse stale decisions with `StaleDecision` after deferral,
-  reclassification, rank or credit changes, or consumption.
+  length adjustment so excess bytes and credit stay intact on the socket, and refuse stale
+  decisions with `StaleDecision` after deferral, reclassification, rank or credit changes,
+  or consumption. Only a warm unchanged prefix writes 0 bytes; alternating different caps
+  that land on the same power-of-two tier (for example, 65,536 with prefix 0 and 32,769
+  with prefix 32,767 on the 65,536 tier) can still write up to `tier_cap - cap` bytes
+  (32,767 bytes) even on dry calls.
 - **Pre-issue refusals.** Non-credit/unbounded, served, and simulated transports as well as
   recorded runs and zero-room buffers are refused before issuing host discovery or reads.
   Native credit-controlled TLS members surface incomplete-record `TimedOut` as
