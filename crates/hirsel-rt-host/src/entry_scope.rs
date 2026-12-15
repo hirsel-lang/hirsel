@@ -36,6 +36,8 @@ pub(crate) struct Scope<'a> {
         Option<hirsel_rt_kernel::installed::Installed<Box<crate::secret::rights::SeatRights>>>,
     /// The lifecycle stream of a serving or prepare launch.
     pub(crate) control: Option<OwnedFd>,
+    pub(crate) role: super::grants::StartupRole,
+    pub(crate) accepts_links: bool,
     /// The Front stream of a serving launch.
     pub(crate) front: Option<OwnedFd>,
     /// The serving launch's scratch directory, an absolute path.
@@ -379,7 +381,28 @@ impl OsProcess {
             if stream && (host_control.is_none() || host_front.is_none() || listener.is_none()) {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
-            if host_control.is_some() && (describe_mode || dry_run || installing) {
+            use super::grants::StartupRole;
+            let role = if preparing {
+                StartupRole::Prepare
+            } else if wake {
+                StartupRole::Writer
+            } else if dev_store {
+                StartupRole::Dev
+            } else {
+                StartupRole::Reader
+            };
+            if host_control.is_some()
+                && (describe_mode
+                    || preview_mode
+                    || dry_run
+                    || installing
+                    || OUTPUT_ONLY
+                    || ops.directory_ops.is_null()
+                    || ops.place_ops.is_null()
+                    || (!preparing && !matches!(options.generation, Some(1..))))
+                || host_control.is_none()
+                    && (wake || (dev_store && !installing) || options.generation.is_some())
+            {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
             let unix = !describe_mode
@@ -458,6 +481,8 @@ impl OsProcess {
                     operator,
                     resolver: broker,
                     seat,
+                    role,
+                    accepts_links: host_front.is_some() && places.is_some(),
                     control: host_control,
                     front: host_front,
                     scratch,
@@ -549,6 +574,11 @@ pub unsafe fn launch_host<'a>(
     run: *const Config,
 ) -> Option<&'a (std::sync::Arc<super::ServingStartup>, super::InstallServing)> {
     unsafe { os_process(run)?.host.as_ref() }
+}
+
+pub(crate) unsafe fn link_attachment(run: *const Config) -> Option<u64> {
+    let places = unsafe { os_process(run) }?._places.as_ref()?;
+    (places.attachment != 0).then_some(places.attachment)
 }
 
 /// The OS launcher's bound source table, or null for any other run.

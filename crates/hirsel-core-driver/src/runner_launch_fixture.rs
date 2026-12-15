@@ -352,7 +352,9 @@ fn admission_derives_serving_placement_from_the_checked_root() {
         let product = Driver::new(hirsel_compiler_id::IDENTITY)
             .check(request, &mut Meter::new(false))
             .map_err(|error| error.to_string())?;
-        assert!(product.accepted(), "{:?}", product.diagnostics);
+        if !product.accepted() {
+            return Err(format!("{:?}", product.diagnostics));
+        }
         let reached = product
             .reachable_recipe(&entry, &options)
             .map_err(|e| e.to_string())?;
@@ -392,12 +394,11 @@ fn registration(mut r: runner.Registry[(), ()]) -> Result[(), runner.RegisterErr
     Ok(())
 }
 fn schema(mut d: store.Declare) -> Result[(), store.Error] { Ok(()) }
-fn serve(_c: Clock) -> Result[(), Exit] { Ok(()) }
+fn serve(_c: Clock, _entry: places.ServingEntry) -> Result[(), Exit] { Ok(()) }
 pub fn main(c: Clock) -> Result[(), Exit] {
-    let Some(factory) = runner.launch_factory(c, code.describe(registration), code.describe(schema),
+    let Some(_) = runner.launch_factory(c, code.describe(registration), code.describe(schema),
         code.describe(serve))? else { return Ok(()) }
-    let start = code.callable(factory)
-    start(c)
+    Ok(())
 }
 "#;
     let place = publish("placed", place_source, 65536).unwrap();
@@ -409,20 +410,32 @@ pub fn main(c: Clock) -> Result[(), Exit] {
     let Role::Serve(Serve::Place(binding)) = &place.exports[0].role else {
         panic!("the checked Place was published as Program")
     };
-    let invalid = place_source
-        .replace("fn serve(_c: Clock)", "fn serve(_c: u64)")
-        .replace("start(c)", "start(42u64)");
-    let refusal = publish("invalid", &invalid, 65536).unwrap_err();
-    assert!(
-        refusal.contains("do not form a typed placement"),
-        "{refusal}"
-    );
+    for (name, signature) in [
+        ("invalid", "_c: u64, _entry: places.ServingEntry"),
+        ("missing", "_c: Clock"),
+        (
+            "duplicate",
+            "_c: Clock, _x: places.ServingEntry, _entry: places.ServingEntry",
+        ),
+        ("wrong", "_c: Clock, _entry: Args"),
+    ] {
+        let invalid = place_source.replace("_c: Clock, _entry: places.ServingEntry", signature);
+        let refusal = publish(name, &invalid, 65536).unwrap_err();
+        assert!(refusal.contains("PROG-3"), "{name}: {refusal}");
+    }
     let mut wrong_activation = binding.clone();
     wrong_activation.activation.address = binding.factory.address;
     let mut wrong = binding.clone();
     std::mem::swap(&mut wrong.schema, &mut wrong.factory);
+    let mut stale = binding.clone();
+    stale.registration.address = binding.schema.address;
     let cases = [
         (&plain, plain.exports[0].role.clone(), None),
+        (
+            &place,
+            Role::Serve(Serve::Place(stale)),
+            Some("Binding(Place identities differ from Serve root)"),
+        ),
         (&place, place.exports[0].role.clone(), None),
         (
             &place,

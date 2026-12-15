@@ -37,6 +37,43 @@ fn resealed(module: &Module<'_>, mut bytes: Vec<u8>, at: usize) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn private_setup_cannot_supply_the_factory_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = fixture(dir.path());
+    let source = package.join("main.hirsel");
+    let text = std::fs::read_to_string(&source).unwrap();
+    let attempted = text.replace(
+        "let captured = 37u8",
+        "if args.len(a) == 1u64 { return class_serve(a, clock, process, errors, tasks) }\n    let captured = 37u8",
+    );
+    assert_ne!(attempted, text);
+    std::fs::write(source, attempted).unwrap();
+    let image = dir.path().join("private.mod");
+    let attempt = Command::new(dir.path().join("toolchain/hirsel"))
+        .arg("build")
+        .arg(package)
+        .args(["--locked", "--backend", "cranelift", "--emit", "module"])
+        .args([
+            "--entry",
+            "local/mixed@1/main/class_main",
+            "--grant",
+            "Clock",
+            "-o",
+        ])
+        .arg(&image)
+        .env("XDG_CACHE_HOME", dir.path().join("cache"))
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&attempt.stderr);
+    assert!(!attempt.status.success(), "{message}");
+    assert!(
+        message.contains("CAP-1") && message.contains("ServingEntry"),
+        "{message}"
+    );
+    assert!(!image.exists());
+}
+
 pub(super) fn exercise(artifacts: &Path) {
     use hirsel_code::Refusal;
     use hirsel_rt_host::runner_bindings::{ClassInstall, ClassInstallInput};
@@ -154,6 +191,8 @@ pub(super) fn exercise(artifacts: &Path) {
         let installed_prepare = prepared.prepare();
         let prepare_owner = Arc::clone(prepared.bindings());
         let installed_class = installed.class_install();
+        let factory_owner = Arc::clone(installed.bindings());
+        let factory = factory_owner.serving_factory().unwrap();
         drop(prepared);
         drop(installed);
         let mut config = hirsel_pack::config(
@@ -177,27 +216,17 @@ pub(super) fn exercise(artifacts: &Path) {
             .install_prepare(&prepare, &bytes, digest)
             .unwrap();
         let valid = [0; 8];
-        for (entry, argc, fates, expected_exit, expected_cause) in [
-            (installed_class, 0, None, capture, None),
-            (
-                installed_class,
-                1,
-                None,
-                0,
-                Some(b"ClassInstallCallsServingFactory".as_slice()),
-            ),
-            (installed_prepare, 0, Some(valid.as_slice()), capture, None),
-            (
-                installed_prepare,
-                1,
-                Some(valid.as_slice()),
-                0,
-                Some(b"PrepareCallsServingFactory".as_slice()),
-            ),
-            (installed_prepare, 2, Some(valid.as_slice()), 89, None),
-            (installed_prepare, 2, None, 1, None),
-            (installed_prepare, 2, Some(&[0xff][..]), 1, None),
-            (malformed.prepare(), 2, None, 1, None),
+        // Try the real factory adapter under each private execution. Neither
+        // designation may enter authored serving code or write a main result.
+        for (entry, argc, fates, expected_exit) in [
+            (installed_class, 0, None, Some(capture)),
+            (installed_class, 1, None, None),
+            (installed_prepare, 0, Some(valid.as_slice()), Some(capture)),
+            (installed_prepare, 1, Some(valid.as_slice()), None),
+            (installed_prepare, 2, Some(valid.as_slice()), Some(89)),
+            (installed_prepare, 2, None, Some(1)),
+            (installed_prepare, 2, Some(&[0xff][..]), Some(1)),
+            (malformed.prepare(), 2, None, Some(1)),
         ] {
             let execution = Execution::contained();
             let startup = (entry == installed_class).then(|| {
@@ -231,22 +260,24 @@ pub(super) fn exercise(artifacts: &Path) {
                 hirsel_rt_host::runner_bindings::bind_prepare_fields(&execution, &metadata)
                     .unwrap();
             }
-            let mut result = MainResult::default();
-            let mut refusal = Vec::new();
+            let mut result = MainResult {
+                kind: u8::MAX,
+                exit: u8::MAX,
+                ..MainResult::default()
+            };
+            let mut returned = None;
+            let target = if expected_exit.is_none() {
+                factory
+            } else {
+                entry
+            };
             let status = configured_worker(
                 64 << 20,
                 &[],
                 |ctx| {
-                    let entry: Entry = unsafe { std::mem::transmute(entry) };
-                    let status = unsafe { entry(ctx, (*ctx).run, &mut result) };
-                    if status != 0 {
-                        let chain = unsafe { &(*ctx).causes };
-                        if let Some(message) = chain.iter().find_map(|cause| cause.message()) {
-                            refusal.extend_from_slice(unsafe {
-                                std::slice::from_raw_parts(message.data, message.len as usize)
-                            });
-                        }
-                    }
+                    // Both adapters use the process ABI and their images stay pinned.
+                    let call: Entry = unsafe { std::mem::transmute(target) };
+                    returned = Some(unsafe { call(ctx, (*ctx).run, &mut result) });
                     0
                 },
                 |cfg, trampoline| {
@@ -268,11 +299,14 @@ pub(super) fn exercise(artifacts: &Path) {
                 },
             );
             assert_eq!(status, Ok(0));
-            if let Some(expected) = expected_cause {
-                assert_eq!(refusal, expected);
+            if let Some(exit) = expected_exit {
+                assert_eq!(returned, Some(0));
+                assert_eq!((result.kind, result.exit), (2, exit));
             } else {
-                assert!(refusal.is_empty(), "{refusal:?}");
-                assert_eq!((result.kind, result.exit), (2, expected_exit));
+                assert_eq!(returned, Some(1));
+                assert_eq!((result.kind, result.exit), (u8::MAX, u8::MAX));
+                assert!(result.text.is_null());
+                assert_eq!(result.text_len, 0);
             }
             assert!(startup.is_none_or(|install| install.answer().is_none()));
         }

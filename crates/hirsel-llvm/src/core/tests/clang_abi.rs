@@ -201,12 +201,12 @@ fn hirsel_declarations(target: Target) -> BTreeMap<String, Decl> {
     sources.extend(HostOp::ALL.iter().map(|&op| host_abi::provider_source(op)));
     sources.push(
         "core v1
-sig g0 = (u64, u64) -> (u64)
+sig g0 = (u64, u64, u64) -> (u64)
 inst n0 = test@0/abi/seat_right [] []
 fn f0 = n0 g0 {
-b0(v0: u64, v1: u64):
-  v2: u64 = call rt.seat_right g0 (v0, v1)
-  return v2
+b0(v0: u64, v1: u64, v2: u64):
+  v3: u64 = call rt.seat_right g0 (v0, v1, v2)
+  return v3
 }"
         .into(),
     );

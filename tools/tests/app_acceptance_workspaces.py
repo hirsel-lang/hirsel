@@ -324,7 +324,6 @@ fn configuration(
     let selected = runner.launch_selection(args) ?=> Usage
     let session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
     Ok(runner.PlaceSetup(
-        startup: None,
         backing: runner.group_store_target(directory),
         sizes: store.default_settings(),
         selection: take selected,
@@ -359,6 +358,7 @@ fn serve(
     process: Process,
     errors: Stderr,
     trace_sink: Telemetry,
+    entry: places.ServingEntry,
 ) -> Result[(), Exit] waits {
     runner.serve_main(
         process,
@@ -369,6 +369,7 @@ fn serve(
             let config = runner.place_config(take setup, None, None, None) ?=> Start
             Ok(
                 runner.serve_installed(
+                    entry,
                     args,
                     take config,
                     take stop,

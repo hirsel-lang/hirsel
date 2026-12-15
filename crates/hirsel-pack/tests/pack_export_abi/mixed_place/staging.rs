@@ -258,8 +258,30 @@ pub(super) fn exercise(pool: &hirsel_rt_kernel::units::HostPool, starter: &Path)
     let said = || std::fs::read_to_string(&diagnostics).unwrap_or_default();
     ContainedWorker::scope(|runtime| {
         let slot = PackedSlot::new(loader);
+        let grants = ExecutionGrants::open(
+            &first.plan,
+            ExecutionScope {
+                workdir: std::fs::File::open(work.path()).unwrap().into(),
+                assets: None,
+                args: ["--hirsel-activation=0", "--origin", "http://127.0.0.1:1"]
+                    .map(|word| word.as_bytes().to_vec())
+                    .into(),
+                launch: serving_launch(&first.recipe, first.digest, &first.plan.target, N_PLACE)
+                    .with_serving_generation(1),
+                stdout: None,
+                stderr: Some(std::fs::File::create(&diagnostics).unwrap().into()),
+                serving: Some(ServingScope {
+                    front,
+                    control,
+                    places: None,
+                    scratch: scratch.path().to_owned(),
+                }),
+            },
+        )
+        .unwrap();
+        let drain = grants.stop_request().expect("the starter holds Process");
         let mut place = slot
-            .stage(runtime, 0, &first.image, first.plan.root_limit, N_PLACE)
+            .stage_serving(runtime, &first.image, grants)
             .and_then(|staged| staged.publish(runtime))
             .unwrap();
         let query = place
@@ -286,33 +308,11 @@ pub(super) fn exercise(pool: &hirsel_rt_kernel::units::HostPool, starter: &Path)
         assert_eq!(declarations(), Ok(first_slots));
         let mut head = place.head_checkout();
         let stop = place.stop_handle();
-        let grants = ExecutionGrants::open(
-            &first.plan,
-            ExecutionScope {
-                workdir: std::fs::File::open(work.path()).unwrap().into(),
-                assets: None,
-                args: ["--hirsel-activation=0", "--origin", "http://127.0.0.1:1"]
-                    .map(|word| word.as_bytes().to_vec())
-                    .into(),
-                launch: serving_launch(&first.recipe, first.digest, &first.plan.target, N_PLACE)
-                    .with_serving_generation(1),
-                stdout: None,
-                stderr: Some(std::fs::File::create(&diagnostics).unwrap().into()),
-                serving: Some(ServingScope {
-                    front,
-                    control,
-                    places: None,
-                    scratch: scratch.path().to_owned(),
-                }),
-            },
-        )
-        .unwrap();
-        let drain = grants.stop_request().expect("the starter holds Process");
         let (ended, end) = std::sync::mpsc::channel();
         // SAFETY: the grants come from the plan of the release this image was
         // built from, and nothing else enters its Execution.
         let root = unsafe {
-            place.serve(runtime, &mut loader.worker(), pool, grants, move |result| {
+            place.serve(runtime, &mut loader.worker(), pool, move |result| {
                 let _ = ended.send(result);
             })
         }

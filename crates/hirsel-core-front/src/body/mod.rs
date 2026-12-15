@@ -812,13 +812,12 @@ impl Program<'_> {
         let grants = crate::test_functions::entry_grants(self, fd);
         for param in &fd.params {
             if param.ty != ERROR
-                && (param.mode != Mode::View
+                && (self.serving_entry(param.ty)
+                    || param.mode != Mode::View
                     || (core(param.ty, &["Args"]).is_none() && core(param.ty, grants).is_none()))
             {
-                refusals.push(refusal(
-                    "PROG-3",
-                    param.site,
-                    "an entry parameter is an unmarked capability or `Args`",
+                refusals.push(refusal("PROG-3", param.site,
+                    "only a selected Place factory takes `ServingEntry` alongside ordinary entry grants",
                 ));
             }
         }

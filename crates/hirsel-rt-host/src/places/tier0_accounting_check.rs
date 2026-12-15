@@ -20,6 +20,7 @@ use hirsel_rt_kernel::{
     entry::Grant,
     process::Config,
     provider::{IoError, Outcome, Provider, Request, STEP_DONE, STEP_PENDING, Step},
+    run_stop::{Execution, ExecutionScope},
     tasks::SchedulerProvider,
 };
 use std::{
@@ -116,7 +117,7 @@ fn net_rules() -> RulesStorage {
     RulesStorage::new(grant.rules)
 }
 
-fn grants_for(provider: &Provider, binding: &Binding, net: &RulesStorage) -> [Grant; 2] {
+fn grants_for(provider: &Provider, binding: &Binding, net: &RulesStorage) -> [Grant; 3] {
     [
         Grant {
             kind: GrantKind::Places as u8,
@@ -128,6 +129,12 @@ fn grants_for(provider: &Provider, binding: &Binding, net: &RulesStorage) -> [Gr
             kind: GrantKind::Net as u8,
             provider: std::ptr::from_ref(provider),
             handle: net.handle(),
+            terminal: false,
+        },
+        Grant {
+            kind: GrantKind::Dir as u8,
+            provider,
+            handle: 0,
             terminal: false,
         },
     ]
@@ -176,8 +183,11 @@ pub fn check_tier0_ordinary_memory_accounting() -> std::io::Result<()> {
     let holder_cfg = make_config(1 << 20, &provider, &holder_grants, &launch);
     let mut opener_ctx = hirsel_rt_kernel::context::new(1 << 20);
     opener_ctx.run = &raw const opener_cfg;
+    let execution = Execution::contained();
+    let _scope = unsafe { ExecutionScope::enter(&execution) };
     let mut holder_ctx = hirsel_rt_kernel::context::new(1 << 20);
     holder_ctx.run = &raw const holder_cfg;
+    let entry = unsafe { super::wire_check::link_entry(&execution, &holder_ctx) }?;
 
     let token = *b"t0-acct-narrow!!";
     let server = std::thread::spawn(move || -> std::io::Result<()> {
@@ -279,7 +289,7 @@ pub fn check_tier0_ordinary_memory_accounting() -> std::io::Result<()> {
     let holder_before = holder_ctx.available();
     let mut acc_out = empty_buf();
     let accepted = unsafe {
-        hirsel_core_place_link_accept(&raw mut holder_ctx, 0, ROOM_HOLDER, &raw mut acc_out, 0)
+        hirsel_core_place_link_accept(&raw mut holder_ctx, entry, ROOM_HOLDER, &raw mut acc_out, 0)
     };
     assert_eq!(
         (accepted.status, accepted.error, accepted.value),
@@ -440,6 +450,8 @@ pub fn check_tier0_payer_release_on_refusal_and_cancel() -> std::io::Result<()> 
     //    charge is held while pending, then immediately refunded on `Outcome::CANCELLED`.
     {
         let (binding, mut peer) = start_binding()?;
+        let execution = Execution::contained();
+        let _scope = unsafe { ExecutionScope::enter(&execution) };
         let mut ctx = hirsel_rt_kernel::context::new(1 << 20);
         let probe = CancelProbe {
             ctx: &raw const ctx,
@@ -449,6 +461,7 @@ pub fn check_tier0_payer_release_on_refusal_and_cancel() -> std::io::Result<()> 
         let grants = grants_for(&cancel_prov, &binding, &net);
         let cfg = make_config(1 << 20, &cancel_prov, &grants, &launch);
         ctx.run = &raw const cfg;
+        let entry = unsafe { super::wire_check::link_entry(&execution, &ctx) }?;
 
         let before = ctx.available();
         let (p, b) = (view(&same_pack), view(WS_BASE));
@@ -484,8 +497,9 @@ pub fn check_tier0_payer_release_on_refusal_and_cancel() -> std::io::Result<()> 
             .observed_while_pending
             .store(u64::MAX, Ordering::Release);
         let mut acc_out = empty_buf();
-        let cancelled_acc =
-            unsafe { hirsel_core_place_link_accept(&raw mut ctx, 0, ROOM, &raw mut acc_out, 0) };
+        let cancelled_acc = unsafe {
+            hirsel_core_place_link_accept(&raw mut ctx, entry, ROOM, &raw mut acc_out, 0)
+        };
         assert_eq!(cancelled_acc.status, Outcome::CANCELLED.status);
         assert_eq!(
             probe.observed_while_pending.load(Ordering::Acquire),
@@ -507,7 +521,7 @@ pub fn check_tier0_payer_release_on_refusal_and_cancel() -> std::io::Result<()> 
         ctx.run = &raw const sync_cfg;
         let mut ok_out = empty_buf();
         let accepted =
-            unsafe { hirsel_core_place_link_accept(&raw mut ctx, 0, ROOM, &raw mut ok_out, 0) };
+            unsafe { hirsel_core_place_link_accept(&raw mut ctx, entry, ROOM, &raw mut ok_out, 0) };
         assert_eq!(
             (accepted.status, accepted.error, accepted.value),
             (0, IoError::OK, 0)
@@ -535,8 +549,11 @@ pub fn check_tier0_payer_release_on_refusal_and_cancel() -> std::io::Result<()> 
         let acc_cfg = make_config(tight_limit, &sync, &acc_grants, &launch);
         let mut open_ctx = hirsel_rt_kernel::context::new(tight_limit);
         open_ctx.run = &raw const open_cfg;
+        let execution = Execution::contained();
+        let _scope = unsafe { ExecutionScope::enter(&execution) };
         let mut acc_ctx = hirsel_rt_kernel::context::new(tight_limit);
         acc_ctx.run = &raw const acc_cfg;
+        let entry = unsafe { super::wire_check::link_entry(&execution, &acc_ctx) }?;
 
         let tok_open_fail = *b"open-reply-oom!!";
         let tok_acc_fail = *b"acc-reply-oom!!!";
@@ -594,7 +611,7 @@ pub fn check_tier0_payer_release_on_refusal_and_cancel() -> std::io::Result<()> 
         let acc_before = acc_ctx.available();
         let mut acc_out = empty_buf();
         let failed_acc = unsafe {
-            hirsel_core_place_link_accept(&raw mut acc_ctx, 0, ROOM, &raw mut acc_out, 0)
+            hirsel_core_place_link_accept(&raw mut acc_ctx, entry, ROOM, &raw mut acc_out, 0)
         };
         assert_eq!(failed_acc.error, IoError { tag: 1, code: 0 });
         assert_eq!(acc_out.len, 0);

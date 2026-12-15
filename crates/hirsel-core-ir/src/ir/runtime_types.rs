@@ -283,6 +283,10 @@ pub enum RtOp {
     Xxh3Short,
     Xxh3Stripes,
     Xxh3Blocks,
+    PrepareSession,
+    StagedBindings {
+        output: TypeId,
+    },
     LifecycleSession,
     StartupScratch,
     FrontSession,

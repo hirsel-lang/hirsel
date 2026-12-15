@@ -51,11 +51,13 @@ The checker refuses `wire`, `triggers`, and `grants` in `PlaceSetup`.
 install, a store dry run, verify or repair, or a prepare. So `./place --hirsel-install`
 needs no serving arguments. Any other launch of `main` is refused
 `Missing("serving startup")`. Its host serves it through the factory: `serve` is the
-only start the package writes. It reads the arguments only serving needs, then calls
+only start the package writes. Its last parameter is `entry: places.ServingEntry`,
+after all of `main`'s ordinary parameters. Only the launcher supplies it. Keep it
+out of the ordinary setup and capture it in the serving callback. The factory calls
 `runner.serve_main(process, errors, tasks, start)`, where `start` builds the setup, adds
 the binding, mints, and trigger author with
 `runner.place_config(setup, wire, grants, trigger_author)` and calls
-`runner.serve_installed(args, config, stop, runner.status_root(), errors)`. A
+`runner.serve_installed(entry, args, config, stop, runner.status_root(), errors)`. A
 place with declared trigger entries supplies `Some(caller)` as `trigger_author`.
 
 A **Program** that starts a Place, such as a law, a crash fixture or an embedded app,

@@ -28,6 +28,7 @@ pub struct Carried {
     pub returns: u32,
 }
 
+const SERVING_ENTRY: u32 = hirsel_core_ir::normal::ExportDeclaration::SERVING_ENTRY;
 const FUNCTION: u32 = 1 << 31;
 
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -60,6 +61,9 @@ pub fn names(mask: u32) -> Vec<&'static str> {
 
 pub fn carried_names(mask: u32) -> Vec<&'static str> {
     let mut result = names(mask);
+    if mask & SERVING_ENTRY != 0 {
+        result.push("ServingEntry");
+    }
     if mask & FUNCTION != 0 {
         result.push("function");
     }
@@ -215,6 +219,7 @@ fn core_kind(path: &DefPath) -> u32 {
         "Task" => "Tasks",
         "Proc" => "Exec",
         "StaticFn" => return FUNCTION,
+        "ServingEntry" if path.is_core("places.ServingEntry") => return SERVING_ENTRY,
         name => name,
     };
     GRANT_NAMES

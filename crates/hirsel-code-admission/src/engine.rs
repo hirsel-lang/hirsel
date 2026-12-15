@@ -37,12 +37,14 @@ pub fn visit(
                 RtOp::FrontSession
                 | RtOp::IngressRight
                 | RtOp::SeatRight
+                | RtOp::PrepareSession
                 | RtOp::LifecycleSession
                 | RtOp::StartupScratch
                 | RtOp::PrepareFields { .. }
                 | RtOp::ClassInstallFields { .. }
                 | RtOp::ClassInstallReply
                 | RtOp::ServingFields { .. }
+                | RtOp::StagedBindings { .. }
                 | RtOp::InstalledBindings { .. } => require(Requirement::StartupGetter)?,
                 RtOp::AdoptBindings { .. } | RtOp::ReleaseBindings => {
                     require(Requirement::InstalledBinding)?

@@ -35,6 +35,9 @@ pub(crate) fn bind_entry(p: &mut Program<'_>, entry: &DefPath, test: bool) -> En
             .params
             .iter()
             .map(|param| {
+                if p.serving_entry(param.ty) {
+                    return Err("PROG-3 reserves ServingEntry for the selected factory");
+                }
                 let TyKind::Adt(d, args) = p.types.kind(param.ty) else {
                     return Err("entry parameter has no provider handle type");
                 };
@@ -96,4 +99,48 @@ pub struct EntryAbi {
     /// PROG-3: the text of an `Error(e)` whose `E` is not `Exit`.
     pub error_text: Option<hirsel_core_layout::show::Show>,
     pub parameters: Vec<EntryParameter>,
+}
+
+#[test]
+fn ordinary_entry_and_pack_selection_cannot_supply_a_serving_entry() {
+    use crate::{CheckRequest, Driver, ExportSelection, LibraryInput, Meter};
+    for parameter in ["Args", "places.ServingEntry"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!("pub fn main(a: {parameter}) -> Result[(), Exit] {{ Ok(()) }}");
+        let mut inputs = hirsel_driver_fixtures::native_source_inputs(&source, dir.path());
+        let places = dir.path().join("places.hirsel");
+        std::fs::write(&places, "pub opaque type ServingEntry\n").unwrap();
+        inputs.packages[1]
+            .sources
+            .push(hirsel_core_resolve::ModuleSource::disk(
+                places,
+                vec!["places".into()],
+                true,
+            ));
+        let main = DefPath::from_full("app@1/main/main").unwrap();
+        let mut request = CheckRequest {
+            manifest: None,
+            inputs,
+            store: dir.path().join("store"),
+            library: LibraryInput::Sources,
+            entry: Some(main.clone()),
+        };
+        let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+        let mut meter = Meter::new(false);
+        let ordinary = driver.check(request.clone(), &mut meter).unwrap();
+        if parameter == "Args" {
+            assert!(ordinary.accepted(), "{:?}", ordinary.diagnostics);
+            assert!(ordinary.serving_selection.is_none());
+            continue;
+        }
+        assert!(!ordinary.accepted());
+        assert!(format!("{:?}", ordinary.diagnostics).contains("PROG-3"));
+        request.entry = None;
+        let selection = ExportSelection::plain(main);
+        let product = driver
+            .check_pack_exports(request, std::slice::from_ref(&selection), &mut meter)
+            .unwrap();
+        assert!(product.accepted(), "{:?}", product.diagnostics);
+        assert!(!product.pack_exports.contains_key(&selection));
+    }
 }

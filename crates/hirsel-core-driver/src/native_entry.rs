@@ -747,7 +747,14 @@ impl<'a> Plan<'a> {
         let entry = object
             .declare_function("__hirsel_entry", Linkage::Local, &signature)
             .map_err(error)?;
-        adapter::emit(&mut object, &mut unwind, self, entry, signature, None)?;
+        adapter::emit(
+            &mut object,
+            &mut unwind,
+            self,
+            entry,
+            signature,
+            adapter::Entry::Program,
+        )?;
         if let Some(manifest) = &self.manifest {
             embed::emit(
                 &mut object,
@@ -809,23 +816,28 @@ impl Plan<'_> {
     ) -> Result<Vec<u8>> {
         let mut object = object(target)?;
         let mut unwind = Unwind::new(object.isa()).map_err(error)?;
-        for (symbol, plan) in [
-            (hirsel_mod::SERVING_FACTORY, self),
-            (hirsel_mod::CLASS_INSTALL, install),
-            (hirsel_mod::PREPARE, prepare),
+        for (symbol, plan, role) in [
+            (
+                hirsel_mod::SERVING_FACTORY,
+                self,
+                adapter::Entry::ServingFactory,
+            ),
+            (
+                hirsel_mod::CLASS_INSTALL,
+                install,
+                adapter::Entry::ClassInstall,
+            ),
+            (
+                hirsel_mod::PREPARE,
+                prepare,
+                adapter::Entry::Prepare(preflight),
+            ),
         ] {
             let signature = signature(&object, &[I64, I64, I64], Some(I8));
             let entry = object
                 .declare_function(symbol, Linkage::Export, &signature)
                 .map_err(error)?;
-            adapter::emit(
-                &mut object,
-                &mut unwind,
-                plan,
-                entry,
-                signature,
-                (symbol == hirsel_mod::PREPARE).then_some(preflight),
-            )?;
+            adapter::emit(&mut object, &mut unwind, plan, entry, signature, role)?;
         }
         let mut product = object.finish();
         unwind

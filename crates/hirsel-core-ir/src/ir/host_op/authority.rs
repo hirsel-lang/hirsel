@@ -155,7 +155,6 @@ impl HostOp {
             Self::HubCall => &[GrantKind::Hub],
             Self::ChildCall => &[GrantKind::ChildCall],
             Self::PlaceLinkOpen => &[GrantKind::Places, GrantKind::Net],
-            Self::PlaceLinkAccept => &[GrantKind::Args],
             Self::SeedRead => &[GrantKind::Seed],
             Self::PlacesScope => &[GrantKind::Places],
             Self::CredFetch => &[GrantKind::Cred],
@@ -248,6 +247,7 @@ impl HostOp {
             | Self::PacketOpenInto
             | Self::PacketMask
             | Self::MlKemShared
+            | Self::PlaceLinkAccept
             | Self::PlaceLinkSend
             | Self::PlaceLinkRecv
             | Self::PlaceLinkClose

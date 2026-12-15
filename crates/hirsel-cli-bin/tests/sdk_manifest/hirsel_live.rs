@@ -119,7 +119,6 @@ fn serve_live(clock: Clock, random: Random, tasks: Tasks, net: Net, out: Stdout,
     session.n_pool = 4194304u64
     session.n_granted = 131072u64
     let cfg: runner.PlaceConfig[ServerOnlySecret, Handles, (), ()] = runner.PlaceConfig(
-        startup: None,
         backing: runner.memory_backing(),
         sizes: store.default_settings(),
         selection: Current(0u64),

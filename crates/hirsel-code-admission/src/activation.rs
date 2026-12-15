@@ -99,13 +99,24 @@ pub(super) fn activation(
         member(bound)?;
     }
     let (_, server) = member(&binding.factory)?;
-    if server.export_decl.is_none() {
-        return Err(AdmissionError::Binding(
-            "serving factory lacks its checked declaration",
-        ));
-    }
-    if server.signature != main.signature
+    let declaration = server.export_decl.as_ref().ok_or(AdmissionError::Binding(
+        "serving factory lacks its checked declaration",
+    ))?;
+    let ordinary = recipe.launch.grants.len();
+    let scratch = budget.scratch();
+    scratch.allocation::<hirsel_core_ir::Param>(ordinary + 1)?;
+    scratch.allocation::<u8>(server.identity.definition.definition_identity_len())?;
+    budget.check()?;
+    let expected = crate::placement::factory_signature(&main_decoded.module, FuncId(0));
+    if declaration.capability_kinds & hirsel_core_ir::normal::ExportDeclaration::SERVING_ENTRY == 0
+        || declaration.parameters as usize != ordinary + 1
+        || expected.params.len() != ordinary + 1
+        || crate::placement::ordinary_header(factory.name, &server.identity.definition, ordinary)
+            .is_none()
+        || server.signature
+            != hirsel_core_ir::normal::abi_signature(&main_decoded.module, &expected)
         || server.identity.definition.0.package != main.identity.definition.0.package
+        || server.identity != Identity::plain(server.identity.definition.clone())
     {
         return Err(AdmissionError::Binding(
             "serving factory differs from the entry ABI",
@@ -152,21 +163,44 @@ pub(super) fn activation(
     }
     let wrapper_scratch = budget.scratch();
     let wrapper_decoded = load_body(wrapper_idx, &wrapper_scratch)?;
-    let factory_called = wrapper_decoded.module.functions[0]
-        .body
-        .as_ref()
-        .ok_or_else(mismatch)?
-        .calls
-        .iter()
-        .try_fold(false, |found, call| -> Result<_, AdmissionError> {
-            budget.check()?;
-            Ok(found
-                || matches!(call.callee, Callee::Direct(f) if address(factory_adapter, f)? == binding.factory.address))
-        })?;
-    drop((wrapper_decoded, wrapper_scratch));
-    if !factory_called {
+    let wrapper = &wrapper_decoded.module;
+    let function = &wrapper.functions[0];
+    let body = function.body.as_ref().ok_or_else(mismatch)?;
+    let [call] = body.calls.as_slice() else {
+        return Err(mismatch());
+    };
+    let args = call.args.get(&body.pools.args).ok_or_else(mismatch)?;
+    let parameters = body.blocks[0]
+        .params
+        .get(&body.pools.values)
+        .ok_or_else(mismatch)?;
+    if !matches!(call.callee, Callee::Direct(f) if address(factory_adapter, f)? == binding.factory.address)
+        || wrapper.signatures[function.signature.index()].params.len() != ordinary + 1
+        || !matches!(args.last(), Some(hirsel_core_ir::Arg::Value(v)) if Some(v) == parameters.last())
+    {
         return Err(mismatch());
     }
+    let mut descriptor = None;
+    for inst in &body.insts {
+        budget.check()?;
+        if let hirsel_core_ir::Inst::DescriptorRef {
+            function: FuncId(0),
+            identity,
+            ..
+        } = *inst
+        {
+            let name = wrapper.statics[identity.index()]
+                .literal_bytes()
+                .ok_or_else(mismatch)?;
+            if descriptor.replace(name).is_some() {
+                return Err(mismatch());
+            }
+        }
+    }
+    if descriptor != Some(factory.name) {
+        return Err(mismatch());
+    }
+    drop((wrapper_decoded, wrapper_scratch));
     let (at, activation) = member(&binding.activation)?;
     let source = &binding.registration.identity;
     if !activation.pack_export {

@@ -47,13 +47,12 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
             "    let declaration = store.declare_table_with(mut d, \"items\", std.codec.key_u64(), codec)?\n",
             "    Ok(Handles(table: store.finish(mut d, take declaration)?))\n",
             "}}\n",
-            "fn serve(_a: Args, _c: Clock, _r: Random) -> Result[(), Exit] {{\n",
+            "fn serve(_a: Args, _c: Clock, _r: Random, _entry: places.ServingEntry) -> Result[(), Exit] {{\n",
             "    Ok(())\n",
             "}}\n",
             "pub fn main(a: Args, c: Clock, r: Random) -> Result[(), Exit] {{\n",
-            "    let Some(factory) = runner.launch_factory(c, code.describe(place), code.describe(schema), code.describe(serve))? else {{ return Ok(()) }}\n",
-            "    let start = code.callable(factory)\n",
-            "    start(a, c, r)\n",
+            "    let Some(_) = runner.launch_factory(c, code.describe(place), code.describe(schema), code.describe(serve))? else {{ return Ok(()) }}\n",
+            "    Ok(())\n",
             "}}\n",
         ), compute)).unwrap();
         let built = command(&app)

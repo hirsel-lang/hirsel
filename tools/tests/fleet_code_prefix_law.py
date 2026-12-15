@@ -85,7 +85,6 @@ fn configuration(
     let selection = runner.launch_selection(a) ?=> Usage
     let backing = runner.group_store_target(dir)
     Ok(runner.PlaceSetup(
-        startup: None,
         backing: take backing,
         sizes: store.default_settings(),
         selection: take selection,
@@ -151,6 +150,7 @@ fn serve(
     process: Process,
     errors: Stderr,
     telemetry: Telemetry,
+    entry: places.ServingEntry,
 ) -> Result[(), Exit] waits {{
     runner.serve_main(
         process,
@@ -161,6 +161,7 @@ fn serve(
             let served: runner.PlaceConfig[(), (), (), ()] = runner.place_config(take config, None, None, None) ?=> Start
             Ok(
                 runner.serve_installed(
+                    entry,
                     a,
                     take served,
                     take stop,
@@ -273,8 +274,9 @@ fn serve(
     random: Random,
     tasks: Tasks,
     args: Args{extra_sig},
+    entry: places.ServingEntry,
 ) -> Result[(), Exit] waits {{{extra_use}
-    runner.serve_hosted(args, place_setup(dir, clock, random, tasks, args)?)
+    runner.serve_hosted(entry, args, place_setup(dir, clock, random, tasks, args)?)
 }}
 """
     )

@@ -173,6 +173,8 @@ pub(super) fn exercise_factory(
     loader: &Loader,
     image: &PackedImage,
     release: &hirsel_core_driver::code_admission::VerifiedRelease,
+    recipe: &hirsel_mod::ServingRecipe,
+    digest: [u8; 32],
 ) {
     use hirsel_core_driver::{native::Link, native::NativeOptions};
     use hirsel_rt_host::entry::{ExecutionGrants, ExecutionScope};
@@ -190,26 +192,49 @@ pub(super) fn exercise_factory(
     let workdir = tempfile::tempdir().unwrap();
     ContainedWorker::scope(|runtime| {
         let slot = PackedSlot::new(loader);
-        let staged = slot.stage(runtime, 0, image, 64 << 20, 262144).unwrap();
-        let place = staged.publish(runtime).unwrap();
         let (ended, receive) = std::sync::mpsc::channel();
-        let grants = ExecutionGrants::open(
-            &plan,
-            ExecutionScope {
-                workdir: std::fs::File::open(workdir.path()).unwrap().into(),
-                assets: None,
-                args: Vec::new(),
-                launch: hirsel_core_ids::launch::Metadata::source(&plan.target, 262144, false),
-                stdout: None,
-                stderr: None,
-                serving: None,
-            },
-        )
-        .unwrap();
+        let open = |digest| {
+            let (front, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (control, _host) = std::os::unix::net::UnixStream::pair().unwrap();
+            ExecutionGrants::open(
+                &plan,
+                ExecutionScope {
+                    workdir: std::fs::File::open(workdir.path()).unwrap().into(),
+                    assets: None,
+                    args: Vec::new(),
+                    launch: hirsel_pack::packed_place::serving_launch(
+                        recipe,
+                        digest,
+                        &plan.target,
+                        262144,
+                    ),
+                    stdout: None,
+                    stderr: None,
+                    serving: Some(hirsel_rt_host::entry::ServingScope {
+                        front,
+                        control,
+                        places: None,
+                        scratch: workdir.path().to_owned(),
+                    }),
+                },
+            )
+            .unwrap()
+        };
+        let mut stale = digest;
+        stale[0] ^= 1;
+        assert_eq!(
+            slot.stage_serving(runtime, image, open(stale)).err(),
+            Some(hirsel_pack::packed_place::PackedError::Entry(
+                hirsel_code::Refusal::Mismatch("serving launch")
+            ))
+        );
+        let grants = open(digest);
+        let staged = slot.stage_serving(runtime, image, grants).unwrap();
+        let place = staged.publish(runtime).unwrap();
         // SAFETY: the grants come from the plan of the release this image was
         // built from, and nothing else enters its Execution.
         unsafe {
-            place.serve(runtime, &mut loader.worker(), pool, grants, move |result| {
+            place.serve(runtime, &mut loader.worker(), pool, move |result| {
                 ended.send(result).unwrap();
             })
         }

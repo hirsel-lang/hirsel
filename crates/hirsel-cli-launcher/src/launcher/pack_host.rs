@@ -362,28 +362,6 @@ impl Host<'_> {
         if let Some(trace) = &mut trace {
             trace.adopted(live);
         }
-        let loader = self.installer.loader();
-        let slot = PackedSlot::new(loader);
-        image.prestage(&self.admitted.prepared, start.n_place, plan.root_limit);
-        if let Some(trace) = &mut trace {
-            trace.staging();
-        }
-        let staged = slot
-            .stage(runtime, 0, &image, plan.root_limit, start.n_place)
-            .map_err(|error| format!("publish: {error:?}"))?;
-        if let Some(trace) = &mut trace {
-            trace.publishing();
-        }
-        let place = staged
-            .publish(runtime)
-            .map_err(|error| format!("publish: {error:?}"))?;
-        self.admitted.prepared = place.prepared_routes();
-        let execution_addr = std::ptr::from_ref(place.execution()).addr();
-        if let Some(trace) = trace {
-            let group = &child.group.name;
-            trace.published(execution_addr, group, *generation, serve.store_id);
-        }
-        let head = place.head_checkout();
         let launch = serving_launch(&recipe, start.digest, &plan.target, start.n_place)
             .with_caller_birth(
                 matches!(serve.room, super::session::ServingRoom::Required(_))
@@ -454,7 +432,30 @@ impl Host<'_> {
         };
         let grants = ExecutionGrants::open_serving(&plan, scope, seat, resolver, store, entries)
             .map_err(|refusal| format!("grants: {refusal:?}"))?;
-        let (stop, drain) = (place.stop_handle(), grants.stop_request());
+        let drain = grants.stop_request();
+        let loader = self.installer.loader();
+        let slot = PackedSlot::new(loader);
+        image.prestage(&self.admitted.prepared, start.n_place, plan.root_limit);
+        if let Some(trace) = &mut trace {
+            trace.staging();
+        }
+        let staged = slot
+            .stage_serving(runtime, &image, grants)
+            .map_err(|error| format!("publish: {error:?}"))?;
+        if let Some(trace) = &mut trace {
+            trace.publishing();
+        }
+        let place = staged
+            .publish(runtime)
+            .map_err(|error| format!("publish: {error:?}"))?;
+        self.admitted.prepared = place.prepared_routes();
+        let execution_addr = std::ptr::from_ref(place.execution()).addr();
+        if let Some(trace) = trace {
+            let group = &child.group.name;
+            trace.published(execution_addr, group, *generation, serve.store_id);
+        }
+        let head = place.head_checkout();
+        let stop = place.stop_handle();
         self.board
             .lock()
             .unwrap()
@@ -466,27 +467,21 @@ impl Host<'_> {
         // its Execution besides the Place's own Units: to stage, publish or
         // abandon a replacement, between two order reads.
         let served = unsafe {
-            place.serve(
-                runtime,
-                &mut loader.worker(),
-                self.pool,
-                grants,
-                move |result| {
-                    let status = match result {
-                        Ok(code) => Status::Code(code.into()),
-                        Err(_) => Status::Signal(libc::SIGKILL),
-                    };
-                    let mut board = board.lock().unwrap();
-                    match board.places.get_mut(&ended) {
-                        Some(Phase::Starting(early)) => *early = Some(status),
-                        _ => {
-                            board.places.remove(&ended);
-                            board.tell(Notice::Ended(ended, status));
-                            board.notify_reap();
-                        }
+            place.serve(runtime, &mut loader.worker(), self.pool, move |result| {
+                let status = match result {
+                    Ok(code) => Status::Code(code.into()),
+                    Err(_) => Status::Signal(libc::SIGKILL),
+                };
+                let mut board = board.lock().unwrap();
+                match board.places.get_mut(&ended) {
+                    Some(Phase::Starting(early)) => *early = Some(status),
+                    _ => {
+                        board.places.remove(&ended);
+                        board.tell(Notice::Ended(ended, status));
+                        board.notify_reap();
                     }
-                },
-            )
+                }
+            })
         };
         let mut board = self.board.lock().unwrap();
         let early = match board.places.remove(&child) {

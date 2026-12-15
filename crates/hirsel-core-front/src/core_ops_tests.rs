@@ -145,7 +145,7 @@ fn halves(take s: Socket) { let (r, w) = net.split(take s) }
 fn read(mut r: ReadHalf, mut b: Bytes, c: Clock) waits { let _ = host.recv_bounded(mut r, mut b, 1, At(c, 1)) }
 fn write(mut w: WriteHalf, b: Bytes) waits { let _ = host.send_pair(mut w, b, string.as_bytes(""), Never) }
 fn accepting(mut l: Listener) waits { let _ = host.accept(mut l, Never) }
-fn linked(a: Args) waits {
+fn linked(a: places.ServingEntry) waits {
     match places.accept(a, 4096) {
         Ok(inbound) => match places.recv(inbound.wire) {
             Ok(frame) => { let _ = places.send(inbound.wire, frame) },
@@ -257,6 +257,67 @@ fn wire_socket_resources_are_move_only_send_and_size_eight() {
         let p = Program::declare(&index, &modules);
         assert!(!p.refusals.is_empty(), "{name} must not be shareable");
     }
+}
+
+#[test]
+fn only_the_selected_factory_has_a_serving_entry_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("core.hirsel"), "pub opaque type Args\npub type Result[T,E] = Ok(T) | Error(E)\npub type Exit { status: u8 }\n").unwrap();
+    std::fs::write(
+        dir.path().join("places.hirsel"),
+        "pub opaque type ServingEntry\n",
+    )
+    .unwrap();
+    let (index, modules) = inputs_with_core(
+        r#"
+pub fn main(a: Args) -> Result[(), Exit] { Ok(()) }
+fn valid(a: Args, e: places.ServingEntry) -> Result[(), Exit] { Ok(()) }
+fn missing(a: Args) -> Result[(), Exit] { Ok(()) }
+fn wrong(a: Args, e: Args) -> Result[(), Exit] { Ok(()) }
+fn duplicate(a: Args, e: places.ServingEntry, f: places.ServingEntry) -> Result[(), Exit] { Ok(()) }
+fn misplaced(e: places.ServingEntry, a: Args) -> Result[(), Exit] { Ok(()) }
+fn marked(a: Args, take e: places.ServingEntry) -> Result[(), Exit] { Ok(()) }
+fn forged(a: Args) -> places.ServingEntry { a }
+@test fn test_entry(e: places.ServingEntry) {}
+"#,
+        dir.path(),
+    );
+    let mut p = Program::declare(&index, &modules);
+    assert!(
+        p.refusals.iter().any(|r| r.rule == "PROG-4"),
+        "{:?}",
+        p.refusals
+    );
+    let id = |name| p.fns.iter().position(|fd| fd.path.0.name == name).unwrap();
+    let main = id("main");
+    let valid = id("valid");
+    let forged = id("forged");
+    assert!(p.serving_factory(&p.fns[main], &p.fns[valid]));
+    for name in ["missing", "wrong", "duplicate", "misplaced", "marked"] {
+        assert!(!p.serving_factory(&p.fns[main], &p.fns[id(name)]), "{name}");
+    }
+    assert!(
+        !p.check_lower(forged, &mut Emitter::new())
+            .refusals
+            .is_empty()
+    );
+    let mut emitter = Emitter::new();
+    let checked = p.check_lower(valid, &mut emitter);
+    assert!(
+        checked.refusals.is_empty() && checked.gaps.is_empty(),
+        "{checked:?}"
+    );
+    let function = &emitter.module.functions[checked.function.unwrap().index()];
+    assert_eq!(
+        emitter.module.signatures[function.signature.index()].params,
+        vec![Param::Value(Ty::Scalar(hirsel_core_ir::Scalar::U64)); 2]
+    );
+    p.entry = Some(p.fns[valid].path.clone());
+    let checked = p.check_lower(valid, &mut Emitter::new());
+    assert!(
+        checked.refusals.iter().any(|r| r.rule == "PROG-3"),
+        "{checked:?}"
+    );
 }
 
 #[test]

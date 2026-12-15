@@ -106,16 +106,25 @@ impl FunctionEmitter<'_> {
         let p = |v: &Value| ptr(v.clone());
         let u = |v: &Value| word(v.clone());
         match op {
-            RtOp::InstalledBindings { output } => {
+            RtOp::PrepareSession => {
+                self.native_call(hirsel_core_prepare_session, &[U], &[ptr(CONTEXT)])
+            }
+            RtOp::InstalledBindings { output } | RtOp::StagedBindings { output } => {
                 let hash = self.module.abi_closure(output).hash.0;
                 let mut operands = vec![ptr(CONTEXT), p(&args[0]), u(&args[1])];
+                let symbol = if matches!(op, RtOp::StagedBindings { .. }) {
+                    hirsel_core_staged_bindings
+                } else {
+                    operands.push(u(&args[2]));
+                    hirsel_core_installed_bindings
+                };
                 operands.extend(
                     hash.as_chunks::<8>()
                         .0
                         .iter()
                         .map(|bytes| word(int(u64::from_le_bytes(*bytes)))),
                 );
-                self.native_call(hirsel_core_installed_bindings, &[K], &operands)
+                self.native_call(symbol, &[K], &operands)
             }
             RtOp::AdoptBindings { .. } => self.native_call(
                 hirsel_core_adopt_bindings,
@@ -148,30 +157,37 @@ impl FunctionEmitter<'_> {
             RtOp::SeatRight => self.native_call(
                 hirsel_core_seat_right,
                 &[U],
-                &[ptr(CONTEXT), u(&args[0]), u(&args[1])],
+                &[ptr(CONTEXT), u(&args[0]), u(&args[1]), u(&args[2])],
             ),
-            RtOp::FrontSession => {
-                self.native_call(hirsel_core_front_session, &[U], &[ptr(CONTEXT)])
-            }
-            RtOp::ServingFields { .. }
-            | RtOp::PrepareFields { .. }
-            | RtOp::ClassInstallFields { .. } => self.native_call(
+            RtOp::FrontSession => self.native_call(
+                hirsel_core_front_session,
+                &[U],
+                &[ptr(CONTEXT), u(&args[0])],
+            ),
+            RtOp::ServingFields { .. } => self.native_call(
+                hirsel_core_serving_fields,
+                &[],
+                &[ptr(CONTEXT), p(&args[0]), u(&args[1])],
+            ),
+            RtOp::PrepareFields { .. } | RtOp::ClassInstallFields { .. } => self.native_call(
                 if matches!(op, RtOp::PrepareFields { .. }) {
                     hirsel_core_prepare_fields
-                } else if matches!(op, RtOp::ClassInstallFields { .. }) {
-                    hirsel_core_class_install_fields
                 } else {
-                    hirsel_core_serving_fields
+                    hirsel_core_class_install_fields
                 },
                 &[],
                 &[ptr(CONTEXT), p(&args[0])],
             ),
-            RtOp::LifecycleSession => {
-                self.native_call(hirsel_core_lifecycle_session, &[U], &[ptr(CONTEXT)])
-            }
-            RtOp::StartupScratch => {
-                self.native_call(hirsel_core_startup_scratch, &[U], &[ptr(CONTEXT)])
-            }
+            RtOp::LifecycleSession => self.native_call(
+                hirsel_core_lifecycle_session,
+                &[U],
+                &[ptr(CONTEXT), u(&args[0])],
+            ),
+            RtOp::StartupScratch => self.native_call(
+                hirsel_core_startup_scratch,
+                &[U],
+                &[ptr(CONTEXT), u(&args[0])],
+            ),
             RtOp::CodeBind => self.native_call(hirsel_core_code_bind, &[P], &[p(&args[0])]),
             RtOp::CodeLoad => self.native_call(
                 hirsel_core_code_load,

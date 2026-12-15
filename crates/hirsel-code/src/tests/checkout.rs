@@ -204,13 +204,16 @@ fn guest_loaders_refuse_private_runner_rows() {
         "hirsel_core_adopt_bindings",
         "hirsel_core_class_install_fields",
         "hirsel_core_prepare_fields",
+        "hirsel_core_prepare_session",
         "hirsel_core_class_install_reply",
         "hirsel_core_front_session",
         "hirsel_core_installed_bindings",
         "hirsel_core_lifecycle_session",
         "hirsel_core_release_bindings",
         "hirsel_core_seat_right",
+        "hirsel_core_serving_entry",
         "hirsel_core_serving_fields",
+        "hirsel_core_staged_bindings",
         "hirsel_core_startup_scratch",
     ];
     for kind in hirsel_mod::RegistrationKind::ALL {

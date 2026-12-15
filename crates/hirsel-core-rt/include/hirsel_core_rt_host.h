@@ -163,10 +163,10 @@ HirselCoreHostOutcome hirsel_core_place_link_send(HirselCoreContext *, uint64_t 
     const HirselCoreView *frame, uint64_t site);
 HirselCoreHostOutcome hirsel_core_place_link_recv(HirselCoreContext *, uint64_t link,
     HirselCoreBuffer *output, uint64_t site);
-/* HC-6: the next inbound link offered to the run whose Args the guest passes, with `room`
+/* HC-6: take the next inbound link through this serving entry, with `room`
    frame bytes a direction charged to the caller's limit; the output takes its ordinal and
    stamped peer. */
-HirselCoreHostOutcome hirsel_core_place_link_accept(HirselCoreContext *, uint64_t args,
+HirselCoreHostOutcome hirsel_core_place_link_accept(HirselCoreContext *, uint64_t entry,
     uint64_t room, HirselCoreBuffer *output, uint64_t site);
 /* HC-6: close one or both halves of a link (mask: 1 = IN, 2 = OUT, 3 = BOTH); noalloc,
    non-blocking, idempotent, frees the link slot once both halves are closed. */
@@ -240,7 +240,19 @@ uint8_t hirsel_core_place_leave(HirselCoreContext *);
 uint64_t hirsel_core_args_len(const HirselCoreContext *, uint64_t args);
 uint64_t hirsel_core_launch_word(const HirselCoreContext *, uint64_t field, uint64_t index);
 void hirsel_core_launch_target(const HirselCoreContext *, HirselCoreBuffer *output);
-uint64_t hirsel_core_seat_right(HirselCoreContext *, uint64_t index, uint64_t role);
+/* Only the designated serving factory (role 4) redeems the reservation.
+   Zero refuses. Each startup field is consumed independently. */
+uint64_t hirsel_core_serving_entry(const HirselCoreContext *, uint64_t role);
+uint64_t hirsel_core_front_session(HirselCoreContext *, uint64_t entry);
+uint64_t hirsel_core_lifecycle_session(HirselCoreContext *, uint64_t entry);
+uint64_t hirsel_core_prepare_session(HirselCoreContext *);
+uint64_t hirsel_core_startup_scratch(HirselCoreContext *, uint64_t entry);
+void hirsel_core_serving_fields(const HirselCoreContext *, HirselCoreBuffer *, uint64_t entry);
+uint8_t hirsel_core_installed_bindings(HirselCoreContext *, void *, uint64_t entry, uintptr_t transfer,
+                                       uint64_t, uint64_t, uint64_t, uint64_t);
+uint8_t hirsel_core_staged_bindings(HirselCoreContext *, void *, uintptr_t transfer,
+                                    uint64_t, uint64_t, uint64_t, uint64_t);
+uint64_t hirsel_core_seat_right(HirselCoreContext *, uint64_t index, uint64_t role, uint64_t entry);
 bool hirsel_core_describe_emit(const HirselCoreContext *, const HirselCoreBuffer *);
 /* Null means None; otherwise one pinned capacity-0 String carrier per argument,
    borrowed until the run ends. The caller never frees it or its bytes. */

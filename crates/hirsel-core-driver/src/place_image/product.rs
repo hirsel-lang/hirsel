@@ -203,7 +203,32 @@ impl RuntimeRelease {
             return Err(malformed("header differs from the admitted release"));
         }
         let read = |why: hirsel_mod::Malformed| malformed(&format!("is malformed: {why:?}"));
-        if parsed.registration().map_err(read)? != Some(recipe.registration.descriptor()) {
+        let Role::Serve(wire::Serve::Place(placement)) = &main.role else {
+            return Err(malformed("missing Place binding"));
+        };
+        let declaration = self.closure.export.units[&placement.factory.identity]
+            .annex
+            .declaration()
+            .ok_or_else(|| malformed("missing serving declaration"))?;
+        let serving = hirsel_mod::row("hirsel_core_serving_entry")
+            .filter(|&row| hirsel_mod::private_runner_row(row))
+            .ok_or_else(|| malformed("missing private serving import"))?;
+        if !parsed.imports().any(|row| row == serving)
+            || !parsed
+                .entry(&placement.factory.identity.digest())
+                .is_some_and(|entry| {
+                    entry.role == EntryRole::ServingFactory
+                        && entry.signature == declaration.adapter
+                        && entry.waits == declaration.waits
+                })
+        {
+            return Err(malformed("serving entry differs from the admitted Place"));
+        }
+        if !parsed
+            .entry(&placement.registration.identity.digest())
+            .is_some_and(|entry| entry.role == EntryRole::Activation && !entry.waits)
+            || parsed.registration().map_err(read)? != Some(recipe.registration.descriptor())
+        {
             return Err(malformed("registration differs from the admitted Place"));
         }
         if parsed.serving_factory().map_err(read)? != Some(recipe.factory.descriptor()) {

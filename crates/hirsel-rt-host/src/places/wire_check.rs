@@ -27,6 +27,31 @@ use std::{
 /// The room a direction the extern checks open and accept with.
 pub(super) const LINK_ROOM: u64 = 1 << 16;
 
+/// The fixture pins the config, launch, and a final scratch Dir under this scope.
+pub(super) unsafe fn link_entry(
+    execution: &hirsel_rt_kernel::run_stop::Execution,
+    context: &Context,
+) -> std::io::Result<u64> {
+    use crate::entry::{ServingExecution as _, ServingStartup};
+    let config = unsafe { &*context.run };
+    let (front, _front_peer) = UnixStream::pair()?;
+    let (control, _control_peer) = UnixStream::pair()?;
+    let mut startup = ServingStartup::new(
+        front,
+        control,
+        NonZeroU64::new(config.capabilities_len as u64).ok_or(std::io::ErrorKind::InvalidInput)?,
+        unsafe { &*config.launch },
+        None,
+    )?;
+    startup.link_intake = true;
+    execution.install_serving_startup(std::sync::Arc::new(startup))?;
+    unsafe { crate::runner_bindings::ServingFactory::reserve(execution, config, false) }?
+        .ready(execution)?;
+    let entry = unsafe { crate::runner_bindings::hirsel_core_serving_entry(context, 4) };
+    assert_ne!(entry, 0);
+    Ok(entry)
+}
+
 pub(super) unsafe extern "C" fn nop_diag(_: *mut u8, _: *const u8, _: usize) {}
 
 pub(super) unsafe extern "C" fn test_wait(_: *mut u8, _: *mut Request, _: u64) -> Wait {
@@ -227,9 +252,17 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
             handle: binding.places[1].handle(),
             terminal: false,
         },
+        Grant {
+            kind: GrantKind::Dir as u8,
+            provider: &provider,
+            handle: 0,
+            terminal: false,
+        },
     ];
     let launch_not_serving = Metadata::source("test", 1, false).with_serving_generation(0);
     let launch_serving = Metadata::source("test", 1, false).with_serving_generation(1);
+    let execution = hirsel_rt_kernel::run_stop::Execution::contained();
+    let _scope = unsafe { hirsel_rt_kernel::run_stop::ExecutionScope::enter(&execution) };
     let mut config = Config {
         root_limit: 1 << 20,
         args: std::ptr::null(),
@@ -251,6 +284,7 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     let mut context = hirsel_rt_kernel::context::new(1 << 20);
     context.run = &raw const config;
 
+    let entry = unsafe { link_entry(&execution, &context) }?;
     let birth = [b'c'; 41];
     let bad_birth = [b'x'; 41];
     let ws_ok = b"ws://127.0.0.1:8080/place/x/hirsel";
@@ -487,7 +521,7 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
 
     let mut accept_out = empty_buf();
     let outcome = unsafe {
-        hirsel_core_place_link_accept(&raw mut context, 0, LINK_ROOM, &raw mut accept_out, 0)
+        hirsel_core_place_link_accept(&raw mut context, entry, LINK_ROOM, &raw mut accept_out, 0)
     };
     assert_eq!(
         (outcome.status, outcome.error, outcome.value),
@@ -610,7 +644,7 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
 
     let mut acc2_out = empty_buf();
     let outcome = unsafe {
-        hirsel_core_place_link_accept(&raw mut context, 0, LINK_ROOM, &raw mut acc2_out, 0)
+        hirsel_core_place_link_accept(&raw mut context, entry, LINK_ROOM, &raw mut acc2_out, 0)
     };
     assert_eq!(outcome.value, 0);
     let acc2 = buf_bytes(&acc2_out);
@@ -630,7 +664,7 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
 
     let mut acc3_out = empty_buf();
     let outcome = unsafe {
-        hirsel_core_place_link_accept(&raw mut context, 0, LINK_ROOM, &raw mut acc3_out, 0)
+        hirsel_core_place_link_accept(&raw mut context, entry, LINK_ROOM, &raw mut acc3_out, 0)
     };
     assert_eq!(outcome.value, 0);
     let acc3 = buf_bytes(&acc3_out);
@@ -651,12 +685,12 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
 
     let mut acc_closed = empty_buf();
     let outcome = unsafe {
-        hirsel_core_place_link_accept(&raw mut context, 0, LINK_ROOM, &raw mut acc_closed, 0)
+        hirsel_core_place_link_accept(&raw mut context, entry, LINK_ROOM, &raw mut acc_closed, 0)
     };
     assert_eq!(outcome.value, 3);
     let available = context.available();
     let outcome = unsafe {
-        hirsel_core_place_link_accept(&raw mut context, 0, 1 << 30, &raw mut acc_closed, 0)
+        hirsel_core_place_link_accept(&raw mut context, entry, 1 << 30, &raw mut acc_closed, 0)
     };
     assert_eq!(
         (outcome.error, outcome.value),
@@ -666,19 +700,22 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
 
     config.launch = &raw const launch_not_serving;
     let mut gated = empty_buf();
-    let outcome =
-        unsafe { hirsel_core_place_link_accept(&raw mut context, 0, LINK_ROOM, &raw mut gated, 0) };
+    let outcome = unsafe {
+        hirsel_core_place_link_accept(&raw mut context, entry, LINK_ROOM, &raw mut gated, 0)
+    };
     assert_eq!(outcome.value, 4);
 
     config.launch = std::ptr::null();
-    let outcome =
-        unsafe { hirsel_core_place_link_accept(&raw mut context, 0, LINK_ROOM, &raw mut gated, 0) };
+    let outcome = unsafe {
+        hirsel_core_place_link_accept(&raw mut context, entry, LINK_ROOM, &raw mut gated, 0)
+    };
     assert_eq!(outcome.value, 4);
 
     config.launch = &raw const launch_serving;
     config.capabilities_len = 0;
-    let outcome =
-        unsafe { hirsel_core_place_link_accept(&raw mut context, 0, LINK_ROOM, &raw mut gated, 0) };
+    let outcome = unsafe {
+        hirsel_core_place_link_accept(&raw mut context, entry, LINK_ROOM, &raw mut gated, 0)
+    };
     assert_eq!(outcome.value, u64::from(UNAVAILABLE));
     Ok(())
 }

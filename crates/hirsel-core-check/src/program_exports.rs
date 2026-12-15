@@ -101,9 +101,7 @@ fn bind_entries(
             .pack_exports
             .get(&place.factory)
             .ok_or_else(invalid)?;
-        if main.path.0.package != factory.path.0.package
-            || main.callable != factory.callable
-            || !factory.generics.is_empty()
+        if !p.serving_factory(main, factory)
             || !place.factory.arguments.is_empty()
             || !place.factory.dictionaries.is_empty()
             || declaration.activation.is_some()
@@ -196,6 +194,9 @@ fn bind(
     let plain = ExportSelection::plain(fd.path.clone());
     let selected = pack_exports.iter().filter(|row| row.definition == fd.path);
     for selection in selected.chain(program_root.then_some(&plain)) {
+        if registration.is_none() && fd.params.iter().any(|param| p.serving_entry(param.ty)) {
+            continue;
+        }
         if result.pack_exports.contains_key(selection) {
             continue;
         }

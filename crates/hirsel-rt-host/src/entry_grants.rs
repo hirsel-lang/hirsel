@@ -20,6 +20,94 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupRole {
+    Prepare,
+    Reader,
+    Writer,
+    Packed,
+    Dev,
+}
+
+impl StartupRole {
+    pub(super) fn check(
+        self,
+        launch: &Metadata,
+        requirements: &[Requirement],
+        places: bool,
+    ) -> io::Result<()> {
+        if self == Self::Reader
+            && (places
+                || !launch.classes().is_empty()
+                || requirements.iter().any(Requirement::uses_places_stream))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
+impl ServingStartup {
+    pub fn reader(&self) -> bool {
+        self.role == StartupRole::Reader
+    }
+
+    #[cfg(feature = "unit-check")]
+    pub fn new(
+        front: std::os::unix::net::UnixStream,
+        control: std::os::unix::net::UnixStream,
+        scratch: std::num::NonZeroU64,
+        metadata: &Metadata,
+        relay: Option<(OwnedFd, OwnedFd)>,
+    ) -> io::Result<Self> {
+        for stream in [&front, &control] {
+            stream.peer_addr()?;
+            stream.set_nonblocking(true)?;
+        }
+        Ok(Self::from_slots(
+            super::launch_options::HostStreams {
+                role: StartupRole::Dev,
+                control: control.into(),
+                front: Some(front.into()),
+                relay: relay.unzip(),
+                link_intake: false,
+            },
+            scratch.get(),
+            metadata,
+        ))
+    }
+
+    /// Splits a local UnixStream pair for a hosted Hub with approved classes so application code
+    /// talks to Runner while Runner keeps the upstream launcher stream (9424 §11.3), through
+    /// the places relay that carries Tier 1 descriptors to the app's link.
+    pub(crate) fn split_hub_places(
+        places: Option<OwnedFd>,
+        describe_mode: bool,
+        host_control: bool,
+        host_front: bool,
+        launch: &Metadata,
+    ) -> io::Result<(Option<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>)> {
+        let Some(upstream) = places else {
+            return Ok((None, None, None));
+        };
+        if describe_mode
+            || !host_control
+            || !host_front
+            || launch.classes().is_empty()
+            || !launch.has_places()
+        {
+            return Ok((Some(upstream), None, None));
+        }
+        let (app_end, runner_end) = crate::host::inherited::hub_places_pair()?;
+        runner_end.set_nonblocking(true)?;
+        Ok((
+            Some(OwnedFd::from(app_end)),
+            Some(OwnedFd::from(runner_end)),
+            Some(upstream),
+        ))
+    }
+}
+
 /// A dedicated launcher's XDG home for an application with a local Store.
 pub const APPLICATION_XDG_HOME: &str = "HIRSEL_APPLICATION_XDG_HOME";
 
@@ -117,7 +205,10 @@ impl ExecutionGrants {
         prepare: PrepareScope,
         entries: crate::secret::rights::EntryRights,
     ) -> Result<Self, ExecutionRefusal> {
-        if plan.directories().next().is_none() || !prepare.export.is_absolute() {
+        if plan.directories().next().is_none()
+            || !prepare.export.is_absolute()
+            || prepare.launch.prepare_fields().is_none()
+        {
             return Err(ExecutionRefusal::Startup(
                 io::ErrorKind::InvalidInput.into(),
             ));
@@ -167,6 +258,8 @@ impl ExecutionGrants {
                 inherited_store: store,
                 resolver,
                 seat: seat.map(|seat| hirsel_rt_kernel::installed::Installed::new(Box::new(seat))),
+                accepts_links: plan.accepts_place_links,
+                role: StartupRole::Packed,
                 control,
                 front,
                 scratch,
@@ -356,6 +449,24 @@ impl ExecutionGrants {
             .map(|(startup, _)| startup.clone())
     }
 
+    /// Reserve the factory before the cold activation runs. The caller publishes
+    /// it only after installing the activation from the selected image.
+    pub fn bind_factory(
+        &self,
+        execution: &hirsel_rt_kernel::run_stop::Execution,
+    ) -> io::Result<crate::runner_bindings::ServingFactory> {
+        use super::ServingExecution as _;
+        let startup = self.serving_startup().ok_or(io::ErrorKind::NotFound)?;
+        if startup.role != StartupRole::Packed || !startup.serves_front() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        execution.install_serving_startup(startup)?;
+        // SAFETY: this owner pins the launch metadata and grants.
+        unsafe {
+            crate::runner_bindings::ServingFactory::reserve(execution, &self.process.config, false)
+        }
+    }
+
     /// Present when the entry takes a Process grant.
     pub fn stop_request(&self) -> Option<StopRequest> {
         self.process._stop.as_ref()?.request()
@@ -383,6 +494,8 @@ fn empty_scope(launch: Box<Metadata>) -> Scope<'static> {
         operator: None,
         resolver: Default::default(),
         seat: None,
+        role: StartupRole::Prepare,
+        accepts_links: false,
         control: None,
         front: None,
         scratch: None,

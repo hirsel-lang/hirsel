@@ -7,8 +7,10 @@ use crate::{
 use hirsel_code::{BindingPublication, BindingSlot, Bindings, Checkout, Loader, Refusal, Worker};
 use hirsel_core_ids::module_build::ExportSelection;
 use hirsel_mod::{BindingCandidate, RegistrationKind, ServingRecipe};
-use hirsel_rt_host::entry::ServingExecution as _;
-use hirsel_rt_host::runner_bindings::{RegistrationLease, StageRefusal, StagedRegistration};
+use hirsel_rt_host::entry::ExecutionGrants;
+use hirsel_rt_host::runner_bindings::{
+    RegistrationLease, ServingFactory, StageRefusal, StagedRegistration,
+};
 use hirsel_rt_kernel::run_stop::{ContainedWorker, DormantExecution, Execution};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -27,6 +29,7 @@ pub struct PreparedRoutes(Weak<Routes>);
 
 pub struct PackedImage {
     bindings: Arc<Bindings>,
+    identity: ServingIdentity,
     pool: u64,
     routes: Mutex<Vec<Weak<Routes>>>,
 }
@@ -42,6 +45,10 @@ impl PackedImage {
             .ok_or(Refusal::Mismatch("unregistered pool"))?;
         let installed = installer.install_place(recipe, source, assembly_digest)?;
         Ok(Self {
+            identity: ServingIdentity {
+                digest: assembly_digest.0,
+                revision: recipe.factory.revision.0,
+            },
             bindings: installed.bindings().clone(),
             pool,
             routes: Mutex::default(),
@@ -58,6 +65,10 @@ impl PackedImage {
         Ok(installer
             .live_place(recipe, assembly_digest)?
             .map(|installed| Self {
+                identity: ServingIdentity {
+                    digest: assembly_digest.0,
+                    revision: recipe.factory.revision.0,
+                },
                 bindings: installed.bindings().clone(),
                 pool,
                 routes: Mutex::default(),
@@ -143,6 +154,12 @@ pub(super) struct Capture {
     pub(super) declarations: Option<std::num::NonZeroUsize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ServingIdentity {
+    digest: [u8; 32],
+    revision: [u8; 32],
+}
+
 struct Routes {
     entries: Vec<Entry>,
     by_key: Vec<usize>,
@@ -210,6 +227,17 @@ impl Drop for Activation {
     }
 }
 
+struct FactoryLaunch {
+    grants: ExecutionGrants,
+    reservation: ServingFactory,
+}
+
+enum Registration<'a> {
+    Dormant,
+    Serving(ExecutionGrants),
+    Replacement(&'a Arc<Execution>),
+}
+
 impl PackedSlot {
     pub fn new(loader: &Loader) -> Self {
         Self {
@@ -225,7 +253,40 @@ impl PackedSlot {
         root_limit: u64,
         n_place: u64,
     ) -> Result<StagedPlace, PackedError> {
-        self.register(worker, expected, image, root_limit, n_place, None)
+        self.register(
+            worker,
+            expected,
+            image,
+            root_limit,
+            n_place,
+            Registration::Dormant,
+        )
+    }
+
+    pub fn stage_serving(
+        &self,
+        worker: &mut ContainedWorker,
+        image: &PackedImage,
+        grants: ExecutionGrants,
+    ) -> Result<StagedPlace, PackedError> {
+        let config = grants.config();
+        // SAFETY: grants pins its launch metadata through registration.
+        let launch =
+            unsafe { config.launch.as_ref() }.ok_or(PackedError::Entry(Refusal::NoEntry))?;
+        if image.bindings.serving_factory().is_none()
+            || launch.digest() != image.identity.digest
+            || launch.revision() != Some(image.identity.revision)
+        {
+            return Err(PackedError::Entry(Refusal::Mismatch("serving launch")));
+        }
+        self.register(
+            worker,
+            0,
+            image,
+            config.root_limit,
+            launch.n_place(),
+            Registration::Serving(grants),
+        )
     }
 
     pub fn stage_replacement(
@@ -245,7 +306,7 @@ impl PackedSlot {
             image,
             root_limit,
             n_place,
-            Some(&head.execution),
+            Registration::Replacement(&head.execution),
         )
     }
 
@@ -256,18 +317,26 @@ impl PackedSlot {
         image: &PackedImage,
         root_limit: u64,
         n_place: u64,
-        resident: Option<&Arc<Execution>>,
+        registration: Registration<'_>,
     ) -> Result<StagedPlace, PackedError> {
         let binding = self
             .slot
             .stage(expected, &image.bindings)
             .map_err(PackedError::Slot)?;
-        let execution = match resident {
-            Some(execution) => execution.clone(),
-            None => Arc::new(
+        let execution = match &registration {
+            Registration::Replacement(execution) => Arc::clone(execution),
+            _ => Arc::new(
                 Execution::in_pool(image.pool)
                     .ok_or(PackedError::Slot(hirsel_code::Stop::WrongPool))?,
             ),
+        };
+        let dormant = matches!(registration, Registration::Dormant);
+        let serving = match registration {
+            Registration::Serving(grants) => Some(FactoryLaunch {
+                reservation: grants.bind_factory(&execution)?,
+                grants,
+            }),
+            _ => None,
         };
         let mut activation = Activation {
             lease: None,
@@ -282,7 +351,7 @@ impl PackedSlot {
             unsafe {
                 activation.storage.initialize(ctx, n_place)?;
                 activation.storage.read_rows(ctx, &mut rows)?;
-                if resident.is_none() {
+                if dormant {
                     let captures = if activation.storage.keeps_registry(ctx)? {
                         None
                     } else {
@@ -313,11 +382,13 @@ impl PackedSlot {
                 captures,
             },
             None => {
-                if resident.is_none() {
+                if dormant {
                     Arc::get_mut(&mut activation.execution)
                         .expect("cold registration owns its execution")
                         .park();
-                } else if let Some(transfer) = image.bindings.handoff() {
+                } else if serving.is_none()
+                    && let Some(transfer) = image.bindings.handoff()
+                {
                     let directory = ServingDirectory {
                         routes: routes.clone(),
                         captures: captures.clone(),
@@ -350,6 +421,7 @@ impl PackedSlot {
             }
         };
         Ok(StagedPlace {
+            serving,
             lease,
             binding,
             routes,
@@ -364,6 +436,7 @@ pub struct StagedPlace {
     binding: BindingPublication,
     routes: Arc<Routes>,
     instance: Instance,
+    serving: Option<FactoryLaunch>,
 }
 
 impl StagedPlace {
@@ -390,6 +463,7 @@ impl StagedPlace {
             activation.lease = lease;
         }
         Ok(PackedPlace {
+            serving: self.serving,
             instance: self.instance,
             routes: self.routes,
             checkout,
@@ -631,6 +705,7 @@ impl ServedGeneration {
 
 pub struct PackedPlace {
     instance: Instance,
+    serving: Option<FactoryLaunch>,
     routes: Arc<Routes>,
     checkout: Checkout,
 }
@@ -672,14 +747,13 @@ impl PackedPlace {
     }
 
     /// Admit the installed factory to a running pool with its Execution's
-    /// grants. A handoff image registers again first, under its installed
-    /// allowance. The retirement callback receives its status after its last Unit
+    /// grants. The retirement callback receives its status after its last Unit
     /// and its registration have retired, and the grants are released then.
     /// Returns the root generation, which the host reaps once its Runner retired
     /// it; the installed image stays until the root retires.
     ///
     /// # Safety
-    /// `grants` must have been opened from the launch plan of the release this
+    /// The staged grants must have been opened from the launch plan of the release this
     /// image was installed from. This root and its Units must have exclusive
     /// access to the checkout's Execution from admission through retirement,
     /// except for its stop handle and for a replacement's registration.
@@ -694,7 +768,6 @@ impl PackedPlace {
         runtime: &mut ContainedWorker,
         worker: &mut Worker,
         pool: &hirsel_rt_kernel::units::HostPool,
-        grants: hirsel_rt_host::entry::ExecutionGrants,
         ended: impl FnOnce(Result<u8, PackedError>) + Send + 'static,
     ) -> Result<ServedGeneration, PackedError> {
         let entry = self
@@ -706,12 +779,14 @@ impl PackedPlace {
         let checkout = self.checkout.clone();
         worker
             .with_checkout(&checkout, move || {
+                let FactoryLaunch {
+                    grants,
+                    reservation,
+                } = self
+                    .serving
+                    .take()
+                    .ok_or(PackedError::Entry(Refusal::NoEntry))?;
                 let config = grants.config();
-                if let Some(startup) = grants.serving_startup() {
-                    execution
-                        .install_serving_startup(startup)
-                        .map_err(|err| PackedError::Admission(err.kind()))?;
-                }
                 if let Some(transfer) = self.routes.image.handoff() {
                     let (activation, captures) = self.instance.wake(runtime, &self.routes)?;
                     let directory = ServingDirectory {
@@ -729,9 +804,11 @@ impl PackedPlace {
                     instance,
                     routes,
                     checkout,
+                    ..
                 } = self;
                 let factory_slot =
                     BindingSlot::serving(&routes.image).map_err(PackedError::Slot)?;
+                reservation.ready(&execution)?;
                 let generation = ServedGeneration(Arc::new(Mutex::new(Some(instance))));
                 let root = generation.clone();
                 let exec_key = std::ptr::from_ref(&*execution) as usize;

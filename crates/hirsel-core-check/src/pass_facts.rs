@@ -168,8 +168,10 @@ fn outside(callee: Callee) -> Option<&'static str> {
         RtOp::FrontSession | RtOp::IngressRight => Some("Front connection"),
         RtOp::LaunchWord
         | RtOp::SeatRight
+        | RtOp::PrepareSession
         | RtOp::LifecycleSession
         | RtOp::StartupScratch
+        | RtOp::StagedBindings { .. }
         | RtOp::InstalledBindings { .. }
         | RtOp::AdoptBindings { .. }
         | RtOp::ReleaseBindings

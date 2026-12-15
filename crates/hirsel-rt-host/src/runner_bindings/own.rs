@@ -121,6 +121,17 @@ pub unsafe extern "C" fn hirsel_core_place_enter(
     {
         return 0;
     }
+    let Some(config) = (unsafe { (*context).run.as_ref() }) else {
+        return unsafe { super::no_entry(context) };
+    };
+    #[cfg(feature = "record")]
+    let taped = unsafe { (*crate::host_file::files(context)).managed_startup };
+    #[cfg(not(feature = "record"))]
+    let taped = false;
+    let Ok(reservation) = (unsafe { super::ServingFactory::reserve(execution, config, taped) })
+    else {
+        return unsafe { super::no_entry(context) };
+    };
     let Ok(layout) = Layout::from_size_align(size as usize, align as usize) else {
         return unsafe { super::no_entry(context) };
     };
@@ -176,6 +187,9 @@ pub unsafe extern "C" fn hirsel_core_place_enter(
         unsafe { table.finish(context) };
         return unsafe { super::no_entry(context) };
     }
+    if reservation.ready(execution).is_err() {
+        return unsafe { super::no_entry(context) };
+    }
     unsafe { factory.write(1) };
     0
 }
@@ -188,6 +202,9 @@ pub unsafe extern "C" fn hirsel_core_place_enter(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_place_leave(context: *mut Context) -> u8 {
     let table = owner(unsafe { &*context }).and_then(|execution| {
+        if let Some(entry) = runner(execution).factory.get() {
+            entry.state.store(super::RETIRED, Ordering::Release);
+        }
         leases::retire_resident(execution);
         runner(execution).own.get()
     });

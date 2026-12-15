@@ -51,6 +51,7 @@ fn serving() -> (Arc<Execution>, [UnixStream; 2]) {
                 control,
                 std::num::NonZeroU64::new(1).unwrap(),
                 &hirsel_core_ids::launch::Metadata::source("test", 1, false),
+                None,
             )
             .unwrap(),
         ))
@@ -72,7 +73,8 @@ fn staged_generation_dispatches_only_after_publication() {
         StageRefusal::Refused(kind) => kind,
         draining => panic!("{draining:?}"),
     };
-    let take_next = || unsafe { take(&execution, null_mut(), null_mut(), old.handoff()) };
+    let take_next =
+        |staged| unsafe { take(&execution, null_mut(), null_mut(), old.handoff(), staged) };
     assert_eq!(refusal(&new), ErrorKind::NotFound);
     let cold = unsafe { RegistrationLease::install(&execution, old.clone()) }.unwrap();
     assert!(
@@ -80,14 +82,14 @@ fn staged_generation_dispatches_only_after_publication() {
         "untaken registration dispatched"
     );
     assert_eq!(refusal(&new), ErrorKind::InvalidInput);
-    assert_eq!(take_next(), 0);
+    assert_eq!(take_next(false), 0);
     assert!(serves(&execution, 1, &old));
     let other_output: Arc<dyn Installed> = Arc::new(Table(2));
     assert_eq!(refusal(&other_output), ErrorKind::InvalidData);
 
     let candidate = stage(&new).unwrap();
     assert_eq!(refusal(&new), ErrorKind::WouldBlock);
-    assert_eq!(take_next(), 0);
+    assert_eq!(take_next(true), 0);
     assert!(dispatch(&execution, candidate.0.record.id).is_none());
     drop(candidate);
     assert!(
@@ -97,7 +99,7 @@ fn staged_generation_dispatches_only_after_publication() {
 
     let refused = stage(&new).unwrap();
     let id = refused.0.record.id;
-    assert_eq!(take_next(), 0);
+    assert_eq!(take_next(true), 0);
     let cut: io::Result<((), _)> = refused.publish(|| Err(ErrorKind::Other.into()));
     assert!(cut.is_err());
     assert!(serves(&execution, 1, &old) && dispatch(&execution, id).is_none());
@@ -107,7 +109,7 @@ fn staged_generation_dispatches_only_after_publication() {
 
     let staged = stage(&new).unwrap();
     let id = staged.0.record.id;
-    assert_eq!(take_next(), 0);
+    assert_eq!(take_next(true), 0);
     let ((), current) = staged.publish(|| io::Result::Ok(())).unwrap();
     assert!(serves(&execution, id, &new));
     assert!(
@@ -121,7 +123,7 @@ fn staged_generation_dispatches_only_after_publication() {
     let theirs: Arc<dyn Installed> = Arc::new(Table(1));
     let their_cold = unsafe { RegistrationLease::install(&unrelated, theirs.clone()) }.unwrap();
     assert_eq!(
-        unsafe { take(&unrelated, null_mut(), null_mut(), theirs.handoff()) },
+        unsafe { take(&unrelated, null_mut(), null_mut(), theirs.handoff(), false) },
         0
     );
     assert!(
@@ -146,4 +148,25 @@ fn staged_generation_dispatches_only_after_publication() {
     assert!(serves(&execution, id, &new));
     drop(stage(&old).unwrap());
     drop(current);
+}
+
+#[test]
+fn cold_and_staged_handoffs_cannot_redeem_each_other_or_repeat() {
+    let (execution, _peers) = serving();
+    let old: Arc<dyn Installed> = Arc::new(Table(3));
+    let next: Arc<dyn Installed> = Arc::new(Table(3));
+    let _lease = unsafe { RegistrationLease::install(&execution, old.clone()) }.unwrap();
+    let attempt = |staged| {
+        let mut ctx = hirsel_rt_kernel::context::new(1 << 20);
+        hirsel_rt_kernel::causes::task_start(&mut ctx).unwrap();
+        // This fixture's handoff never reads or writes an output.
+        unsafe { take(&execution, &mut ctx, null_mut(), old.handoff(), staged) }
+    };
+    assert_eq!(attempt(true), 1);
+    assert_eq!(attempt(false), 0);
+    assert_eq!(attempt(false), 1);
+    let _candidate = unsafe { StagedRegistration::stage(&execution, next) }.unwrap();
+    assert_eq!(attempt(false), 1);
+    assert_eq!(attempt(true), 0);
+    assert_eq!(attempt(true), 1);
 }

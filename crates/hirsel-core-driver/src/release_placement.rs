@@ -21,13 +21,47 @@ pub(crate) trait ReleasePlacementProduct {
     ) -> Result<(bool, Option<crate::native_entry::Activation>), NativeStop>;
 }
 
+fn checked_place<'a>(
+    product: &'a CheckProduct,
+    selection: &PlaceSelection,
+) -> Result<
+    (
+        &'a crate::program_exports::PackExportDecl,
+        &'a crate::program_exports::PackExportDecl,
+    ),
+    NativeStop,
+> {
+    let activation = product
+        .pack_exports
+        .get(&selection.registration)
+        .filter(|decl| decl.activation.is_some())
+        .ok_or_else(|| NativeStop::Entry("missing checked Place activation".into()))?;
+    let factory = product
+        .pack_exports
+        .get(&selection.factory)
+        .filter(|decl| {
+            decl.is_callable()
+                && product
+                    .export_declarations
+                    .get(&decl.path)
+                    .is_some_and(|entry| {
+                        entry.capability_kinds
+                            & hirsel_core_ir::normal::ExportDeclaration::SERVING_ENTRY
+                            != 0
+                            && entry.adapter == decl.signature
+                    })
+        })
+        .ok_or_else(|| NativeStop::Entry("missing checked serving factory".into()))?;
+    Ok((activation, factory))
+}
+
 impl ReleasePlacementProduct for CheckProduct {
     fn placement_binding(
         &self,
         selection: &PlaceSelection,
         serve: &BTreeMap<Identity, ContentHash>,
     ) -> Result<Placement, NativeStop> {
-        let activation = &self.pack_exports[&selection.registration];
+        let (activation, factory) = checked_place(self, selection)?;
         let module = &activation.module;
         let id = |func: FuncId| module.identity(module.functions[func.index()].instance);
         let private = id(activation.adapter);
@@ -48,7 +82,7 @@ impl ReleasePlacementProduct for CheckProduct {
             .identity;
         Ok(Placement {
             registration: binding(id(activation.root))?,
-            factory: binding(Identity::plain(selection.factory.definition.clone()))?,
+            factory: binding(Identity::plain(factory.path.clone()))?,
             schema: binding(schema.clone())?,
             activation: binding(private)?,
         })
@@ -68,7 +102,7 @@ impl ReleasePlacementProduct for CheckProduct {
         else {
             return Ok((place, None));
         };
-        let activation = &self.pack_exports[&selection.registration];
+        let (activation, factory) = checked_place(self, selection)?;
         let module = &activation.module;
         let function = &module.functions[activation.adapter.index()];
         // A build its reach record answers was checked when it was drafted.
@@ -93,7 +127,7 @@ impl ReleasePlacementProduct for CheckProduct {
             module,
             activation.adapter,
             module.identity(function.instance).symbol(),
-            Identity::plain(selection.factory.definition.clone()).symbol(),
+            Identity::plain(factory.path.clone()).symbol(),
         )
         .map(|activation| (place, Some(activation)))
         .map_err(NativeStop::Entry)

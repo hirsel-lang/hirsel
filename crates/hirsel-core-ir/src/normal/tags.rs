@@ -631,6 +631,8 @@ tags!(RtOp {
     195 => ReserveNew,
     196 => ReserveRefill,
     197 => ReserveDrop,
+    198 => PrepareSession,
+    199 => StagedBindings { output },
 });
 
 tags!(Wait {

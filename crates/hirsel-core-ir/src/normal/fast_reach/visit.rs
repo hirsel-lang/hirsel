@@ -241,6 +241,7 @@ impl FastReachState<'_, '_> {
             RtOp::WriterPush { input: output }
             | RtOp::WriterLast { output }
             | RtOp::WriterCompleted { output }
+            | RtOp::StagedBindings { output }
             | RtOp::InstalledBindings { output }
             | RtOp::AdoptBindings { output } => {
                 self.visit_type(output.index(), false);
@@ -404,6 +405,7 @@ impl FastReachState<'_, '_> {
             | RtOp::Xxh3Short
             | RtOp::Xxh3Stripes
             | RtOp::Xxh3Blocks
+            | RtOp::PrepareSession
             | RtOp::LifecycleSession
             | RtOp::StartupScratch
             | RtOp::FrontSession

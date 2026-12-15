@@ -3,13 +3,20 @@ use super::*;
 use cranelift_codegen::ir::{InstBuilder, condcodes::IntCC};
 use hirsel_core_layout::abi_layout as abi;
 
+pub(super) enum Entry<'a> {
+    Program,
+    ServingFactory,
+    ClassInstall,
+    Prepare(&'a str),
+}
+
 pub(super) fn emit(
     object: &mut ObjectModule,
     unwind: &mut Unwind,
     plan: &Plan<'_>,
     entry: FuncId,
     signature: ir::Signature,
-    preflight: Option<&str>,
+    role: Entry<'_>,
 ) -> Result<()> {
     let mut context = object.make_context();
     context.func.signature = signature;
@@ -26,7 +33,7 @@ pub(super) fn emit(
         .map_err(|_| "entry result exceeds native stack-slot representation")?;
     let result = f.stack(size, plan.layout.align.trailing_zeros() as u8);
     let done = f.b.create_block();
-    if let Some(check) = preflight {
+    if let Entry::Prepare(check) = role {
         let site = f.constant(0);
         let status = f.value_call(check, I8, &[params[0], result, site])?;
         let (failed, returned) = f.if_nonzero(status);
@@ -89,9 +96,11 @@ pub(super) fn emit(
         }
     }
     args.push(f.constant(0));
-    let failed = match &plan.activation {
-        None => f.value_call(&plan.symbol, I8, &args)?,
-        Some(place) => entered(&mut f, plan, place, &args)?,
+    let failed = match (role, &plan.activation) {
+        (Entry::Program, Some(place)) => entered(&mut f, plan, place, &args)?,
+        (Entry::ServingFactory, None) => enter_factory(&mut f, &plan.symbol, &args)?,
+        (_, None) => f.value_call(&plan.symbol, I8, &args)?,
+        (_, Some(_)) => return Err("only a process entry may select a Place".into()),
     };
     let (failure, success) = f.if_nonzero(failed);
     f.b.switch_to_block(failure);
@@ -164,6 +173,19 @@ fn result_is_error(f: &mut Code<'_, '_>, plan: &Plan<'_>, result: ir::Value) -> 
     Ok(f.b.ins().icmp_imm_u(IntCC::Equal, case, 1))
 }
 
+fn enter_factory(f: &mut Code<'_, '_>, symbol: &str, args: &[ir::Value]) -> Result<ir::Value> {
+    let role = f.constant(hirsel_mod::EntryRole::ServingFactory as u64);
+    let entry = f.value_call("hirsel_core_serving_entry", I64, &[args[0], role])?;
+    let (admitted, refused) = f.if_nonzero(entry);
+    f.b.switch_to_block(refused);
+    let failure = f.b.ins().iconst(I8, 1);
+    f.b.ins().return_(&[failure]);
+    f.b.switch_to_block(admitted);
+    let mut supplied = args.to_vec();
+    supplied.insert(args.len() - 1, entry);
+    f.value_call(symbol, I8, &supplied)
+}
+
 /// PACK-17: a Place a host serves through its Front registers once, here, and
 /// enters its named factory; the runtime holds the table until that returns.
 /// Any other launch of the executable runs `main`.
@@ -192,7 +214,13 @@ fn entered(
     let status = f.value_call(&plan.symbol, I8, args)?;
     f.b.ins().jump(done, &[status.into()]);
     f.b.switch_to_block(factory);
-    let status = f.value_call(&place.factory, I8, args)?;
+    let valid = f.b.ins().icmp_imm(IntCC::Equal, hosted, 1);
+    let (selected, invalid) = f.if_nonzero(valid);
+    f.b.switch_to_block(invalid);
+    let failure = f.b.ins().iconst(I8, 1);
+    f.b.ins().jump(done, &[failure.into()]);
+    f.b.switch_to_block(selected);
+    let status = enter_factory(f, &place.factory, args)?;
     let (failed, returned) = f.if_nonzero(status);
     f.b.switch_to_block(failed);
     f.b.ins().jump(done, &[status.into()]);

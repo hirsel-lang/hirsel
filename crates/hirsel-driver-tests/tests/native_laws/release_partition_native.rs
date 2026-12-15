@@ -368,9 +368,9 @@ pub fn main(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args) ->
     runner.store_hosted(place_setup(dir, clock, random, tasks, args)?)
 }
 
-fn serve(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args) -> Result[(),
+fn serve(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args, entry: places.ServingEntry) -> Result[(),
     Exit] waits {
-    runner.serve_hosted(args, place_setup(dir, clock, random, tasks, args)?)
+    runner.serve_hosted(entry, args, place_setup(dir, clock, random, tasks, args)?)
 }
 "#;
     let cache = std::env::var_os("XDG_CACHE_HOME").expect("test cache");

@@ -4,6 +4,54 @@ use hirsel_core_ir::{
     decode::{Debit, DecodeError, DecodeResult},
 };
 
+/// Split a closed factory descriptor at its one extra, final parameter.
+/// The two slices together are the ordinary entry header, including its marks.
+pub fn ordinary_header<'a>(
+    name: &'a [u8],
+    factory: &hirsel_core_ids::DefPath,
+    ordinary: usize,
+) -> Option<(&'a [u8], &'a [u8])> {
+    let header = name
+        .strip_prefix(&[hirsel_core_ids::CODE_IDENTITY_VERSION])?
+        .strip_prefix(factory.definition_identity().as_bytes())?;
+    let text = std::str::from_utf8(header).ok()?.strip_prefix('(')?;
+    let entry = "core@1/places/ServingEntry";
+    let (before, tail) = text.split_once(entry)?;
+    if !tail.starts_with(')') || tail.contains(entry) {
+        return None;
+    }
+    let params = if ordinary == 0 {
+        if !before.is_empty() {
+            return None;
+        }
+        before
+    } else {
+        before.strip_suffix(',')?
+    };
+    let mut depth = 0usize;
+    let mut count = usize::from(!params.is_empty());
+    for byte in params.bytes() {
+        match byte {
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => count += 1,
+            _ => {}
+        }
+    }
+    (depth == 0 && count == ordinary).then_some((&header[..1 + params.len()], tail.as_bytes()))
+}
+
+pub fn factory_signature(module: &Module, entry: FuncId) -> hirsel_core_ir::Signature {
+    let mut signature =
+        module.signatures[module.functions[entry.index()].signature.index()].clone();
+    signature
+        .params
+        .push(hirsel_core_ir::Param::Value(hirsel_core_ir::Ty::Scalar(
+            hirsel_core_ir::Scalar::U64,
+        )));
+    signature
+}
+
 pub fn runner_member(path: &hirsel_core_ids::DefPath, name: &str, toolchain: bool) -> bool {
     path.0.name == name
         && path.0.modules == ["runner"]
@@ -236,4 +284,48 @@ pub fn adapter_identity(member: &hirsel_core_ir::Identity) -> hirsel_core_ir::Id
     let mut adapter = member.clone();
     adapter.definition.item_mut().name.push_str("$pack_export");
     adapter
+}
+
+#[test]
+fn factory_header_removes_only_the_final_opaque_word() {
+    let factory = hirsel_core_ids::DefPath::from_full("app@1/main/serve").unwrap();
+    let name = |params: &str| {
+        let mut bytes = vec![hirsel_core_ids::CODE_IDENTITY_VERSION];
+        bytes.extend(format!("app@1/main/serve({params})waits->()").as_bytes());
+        bytes
+    };
+    let entry = "core@1/places/ServingEntry";
+    let args = "core@1/core/Args";
+    let nested = "core@1/places/Hub[String,(String,String)]";
+    let selected = name(&format!("{args},{nested},{entry}"));
+    let (before, after) = ordinary_header(&selected, &factory, 2).unwrap();
+    assert_eq!(
+        [before, after].concat(),
+        format!("({args},{nested})waits->()").as_bytes()
+    );
+    assert_eq!(
+        ordinary_header(&name(entry), &factory, 0),
+        Some((b"(".as_slice(), b")waits->()".as_slice()))
+    );
+    for wrong in [
+        args.to_owned(),
+        format!("{args},{args}"),
+        format!("{entry},{entry}"),
+        format!("{entry},{args}"),
+        format!("{args},take {entry}"),
+        format!("{args},app@1/places/ServingEntry"),
+    ] {
+        assert!(
+            ordinary_header(&name(&wrong), &factory, 1).is_none(),
+            "{wrong}"
+        );
+    }
+    assert!(
+        ordinary_header(
+            &selected,
+            &hirsel_core_ids::DefPath::core("places.other"),
+            2
+        )
+        .is_none()
+    );
 }

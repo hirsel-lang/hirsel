@@ -9,6 +9,13 @@ pub struct ExportDeclaration {
     pub adapter: ContentHash,
 }
 
+impl ExportDeclaration {
+    /// This bit belongs to the factory declaration only. It has no grant ordinal.
+    pub const SERVING_ENTRY: u32 = 1 << 30;
+}
+
+const _: () = assert!(hirsel_core_ids::launch::GRANT_NAMES.len() <= 30);
+
 impl Wire for ExportDeclaration {
     fn write(&self, out: &mut Write<'_, '_, '_>) {
         self.public.write(out);

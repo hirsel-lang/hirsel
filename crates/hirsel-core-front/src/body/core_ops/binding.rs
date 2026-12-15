@@ -693,6 +693,8 @@ pub(crate) fn binding(f: &FnDecl, toolchain: bool) -> Option<u16> {
         return Some(match f.path.0.name.as_str() {
             "launch_word" => u16::MAX,
             "launch_text" => u16::MAX - 1,
+            "prepare_session" => u16::MAX - 24,
+            "staged_bindings" => u16::MAX - 25,
             "prepare_fields_view" => u16::MAX - 23,
             "class_install_fields_view" => u16::MAX - 21,
             "class_install_reply" => u16::MAX - 22,
@@ -812,6 +814,22 @@ impl Cx<'_, '_, '_> {
             return Some(None);
         }
         let binding = self.p.core_operations[f]?;
+        let needs_entry = matches!(u16::MAX - binding, 3..=5 | 7 | 9)
+            || binding == HUB_PLACES_SESSION
+            || self.p.fns[f].path.is_core("places.link_accept");
+        if needs_entry
+            && !self.p.fns[f]
+                .params
+                .first()
+                .is_some_and(|param| param.mode == Mode::View && self.p.serving_entry(param.ty))
+        {
+            self.refuse(
+                "PROG-3",
+                n,
+                "serving startup requires the explicit serving entry",
+            );
+            return Some(None);
+        }
         let Some(entry) = OPERATIONS.get(usize::from(binding)) else {
             return self.runner_operation(binding, f, types, vals, result, n);
         };

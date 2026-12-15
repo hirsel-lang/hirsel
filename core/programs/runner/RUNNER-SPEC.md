@@ -1602,7 +1602,28 @@ So an idle stop never cuts a run, a hold or a lease that started before it was d
 
 **Where `idle` comes from.** The platform host sets an idle time for every serving launch of a platform place. The launcher starts the place as a **wake launch**: it puts `--hirsel-wake --hirsel-idle=<ms>`<!-- doc-ref: external -->, with a nonzero idle time, in the runtime prefix, before `--hirsel-activation`<!-- doc-ref: external --> and the program's arguments, and Runner passes that time to the serving head in place of `PlaceConfig.idle`. An idle time of 0 is refused as `Some(0)` is. Every other launch, and the fixture, use `PlaceConfig.idle` as given, which is `None` unless the program sets it.
 
-**Hosted Places.** A factory passes a `runner.HostedConfig` to `runner.serve_hosted`
+**Serving inputs.** The launcher supplies the designated factory with the
+ordinary parameters of `main` followed by `entry: places.ServingEntry`.
+Only that serving launch receives the opaque entry. Pass it first to
+`serve_installed`, `serve_hosted`, `serve` or `serve_configured`. The next
+argument, `Args`, selects ordinary launch options. Neither `PlaceSetup` nor
+`PlaceConfig` carries startup authority.
+
+Runner takes the connected Front, installed activation, lifecycle stream,
+scoped scratch directory and serving fields once from that entry.
+There is no public operation to acquire a holder's or reader's Front stream.
+A registration or allowance mismatch refuses startup before Store open or
+Front delivery. `serve_configured` takes these inputs before its configuration
+callback. Prepare has a separate row exchange and a staging task receives
+only its candidate activation. Neither receives a serving entry.
+
+A Hub with management rights and installed classes also needs both private
+Places streams at startup. Its broker uses only that pair. A dedicated reader
+uses the Front and lifecycle streams without a broker or inbound link intake.
+Local development starts its own Front with an explicit listener or local
+transport. A dedicated TCP listener requires a matching `Net(Listen)` grant.
+
+**Hosted Places.** A factory passes its entry, arguments and `runner.HostedConfig` to `runner.serve_hosted`
 and serves over the Front stream the launcher supplied. Its executable uses
 `runner.store_hosted` for install, preview and prepare. These entries can run with
 the Place's own Directory, Clock, Random and Tasks. They open the Store

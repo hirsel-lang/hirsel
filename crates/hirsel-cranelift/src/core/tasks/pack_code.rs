@@ -10,25 +10,36 @@ impl Function<'_, '_, '_> {
         outputs: &mut [Value],
     ) -> Result<usize> {
         Ok(match op {
+            RtOp::ServingFields { .. } => {
+                self.ctx_call(hirsel_core_serving_fields, &[P, P, U], &[], &args[..2])?;
+                0
+            }
             RtOp::LaunchTarget { .. }
-            | RtOp::ServingFields { .. }
             | RtOp::PrepareFields { .. }
             | RtOp::ClassInstallFields { .. } => {
                 let symbol = if matches!(op, RtOp::PrepareFields { .. }) {
                     hirsel_core_prepare_fields
                 } else if matches!(op, RtOp::ClassInstallFields { .. }) {
                     hirsel_core_class_install_fields
-                } else if matches!(op, RtOp::ServingFields { .. }) {
-                    hirsel_core_serving_fields
                 } else {
                     hirsel_core_launch_target
                 };
                 self.ctx_call(symbol, &[P, P], &[], &[args[0]])?;
                 0
             }
-            RtOp::InstalledBindings { output } => {
+            RtOp::PrepareSession => {
+                outputs[0] = self.ctx_call(hirsel_core_prepare_session, &[P], &[U], &[])?[0];
+                1
+            }
+            RtOp::InstalledBindings { output } | RtOp::StagedBindings { output } => {
                 let hash = self.input.abi_closure(output).hash.0;
                 let mut operands = vec![self.ctx(), args[0], args[1]];
+                let symbol = if matches!(op, RtOp::StagedBindings { .. }) {
+                    hirsel_core_staged_bindings
+                } else {
+                    operands.push(args[2]);
+                    hirsel_core_installed_bindings
+                };
                 operands.extend(
                     hash.as_chunks::<8>()
                         .0
@@ -36,8 +47,8 @@ impl Function<'_, '_, '_> {
                         .map(|bytes| self.b.ins().iconst(types::I64, i64::from_le_bytes(*bytes))),
                 );
                 let status = self.c_call(
-                    hirsel_core_installed_bindings,
-                    &[P, P, U, U, U, U, U],
+                    symbol,
+                    &[P, P, U, U, U, U, U, U][..operands.len()],
                     &[K],
                     &operands,
                 )?[0];
@@ -84,14 +95,11 @@ impl Function<'_, '_, '_> {
                 0
             }
             RtOp::IngressRight | RtOp::SeatRight => {
-                let symbol = match op {
-                    RtOp::IngressRight => hirsel_core_ingress_right,
-                    RtOp::SeatRight => hirsel_core_seat_right,
-                    _ => unreachable!(
-                        "the enclosing arm selected one of the two launch privilege operations"
-                    ),
+                outputs[0] = if matches!(op, RtOp::IngressRight) {
+                    self.ctx_call(hirsel_core_ingress_right, &[P, U, U], &[U], &args[..2])?[0]
+                } else {
+                    self.ctx_call(hirsel_core_seat_right, &[P, U, U, U], &[U], &args[..3])?[0]
                 };
-                outputs[0] = self.ctx_call(symbol, &[P, U, U], &[U], &[args[0], args[1]])?[0];
                 1
             }
             RtOp::FrontSession | RtOp::LifecycleSession | RtOp::StartupScratch => {
@@ -101,7 +109,7 @@ impl Function<'_, '_, '_> {
                     RtOp::StartupScratch => hirsel_core_startup_scratch,
                     _ => unreachable!("the enclosing arm selected a startup or session operation"),
                 };
-                outputs[0] = self.ctx_call(symbol, &[P], &[U], &[])?[0];
+                outputs[0] = self.ctx_call(symbol, &[P, U], &[U], &[args[0]])?[0];
                 1
             }
             RtOp::CodeBind => {

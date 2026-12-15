@@ -79,6 +79,33 @@ fn schema_handles(p: &Program, t: &impl TyRead, callable: TyId) -> Option<TyId> 
 }
 
 impl Program<'_> {
+    pub fn serving_entry(&self, ty: TyId) -> bool {
+        matches!(self.types.kind(ty), TyKind::Adt(d, args) if args.is_empty() && {
+            let decl = &self.decls[d.index()];
+            decl.opaque && decl.path.is_core("places.ServingEntry")
+        })
+    }
+
+    pub fn serving_factory(&self, main: &FnDecl, factory: &FnDecl) -> bool {
+        let Some((last, ordinary)) = factory.params.split_last() else {
+            return false;
+        };
+        !factory.is_test
+            && factory.generics.is_empty()
+            && main.path.0.package == factory.path.0.package
+            && main.result == factory.result
+            && main.waits == factory.waits
+            && main.noalloc == factory.noalloc
+            && main.params.len() == ordinary.len()
+            && main
+                .params
+                .iter()
+                .zip(ordinary)
+                .all(|(m, f)| m.mode == f.mode && m.ty == f.ty && !self.serving_entry(m.ty))
+            && last.mode == Mode::View
+            && self.serving_entry(last.ty)
+    }
+
     pub fn place_registration_handles(&self, function: &FnDecl) -> Option<TyId> {
         if function.generics.iter().any(|g| !g.region) {
             return None;
@@ -270,6 +297,10 @@ impl Cx<'_, '_, '_> {
             self.activation_declaration(item, &types, &registry, helper)?;
 
         let (item, types) = self.selected_item(*factory)?;
+        if !self.p.serving_factory(&self.fd, &self.p.fns[item]) {
+            self.refuse("PROG-3", n, "the serving factory must match the entry and end in one unmarked places.ServingEntry");
+            return Some(());
+        }
         let callable = subst(&mut self.t, self.p.fns[item].callable, &types);
         let (sig, _, _) = self
             .e

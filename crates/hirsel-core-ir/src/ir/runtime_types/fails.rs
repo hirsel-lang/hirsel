@@ -16,6 +16,7 @@ impl RtOp {
                 RtOp::Join { .. }
                     | RtOp::Spawn { .. }
                     | RtOp::CheckCancel
+                    | RtOp::StagedBindings { .. }
                     | RtOp::InstalledBindings { .. }
                     | RtOp::AdoptBindings { .. }
                     | RtOp::WriterLast { .. }

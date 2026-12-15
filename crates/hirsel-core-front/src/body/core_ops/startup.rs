@@ -10,10 +10,15 @@ impl Cx<'_, '_, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<Option<ValueId>> {
-        if binding == u16::MAX - 9 {
+        if binding == u16::MAX - 24 {
+            let [handle, ..] = self.runtime_row(RtOp::PrepareSession, &[], n)?;
+            return self.optional_handle(handle, result, n);
+        }
+        let staged = binding == u16::MAX - 25;
+        if staged || binding == u16::MAX - 9 {
             let output = self.runtime_type(result, n)?;
             let out = self.new_slot(PlaceTy::Declared(output), n);
-            let descriptor = vals.first().copied().flatten()?;
+            let descriptor = vals.get(usize::from(!staged)).copied().flatten()?;
             let word = Ty::Scalar(Scalar::U64);
             let descriptor = match self.b.values[descriptor.index()] {
                 Ty::Ptr(_) => {
@@ -32,11 +37,23 @@ impl Cx<'_, '_, '_> {
                 ty if ty == word => descriptor,
                 _ => return None,
             };
-            self.runtime_row(
-                RtOp::InstalledBindings { output },
-                &[Arg::Address(out), Arg::Value(descriptor)],
-                n,
-            )?;
+            if staged {
+                self.runtime_row(
+                    RtOp::StagedBindings { output },
+                    &[Arg::Address(out), Arg::Value(descriptor)],
+                    n,
+                )?;
+            } else {
+                self.runtime_row(
+                    RtOp::InstalledBindings { output },
+                    &[
+                        Arg::Address(out),
+                        Arg::Value(vals[0]?),
+                        Arg::Value(descriptor),
+                    ],
+                    n,
+                )?;
+            }
             return Some(Some(self.pointer(out, n)));
         }
         if binding == binding::ADOPT_BINDINGS {
@@ -142,7 +159,7 @@ impl Cx<'_, '_, '_> {
             return Some(Some(self.pointer(out, n)));
         }
         if (u16::MAX - 5..=u16::MAX - 3).contains(&binding) {
-            return self.startup_handle(binding, result, n);
+            return self.startup_handle(binding, vals[0]?, result, n);
         }
         if let Some(role @ 0..=4) = binding::INGRESS_SESSION.checked_sub(binding) {
             let u = Ty::Scalar(Scalar::U64);
@@ -174,8 +191,7 @@ impl Cx<'_, '_, '_> {
             let integer = Ty::Scalar(Scalar::U64);
             let role = self.konst(integer, hirsel_core_ids::launch::LIFECYCLE_CLOCK_EPOCH, n)?;
             let clock = vals[0]?;
-            let [origin, ..] =
-                self.runtime_row(RtOp::SeatRight, &[Arg::Value(clock), Arg::Value(role)], n)?;
+            let origin = self.seat_right(clock, role, None, n)?;
             return Some(Some(origin));
         }
         if matches!(
@@ -186,13 +202,13 @@ impl Cx<'_, '_, '_> {
             let integer = Ty::Scalar(Scalar::U64);
             let session = binding == binding::HUB_PLACES_SESSION;
             let (index, role) = if session {
-                (vals[0]?, HUB_PLACES_RIGHT)
+                (vals[1]?, HUB_PLACES_RIGHT)
             } else {
                 (self.konst(integer, 0, n)?, PLACES_ENABLED_RIGHT)
             };
             let role = self.konst(integer, role, n)?;
-            let [word, ..] =
-                self.runtime_row(RtOp::SeatRight, &[Arg::Value(index), Arg::Value(role)], n)?;
+            let word =
+                self.seat_right(index, role, if session { Some(vals[0]?) } else { None }, n)?;
             return if session {
                 self.optional_handle(word, result, n)
             } else {
@@ -207,8 +223,7 @@ impl Cx<'_, '_, '_> {
                 self.konst(integer, 0, n)?
             };
             let role = self.konst(integer, u64::from(kind), n)?;
-            let [word, ..] =
-                self.runtime_row(RtOp::SeatRight, &[Arg::Value(index), Arg::Value(role)], n)?;
+            let word = self.seat_right(index, role, None, n)?;
             return match kind {
                 3 | 4 | 7 | 8 => Some(Some(word)),
                 2 => {
@@ -253,7 +268,11 @@ impl Cx<'_, '_, '_> {
                 23 => RtOp::PrepareFields { view },
                 _ => RtOp::ClassInstallFields { view },
             };
-            self.runtime_row(op, &[Arg::Address(output)], n)?;
+            if matches!(op, RtOp::ServingFields { .. }) {
+                self.runtime_row(op, &[Arg::Address(output), Arg::Value(vals[0]?)], n)?;
+            } else {
+                self.runtime_row(op, &[Arg::Address(output)], n)?;
+            }
             return Some(Some(self.pointer(output, n)));
         }
         if binding == u16::MAX {
@@ -269,14 +288,39 @@ impl Cx<'_, '_, '_> {
         None
     }
 
-    fn startup_handle(&mut self, binding: u16, result: TyId, n: NodeId) -> Option<Option<ValueId>> {
+    fn seat_right(
+        &mut self,
+        index: ValueId,
+        role: ValueId,
+        entry: Option<ValueId>,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let entry = match entry {
+            Some(entry) => entry,
+            None => self.konst(Ty::Scalar(Scalar::U64), 0, n)?,
+        };
+        let [word, ..] = self.runtime_row(
+            RtOp::SeatRight,
+            &[Arg::Value(index), Arg::Value(role), Arg::Value(entry)],
+            n,
+        )?;
+        Some(word)
+    }
+
+    fn startup_handle(
+        &mut self,
+        binding: u16,
+        entry: ValueId,
+        result: TyId,
+        n: NodeId,
+    ) -> Option<Option<ValueId>> {
         let operation = match u16::MAX - binding {
             3 => RtOp::LifecycleSession,
             4 => RtOp::StartupScratch,
             5 => RtOp::FrontSession,
             _ => return None,
         };
-        let [handle, ..] = self.runtime_row(operation, &[], n)?;
+        let [handle, ..] = self.runtime_row(operation, &[Arg::Value(entry)], n)?;
         self.optional_handle(handle, result, n)
     }
 

@@ -67,6 +67,8 @@ pub(super) fn parse_pack(
     tys: &mut impl FnMut(usize) -> Result<Vec<TypeId>, String>,
 ) -> Result<Option<RtOp>, String> {
     Ok(Some(match name {
+        "prepare_session" => RtOp::PrepareSession,
+        "staged_bindings" => RtOp::StagedBindings { output: tys(1)?[0] },
         "installed_bindings" => RtOp::InstalledBindings { output: tys(1)?[0] },
         "adopt_bindings" => RtOp::AdoptBindings { output: tys(1)?[0] },
         "runner_compute" => {
@@ -567,6 +569,8 @@ pub fn rt(op: RtOp) -> String {
         RtOp::ByteGrant { current: false } => "rt.root_grant".into(),
         RtOp::ByteGrant { current: true } => "rt.current_grant".into(),
         RtOp::LaunchWord => "rt.launch_word".into(),
+        RtOp::PrepareSession => "rt.prepare_session".into(),
+        RtOp::StagedBindings { output } => format!("rt.staged_bindings[t{}]", output.0),
         RtOp::InstalledBindings { output } => format!("rt.installed_bindings[t{}]", output.0),
         RtOp::AdoptBindings { output } => format!("rt.adopt_bindings[t{}]", output.0),
         RtOp::ReleaseBindings => "rt.release_bindings".into(),

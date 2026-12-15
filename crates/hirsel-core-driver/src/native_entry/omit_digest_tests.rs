@@ -20,6 +20,95 @@ fn emitted_reloc_names(bytes: &[u8]) -> std::collections::BTreeSet<String> {
 }
 
 #[test]
+fn only_the_packed_factory_imports_serving_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = crate::host::HOST_TARGET;
+    let options = NativeOptions::development(
+        CompilerIdentity::new(ContentHash([0; 32])),
+        target.triple().to_owned(),
+        std::path::PathBuf::new(),
+        crate::native::Link::Driver(std::path::PathBuf::new()),
+        dir.path().join("entry.o"),
+        dir.path().join("cas"),
+    );
+    let entry = hirsel_core_ir::normal::EntryParameter {
+        ty: "core@1/places/ServingEntry".into(),
+        name: "entry".into(),
+        hub: None,
+    };
+    for name in ["main", "test", "describe", "install", "prepare", "factory"] {
+        assert!(
+            matches!(launch_plan(name, std::slice::from_ref(&entry), &options),
+            Err(NativeStop::Entry(message)) if message.contains("unsupported provider"))
+        );
+    }
+    let binding = EntryAbi {
+        parameters: vec![],
+        recipe: Recipe {
+            layout: Layout::Fixed(Fixed {
+                size: 0,
+                align: 1,
+                tag: None,
+                offsets: vec![vec![]],
+                niche: None,
+            }),
+            logical_size: Some(0),
+            plain: true,
+            has_buffer: false,
+            drop: None,
+        },
+        exit_offset: None,
+        error_text: None,
+    };
+    let launch = launch_plan("main", &[], &options).unwrap();
+    let plan = |name: &str| {
+        Plan::new(
+            name.into(),
+            format!("app@1/main/{name}"),
+            &binding,
+            None,
+            true,
+            &launch,
+            &options,
+        )
+        .unwrap()
+    };
+    let bytes = plan("factory")
+        .emit_place_entries(target, &plan("install"), &plan("prepare"), "preflight")
+        .unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    let mut imports = Vec::new();
+    for section in file.sections() {
+        for (offset, relocation) in section.relocations() {
+            if let object::RelocationTarget::Symbol(idx) = relocation.target()
+                && file
+                    .symbol_by_index(idx)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .trim_start_matches('_')
+                    == "hirsel_core_serving_entry"
+            {
+                let owner = file
+                    .symbols()
+                    .filter(|symbol| {
+                        symbol.section_index() == Some(section.index())
+                            && symbol.kind() == object::SymbolKind::Text
+                            && symbol.address() <= section.address() + offset
+                    })
+                    .max_by_key(|symbol| symbol.address())
+                    .unwrap();
+                imports.push(owner.name().unwrap().trim_start_matches('_'));
+            }
+        }
+    }
+    assert_eq!(
+        imports,
+        [hirsel_mod::SERVING_FACTORY.trim_start_matches('_')]
+    );
+}
+
+#[test]
 fn omit_digest_entry_selection_for_standalone_and_digest_readers() {
     let dir = tempfile::tempdir().unwrap();
     let target = crate::host::HOST_TARGET.triple();

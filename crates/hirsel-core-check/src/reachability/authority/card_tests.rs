@@ -7,6 +7,15 @@ fn grant_ordinals_name_the_same_authority_in_carried_and_reached() {
         assert_eq!(names(1 << ordinal), [*name]);
     }
     assert_eq!(carried_names(1 << 31), ["function"]);
+    let entry = DefPath::core("places.ServingEntry");
+    assert_eq!(carried_names(core_kind(&entry)), ["ServingEntry"]);
+    assert_eq!(core_kind(&DefPath::core("core.ServingEntry")), 0);
+    assert_eq!(hirsel_pkg::grant::kind_of_type(&entry.to_string()), None);
+    assert!(
+        hirsel_core_ir::HostOp::PlaceLinkAccept
+            .authority()
+            .is_empty()
+    );
 }
 
 #[test]

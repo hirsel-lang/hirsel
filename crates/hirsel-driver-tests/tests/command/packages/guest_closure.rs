@@ -118,12 +118,11 @@ fn check_serving_archive(law: &PackageLaw) {
         r#"
 fn register(mut r: runner.Registry[(), ()]) -> Result[(), runner.RegisterError] { Ok(()) }
 fn schema(mut d: store.Declare) -> Result[(), store.Error] { Ok(()) }
-fn serve(_clock: Clock) -> Result[(), Exit] { Ok(()) }
+fn serve(_clock: Clock, _entry: places.ServingEntry) -> Result[(), Exit] { Ok(()) }
 pub fn main(clock: Clock) -> Result[(), Exit] {
-    let Some(factory) = runner.launch_factory(clock, code.describe(register), code.describe(schema),
+    let Some(_) = runner.launch_factory(clock, code.describe(register), code.describe(schema),
         code.describe(serve))? else { return Ok(()) }
-    let start = code.callable(factory)
-    start(clock)
+    Ok(())
 }"#,
     );
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

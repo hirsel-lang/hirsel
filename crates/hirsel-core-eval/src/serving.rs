@@ -3,6 +3,7 @@ use hirsel_core_ids::binding::{BindingOperation, RegistrationKind};
 
 pub struct PlaceProgram {
     release: ContentHash,
+    registration: hirsel_core_ids::module_build::ExportSelection,
     module: Module,
     activation: FuncId,
     factory: FuncId,
@@ -22,6 +23,7 @@ pub struct ServingInput<'a> {
 
 #[derive(Default)]
 pub(super) struct Startup {
+    pub(super) entry: u64,
     pub(super) front: u64,
     pub(super) control: u64,
     pub(super) scratch: u64,
@@ -61,6 +63,14 @@ struct InstalledRow {
     functions: Vec<(BindingOperation, FuncId)>,
 }
 
+#[cfg(unix)]
+fn serving_entry() -> Result<u64, hirsel_code::Refusal> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 62);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .map_err(|_| hirsel_code::Refusal::Capacity)
+}
+
 impl PlaceProgram {
     /// Construct the evaluator projection of the admitted Serve closure.
     ///
@@ -69,8 +79,10 @@ impl PlaceProgram {
     /// The supplied indices must select the typed activation, serving factory,
     /// accessors and optional handoff derived by admission. A mismatched
     /// projection can execute a body with another function's calling convention.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn from_verified(
         release: ContentHash,
+        registration: hirsel_core_ids::module_build::ExportSelection,
         module: Module,
         activation: FuncId,
         factory: FuncId,
@@ -80,6 +92,7 @@ impl PlaceProgram {
     ) -> Self {
         Self {
             release,
+            registration,
             module,
             activation,
             factory,
@@ -101,6 +114,23 @@ impl PlaceProgram {
         use hirsel_code::Refusal;
         if installed.release() != self.release {
             return Err(Refusal::Mismatch("release recipe"));
+        }
+        if installed.bindings().registration() != &self.registration {
+            return Err(Refusal::Mismatch("serving registration"));
+        }
+        let signature = &self.module.signatures[self.module.functions[self.factory.index()]
+            .signature
+            .index()];
+        if input.metadata.is_describe()
+            || input.metadata.serving_generation() == 0
+            // Preview, Prepare, child Install, Store maintenance, predecessor Install.
+            || [6, 9, 15, 20, 21]
+                .iter()
+                .any(|&field| input.metadata.word(field, 0) != 0)
+            || signature.params.len() != args.len() + 1
+            || signature.params.last() != Some(&Param::Value(Ty::Scalar(Scalar::U64)))
+        {
+            return Err(Refusal::Mismatch("serving entry"));
         }
         let functions: BTreeMap<_, _> = self
             .module
@@ -166,10 +196,12 @@ impl PlaceProgram {
             handoff_started: false,
             ready: false,
         };
+        let mut supplied = args.to_vec();
+        supplied.push(serving_entry()?);
         Ok(run_world(
             &self.module,
             self.factory,
-            args,
+            &supplied,
             limit,
             WorldInput {
                 serving: Some(serving),
@@ -199,11 +231,19 @@ impl Machine<'_> {
             .serving_fields();
         let carrier = self.host_view(&fields);
         self.host.world.startup = Startup {
+            entry: 0,
             front,
             control,
             scratch,
             fields: (self.load(carrier, 8), fields.len() as u64),
         };
+    }
+
+    pub(super) fn require_serving_entry(&self, entry: u64) -> X<()> {
+        if entry == 0 || self.host.world.startup.entry != entry {
+            return Err(Stop::Cause("NoEntry"));
+        }
+        Ok(())
     }
 
     pub(super) fn run_root(&mut self, task: &mut Task, entry: FuncId, args: &[u64]) -> X<Vec<u64>> {
@@ -223,6 +263,7 @@ impl Machine<'_> {
         let result = self.read_registration(task, &mut activation, fact, table);
         self.host.world.serving.place = Some(activation);
         let outcome = result.and_then(|()| {
+            self.host.world.startup.entry = *args.last().ok_or(Stop::Cause("NoEntry"))?;
             self.call(task, entry, args)?;
             Ok(self.take_host_results(entry))
         });

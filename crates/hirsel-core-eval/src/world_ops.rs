@@ -279,8 +279,12 @@ impl Machine<'_> {
                     .unwrap_or(0),
             ],
             RtOp::LaunchWord => vec![self.host.world.launch.as_ref().unwrap().word(a[0], a[1])],
+            RtOp::PrepareSession | RtOp::StagedBindings { .. } => {
+                return Err(Stop::Cause("NoEntry"));
+            }
             RtOp::InstalledBindings { output } => {
-                self.take_installed(t, output, a[0], a[1])?;
+                self.require_serving_entry(a[1])?;
+                self.take_installed(t, output, a[0], a[2])?;
                 vec![]
             }
             RtOp::AdoptBindings { .. } => {
@@ -309,9 +313,18 @@ impl Machine<'_> {
                 )]
             }
             RtOp::IngressRight | RtOp::SeatRight => vec![0],
-            RtOp::FrontSession => vec![std::mem::take(&mut self.host.world.startup.front)],
-            RtOp::LifecycleSession => vec![std::mem::take(&mut self.host.world.startup.control)],
-            RtOp::StartupScratch => vec![std::mem::take(&mut self.host.world.startup.scratch)],
+            RtOp::FrontSession => {
+                self.require_serving_entry(a[0])?;
+                vec![std::mem::take(&mut self.host.world.startup.front)]
+            }
+            RtOp::LifecycleSession => {
+                self.require_serving_entry(a[0])?;
+                vec![std::mem::take(&mut self.host.world.startup.control)]
+            }
+            RtOp::StartupScratch => {
+                self.require_serving_entry(a[0])?;
+                vec![std::mem::take(&mut self.host.world.startup.scratch)]
+            }
             RtOp::SecretShare => vec![self.secret_share(a[0])],
             RtOp::DescribeEmit => {
                 if self.host.world.launch.as_ref().unwrap().is_describe() {
@@ -328,6 +341,7 @@ impl Machine<'_> {
                 return Err(Stop::Cause("no class Install Execution"));
             }
             RtOp::ServingFields { .. } => {
+                self.require_serving_entry(a[1])?;
                 let (data, len) = std::mem::take(&mut self.host.world.startup.fields);
                 self.store(a[0], 8, data);
                 self.store(a[0] + 8, 8, len);

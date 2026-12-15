@@ -627,31 +627,24 @@ pub(super) fn serving_recipe_from_root(
         .1
         .as_deref()
         .ok_or(AdmissionError::Binding("missing startup declaration"))?;
-    // Placement admission requires the factory and Serve to have the same closed
-    // callable type. Keep its PROG-9 header, with the original Serve definition.
-    let header = descriptors[2]
-        .name
-        .strip_prefix(&[hirsel_core_ids::CODE_IDENTITY_VERSION])
-        .and_then(|name| {
-            name.strip_prefix(
-                placement
-                    .factory
-                    .identity
-                    .definition
-                    .definition_identity()
-                    .as_bytes(),
-            )
-        })
-        .filter(|header| header.starts_with(b"("))
-        .ok_or(AdmissionError::Binding(
-            "invalid serving factory descriptor",
-        ))?;
-    let waits = serve_waits(header)?;
+    let (prefix, tail) = crate::placement::ordinary_header(
+        descriptors[2].name,
+        &placement.factory.identity.definition,
+        parameters.len(),
+    )
+    .ok_or(AdmissionError::Binding(
+        "invalid serving factory descriptor",
+    ))?;
     let definition = main.identity.definition.definition_identity();
-    budget.allocation::<u8>(1 + definition.len() + header.len())?;
-    let mut name = vec![hirsel_core_ids::CODE_IDENTITY_VERSION];
+    let size = 1 + definition.len() + prefix.len() + tail.len();
+    budget.allocation::<u8>(size)?;
+    let mut name = Vec::with_capacity(size);
+    name.push(hirsel_core_ids::CODE_IDENTITY_VERSION);
     name.extend_from_slice(definition.as_bytes());
-    name.extend_from_slice(header);
+    let start = name.len();
+    name.extend_from_slice(prefix);
+    name.extend_from_slice(tail);
+    let waits = serve_waits(&name[start..])?;
     let signature = |domain| {
         ContentHash::of_parts(
             domain,

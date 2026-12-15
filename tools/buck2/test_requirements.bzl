@@ -137,6 +137,7 @@ PACK_CASE_FILES = {
     ],
     "mixed_place::packed_starter_switches_its_resident_generation": ["HIRSEL_MIXED_CRANELIFT_STARTER", "HIRSEL_PREPARED_INSTALL"],
     "mixed_place::own_process_place_refuses_a_factory_of_another_registration": _BUILD,
+    "mixed_place::class_install::private_setup_cannot_supply_the_factory_argument": _BUILD,
     "mixed_place::closed_generic_registration_keys": _BUILD,
     "loader_client::rejected_edit_keeps_the_live_generation": ["HIRSEL_PACK_TEST_TOOLCHAIN", "HIRSEL_COMPILER_WORKER"],
     "evaluator_calls_a_bound_entry": [],

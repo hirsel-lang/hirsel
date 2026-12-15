@@ -422,8 +422,9 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
     use hirsel_rt_host::places::{hirsel_core_place_link_accept, hirsel_core_place_link_send};
     use hirsel_rt_kernel::{
         Context,
-        process::{Config, MainResult, View, run_contained},
+        process::{Config, MainResult, View},
         provider::{Buffer, IoError},
+        run_stop::{Execution, run_contained_worker},
     };
     use std::io::Write;
     use std::num::NonZeroU64;
@@ -461,7 +462,7 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
 
     // 1. Accept-only run (`accepts_place_links: true`, no Places/Hub/ChildCall grant)
     //    succeeds on op 228, can send on the accepted ordinal via op 226, refuses under
-    //    recording (`DYNAMIC_GRANT` Args -> Unavailable 5) without consuming the offer,
+    //    a foreign operand without consuming the offer,
     //    and observes Gone (3) once the peer closes.
     let (stream, mut peer) = UnixStream::pair()?;
     let (_dir_ok, grants_ok) = open_serving_plan(true, Some(stream));
@@ -484,7 +485,7 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
 
     unsafe extern "C" fn accept_only_entry(
         context: *mut Context,
-        _config: *const Config,
+        config: *const Config,
         _result: *mut MainResult,
     ) -> u8 {
         let mut out = Buffer {
@@ -492,22 +493,32 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
             len: 0,
             capacity: 0,
         };
-        // Recording Args (`DYNAMIC_GRANT`) must fail closed with Unavailable (5)
-        // without consuming the queued offer.
-        let rec = unsafe {
-            hirsel_core_place_link_accept(
-                context,
-                hirsel_rt_host::host_file::DYNAMIC_GRANT | 1,
-                1 << 16,
-                &raw mut out,
-                0,
-            )
-        };
-        assert_eq!((rec.status, rec.error, rec.value), (0, IoError::OK, 5));
-        assert_eq!(out.len, 0);
+        let entry =
+            unsafe { hirsel_rt_host::runner_bindings::hirsel_core_serving_entry(context, 4) };
+        assert_ne!(entry, 0);
+        // A missing operand, the actual Args grant, and a dynamic grant all
+        // refuse without charging room or consuming the queued offer.
+        let config = unsafe { &*config };
+        let args = (0..config.capabilities_len)
+            .find(|&at| unsafe { (*config.capabilities.add(at)).is(GrantKind::Args) })
+            .unwrap() as u64
+            + 1;
+        let before = unsafe { (*context).available() };
+        for foreign in [0, args, hirsel_rt_host::host_file::DYNAMIC_GRANT | 1] {
+            let denied = unsafe {
+                hirsel_core_place_link_accept(context, foreign, 1 << 16, &raw mut out, 0)
+            };
+            assert_eq!(
+                (denied.status, denied.error, denied.value),
+                (0, IoError::OK, 4)
+            );
+            assert_eq!(out.len, 0);
+            assert_eq!(unsafe { (*context).available() }, before);
+        }
 
         // Live accept takes the queued offer -> ordinal 1, Wire, registration 77, Source::Host.
-        let acc = unsafe { hirsel_core_place_link_accept(context, 0, 1 << 16, &raw mut out, 0) };
+        let acc =
+            unsafe { hirsel_core_place_link_accept(context, entry, 1 << 16, &raw mut out, 0) };
         assert_eq!((acc.status, acc.error, acc.value), (0, IoError::OK, 0));
         let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) };
         assert_eq!(bytes.len(), 8 + 1 + 8 + 1);
@@ -532,13 +543,16 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
             len: 0,
             capacity: 0,
         };
-        let gone = unsafe { hirsel_core_place_link_accept(context, 0, 1 << 16, &raw mut eof, 0) };
+        let gone =
+            unsafe { hirsel_core_place_link_accept(context, entry, 1 << 16, &raw mut eof, 0) };
         assert_eq!((gone.status, gone.error, gone.value), (0, IoError::OK, 3));
         0
     }
 
+    let execution = Execution::contained();
+    grants_ok.bind_factory(&execution)?.ready(&execution)?;
     assert_eq!(
-        unsafe { run_contained(&config_ok, accept_only_entry) },
+        unsafe { run_contained_worker(&execution, &config_ok, accept_only_entry) },
         Ok(0)
     );
 
@@ -562,8 +576,11 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
             len: 0,
             capacity: 0,
         };
+        let entry =
+            unsafe { hirsel_rt_host::runner_bindings::hirsel_core_serving_entry(context, 4) };
+        assert_ne!(entry, 0);
         let outcome =
-            unsafe { hirsel_core_place_link_accept(context, 0, 1 << 16, &raw mut out, 0) };
+            unsafe { hirsel_core_place_link_accept(context, entry, 1 << 16, &raw mut out, 0) };
         assert_eq!(
             (outcome.status, outcome.error, outcome.value),
             (0, IoError::OK, 5)
@@ -572,8 +589,10 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
         0
     }
 
+    let execution = Execution::contained();
+    grants_no.bind_factory(&execution)?.ready(&execution)?;
     assert_eq!(
-        unsafe { run_contained(&config_no, non_accepting_entry) },
+        unsafe { run_contained_worker(&execution, &config_no, non_accepting_entry) },
         Ok(0)
     );
     Ok(())
@@ -670,4 +689,70 @@ fn packed_starts_bind_only_their_own_typed_entry_rights() {
             assert_eq!(&secret.secret.bytes.as_ref().unwrap()[..], &[material; 32]);
         }
     }
+}
+
+#[test]
+fn packed_prepare_takes_only_its_control_once() {
+    use hirsel_rt_host::entry::ServingExecution as _;
+    use hirsel_rt_host::runner_bindings::{hirsel_core_prepare_session, hirsel_core_serving_entry};
+    use hirsel_rt_kernel::run_stop::{Execution, run_contained_worker};
+    let dir = tempfile::tempdir().unwrap();
+    let plan = LaunchPlan {
+        parameters: vec![LaunchParameter {
+            index: 0,
+            name: "snapshot".into(),
+            binding: LaunchBinding::Dir(Some("snapshot".into())),
+        }],
+        net_rules: vec![],
+        unix_roots: Default::default(),
+        env_patterns: None,
+        root_limit: 1 << 20,
+        place_allowance: None,
+        accepts_place_links: false,
+        target: "test".into(),
+    };
+    let (control, _peer) = UnixStream::pair().unwrap();
+    let launch = Metadata::embedded(Some([1; 32]), "test", 16, false)
+        .with_launch_identity(Some([2; 32]), true)
+        .with_prepare([3; 16], [1; 32], Vec::new());
+    let grants = ExecutionGrants::open_prepare(
+        &plan,
+        PrepareScope {
+            args: vec![],
+            launch,
+            stdout: std::fs::File::create(dir.path().join("stdout"))
+                .unwrap()
+                .into(),
+            stderr: std::fs::File::create(dir.path().join("stderr"))
+                .unwrap()
+                .into(),
+            control,
+            places: None,
+            export: dir.path().into(),
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let execution = Execution::contained();
+    assert!(grants.bind_factory(&execution).is_err());
+    execution
+        .install_serving_startup(grants.serving_startup().unwrap())
+        .unwrap();
+    unsafe extern "C" fn prepare(
+        ctx: *mut hirsel_rt_kernel::Context,
+        _: *const hirsel_rt_kernel::process::Config,
+        _: *mut hirsel_rt_kernel::process::MainResult,
+    ) -> u8 {
+        unsafe {
+            u8::from(
+                hirsel_core_serving_entry(ctx, 4) != 0
+                    || hirsel_core_prepare_session(ctx) == 0
+                    || hirsel_core_prepare_session(ctx) != 0,
+            )
+        }
+    }
+    assert_eq!(
+        unsafe { run_contained_worker(&execution, &grants.config(), prepare) },
+        Ok(0)
+    );
 }

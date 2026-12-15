@@ -83,7 +83,7 @@ impl Role {
         if path.is_core("foreign.Ptr") {
             return Some(Role::ForeignHandle);
         }
-        if is_place_grant(path) {
+        if is_place_grant(path) || path.is_core("places.ServingEntry") {
             return Some(Role::Capability);
         }
         if !is_core_prelude(path, &[]) {

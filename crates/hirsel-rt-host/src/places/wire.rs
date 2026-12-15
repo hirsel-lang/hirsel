@@ -53,9 +53,7 @@ pub(super) unsafe fn bytes<'a>(view: *const View) -> &'a [u8] {
     }
 }
 
-/// The run's attachment, found through any Places, Hub or ChildCall grant it holds, or
-/// through its `Args` grant when the run took a `places` stream without one, and that
-/// grant's provider: 226–228 name no Places grant of their own.
+/// Link ordinals share the attachment pinned by the serving launch or a Places grant.
 ///
 /// # Safety
 /// `context` is running.
@@ -67,14 +65,16 @@ unsafe fn service(context: *mut Context) -> Option<(&'static Designation, *const
         }
         (0..run.capabilities_len)
             .map(|at| &*run.capabilities.add(at))
-            .find(|g| {
-                g.is(GrantKind::Places)
-                    || g.is(GrantKind::Hub)
-                    || g.is(GrantKind::ChildCall)
-                    || (g.is(GrantKind::Args) && g.handle != 0)
-            })
+            .find(|g| g.is(GrantKind::Places) || g.is(GrantKind::Hub) || g.is(GrantKind::ChildCall))
             .filter(|g| !recorded(g.provider))
             .map(|g| (&*(g.handle as *const Designation), g.provider))
+            .or_else(|| {
+                let handle = crate::entry::scope::link_attachment(run)?;
+                if run.provider.is_null() {
+                    return None;
+                }
+                Some((&*(handle as *const Designation), run.provider))
+            })
     }
 }
 
@@ -536,24 +536,27 @@ pub unsafe extern "C" fn hirsel_core_place_link_recv(
 /// any answer but a link refunds it.
 ///
 /// # Safety
-/// The execution passes its own Args and lends an empty accept carrier.
+/// The task lends its serving entry and an empty accept carrier.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_place_link_accept(
     context: *mut Context,
-    args: u64,
+    entry: u64,
     room: u64,
     output: *mut Buffer,
     site: u64,
 ) -> Outcome {
-    #[cfg(not(feature = "record"))]
-    let _ = args;
     unsafe {
-        let launch = (*(*context).run).launch;
-        if launch.is_null() || (*launch).serving_generation() == 0 {
+        let run = &*(*context).run;
+        if !run.provider.is_null() && recorded(run.provider) {
+            return status(UNAVAILABLE);
+        }
+        let Some(startup) = crate::runner_bindings::serving_input(context, entry) else {
+            return status(DENIED as u8);
+        };
+        if startup.reader() {
             return status(DENIED as u8);
         }
-        #[cfg(feature = "record")]
-        if args & crate::host_file::DYNAMIC_GRANT != 0 {
+        if !startup.link_intake {
             return status(UNAVAILABLE);
         }
         let Some((d, provider)) = service(context) else {

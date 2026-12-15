@@ -19,6 +19,25 @@ pub(super) fn read_roots(
         }
         Ok(abi)
     };
+    let module = export.units[factory].module.module();
+    let signature = &module.signatures[module.functions[0].signature.index()];
+    if signature.params.len() != decl.parameters.len() + 1
+        || signature.params.last()
+            != Some(&hirsel_core_ir::Param::Value(hirsel_core_ir::Ty::Scalar(
+                hirsel_core_ir::Scalar::U64,
+            )))
+    {
+        return Err(NativeStop::Entry("invalid serving entry slot".into()));
+    }
+    for id in [install, prepare] {
+        let private = export.units[id].module.module();
+        let expected = crate::placement::factory_signature(private, FuncId(0));
+        if normal::abi_signature(private, &expected) != normal::signature(module, FuncId(0)) {
+            return Err(NativeStop::Entry(
+                "private entry differs from ordinary Serve ABI".into(),
+            ));
+        }
+    }
     let factory = abi(
         factory,
         decl.exit,

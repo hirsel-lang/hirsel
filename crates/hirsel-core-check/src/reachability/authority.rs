@@ -142,6 +142,7 @@ impl Node {
             | RtOp::ByteGrant { .. }
             | RtOp::LaunchWord
             | RtOp::LaunchTarget { .. }
+            | RtOp::StagedBindings { .. }
             | RtOp::InstalledBindings { .. }
             | RtOp::AdoptBindings { .. }
             | RtOp::ReleaseBindings
@@ -168,6 +169,7 @@ impl Node {
             | RtOp::FrontSession
             | RtOp::IngressRight
             | RtOp::SeatRight
+            | RtOp::PrepareSession
             | RtOp::LifecycleSession
             | RtOp::StartupScratch
             | RtOp::CtBarrier

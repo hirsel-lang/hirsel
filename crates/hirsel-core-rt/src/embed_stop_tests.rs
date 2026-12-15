@@ -27,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "serving_tests.rs"]
+mod serving;
 #[path = "embed_stop_signal_tests.rs"]
 mod signal;
 
@@ -53,6 +55,45 @@ fn test_config(state: *mut u8) -> Config {
     }
 }
 
+unsafe fn enter_factory(ctx: *mut Context, choice: *mut u8) -> u8 {
+    unsafe extern "C" fn fact(_: *mut Context, out: *mut u64, _: *const u8, _: u64, _: u64) -> u8 {
+        unsafe { out.write(0) };
+        0
+    }
+    unsafe extern "C" fn release(_: *mut Context, _: *mut (), _: *mut u8) -> u8 {
+        0
+    }
+    unsafe extern "C" fn activate(ctx: *mut Context, storage: *mut u8, _: u64) -> u8 {
+        if unsafe { hirsel_rt_host::runner_bindings::hirsel_core_serving_entry(ctx, 4) } != 0 {
+            return 1;
+        }
+        for (index, address) in [fact as *const () as u64, release as *const () as u64]
+            .into_iter()
+            .enumerate()
+        {
+            // SAFETY: two words name the two relative descriptors in this four-word table.
+            unsafe {
+                let slot = storage.cast::<u64>().add(index);
+                let descriptor = slot.add(2);
+                slot.write(descriptor as u64);
+                descriptor.write(address.wrapping_sub(descriptor as u64));
+            }
+        }
+        0
+    }
+    unsafe {
+        hirsel_rt_host::runner_bindings::hirsel_core_place_enter(
+            ctx,
+            choice,
+            activate as *const () as usize,
+            32,
+            8,
+            0,
+            8,
+        )
+    }
+}
+
 #[test]
 fn front_stream_is_taken_once_by_its_place() {
     use std::io::{Read, Write};
@@ -61,34 +102,47 @@ fn front_stream_is_taken_once_by_its_place() {
     unsafe extern "C" fn echo(ctx: *mut Context, cfg: *const Config, _: *mut MainResult) -> u8 {
         // SAFETY: the run pins its registry and stream through this call.
         unsafe {
-            let front = crate::process::hirsel_core_front_session(ctx);
-            let control = crate::process::hirsel_core_lifecycle_session(ctx);
-            let scratch = crate::process::hirsel_core_startup_scratch(ctx);
-            if front == 0
-                || control == 0
-                || front == control
-                || crate::process::hirsel_core_front_session(ctx) != 0
-                || crate::process::hirsel_core_lifecycle_session(ctx) != 0
-                || scratch == 0
-                || hirsel_rt_host::entry::hirsel_core_capability_handle(ctx, scratch)
-                    != *(*cfg).state.cast::<u64>()
-                || crate::process::hirsel_core_startup_scratch(ctx) != 0
+            let mut choice = 0;
+            if enter_factory(ctx, &mut choice) != 0 || choice != 1 {
+                return 1;
+            }
+            let entry = hirsel_rt_host::runner_bindings::hirsel_core_serving_entry(ctx, 4);
+            if entry == 0 || hirsel_rt_host::runner_bindings::hirsel_core_serving_entry(ctx, 4) != 0
             {
                 return 1;
             }
-            let local = crate::process::hirsel_core_seat_right(ctx, 0, HUB_PLACES_RIGHT);
-            let upstream = crate::process::hirsel_core_seat_right(ctx, 1, HUB_PLACES_RIGHT);
+            let front = crate::process::hirsel_core_front_session(ctx, entry);
+            let control = crate::process::hirsel_core_lifecycle_session(ctx, entry);
+            let scratch = crate::process::hirsel_core_startup_scratch(ctx, entry);
+            if front == 0
+                || control == 0
+                || front == control
+                || crate::process::hirsel_core_front_session(ctx, entry) != 0
+                || crate::process::hirsel_core_lifecycle_session(ctx, entry) != 0
+                || scratch == 0
+                || hirsel_rt_host::entry::hirsel_core_capability_handle(ctx, scratch)
+                    != *(*cfg).state.cast::<u64>()
+                || crate::process::hirsel_core_startup_scratch(ctx, entry) != 0
+            {
+                return 1;
+            }
+            let local = crate::process::hirsel_core_seat_right(ctx, 0, HUB_PLACES_RIGHT, entry);
+            let upstream = crate::process::hirsel_core_seat_right(ctx, 1, HUB_PLACES_RIGHT, entry);
             if local == 0
                 || upstream == 0
                 || local == upstream
-                || crate::process::hirsel_core_seat_right(ctx, 0, HUB_PLACES_RIGHT) != 0
-                || crate::process::hirsel_core_seat_right(ctx, 1, HUB_PLACES_RIGHT) != 0
-                || crate::process::hirsel_core_seat_right(ctx, 2, HUB_PLACES_RIGHT) != 0
+                || crate::process::hirsel_core_seat_right(ctx, 0, HUB_PLACES_RIGHT, entry) != 0
+                || crate::process::hirsel_core_seat_right(ctx, 1, HUB_PLACES_RIGHT, entry) != 0
+                || crate::process::hirsel_core_seat_right(ctx, 2, HUB_PLACES_RIGHT, entry) != 0
             {
                 return 1;
             }
             let mut fields = std::mem::MaybeUninit::uninit();
-            crate::process::hirsel_core_serving_fields(ctx, fields.as_mut_ptr());
+            hirsel_rt_host::runner_bindings::hirsel_core_serving_fields(
+                ctx,
+                fields.as_mut_ptr(),
+                entry,
+            );
             let first = fields.assume_init();
             if first.data.is_null() || first.len == 0 {
                 return 1;
@@ -103,13 +157,17 @@ fn front_stream_is_taken_once_by_its_place() {
             if decoded.serving_generation() != place_budget + 7 {
                 return 1;
             }
-            crate::process::hirsel_core_serving_fields(ctx, fields.as_mut_ptr());
+            hirsel_rt_host::runner_bindings::hirsel_core_serving_fields(
+                ctx,
+                fields.as_mut_ptr(),
+                entry,
+            );
             if fields.assume_init().len != 0 {
                 return 1;
             }
             let mut byte = 0u8;
             let expected = place_budget as u8;
-            if crate::process::hirsel_core_seat_right(ctx, 0, PLACES_ENABLED_RIGHT)
+            if crate::process::hirsel_core_seat_right(ctx, 0, PLACES_ENABLED_RIGHT, 0)
                 != u64::from(expected == b'x')
             {
                 return 1;
@@ -128,7 +186,7 @@ fn front_stream_is_taken_once_by_its_place() {
                     return 1;
                 }
             }
-            0
+            hirsel_rt_host::runner_bindings::hirsel_core_place_leave(ctx)
         }
     }
     let a = Execution::contained();
@@ -139,14 +197,6 @@ fn front_stream_is_taken_once_by_its_place() {
     let (mut lc_y, cy) = UnixStream::pair().unwrap();
     let startup = |front, control, byte: u8| {
         let budget = u64::from(byte);
-        let mut startup = hirsel_rt_host::entry::ServingStartup::new(
-            front,
-            control,
-            std::num::NonZeroU64::new(1).unwrap(),
-            &hirsel_core_ids::launch::Metadata::source("test", budget, false)
-                .with_serving_generation(budget + 7),
-        )
-        .unwrap();
         let relay = |byte| {
             let (mut peer, stream) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
@@ -155,8 +205,17 @@ fn front_stream_is_taken_once_by_its_place() {
         };
         let (local, local_fd) = relay(byte.to_ascii_uppercase());
         let (upstream, upstream_fd) = relay(byte);
-        *startup.places_local.get_mut().unwrap() = Some(local_fd);
-        *startup.places_upstream.get_mut().unwrap() = Some(upstream_fd);
+        let mut launch =
+            Metadata::source("test", budget, false).with_serving_generation(budget + 7);
+        launch.set_has_places(byte == b'x');
+        let startup = hirsel_rt_host::entry::ServingStartup::new(
+            front,
+            control,
+            std::num::NonZeroU64::new(1).unwrap(),
+            &launch,
+            Some((local_fd, upstream_fd)),
+        )
+        .unwrap();
         (Arc::new(startup), local, upstream)
     };
     let (startup_a, mut local_a, mut upstream_a) = startup(sx, cx, b'x');
@@ -197,7 +256,8 @@ fn front_stream_is_taken_once_by_its_place() {
             provider: &provider,
             terminal: false,
         };
-        let mut launch = Metadata::source("test", u64::from(expected), false);
+        let mut launch = Metadata::source("test", u64::from(expected), false)
+            .with_serving_generation(u64::from(expected) + 7);
         launch.set_has_places(expected == b'x');
         let config = Config {
             launch: &launch,

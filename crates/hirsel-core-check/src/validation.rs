@@ -659,6 +659,7 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
         RtOp::GiveBack => "a scope that catches a failure or rebinds a budget",
         RtOp::LaunchWord
         | RtOp::LaunchTarget { .. }
+        | RtOp::StagedBindings { .. }
         | RtOp::InstalledBindings { .. }
         | RtOp::PrepareFields { .. }
         | RtOp::ClassInstallFields { .. }
@@ -668,6 +669,7 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
         | RtOp::Flow(_)
         | RtOp::FrontSession
         | RtOp::SeatRight
+        | RtOp::PrepareSession
         | RtOp::LifecycleSession
         | RtOp::StartupScratch
         | RtOp::DataDecode { .. } => "a launch, serving or decoding operation",

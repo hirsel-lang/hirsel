@@ -180,7 +180,7 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::ByteGrant { .. }
         | RtOp::LaunchWord
         | RtOp::LaunchTarget { .. }
-        | RtOp::InstalledBindings { .. }
+        | RtOp::StagedBindings { .. } | RtOp::InstalledBindings { .. }
         | RtOp::AdoptBindings { .. }
         | RtOp::ReleaseBindings
         | RtOp::RunnerCompute { .. }
@@ -211,7 +211,7 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::FrontSession
         | RtOp::IngressRight
         | RtOp::SeatRight
-        | RtOp::LifecycleSession
+        | RtOp::PrepareSession | RtOp::LifecycleSession
         | RtOp::StartupScratch
         | RtOp::FrameRecord(_)
         | RtOp::Returnable(_)

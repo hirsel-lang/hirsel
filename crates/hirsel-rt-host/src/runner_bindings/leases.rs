@@ -298,6 +298,7 @@ pub unsafe fn take(
     context: *mut Context,
     out: *mut c_void,
     witness: (usize, ContentHash),
+    staged: bool,
 ) -> u8 {
     let generations = installed(execution).map(|runner| &runner.generations);
     // The resident Runner's witness names its own image's handoff descriptor. A
@@ -307,15 +308,17 @@ pub unsafe fn take(
         let records = generations.records();
         let current = records.current.as_ref().map(Weak::as_ptr)?;
         // SAFETY: a listed record is alive until its lease removes it under this lock.
-        if unsafe { &*current }.take_state.load(Ordering::Acquire) == AVAILABLE {
-            return Some((current, false));
+        if !staged {
+            return (unsafe { &*current }.id == 1
+                && unsafe { &*current }.take_state.load(Ordering::Acquire) == AVAILABLE)
+                .then_some(current);
         }
         match &records.other {
-            Some(Other::Staged(staged)) => Some((staged.as_ptr(), true)),
+            Some(Other::Staged(staged)) => Some(staged.as_ptr()),
             _ => None,
         }
     });
-    if let (Some(generations), Some((record, staged))) = (generations, record) {
+    if let (Some(generations), Some(record)) = (generations, record) {
         let record = unsafe { &*record };
         let admitted = if staged {
             record.installed.handoff().1 == witness.1

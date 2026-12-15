@@ -13,11 +13,12 @@ pub(super) fn replay_declaration() -> normal::ExportDeclaration {
 fn startup_getters_require_toolchain_runner() {
     let harness = Harness::new(LARGE);
     for (op, parameters, inputs) in [
-        ("front_session", "", ""),
-        ("lifecycle_session", "", ""),
-        ("startup_scratch", "", ""),
+        ("front_session", "u64", "v0"),
+        ("prepare_session", "", ""),
+        ("lifecycle_session", "u64", "v0"),
+        ("startup_scratch", "u64", "v0"),
         ("ingress_right", "u64, u64", "v0, v0"),
-        ("seat_right", "u64, u64", "v0, v0"),
+        ("seat_right", "u64, u64, u64", "v0, v0, v0"),
     ] {
         let mut fixture = Fixture::new("entry");
         let entry = fixture.body(
@@ -40,21 +41,24 @@ fn startup_getters_require_toolchain_runner() {
     let operations = RegistrationKind::ALL
         .iter()
         .flat_map(|kind| kind.operations().iter().copied());
-    for operation in std::iter::once(None).chain(operations.map(Some)) {
-        let name = operation.map_or("installed_bindings", |op| {
-            op.symbol().name().strip_prefix("hirsel_core_").unwrap()
-        });
+    let startup = [("installed_bindings", None), ("staged_bindings", None)];
+    for (name, operation) in startup.into_iter().chain(operations.map(|op| {
+        (
+            op.symbol().name().strip_prefix("hirsel_core_").unwrap(),
+            Some(op),
+        )
+    })) {
         let mut signature = vec!["&mut t0"];
         let mut arguments = vec!["&a0"];
         let mut types = vec!["t0"];
         let mut slots = 1;
-        if operation.is_none() {
+        signature.push("u64");
+        arguments.push("v0");
+        if name != "staged_bindings" {
             signature.push("u64");
             arguments.push("v0");
         }
         if let Some(op) = operation {
-            signature.extend(["u64", "u64"]);
-            arguments.extend(["v0", "v0"]);
             let write = !matches!(
                 op,
                 BindingOperation::Compute | BindingOperation::Granted | BindingOperation::Query
@@ -144,6 +148,15 @@ fn replay_export_roles() {
     assert_eq!(walks.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 1]);
     drop(admitted);
     for (role, declaration, grants, expected) in [
+        (
+            Publish,
+            normal::ExportDeclaration {
+                capability_kinds: normal::ExportDeclaration::SERVING_ENTRY,
+                ..replay_declaration()
+            },
+            false,
+            "member does not fit its export role",
+        ),
         (
             Replay,
             normal::ExportDeclaration {

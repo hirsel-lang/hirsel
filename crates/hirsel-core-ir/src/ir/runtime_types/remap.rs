@@ -25,6 +25,7 @@ impl RtOp {
             RtOp::WriterPush { input: output }
             | RtOp::WriterLast { output }
             | RtOp::WriterCompleted { output }
+            | RtOp::StagedBindings { output }
             | RtOp::InstalledBindings { output }
             | RtOp::AdoptBindings { output } => rewrite(output),
             RtOp::WriterAppend { callback: row }
@@ -216,6 +217,7 @@ impl RtOp {
             | RtOp::SeatRight
             | RtOp::ReleaseBindings
             | RtOp::FrontSession
+            | RtOp::PrepareSession
             | RtOp::LifecycleSession
             | RtOp::StartupScratch
             | RtOp::SecretShare

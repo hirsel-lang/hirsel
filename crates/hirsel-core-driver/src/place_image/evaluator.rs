@@ -11,6 +11,11 @@ impl VerifiedRelease {
             ));
         };
         let place = place.clone();
+        let recipe = self.serving_recipe()?.expect("admitted Place");
+        let registration = hirsel_core_ids::module_build::ExportSelection::from_descriptor(
+            &recipe.registration.identity,
+        )
+        .ok_or_else(|| NativeStop::Entry("invalid evaluator registration".into()))?;
         let mut export = self
             .place_image(|body| body.into_module())
             .expect("admitted Place");
@@ -80,7 +85,14 @@ impl VerifiedRelease {
         // identity in that same join, including the transfer's table type.
         Ok(unsafe {
             EvaluatorPlace::from_verified(
-                root, module, activation, factory, accessors, revisions, handoff,
+                root,
+                registration,
+                module,
+                activation,
+                factory,
+                accessors,
+                revisions,
+                handoff,
             )
         })
     }

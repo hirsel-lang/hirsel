@@ -1,57 +1,57 @@
 //! Options read before the first program argument.
+use super::grants::StartupRole;
 use super::startup::LauncherService;
 use super::{Metadata, OsConfig, OsStr, OsStrExt, OwnedFd, Path, StartupError, bytes, io};
 use crate::host::front_rights::FrontRights;
 use hirsel_core_ids::launch::GrantKind;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Startup resources for one serving Execution. The scratch designation belongs
 /// to the factory's capability table, which the launcher pins until the factory exits.
 pub struct ServingStartup {
     pub control: std::sync::Mutex<Option<OwnedFd>>,
     pub front: std::sync::Mutex<Option<OwnedFd>>,
-    pub places_local: std::sync::Mutex<Option<OwnedFd>>,
-    pub places_upstream: std::sync::Mutex<Option<OwnedFd>>,
+    pub(crate) role: StartupRole,
+    pub(crate) link_intake: bool,
+    pub(crate) generation: u64,
+    pub(crate) bound: AtomicBool,
+    pub(crate) places_local: std::sync::Mutex<Option<OwnedFd>>,
+    pub(crate) places_upstream: std::sync::Mutex<Option<OwnedFd>>,
     front_rights: FrontRights,
     scratch: std::sync::atomic::AtomicU64,
-    serving_fields: Box<[u8]>,
+    pub(crate) serving_fields: Box<[u8]>,
     fields_taken: std::sync::atomic::AtomicBool,
 }
 
 impl ServingStartup {
-    pub fn new(
-        front: std::os::unix::net::UnixStream,
-        control: std::os::unix::net::UnixStream,
-        scratch: std::num::NonZeroU64,
-        metadata: &Metadata,
-    ) -> io::Result<Self> {
-        for stream in [&front, &control] {
-            stream.peer_addr()?;
-            stream.set_nonblocking(true)?;
-        }
-        Ok(Self::from_slots(
-            (control.into(), Some(front.into()), None, None),
-            scratch.get(),
-            metadata,
-        ))
-    }
-
     /// Reached from a launch only through the directory operations table.
-    pub(crate) fn from_slots(
-        (control, front, places_local, places_upstream): HostStreams,
-        scratch: u64,
-        metadata: &Metadata,
-    ) -> Self {
+    pub(crate) fn from_slots(streams: HostStreams, scratch: u64, metadata: &Metadata) -> Self {
+        let HostStreams {
+            role,
+            control,
+            front,
+            relay: (places_local, places_upstream),
+            link_intake,
+        } = streams;
         let serving_fields = if front.is_some() {
             metadata.serving_fields().into_boxed_slice()
         } else {
             Box::default()
         };
         Self {
+            role,
+            link_intake,
+            generation: metadata.serving_generation(),
+            bound: false.into(),
             control: Some(control).into(),
             front: front.into(),
             places_local: places_local.into(),
             places_upstream: places_upstream.into(),
-            front_rights: FrontRights::from_launcher(),
+            front_rights: if role == StartupRole::Writer {
+                FrontRights::from_launcher()
+            } else {
+                FrontRights::default()
+            },
             scratch: scratch.into(),
             serving_fields,
             fields_taken: false.into(),
@@ -104,39 +104,13 @@ impl ServingStartup {
         }
     }
 
-    /// Splits a local UnixStream pair for a hosted Hub with approved classes so application code
-    /// talks to Runner while Runner keeps the upstream launcher stream (9424 §11.3), through
-    /// the places relay that carries Tier 1 descriptors to the app's link.
-    pub(crate) fn split_hub_places(
-        places: Option<OwnedFd>,
-        describe_mode: bool,
-        host_control: bool,
-        host_front: bool,
-        launch: &Metadata,
-    ) -> io::Result<(Option<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>)> {
-        let Some(upstream) = places else {
-            return Ok((None, None, None));
-        };
-        if describe_mode
-            || !host_control
-            || !host_front
-            || launch.classes().is_empty()
-            || !launch.has_places()
-        {
-            return Ok((Some(upstream), None, None));
-        }
-        let (app_end, runner_end) = crate::host::inherited::hub_places_pair()?;
-        runner_end.set_nonblocking(true)?;
-        Ok((
-            Some(OwnedFd::from(app_end)),
-            Some(OwnedFd::from(runner_end)),
-            Some(upstream),
-        ))
-    }
-
     #[cfg(feature = "record")]
     pub fn replay(metadata: &Metadata) -> Self {
         Self {
+            role: StartupRole::Writer,
+            link_intake: false,
+            generation: metadata.serving_generation(),
+            bound: false.into(),
             front: None.into(),
             places_local: None.into(),
             places_upstream: None.into(),
@@ -152,20 +126,24 @@ impl ServingStartup {
     /// `config` is the configuration this slot was issued against. The owner pins it and its
     /// `capabilities_len` grants at `capabilities` through this call.
     pub unsafe fn take_scratch(&self, config: &super::Config) -> u64 {
-        let slot = self.scratch.swap(0, std::sync::atomic::Ordering::AcqRel);
-        let Some(index) = slot.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
-            return 0;
-        };
-        if index >= config.capabilities_len || slot & crate::host_file::DYNAMIC_GRANT != 0 {
-            return 0;
-        }
-        // SAFETY: the slot is within the immutable grant table pinned by the caller.
-        let grant = unsafe { &*config.capabilities.add(index) };
-        if grant.is(GrantKind::Dir) && !grant.provider.is_null() {
-            slot
+        if unsafe { self.valid_scratch(config) } {
+            self.scratch.swap(0, Ordering::AcqRel)
         } else {
             0
         }
+    }
+
+    pub(crate) unsafe fn valid_scratch(&self, config: &super::Config) -> bool {
+        let slot = self.scratch.load(Ordering::Acquire);
+        let Some(index) = slot.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
+            return false;
+        };
+        if index >= config.capabilities_len || slot & crate::host_file::DYNAMIC_GRANT != 0 {
+            return false;
+        }
+        // SAFETY: the slot is within the immutable grant table pinned by the caller.
+        let grant = unsafe { &*config.capabilities.add(index) };
+        grant.is(GrantKind::Dir) && !grant.provider.is_null()
     }
 }
 
@@ -795,7 +773,13 @@ pub fn prepare_hex<const N: usize>(text: &[u8]) -> io::Result<[u8; N]> {
 
 use crate::host::resolver::Resolver;
 
-pub(super) type HostStreams = (OwnedFd, Option<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>);
+pub(crate) struct HostStreams {
+    pub role: StartupRole,
+    pub control: OwnedFd,
+    pub front: Option<OwnedFd>,
+    pub relay: (Option<OwnedFd>, Option<OwnedFd>),
+    pub link_intake: bool,
+}
 
 pub(crate) struct LaunchChannels {
     pub(super) resolver: Resolver,

@@ -1,16 +1,19 @@
 //! Runner-only imports on the current Execution's pinned serving installation.
 use crate::entry::ServingStartup;
+use crate::entry::grants::StartupRole;
 use hirsel_core_ids::ContentHash;
 use hirsel_rt_kernel::Context;
 use hirsel_rt_kernel::run_stop::Execution;
 use std::ffi::c_void;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 pub mod adopted;
 pub mod leases;
 mod own;
 pub use adopted::{Adapters, RowCall};
 pub use leases::{RegistrationLease, StageRefusal, StagedRegistration};
+pub use own::{hirsel_core_place_enter, hirsel_core_place_leave};
 
 /// Runner's record on one Execution, made at its first use: the serving
 /// startup, the installed generations of a hosted Place, and the tables of the
@@ -18,6 +21,7 @@ pub use leases::{RegistrationLease, StageRefusal, StagedRegistration};
 #[derive(Default)]
 pub(crate) struct Runner {
     pub(crate) startup: std::sync::OnceLock<std::sync::Arc<ServingStartup>>,
+    factory: std::sync::OnceLock<FactoryEntry>,
     install: std::sync::OnceLock<ClassInstall>,
     prepare_fields: std::sync::OnceLock<Box<[u8]>>,
     generations: leases::Generations,
@@ -50,12 +54,15 @@ pub(crate) fn installed(execution: &Execution) -> Option<&Runner> {
 
 /// Reads back the startup resources this runtime installed on an Execution.
 pub trait ServingExecution {
-    /// Install startup resources after registration and before entering the factory.
+    /// Bind one launcher supply before activation.
     fn install_serving_startup(&self, startup: Arc<ServingStartup>) -> io::Result<()>;
     fn serving_startup(&self) -> Option<&ServingStartup>;
 }
 impl ServingExecution for Execution {
     fn install_serving_startup(&self, startup: Arc<ServingStartup>) -> io::Result<()> {
+        if startup.bound.swap(true, Ordering::AcqRel) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         runner(self)
             .startup
             .set(startup)
@@ -65,6 +72,151 @@ impl ServingExecution for Execution {
     fn serving_startup(&self) -> Option<&ServingStartup> {
         let runner = installed(self)?;
         runner.startup.get().map(Arc::as_ref)
+    }
+}
+
+const RESERVED: u8 = 0;
+const READY: u8 = 1;
+const ISSUED: u8 = 2;
+const RETIRED: u8 = 3;
+
+struct FactoryEntry {
+    id: u64,
+    state: AtomicU8,
+}
+
+/// Held by the launcher across activation. Dropping it on refusal leaves the
+/// entry permanently inaccessible, even to a second launch on this Execution.
+pub struct ServingFactory(u64);
+
+impl ServingFactory {
+    pub(crate) unsafe fn reserve(
+        execution: &Execution,
+        config: &hirsel_rt_kernel::process::Config,
+        taped: bool,
+    ) -> io::Result<Self> {
+        let denied = io::ErrorKind::PermissionDenied;
+        let startup = execution.serving_startup().ok_or(denied)?;
+        // SAFETY: the owner pins the launch metadata and capability table.
+        let launch = unsafe { config.launch.as_ref() }.ok_or(denied)?;
+        if startup.role == StartupRole::Prepare
+            || !startup.serves_front()
+            || startup.generation == 0
+            || startup.generation != launch.serving_generation()
+            || launch.is_describe()
+            // Preview, Prepare, child Install, Store maintenance, predecessor Install.
+            || [6, 9, 15, 20, 21]
+                .iter()
+                .any(|&field| launch.word(field, 0) != 0)
+            || startup.serving_fields.as_ref() != launch.serving_fields()
+            || (!taped
+                && (!unsafe { startup.valid_scratch(config) }
+                    || startup.front.lock().map_err(|_| denied)?.is_none()
+                    || startup.control.lock().map_err(|_| denied)?.is_none()))
+        {
+            return Err(denied.into());
+        }
+        // IDs never alias ordinary grant indices, including across allocator reuse.
+        static NEXT: AtomicU64 = AtomicU64::new(1 << 62);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < (1 << 63) - 1).then_some(n + 1)
+            })
+            .map_err(|_| io::ErrorKind::StorageFull)?;
+        let slot = &runner(execution).factory;
+        slot.set(FactoryEntry {
+            id,
+            state: RESERVED.into(),
+        })
+        .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        Ok(Self(id))
+    }
+
+    pub fn ready(self, execution: &Execution) -> io::Result<()> {
+        let entry = installed(execution)
+            .and_then(|r| r.factory.get())
+            .filter(|e| e.id == self.0)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        entry
+            .state
+            .compare_exchange(RESERVED, READY, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        Ok(())
+    }
+}
+
+unsafe fn factory(context: &Context) -> Option<(&ServingStartup, &FactoryEntry)> {
+    let execution = owner(context)?;
+    let startup = execution.serving_startup()?;
+    // SAFETY: the active task pins its Config and immutable launch metadata.
+    let launch = unsafe { context.run.as_ref()?.launch.as_ref()? };
+    if launch.serving_generation() != startup.generation {
+        return None;
+    }
+    Some((startup, installed(execution)?.factory.get()?))
+}
+
+/// # Safety
+/// The linked factory thunk passes its live context and checked entry role.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_serving_entry(context: *const Context, role: u64) -> u64 {
+    if role != 4 {
+        return 0;
+    }
+    let Some((_, entry)) = (unsafe { factory(&*context) }) else {
+        return 0;
+    };
+    if entry
+        .state
+        .compare_exchange(READY, ISSUED, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        entry.id
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// The calling task pins its context, configuration and serving grants.
+pub unsafe fn serving_input<'a>(context: *const Context, entry: u64) -> Option<&'a ServingStartup> {
+    let (startup, issued) = unsafe { factory(&*context) }?;
+    (entry == issued.id && issued.state.load(Ordering::Acquire) == ISSUED).then_some(startup)
+}
+
+/// # Safety
+/// The checked Prepare entry pins its context and host files.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_prepare_session(context: *mut Context) -> u64 {
+    let Some(startup) = owner(unsafe { &*context })
+        .and_then(ServingExecution::serving_startup)
+        .filter(|s| s.role == StartupRole::Prepare)
+    else {
+        return 0;
+    };
+    let Ok(Some(fd)) = startup.take_control() else {
+        return 0;
+    };
+    unsafe { crate::os_net::adopt_socket((*context).host_files.open(), fd) }
+        .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostHandles"))
+}
+
+/// # Safety
+/// The active worker pins the context and owns the fresh view carrier.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_serving_fields(
+    context: *const Context,
+    output: *mut hirsel_rt_kernel::provider::Buffer,
+    entry: u64,
+) {
+    let fields =
+        unsafe { serving_input(context, entry) }.map_or(&[][..], |s| s.take_serving_fields());
+    unsafe {
+        *output = hirsel_rt_kernel::provider::Buffer {
+            data: fields.as_ptr().cast_mut(),
+            len: fields.len(),
+            capacity: 0,
+        }
     }
 }
 
@@ -303,22 +455,59 @@ pub unsafe fn no_entry(context: *mut Context) -> u8 {
 pub unsafe extern "C" fn hirsel_core_installed_bindings(
     context: *mut Context,
     out: *mut c_void,
+    entry: u64,
     descriptor: usize,
     a: u64,
     b: u64,
     c: u64,
     d: u64,
 ) -> u8 {
+    if unsafe { serving_input(context, entry) }.is_none() {
+        return unsafe { no_entry(context) };
+    }
+    unsafe { take_bindings(context, out, false, descriptor, [a, b, c, d]) }
+}
+
+/// # Safety
+/// Runner supplies the checked handoff of the candidate staged by this host.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_staged_bindings(
+    context: *mut Context,
+    out: *mut c_void,
+    descriptor: usize,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+) -> u8 {
+    unsafe { take_bindings(context, out, true, descriptor, [a, b, c, d]) }
+}
+
+unsafe fn take_bindings(
+    context: *mut Context,
+    out: *mut c_void,
+    staged: bool,
+    descriptor: usize,
+    words: [u64; 4],
+) -> u8 {
     let Some(execution) = owner(unsafe { &*context }) else {
         return unsafe { no_entry(context) };
     };
     #[expect(clippy::unwrap_used, reason = "four u64 words are 32 bytes")]
-    let hash = [a, b, c, d]
+    let hash = words
         .map(u64::to_le_bytes)
         .as_flattened()
         .try_into()
         .unwrap();
-    let status = unsafe { leases::take(execution, context, out, (descriptor, ContentHash(hash))) };
+    let status = unsafe {
+        leases::take(
+            execution,
+            context,
+            out,
+            (descriptor, ContentHash(hash)),
+            staged,
+        )
+    };
     if status == 0 && hirsel_rt_kernel::wake_phases::enabled() {
         let key = Some(std::ptr::from_ref(execution) as usize);
         hirsel_rt_kernel::wake_phases::record_phase_once(key, "activation_bound");
@@ -337,6 +526,16 @@ unsafe fn invoke(
     let Some(execution) = owner(unsafe { &*context }) else {
         return unsafe { no_entry(context) };
     };
+    if execution
+        .serving_startup()
+        .is_some_and(ServingStartup::reader)
+        && !matches!(
+            operands,
+            RunnerOperands::Query { .. } | RunnerOperands::Compute { .. }
+        )
+    {
+        return unsafe { no_entry(context) };
+    }
     if handle & adopted::ADOPTED != 0 {
         let table = installed(execution).and_then(|runner| runner.adopted.get()?.find(handle));
         return match table {

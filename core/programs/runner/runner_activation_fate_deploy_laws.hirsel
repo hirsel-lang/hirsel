@@ -569,14 +569,85 @@ fn cold_control_pair(n: Net) -> (Socket, Socket) waits {
     (take accepted, take other)
 }
 
+@test
+fn serving_entry_requires_its_installed_registration(
+    scratch: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    tel: Telemetry,
+) waits {
+    let cfg = budget_config(memory_backing(), c, r, tasks, n, tel)
+    let mut image = activate_place(code.describe(empty_place), cfg.n_place)
+    let activation = result.unwrap(activation_owners(mut image))
+    let (take front, take outside) = cold_control_pair(n)
+    let (take control, take host_end) = cold_control_pair(n)
+    let mut fields = standalone_fields(launch_env())
+    fields.n_place_explicit = true
+    fields.n_place = cfg.n_place
+    let startup = ServingStartup(
+        front: take front,
+        lifecycle: LifecycleStartup(
+            stream: take control,
+            scratch,
+            read_control: code.describe(read_control),
+        ),
+        fields: take fields,
+        places: None,
+        links: None,
+    )
+    let mut other = local_place_run(take cfg)
+    other.place = code.describe(other_place)
+    let status = result.unwrap(status_root())
+    let ended = serve_registration(
+        ServingInputs(startup: take startup, activation: take activation, flight: None),
+        take other,
+        None,
+        status,
+        None,
+    )
+    release_activation(take image)
+    let Error(Missing(reason)) = take ended else {
+        fail("serving accepted another registration")
+    }
+    assert(reason == "installed registration")
+    assert(option.is_none(latest.read(status).addr))
+    assert(startup_closed(take outside, c))
+    assert(startup_closed(take host_end, c))
+}
+
+fn other_place(mut _registry: Registry[(), ()]) -> Result[(), RegisterError] {
+    Ok(())
+}
+
+fn startup_closed(take peer: Socket, c: Clock) -> bool waits {
+    let (take from, take _to) = net.split(take peer)
+    let mut input = take from
+    let mut received: Bytes = list.with_capacity(1u64)
+    let until = std.clock.deadline_after_ms(host.mono_ns(c), 1000u64)
+    if let Ok(0u64) = host.recv_bounded(mut input, mut received, 1u64, At(c, until)) {
+        return list.len(received) == 0u64
+    }
+    false
+}
+
 type ColdServing: send {
+    startup: ServingStartup,
     config: PlaceConfig[TriggerContext, TriggerLawTables, (), ()],
     stop: Receiver[()]
 }
 
 fn cold_serving_run(take test: ColdServing) -> Result[Ended, StartError] waits {
-    let ColdServing(config: take config, stop: take stop) = take test
-    operate(take config, take stop, result.unwrap(status_root()), None)
+    let ColdServing(startup: take startup, config: take config, stop: take stop) = take test
+    operate_fixture(
+        take startup,
+        take config,
+        InUnit(take stop),
+        result.unwrap(status_root()),
+        None,
+        None,
+    )
 }
 
 @test
@@ -641,7 +712,6 @@ fn hosted_cold_recovery_waits_for_store_acceptance(
         (),
         (),
     ] = PlaceConfig(
-        startup: Some(take startup),
         backing: disk_backing(dir),
         sizes: clone(options.settings),
         selection: Current(activation),
@@ -670,7 +740,7 @@ fn hosted_cold_recovery_waits_for_store_acceptance(
     let serving = task.spawn(
         tasks,
         bytes 134217728u64,
-        ColdServing(config: take config, stop: take from),
+        ColdServing(startup: take startup, config: take config, stop: take from),
         cold_serving_run,
     )
     let Some(raw) = read_frame(mut lifecycle, n_place, Never) else {
@@ -781,22 +851,48 @@ fn deploy_law_child(take child: DeployLawChild) -> Result[(), PrepareError] wait
 }
 
 type DeployLawOld: send {
+    startup: ServingStartup,
     config: PlaceConfig[TriggerContext, TriggerLawTables, (), ()],
     halt: Inbox[()],
     observer: StatusObserver
 }
 
 fn deploy_law_old(take job: DeployLawOld) -> Result[Ended, StartError] waits {
-    let DeployLawOld(config: take config, halt: take halt, observer: take observer) = take job
-    let mut made = activate(config)
-    let held = launch_n_place(config.n_place)
-    let ended = operate_with_report(
-        mut made,
+    let DeployLawOld(
+        startup: take startup,
+        config: take config,
+        halt: take halt,
+        observer: take observer,
+    ) = take job
+    operate_fixture(
+        take startup,
         take config,
         FromUnit(take halt),
         result.unwrap(status_root()),
         None,
         Some(take observer),
+    )
+}
+
+fn operate_fixture[G: send, H: shareable + inert + send, S: send, A: send](
+    take startup: ServingStartup,
+    take config: PlaceConfig[G, H, S, A],
+    take stop: StopInput,
+    status: Latest[Status],
+    take watching: Option[Sender[Receiver[Phase]]],
+    take observer: Option[StatusObserver],
+) -> Result[Ended, StartError] waits {
+    let mut made = activate(config)
+    let held = launch_n_place(config.n_place)
+    let mut run = local_place_run(take config)
+    run.startup = InstalledStartup(take startup)
+    let ended = operate_with_report(
+        mut made,
+        take run,
+        take stop,
+        status,
+        take watching,
+        take observer,
         None,
         None,
         held,
@@ -946,7 +1042,6 @@ fn hosted_row_refusal_releases_pause(
         (),
         (),
     ] = PlaceConfig(
-        startup: Some(take startup),
         backing: disk_backing(dir),
         sizes: clone(options.settings),
         selection: Current(activation),
@@ -988,11 +1083,18 @@ fn hosted_row_refusal_releases_pause(
     ) = result.unwrap(conn.new(1u64, bytes 64u64))
     let (writer_to, writer_from): (Sender[LiveWriter], Receiver[LiveWriter]) = channel.new(1u64)
     let (stop, halt): (core.Client[()], Inbox[()]) = result.unwrap(conn.new(1u64, bytes 0u64))
-    let budget = result.unwrap(operate_task_bytes(config))
+    let budget = result
+        .unwrap(operate_task_bytes_with_wire(
+        config,
+        config.session,
+        operator.defaults(),
+        result.unwrap(installed_funding(startup)),
+    ))
     let serving = task.spawn(
         tasks,
         bytes budget,
         DeployLawOld(
+            startup: take startup,
             config: take config,
             halt: take halt,
             observer: StatusObserver(
@@ -1300,7 +1402,6 @@ fn held_deploy_case(
         (),
         (),
     ] = PlaceConfig(
-        startup: Some(take startup),
         backing: disk_backing(dir),
         sizes: clone(options.settings),
         selection: Current(activation),
@@ -1326,11 +1427,17 @@ fn held_deploy_case(
         members: None,
     )
     let (stop, from): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let budget = result.unwrap(operate_task_bytes(config))
+    let budget = result
+        .unwrap(operate_task_bytes_with_wire(
+        config,
+        config.session,
+        operator.defaults(),
+        result.unwrap(installed_funding(startup)),
+    ))
     let serving = task.spawn(
         tasks,
         bytes budget,
-        ColdServing(config: take config, stop: take from),
+        ColdServing(startup: take startup, config: take config, stop: take from),
         cold_serving_run,
     )
     let Some(PlaceOpened(_)) = deploy_law_receive(mut old_in, c) else {

@@ -300,6 +300,8 @@ impl OsProcess {
                 operator,
                 resolver: broker,
                 seat,
+                role,
+                accepts_links,
                 control: host_control,
                 front: host_front,
                 scratch,
@@ -321,6 +323,9 @@ impl OsProcess {
             let program_args = &args[skip..];
             let requirements = startup::requirements(input, describe_mode)?;
             let grant_scope = (entries.as_mut(), workdir.as_ref().map(AsFd::as_fd));
+            if host_front.is_some() {
+                role.check(&launch, requirements, places.is_some())?;
+            }
             launch.set_has_places(requirements.iter().any(Requirement::manager_places));
             let net_ops = ops.socket_activation.as_ref();
             let rows = if ops.net_rules_len == 0 {
@@ -356,9 +361,6 @@ impl OsProcess {
                 _ => startup::DirectorySlots::default(),
             };
             drop(assets);
-            // Only a Place host opens a Store in the launcher's scratch, and
-            // only its image links the directory operations. An image without
-            // them runs its program and leaves the serving streams unread.
             let host_scratch = match (host_control.is_some(), directory_ops) {
                 (true, Some(ops)) => {
                     let path = scratch
@@ -568,11 +570,7 @@ impl OsProcess {
             metadata.push(Grant {
                 kind: Args as u8,
                 provider: provider_pointer,
-                handle: if describe_mode {
-                    0
-                } else {
-                    places.as_ref().map_or(0, |p| p.attachment)
-                },
+                handle: 0,
                 terminal: false,
             });
             let host = match (host_control, host_scratch) {
@@ -583,7 +581,13 @@ impl OsProcess {
                         handle,
                         terminal: false,
                     });
-                    let streams = (control, host_front, places_local, places_upstream);
+                    let streams = launch_options::HostStreams {
+                        role,
+                        control,
+                        front: host_front,
+                        relay: (places_local, places_upstream),
+                        link_intake: places.is_some() && accepts_links,
+                    };
                     let startup = (ops.serving_startup)(streams, metadata.len() as u64, &launch);
                     Some((std::sync::Arc::new(startup), ops.install_serving))
                 }

@@ -18,15 +18,15 @@ pub fn stream_listener(
     Ok((take listener, bound))
 }
 
-fn front_session() -> Option[Socket] {
+fn front_session(_entry: places.ServingEntry) -> Option[Socket] {
     None
 }
 
-fn lifecycle_session() -> Option[Socket] {
+fn lifecycle_session(_entry: places.ServingEntry) -> Option[Socket] {
     None
 }
 
-fn hub_places_session(side: u64) -> Option[Socket] noalloc {
+fn hub_places_session(_entry: places.ServingEntry, side: u64) -> Option[Socket] noalloc {
     None
 }
 
@@ -34,11 +34,11 @@ fn launch_has_places() -> bool noalloc {
     false
 }
 
-fn startup_scratch() -> Option[Dir] {
+fn startup_scratch(_entry: places.ServingEntry) -> Option[Dir] {
     None
 }
 
-fn serving_fields_view(a: Args) -> View[Bytes] in a {
+fn serving_fields_view(entry: places.ServingEntry) -> View[Bytes] in entry {
     fail("serving fields require the Runner startup operation")
 }
 
@@ -357,54 +357,75 @@ type LifecycleStartup: send {
     read_control: HostControlRead,
 }
 
-pub opaque type ServingStartup: send {
+type ServingStartup: send {
     places: Option[(Socket, Socket)],
-    links: Option[Args],
+    links: Option[places.ServingEntry],
     front: Socket,
     lifecycle: LifecycleStartup,
     fields: ServingFields,
 }
 
-fn serving_startup(a: Args, read: HostControlRead) -> Result[Option[ServingStartup], StartError] {
-    let raw = serving_fields_view(a)
+type ServingInputs[G: send, H: shareable + inert + send]: send {
+    startup: ServingStartup,
+    activation: ServingActivation[G, H],
+    flight: Option[FlightConfig],
+}
+
+fn reader_assignment(fields: ServingFields) -> bool noalloc {
+    fields.seated && !fields.wake
+}
+
+fn serving_entry[G: send, H: shareable + inert + send](
+    designation: places.ServingEntry,
+    a: Args,
+    read: HostControlRead,
+) -> Result[ServingInputs[G, H], StartError] {
+    let raw = serving_fields_view(designation)
     if list.len(raw) == 0u64 {
-        return Ok(None)
+        return Error(Missing("serving startup"))
     }
     let codec: std.codec.Codec[ServingFields] = std.codec.of()
     let fields = std.codec.decode(codec, raw) ?=> |_| Missing("serving fields")
     if fields.source_window == 0u32 || fields.source_window > 32u32 {
         return Error(Missing("source exchange window"))
     }
-    let Some(take front) = front_session() else {
+    let Some(take front) = front_session(designation) else {
         return Error(Missing("Front stream"))
     }
-    let Some(take control) = lifecycle_session() else {
+    let Some(take control) = lifecycle_session(designation) else {
         return Error(Missing("lifecycle stream"))
     }
-    let Some(scratch) = startup_scratch() else {
+    let Some(scratch) = startup_scratch(designation) else {
         return Error(Missing("scratch"))
     }
-    Ok(Some(ServingStartup(
-        places: None,
-        links: Some(a),
+    let reader = reader_assignment(fields)
+    let places = if !reader && fields.has_places && list.len(fields.classes) != 0u64 {
+        let Some(take local) = hub_places_session(designation, 0u64) else {
+            return Error(Missing("local Places stream"))
+        }
+        let Some(take upstream) = hub_places_session(designation, 1u64) else {
+            return Error(Missing("upstream Places stream"))
+        }
+        Some((take local, take upstream))
+    } else {
+        None
+    }
+    let startup = ServingStartup(
+        places: take places,
+        links: if reader {
+            None
+        } else {
+            Some(designation)
+        },
         front: take front,
         lifecycle: LifecycleStartup(stream: take control, scratch, read_control: read),
         fields: take fields,
-    )))
-}
-
-fn execution_lifecycle() -> Result[Option[LifecycleStartup], StartError] {
-    let Some(take control) = lifecycle_session() else {
-        return Ok(None)
-    }
-    let Some(scratch) = startup_scratch() else {
-        return Error(Missing("scratch"))
-    }
-    Ok(Some(LifecycleStartup(
-        stream: take control,
-        scratch,
-        read_control: code.describe(read_control),
-    )))
+    )
+    Ok(ServingInputs(
+        startup: take startup,
+        activation: installed_activation(designation),
+        flight: flight_config(a)?,
+    ))
 }
 
 fn release_image(fields: ServingFields) -> ReleaseImage {
@@ -484,39 +505,53 @@ fn serving_shape[G: send, H: shareable + inert + send](a: ServingActivation[G, H
 }
 
 fn installed_bindings[G: send, H: shareable + inert + send](
+    _entry: places.ServingEntry,
     _transfer: u64,
 ) -> ServingActivation[G, H] {
     fail("NoEntry")
 }
 
-fn installed_activation[G: send, H: shareable + inert + send]() -> ServingActivation[G, H] {
+fn installed_activation[G: send, H: shareable + inert + send](
+    designation: places.ServingEntry,
+) -> ServingActivation[G, H] {
     let transfer: BoundAdapter[
         fn(mut BoundTable[G, H], u64) -> ServingActivation[G, H],
     ] = bound_adapter(bound_handoff)
-    installed_bindings(descriptor_word(transfer))
+    installed_bindings(designation, descriptor_word(transfer))
 }
 
 pub fn serve_installed[G: send, H: shareable + inert + send, S: send, A: send](
+    designation: places.ServingEntry,
     a: Args,
     take cfg: PlaceConfig[G, H, S, A],
     take stop: Receiver[()],
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
-    serve_installed_with_reader(a, take cfg, take stop, status, errors, read_control)
+    serve_installed_with_reader(designation, a, take cfg, take stop, status, errors, read_control)
 }
 
 pub fn serve_installed_reattaching_front[G: send, H: shareable + inert + send, S: send, A: send](
+    designation: places.ServingEntry,
     a: Args,
     take cfg: PlaceConfig[G, H, S, A],
     take stop: Receiver[()],
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
-    serve_installed_with_reader(a, take cfg, take stop, status, errors, read_reattach_control)
+    serve_installed_with_reader(
+        designation,
+        a,
+        take cfg,
+        take stop,
+        status,
+        errors,
+        read_reattach_control,
+    )
 }
 
 fn serve_installed_with_reader[G: send, H: shareable + inert + send, S: send, A: send](
+    designation: places.ServingEntry,
     a: Args,
     take cfg: PlaceConfig[G, H, S, A],
     take stop: Receiver[()],
@@ -524,27 +559,26 @@ fn serve_installed_with_reader[G: send, H: shareable + inert + send, S: send, A:
     errors: Stderr,
     read: HostControlRead,
 ) -> Result[Ended, StartError] waits {
-    let startup = serving_startup(a, read)? ?=> |_| Missing("serving startup")
-    let activation: ServingActivation[G, H] = installed_activation()
+    let entry: ServingInputs[G, H] = serving_entry(designation, a, read)?
     serve_registration(
-        take activation,
-        take startup,
+        take entry,
         local_place_run(take cfg),
         Some(InUnit(take stop)),
         status,
         Some(errors),
-        flight_config(a)?,
     )
 }
 
 pub fn serve_hosted[G: send, H: shareable + inert + send, S: send, A: send](
+    designation: places.ServingEntry,
     a: Args,
     take cfg: HostedConfig[G, H, S, A],
 ) -> Result[(), Exit] waits {
-    serve_hosted_with_telemetry(a, take cfg, None)
+    serve_hosted_with_telemetry(designation, a, take cfg, None)
 }
 
 pub fn serve_hosted_with_telemetry[G: send, H: shareable + inert + send, S: send, A: send](
+    designation: places.ServingEntry,
     a: Args,
     take cfg: HostedConfig[G, H, S, A],
     telemetry: Option[Telemetry],
@@ -553,17 +587,19 @@ pub fn serve_hosted_with_telemetry[G: send, H: shareable + inert + send, S: send
         Some(app) => Some(app.err),
         None => None,
     }
-    hosted_exit(hosted_run(a, take cfg, errors, telemetry), errors)
+    hosted_exit(hosted_run(designation, a, take cfg, errors, telemetry), errors)
 }
 
 fn hosted_run[G: send, H: shareable + inert + send, S: send, A: send](
+    designation: places.ServingEntry,
     a: Args,
     take cfg: HostedConfig[G, H, S, A],
     errors: Option[Stderr],
     telemetry: Option[Telemetry],
 ) -> Result[Ended, MainError] waits {
+    let entry: ServingInputs[G, H] = serving_entry(designation, a, read_control) ?=> Start
     let (take side, take serving) = hosted_split(take cfg, telemetry)
-    serve_store(a, take side, take serving, errors)
+    serve_store(take entry, take side, take serving, errors)
 }
 
 pub opaque type Activation[G: send, H: shareable + inert + send]: send {
@@ -740,14 +776,13 @@ fn installed_fenced_attempt[H: shareable + inert + send](
 }
 
 fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
-    take activation: ServingActivation[G, H],
-    take startup: ServingStartup,
+    take entry: ServingInputs[G, H],
     take cfg: PlaceRun[G, H, S, A],
     take stop: Option[StopInput],
     status: Latest[Status],
     report: Option[Stderr],
-    flight: Option[FlightConfig],
 ) -> Result[Ended, StartError] waits {
+    let ServingInputs(activation: take activation, startup: take startup, flight) = take entry
     let made = serving_shape(activation)
     let settings = operator.defaults()
     let ServingActivation(
@@ -1176,22 +1211,7 @@ pub fn operate[G: send, H: shareable + inert + send, S: send, A: send](
     status: Latest[Status],
     take watching: Option[Sender[Receiver[Phase]]],
 ) -> Result[Ended, StartError] waits {
-    let mut made = activate(p)
-    let held = launch_n_place(p.n_place)
-    let ended = operate_with_report(
-        mut made,
-        take p,
-        InUnit(take stop),
-        status,
-        take watching,
-        None,
-        None,
-        None,
-        held,
-        operator.defaults(),
-    )
-    release_activation(take made)
-    take ended
+    operate_settled(take p, take stop, status, take watching, operator.defaults())
 }
 
 pub fn operate_sharded[G: send, H: shareable + inert + send, S: send, A: send](
@@ -1204,7 +1224,7 @@ pub fn operate_sharded[G: send, H: shareable + inert + send, S: send, A: send](
     let mut owned = take made
     let ended = operate_with_report(
         mut owned,
-        take p,
+        local_place_run(take p),
         FromUnit(take stop),
         status,
         None,

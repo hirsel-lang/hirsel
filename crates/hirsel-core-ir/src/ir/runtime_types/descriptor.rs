@@ -513,7 +513,9 @@ impl RtOp {
             RtOp::CauseValue => (vec![w(causes)], vec![RtTy::Ptr(RtPtr::CauseRow)]),
             RtOp::ArgsLen => (vec![w(u64_)], vec![u64_]),
             RtOp::ArgsGet => (vec![w(u64_), w(u64_)], vec![byte_carrier]),
-            RtOp::InstalledBindings { output } => (vec![out(output), w(u64_)], vec![]),
+            RtOp::PrepareSession => (vec![], vec![u64_]),
+            RtOp::StagedBindings { output } => (vec![out(output), w(u64_)], vec![]),
+            RtOp::InstalledBindings { output } => (vec![out(output), w(u64_), w(u64_)], vec![]),
             RtOp::AdoptBindings { output } => (vec![out(output), w(u64_), w(u64_)], vec![]),
             RtOp::ReleaseBindings => (vec![w(u64_)], vec![]),
             RtOp::RunnerQuery {
@@ -584,11 +586,10 @@ impl RtOp {
             ),
             RtOp::ByteGrant { .. } => (vec![], vec![u64_, u64_]),
             RtOp::FrontSession | RtOp::LifecycleSession | RtOp::StartupScratch => {
-                (vec![], vec![u64_])
+                (vec![w(u64_)], vec![u64_])
             }
-            RtOp::LaunchWord | RtOp::IngressRight | RtOp::SeatRight => {
-                (vec![w(u64_), w(u64_)], vec![u64_])
-            }
+            RtOp::SeatRight => (vec![w(u64_), w(u64_), w(u64_)], vec![u64_]),
+            RtOp::LaunchWord | RtOp::IngressRight => (vec![w(u64_), w(u64_)], vec![u64_]),
             RtOp::SecretShare => (vec![w(u64_)], vec![u64_]),
             RtOp::FrameRecord(t) => (vec![w(u64_)], vec![record(t)]),
             RtOp::Transfer { x, r } => (
@@ -609,8 +610,8 @@ impl RtOp {
                 params.extend(row.params);
                 (params, row.results)
             }
+            RtOp::ServingFields { view: v } => (vec![out(v), w(u64_)], vec![]),
             RtOp::LaunchTarget { view: v }
-            | RtOp::ServingFields { view: v }
             | RtOp::PrepareFields { view: v }
             | RtOp::ClassInstallFields { view: v } => (vec![out(v)], vec![]),
             RtOp::DescribeEmit | RtOp::ClassInstallReply => (vec![w(byte_carrier)], vec![bool_]),

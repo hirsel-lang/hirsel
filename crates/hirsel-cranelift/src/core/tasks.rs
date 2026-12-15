@@ -843,7 +843,8 @@ impl Function<'_, '_, '_> {
                     self.c_call(hirsel_core_try_receive, &[P, P], &[K], &[args[0], args[1]])?[0];
                 1
             }
-            RtOp::InstalledBindings { .. }
+            RtOp::StagedBindings { .. }
+            | RtOp::InstalledBindings { .. }
             | RtOp::AdoptBindings { .. }
             | RtOp::ReleaseBindings
             | RtOp::RunnerCompute { .. }
@@ -862,6 +863,7 @@ impl Function<'_, '_, '_> {
             | RtOp::FrontSession
             | RtOp::IngressRight
             | RtOp::SeatRight
+            | RtOp::PrepareSession
             | RtOp::LifecycleSession
             | RtOp::StartupScratch
             | RtOp::CodeBind

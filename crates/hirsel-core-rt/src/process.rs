@@ -5,7 +5,7 @@ use hirsel_core_ids::launch::{
     HUB_PLACES_RIGHT, Metadata, PLACES_ENABLED_RIGHT,
 };
 use hirsel_rt_host::entry::ServingExecution as _;
-use hirsel_rt_host::host_file;
+use hirsel_rt_host::{host_file, runner_bindings::serving_input};
 use hirsel_rt_kernel::context;
 use hirsel_rt_kernel::{Context, cause::Cause, causes, process::stop, provider::Provider};
 
@@ -71,7 +71,10 @@ use hirsel_rt_kernel::process::{Config, Entry, NOT_STARTED, deny_describe_capabi
 /// # Safety
 /// The guest entry pins the context and its host files on this worker.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_front_session(context: *mut Context) -> u64 {
+pub unsafe extern "C" fn hirsel_core_front_session(context: *mut Context, entry: u64) -> u64 {
+    let Some(startup) = (unsafe { serving_input(context, entry) }) else {
+        return 0;
+    };
     #[cfg(feature = "record")]
     unsafe {
         let files = &mut *host_file::files(context);
@@ -79,14 +82,11 @@ pub unsafe extern "C" fn hirsel_core_front_session(context: *mut Context) -> u64
             return crate::tape::managed::take_front(context);
         }
     }
-    let fd = hirsel_rt_kernel::run_stop::current_execution()
-        .and_then(|e| e.serving_startup())
-        .and_then(|s| {
-            s.front
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-        });
+    let fd = startup
+        .front
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     unsafe { adopt_startup_stream(context, fd) }
 }
 
@@ -133,7 +133,20 @@ pub unsafe extern "C" fn hirsel_core_seat_right(
     context: *mut Context,
     index: u64,
     role: u64,
+    entry: u64,
 ) -> u64 {
+    if role != HUB_PLACES_RIGHT && entry != 0 {
+        return 0;
+    }
+    if !matches!(
+        role,
+        0 | 1 | 3 | 4 | PLACES_ENABLED_RIGHT | hirsel_core_ids::launch::LIFECYCLE_CLOCK_EPOCH
+    ) && hirsel_rt_kernel::run_stop::current_execution()
+        .and_then(|e| e.serving_startup())
+        .is_some_and(|s| s.reader())
+    {
+        return 0;
+    }
     match role {
         2 | 5 | 6 => unsafe {
             let which = match role {
@@ -166,13 +179,11 @@ pub unsafe extern "C" fn hirsel_core_seat_right(
             unsafe { adopt_startup_stream(context, fd) }
         }
         HUB_PLACES_RIGHT => {
-            let fd = hirsel_rt_kernel::run_stop::current_execution()
-                .and_then(|execution| execution.serving_startup())
-                .and_then(|startup| match index {
-                    0 => startup.take_places_local(),
-                    1 => startup.take_places_upstream(),
-                    _ => None,
-                });
+            let fd = unsafe { serving_input(context, entry) }.and_then(|startup| match index {
+                0 => startup.take_places_local(),
+                1 => startup.take_places_upstream(),
+                _ => None,
+            });
             // SAFETY: the caller pins this worker's host socket registry.
             unsafe { adopt_startup_stream(context, fd) }
         }
@@ -215,7 +226,10 @@ unsafe fn adopt_startup_stream(context: *mut Context, fd: Option<std::os::fd::Ow
 /// # Safety
 /// The active worker pins its context and host files.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_lifecycle_session(context: *mut Context) -> u64 {
+pub unsafe extern "C" fn hirsel_core_lifecycle_session(context: *mut Context, entry: u64) -> u64 {
+    let Some(startup) = (unsafe { serving_input(context, entry) }) else {
+        return 0;
+    };
     #[cfg(feature = "record")]
     {
         let files = unsafe { &mut *host_file::files(context) };
@@ -223,21 +237,24 @@ pub unsafe extern "C" fn hirsel_core_lifecycle_session(context: *mut Context) ->
             return std::mem::take(&mut files.managed_control.0);
         }
     }
-    let fd = hirsel_rt_kernel::run_stop::current_execution()
-        .and_then(|e| e.serving_startup())
-        .and_then(|startup| {
+    unsafe {
+        adopt_startup_stream(
+            context,
             startup
                 .take_control()
-                .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostHandles"))
-        });
-    unsafe { adopt_startup_stream(context, fd) }
+                .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostHandles")),
+        )
+    }
 }
 
 /// Take this Execution's scratch designation from its pinned capability table.
 /// # Safety
 /// The active worker pins its context and host files.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_startup_scratch(context: *mut Context) -> u64 {
+pub unsafe extern "C" fn hirsel_core_startup_scratch(context: *mut Context, entry: u64) -> u64 {
+    let Some(startup) = (unsafe { serving_input(context, entry) }) else {
+        return 0;
+    };
     #[cfg(feature = "record")]
     {
         let files = unsafe { &mut *host_file::files(context) };
@@ -245,29 +262,7 @@ pub unsafe extern "C" fn hirsel_core_startup_scratch(context: *mut Context) -> u
             return std::mem::take(&mut files.managed_control.1);
         }
     }
-    hirsel_rt_kernel::run_stop::current_execution()
-        .and_then(|e| e.serving_startup())
-        .map_or(0, |s| unsafe { s.take_scratch(&*(*context).run) })
-}
-
-/// Take the typed serving fields as a value-codec view pinned to this Execution.
-/// # Safety
-/// The active worker pins its configuration and owns the fresh output carrier.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_serving_fields(
-    _context: *const Context,
-    output: *mut hirsel_rt_kernel::provider::Buffer,
-) {
-    let fields = hirsel_rt_kernel::run_stop::current_execution()
-        .and_then(|e| e.serving_startup())
-        .map_or(&[][..], |s| s.take_serving_fields());
-    unsafe {
-        *output = hirsel_rt_kernel::provider::Buffer {
-            data: fields.as_ptr().cast_mut(),
-            len: fields.len(),
-            capacity: 0,
-        }
-    }
+    unsafe { startup.take_scratch(&*(*context).run) }
 }
 
 /// # Safety
