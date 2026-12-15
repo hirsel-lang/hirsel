@@ -441,22 +441,31 @@ Live memory defaults to 524,288 bytes. Other streams default to 65,536 bytes.
 A drain thread writes sealed chunks, and sealing a chunk wakes it. A full
 buffer drops the new record, and so does a record emitted while its
 thread's writer is already in use, such as from an allocation inside it.
-At worker retirement the drain writes a LOSS footer with the recorded OS
-thread ID, the worker's dropped record count and its memory record attempt
-count. Import writes a `runtime_loss_footer` row for each complete footer,
-including zero-loss footers. The key is the stream ID (0 for the capture's
-runtime stream) and the zero-based LOSS ordinal in file order. A TID can
-appear in multiple rows. Footer counts give worker totals across the capture.
-They cannot locate loss within a time interval or assign records to a
-particular worker when a TID is reused.
+Each registration receives a zero-based sequence number. The drain writes
+one LOSS footer for each retired writer with its OS thread ID, drop count,
+memory record attempts and sequence. `runtime_loss_footer` retains every
+received footer, including zeroes, keyed by stream ID and file ordinal.
+`worker_coverage` separates losses by writer sequence and category even
+when a thread ID recurs. A gap on one sequence cannot pay down another
+sequence's footer.
 
-`runtime_events_lost`, where reported, is the sum of received `lost` values,
-even if the stream lacks END. A truncated or absent footer contributes no
-row or estimate. For a complete memory stream, `mem_records_emitted` sums
-producer attempts, `mem_records` counts received records, and
-`mem_records_lost` is their difference. With missing END, the summary omits
-`mem_records_emitted` and reports the received footer drop total as
-`mem_records_lost`. Observations take no scheduler turn and add no tape event.
+END gives the registered writer count and the task and memory enable bits.
+The task switch controls join collection too. `runtime_trace_complete` says
+only whether END arrived. Compare `runtime_workers_expected` with
+`runtime_workers_retired` to check retirement. Missing END leaves the expected
+count unknown. Without a runtime stream, task, join and memory collection
+are disabled. `run_meta` and JSON quality expose `cpu_enabled`, `tasks_enabled`,
+`joins_enabled` and `memory_enabled`. CPU refers to the sampling event
+actually selected. An absent key means unknown.
+
+`runtime_events_lost` sums received footer totals. The located counts
+`runtime_tasks_lost`, `runtime_joins_lost`, `runtime_memory_lost` and
+`runtime_cpu_lost` come from gaps, including those received before a
+truncated footer. With all workers accounted for, `mem_records_emitted`
+sums producer attempts and `mem_records_lost` subtracts received records
+from that sum. Otherwise only observed memory drops are reported and
+the attempt count is absent. Observations take no scheduler turn and add
+no tape event.
 
 The runtime stream starts with the magic `HIRSOBS4`. Its assigned record
 kinds are one table, `Kind` in `hirsel-observation-format`, which both the
@@ -510,7 +519,7 @@ ordinary build pays no allocation, wake, timer or wire field for them.
 | Link | member kind and ID, container kind and ID |
 | UnitState | Unit, state, cause, pending eligible work |
 | Counter | counter, entity kind, entity ID, value |
-| Gap | drop cause, count, first and last drop time |
+| Gap | drop cause, count, first and last drop time, writer sequence and category |
 | UnitTime | Unit, state, cause, nanoseconds and entries since the capture began |
 
 A begin and the next end of the same stage and entity form one
@@ -519,7 +528,7 @@ A begin and the next end of the same stage and entity form one
 interval. A point is an interval of zero length. A begin without an end is
 `open`, a second begin before an end leaves the first `reopened`, and an end
 without an earlier begin is `missing_begin`. An interval spanning a window
-in which a writer lost records is `gap`, because its edges may belong to
+in which a writer lost or omitted join records is `gap`, because its edges may belong to
 different intervals. Such rows have no duration and contribute to no
 summary. Import orders records by the per-process
 monotonic clock, so an end stamped before its begin on another worker is
@@ -582,12 +591,14 @@ done. The Unit ID is its pool key; a task's `unit_id` is its scheduler.
 the time spent with eligible work pending. `counter_rate` gives each counter
 per second of the join window and per completed request.
 
-A writer that drops records keeps a gap per cause: `lost` when both chunks
-await the drain and `omitted` when a record exceeds a chunk. It stores the
-gap as a Gap record ahead of its next stored record, or at retirement when
-there is room. `runtime_gap` holds those rows. `loss_ledger` lists located
-gaps, interval boundaries, open Unit slices, open `unit_time` Units,
-`unlocated` footer drops and `truncated` streams (missing `END`). Chunks never
+Writers keep separate gap windows by cause and category. `lost` means both
+chunks await the drain. `omitted` covers oversized and reentrant writes.
+The category tag is the kind number of Task, Mark, Alloc or CpuSample.
+Pending gaps precede the next record. At retirement the drain writes any
+remaining gaps before LOSS, even when both chunks were full. `runtime_gap`
+holds the windows. `loss_ledger` lists located gaps, interval boundaries,
+open waits and Unit observations, `unlocated` drops per footer,
+`missing_worker` counts and `truncated` streams. Chunks never
 overwrite stored records. Any non-empty `loss_ledger` degrades `quality.verdict`
 with explicit warnings and surfaces in `prof summary`, `prof stages`,
 `prof units` and `prof losses`.
@@ -628,7 +639,10 @@ It pairs the slice with a unique wake for its destination, time interval
 and object when both records carry one. A paired wake ends the blocked
 interval. `slice_end_ns` retains the following state timestamp. Missing
 or ambiguous wakes, timestamp ties, external wakes and capture loss appear
-in `boundary`. An open wait has a null end.
+in `boundary`. An open wait has a null end and `open_wait`. Task gaps
+intersecting the slice through its next state yield `event_loss`. A wake
+can come from any worker. Missing retirement evidence or unlocated loss
+yields `incomplete_trace`. Neither boundary permits a causal hop.
 
 The `task_wait_critical_path` view follows the waking task's running slice
 and preceding slices of that task. Each hop across a wake increases

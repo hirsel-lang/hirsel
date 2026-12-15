@@ -447,7 +447,7 @@ fn a_rolled_back_group_and_its_retry_stay_separate_intervals() {
 /// Two chunks of two marks each: with the drain idle, the fifth and sixth
 /// marks are dropped. The ledger stores that gap with its times before the
 /// next stored record. After one drain the tenth mark is dropped again and
-/// the writer retires before it can store that gap: the footer keeps it.
+/// the writer retires before it can store that gap. The drain writes it.
 /// Batch 99 spans the lost window, so its duration is unknown.
 #[test]
 fn ring_overflow_is_ledgered_with_its_times() {
@@ -465,8 +465,12 @@ fn ring_overflow_is_ledgered_with_its_times() {
     }
     let capture = Capture::import(s);
     assert_eq!(
-        capture.rows("SELECT tid, cause, count, first_ns, last_ns FROM runtime_gap"),
-        [format!("4|{}|2|50|60", GapCause::Lost.name())],
+        capture
+            .rows("SELECT tid, cause, count, first_ns, last_ns FROM runtime_gap ORDER BY first_ns"),
+        [
+            format!("4|{}|2|50|60", GapCause::Lost.name()),
+            "4|lost|1|100|100".to_owned()
+        ],
     );
     assert_eq!(
         capture.rows(
@@ -482,7 +486,7 @@ fn ring_overflow_is_ledgered_with_its_times() {
     );
     assert_eq!(
         capture.rows("SELECT source, cause, count FROM loss_ledger ORDER BY source, cause"),
-        ["footer|unlocated|1", "interval|gap|1", "writer|lost|2"],
+        ["interval|gap|1", "writer|lost|3"],
     );
 }
 
@@ -898,8 +902,7 @@ fn truncated_stream_is_surfaced_in_loss_ledger_and_quality() {
     let mut s = Stream::new(64 * 1024);
     mark(&mut s, 1, 10, Stage::Serve, Edge::Point, request(1));
     let mut bytes = s.finish();
-    // Strip the trailing END record (20-byte header, 0 payload) to simulate truncation.
-    bytes.truncate(bytes.len() - HEADER_BYTES);
+    bytes.truncate(bytes.len() - HEADER_BYTES - 3 * 8);
     let dir = tempfile::tempdir().unwrap();
     let raw = dir.path().join("truncated.observations");
     std::fs::write(&raw, bytes).unwrap();

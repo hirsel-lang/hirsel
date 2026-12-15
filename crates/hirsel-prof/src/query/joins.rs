@@ -36,6 +36,8 @@ pub(super) fn loss_ledger_quality(
             ("unit", "open") => Some("open_unit_slices"),
             ("unit_time", "open") => Some("open_unit_times"),
             ("footer", "unlocated") => Some("unlocated_runtime_loss"),
+            ("stream", "missing_worker") => Some("missing_worker_footers"),
+            ("wait", "open") => Some("open_waits"),
             ("stream", "truncated") => Some("incomplete_runtime_trace"),
             _ => None,
         };
@@ -237,11 +239,24 @@ pub(super) fn losses(db: &Connection, limit: usize) -> Result<Value> {
         [limit_sql],
         limit,
     )?;
-    Ok(json!({
+    let mut result = json!({
         "ledger": ledger,
         "gaps": gaps,
         "footers": footers,
-    }))
+    });
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='worker_coverage')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        result["workers"] = select_result(
+            db,
+            "SELECT * FROM worker_coverage ORDER BY sequence LIMIT ?1",
+            [limit_sql],
+            limit,
+        )?;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

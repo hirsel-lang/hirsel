@@ -12,6 +12,7 @@ CREATE TABLE runtime_loss_footer (
     tid INTEGER NOT NULL,
     lost ANY NOT NULL,
     memory_emitted ANY NOT NULL,
+    sequence INTEGER UNIQUE,
     PRIMARY KEY (stream_id, ordinal)
 ) STRICT, WITHOUT ROWID;
 
@@ -256,8 +257,13 @@ WITH waits AS (
            CASE
                WHEN w.slice_end_ns IS NULL THEN 'open_wait'
                WHEN w.start_ns >= w.slice_end_ns THEN 'timestamp_tie'
-               WHEN coalesce((SELECT value FROM run_meta WHERE key = 'runtime_trace_complete'), 0) != 1
-                 OR coalesce((SELECT value FROM run_meta WHERE key = 'runtime_events_lost'), 0) != 0
+               WHEN (SELECT value FROM run_meta WHERE key = 'tasks_enabled') = 0 THEN 'disabled'
+               WHEN EXISTS (SELECT 1 FROM runtime_gap g
+                            WHERE g.category IN ('tasks','unknown')
+                              AND g.last_ns >= w.start_ns AND g.first_ns <= w.slice_end_ns)
+                    THEN 'event_loss'
+               WHEN (SELECT value FROM run_meta WHERE key = 'runtime_workers_expected') IS NULL
+                 OR EXISTS (SELECT 1 FROM loss_ledger WHERE source IN ('stream','footer'))
                     THEN 'incomplete_trace'
                WHEN c.id IS NULL THEN
                    CASE WHEN EXISTS (SELECT 1 FROM candidates WHERE episode_id = w.id)
@@ -426,8 +432,23 @@ CREATE TABLE runtime_gap (
     cause TEXT NOT NULL CHECK (cause IN ('lost', 'omitted')),
     count ANY NOT NULL,
     first_ns ANY NOT NULL,
-    last_ns ANY NOT NULL
+    last_ns ANY NOT NULL,
+    sequence INTEGER,
+    category TEXT NOT NULL
 ) STRICT;
+CREATE INDEX runtime_gap_window ON runtime_gap(category,last_ns,first_ns);
+CREATE INDEX runtime_gap_sequence ON runtime_gap(sequence,tid);
+
+CREATE VIEW worker_coverage AS
+SELECT f.sequence, f.tid, f.lost,
+       coalesce(sum(g.count) FILTER (WHERE g.category = 'tasks'),0) AS lost_tasks,
+       coalesce(sum(g.count) FILTER (WHERE g.category = 'joins'),0) AS lost_joins,
+       coalesce(sum(g.count) FILTER (WHERE g.category = 'memory'),0) AS lost_memory,
+       coalesce(sum(g.count) FILTER (WHERE g.category = 'cpu'),0) AS lost_cpu,
+       f.lost - coalesce(sum(g.count),0) AS unlocated
+FROM runtime_loss_footer f LEFT JOIN runtime_gap g
+  ON g.sequence = f.sequence AND g.tid = f.tid
+GROUP BY f.stream_id, f.ordinal;
 
 CREATE TABLE stage_busy (
     stage TEXT PRIMARY KEY,
@@ -579,11 +600,14 @@ FROM (SELECT unit_id, max(ts_ns) AS last_ns FROM unit_time GROUP BY unit_id
       HAVING sum(state = 'ended') = 0)
 HAVING count(*) > 0
 UNION ALL
-SELECT 'footer', 'unlocated', NULL,
-       (SELECT coalesce(sum(lost), 0) FROM runtime_loss_footer)
-         - (SELECT coalesce(sum(count), 0) FROM runtime_gap), NULL, NULL
-WHERE (SELECT coalesce(sum(lost), 0) FROM runtime_loss_footer)
-         > (SELECT coalesce(sum(count), 0) FROM runtime_gap)
+SELECT 'footer', 'unlocated', tid, unlocated, NULL, NULL
+FROM worker_coverage WHERE unlocated > 0
+UNION ALL
+SELECT 'stream', 'missing_worker', NULL, value - (SELECT count(*) FROM runtime_loss_footer), NULL, NULL
+FROM run_meta WHERE key = 'runtime_workers_expected' AND value > (SELECT count(*) FROM runtime_loss_footer)
 UNION ALL
 SELECT 'stream', 'truncated', NULL, 1, NULL, NULL
-WHERE coalesce((SELECT value FROM run_meta WHERE key = 'runtime_trace_complete'), 1) = 0;
+WHERE coalesce((SELECT value FROM run_meta WHERE key = 'runtime_trace_complete'), 1) = 0
+UNION ALL
+SELECT 'wait', 'open', tid, count(*), min(start_ns), max(start_ns)
+FROM task_slice WHERE state IN ('waiting','provider') AND end_ns IS NULL GROUP BY tid;

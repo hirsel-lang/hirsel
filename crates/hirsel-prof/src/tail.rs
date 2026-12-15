@@ -111,7 +111,7 @@ mod tests {
             let writer = ProfileWriter::create(&path).unwrap();
             let db = writer.connection();
             db.execute_batch(
-                "INSERT INTO run_meta VALUES ('runtime_trace_complete',1), ('runtime_events_lost',0);
+                "INSERT INTO run_meta VALUES ('runtime_trace_complete',1), ('tasks_enabled',1), ('runtime_workers_expected',2);
                  INSERT INTO task(id,unit_id,runtime_id) VALUES (1,1,1), (2,1,2);",
             )
             .unwrap();
@@ -210,11 +210,6 @@ mod tests {
                 )
                 .unwrap();
             }
-            db.execute(
-                "UPDATE run_meta SET value=1 WHERE key='runtime_events_lost'",
-                [],
-            )
-            .unwrap();
             let incomplete: String = db
                 .query_row(
                     "SELECT boundary FROM task_wait_episode WHERE id=1",
@@ -224,7 +219,7 @@ mod tests {
                 .unwrap();
             assert_eq!(incomplete, "incomplete_trace");
             db.execute(
-                "UPDATE run_meta SET value=0 WHERE key='runtime_events_lost'",
+                "INSERT INTO runtime_loss_footer VALUES (0,0,9,0,0,0),(0,1,7,0,0,1)",
                 [],
             )
             .unwrap();

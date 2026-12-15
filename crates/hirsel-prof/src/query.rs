@@ -360,6 +360,7 @@ fn peak_mem(db: &Connection, quality: &Value, limit: usize) -> Result<Value> {
 const TABLES: &[&str] = &[
     "run_meta",
     "runtime_loss_footer",
+    "worker_coverage",
     "mapping",
     "thread",
     "function",

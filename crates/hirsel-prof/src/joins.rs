@@ -43,6 +43,8 @@ pub(crate) enum JoinRecord {
         value: u64,
     },
     Gap {
+        sequence: Option<u64>,
+        category: &'static str,
         cause: GapCause,
         count: u64,
         first: u64,
@@ -96,12 +98,33 @@ impl JoinRecord {
                 entity: entity(kind, id)?,
                 value,
             },
-            (Kind::Gap, &[cause, count, first, last]) => Self::Gap {
-                cause: code(GapCause::from_wire, cause, "gap cause")?,
-                count,
-                first,
-                last,
-            },
+            (Kind::Gap, &[cause, count, first, last, ref scope @ ..]) => {
+                let (sequence, category) = match scope {
+                    [] => (None, "unknown"),
+                    &[id, tag] => (
+                        Some(id),
+                        match u16::try_from(tag).ok().and_then(Kind::from_wire) {
+                            Some(Kind::Task) => "tasks",
+                            Some(Kind::Mark) => "joins",
+                            Some(Kind::Alloc) => "memory",
+                            Some(Kind::CpuSample) => "cpu",
+                            _ => return Err("invalid runtime gap category".into()),
+                        },
+                    ),
+                    _ => return Err("invalid runtime gap scope".into()),
+                };
+                if count == 0 || first > last {
+                    return Err("invalid runtime gap window".into());
+                }
+                Self::Gap {
+                    sequence,
+                    category,
+                    cause: code(GapCause::from_wire, cause, "gap cause")?,
+                    count,
+                    first,
+                    last,
+                }
+            }
             (
                 Kind::Mark
                 | Kind::Link
@@ -319,22 +342,25 @@ impl Joins {
                 )?;
             }
             JoinRecord::Gap {
+                sequence,
+                category,
                 cause,
                 count,
                 first,
                 last,
             } => {
-                if cause == GapCause::Lost {
+                if matches!(category, "joins" | "unknown") {
                     self.lost.push((first, last));
                 }
                 db.execute(
-                    "INSERT INTO runtime_gap(tid,cause,count,first_ns,last_ns) VALUES (?1,?2,?3,?4,?5)",
+                    "INSERT INTO runtime_gap(tid,cause,count,first_ns,last_ns,sequence,category) VALUES (?1,?2,?3,?4,?5,?6,?7)",
                     (
                         tid,
                         cause.name(),
                         Unsigned(count),
                         Timestamp(first),
                         Timestamp(last),
+                        sequence.map(i64::try_from).transpose()?, category,
                     ),
                 )?;
             }

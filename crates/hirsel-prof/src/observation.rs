@@ -93,8 +93,9 @@ pub(crate) enum RecordKind {
         stack: Vec<u8>,
     },
     Join(JoinRecord),
-    End,
+    End(Option<Coverage>),
     Loss {
+        sequence: Option<u64>,
         lost: u64,
         memory_emitted: u64,
     },
@@ -231,8 +232,21 @@ impl RecordKind {
                 event: MemoryEvent::decode(kind, words)?,
                 stack: bytes.unwrap_or_default(),
             },
-            (Kind::End, [], true) => Self::End,
+            (Kind::End, [], true) => Self::End(None),
+            (Kind::End, &[expected, tasks @ 0..=1, memory @ 0..=1], true) => {
+                Self::End(Some(Coverage {
+                    expected,
+                    tasks: tasks == 1,
+                    memory: memory == 1,
+                }))
+            }
+            (Kind::Loss, &[lost, memory_emitted, sequence], true) => Self::Loss {
+                sequence: Some(sequence),
+                lost,
+                memory_emitted,
+            },
             (Kind::Loss, &[lost, memory_emitted], true) => Self::Loss {
+                sequence: None,
                 lost,
                 memory_emitted,
             },
@@ -278,7 +292,15 @@ pub(crate) struct Record {
     pub kind: RecordKind,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Coverage {
+    expected: u64,
+    tasks: bool,
+    memory: bool,
+}
+
 struct LossFooter {
+    sequence: Option<u64>,
     tid: u32,
     lost: u64,
     memory_emitted: u64,
@@ -288,12 +310,13 @@ pub(crate) struct ImportOptions {
     pub seed_mappings: bool,
     pub runtime_samples: bool,
     pub memory: Option<(crate::MemMode, bool, hirsel_core_ids::prof_settings::Memory)>,
-    pub store_runtime: bool,
+    pub tasks: bool,
 }
 
 pub(crate) struct Observation {
     runs: SortedRuns,
     loss_footers: Vec<LossFooter>,
+    coverage: Option<Coverage>,
     runtime_events: u64,
     has_mappings: bool,
     pub lost: u64,
@@ -324,6 +347,7 @@ impl Observation {
         let mut lost = 0u64;
         let mut memory_emitted = 0u64;
         let mut complete = false;
+        let mut coverage = None;
         let mut seq = 0u64;
         let mut header = [0u8; HEADER_BYTES];
         let mut payload = Vec::new();
@@ -345,7 +369,8 @@ impl Observation {
             }
             decode_words(&payload[..words_len * 8], &mut words_buf);
             match RecordKind::decode_parts(kind, &words_buf, bytes_len, None)? {
-                RecordKind::End => {
+                RecordKind::End(meta) => {
+                    coverage = meta;
                     if file.read(&mut [0])? != 0 {
                         return Err("data after runtime observation end".into());
                     }
@@ -353,6 +378,7 @@ impl Observation {
                     break;
                 }
                 RecordKind::Loss {
+                    sequence,
                     lost: worker_lost,
                     memory_emitted: worker_mem,
                 } => {
@@ -364,6 +390,7 @@ impl Observation {
                         .ok_or("runtime memory record count overflows")?;
                     loss_footers.push(LossFooter {
                         tid,
+                        sequence,
                         lost: worker_lost,
                         memory_emitted: worker_mem,
                     });
@@ -385,6 +412,7 @@ impl Observation {
         }
         Ok(Self {
             runs: writer.finish()?,
+            coverage,
             loss_footers,
             runtime_events,
             has_mappings,
@@ -477,9 +505,8 @@ impl Observation {
         } else {
             None
         };
-        let mut runtime_state = options
-            .store_runtime
-            .then(|| (Import::new(db), Joins::default()));
+        let mut runtime = Import::new(db);
+        let mut joins = Joins::default();
         let replay_memory = memory_state.as_ref().is_some_and(|&(_, live, _, _)| !live);
         let mut pending_maps: Option<(u64, Vec<u8>)> = None;
 
@@ -517,16 +544,8 @@ impl Observation {
                         memory.record(record.ts, event, site)?;
                     }
                 }
-                RecordKind::Join(join) => {
-                    if let Some((_, joins)) = runtime_state.as_mut() {
-                        joins.record(db, record.ts, record.tid, join)?;
-                    }
-                }
-                _ => {
-                    if let Some((runtime, _)) = runtime_state.as_mut() {
-                        runtime.record(&record)?;
-                    }
-                }
+                RecordKind::Join(join) => joins.record(db, record.ts, record.tid, join)?,
+                _ => runtime.record(&record)?,
             }
             Ok(())
         })?;
@@ -539,16 +558,18 @@ impl Observation {
             memory.finish(
                 db,
                 mode.as_str(),
-                self.lost,
-                self.complete.then_some(self.memory_emitted),
+                db.query_row("SELECT coalesce(sum(count),0) FROM runtime_gap WHERE category IN ('memory','unknown')", [], |row| row.get::<_, Unsigned>(0))?.0,
+                self.coverage.filter(|meta| meta.expected == self.loss_footers.len() as u64).map(|_| self.memory_emitted),
                 unknown,
                 live,
             )?;
         }
-        if let Some((runtime, joins)) = runtime_state {
-            self.finish_runtime(db, runtime, joins)?;
-        }
-        Ok(())
+        self.finish_runtime(
+            db,
+            runtime,
+            joins,
+            Some((options.tasks, options.memory.is_some())),
+        )
     }
 
     pub(crate) fn store(&self, db: &Connection) -> Result<()> {
@@ -559,10 +580,48 @@ impl Observation {
             RecordKind::Join(join) => joins.record(db, record.ts, record.tid, join),
             _ => import.record(&record),
         })?;
-        self.finish_runtime(db, import, joins)
+        self.finish_runtime(db, import, joins, None)
     }
 
-    fn finish_runtime(&self, db: &Connection, mut import: Import<'_>, joins: Joins) -> Result<()> {
+    fn finish_runtime(
+        &self,
+        db: &Connection,
+        mut import: Import<'_>,
+        joins: Joins,
+        settings: Option<(bool, bool)>,
+    ) -> Result<()> {
+        if let Some(meta) = self.coverage {
+            db.execute(
+                "INSERT INTO run_meta VALUES ('runtime_workers_expected',?1)",
+                [i64::try_from(meta.expected)?],
+            )?;
+            if self
+                .loss_footers
+                .iter()
+                .any(|f| f.sequence.is_none_or(|id| id >= meta.expected))
+            {
+                return Err("invalid runtime worker sequence".into());
+            }
+        }
+        if let Some((tasks, memory)) = self
+            .coverage
+            .map(|meta| (meta.tasks, meta.memory))
+            .or(settings)
+        {
+            db.execute("INSERT INTO run_meta VALUES ('tasks_enabled',?1), ('joins_enabled',?1), ('memory_enabled',?2)", (tasks, memory))?;
+        }
+        db.execute(
+            "INSERT INTO run_meta VALUES ('runtime_workers_retired',?1)",
+            [self.loss_footers.len() as i64],
+        )?;
+        db.execute_batch(
+            "INSERT INTO run_meta SELECT 'runtime_tasks_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='tasks';
+             INSERT INTO run_meta SELECT 'runtime_joins_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='joins';
+             INSERT INTO run_meta SELECT 'runtime_memory_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='memory';
+             INSERT INTO run_meta SELECT 'runtime_cpu_lost',coalesce(sum(count),0) FROM runtime_gap WHERE category='cpu';
+             INSERT INTO run_meta SELECT 'open_waits',count(*) FROM task_slice
+               WHERE state IN ('waiting','provider') AND end_ns IS NULL;"
+        )?;
         joins.finish(db)?;
         for (token, timing) in std::mem::take(&mut import.io) {
             import.io_timing(token, timing)?;
@@ -584,8 +643,8 @@ impl Observation {
 
     pub(crate) fn store_loss_footers(&self, db: &Connection) -> Result<()> {
         let mut insert = db.prepare(
-            "INSERT INTO runtime_loss_footer (stream_id, ordinal, tid, lost, memory_emitted)
-             VALUES (0, ?1, ?2, ?3, ?4)",
+            "INSERT INTO runtime_loss_footer (stream_id, ordinal, tid, lost, memory_emitted, sequence)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5)",
         )?;
         for (ordinal, footer) in self.loss_footers.iter().enumerate() {
             insert.execute((
@@ -593,6 +652,7 @@ impl Observation {
                 footer.tid,
                 Unsigned(footer.lost),
                 Unsigned(footer.memory_emitted),
+                footer.sequence.map(i64::try_from).transpose()?,
             ))?;
         }
         Ok(())
@@ -845,7 +905,7 @@ impl<'a> Import<'a> {
             | RecordKind::CodeFrames { .. }
             | RecordKind::Memory { .. }
             | RecordKind::Join(_)
-            | RecordKind::End
+            | RecordKind::End(_)
             | RecordKind::Loss { .. } => {}
         }
         Ok(())
@@ -876,3 +936,6 @@ impl<'a> Import<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod coverage_tests;

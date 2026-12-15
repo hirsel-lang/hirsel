@@ -177,11 +177,18 @@ impl ProfileWriter {
             ] {
                 insert.execute((key, Unsigned(value)))?;
             }
+            insert.execute((
+                "cpu_enabled",
+                meta.primary_event != crate::record::RUNTIME.name,
+            ))?;
             insert.execute(("start_ns", Timestamp(meta.start_ns)))?;
             insert.execute(("duration_ns", Timestamp(meta.duration_ns)))?;
         }
         self.db.execute_batch(
-            "INSERT INTO run_meta SELECT 'samples_total', count(*) FROM cpu_sample;
+            "INSERT OR IGNORE INTO run_meta SELECT key,0 FROM
+                 (SELECT 'tasks_enabled' AS key UNION ALL SELECT 'joins_enabled' UNION ALL SELECT 'memory_enabled')
+                 WHERE NOT EXISTS (SELECT 1 FROM run_meta WHERE key='runtime_events');
+             INSERT INTO run_meta SELECT 'samples_total', count(*) FROM cpu_sample;
              INSERT INTO run_meta SELECT 'stacks_truncated', count(*) FROM cpu_sample WHERE stack_root = 'truncated';
              INSERT INTO run_meta SELECT 'unknown_mapping', count(*) FROM cpu_sample WHERE unwind_status = 'unknown_mapping';
              INSERT INTO run_meta SELECT 'unwind_failed', count(*) FROM cpu_sample WHERE stack_root = 'failed';

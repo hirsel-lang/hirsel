@@ -182,7 +182,7 @@ pub fn replay(
                 seed_mappings: options.mem.is_none(),
                 runtime_samples: false,
                 memory: options.mem.map(|mode| (mode, false, options.memory)),
-                store_runtime: true,
+                tasks: options.tasks,
             },
         )?;
     }

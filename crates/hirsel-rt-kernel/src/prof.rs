@@ -18,6 +18,9 @@ use {
     crate::tasks::State,
 };
 
+mod coverage;
+use coverage::{Gaps, end, loss_footer, nested};
+
 const DEFAULT_CHUNK_BYTES: usize = RECORD_BYTES;
 const LIVE_MEMORY_CHUNK_BYTES: usize = 512 * 1024;
 
@@ -25,10 +28,6 @@ const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 thread_local! {
     static WRITER: RefCell<Option<Writer>> = const { RefCell::new(None) };
-    /// Records emitted while this thread's writer was already in use, as by
-    /// an allocation inside the runtime's own writer: count, first and last
-    /// time. The writer stores them as an omitted gap.
-    static NESTED: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
     static TASKS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -82,6 +81,8 @@ pub struct Thread {
     pub lost: AtomicU64,
     memory_emitted: AtomicU64,
     tid: u32,
+    sequence: u64,
+    tail: std::sync::OnceLock<Gaps>,
 }
 
 impl Thread {
@@ -92,6 +93,8 @@ impl Thread {
             lost: 0.into(),
             memory_emitted: 0.into(),
             tid,
+            sequence: 0,
+            tail: Default::default(),
         })
     }
 }
@@ -104,8 +107,7 @@ pub struct Writer {
     tasks: bool,
     lost: u64,
     memory_emitted: u64,
-    /// Drops not yet stored as a `Gap`, by cause: count, first and last time.
-    gaps: [[u64; 3]; 2],
+    gaps: Gaps,
     /// The drain of a live run, woken as each chunk seals.
     drain: Option<Arc<Shared>>,
 }
@@ -120,7 +122,7 @@ impl Writer {
             tasks,
             lost: 0,
             memory_emitted: 0,
-            gaps: [[0; 3]; 2],
+            gaps: Gaps::default(),
             drain: None,
         }
     }
@@ -151,38 +153,8 @@ impl Writer {
         } else {
             GapCause::Lost
         };
-        self.dropped(cause, [1, now, now]);
-    }
-
-    fn dropped(&mut self, cause: GapCause, [count, first, last]: [u64; 3]) {
-        let gap = &mut self.gaps[cause as usize - 1];
-        if gap[0] == 0 {
-            gap[1] = first;
-        }
-        gap[0] += count;
-        gap[2] = gap[2].max(last);
-        self.lost = self.lost.saturating_add(count);
-    }
-
-    #[inline]
-    fn take_nested(&mut self) {
-        if NESTED.get()[0] != 0 {
-            self.dropped(GapCause::Omitted, NESTED.take());
-        }
-    }
-
-    /// False when a pending gap could not be stored ahead of the next record.
-    fn flush_gaps(&mut self, now: u64) -> bool {
-        for cause in [GapCause::Lost, GapCause::Omitted] {
-            let [count, first, last] = self.gaps[cause as usize - 1];
-            if count != 0 {
-                match self.write(now, Kind::Gap, &[cause as u64, count, first, last], &[]) {
-                    Ok(()) | Err(GapCause::Omitted) => self.gaps[cause as usize - 1] = [0; 3],
-                    Err(GapCause::Lost) => return false,
-                }
-            }
-        }
-        true
+        self.gaps.add(kind, cause, now);
+        self.lost += 1;
     }
 
     fn write(&mut self, ts: u64, kind: Kind, words: &[u64], bytes: &[u8]) -> Result<(), GapCause> {
@@ -227,7 +199,9 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         self.take_nested();
-        self.flush_gaps(now_ns());
+        if self.gaps.pending {
+            let _ = self.thread.tail.set(self.gaps);
+        }
         self.seal();
         self.thread.lost.store(self.lost, Ordering::Relaxed);
         self.thread
@@ -270,16 +244,6 @@ pub(crate) fn append(kind: Kind, words: &[u64], bytes: &[u8]) {
     });
 }
 
-#[cold]
-fn nested(kind: Kind) {
-    if !(TASKS.get() || kind.is_untimed()) {
-        return;
-    }
-    let now = now_ns();
-    let [count, first, _] = NESTED.get();
-    NESTED.set([count + 1, if count == 0 { now } else { first }, now]);
-}
-
 pub(super) fn task_state([unit, id]: [u64; 2], state: State, reason: Reason, object: u64) {
     let tag = match state {
         State::Ready => 0,
@@ -295,8 +259,10 @@ struct Shared {
     tasks: bool,
     chunk_bytes: usize,
     live_memory: bool,
+    memory: bool,
     /// Workers publish their buffers at startup. Hooks access only TLS.
     new_threads: Mutex<Vec<Arc<Thread>>>,
+    registered: AtomicU64,
     done: AtomicBool,
     /// The drain waits here between passes; the run's end wakes it.
     drain: crate::host::park::Parker,
@@ -319,17 +285,22 @@ impl Worker {
             return Self(false);
         };
         let tid = crate::host::sys::thread_id() as u32;
-        let (thread, capacity) = match Thread::new(tid, shared.chunk_bytes) {
+        let (mut thread, capacity) = match Thread::new(tid, shared.chunk_bytes) {
             Ok(thread) => (thread, shared.chunk_bytes),
             #[expect(clippy::unwrap_used, reason = "zero capacity allocates nothing")]
             Err(_) => (Thread::new(tid, 0).unwrap(), 0),
         };
-        let slot = Arc::new(thread);
-        shared
+        let mut threads = shared
             .new_threads
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(slot.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shared.done.load(Ordering::Acquire) {
+            return Self(false);
+        }
+        thread.sequence = shared.registered.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(thread);
+        threads.push(slot.clone());
+        drop(threads);
         let mut writer = Writer::new(slot, capacity, shared.tasks);
         writer.drain = Some(shared.clone());
         install(Some(writer));
@@ -463,7 +434,7 @@ impl Run {
             );
             return None;
         };
-        match Self::open(path, size, tasks, live_memory, rss_ns) {
+        match Self::open(path, size, tasks, memory.is_some(), live_memory, rss_ns) {
             Ok(mut run) => {
                 if let Some(hz) = hz {
                     let stop = Arc::new(AtomicBool::new(false));
@@ -494,6 +465,7 @@ impl Run {
         path: impl AsRef<std::path::Path>,
         chunk_bytes: usize,
         tasks: bool,
+        memory: bool,
         live_memory: bool,
         rss_ns: u64,
     ) -> io::Result<Self> {
@@ -516,6 +488,8 @@ impl Run {
             tasks,
             chunk_bytes,
             live_memory,
+            memory,
+            registered: AtomicU64::new(0),
             new_threads: Mutex::default(),
             done: AtomicBool::new(false),
             drain: crate::host::park::Parker::new(),
@@ -611,7 +585,12 @@ fn drain(shared: &Shared, mut output: impl Write, rss_ns: u64) -> io::Result<()>
                     write_residency(&mut output, label as u64, &snapshot)?;
                 }
             }
-            output.write_all(&header(now_ns(), 0, Kind::End as u16, 0, 0))?;
+            end(
+                &mut output,
+                shared.registered.load(Ordering::Relaxed),
+                shared.tasks,
+                shared.memory,
+            )?;
             return output.flush();
         }
         if shared.live_memory {
@@ -630,12 +609,6 @@ fn drain(shared: &Shared, mut output: impl Write, rss_ns: u64) -> io::Result<()>
         let pass = crate::tasks::clock::monotonic_ns().saturating_add(1_000_000);
         shared.drain.park(Some(pass));
     }
-}
-
-fn loss_footer(output: &mut impl Write, worker: &Thread) -> io::Result<()> {
-    output.write_all(&header(now_ns(), worker.tid, Kind::Loss as u16, 2, 0))?;
-    output.write_all(&worker.lost.load(Ordering::Relaxed).to_le_bytes())?;
-    output.write_all(&worker.memory_emitted.load(Ordering::Relaxed).to_le_bytes())
 }
 
 fn write_residency(
@@ -815,7 +788,9 @@ pub mod testing {
             {
                 Some(index) => index,
                 None => {
-                    let thread = Arc::new(Thread::new(tid, self.chunk_bytes).unwrap());
+                    let mut thread = Thread::new(tid, self.chunk_bytes).unwrap();
+                    thread.sequence = self.workers.len() as u64;
+                    let thread = Arc::new(thread);
                     let writer = Writer::new(thread.clone(), self.chunk_bytes, true);
                     self.workers.push((thread, Some(writer)));
                     self.workers.len() - 1
@@ -862,8 +837,7 @@ pub mod testing {
             for (thread, _) in &self.workers {
                 loss_footer(&mut self.bytes, thread).unwrap();
             }
-            self.bytes
-                .extend_from_slice(&header(now_ns(), 0, Kind::End as u16, 0, 0));
+            end(&mut self.bytes, self.workers.len() as u64, true, false).unwrap();
             self.bytes
         }
     }
@@ -883,7 +857,8 @@ pub mod testing {
         for chunk in &thread.chunks {
             chunk.drain(&mut stream).unwrap();
         }
-        stream.extend_from_slice(&header(now_ns(), 0, Kind::End as u16, 0, 0));
+        loss_footer(&mut stream, &thread).unwrap();
+        end(&mut stream, 1, true, false).unwrap();
         stream
     }
 }

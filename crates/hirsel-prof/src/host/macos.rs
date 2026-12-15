@@ -117,11 +117,16 @@ pub fn run(
             seed_mappings: true,
             runtime_samples: true,
             memory: None,
-            store_runtime: launch.observation.is_some(),
+            tasks: observation.tasks,
         },
     )?;
     import.close(end)?;
     drop(import);
+    let crate::profile::Unsigned(samples_lost) = profile.connection().query_row(
+        "SELECT coalesce(sum(count),0) FROM runtime_gap WHERE category='cpu'",
+        [],
+        |row| row.get(0),
+    )?;
     finish(
         profile,
         Capture {
@@ -129,7 +134,7 @@ pub fn run(
             cmdline: cmdline(&path, launch.arguments)?,
             start,
             end,
-            samples_lost: observations.lost,
+            samples_lost,
             freq: options.freq,
             fallback: String::new(),
             kernel_capture: None,

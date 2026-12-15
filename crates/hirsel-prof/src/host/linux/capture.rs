@@ -113,7 +113,7 @@ pub fn run(
                 seed_mappings: group.is_none(),
                 runtime_samples: true,
                 memory: mem.map(|mode| (mode, true, options.memory)),
-                store_runtime: true,
+                tasks: options.tasks,
             },
         )?;
     }
