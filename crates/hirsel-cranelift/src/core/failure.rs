@@ -22,7 +22,7 @@ impl Function<'_, '_, '_> {
         };
         self.b.ins().jump(block, &[]);
     }
-    pub fn emit_failure_blocks(&mut self) -> Result<()> {
+    pub fn emit_pending_raises(&mut self) -> Result<()> {
         while let Some(PendingRaise {
             kind,
             target,
@@ -38,18 +38,23 @@ impl Function<'_, '_, '_> {
             self.record_failure(kind)?;
             self.fail_to(target);
         }
+        Ok(())
+    }
+    pub fn emit_failure_blocks(&mut self) -> Result<()> {
+        self.emit_pending_raises()?;
         if let Some(block) = self.null_stop.take() {
             self.b.switch_to_block(block);
             self.b.set_srcloc(ir::SourceLoc::default());
             if self.calls.component {
                 // The component's null stop is a fault on the failure edge.
+                let ctx = self.ctx();
                 self.calls.c(
                     self.object,
                     &mut self.b,
                     hirsel_core_null_walk,
                     &[RAW_PTR],
                     &[],
-                    &[self.context],
+                    &[ctx],
                 )?;
                 let propagation = self.propagation_block();
                 self.b.ins().jump(propagation, &[]);
@@ -128,8 +133,8 @@ impl Function<'_, '_, '_> {
             addr,
             super::memory_layout::CAUSE_SITE as i32,
         );
-        self.calls
-            .raise(self.object, &mut self.b, self.context, addr)
+        let ctx = self.ctx();
+        self.calls.raise(self.object, &mut self.b, ctx, addr)
     }
     pub(super) fn constant_bytes(&mut self, program: Vec<u8>) -> Result<(Value, Value)> {
         let len = self.b.ins().iconst(types::I64, program.len() as i64);
@@ -159,11 +164,11 @@ impl Function<'_, '_, '_> {
             None => self.b.ins().iconst(types::I64, 0),
         };
         let u = Ty::Scalar(Scalar::U64);
-        self.c_call(
+        self.ctx_call(
             hirsel_core_raise_unwrap,
             &[RAW_PTR, u, RAW_PTR, RAW_PTR, u],
             &[],
-            &[self.context, site, value, program, len],
+            &[site, value, program, len],
         )?;
         Ok(())
     }
@@ -191,11 +196,11 @@ impl Function<'_, '_, '_> {
         let (left, right) = (self.addr(left), self.addr(right));
         let op = self.b.ins().iconst(types::I64, i64::from(c::assert_op(op)));
         let u = Ty::Scalar(Scalar::U64);
-        self.c_call(
+        self.ctx_call(
             hirsel_core_raise_assert_message,
             &[RAW_PTR, u, RAW_PTR, RAW_PTR, RAW_PTR, RAW_PTR, u, u],
             &[],
-            &[self.context, site, text, left, right, program, len, op],
+            &[site, text, left, right, program, len, op],
         )?;
         Ok(())
     }
@@ -216,11 +221,11 @@ impl Function<'_, '_, '_> {
             .load(types::I64, MemFlagsData::new(), carrier, 16);
         let site = self.site()?;
         let u = Ty::Scalar(Scalar::U64);
-        self.c_call(
+        self.ctx_call(
             hirsel_core_raise_string,
             &[RAW_PTR, u, RAW_PTR, u, u],
             &[],
-            &[self.context, site, data, len, capacity],
+            &[site, data, len, capacity],
         )?;
         Ok(())
     }
@@ -228,11 +233,11 @@ impl Function<'_, '_, '_> {
     pub fn record_capacity(&mut self, requested: Value, available: Value) -> Result<()> {
         let site = self.site()?;
         let u = Ty::Scalar(Scalar::U64);
-        self.c_call(
+        self.ctx_call(
             hirsel_core_raise_capacity,
             &[RAW_PTR, u, u, u],
             &[],
-            &[self.context, site, requested, available],
+            &[site, requested, available],
         )?;
         Ok(())
     }

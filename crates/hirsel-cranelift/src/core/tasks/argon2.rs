@@ -7,7 +7,7 @@ impl Function<'_, '_, '_> {
         fail: Option<BlockId>,
         outputs: &mut [Value; 8],
     ) -> Result<usize> {
-        let mut operands = [self.context; 15];
+        let mut operands = [self.ctx(); 15];
         operands[1..14].copy_from_slice(args);
         operands[14] = self.site()?;
         let row = self.c_call(

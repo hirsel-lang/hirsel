@@ -7,6 +7,7 @@ mod host;
 mod isolate;
 mod join;
 mod map_placement;
+pub(super) use map_placement::HashStateCache;
 mod pack_code;
 mod prof;
 mod signature;
@@ -77,11 +78,11 @@ impl Function<'_, '_, '_> {
         let n = match op {
             RtOp::Flow(op) => {
                 let opcode = self.b.ins().iconst(types::I8, op as i64);
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_flow,
                     &[P, P, K, P, P, U],
                     &[K],
-                    &[self.context, args[0], opcode, args[1], args[2], site],
+                    &[args[0], opcode, args[1], args[2], site],
                 )?;
                 self.call_failure(values[0], call.fail)?;
                 0
@@ -90,32 +91,31 @@ impl Function<'_, '_, '_> {
             RtOp::StepPaid => self.step_paid(args[0]),
             RtOp::StepEnter => {
                 let bound = self.bound_slot(self.contain.row);
-                outputs[0] = self.c_call(
+                outputs[0] = self.ctx_call(
                     hirsel_core_step_enter_at,
                     &[P, P, U, U],
                     &[B],
-                    &[self.context, bound, args[0], site],
+                    &[bound, args[0], site],
                 )?[0];
                 outputs[1] = site;
                 2
             }
             RtOp::StepRemaining => {
-                outputs[0] =
-                    self.c_call(hirsel_core_step_remaining, &[P], &[U], &[self.context])?[0];
+                outputs[0] = self.ctx_call(hirsel_core_step_remaining, &[P], &[U], &[])?[0];
                 1
             }
             RtOp::StepEnterClamped => {
                 let bound = self.bound_slot(self.contain.row);
-                outputs[0] = self.c_call(
+                outputs[0] = self.ctx_call(
                     hirsel_core_step_enter_clamped,
                     &[P, P, U],
                     &[U],
-                    &[self.context, bound, args[0]],
+                    &[bound, args[0]],
                 )?[0];
                 1
             }
             RtOp::DataDecode { .. } => {
-                let mut operands = [self.context; 14];
+                let mut operands = [self.ctx(); 14];
                 operands[1..13].copy_from_slice(&args[..12]);
                 operands[13] = site;
                 let status = self.c_call(
@@ -128,11 +128,11 @@ impl Function<'_, '_, '_> {
                 0
             }
             RtOp::WorkSteps => {
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_work_steps,
                     &[P, U, U, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2], site],
+                    &[args[0], args[1], args[2], site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -143,7 +143,7 @@ impl Function<'_, '_, '_> {
             }
             RtOp::Closed(_) => 0,
             RtOp::StepCatch => {
-                let values = self.c_call(hirsel_core_step_catch, &[P], &[B, U], &[self.context])?;
+                let values = self.ctx_call(hirsel_core_step_catch, &[P], &[B, U], &[])?;
                 outputs[0] = values[0];
                 outputs[1] = values[1];
                 2
@@ -185,46 +185,31 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::ArgsLen => {
-                outputs[0] = self.c_call(
-                    hirsel_core_args_len,
-                    &[P, U],
-                    &[U],
-                    &[self.context, args[0]],
-                )?[0];
+                outputs[0] = self.ctx_call(hirsel_core_args_len, &[P, U], &[U], &[args[0]])?[0];
                 1
             }
             RtOp::ByteGrant { current } => {
                 let scope = self.b.ins().iconst(types::I64, i64::from(current));
-                let values = self.c_call(
-                    hirsel_core_byte_grant,
-                    &[P, U],
-                    &[U, U],
-                    &[self.context, scope],
-                )?;
+                let values = self.ctx_call(hirsel_core_byte_grant, &[P, U], &[U, U], &[scope])?;
                 outputs[0] = values[0];
                 outputs[1] = values[1];
                 2
             }
             RtOp::LaunchWord => {
-                outputs[0] = self.c_call(
+                outputs[0] = self.ctx_call(
                     hirsel_core_launch_word,
                     &[P, U, U],
                     &[U],
-                    &[self.context, args[0], args[1]],
+                    &[args[0], args[1]],
                 )?[0];
                 1
             }
             RtOp::SecretShare => {
-                outputs[0] = self.c_call(
-                    hirsel_core_secret_share,
-                    &[P, U],
-                    &[U],
-                    &[self.context, args[0]],
-                )?[0];
+                outputs[0] = self.ctx_call(hirsel_core_secret_share, &[P, U], &[U], &[args[0]])?[0];
                 1
             }
             RtOp::DescribeEmit | RtOp::ClassInstallReply => {
-                outputs[0] = self.c_call(
+                outputs[0] = self.ctx_call(
                     if op == RtOp::ClassInstallReply {
                         hirsel_core_class_install_reply
                     } else {
@@ -232,17 +217,13 @@ impl Function<'_, '_, '_> {
                     },
                     &[P, P],
                     &[B],
-                    &[self.context, args[0]],
+                    &[args[0]],
                 )?[0];
                 1
             }
             RtOp::ArgsGet => {
-                outputs[0] = self.c_call(
-                    hirsel_core_args_get,
-                    &[P, U, U],
-                    &[P],
-                    &[self.context, args[0], args[1]],
-                )?[0];
+                outputs[0] =
+                    self.ctx_call(hirsel_core_args_get, &[P, U, U], &[P], &[args[0], args[1]])?[0];
                 1
             }
             RtOp::Host(op) => {
@@ -254,15 +235,15 @@ impl Function<'_, '_, '_> {
                     let (operand, mode) = self.host_io_operands(op, &args);
                     match op {
                         HostOp::ZeroAt => self.host_zero_at(&args, site)?,
-                        HostOp::ReadAt | HostOp::WriteAt => self.c_call(
+                        HostOp::ReadAt | HostOp::WriteAt => self.ctx_call(
                             hirsel_core_host_at,
                             &[P, K, U, U, P, U],
                             &[U, K, Ty::Scalar(Scalar::U32), U, K],
-                            &[self.context, code, args[0], args[1], args[2], site],
+                            &[code, args[0], args[1], args[2], site],
                         )?,
                         HostOp::Rename | HostOp::RenameDir => self.host_rename(op, &args, site)?,
                         HostOp::SleepUntil | HostOp::SleepUntilWall | HostOp::WaitUntil => self
-                            .c_call(
+                            .ctx_call(
                                 match op {
                                     HostOp::SleepUntil => hirsel_core_host_sleep_until,
                                     HostOp::SleepUntilWall => hirsel_core_host_sleep_until_wall,
@@ -270,9 +251,9 @@ impl Function<'_, '_, '_> {
                                 },
                                 &[P, U, U, U],
                                 &[U, K, Ty::Scalar(Scalar::U32), U, K],
-                                &[self.context, args[0], args[1], site],
+                                &[args[0], args[1], site],
                             )?,
-                        HostOp::Stat | HostOp::StatFile => self.c_call(
+                        HostOp::Stat | HostOp::StatFile => self.ctx_call(
                             op.io_symbol(),
                             &[P, K, U, P, K, U],
                             &[
@@ -284,13 +265,13 @@ impl Function<'_, '_, '_> {
                                 K,
                                 U,
                             ],
-                            &[self.context, code, args[0], operand, mode, site],
+                            &[code, args[0], operand, mode, site],
                         )?,
-                        _ => self.c_call(
+                        _ => self.ctx_call(
                             op.io_symbol(),
                             &[P, K, U, P, K, U],
                             &[U, K, Ty::Scalar(Scalar::U32), U, K],
-                            &[self.context, code, args[0], operand, mode, site],
+                            &[code, args[0], operand, mode, site],
                         )?,
                     }
                 };
@@ -307,40 +288,35 @@ impl Function<'_, '_, '_> {
                 let glue = self.b.ins().func_addr(types::I64, glue);
                 // No resume glue: the root keeps its moved input to its end.
                 let none = self.b.ins().iconst(types::I64, 0);
-                outputs[0] = self.c_call(
+                outputs[0] = self.ctx_call(
                     hirsel_core_transfer,
                     &[P, P, U, P, P, K],
                     &[B],
-                    &[self.context, packed, bytes, glue, none, args[2]],
+                    &[packed, bytes, glue, none, args[2]],
                 )?[0];
                 1
             }
             RtOp::FrameRecord(_) => {
-                outputs[0] = self.c_call(
-                    hirsel_core_frame_record,
-                    &[P, U],
-                    &[P],
-                    &[self.context, args[0]],
-                )?[0];
+                outputs[0] = self.ctx_call(hirsel_core_frame_record, &[P, U], &[P], &[args[0]])?[0];
                 1
             }
             RtOp::Returnable(Wait::ConnSend { .. }) => {
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_conn_send_rec,
                     &[P, P, P, P, U],
                     &[K, K],
-                    &[self.context, args[0], args[1], args[2], site],
+                    &[args[0], args[1], args[2], site],
                 )?;
                 self.call_failure(values[1], call.fail)?;
                 outputs[0] = values[0];
                 1
             }
             RtOp::Returnable(Wait::ConnReceive { .. }) => {
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_conn_receive_rec,
                     &[P, P, P, P, U],
                     &[U, U],
-                    &[self.context, args[0], args[1], args[2], site],
+                    &[args[0], args[1], args[2], site],
                 )?;
                 let packed = values[0];
                 let status = self.b.ins().ushr_imm_s(packed, 8);
@@ -352,11 +328,11 @@ impl Function<'_, '_, '_> {
                 3
             }
             RtOp::Returnable(Wait::Join { .. }) => {
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_join_rec,
                     &[P, P, P, P, U],
                     &[K, P, K],
-                    &[self.context, args[0], args[1], args[2], site],
+                    &[args[0], args[1], args[2], site],
                 )?;
                 self.call_failure(values[2], call.fail)?;
                 outputs[0] = values[0];
@@ -372,7 +348,7 @@ impl Function<'_, '_, '_> {
                 let mut params = vec![P, P];
                 params.extend(signature);
                 params.push(U);
-                let mut operands = vec![self.context];
+                let mut operands = vec![self.ctx()];
                 operands.extend_from_slice(&args[..count + 1]);
                 operands.push(site);
                 let values = self.c_call(
@@ -397,21 +373,16 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::MapHashBytes => {
-                outputs[0] = self.c_call(
+                outputs[0] = self.ctx_call(
                     hirsel_core_map_hash_bytes,
                     &[P, P, U],
                     &[U],
-                    &[self.context, args[0], args[1]],
+                    &[args[0], args[1]],
                 )?[0];
                 1
             }
             RtOp::MapHashWord => {
-                outputs[0] = self.c_call(
-                    hirsel_core_map_hash_word,
-                    &[P, U],
-                    &[U],
-                    &[self.context, args[0]],
-                )?[0];
+                outputs[0] = self.map_hash_word(args[0], memory_layout::CONTEXT_MAP_HASH_KEY);
                 1
             }
             RtOp::MapPlaceWord => {
@@ -429,39 +400,25 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::MapStrongWord => {
-                outputs[0] = self.c_call(
-                    hirsel_core_map_strong_word,
-                    &[P, U],
-                    &[U],
-                    &[self.context, args[0]],
-                )?[0];
+                outputs[0] = self.map_hash_word(args[0], memory_layout::CONTEXT_MAP_STRONG_KEY);
                 1
             }
             RtOp::MapStrongBytes => {
+                let ctx = self.ctx();
                 outputs[0] = self.c_call(
                     hirsel_core_map_strong_bytes,
                     &[P, P, U],
                     &[U],
-                    &[self.context, args[0], args[1]],
+                    &[ctx, args[0], args[1]],
                 )?[0];
                 1
             }
             RtOp::MapStrongStart => {
-                self.c_call(
-                    hirsel_core_map_strong_start,
-                    &[P, P],
-                    &[],
-                    &[self.context, args[0]],
-                )?;
+                self.map_hash_start(args[0], memory_layout::CONTEXT_MAP_STRONG_KEY);
                 0
             }
             RtOp::MapHashStart => {
-                self.c_call(
-                    hirsel_core_map_hash_start,
-                    &[P, P],
-                    &[],
-                    &[self.context, args[0]],
-                )?;
+                self.map_hash_start(args[0], memory_layout::CONTEXT_MAP_HASH_KEY);
                 0
             }
             RtOp::MapHashAddWord => {
@@ -473,7 +430,7 @@ impl Function<'_, '_, '_> {
                 0
             }
             RtOp::MapHashFinish => {
-                outputs[0] = self.c_call(hirsel_core_map_hash_finish, &[P], &[U], &args[..1])?[0];
+                outputs[0] = self.map_hash_finish(args[0]);
                 1
             }
             RtOp::Xxh3Short => {
@@ -573,12 +530,7 @@ impl Function<'_, '_, '_> {
             }
             RtOp::Argon2id => self.argon2id(&args, call.fail, &mut outputs)?,
             RtOp::FailCauses => {
-                let status = self.c_call(
-                    hirsel_core_fail_causes,
-                    &[P, P],
-                    &[K],
-                    &[self.context, args[0]],
-                )?[0];
+                let status = self.ctx_call(hirsel_core_fail_causes, &[P, P], &[K], &[args[0]])?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
@@ -593,12 +545,7 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::CheckCancel => {
-                let status = self.c_call(
-                    hirsel_core_check_cancel,
-                    &[P, U],
-                    &[K],
-                    &[self.context, site],
-                )?[0];
+                let status = self.ctx_call(hirsel_core_check_cancel, &[P, U], &[K], &[site])?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
@@ -611,19 +558,11 @@ impl Function<'_, '_, '_> {
                 );
                 let bridge = self.b.ins().func_addr(types::I64, bridge);
                 let descriptor = self.descriptor(&[x, r], true)?;
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_spawn,
                     &[P, U, U, P, P, P, U],
                     &[P, U, K],
-                    &[
-                        self.context,
-                        args[3],
-                        args[0],
-                        packed,
-                        bridge,
-                        descriptor,
-                        site,
-                    ],
+                    &[args[3], args[0], packed, bridge, descriptor, site],
                 )?;
                 self.call_failure(values[2], call.fail)?;
                 outputs[0] = values[0];
@@ -635,11 +574,11 @@ impl Function<'_, '_, '_> {
                 let entry = self.task_entries.units[&(x, r)];
                 let entry = self.object.declare_data_in_func(entry, self.b.func);
                 let entry = self.b.ins().symbol_value(types::I64, entry);
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_spawn_unit,
                     &[P, U, U, P, P, U],
                     &[P, U, U, K],
-                    &[self.context, args[3], args[0], packed, entry, site],
+                    &[args[3], args[0], packed, entry, site],
                 )?;
                 self.call_failure(values[3], call.fail)?;
                 for i in 0..3 {
@@ -652,11 +591,11 @@ impl Function<'_, '_, '_> {
                 let entry = self.task_entries.units[&(x, r)];
                 let entry = self.object.declare_data_in_func(entry, self.b.func);
                 let entry = self.b.ins().symbol_value(types::I64, entry);
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_spawn_unit_on,
                     &[P, U, P, U, P, P, U],
                     &[P, U, U, K],
-                    &[self.context, args[3], args[4], args[0], packed, entry, site],
+                    &[args[3], args[4], args[0], packed, entry, site],
                 )?;
                 self.call_failure(values[3], call.fail)?;
                 for i in 0..3 {
@@ -669,11 +608,11 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::CoresSplit => {
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_cores_split,
                     &[P, P, W],
                     &[P, U, U],
-                    &[self.context, args[0], args[1]],
+                    &[args[0], args[1]],
                 )?;
                 for i in 0..3 {
                     outputs[i] = values[i];
@@ -689,11 +628,11 @@ impl Function<'_, '_, '_> {
                 )
                 .2;
                 let logical = self.b.ins().iconst(types::I64, logical as i64);
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_conn_new,
                     &[P, U, U, P, U, U],
                     &[P, P, U, K],
-                    &[self.context, args[0], args[1], cross, logical, site],
+                    &[args[0], args[1], cross, logical, site],
                 )?;
                 self.call_failure(values[3], call.fail)?;
                 for i in 0..3 {
@@ -720,27 +659,18 @@ impl Function<'_, '_, '_> {
                 2
             }
             RtOp::Cancel => {
-                self.c_call(hirsel_core_cancel, &[P, P], &[], &[self.context, args[0]])?;
+                self.ctx_call(hirsel_core_cancel, &[P, P], &[], &[args[0]])?;
                 0
             }
             RtOp::Widen => {
-                let values = self.c_call(
-                    hirsel_core_widen,
-                    &[P, P, U],
-                    &[U, U],
-                    &[self.context, args[0], args[1]],
-                )?;
+                let values =
+                    self.ctx_call(hirsel_core_widen, &[P, P, U], &[U, U], &[args[0], args[1]])?;
                 outputs[0] = values[0];
                 outputs[1] = values[1];
                 2
             }
             RtOp::GiveBack => {
-                let values = self.c_call(
-                    hirsel_core_give_back,
-                    &[P, U],
-                    &[U, U],
-                    &[self.context, args[0]],
-                )?;
+                let values = self.ctx_call(hirsel_core_give_back, &[P, U], &[U, U], &[args[0]])?;
                 outputs[0] = values[0];
                 outputs[1] = values[1];
                 2
@@ -758,11 +688,11 @@ impl Function<'_, '_, '_> {
                 .expect("held op"),
             RtOp::ChannelNew { item } => {
                 let descriptor = self.descriptor(&[item], false)?;
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_channel_new,
                     &[P, U, P, U],
                     &[P, P, U, K],
-                    &[self.context, args[0], descriptor, site],
+                    &[args[0], descriptor, site],
                 )?;
                 self.call_failure(values[3], call.fail)?;
                 outputs[0] = values[0];
@@ -784,41 +714,29 @@ impl Function<'_, '_, '_> {
                 } else {
                     hirsel_core_receive
                 };
-                let values = self.c_call(
-                    name,
-                    &[P, P, P, U],
-                    &[B, K],
-                    &[self.context, args[0], args[1], site],
-                )?;
+                let values =
+                    self.ctx_call(name, &[P, P, P, U], &[B, K], &[args[0], args[1], site])?;
                 self.call_failure(values[1], call.fail)?;
                 outputs[0] = values[0];
                 1
             }
             RtOp::ReceiveUntil { .. } => {
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_receive_until,
                     &[P, P, P, K, U, U, U],
                     &[K, K],
-                    &[
-                        self.context,
-                        args[0],
-                        args[1],
-                        args[2],
-                        args[3],
-                        args[4],
-                        site,
-                    ],
+                    &[args[0], args[1], args[2], args[3], args[4], site],
                 )?;
                 self.call_failure(values[1], call.fail)?;
                 outputs[0] = values[0];
                 1
             }
             RtOp::ReceiveRec { .. } => {
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_receive_rec,
                     &[P, P, P, P, U],
                     &[B, K],
-                    &[self.context, args[0], args[1], args[2], site],
+                    &[args[0], args[1], args[2], site],
                 )?;
                 self.call_failure(values[1], call.fail)?;
                 outputs[0] = values[0];
@@ -836,11 +754,11 @@ impl Function<'_, '_, '_> {
                     self.glues.values[item.index()].unwrap(),
                 );
                 let clean = self.b.ins().func_addr(types::I64, clean);
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_latest_new,
                     &[P, P, P],
                     &[P, U],
-                    &[self.context, args[0], clean],
+                    &[args[0], clean],
                 )?;
                 outputs[0] = values[0];
                 outputs[1] = values[1];
@@ -848,11 +766,11 @@ impl Function<'_, '_, '_> {
             }
             RtOp::SharedNew { item } => {
                 let cross = self.cross(item, 0, false)?;
-                let values = self.c_call(
+                let values = self.ctx_call(
                     hirsel_core_shared_new,
                     &[P, P, P, U],
                     &[P, U],
-                    &[self.context, args[0], cross, args[1]],
+                    &[args[0], cross, args[1]],
                 )?;
                 outputs[0] = values[0];
                 outputs[1] = values[1];
@@ -863,12 +781,7 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::SharedRelease { .. } => {
-                self.c_call(
-                    hirsel_core_shared_release,
-                    &[P, P],
-                    &[],
-                    &[self.context, args[0]],
-                )?;
+                self.ctx_call(hirsel_core_shared_release, &[P, P], &[], &[args[0]])?;
                 0
             }
             RtOp::LatestHandle | RtOp::LatestRead { .. } => {
@@ -881,21 +794,17 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::LatestPublish { .. } => {
-                self.c_call(
+                self.ctx_call(
                     hirsel_core_latest_publish,
                     &[P, P, P],
                     &[],
-                    &[self.context, args[0], args[1]],
+                    &[args[0], args[1]],
                 )?;
                 0
             }
             RtOp::PostedNew { .. } => {
-                let values = self.c_call(
-                    hirsel_core_posted_new,
-                    &[P, P],
-                    &[P, P, U],
-                    &[self.context, args[0]],
-                )?;
+                let values =
+                    self.ctx_call(hirsel_core_posted_new, &[P, P], &[P, P, U], &[args[0]])?;
                 outputs[0] = values[0];
                 outputs[1] = values[1];
                 outputs[2] = values[2];
@@ -906,11 +815,11 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::PostedPublish { .. } => {
-                outputs[0] = self.c_call(
+                outputs[0] = self.ctx_call(
                     hirsel_core_posted_publish,
                     &[P, P, P],
                     &[U],
-                    &[self.context, args[0], args[1]],
+                    &[args[0], args[1]],
                 )?[0];
                 1
             }

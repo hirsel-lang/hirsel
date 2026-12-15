@@ -23,12 +23,12 @@ impl Function<'_, '_, '_> {
                 } else {
                     hirsel_core_launch_target
                 };
-                self.c_call(symbol, &[P, P], &[], &[self.context, args[0]])?;
+                self.ctx_call(symbol, &[P, P], &[], &[args[0]])?;
                 0
             }
             RtOp::InstalledBindings { output } => {
                 let hash = self.input.abi_closure(output).hash.0;
-                let mut operands = vec![self.context, args[0], args[1]];
+                let mut operands = vec![self.ctx(), args[0], args[1]];
                 operands.extend(
                     hash.as_chunks::<8>()
                         .0
@@ -45,22 +45,17 @@ impl Function<'_, '_, '_> {
                 0
             }
             RtOp::AdoptBindings { .. } => {
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_adopt_bindings,
                     &[P, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2]],
+                    &[args[0], args[1], args[2]],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
             RtOp::ReleaseBindings => {
-                self.c_call(
-                    hirsel_core_release_bindings,
-                    &[P, U],
-                    &[],
-                    &[self.context, args[0]],
-                )?;
+                self.ctx_call(hirsel_core_release_bindings, &[P, U], &[], &[args[0]])?;
                 0
             }
             RtOp::RunnerCompute { .. }
@@ -75,7 +70,7 @@ impl Function<'_, '_, '_> {
                 let operation = op.binding_operation().unwrap();
                 let abi = [P, P, U, U, P, P, P];
                 let arguments = [
-                    self.context,
+                    self.ctx(),
                     args[0],
                     args[1],
                     args[2],
@@ -96,8 +91,7 @@ impl Function<'_, '_, '_> {
                         "the enclosing arm selected one of the two launch privilege operations"
                     ),
                 };
-                outputs[0] =
-                    self.c_call(symbol, &[P, U, U], &[U], &[self.context, args[0], args[1]])?[0];
+                outputs[0] = self.ctx_call(symbol, &[P, U, U], &[U], &[args[0], args[1]])?[0];
                 1
             }
             RtOp::FrontSession | RtOp::LifecycleSession | RtOp::StartupScratch => {
@@ -107,7 +101,7 @@ impl Function<'_, '_, '_> {
                     RtOp::StartupScratch => hirsel_core_startup_scratch,
                     _ => unreachable!("the enclosing arm selected a startup or session operation"),
                 };
-                outputs[0] = self.c_call(symbol, &[P], &[U], &[self.context])?[0];
+                outputs[0] = self.ctx_call(symbol, &[P], &[U], &[])?[0];
                 1
             }
             RtOp::CodeBind => {

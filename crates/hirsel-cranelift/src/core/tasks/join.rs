@@ -11,20 +11,20 @@ impl Function<'_, '_, '_> {
         fail: Option<BlockId>,
     ) -> Result<[Value; 2]> {
         if matches!(op, RtOp::Join { .. }) {
-            let values = self.c_call(
+            let values = self.ctx_call(
                 hirsel_core_join,
                 &[P, P, P, U],
                 &[K, P, K],
-                &[self.context, args[0], args[1], site],
+                &[args[0], args[1], site],
             )?;
             self.call_failure(values[2], fail)?;
             return Ok([values[0], values[1]]);
         }
-        let values = self.c_call(
+        let values = self.ctx_call(
             hirsel_core_try_join,
             &[P, P, P],
             &[K, P],
-            &[self.context, args[0], args[1]],
+            &[args[0], args[1]],
         )?;
         Ok([values[0], values[1]])
     }

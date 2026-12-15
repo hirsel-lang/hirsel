@@ -20,7 +20,8 @@ impl Function<'_, '_, '_> {
             .store(Flags::trusted(), value, base, offset as i32);
     }
     pub fn current_limit(&mut self) -> Value {
-        self.load_word(self.context, memory_layout::CONTEXT_CURRENT_LIMIT)
+        let ctx = self.ctx();
+        self.load_word(ctx, memory_layout::CONTEXT_CURRENT_LIMIT)
     }
     pub fn empty_enter(&mut self, bytes: Value) -> Result<(Value, Value)> {
         let slow = self.cold_block();
@@ -29,7 +30,8 @@ impl Function<'_, '_, '_> {
         let done = self.b.create_block();
         let ok = self.b.append_block_param(done, types::I8);
         let room = self.b.append_block_param(done, types::I64);
-        let table = self.load_word(self.context, memory_layout::CONTEXT_LIMIT_FAST);
+        let ctx = self.ctx();
+        let table = self.load_word(ctx, memory_layout::CONTEXT_LIMIT_FAST);
         self.b.ins().brif(table, check_room, &[], slow, &[]);
         self.b.switch_to_block(check_room);
         let payer = self.current_limit();
@@ -47,12 +49,7 @@ impl Function<'_, '_, '_> {
         self.b.switch_to_block(slow);
         let no = self.b.ins().iconst(types::I8, 0);
         self.b.def_var(self.scope_omitted.unwrap(), no);
-        let values = self.c_call(
-            hirsel_core_limit_enter,
-            &[P, U],
-            &[P, U, U],
-            &[self.context, bytes],
-        )?;
+        let values = self.ctx_call(hirsel_core_limit_enter, &[P, U], &[P, U, U], &[bytes])?;
         let admitted = self.b.ins().icmp_imm_s(IntCC::NotEqual, values[0], 0);
         self.b
             .ins()
@@ -67,7 +64,7 @@ impl Function<'_, '_, '_> {
         let done = self.b.create_block();
         self.b.ins().brif(omitted, done, &[], slow, &[]);
         self.b.switch_to_block(slow);
-        self.c_call(hirsel_core_limit_exit, &[P], &[], &[self.context])?;
+        self.ctx_call(hirsel_core_limit_exit, &[P], &[], &[])?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         Ok(())
@@ -75,12 +72,7 @@ impl Function<'_, '_, '_> {
 
     pub fn limit_enter_fast(&mut self, bytes: Value) -> Result<(Value, Value)> {
         if self.observe_charge || self.testing {
-            let values = self.c_call(
-                hirsel_core_limit_enter,
-                &[P, U],
-                &[P, U, U],
-                &[self.context, bytes],
-            )?;
+            let values = self.ctx_call(hirsel_core_limit_enter, &[P, U], &[P, U, U], &[bytes])?;
             let ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, values[0], 0);
             return Ok((ok, values[2]));
         }
@@ -92,7 +84,8 @@ impl Function<'_, '_, '_> {
         self.b.append_block_param(done, types::I8);
         self.b.append_block_param(done, types::I64);
 
-        let fast_ptr = self.load_word(self.context, memory_layout::CONTEXT_LIMIT_FAST);
+        let ctx = self.ctx();
+        let fast_ptr = self.load_word(ctx, memory_layout::CONTEXT_LIMIT_FAST);
         self.b.ins().brif(fast_ptr, check_slot, &[], slow, &[]);
 
         self.b.switch_to_block(check_slot);
@@ -135,20 +128,16 @@ impl Function<'_, '_, '_> {
             slot_state,
             memory_layout::SLOT_STATE_RANK as i32,
         );
-        self.store_word(self.context, memory_layout::CONTEXT_CURRENT_LIMIT, slot);
-        let depth = self.load_word(self.context, memory_layout::CONTEXT_BOUND_DEPTH);
+        let ctx = self.ctx();
+        self.store_word(ctx, memory_layout::CONTEXT_CURRENT_LIMIT, slot);
+        let depth = self.load_word(ctx, memory_layout::CONTEXT_BOUND_DEPTH);
         let depth = self.b.ins().iadd_imm(depth, 1);
-        self.store_word(self.context, memory_layout::CONTEXT_BOUND_DEPTH, depth);
+        self.store_word(ctx, memory_layout::CONTEXT_BOUND_DEPTH, depth);
         let one8 = self.b.ins().iconst(types::I8, 1);
         self.b.ins().jump(done, &[one8.into(), zero64.into()]);
 
         self.b.switch_to_block(slow);
-        let values = self.c_call(
-            hirsel_core_limit_enter,
-            &[P, U],
-            &[P, U, U],
-            &[self.context, bytes],
-        )?;
+        let values = self.ctx_call(hirsel_core_limit_enter, &[P, U], &[P, U, U], &[bytes])?;
         let ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, values[0], 0);
         self.b.ins().jump(done, &[ok.into(), values[2].into()]);
 
@@ -158,7 +147,7 @@ impl Function<'_, '_, '_> {
     }
     pub fn limit_exit_fast(&mut self) -> Result<()> {
         if self.observe_charge || self.testing {
-            self.c_call(hirsel_core_limit_exit, &[P], &[], &[self.context])?;
+            self.ctx_call(hirsel_core_limit_exit, &[P], &[], &[])?;
             return Ok(());
         }
         let check_cap = self.b.create_block();
@@ -170,7 +159,8 @@ impl Function<'_, '_, '_> {
         let slow = self.cold_block();
         let done = self.b.create_block();
 
-        let fast_ptr = self.load_word(self.context, memory_layout::CONTEXT_LIMIT_FAST);
+        let ctx = self.ctx();
+        let fast_ptr = self.load_word(ctx, memory_layout::CONTEXT_LIMIT_FAST);
         self.b.ins().brif(fast_ptr, check_cap, &[], slow, &[]);
 
         self.b.switch_to_block(check_cap);
@@ -216,17 +206,18 @@ impl Function<'_, '_, '_> {
         let free_head = self.load_word(fast_ptr, memory_layout::LIMIT_FAST_FREE);
         self.store_word(old_state, memory_layout::SLOT_STATE_NEXT_FREE, free_head);
         self.store_word(fast_ptr, memory_layout::LIMIT_FAST_FREE, old);
-        self.store_word(self.context, memory_layout::CONTEXT_CURRENT_LIMIT, parent);
+        let ctx = self.ctx();
+        self.store_word(ctx, memory_layout::CONTEXT_CURRENT_LIMIT, parent);
         let parent_avail = self.load_word(parent, memory_layout::LIMIT_AVAILABLE);
         let parent_avail = self.b.ins().iadd(parent_avail, avail);
         self.store_word(parent, memory_layout::LIMIT_AVAILABLE, parent_avail);
-        let depth = self.load_word(self.context, memory_layout::CONTEXT_BOUND_DEPTH);
+        let depth = self.load_word(ctx, memory_layout::CONTEXT_BOUND_DEPTH);
         let depth = self.b.ins().iadd_imm(depth, -1);
-        self.store_word(self.context, memory_layout::CONTEXT_BOUND_DEPTH, depth);
+        self.store_word(ctx, memory_layout::CONTEXT_BOUND_DEPTH, depth);
         self.b.ins().jump(done, &[]);
 
         self.b.switch_to_block(slow);
-        self.c_call(hirsel_core_limit_exit, &[P], &[], &[self.context])?;
+        self.ctx_call(hirsel_core_limit_exit, &[P], &[], &[])?;
         self.b.ins().jump(done, &[]);
 
         self.b.switch_to_block(done);
@@ -243,11 +234,12 @@ impl Function<'_, '_, '_> {
         types: &[Ty],
         args: &[Value],
     ) -> Result<()> {
+        let ctx = self.ctx();
         arc_event(
             &mut self.b,
             &mut self.calls,
             self.object,
-            self.context,
+            ctx,
             name,
             types,
             args,
@@ -259,11 +251,12 @@ impl Function<'_, '_, '_> {
         types: &[Ty],
         args: &[Value],
     ) -> Result<()> {
+        let ctx = self.ctx();
         arc_hook(
             &mut self.b,
             &mut self.calls,
             self.object,
-            self.context,
+            ctx,
             name,
             types,
             args,
@@ -290,11 +283,11 @@ impl Function<'_, '_, '_> {
     fn injected_admission(&mut self, charge: Value, emit_refusal: bool) -> Result<Value> {
         let site = self.site()?;
         let emit_refusal = self.b.ins().iconst(types::I8, i64::from(emit_refusal));
-        Ok(self.c_call(
+        Ok(self.ctx_call(
             hirsel_core_test_inline_admission,
             &[P, U, U, B],
             &[B],
-            &[self.context, charge, site, emit_refusal],
+            &[charge, site, emit_refusal],
         )?[0])
     }
     fn debit(&mut self, payer: Value, charge: Value, available: Value) -> Result<()> {
@@ -327,19 +320,11 @@ impl Function<'_, '_, '_> {
             let reserved = self.b.ins().iconst(types::I64, 0);
             let align_value = self.b.ins().iconst(types::I64, align as i64);
             let native = self.b.ins().iconst(types::I8, i64::from(native_kind));
-            let values = self.c_call(
+            let values = self.ctx_call(
                 hirsel_core_alloc,
                 &[P, P, U, U, U, B, K],
                 &[P, U, U],
-                &[
-                    self.context,
-                    reserved,
-                    size,
-                    align_value,
-                    charge,
-                    overflow,
-                    native,
-                ],
+                &[reserved, size, align_value, charge, overflow, native],
             )?;
             return Ok([values[0], values[2]]);
         }
@@ -350,10 +335,11 @@ impl Function<'_, '_, '_> {
         self.b.append_block_param(done, types::I64);
         let payer = self.current_limit();
         let overflow = overflow.unwrap_or_else(|| self.b.ins().iconst(types::I8, 0));
+        let ctx = self.ctx();
         let custody = self.b.ins().load(
             types::I8,
             Flags::trusted(),
-            self.context,
+            ctx,
             memory_layout::CONTEXT_ALLOCATION_CUSTODY as i32,
         );
         let full_entry = self.b.ins().bor(overflow, custody);
@@ -384,11 +370,11 @@ impl Function<'_, '_, '_> {
         self.debit(payer, charge, available)?;
         let align_value = self.b.ins().iconst(types::I64, align as i64);
         let native = self.b.ins().iconst(types::I8, i64::from(native_kind));
-        let pointer = self.c_call(
+        let pointer = self.ctx_call(
             hirsel_core_alloc_admitted,
             &[P, P, U, U, K],
             &[P],
-            &[self.context, payer, size, align_value, native],
+            &[payer, size, align_value, native],
         )?[0];
         let zero = self.b.ins().iconst(types::I64, 0);
         self.b.ins().jump(done, &[pointer.into(), zero.into()]);
@@ -396,19 +382,11 @@ impl Function<'_, '_, '_> {
         let reserved = self.b.ins().iconst(types::I64, 0);
         let align_value = self.b.ins().iconst(types::I64, align as i64);
         let native = self.b.ins().iconst(types::I8, i64::from(native_kind));
-        let values = self.c_call(
+        let values = self.ctx_call(
             hirsel_core_alloc,
             &[P, P, U, U, U, B, K],
             &[P, U, U],
-            &[
-                self.context,
-                reserved,
-                size,
-                align_value,
-                charge,
-                overflow,
-                native,
-            ],
+            &[reserved, size, align_value, charge, overflow, native],
         )?;
         self.b
             .ins()
@@ -442,11 +420,11 @@ impl Function<'_, '_, '_> {
         let yes = self.b.ins().iconst(types::I8, 1);
         self.b.ins().jump(done, &[yes.into(), zero.into()]);
         self.b.switch_to_block(slow);
-        let values = self.c_call(
+        let values = self.ctx_call(
             hirsel_core_frame_admit,
             &[P, U, B],
             &[P, U, U],
-            &[self.context, charge, overflow],
+            &[charge, overflow],
         )?;
         let admitted = self.b.ins().icmp_imm_s(IntCC::NotEqual, values[0], 0);
         self.b
@@ -460,12 +438,7 @@ impl Function<'_, '_, '_> {
             .b
             .ins()
             .stack_load(types::I64, types::I64, obligation, 0);
-        self.c_call(
-            hirsel_core_frame_refund,
-            &[P, U],
-            &[],
-            &[self.context, charge],
-        )?;
+        self.ctx_call(hirsel_core_frame_refund, &[P, U], &[], &[charge])?;
         Ok(())
     }
 
@@ -549,11 +522,11 @@ impl Function<'_, '_, '_> {
         self.b.switch_to_block(slow);
         let alignment = self.b.ins().iconst(types::I64, align as i64);
         let no_overflow = self.b.ins().iconst(types::I8, 0);
-        let values = self.c_call(
+        let values = self.ctx_call(
             hirsel_core_region_slot_alloc,
             &[P, P, U, U, U, B],
             &[P, U, U],
-            &[self.context, slot, size, alignment, charge, no_overflow],
+            &[slot, size, alignment, charge, no_overflow],
         )?;
         self.b
             .ins()

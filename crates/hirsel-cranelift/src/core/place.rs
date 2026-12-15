@@ -2,12 +2,18 @@
 //! layout, infers ownership, or checks its producer's field/type decisions.
 use super::function::{Address, Function};
 use super::*;
-use cranelift_codegen::ir::{MemFlagsData, Value};
+use cranelift_codegen::ir::Value;
 use hirsel_core_layout::{FieldTy, Fixed, Layout, Recipe, RecipeRow, Repr};
 
 pub(super) enum SlotHome {
     Stack(ir::StackSlot),
     Result(Value),
+    ScalarVar(cranelift_frontend::Variable, ir::Type),
+    CarrierVars([cranelift_frontend::Variable; 3]),
+}
+
+pub(super) fn is_carrier_slot(input: &c::Module, p: PlaceTy) -> bool {
+    matches!(unwrap_at(input, place_at(input, p)), At::Carrier(_))
 }
 
 #[derive(Clone, Copy)]
@@ -213,23 +219,54 @@ impl<'c> Function<'_, '_, 'c> {
     }
     pub fn address(&mut self, id: AddressId, fail: Option<BlockId>) -> Result<Address> {
         let a = &self.body.addresses[id.index()];
+        let steps = a.steps.get(&self.body.pools.steps).unwrap();
         let mut at = self.base_at(a)?;
-        let mut ptr = match a.base {
-            AddressBase::Slot(s) => match self.slots[s.index()] {
-                SlotHome::Stack(slot) => self.b.ins().stack_addr(types::I64, slot, 0).into(),
-                SlotHome::Result(value) => value.into(),
-            },
-            AddressBase::Value(v) => {
-                let p = self.get(v);
-                if self.null_guard.base(id) {
-                    self.null_check(p);
-                }
-                p.into()
-            }
-            AddressBase::Address(a) => self.addr_parts(a),
-        };
         let mut carrier_cap: Option<Value> = None;
-        for &step in a.steps.get(&self.body.pools.steps).unwrap() {
+        let (mut ptr, start_step) = if let Some(super::slots::PromotedAddress::CarrierDeref(slot)) =
+            self.promoted_addresses[id.index()]
+        {
+            let SlotHome::CarrierVars(vars) = self.slots[slot.index()] else {
+                unreachable!("promoted carrier slot");
+            };
+            let data = self.b.use_var(vars[0]);
+            if matches!(steps.get(1), Some(Step::Field(_))) {
+                carrier_cap = Some(self.b.use_var(vars[2]));
+            }
+            at = self.next_at(at, Step::Deref, a.ty)?;
+            (Address::from(data), 1)
+        } else {
+            let ptr = match a.base {
+                AddressBase::Slot(s) => match self.slots[s.index()] {
+                    SlotHome::Stack(slot) => self.b.ins().stack_addr(types::I64, slot, 0).into(),
+                    SlotHome::Result(value) => value.into(),
+                    SlotHome::ScalarVar(_, _) | SlotHome::CarrierVars(_) => {
+                        unreachable!("promoted slot address materialized")
+                    }
+                },
+                AddressBase::Value(v) => {
+                    let p = self.get(v);
+                    if self.null_guard.base(id) {
+                        self.null_check(p);
+                    }
+                    p.into()
+                }
+                AddressBase::Address(a) => self.addr_parts(a),
+            };
+            (ptr, 0)
+        };
+        let mut root_base = a.base;
+        while let AddressBase::Address(parent) = root_base {
+            let p = &self.body.addresses[parent.index()];
+            let p_steps = p.steps.get(&self.body.pools.steps).unwrap();
+            if p_steps.iter().all(|s| matches!(s, Step::Field(_))) {
+                root_base = p.base;
+            } else {
+                break;
+            }
+        }
+        let invariant_base =
+            matches!(root_base, AddressBase::Value(v) if self.invariant_params[v.index()]);
+        for (idx, &step) in steps.iter().enumerate().skip(start_step) {
             ptr = match step {
                 Step::Byte(v) => {
                     let offset = self.get(v);
@@ -242,16 +279,26 @@ impl<'c> Function<'_, '_, 'c> {
                 Step::Seq(w) => self.offset_address(ptr, w.offset()),
                 Step::Deref => {
                     let uw = unwrap_at(self.input, at);
-                    let p =
-                        self.b
-                            .ins()
-                            .load(types::I64, MemFlagsData::new(), ptr.base, ptr.offset);
+                    let load_flags = if invariant_base
+                        && matches!(uw, At::Carrier(_))
+                        && steps[..idx].iter().all(|s| matches!(s, Step::Field(_)))
+                    {
+                        Self::invariant_ctx_flags()
+                    } else {
+                        Self::program_mem_flags()
+                    };
+                    let p = self
+                        .b
+                        .ins()
+                        .load(types::I64, load_flags, ptr.base, ptr.offset);
                     if let At::Carrier(ft) = uw {
-                        if matches!(ft, FieldTy::Columns(_) | FieldTy::Map(..)) {
+                        if matches!(ft, FieldTy::Columns(_) | FieldTy::Map(..))
+                            && matches!(steps.get(idx + 1), Some(Step::Field(_)))
+                        {
                             let cap_ptr = self.offset_address(ptr, 16);
                             carrier_cap = Some(self.b.ins().load(
                                 types::I64,
-                                MemFlagsData::new(),
+                                load_flags,
                                 cap_ptr.base,
                                 cap_ptr.offset,
                             ));
@@ -280,7 +327,7 @@ impl<'c> Function<'_, '_, 'c> {
                         )
                         .expect("carrier regions");
                         let off = regions[f as usize]
-                            .lower_offset(&mut super::storage::Steps(&mut self.b), &cap);
+                            .lower_offset(&mut super::storage::Steps::new(&mut self.b), &cap);
                         Address {
                             base: self.b.ins().iadd(ptr.base, off),
                             offset: ptr.offset,
@@ -379,15 +426,16 @@ impl<'c> Function<'_, '_, 'c> {
         };
         let tag = fixed(self.layouts, t)?.tag.unwrap();
         let address = self.addr(address);
+        let flags = Self::program_mem_flags();
         if let Some(value) = value {
-            super::case::set_case(&mut self.b, &tag, value, address, MemFlagsData::new());
+            super::case::set_case(&mut self.b, &tag, value, address, flags);
             Ok(None)
         } else {
             Ok(Some(super::case::case_value(
                 &mut self.b,
                 &tag,
                 address,
-                MemFlagsData::new(),
+                flags,
             )))
         }
     }

@@ -68,12 +68,11 @@ impl Function<'_, '_, '_> {
             self.store_word(shadow, 0, old);
             self.store_word(shadow, 8, length);
             self.store_word(shadow, 16, cap);
-            let values = self.c_call(
+            let values = self.ctx_call(
                 hirsel_core_grow_cold,
                 &[P, P, U, U, U, U, U, U, U, B, K],
                 &[P, U],
                 &[
-                    self.context,
                     shadow,
                     size,
                     alignment,
@@ -119,14 +118,8 @@ impl Function<'_, '_, '_> {
         )?;
         self.store_word(at, 0, values[0]);
         self.store_word(at, 16, capacity);
-        fast::free(
-            &mut self.b,
-            &mut self.calls,
-            self.object,
-            self.context,
-            old,
-            refund,
-        )?;
+        let ctx = self.ctx();
+        fast::free(&mut self.b, &mut self.calls, self.object, ctx, old, refund)?;
         self.b.ins().jump(done, &[values[0].into(), zero.into()]);
         self.b.switch_to_block(refused);
         let room = self.b.block_params(refused)[0];

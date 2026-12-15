@@ -210,7 +210,8 @@ impl Function<'_, '_, '_> {
                 self.b.ins().iconst(types::I64, 0)
             };
             if self.input.track_pack_owners {
-                store_site_owner(&mut self.b, self.context, self.caller_site_owner);
+                let ctx = self.ctx();
+                store_site_owner(&mut self.b, ctx, self.caller_site_owner);
             }
             return Ok(site);
         };
@@ -226,7 +227,8 @@ impl Function<'_, '_, '_> {
                 owner_slot,
                 0,
             );
-            store_site_owner(&mut self.b, self.context, owner);
+            let ctx = self.ctx();
+            store_site_owner(&mut self.b, ctx, owner);
         }
         let mut symbols = self.site_symbols.borrow_mut();
         let data = if let Some(&data) = symbols.get(&anchor.item) {

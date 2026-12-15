@@ -10,7 +10,7 @@ impl Function<'_, '_, '_> {
         args: &[Value],
         outputs: &mut [Value],
     ) -> Result<usize> {
-        let ctx = self.context;
+        let ctx = self.ctx();
         let frame_meta = |f: &mut Self, frame: c::TypeId| {
             let size = match &f.layouts[frame.index()].layout {
                 hirsel_core_layout::Layout::Fixed(fx) => fx.size,

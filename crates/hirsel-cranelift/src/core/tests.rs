@@ -699,3 +699,145 @@ fn dense_switches_lower_to_a_jump_table() {
     let sparse = switch_clif("u64", &[1, 100, 10_000, 1_000_000]);
     assert!(!sparse.contains("br_table"), "{sparse}");
 }
+
+fn body_clif(source: &str, codegen: hirsel_core_ids::CodegenProfile) -> String {
+    let input = text::parse(source).unwrap();
+    c::wf::module(&input).unwrap();
+    let layouts = hirsel_core_layout::compute(&input.types).unwrap();
+    let clif = Clif::default();
+    emit_object_profiled(
+        &input,
+        &layouts,
+        &Options {
+            target: "x86_64-unknown-linux-gnu",
+            codegen,
+            debug_lines: false,
+        },
+        hirsel_core_ids::ContentHash([0x5d; 32]),
+        &clif,
+    )
+    .unwrap();
+    clif.0.into_inner()
+}
+
+#[test]
+fn promoted_scalar_slots_and_step_free_loops_emit_clean_clif() {
+    let source = "core v1\n\
+        sig g0 = (u64) -> (u64)\n\
+        inst n0 = test@0/loops/sum [] []\n\
+        fn f0 = n0 g0 {\n\
+          slot s0 = u64\n\
+          addr a0 = s0 : u64\n\
+        b0(v0: u64):\n\
+          live s0\n\
+          address a0\n\
+          v1: u64 = const 0\n\
+          store a0, v1\n\
+          jump b1(v1)\n\
+        b1(v2: u64):\n\
+          v3: bool = lt v2, v0\n\
+          branch v3, b2, b3\n\
+        b2:\n\
+          step\n\
+          v4: u64 = read a0\n\
+          v5: u64 = wrapping_add v4, v2\n\
+          store a0, v5\n\
+          v6: u64 = const 1\n\
+          v7: u64 = wrapping_add v2, v6\n\
+          jump b1(v7)\n\
+        b3:\n\
+          v8: u64 = read a0\n\
+          dead s0\n\
+          return v8\n\
+        }\n";
+    let speed = body_clif(source, hirsel_core_ids::CodegenProfile::Speed);
+    assert!(
+        !speed.contains("ss0"),
+        "scalar slot must be promoted:\n{speed}"
+    );
+    assert!(
+        speed.contains("0x0001_0000"),
+        "speed loop must guard step-free path with STEP_SLICE:\n{speed}"
+    );
+    let dev = body_clif(source, hirsel_core_ids::CodegenProfile::Dev);
+    assert!(
+        !dev.contains("ss0"),
+        "scalar slot must be promoted in dev:\n{dev}"
+    );
+    assert!(
+        !dev.contains("0x0001_0000"),
+        "dev profile must not duplicate for step-free:\n{dev}"
+    );
+}
+
+#[test]
+fn inline_map_hash_caches_state_words_across_consecutive_adds() {
+    let source = "core v1\n\
+        type t0 = scoped \"PlacementState\" { words: array 5 u64 }\n\
+        sig g0 = (borrow mut(place t0), u64, u64, u64, u64) -> ()\n\
+        sig g1 = (borrow mut(place t0), u64) -> ()\n\
+        inst n0 = test@0/maps/fold [] []\n\
+        fn f0 = n0 g0 {\n\
+        b0(v0: ptr(place t0), v1: u64, v2: u64, v3: u64, v4: u64):\n\
+          call rt.map_hash_add_word g1 (v0, v1)\n\
+          call rt.map_hash_add_word g1 (v0, v2)\n\
+          call rt.map_hash_add_word g1 (v0, v3)\n\
+          call rt.map_hash_add_word g1 (v0, v4)\n\
+          return\n\
+        }\n";
+    let clif = body_clif(source, hirsel_core_ids::CodegenProfile::Speed);
+    assert!(
+        !clif.contains("hirsel_core_map_hash_add_word"),
+        "map_hash_add_word must lower inline:\n{clif}"
+    );
+    assert_eq!(
+        clif.matches("store notrap").count(),
+        5,
+        "4 consecutive add_word calls must flush state once (5 stores):\n{clif}"
+    );
+    assert_eq!(
+        clif.matches("load.i64 notrap").count(),
+        5,
+        "4 consecutive add_word calls must load state once (5 loads):\n{clif}"
+    );
+}
+
+#[test]
+fn fixed_array_repeat_fill_unrolls_small_zero_loop() {
+    let source = "core v1\n\
+        type t0 = own \"Arr32\" { bytes: array 32 u8 }\n\
+        sig g0 = (borrow mut(place t0)) -> ()\n\
+        sig g1 = (u64, u64, u64) -> ()\n\
+        inst n0 = test@0/fill/array32 [] []\n\
+        fn f0 = n0 g0 {\n\
+          addr a0 = v0 field 0 element v3 : u8\n\
+        b0(v0: ptr(place t0)):\n\
+          v1: u64 = const 0\n\
+          v2: u64 = const 32\n\
+          v5: u8 = const 0\n\
+          v6: u64 = const 1\n\
+          v8: u64 = const 12\n\
+          call rt.work_steps g1 (v2, v8, v1)\n\
+          jump b1(v1)\n\
+        b1(v3: u64):\n\
+          v4: bool = lt v3, v2\n\
+          branch v4, b2, b3\n\
+        b2:\n\
+          address a0\n\
+          store a0, v5\n\
+          v7: u64 = wrapping_add v3, v6\n\
+          jump b1(v7)\n\
+        b3:\n\
+          return\n\
+        }\n";
+    let clif = body_clif(source, hirsel_core_ids::CodegenProfile::Speed);
+    assert!(
+        !clif.contains("memset"),
+        "32-byte zero repeat must unroll inline without memset:\n{clif}"
+    );
+    assert_eq!(
+        clif.matches("store notrap").count(),
+        4,
+        "32-byte zero repeat must emit 4 i64 stores:\n{clif}"
+    );
+}

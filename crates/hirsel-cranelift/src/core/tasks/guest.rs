@@ -10,9 +10,10 @@ impl Function<'_, '_, '_> {
         code: Value,
         fail: Option<BlockId>,
     ) -> Result<usize> {
+        let ctx = self.ctx();
         let (name, params, args): (_, &[Ty], &[Value]) = match op {
-            RtOp::GuestExit => (GUEST_EXIT_SYMBOL, &[P, W], &[self.context, code]),
-            _ => (GUEST_TRAP_SYMBOL, &[P], &[self.context]),
+            RtOp::GuestExit => (GUEST_EXIT_SYMBOL, &[P, W], &[ctx, code]),
+            _ => (GUEST_TRAP_SYMBOL, &[P], &[ctx]),
         };
         let status =
             self.calls

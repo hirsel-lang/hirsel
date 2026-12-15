@@ -81,11 +81,11 @@ impl Function<'_, '_, '_> {
         let site = site?;
         let bound = self.bound_slot(step_row);
         let order = self.b.ins().iconst(types::I64, order);
-        let values = self.c_call(
+        let values = self.ctx_call(
             hirsel_core_contain_enter,
             &[P, P, U, U, U, U],
             &[U, U],
-            &[self.context, bound, order, bytes, steps, site],
+            &[bound, order, bytes, steps, site],
         )?;
         let made = (values[0], values[1]);
         self.contain.entered.insert(self.contain.row, made);
@@ -135,12 +135,7 @@ impl Function<'_, '_, '_> {
         if let Some(&layers) = self.contain.plan.leaves.get(&self.contain.row) {
             let slot = self.contain.leave_credit.unwrap();
             let word = self.b.ins().iconst(types::I64, layers as i64);
-            self.c_call(
-                hirsel_core_contain_leave,
-                &[P, U],
-                &[],
-                &[self.context, word],
-            )?;
+            self.ctx_call(hirsel_core_contain_leave, &[P, U], &[], &[word])?;
             let covered = self
                 .b
                 .ins()
@@ -152,7 +147,7 @@ impl Function<'_, '_, '_> {
             if name == hirsel_core_limit_exit {
                 self.limit_exit_fast()?;
             } else {
-                self.c_call(name, &[P], &[], &[self.context])?;
+                self.ctx_call(name, &[P], &[], &[])?;
             }
             return Ok(());
         }
@@ -172,7 +167,7 @@ impl Function<'_, '_, '_> {
         if name == hirsel_core_limit_exit {
             self.limit_exit_fast()?;
         } else {
-            self.c_call(name, &[P], &[], &[self.context])?;
+            self.ctx_call(name, &[P], &[], &[])?;
         }
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);

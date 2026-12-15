@@ -43,7 +43,7 @@ impl Function<'_, '_, '_> {
         let count = signature.len();
         let mut params = vec![P];
         params.extend(signature);
-        let mut operands = vec![self.context];
+        let mut operands = vec![self.ctx()];
         operands.extend_from_slice(&args[..count]);
         if let Some(stream) = op.terminal_stream() {
             params.push(K);
@@ -105,11 +105,11 @@ impl Function<'_, '_, '_> {
         args: &[Value],
         site: Value,
     ) -> Result<calls::NativeValues> {
-        self.c_call(
+        self.ctx_call(
             hirsel_core_host_zero_at,
             &[P, U, U, U, U],
             &[U, K, Ty::Scalar(Scalar::U32), U, K],
-            &[self.context, args[0], args[1], args[2], site],
+            &[args[0], args[1], args[2], site],
         )
     }
 
@@ -124,11 +124,11 @@ impl Function<'_, '_, '_> {
         } else {
             hirsel_core_host_rename
         };
-        self.c_call(
+        self.ctx_call(
             symbol,
             &[P, U, P, P, U],
             &[U, K, Ty::Scalar(Scalar::U32), U, K],
-            &[self.context, args[0], args[1], args[2], site],
+            &[args[0], args[1], args[2], site],
         )
     }
 }

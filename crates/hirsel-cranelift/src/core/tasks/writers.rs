@@ -15,11 +15,11 @@ impl Function<'_, '_, '_> {
                 } else {
                     (hirsel_core_writer_push, P)
                 };
-                let status = self.c_call(
+                let status = self.ctx_call(
                     entry,
                     &[P, P, input, P, U],
                     &[K],
-                    &[self.context, args[0], args[2], args[3], site],
+                    &[args[0], args[2], args[3], site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -40,21 +40,11 @@ impl Function<'_, '_, '_> {
                 let child = self.b.ins().iconst(types::I64, plan.callback as i64);
                 let layout = self.b.ins().iconst(types::I64, plan.result as i64);
                 let id = self.c_call(hirsel_core_dest_id, &[], &[U], &[])?[0];
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_build_stream,
                     &[P, P, P, U, P, U, U, U, U],
                     &[K],
-                    &[
-                        self.context,
-                        args[0],
-                        args[1],
-                        args[2],
-                        args[3],
-                        child,
-                        layout,
-                        id,
-                        site,
-                    ],
+                    &[args[0], args[1], args[2], args[3], child, layout, id, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -64,41 +54,32 @@ impl Function<'_, '_, '_> {
                     .ok_or_else(|| error("invalid writer callback"))?
                     .plan();
                 let plan = self.b.ins().iconst(types::I64, plan as i64);
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_append,
                     &[P, P, P, P, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2], args[3], plan, site],
+                    &[args[0], args[1], args[2], args[3], plan, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
             RtOp::WriterEmitLeaf(s) => {
                 let code = self.b.ins().iconst(types::I64, s.writer_leaf_code() as i64);
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_emit_leaf,
                     &[P, P, P, P, P, P, U, U],
                     &[K],
-                    &[
-                        self.context,
-                        args[0],
-                        args[2],
-                        args[3],
-                        args[4],
-                        args[5],
-                        code,
-                        site,
-                    ],
+                    &[args[0], args[2], args[3], args[4], args[5], code, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
             RtOp::WriterCloseText => {
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_close_text,
                     &[P, P, P, P, P, U],
                     &[K],
-                    &[self.context, args[0], args[2], args[3], args[4], site],
+                    &[args[0], args[2], args[3], args[4], site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -111,20 +92,11 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid writer sequence extent"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_close_sequence,
                     &[P, P, P, P, P, P, U, U],
                     &[K],
-                    &[
-                        self.context,
-                        args[0],
-                        args[2],
-                        args[3],
-                        args[4],
-                        program,
-                        len,
-                        site,
-                    ],
+                    &[args[0], args[2], args[3], args[4], program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -138,11 +110,11 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid sequence element projection"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_locator_element,
                     &[P, P, P, U, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2], program, len, site],
+                    &[args[0], args[1], args[2], program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -163,11 +135,11 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid compact field projection"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_locator_field,
                     &[P, P, P, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], program, len, site],
+                    &[args[0], args[1], program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -180,11 +152,11 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid SeqIndex source extent"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_sequence_offsets,
                     &[P, P, P, P, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2], program, len, site],
+                    &[args[0], args[1], args[2], program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -197,11 +169,11 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid locator clone extent"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_clone_locator,
                     &[P, P, P, P, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2], program, len, site],
+                    &[args[0], args[1], args[2], program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -214,11 +186,11 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid writer element extent"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_completed,
                     &[P, P, P, U, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[3], program, len, site],
+                    &[args[0], args[1], args[3], program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -232,61 +204,53 @@ impl Function<'_, '_, '_> {
                 .ok_or_else(|| error("invalid plain writer element"))?;
                 let stride = self.b.ins().iconst(types::I64, stride as i64);
                 let last = self.b.ins().iconst(types::I64, i64::from(last));
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_plain,
                     &[P, P, P, U, U, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[3], last, stride, site],
+                    &[args[0], args[1], args[3], last, stride, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
             RtOp::WriterLast { .. } => {
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_last,
                     &[P, P, P, U],
                     &[K],
-                    &[self.context, args[0], args[1], site],
+                    &[args[0], args[1], site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
             RtOp::TextCopyIn { .. } => {
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_text_copy_in,
                     &[P, P, P, P, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2], site],
+                    &[args[0], args[1], args[2], site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
             RtOp::SealBuilder { .. } => {
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_seal_builder,
                     &[P, P, P, U, U, U, U, U, U],
                     &[K],
                     &[
-                        self.context,
-                        args[0],
-                        args[1],
-                        args[3],
-                        args[4],
-                        args[5],
-                        args[6],
-                        args[7],
-                        site,
+                        args[0], args[1], args[3], args[4], args[5], args[6], args[7], site,
                     ],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
             }
             RtOp::FreezeSpan { .. } => {
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_freeze_span,
                     &[P, P, P, U],
                     &[K],
-                    &[self.context, args[0], args[1], site],
+                    &[args[0], args[1], site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -300,11 +264,11 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid sequence step projection"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_locator_step,
                     &[P, P, P, P, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2], program, len, site],
+                    &[args[0], args[1], args[2], program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -318,11 +282,11 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid SeqIndex element projection"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_seq_index_element,
                     &[P, P, P, U, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[1], args[2], program, len, site],
+                    &[args[0], args[1], args[2], program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -344,20 +308,12 @@ impl Function<'_, '_, '_> {
                 )
                 .ok_or_else(|| error("invalid plain writer encoding"))?;
                 let (program, len) = self.constant_bytes(table)?;
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_emit_plain,
                     &[P, P, P, P, P, P, P, U, U],
                     &[K],
                     &[
-                        self.context,
-                        args[0],
-                        args[2],
-                        args[3],
-                        args[4],
-                        args[5],
-                        program,
-                        len,
-                        site,
+                        args[0], args[2], args[3], args[4], args[5], program, len, site,
                     ],
                 )?[0];
                 self.call_failure(status, call.fail)?;
@@ -372,11 +328,11 @@ impl Function<'_, '_, '_> {
                 .ok_or_else(|| error("invalid compact variant plan"))?
                 .encode();
                 let plan = self.b.ins().iconst(types::I64, plan as i64);
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_case,
                     &[P, P, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[2], plan, site],
+                    &[args[0], args[2], plan, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -400,21 +356,11 @@ impl Function<'_, '_, '_> {
                 let rec = self.b.ins().iconst(types::I64, rec as i64);
                 let field = self.b.ins().iconst(types::I64, i64::from(field));
                 let cb = self.b.ins().iconst(types::I64, cb as i64);
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_field,
                     &[P, P, P, P, P, U, U, U, U],
                     &[K],
-                    &[
-                        self.context,
-                        args[0],
-                        args[1],
-                        args[2],
-                        args[3],
-                        rec,
-                        field,
-                        cb,
-                        site,
-                    ],
+                    &[args[0], args[1], args[2], args[3], rec, field, cb, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -438,20 +384,11 @@ impl Function<'_, '_, '_> {
                     .b
                     .ins()
                     .iconst(types::I64, scalar.writer_leaf_code() as i64);
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_field_scalar,
                     &[P, P, P, P, U, U, U, U],
                     &[K],
-                    &[
-                        self.context,
-                        args[0],
-                        args[2],
-                        args[3],
-                        rec,
-                        field,
-                        code,
-                        site,
-                    ],
+                    &[args[0], args[2], args[3], rec, field, code, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -481,21 +418,11 @@ impl Function<'_, '_, '_> {
                 let (program, len) = self.constant_bytes(table)?;
                 let rec = self.b.ins().iconst(types::I64, rec as i64);
                 let field = self.b.ins().iconst(types::I64, i64::from(field));
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_field_value,
                     &[P, P, P, P, U, U, P, U, U],
                     &[K],
-                    &[
-                        self.context,
-                        args[0],
-                        args[2],
-                        args[3],
-                        rec,
-                        field,
-                        program,
-                        len,
-                        site,
-                    ],
+                    &[args[0], args[2], args[3], rec, field, program, len, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0
@@ -509,11 +436,11 @@ impl Function<'_, '_, '_> {
                 .ok_or_else(|| error("invalid compact record plan"))?
                 .encode();
                 let plan = self.b.ins().iconst(types::I64, plan as i64);
-                let status = self.c_call(
+                let status = self.ctx_call(
                     hirsel_core_writer_finish_record,
                     &[P, P, P, P, P, U, U],
                     &[K],
-                    &[self.context, args[0], args[2], args[3], args[4], plan, site],
+                    &[args[0], args[2], args[3], args[4], plan, site],
                 )?[0];
                 self.call_failure(status, call.fail)?;
                 0

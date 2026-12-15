@@ -1,9 +1,8 @@
 use super::*;
 mod carrier;
+mod inst;
 
-use cranelift_codegen::ir::{
-    BlockArg, MemFlagsData as MemFlags, StackSlotData, StackSlotKind, Value, condcodes::IntCC,
-};
+use cranelift_codegen::ir::{BlockArg, StackSlotData, StackSlotKind, Value, condcodes::IntCC};
 #[derive(Clone, Copy)]
 pub(super) struct Address {
     pub base: Value,
@@ -16,9 +15,7 @@ impl From<Value> for Address {
 }
 enum AddressValue {
     Direct(Address),
-    // Address IDs are evaluated snapshots, unlike immutable CoreIR values.
-    // A repeatedly assigned ID retains its latest snapshot across control flow.
-    Snapshot(ir::StackSlot),
+    Snapshot(cranelift_frontend::Variable),
 }
 
 pub(super) struct PendingRaise {
@@ -42,6 +39,11 @@ pub(super) struct Function<'a, 'b, 'c> {
     addresses: Vec<AddressValue>,
     pub blocks: Vec<ir::Block>,
     pub slots: Vec<place::SlotHome>,
+    pub(super) promoted_addresses: Vec<Option<super::slots::PromotedAddress>>,
+    pub(super) invariant_params: Vec<bool>,
+    pub(super) hash_state: Option<super::tasks::HashStateCache>,
+    pub(super) regions: super::alias::Regions,
+    pub(super) step_free: bool,
     pub frame_obligations: std::collections::HashMap<AddressId, ir::StackSlot>,
     pub functions: &'c [cranelift_module::FuncId],
     pub statics: &'c [cranelift_module::DataId],
@@ -51,7 +53,6 @@ pub(super) struct Function<'a, 'b, 'c> {
     pub pack_signatures: &'c [Option<abi::Signature>],
     pub glues: &'c drop::Glues,
     pub task_entries: &'c task_entry::Glues,
-    pub context: Value,
     pub caller_site: Value,
     pub caller_site_owner: Value,
     pub anchor: Option<Anchor>,
@@ -103,22 +104,74 @@ pub(super) fn emit(
         tables.functions,
         tables.statics,
     );
-    let blocks: Vec<_> = body.blocks.iter().map(|_| b.create_block()).collect();
-    for (i, cold) in super::cfg::cold_blocks(body).into_iter().enumerate() {
-        if cold {
-            b.set_cold_block(blocks[i]);
-        }
-    }
-    b.append_block_params_for_function_params(blocks[0]);
-    for (i, block) in body.blocks.iter().enumerate().skip(1) {
-        for v in block.params.get(&body.pools.values).unwrap() {
-            let t = body.values[v.index()];
-            b.append_block_param(blocks[i], super::float_simd::ssa_type(t));
-            if simd::two_halves(t) {
-                b.append_block_param(blocks[i], super::float_simd::ssa_type(t));
+    let cold = super::cfg::cold_blocks(body);
+    let create_blocks = |b: &mut FunctionBuilder<'_>, with_entry_params: bool| {
+        let blocks: Vec<_> = body.blocks.iter().map(|_| b.create_block()).collect();
+        for (i, &is_cold) in cold.iter().enumerate() {
+            if is_cold {
+                b.set_cold_block(blocks[i]);
             }
         }
-    }
+        if with_entry_params {
+            b.append_block_params_for_function_params(blocks[0]);
+        }
+        for (i, block) in body.blocks.iter().enumerate().skip(1) {
+            for v in block.params.get(&body.pools.values).unwrap() {
+                let t = body.values[v.index()];
+                b.append_block_param(blocks[i], super::float_simd::ssa_type(t));
+                if simd::two_halves(t) {
+                    b.append_block_param(blocks[i], super::float_simd::ssa_type(t));
+                }
+            }
+        }
+        blocks
+    };
+    let bind_non_entry_params = |b: &FunctionBuilder<'_>,
+                                 blocks: &[ir::Block],
+                                 values: &mut [Value],
+                                 high: &mut [Value]| {
+        for (i, block) in body.blocks.iter().enumerate().skip(1) {
+            let mut physical = b.block_params(blocks[i]).iter().copied();
+            for &id in block.params.get(&body.pools.values).unwrap() {
+                values[id.index()] = physical.next().unwrap();
+                if simd::two_halves(body.values[id.index()]) {
+                    high[id.index()] = physical.next().unwrap();
+                }
+            }
+        }
+    };
+    let order = cfg::order(body);
+    let constants = &tables.failures.constants[id.index()];
+    let core_signature = &input.signatures[function.signature.index()];
+    let returns = if let Some(t) = core_signature.dest
+        && body.slots.contains(&PlaceTy::Declared(t))
+    {
+        let (size, _) = super::place::storage(input, layouts, PlaceTy::Declared(t))?;
+        c::extent::ReturnSlots::new(body, &input.signatures, t, size, constants, &order)
+    } else {
+        Default::default()
+    };
+    let fills = c::fills::fills(input, body);
+    let repeat_fills = super::storage::repeat_fills(input, layouts, body, constants);
+    let slot_plan = super::slots::analyze(input, layouts, body, &returns, &fills);
+    let law = c::law::Hooks::pick(input, function, body, layouts);
+    let split_steps = super::slots::should_emit_step_free(
+        body,
+        &order,
+        tables,
+        empty_bounds,
+        law.is_some(),
+        coverage.is_some(),
+    );
+    let entry_block = if split_steps {
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        entry
+    } else {
+        ir::Block::from_u32(0)
+    };
+    let blocks = create_blocks(&mut b, !split_steps);
+    let entry = if split_steps { entry_block } else { blocks[0] };
     let missing = Value::from_u32(0);
     let mut values = vec![missing; body.values.len()];
     let mut high = if function.versioned {
@@ -126,16 +179,9 @@ pub(super) fn emit(
     } else {
         Vec::new()
     };
-    for (i, block) in body.blocks.iter().enumerate().skip(1) {
-        let mut physical = b.block_params(blocks[i]).iter().copied();
-        for &id in block.params.get(&body.pools.values).unwrap() {
-            values[id.index()] = physical.next().unwrap();
-            if simd::two_halves(body.values[id.index()]) {
-                high[id.index()] = physical.next().unwrap();
-            }
-        }
+    if !split_steps {
+        bind_non_entry_params(&b, &blocks, &mut values, &mut high);
     }
-    let fills = c::fills::fills(input, body);
     let mut definitions = vec![0u32; body.addresses.len()];
     let mut defined_in = vec![usize::MAX; body.addresses.len()];
     for (block, row) in body.blocks.iter().enumerate() {
@@ -148,9 +194,6 @@ pub(super) fn emit(
     }
     for (block, row) in body.blocks.iter().enumerate() {
         let mut used = |address: AddressId| {
-            // Entry definitions dominate every use. A later evaluated address
-            // used outside its block can be a loop's last snapshot; it is not
-            // necessarily a dominating SSA definition, even with one emitter.
             let definition = defined_in[address.index()];
             if definition != 0 && definition != block {
                 definitions[address.index()] = 2;
@@ -222,37 +265,35 @@ pub(super) fn emit(
             cause.addresses().for_each(&mut used);
         }
     }
-    // A fused loop publishes its last evaluated address, which may be read
-    // after a guarded exit even though the body does not dominate that read.
     for fill in fills.iter().flatten() {
         definitions[fill.store.index()] = 2;
     }
-    let addresses = definitions
+    let addresses: Vec<AddressValue> = definitions
         .into_iter()
-        .map(|n| {
-            if n > 1 {
-                AddressValue::Snapshot(b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                )))
+        .enumerate()
+        .map(|(i, n)| {
+            let skip = matches!(
+                slot_plan.addresses[i],
+                Some(
+                    super::slots::PromotedAddress::ScalarSlot(_)
+                        | super::slots::PromotedAddress::CarrierSlot(_)
+                        | super::slots::PromotedAddress::CarrierWord(_, _)
+                )
+            );
+            if n > 1 && !skip {
+                AddressValue::Snapshot(b.declare_var(types::I64))
             } else {
                 AddressValue::Direct(Value::from_u32(0).into())
             }
         })
         .collect();
-    let order = cfg::order(body);
-    let constants = &tables.failures.constants[id.index()];
-    let core_signature = &input.signatures[function.signature.index()];
-    let returns = if let Some(t) = core_signature.dest
-        && body.slots.contains(&PlaceTy::Declared(t))
-    {
-        let (size, _) = super::place::storage(input, layouts, PlaceTy::Declared(t))?;
-        c::extent::ReturnSlots::new(body, &input.signatures, t, size, constants, &order)
-    } else {
-        Default::default()
-    };
-    b.switch_to_block(blocks[0]);
+    b.switch_to_block(entry);
+    let zero_addr = b.ins().iconst(types::I64, 0);
+    for addr in &addresses {
+        if let AddressValue::Snapshot(var) = *addr {
+            b.def_var(var, zero_addr);
+        }
+    }
     let mut frame_obligations = std::collections::HashMap::new();
     for address in body.frame_obligations() {
         let obligation =
@@ -261,20 +302,21 @@ pub(super) fn emit(
         b.ins().stack_store(types::I64, inactive, obligation, 8);
         frame_obligations.insert(address, obligation);
     }
-    let params = b.block_params(blocks[0]).to_vec();
-    let context = b.ins().get_pinned_reg(types::I64);
+    let params = b.block_params(entry).to_vec();
     let result_storage = signature.indirect.then(|| params[0]);
     let caller_site = if signature.pack_export {
         b.ins().iconst(types::I64, 0)
     } else {
         *params.last().unwrap()
     };
-    let caller_site_owner = sites::caller_site_owner(
-        &mut b,
-        input.track_pack_owners
-            && c::source::inherits_site(&input.instances[function.instance.index()]),
-        context,
-    );
+    let track_owner = input.track_pack_owners
+        && c::source::inherits_site(&input.instances[function.instance.index()]);
+    let caller_site_owner = if track_owner {
+        let context = b.ins().get_pinned_reg(types::I64);
+        sites::caller_site_owner(&mut b, true, context)
+    } else {
+        b.ins().iconst(types::I64, 0)
+    };
     let record_dest = signature
         .record
         .map(|record| abi::record_place(&mut b, record, signature.ok.map_or(8, |ok| ok.align)));
@@ -315,11 +357,35 @@ pub(super) fn emit(
             super::float_simd::reinterpret(&mut b, native, low)
         };
     }
-    let mut slots = Vec::new();
+    let mut slots = Vec::with_capacity(body.slots.len());
     for (i, &s) in body.slots.iter().enumerate() {
         if returns.slots.get(i) == Some(&true) {
             let dest = body.blocks[0].params.get(&body.pools.values).unwrap()[0];
             slots.push(place::SlotHome::Result(values[dest.index()]));
+            continue;
+        }
+        if slot_plan.scalar[i] {
+            let PlaceTy::Value(t) = s else {
+                unreachable!("scalar promoted slot");
+            };
+            let clif_ty = ty(t);
+            let var = b.declare_var(clif_ty);
+            let zero = match clif_ty {
+                types::F32 => b.ins().f32const(0.0),
+                types::F64 => b.ins().f64const(0.0),
+                _ => b.ins().iconst(clif_ty, 0),
+            };
+            b.def_var(var, zero);
+            slots.push(place::SlotHome::ScalarVar(var, clif_ty));
+            continue;
+        }
+        if slot_plan.carrier[i] {
+            let vars = [0, 1, 2].map(|_| {
+                let var = b.declare_var(types::I64);
+                b.def_var(var, zero_addr);
+                var
+            });
+            slots.push(place::SlotHome::CarrierVars(vars));
             continue;
         }
         let (size, align) = super::place::storage(input, layouts, s)?;
@@ -348,6 +414,11 @@ pub(super) fn emit(
         addresses,
         blocks,
         slots,
+        promoted_addresses: slot_plan.addresses,
+        invariant_params: slot_plan.invariant_params,
+        hash_state: None,
+        regions: Default::default(),
+        step_free: false,
         frame_obligations,
         functions,
         statics,
@@ -355,7 +426,6 @@ pub(super) fn emit(
         signatures,
         private: tables.private,
         pack_signatures: tables.pack_signatures,
-        context,
         caller_site,
         caller_site_owner,
         anchor: None,
@@ -384,7 +454,7 @@ pub(super) fn emit(
         scope_omitted,
         contain: super::contain::State::new(body, empty_bounds),
         observe_charge: tables.observe_charge,
-        law: c::law::Hooks::pick(input, function, body, layouts),
+        law,
         calls: calls::Calls::new(
             tables,
             body.edges
@@ -397,148 +467,298 @@ pub(super) fn emit(
     };
     f.set_flag(0, None);
     f.open_leave_credit();
-    for i in order {
-        let block = &body.blocks[i];
-        if i != 0 {
-            f.b.switch_to_block(f.blocks[i]);
-        }
-        f.law_enter(i)?;
-        let fill = fills.get(i).copied().flatten();
-        let original_index =
-            if let Some(fill) = fill {
-                let store = block.insts.get(&body.insts).unwrap().iter().position(|inst|
-                matches!(inst, Inst::Store { address, .. } if *address == fill.store)).unwrap();
-                let index = block.insts.start as usize + store;
-                f.at_anchor(
-                    body.inst_anchors.get(index).copied().flatten(),
-                    index as u32 + 1,
-                );
-                Some(f.bulk_fill(fill)?)
-            } else {
-                None
-            };
-        for (offset, inst) in block.insts.get(&body.insts).unwrap().iter().enumerate() {
-            let index = block.insts.start as usize + offset;
-            f.at_anchor(
-                body.inst_anchors.get(index).copied().flatten(),
-                index as u32 + 1,
-            );
-            f.contain.row = index;
-            if returns.copies.get(index) == Some(&true) {
-                continue;
-            }
-            if !matches!((fill, inst), (Some(fill), Inst::Store { address, .. }) if fill.store == *address)
-            {
-                f.instruction(inst)?;
-            }
-        }
-        if let (Some(fill), Some(index)) = (fill, original_index) {
-            f.set(fill.index, index);
-        }
-        f.at_anchor(block.anchor, body.insts.len() as u32 + i as u32 + 1);
-        match &body.terminators[i] {
-            Terminator::Return(range) => {
-                if !body.parked_returns.contains(&BlockId(i as u32)) {
-                    f.law_leave(true)?;
-                }
-                let mut results = std::mem::take(&mut f.calls.results);
-                results.clear();
-                for &v in range.get(&body.pools.values).unwrap() {
-                    f.push_abi_parts(v, &mut results, true);
-                }
-                if let Some(record) = signature.record {
-                    if body.parked_returns.contains(&BlockId(i as u32)) {
-                        results.extend(record.fields().iter().map(|&(_, t)| f.bits(t, 0)));
-                    } else {
-                        abi::load_record(&mut f.b, record, f.record_dest.unwrap(), &mut results);
-                    }
-                }
-                results.push(f.b.ins().iconst(types::I8, 0));
-                signature.return_(&mut f.b, &results, result_storage);
-                f.calls.results = results;
-            }
-            Terminator::Jump(e) => {
-                let mut args = std::mem::take(&mut f.calls.edges[0]);
-                let target = f.edge(*e, &mut args);
-                f.b.ins().jump(target, &args);
-                f.calls.edges[0] = args;
-            }
-            Terminator::Branch { condition, yes, no } => {
-                f.law_reach(i)?;
-                let cond = f.get(*condition);
-                if let Some(flag) = f.decision(i) {
-                    f.set_flag(flag, Some(cond));
-                }
-                let mut ya = std::mem::take(&mut f.calls.edges[0]);
-                let mut na = std::mem::take(&mut f.calls.edges[1]);
-                let yes = f.edge(*yes, &mut ya);
-                let no = f.edge(*no, &mut na);
-                f.b.ins().brif(cond, yes, &ya, no, &na);
-                f.calls.edges = [ya, na];
-            }
-            Terminator::Switch {
-                value,
-                arms,
-                otherwise,
-            } => {
-                let value = f.get(*value);
-                // Arms are the scrutinee's bits, unsigned as in Eval (a wider one never
-                // matches); dense runs become a `br_table`. Entries carry no arguments,
-                // so each arm enters through a block that also sets its coverage flag.
-                let width = f.b.func.dfg.value_type(value).bits();
-                let fits = |v: u64| width >= 64 || v >> width == 0;
-                let mut args = std::mem::take(&mut f.calls.edges[0]);
-                let flags = f.decision(i);
-                let arms = arms.get(&body.pools.arms).unwrap();
-                let mut switch = cranelift_frontend::Switch::new();
-                let mut entries = Vec::with_capacity(arms.len() + 1);
-                for (n, arm) in arms.iter().enumerate().filter(|(_, a)| fits(a.value)) {
-                    let entry = f.b.create_block();
-                    switch.set_entry(u128::from(arm.value), entry);
-                    entries.push((n as u32, arm.edge, entry));
-                }
-                let other = f.b.create_block();
-                switch.emit(&mut f.b, value, other);
-                entries.push((arms.len() as u32, *otherwise, other));
-                for (n, edge, entry) in entries {
-                    f.b.switch_to_block(entry);
-                    if let Some(flag) = flags {
-                        f.set_flag(flag + n, None);
-                    }
-                    let target = f.edge(edge, &mut args);
-                    f.b.ins().jump(target, &args);
-                }
-                f.calls.edges[0] = args;
-            }
-            Terminator::Unreachable => {
-                f.b.ins().trap(ir::TrapCode::unwrap_user(1));
-            }
-            Terminator::Raise { cause, cleanup } => {
-                match cause {
-                    RaiseCause::Unwrap(address) => f.record_unwrap(*address)?,
-                    RaiseCause::Bounds => f.record_failure(1)?,
-                    RaiseCause::Fail(address) => f.record_string(*address)?,
-                    assert @ RaiseCause::Assert { .. } => f.record_assert(*assert)?,
-                    RaiseCause::Capacity {
-                        requested,
-                        available,
-                    } => {
-                        let (requested, available) = (f.get(*requested), f.get(*available));
-                        f.record_capacity(requested, available)?
-                    }
-                }
-                f.fail_to(*cleanup);
-            }
-            Terminator::Propagate => f.fail_to(None),
-        }
+    if split_steps {
+        let checked_blocks = create_blocks(&mut f.b, false);
+        let ctx = f.ctx();
+        let flags = f.step_mem_flags();
+        let steps =
+            f.b.ins()
+                .load(types::I64, flags, ctx, memory_layout::CONTEXT_STEPS as i32);
+        let unbounded =
+            f.b.ins()
+                .icmp_imm_s(IntCC::SignedGreaterThan, steps, memory_layout::STEP_SLICE);
+        f.b.ins()
+            .brif(unbounded, f.blocks[0], &[], checked_blocks[0], &[]);
+        let entry_values = f.values.clone();
+        let entry_high = f.high.clone();
+        bind_non_entry_params(&f.b, &f.blocks, &mut f.values, &mut f.high);
+        f.step_free = true;
+        f.emit_blocks(
+            &order,
+            &fills,
+            &repeat_fills,
+            &returns,
+            result_storage,
+            signature,
+            true,
+        )?;
+        f.emit_pending_raises()?;
+        f.raise_lookup.clear();
+        f.values = entry_values;
+        f.high = entry_high;
+        f.blocks = checked_blocks;
+        bind_non_entry_params(&f.b, &f.blocks, &mut f.values, &mut f.high);
+        f.step_free = false;
+        f.emit_blocks(
+            &order,
+            &fills,
+            &repeat_fills,
+            &returns,
+            result_storage,
+            signature,
+            true,
+        )?;
+        f.emit_failure_blocks()?;
+    } else {
+        f.emit_blocks(
+            &order,
+            &fills,
+            &repeat_fills,
+            &returns,
+            result_storage,
+            signature,
+            false,
+        )?;
+        f.emit_failure_blocks()?;
     }
-    f.emit_failure_blocks()?;
     f.b.seal_all_blocks();
     f.b.finalize(f.object.target_config());
     Ok(())
 }
 
 impl Function<'_, '_, '_> {
+    fn preserves_hash_state(&self, inst: &Inst) -> bool {
+        match *inst {
+            Inst::Const { .. }
+            | Inst::ReadStatic { .. }
+            | Inst::FunctionRef { .. }
+            | Inst::DescriptorRef { .. }
+            | Inst::CompactWidth { .. }
+            | Inst::LayoutConst { .. }
+            | Inst::Compare { .. }
+            | Inst::Pointer { .. }
+            | Inst::Read { .. }
+            | Inst::Simd { .. }
+            | Inst::SimdTernary { .. }
+            | Inst::SimdShuffle { .. }
+            | Inst::SimdExtract { .. }
+            | Inst::BuiltinUse { .. }
+            | Inst::LoopIteration
+            | Inst::Prefetch { .. } => true,
+            Inst::Step { .. } => self.step_free,
+            Inst::Address { fail, .. } | Inst::Unary { fail, .. } | Inst::Binary { fail, .. } => {
+                fail.is_none()
+            }
+            Inst::IntArith { flag, .. } => flag.is_none(),
+            Inst::Call { call } => matches!(
+                self.body.calls[call.index()].callee,
+                Callee::Runtime(
+                    RtOp::MapHashStart
+                        | RtOp::MapStrongStart
+                        | RtOp::MapHashAddWord
+                        | RtOp::MapHashFinish
+                )
+            ),
+            _ => false,
+        }
+    }
+
+    fn emit_blocks(
+        &mut self,
+        order: &[usize],
+        fills: &[Option<c::fills::Fill>],
+        repeat_fills: &[Option<super::storage::RepeatFill>],
+        returns: &c::extent::ReturnSlots,
+        result_storage: Option<Value>,
+        signature: &abi::Signature,
+        switch_entry: bool,
+    ) -> Result<()> {
+        let body = self.body;
+        for &i in order {
+            let block = &body.blocks[i];
+            if i != 0 || switch_entry {
+                self.b.switch_to_block(self.blocks[i]);
+            }
+            self.hash_state = None;
+            self.law_enter(i)?;
+            let fill = fills.get(i).copied().flatten();
+            let repeat_fill = if fill.is_none() {
+                repeat_fills.get(i).copied().flatten()
+            } else {
+                None
+            };
+            let original_index = if let Some(fill) = fill {
+                let store = block
+                    .insts
+                    .get(&body.insts)
+                    .unwrap()
+                    .iter()
+                    .position(|inst| matches!(inst, Inst::Store { address, .. } if *address == fill.store))
+                    .unwrap();
+                let index = block.insts.start as usize + store;
+                self.at_anchor(
+                    body.inst_anchors.get(index).copied().flatten(),
+                    index as u32 + 1,
+                );
+                Some(self.bulk_fill(fill)?)
+            } else if let Some(fill) = repeat_fill {
+                let store = block
+                    .insts
+                    .get(&body.insts)
+                    .unwrap()
+                    .iter()
+                    .position(|inst| matches!(inst, Inst::Store { address, .. } if *address == fill.address))
+                    .unwrap();
+                let index = block.insts.start as usize + store;
+                self.at_anchor(
+                    body.inst_anchors.get(index).copied().flatten(),
+                    index as u32 + 1,
+                );
+                Some(self.bulk_repeat_fill(fill)?)
+            } else {
+                None
+            };
+            for (offset, inst) in block.insts.get(&body.insts).unwrap().iter().enumerate() {
+                let index = block.insts.start as usize + offset;
+                self.at_anchor(
+                    body.inst_anchors.get(index).copied().flatten(),
+                    index as u32 + 1,
+                );
+                self.contain.row = index;
+                if returns.copies.get(index) == Some(&true) {
+                    continue;
+                }
+                if matches!((fill, inst), (Some(fill), Inst::Store { address, .. }) if fill.store == *address)
+                {
+                    continue;
+                }
+                if matches!(
+                    (repeat_fill, inst),
+                    (
+                        Some(fill),
+                        Inst::Address { address, .. } | Inst::Store { address, .. }
+                    ) if fill.address == *address
+                ) {
+                    continue;
+                }
+                if !self.preserves_hash_state(inst) {
+                    self.flush_hash_state();
+                }
+                self.instruction(inst)?;
+            }
+            if let (Some(fill), Some(index)) = (fill, original_index) {
+                self.set(fill.index, index);
+            } else if let (Some(fill), Some(index)) = (repeat_fill, original_index) {
+                self.set(fill.index, index);
+            }
+            self.flush_hash_state();
+            self.at_anchor(block.anchor, body.insts.len() as u32 + i as u32 + 1);
+            match &body.terminators[i] {
+                Terminator::Return(range) => {
+                    if !body.parked_returns.contains(&BlockId(i as u32)) {
+                        self.law_leave(true)?;
+                    }
+                    let mut results = std::mem::take(&mut self.calls.results);
+                    results.clear();
+                    for &v in range.get(&body.pools.values).unwrap() {
+                        self.push_abi_parts(v, &mut results, true);
+                    }
+                    if let Some(record) = signature.record {
+                        if body.parked_returns.contains(&BlockId(i as u32)) {
+                            results.extend(record.fields().iter().map(|&(_, t)| self.bits(t, 0)));
+                        } else {
+                            abi::load_record(
+                                &mut self.b,
+                                record,
+                                self.record_dest.unwrap(),
+                                &mut results,
+                            );
+                        }
+                    }
+                    results.push(self.b.ins().iconst(types::I8, 0));
+                    signature.return_(&mut self.b, &results, result_storage);
+                    self.calls.results = results;
+                }
+                Terminator::Jump(e) => {
+                    let mut args = std::mem::take(&mut self.calls.edges[0]);
+                    let target = self.edge(*e, &mut args);
+                    self.b.ins().jump(target, &args);
+                    self.calls.edges[0] = args;
+                }
+                Terminator::Branch { condition, yes, no } => {
+                    self.law_reach(i)?;
+                    let cond = self.get(*condition);
+                    if let Some(flag) = self.decision(i) {
+                        self.set_flag(flag, Some(cond));
+                    }
+                    let mut ya = std::mem::take(&mut self.calls.edges[0]);
+                    let mut na = std::mem::take(&mut self.calls.edges[1]);
+                    let yes = self.edge(*yes, &mut ya);
+                    let no = self.edge(*no, &mut na);
+                    self.b.ins().brif(cond, yes, &ya, no, &na);
+                    self.calls.edges = [ya, na];
+                }
+                Terminator::Switch {
+                    value,
+                    arms,
+                    otherwise,
+                } => {
+                    let value = self.get(*value);
+                    let width = self.b.func.dfg.value_type(value).bits();
+                    let fits = |v: u64| width >= 64 || v >> width == 0;
+                    let mut args = std::mem::take(&mut self.calls.edges[0]);
+                    let flags = self.decision(i);
+                    let arms = arms.get(&body.pools.arms).unwrap();
+                    let mut switch = cranelift_frontend::Switch::new();
+                    let mut entries = Vec::with_capacity(arms.len() + 1);
+                    for (n, arm) in arms.iter().enumerate().filter(|(_, a)| fits(a.value)) {
+                        let entry = self.b.create_block();
+                        switch.set_entry(u128::from(arm.value), entry);
+                        entries.push((n as u32, arm.edge, entry));
+                    }
+                    let other = self.b.create_block();
+                    switch.emit(&mut self.b, value, other);
+                    entries.push((arms.len() as u32, *otherwise, other));
+                    for (n, edge, entry) in entries {
+                        self.b.switch_to_block(entry);
+                        if let Some(flag) = flags {
+                            self.set_flag(flag + n, None);
+                        }
+                        let target = self.edge(edge, &mut args);
+                        self.b.ins().jump(target, &args);
+                    }
+                    self.calls.edges[0] = args;
+                }
+                Terminator::Unreachable => {
+                    self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+                }
+                Terminator::Raise { cause, cleanup } => {
+                    match cause {
+                        RaiseCause::Unwrap(address) => self.record_unwrap(*address)?,
+                        RaiseCause::Bounds => self.record_failure(1)?,
+                        RaiseCause::Fail(address) => self.record_string(*address)?,
+                        assert @ RaiseCause::Assert { .. } => self.record_assert(*assert)?,
+                        RaiseCause::Capacity {
+                            requested,
+                            available,
+                        } => {
+                            let (requested, available) =
+                                (self.get(*requested), self.get(*available));
+                            self.record_capacity(requested, available)?
+                        }
+                    }
+                    self.fail_to(*cleanup);
+                }
+                Terminator::Propagate => self.fail_to(None),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ctx(&mut self) -> Value {
+        self.b.ins().get_pinned_reg(types::I64)
+    }
+
     pub fn get(&self, v: ValueId) -> Value {
         self.values[v.index()]
     }
@@ -556,11 +776,7 @@ impl Function<'_, '_, '_> {
     pub fn addr_parts(&mut self, a: AddressId) -> Address {
         match self.addresses[a.index()] {
             AddressValue::Direct(value) => value,
-            AddressValue::Snapshot(slot) => self
-                .b
-                .ins()
-                .stack_load(types::I64, types::I64, slot, 0)
-                .into(),
+            AddressValue::Snapshot(var) => self.b.use_var(var).into(),
         }
     }
     pub fn materialize(&mut self, address: Address) -> Value {
@@ -757,58 +973,18 @@ impl Function<'_, '_, '_> {
                 let v = self.scalar_unary(op, v)?;
                 self.set(result, v);
             }
-            // A read hint has no observable effect, so Cranelift emits nothing for it.
             Inst::StorageLive { slot } => self.zero_slot(slot)?,
             Inst::StorageDead { .. }
             | Inst::BuiltinUse { .. }
             | Inst::LoopIteration
             | Inst::Prefetch { .. } => {}
-            Inst::Address { address, fail } => {
-                let v = self.address(address, fail)?;
-                match self.addresses[address.index()] {
-                    AddressValue::Direct(_) => {
-                        self.addresses[address.index()] = AddressValue::Direct(v)
-                    }
-                    AddressValue::Snapshot(slot) => {
-                        let v = self.materialize(v);
-                        self.b.ins().stack_store(types::I64, v, slot, 0);
-                    }
-                }
-            }
+            Inst::Address { address, fail } => self.emit_address_inst(address, fail)?,
             Inst::Read {
                 result,
                 address,
                 mode,
-            } => {
-                let mut a = self.addr_parts(address);
-                let result_ty = self.body.values[result.index()];
-                if matches!(result_ty, Ty::Vector(_)) {
-                    self.load_vector(result, a);
-                    return Ok(());
-                }
-                if mode == c::ReadMode::PackEntry {
-                    let handle = self.materialize(a);
-                    a = self.b.ins().band_imm_s(handle, -2).into();
-                } else if let Some(offset) = mode.locator_offset() {
-                    a.base = self.b.ins().iadd_imm(a.base, offset as i64);
-                }
-                let flags = MemFlags::new();
-                let mut v = self.b.ins().load(ty(result_ty), flags, a.base, a.offset);
-                if matches!(mode, c::ReadMode::DescriptorCode | c::ReadMode::PackEntry) {
-                    let at = self.materialize(a);
-                    v = self.b.ins().iadd(at, v);
-                }
-                self.set(result, v);
-            }
-            Inst::Store { address, value } => {
-                let a = self.addr_parts(address);
-                if matches!(self.body.values[value.index()], Ty::Vector(_)) {
-                    self.store_vector(value, a);
-                    return Ok(());
-                }
-                let v = self.get(value);
-                self.b.ins().store(MemFlags::new(), v, a.base, a.offset);
-            }
+            } => self.emit_read(result, address, mode)?,
+            Inst::Store { address, value } => self.emit_store(address, value)?,
             Inst::UpdateMask {
                 result,
                 mask,
@@ -824,186 +1000,8 @@ impl Function<'_, '_, '_> {
                 };
                 self.set(result, v);
             }
-            Inst::Call { call } => {
-                let call = &self.body.calls[call.index()];
-                if self
-                    .law
-                    .as_ref()
-                    .is_some_and(|law| law.delegates(self.input, call.callee))
-                {
-                    self.law_hook(None, hirsel_core_layout::law::DELEGATE, None)?;
-                }
-                if let Callee::Runtime(op) = call.callee {
-                    return self.runtime_call(op, call);
-                }
-                if let Callee::PackExport(v) = call.callee {
-                    let signature = self.pack_signatures[call.signature.index()]
-                        .as_ref()
-                        .unwrap();
-                    let mut args = std::mem::take(&mut self.calls.args);
-                    args.clear();
-                    args.push(self.context);
-                    let actual = call.args.get(&self.body.pools.args).unwrap();
-                    let rest = if signature.dest {
-                        let Arg::Address(dest) = actual[0] else {
-                            unreachable!("destination-passing calls take an address first")
-                        };
-                        args.push(self.addr(dest));
-                        &actual[1..]
-                    } else {
-                        args.push(self.b.ins().iconst(types::I64, 0));
-                        actual
-                    };
-                    for &arg in rest {
-                        match arg {
-                            Arg::Value(v) => self.push_abi_parts(v, &mut args, false),
-                            Arg::Address(a) => args.push(self.addr(a)),
-                        }
-                    }
-                    let target = self.get(v);
-                    let sig = self.calls.pack_indirect(
-                        &mut self.b,
-                        call.signature.index(),
-                        &signature.clif,
-                    );
-                    let inst = self.b.ins().call_indirect(sig, target, &args);
-                    self.calls.args = args;
-                    let status = self.b.inst_results(inst)[0];
-                    self.call_failure(status, call.fail)?;
-                    return Ok(());
-                }
-                let public = &self.signatures[call.signature.index()];
-                let (signature, direct) = match call.callee {
-                    Callee::Direct(f) => match &self.private[f.index()] {
-                        Some((sig, id)) => (sig, Some(*id)),
-                        None => (public, Some(self.functions[f.index()])),
-                    },
-                    _ => (public, None),
-                };
-                let storage = signature
-                    .indirect
-                    .then(|| self.calls.storage(&mut self.b, signature.size));
-                let mut args = std::mem::take(&mut self.calls.args);
-                args.clear();
-                if let Some(storage) = storage {
-                    args.push(storage);
-                }
-                if !matches!(call.callee, Callee::Direct(f) if self.private[f.index()].is_some()) {
-                    args.push(self.context);
-                }
-                let actual = call.args.get(&self.body.pools.args).unwrap();
-                let dest = if signature.dest || signature.record.is_some() {
-                    let Arg::Address(dest) = actual[0] else {
-                        unreachable!("a destination or record is passed first by address")
-                    };
-                    Some(self.addr(dest))
-                } else {
-                    None
-                };
-                let mut closure_code = None;
-                let mut closure_env = None;
-                if let Callee::Closure(addr) = call.callee {
-                    let at = self.addr(addr);
-                    closure_code = Some(self.b.ins().load(types::I64, MemFlags::new(), at, 0));
-                    closure_env = Some(self.b.ins().load(types::I64, MemFlags::new(), at, 8));
-                }
-                if signature.dest {
-                    args.push(dest.unwrap());
-                }
-                let param_records = if let Some(env) = closure_env {
-                    args.push(env);
-                    &signature.param_records[1..]
-                } else {
-                    &signature.param_records[..]
-                };
-                for (&arg, record) in actual[usize::from(dest.is_some())..]
-                    .iter()
-                    .zip(param_records)
-                {
-                    match arg {
-                        Arg::Value(v) => self.push_abi_parts(v, &mut args, false),
-                        Arg::Address(a) => {
-                            let address = self.addr(a);
-                            if let Some(record) = *record {
-                                abi::load_record(&mut self.b, record, address, &mut args);
-                            } else {
-                                args.push(address);
-                            }
-                        }
-                    }
-                }
-                let site = match call.callee {
-                    Callee::Direct(f) if !self.input.passes_caller_site(f) => {
-                        self.b.ins().iconst(types::I64, 0)
-                    }
-                    _ => self.site()?,
-                };
-                args.push(site);
-                let inst = match call.callee {
-                    Callee::Direct(_) => {
-                        let f = self
-                            .calls
-                            .reference(self.object, &mut self.b, direct.unwrap());
-                        self.b.ins().call(f, &args)
-                    }
-                    Callee::Indirect(v) => {
-                        let v = self.get(v);
-                        let sig = self.calls.indirect(
-                            &mut self.b,
-                            call.signature.index(),
-                            &signature.clif,
-                        );
-                        self.b.ins().call_indirect(sig, v, &args)
-                    }
-                    Callee::Closure(_) => {
-                        let code = closure_code.unwrap();
-                        let sig = self.calls.indirect(
-                            &mut self.b,
-                            call.signature.index(),
-                            &signature.clif,
-                        );
-                        self.b.ins().call_indirect(sig, code, &args)
-                    }
-                    Callee::Runtime(_) | Callee::PackExport(_) => unreachable!("emitted above"),
-                };
-                self.calls.args = args;
-                let mut returned = [Value::from_u32(0); 3];
-                let len = self.b.inst_results(inst).len();
-                returned[..len].copy_from_slice(self.b.inst_results(inst));
-                let mut results = std::mem::take(&mut self.calls.results);
-                results.clear();
-                signature.unpack(&mut self.b, &returned[..len], storage, |value| {
-                    results.push(value)
-                });
-                let status = results.pop().unwrap();
-                if !self.failures.call_is_infallible(call.callee) {
-                    self.call_failure(status, call.fail)?;
-                }
-                if signature.record.is_some() {
-                    abi::store_result(&mut self.b, signature, dest.unwrap(), &results);
-                }
-                let mut physical = results.iter().copied();
-                for &v in call.results.get(&self.body.pools.values).unwrap() {
-                    let t = self.body.values[v.index()];
-                    let native = super::float_simd::ssa_type(t);
-                    for part in 0..=usize::from(simd::two_halves(t)) {
-                        let value = super::float_simd::reinterpret(
-                            &mut self.b,
-                            native,
-                            physical.next().unwrap(),
-                        );
-                        self.set_vector_part(v, part, value);
-                    }
-                }
-                self.calls.results = results;
-            }
-            Inst::Closure { to, code, env } => {
-                let to = self.addr(to);
-                let code = self.get(code);
-                let env = self.get(env);
-                self.b.ins().store(MemFlags::new(), code, to, 0);
-                self.b.ins().store(MemFlags::new(), env, to, 8);
-            }
+            Inst::Call { call } => self.emit_call(call)?,
+            Inst::Closure { to, code, env } => self.emit_closure(to, code, env),
             Inst::Carrier { to, kind } => self.write_carrier(to, kind),
             _ => self.memory(inst)?,
         }

@@ -16,6 +16,7 @@ use hirsel_core_layout::{CAbi, Target};
 use hirsel_core_layout::abi_layout as memory_layout;
 
 mod abi;
+mod alias;
 pub use abi::{Signature as NativeSignature, c_param};
 mod batch;
 pub use batch::BatchEmitter;
@@ -56,6 +57,7 @@ pub mod profile;
 mod scalar;
 mod simd;
 mod sites;
+mod slots;
 mod storage;
 mod task_entry;
 mod tasks;
@@ -161,6 +163,7 @@ pub(super) struct Tables<'a> {
     site_constants: std::cell::RefCell<sites::Constants>,
     runtimes: &'a std::cell::RefCell<calls::Imports>,
     component: bool,
+    optimized: bool,
 }
 
 impl Tables<'_> {
@@ -879,6 +882,7 @@ fn emit_with(
                 site_constants: Default::default(),
                 runtimes: &runtimes,
                 component: component.is_some(),
+                optimized: fallback.is_none(),
             }
         };
     }

@@ -7,6 +7,7 @@ use cranelift_codegen::ir::{
 
 impl Function<'_, '_, '_> {
     fn piece_copy(&mut self, to: Value, from: Value, pieces: &[(u64, u64)]) {
+        let flags = Self::program_mem_flags();
         let loaded: Vec<_> = pieces
             .iter()
             .map(|&(at, width)| {
@@ -17,11 +18,11 @@ impl Function<'_, '_, '_> {
                     _ => types::I8,
                 };
                 let at = at as i32;
-                (self.b.ins().load(ty, MemFlagsData::new(), from, at), at)
+                (self.b.ins().load(ty, flags, from, at), at)
             })
             .collect();
         for (value, at) in loaded {
-            self.b.ins().store(MemFlagsData::new(), value, to, at);
+            self.b.ins().store(flags, value, to, at);
         }
     }
 
@@ -42,6 +43,7 @@ impl Function<'_, '_, '_> {
         }
         // Unaligned, exact-width accesses. Keep all source bytes in registers
         // before storing, including odd tails and the 24-byte sequence carrier.
+        let flags = Self::program_mem_flags();
         let mut loaded = [None; 11];
         let mut offset = 0;
         for chunk in &mut loaded {
@@ -60,12 +62,12 @@ impl Function<'_, '_, '_> {
             } else {
                 (1, types::I8)
             };
-            let value = self.b.ins().load(ty, MemFlagsData::new(), from, offset);
+            let value = self.b.ins().load(ty, flags, from, offset);
             *chunk = Some((value, offset));
             offset += width;
         }
         for (value, offset) in loaded.into_iter().flatten() {
-            self.b.ins().store(MemFlagsData::new(), value, to, offset);
+            self.b.ins().store(flags, value, to, offset);
         }
         true
     }
@@ -80,16 +82,36 @@ impl Function<'_, '_, '_> {
         self.calls
             .c(self.object, &mut self.b, name, params, results, args)
     }
+    pub fn ctx_call(
+        &mut self,
+        name: native_import::Symbol,
+        params: &[Ty],
+        results: &[Ty],
+        rest: &[Value],
+    ) -> Result<calls::NativeValues> {
+        let ctx = self.ctx();
+        let mut all = [ctx; 16];
+        all[1..=rest.len()].copy_from_slice(rest);
+        self.calls.c(
+            self.object,
+            &mut self.b,
+            name,
+            params,
+            results,
+            &all[..=rest.len()],
+        )
+    }
     pub(super) fn step_paid(&mut self, count: Value) -> usize {
         // A closed component's work is the host's, not the guest's.
         if self.calls.component {
             return 0;
         }
         let field = memory_layout::CONTEXT_STEPS as i32;
-        let flags = MemFlagsData::trusted();
-        let before = self.b.ins().load(types::I64, flags, self.context, field);
+        let flags = self.step_mem_flags();
+        let ctx = self.ctx();
+        let before = self.b.ins().load(types::I64, flags, ctx, field);
         let after = self.b.ins().isub(before, count);
-        self.b.ins().store(flags, after, self.context, field);
+        self.b.ins().store(flags, after, ctx, field);
         0
     }
 
@@ -99,33 +121,31 @@ impl Function<'_, '_, '_> {
             return 1;
         }
         let field = memory_layout::CONTEXT_STEPS as i32;
-        let flags = MemFlagsData::trusted();
-        let window = self.b.ins().load(types::I64, flags, self.context, field);
+        let flags = self.step_mem_flags();
+        let ctx = self.ctx();
+        let window = self.b.ins().load(types::I64, flags, ctx, field);
         let positive = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, window, 0);
         let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, count, window);
         *output = self.b.ins().band(positive, fits);
         1
     }
     fn step(&mut self, fail: Option<BlockId>) -> Result<()> {
-        if self.calls.component {
+        if self.calls.component || self.step_free {
             return Ok(());
         }
         // Keep the counter in its existing Context word. A function-long SSA
         // window links every slow-path join; coalescing that chain retains
         // quadratic range-list storage in the backtracking allocator's arena.
-        let before = self.b.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            self.context,
-            memory_layout::CONTEXT_STEPS as i32,
-        );
+        let flags = self.step_mem_flags();
+        let ctx = self.ctx();
+        let before = self
+            .b
+            .ins()
+            .load(types::I64, flags, ctx, memory_layout::CONTEXT_STEPS as i32);
         let after = self.b.ins().iadd_imm_s(before, -1);
-        self.b.ins().store(
-            MemFlagsData::trusted(),
-            after,
-            self.context,
-            memory_layout::CONTEXT_STEPS as i32,
-        );
+        self.b
+            .ins()
+            .store(flags, after, ctx, memory_layout::CONTEXT_STEPS as i32);
         let exhausted = self
             .b
             .ins()
@@ -136,11 +156,12 @@ impl Function<'_, '_, '_> {
         self.b.ins().brif(exhausted, slow, &[], ready, &[]);
         self.b.switch_to_block(slow);
         let site = self.site()?;
+        let slow_ctx = self.ctx();
         let status = self.c_call(
             hirsel_core_step_out,
             &[RAW_PTR, Ty::Scalar(Scalar::U64)],
             &[Ty::Scalar(Scalar::U8)],
-            &[self.context, site],
+            &[slow_ctx, site],
         )?[0];
         self.call_failure(status, fail)?;
         self.b.ins().jump(ready, &[]);
@@ -150,10 +171,11 @@ impl Function<'_, '_, '_> {
     /// FAIL-17: refuse the activation when the stack pointer, this function's
     /// frame made, lies below the task's stack limit.
     fn stack_check(&mut self, fail: Option<BlockId>) -> Result<()> {
+        let ctx = self.ctx();
         let limit = self.b.ins().load(
             types::I64,
             MemFlagsData::trusted(),
-            self.context,
+            ctx,
             memory_layout::CONTEXT_STACK_LIMIT as i32,
         );
         let sp = self.b.ins().get_stack_pointer(types::I64);
@@ -164,11 +186,12 @@ impl Function<'_, '_, '_> {
         self.b.ins().brif(below, slow, &[], ready, &[]);
         self.b.switch_to_block(slow);
         let site = self.site()?;
+        let slow_ctx = self.ctx();
         let status = self.c_call(
             hirsel_core_stack_out,
             &[RAW_PTR, Ty::Scalar(Scalar::U64)],
             &[Ty::Scalar(Scalar::U8)],
-            &[self.context, site],
+            &[slow_ctx, site],
         )?[0];
         self.call_failure(status, fail)?;
         self.b.ins().jump(ready, &[]);
@@ -191,7 +214,7 @@ impl Function<'_, '_, '_> {
                 size,
                 align,
             } => {
-                let ctx = self.context;
+                let ctx = self.ctx();
                 if place == AllocPlace::ConstantCharge {
                     let skipped = self
                         .b
@@ -341,7 +364,8 @@ impl Function<'_, '_, '_> {
                     if count == Counted::Arc {
                         let inline = self.b.create_block();
                         let replay = self.b.create_block();
-                        fast::branch_on_arc_replay(&mut self.b, self.context, inline, replay);
+                        let ctx = self.ctx();
+                        fast::branch_on_arc_replay(&mut self.b, ctx, inline, replay);
                         self.b.switch_to_block(replay);
                         let atomic = self.b.ins().iconst(types::I8, 1);
                         self.c_call(
@@ -398,11 +422,12 @@ impl Function<'_, '_, '_> {
             }
             Inst::Share { to, node, kind } => {
                 let node = self.get(node);
+                let ctx = self.ctx();
                 fast::share(
                     &mut self.b,
                     &mut self.calls,
                     self.object,
-                    self.context,
+                    ctx,
                     node,
                     kind == Counted::Arc,
                 )?;
@@ -415,7 +440,8 @@ impl Function<'_, '_, '_> {
                     let replay = self.b.create_block();
                     let done = self.b.create_block();
                     self.b.append_block_param(done, types::I8);
-                    fast::branch_on_arc_replay(&mut self.b, self.context, inline, replay);
+                    let ctx = self.ctx();
+                    fast::branch_on_arc_replay(&mut self.b, ctx, inline, replay);
                     self.b.switch_to_block(replay);
                     let atomic = self.b.ins().iconst(types::I8, 1);
                     let unique = self.c_call(
@@ -454,11 +480,12 @@ impl Function<'_, '_, '_> {
                     self.layouts[ty.index()].logical_size.unwrap(),
                 )
                 .unwrap();
+                let ctx = self.ctx();
                 fast::release(
                     &mut self.b,
                     &mut self.calls,
                     self.object,
-                    [self.context, node],
+                    [ctx, node],
                     (
                         charge,
                         (!hirsel_core_layout::terminal(
@@ -504,11 +531,12 @@ impl Function<'_, '_, '_> {
             Inst::Free { block, charge } => {
                 let block = self.get(block);
                 let charge = self.get(charge);
+                let ctx = self.ctx();
                 fast::free(
                     &mut self.b,
                     &mut self.calls,
                     self.object,
-                    self.context,
+                    ctx,
                     block,
                     charge,
                 )?;
@@ -524,11 +552,11 @@ impl Function<'_, '_, '_> {
                     let len = self.load_word(at, 8);
                     let cap = self.load_word(at, 16);
                     let stride = self.b.ins().iconst(types::I64, stride as i64);
-                    let promoted = self.c_call(
+                    let promoted = self.ctx_call(
                         hirsel_core_promote_frame_list,
                         &[p, p, u, u, u],
                         &[p],
-                        &[self.context, data, cap, len, stride],
+                        &[data, cap, len, stride],
                     )?[0];
                     self.store_word(at, 0, promoted);
                 }

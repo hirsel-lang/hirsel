@@ -1,8 +1,38 @@
 use super::*;
 
 impl Function<'_, '_, '_> {
+    fn carrier_source(&mut self, from: c::AddressId) -> std::result::Result<[Value; 3], Value> {
+        if let Some(super::slots::PromotedAddress::CarrierSlot(slot)) =
+            self.promoted_addresses[from.index()]
+        {
+            let super::place::SlotHome::CarrierVars(vars) = self.slots[slot.index()] else {
+                unreachable!("promoted carrier slot");
+            };
+            return Ok([
+                self.b.use_var(vars[0]),
+                self.b.use_var(vars[1]),
+                self.b.use_var(vars[2]),
+            ]);
+        }
+        Err(self.addr(from))
+    }
+
     pub(super) fn write_carrier(&mut self, to: c::AddressId, kind: c::CarrierKind) {
-        let dst = self.addr(to);
+        let flags = Self::program_mem_flags();
+        let promoted_to = match self.promoted_addresses[to.index()] {
+            Some(super::slots::PromotedAddress::CarrierSlot(slot)) => {
+                let super::place::SlotHome::CarrierVars(vars) = self.slots[slot.index()] else {
+                    unreachable!("promoted carrier slot");
+                };
+                Some(vars)
+            }
+            _ => None,
+        };
+        let dst = if promoted_to.is_some() {
+            None
+        } else {
+            Some(self.addr(to))
+        };
         let zero = self.b.ins().iconst(types::I64, 0);
         let (data, len, cap) = match kind {
             c::CarrierKind::Empty => {
@@ -31,7 +61,6 @@ impl Function<'_, '_, '_> {
                 capacity,
             } => (self.get(block), self.get(len), self.get(capacity)),
             c::CarrierKind::Slice { from, lo, hi } => {
-                let fp = self.addr(from);
                 let lo = self.get(lo);
                 let hi = self.get(hi);
                 let stride =
@@ -43,24 +72,36 @@ impl Function<'_, '_, '_> {
                     };
                 let len = self.b.ins().isub(hi, lo);
                 let off = self.b.ins().imul_imm(lo, stride as i64);
-                let data =
-                    if c::carrier_edge(&self.input.types, self.body.addresses[from.index()].ty)
-                        .is_some()
-                    {
-                        let src_data = self.b.ins().load(types::I64, MemFlags::new(), fp, 0);
+                let data = match self.carrier_source(from) {
+                    Ok([src_data, _, _]) => {
                         let is_null = self.b.ins().icmp_imm(IntCC::Equal, src_data, 0);
                         let shifted = self.b.ins().iadd(src_data, off);
                         self.b.ins().select(is_null, zero, shifted)
-                    } else {
-                        self.b.ins().iadd(fp, off)
-                    };
+                    }
+                    Err(fp) => {
+                        if c::carrier_edge(&self.input.types, self.body.addresses[from.index()].ty)
+                            .is_some()
+                        {
+                            let src_data = self.b.ins().load(types::I64, flags, fp, 0);
+                            let is_null = self.b.ins().icmp_imm(IntCC::Equal, src_data, 0);
+                            let shifted = self.b.ins().iadd(src_data, off);
+                            self.b.ins().select(is_null, zero, shifted)
+                        } else {
+                            self.b.ins().iadd(fp, off)
+                        }
+                    }
+                };
                 (data, len, len)
             }
             c::CarrierKind::Column { from, field } => {
-                let fp = self.addr(from);
-                let src_data = self.b.ins().load(types::I64, MemFlags::new(), fp, 0);
-                let src_len = self.b.ins().load(types::I64, MemFlags::new(), fp, 8);
-                let src_cap = self.b.ins().load(types::I64, MemFlags::new(), fp, 16);
+                let (src_data, src_len, src_cap) = match self.carrier_source(from) {
+                    Ok([d, l, c]) => (d, l, c),
+                    Err(fp) => (
+                        self.b.ins().load(types::I64, flags, fp, 0),
+                        self.b.ins().load(types::I64, flags, fp, 8),
+                        self.b.ins().load(types::I64, flags, fp, 16),
+                    ),
+                };
                 let mut off = zero;
                 if let Some(hirsel_core_layout::FieldTy::Columns(row)) =
                     c::carrier_edge(&self.input.types, self.body.addresses[from.index()].ty)
@@ -91,7 +132,7 @@ impl Function<'_, '_, '_> {
                 let len = self.b.ins().iconst(types::I64, bytes.len() as i64);
                 let at = self.b.ins().iconst(types::I64, at as i64);
                 let w = self.b.ins().iconst(types::I64, width.bytes() as i64);
-                self.b.ins().store(MemFlags::new(), w, dst, 24);
+                self.b.ins().store(flags, w, dst.unwrap(), 24);
                 (window, len, at)
             }
             c::CarrierKind::Static { data, len } => {
@@ -107,7 +148,7 @@ impl Function<'_, '_, '_> {
                     .object
                     .declare_data_in_func(self.statics[data.index()], self.b.func);
                 let base = self.b.ins().symbol_value(types::I64, global);
-                let len = self.b.ins().load(types::I64, MemFlags::new(), base, 0);
+                let len = self.b.ins().load(types::I64, flags, base, 0);
                 let empty = self.b.ins().icmp_imm(IntCC::Equal, len, 0);
                 let payload = self.b.ins().iadd_imm(base, 8);
                 let data = self.b.ins().select(empty, zero, payload);
@@ -115,7 +156,7 @@ impl Function<'_, '_, '_> {
             }
             c::CarrierKind::DescriptorIdentity { descriptor } => {
                 let d = self.get(descriptor);
-                let len = self.b.ins().load(types::I64, MemFlags::new(), d, 8);
+                let len = self.b.ins().load(types::I64, flags, d, 8);
                 let empty = self.b.ins().icmp_imm(IntCC::Equal, len, 0);
                 let payload = self.b.ins().iadd_imm(d, 24);
                 let data = self.b.ins().select(empty, zero, payload);
@@ -123,9 +164,9 @@ impl Function<'_, '_, '_> {
             }
             c::CarrierKind::DescriptorRevision { descriptor } => {
                 let d = self.get(descriptor);
-                let rel = self.b.ins().load(types::I64, MemFlags::new(), d, 16);
+                let rel = self.b.ins().load(types::I64, flags, d, 16);
                 let rev = self.b.ins().iadd(d, rel);
-                let len = self.b.ins().load(types::I64, MemFlags::new(), rev, 0);
+                let len = self.b.ins().load(types::I64, flags, rev, 0);
                 let empty = self.b.ins().icmp_imm(IntCC::Equal, len, 0);
                 let payload = self.b.ins().iadd_imm(rev, 8);
                 let data = self.b.ins().select(empty, zero, payload);
@@ -137,9 +178,13 @@ impl Function<'_, '_, '_> {
                 capacity,
             } => (self.addr(storage), self.get(len), self.get(capacity)),
             c::CarrierKind::MapGroups { from } => {
-                let fp = self.addr(from);
-                let src_data = self.b.ins().load(types::I64, MemFlags::new(), fp, 0);
-                let src_cap = self.b.ins().load(types::I64, MemFlags::new(), fp, 16);
+                let (src_data, src_cap) = match self.carrier_source(from) {
+                    Ok([d, _, c]) => (d, c),
+                    Err(fp) => (
+                        self.b.ins().load(types::I64, flags, fp, 0),
+                        self.b.ins().load(types::I64, flags, fp, 16),
+                    ),
+                };
                 let map_ft =
                     c::carrier_edge(&self.input.types, self.body.addresses[from.index()].ty)
                         .expect("wf: map_groups source is map");
@@ -151,9 +196,9 @@ impl Function<'_, '_, '_> {
                 )
                 .expect("map regions");
                 let off =
-                    regions[2].lower_offset(&mut super::storage::Steps(&mut self.b), &src_cap);
+                    regions[2].lower_offset(&mut super::storage::Steps::new(&mut self.b), &src_cap);
                 let bytes =
-                    regions[2].lower_count(&mut super::storage::Steps(&mut self.b), &src_cap);
+                    regions[2].lower_count(&mut super::storage::Steps::new(&mut self.b), &src_cap);
                 let cap_zero = self.b.ins().icmp_imm(IntCC::Equal, src_cap, 0);
                 let data_zero = self.b.ins().icmp_imm(IntCC::Equal, src_data, 0);
                 let empty = self.b.ins().bor(cap_zero, data_zero);
@@ -163,16 +208,24 @@ impl Function<'_, '_, '_> {
                 (data, len, len)
             }
             c::CarrierKind::LocatorWindow { from } => {
-                let fp = self.addr(from);
-                let base = self.b.ins().load(types::I64, MemFlags::new(), fp, 0);
-                let len = self.b.ins().load(types::I64, MemFlags::new(), fp, 8);
+                let (base, len) = match self.carrier_source(from) {
+                    Ok([d, l, _]) => (d, l),
+                    Err(fp) => (
+                        self.b.ins().load(types::I64, flags, fp, 0),
+                        self.b.ins().load(types::I64, flags, fp, 8),
+                    ),
+                };
                 (base, len, len)
             }
             c::CarrierKind::FrozenView { from } => {
-                let fp = self.addr(from);
-                let src_data = self.b.ins().load(types::I64, MemFlags::new(), fp, 0);
-                let meta = self.b.ins().load(types::I64, MemFlags::new(), fp, 8);
-                let src_cap = self.b.ins().load(types::I64, MemFlags::new(), fp, 16);
+                let (src_data, meta, src_cap) = match self.carrier_source(from) {
+                    Ok([d, m, c]) => (d, m, c),
+                    Err(fp) => (
+                        self.b.ins().load(types::I64, flags, fp, 0),
+                        self.b.ins().load(types::I64, flags, fp, 8),
+                        self.b.ins().load(types::I64, flags, fp, 16),
+                    ),
+                };
                 let tag = self.b.ins().band_imm(meta, 1);
                 let is_static = self.b.ins().icmp_imm(IntCC::NotEqual, tag, 0);
                 let heap_len = self.b.ins().ushr_imm(meta, 1);
@@ -182,8 +235,15 @@ impl Function<'_, '_, '_> {
                 (data, len, self.b.ins().select(empty, zero, src_cap))
             }
         };
-        self.b.ins().store(MemFlags::new(), data, dst, 0);
-        self.b.ins().store(MemFlags::new(), len, dst, 8);
-        self.b.ins().store(MemFlags::new(), cap, dst, 16);
+        if let Some(vars) = promoted_to {
+            self.b.def_var(vars[0], data);
+            self.b.def_var(vars[1], len);
+            self.b.def_var(vars[2], cap);
+        } else {
+            let dst = dst.unwrap();
+            self.b.ins().store(flags, data, dst, 0);
+            self.b.ins().store(flags, len, dst, 8);
+            self.b.ins().store(flags, cap, dst, 16);
+        }
     }
 }

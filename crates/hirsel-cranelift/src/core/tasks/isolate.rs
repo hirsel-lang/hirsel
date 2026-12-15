@@ -10,11 +10,11 @@ impl Function<'_, '_, '_> {
         fail: Option<BlockId>,
         outputs: &mut [Value],
     ) -> Result<usize> {
-        let reserve = [self.context, args.first().copied().unwrap_or(self.context)];
+        let ctx = self.ctx();
+        let reserve = [ctx, args.first().copied().unwrap_or(ctx)];
         match op {
             RtOp::IsolateEnter { reserve: false } => {
-                let values =
-                    self.c_call(hirsel_core_isolate_enter, &[P], &[B, U], &[self.context])?;
+                let values = self.ctx_call(hirsel_core_isolate_enter, &[P], &[B, U], &[])?;
                 outputs[0] = values[0];
                 outputs[1] = values[1];
                 Ok(2)
@@ -50,14 +50,13 @@ impl Function<'_, '_, '_> {
                 Ok(1)
             }
             RtOp::IsolateCatch { reserve: false } => {
-                let values =
-                    self.c_call(hirsel_core_isolate_catch, &[P], &[P, K], &[self.context])?;
+                let values = self.ctx_call(hirsel_core_isolate_catch, &[P], &[P, K], &[])?;
                 self.call_failure(values[1], fail)?;
                 outputs[0] = values[0];
                 Ok(1)
             }
             RtOp::ReserveNew => {
-                outputs[0] = self.c_call(hirsel_core_reserve_new, &[P], &[U], &[self.context])?[0];
+                outputs[0] = self.ctx_call(hirsel_core_reserve_new, &[P], &[U], &[])?[0];
                 Ok(1)
             }
             _ => unreachable!("isolate row selected by runtime_call"),

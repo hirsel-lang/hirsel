@@ -76,11 +76,11 @@ impl Function<'_, '_, '_> {
                         .ins()
                         .store(MemFlagsData::trusted(), zero, descriptor, 24);
                 }
-                let result = self.c_call(
+                let result = self.ctx_call(
                     hirsel_core_held_new,
                     &[P, P, P, U, P],
                     &[P, U],
-                    &[self.context, args[0], args[1], args[2], descriptor],
+                    &[args[0], args[1], args[2], descriptor],
                 )?;
                 outputs[0] = result[0];
                 outputs[1] = result[1];

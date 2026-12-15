@@ -32,13 +32,14 @@ impl Function<'_, '_, '_> {
                 .get(&self.body.pools.values)
                 .unwrap();
             let db = self.get(params[0]);
+            let ctx = self.ctx();
             let status = self.calls.c(
                 self.object,
                 &mut self.b,
                 hirsel_core_test_db_teardown,
                 &[RAW_PTR, RAW_PTR, Ty::Scalar(Scalar::U64)],
                 &[Ty::Scalar(Scalar::Bool)],
-                &[self.context, db, self.caller_site],
+                &[ctx, db, self.caller_site],
             )?[0];
             self.call_failure(status, None)?;
         }
@@ -128,13 +129,14 @@ impl Function<'_, '_, '_> {
         {
             let label = self.get(hook.value);
             let predicate = self.get(predicate);
+            let ctx = self.ctx();
             self.calls.c(
                 self.object,
                 &mut self.b,
                 hirsel_core_law_witness,
                 &[RAW_PTR, Ty::Scalar(Scalar::Bool), RAW_PTR],
                 &[],
-                &[label, predicate, self.context],
+                &[label, predicate, ctx],
             )?;
             return Ok(());
         }
@@ -178,6 +180,7 @@ impl Function<'_, '_, '_> {
         } else {
             self.b.ins().iconst(types::I64, 0)
         };
+        let ctx = self.ctx();
         self.calls.c(
             self.object,
             &mut self.b,
@@ -192,7 +195,7 @@ impl Function<'_, '_, '_> {
                 Ty::Scalar(Scalar::U64),
             ],
             &[],
-            &[self.context, op, callee, site, value, descriptor, len],
+            &[ctx, op, callee, site, value, descriptor, len],
         )?;
         Ok(())
     }

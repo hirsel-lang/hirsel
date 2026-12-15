@@ -1,17 +1,156 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(in crate::core) struct HashStateCache {
+    state: Value,
+    words: [Value; 5],
+    dirty: bool,
+}
+
 impl Function<'_, '_, '_> {
+    pub(in crate::core) fn flush_hash_state(&mut self) {
+        if let Some(cache) = self.hash_state.take()
+            && cache.dirty
+        {
+            for (i, word) in cache.words.into_iter().enumerate() {
+                let flags = self.hash_state_flags(i);
+                self.b.ins().store(flags, word, cache.state, (i * 8) as i32);
+            }
+        }
+    }
+
     pub(super) fn map_fast_salt(&mut self, index: i32) -> Value {
+        let ctx = self.ctx();
         let at = memory_layout::CONTEXT_MAP_FAST_SALT as i32 + index * 8;
         self.b
             .ins()
-            .load(types::I64, MemFlagsData::new(), self.context, at)
+            .load(types::I64, Self::invariant_ctx_flags(), ctx, at)
     }
 
     pub(super) fn map_fold(&mut self, a: Value, b: Value) -> Value {
         let lo = self.b.ins().imul(a, b);
         let hi = self.b.ins().umulhi(a, b);
         self.b.ins().bxor(lo, hi)
+    }
+
+    fn sip_round(&mut self, lanes: &mut [Value; 4]) {
+        let [v0, v1, v2, v3] = lanes;
+        *v0 = self.b.ins().iadd(*v0, *v1);
+        *v1 = self.b.ins().rotl_imm_u(*v1, 13);
+        *v1 = self.b.ins().bxor(*v1, *v0);
+        *v0 = self.b.ins().rotl_imm_u(*v0, 32);
+        *v2 = self.b.ins().iadd(*v2, *v3);
+        *v3 = self.b.ins().rotl_imm_u(*v3, 16);
+        *v3 = self.b.ins().bxor(*v3, *v2);
+        *v0 = self.b.ins().iadd(*v0, *v3);
+        *v3 = self.b.ins().rotl_imm_u(*v3, 21);
+        *v3 = self.b.ins().bxor(*v3, *v0);
+        *v2 = self.b.ins().iadd(*v2, *v1);
+        *v1 = self.b.ins().rotl_imm_u(*v1, 17);
+        *v1 = self.b.ins().bxor(*v1, *v2);
+        *v2 = self.b.ins().rotl_imm_u(*v2, 32);
+    }
+
+    pub(super) fn map_hash_word(&mut self, word: Value, key_offset: usize) -> Value {
+        let ctx = self.ctx();
+        let key_flags = Self::invariant_ctx_flags();
+        let mut lanes = [0, 8, 16, 24].map(|off| {
+            self.b
+                .ins()
+                .load(types::I64, key_flags, ctx, (key_offset + off) as i32)
+        });
+        let tail = self.b.ins().iconst(types::I64, (8u64 << 56) as i64);
+        for message in [word, tail] {
+            lanes[3] = self.b.ins().bxor(lanes[3], message);
+            self.sip_round(&mut lanes);
+            lanes[0] = self.b.ins().bxor(lanes[0], message);
+        }
+        lanes[2] = self.b.ins().bxor_imm_u(lanes[2], 0xff);
+        for _ in 0..3 {
+            self.sip_round(&mut lanes);
+        }
+        let left = self.b.ins().bxor(lanes[0], lanes[1]);
+        let right = self.b.ins().bxor(lanes[2], lanes[3]);
+        self.b.ins().bxor(left, right)
+    }
+
+    pub(super) fn map_hash_start(&mut self, state: Value, key_offset: usize) {
+        if let Some(cache) = self.hash_state
+            && cache.state != state
+        {
+            self.flush_hash_state();
+        }
+        let ctx = self.ctx();
+        let key_flags = Self::invariant_ctx_flags();
+        let v0 = self
+            .b
+            .ins()
+            .load(types::I64, key_flags, ctx, key_offset as i32);
+        let v1 = self
+            .b
+            .ins()
+            .load(types::I64, key_flags, ctx, (key_offset + 8) as i32);
+        let v2 = self
+            .b
+            .ins()
+            .load(types::I64, key_flags, ctx, (key_offset + 16) as i32);
+        let v3 = self
+            .b
+            .ins()
+            .load(types::I64, key_flags, ctx, (key_offset + 24) as i32);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        self.hash_state = Some(HashStateCache {
+            state,
+            words: [v0, v1, v2, v3, zero],
+            dirty: true,
+        });
+    }
+
+    pub(super) fn map_hash_add_word(&mut self, state: Value, word: Value) {
+        let mut words = if let Some(cache) = self.hash_state
+            && cache.state == state
+        {
+            cache.words
+        } else {
+            self.flush_hash_state();
+            let f = [0, 1, 2, 3, 4].map(|i| self.hash_state_flags(i));
+            [0, 1, 2, 3, 4].map(|i| self.b.ins().load(types::I64, f[i], state, (i * 8) as i32))
+        };
+        let mut lanes = [words[0], words[1], words[2], words[3]];
+        lanes[3] = self.b.ins().bxor(lanes[3], word);
+        self.sip_round(&mut lanes);
+        lanes[0] = self.b.ins().bxor(lanes[0], word);
+        let len = self.b.ins().iadd_imm_s(words[4], 8);
+        words = [lanes[0], lanes[1], lanes[2], lanes[3], len];
+        self.hash_state = Some(HashStateCache {
+            state,
+            words,
+            dirty: true,
+        });
+    }
+
+    pub(super) fn map_hash_finish(&mut self, state: Value) -> Value {
+        let words = if let Some(cache) = self.hash_state
+            && cache.state == state
+        {
+            cache.words
+        } else {
+            self.flush_hash_state();
+            let f = [0, 1, 2, 3, 4].map(|i| self.hash_state_flags(i));
+            [0, 1, 2, 3, 4].map(|i| self.b.ins().load(types::I64, f[i], state, (i * 8) as i32))
+        };
+        let mut lanes = [words[0], words[1], words[2], words[3]];
+        let final_word = self.b.ins().ishl_imm_u(words[4], 56);
+        lanes[3] = self.b.ins().bxor(lanes[3], final_word);
+        self.sip_round(&mut lanes);
+        lanes[0] = self.b.ins().bxor(lanes[0], final_word);
+        lanes[2] = self.b.ins().bxor_imm_u(lanes[2], 0xff);
+        for _ in 0..3 {
+            self.sip_round(&mut lanes);
+        }
+        let left = self.b.ins().bxor(lanes[0], lanes[1]);
+        let right = self.b.ins().bxor(lanes[2], lanes[3]);
+        self.b.ins().bxor(left, right)
     }
 
     pub(super) fn map_place_bytes(&mut self, bytes: Value, len: Value) -> Value {
@@ -36,8 +175,9 @@ impl Function<'_, '_, '_> {
             .icmp_imm_u(ir::condcodes::IntCC::UnsignedGreaterThan, n, 16);
         self.b.ins().brif(more, chunk, &[], tail, &[]);
         self.b.switch_to_block(chunk);
-        let low = self.b.ins().load(types::I64, MemFlagsData::new(), p, 0);
-        let high = self.b.ins().load(types::I64, MemFlagsData::new(), p, 8);
+        let flags = Self::program_mem_flags();
+        let low = self.b.ins().load(types::I64, flags, p, 0);
+        let high = self.b.ins().load(types::I64, flags, p, 8);
         let a = self.b.ins().bxor(z, low);
         let b = self.b.ins().bxor(s1, high);
         let next_z = self.map_fold(a, b);
@@ -71,37 +211,10 @@ impl Function<'_, '_, '_> {
         self.map_fold(t, mix)
     }
 
-    pub(super) fn map_hash_add_word(&mut self, state: Value, word: Value) {
-        let flags = MemFlagsData::new();
-        let mut lanes = [0, 8, 16, 24].map(|at| self.b.ins().load(types::I64, flags, state, at));
-        let len = self.b.ins().load(types::I64, flags, state, 32);
-        lanes[3] = self.b.ins().bxor(lanes[3], word);
-        let [v0, v1, v2, v3] = &mut lanes;
-        *v0 = self.b.ins().iadd(*v0, *v1);
-        *v1 = self.b.ins().rotl_imm(*v1, 13);
-        *v1 = self.b.ins().bxor(*v1, *v0);
-        *v0 = self.b.ins().rotl_imm(*v0, 32);
-        *v2 = self.b.ins().iadd(*v2, *v3);
-        *v3 = self.b.ins().rotl_imm(*v3, 16);
-        *v3 = self.b.ins().bxor(*v3, *v2);
-        *v0 = self.b.ins().iadd(*v0, *v3);
-        *v3 = self.b.ins().rotl_imm(*v3, 21);
-        *v3 = self.b.ins().bxor(*v3, *v0);
-        *v2 = self.b.ins().iadd(*v2, *v1);
-        *v1 = self.b.ins().rotl_imm(*v1, 17);
-        *v1 = self.b.ins().bxor(*v1, *v2);
-        *v2 = self.b.ins().rotl_imm(*v2, 32);
-        lanes[0] = self.b.ins().bxor(lanes[0], word);
-        let len = self.b.ins().iadd_imm_s(len, 8);
-        for (i, lane) in lanes.into_iter().enumerate() {
-            self.b.ins().store(flags, lane, state, 8 * i as i32);
-        }
-        self.b.ins().store(flags, len, state, 32);
-    }
-
     fn map_place_tail(&mut self, p: Value, n: Value) -> Value {
         let mut word = self.b.ins().iconst(types::I64, 0);
         let mut consumed = word;
+        let flags = Self::program_mem_flags();
         for (bytes, ty) in [
             (8, types::I64),
             (4, types::I32),
@@ -122,7 +235,7 @@ impl Function<'_, '_, '_> {
                 .brif(enough, load, &[], done, &[consumed.into(), word.into()]);
             self.b.switch_to_block(load);
             let at = self.b.ins().iadd(p, consumed);
-            let element = self.b.ins().load(ty, MemFlagsData::new(), at, 0);
+            let element = self.b.ins().load(ty, flags, at, 0);
             let element = if bytes == 8 {
                 element
             } else {
