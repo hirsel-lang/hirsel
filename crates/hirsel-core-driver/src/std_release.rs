@@ -535,7 +535,7 @@ pub(super) fn packed_library_side(
     libraries: &[(std::path::PathBuf, ContentHash)],
     rows: &[SourceRow],
     options: &NativeOptions,
-    (entered, changed): (&[Identity], &[Identity]),
+    entered: &[Identity],
 ) -> Result<Option<StdSide>, NativeStop> {
     #[cfg(any(test, feature = "native-test-fixtures"))]
     if adjacency_laws::std_only() {
@@ -556,7 +556,6 @@ pub(super) fn packed_library_side(
         owner: &owner,
         file: &file,
         entered,
-        changed,
     };
     let mut chosen = Vec::new();
     let mut keys = Vec::new();

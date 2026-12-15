@@ -294,7 +294,7 @@ impl VerifiedRelease {
             &source,
             retained.as_deref_mut().map(|link| &mut link.preflight),
         )?;
-        let projection = class_install::project(
+        let helpers = class_install::project(
             &main,
             &placement,
             &self.recipe().toolchain,
@@ -323,7 +323,7 @@ impl VerifiedRelease {
             &files,
             &placement,
             &serving_recipe,
-            (&main, &projection),
+            (&main, &helpers),
             export,
             &decl,
             options,
@@ -343,7 +343,7 @@ fn assemble_place_closure(
     files: &[wire::SourceRow],
     placement: &wire::Placement,
     serving_recipe: &hirsel_mod::ServingRecipe,
-    (main, projection): (&Identity, &class_install::Projection),
+    (main, helpers): (&Identity, &[Identity; 3]),
     export: crate::code_admission::ExportClosure<crate::code_admission::AdmittedModule>,
     decl: &EntryDecl,
     options: NativeOptions,
@@ -353,7 +353,7 @@ fn assemble_place_closure(
     precomputed_facts: Option<BTreeMap<Identity, Arc<place_members::Facts>>>,
     (library, packed_libraries): (Option<&Path>, &[(PathBuf, ContentHash)]),
 ) -> Result<BuildProduct, NativeStop> {
-    let [install, prepare, preflight] = &projection.helpers;
+    let [install, prepare, preflight] = helpers;
     if !export.units.contains_key(preflight) {
         return Err(NativeStop::Entry(
             "the Runner Prepare preflight does not resolve in the Place closure".into(),
@@ -563,7 +563,7 @@ fn assemble_place_closure(
             packed_libraries,
             files,
             &options,
-            (&entered, &projection.changed),
+            &entered,
         )? {
             Some(side) => side,
             None => std_side(&units, entry, library, &options, files)?,

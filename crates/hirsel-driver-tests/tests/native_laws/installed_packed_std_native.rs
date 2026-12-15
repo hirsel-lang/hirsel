@@ -134,6 +134,14 @@ fn installed_packed_std_members(work: &Path) {
         let built = build
             .unwrap_or_else(|error| panic!("{error:?}, differing owner {:?}", selection.mismatch));
         assert_eq!(selection.mismatch, None);
+        // An unchanged Place takes every recorded std root but those reaching
+        // a member it enters. Its class helpers are private copies, so the
+        // originals they project keep their recorded code.
+        assert!(
+            (selection.blocked.iter()).all(|(_, row)| row.contains("kind=entered")),
+            "{:?}",
+            selection.blocked,
+        );
         assert!(selection.installed_reads > 0);
         assert_eq!(built.reach.std_lowered, 0);
         assert!(built.compiled > 0);

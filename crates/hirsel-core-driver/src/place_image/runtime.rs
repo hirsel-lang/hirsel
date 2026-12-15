@@ -125,7 +125,7 @@ impl crate::code_admission::RuntimeRelease {
             &body_source,
             None,
         )?;
-        let projection = class_install::project(
+        let helpers = class_install::project(
             &main.identity,
             placement,
             &self.recipe().toolchain,
@@ -149,7 +149,7 @@ impl crate::code_admission::RuntimeRelease {
             &self.recipe().sources,
             placement,
             &place.recipe,
-            (&main.identity, &projection),
+            (&main.identity, &helpers),
             export,
             &decl,
             options,

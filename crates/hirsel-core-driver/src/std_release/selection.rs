@@ -1,7 +1,8 @@
 //! Which parts of an installed packed record a program takes. Every member
-//! the program admits under another owner, every member the Place enters or
-//! projects, and every member with a changed site seeds a walk over
-//! the reverse edges of members and parts. A part survives when the walk never
+//! the program admits under another owner, every member the Place enters,
+//! and every member with a changed site seeds a walk over the reverse edges
+//! of members and parts. A Place's class helpers are private copies, so the
+//! originals they project keep their recorded code. A part survives when the walk never
 //! reaches it; a lent module, only when it reaches none of its members.
 use super::*;
 use std::collections::VecDeque;
@@ -14,7 +15,6 @@ pub(super) enum Blocker {
         actual: ContentHash,
     },
     Entered,
-    Projected,
     Site {
         file: String,
         expected: ContentHash,
@@ -37,7 +37,6 @@ impl std::fmt::Display for Witness {
                 write!(f, " kind=owner expected={expected} actual={actual}")
             }
             Blocker::Entered => write!(f, " kind=entered role=placement"),
-            Blocker::Projected => write!(f, " kind=projected role=placement"),
             Blocker::Site {
                 file,
                 expected,
@@ -52,12 +51,11 @@ impl std::fmt::Display for Witness {
 
 /// What a program admits: each member's owner, given the one the record
 /// bound, or none when it reaches no such member, each source file's digest,
-/// and the sorted members its Place enters or projects.
+/// and the sorted members its Place enters.
 pub(super) struct Program<'a> {
     pub(super) owner: &'a dyn Fn(&Identity, ContentHash) -> io::Result<Option<ContentHash>>,
     pub(super) file: &'a dyn Fn(&str) -> Option<ContentHash>,
     pub(super) entered: &'a [Identity],
-    pub(super) changed: &'a [Identity],
 }
 
 pub(super) struct Selection {
@@ -113,8 +111,6 @@ pub(super) fn select(record: &StdRecord, program: &Program<'_>) -> io::Result<Se
         present[at] = owner.is_some();
         let blocker = if program.entered.binary_search(&unit.identity).is_ok() {
             Some(Blocker::Entered)
-        } else if program.changed.binary_search(&unit.identity).is_ok() {
-            Some(Blocker::Projected)
         } else {
             match owner {
                 None => None,
@@ -382,7 +378,6 @@ mod laws {
                 owner: &owner,
                 file: &file,
                 entered,
-                changed: &[],
             },
         )
         .unwrap()

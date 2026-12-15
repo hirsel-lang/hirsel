@@ -270,13 +270,7 @@ fn prepare_operand(
     Ok(preflight)
 }
 
-/// The projected helpers `[install, prepare, preflight]`, and every
-/// original member whose helper copy differs from it.
-pub(super) struct Projection {
-    pub(super) helpers: [Identity; 3],
-    pub(super) changed: Vec<Identity>,
-}
-
+/// The projected helpers `[install, prepare, preflight]`.
 pub(super) fn project(
     main: &Identity,
     placement: &wire::Placement,
@@ -286,7 +280,7 @@ pub(super) fn project(
     source: &Arc<BodySource>,
     out: &mut ExportClosure<AdmittedModule>,
     retained: Option<&mut Helpers>,
-) -> Result<Projection, NativeStop> {
+) -> Result<[Identity; 3], NativeStop> {
     let member = |id: &Identity| {
         serving
             .units
@@ -334,10 +328,7 @@ pub(super) fn project(
     if let Some(retained) = retained {
         *retained = next;
     }
-    Ok(Projection {
-        helpers,
-        changed: changed.into_iter().cloned().collect(),
-    })
+    Ok(helpers)
 }
 
 #[expect(clippy::too_many_arguments, reason = "shared reverse-callgraph index")]
