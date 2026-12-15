@@ -179,6 +179,11 @@ pub mod contained_v4 {
     pub const CALL_NEW: u32 = 48;
     pub const CALL_RESULT: usize = 56;
     pub const CALL_RELEASE: usize = 57;
+    pub const RESULT_BYTES: u8 = 6;
+    pub const BYTE_CALL_BYTES: usize = 72;
+    pub const CALL_MAX_BYTES: usize = 64;
+    pub const CALL_OFFSET_SHIFT: usize = 68;
+    pub const CALL_LENGTH_SHIFT: usize = 69;
 
     pub const IMPORT_ROW_BYTES: usize = 64;
     pub const IMPORT_MOD_PTR: u32 = 0;

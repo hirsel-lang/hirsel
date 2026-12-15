@@ -468,7 +468,10 @@ impl Content {
                 return Err(format!("foreign module {name} is formed by {files} files"));
             }
             let symbols = input.text()?.to_owned();
-            let tag = input.number(2)?;
+            let tag = input.number(3)?;
+            if tag == 2 {
+                return Err("unsupported Wasm binding revision".into());
+            }
             if !(tag != 0 && symbols.is_empty())
                 && (!symbol_prefix(&symbols) || !prefixes.insert(symbols.clone()))
             {
@@ -557,7 +560,7 @@ impl Content {
                     }
                     use hirsel_core_ids::{Instances, WasmBinding};
                     let mut binding = WasmBinding::default();
-                    if tag == 2 {
+                    if tag == 3 {
                         binding.instances = match input.number(2)? {
                             0 => Instances::Task,
                             1 => Instances::PerCall,
@@ -579,6 +582,26 @@ impl Content {
                                 return Err("invalid Wasm export map".into());
                             }
                             binding.exports.push((key.into(), value.into()));
+                        }
+                        use hirsel_core_ids::{ByteResult, PackedLayout};
+                        for _ in 0..input.count()? {
+                            let key = input.text()?;
+                            if key.is_empty()
+                                || binding
+                                    .byte_results
+                                    .last()
+                                    .is_some_and(|(prev, _)| prev.as_str() >= key)
+                            {
+                                return Err("invalid Wasm byte result map".into());
+                            }
+                            let layout = match input.number(1)? {
+                                0 => PackedLayout::OffsetLow,
+                                _ => PackedLayout::LengthLow,
+                            };
+                            let max_bytes = input.number(u32::MAX.into())? as u32;
+                            binding
+                                .byte_results
+                                .push((key.into(), ByteResult { layout, max_bytes }));
                         }
                         if binding == WasmBinding::default() {
                             return Err("redundant Wasm binding".into());
@@ -686,7 +709,7 @@ impl ContentInventory<'_> {
                     binding,
                 } => {
                     let extended = *binding != Default::default();
-                    out.number(if extended { 2 } else { 1 });
+                    out.number(if extended { 3 } else { 1 });
                     out.text(&row.path);
                     out.raw(&row.pin.0);
                     out.frame(&row.bytes);
@@ -704,6 +727,12 @@ impl ContentInventory<'_> {
                         for (key, value) in &binding.exports {
                             out.text(key);
                             out.text(value);
+                        }
+                        out.number(binding.byte_results.len());
+                        for (key, result) in &binding.byte_results {
+                            out.text(key);
+                            out.number(result.layout as usize);
+                            out.number(result.max_bytes as usize);
                         }
                     }
                 }

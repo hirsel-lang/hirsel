@@ -212,6 +212,13 @@ pub fn header(
                     .unwrap_or_else(|| "is not a contained foreign header".into());
                 io::Error::other(format!("FFI-12: {} {why}", signature.path))
             })?;
+            if matches!(abi.result, Return::Bytes) != binding.byte_result(&signature.name).is_some()
+            {
+                return Err(io::Error::other(format!(
+                    "FFI-12: {} requires matching Bytes header and byte_results declaration",
+                    signature.path
+                )));
+            }
             abi.arguments().count()
         } else {
             signature.params.len()
@@ -252,6 +259,7 @@ pub fn header(
             c_params.push("void".into());
         }
         let (c_result, abi_result) = match signature.result {
+            AbiResult::Bytes => ("uint64_t", "bytes".into()),
             AbiResult::Unit => ("void", "()".into()),
             AbiResult::Scalar(scalar) => (c_scalar(scalar), scalar.name().into()),
             AbiResult::New(kind) => ("void *", format!("new {}", kind.definition_identity())),

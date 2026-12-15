@@ -7,7 +7,7 @@ use crate::normal::{
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::abi_layout::contained_v4::{self, Lane};
 
-pub const CONTAINED_IMPORTS_VERSION: u64 = 3;
+pub const CONTAINED_IMPORTS_VERSION: u64 = 4;
 pub const CONTAINED_IMPORTS_ABI: u64 = contained_v4::VERSION as u64;
 pub const CONTAINED_IMPORTS_METER: u64 = 1;
 
@@ -62,6 +62,12 @@ impl ContainedImports {
         for (key, value) in &binding.exports {
             text(bytes, key);
             text(bytes, value);
+        }
+        uleb(bytes, binding.byte_results.len() as u64);
+        for (key, result) in &binding.byte_results {
+            text(bytes, key);
+            bytes.push(result.layout as u8);
+            bytes.extend_from_slice(&result.max_bytes.to_le_bytes());
         }
     }
 
@@ -134,8 +140,27 @@ impl ContainedImports {
         if !exports.windows(2).all(|pair| pair[0].0 < pair[1].0) {
             return Err(invalid("unordered Wasm export map"));
         }
+        use hirsel_core_ids::{ByteResult, PackedLayout};
+        let count = input.count()?;
+        let byte_results = input.read_vec(count, |input| {
+            let key: String = Wire::read(input)?;
+            if key.is_empty() {
+                return Err(invalid("empty Wasm byte result name"));
+            }
+            let layout = match input.take(1)?[0] {
+                0 => PackedLayout::OffsetLow,
+                1 => PackedLayout::LengthLow,
+                _ => return Err(invalid("invalid Wasm byte result layout")),
+            };
+            let max_bytes = u32::from_le_bytes(input.take(4)?.try_into().unwrap());
+            Ok((key, ByteResult { layout, max_bytes }))
+        })?;
+        if !byte_results.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            return Err(invalid("unordered Wasm byte results"));
+        }
         Ok(Self {
             binding: WasmBinding {
+                byte_results,
                 instances,
                 memory,
                 initialize,
@@ -151,6 +176,6 @@ impl ContainedImports {
         let mut bytes = Vec::new();
         self.encode(&mut bytes);
         text(&mut bytes, prefix);
-        ContentHash::of_parts("hirsel.contained-imports.v3", [&bytes[..]])
+        ContentHash::of_parts("hirsel.contained-imports.v4", [&bytes[..]])
     }
 }

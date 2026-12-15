@@ -45,6 +45,12 @@ impl Content {
                             part(key.as_bytes())?;
                             part(value.as_bytes())?;
                         }
+                        part(&(binding.byte_results.len() as u64).to_le_bytes())?;
+                        for (key, result) in &binding.byte_results {
+                            part(key.as_bytes())?;
+                            part(&[result.layout as u8])?;
+                            part(&result.max_bytes.to_le_bytes())?;
+                        }
                         part(&row.pin.0)?;
                         part(&(row.bytes.len() as u64).to_le_bytes())?;
                         part(&archive_digest(&row.bytes))?;

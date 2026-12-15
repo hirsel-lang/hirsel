@@ -42,6 +42,7 @@ pub(super) fn modules<'a>(
                 sha256,
                 imports,
                 export,
+                byte_results,
                 loans,
                 memory,
                 initialize,
@@ -90,6 +91,28 @@ pub(super) fn modules<'a>(
                 if exports.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                     return Err(format!("{field}: duplicate Wasm export binding"));
                 }
+                use hirsel_core_ids::{ByteResult, PackedLayout};
+                let mut results = Vec::new();
+                for (key, result) in byte_results.iter().flatten() {
+                    if key.is_empty() {
+                        return Err(format!("{field}: empty Wasm byte result name"));
+                    }
+                    let layout = match result.layout {
+                        cfg::PackedLayout::OffsetLow => PackedLayout::OffsetLow,
+                        cfg::PackedLayout::LengthLow => PackedLayout::LengthLow,
+                    };
+                    results.push((
+                        key.clone(),
+                        ByteResult {
+                            layout,
+                            max_bytes: result.max_bytes,
+                        },
+                    ));
+                }
+                results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if results.windows(2).any(|p| p[0].0 == p[1].0) {
+                    return Err(format!("{field}: duplicate Wasm byte result"));
+                }
                 Code::Wasm {
                     binding: WasmBinding {
                         instances: match instances {
@@ -101,6 +124,7 @@ pub(super) fn modules<'a>(
                         initialize: initialize.clone().unwrap_or_default(),
                         loans: loans.clone().unwrap_or_default(),
                         exports,
+                        byte_results: results,
                     },
                     module: Archive {
                         file: file.clone(),

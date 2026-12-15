@@ -103,7 +103,7 @@ pub(super) fn module_data(
     }
     let operations = object
         .declare_data(
-            "hirsel_core_contained_ops_named_v4",
+            "hirsel_core_contained_ops_bounded_v4",
             Linkage::Import,
             false,
             false,

@@ -20,6 +20,20 @@ pub struct WasmBinding {
     pub initialize: String,
     pub loans: String,
     pub exports: Vec<(String, String)>,
+    pub byte_results: Vec<(String, ByteResult)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ByteResult {
+    pub layout: PackedLayout,
+    pub max_bytes: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[repr(u8)]
+pub enum PackedLayout {
+    OffsetLow,
+    LengthLow,
 }
 
 #[derive(
@@ -44,6 +58,13 @@ pub enum Instances {
 }
 
 impl WasmBinding {
+    pub fn byte_result(&self, name: &str) -> Option<ByteResult> {
+        self.byte_results
+            .binary_search_by(|(key, _)| key.as_str().cmp(name))
+            .ok()
+            .map(|i| self.byte_results[i].1)
+    }
+
     pub fn symbol(&self, prefix: &str, name: &str) -> String {
         match self
             .exports

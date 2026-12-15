@@ -20,6 +20,7 @@ pub enum AbiParameter {
 }
 
 pub enum AbiResult {
+    Bytes,
     Unit,
     Scalar(Scalar),
     New(DefPath),
@@ -103,6 +104,7 @@ struct CallShape {
 
 #[derive(Clone, Copy)]
 enum AbiType {
+    Bytes,
     Unit,
     Scalar(Scalar),
     List { element: Scalar, mutable: bool },
@@ -221,6 +223,7 @@ impl Program<'_> {
                         .collect();
                     let result = match shape.result {
                         AbiType::New(kind) => AbiResult::New(kind_name(kind)),
+                        AbiType::Bytes => AbiResult::Bytes,
                         AbiType::Scalar(scalar) => AbiResult::Scalar(scalar),
                         _ => AbiResult::Unit,
                     };
@@ -492,7 +495,10 @@ impl Program<'_> {
                         names.contained.insert(kind);
                     }
                 }
-            } else if result != ERROR && !result_shape.scalar_or_unit() {
+            } else if result != ERROR
+                && !result_shape.scalar_or_unit()
+                && !matches!(result_shape, AbiType::Bytes)
+            {
                 refusals.push(refusal(
                     "FFI-5",
                     fd.result_site,
@@ -591,6 +597,13 @@ impl Program<'_> {
         };
         match self.types.kind(ty) {
             TyKind::Unit => AbiType::Unit,
+            TyKind::Adt(d, args)
+                if contained
+                    && self.decls[d.index()].role == Some(Role::List)
+                    && matches!(args.as_slice(), [t] if matches!(self.types.kind(*t), TyKind::Scalar(Scalar::U8))) =>
+            {
+                AbiType::Bytes
+            }
             kind @ TyKind::Scalar(_) => ffi_scalar(kind).map_or(AbiType::Other, AbiType::Scalar),
             TyKind::Adt(d, args) if is_core_prelude(&self.decls[d.index()].path, &["Option"]) => {
                 args.first()

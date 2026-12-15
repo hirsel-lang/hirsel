@@ -15,6 +15,7 @@ pub enum Argument<'a> {
 
 #[derive(Clone, Copy)]
 pub enum Return<'a> {
+    Bytes,
     Unit,
     Scalar(Scalar),
     New(&'a str),
@@ -36,6 +37,12 @@ pub struct Abi<'a> {
 }
 
 impl<'a> Abi<'a> {
+    pub fn declares_bytes(header: &str) -> bool {
+        split(header).is_some_and(|(_, _, _, result)| {
+            result == "core@1/core/Result[core@1/core/List[u8],core@1/foreign/GuestStop]"
+        })
+    }
+
     pub fn declares_waits(header: &str) -> bool {
         split(header).is_some_and(|(_, _, waits, _)| waits)
     }
@@ -92,6 +99,7 @@ impl<'a> Abi<'a> {
         };
         let result = match result {
             _ if instantiate => Return::Instance(interface),
+            "core@1/core/List[u8]" if contained => Return::Bytes,
             "()" => Return::Unit,
             scalar if ffi_scalar(scalar).is_some() => Return::Scalar(ffi_scalar(scalar)?),
             result => Return::New(handle_kind(
@@ -112,7 +120,7 @@ impl<'a> Abi<'a> {
                 count += 1;
             }
         }
-        if releases != 0 && (count != 1 || matches!(result, Return::New(_))) {
+        if releases != 0 && (count != 1 || matches!(result, Return::New(_) | Return::Bytes)) {
             return None;
         }
         let abi = Self {
@@ -182,6 +190,7 @@ impl<'a> Abi<'a> {
             .collect();
         let result = match self.result {
             Return::Instance(_) => "instance".into(),
+            Return::Bytes => "bytes".into(),
             Return::Unit => "()".into(),
             Return::Scalar(s) => s.name().to_owned(),
             Return::New(kind) => format!("new {kind}"),
@@ -256,7 +265,7 @@ impl<'a> Abi<'a> {
             return Outcome::GuestStop.matches(self.result, slot, module);
         }
         match self.result {
-            Return::Instance(_) => false,
+            Return::Instance(_) | Return::Bytes => false,
             Return::Unit => slot.results.is_empty() && slot.dest.is_none(),
             Return::Scalar(s) => {
                 slot.results == [Result_::Value(Ty::Scalar(s))] && slot.dest.is_none()

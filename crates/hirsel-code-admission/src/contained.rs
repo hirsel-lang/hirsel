@@ -117,6 +117,11 @@ pub fn admit_with<'a, B: Bindings>(
             })?;
             use hirsel_core_ids::Instances;
             let name = &function.identity.definition.0.name;
+            if matches!(abi.result, Return::Bytes) != binding.byte_result(name).is_some() {
+                return Err(format!(
+                    "FFI-12: {site} requires matching Bytes header and byte_results declaration"
+                ));
+            }
             let owned = binding.instances == Instances::Owned;
             if matches!(abi.result, Return::Instance(_)) {
                 if !owned || name != "instantiate" {
@@ -209,6 +214,7 @@ fn wasm_type(abi: &Abi<'_>) -> (Vec<ValType>, Vec<ValType>) {
     }
     let results = match abi.result {
         Return::Instance(_) => unreachable!("instantiate is a host operation"),
+        Return::Bytes => vec![ValType::I64],
         Return::Unit => vec![],
         Return::Scalar(s) => vec![scalar(s)],
         Return::New(_) => vec![ValType::I32],

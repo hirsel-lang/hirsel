@@ -260,11 +260,11 @@ fn release_recipe_canonical_frame() {
         },
     };
     let mut rows = vec![
-        3, 4, 1, 0, 1, 4, b'h', b'o', b's', b't', 4, b't', b'i', b'c', b'k',
+        4, 4, 1, 0, 1, 4, b'h', b'o', b's', b't', 4, b't', b'i', b'c', b'k',
     ];
     rows.extend_from_slice(&[2, 1, 6, 3, 1]);
     target.encode(&mut rows);
-    rows.extend([0; 5]);
+    rows.extend([0; 6]);
     let table = b"hfl_\0\x01\x01\x06target";
     let at = bytes.windows(table.len()).position(|w| w == table).unwrap() + 4;
     let mut wasm = bytes.clone();
@@ -284,6 +284,37 @@ fn release_recipe_canonical_frame() {
         malformed[after + offset] = bad;
         assert_eq!(decode(&malformed), Err(invalid(reason)));
     }
+    let mut owned = contained.clone();
+    let ForeignCode::Wasm { imports, .. } = &mut owned.foreign_modules[0].code else {
+        unreachable!()
+    };
+    use hirsel_core_ids::{ByteResult, PackedLayout};
+    let scalar = imports.digest("hfl_");
+    imports.binding.byte_results.push((
+        "open".into(),
+        ByteResult {
+            layout: PackedLayout::OffsetLow,
+            max_bytes: 4096,
+        },
+    ));
+    let low = imports.digest("hfl_");
+    assert_ne!(scalar, low);
+    imports.binding.byte_results[0].1.layout = PackedLayout::LengthLow;
+    let high = imports.digest("hfl_");
+    assert_ne!(low, high);
+    imports.binding.byte_results[0].1.max_bytes -= 1;
+    assert_ne!(high, imports.digest("hfl_"));
+    let mut encoded = owned.encode();
+    assert_eq!(decode(&encoded), Ok(owned));
+    let offset = encoded
+        .windows(9)
+        .position(|s| s == b"open\x01\xff\x0f\0\0")
+        .unwrap();
+    encoded[offset + 4] = 2;
+    assert_eq!(
+        decode(&encoded),
+        Err(invalid("invalid Wasm byte result layout"))
+    );
     let mut stateful = contained;
     let ForeignCode::Wasm { imports, .. } = &mut stateful.foreign_modules[0].code else {
         unreachable!("a contained leaf")

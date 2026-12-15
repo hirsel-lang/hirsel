@@ -28,6 +28,8 @@ pub(super) struct Function<'a> {
     /// Absent from a native function's encoding, which keeps its link key.
     #[serde(skip_serializing_if = "Option::is_none")]
     contained: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byte_result: Option<hirsel_core_ids::ByteResult>,
 }
 
 /// A contained module the entry object holds: its pin, loan-area export name
@@ -103,6 +105,11 @@ impl<'a> Function<'a> {
                             .symbol(&leaf.symbols, &function.identity.definition.0.name)
                     },
                 ),
+                byte_result: leaf.imports().and_then(|table| {
+                    table
+                        .binding
+                        .byte_result(&function.identity.definition.0.name)
+                }),
                 header: &function.header,
                 state: leaf.imports().and_then(|table| table.state.as_deref()),
                 interface,
@@ -321,12 +328,28 @@ fn contained_call(
         1,
     )?;
     let name = data::bytes(object, None, function.c_symbol.as_bytes().to_vec(), 1)?;
+    if matches!(parsed.result, Return::Bytes) != function.byte_result.is_some() {
+        return Err("unmatched contained byte result".into());
+    }
     let mut bytes = vec![0; v4::CALL_BYTES];
+    if let Some(result) = function.byte_result {
+        use hirsel_core_ids::PackedLayout;
+        bytes.resize(v4::BYTE_CALL_BYTES, 0);
+        bytes[v4::CALL_MAX_BYTES..v4::CALL_MAX_BYTES + 4]
+            .copy_from_slice(&result.max_bytes.to_le_bytes());
+        let offset = match result.layout {
+            PackedLayout::OffsetLow => 0,
+            PackedLayout::LengthLow => 32,
+        };
+        bytes[v4::CALL_OFFSET_SHIFT] = offset;
+        bytes[v4::CALL_LENGTH_SHIFT] = 32 - offset;
+    }
     bytes[v4::CALL_NAME_LEN..v4::CALL_NAME_LEN + 8]
         .copy_from_slice(&(function.c_symbol.len() as u64).to_le_bytes());
     bytes[v4::CALL_COUNT..v4::CALL_COUNT + 8].copy_from_slice(&(count as u64).to_le_bytes());
     bytes[v4::CALL_RESULT] = match parsed.result {
         Return::Instance(_) => unreachable!("host operation"),
+        Return::Bytes => v4::RESULT_BYTES,
         Return::Unit => abi::CONTAINED_RESULT_UNIT,
         Return::Scalar(Scalar::I64 | Scalar::U64) => abi::CONTAINED_RESULT_I64,
         Return::Scalar(Scalar::F32) => abi::CONTAINED_RESULT_F32,
@@ -514,6 +537,7 @@ fn thunk(
     }
     c_signature.returns.extend(match parsed.result {
         Return::Instance(_) => unreachable!("host operation"),
+        Return::Bytes => unreachable!("contained result"),
         Return::Unit => None,
         Return::Scalar(s) => Some(c_param(c_abi, Ty::Scalar(s))),
         Return::New(_) => Some(AbiParam::new(I64)),
@@ -567,7 +591,7 @@ fn slot(
         _ if matches!(runtime, Runtime::Contained) => (vec![], Some(TypeId(0))),
         Return::Unit => (vec![], None),
         Return::Scalar(s) => (vec![hirsel_core_ir::Result_::Value(Ty::Scalar(s))], None),
-        Return::New(_) | Return::Instance(_) => (vec![], Some(TypeId(0))),
+        Return::Bytes | Return::New(_) | Return::Instance(_) => (vec![], Some(TypeId(0))),
     };
     let sig = NativeSignature::foreign(&Signature::new(params, results, dest), object, c_abi);
     let mut context = object.make_context();
@@ -627,6 +651,8 @@ fn slot(
     let result = f.stack(
         if instantiate {
             v4::INSTANCE_BYTES as u32
+        } else if matches!(parsed.result, Return::Bytes) {
+            24
         } else {
             8
         },
@@ -673,6 +699,7 @@ fn slot(
         let bits = f.load(I64, result, 0);
         match parsed.result {
             Return::Instance(_) => unreachable!("host operation"),
+            Return::Bytes => unreachable!("contained result"),
             Return::Unit => sig.return_(&mut f.b, &[status], None),
             Return::Scalar(s) => {
                 let value = from_word(&mut f, bits, scalar_type(s));

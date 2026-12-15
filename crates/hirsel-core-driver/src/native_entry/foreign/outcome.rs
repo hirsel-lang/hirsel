@@ -108,6 +108,7 @@ impl OutcomeLayout {
         let value = match reply {
             // The Result carries the resource block pointer, never its fields.
             Return::Instance(_) => FieldTy::Scalar(Scalar::U64),
+            Return::Bytes => FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8))),
             Return::Unit => {
                 rows.push(row("()", Body::Record(vec![]), Carried::Nothing));
                 FieldTy::Inline(TypeRef(0))
@@ -241,6 +242,12 @@ pub(super) fn deliver(
             f.b.ins().return_(&[failure]);
             f.b.switch_to_block(owned);
             f.store(block, dest, at as i32);
+        }
+        Return::Bytes => {
+            for offset in [0, 8, 16] {
+                let word = f.load(I64, result, offset);
+                f.store(word, dest, at as i32 + offset);
+            }
         }
         Return::Unit => {}
         Return::Scalar(s) => {

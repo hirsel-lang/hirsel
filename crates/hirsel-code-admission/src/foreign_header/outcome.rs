@@ -116,6 +116,15 @@ fn matches_reply(reply: Return<'_>, name: &str, ty: &FieldTy, module: &Module) -
         return false;
     };
     match reply {
+        Return::Bytes => {
+            let bytes = FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8)));
+            name == "core@1/core/List[u8]"
+                && row.carried == Carried::Address
+                && row.repr == Repr::Own
+                && row.held.as_ref() == Some(&bytes)
+                && row.finalizer.is_none()
+                && matches!(&row.body, Body::Record(fields) if matches!(fields.as_slice(),[field] if field.ty == bytes))
+        }
         Return::Unit => {
             name == "()"
                 && plain(row, Carried::Nothing)

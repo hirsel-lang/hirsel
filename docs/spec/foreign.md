@@ -921,6 +921,9 @@ foreign: Some([
   `initialize: Some("seed")` selects a required initializer. Omission selects
   `_initialize` if exported. `loans: Some("alloc")` names the loan allocator.
   A nonempty prefix supplies the shorthand `<prefix>loan_area` when omitted.
+- `byte_results: Some([("read", ByteResult(layout: OffsetLow, max_bytes: 4096))])`
+  declares the owned byte result of header `read`. Each such header requires
+  exactly one declaration. Other headers cannot have one.
 - `instances: Some(Task)` (the default), `Some(PerCall)` and `Some(Owned)`
   select the instance lifetime (FFI-13). These declarations, together with the
   import bindings, belong to canonical package content and the recipe.
@@ -1007,6 +1010,7 @@ pointer is a 32-bit address in the instance's linear memory.
 | `i8` `i16` `i32` | `i32` | `int8_t` .. `int32_t` | passed sign-extended; a result takes the low bits |
 | `u64` `i64` | `i64` | `uint64_t`, `int64_t` | by value |
 | `f32` `f64` | `f32` `f64` | `float`, `double` | by value; every NaN on either side is SEM-2's one NaN (FFI-14) |
+| declared result `Bytes` | `i64` | `uint64_t` | unsigned offset and length, 32 bits each |
 | result `()` | no result | `void` | |
 | `b: List[T]`, `T` a scalar | `i32 i32` | `const C *b_ptr, uint32_t b_len`, `C` the C type of `T` | an immutable loan, **copied in** |
 | `mut b: List[T]`, `T` a scalar | `i32 i32` | `C *b_ptr, uint32_t b_len` | an exclusive loan, **copied in and back** |
@@ -1020,6 +1024,17 @@ no Dir`. Each header declares its own `waits`. A waiting import requires
 import to every callable, including a non-waiting sibling. A matching declaration
 allows checking. Executable builds still refuse a waiting target before entry.
 Ordinary guest computation yields at slice ends (FFI-13).
+
+**Owned byte results.** `OffsetLow` places the offset in the low half and
+length in the high half. `LengthLow` reverses them. An undeclared integer
+remains a scalar. After guest return, require length at most `max_bytes`,
+offset at most final memory size and length at most size minus offset.
+A violation yields `MemoryOutOfBounds`. Charge the owned allocation and copy
+work and stage one copy before re-entry or teardown. Publish the buffer and
+exclusive loans only after settlement and the final cancellation check.
+Failure leaves no partial output. The owned allocation remains charged
+until released. This grants no memory borrow and does not roll back direct
+host mutations.
 
 **Loans are copies.** Linear memory is the module's, so a loan is never a pointer into Hirsel
 storage. FFI-5's loan rule gives each loan's elements, their representation and its length
@@ -1449,9 +1464,9 @@ A contained foreign function's code address is
 `H("hirsel.code-contained.v2", e ‖ s ‖ x ‖ m ‖ b)`. The inputs `e`, `s` and
 `x` are as in FFI-9, `m` is the module's 32-byte pin, and `b` is the hash
 of the canonical table followed by the leaf’s length-prefixed symbol prefix
-under `hirsel.contained-imports.v3`. The prefix selects default export and
+under `hirsel.contained-imports.v4`. The prefix selects default export and
 allocator names. The table binds
-its version (3), ABI (4) and meter (1) revisions, state type identity and row count.
+its version (4), ABI (4) and meter (1) revisions, state type identity and row count.
 The authority byte follows each result lane and precedes its target binding.
 Refuse other versions and authority bytes outside 0 and 1.
 Each row in guest import order carries namespace and field as separate
@@ -1460,7 +1475,9 @@ and modes, request authority, target identity and transitive target code address
 recipe's canonical text and number encodings and bounded decode charges.
 After the rows come the instance mode byte, memory, initializer and allocator
 names (empty for shorthand), then the export map count and text pairs in
-strictly increasing header-name order. No machine pointer enters a recipe. Compute callback addresses first.
+strictly increasing header-name order. The byte-result map follows in the same
+order, with a count and rows of header name, layout byte (0 for `OffsetLow`,
+1 for `LengthLow`) and little-endian u32 maximum. No machine pointer enters a recipe. Compute callback addresses first.
 A cycle back to the guest is refused. Changing a helper changes the caller's
 revision even with identical guest bytes.
 

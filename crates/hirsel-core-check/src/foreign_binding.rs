@@ -315,9 +315,27 @@ impl CheckProduct {
                         .then_some(f)
                     }),
                 };
+                let binding = capture.binding().unwrap();
+                let mut declared = 0;
+                for (f, (_, header)) in &self.foreign_headers {
+                    if &f.0.package == package && &f.0.modules == path {
+                        let bytes = binding.byte_result(&f.0.name).is_some();
+                        if bytes
+                            != hirsel_code_admission::foreign_header::Abi::declares_bytes(header)
+                        {
+                            return Err(format!(
+                                "FFI-12: {f} requires matching Bytes header and byte_results declaration"
+                            ));
+                        }
+                        declared += usize::from(bytes);
+                    }
+                }
+                if declared != binding.byte_results.len() {
+                    return Err(format!("FFI-12: {foreign} declares an unknown byte result"));
+                }
                 admit_imports(
                     &foreign.to_string(),
-                    capture.binding().unwrap(),
+                    binding,
                     module.pin.0,
                     &module.path,
                     &module.bytes,

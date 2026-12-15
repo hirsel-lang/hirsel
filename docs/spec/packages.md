@@ -79,8 +79,9 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
    as a number, then the raw bytes), and its import bindings
    ([FFI-11](foreign.md#ffi-11-a-contained-module-is-admitted-by-its-pin-and-its-shape)):
    their count, then each as the namespace (a text) and the bound module path, encoded as in
-   item 6, in strictly ascending bytewise order of namespace. Tag `2` carries the
-   same row followed by the non-default host declaration in FFI-16 order.
+   item 6, in strictly ascending bytewise order of namespace. Tag `3` carries the
+   same row followed by the non-default host declaration in FFI-16 order,
+   encoding layout and byte cap as numbers.
    Only contained modules may use an empty prefix, which need not be unique.
 8. its **assets**, encoded as a count followed by rows in strictly increasing bytewise
    path order. Each row holds the path as text and the byte length as a number followed
