@@ -492,3 +492,4 @@ fn open() {{
 }
 
 include!("test_run_contained_execution.rs");
+include!("test_run_contained_guest.rs");

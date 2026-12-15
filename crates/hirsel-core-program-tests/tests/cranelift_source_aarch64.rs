@@ -31,6 +31,7 @@ fn wasm_laws() {
         "native::tests::contained_calls_run_in_the_tasks_own_instance",
         "native::tests::contained_tests_record_and_replay",
         "native::tests::contained_recipes_pin_their_module",
+        "native::tests::a_synthetic_guest_keeps_import_state_per_instance_and_is_replaced",
     ];
     let mut passed = true;
     for engine in ["cranelift", "llvm"] {
