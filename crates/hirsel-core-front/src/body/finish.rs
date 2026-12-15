@@ -1,7 +1,25 @@
 use super::*;
 
-impl Cx<'_, '_, '_> {
+impl<'c> Cx<'c, '_, '_> {
     pub(super) fn finish(mut self) -> CoreCheck {
+        if self.finish_body() {
+            self.recycle_scratch()
+        } else {
+            self.out
+        }
+    }
+
+    pub(super) fn finish_child(mut self, parent_types: &mut Local<'c>) -> CoreCheck {
+        let recycle = self.finish_body();
+        std::mem::swap(&mut self.t, parent_types);
+        if recycle {
+            self.recycle_scratch()
+        } else {
+            self.out
+        }
+    }
+
+    fn finish_body(&mut self) -> bool {
         crate::cost_scope!("phase", "body finish");
         self.editor_bindings();
         self.out.flow.waits = self.fd.waits;
@@ -61,7 +79,7 @@ impl Cx<'_, '_, '_> {
                     checked,
                 ) {
                     self.refuse("CT-1", self.header, message);
-                    return self.out;
+                    return false;
                 }
             }
             if self.fd.path.package_is("core", "1")
@@ -78,7 +96,7 @@ impl Cx<'_, '_, '_> {
                 )
             {
                 self.refuse("CT-1", self.header, message);
-                return self.out;
+                return false;
             }
             let sig_has_vectors = self.e.module.signatures
                 [self.e.module.functions[f.index()].signature.index()]
@@ -98,6 +116,6 @@ impl Cx<'_, '_, '_> {
                 self.out.template = Some(template);
             }
         }
-        self.recycle_scratch()
+        true
     }
 }

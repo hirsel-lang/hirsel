@@ -492,8 +492,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 child.end(Terminator::Return(values), Some(n));
             }
         }
-        std::mem::swap(&mut child.t, &mut self.t);
-        let out = child.finish();
+        let out = child.finish_child(&mut self.t);
         if let Some(template) = &out.template {
             self.nested.insert(row, template.clone());
         }
@@ -612,8 +611,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         child.temp(x, value);
         let returned = child.call_lowered(callback, code, &[value], n);
         child.ret(returned, n);
-        std::mem::swap(&mut child.t, &mut self.t);
-        let out = child.finish();
+        let out = child.finish_child(&mut self.t);
         if let Some(template) = out.template {
             self.nested.insert(row, template);
         }

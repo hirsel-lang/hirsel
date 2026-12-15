@@ -98,3 +98,48 @@ impl Cx<'_, '_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_types_record_closure_bindings_with_local_interned_types() {
+        let source = r#"
+fn run[M: plain + inert, I: plain + inert, O: plain + inert](
+    entry: fn(M, I) -> (M, O),
+    mut memory: M,
+    input: I,
+) -> (M, O) {
+    let previous = view memory
+    let call = scoped fn() -> (M, O) {
+        let pair = entry(previous, input)
+        let seen = view pair
+        let _ = seen
+        pair
+    }
+    call()
+}
+"#;
+        let (index, modules) = crate::tests::program_inputs(source);
+        let program = Program::declare(&index, &modules);
+        let f = program
+            .fns
+            .iter()
+            .position(|f| f.path.0.name == "run")
+            .unwrap();
+        let mut emitter = Emitter::new();
+        let (check, editor_types) = program.check_lower_editor(f, &mut emitter);
+        assert!(
+            check.refusals.is_empty(),
+            "unexpected refusals: {:?}",
+            check.refusals
+        );
+        assert!(
+            editor_types
+                .iter()
+                .any(|(_, text, _)| text == "View[($0, $2)]"),
+            "expected closure local View[($0, $2)] in editor types, got: {editor_types:?}"
+        );
+    }
+}

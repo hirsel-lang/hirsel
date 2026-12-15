@@ -990,11 +990,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         });
         child.run_row(row, body);
         let env_row = child.close_capture_record(n);
-        std::mem::swap(&mut child.t, &mut self.t);
         let mut frame = child.capture_frame.take().unwrap();
         frame.callback_paths = std::mem::take(&mut child.descriptors.paths);
         self.descriptors = std::mem::take(&mut frame.outer_descriptors);
-        let mut out = child.finish();
+        let mut out = child.finish_child(&mut self.t);
         self.out.inherit_nested_facts(&mut out);
         self.out.flow.violations.append(&mut out.flow.violations);
         self.out.flow.stages.append(&mut out.flow.stages);

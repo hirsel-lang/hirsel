@@ -299,8 +299,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         );
         child.end(Terminator::Unreachable, Some(n));
-        std::mem::swap(&mut child.t, &mut self.t);
-        let out = child.finish();
+        let out = child.finish_child(&mut self.t);
         if let Some(template) = out.template {
             self.nested.insert(row, template);
         }

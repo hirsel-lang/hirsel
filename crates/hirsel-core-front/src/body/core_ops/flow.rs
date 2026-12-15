@@ -124,8 +124,7 @@ impl Cx<'_, '_, '_> {
         child.emit_flow_transform(
             x, a, b, option, returned, callable, code, state, key, item, output, present, n,
         );
-        std::mem::swap(&mut child.t, &mut self.t);
-        let out = child.finish();
+        let out = child.finish_child(&mut self.t);
         if let Some(template) = out.template {
             self.nested.insert(row, template);
         }
