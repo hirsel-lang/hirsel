@@ -335,7 +335,7 @@ fn gt_deliver_turn(
 }
 
 fn gt_seal(mut rig: W3cRig, mut t: GtTrace, mut c: GtClient) -> bool waits {
-    let sealed = result.unwrap(seal_open(mut rig.head))
+    let sealed = result.unwrap(seal_open(mut rig.head, false))
     if sealed {
         gt_row(mut t.out, "seal")
         gt_end(mut t.out)
@@ -1086,5 +1086,257 @@ fn head_relief_sparse_to_burst_avoids_backpressure(
     if kept != base + calls {
         return Error("sparse-to-burst: reopen kept \(kept), acknowledged \(base + calls)")
     }
+    Ok(())
+}
+
+// Each latch observes a real Group before forwarding it to the Directory
+// writer. A frozen mount refuses the selected append with Closed.
+fn pipeline_disk(take job: (Served[DirOp], Receiver[std.sim.fs.ServeGate], Clock)) waits {
+    let (take port, take stops, time) = take job
+    let mut image = std.sim.fs.new()
+    let mut plan = std.sim.world.plan(73u64)
+    let (
+        tap,
+        _events,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(16u64)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        time,
+        take port,
+        take tap,
+        take stops,
+        take ops,
+    )
+}
+
+fn pipeline_input(
+    mut rig: W3cRig,
+    mut state: HeadLoop,
+    take message: HeadInput,
+) -> Result[HeadWait, store.Error] waits {
+    let mut tables: Option[triggers.Tables] = None
+    let mut cleanup: Option[(SessionId, CloseCause)] = None
+    let generations: Option[Generations[(), W3cHandles, ()]] = None
+    let mut staged: Option[Box[StagedGeneration[(), W3cHandles]]] = None
+    let mut input = Some(take message)
+    head_until_wait(
+        (),
+        mut rig.head,
+        rig.requests,
+        place_order(),
+        None,
+        mut tables,
+        mut cleanup,
+        mut state,
+        mut input,
+        generations,
+        mut staged,
+        None,
+    )
+}
+
+fn pipeline_answer(
+    mut rig: W3cRig,
+    mut port: QueueSendPort,
+    answer: Receiver[QueueAnswer],
+    version: u64,
+    p: u64,
+) {
+    let Some(Release(version: Some(v), owed: take owed, ..)) = group_released(rig) else {
+        fail("missing durable queue release")
+    }
+    assert(v == version && list.len(owed.queued) == 1u64)
+    let mut ready = take owed
+    queue_publish(mut ready.queued, v)
+    let row = answer_row(result.unwrap(channel.try_receive(answer)))
+    assert(row.version == v && row.payload == result.unwrap(encode_runner_reply(w3c_ok(v))))
+    {
+        let Numbered(issue) = view row.position else {
+            fail("missing queue issue")
+        }
+        let (_, position) = store.queue_issue_position(issue)
+        assert(position == p)
+        assert(result.unwrap(store.queue_issued(mut rig.head.db, issue)))
+    }
+    drop(queue_writer_sent(mut port, QueueValue(take row)))
+}
+
+fn pipeline_trial(
+    tasks: Tasks,
+    time: Clock,
+    random: Random,
+    sink: Telemetry,
+    broken: u64,
+    together: bool,
+) waits {
+    let (dir, disk) = provide.dir(bytes 65536u64)
+    let (
+        arm,
+        stops,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1u64)
+    let server = task.spawn(tasks, bytes 16777216u64, (take disk, take stops, time), pipeline_disk)
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(1048576u64)
+    options.settings.group_bytes = Some(65536)
+    let db = result.unwrap(store.open(tasks, dir, time, random, options))
+    let mut rig = gt_rig(take db, None, tasks, time, Migrate, sink)
+    let stream = w3c_stream(rig, 1u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    let base = gt_version(rig)
+    let _ = gt_releases(rig)
+    rig.head.wakes = true
+    let mut state = head_loop(0u64)
+    state.clocked = true
+    let mut port = queue_send_port(7u64)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(16u64)
+    let mut answers: List[Receiver[QueueAnswer]] = list.new()
+    let mut permits: List[Sender[()]] = list.new()
+    let mut workers: List[Task[()]] = list.new()
+    let mut tickets: List[store.Ticket] = list.new()
+    for p in 0u64 .. 2u64 {
+        let store.FixtureSyncLatch(
+            submitted: take submitted,
+            release: take send,
+            forwarder: take worker,
+        ) = store.fixture_hold_group(mut rig.head.db, tasks)
+        let (take item, take answer) = {
+            let PostedHead(lease) = view rig.work.state.retained.head else {
+                fail("missing posted lease")
+            }
+            result
+                .unwrap(ordered_law_prepare(
+                rig,
+                lease,
+                mut port,
+                owner,
+                1u32,
+                p,
+                int.narrow(p),
+                p,
+                release,
+            ))
+        }
+        let request = RunRequests(Requests(to: None, items: [take item]))
+        let Ok(AwaitHeld) = pipeline_input(mut rig, mut state, take request) else {
+            fail("Head did not wait for durability")
+        }
+        if list.len(rig.head.held) != p + 1u64 || option.is_some(rig.head.last) {
+            fail("Head did not submit the ready group before the previous sync")
+        }
+        assert(result.unwrap(channel.receive(submitted)) == 1u32)
+        let ticket = option.unwrap(held_ticket(rig.head.held[p]))
+        assert(state.submitted == ticket_frame(ticket))
+        let Ok(Command(Staged(image))) = channel.try_receive(plain_messages(rig.releases)) else {
+            fail("missing staged group")
+        }
+        assert(store.version(image) == base + p + 1u64)
+        list.push(mut tickets, ticket)
+        list.push(mut answers, take answer)
+        list.push(mut permits, take send)
+        list.push(mut workers, take worker)
+    }
+    assert(!can_seal(Some(tickets[1u64]), rig.head.held, state))
+    result.unwrap(release_held(mut rig.head, false))
+    assert(option.is_none(group_released(rig)))
+    for i in 0u64 .. 2u64 {
+        assert(!result.unwrap(store.ticket_acknowledged(rig.head.db, tickets[i])))
+        let Error(Empty) = channel.try_receive(answers[i]) else {
+            fail("early queue answer")
+        }
+    }
+    for i in 0u64 .. 2u64 {
+        if broken == i + 1u64 {
+            let (fired, stopped): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+            result
+                .unwrap(channel.send(
+                arm,
+                ArmStop(after: 0u64, scope: WriteOrBarrier, fired: take fired),
+            ))
+            result.unwrap(channel.send(permits[i], ()))
+            assert(result.unwrap(channel.receive(stopped)))
+            let Error(Poisoned(Closed)) = pipeline_input(mut rig, mut state, SyncWake) else {
+                fail("failed append did not poison Head")
+            }
+            if i == 0u64 {
+                result.unwrap(channel.send(permits[1u64], ()))
+            }
+            for j in i .. 2u64 {
+                assert(!result.unwrap(store.ticket_acknowledged(rig.head.db, tickets[j])))
+            }
+            break
+        }
+        result.unwrap(channel.send(permits[i], ()))
+        if together && i == 0u64 {
+            continue
+        }
+        result.unwrap(store.durable(mut rig.head.db, tickets[i]))
+        if i == 0u64 {
+            result.unwrap(release_held(mut rig.head, false))
+            assert(!result.unwrap(store.ticket_acknowledged(rig.head.db, tickets[1u64])))
+            assert(list.len(rig.head.held) == 1u64)
+            assert(can_seal(Some(tickets[1u64]), rig.head.held, state))
+            let Error(Empty) = channel.try_receive(answers[1u64]) else {
+                fail("second answer overtook its sync")
+            }
+        } else {
+            let Ok(AwaitInput) = pipeline_input(mut rig, mut state, SyncWake) else {
+                fail("completed pipeline did not drain")
+            }
+            assert(list.len(rig.head.held) == 0u64)
+        }
+        if together {
+            pipeline_answer(mut rig, mut port, answers[0u64], base + 1u64, 0u64)
+        }
+        pipeline_answer(mut rig, mut port, answers[i], base + i + 1u64, i)
+        assert(option.is_none(group_released(rig)))
+    }
+    assert(option.is_none(group_released(rig)))
+    if broken == 0u64 {
+        assert(queue_port_len(port) == 0u64)
+        w3c_close(take rig)
+    } else {
+        assert(queue_port_len(port) == 3u64 - broken)
+        store.allow_unverified_teardown(mut rig.head.db)
+        let W3cRig(head: Head(db: take failed, ..), ..) = take rig
+        let Error(Poisoned(Closed)) = store.close(take failed) else {
+            fail("poison lost on close")
+        }
+    }
+    for rx in answers {
+        let Error(Closed) = channel.try_receive(rx) else {
+            fail("queue waiter leaked or received an extra reply")
+        }
+    }
+    for take worker in take workers {
+        result.unwrap(task.join(take worker))
+    }
+    drop(take dir)
+    result.unwrap(task.join(take server))
+}
+
+@test
+fn head_overlapping_journal_groups(
+    tasks: Tasks,
+    time: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), ()] waits {
+    pipeline_trial(tasks, time, random, sink, 0u64, false)
+    pipeline_trial(tasks, time, random, sink, 0u64, true)
+    Ok(())
+}
+
+@test
+fn head_overlapping_journal_failure(
+    tasks: Tasks,
+    time: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), ()] waits {
+    pipeline_trial(tasks, time, random, sink, 1u64, false)
+    pipeline_trial(tasks, time, random, sink, 2u64, false)
     Ok(())
 }

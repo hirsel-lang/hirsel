@@ -117,7 +117,11 @@ type HeadLoop {
     waiting: Deque[HeadBatch],
     take_waiter: bool,
     clocked: bool,
-    flight: bool,
+    // Journal frame boundaries of the last two submissions. A gate or a
+    // cumulative ack can retire either or both without another SyncWake.
+    previous: u64,
+    submitted: u64,
+    wake_through: u64,
     // Inputs that were ready when the journal became free and still join its group.
     absorb: u64,
     absorbing: bool,
@@ -173,18 +177,8 @@ fn serve_head[G: send, H: shareable + inert + send](
     )
 }
 
-fn serve_generations[G: send, H: shareable + inert + send, A: send](
-    mut head: Head[G, H],
-    take inbox: Receiver[HeadInput],
-    orders: Latest[PlaceOrder],
-    take drain: Option[HeadDrain],
-    mut tables: Option[triggers.Tables],
-    mut failed_cleanup: Option[(SessionId, CloseCause)],
-    take generations: Option[Generations[G, H, A]],
-    take mailbox_to: Option[(Clock, Sender[HostOut])],
-) -> Result[bool, store.Error] waits {
-    let mut staged: Option[Box[StagedGeneration[G, H]]] = None
-    let mut state = HeadLoop(
+fn head_loop(serving: u64) -> HeadLoop {
+    HeadLoop(
         class_decisions: map.new(),
         class_decision_epoch: 0,
         owned: owned_pins(),
@@ -203,18 +197,36 @@ fn serve_generations[G: send, H: shareable + inert + send, A: send](
         waiting: deque.new(),
         take_waiter: false,
         clocked: false,
-        flight: false,
+        previous: 0u64,
+        submitted: 0u64,
+        wake_through: 0u64,
         absorb: 0u64,
         absorbing: false,
         closed_group: false,
         clock_due: false,
-        serving: match generations {
-            Some(from) => from.serving,
-            None => 0u64,
-        },
+        serving,
         upkeep_due: true,
         project_left: 0u64,
         arrived: 0u64,
+    )
+}
+
+fn serve_generations[G: send, H: shareable + inert + send, A: send](
+    mut head: Head[G, H],
+    take inbox: Receiver[HeadInput],
+    orders: Latest[PlaceOrder],
+    take drain: Option[HeadDrain],
+    mut tables: Option[triggers.Tables],
+    mut failed_cleanup: Option[(SessionId, CloseCause)],
+    take generations: Option[Generations[G, H, A]],
+    take mailbox_to: Option[(Clock, Sender[HostOut])],
+) -> Result[bool, store.Error] waits {
+    let mut staged: Option[Box[StagedGeneration[G, H]]] = None
+    let mut state = head_loop(
+        match generations {
+            Some(from) => from.serving,
+            None => 0u64,
+        },
     )
     head.r.activation = state.serving
     state.clocked = store.manage_journal_groups(mut head.db) && head.wakes
@@ -344,26 +356,22 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send, M](
         if head.cut {
             return Ok(HeadDone(false))
         }
-        // A group closed outside the seal (a keyed claim closes the open group before it
-        // admits) still holds unhanded records, so the seal runs while anything is unreleased.
+        let mut credit_pending = false
         if state.clocked
-            && !state.flight
-            && unreleased(head)
+            && can_seal(head.last, head.held, state)
             && !absorb_ready(inbox, input, mut state) {
             let open = option.is_some(head.last)
-            let mut sealed = seal_open(mut head)?
-            if !sealed && open && list.len(head.held) == 0u64 {
-                // Cross-Unit Log->Root connections (`returned` vs `acks`/`synced`) are
-                // independently ordered; with no held group in flight, `returned` is already sent.
-                if store.submit_journal_group(mut head.db, true)? {
-                    close_group(mut head)?
-                    sealed = true
-                }
-            }
-            if sealed {
+            // With no older submission there may be no further wake to
+            // retry a missed credit. Wait for receipt only, never for sync.
+            let wait = list.len(head.held) == 0u64
+                || ticket_frame(option.unwrap(held_ticket(head.held[0u64]))) > state.submitted
+            if seal_open(mut head, wait)? {
+                state.previous = state.submitted
+                state.submitted = ticket_frame(option.unwrap(newest_held_ticket(head.held)))
                 state.closed_group = state.closed_group || open
+            } else {
+                credit_pending = true
             }
-            state.flight = true
             state.absorbing = false
         }
         let mut trigger_progress = false
@@ -1130,14 +1138,8 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send, M](
                 continue
             },
             Some(SyncWake) => {
-                state.flight = false
-                let held_before = list.len(head.held)
+                state.wake_through = state.submitted
                 release_held(mut head, false)?;
-                if state.clocked && held_before != 0u64 && list.len(head.held) == held_before {
-                    // Cross-Unit `synced` can arrive before `acks` (`DirJournaled`); await the
-                    // already-sent ack so `state.flight` cannot re-arm with no second wake.
-                    release_held(mut head, true)?;
-                }
                 continue
             },
             Some(ParkWake) => {
@@ -1255,7 +1257,19 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send, M](
             }
             continue
         }
-        if state.clocked && !state.flight && unreleased(head) {
+        // The Log's coalesced wake can beat either ack across connections.
+        // Drain ready work first, then wait only through the woken prefix,
+        // one ticket at a time so a later failure cannot hide an earlier reply.
+        if state.clocked && list.len(head.held) != 0u64 {
+            if let Some(first) = held_ticket(head.held[0u64]) {
+                if ticket_frame(first) <= state.wake_through {
+                    store.durable(mut head.db, first)?
+                    release_held(mut head, false)?
+                    continue
+                }
+            }
+        }
+        if state.clocked && !credit_pending && can_seal(head.last, head.held, state) {
             state.absorbing = true
             state.absorb = 0u64
             continue
@@ -1310,10 +1324,32 @@ fn absorb_ready(inbox: Receiver[HeadInput], input: Option[HeadInput], mut state:
     state.absorb != 0u64
 }
 
+// A keyed claim or an event can close a group before its records are
+// handed to Log. Count submissions, not held releases (which include loose
+// replies). The oldest remaining ticket tells us when the first slot is free.
+fn can_seal(last: Option[store.Ticket], held: List[Held], state: HeadLoop) -> bool {
+    if list.len(held) == 0u64 {
+        return option.is_some(last)
+    }
+    if let Some(first) = held_ticket(held[0u64]) {
+        if ticket_frame(first) <= state.previous {
+            return false
+        }
+    }
+    if option.is_some(last) {
+        return true
+    }
+    match newest_held_ticket(held) {
+        Some(t) => ticket_frame(t) > state.submitted,
+        None => false,
+    }
+}
+
 fn seal_open[G: send, H: shareable + inert + send](
     mut head: Head[G, H],
+    wait: bool,
 ) -> Result[bool, store.Error] waits {
-    if !store.submit_journal_group(mut head.db, false)? {
+    if !store.submit_journal_group(mut head.db, wait)? {
         return Ok(false)
     }
     close_group(mut head)?
