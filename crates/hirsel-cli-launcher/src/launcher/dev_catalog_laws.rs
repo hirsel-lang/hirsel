@@ -140,8 +140,7 @@ fn dev_observes_started_and_ended_children_in_order_across_incarnations() {
     use session::{End, Phase};
 
     let dir = tempfile::tempdir().unwrap();
-    let mut launcher =
-        Launcher::new(dir.path(), Lifecycle::Leader, || Ok(DevImages::default())).unwrap();
+    let mut launcher = Launcher::package_dev(hirsel_compiler_id::IDENTITY, dir.path()).unwrap();
     launcher.dev = Some(link());
     let first = web_child();
     let mut member = first.clone();
