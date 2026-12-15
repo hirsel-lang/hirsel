@@ -153,14 +153,29 @@ pub struct Program {
 }
 
 impl Program {
-    fn run(self, input: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    fn report(self, rows: Vec<Diagnostic>, limit: usize) -> io::Result<Vec<u8>> {
+        let mut facts = encoding::encode_fixed(&(3u64, limit, rows.len()))?;
+        let header = facts.len();
+        for row in rows {
+            encoding::write_fixed_vec(&mut facts, &row)?;
+            // Bound staging even for a long tail of refusals. Fixed lengths are
+            // twice the reply width, all other fields the same. A text wider
+            // than u32 cannot fit any limit below that width even after clipping.
+            if limit < u32::MAX as usize && facts.len() - header > limit.saturating_mul(2) {
+                break;
+            }
+        }
+        self.run(facts)
+    }
+
+    fn run(self, input: Vec<u8>) -> io::Result<Vec<u8>> {
         hirsel_core_eval::validate::run_program(
-            "hirsel.guest-submission.v1",
+            "hirsel.guest-submission.v2",
             self.code,
             self.digest,
             input,
         )
-        .map_err(Failure::Service)
+        .map_err(io::Error::other)
     }
 }
 
@@ -517,7 +532,13 @@ pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
     match ended {
         Ok(()) => 0,
         Err(Failure::Diagnostics(rows)) => {
-            let bytes = Diagnostic::encode(&rows, diagnostic_limit);
+            let bytes = match program.report(rows, diagnostic_limit) {
+                Ok(bytes) => bytes,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return 3;
+                }
+            };
             if hirsel_guard::output::stdout()
                 .lock()
                 .write_all(&bytes)

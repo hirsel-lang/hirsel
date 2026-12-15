@@ -345,11 +345,9 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
             kind == Kind::Production
                 && matches!(
                     to,
-                    "hirsel-compiler"
-                        | "hirsel-compiler-id"
+                    "hirsel-compiler-id"
                         | "hirsel-compiler-worker"
                         | "hirsel-core-check"
-                        | "hirsel-core-eval"
                         | "hirsel-core-ids"
                         | "hirsel-guard"
                         | "hirsel-host-tools"

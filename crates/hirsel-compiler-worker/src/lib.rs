@@ -9,6 +9,29 @@ mod library;
 pub use library::Registry;
 pub mod module;
 
+/// Dispatch the engine-free worker with the two programs pinned by its executable.
+pub fn serve(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    submission: module::Program,
+    registry: Registry,
+) -> i32 {
+    hirsel_core_eval::validate::install();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [arg] if arg == hirsel_compiler::grant::module::EVALUATE_WORKER => {
+            module::serve(compiler, submission, module::Serve::Evaluate)
+        }
+        [arg] if arg == hirsel_compiler::check_library::WORKER_ARG => registry.serve(compiler),
+        _ => {
+            let _ = io::Write::write_all(
+                &mut hirsel_guard::output::stderr().lock(),
+                b"hirsel-worker: unknown worker\n",
+            );
+            2
+        }
+    }
+}
+
 /// A directory the supervisor named for this worker; never the current directory.
 fn worker_dir(name: &str) -> io::Result<PathBuf> {
     std::env::var_os(name)

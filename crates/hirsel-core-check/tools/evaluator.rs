@@ -72,7 +72,7 @@ fn main() -> io::Result<()> {
         let (name, domain, root) = if program == "submission" {
             (
                 "submission",
-                "hirsel.guest-submission.v1",
+                "hirsel.guest-submission.v2",
                 &["hirsel.ai/guest_eval@1/submission/worker"],
             )
         } else {

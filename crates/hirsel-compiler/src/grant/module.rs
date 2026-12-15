@@ -67,7 +67,7 @@ impl<'a> Submission<'a> {
 
 /// One-based lines; columns count Unicode scalars from one. The span ends
 /// before `end_line:end_column`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Span {
     pub file: String,
     pub line: u64,
@@ -76,7 +76,7 @@ pub struct Span {
     pub end_column: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Fix {
     /// 0 safe, 1 maybe, 2 placeholder.
     pub applicability: u8,
@@ -84,7 +84,7 @@ pub struct Fix {
 }
 
 /// The checker's diagnostic as `compiler.Diagnostic` carries it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Diagnostic {
     pub rule: String,
     pub at: Span,
@@ -93,77 +93,6 @@ pub struct Diagnostic {
     pub required: Option<String>,
     pub related: Vec<(Span, String)>,
     pub fixes: Vec<Fix>,
-}
-
-fn put_text(out: &mut Vec<u8>, s: &str) {
-    // Texts past u32 are cut to their first u32::MAX bytes on a scalar boundary.
-    let mut n = s.len().min(u32::MAX as usize);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    out.extend_from_slice(&(n as u32).to_le_bytes());
-    out.extend_from_slice(&s.as_bytes()[..n]);
-}
-
-fn put_span(out: &mut Vec<u8>, span: &Span) {
-    put_text(out, &span.file);
-    for n in [span.line, span.column, span.end_line, span.end_column] {
-        out.extend_from_slice(&n.to_le_bytes());
-    }
-}
-
-fn put_optional(out: &mut Vec<u8>, s: Option<&str>) {
-    out.push(u8::from(s.is_some()));
-    if let Some(s) = s {
-        put_text(out, s);
-    }
-}
-
-impl Diagnostic {
-    fn encode_row(&self, out: &mut Vec<u8>) {
-        put_text(out, &self.rule);
-        put_span(out, &self.at);
-        put_text(out, &self.message);
-        put_optional(out, self.declared.as_deref());
-        put_optional(out, self.required.as_deref());
-        out.extend_from_slice(&(self.related.len() as u32).to_le_bytes());
-        for (at, role) in &self.related {
-            put_span(out, at);
-            put_text(out, role);
-        }
-        out.extend_from_slice(&(self.fixes.len() as u32).to_le_bytes());
-        for fix in &self.fixes {
-            out.push(fix.applicability);
-            out.extend_from_slice(&(fix.edits.len() as u32).to_le_bytes());
-            for (at, text) in &fix.edits {
-                put_span(out, at);
-                put_text(out, text);
-            }
-        }
-    }
-
-    /// A report: the dropped count, then the longest prefix of rows, in checker
-    /// order, whose encoding fits `limit` with the twelve-byte header. A report
-    /// of rejections keeps at least its count.
-    pub fn encode(rows: &[Self], limit: usize) -> Vec<u8> {
-        let mut body = Vec::new();
-        let mut kept = 0usize;
-        let mut row = Vec::new();
-        for d in rows {
-            row.clear();
-            d.encode_row(&mut row);
-            if 12 + body.len() + row.len() > limit || kept == u32::MAX as usize {
-                break;
-            }
-            body.extend_from_slice(&row);
-            kept += 1;
-        }
-        let mut reply = Vec::with_capacity(12 + body.len());
-        reply.extend_from_slice(&((rows.len() - kept) as u64).to_le_bytes());
-        reply.extend_from_slice(&(kept as u32).to_le_bytes());
-        reply.extend_from_slice(&body);
-        reply
-    }
 }
 
 impl Designation {
