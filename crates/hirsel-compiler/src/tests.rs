@@ -249,6 +249,10 @@ fn engine_free_worker_path() -> PathBuf {
     test_executable("HIRSEL_ENGINE_FREE_WORKER")
 }
 
+fn read_source_worker_path() -> PathBuf {
+    test_executable("HIRSEL_READ_SOURCE_WORKER")
+}
+
 fn assert_scratch_empty(scratch: &Path) {
     if !scratch.exists() {
         return;

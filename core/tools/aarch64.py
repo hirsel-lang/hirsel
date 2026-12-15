@@ -56,7 +56,7 @@ def main():
         if args.kernel_laws or args.shard:
             contracts = std_partition(contracts, args.kernel_laws, args.shard or (1, 1))
         if args.kernel_laws:
-            for key in ('HIRSEL_ARM_VM', 'HIRSEL_ARM_WORKER'):
+            for key in ('HIRSEL_ARM_VM', 'HIRSEL_ARM_WORKER', 'HIRSEL_ARM_SOURCE_WORKER'):
                 os.environ[key] = str(Path(os.environ[key]).resolve())
             emulator = Path(__file__).with_name('aarch64_guest.py').resolve()
     expected = set()

@@ -85,6 +85,11 @@ impl Designation {
         );
         let compiler = crate::host::canonicalize(&self.worker)?;
         let service = service.with_engine_free(compiler.with_file_name(crate::ENGINE_FREE_WORKER));
+        let service = match read_source::pin().map(|pin| read_source::binding(&compiler, pin)) {
+            Some(Ok((worker, running))) => service.with_read_source(worker, running),
+            Some(Err(error)) => service.without_read_source(format!("source worker: {error}")),
+            None => service,
+        };
         let service = Arc::new(Bound {
             admitted_bytes: Mutex::default(),
             service,

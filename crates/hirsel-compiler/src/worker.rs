@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use supervise::Reply;
 
+/// A Hirsel program's exit status for a run stop (programs.md).
+const RUN_STOP_STATUS: i32 = 102;
+const HOST_MEMORY_STOP: &[u8] = b"run stop: HostMemory\n";
+
 pub(crate) fn run(
     service: &Service,
     arg: &str,
@@ -186,6 +190,13 @@ fn run_with(
     match (status.code(), status.signal()) {
         (Some(0), _) => {}
         (Some(MEMORY_STATUS), _) => return Err(Refusal::Limit(Limit::Memory)),
+        // The Hirsel source worker's root limit is above any memory cap, so
+        // its only memory refusal is the host's: a FAIL-15 run stop.
+        (Some(RUN_STOP_STATUS), _)
+            if arg == crate::read_source::WORKER_ARG && reply.diagnostics == HOST_MEMORY_STOP =>
+        {
+            return Err(Refusal::Limit(Limit::Memory));
+        }
         _ if confinement
             .as_ref()
             .is_some_and(host::Confinement::memory_limit_hit) =>

@@ -2,6 +2,7 @@
 //! that argv alone, and a missing or substituted one is refused before a seat,
 //! a job directory or a byte of the request.
 use super::*;
+use hirsel_core_ids::hirsel_version::Core;
 use std::sync::atomic::AtomicBool;
 
 const ARCHIVE: &[u8] = b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10\x00\x02\x10src/empty.hirsel\x01\x05empty\x00\x0esrc/one.hirsel\x01\x04leaf\x0d// \xe7\x8c\xab\x0a// \xce\xb1\x0a\x00\x00";
@@ -35,7 +36,7 @@ fn pinned_service(dir: &Path, worker: PinnedWorker) -> Service {
         u64::MAX,
     )
     .with_engine_free(dir.join("no-engine-free"))
-    .with_read_source(worker)
+    .with_read_source(worker, Core::LOCAL)
 }
 
 fn refused_before_any_job(service: &Service, scratch: &Path, expect: &str) {
@@ -48,12 +49,12 @@ fn refused_before_any_job(service: &Service, scratch: &Path, expect: &str) {
     assert!(!scratch.exists(), "a refused pinned worker opened a job");
 }
 
-/// The pinned executable, not the engine-free worker, serves `__read-source`,
-/// under the same confinement and caps.
+/// The pinned source worker serves `__read-source` under the registry's
+/// confinement and caps, never the code-generating `hirsel`.
 #[test]
 fn a_pinned_read_source_worker_serves_reads_confined() {
     let dir = tempfile::tempdir().unwrap();
-    let real = engine_free_worker_path();
+    let real = read_source_worker_path();
     let staged = dir.path().join("hirsel-read-source");
     std::fs::copy(&real, &staged).unwrap();
     let digest = worker_digest(&real).unwrap();
@@ -85,6 +86,54 @@ fn a_pinned_read_source_worker_serves_reads_confined() {
         Err(Refusal::Limit(Limit::Output))
     );
     assert_scratch_empty(&dir.path().join("scratch"));
+}
+
+/// The source worker's root limit is above every memory cap, so the host's
+/// limit is what refuses memory, and the supervisor answers it as the memory
+/// limit rather than an internal failure.
+#[test]
+fn a_pinned_read_source_worker_over_its_memory_cap_is_a_memory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = read_source_worker_path();
+    let staged = dir.path().join("hirsel-read-source");
+    std::fs::copy(&real, &staged).unwrap();
+    let digest = worker_digest(&real).unwrap();
+    let service = pinned_service(
+        dir.path(),
+        PinnedWorker {
+            path: staged,
+            digest,
+        },
+    );
+    if let Some(reason) = super::host::missing_confinement() {
+        assert!(
+            std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none(),
+            "{reason}"
+        );
+        return;
+    }
+    let content = vec![7u8; 48 << 20];
+    let bounds = crate::CheckLibraryCaps {
+        memory_bytes: 32 << 20,
+        max_raw_content_bytes: 64 << 20,
+        ..crate::CheckLibraryCaps::REGISTRY
+    };
+    let reply = read_source::run(
+        &service,
+        bounds,
+        &content,
+        b"\x00src/one.hirsel",
+        13,
+        &AtomicBool::new(false),
+    );
+    assert!(
+        matches!(reply, Err(Refusal::Limit(Limit::Memory))),
+        "{:?}",
+        reply.map(|r| (
+            r.status,
+            String::from_utf8_lossy(&r.diagnostics).into_owned()
+        ))
+    );
 }
 
 #[test]
@@ -144,10 +193,13 @@ fn the_read_source_binding_serves_that_argv_alone() {
     let (hirsel, engine_free) = (dir.path().join("hirsel"), dir.path().join("engine-free"));
     let service = Service::new(hirsel.clone(), dir.path().join("s"), caps(), 1, 0, 0)
         .with_engine_free(engine_free.clone())
-        .with_read_source(PinnedWorker {
-            path: pinned.clone(),
-            digest,
-        });
+        .with_read_source(
+            PinnedWorker {
+                path: pinned.clone(),
+                digest,
+            },
+            Core::LOCAL,
+        );
     let served = |arg| service.executable(arg).unwrap();
     assert_eq!(
         served(read_source::WORKER_ARG),

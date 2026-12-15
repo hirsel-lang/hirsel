@@ -150,6 +150,7 @@ TEST_FILES_ENV = {
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
         "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-compiler-pair[hirsel-worker]",
+        "HIRSEL_READ_SOURCE_WORKER": "//:hirsel-read-source",
     },
     "hirsel-cli-test-sdk_manifest": {
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",

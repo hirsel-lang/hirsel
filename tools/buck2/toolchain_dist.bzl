@@ -273,22 +273,91 @@ def hirsel_dev_fixture_cache(name, hirsel, runtime, dedicated = False):
     _product_rule(_dev_fixture_cache, "dev_fixture_cache", name = name, hirsel = hirsel, runtime = runtime,
                   dedicated = dedicated, libraries = libraries, testdata = testdata, visibility = ["PUBLIC"])
 
+def _pin_source(ctx, binary, worker):
+    out = ctx.actions.declare_output(binary.basename, has_content_based_path = False)
+    ctx.actions.run(
+        cmd_args("/bin/sh", "-c", 'set -eu; cp "$1" "$2"; chmod u+w "$2"; exec python3 "$3" "$2" "$4"', "sh",
+                 binary, out.as_output(), ctx.attrs._source_pin, worker),
+        category = "pin_source_worker",
+    )
+    return DefaultInfo(default_output = out)
+
 def _compiler_pair_impl(ctx):
     # A Buck-built hirsel finds its engine-free worker beside its canonical
-    # path, as an installation holds them. Content-based paths would put each
-    # output in its own directory; configured paths keep both in one, at the
-    # depth of a binary's own output, where hirsel's $ORIGIN LLVM rpath resolves.
+    # path, and its source worker in libexec/hirsel, as an installation holds
+    # them. Content-based paths would put each output in its own directory;
+    # configured paths keep them in one, at the depth of a binary's own output,
+    # where hirsel's $ORIGIN LLVM rpath resolves.
     outputs = {}
-    for name, dep in [("hirsel", ctx.attrs.hirsel), ("hirsel-worker", ctx.attrs.worker)]:
-        out = ctx.actions.declare_output(name, has_content_based_path = False)
+    for name, path, dep in [
+        ("hirsel", "hirsel", ctx.attrs.hirsel),
+        ("hirsel-worker", "hirsel-worker", ctx.attrs.worker),
+        ("hirsel-read-source", "libexec/hirsel/hirsel-read-source", ctx.attrs.read_source),
+    ]:
+        out = ctx.actions.declare_output(path, has_content_based_path = False)
         outputs[name] = ctx.actions.copy_file(out, dep[DefaultInfo].default_outputs[0])
-    return [DefaultInfo(default_output = outputs["hirsel"], other_outputs = [outputs["hirsel-worker"]],
-                        sub_targets = {name: [DefaultInfo(default_output = out)] for name, out in outputs.items()})]
+    targets = {name: [DefaultInfo(default_output = out)] for name, out in outputs.items()}
+    targets["evaluator"] = [_pin_source(ctx, ctx.attrs.evaluator[DefaultInfo].default_outputs[0], outputs["hirsel-read-source"])]
+    return [DefaultInfo(default_output = outputs["hirsel"], other_outputs = [outputs["hirsel-worker"], outputs["hirsel-read-source"]],
+                        sub_targets = targets)]
 
 hirsel_compiler_pair = rule(
     impl = _compiler_pair_impl,
-    attrs = {"hirsel": attrs.dep(), "worker": attrs.dep()},
+    attrs = {
+        "hirsel": attrs.dep(),
+        "read_source": attrs.dep(),
+        "worker": attrs.dep(),
+        "evaluator": attrs.dep(),
+        "_source_pin": attrs.source(default = "root//tools/toolchain-dist:source_pin.py"),
+    },
 )
+
+def _read_source_worker_impl(ctx):
+    # A package refuses a manifest that resolves outside it, so the sources are
+    # copies, in a workspace of the worker and the packages it binds alone.
+    workspace = ctx.actions.write("hirsel.hcfg", "pkg_v1.Workspace(\n    members: [\n" +
+                                  "".join(['        "{}",\n'.format(m) for m in ctx.attrs.members]) + "    ],\n)\n")
+    sources = ctx.actions.copied_dir("sources", {f.short_path: f for f in ctx.attrs.srcs} | {"compiler/hirsel.hcfg": workspace})
+    worker = ctx.actions.declare_output("hirsel-read-source")
+    runtime = ctx.attrs.runtime[DefaultInfo].default_outputs[0]
+    cross = []
+    if ctx.attrs.arm:
+        cross = [cmd_args(ctx.attrs.arm[DefaultInfo].default_outputs[0], format = "{}/bin/aarch64-none-linux-gnu-gcc")]
+    ctx.actions.run(
+        cmd_args("/bin/sh", "-c", 'set -eu; ' + SCRATCH_SH +
+                 'export LLVM_SYS_231_PREFIX="$(cd "$1" && pwd)" TMPDIR="$scratch/tmp"; mkdir -p "$TMPDIR"; ' +
+                 'hirsel="$(pwd)/$2" runtime="$(pwd)/$3" out="$(pwd)/$4"; src="$5"; shift 5; ' +
+                 'if [ "$#" -gt 0 ]; then export PATH="$LLVM_SYS_231_PREFIX/bin:$PATH"; set -- --backend llvm --target aarch64-unknown-linux-gnu --cc "$(pwd)/$1"; fi; cd "$src"; ' +
+                 'exec "$hirsel" build compiler/hirsel-read-source --no-debug-bundle --runtime "$runtime" "$@" ' +
+                 '--libraries "$(pwd)/core" --store "$scratch/store" -o "$out" > /dev/null', "sh",
+                 ctx.attrs._llvm[DefaultInfo].default_outputs[0],
+                 ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
+                 runtime, worker.as_output(), sources, cross,
+                 hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
+        env = {"HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
+        category = "read_source_worker",
+    )
+    return [DefaultInfo(default_output = worker, sub_targets = {"runtime": [_pin_source(ctx, runtime, worker)]})]
+
+_read_source_worker = rule(
+    impl = _read_source_worker_impl,
+    attrs = {
+        "hirsel": attrs.dep(),
+        "members": attrs.list(attrs.string()),
+        "arm": attrs.option(attrs.dep(), default = None),
+        "_source_pin": attrs.source(default = "root//tools/toolchain-dist:source_pin.py"),
+        "runtime": attrs.dep(),
+        "srcs": attrs.list(attrs.source()),
+        "_llvm": attrs.dep(default = "root//tools/buck2/native-toolchain:llvm"),
+        "_llvm_libraries": attrs.dep(default = "toolchains//:llvm-libraries"),
+    },
+)
+
+def hirsel_read_source_worker(name, hirsel, runtime, **kwargs):
+    members = ["hirsel-read-source", "hirsel-source"]
+    srcs = native.glob(["core/core/**", "core/std/**"] + ["compiler/{}/**".format(m) for m in members])
+    _read_source_worker(name = name, hirsel = hirsel, runtime = runtime, members = members,
+                        srcs = srcs + ["compiler/hirsel.lock"], **kwargs)
 
 _PLACE_ENV_SH = (
     'set -eu; ' + SCRATCH_SH +

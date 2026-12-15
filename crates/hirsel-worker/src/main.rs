@@ -1,5 +1,5 @@
 //! The Compiler capability workers that link no code-generation engine.
-use hirsel_compiler::{check_library, grant::module, read_source};
+use hirsel_compiler::{check_library, grant::module};
 
 #[cfg(feature = "mimalloc")]
 hirsel_guard::install!(mimalloc::MiMalloc: mimalloc::MiMalloc);
@@ -14,7 +14,6 @@ fn main() {
     let compiler = hirsel_compiler_id::IDENTITY;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let status = match args.as_slice() {
-        [arg] if arg == read_source::WORKER_ARG => hirsel_pkg::read_source::run_worker(),
         [arg] if arg == module::EVALUATE_WORKER => hirsel_compiler_worker::module::serve(
             compiler,
             hirsel_compiler_worker::module::Serve::Evaluate,

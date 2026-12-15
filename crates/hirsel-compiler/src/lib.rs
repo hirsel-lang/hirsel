@@ -22,6 +22,7 @@ pub mod grant;
 mod grant_settings;
 pub use grant_settings::GrantSettings;
 mod host;
+pub use release::compiler_version;
 mod images;
 pub use images::ImageCache;
 mod module_settings;
@@ -30,6 +31,7 @@ pub use pinned::{PinnedWorker, WORKER_DIGEST_DOMAIN, worker_digest};
 mod publication;
 pub use module_settings::{DEFAULT_RETIRED_BYTES, ModulePolicy};
 pub mod read_source;
+mod release;
 mod supervise;
 mod worker;
 
@@ -170,9 +172,9 @@ pub struct Service {
     /// The installed worker that links no code-generation engine, for the
     /// workers that need none.
     engine_free: Option<PathBuf>,
-    /// The pinned executable bound to `__read-source`, which serves that argv
-    /// in place of the engine-free worker.
-    read_source: Option<pinned::Pinned>,
+    /// The pinned executable that serves `__read-source` and the release its
+    /// archives are read under, or why this service has none.
+    pub(crate) read_source: Result<(pinned::Pinned, hirsel_core_ids::hirsel_version::Core), String>,
     pub(crate) scratch: PathBuf,
     caps: Caps,
     grant: Grant,
@@ -247,7 +249,7 @@ impl Service {
         Self {
             worker,
             engine_free: None,
-            read_source: None,
+            read_source: Err(read_source::UNBOUND.into()),
             scratch,
             caps,
             grant: Grant::new(workers, queue, input_allowance),
@@ -269,29 +271,43 @@ impl Service {
         self
     }
 
-    /// Serve `__read-source`, and only that argv, with the pinned `worker`.
-    /// Each read verifies the executable against its pin before it takes a
-    /// seat or sends a byte, and refuses a missing or substituted one.
-    pub fn with_read_source(mut self, worker: PinnedWorker) -> Self {
-        self.read_source = Some(pinned::Pinned::new(read_source::WORKER_ARG, worker));
+    /// Serve `__read-source`, and only that argv, with the pinned `worker`,
+    /// reading archives as release `running` reads them. Each read verifies
+    /// the executable against its pin before it takes a seat or sends a byte,
+    /// and refuses a missing or substituted one. A service without this
+    /// binding refuses every source read.
+    pub fn with_read_source(
+        mut self,
+        worker: PinnedWorker,
+        running: hirsel_core_ids::hirsel_version::Core,
+    ) -> Self {
+        self.read_source = Ok((
+            pinned::Pinned::new(read_source::WORKER_ARG, worker),
+            running,
+        ));
+        self
+    }
+
+    /// Refuse every source read for `why`.
+    pub(crate) fn without_read_source(mut self, why: String) -> Self {
+        self.read_source = Err(why);
         self
     }
 
     /// The executable that serves the worker `arg`.
     pub(crate) fn executable(&self, arg: &str) -> Result<PathBuf, Refusal> {
-        if arg == read_source::WORKER_ARG
-            && let Some(pinned) = &self.read_source
-        {
-            return pinned.verify();
-        }
         match arg {
-            read_source::WORKER_ARG
-            | check_library::WORKER_ARG
-            | grant::module::EVALUATE_WORKER => self.engine_free.clone().ok_or_else(|| {
-                unavailable(format!(
-                    "{ENGINE_FREE_WORKER} is not installed beside hirsel"
-                ))
-            }),
+            read_source::WORKER_ARG => match &self.read_source {
+                Ok((pinned, _)) => pinned.verify(),
+                Err(why) => Err(unavailable(why)),
+            },
+            check_library::WORKER_ARG | grant::module::EVALUATE_WORKER => {
+                self.engine_free.clone().ok_or_else(|| {
+                    unavailable(format!(
+                        "{ENGINE_FREE_WORKER} is not installed beside hirsel"
+                    ))
+                })
+            }
             _ => Ok(self.worker.clone()),
         }
     }

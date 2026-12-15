@@ -1,21 +1,52 @@
 //! Supervisor protocol for reading one member of a canonical C archive.
-use crate::{Caps, CheckLibraryCaps, Limit, Refusal, Service, worker};
-use std::io::{self, Read, Write};
+use crate::{Caps, CheckLibraryCaps, Limit, PinnedWorker, Refusal, Service, unavailable, worker};
+use hirsel_config_schema::install_layout::LIBEXEC;
+use hirsel_core_ids::ContentHash;
+use hirsel_core_ids::hirsel_version::Core;
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 pub const WORKER_ARG: &str = "__read-source";
+/// The source worker's file name in the toolchain's `libexec/hirsel`.
+pub const WORKER_NAME: &str = "hirsel-read-source";
+// A program granted a Compiler supervises the source worker through the
+// runtime it links. tools/toolchain-dist/source_pin.py stamps the digest of
+// the worker a toolchain stages into this record of each runtime archive the
+// toolchain installs. A record of zeros pins no worker: every read is refused.
+#[repr(C)]
+struct SourcePin {
+    marker: [u8; 16],
+    digest: [u8; 32],
+}
+
+#[used]
+static SOURCE_PIN: SourcePin = SourcePin {
+    marker: *b"HIRSEL-SRC-PIN\0\x01",
+    digest: [0; 32],
+};
+
+/// The digest of the source worker this binary serves reads with.
+pub(crate) fn pin() -> Option<ContentHash> {
+    // SAFETY: the record is initialized, aligned, and never written in the
+    // running process. A volatile load observes the stamped bytes even with
+    // link-time optimization.
+    let pin = unsafe { std::ptr::read_volatile(&raw const SOURCE_PIN) };
+    (pin.digest != [0; 32]).then_some(ContentHash(pin.digest))
+}
+
 /// The largest operation descriptor is two window coordinates plus a PACK path.
 pub const MAX_REQUEST: usize = 1 + 16 + 1024;
-pub const INDEX_FILES: i32 = 78;
-pub const INDEX_BYTES: i32 = 79;
-pub const INDEX_FILE_BYTES: i32 = 80;
-pub const INDEX_LINE_BYTES: i32 = 81;
-pub const INDEX_LINES: i32 = 82;
-pub const INDEX_EXPORTS: i32 = 83;
-pub const INVALID_PATH: i32 = 74;
-pub const MISSING_PATH: i32 = 75;
-pub const MALFORMED_ARCHIVE: i32 = 76;
-pub const OUTPUT_LIMIT: i32 = 77;
+const INDEX_FILES: i32 = 78;
+const INDEX_BYTES: i32 = 79;
+const INDEX_FILE_BYTES: i32 = 80;
+const INDEX_LINE_BYTES: i32 = 81;
+const INDEX_LINES: i32 = 82;
+const INDEX_EXPORTS: i32 = 83;
+const INVALID_PATH: i32 = 74;
+const MISSING_PATH: i32 = 75;
+const MALFORMED_ARCHIVE: i32 = 76;
+const OUTPUT_LIMIT: i32 = 77;
 
 pub(crate) fn run(
     service: &Service,
@@ -32,6 +63,7 @@ pub(crate) fn run(
         _ => return Err(Refusal::Internal("unknown archive operation".into())),
     };
     let limit = limit.min(operation_limit).min(bounds.output_bytes);
+    let (_, running) = service.read_source.as_ref().map_err(unavailable)?;
     worker::run(
         service,
         WORKER_ARG,
@@ -51,42 +83,31 @@ pub(crate) fn run(
             writer.write_all(&limit.to_le_bytes())?;
             writer.write_all(&(path.len() as u64).to_le_bytes())?;
             writer.write_all(&(content.len() as u64).to_le_bytes())?;
+            for part in [running.major, running.minor, running.patch] {
+                writer.write_all(&u64::from(part).to_le_bytes())?;
+            }
             writer.write_all(path)?;
             writer.write_all(content)
         },
     )
 }
 
-/// Read the single bounded worker request. These frames are transport only.
-/// The core driver validates the path and decodes the archive.
-pub fn read_request(mut input: impl Read) -> io::Result<(Vec<u8>, Vec<u8>, u64)> {
-    fn word(input: &mut impl Read) -> io::Result<u64> {
-        let mut bytes = [0; 8];
-        input.read_exact(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
-    }
+pub(crate) const UNBOUND: &str = "this hirsel pins no __read-source worker";
 
-    let content_limit = word(&mut input)?;
-    let limit = word(&mut input)?;
-    let path_len = word(&mut input)?;
-    let content_len = word(&mut input)?;
-    if path_len > MAX_REQUEST as u64 || content_len > content_limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "oversized source request",
-        ));
-    }
-    let mut path = vec![0; path_len as usize];
-    input.read_exact(&mut path)?;
-    let mut content = vec![0; content_len as usize];
-    input.read_exact(&mut content)?;
-    if input.read(&mut [0])? != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trailing source request data",
-        ));
-    }
-    Ok((content, path, limit))
+/// The source worker of the `hirsel` at `compiler`, this executable, and the
+/// release its archives are read under: `libexec/hirsel/hirsel-read-source` of
+/// its toolchain root, or of its own directory when it is not installed.
+pub(crate) fn binding(compiler: &Path, digest: ContentHash) -> io::Result<(PinnedWorker, Core)> {
+    let root = match crate::host::installed_toolchain_root(compiler)? {
+        Some(root) => root,
+        None => compiler
+            .parent()
+            .ok_or_else(|| io::Error::other("hirsel has no directory"))?
+            .to_path_buf(),
+    };
+    let running = crate::compiler_version(compiler)?.core();
+    let path = root.join(LIBEXEC).join(WORKER_NAME);
+    Ok((PinnedWorker { path, digest }, running))
 }
 
 pub(crate) fn answer(reply: worker::Reply) -> Result<(u64, Vec<u8>), Refusal> {

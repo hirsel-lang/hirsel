@@ -55,6 +55,9 @@ def main():
         (root / 'bin/busybox').symlink_to(vm / 'bin/busybox')
         if 'HIRSEL_LAUNCH_COMPILER' in os.environ:
             (root / 'hirsel').symlink_to(worker)
+            source = root / 'libexec/hirsel/hirsel-read-source'
+            source.parent.mkdir(parents=True)
+            source.symlink_to(os.environ['HIRSEL_ARM_SOURCE_WORKER'])
         (root / 'test').symlink_to(Path(executable).resolve())
         for name in ['lib/ld-linux-aarch64.so.1', 'lib64/libc.so.6', 'lib64/libm.so.6', 'usr/lib64/libgcc_s.so.1']:
             (root / name.removeprefix('usr/')).symlink_to(Path(sysroot) / name)

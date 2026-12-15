@@ -115,10 +115,15 @@ pub(super) fn encode_c_v7_exact_size(name: &str, exact_len: usize) -> (ContentHa
     c_frame(&mut prefix, b"ext_");
     c_leb(&mut prefix, 1);
     c_frame(&mut prefix, b"ext.wasm");
-    let mut wasm_len = exact_len - prefix.len() - 40;
+    let mut module = b"\0asm\x01\0\0\0".to_vec();
+    module.extend_from_slice(b"\x05\x03\x01\0\x01"); // (memory 1)
+    module.extend_from_slice(b"\x07\x0a\x01\x06memory\x02\0"); // (export "memory" (memory 0))
+    module.push(0); // custom section with an empty name
+    let mut padding = exact_len - prefix.len() - module.len() - 40;
     loop {
-        let mut wasm = vec![0u8; wasm_len];
-        wasm[..8].copy_from_slice(b"\0asm\x01\x00\x00\x00");
+        let mut wasm = module.clone();
+        c_leb(&mut wasm, padding);
+        wasm.resize(wasm.len() + padding, 0);
         let pin: [u8; 32] = Sha256::digest(&wasm).into();
         let mut out = Vec::with_capacity(exact_len + 16);
         out.extend_from_slice(&prefix);
@@ -130,10 +135,10 @@ pub(super) fn encode_c_v7_exact_size(name: &str, exact_len: usize) -> (ContentHa
             let root = ContentHash::of_parts("hirsel.library-root.v1", [&out[..]]);
             return (root, out);
         }
-        wasm_len = if out.len() > exact_len {
-            wasm_len - (out.len() - exact_len)
+        padding = if out.len() > exact_len {
+            padding - (out.len() - exact_len)
         } else {
-            wasm_len + (exact_len - out.len())
+            padding + (exact_len - out.len())
         };
     }
 }
