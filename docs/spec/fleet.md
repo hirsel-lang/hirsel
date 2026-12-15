@@ -1720,6 +1720,13 @@ cleanup. After a catalog restart the host reconciles the launcher's child invent
 and any outstanding helper operation before admitting either. Other groups can
 still start.
 
+A package dev start can span two children. When the current serving probe
+reports `PlaceCurrent` for the member's Store, the Catalog keeps cleanup out
+while the launcher selects a reopen or predecessor install. This reservation
+ends when the follow-up starts or is refused permanently, the Catalog session
+ends, or `host.operator.admission_ms` elapses on the monotonic clock. The
+reply grants no claim authority. Both launches use the group's recorded claim.
+
 **The janitor opening.** The helper builds a fresh object client at that Place
 prefix from the enrolled endpoint, region and bucket, its launcher-granted endpoint
 `Net` and the host's configured credential (including refresh for a `Cred`).

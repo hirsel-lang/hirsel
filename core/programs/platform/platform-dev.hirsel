@@ -5,13 +5,17 @@ type DevMemberRow: codec + send {
     staged: Option[runner.HostCommand]
 }
 
+// A Current reply ends the probe child, but the same start still has to
+// reopen the reported activation or install its successor.
+type DevSelection = DevIdle | DevSelecting(u64)
+
 fn load_dev_members(mut h: Host) -> Result[(), Refused] waits {
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let first: store.Bound[String] = Unbounded
     let mut rows = st(store.scan(reader, snap, h.t.dev_members, take first, Unbounded))?
     while let Some((key, _)) = st(store.next(reader, mut rows))? {
-        map.insert(mut h.dev_members, take key, ())
+        map.insert(mut h.dev_members, take key, DevIdle)
     }
     Ok(())
 }
@@ -159,7 +163,7 @@ fn dev_register_group(
                 )
             },
         )?
-        map.insert(mut h.dev_members, string.from(key), ())
+        map.insert(mut h.dev_members, string.from(key), DevIdle)
         for take req in take reqs {
             list.push(mut out, take req)
         }
@@ -224,6 +228,12 @@ fn dev_launch(
     mut out: List[launcher.Request],
 ) waits {
     let r = dev_intent(mut h, key, assembly, args, mode, mut out)
+    match r {
+        Error(Busy(_)) => (),
+        _ => if let Some(DevSelecting(_)) = map.get(h.dev_members, key) {
+            map.insert(mut h.dev_members, string.from(key), DevIdle)
+        },
+    }
     dev_finish(h, id, key, take r, mut out)
 }
 
@@ -325,7 +335,9 @@ fn dev_intent(
     let resolved = dev_arguments(h, key, args)?
     let old = wake_row(h, key) ?=> |_| Missing("dev launch generation")
     let mut live = vol_read(h, key)
-    if option.is_some(live.run) || option.is_some(live.class_install) {
+    if option.is_some(live.run)
+        || option.is_some(live.class_install)
+        || journal_holds_group(h, key) {
         return Error(Busy(old.gen))
     }
     let backing = launch_seat(h, key, g.incarnation)?
@@ -592,6 +604,33 @@ fn dev_stage_refused(mut h: Host, child: launcher.Child) -> Result[(), Refused] 
 
 fn dev_placed(mut h: Host, child: launcher.Child, reply: runner.HostReply) waits {
     match reply {
+        PlaceCurrent(version, raw) => {
+            let Serving(gen) = child.role else {
+                return
+            }
+            let key = view child.group.name
+            let Some(run) = vol_read(h, key).run else {
+                return
+            }
+            if run.gen != gen
+                || version == 0
+                || (run.selected.activation != 0 && run.selected.activation != version) {
+                return
+            }
+            if let Ready(_) = run.phase {
+                return
+            }
+            let Some(g) = current(h, child) else {
+                return
+            }
+            let Some(read) = read_place(raw) else {
+                return
+            }
+            if g.store_id == Some((read.store_hi, read.store_lo)) && list.len(read.binding) == 32 {
+                let until = std.clock.deadline_after_ms(h.observed_mono_ns, h.policy.admission_ms)
+                map.insert(mut h.dev_members, string.from(key), DevSelecting(until))
+            }
+        },
         PlaceDeposed(epoch, holder, origin) => {
             let _ = place_deposed_for(
                 mut h,

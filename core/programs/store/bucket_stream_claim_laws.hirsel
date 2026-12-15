@@ -1268,3 +1268,90 @@ fn relayed_foreign_claim(
     close_journal_service(take host_b)?
     close_journal_service(take host_a)
 }
+
+@test
+fn streamed_binding_refusal_preserves_install_claim(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(127))
+    let installed = streamed_binding_install(sim, tasks, r)
+    let report = s3.bucket.finish(take sim)
+    installed?
+    for marker in ["binding", "stale"] {
+        assert(claim_law_count_gets_between(report, marker, "refused") > 0)
+        assert(claim_law_count_puts(report, marker, Some("refused"), None) == 0)
+    }
+    Ok(())
+}
+
+fn streamed_binding_install(
+    s: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut svc = df_start_service_host(s, tasks, r, "s3.test", 81, df_sid_a(), 4, 0, DF_OP_MS)?
+    let mut genesis = exit_open_opts(true, 1)
+    genesis.claim_auth = None
+    let mut db = binding_writer(s, tasks, r, mut svc, genesis)?
+    let old = install_fixture_bytes(32, 65)
+    let new = install_fixture_bytes(32, 66)
+    let mut init = install_old(db)?
+    stage_activation(mut init, 1, None, old, std.codec.of_bytes(), old)?
+    install_bound_activation(mut db, take init, 1, old)?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    for k in 0u64 .. 33 {
+        assert(typed_put(mut db, rows, k, 1000 + k))
+    }
+    let due = std.clock.deadline_after_ms(host.mono_ns(s.time), BUCKET_LAW_OP_MS)
+    assert(version(fresh_snapshot(mut db, due)?) == 34)
+    let pair = claim_of(db)?
+    assert(pair.epoch == 1)
+    let mut options = exit_open_opts(false, 1)
+    options.expect = Some(db.store)
+    options.claim_auth = Some(pk_continue(take pair, 0x51u8))
+    let _ = take db
+    options.binding = Some(clone(new))
+    stream_service_marker(s, tasks, "binding")?
+    match binding_writer(s, tasks, r, mut svc, options) {
+        Error(NotCurrent(1)) => (),
+        _ => fail("serving another binding did not report the prior activation"),
+    }
+    stream_service_marker(s, tasks, "refused")?
+    options.binding = None
+    let mut installer = binding_writer(s, tasks, r, mut svc, options)?
+    let won = claim_of(installer)?
+    assert(won.epoch == 2 && version(snapshot(installer)) == 34)
+    let restored = table(mut installer, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    assert(get(reader(installer)?, snapshot(installer), restored, 32u64)? == Some(1032u64))
+    let mut next = stage_current_layout(mut installer)?
+    stage_activation(mut next, 35, Some(clone(old)), new, std.codec.of_bytes(), new)?
+    install_bound_activation(mut installer, take next, 35, new)?
+    close(take installer)?
+    let (head, _) = df_head_attach_live(s, tasks, "s3.test", 82, "p1/")?
+    assert(head.activation == 35 && head.binding == [66u8; 32] && head.pair.epoch == 2)
+    options.binding = Some(take old)
+    stream_service_marker(s, tasks, "stale")?
+    match binding_writer(s, tasks, r, mut svc, options) {
+        Error(Superseded(actual, _, _)) => assert(actual == won),
+        _ => fail("a stale claim must take precedence over a binding mismatch"),
+    }
+    stream_service_marker(s, tasks, "refused")?
+    close_journal_service(take svc)
+}
+
+fn binding_writer(
+    s: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    mut svc: JournalService,
+    options: OpenPlan,
+) -> Result[Db, Error] waits {
+    let slot = journal_slot(mut svc, "p1/")?
+    let authority = streamed(tasks, s.time, r, take slot, s3.relayed)?
+    Ok(
+        open_authority_funded(tasks, take authority, s.time, r, options)
+            ?=> |Refusal(error: take problem, ..)| take problem,
+    )
+}
