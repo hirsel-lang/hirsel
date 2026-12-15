@@ -149,7 +149,13 @@ struct Built {
     files: usize,
 }
 
-type Outcome = Result<Option<Built>, Arc<io::Error>>;
+enum ImageBuild {
+    Built(Built),
+    Skipped,
+    Refused(Arc<PackageImageRefusal>),
+}
+
+type Outcome = Result<ImageBuild, Arc<io::Error>>;
 
 struct Images<'a> {
     compiler: hirsel_core_ids::CompilerIdentity,
@@ -173,14 +179,17 @@ impl Images<'_> {
             let built = match child {
                 Dependency::Toolchain(package) => {
                     if !self.toolchain.directory()?.stamps.contains_key(package) {
-                        return Ok(None);
+                        return Ok(ImageBuild::Skipped);
                     }
                     continue;
                 }
-                Dependency::Cycle => return Ok(None),
+                Dependency::Cycle => return Ok(ImageBuild::Skipped),
                 Dependency::Image(child) => match finished(done, *child) {
-                    Ok(Some(built)) => built,
-                    Ok(None) => return Ok(None),
+                    Ok(ImageBuild::Built(built)) => built,
+                    Ok(ImageBuild::Skipped) => return Ok(ImageBuild::Skipped),
+                    Ok(ImageBuild::Refused(refusal)) => {
+                        return Ok(ImageBuild::Refused(Arc::clone(refusal)));
+                    }
                     Err(error) => return Err(Arc::clone(error)),
                 },
             };
@@ -244,25 +253,32 @@ impl Images<'_> {
             input.store = path.clone();
             files = input.inputs.packages[0].sources.len();
             // Checked as the checker: no record names a host's code generator.
-            image = Driver::new(self.compiler.checker())
+            match Driver::new(self.compiler.checker())
                 .produce_package_image(input, &base, key, meter)?
-                .map(|image| {
+            {
+                ProducedPackageImage::Image(Some(_)) => {
                     // A builder signs only images its own checker produced.
                     if let Some(remote) = self.remote {
                         remote.offer_image(&path, key, rests.clone());
                     }
-                    PackageImage::open(self.compiler, &path, key, rests)
-                })
-                .transpose()?
-                .flatten();
+                    image = PackageImage::open(self.compiler, &path, key, rests)?;
+                }
+                ProducedPackageImage::Image(None) => {}
+                ProducedPackageImage::Refused(refusal) => {
+                    return Ok(ImageBuild::Refused(Arc::new(refusal)));
+                }
+            }
         }
         below.push(index);
-        Ok(image.map(|image| Built {
-            key,
-            image,
-            closure: below,
-            files,
-        }))
+        Ok(match image {
+            Some(image) => ImageBuild::Built(Built {
+                key,
+                image,
+                closure: below,
+                files,
+            }),
+            None => ImageBuild::Skipped,
+        })
     }
     fn received(&self, key: ContentHash) -> io::Result<Option<Arc<PackageImage>>> {
         let Some(remote) = self.remote else {
@@ -327,20 +343,24 @@ fn finished(done: &[Option<Outcome>], index: usize) -> &Outcome {
     done[index].as_ref().expect("dependencies finish first")
 }
 
+fn built_outcome(done: &[Option<Outcome>], index: usize) -> &Built {
+    match finished(done, index) {
+        Ok(ImageBuild::Built(built)) => built,
+        _ => unreachable!("only built images enter composed closures"),
+    }
+}
+
 fn images(done: &[Option<Outcome>], packages: &[usize]) -> Vec<Arc<PackageImage>> {
     packages
         .iter()
-        .map(|&index| {
-            Arc::clone(
-                &finished(done, index)
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .image,
-            )
-        })
+        .map(|&index| Arc::clone(&built_outcome(done, index).image))
         .collect()
+}
+
+pub enum PackageImagesOutcome {
+    Used(usize),
+    Skipped,
+    Refused(PackageImageRefusal),
 }
 
 /// Give `request` the checked images of its imaged packages other than
@@ -360,10 +380,24 @@ pub fn use_package_images(
     remote: Option<&dyn crate::remote_access::ImageRemote>,
     meter: &mut Meter,
 ) -> io::Result<Option<usize>> {
+    match use_package_images_detailed(compiler, request, member, stores, remote, meter)? {
+        PackageImagesOutcome::Used(files) => Ok(Some(files)),
+        PackageImagesOutcome::Skipped | PackageImagesOutcome::Refused(_) => Ok(None),
+    }
+}
+
+pub fn use_package_images_detailed(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    request: &mut CheckRequest,
+    member: Option<&PackageId>,
+    stores: &ImageStores<'_>,
+    remote: Option<&dyn crate::remote_access::ImageRemote>,
+    meter: &mut Meter,
+) -> io::Result<PackageImagesOutcome> {
     let (toolchain, reachable) = match &request.library {
         LibraryInput::Image(image) => (Arc::clone(image), false),
         LibraryInput::ReachableImage(image) => (Arc::clone(image), true),
-        _ => return Ok(None),
+        _ => return Ok(PackageImagesOutcome::Skipped),
     };
     let imaged: Vec<PackageId> = request
         .inputs
@@ -373,7 +407,7 @@ pub fn use_package_images(
         .map(|p| p.package.clone())
         .collect();
     if imaged.is_empty() || toolchain.composition.is_some() {
-        return Ok(None);
+        return Ok(PackageImagesOutcome::Skipped);
     }
     // Validate explicit inputs for the base before publishing any children over
     // it. Each child key below then commits to this base and its own bindings.
@@ -402,8 +436,11 @@ pub fn use_package_images(
     let mut files = 0;
     for root in roots {
         let built = match finished(&done, root) {
-            Ok(Some(built)) => built,
-            Ok(None) => return Ok(None),
+            Ok(ImageBuild::Built(built)) => built,
+            Ok(ImageBuild::Skipped) => return Ok(PackageImagesOutcome::Skipped),
+            Ok(ImageBuild::Refused(refusal)) => {
+                return Ok(PackageImagesOutcome::Refused((**refusal).clone()));
+            }
             Err(error) => {
                 let error = Arc::clone(error);
                 drop(done);
@@ -414,12 +451,7 @@ pub fn use_package_images(
             if !indices.contains(&below) {
                 indices.push(below);
                 order.push(plan.jobs[below].manifest.package.clone());
-                files += finished(&done, below)
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .files;
+                files += built_outcome(&done, below).files;
             }
         }
     }
@@ -442,5 +474,5 @@ pub fn use_package_images(
     } else {
         LibraryInput::Image(composed)
     };
-    Ok(Some(files))
+    Ok(PackageImagesOutcome::Used(files))
 }

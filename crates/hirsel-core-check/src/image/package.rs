@@ -490,6 +490,55 @@ fn compose(toolchain: &Arc<CoreImage>, images: &[Arc<PackageImage>]) -> io::Resu
     Ok(Arc::new(image))
 }
 
+#[derive(Clone, Debug)]
+pub struct PackageImageRefusal {
+    summary: String,
+}
+
+impl std::fmt::Display for PackageImageRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+pub(crate) enum ProducedPackageImage {
+    Image(Option<Arc<PackageImage>>),
+    Refused(PackageImageRefusal),
+}
+
+fn format_package_refusal(
+    package: Option<&PackageId>,
+    product: &CheckProduct,
+) -> PackageImageRefusal {
+    let mut lines = Vec::new();
+    for refusal in &product.diagnostics {
+        let site = product.render_logical_site(&refusal.primary);
+        lines.push(crate::diagnostics::headline(
+            &site,
+            &refusal.rule,
+            &refusal.message,
+        ));
+    }
+    for resource in &product.resources {
+        let site = product.render_logical_site(&resource.primary);
+        lines.push(format!("{site}: resource {}", resource.message));
+    }
+    for gap in &product.incomplete {
+        let site = product.render_logical_site(&gap.primary);
+        lines.push(format!("{site}: incomplete {}", gap.message));
+    }
+    let label = package.map_or_else(
+        || "package".to_owned(),
+        |id| format!("package {}@{}", id.name, id.version),
+    );
+    let summary = if lines.is_empty() {
+        format!("{label} failed to check")
+    } else {
+        format!("{label} failed to check: {}", lines.join("; "))
+    };
+    PackageImageRefusal { summary }
+}
+
 impl Driver {
     pub(crate) fn produce_package_image(
         &mut self,
@@ -497,7 +546,7 @@ impl Driver {
         base: &Arc<CoreImage>,
         key: ContentHash,
         meter: &mut Meter,
-    ) -> io::Result<Option<Arc<PackageImage>>> {
+    ) -> io::Result<ProducedPackageImage> {
         request.entry = None;
         request.library = LibraryInput::ProduceOver(Arc::clone(base));
         request.capture_sources()?;
@@ -520,6 +569,7 @@ impl Driver {
         let store_path = std::mem::take(&mut request.store);
         let scratch = tempfile::tempdir()?;
         request.store = scratch.path().to_owned();
+        let package = request.inputs.packages.first().map(|p| p.package.clone());
         let product = self.check(request, meter)?;
         if product.comptime_resource_stop {
             let error = io::Error::other(
@@ -533,7 +583,10 @@ impl Driver {
             return Err(crate::checked::RejectedCheck::with_product(product, error));
         }
         let Some(library) = product.library.clone().filter(|_| product.accepted()) else {
-            return Ok(None);
+            return Ok(ProducedPackageImage::Refused(format_package_refusal(
+                package.as_ref(),
+                &product,
+            )));
         };
         let toolchain = base.toolchain();
         let base_directory = base.directory()?;
@@ -674,7 +727,12 @@ impl Driver {
         indexed.publish(identity, sections, pages);
         crate::store::collect::commit_entry(&store_path)?;
         meter.finish("package image publication");
-        PackageImage::open(self.compiler, &store_path, key, vec![])
+        Ok(ProducedPackageImage::Image(PackageImage::open(
+            self.compiler,
+            &store_path,
+            key,
+            vec![],
+        )?))
     }
 }
 

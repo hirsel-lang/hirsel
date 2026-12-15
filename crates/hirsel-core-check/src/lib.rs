@@ -352,6 +352,7 @@ impl Driver {
         meter.finish_parse::<MEASURE>(trace_work, sources.len(), &parsed_files, &modules);
         drop(parse);
         let _check = meter::trace::span("check");
+        meter::trace::count("driver checks", 1);
         // Resolutions contain session-wide symbol IDs. Bind their cache to the
         // final interner, independently of the file-local parse identities.
         let symbol_assignment = (resident_parse || dev.is_some())

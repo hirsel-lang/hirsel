@@ -474,8 +474,24 @@ impl Installed {
             checked: &[],
             produced: &self.images(),
         };
-        crate::image::use_package_images(compiler, &mut request, None, &stores, None, meter)?
-            .ok_or_else(|| io::Error::other("an installed toolchain package does not check"))?;
+        match crate::image::use_package_images_detailed(
+            compiler,
+            &mut request,
+            None,
+            &stores,
+            None,
+            meter,
+        )? {
+            crate::image::PackageImagesOutcome::Used(_) => {}
+            crate::image::PackageImagesOutcome::Refused(refusal) => {
+                return Err(io::Error::other(refusal.to_string()));
+            }
+            crate::image::PackageImagesOutcome::Skipped => {
+                return Err(io::Error::other(
+                    "an installed toolchain package does not check",
+                ));
+            }
+        }
         request
             .library
             .image()

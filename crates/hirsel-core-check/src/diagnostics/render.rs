@@ -82,6 +82,53 @@ impl CheckProduct {
             None => location.render_named(),
         })
     }
+
+    pub(crate) fn render_logical_site(&self, site: &Site) -> String {
+        let fallback = || {
+            let id = self.index.module_path(site.module);
+            let module = format!(
+                "{}@{}/{}",
+                id.package.name,
+                id.package.version,
+                id.modules.join("/")
+            );
+            if site.span.start == 0 && site.span.end == 0 {
+                module
+            } else {
+                format!("{module} {}..{}", site.span.start, site.span.end)
+            }
+        };
+        let Some(source) = site.source else {
+            return fallback();
+        };
+        let Some(file) = self.files.iter().find(|f| f.file == source) else {
+            return fallback();
+        };
+        let base = if site.item == u32::MAX {
+            0
+        } else {
+            let Some(item) = file.syntax.items.get(site.item as usize) else {
+                return fallback();
+            };
+            item.file_offset
+        };
+        let (Some(start), Some(end)) = (
+            base.checked_add(site.span.start),
+            base.checked_add(site.span.end),
+        ) else {
+            return fallback();
+        };
+        let text = self.source_bytes(file);
+        if start > end || end as usize > text.len() {
+            return fallback();
+        }
+        crate::diagnostics::DiagnosticPaths::default().render_span(
+            Path::new(&file.logical),
+            None,
+            text,
+            hirsel_core_syntax::Span { start, end },
+        )
+    }
 }
 
 pub fn example_shape(refusal: &Refusal) -> Option<String> {

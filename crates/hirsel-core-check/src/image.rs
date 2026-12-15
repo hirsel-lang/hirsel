@@ -10,7 +10,10 @@ mod package;
 mod produce;
 pub(crate) use package::Composition;
 pub use package::PackageImage;
-pub use package::closure::{ImageStores, has_image, use_package_images};
+pub use package::PackageImageRefusal;
+pub use package::closure::{
+    ImageStores, PackageImagesOutcome, has_image, use_package_images, use_package_images_detailed,
+};
 
 /// A data witness can follow any type declaration reached through its fields.
 pub(super) fn type_bindings(
