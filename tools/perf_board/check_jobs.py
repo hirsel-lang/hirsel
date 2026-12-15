@@ -343,15 +343,14 @@ def law_receipt(logs, code, *, root=None):
                             definitions={row["definition"]: len(row["unreached"])
                                          for row in reach["definitions"]},
                             reached_outside=reach["reached_outside"]))
-    # A genuine failure leads every reason; the first unfinished test follows it.
-    reason = "; ".join(part[0] for part in (failure, unfinished) if part) or None
-    cited = (failure or unfinished or (None, None))[1]
-    if interrupted:
-        return Result("timed-out" if timed_out else "partial", checked, None, interrupted[0],
-                      evidence=interrupted[1])
-    if timed_out:
-        return Result("timed-out", checked, None, reason or "package wall budget expired (exit 124)",
-                      evidence=cited)
+    # A missing envelope makes the total unknown, but cannot erase another
+    # package's failure. Prefer the actual interruption to a missing-repeat hint.
+    causes = [part for part in (failure, interrupted or unfinished) if part]
+    reason = "; ".join(message for message, _ in causes) or None
+    cited = causes[0][1] if causes else None
+    if interrupted or timed_out:
+        return Result("timed-out" if timed_out else "partial", checked, None,
+                      reason or "package wall budget expired (exit 124)", evidence=cited)
     if not packages:
         if code:
             return Result("startup-failed", expected=None, reason=f"law driver exit {code}")

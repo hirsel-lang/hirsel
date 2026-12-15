@@ -265,6 +265,25 @@ class LawReceiptTest(unittest.TestCase):
                              ("failed", 2, 2, True))
             self.assertEqual(receipt.reason, "pkg/capacity (Capacity: requested: 8 at std@1/codec.hirsel:3:2)")
 
+            # An interrupted sibling must not hide the executed failure, in
+            # either directory order. The missing envelope leaves totals unknown.
+            failed = logs / "middle"
+            failed.mkdir()
+            path.rename(failed / "tests.jsonl")
+            for sibling, code, outcome in (("first", 1, "partial"), ("last", 124, "timed-out")):
+                with self.subTest(sibling=sibling):
+                    other = logs / sibling
+                    other.mkdir()
+                    incomplete = other / "tests.jsonl"
+                    incomplete.write_text('{"begin":"compile_check","pid":11,"start_ns":1}\n')
+                    mixed = law_receipt(logs, code, root=logs)
+                    self.assertEqual((mixed.outcome, mixed.checked, mixed.expected, mixed.complete),
+                                     (outcome, 2, None, False))
+                    self.assertEqual(mixed.evidence, "middle/tests.jsonl")
+                    self.assertTrue(mixed.reason.startswith(receipt.reason + "; incomplete tests.jsonl:"))
+                    self.assertIn("open compile_check", mixed.reason)
+                    incomplete.unlink()
+
     def test_law_failure_reason_from_tests_jsonl_is_written_to_run_log_and_linked(self):
         from perf_board import wire
         from perf_board.catalog import Catalog
