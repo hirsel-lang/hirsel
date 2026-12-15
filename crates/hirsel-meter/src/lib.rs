@@ -69,6 +69,7 @@ pub struct Counters {
     pub declared_installs: u64,
     pub constant_runs: u64,
     pub linker_launches: u64,
+    pub manifest_grant_parses: u64,
     pub body_records_read: u64,
 }
 
@@ -90,6 +91,7 @@ pub enum Count {
     DeclaredInstalls,
     ConstantRuns,
     LinkerLaunches,
+    ManifestGrantParses,
     BodyRecordsRead,
 }
 const COUNTS: usize = Count::BodyRecordsRead as usize + 1;
@@ -126,6 +128,7 @@ impl Counters {
             declared_installs: n(Count::DeclaredInstalls),
             constant_runs: n(Count::ConstantRuns),
             linker_launches: n(Count::LinkerLaunches),
+            manifest_grant_parses: n(Count::ManifestGrantParses),
             body_records_read: n(Count::BodyRecordsRead),
         }
     }

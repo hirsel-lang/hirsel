@@ -15,30 +15,23 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Default)]
 pub(crate) struct ManifestGrants {
-    pub(crate) tests: Option<TestRuns>,
-    pub(crate) program: Option<Grants>,
     pub(crate) manifest_file: Option<(PathBuf, bytes::Bytes)>,
+    decoded: Option<DeclaredGrants>,
 }
 
-pub(crate) fn load(manifest_dir: Option<&Path>) -> ManifestGrants {
-    let Some(dir) = manifest_dir else {
-        return ManifestGrants::default();
-    };
-    let path = dir.join(MANIFEST);
-    let Ok(raw) = std::fs::read(&path) else {
-        return ManifestGrants::default();
-    };
-    let (grants, _) = parse(path, raw.into());
-    grants
+struct DeclaredGrants {
+    tests: Option<TestRuns>,
+    program: Option<Grants>,
 }
 
 /// The grants a manifest declares, with the first error that left a list
-/// undeclared. The manifest's bytes are kept either way.
-fn parse(path: PathBuf, bytes: bytes::Bytes) -> (ManifestGrants, Option<io::Error>) {
+/// undeclared.
+fn parse(path: &Path, bytes: &[u8]) -> (DeclaredGrants, Option<io::Error>) {
+    let _span = crate::meter::trace::span("manifest grant decode");
+    crate::meter::count(crate::meter::Count::ManifestGrantParses, 1);
     let mut refused = None;
-    let package = hirsel_pkg::package_manifest::Manifest::parse(&bytes, &path)
+    let package = hirsel_pkg::package_manifest::Manifest::parse(bytes, path)
         .map_err(|error| refused = Some(io::Error::new(io::ErrorKind::InvalidData, error)))
         .ok()
         .and_then(|manifest| manifest.package);
@@ -46,7 +39,7 @@ fn parse(path: PathBuf, bytes: bytes::Bytes) -> (ManifestGrants, Option<io::Erro
         .as_ref()
         .and_then(|pkg| pkg.tests.as_ref())
         .and_then(|tests| {
-            TestRuns::from_config(tests, &path)
+            TestRuns::from_config(tests, path)
                 .map_err(|error| {
                     refused.get_or_insert(error);
                 })
@@ -63,45 +56,38 @@ fn parse(path: PathBuf, bytes: bytes::Bytes) -> (ManifestGrants, Option<io::Erro
                 })
                 .ok()
         });
-    let grants = ManifestGrants {
-        tests,
-        program,
-        manifest_file: Some((path, bytes)),
-    };
-    (grants, refused)
-}
-
-fn keyed(
-    grants: ManifestGrants,
-    fixtures: &BTreeMap<String, String>,
-    auto_env: bool,
-) -> io::Result<(ManifestGrants, ContentHash)> {
-    let manifest_bytes = grants.manifest_file.as_ref().map(|(_, b)| b.as_ref());
-    let key = ContentHash::of_parts(
-        "hirsel.manifest-grants.v1",
-        [&encode(&(manifest_bytes, fixtures, auto_env))?[..]],
-    );
-    Ok((grants, key))
-}
-
-pub(crate) fn prepare(
-    manifest_dir: Option<&Path>,
-    fixtures: &BTreeMap<String, String>,
-    auto_env: bool,
-) -> io::Result<(ManifestGrants, ContentHash)> {
-    keyed(load(manifest_dir), fixtures, auto_env)
+    (DeclaredGrants { tests, program }, refused)
 }
 
 impl crate::Driver {
+    fn keyed_grants(&self, grants: ManifestGrants) -> io::Result<(ManifestGrants, ContentHash)> {
+        let manifest_bytes = grants.manifest_file.as_ref().map(|(_, b)| b.as_ref());
+        let key = ContentHash::of_parts(
+            "hirsel.manifest-grants.v1",
+            [&encode(&(
+                manifest_bytes,
+                &self.test_runtime_fixtures,
+                self.test_runtime_env,
+            ))?[..]],
+        );
+        Ok((grants, key))
+    }
+
     pub(crate) fn prepare_manifest_grants(
         &self,
         manifest_dir: Option<&Path>,
     ) -> io::Result<(ManifestGrants, ContentHash)> {
-        prepare(
-            manifest_dir,
-            &self.test_runtime_fixtures,
-            self.test_runtime_env,
-        )
+        // Capture the exact bytes for request identity and diagnostics. Only
+        // bound entries need their grant declarations decoded.
+        let manifest_file = manifest_dir.and_then(|dir| {
+            let path = dir.join(MANIFEST);
+            let bytes = std::fs::read(&path).ok()?;
+            Some((path, bytes.into()))
+        });
+        self.keyed_grants(ManifestGrants {
+            manifest_file,
+            decoded: None,
+        })
     }
 
     /// The grants of a candidate's manifest. A list that does not decode
@@ -110,36 +96,46 @@ impl crate::Driver {
         &self,
         manifest: Option<(PathBuf, bytes::Bytes)>,
     ) -> io::Result<(ManifestGrants, ContentHash)> {
-        let grants = match manifest {
+        let decoded = match &manifest {
             Some((path, bytes)) => match parse(path, bytes) {
-                (grants, None) => grants,
+                (grants, None) => Some(grants),
                 (_, Some(refused)) => return Err(refused),
             },
-            None => ManifestGrants::default(),
+            None => None,
         };
-        keyed(grants, &self.test_runtime_fixtures, self.test_runtime_env)
+        self.keyed_grants(ManifestGrants {
+            manifest_file: manifest,
+            decoded,
+        })
     }
 
     pub(crate) fn check_manifest_grants(
         &self,
         product: &mut CheckProduct,
         p: &Program<'_>,
-        grants: &ManifestGrants,
+        grants: ManifestGrants,
     ) {
+        if product.native_entry.is_none() && product.test_entries.is_empty() {
+            return;
+        }
+        let Some((path, bytes)) = grants.manifest_file else {
+            return;
+        };
+        let declared = grants.decoded.unwrap_or_else(|| parse(&path, &bytes).0);
         check(
             product,
             p,
-            grants,
+            &declared,
             &self.test_runtime_fixtures,
             self.test_runtime_env,
         );
     }
 }
 
-pub(crate) fn check(
+fn check(
     product: &mut CheckProduct,
     p: &Program<'_>,
-    grants: &ManifestGrants,
+    grants: &DeclaredGrants,
     fixtures: &BTreeMap<String, String>,
     auto_env: bool,
 ) {

@@ -273,6 +273,71 @@ fn l39_selection_rechecks_the_reader() {
 }
 
 #[test]
+fn cold_locked_offline_check_shares_a_published_dependency() {
+    let law = PackageLaw::new();
+    let leaf = floor_fixture("leaf", [1, 0, 0], "", "pub fn n() -> u64 { 7u64 }\n", None);
+    let root = fixture_root(&leaf);
+    let mut rows = Vec::new();
+    for name in ["left", "right"] {
+        let branch = floor_fixture(
+            name,
+            [1, 0, 0],
+            "",
+            "pub fn n() -> u64 { leaf.n() }\n",
+            Some(("leaf", [1, 0, 0], &root)),
+        );
+        law.write(
+            &format!("app/{name}.hpkg"),
+            package_bundle(&[&branch, &leaf]),
+        );
+        rows.push(exact_row(name, 1, &fixture_root(&branch)));
+    }
+    law.app("app", &format!("dependencies: [{}],", rows.join(", ")));
+    law.write(
+        "app/main.hirsel",
+        "pub fn main() -> Result[(), Exit] { let _ = left.n() + right.n()\n Ok(()) }\n",
+    );
+    PackageLaw::pass(law.run(&["lock", "app"]));
+    let lock = fs::read(law.path("app/hirsel.lock")).unwrap();
+    for name in ["left", "right"] {
+        fs::remove_file(law.path(&format!("app/{name}.hpkg"))).unwrap();
+    }
+
+    let check = || {
+        let mut command = law.command(
+            &[
+                "check",
+                "app",
+                "--locked",
+                "--offline",
+                "--metrics",
+                "metrics.json",
+            ],
+            "packages",
+        );
+        command.env("HIRSEL_CACHE_DIR", law.path("cold"));
+        PackageLaw::output(command)
+    };
+    PackageLaw::pass(check());
+    let metrics: serde_json::Value =
+        serde_json::from_slice(&fs::read(law.path("metrics.json")).unwrap()).unwrap();
+    assert_eq!(metrics["image_selection"], "image used: package images");
+    // Only the application binds an entry. Building its three dependency images
+    // must not decode the application's grants for each library.
+    assert_eq!(metrics["counters"]["manifest_grant_parses"], 1);
+
+    // A cached image cannot replace a missing pinned package on the next check.
+    fs::remove_file(law.path(&package_entry("packages", &root))).unwrap();
+    let (status, _, error) = check();
+    assert_eq!(status, Some(2), "{error}");
+    assert!(
+        error.contains(&root) && error.contains("--offline does not fetch"),
+        "{error}"
+    );
+    assert_eq!(fs::read(law.path("app/hirsel.lock")).unwrap(), lock);
+}
+
+#[test]
 fn l46_a_displaced_child_rechecks_its_consumers_and_nothing_else() {
     let law = PackageLaw::new();
     let num = |patch, answer: u64| {

@@ -882,7 +882,7 @@ impl Driver {
                 return Err(checked::RejectedCheck::with_product(result, error));
             }
             result.program_exports = program_exports;
-            self.check_manifest_grants(&mut result, &p, &manifest_grants);
+            self.check_manifest_grants(&mut result, &p, manifest_grants);
             if result.accepted() {
                 result.admit_contained_imports().map_err(io::Error::other)?;
             }
