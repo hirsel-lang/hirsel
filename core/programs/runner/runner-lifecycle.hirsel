@@ -372,13 +372,6 @@ type SessionHead: send =
     LocalSessionHead(Sender[HeadInput])
     | CrossSessionHead(core.Client[ServeToHead])
 
-fn copy_session_head(head: SessionHead) -> SessionHead {
-    match head {
-        LocalSessionHead(to) => LocalSessionHead(channel.sender(to)),
-        CrossSessionHead(to) => CrossSessionHead(conn.client(to)),
-    }
-}
-
 type SessionOwners {
     head: SessionHead,
     admissions: SeatTable[u64, OwnerAdmission],
@@ -803,7 +796,7 @@ fn send_session_close(
     reason: CloseCause,
     owner: u64,
     supervisor: Sender[ServeInput],
-) waits {
+) -> Option[CrossDeparture] waits {
     match state.head {
         LocalSessionHead(head_to) => {
             let close = SessionClose(
@@ -813,11 +806,9 @@ fn send_session_close(
                 supervisor: channel.sender(supervisor),
             )
             let _ = channel.send(head_to, CloseSession(box.new(take close)))
+            None
         },
-        CrossSessionHead(head_to) => {
-            // try_send-drop-ok: Serve->Head never blocks; session retirement also runs when Serve disconnects
-            let _ = conn.try_send(head_to, CrossCloseSession(owner, id, reason))
-        },
+        CrossSessionHead(_) => Some(Disconnect(owner, id, reason)),
     }
 }
 
@@ -826,9 +817,9 @@ fn finish_session_open(
     owner: u64,
     decision: SessionDecision,
     supervisor: Sender[ServeInput],
-) waits {
+) -> Option[CrossDeparture] waits {
     let Some(take prior) = seat_remove(mut state.admissions, owner) else {
-        return
+        return None
     }
     match take prior {
         Opening(take waiting, take work) => {
@@ -845,7 +836,7 @@ fn finish_session_open(
             release_opening(mut state, owner)
             if let Accepted(id) = decision {
                 seat_store(mut state.admissions, owner, Closing(reason))
-                send_session_close(state, id, reason, owner, supervisor)
+                return send_session_close(state, id, reason, owner, supervisor)
             } else {
                 let _ = seat_remove(mut state.capacity, owner)
             }
@@ -853,6 +844,7 @@ fn finish_session_open(
         AwaitBind => fail("runner: admission result before opening"),
         Accepted(..) => fail("runner: duplicate admission result"),
     }
+    None
 }
 
 fn finish_session_owner(
@@ -860,9 +852,9 @@ fn finish_session_owner(
     owner: u64,
     reason: CloseCause,
     supervisor: Sender[ServeInput],
-) waits {
+) -> Option[CrossDeparture] waits {
     let Some(take prior) = seat_remove(mut state.admissions, owner) else {
-        return
+        return None
     }
     match take prior {
         AwaitBind => {
@@ -876,8 +868,12 @@ fn finish_session_owner(
         },
         Accepted(id, take work) => {
             seat_store(mut state.admissions, owner, Closing(reason))
+            // Cross-unit work is tracked at the root, where CloseSession waits for it.
+            let LocalSessionHead(to) = view state.head else {
+                return Some(Disconnect(owner, id, reason))
+            }
             if let Error(Closed) = channel.try_receive(work) {
-                send_session_close(state, id, reason, owner, supervisor)
+                return send_session_close(state, id, reason, owner, supervisor)
             } else {
                 let request = SessionClose(
                     id,
@@ -885,7 +881,7 @@ fn finish_session_owner(
                     owner,
                     supervisor: channel.sender(supervisor),
                 )
-                let job = (take work, copy_session_head(state.head), take request)
+                let job = (take work, channel.sender(to), take request)
                 let task_handle = task.spawn(
                     state.tasks,
                     bytes 512u64,
@@ -896,6 +892,7 @@ fn finish_session_owner(
             }
         },
     }
+    None
 }
 
 type SessionWork: send {
@@ -907,21 +904,10 @@ fn copy_session_work(work: SessionWork) -> SessionWork {
     SessionWork(id: work.id, active: channel.sender(work.active))
 }
 
-fn finish_session_work(take job: (Receiver[()], SessionHead, SessionClose)) waits {
+fn finish_session_work(take job: (Receiver[()], Sender[HeadInput], SessionClose)) waits {
     let (take work, take head, take request) = take job
     let _ = channel.receive(work)
-    match take head {
-        LocalSessionHead(head_to) => {
-            let _ = channel.send(head_to, CloseSession(box.new(take request)))
-        },
-        CrossSessionHead(head_to) => {
-            // try_send-drop-ok: Serve->Head never blocks; session retirement also runs when Serve disconnects
-            let _ = conn.try_send(
-                head_to,
-                CrossCloseSession(request.owner, request.id, request.cause),
-            )
-        },
-    }
+    let _ = channel.send(head, CloseSession(box.new(take request)))
 }
 
 fn session_closed(mut state: SessionOwners, owner: u64) waits {
@@ -1171,7 +1157,7 @@ fn run_http_sessions(take hub: HttpSessionHub) waits {
                     seat_store(mut state.admissions, id, AwaitBind)
                     latest.publish(ask.phase, arc.new(Active(id)))
                     if let Error(_) = channel.try_send(ask.answer, true) {
-                        finish_session_owner(mut state, id, PeerLost, to)
+                        let _ = finish_session_owner(mut state, id, PeerLost, to)
                         latest.publish(ask.phase, arc.new(Vacant))
                     }
                     continue
@@ -1184,9 +1170,11 @@ fn run_http_sessions(take hub: HttpSessionHub) waits {
             ) => start_session_open(mut state, box.unbox(take opening), to, !retired),
             SessionDecided(take decided) => {
                 let SessionOpen(owner, decision, ..) = box.unbox(take decided)
-                finish_session_open(mut state, owner, decision, to)
+                let _ = finish_session_open(mut state, owner, decision, to)
             },
-            SessionEnding(id, reason) => finish_session_owner(mut state, id, reason, to),
+            SessionEnding(id, reason) => {
+                let _ = finish_session_owner(mut state, id, reason, to)
+            },
             SessionClosed(id) => session_closed(mut state, id),
             ServeRetire => {
                 retired = true
@@ -1198,7 +1186,7 @@ fn run_http_sessions(take hub: HttpSessionHub) waits {
                     },
                 )
                 for id in owed {
-                    finish_session_owner(mut state, id, Draining, to)
+                    let _ = finish_session_owner(mut state, id, Draining, to)
                 }
             },
             _ => fail("unexpected HTTP session control"),

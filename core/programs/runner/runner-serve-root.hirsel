@@ -449,6 +449,33 @@ fn handle_serve_to_head[G: send, H: shareable + inert + send](
     )
 }
 
+type RootSessionClose: send {
+    owner: u64,
+    deferred: Option[(Receiver[()], Sender[HeadInput], Box[SessionClose])],
+    receipt: Receiver[ServeInput],
+    out: core.Client[HeadToServe],
+}
+
+fn relay_session_close(take job: RootSessionClose) waits {
+    let RootSessionClose(
+        owner,
+        deferred: take deferred,
+        receipt: take receipt,
+        out: take out,
+    ) = take job
+    if let Some((take work, take head, take request)) = take deferred {
+        let _ = channel.receive(work)
+        if let Error(_) = channel.send(head, CloseSession(take request)) {
+            return
+        }
+    }
+    if let Ok(SessionClosed(id)) = channel.receive(receipt) {
+        if id == owner {
+            let _ = conn.send(out, CrossSessionClosed(owner))
+        }
+    }
+}
+
 fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
     take msg: ServeToHead,
     mut rows: Map[u64, RootRowLease],
@@ -565,9 +592,6 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 opening: Some((take caller, take reply_to)),
                 decision: Unavailable,
             )
-            if let Error(_) = channel.send(head_to, OpenSession(box.new(take req))) {
-                return false
-            }
             let reply_serve = conn.client(to_serve)
             if let Ok(
                 take h,
@@ -577,14 +601,16 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 (row_id, take reply_from, take reply_serve),
                 fn(take args: (u64, Receiver[ServeInput], core.Client[HeadToServe])) waits {
                     let (rid, take rx, take out) = take args
-                    let decision = match channel.receive(rx) {
-                        Ok(SessionDecided(take decided)) => box.unbox(take decided).decision,
-                        _ => Unavailable,
+                    if let Ok(SessionDecided(take decided)) = channel.receive(rx) {
+                        let answer = box.unbox(take decided)
+                        let _ = conn.send(out, CrossSessionDecided(rid, answer.decision))
                     }
-                    let _ = conn.send(out, CrossSessionDecided(rid, decision))
                 },
             ) {
                 list.push(mut helpers, take h)
+                if let Error(_) = channel.send(head_to, OpenSession(box.new(take req))) {
+                    return false
+                }
             } else {
                 let _ = conn.send(to_serve, CrossSessionDecided(row_id, Unavailable))
             }
@@ -626,73 +652,24 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 reply_from,
             ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(1u64)
             let req = SessionClose(owner: row_id, id: session_id, cause, supervisor: take reply_to)
-            let reply_serve = conn.client(to_serve)
-            match take pending_work {
+            let deferred = match take pending_work {
                 None => {
                     if let Error(_) = channel.send(head_to, CloseSession(box.new(take req))) {
                         return false
                     }
-                    if let Ok(
-                        take h,
-                    ) = task.try_spawn(
-                        tasks,
-                        bytes 4096u64,
-                        (row_id, take reply_from, take reply_serve),
-                        fn(take args: (u64, Receiver[ServeInput], core.Client[HeadToServe])) waits {
-                            let (rid, take rx, take out) = take args
-                            let _ = channel.receive(rx)
-                            let _ = conn.send(out, CrossSessionClosed(rid))
-                        },
-                    ) {
-                        list.push(mut helpers, take h)
-                    } else {
-                        let _ = conn.send(to_serve, CrossSessionClosed(row_id))
-                    }
+                    None
                 },
-                Some(take work_rx) => {
-                    match task.try_spawn(
-                        tasks,
-                        bytes 4096u64,
-                        (
-                            row_id,
-                            take work_rx,
-                            channel.sender(head_to),
-                            box.new(take req),
-                            take reply_from,
-                            take reply_serve,
-                        ),
-                        fn(
-                            take args: (
-                                u64,
-                                Receiver[()],
-                                Sender[HeadInput],
-                                Box[SessionClose],
-                                Receiver[ServeInput],
-                                core.Client[HeadToServe],
-                            ),
-                        ) waits {
-                            let (
-                                rid,
-                                take wait_work,
-                                take to_head,
-                                take close_req,
-                                take rx,
-                                take out,
-                            ) = take args
-                            let _ = channel.receive(wait_work)
-                            if let Ok(()) = channel.send(to_head, CloseSession(take close_req)) {
-                                let _ = channel.receive(rx)
-                            }
-                            let _ = conn.send(out, CrossSessionClosed(rid))
-                        },
-                    ) {
-                        Ok(take h) => list.push(mut helpers, take h),
-                        Error((_, (_, _, _, take close_req, _, _))) => {
-                            let _ = channel.send(head_to, CloseSession(take close_req))
-                            let _ = conn.send(to_serve, CrossSessionClosed(row_id))
-                        },
-                    }
-                },
+                Some(take work) => Some((take work, channel.sender(head_to), box.new(take req))),
+            }
+            let job = RootSessionClose(
+                owner: row_id,
+                deferred: take deferred,
+                receipt: take reply_from,
+                out: conn.client(to_serve),
+            )
+            match task.try_spawn(tasks, bytes 4096u64, take job, relay_session_close) {
+                Ok(take h) => list.push(mut helpers, take h),
+                Error((_, take retained)) => relay_session_close(take retained),
             }
         },
         CrossReadStreamLatest(row_id, req_id, take caller, stream) => {

@@ -4,6 +4,8 @@ fn demand_entries() -> triggers.Entries {
     take entries
 }
 
+const DEMAND_REFUSED: u64 = 18446744073709551615u64
+
 const DEMAND_PUBLIC: u64 = 2000000000u64
 
 const DEMAND_OPERATOR: u64 = 2000000001u64
@@ -99,25 +101,56 @@ fn demand_request(
     Ok((run, id))
 }
 
+fn demand_twins(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    who: runner.Caller,
+    take _arg: (),
+) -> Result[(triggers.Id, triggers.Id), u32] {
+    if who != subject_caller(9u8) || option.is_some(store.fetch(tx, h.runs, 0u64) ?=> |_| 3u32) {
+        return Error(2u32)
+    }
+    let other = triggers.write_for(
+        mut tx,
+        h.triggers,
+        demand_entries(),
+        result.unwrap(triggers.granted_attempt(demand_body)),
+        0u64,
+        AfterCommit,
+        Obligation(list.new()),
+    )
+        ?=> |_| 4u32
+    let (_, exclusive) = demand_request(mut tx, h, who, (0u8, false))?
+    Ok((other, exclusive))
+}
+
 fn demand_observe(
     mut tx: store.Tx,
     h: LiveOpTables,
     attempt: triggers.Attempt,
     take run: u64,
     _env: (),
-) -> Result[(), store.Error] {
+) -> Result[bool, store.Error] {
     assert(option.is_none(runner.call_session(tx)))
     let token = triggers.run_id(attempt)
-    if store.fetch(tx, h.runs, run)? != Some(token)
+    let Some(pending) = triggers.fetch_pending(tx, h.triggers, token)? else {
+        return Ok(false)
+    }
+    // The sole allowed destination includes both the definition path and argument schema.
+    if !triggers.is_granted(pending)
+        || !triggers.is_allowed(pending, demand_entries())
+        || triggers.argument(pending) != w3_1_u64_arg(run)
+        || triggers.attempts(pending) != triggers.number(attempt)
+        || store.fetch(tx, h.runs, run)? != Some(token)
         || store.fetch(tx, h.counts, run * 2u64)? != Some(token.version)
         || (run != 0u64 && option.is_some(store.fetch(tx, h.counts, 0u64)?)) {
-        return Ok(())
+        return Ok(false)
     }
     let key = run * 2u64 + 1u64
     if option.is_none(store.fetch(tx, h.counts, key)?) {
         store.put(mut tx, h.counts, key, token.version)?
     }
-    Ok(())
+    Ok(true)
 }
 
 fn demand_body(
@@ -138,26 +171,37 @@ fn demand_body(
         result.unwrap(runner.trigger_boundary(ctx))
     }
     let c: std.codec.Codec[u64] = std.codec.of()
-    let key = result.unwrap(runner.attempt_key(demand_observe, c, std.codec.of_unit()))
+    let key = result.unwrap(runner.attempt_key(demand_observe, c, std.codec.of_bool()))
     if let Ok(Returned(_)) = runner.trigger_call(ctx, clone(key), w3_1_u64_arg(run)) {} else {
         fail("first observation failed")
     }
     // Discard the answer and repeat the same operation before completing the local attempt.
-    if let Ok(
-        Returned(_),
+    let Ok(
+        Returned(take response),
     ) = runner.trigger_call_finish(
         ctx,
         clone(key),
         w3_1_u64_arg(run),
         Returned(w3_1_u64_arg(run)),
-    ) {} else {
+    ) else {
         fail("second observation failed")
     }
+    let observed = result.unwrap(std.codec.decode(std.codec.of_bool(), response))
     if let Error(StaleAttempt) = runner.trigger_call(ctx, take key, w3_1_u64_arg(run)) {} else {
         fail("completed attempt could still write")
     }
     let (done, _unused): (Sender[()], Receiver[()]) = channel.new(1u64)
-    result.unwrap(channel.send(g.entered, ReceiptEntry(run: 0u64, resume: take done)))
+    result.unwrap(channel.send(
+        g.entered,
+        ReceiptEntry(
+            run: if observed {
+                0u64
+            } else {
+                DEMAND_REFUSED
+            },
+            resume: take done,
+        ),
+    ))
     Ok(())
 }
 
@@ -246,6 +290,7 @@ fn demand_place(
     )
     runner.on_connect(mut r, demand_connect, 65536u64, runner.DEFAULT_STEPS)?
     runner.on_disconnect(mut r, demand_disconnect, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, demand_twins, 262144u64, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, demand_request, 262144u64, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, demand_tick, 65536u64, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, demand_question, 65536u64, runner.DEFAULT_STEPS)?
@@ -436,19 +481,7 @@ fn session_demand_rechecks_after_disconnect(
     let after = result.unwrap(client.changed(mut b, sub, before.version, 5000u64))
     assert(after.value.live == None && after.value.token == Some(token))
     result.unwrap(channel.send(delayed.resume, ()))
-    let mut finished = false
-    for _ in 0u64 .. 3u64 {
-        let notice = live_op_receive(entered, clock)
-        if notice.run == 0u64 {
-            if finished {
-                break
-            }
-            finished = true
-        } else {
-            assert(notice.run == 1u64)
-            result.unwrap(channel.send(notice.resume, ()))
-        }
-    }
+    demand_pair_results(entered, clock, 3u64)
     let stale = demand_read(mut b, tasks, old)
     let current = demand_read(mut b, tasks, new)
     assert(stale.complete && stale.observed == None && stale.live == None)
@@ -462,6 +495,61 @@ fn session_demand_rechecks_after_disconnect(
     if let Error(Empty) = channel.try_receive(entered) {} else {
         fail("duplicate demand launched")
     }
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
+
+fn demand_pair_results(entered: Receiver[ReceiptEntry], clock: Clock, notices: u64) waits {
+    let mut confirmed = 0u64
+    let mut refused = 0u64
+    for _ in 0u64 .. notices {
+        let notice = live_op_receive(entered, clock)
+        if notice.run == 0u64 {
+            confirmed += 1u64
+        } else if notice.run == DEMAND_REFUSED {
+            refused += 1u64
+        } else {
+            assert(notice.run == 1u64)
+            result.unwrap(channel.send(notice.resume, ()))
+        }
+    }
+    assert(confirmed == 1u64 && refused == 1u64)
+}
+
+@test
+fn same_payload_requires_exclusive_run(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    sink: Telemetry,
+) -> Result[(), ()] waits {
+    let env = DemandHost(clock, random, tasks, net)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(8u64)
+    let (place, at) = demand_open(env, dir, sink, to, Current(0u64), 3u64, None)
+    let mut owner = result.unwrap(demand_dial(env, at, 9u8))
+    let client.Replied(
+        answer: Returned(Ok((other, exclusive))),
+        ..,
+    ) = result
+        .unwrap(client.call(mut owner, client.transact_entry(demand_twins), (), 5000u32)) else {
+        fail("paired requests did not commit")
+    }
+    assert(other.version == exclusive.version && other.index != exclusive.index)
+    let before = demand_read(mut owner, tasks, 0u64)
+    assert(before.token == Some(exclusive) && before.observed == None)
+    demand_pair_results(entered, clock, 4u64)
+    let after = demand_read(mut owner, tasks, 0u64)
+    assert(
+        after.token == Some(exclusive)
+            && after.observed == Some(exclusive.version)
+            && after.complete,
+    )
+    client.close(take owner)
+    live_op_stop_any(take place)
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
@@ -751,6 +839,10 @@ fn demand_load(
     )
     assert(state.ordinary == count && state.operators == 1u64)
     assert(demand_next(mut c, 5u64) == session)
+    let refunds = result.unwrap(client.subscribe(mut owner, read, 0u64, 5000u64))
+    let mut remaining = option.unwrap(result.unwrap(client.current(owner, refunds, 0u64)))
+    assert(remaining.value.ordinary == count)
+    let refund_start = host.mono_ns(clock)
     client.close(take c)
     let mut total = 0u64
     for (stop, _) in workers {
@@ -761,9 +853,37 @@ fn demand_load(
         total += calls
         assert(calls >= 4u64 && option.is_some(map.remove(mut active, id)))
     }
+    let until = std.clock.deadline_after_ms(refund_start, 5000u64)
+    while remaining.value.ordinary > 0u64 {
+        let now = host.mono_ns(clock)
+        assert(now < until)
+        let left = (until - now + 999999u64) / 1000000u64
+        let Ok(take update) = client.changed(mut owner, refunds, remaining.version, left) else {
+            result
+                .unwrap(stdout.write(
+                out, "missing refunds \(remaining.value.ordinary) at version \(remaining.version) after \(total) calls\n",
+            ))
+            if let Ok(take observed) = client.fence(mut owner, read, 0u64, tasks, 5000u64) {
+                result
+                    .unwrap(stdout.write(
+                    out, "fresh count \(observed.value.ordinary) at version \(observed.version)\n",
+                ))
+            } else {
+                result.unwrap(stdout.write(out, "surviving session could not read Head\n"))
+            }
+            client.close(take owner)
+            live_op_stop_any(take place)
+            fail("public disconnect refund did not arrive")
+        }
+        remaining = take update
+    }
+    let refunded = host.mono_ns(clock)
+    assert(refunded < until && remaining.value.operators == 1u64)
+    client.unsubscribe(mut owner, refunds)
+    assert(demand_next(mut owner, 1u64) == next)
     result
         .unwrap(stdout.write(
-        out, "worker calls \(total) launch ns \(launched - sent) lost wake to answer ns \(answered - released) open ns \(admitted - opening) reopen ns \(readmitted - reopening) mixed ns \(exchanged - readmitted) cleanup ns \(cleaned - closing)\n",
+        out, "worker calls \(total) launch ns \(launched - sent) lost wake to answer ns \(answered - released) open ns \(admitted - opening) reopen ns \(readmitted - reopening) mixed ns \(exchanged - readmitted) cleanup ns \(cleaned - closing) refunds ns \(refunded - refund_start)\n",
     ))
     client.close(take owner)
     live_op_stop_any(take place)
