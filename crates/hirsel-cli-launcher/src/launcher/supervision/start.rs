@@ -147,6 +147,7 @@ impl ChildSupervisor {
             }
             Some(None) => {}
         }
+        let member = self.dev_dirs(&launch.group.name).is_some();
         let refusal = match self.listener(&launch.group) {
             None => Some(Refusal::UnknownGroup),
             Some(listener) if listener.retiring => Some(Refusal::Retiring),
@@ -158,6 +159,13 @@ impl ChildSupervisor {
                 Some(Refusal::Held)
             }
             Some(_) if launch.assembly.len() != 32 => Some(Refusal::Mismatch),
+            Some(_)
+                if self.dev_members.is_some()
+                    && !member
+                    && (launch.place.is_none() || launch.seat.is_none()) =>
+            {
+                Some(Refusal::Mismatch)
+            }
             Some(_)
                 if launch.recording.as_ref().is_some_and(|r| {
                     r.id.len() != 16 || !matches!(launch.mode, Mode::Serving(..))
@@ -250,7 +258,12 @@ impl ChildSupervisor {
             return StartCheck::Ready(ChildProgram::StoreControl);
         }
         let assembly_bytes: [u8; 32] = launch.assembly.as_slice().try_into().unwrap();
-        match images.resolve(assembly_bytes) {
+        let resolved = if member {
+            images.dev_image(&launch.group.name, assembly_bytes)
+        } else {
+            images.resolve(assembly_bytes)
+        };
+        match resolved {
             Ok(image)
                 if matches!(launch.mode, Mode::Serving(..))
                     && image.recording != launch.recording.is_some() =>
@@ -265,9 +278,7 @@ impl ChildSupervisor {
                 StartCheck::Refused(Refusal::Image(format!("assembly {assembly}: {why}")))
             }
             Ok(image) => {
-                // Package dev Images are admitted by the local build. They have
-                // no Fleet assembly record or retention recipe.
-                if self.dev_members.is_none()
+                if !member
                     && let Err(why) = Self::check_launched_recipe(launch, assembly_bytes, &image)
                 {
                     self.release_claim(&child);
@@ -442,10 +453,7 @@ impl ChildSupervisor {
                     pending_signal,
                     notices,
                 )?;
-                let dev = match self.dev_dirs(&launch.group.name).transpose() {
-                    Ok(dev) => dev.cloned(),
-                    Err(error) => return Some(Err(error)),
-                };
+                let dev = self.dev_dirs(&launch.group.name).cloned();
                 let state = self.scratch.parent().expect("host state contains scratch");
                 let places = &self.places;
                 let place_live = &self.place_live;

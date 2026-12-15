@@ -21,7 +21,6 @@ pub use stage::PackedStage;
 /// Runner and publishes it, with no process start, link or describe child.
 pub struct Packed {
     launcher: Launcher<DevImages>,
-    images: DevImages,
     history: Option<history::History>,
     members: BTreeMap<String, Serving>,
     /// Members whose serving child ended while no wait of theirs observed it, with its
@@ -70,15 +69,7 @@ impl Packed {
         let state = private_dir(state.to_path_buf())?;
         let ingress = state.join("ingress");
         std::fs::create_dir_all(ingress.join("catalog"))?;
-        let images = DevImages::default();
-        let opened = images.clone();
-        let mut launcher = Launcher::new_with(
-            &state,
-            None,
-            Lifecycle::Leader,
-            || Ok(opened),
-            cgroup::delegated,
-        )?;
+        let mut launcher = Launcher::package_dev(compiler, &state)?;
         let front = Ingress::new(
             program.clone(),
             ingress,
@@ -99,7 +90,6 @@ impl Packed {
         launcher.start_package_catalog(compiler, &state, program, members)?;
         Ok(Self {
             launcher,
-            images,
             history: None,
             members: BTreeMap::new(),
             ended: BTreeMap::new(),
@@ -314,7 +304,7 @@ impl Packed {
         self.stop(member)?;
         let digest = image.digest;
         let packed = image.place().is_some();
-        self.images.insert(member, image);
+        self.launcher.objects.images.insert(member, image);
         let mode = session::Mode::Serving(
             0,
             session::Serve {
@@ -369,7 +359,7 @@ impl Packed {
             return Ok(Packing::Unproved(why.to_string()));
         }
         self.accept_store(member, &child, &ready, &stopped)?;
-        self.images.retain(member, digest);
+        self.launcher.objects.images.retain(member, digest);
         Ok(Packing::Ready(ready))
     }
 
@@ -384,7 +374,7 @@ impl Packed {
     ) -> io::Result<Option<HostReply>> {
         self.stop(member)?;
         let digest = image.digest;
-        self.images.insert(member, image);
+        self.launcher.objects.images.insert(member, image);
         let mode = session::Mode::Install(
             0,
             session::InstallKind::Class {
@@ -482,7 +472,7 @@ impl Packed {
             .clone()
             .ok_or_else(|| io::Error::other("no packed place serves"))?;
         let digest = image.digest;
-        self.images.insert(member, image);
+        self.launcher.objects.images.insert(member, image);
         let command = HostCommand::Stage {
             generation: [0; 32],
             revision,
@@ -506,7 +496,7 @@ impl Packed {
             PackedStage::Unproved("the Place ended during stage".into())
         };
         if !matches!(result, PackedStage::Staged(..) | PackedStage::Unproved(_)) {
-            self.images.remove(member, digest);
+            self.launcher.objects.images.remove(member, digest);
         }
         Ok(result)
     }
@@ -595,7 +585,7 @@ impl Packed {
             for event in self.events() {
                 match event {
                     Event::Placed(c, HostReply::Published) if c == child => {
-                        self.images.retain(member, digest);
+                        self.launcher.objects.images.retain(member, digest);
                         return Ok(());
                     }
                     Event::Placed(c, HostReply::Refused(why)) if c == child => {

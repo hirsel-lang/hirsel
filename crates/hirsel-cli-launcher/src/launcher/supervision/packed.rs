@@ -583,15 +583,8 @@ impl ChildSupervisor {
             .insert(group.to_owned(), dirs);
     }
 
-    /// `group`'s directories when this host serves package dev: `Some(Err)` when the group
-    /// is not one of its members.
-    pub(super) fn dev_dirs(&self, group: &str) -> Option<io::Result<&DevDirs>> {
-        let members = self.dev_members.as_ref()?;
-        Some(
-            members
-                .get(group)
-                .ok_or_else(|| io::Error::other(format!("{group} is not a package dev member"))),
-        )
+    pub(in crate::launcher) fn dev_dirs(&self, group: &str) -> Option<&DevDirs> {
+        self.dev_members.as_ref()?.get(group)
     }
 
     pub(super) fn packs(&self) -> impl Iterator<Item = &PackHost> {
@@ -659,13 +652,7 @@ impl ChildSupervisor {
             self.fail_active_start(&launch.child(), Refusal::PackCapacity(limit), notices);
             return None;
         }
-        let dev = match self.dev_dirs(&launch.group.name).transpose() {
-            Ok(dev) => dev.cloned(),
-            Err(error) => {
-                self.fail_active_start(&launch.child(), Refusal::Spawn(error.to_string()), notices);
-                return None;
-            }
-        };
+        let dev = self.dev_dirs(&launch.group.name).cloned();
         let scratch = self.scratch_of(&launch.group);
         let config = self.pack_config.as_ref().expect("checked above");
         let pack = self

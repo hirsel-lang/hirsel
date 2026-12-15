@@ -190,6 +190,9 @@ enum ImageFile {
 }
 
 pub(crate) trait Images {
+    fn dev_image(&self, member: &str, _digest: [u8; 32]) -> Result<Image, String> {
+        Err(format!("no local images for dev member {member}"))
+    }
     fn resolve(&self, assembly: [u8; 32]) -> Result<Image, String>;
     fn for_image(&self, digest: [u8; 32]) -> Result<Image, String>;
     fn remember_description(
@@ -455,6 +458,7 @@ impl<I: Images> Launcher<I> {
                         continue;
                     }
                     if let HostReply::Opened(ready) = &reply
+                        && self.supervisor.dev_dirs(&child.group.name).is_none()
                         && let Some(assembly) = self.supervisor.serving_assembly(&child)
                         && let Err(error) =
                             self.objects.images.remember_description(assembly, ready)
@@ -754,7 +758,13 @@ impl<I: Images> Launcher<I> {
             .map(|digest| {
                 <[u8; 32]>::try_from(digest.as_slice())
                     .map_err(|_| "the staged image digest is not 32 bytes".to_string())
-                    .and_then(|digest| self.objects.images.for_image(digest))
+                    .and_then(|digest| {
+                        if self.supervisor.dev_dirs(&child.group.name).is_some() {
+                            self.objects.images.dev_image(&child.group.name, digest)
+                        } else {
+                            self.objects.images.for_image(digest)
+                        }
+                    })
             })
             .transpose();
         Some(

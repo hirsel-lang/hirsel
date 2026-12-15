@@ -314,7 +314,7 @@ fn env_grant(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::launcher::objects::{
         AssembledArtifact, encode_test_describe, take_write_record_sync_dir_calls,
@@ -352,7 +352,10 @@ mod tests {
         .encode()
     }
 
-    fn publish_packed_fixture(stores: &Stores, text_seed: u8) -> (AssemblyRecord, Vec<u8>) {
+    pub(in crate::launcher) fn publish_packed_fixture(
+        stores: &Stores,
+        text_seed: u8,
+    ) -> (AssemblyRecord, Vec<u8>) {
         let fixture = Fixture::leaf();
         for (key, bytes) in &fixture.objects {
             stores.code.put(key.kind, bytes).unwrap();
