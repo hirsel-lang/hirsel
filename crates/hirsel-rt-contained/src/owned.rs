@@ -25,6 +25,10 @@ pub unsafe extern "C" fn hirsel_core_contained_instantiate_v4(
     // SAFETY: as above.
     unsafe {
         hirsel_rt_kernel::process::deny_describe_capability(context);
+        let policy = match super::allocator::policy(module) {
+            Ok(p) => p,
+            Err(stop) => return report(context, instance.cast(), stop, site, false),
+        };
         let module = &*module.cast::<ModuleV4>();
         if module.mode != abi::contained_v4::MODE_OWNED {
             foreign::fail(context, site, MODE_MISMATCH);
@@ -41,7 +45,7 @@ pub unsafe extern "C" fn hirsel_core_contained_instantiate_v4(
         let image = unwrap_host(host(
             #[cfg(feature = "prof")]
             site,
-            || RunEngine::of(context).pinned(module),
+            || RunEngine::of(context).pinned(module, policy),
         ));
         let key = image.instance();
         match instantiate(context, module, image, key, std::ptr::null_mut(), site) {

@@ -5,7 +5,9 @@
 //! memory. Only a requesting row can end the entry with a normal request.
 use super::{State, canonical_f32, canonical_f64};
 use hirsel_core_contained::continuation::{self, GuestMemory, Stop as End};
-use hirsel_core_contained::wasmtime::{Caller, Error, FuncType, Linker, ValRaw, ValType};
+use hirsel_core_contained::wasmtime::{
+    AsContextMut, Caller, Error, FuncType, Linker, Val, ValRaw, ValType,
+};
 use hirsel_core_layout::abi_layout::{self as abi, contained_v4 as v4, contained_v4::Lane};
 use hirsel_rt_kernel::{Context, foreign::contained::Module};
 use std::{
@@ -25,7 +27,7 @@ pub(crate) struct ModuleV4 {
     imports: *const Row,
     import_count: usize,
     pub mode: u8,
-    reserved: [u8; 7],
+    pub(super) reserved: [u8; 7],
     memory: *const u8,
     memory_len: usize,
     initialize: *const u8,
@@ -49,7 +51,7 @@ pub(crate) struct Row {
     result: u8,
     requesting: u8,
     reserved: [u8; 6],
-    invoke: Wrapper,
+    pub(super) invoke: Wrapper,
 }
 
 const _: () = {
@@ -139,6 +141,14 @@ pub(super) struct Binding {
 }
 
 impl Row {
+    pub(super) fn is_allocator(&self) -> bool {
+        self.reserved == [0; 6]
+            && self.requesting == 0
+            && self
+                .lanes()
+                .is_ok_and(|(params, result)| params == [Lane::U32] && result == Some(Lane::U32))
+    }
+
     pub(super) fn binding(&self) -> Binding {
         // SAFETY: the checked descriptor names static strings and lane tags.
         unsafe {
@@ -193,7 +203,11 @@ fn core(lane: Lane) -> ValType {
     }
 }
 
-pub(crate) fn bind(linker: &mut Linker<State>, rows: &'static [Row]) -> Result<(), Error> {
+pub(crate) fn bind(
+    linker: &mut Linker<State>,
+    rows: &'static [Row],
+    allocator: Option<u32>,
+) -> Result<(), Error> {
     for (slot, row) in rows.iter().enumerate() {
         let (params, result) = row.lanes()?;
         let ty = FuncType::new(
@@ -203,6 +217,21 @@ pub(crate) fn bind(linker: &mut Linker<State>, rows: &'static [Row]) -> Result<(
         );
         let namespace = Row::text(row.namespace, row.namespace_len)?;
         let field = Row::text(row.field, row.field_len)?;
+        if allocator == Some(slot as u32) {
+            linker.func_new_async(namespace, field, ty, move |mut caller, params, out| {
+                Box::new(async move {
+                    let [Val::I32(n)] = params else {
+                        return Err(Error::msg("invalid allocation request"));
+                    };
+                    let offset =
+                        super::allocator::allocate(caller.as_context_mut(), slot, *n as u32, false)
+                            .await?;
+                    out[0] = Val::I32(offset as i32);
+                    Ok(())
+                })
+            })?;
+            continue;
+        }
         // SAFETY: `cross` reads exactly the row's lanes and writes its result,
         // which match `ty`.
         unsafe {

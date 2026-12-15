@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::task::{Context, Poll, Waker};
-use wasmtime::{Caller, Error, Memory, Store, Trap};
+use wasmtime::{AsContextMut, Caller, Error, Memory, Store, StoreContextMut, Trap};
 
 #[derive(Debug)]
 pub enum Stop {
@@ -170,8 +170,41 @@ pub unsafe fn import<T: Owner>(
     slot: usize,
     word: u32,
 ) -> Result<u32, Error> {
-    let left = caller.get_fuel()?;
-    let channel = caller.data().exchange();
+    let poll = import_poll(caller.as_context_mut(), slot, word)?;
+    // SAFETY: the poll retains no guest borrow or host buffer between turns.
+    let (fuel, reply) = unsafe { caller.poll_import(poll)?? };
+    caller.set_fuel(fuel)?;
+    Ok(reply)
+}
+
+/// A distinct dispatch for each allocator phase. Async growth runs between
+/// completed dispatches, outside both scoped memory tokens.
+pub async fn allocation_turn<T: Owner>(
+    mut store: StoreContextMut<'_, T>,
+    slot: usize,
+    word: u32,
+) -> Result<(u32, Memory), Error> {
+    let memory = store
+        .data()
+        .exchange()
+        .memory
+        .ok_or_else(|| Error::msg("missing entry memory"))?;
+    let mut poll = import_poll(store.as_context_mut(), slot, word)?;
+    let (fuel, reply) = std::future::poll_fn(|_| poll(store.as_context_mut())).await?;
+    store.set_fuel(fuel)?;
+    Ok((reply, memory))
+}
+
+fn import_poll<T: Owner>(
+    store: StoreContextMut<'_, T>,
+    slot: usize,
+    word: u32,
+) -> Result<
+    impl FnMut(StoreContextMut<'_, T>) -> Poll<Result<(u64, u32), Error>> + Send + use<T>,
+    Error,
+> {
+    let left = store.get_fuel()?;
+    let channel = store.data().exchange();
     let memory = channel
         .memory
         .ok_or_else(|| Error::msg("missing entry memory"))?;
@@ -183,33 +216,29 @@ pub unsafe fn import<T: Owner>(
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1),
     };
-    // SAFETY: the poll retains no guest borrow or host buffer between turns.
-    let (fuel, reply) = unsafe {
-        caller.poll_import(|mut store| {
-            let mut turn = cell
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match std::mem::replace(&mut *turn, Turn::Idle) {
-                Turn::Idle => *turn = Turn::Import(left, slot, word, invocation),
-                Turn::Access(token, request) => {
-                    let current = store.data().exchange();
-                    let valid = token == invocation
-                        && token.instance == current.instance
-                        && token.nonce == current.nonce.load(Ordering::Relaxed);
-                    *turn = Turn::Copied(if valid {
-                        request.apply(memory.data_mut(&mut store))
-                    } else {
-                        None
-                    });
-                }
-                Turn::Reply(fuel, value) => return Poll::Ready(Ok((fuel, value))),
-                _ => return Poll::Ready(Err(Error::msg("entry stopped"))),
+    Ok(move |mut store: StoreContextMut<'_, T>| {
+        let mut turn = cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::mem::replace(&mut *turn, Turn::Idle) {
+            Turn::Idle => *turn = Turn::Import(left, slot, word, invocation),
+            Turn::Access(token, request) => {
+                let current = store.data().exchange();
+                let valid = token == invocation
+                    && token.instance == current.instance
+                    && token.nonce == current.nonce.load(Ordering::Relaxed);
+                *turn = Turn::Copied(if valid {
+                    // SAFETY: the matching synchronous poll pins the complete host range.
+                    unsafe { request.apply(memory.data_mut(&mut store)) }
+                } else {
+                    None
+                });
             }
-            Poll::Pending
-        })??
-    };
-    caller.set_fuel(fuel)?;
-    Ok(reply)
+            Turn::Reply(fuel, value) => return Poll::Ready(Ok((fuel, value))),
+            _ => return Poll::Ready(Err(Error::msg("entry stopped"))),
+        }
+        Poll::Pending
+    })
 }
 
 const INVALID: Stop = Stop::Boundary(b"invalid engine continuation");

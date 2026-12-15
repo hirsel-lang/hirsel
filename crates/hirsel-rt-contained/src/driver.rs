@@ -80,10 +80,7 @@ impl<'a> Host for Task<'a> {
         let result = payer.admit(Some(bytes));
         move |charges| match result {
             Ok(()) => {
-                match charges.held.last_mut() {
-                    Some((last, held)) if *last == payer => *held += bytes,
-                    _ => charges.held.push((payer, bytes)),
-                }
+                charges.hold(payer, bytes);
                 true
             }
             Err(capacity) => {

@@ -26,5 +26,5 @@ pub unsafe fn engine(
 }
 
 pub fn precompile<T>(engine: &Engine, module: &CheckedModule<'_, T>) -> Result<Vec<u8>> {
-    engine.precompile_module(module.bytes())
+    engine.precompile_module(module.engine_bytes())
 }

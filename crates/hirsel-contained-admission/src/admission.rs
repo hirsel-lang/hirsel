@@ -9,11 +9,28 @@ use crate::imports::{Bindings, ImportRow, walk};
 /// its bound targets agree on (FFI-12), `None` for unit state.
 pub struct CheckedModule<'a, T> {
     bytes: &'a [u8],
+    lowered: Option<Vec<u8>>,
+    private: Option<(String, String, u32, u32)>,
     pub imports: Vec<ImportRow<T>>,
     pub state: Option<String>,
 }
 
 impl<'a, T> CheckedModule<'a, T> {
+    pub fn private_memory(&self) -> Option<crate::PrivateMemory<'_>> {
+        self.private.as_ref().map(
+            |(namespace, field, initial, maximum)| crate::PrivateMemory {
+                namespace,
+                field,
+                initial: *initial,
+                maximum: *maximum,
+            },
+        )
+    }
+
+    pub fn engine_bytes(&self) -> &[u8] {
+        self.lowered.as_deref().unwrap_or(self.bytes)
+    }
+
     pub fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
@@ -54,8 +71,30 @@ pub fn admit<'a, B: Bindings>(
     reached: impl FnOnce(Option<&str>) -> Result<Option<Reached>, String>,
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, String> {
+    admit_with(
+        bytes,
+        pin,
+        file,
+        package,
+        names,
+        reached,
+        bindings,
+        crate::Boundaries::default(),
+    )
+}
+
+pub fn admit_with<'a, B: Bindings>(
+    bytes: &'a [u8],
+    pin: [u8; 32],
+    file: &str,
+    package: &str,
+    names: Names<'_>,
+    reached: impl FnOnce(Option<&str>) -> Result<Option<Reached>, String>,
+    bindings: &mut B,
+    boundaries: crate::Boundaries<'_>,
+) -> Result<CheckedModule<'a, B::Target>, String> {
     let module = format!("FFI-11: module {file} of {package}");
-    let observed: [u8; 32] = Sha256::digest(bytes).into();
+    let observed = content_pin(bytes);
     if observed != pin {
         return Err(format!(
             "{module} does not match its pin: expected sha256 {}, found sha256 {}",
@@ -98,20 +137,33 @@ pub fn admit<'a, B: Bindings>(
         }
     }
 
-    if imports
-        .iter()
-        .any(|entry| matches!(entry.ty, TypeRef::Memory(_)))
-    {
-        return Err(format!("{module}: an imported memory"));
+    if types.memory_count() != 1 {
+        return Err(format!("{module}: multiple memories"));
     }
-    if !exports
-        .get(names.memory)
-        .is_some_and(|export| export.kind == ExternalKind::Memory)
-    {
-        return Err(format!(
-            "{module}: a memory not exported as {}",
-            names.memory
-        ));
+    let exported = exports.get(names.memory);
+    if let Some(private) = boundaries.imported {
+        private
+            .check(&mut imports)
+            .map_err(|e| format!("{module}: {e}"))?;
+        if exported.is_some_and(|e| e.kind != ExternalKind::Memory) {
+            return Err(format!("{module}: memory export name collision"));
+        }
+    } else {
+        if imports
+            .iter()
+            .any(|entry| matches!(entry.ty, TypeRef::Memory(_)))
+        {
+            return Err(format!("{module}: an imported memory"));
+        }
+        if !exports
+            .get(names.memory)
+            .is_some_and(|export| export.kind == ExternalKind::Memory)
+        {
+            return Err(format!(
+                "{module}: a memory not exported as {}",
+                names.memory
+            ));
+        }
     }
     let imports = walk(
         &module,
@@ -171,12 +223,49 @@ pub fn admit<'a, B: Bindings>(
             "{module} cannot initialize an owned instance with borrowed host state"
         ));
     }
+    if let Some(a) = boundaries.allocator {
+        if !a.heap_base.is_empty()
+            && !exports.get(a.heap_base).is_some_and(|e| {
+                if e.kind != ExternalKind::Global {
+                    return false;
+                }
+                let ty = types.global_at(e.index);
+                !ty.mutable && ty.content_type == ValType::I32
+            })
+        {
+            return Err(format!("{module}: expected immutable i32 heap base"));
+        }
+        a.check(
+            &imports,
+            types.memory_at(0),
+            boundaries.imported,
+            bytes,
+            names.loans,
+        )
+        .map_err(|e| format!("{module}: {e}"))?;
+    }
+    let private = boundaries.imported.map(|m| {
+        (
+            m.namespace.to_owned(),
+            m.field.to_owned(),
+            m.initial,
+            m.maximum,
+        )
+    });
+    let lowered = boundaries
+        .imported
+        .map(|private| {
+            crate::boundaries::lower(bytes, private, exported.is_none().then_some(names.memory))
+        })
+        .transpose()?;
     let Some(Reached {
         exports: reached,
         loans,
     }) = reached(state.as_deref())?
     else {
         return Ok(CheckedModule {
+            private,
+            lowered,
             bytes,
             imports,
             state,
@@ -185,7 +274,7 @@ pub fn admit<'a, B: Bindings>(
     for entry in &reached {
         check_type(&entry.symbol, &entry.params, &entry.results, &entry.site)?;
     }
-    if loans {
+    if loans && !boundaries.allocator.is_some_and(|a| a.place_inputs) {
         if names.loans.is_empty() {
             return Err(format!(
                 "{module} has loan parameters but no declared allocator"
@@ -194,6 +283,8 @@ pub fn admit<'a, B: Bindings>(
         check_type(names.loans, &[ValType::I32], &[ValType::I32], "FFI-12")?;
     }
     Ok(CheckedModule {
+        private,
+        lowered,
         bytes,
         imports,
         state,
@@ -223,4 +314,8 @@ fn hex(bytes: [u8; 32]) -> String {
         write!(&mut hex, "{byte:02x}").unwrap();
     }
     hex
+}
+
+pub fn content_pin(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }

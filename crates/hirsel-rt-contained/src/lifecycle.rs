@@ -45,6 +45,10 @@ fn counter(step: u8) -> Vec<u8> {
 }
 
 fn compile(guest: &[u8]) -> Vec<u8> {
+    compiler().precompile_module(guest).unwrap()
+}
+
+fn compiler() -> hirsel_core_contained::wasmtime::Engine {
     use hirsel_core_layout::Target;
     let triple = match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64", "linux") => Target::X86_64Linux,
@@ -54,10 +58,7 @@ fn compile(guest: &[u8]) -> Vec<u8> {
     }
     .triple();
     // SAFETY: only the host baseline ISA is used.
-    unsafe { hirsel_core_contained::compile::engine(triple, []) }
-        .unwrap()
-        .precompile_module(guest)
-        .unwrap()
+    unsafe { hirsel_core_contained::compile::engine(triple, []) }.unwrap()
 }
 
 const LEN: usize = 1 << 20;
@@ -98,7 +99,12 @@ impl Slab {
             let at = publish(self.base, bytes);
             let pin = CodePin::from_raw(Arc::into_raw(self.held.clone()).cast(), unpin);
             runtime
-                .prepare(std::slice::from_raw_parts(at, bytes.len()), module, pin)
+                .prepare(
+                    std::slice::from_raw_parts(at, bytes.len()),
+                    module,
+                    pin,
+                    None,
+                )
                 .unwrap()
         }
     }
@@ -132,7 +138,11 @@ impl Drop for Slab {
     }
 }
 
-fn with_run(mut f: impl FnMut(*mut Context, &Run, &'static ModuleV4)) {
+fn with_run(f: impl FnMut(*mut Context, &Run, &'static ModuleV4)) {
+    traced(f);
+}
+
+fn traced(mut f: impl FnMut(*mut Context, &Run, &'static ModuleV4)) -> Vec<tasks::Event> {
     let module = &*Box::leak(Box::new(ModuleV4 {
         base: Module {
             artifact: ptr::null(),
@@ -159,7 +169,7 @@ fn with_run(mut f: impl FnMut(*mut Context, &Run, &'static ModuleV4)) {
         f(ctx, &run, module);
         foreign::contained::end_task(ctx);
         (*ctx).foreign = ptr::null();
-    });
+    })
 }
 
 fn descriptor(module: &ModuleV4, name: &'static [u8]) -> Call {
@@ -942,3 +952,6 @@ mod outcomes;
 
 #[path = "guest_tests.rs"]
 mod guest_tests;
+
+#[path = "boundary_tests.rs"]
+mod boundary_tests;

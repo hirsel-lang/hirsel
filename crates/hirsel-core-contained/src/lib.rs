@@ -16,6 +16,8 @@ pub mod compile;
 pub mod compute_run;
 #[cfg(feature = "load")]
 pub mod load;
+#[cfg(any(feature = "compile", feature = "load"))]
+pub use hirsel_contained_admission as admission;
 pub use wasmtime;
 
 #[cfg(any(feature = "compile", feature = "load"))]

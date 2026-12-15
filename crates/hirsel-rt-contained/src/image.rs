@@ -10,6 +10,7 @@ fn identity() -> u64 {
 pub(super) struct Image {
     generation: u64,
     pub prepared: InstancePre<State>,
+    pub allocator: Option<allocator::Policy>,
 }
 
 impl Image {
@@ -21,7 +22,11 @@ impl Image {
     }
 }
 
-type PinnedKey = (&'static [u8], Vec<imports::Binding>);
+type PinnedKey = (
+    &'static [u8],
+    Vec<imports::Binding>,
+    Option<allocator::Policy>,
+);
 
 pub(super) struct RunEngine {
     slots: Arc<slots::Creator>,
@@ -65,6 +70,7 @@ impl RunEngine {
         artifact: &[u8],
         module: &ModuleV4,
         pin: CodePin,
+        allocator: Option<allocator::Policy>,
     ) -> Result<Image, Error> {
         let engine = ImageEngine::new(
             self.slots.clone(),
@@ -76,20 +82,26 @@ impl RunEngine {
         // SAFETY: the pin is now owned by the engine's code-memory handler.
         let loaded = unsafe { engine.load(artifact) }?;
         let mut linker = Linker::new(engine.engine());
-        imports::bind(&mut linker, module.rows())?;
+        imports::bind(&mut linker, module.rows(), allocator.map(|a| a.slot))?;
         Ok(Image {
             generation: identity(),
+            allocator,
             prepared: linker.instantiate_pre(&loaded)?,
         })
     }
 
-    pub unsafe fn pinned(&self, module: &'static ModuleV4) -> Result<&Image, Error> {
+    pub unsafe fn pinned(
+        &self,
+        module: &'static ModuleV4,
+        allocator: Option<allocator::Policy>,
+    ) -> Result<&Image, Error> {
         // SAFETY: only static descriptors reach this cache. Replaceable
         // images own their InstancePre directly, outside the run cache.
         let artifact = unsafe { std::slice::from_raw_parts(module.base.artifact, module.base.len) };
         let key = (
             artifact,
             module.rows().iter().map(imports::Row::binding).collect(),
+            allocator,
         );
         let mut cache = self
             .pinned
@@ -100,7 +112,7 @@ impl RunEngine {
             Entry::Occupied(entry) => entry.into_mut(),
             // SAFETY: the executable pins its own code for the entire run.
             Entry::Vacant(entry) => entry.insert(Arc::new(unsafe {
-                self.prepare(artifact, module, CodePin::empty())
+                self.prepare(artifact, module, CodePin::empty(), allocator)
             }?)),
         };
         // SAFETY: this append-only cache never removes or replaces an Arc.

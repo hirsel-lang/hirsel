@@ -36,6 +36,7 @@ use std::{
     },
 };
 
+mod allocator;
 mod driver;
 mod guest;
 mod image;
@@ -44,6 +45,7 @@ mod loans;
 #[cfg(test)]
 mod measure;
 mod owned;
+mod result;
 mod slots;
 
 use abi::contained_v4 as v4;
@@ -100,6 +102,7 @@ pub(crate) struct Live {
 pub(crate) struct State {
     exchange: hirsel_core_contained::continuation::Exchange,
     words: imports::Words,
+    heap: Option<Arc<allocator::Heap>>,
     charges: Charges,
 }
 
@@ -108,6 +111,7 @@ impl State {
         Self {
             exchange: Default::default(),
             words,
+            heap: None,
             charges: Charges::default(),
         }
     }
@@ -183,6 +187,15 @@ fn unwrap_host<T>(result: Result<T, Error>) -> T {
     })
 }
 
+impl Charges {
+    fn hold(&mut self, payer: Payer, bytes: u64) {
+        match self.held.last_mut() {
+            Some((last, held)) if *last == payer => *held += bytes,
+            _ => self.held.push((payer, bytes)),
+        }
+    }
+}
+
 impl Drop for Charges {
     fn drop(&mut self) {
         for (payer, bytes) in self.held.drain(..) {
@@ -206,7 +219,7 @@ macro_rules! metered {
     ($context:expr, $store:expr, $crossing:expr, $initial:expr, $entry:expr) => {{
         let store = &mut $store;
         let crossing: &Crossing = $crossing;
-        let mut invoke = imports::invoke(crossing);
+        let mut invoke = allocator::invoke(crossing, store);
         let mut task = driver::Task {
             context: $context,
             site: crossing.site,
@@ -257,7 +270,12 @@ unsafe fn instantiate(
     unsafe { Instances::of(&mut *context, module) };
     let pre = &image.prepared;
     let rows = module.rows();
-    let state = State::new(imports::words(rows));
+    let heap = image
+        .allocator
+        .map(|a| unsafe { allocator::Heap::new(context, a, site) })
+        .transpose()?;
+    let mut state = State::new(imports::words(rows));
+    state.heap = heap;
     let crossing = Crossing {
         rows,
         words: state.words.clone(),
@@ -285,6 +303,10 @@ unsafe fn instantiate(
         .data_mut()
         .exchange
         .bind(memory, (key.id, key.generation));
+    if let Some(policy) = image.allocator {
+        let s = store.as_mut().unwrap();
+        allocator::Heap::bind(s, instance, memory, policy)?;
+    }
     if let Some(initialize) = instance.get_func(store.as_mut().unwrap(), initialize_name) {
         // SAFETY: as above.
         unsafe {
@@ -373,33 +395,44 @@ unsafe fn lend(
     let Some(last_offset) = layout.last_offset else {
         return Ok(Ok(0));
     };
-    // SAFETY: the descriptor names a static export name.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the descriptor's export name is compiler-emitted from a Hirsel identifier, UTF-8 by construction"
-    )]
-    let name = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            module.base.loan_area,
-            module.base.loan_area_len,
-        ))
+    let area = if let Some(heap) = live.store.as_ref().and_then(|s| s.data().heap.as_ref())
+        && heap.policy.place_inputs
+    {
+        let slot = heap.policy.slot as usize;
+        unsafe {
+            metered!(context, live.store, crossing, false, async |s| {
+                allocator::allocate(s.into(), slot, layout.total as u32, true).await
+            })?
+        }
+    } else {
+        // SAFETY: the descriptor names a static export name.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the descriptor's export name is compiler-emitted from a Hirsel identifier, UTF-8 by construction"
+        )]
+        let name = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                module.base.loan_area,
+                module.base.loan_area_len,
+            ))
+        };
+        let loan_area = live
+            .instance
+            .get_func(live.store.as_mut().expect("idle store"), name)
+            .expect("an admitted module exports its loan area");
+        let mut area = [Val::I32(0)];
+        let total_word = [Val::I32(layout.total as i32)];
+        // SAFETY: as above.
+        unsafe {
+            metered!(context, live.store, crossing, false, async |s| loan_area
+                .call_async(s, &total_word, &mut area)
+                .await)?
+        };
+        let Val::I32(area) = area[0] else {
+            unreachable!("loan_area is [i32] -> [i32]")
+        };
+        area as u32
     };
-    let loan_area = live
-        .instance
-        .get_func(live.store.as_mut().expect("idle store"), name)
-        .expect("an admitted module exports its loan area");
-    let mut area = [Val::I32(0)];
-    let total_word = [Val::I32(layout.total as i32)];
-    // SAFETY: as above.
-    unsafe {
-        metered!(context, live.store, crossing, false, async |s| loan_area
-            .call_async(s, &total_word, &mut area)
-            .await)?
-    };
-    let Val::I32(area) = area[0] else {
-        unreachable!("loan_area is [i32] -> [i32]")
-    };
-    let area = area as u32;
     let size = live
         .memory
         .data_size(live.store.as_ref().expect("idle store")) as u64;
@@ -534,13 +567,14 @@ unsafe fn publish(
     area: u32,
     result: *mut u64,
     value: u64,
+    staged: result::Staged,
 ) {
     let memory = live.memory.data(live.store.as_ref().expect("idle store"));
     // SAFETY: the checked linear-memory ranges remain valid because Wasm cannot
     // shrink memory. The Hirsel destinations are still pinned and exclusive.
     unsafe {
         loans::copy_back(memory, area, types, arguments);
-        result.write(value);
+        staged.publish(result, value);
     }
 }
 
@@ -615,7 +649,7 @@ const MODE_MISMATCH: &[u8] = b"contained instance mode mismatch";
 /// As `hirsel_core_contained_call_v4`.
 unsafe fn call(
     context: *mut Context,
-    call: &Call,
+    descriptor: *const Call,
     state: *mut std::ffi::c_void,
     arguments: *mut Argument,
     result: *mut u64,
@@ -625,6 +659,7 @@ unsafe fn call(
 ) -> u8 {
     // SAFETY: the generated slot pins the run, descriptor and operands.
     unsafe {
+        let call = &*descriptor;
         let _guard = match driver::Guard::enter(context, call.release, site) {
             Ok(guard) => guard,
             Err(End::Boundary(text)) if !quiet => {
@@ -636,13 +671,17 @@ unsafe fn call(
         let run = &*(*context).foreign.cast::<Run>();
         // SAFETY: a v4 call descriptor names a v4 module (FFI-15).
         let module = &*call.module.cast::<ModuleV4>();
+        let policy = match allocator::policy(call.module) {
+            Ok(p) => p,
+            Err(stop) => return report(context, result, stop, site, quiet),
+        };
         let pinned = std::ptr::from_ref(module);
         let per_call = matches!(target, Target::PerCall | Target::Fresh(_));
         let image = move || {
             unwrap_host(host(
                 #[cfg(feature = "prof")]
                 site,
-                || RunEngine::of(context).pinned(module),
+                || RunEngine::of(context).pinned(module, policy),
             ))
         };
         let (key, fresh) = match target {
@@ -743,11 +782,13 @@ unsafe fn call(
             }
         };
         operands.issue();
-        match enter(context, live, call, types, arguments, area, &crossing) {
-            Ok(bits) => {
+        let entered = enter(context, live, call, types, arguments, area, &crossing)
+            .and_then(|bits| Ok((bits, result::stage(context, descriptor, live, bits, site)?)));
+        match entered {
+            Ok((bits, staged)) => {
                 let outcome = operands.deliver(bits);
                 if outcome.status == 0 {
-                    publish(live, types, arguments, area, result, outcome.value);
+                    publish(live, types, arguments, area, result, outcome.value, staged);
                 }
                 if per_call {
                     Instances::of(&mut *context, module).close(key, run);
@@ -812,7 +853,7 @@ unsafe fn end_task(instances: Box<dyn Any>, run: *const std::ffi::c_void) {
     }
 }
 
-#[unsafe(no_mangle)]
+#[unsafe(export_name = "hirsel_core_contained_ops_bounded_v4")]
 pub static hirsel_core_contained_ops_named_v4: Operations = Operations {
     release,
     end_task,
@@ -830,8 +871,9 @@ pub static hirsel_core_contained_ops_named_v4: Operations = Operations {
 /// descriptor, its v4 module and the module's rows are static. When non-null,
 /// `state` is exclusively borrowed and pinned through the call for the
 /// module's reverse wrappers. The argument words and loans remain live and
-/// pinned through the call. The result word is an exclusive destination,
-/// written on success or with a packed GuestStop on status 2.
+/// pinned through the call. For tag 6 the descriptor is a ByteCall and
+/// the exclusive destination holds a Buffer. Other results occupy one word.
+/// Status 2 writes just the first word with a packed GuestStop.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_contained_call_v4(
     context: *mut Context,
@@ -856,7 +898,9 @@ pub unsafe extern "C" fn hirsel_core_contained_call_v4(
                 return 1;
             }
         };
-        self::call(context, call, state, arguments, result, site, false, target)
+        self::call(
+            context, descriptor, state, arguments, result, site, false, target,
+        )
     }
 }
 
@@ -874,92 +918,5 @@ pub unsafe extern "C" fn hirsel_core_contained_thunk(_: *mut u64) -> u64 {
 mod proof;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hirsel_core_contained::wasmtime::OutOfMemory;
-    use std::process::Command;
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test runs the program it built, under the selected ARM runner when there is one"
-    )]
-    fn child() -> Command {
-        let executable = std::env::current_exe().unwrap();
-        #[cfg(target_arch = "aarch64")]
-        {
-            let runner = std::env::var_os("HIRSEL_QEMU_AARCH64")
-                .expect("ARM runtime tests require an explicit HIRSEL_QEMU_AARCH64");
-            let sysroot = std::env::var_os("HIRSEL_AARCH64_SYSROOT")
-                .expect("ARM runtime tests require an explicit HIRSEL_AARCH64_SYSROOT");
-            let mut command = Command::new(runner);
-            command.arg("-L").arg(sysroot).arg(executable);
-            command
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        Command::new(executable)
-    }
-
-    #[test]
-    fn crossing_allocations_are_constant() {
-        // The global allocator also sees other test threads in this process.
-        let output = child()
-            .args([
-                "--ignored",
-                "--exact",
-                "measure::import_floor",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("verified 900 entries"), "{stdout}");
-    }
-
-    #[test]
-    fn import_crossing_allocations_are_constant() {
-        // The global allocator also sees other test threads in this process.
-        let output = child()
-            .args([
-                "--ignored",
-                "--exact",
-                "imports::tests::crossing_allocations_child",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("crossings allocate nothing"));
-    }
-
-    #[test]
-    #[ignore = "isolated host-memory grow refusal, invoked by the named parent"]
-    fn memory_grow_host_oom_child() {
-        let mut state = State::default();
-        unwrap_host(state.memory_grow_failed(Error::from(OutOfMemory::new(64 << 10))));
-        panic!("memory_grow_failed returned on OutOfMemory");
-    }
-
-    #[test]
-    fn memory_grow_failed_stops_on_host_memory_only() {
-        let mut state = State::default();
-        assert!(
-            state
-                .memory_grow_failed(Error::msg("Memory maximum size exceeded"))
-                .is_ok()
-        );
-        let output = child()
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::memory_grow_host_oom_child",
-                "--test-threads=1",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(102), "{output:?}");
-        assert_eq!(output.stderr, b"run stop: HostMemory\n");
-    }
-}
+#[path = "engine_tests.rs"]
+mod tests;

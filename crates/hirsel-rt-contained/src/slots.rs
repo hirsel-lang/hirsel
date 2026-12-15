@@ -152,6 +152,11 @@ impl Slots {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_GROW: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
 struct Memory {
     slots: Arc<Slots>,
     slot: Option<Mapping>,
@@ -187,6 +192,10 @@ unsafe impl LinearMemory for Memory {
     /// A host refusal returns its `ENOMEM`, which `memory_grow_failed`
     /// stops as `HostMemory` (FFI-13 Bytes).
     fn grow_to(&mut self, size: usize) -> Result<(), Error> {
+        #[cfg(test)]
+        if FAIL_GROW.take() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOMEM).into());
+        }
         if size > self.reserved {
             return Err(Error::msg("contained memory past its reservation"));
         }
