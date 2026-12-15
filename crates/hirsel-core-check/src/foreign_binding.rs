@@ -3,7 +3,7 @@
 use crate::code_store::ObjectKind;
 use crate::instances::InstanceSet;
 use crate::{CheckProduct, InstanceLimit, NativeStop};
-use hirsel_code_admission::contained::{Bindings, Lanes, admit_with};
+use hirsel_code_admission::contained::{Bindings, Lanes, admit_imports, admit_with};
 use hirsel_core_ids::{ContentHash, DefPath, PackageId};
 use hirsel_core_ir::Identity;
 use hirsel_core_ir::address::{contained_address, foreign_address};
@@ -73,7 +73,9 @@ struct Live<'p> {
     product: &'p CheckProduct,
     package: &'p PackageId,
     namespaces: &'p BTreeMap<String, Vec<String>>,
-    instances: &'p InstanceSet,
+    /// The walked targets whose checked bodies FFI-12 admits; a check, which
+    /// walks none, admits the bindings alone.
+    instances: Option<&'p InstanceSet>,
 }
 
 impl Bindings for Live<'_> {
@@ -108,15 +110,18 @@ impl Bindings for Live<'_> {
     /// or guest call and no instance without a checked body. The first such
     /// edge is reported with its path, in slot order.
     fn check(&mut self, target: &DefPath) -> Result<(), String> {
+        let Some(instances) = self.instances else {
+            return Ok(());
+        };
         let root = Identity::plain(target.clone());
         let mut parent: BTreeMap<Identity, Option<Identity>> =
             BTreeMap::from([(root.clone(), None)]);
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
-            let refusal = if self.instances.foreign.contains(&node) {
+            let refusal = if instances.foreign.contains(&node) {
                 Some("a foreign call".to_owned())
             } else {
-                match self.instances.get_opt(&node) {
+                match instances.get_opt(&node) {
                     None => Some("a call without a checked body".to_owned()),
                     Some(body) => match body.ir() {
                         Err(error) => Some(format!("an undecodable body ({error})")),
@@ -136,7 +141,7 @@ impl Bindings for Live<'_> {
                 path.reverse();
                 return Err(format!("{refusal} is forbidden: {}", path.join(" -> ")));
             }
-            let body = self.instances.get_opt(&node).expect("checked above");
+            let body = instances.get_opt(&node).expect("checked above");
             for slot in body.slots.iter().rev() {
                 if !parent.contains_key(slot) {
                     parent.insert(slot.clone(), Some(node.clone()));
@@ -254,6 +259,42 @@ impl CheckProduct {
         Ok(())
     }
 
+    /// FFI-11 at check: each captured contained module's pin, shape and import
+    /// bindings. The reached headers' exports and ABI text, and the targets'
+    /// FFI-12 bodies, are admitted where a build reaches the module.
+    pub fn admit_contained_imports(&self) -> Result<(), String> {
+        for (package, modules) in &self.foreign_inputs {
+            for (path, capture) in modules {
+                let (Some(module), Some(namespaces), Some((name, parent))) =
+                    (capture.wasm(), capture.imports(), path.split_last())
+                else {
+                    continue;
+                };
+                let foreign = DefPath::from(hirsel_core_ids::ItemPath {
+                    package: package.clone(),
+                    modules: parent.to_vec(),
+                    name: name.clone(),
+                });
+                let mut live = Live {
+                    product: self,
+                    package,
+                    namespaces,
+                    instances: None,
+                };
+                admit_imports(
+                    &foreign.to_string(),
+                    &capture.symbols,
+                    module.pin.0,
+                    &module.path,
+                    &module.bytes,
+                    &mut live,
+                )
+                .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// FFI-11: the functions a contained function's module may bind, which
     /// the walk reaches beside it. A native function has none.
     pub fn contained_targets(&self, function: &DefPath) -> Vec<Identity> {
@@ -310,7 +351,7 @@ impl CheckProduct {
             product: self,
             package: &leaf.module.0.package,
             namespaces,
-            instances: &closed,
+            instances: Some(&closed),
         };
         let checked = admit_with(leaf, module.pin.0, &module.path, &module.bytes, &mut live)
             .map_err(|error| error.to_string())?;

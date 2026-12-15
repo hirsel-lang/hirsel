@@ -36,14 +36,16 @@ pub struct Reached {
 
 /// FFI-11 admission in diagnostic order. The caller supplies the sealed bytes
 /// and their package identity for the refusal messages, and reads its headers
-/// against the host state the bound targets agree on.
+/// against the host state the bound targets agree on. With no reached headers
+/// (`None`), it admits the module's pin, shape and import bindings, and leaves
+/// the exports and ABI text to whatever reaches it.
 pub fn admit<'a, B: Bindings>(
     bytes: &'a [u8],
     pin: [u8; 32],
     file: &str,
     package: &str,
     prefix: &str,
-    reached: impl FnOnce(Option<&str>) -> Result<Reached, String>,
+    reached: impl FnOnce(Option<&str>) -> Result<Option<Reached>, String>,
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, String> {
     let module = format!("FFI-11: module {file} of {package}");
@@ -158,10 +160,17 @@ pub fn admit<'a, B: Bindings>(
         Ok(())
     };
     let state = imports.first().and_then(|row| row.lanes.state.clone());
-    let Reached {
+    let Some(Reached {
         exports: reached,
         loans,
-    } = reached(state.as_deref())?;
+    }) = reached(state.as_deref())?
+    else {
+        return Ok(CheckedModule {
+            bytes,
+            imports,
+            state,
+        });
+    };
     for entry in &reached {
         check_type(&entry.symbol, &entry.params, &entry.results, &entry.site)?;
     }

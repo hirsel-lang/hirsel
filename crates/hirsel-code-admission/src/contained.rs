@@ -123,7 +123,7 @@ pub fn admit_with<'a, B: Bindings>(
                 site,
             });
         }
-        Ok(Reached { exports, loans })
+        Ok(Some(Reached { exports, loans }))
     };
     admit(
         bytes,
@@ -135,6 +135,20 @@ pub fn admit_with<'a, B: Bindings>(
         bindings,
     )
     .map_err(AdmissionError::Refused)
+}
+
+/// FFI-11 admission of a contained module's pin, shape and import bindings,
+/// which hold whatever reaches it. `module` names its foreign module.
+pub fn admit_imports<'a, B: Bindings>(
+    module: &str,
+    symbols: &str,
+    pin: [u8; 32],
+    path: &str,
+    bytes: &'a [u8],
+    bindings: &mut B,
+) -> Result<CheckedModule<'a, B::Target>, AdmissionError> {
+    admit(bytes, pin, path, module, symbols, |_| Ok(None), bindings)
+        .map_err(AdmissionError::Refused)
 }
 
 fn wasm_type(abi: &Abi<'_>) -> (Vec<ValType>, Vec<ValType>) {

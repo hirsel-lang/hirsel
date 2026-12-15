@@ -853,6 +853,9 @@ impl Driver {
             }
             result.program_exports = program_exports;
             self.check_manifest_grants(&mut result, &p, &manifest_grants);
+            if result.accepted() {
+                result.admit_contained_imports().map_err(io::Error::other)?;
+            }
             if let Some(output) = pin_proof
                 && let Some(entry) = request.entry.as_ref()
             {

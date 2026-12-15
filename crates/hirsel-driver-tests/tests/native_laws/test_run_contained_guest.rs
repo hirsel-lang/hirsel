@@ -183,7 +183,7 @@ fn stage_guest(law: &PackageLaw, module: &[u8], host: &str) {
             r#"pkg_v1.Package(
     name: "hirsel.ai/g1_guest",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [
         ("api.hirsel", "api"),
@@ -444,4 +444,103 @@ fn a_synthetic_guest_keeps_import_state_per_instance_and_is_replaced() {
         );
         assert!(!image.exists(), "{expected}: an image was written");
     }
+}
+
+#[test]
+fn check_and_pack_admit_a_guest_s_imports_before_any_build() {
+    // FFI-11's import walk needs no reach, so `check` and `pack` refuse an
+    // import that a build would, with its line, and admit the bound guest
+    // whose target lends its host state (FFI-12).
+    use sha2::{Digest, Sha256};
+    let law = PackageLaw::new();
+    let libraries = law.libraries.to_str().unwrap().to_owned();
+    let stage = |module: &[u8], host: &str| {
+        stage_sources(&law, module, host, TALLY_HEADERS, &program(TALLY_MAIN));
+    };
+    let pack = || {
+        law.run(&[
+            "pack",
+            "g1_guest",
+            "--output",
+            "g1.hpkg",
+            "--libraries",
+            &libraries,
+        ])
+    };
+    let import = |namespace: &str, name: &str| {
+        guest_module(7, |sections| {
+            let mut body = vec![1];
+            body.extend(wasm_name(namespace));
+            body.extend(wasm_name(name));
+            body.extend([0, 0]);
+            sections[1].1 = body;
+        })
+    };
+    let refusal = |module: &[u8], namespace: &str, name: &str, reason: &str| {
+        let pin = hirsel_core_ids::hex::encode(&Sha256::digest(module));
+        format!(
+            "{GUEST_MODULE} imports ({namespace:?}, {name:?}): {reason} (import 0 of sha256 {pin})"
+        )
+    };
+    let refused = |(status, stdout, stderr): (Option<i32>, String, String), expected: &str| {
+        assert_eq!(status, Some(2), "{expected}\n{stdout}\n{stderr}");
+        assert!(
+            (stderr.lines()).any(|line| line.strip_prefix("hirsel: ").unwrap_or(line) == expected),
+            "{expected}: {stderr}"
+        );
+    };
+    let unbound = import("wasi_snapshot_preview1", "fd_write");
+    let missing = import("env", "seek");
+    let admitted = guest_module(7, |_| {});
+    let narrow = "pub type Tally { n: u64, hits: u64 }
+
+pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u32) -> u64 {
+    s.hits = s.hits + 1
+    acc
+}
+";
+    for (module, host, expected) in [
+        (
+            &unbound,
+            TALLY_HOST,
+            refusal(
+                &unbound,
+                "wasi_snapshot_preview1",
+                "fd_write",
+                "the namespace is not bound",
+            ),
+        ),
+        (
+            &missing,
+            TALLY_HOST,
+            refusal(&missing, "env", "seek", "host has no function \"seek\""),
+        ),
+        (
+            &admitted,
+            narrow,
+            refusal(
+                &admitted,
+                "env",
+                "step",
+                "the binding expects (u64, u32) -> u64 as [i64 i32] -> [i64], \
+                 but the import has type [i64 i64] -> [i64]",
+            ),
+        ),
+    ] {
+        stage(module, host);
+        refused(law.run(&["check", "g1_guest"]), &expected);
+        refused(pack(), &expected);
+        assert!(
+            !law.path("g1.hpkg").exists(),
+            "{expected}: an archive was written"
+        );
+    }
+
+    stage(&admitted, TALLY_HOST);
+    PackageLaw::pass(law.run(&["check", "g1_guest"]));
+    PackageLaw::pass(pack());
+    assert!(
+        law.path("g1.hpkg").exists(),
+        "the admitted guest was not packed"
+    );
 }

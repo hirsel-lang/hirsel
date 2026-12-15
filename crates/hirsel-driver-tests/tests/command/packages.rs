@@ -673,10 +673,19 @@ dependencies: [("gen", Published(package: "fixture.test/gen", major: 1, root: "{
 
     for (name, contained) in [("native", false), ("contained", true)] {
         let foreign = if contained {
-            law.write("contained/empty.wasm", b"\0asm\x01\0\0\0");
-            "Contained(symbols: \"aa_\", file: \"empty.wasm\", sha256: \"93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476\")"
+            // `aa_ping: [] -> [i64]`, its memory and its ABI text.
+            let module = [
+                &b"\0asm\x01\0\0\0\x01\x05\x01\x60\x00\x01\x7e\x03\x02\x01\x00\x05\x03\x01\x00\x01"[..],
+                b"\x07\x14\x02\x06memory\x02\x00\x07aa_ping\x00\x00\x0a\x06\x01\x04\x00\x42\x00\x0b",
+                b"\x00\x27\x0ahirsel_abiaa_ping contained () -> u64\n",
+            ]
+            .concat();
+            law.write("contained/ping.wasm", &module);
+            let pin =
+                hirsel_core_ids::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&module));
+            format!("Contained(symbols: \"aa_\", file: \"ping.wasm\", sha256: \"{pin}\")")
         } else {
-            "Native(symbols: \"aa_\", archives: [])"
+            "Native(symbols: \"aa_\", archives: [])".to_owned()
         };
         law.manifest(name, &format!("fixture.test/{name}"), "1.0.0", &format!(
             "sources: [(\"api.hirsel\", \"api\"), (\"bridge.hirsel\", \"bridge\")], dependencies: [], foreign: Some([(\"bridge\", {foreign})]),"));
