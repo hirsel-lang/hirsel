@@ -1,4 +1,4 @@
-// A static x86-64 Linux executable from a checked module: every function compiled by
+// A static x86-64 Linux executable from a checked module: reachable functions compiled by
 // the direct backend, a start member that calls the entry and exits with its value (or
 // with the failure status), all linked into one image and loaded as one segment.
 
@@ -611,13 +611,7 @@ fn float_routines() -> List[List[String]] {
 /// The raw graph body of every function, in source order, then of every function literal,
 /// then of each body that releases or copies a value of a type the earlier bodies name.
 pub fn bodies(m: source.syntax.Module, c: check.Checked) -> Result[List[ir.Body], String] {
-    // A resource must never fall through to ordinary record layout or cleanup.
-    for i in 0u64 .. list.len(m.records) {
-        if m.records[i].is_resource {
-            let at = source.syntax.token(m, m.records[i].name).span.start
-            return Error("@\(at): resource cleanup is outside the native subset")
-        }
-    }
+    check_resources(m)?
     let mut out: List[ir.Body] = list.new()
     let mut helpers: List[(u8, u32)] = list.new()
     for i in 0u64 .. list.len(c.signatures) {
@@ -711,7 +705,69 @@ pub fn functions(m: source.syntax.Module, c: check.Checked) -> Result[u64, Strin
     Ok(list.len(c.signatures))
 }
 
-/// The linked code image: the start member, each function's member, then the runtime
+// A resource must never fall through to ordinary record layout or cleanup.
+fn check_resources(m: source.syntax.Module) -> Result[(), String] {
+    for i in 0u64 .. list.len(m.records) {
+        if m.records[i].is_resource {
+            let at = source.syntax.token(m, m.records[i].name).span.start
+            return Error("@\(at): resource cleanup is outside the native subset")
+        }
+    }
+    Ok(())
+}
+
+// The executable starts at one entry. Follow every emitted function reference,
+// including callable dispatch, lifted literals and copy/drop helpers. Preserve
+// original symbol numbers so the reference checker and linker see the same graph.
+// The lower and compile modes still visit the entire checked module.
+fn compile_reachable(
+    m: source.syntax.Module,
+    c: check.Checked,
+    entry: u32,
+    mut members: List[member.Member],
+) -> Result[(), String] {
+    check_resources(m)?
+    let n = list.len(c.signatures)
+    let mut helpers: List[(u8, u32)] = list.new()
+    let mut pending: List[u32] = [entry]
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, n, false)
+    seen[int.widen(entry)] = true
+    let mut next = 0u64
+    while next < list.len(pending) {
+        let id = pending[next]
+        next += 1
+        let i: u64 = int.widen(id)
+        let body = if i < n {
+            lower.function(m, c, i, mut helpers)?
+        } else {
+            lower.helper_body(m, c, i - n, mut helpers)?
+        }
+        let item = match compile(body, id) {
+            Ok(take x) => take x,
+            Error(why) => return Error("@\(position_of(m, c, i)): \(why)"),
+        }
+        while list.len(seen) < n + list.len(helpers) {
+            list.push(mut seen, false)
+        }
+        for j in 0u64 .. list.len(item.refs) {
+            if let member.Function(f) = item.refs[j].target {
+                let k: u64 = int.widen(f)
+                if k >= list.len(seen) {
+                    return Error("function reference outside the checked module")
+                }
+                if !seen[k] {
+                    seen[k] = true
+                    list.push(mut pending, f)
+                }
+            }
+        }
+        list.push(mut members, take item)
+    }
+    Ok(())
+}
+
+/// The linked code image: the start member, reachable members, then the runtime
 /// operations.
 pub fn image(m: source.syntax.Module, c: check.Checked) -> Result[List[u8], String] {
     let Some(entry) = c.entry else {
@@ -741,7 +797,7 @@ pub fn image(m: source.syntax.Module, c: check.Checked) -> Result[List[u8], Stri
             "`main` must be `fn main() -> i64` or take `Args` and standard streams and return `Result[(), Exit]`",
         )
     }
-    compile_all(m, c, mut members)?
+    compile_reachable(m, c, entry, mut members)?
     routines(mut members)?
     for i in 0u64 .. list.len(members) {
         if direct_check.references(members[i], members) != Ok(()) {

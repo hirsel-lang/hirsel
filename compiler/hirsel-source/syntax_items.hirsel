@@ -2,7 +2,7 @@
 // and the entry points that read whole units.
 
 // A parenthesized parameter list from its `(`, each `mut`, `take`, `view` or plain.
-fn param_list(mut p: Parser) -> Result[Range, Fault] {
+fn param_list(mut p: Parser, literal: bool) -> Result[Range, Fault] {
     p.at += 1
     let mut items: List[Param] = list.new()
     while !kind_is(p, lex.RPAREN) {
@@ -23,8 +23,12 @@ fn param_list(mut p: Parser) -> Result[Range, Fault] {
             p.at += 1
         }
         let pn = name(mut p)?
-        expect_kind(mut p, lex.COLON)?
-        let ty = type_expr(mut p)?
+        let ty = if literal && !kind_is(p, lex.COLON) {
+            push_type(mut p, Inferred(token: pn))
+        } else {
+            expect_kind(mut p, lex.COLON)?
+            type_expr(mut p)?
+        }
         list.push(mut items, Param(name: pn, ty: ty, mode: mode))
         if kind_is(p, lex.COMMA) {
             p.at += 1
@@ -72,14 +76,20 @@ fn generic_list(mut p: Parser) -> Result[Range, Fault] {
     Ok(Range(start: start, len: int.narrow(list.len(p.generics)) - start))
 }
 
-fn function(mut p: Parser, visibility: u8, test: bool, unit: u32) -> Result[Function, Fault] {
+fn function(
+    mut p: Parser,
+    visibility: u8,
+    test: bool,
+    codec_value: bool,
+    unit: u32,
+) -> Result[Function, Fault] {
     p.at += 1
     let n = name(mut p)?
     let generics = generic_list(mut p)?
     if !kind_is(p, lex.LPAREN) {
         return Error(refuse(p, UNSUPPORTED))
     }
-    let params = param_list(mut p)?
+    let params = param_list(mut p, false)?
     let mut result: Option[TypeId] = None
     if operator_is(p, "->") {
         p.at += 1
@@ -109,6 +119,7 @@ fn function(mut p: Parser, visibility: u8, test: bool, unit: u32) -> Result[Func
         waits: waits,
         noalloc: noalloc,
         test: test,
+        codec_value: codec_value,
         unit: unit,
     ))
 }
@@ -147,6 +158,28 @@ type Items {
     aliases: List[Alias]
 }
 
+fn codec_via(mut p: Parser) -> Result[CodecVia, Fault] {
+    let at = here(p)
+    p.at += 1
+    let wire = type_expr(mut p)?
+    expect_kind(mut p, lex.LPAREN)?
+    if !word_is(p, lex.IDENT, "to") {
+        return Error(refuse(p, EXPECTED_TOKEN))
+    }
+    p.at += 1
+    expect_kind(mut p, lex.COLON)?
+    let to = name(mut p)?
+    expect_kind(mut p, lex.COMMA)?
+    if !word_is(p, lex.IDENT, "from") {
+        return Error(refuse(p, EXPECTED_TOKEN))
+    }
+    p.at += 1
+    expect_kind(mut p, lex.COLON)?
+    let from = name(mut p)?
+    expect_kind(mut p, lex.RPAREN)?
+    Ok(CodecVia(token: at, wire: wire, to: to, from: from))
+}
+
 fn type_item(
     mut p: Parser,
     visibility: u8,
@@ -175,10 +208,25 @@ fn type_item(
         bound = operator_is(p, "+")
     }
     let bounds = type_range(mut p, written)
+    let mut via: Option[CodecVia] = None
+    if bounds.len > 0 && word_is(p, lex.IDENT, "via") {
+        via = Some(codec_via(mut p)?)
+    }
+    let mut grant = NO_TOKEN
+    if is_resource && word_is(p, lex.IDENT, "grant") {
+        p.at += 1
+        if !keyword_is(p, "bytes") {
+            return Error(refuse(p, EXPECTED_TOKEN))
+        }
+        p.at += 1
+        grant = expect_kind(mut p, lex.INTEGER)?
+    }
     if kind_is(p, lex.LBRACE) {
         let mut r = record(mut p, n, generics, visibility, sealed, unit, key, plain, bounds)?
         r.compact = compact
+        r.via = via
         r.is_resource = is_resource
+        r.grant_bytes = grant
         r.is_scoped = is_scoped
         if is_resource && word_is(p, lex.IDENT, "drop") {
             p.at += 1
@@ -195,7 +243,7 @@ fn type_item(
         list.push(mut out.records, r)
         return Ok(())
     }
-    if is_resource || is_scoped {
+    if is_resource || is_scoped && !operator_is(p, "=") {
         return Error(refuse(p, UNSUPPORTED))
     }
     // A declaration without a body is a record without fields.
@@ -205,6 +253,7 @@ fn type_item(
             mut out.records,
             Record(
                 is_resource: false,
+                grant_bytes: NO_TOKEN,
                 is_scoped: false,
                 finalizer: None,
                 name: n,
@@ -217,21 +266,42 @@ fn type_item(
                 plain: plain,
                 bounds: bounds,
                 compact: compact,
+                via: via,
             ),
         )
         return Ok(())
+    }
+    let mut previous: Option[TypeId] = None
+    if word_is(p, lex.IDENT, "was") {
+        p.at += 1
+        previous = Some(type_expr(mut p)?)
     }
     if !operator_is(p, "=") {
         return Error(refuse(p, EXPECTED_TOKEN))
     }
     p.at += 1
+    let mut untagged = NO_TOKEN
+    if operator_is(p, "@") && next_word_is(p, lex.IDENT, "json") {
+        untagged = here(p)
+        p.at += 2
+        expect_kind(mut p, lex.LPAREN)?
+        if !word_is(p, lex.IDENT, "untagged") {
+            return Error(refuse(p, UNSUPPORTED))
+        }
+        p.at += 1
+        let _ = expect_kind(mut p, lex.RPAREN)?
+    }
     let start: u32 = int.narrow(list.len(p.variants))
-    if kind_is(p, lex.IDENT) && next_is(p, lex.LPAREN) && !p.first[p.at + 1] {
+    if previous != None
+        || untagged != NO_TOKEN
+        || operator_is(p, "@")
+        || word_is(p, lex.IDENT, "removed") && next_is(p, lex.IDENT)
+        || kind_is(p, lex.IDENT) && next_is(p, lex.LPAREN) && !p.first[p.at + 1] {
         variant(mut p)?
     } else {
         let ty = type_expr(mut p)?
         if !operator_is(p, "|") {
-            if sealed || compact != NO_TOKEN {
+            if is_scoped || sealed || compact != NO_TOKEN || via != None {
                 return Error(Syntax(code: UNSUPPORTED, span: p.toks[int.widen(n)].span))
             }
             list.push(
@@ -248,13 +318,25 @@ fn type_item(
         }
         let _ = list.pop(mut p.types)
         let none = Range(start: int.narrow(list.len(p.fields)), len: 0)
-        list.push(mut p.variants, Variant(name: first, fields: none))
+        list.push(
+            mut p.variants,
+            Variant(
+                name: first,
+                fields: none,
+                wire: NO_TOKEN,
+                previous: NO_TOKEN,
+                removed: NO_TOKEN,
+            ),
+        )
     }
     variants(mut p)?
     let vs = Range(start: start, len: int.narrow(list.len(p.variants)) - start)
     list.push(
         mut out.sums,
         Sum(
+            previous: previous,
+            untagged: untagged,
+            is_scoped: is_scoped,
             name: n,
             generics: generics,
             variants: vs,
@@ -265,6 +347,7 @@ fn type_item(
             plain: plain,
             bounds: bounds,
             compact: compact,
+            via: via,
         ),
     )
     Ok(())
@@ -278,7 +361,27 @@ fn variants(mut p: Parser) -> Result[(), Fault] {
     Ok(())
 }
 
+fn wire_name(mut p: Parser) -> Result[u32, Fault] {
+    if !operator_is(p, "@") {
+        return Ok(NO_TOKEN)
+    }
+    if !next_word_is(p, lex.IDENT, "wire") {
+        return Error(refuse(p, UNSUPPORTED))
+    }
+    p.at += 2
+    expect_kind(mut p, lex.LPAREN)?
+    let text = expect_kind(mut p, lex.STRING)?
+    expect_kind(mut p, lex.RPAREN)?
+    Ok(text)
+}
+
 fn variant(mut p: Parser) -> Result[(), Fault] {
+    let wire = wire_name(mut p)?
+    let mut removed = NO_TOKEN
+    if word_is(p, lex.IDENT, "removed") && next_is(p, lex.IDENT) {
+        removed = here(p)
+        p.at += 1
+    }
     let n = name(mut p)?
     let start: u32 = int.narrow(list.len(p.fields))
     if kind_is(p, lex.LPAREN) && !starts_line(p) {
@@ -290,7 +393,10 @@ fn variant(mut p: Parser) -> Result[(), Fault] {
                 p.at += 2
             }
             let ty = type_expr(mut p)?
-            list.push(mut p.fields, FieldDef(name: label, ty: ty))
+            list.push(
+                mut p.fields,
+                FieldDef(name: label, ty: ty, wire: NO_TOKEN, default_value: NO_TOKEN),
+            )
             if kind_is(p, lex.COMMA) {
                 p.at += 1
             } else if !kind_is(p, lex.RPAREN) {
@@ -300,7 +406,15 @@ fn variant(mut p: Parser) -> Result[(), Fault] {
         p.at += 1
     }
     let fields = Range(start: start, len: int.narrow(list.len(p.fields)) - start)
-    list.push(mut p.variants, Variant(name: n, fields: fields))
+    let mut previous = NO_TOKEN
+    if word_is(p, lex.IDENT, "was") {
+        p.at += 1
+        previous = name(mut p)?
+    }
+    list.push(
+        mut p.variants,
+        Variant(name: n, fields: fields, wire: wire, previous: previous, removed: removed),
+    )
     Ok(())
 }
 
@@ -318,13 +432,23 @@ fn record(
     p.at += 1
     let start: u32 = int.narrow(list.len(p.fields))
     while !kind_is(p, lex.RBRACE) {
+        let wire = wire_name(mut p)?
         let f = member_name(mut p)?
         expect_kind(mut p, lex.COLON)?
         let ty = type_expr(mut p)?
-        list.push(mut p.fields, FieldDef(name: f, ty: ty))
+        let mut default_value = NO_TOKEN
+        if operator_is(p, "=") {
+            p.at += 1
+            if !word_is(p, lex.IDENT, "None") {
+                return Error(refuse(p, UNSUPPORTED))
+            }
+            default_value = here(p)
+            p.at += 1
+        }
+        list.push(mut p.fields, FieldDef(name: f, ty: ty, wire: wire, default_value: default_value))
         if kind_is(p, lex.COMMA) {
             p.at += 1
-        } else if !kind_is(p, lex.RBRACE) {
+        } else if !kind_is(p, lex.RBRACE) && !starts_line(p) {
             return Error(refuse(p, EXPECTED_TOKEN))
         }
     }
@@ -332,6 +456,7 @@ fn record(
     let fields = Range(start: start, len: int.narrow(list.len(p.fields)) - start)
     Ok(Record(
         is_resource: false,
+        grant_bytes: NO_TOKEN,
         is_scoped: false,
         finalizer: None,
         name: n,
@@ -344,6 +469,7 @@ fn record(
         plain: plain,
         bounds: bounds,
         compact: NO_TOKEN,
+        via: None,
     ))
 }
 
@@ -440,17 +566,19 @@ pub fn read_units(
                 return Error(refuse(p, EXPECTED_LINE_END))
             }
             let mut test = false
+            let mut codec_value = false
             let mut compact = NO_TOKEN
             if word_is(p, lex.OPERATOR, "@") {
                 p.at += 1
                 if word_is(p, lex.IDENT, "compact") {
                     compact = compact_width(mut p)?
-                } else if word_is(p, lex.IDENT, "test") {
+                } else if word_is(p, lex.IDENT, "test") || word_is(p, lex.IDENT, "codec_value") {
+                    test = word_is(p, lex.IDENT, "test")
+                    codec_value = !test
                     p.at += 1
                     if !starts_line(p) {
                         return Error(refuse(p, EXPECTED_LINE_END))
                     }
-                    test = true
                 } else {
                     return Error(refuse(p, UNSUPPORTED))
                 }
@@ -485,8 +613,8 @@ pub fn read_units(
                 return Error(refuse(p, UNSUPPORTED))
             }
             if keyword_is(p, "fn") {
-                list.push(mut functions, function(mut p, visibility, test, unit)?)
-            } else if test {
+                list.push(mut functions, function(mut p, visibility, test, codec_value, unit)?)
+            } else if test || codec_value {
                 return Error(refuse(p, UNSUPPORTED))
             } else if keyword_is(p, "const") {
                 list.push(mut constants, constant(mut p, visibility, unit)?)
