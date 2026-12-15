@@ -314,14 +314,19 @@ unsafe fn instantiate(
     Ok(())
 }
 
+enum TrapText {
+    Static(&'static [u8]),
+    Exit(exit_text::ExitText),
+}
+
 /// FFI-14 closed trap map. Other Wasmtime `Trap` variants belong to unadmitted
 /// features or disabled epochs; limiter refusals and host memory stops end
 /// before reaching this map.
-fn trap_text(error: &Error) -> &'static [u8] {
+fn trap_text(error: &Error) -> TrapText {
     if let Some(Exit(code)) = error.downcast_ref::<Exit>() {
-        return exit_text::exit_text(*code);
+        return TrapText::Exit(exit_text::format_exit(*code));
     }
-    match error.downcast_ref::<Trap>() {
+    let text: &'static [u8] = match error.downcast_ref::<Trap>() {
         Some(Trap::UnreachableCodeReached) => b"contained trap: unreachable",
         Some(Trap::MemoryOutOfBounds) => b"contained trap: memory out of bounds",
         Some(Trap::TableOutOfBounds) => b"contained trap: table out of bounds",
@@ -334,7 +339,8 @@ fn trap_text(error: &Error) -> &'static [u8] {
         Some(Trap::OutOfFuel) => b"contained trap: out of fuel",
         // Closed under Wasmtime 48.0.10 + ADMITTED_FEATURES + HostMemory stops above.
         _ => std::process::abort(),
-    }
+    };
+    TrapText::Static(text)
 }
 
 /// # Safety
@@ -588,7 +594,12 @@ unsafe fn report(context: *mut Context, stop: Stop, site: u64, quiet: bool) -> u
             Stop::Trap(error) => {
                 let text = trap_text(&error);
                 if !quiet {
-                    foreign::fail(context, site, text);
+                    match text {
+                        TrapText::Static(bytes) => foreign::fail(context, site, bytes),
+                        TrapText::Exit(exit) => {
+                            foreign::fail_inline(context, site, exit.as_bytes())
+                        }
+                    }
                 }
             }
             Stop::Recorded => {}

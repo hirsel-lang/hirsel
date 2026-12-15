@@ -671,6 +671,19 @@ pub unsafe fn fail(context: *mut Context, site: u64, text: &'static [u8]) {
     }
 }
 
+/// Record `Fail(text)` at `site` by copying bounded UTF-8 bytes into the
+/// prepaid cause cell's own inline storage.
+///
+/// # Safety
+/// The current task owns its prepaid cause cell, and `text` is valid UTF-8 of
+/// at most `ASSERT_DETAIL_BYTES` bytes.
+pub unsafe fn fail_inline(context: *mut Context, site: u64, text: &[u8]) {
+    // SAFETY: the caller owns the task's unused cause cell and supplies bounded UTF-8.
+    unsafe {
+        crate::causes::record_fail_inline(&mut *context, site, text);
+    }
+}
+
 /// The caller is already on a host or helper stack.
 ///
 /// # Safety

@@ -48,6 +48,10 @@ impl CrossedCause {
                 unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec()
             };
             (ptr::null_mut(), content, charge::seq(capacity, 1).unwrap())
+        } else if cell.has_inline_message() {
+            // SAFETY: the live cell pins its inline UTF-8 `Fail` message bytes.
+            let content = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
+            (ptr::null_mut(), content, 0)
         } else if cause.kind() == cause::UNWRAP {
             (ptr::null_mut(), Vec::new(), 0)
         } else {
@@ -152,9 +156,62 @@ impl CrossedCause {
             .map_or(ptr::null(), CauseDataRef::into_raw);
         // SAFETY: `cell` is fresh and exclusively owned; ownership of both counts transfers.
         unsafe {
-            (*cell).set_cause(cause);
-            Cell::set_detail(cell, self.detail);
+            if self.message_charge == 0
+                && cause.kind() == cause::FAIL
+                && cause.message.capacity == 0
+                && !self.owned_message.is_empty()
+            {
+                (*cell).set_inline_fail(cause.site, &self.owned_message);
+            } else {
+                (*cell).set_cause(cause);
+                Cell::set_detail(cell, self.detail);
+            }
             Cell::install_owners(cell, site_owner, literal_owner, true, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context;
+
+    #[test]
+    fn inline_fail_message_survives_cross_unit_pack_source_drop_and_unpack() {
+        let mut src = context::new(1 << 20);
+        causes::task_start(&mut src).unwrap();
+        let src_before = src.available();
+        let text = b"contained trap: exit 2147483648";
+        // SAFETY: `src` has a started task with an unused primary cause cell.
+        unsafe { causes::record_fail_inline(&mut src, 55, text) };
+        let packed = CrossedCause::pack_chain(&src.causes);
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].message_charge, 0);
+        assert_eq!(packed[0].owned_message, text);
+
+        // Drop the source causes before unpacking to verify zero dangling pointers.
+        drop(std::mem::take(&mut src.causes));
+        assert_eq!(src.available(), src_before + charge::CAUSE_CELL);
+
+        let mut dst = context::new(1 << 20);
+        causes::task_start(&mut dst).unwrap();
+        let dst_cell = causes::Cell::prepaid(dst.payer());
+        let mut held = Held::admit(&dst, 0).unwrap();
+        // SAFETY: `dst_cell` is fresh and exclusively owned.
+        unsafe {
+            packed
+                .into_iter()
+                .next()
+                .unwrap()
+                .unpack_into(&dst, &mut held, dst_cell.as_ptr())
+        };
+        assert!(dst_cell.has_inline_message());
+        assert_eq!(
+            dst_cell.detached_message_bytes().as_deref(),
+            Some(text.as_slice())
+        );
+        assert_eq!(unsafe { causes::assert_detail(dst_cell.cause()) }, "");
+        assert_eq!(dst_cell.cause().site, 55);
+        drop(dst_cell);
     }
 }

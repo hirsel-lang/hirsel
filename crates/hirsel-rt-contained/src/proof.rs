@@ -765,3 +765,140 @@ fn accesses_across_task_switches_observe_growth_without_reentering_the_guest() {
         assert_eq!((*ctx).available(), before);
     });
 }
+
+#[test]
+fn contained_exit_causes_retain_exact_u32_text_across_cleanup_and_subsequent_exits() {
+    use hirsel_rt_kernel::{foreign::handles::Handles, isolate};
+
+    let guest = module(NUMERIC);
+    root(|ctx| unsafe {
+        let handles = Handles::default();
+        let before = (*ctx).available();
+        let cell_charge = hirsel_core_layout::charge::CAUSE_CELL;
+
+        let trigger = |ctx: *mut Context, stop: Stop, site: u64| -> causes::Causes {
+            let entered = isolate::hirsel_core_isolate_enter(ctx);
+            assert!(entered.entered);
+            let fixture = Fixture::new(ctx, &guest, "echo");
+            // Contained instantiation debited 65536 bytes of linear memory.
+            assert!((*ctx).available() < before);
+            let operands = Operands {
+                table: &raw const handles,
+                arguments: std::ptr::null_mut(),
+                parameters: std::ptr::null(),
+                count: 0,
+                result: None,
+                release: false,
+                instance: Default::default(),
+            };
+            // Drop the contained fixture (refunding its 65536-byte memory charge)
+            // before reporting the trap via `stopped`.
+            drop(fixture);
+            assert_eq!(stopped(ctx, operands, false, stop, site, false), 1);
+            let caught = isolate::hirsel_core_isolate_catch(ctx);
+            assert_eq!(caught.status, 0);
+            causes::Causes::from_raw(caught.causes)
+        };
+
+        // Trigger exit A (high bit set: 2147483648), retain across contained cleanup.
+        let cause_a = trigger(ctx, Stop::Trap(Error::new(Exit(i32::MIN as u32))), 101);
+        assert_eq!(before - (*ctx).available(), cell_charge);
+
+        // Trigger exit B (u32::MAX: 4294967295) and exit C (256) while cause_a is still retained.
+        let cause_b = trigger(ctx, Stop::Trap(Error::new(Exit(u32::MAX))), 102);
+        let cause_c = trigger(ctx, Stop::Trap(Error::new(Exit(256))), 103);
+        // Trigger a non-exit trap to confirm static trap paths are unchanged.
+        let cause_trap = trigger(ctx, Stop::Trap(Error::new(Trap::MemoryOutOfBounds)), 104);
+        assert_eq!(before - (*ctx).available(), 4 * cell_charge);
+
+        let inspect = |chain: &causes::Causes| -> (*const u8, Vec<u8>, u64, u64, bool, String) {
+            let cell = chain.iter_cells().next().unwrap();
+            let c = cell.cause();
+            assert_eq!(c.kind(), cause::FAIL);
+            let msg = c.message().unwrap();
+            let bytes = std::slice::from_raw_parts(msg.data, msg.len as usize).to_vec();
+            let detail = causes::assert_detail(c).to_owned();
+            (
+                msg.data.cast_const(),
+                bytes,
+                msg.capacity,
+                c.site,
+                cell.has_inline_message(),
+                detail,
+            )
+        };
+
+        let (ptr_a, bytes_a, cap_a, site_a, inline_a, detail_a) = inspect(&cause_a);
+        let (ptr_b, bytes_b, cap_b, site_b, inline_b, detail_b) = inspect(&cause_b);
+        let (ptr_c, bytes_c, cap_c, site_c, inline_c, detail_c) = inspect(&cause_c);
+        let (_, bytes_trap, cap_trap, site_trap, inline_trap, detail_trap) = inspect(&cause_trap);
+
+        assert_eq!(bytes_a, b"contained trap: exit 2147483648");
+        assert_eq!(bytes_b, b"contained trap: exit 4294967295");
+        assert_eq!(bytes_c, b"contained trap: exit 256");
+        assert_eq!(bytes_trap, b"contained trap: memory out of bounds");
+        assert_eq!((cap_a, cap_b, cap_c, cap_trap), (0, 0, 0, 0));
+        assert_eq!((site_a, site_b, site_c, site_trap), (101, 102, 103, 104));
+        assert_eq!(
+            (inline_a, inline_b, inline_c, inline_trap),
+            (true, true, true, false)
+        );
+        assert_eq!(
+            (
+                detail_a.as_str(),
+                detail_b.as_str(),
+                detail_c.as_str(),
+                detail_trap.as_str()
+            ),
+            ("", "", "", "")
+        );
+        // Zero aliasing between retained inline exit causes.
+        assert_ne!(ptr_a, ptr_b);
+        assert_ne!(ptr_a, ptr_c);
+        assert_ne!(ptr_b, ptr_c);
+
+        // Dropping all retained causes refunds every byte with zero leaked buffers.
+        drop(cause_a);
+        drop(cause_b);
+        drop(cause_c);
+        drop(cause_trap);
+        assert_eq!((*ctx).available(), before);
+    });
+}
+
+#[test]
+fn non_exit_traps_keep_exact_static_texts() {
+    let cases: &[(Trap, &[u8])] = &[
+        (Trap::UnreachableCodeReached, b"contained trap: unreachable"),
+        (
+            Trap::MemoryOutOfBounds,
+            b"contained trap: memory out of bounds",
+        ),
+        (
+            Trap::TableOutOfBounds,
+            b"contained trap: table out of bounds",
+        ),
+        (
+            Trap::IndirectCallToNull,
+            b"contained trap: indirect call to null",
+        ),
+        (Trap::BadSignature, b"contained trap: bad signature"),
+        (Trap::IntegerOverflow, b"contained trap: integer overflow"),
+        (
+            Trap::IntegerDivisionByZero,
+            b"contained trap: integer division by zero",
+        ),
+        (
+            Trap::BadConversionToInteger,
+            b"contained trap: bad conversion to integer",
+        ),
+        (Trap::StackOverflow, b"contained trap: stack overflow"),
+        (Trap::OutOfFuel, b"contained trap: out of fuel"),
+    ];
+    for &(trap, expected) in cases {
+        match trap_text(&Error::new(trap)) {
+            TrapText::Static(actual) => assert_eq!(actual, expected),
+            TrapText::Exit(_) => panic!("expected static trap text for {trap:?}"),
+        }
+    }
+}

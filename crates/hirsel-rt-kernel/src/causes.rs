@@ -103,7 +103,7 @@ const _: () = {
 mod storage;
 use storage::DisplayBytes;
 pub(crate) use storage::cross_resource;
-pub use storage::{OwnedCell, ReservedStorage, assert_detail};
+pub use storage::{OwnedCell, ReservedStorage, assert_detail, record_fail_inline};
 #[cfg(feature = "unit-check")]
 pub use storage::{empty_thread_cells, fill_thread_cells};
 
@@ -234,23 +234,12 @@ impl Cell {
         } else if self.cause.kind() == FAIL
             && self.cause.message.capacity == 0
             && self.cause.message.len != 0
+            && !self.has_inline_message()
         {
             std::ptr::with_exposed_provenance(self.owner)
         } else {
             ptr::null()
         }
-    }
-
-    /// Detached owned copy of a `Fail` message's bytes (PACK-9.7: detached
-    /// copies own their backing, with zero truncation).
-    pub fn detached_message_bytes(&self) -> Option<Vec<u8>> {
-        let msg = self.cause.message()?;
-        if msg.len == 0 {
-            return Some(Vec::new());
-        }
-        // SAFETY: live cell keeps either the moved buffer, CauseData R/NX bytes,
-        // or immortal host literal bytes alive for `msg.len`.
-        Some(unsafe { std::slice::from_raw_parts(msg.data, msg.len as usize) }.to_vec())
     }
 
     /// Install `(site_owner, literal_owner)` into a fresh recorded `cell`
