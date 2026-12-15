@@ -195,8 +195,8 @@ impl Diff {
         if self.before != self.after {
             println!(
                 "  verdict: {} -> {}",
-                verdict(self.before.as_ref()),
-                verdict(self.after.as_ref())
+                self.before.as_ref().unwrap_or(&Verdict::Unknown).label(),
+                self.after.as_ref().unwrap_or(&Verdict::Unknown).label()
             );
         }
     }
@@ -210,14 +210,6 @@ fn append_delta<T: std::fmt::Display>(parts: &mut Vec<String>, label: &str, delt
     };
     parts.extend(delta.added.iter().map(|item| format!("{label}+ {item}")));
     parts.extend(delta.removed.iter().map(|item| format!("{label}- {item}")));
-}
-
-fn verdict(value: Option<&Verdict>) -> String {
-    match value {
-        None => "unknown".into(),
-        Some(Verdict::Status(status)) => (*status).into(),
-        Some(Verdict::Kinds(kinds)) => kinds.join(", "),
-    }
 }
 
 pub(super) struct Report {

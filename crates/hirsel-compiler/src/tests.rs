@@ -499,10 +499,7 @@ fn g22_check_library_boundary() {
     );
     assert!(checked.authority.reached.contains_key("head/compute"));
     assert!(checked.authority.reached.contains_key("head/with_clock"));
-    assert_eq!(
-        checked.authority.verdict,
-        AuthorityVerdict::Status("conditional".into())
-    );
+    assert_eq!(checked.authority.verdict, AuthorityVerdict::Conditional);
     let canonical = checked.to_canonical_json().unwrap();
     assert!(!canonical.ends_with('\n'));
     assert_eq!(checked.facts_bytes, canonical.as_bytes());

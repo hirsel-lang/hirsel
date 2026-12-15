@@ -127,6 +127,7 @@ pub fn pure() -> u64 { 1 }
         .find(|item| item["name"] == "resolve")
         .unwrap();
     let authority = &reply["authority"];
+    assert_eq!(authority["verdict"], serde_json::json!(["Net"]));
     assert_fields::<CheckedLibrary>(&reply);
     assert_fields::<CheckedHeader>(&reply["header"]);
     assert_fields::<InterfaceV1>(interface);
@@ -292,10 +293,7 @@ fn a_new_revision_needs_its_own_root_and_authority_card() {
     };
     let limit = CheckLibraryCaps::REGISTRY.output_bytes;
     let original = check(a, &old, limit).unwrap();
-    assert_eq!(
-        original.authority.verdict,
-        AuthorityVerdict::Status("pure".into())
-    );
+    assert_eq!(original.authority.verdict, AuthorityVerdict::Pure);
     assert_eq!(
         check(a, &new, limit),
         Err(Refusal::Rejected(format!(
@@ -303,10 +301,7 @@ fn a_new_revision_needs_its_own_root_and_authority_card() {
         )))
     );
     let checked = check(b, &new, limit).unwrap();
-    assert_eq!(
-        checked.authority.verdict,
-        AuthorityVerdict::Status("conditional".into())
-    );
+    assert_eq!(checked.authority.verdict, AuthorityVerdict::Conditional);
     assert_eq!(checked.authority.carried["api/run"].takes, ["Clock"]);
     assert_ne!(original.facts_digest, checked.facts_digest);
     let exact = checked.facts_bytes.len() as u64;

@@ -495,13 +495,13 @@ impl Reply {
         }
         Ok(())
     }
-    fn strings<'a>(
+    fn strings(
         &mut self,
-        strings: impl ExactSizeIterator<Item = &'a String>,
+        strings: impl ExactSizeIterator<Item = impl AsRef<str>>,
     ) -> Result<(), Refusal> {
         self.count(strings.len())?;
         for s in strings {
-            self.text(s)?;
+            self.text(s.as_ref())?;
         }
         Ok(())
     }
@@ -579,19 +579,12 @@ impl Reply {
             self.optional(row.unresolved.as_deref())?;
         }
         match &card.verdict {
-            AuthorityVerdict::Status(s) => self.write(&[match s.as_str() {
-                "pure" => 0,
-                "conditional" => 1,
-                "unknown" => 2,
-                _ => {
-                    return Err(Refusal::Internal(
-                        "invalid compiler authority verdict".into(),
-                    ));
-                }
-            }])?,
+            AuthorityVerdict::Pure => self.write(&[0])?,
+            AuthorityVerdict::Conditional => self.write(&[1])?,
+            AuthorityVerdict::Unknown => self.write(&[2])?,
             AuthorityVerdict::Kinds(kinds) => {
                 self.write(&[3])?;
-                self.strings(kinds.iter())?;
+                self.strings(kinds.names().iter())?;
             }
         }
         self.text(&checked.facts_digest)?;
@@ -599,5 +592,68 @@ impl Reply {
         self.write(&checked.facts_bytes)?;
         self.text(&checked.compiler_id)?;
         Ok(())
+    }
+}
+
+#[test]
+fn worker_verdict_must_be_valid_before_delivery_to_the_guest() {
+    use serde_json::json;
+
+    let root = ContentHash([1; 32]);
+    let decode = |verdict| {
+        let reply = json!({
+            "root": root.to_string(),
+            "header": {"identity": "local/lib@1", "version": "1.0.0", "min_hirsel": "0.6.0", "charge": "charge-v1"},
+            "bindings": [],
+            "interface": {"version": 1, "package": {"name": "local/lib", "version": "1"}, "modules": []},
+            "authority": {"carried": {}, "reached": {}, "verdict": verdict}
+        });
+        crate::check_library::decode_reply(serde_json::to_vec(&reply).unwrap(), root, Some(root))
+    };
+
+    // core.compiler reads the verdict immediately before the length-prefixed facts digest.
+    for (value, wire) in [
+        (json!("pure"), &[0][..]),
+        (json!("conditional"), &[1]),
+        (json!("unknown"), &[2]),
+        (
+            json!(["Clock", "Net"]),
+            &b"\x03\x02\0\0\0\x05\0\0\0Clock\x03\0\0\0Net"[..],
+        ),
+    ] {
+        let checked = decode(value.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&checked.authority.verdict).unwrap(),
+            value
+        );
+        let digest = checked.facts_digest.clone();
+        let (status, bytes) = check_reply(Ok(checked), CheckLibraryCaps::REGISTRY);
+        assert_eq!(status, 0);
+        let end = bytes
+            .windows(digest.len())
+            .position(|w| w == digest.as_bytes())
+            .unwrap()
+            - 4;
+        assert_eq!(&bytes[end - wire.len()..end], wire);
+    }
+
+    for value in [
+        json!("impure"),
+        json!(""),
+        json!("Pure"),
+        json!("Net"),
+        json!([]),
+        json!([""]),
+        json!(["Net", "function"]),
+        json!(["Net", "Net"]),
+        json!(["Clock", 0]),
+        json!({"pure": null}),
+        json!(null),
+    ] {
+        let error = decode(value.clone()).unwrap_err();
+        assert!(
+            matches!(&error, Refusal::Internal(s) if s.starts_with("malformed worker reply: ")),
+            "{value}: {error:?}"
+        );
     }
 }

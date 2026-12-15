@@ -1,5 +1,7 @@
 use super::{Graph, declared::Exports, reached};
 use hirsel_core_front::{DeclBody, Program, TyId, TyKind};
+use hirsel_core_ids::authority::ReachedKinds;
+pub use hirsel_core_ids::authority::{AuthorityVerdict as Verdict, names};
 use hirsel_core_ids::{DefPath, PackageId};
 use hirsel_core_resolve::{CorpusManifest, SourceId};
 use hirsel_pkg::grant::GRANT_NAMES;
@@ -41,22 +43,6 @@ pub struct Reached {
     /// For each reached kind, by grant ordinal, the least path from a root to an operation
     /// of that kind. For a package this is the map the `authority exceeded` refusal prints.
     pub witnesses: BTreeMap<u8, String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum Verdict {
-    Status(&'static str),
-    Kinds(Vec<&'static str>),
-}
-
-pub fn names(mask: u32) -> Vec<&'static str> {
-    GRANT_NAMES
-        .iter()
-        .copied()
-        .enumerate()
-        .filter_map(|(i, name)| (mask & (1 << i) != 0).then_some(name))
-        .collect()
 }
 
 pub fn carried_names(mask: u32) -> Vec<&'static str> {
@@ -107,17 +93,17 @@ impl Card {
 
     pub fn verdict(&self) -> Verdict {
         if self.reached.unresolved.is_some() {
-            Verdict::Status("unknown")
+            Verdict::Unknown
         } else if self.reached.kinds != 0 {
-            Verdict::Kinds(names(self.reached.kinds))
+            ReachedKinds::from_mask(self.reached.kinds).map_or(Verdict::Unknown, Verdict::Kinds)
         } else if self
             .exports
             .values()
             .any(|e| e.carried.takes | e.carried.returns != 0)
         {
-            Verdict::Status("conditional")
+            Verdict::Conditional
         } else {
-            Verdict::Status("pure")
+            Verdict::Pure
         }
     }
 

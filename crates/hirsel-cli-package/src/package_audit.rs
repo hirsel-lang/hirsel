@@ -511,15 +511,7 @@ fn print_card(card: &Card) {
         }
         println!();
     }
-    let verdict = match card.verdict() {
-        hirsel_core_driver::reachability::authority::card::Verdict::Status(status) => {
-            status.to_owned()
-        }
-        hirsel_core_driver::reachability::authority::card::Verdict::Kinds(kinds) => {
-            kinds.join(", ")
-        }
-    };
-    println!("  verdict: {verdict}");
+    println!("  verdict: {}", card.verdict().label());
 }
 
 pub fn mode(options: &[AuditOption]) -> Mode {

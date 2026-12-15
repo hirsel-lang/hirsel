@@ -1,6 +1,7 @@
 #[cfg(unix)]
 pub mod cgroup;
 
+pub mod authority;
 pub mod binding;
 pub mod comptime;
 pub use comptime::ComptimeEnvelope;

@@ -90,15 +90,10 @@ fn card(out: &mut String, cards: &Cards, binding: &Authority) {
     } else if binding.export.is_some() || binding.unresolved {
         out.push_str("\n\nReached · unknown");
     }
-    let verdict = if binding.unresolved {
-        String::from("unknown")
-    } else {
-        match card.map(|card| card.verdict) {
-            Some(Verdict::Status(status)) => status.to_owned(),
-            Some(Verdict::Kinds(kinds)) => kinds.join(", "),
-            None => String::from("unknown"),
-        }
-    };
+    let verdict = card
+        .filter(|_| !binding.unresolved)
+        .map_or(Verdict::Unknown, |card| card.verdict)
+        .label();
     write!(out, "\n\nPackage verdict · {verdict}").unwrap();
     if let Some(ceiling) = binding.ceiling {
         write!(

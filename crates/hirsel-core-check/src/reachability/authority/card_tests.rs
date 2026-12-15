@@ -481,3 +481,27 @@ fn a_driver_selection_resolves_the_host_exports_and_the_bound_producer() {
     assert_eq!(member(&mistyped, configure), Ok((false, false)));
     assert_eq!(member(&mistyped, configure), Ok((false, true)));
 }
+
+#[test]
+fn card_verdict_prioritizes_unresolved_then_reached_then_carried() {
+    use hirsel_core_ids::launch::GrantKind;
+    use serde_json::json;
+
+    let mut card = Card::default();
+    let check = |card: &Card, expected, label: &str| {
+        let projection = project_card(card);
+        assert_eq!(
+            serde_json::to_value(&projection).unwrap()["verdict"],
+            expected
+        );
+        assert_eq!(projection.verdict.label(), label);
+    };
+    card.exports.insert("api/f".into(), Export::default());
+    check(&card, json!("pure"), "pure");
+    card.exports.get_mut("api/f").unwrap().carried.returns = FUNCTION;
+    check(&card, json!("conditional"), "conditional");
+    card.reached.kinds = (GrantKind::Net.bit() | GrantKind::Clock.bit()) as u32;
+    check(&card, json!(["Net", "Clock"]), "Net, Clock");
+    card.reached.unresolved = Some("missing declaration".into());
+    check(&card, json!("unknown"), "unknown");
+}

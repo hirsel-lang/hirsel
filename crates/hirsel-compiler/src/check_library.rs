@@ -5,6 +5,7 @@
 //! JSON stdout reply, and bounded stderr diagnostics.
 
 use crate::{Caps, Limit, Refusal, Service, host, supervise, worker};
+pub use hirsel_core_ids::authority::AuthorityVerdict;
 use hirsel_core_ids::{ContentHash, PackageId};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
@@ -287,13 +288,6 @@ pub struct ReachedAuthority {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AuthorityVerdict {
-    Status(String),
-    Kinds(Vec<String>),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityCard {
     pub carried: BTreeMap<String, CarriedAuthority>,
@@ -517,6 +511,14 @@ fn run_wire(
         }
     }
 
+    decode_reply(reply_bytes, root, compiler_id)
+}
+
+pub(super) fn decode_reply(
+    reply_bytes: Vec<u8>,
+    root: ContentHash,
+    compiler_id: Option<ContentHash>,
+) -> Result<CheckedLibrary, Refusal> {
     let text = std::str::from_utf8(&reply_bytes)
         .map_err(|error| Refusal::Internal(format!("worker reply is not UTF-8: {error}")))?;
     let mut checked: CheckedLibrary = serde_json::from_str(text)
