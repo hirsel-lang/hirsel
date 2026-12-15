@@ -1775,10 +1775,7 @@ fn stream_pool_end_link_fetch(take job: EndLinkFetchJob) -> Result[(), Error] wa
     }
 }
 
-// S2b item 3: on slot loss/reap the service calls `end_link`, and keeps the
-// slot unavailable (`Full(Slots)`) while `link_open` is still true (an
-// in-flight request is still draining on its lane), freeing it only once
-// `link_open` turns false.
+// A held lane attempt keeps each link occupied after the pool accepts its end.
 @test
 fn bucket_stream_end_link_waits_for_link_open(
     c: Clock,
@@ -1792,7 +1789,7 @@ fn bucket_stream_end_link_waits_for_link_open(
             method: "GET",
             key: string.from("p1/inflight"),
             from: 1,
-            count: 1,
+            count: 2,
             until: At(3000 * 1000000),
             then: Apply,
         ),
@@ -1803,6 +1800,35 @@ fn bucket_stream_end_link_waits_for_link_open(
     let outcome = end_link_waits_run(s, tasks, r)
     let _ = s3.bucket.finish(take s)
     outcome
+}
+
+fn stream_start_held_fetch(
+    tasks: Tasks,
+    clock: Clock,
+    r: Random,
+    take calls: core.Client[s3.LinkCall],
+    take replies: Inbox[s3.LinkReply],
+    take facts: s3.LinkFacts,
+) -> Task[Result[(), Error]] waits {
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let inflight = task.spawn(
+        tasks,
+        bytes 4194304,
+        EndLinkFetchJob(
+            tasks,
+            clock,
+            r,
+            calls: take calls,
+            replies: take replies,
+            facts: take facts,
+            key: string.from("inflight"),
+            wait_ms: 10000,
+            ready: take ready_tx,
+        ),
+        stream_pool_end_link_fetch,
+    )
+    result.unwrap(channel.receive(ready_rx))
+    take inflight
 }
 
 fn end_link_waits_run(s: s3.bucket.Bucket, tasks: Tasks, r: Random) -> Result[(), Error] waits {
@@ -1817,45 +1843,54 @@ fn end_link_waits_run(s: s3.bucket.Bucket, tasks: Tasks, r: Random) -> Result[()
     let _ = stored ?=> Remote
     let _ = take seeder
     let slot0 = journal_slot(mut service, "p1/")?
-    // Start a held GET on slot 0's relayed link; drop `slot0` inside a helper
-    // once the link is served so slot loss triggers `reap` + `end_link` while
-    // the held GET is still in flight.
-    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
     let (
         take calls,
         take replies,
     ) = failure_result_from_rep(host_stream.slot_local_link(slot0.inner))?
-    let facts = host_stream.slot_facts(slot0.inner)
-    let inflight = task.spawn(
+    let inflight = stream_start_held_fetch(
         tasks,
-        bytes 4194304,
-        EndLinkFetchJob(
-            tasks,
-            clock: s.time,
-            r,
-            calls: take calls,
-            replies: take replies,
-            facts: take facts,
-            key: string.from("inflight"),
-            wait_ms: 10000,
-            ready: take ready_tx,
-        ),
-        stream_pool_end_link_fetch,
+        s.time,
+        r,
+        take calls,
+        take replies,
+        host_stream.slot_facts(slot0.inner),
     )
-    let _ = channel.receive(ready_rx)
+    let (
+        take janitor_calls,
+        take janitor_replies,
+        take facts,
+        _,
+    ) = failure_result_from_rep(host_stream.janitor_local_link(mut service.inner, "p1/"))?
+    let janitor = stream_start_held_fetch(
+        tasks,
+        s.time,
+        r,
+        take janitor_calls,
+        take janitor_replies,
+        take facts,
+    )
     std.clock.sleep_ns(s.time, 200 * 1000000)
-    // Drop slot 0 -> service reaps it and calls `end_link`, but the held lane
-    // attempt keeps `link_open == true` until t = 3000 ms.
     let _ = take slot0
+    host_stream.end_janitor_link(mut service.inner)
     std.clock.sleep_ns(s.time, 200 * 1000000)
-    match journal_slot(mut service, "p2/") {
-        Error(Full(Slots(_))) => (),
-        Ok(_) => fail("S2b item 3: slot was freed while link_open was still true"),
-        Error(take other) => return Error(take other),
+    for _ in 0 .. 2u64 {
+        host_stream.end_janitor_link(mut service.inner)
+        match failure_result_from_rep(host_stream.janitor_local_link(mut service.inner, "p2/")) {
+            Error(Full(Slots(_))) => (),
+            Ok(_) => fail("janitor link reused during a held request"),
+            Error(take other) => return Error(take other),
+        }
+        match journal_slot(mut service, "p2/") {
+            Error(Full(Slots(_))) => (),
+            Ok(_) => fail("slot reused during a held request"),
+            Error(take other) => return Error(take other),
+        }
     }
-    // Wait past t = 3000 ms so the held lane attempt finishes and `link_open` turns false.
     let _ = task.join(take inflight)
+    let _ = task.join(take janitor)
     std.clock.sleep_ns(s.time, 200 * 1000000)
+    let _ = failure_result_from_rep(host_stream.janitor_local_link(mut service.inner, "p2/"))?
+    host_stream.end_janitor_link(mut service.inner)
     let _reused = journal_slot(mut service, "p2/")?
     close_journal_service(take service)
 }

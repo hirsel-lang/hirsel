@@ -19,10 +19,7 @@ fn report_law_service(
         client: take client,
         pool: take pool,
         pool_control: take pool_control,
-        janitor_link: None,
-        janitor_urgent_synced: true,
-        janitor_ending: false,
-        janitor_end_sent: false,
+        janitor_link: stream_detached_link(true),
         fork: None,
         home: string.new(),
         link_root: string.from("stream/"),
@@ -112,11 +109,7 @@ fn report_law_attach(
             janitor: false,
             link_place: string.from("p/"),
             link_pool: None,
-            link: None,
-            urgent: false,
-            urgent_synced: true,
-            ending: false,
-            end_sent: false,
+            link: stream_detached_link(false),
         ),
     )
     Ok(ReportLawSlot(
@@ -251,6 +244,110 @@ fn report_law_started(
     let client = report_law_open(endpoint, c, tasks, r, "")?
     let pool_client = report_law_open_lanes(endpoint, c, tasks, r, "", 2)?
     Ok((report_law_service(take client, take pool_client, c, tasks)?, take server))
+}
+
+fn report_law_local(
+    mut s: StreamService,
+    slot: u64,
+    facts: s3.LinkFacts,
+    r: Random,
+) -> Result[s3.Client, types.Failure] {
+    let (take replies, take inbox) = s3.link_replies() ?=> Remote
+    let (take answer, take answered) = slot_link_answers()?
+    stream_serve_local(mut s, slot, take replies, take answer)
+    match conn.try_receive(answered) {
+        Ok(
+            LinkServed(take calls),
+        ) => Ok(
+            s3.relayed(s.tasks, s.clock, r, s3.Local(take calls, take inbox), clone(facts))
+                ?=> Remote,
+        ),
+        Ok(LinkRefused(take problem)) => Error(take problem),
+        Error(_) => fail("missing link answer"),
+    }
+}
+
+fn report_law_fill_control(s: StreamService) {
+    let LinkOpen(id) = s.slots[0u64].link.phase else {
+        fail("missing ordinary link")
+    }
+    for _ in 0 .. 64u64 {
+        if !s3.link_urgent(s.pool_control, id, false) {
+            return
+        }
+    }
+    fail("did not reach pool backpressure")
+}
+
+@test
+fn bucket_stream_link_sync_under_backpressure(
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), types.Failure] waits {
+    let mut spec = s3.bucket.spec(3134)
+    spec.server_bytes = 4194304
+    let sim = s3.bucket.start(tasks, real, take spec)
+    let outcome = report_law_backpressure(sim, tasks, r)
+    let report = s3.bucket.finish(take sim)
+    outcome?
+    let mut writes = 0u64
+    for request in report.requests {
+        if request.method == "PUT" && request.key == "p/probe" && request.status == 200 {
+            writes += 1
+        }
+    }
+    assert(writes == 2)
+    Ok(())
+}
+
+fn report_law_backpressure(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), types.Failure] waits {
+    let c = sim.time
+    let client = report_law_open(sim.endpoint, c, tasks, r, "")?
+    let pool_client = report_law_open_lanes(sim.endpoint, c, tasks, r, "", 2)?
+    let mut s = report_law_service(take client, take pool_client, c, tasks)?
+    let pin = report_law_attach(mut s, types.StoreKey(hi: 1, lo: 1), None)?
+    let slot = report_law_attach(mut s, types.StoreKey(hi: 1, lo: 2), None)?
+    let facts = slot_facts(report_law_handle(s, slot))
+    let mut ordinary = report_law_local(mut s, 0, facts, r)?
+    s3.pin_lane(mut ordinary, s3.deadline_after_ms(ordinary, 500)) ?=> Remote
+
+    // Only the reserve can serve this slot, even after its peer disappears.
+    stream_set_link_urgent(mut s, 1, true)
+    for _ in 0 .. 2u64 {
+        report_law_fill_control(s)
+        let mut client = report_law_local(mut s, 1, facts, r)?
+        std.clock.sleep_ns(c, 1000000)
+        stream_sync_links(mut s)
+        let due = s3.deadline_after_ms(client, 500)
+        let (wrote, _) = s3.store(mut client, "probe", b"urgent", due)
+        let _ = wrote ?=> Remote
+        drop(take client)
+        std.clock.sleep_ns(c, 1000000)
+        stream_sync_links(mut s)
+    }
+
+    report_law_fill_control(s)
+    stream_end_slot_link(mut s, 0)
+    stream_sync_links(mut s)
+    match report_law_local(mut s, 0, facts, r) {
+        Error(Exists(name)) if name == "link" => (),
+        _ => fail("a backpressured end let another peer take the slot"),
+    }
+    for _ in 0 .. 4u64 {
+        std.clock.sleep_ns(c, 1000000)
+        stream_sync_links(mut s)
+    }
+    let mut next = report_law_local(mut s, 0, facts, r)?
+    s3.pin_lane(mut next, s3.deadline_after_ms(next, 500)) ?=> Remote
+    let _ = (take ordinary, take next, take pin, take slot)
+    let StreamService(pool: take pool, ..) = take s
+    let _ = s3.finish_pool(take pool)
+    Ok(())
 }
 
 @test
