@@ -201,14 +201,19 @@ impl crate::funding::Operations for Scheduler {
         feature = "charge-observation",
         feature = "prof"
     ))]
-    fn object_allocated(&self, pointer: *const u8, bytes: usize, _cell: bool) {
+    fn object_allocated(
+        &self,
+        pointer: *const u8,
+        bytes: usize,
+        #[cfg(feature = "prof")] cell: bool,
+    ) {
         #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
         crate::peak::allocated(pointer, bytes);
         #[cfg(feature = "prof")]
         crate::mem_prof::alloc(
             pointer,
             bytes,
-            if _cell {
+            if cell {
                 crate::mem_prof::Backing::CauseCell
             } else {
                 crate::mem_prof::Backing::Block
@@ -220,11 +225,16 @@ impl crate::funding::Operations for Scheduler {
         feature = "charge-observation",
         feature = "prof"
     ))]
-    fn object_freed(&self, pointer: *const u8, bytes: usize, _profiled: bool) {
+    fn object_freed(
+        &self,
+        pointer: *const u8,
+        #[cfg(feature = "prof")] bytes: usize,
+        #[cfg(feature = "prof")] profiled: bool,
+    ) {
         #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
         crate::peak::deallocated(pointer);
         #[cfg(feature = "prof")]
-        if _profiled {
+        if profiled {
             crate::mem_prof::free(pointer, bytes);
         }
     }
@@ -233,7 +243,12 @@ impl crate::funding::Operations for Scheduler {
         feature = "charge-observation",
         feature = "prof"
     ))]
-    fn region_refill(&self, region: &region::Region, pointer: *const u8, bytes: usize) {
+    fn region_refill(
+        &self,
+        region: &region::Region,
+        #[cfg(feature = "prof")] pointer: *const u8,
+        bytes: usize,
+    ) {
         #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
         crate::peak::region_refill(region, bytes);
         #[cfg(feature = "prof")]

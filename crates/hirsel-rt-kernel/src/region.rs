@@ -314,8 +314,12 @@ impl Region {
             feature = "charge-observation",
             feature = "prof"
         ))]
-        self.observer
-            .region_refill(self, pointer.as_ptr(), layout.size());
+        self.observer.region_refill(
+            self,
+            #[cfg(feature = "prof")]
+            pointer.as_ptr(),
+            layout.size(),
+        );
         result
     }
 

@@ -354,3 +354,20 @@ pub(crate) unsafe fn cross_resource(pointer: NonNull<u8>, bytes: u64) -> Option<
     resource.custody = Some(custody);
     Some(charge)
 }
+
+#[cfg(any(
+    feature = "unit-check",
+    feature = "charge-observation",
+    feature = "prof"
+))]
+impl Drop for Resource {
+    fn drop(&mut self) {
+        self.observer.object_freed(
+            (self as *const Self).cast(),
+            #[cfg(feature = "prof")]
+            size_of::<Self>(),
+            #[cfg(feature = "prof")]
+            true,
+        );
+    }
+}

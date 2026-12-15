@@ -22,10 +22,10 @@ impl super::Observation for HeapObservation {
         crate::allocation_count::allocated();
         crate::backing_observation::observe!(allocate, _pointer.as_ptr(), _bytes, TaskHeap);
     }
-    fn resized(&self, _pointer: NonNull<u8>, _old: usize, _bytes: usize) {
+    fn resized(&self, _pointer: NonNull<u8>, #[cfg(feature = "prof")] _old: usize, _bytes: usize) {
         crate::backing_observation::observe!(resize, _pointer.as_ptr(), _old, _bytes);
     }
-    fn freed(&self, _pointer: NonNull<u8>, _bytes: usize) {
+    fn freed(&self, _pointer: NonNull<u8>, #[cfg(feature = "prof")] _bytes: usize) {
         crate::backing_observation::observe!(free, _pointer.as_ptr(), _bytes);
     }
 }

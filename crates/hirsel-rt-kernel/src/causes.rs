@@ -147,6 +147,7 @@ impl Cell {
         cell.observer.object_allocated(
             cell.as_ptr().cast(),
             size_of::<Self>() + size_of::<DisplayBytes>(),
+            #[cfg(feature = "prof")]
             true,
         );
         cell
@@ -357,8 +358,14 @@ impl Drop for Cell {
         ))]
         self.observer.object_freed(
             (self as *const Self).cast(),
-            size_of::<Self>() + size_of::<DisplayBytes>(),
-            self.funding.is_some() && self.finish_reservation.is_none(),
+            #[cfg(feature = "prof")]
+            {
+                size_of::<Self>() + size_of::<DisplayBytes>()
+            },
+            #[cfg(feature = "prof")]
+            {
+                self.funding.is_some() && self.finish_reservation.is_none()
+            },
         );
     }
 }
@@ -769,6 +776,7 @@ pub unsafe fn resource_new(
     state.observer.object_allocated(
         (&*state as *const Resource).cast(),
         size_of::<Resource>(),
+        #[cfg(feature = "prof")]
         false,
     );
     // SAFETY: fresh resource storage receives its single prepaid metadata record.
@@ -979,16 +987,4 @@ pub unsafe fn next(cell: *const Cell) -> *const Cell {
 pub unsafe fn value<'a>(cell: *const Cell) -> &'a Cause {
     // SAFETY: a delivered cell always holds an initialized cause.
     unsafe { &(*cell).cause }
-}
-
-#[cfg(any(
-    feature = "unit-check",
-    feature = "charge-observation",
-    feature = "prof"
-))]
-impl Drop for Resource {
-    fn drop(&mut self) {
-        self.observer
-            .object_freed((self as *const Self).cast(), size_of::<Self>(), true);
-    }
 }

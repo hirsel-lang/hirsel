@@ -216,8 +216,8 @@ impl Page {
 ))]
 pub trait Observation: Sync {
     fn allocated(&self, pointer: NonNull<u8>, bytes: usize);
-    fn resized(&self, pointer: NonNull<u8>, old: usize, bytes: usize);
-    fn freed(&self, pointer: NonNull<u8>, bytes: usize);
+    fn resized(&self, pointer: NonNull<u8>, #[cfg(feature = "prof")] old: usize, bytes: usize);
+    fn freed(&self, pointer: NonNull<u8>, #[cfg(feature = "prof")] bytes: usize);
 }
 
 #[repr(C)]

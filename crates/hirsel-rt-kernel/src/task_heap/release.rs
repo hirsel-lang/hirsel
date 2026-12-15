@@ -89,11 +89,7 @@ pub unsafe fn try_grow_in_place(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .dedicated
             .add_live(before, after, after > before);
-        #[cfg(any(
-            feature = "unit-check",
-            feature = "charge-observation",
-            feature = "prof"
-        ))]
+        #[cfg(feature = "prof")]
         let old_bytes = (*header.class.get()).stride;
         header.class.get().write(class);
         #[cfg(any(feature = "unit-check", feature = "memcheck"))]
@@ -111,7 +107,12 @@ pub unsafe fn try_grow_in_place(
             feature = "charge-observation",
             feature = "prof"
         ))]
-        heap.observation.resized(payload, old_bytes, class.stride);
+        heap.observation.resized(
+            payload,
+            #[cfg(feature = "prof")]
+            old_bytes,
+            class.stride,
+        );
         true
     }
 }
@@ -157,8 +158,11 @@ pub unsafe fn release_page_with_kind(
         feature = "charge-observation",
         feature = "prof"
     ))]
-    heap.observation
-        .freed(payload, unsafe { Page::class(page) }.stride);
+    heap.observation.freed(
+        payload,
+        #[cfg(feature = "prof")]
+        unsafe { Page::class(page) }.stride,
+    );
     #[cfg(any(feature = "unit-check", feature = "memcheck"))]
     if crate::checked_heap::enabled() {
         // SAFETY: the caller transfers this slot and its outstanding page count.

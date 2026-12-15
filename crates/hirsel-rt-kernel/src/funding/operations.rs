@@ -8,19 +8,37 @@ pub trait Operations: Sync {
         feature = "charge-observation",
         feature = "prof"
     ))]
-    fn object_allocated(&self, _pointer: *const u8, _bytes: usize, _cell: bool) {}
+    fn object_allocated(
+        &self,
+        _pointer: *const u8,
+        _bytes: usize,
+        #[cfg(feature = "prof")] _cell: bool,
+    ) {
+    }
     #[cfg(any(
         feature = "unit-check",
         feature = "charge-observation",
         feature = "prof"
     ))]
-    fn object_freed(&self, _pointer: *const u8, _bytes: usize, _profiled: bool) {}
+    fn object_freed(
+        &self,
+        _pointer: *const u8,
+        #[cfg(feature = "prof")] _bytes: usize,
+        #[cfg(feature = "prof")] _profiled: bool,
+    ) {
+    }
     #[cfg(any(
         feature = "unit-check",
         feature = "charge-observation",
         feature = "prof"
     ))]
-    fn region_refill(&self, _region: &crate::region::Region, _pointer: *const u8, _bytes: usize) {}
+    fn region_refill(
+        &self,
+        _region: &crate::region::Region,
+        #[cfg(feature = "prof")] _pointer: *const u8,
+        _bytes: usize,
+    ) {
+    }
     #[cfg(feature = "prof")]
     fn region_suspend(&self, _region: &crate::region::Region) {}
     #[cfg(feature = "prof")]
