@@ -266,14 +266,20 @@ def _law_failure_lines(logs, out):
     from law_report import read_test_report
 
     lines = []
-    for path in sorted(logs.rglob("tests.jsonl")):
-        try:
-            report, _ = read_test_report(path)
-            tests = report["tests"]
-        except (OSError, ValueError, KeyError):
-            continue
+    for path in sorted([*logs.rglob("tests.jsonl"), *logs.rglob("repeat.jsonl")]):
         rel = path.relative_to(out).as_posix() if path.is_relative_to(out) else str(path)
-        for test in tests:
+        try:
+            evidence = read_test_report(path)
+        except (OSError, ValueError, KeyError) as error:
+            lines.append(f"invalid law report: {error} (see {rel})")
+            continue
+        if not evidence.report or evidence.open_phases:
+            state = "incomplete" if not evidence.report else "unclosed phases"
+            lines.append(f"{state}: {evidence.progress()} (see {rel})")
+            for row in evidence.records:
+                if "event" in row:
+                    lines.append(f"  {row['event']} {evidence.label(row)}")
+        for test in evidence.report.get("tests", ()):
             if test.get("passed") is not False:
                 continue
             status = test.get("status")
@@ -282,6 +288,13 @@ def _law_failure_lines(logs, out):
             if test.get("repro"):
                 lines.append(f"repro: {test['repro']}")
     return lines
+
+
+def _executed(test):
+    # A native stop before launch also has source "executed" in the CLI
+    # verdict, but has no measured execution time.
+    return (test.get("source") == "executed" and test.get("wall_ms") is not None
+            and not any(test.get(key) for key in ("not_run", "incomplete", "timed_out")))
 
 
 def law_receipt(logs, code, *, root=None):
@@ -295,36 +308,51 @@ def law_receipt(logs, code, *, root=None):
     reports = []
     incomplete = None
     executed = 0
-    for path in sorted(logs.rglob("tests.jsonl")):
+    interrupted = None
+    interrupted_path = None
+
+    def read(path):
+        nonlocal interrupted, interrupted_path
         try:
-            report, _ = read_test_report(path)
-            tests = report["tests"]
-        except (OSError, ValueError, KeyError):
-            incomplete = incomplete or "missing package receipt"
-            continue
+            evidence = read_test_report(path)
+            if evidence.report:
+                return evidence.report
+            reason = f"incomplete {path.name}: {evidence.progress()}"
+        except (OSError, ValueError, KeyError) as error:
+            reason = f"invalid {path.name}: {error}"
+        if interrupted is None:
+            interrupted = reason
+            if root is not None and path.is_relative_to(root):
+                interrupted_path = path.relative_to(root).as_posix()
+        return {}
+
+    packages = sorted(logs.rglob("tests.jsonl"))
+    for path in packages:
+        report = read(path)
+        tests = report.get("tests", [])
         if not tests:
             continue
         expected += len(tests)
-        for test in tests:
-            expired = test.get("timed_out", False)
-            timed_out |= expired
-            checked += not expired
-            executed += test.get("source") == "executed" and not expired
-            if test.get("passed") is False:
-                if first_red is None:
-                    first_red = _format_law_failure(test)
-                    if root is not None and path.is_relative_to(root):
-                        first_evidence = path.relative_to(root).as_posix()
-        if timed_out:
-            continue
         repeat = path.with_name("repeat.jsonl")
-        if repeat.is_file():
-            try:
-                repeated, _ = read_test_report(repeat)
-                executed += sum(test.get("source") == "executed" and not test.get("timed_out")
-                                for test in repeated["tests"])
-            except (OSError, ValueError, KeyError):
-                incomplete = incomplete or "missing repeated body receipt"
+        cached = {t["definition"] for t in tests if t.get("source") == "cached"}
+        repeated = read(repeat).get("tests", []) if repeat.is_file() else []
+        if cached and not any(t["definition"] in cached and _executed(t) for t in repeated):
+            incomplete = incomplete or "missing repeated body receipt"
+        for source, rows in ((path, tests), (repeat, repeated)):
+            for test in rows:
+                expired = test.get("timed_out", False)
+                timed_out |= expired
+                if test.get("not_run") or test.get("incomplete"):
+                    incomplete = incomplete or "incomplete test selection"
+                elif not expired:
+                    checked += source == path
+                    executed += _executed(test)
+                if test.get("passed") is False and first_red is None:
+                    first_red = _format_law_failure(test)
+                    if root is not None and source.is_relative_to(root):
+                        first_evidence = source.relative_to(root).as_posix()
+        if timed_out or incomplete:
+            continue
         reach = report.get("reach")
         if not reach or reach.get("unobserved") or report["summary"].get("not_run"):
             incomplete = incomplete or (reach or {}).get("unobserved") or "incomplete package reach"
@@ -332,6 +360,8 @@ def law_receipt(logs, code, *, root=None):
         witnesses = []
         laws = 0
         for test in tests:
+            if test.get("source") == "checked":
+                continue
             for law in test["laws"]:
                 laws += law["callee"] != "sometimes"
                 witnesses.extend([test["definition"], law["site"], label, hits]
@@ -341,11 +371,16 @@ def law_receipt(logs, code, *, root=None):
                             definitions={row["definition"]: len(row["unreached"])
                                          for row in reach["definitions"]},
                             reached_outside=reach["reached_outside"]))
+    if interrupted:
+        return Result("timed-out" if timed_out else "partial", checked, None, interrupted,
+                      evidence=interrupted_path)
     if timed_out:
         return Result("timed-out", checked, None, first_red or "package wall budget expired (exit 124)",
                       evidence=first_evidence)
-    if code and not checked:
-        return Result("startup-failed", reason=f"law driver exit {code}")
+    if not packages:
+        if code:
+            return Result("startup-failed", expected=None, reason=f"law driver exit {code}")
+        return Result("partial", expected=None, reason="missing package receipt")
     if incomplete or not executed or not reports or code == 2:
         return Result("partial", checked, expected, incomplete or first_red or "zero executed law bodies",
                       evidence=first_evidence)

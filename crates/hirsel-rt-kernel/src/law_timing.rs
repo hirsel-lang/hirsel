@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 struct Worker {
     output: File,
+    id: String,
     start_ns: u64,
     entered: AtomicBool,
 }
@@ -33,20 +34,26 @@ pub unsafe extern "C" fn hirsel_core_law_timing_init() {
     let Some(path) = std::env::var_os(law_report::WORKER_OUTPUT_ENV) else {
         return;
     };
+    let id = std::env::var(law_report::WORKER_ID_ENV);
     let start = std::env::var(law_report::WORKER_START_ENV);
     // SAFETY: the caller is single-threaded and no guest environment snapshot
     // has been made yet.
     unsafe {
         std::env::remove_var(law_report::WORKER_OUTPUT_ENV);
         std::env::remove_var(law_report::WORKER_START_ENV);
+        std::env::remove_var(law_report::WORKER_ID_ENV);
     }
     let Some(start_ns) = start.ok().and_then(|start| start.parse().ok()) else {
+        return;
+    };
+    let Some(id) = id.ok().and_then(|id| id.parse::<usize>().ok()) else {
         return;
     };
     match File::options().append(true).open(path) {
         Ok(output) => {
             let worker = Worker {
                 output,
+                id: id.to_string(),
                 start_ns,
                 entered: AtomicBool::new(false),
             };
@@ -83,7 +90,9 @@ fn enter() -> Option<u64> {
     }
     let start_ns = now();
     phase(worker, "worker_startup", worker.start_ns, start_ns);
-    if let Err(error) = law_report::begin(&worker.output, "body", start_ns, &[]) {
+    if let Err(error) =
+        law_report::begin(&worker.output, "body", start_ns, &[("worker", &worker.id)])
+    {
         eprintln!("hirsel: write law worker report: {error}");
     }
     Some(start_ns)
@@ -96,7 +105,13 @@ fn finish(start_ns: u64) {
 }
 
 fn phase(worker: &Worker, phase: &'static str, start_ns: u64, end_ns: u64) {
-    if let Err(error) = law_report::phase(&worker.output, phase, start_ns, end_ns, &[]) {
+    if let Err(error) = law_report::phase(
+        &worker.output,
+        phase,
+        start_ns,
+        end_ns,
+        &[("worker", &worker.id)],
+    ) {
         eprintln!("hirsel: write law worker report: {error}");
     }
 }

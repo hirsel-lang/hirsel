@@ -9,13 +9,14 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const SLOWEST_LOOKUPS: usize = 32;
 
 #[derive(Default)]
 struct Active {
     report: Option<Arc<Report>>,
+    task: Option<usize>,
     phases: Vec<PhaseTiming>,
 }
 
@@ -28,6 +29,7 @@ struct PhaseTiming {
 thread_local! {
     static ACTIVE: RefCell<Active> = const { RefCell::new(Active {
         report: None,
+        task: None,
         phases: Vec::new(),
     }) };
 }
@@ -36,6 +38,7 @@ pub struct Report {
     path: PathBuf,
     output: File,
     failed: AtomicBool,
+    next_id: AtomicUsize,
 }
 
 impl Report {
@@ -53,51 +56,20 @@ impl Report {
             path,
             output,
             failed: AtomicBool::new(false),
+            next_id: AtomicUsize::new(0),
         }))
     }
 
-    fn worker(&self, command: &mut Command, start_ns: u64) {
-        command
-            .env_remove(law_report::OUTPUT_ENV)
-            .env(law_report::WORKER_OUTPUT_ENV, &self.path)
-            .env(law_report::WORKER_START_ENV, start_ns.to_string());
+    // One append commits the selection, including an explicitly empty plan.
+    // Allocate fresh identities even for repeated sessions in one report.
+    pub fn schedule(&self, selectors: Vec<serde_json::Value>) -> usize {
+        let first = self.next_id.fetch_add(selectors.len(), Ordering::Relaxed);
+        self.record(serde_json::json!({"first": first, "scheduled": selectors}));
+        first
     }
 
-    fn begin(&self, phase: &'static str, start_ns: u64, subject: Option<&str>) {
-        let fields: Vec<_> = subject
-            .map(|subject| ("subject", subject))
-            .into_iter()
-            .collect();
-        self.append(|| law_report::begin(&self.output, phase, start_ns, &fields));
-    }
-
-    fn phase(
-        &self,
-        phase: &'static str,
-        (start_ns, end_ns): (u64, u64),
-        subject: Option<&str>,
-        timing: &PhaseTiming,
-    ) {
-        self.append(|| {
-            let store = &timing.store;
-            let store = if store.slowest.is_empty() && store.write.count == 0 {
-                None
-            } else {
-                Some(serde_json::to_string(store)?)
-            };
-            let objects = (timing.objects != Objects::default())
-                .then(|| serde_json::to_string(&timing.objects))
-                .transpose()?;
-            let fields: Vec<_> = [
-                ("subject", subject),
-                ("store", store.as_deref()),
-                ("objects", objects.as_deref()),
-            ]
-            .into_iter()
-            .filter_map(|(name, value)| Some((name, value?)))
-            .collect();
-            law_report::phase(&self.output, phase, start_ns, end_ns, &fields)
-        });
+    fn record(&self, value: serde_json::Value) {
+        self.append(|| law_report::append(&self.output, &format!("{value}\n")));
     }
 
     fn append(&self, append: impl FnOnce() -> io::Result<()>) {
@@ -116,6 +88,7 @@ pub fn enter(report: Option<Arc<Report>>) -> Scope {
     Scope(
         ACTIVE.replace(Active {
             report,
+            task: None,
             phases: Vec::new(),
         }),
         PhantomData,
@@ -134,6 +107,33 @@ pub fn active() -> Option<Arc<Report>> {
     ACTIVE.with_borrow(|active| active.report.clone())
 }
 
+pub struct Task(Option<usize>, PhantomData<*const ()>);
+
+pub fn current_task() -> Option<usize> {
+    ACTIVE.with_borrow(|active| active.task)
+}
+
+pub fn task(id: usize) -> Task {
+    Task(
+        ACTIVE.with_borrow_mut(|active| active.task.replace(id)),
+        PhantomData,
+    )
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        ACTIVE.with_borrow_mut(|active| active.task = self.0);
+    }
+}
+
+pub fn event(event: &'static str) {
+    ACTIVE.with_borrow(|active| {
+        if let (Some(report), Some(task)) = (&active.report, active.task) {
+            report.record(serde_json::json!({"task": task, "event": event, "at_ns": now()}));
+        }
+    });
+}
+
 pub fn span(phase: &'static str) -> Option<Span> {
     open(phase, || None)
 }
@@ -148,21 +148,26 @@ fn open(phase: &'static str, subject: impl FnOnce() -> Option<String>) -> Option
     ACTIVE.with_borrow_mut(|active| {
         let report = active.report.clone()?;
         active.phases.push(PhaseTiming::default());
-        let subject = subject();
-        let start_ns = now();
-        report.begin(phase, start_ns, subject.as_deref());
-        Some(Span {
+        let span = Span {
+            id: report.next_id.fetch_add(1, Ordering::Relaxed).to_string(),
+            task: active.task.map(|id| id.to_string()),
             report,
-            start_ns,
             phase,
-            subject,
+            subject: subject(),
+            start_ns: now(),
             thread: PhantomData,
-        })
+        };
+        span.report.append(|| {
+            law_report::begin(&span.report.output, phase, span.start_ns, &span.fields())
+        });
+        Some(span)
     })
 }
 
 pub struct Span {
     report: Arc<Report>,
+    id: String,
+    task: Option<String>,
     start_ns: u64,
     phase: &'static str,
     subject: Option<String>,
@@ -170,8 +175,23 @@ pub struct Span {
 }
 
 impl Span {
+    fn fields(&self) -> Vec<(&str, &str)> {
+        let mut fields = vec![("span", self.id.as_str())];
+        if let Some(task) = &self.task {
+            fields.push(("task", task));
+        }
+        if let Some(subject) = &self.subject {
+            fields.push(("subject", subject));
+        }
+        fields
+    }
+
     pub fn worker(&self, command: &mut Command) {
-        self.report.worker(command, self.start_ns);
+        command
+            .env_remove(law_report::OUTPUT_ENV)
+            .env(law_report::WORKER_OUTPUT_ENV, &self.report.path)
+            .env(law_report::WORKER_ID_ENV, &self.id)
+            .env(law_report::WORKER_START_ENV, self.start_ns.to_string());
     }
 }
 
@@ -179,12 +199,31 @@ impl Drop for Span {
     fn drop(&mut self) {
         let end_ns = now();
         let timing = ACTIVE.with_borrow_mut(|active| active.phases.pop().unwrap());
-        self.report.phase(
-            self.phase,
-            (self.start_ns, end_ns),
-            self.subject.as_deref(),
-            &timing,
-        );
+        self.report.append(|| {
+            let store = &timing.store;
+            let store = if store.slowest.is_empty() && store.write.count == 0 {
+                None
+            } else {
+                Some(serde_json::to_string(store)?)
+            };
+            let objects = (timing.objects != Objects::default())
+                .then(|| serde_json::to_string(&timing.objects))
+                .transpose()?;
+            let mut fields = self.fields();
+            if let Some(store) = &store {
+                fields.push(("store", store));
+            }
+            if let Some(objects) = &objects {
+                fields.push(("objects", objects));
+            }
+            law_report::phase(
+                &self.report.output,
+                self.phase,
+                self.start_ns,
+                end_ns,
+                &fields,
+            )
+        });
     }
 }
 
@@ -341,9 +380,9 @@ pub fn object(library: bool, compiled: bool) {
 pub fn finish(report: &serde_json::Value) -> io::Result<()> {
     match active() {
         Some(active) if active.failed.load(Ordering::Relaxed) => {
-            Err(io::Error::other("law report phase append failed"))
+            Err(io::Error::other("law report append failed"))
         }
-        Some(active) => writeln!(&active.output, "{report}"),
+        Some(active) => law_report::append(&active.output, &format!("{report}\n")),
         None => writeln!(hirsel_guard::output::stdout().lock(), "{report}"),
     }
 }

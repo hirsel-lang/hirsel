@@ -137,14 +137,14 @@ class BoardHistoryTest(unittest.TestCase):
                     "definitions": [], "reached_outside": [],
                 }, "tests": [] if empty else [
                     {"definition": "archive@1/archive/read", "passed": True, "timed_out": False,
-                     "source": "executed", "laws": []},
+                     "source": "executed", "wall_ms": 1, "laws": []},
                     *([{"definition": "archive@1/archive/replay", "passed": False,
                         "timed_out": True}] if code else []),
                 ]}
                 # `hirsel test` times a package's refusal cases as their own phase.
                 refusals = {"phase": "refusal_cases", "pid": 1, "start_ns": 100, "end_ns": 120}
                 (result / "tests.jsonl").write_bytes(
-                    b"\n".join(map(wire.canonical, (phase, refusals, report))) + b"\n")
+                    b"\n".join(map(wire.canonical, (phase, refusals, {"v": 2, "result": report}))) + b"\n")
                 return code
 
             with patch.dict(os.environ, {"HIRSEL_PERF_EMIT": ""}):
@@ -719,6 +719,116 @@ CrashingStore(sys.argv[1], clock=lambda: "2026-11-30T08:04:00Z").submit("store",
             status, = store.check_status(job=suite)
             self.assertEqual(status["outcome"], "failed")
 
+    def test_interrupted_law_reports_keep_only_complete_evidence(self):
+        from perf_board.check_jobs import law_receipt
+        from law_report import read_test_report
+
+        startup = dict(pid=11, phase="worker_startup", start_ns=1, end_ns=2)
+        entered = dict(pid=11, begin="body", start_ns=2)
+        closed = [startup, entered, dict(pid=11, phase="body", start_ns=2, end_ns=3)]
+        other = dict(entered, pid=12)
+        final = dict(v=2, result=dict(tests=[dict(source="executed"), dict(source="cached")]))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tests.jsonl"
+            for name, rows, open_rows, tail in [
+                ("empty", [], [], b""),
+                ("startup", [startup], [], b""),
+                ("entered", [startup, entered], [entered], b""),
+                ("closed", closed, [], b""),
+                ("overlap", closed + [other], [other], b""),
+                ("torn", closed + [other], [other], b'{"phase":"body"'),
+                ("final", closed + [final], [], b""),
+                ("unterminated final", closed, [], json.dumps(final).encode()),
+                ("torn after final", closed + [final], [], b"{"),
+            ]:
+                with self.subTest(name=name):
+                    path.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows) + tail)
+                    evidence = read_test_report(path)
+                    self.assertEqual(evidence.report, final["result"] if name == "final" else {})
+                    self.assertEqual(evidence.phases, [r for r in rows if "phase" in r])
+                    self.assertEqual(evidence.open_phases, open_rows)
+                    self.assertEqual(evidence.torn, bool(tail))
+                    if name != "final":
+                        receipt = law_receipt(path.parent, 124, root=path.parent)
+                        self.assertEqual((receipt.outcome, receipt.checked, receipt.expected, receipt.complete),
+                                         ("timed-out", 0, None, False))
+                        self.assertIn("scheduled=unknown", receipt.reason)
+                        self.assertEqual("torn tail" in receipt.reason, bool(tail))
+                        self.assertEqual("open body" in receipt.reason, bool(open_rows))
+                        self.assertIn(f"worker_startup={int(bool(rows))}", receipt.reason)
+            path.write_text('{"tests":[]}\n')
+            with self.assertRaises(ValueError):
+                read_test_report(path)
+
+    def test_parallel_law_progress_survives_before_verdict_and_during_repeat(self):
+        from perf_board.check_jobs import _law_failure_lines, law_receipt
+        from law_report import read_test_report
+
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory)
+            path = logs / "tests.jsonl"
+
+            def write(rows, target=path):
+                target.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+            missing = law_receipt(logs, 2)
+            self.assertEqual((missing.outcome, missing.expected), ("startup-failed", None))
+            empty = dict(first=1, scheduled=[])
+            write([empty])
+            self.assertIn("scheduled=0", law_receipt(logs, 1).reason)
+            write([empty, dict(v=2, result=dict(tests=[]))])
+            no_tests = law_receipt(logs, 2)
+            self.assertEqual((no_tests.outcome, no_tests.expected), ("partial", 0))
+            selectors = [dict(definition="pkg/test", seed=i, engine="native") for i in range(3)]
+            plan = dict(first=1, scheduled=selectors)
+            write([plan, dict(task=1, event="started")])
+            receipt = law_receipt(logs, 1)
+            self.assertEqual(receipt.outcome, "partial")
+            self.assertIn("scheduled=3", receipt.reason)
+            self.assertIn("started=1", receipt.reason)
+            self.assertIn("body_started=0", receipt.reason)
+            # Parent pid and start times tie. The second launch finishes first.
+            rows = [plan, dict(task=1, event="started"), dict(task=2, event="started"),
+                    dict(pid=1, start_ns=1, begin="worker_process", task=1, span=10),
+                    dict(pid=1, start_ns=1, begin="worker_process", task=2, span=11),
+                    dict(pid=2, start_ns=2, begin="body", worker=10),
+                    dict(pid=3, start_ns=2, begin="body", worker=11),
+                    dict(pid=3, start_ns=2, phase="body", end_ns=3, worker=11),
+                    dict(pid=1, start_ns=1, phase="worker_process", end_ns=4, task=2, span=11),
+                    dict(task=2, event="executed"), dict(task=3, event="started"), dict(task=3, event="cached")]
+            write(rows)
+            evidence = read_test_report(path)
+            self.assertEqual([r["task"] for r in evidence.open_phases], [1, 1])
+            self.assertEqual([r["task"] for r in evidence.phases], [2, 2])
+            self.assertEqual([r["event"] for r in evidence.records if "event" in r],
+                             ["started", "started", "executed", "started", "cached"])
+            receipt = law_receipt(logs, 124, root=logs)
+            self.assertEqual((receipt.checked, receipt.evidence), (0, "tests.jsonl"))
+            self.assertIn("open body (#1 pkg/test seed=0 engine=native)", receipt.reason)
+            self.assertIn("cached=1", receipt.reason)
+            self.assertIn("executed=1", receipt.reason)
+            details = "\n".join(_law_failure_lines(logs, logs))
+            self.assertLess(details.index("executed #2"), details.index("cached #3"))
+
+            test = dict(definition="pkg/test", source="cached", passed=True, wall_ms=None, laws=[])
+            reach = dict(package="pkg", tripwires={}, definitions=[], reached_outside=[])
+            refusal = dict(definition="refusal.hirsel", source="checked", passed=True, refusal=True)
+            write([dict(v=2, result=dict(tests=[refusal, test], summary={}, reach=reach))])
+            self.assertFalse(law_receipt(logs, 0).complete)
+            repeat = logs / "repeat.jsonl"
+            write(rows[:6], repeat)
+            receipt = law_receipt(logs, 124, root=logs)
+            self.assertEqual((receipt.outcome, receipt.evidence), ("timed-out", "repeat.jsonl"))
+            self.assertIn("open body", receipt.reason)
+            stopped = dict(test, source="executed", passed=False)
+            write([dict(v=2, result=dict(tests=[stopped]))], repeat)
+            self.assertFalse(law_receipt(logs, 1).complete)
+            rerun = dict(test, source="executed", wall_ms=2)
+            write([dict(v=2, result=dict(tests=[rerun]))], repeat)
+            receipt = law_receipt(logs, 0)
+            self.assertEqual((receipt.outcome, receipt.checked, receipt.expected, receipt.complete),
+                             ("ok", 2, 2, True))
+
     def test_law_failure_reason_from_tests_jsonl_is_written_to_run_log_and_linked(self):
         from perf_board import wire
         from perf_board.catalog import Catalog
@@ -754,6 +864,7 @@ CrashingStore(sys.argv[1], clock=lambda: "2026-11-30T08:04:00Z").submit("store",
                         "passed": False,
                         "timed_out": False,
                         "source": "executed",
+                        "wall_ms": 1,
                         "status": 101,
                         "failure": {"kind": "Capacity", "detail": "requested: 8, available: 0",
                                     "site": "@toolchain/std@1/codec.hirsel:366:26"},
@@ -761,7 +872,7 @@ CrashingStore(sys.argv[1], clock=lambda: "2026-11-30T08:04:00Z").submit("store",
                         "laws": [],
                     }],
                 }
-                (pkg_dir / "tests.jsonl").write_bytes(wire.canonical(report) + b"\n")
+                (pkg_dir / "tests.jsonl").write_bytes(wire.canonical({"v": 2, "result": report}) + b"\n")
                 return 1
 
             with patch.dict(os.environ, {"HIRSEL_PERF_EMIT": ""}), patch.object(w, "command", side_effect=fake_cmd):

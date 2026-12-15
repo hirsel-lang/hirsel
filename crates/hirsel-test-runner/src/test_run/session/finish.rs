@@ -17,6 +17,7 @@ struct Finished {
 pub(super) fn stage_native_handoff(
     units: &mut [Unit],
     prepare: &Prepare,
+    first_task: Option<usize>,
 ) -> (bool, Option<hirsel_core_driver::native::StagedObjects>) {
     let can_handoff = !prepare.explain
         && !prepare.replay
@@ -37,7 +38,8 @@ pub(super) fn stage_native_handoff(
     let mut all_staged = true;
     let batch = units.len() > 1;
     let mut staged = crate::test_run::StagedBatch::default();
-    for unit in units {
+    for (index, unit) in units.iter_mut().enumerate() {
+        let _task = first_task.map(|first| law_report::task(first + index));
         let options = match std::mem::replace(&mut unit.phase, Phase::Done) {
             Phase::Start(Ok(options)) => options,
             other => {
@@ -61,6 +63,7 @@ pub(super) fn stage_native_handoff(
             prepare.rebound.as_ref().map(|dirs| &dirs.rebindings),
         ) {
             Ok(crate::test_run::PreparedTestLaunch::Cached(outcome)) => {
+                law_report::event("cache_hit");
                 unit.phase = Phase::Cached(outcome);
             }
             Ok(crate::test_run::PreparedTestLaunch::Staged(staged)) => {

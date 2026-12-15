@@ -162,10 +162,23 @@ the store.
 
 ### Law timing evidence
 
-`tests.jsonl` and `repeat.jsonl` each describe one package invocation. A phase
-record has `phase`, `pid`, `start_ns`, and `end_ns` on the host monotonic clock.
-The runner appends the record when the phase completes. Readers use complete
-lines even when the process exits before the final object containing `tests`.
+`HIRSEL_LAW_REPORT` selects an append-only diagnostic file for one invocation
+(`tests.jsonl` or `repeat.jsonl`). Read complete lines in file order. A torn
+tail leaves the run incomplete. Only the final v2 envelope with `result.tests`
+supplies a verdict.
+
+Each `scheduled` array assigns task IDs from `first` in selection order, including
+the seed, engine and workspace member where applicable. An empty array records
+zero selections. Before the plan arrives the selection is unknown. A staging
+`cache_hit` can precede scheduler admission. Task events record `started` and the
+outcome source (`cached`, `executed`, `checked` or `stopped`) as work happens.
+A fail-fast skip records `not_run`. Missing starts alone prove no skip.
+
+Each parent `begin` and completed `phase` pair shares a `span`, `pid` and
+monotonic `start_ns`. A worker cites its parent `worker_process` span as
+`worker`, linking its startup and body records to that launch's task even when
+timestamps tie. Only a body begin records guest entry. Unmatched starts stay
+visible and contribute no duration until a matching end supplies `end_ns`.
 
 A phase that performed compiler Store operations has a `store` object. Its
 `hit`, `miss`, `error`, and `write` entries each have a `count` and the sum

@@ -20,6 +20,7 @@ use crate::property_corpus::{self, Corpus, SavedEntry};
 use hirsel_core_driver::Meter;
 use hirsel_core_driver::{CheckProduct, NativeStop, native::NativeOptions};
 use hirsel_core_ids::{DefPath, PackageId};
+use hirsel_meter::law_report;
 use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroUsize;
@@ -500,6 +501,7 @@ pub struct TestSession {
 }
 
 pub struct Units {
+    pub(super) first_task: Option<usize>,
     builds: super::build_grant::Budget,
     reporter: &'static dyn Reporter,
     doc_locations: Option<BTreeMap<DefPath, String>>,
@@ -566,6 +568,20 @@ impl TestSession {
             replay,
             ..
         } = &prepare;
+        let first_task = law_report::active()
+            .filter(|_| !prepare.explain)
+            .map(|report| {
+                let mut scheduled = Vec::new();
+                for (test, seed) in instances {
+                    for engine in engines {
+                        scheduled.push(serde_json::json!({
+                            "definition": test.to_string(), "seed": seed,
+                            "engine": engine.name(), "member": prepare.member,
+                        }));
+                    }
+                }
+                report.schedule(scheduled)
+            });
         let several = engines.len() > 1;
         let mut units = Vec::new();
         let mut runs_of = Vec::new();
@@ -612,6 +628,7 @@ impl TestSession {
         });
         for (test, seed) in instances.iter().filter(|_| !prepare.explain) {
             for &engine in engines {
+                let _task = first_task.map(|first| law_report::task(first + units.len()));
                 let (configured, sealed_creds) = match configure(test, seed.is_some(), engine) {
                     Ok((options, creds)) => (Ok(options), creds),
                     Err(stop) => (Err(stop), Vec::new()),
@@ -652,7 +669,8 @@ impl TestSession {
             .then(|| prepare.owner.clone())
             .and_then(|owner| owner.or_else(|| Some(instances.first()?.0.0.package.clone())))
             .map(|package| super::tripwires::Suite::new(&prepare.product, package));
-        let (handoff, staged_objects) = finish::stage_native_handoff(&mut units, &prepare);
+        let (handoff, staged_objects) =
+            finish::stage_native_handoff(&mut units, &prepare, first_task);
         for (unit, budget) in units.iter().zip(&mut memory) {
             if matches!(unit.phase, Phase::Cached(_)) {
                 *budget = 0;
@@ -686,6 +704,7 @@ impl TestSession {
         });
         Self {
             units: Units {
+                first_task,
                 builds: super::build_grant::Budget::new(),
                 product,
                 cache: prepare.cache,
@@ -815,6 +834,9 @@ impl Units {
         let result = if ran.is_none() && self.fail_fast && self.failed.load(Ordering::Acquire) {
             None
         } else {
+            if ran.is_none() {
+                law_report::event("started");
+            }
             let finishing = matches!(state.phase, Phase::Run(..)) && ran.is_some();
             let step = || state.step(self.product.as_deref(), &cx, ran);
             let result = if finishing {
@@ -843,6 +865,13 @@ impl Units {
                 }
             }
         };
+        // Preserve actual completion order before the presentation buffer
+        // waits for lower-numbered units (which may never finish).
+        law_report::event(match &result {
+            None => "not_run",
+            Some(Ok((_, source))) => source.as_str(),
+            Some(Err(_)) => "stopped",
+        });
         let pending = state.pending.take();
         drop(state);
         let mut report = lock(&self.report);

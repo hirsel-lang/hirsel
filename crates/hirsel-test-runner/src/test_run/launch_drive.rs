@@ -33,11 +33,19 @@ fn admitted_sweep_jobs_for(jobs: usize, budget: u64, cap: Option<u64>) -> usize 
 pub const UNIT_STACK: usize = 16 << 20;
 
 pub trait Steps: Sync {
+    fn law_task(&self, _unit: usize) -> Option<usize> {
+        None
+    }
+
     fn step(&self, unit: usize, ran: Option<Result<Ran, String>>)
     -> io::Result<Option<LaunchSpec>>;
 }
 
 impl Steps for crate::test_run::session::Units {
+    fn law_task(&self, unit: usize) -> Option<usize> {
+        self.first_task.map(|first| first + unit)
+    }
+
     fn step(
         &self,
         unit: usize,
@@ -68,6 +76,7 @@ fn drive_with_cap(
             .map_err(|error| error.to_string())
     };
     let work = |unit: usize| -> io::Result<()> {
+        let _task = steps.law_task(unit).map(hirsel_meter::law_report::task);
         let mut ran = None;
         while let Some(spec) = steps.step(unit, ran.take())? {
             ran = Some(run(spec));

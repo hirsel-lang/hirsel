@@ -1,4 +1,5 @@
 from collections import Counter
+from dataclasses import dataclass, field
 from heapq import nlargest
 import json
 
@@ -11,27 +12,105 @@ TIMING_ORDER = (
 )
 STORE_OUTCOMES = ("hit", "miss", "error", "write")
 SLOWEST_LOOKUPS = 32
+TASK_EVENTS = ("started", "cache_hit", "cached", "executed", "checked", "stopped", "not_run")
+
+
+@dataclass
+class Evidence:
+    # Preserve file order. Timestamps from different workers can tie, and the
+    # final tests array is in selection order, not completion order.
+    records: list = field(default_factory=list)
+    scheduled: dict | None = None
+    phases: list = field(default_factory=list)
+    open_phases: list = field(default_factory=list)
+    torn: bool = False
+    report: dict = field(default_factory=dict)
+
+    def label(self, row):
+        task = row.get("task")
+        selector = (self.scheduled or {}).get(task)
+        if selector is None:
+            subject = f" {row['subject']}" if "subject" in row else ""
+            return f"pid={row['pid']}{subject}"
+        parts = [f"#{task}", selector["definition"]]
+        for key in ("member", "seed", "engine"):
+            if selector.get(key) is not None:
+                parts.append(f"{key}={selector[key]}")
+        return " ".join(parts)
+
+    def progress(self):
+        count = "unknown" if self.scheduled is None else len(self.scheduled)
+        events = Counter(row["event"] for row in self.records if "event" in row)
+        bodies = sum(row.get("begin") == "body" for row in self.records)
+        completed = Counter(row["phase"] for row in self.phases)
+        fields = [f"scheduled={count}", *(f"{name}={events[name]}" for name in TASK_EVENTS),
+                  f"worker_startup={completed['worker_startup']}", f"body_started={bodies}",
+                  f"body_finished={completed['body']}"]
+        if self.phases:
+            fields.append(f"last completed phase={self.phases[-1]['phase']}")
+        last = next((row for row in reversed(self.records) if "event" in row), None)
+        if last:
+            fields.append(f"last task event={last['event']} ({self.label(last)})")
+        if self.torn:
+            fields.append("torn tail")
+        fields.extend(f"open {row['begin']} ({self.label(row)})" for row in self.open_phases)
+        return " · ".join(fields)
 
 
 def read_test_report(path):
-    report = {}
-    phases = []
+    evidence = Evidence()
+    pending = {}
+    workers = {}
     with path.open("rb") as stream:
         for number, line in enumerate(stream, 1):
             if not line.endswith(b"\n"):
+                evidence.torn = True
+                evidence.report = {}
                 break
             row = json.loads(line)
-            if row.get("phase") in TIMING_ORDER:
-                phases.append(row)
-            elif row.get("begin") in TIMING_ORDER:
+            if not isinstance(row, dict) or evidence.report:
+                raise ValueError(f"invalid record or data after final envelope at {path}:{number}")
+            if (row.get("v") == 2 and isinstance(row.get("result"), dict)
+                    and isinstance(row["result"].get("tests"), list)):
+                evidence.report = row["result"]
                 continue
-            elif row.get("v") == 2 and isinstance(row.get("result"), dict) and "tests" in row["result"]:
-                report = row["result"]
-            elif "tests" in row:
-                report = row
+            evidence.records.append(row)
+            if "scheduled" in row:
+                if (type(row.get("first")) is not int or not isinstance(row["scheduled"], list)
+                        or not all(isinstance(item, dict) and isinstance(item.get("definition"), str)
+                                   for item in row["scheduled"])):
+                    raise ValueError(f"invalid selection at {path}:{number}")
+                if evidence.scheduled is None:
+                    evidence.scheduled = {}
+                for task, selector in enumerate(row["scheduled"], row["first"]):
+                    if task in evidence.scheduled:
+                        raise ValueError(f"duplicate scheduled task at {path}:{number}")
+                    evidence.scheduled[task] = selector
+            elif row.get("event") in TASK_EVENTS:
+                if type(row.get("task")) is not int or row["task"] not in (evidence.scheduled or {}):
+                    raise ValueError(f"unknown task at {path}:{number}")
+            elif (name := row.get("begin", row.get("phase"))) in TIMING_ORDER:
+                if not all(type(row.get(field)) is int for field in ("pid", "start_ns")) or (
+                        "begin" not in row and type(row.get("end_ns")) is not int):
+                    raise ValueError(f"invalid phase at {path}:{number}")
+                if name == "worker_process" and "begin" in row and "task" in row:
+                    workers[row["span"]] = row["task"]
+                if "worker" in row and row["worker"] in workers:
+                    row["task"] = workers[row["worker"]]
+                key = (name, row["pid"], row["start_ns"], row.get("span"), row.get("worker"))
+                if "begin" in row:
+                    if key in pending:
+                        raise ValueError(f"duplicate phase start at {path}:{number}")
+                    pending[key] = row
+                else:
+                    pending.pop(key, None)
+                    evidence.phases.append(row)
+                    if name == "worker_process":
+                        workers.pop(row.get("span"), None)
             else:
                 raise ValueError(f"unknown test report record at {path}:{number}: {line[:500]!r}")
-    return report, phases
+    evidence.open_phases = list(pending.values())
+    return evidence
 
 
 def phase_wall(phases):
@@ -72,7 +151,8 @@ def store_by_phase(phases):
     return totals
 
 
-def render_timing(report, phases, wall_ns):
+def render_timing(evidence, wall_ns):
+    report, phases = evidence.report, evidence.phases
     durations = phase_wall(phases)
     counts = Counter(row["phase"] for row in phases)
     total = sum(durations.values())
@@ -89,5 +169,5 @@ def render_timing(report, phases, wall_ns):
                      for outcome, label in zip(STORE_OUTCOMES, ("hits", "misses", "errors", "writes")))
     print(f"  measured {total / 1e9:.3f}s of {wall_ns / 1e9:.3f}s elapsed"
           f" · store work: {work} · completed bodies {body_elapsed / 1e9:.3f}s"
-          f" · test rows {worker_elapsed / 1000:.3f}s"
-          f" · {counts['worker_startup'] - counts['body']} bodies without an end timestamp", flush=True)
+          f" · test rows {worker_elapsed / 1000:.3f}s", flush=True)
+    print(f"  progress: {evidence.progress()}", flush=True)

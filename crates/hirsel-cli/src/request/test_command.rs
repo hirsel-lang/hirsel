@@ -588,9 +588,24 @@ pub(super) fn refusal_rows(
     let record = (!driver.verify_body_ir).then(|| {
         hirsel_core_driver::request_record::RefusalCaseRecord::new(base.store.clone(), remote)
     });
-    for case in &cases {
+    let first_task = hirsel_meter::law_report::active().map(|report| {
+        report.schedule(
+            cases
+                .iter()
+                .map(|case| {
+                    serde_json::json!({
+                        "definition": case.path, "refusal": true
+                    })
+                })
+                .collect(),
+        )
+    });
+    for (index, case) in cases.iter().enumerate() {
+        let _task = first_task.map(|first| hirsel_meter::law_report::task(first + index));
+        hirsel_meter::law_report::event("started");
         let request = refusal_cases::request(&base, &dependencies, case);
         let row = refusal_cases::check(driver, request, record.as_ref(), case)?;
+        hirsel_meter::law_report::event("checked");
         if !json {
             if row["passed"] == true {
                 println!("pass checked refusal {}", case.path);

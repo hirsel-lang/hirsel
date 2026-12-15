@@ -201,7 +201,26 @@ fn law_report_keeps_completed_phases_when_the_package_is_killed() {
     let rows = read();
     assert!(started, "exit {status}, records {rows:?}");
     assert_eq!(status.signal(), Some(libc::SIGKILL));
-    assert!(!rows.iter().any(|row| row.get("tests").is_some()));
+    assert!(!rows.iter().any(|row| row.get("result").is_some()));
+    let plan = rows.iter().find(|r| r.get("scheduled").is_some()).unwrap();
+    let first = plan["first"].as_u64().unwrap();
+    assert_eq!(plan["scheduled"][0]["definition"], "local/app@1/main/first");
+    assert_eq!(
+        plan["scheduled"][1]["definition"],
+        "local/app@1/main/second"
+    );
+    let events: Vec<_> = rows
+        .iter()
+        .filter_map(|row| Some((row["task"].as_u64()?, row["event"].as_str()?)))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (first, "started"),
+            (first, "executed"),
+            (first + 1, "started")
+        ]
+    );
     let bodies = rows
         .iter()
         .filter(|row| row["phase"] == "body")
@@ -235,9 +254,84 @@ fn law_report_keeps_completed_phases_when_the_package_is_killed() {
     };
     assert_eq!(stuck["start_ns"], second["end_ns"]);
     assert!(
-        open.iter().any(|row| row["begin"] == "worker_process"),
+        open.iter().any(|row| row["begin"] == "worker_process"
+            && row["task"] == first + 1
+            && row["span"] == stuck["worker"]),
         "the compiler must name the phase it waited in: {open:?}"
     );
+}
+
+#[test]
+fn law_report_distinguishes_cached_workers_and_fail_fast() {
+    use hirsel_native_fixtures::{ClosedTestDriver, PackageLaw};
+    let law = PackageLaw::new();
+    let driver = ClosedTestDriver::install(&law);
+    law.app("app", "tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [], runs: [])), dependencies: [],");
+    law.write(
+        "app/main.hirsel",
+        "@test fn first() -> Result[(), ()] { Ok(()) }\n\
+         @test fn second() -> Result[(), ()] { Ok(()) }\n",
+    );
+    let args = ["test", "app", "--laws", "--json", "--test-cache", "passes"];
+    let mut warm = args.to_vec();
+    warm.extend(["--exact", "local/app@1/main/first"]);
+    let normal = PackageLaw::pass(driver.run(&law, &warm));
+    let envelope: serde_json::Value = serde_json::from_str(&normal).unwrap();
+    assert_eq!(envelope["result"]["tests"][0]["source"], "executed");
+
+    let run = |extra: &[&str], code| {
+        let path = law.path("progress.jsonl");
+        std::fs::File::create(&path).unwrap();
+        let mut command = std::process::Command::new(driver.executable());
+        command
+            .current_dir(law.dir.path())
+            .args(law.request_args(&args, "packages"))
+            .args(extra)
+            .env("XDG_CACHE_HOME", law.path("cache"))
+            .env_remove("LD_LIBRARY_PATH")
+            .env(hirsel_core_ids::law_report::OUTPUT_ENV, &path);
+        let (status, stdout, stderr) = super::capture(command);
+        assert_eq!(status, Some(code), "{stdout} {stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let rows = run(&["-j", "2"], 0);
+    let first = rows.iter().find_map(|r| r["first"].as_u64()).unwrap();
+    let tests = &rows.last().unwrap()["result"]["tests"];
+    assert_eq!(tests[0]["source"], "cached");
+    assert_eq!(tests[1]["source"], "executed");
+    for (id, outcome) in [(first, "cached"), (first + 1, "executed")] {
+        assert!(
+            rows.iter()
+                .any(|row| row["task"] == id && row["event"] == outcome)
+        );
+    }
+    let bodies: Vec<_> = rows.iter().filter(|row| row["phase"] == "body").collect();
+    let [body] = bodies.as_slice() else {
+        panic!("{rows:?}")
+    };
+    assert!(rows.iter().any(|row| row["phase"] == "worker_process"
+        && row["span"] == body["worker"]
+        && row["task"] == first + 1));
+
+    law.write(
+        "app/main.hirsel",
+        "@test fn first() -> Result[(), ()] { Error(()) }\n\
+         @test fn second() -> Result[(), ()] { Ok(()) }\n",
+    );
+    let rows = run(&["-j", "1", "--fail-fast"], 1);
+    let second = rows.iter().find_map(|r| r["first"].as_u64()).unwrap() + 1;
+    let skipped: Vec<_> = rows
+        .iter()
+        .filter(|r| r["task"] == second)
+        .filter_map(|r| r["event"].as_str())
+        .collect();
+    assert_eq!(skipped, ["not_run"]);
+    assert_eq!(rows.last().unwrap()["result"]["tests"][1]["not_run"], true);
 }
 
 #[test]

@@ -117,11 +117,12 @@ def run_test_report(command, env, output, errors):
         status = subprocess.run(command, cwd=ROOT, env=env, stdout=stderr, stderr=stderr).returncode
         wall_ns = time.monotonic_ns() - start_ns
     try:
-        report, phases = read_test_report(output)
+        evidence = read_test_report(output)
     except ValueError as error:
         print(f"  {error}", flush=True)
         return status or 1, {}
-    render_timing(report, phases, wall_ns)
+    render_timing(evidence, wall_ns)
+    report = evidence.report
     if not report:
         print("  test report incomplete", flush=True)
     return status or int(not report), report
@@ -441,12 +442,13 @@ def main():
                     labels += run_package(args, member, env, compiler_scratch)
                 publish(labels + [BOARD_INFRA])
 
-            def tests(member):
+            def completed_body(member):
                 try:
-                    return read_test_report(args.logs / member / "tests.jsonl")[0].get("tests")
+                    evidence = read_test_report(args.logs / member / "tests.jsonl")
                 except ValueError:
-                    return None
-            bodies = sum(bool(tests(member)) for member in selected)
+                    return False
+                return bool(evidence.report) and any(row["phase"] == "body" for row in evidence.phases)
+            bodies = sum(completed_body(member) for member in selected)
             if args.bodies is not None:
                 args.bodies.write_text(f"{bodies}\n")
             elif not bodies:

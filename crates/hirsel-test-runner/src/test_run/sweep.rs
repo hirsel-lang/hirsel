@@ -90,6 +90,7 @@ pub(super) fn run(spec: &LaunchSpec, sweep: TestSweep) -> io::Result<Ran> {
         return Ok(baseline);
     }
     let timing = law_report::active();
+    let task = law_report::current_task();
     let result = hirsel_guard::in_order_on(
         hirsel_guard::Pool {
             threads: super::admitted_sweep_jobs(spec.sweep_jobs, spec.memory_budget),
@@ -98,6 +99,7 @@ pub(super) fn run(spec: &LaunchSpec, sweep: TestSweep) -> io::Result<Ran> {
         (1..=report.prefix.len()).collect(),
         |ordinal| {
             let _timing = law_report::enter(timing.clone());
+            let _task = task.map(law_report::task);
             check_ordinal(spec, sweep, &scratch_path, ordinal, &report)
         },
     );
