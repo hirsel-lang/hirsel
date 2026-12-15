@@ -12,8 +12,8 @@ use cold::{ColdBytes, ColdInput, PlaceInputs};
 
 #[path = "place_image/class_install.rs"]
 mod class_install;
-pub(super) use class_install::Helpers;
 use class_install::serving_recipe_from_root;
+pub(super) use class_install::{Helpers, PreflightMemo};
 #[path = "place_image/runtime.rs"]
 mod runtime;
 use runtime::launch_plan;
@@ -285,7 +285,12 @@ impl VerifiedRelease {
             units: BTreeMap::new(),
             addresses: Arc::default(),
         };
-        let roles = class_install::roles(&export, &self.recipe().toolchain, &source)?;
+        let roles = class_install::roles(
+            &export,
+            &self.recipe().toolchain,
+            &source,
+            retained.as_deref_mut().map(|link| &mut link.preflight),
+        )?;
         let projection = class_install::project(
             &main,
             &placement,

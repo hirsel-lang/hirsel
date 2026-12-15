@@ -170,10 +170,16 @@ impl Roles {
 /// Resolve each role once. Each predicate is the one checked Runner member
 /// of its name; the preflight is the checked `StaticFn[fn() -> Result[(),
 /// Exit]]` operand the Prepare predicate passes to its Runner selector.
+/// The preflight a Prepare predicate body selects, keyed by that body and the
+/// predicate it was read for.
+#[derive(Default)]
+pub(crate) struct PreflightMemo(Option<(ContentHash, Identity, Identity)>);
+
 pub(super) fn roles(
     serving: &ExportClosure<impl Sized>,
     toolchain: &[hirsel_core_ids::PackageId],
     source: &BodySource,
+    memo: Option<&mut PreflightMemo>,
 ) -> Result<Roles, NativeStop> {
     let checked = |id: &Identity| toolchain.binary_search(&id.definition.0.package).is_ok();
     let one = |name: &str| {
@@ -190,12 +196,47 @@ pub(super) fn roles(
     let prepare = one("prepare_projection")?;
     let refuse =
         |what: &str| NativeStop::Entry(format!("invalid Runner Prepare preflight: {what}"));
-    let module = source.read_module(&serving.units[&prepare].code)?;
+    let code = &serving.units[&prepare].code;
+    let preflight = match memo {
+        Some(PreflightMemo(Some((body, of, preflight))))
+            if *body == code.body.hash && *of == prepare =>
+        {
+            preflight.clone()
+        }
+        memo => {
+            let preflight = prepare_operand(&prepare, source.read_module(code)?)?;
+            if let Some(memo) = memo {
+                memo.0 = Some((code.body.hash, prepare.clone(), preflight.clone()));
+            }
+            preflight
+        }
+    };
+    if !serving.units.contains_key(&preflight) {
+        return Err(refuse("the operand is not in the Place closure"));
+    }
+    if preflight == install || preflight == prepare {
+        return Err(refuse("the operand names a predicate"));
+    }
+    Ok(Roles {
+        install,
+        prepare,
+        preflight,
+    })
+}
+
+/// Read the preflight operand the Prepare predicate passes to its Runner
+/// selector, refusing any operand other than a checked Runner member.
+fn prepare_operand(
+    prepare: &Identity,
+    module: hirsel_core_ir::Module,
+) -> Result<Identity, NativeStop> {
+    let refuse =
+        |what: &str| NativeStop::Entry(format!("invalid Runner Prepare preflight: {what}"));
     let entry = (0..module.functions.len())
         .map(|f| FuncId(f as u32))
         .find(|&f| {
             module.functions[f.index()].body.is_some()
-                && module.identity(module.functions[f.index()].instance) == prepare
+                && module.identity(module.functions[f.index()].instance) == *prepare
         })
         .ok_or_else(|| refuse("the Prepare predicate has no body"))?;
     let budget = crate::code_admission::limits::local_budget();
@@ -226,17 +267,7 @@ pub(super) fn roles(
     if module.revision_root(operand.source).identity() != &preflight {
         return Err(refuse("the operand revises another member"));
     }
-    if !serving.units.contains_key(&preflight) {
-        return Err(refuse("the operand is not in the Place closure"));
-    }
-    if preflight == install || preflight == prepare {
-        return Err(refuse("the operand names a predicate"));
-    }
-    Ok(Roles {
-        install,
-        prepare,
-        preflight,
-    })
+    Ok(preflight)
 }
 
 /// The projected helpers `[install, prepare, preflight]`, and every

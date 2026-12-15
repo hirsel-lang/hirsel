@@ -106,7 +106,7 @@ fn run(sources: bool) {
         .unwrap();
         assert_eq!(release.recipe().prepared.as_slice(), &[prepared]);
         let recipe = release.serving_recipe().unwrap().unwrap();
-        references.push((text, expected_path, clean_reads, recipe));
+        references.push((text, expected_path, clean_reads, recipe, root));
     }
     for at in 1..PATH.len() {
         let before = std::fs::read(&references[PATH[at - 1]].1).unwrap();
@@ -190,7 +190,7 @@ fn run(sources: bool) {
     let mut hashes = Vec::new();
     let mut starts = Vec::new();
     for (edit, &program) in PATH.iter().enumerate() {
-        let (text, expected_path, clean_reads, recipe) = &references[program];
+        let (text, expected_path, clean_reads, recipe, root) = &references[program];
         let expected = std::fs::read(expected_path).unwrap();
         std::fs::write(fixture.join("main.hirsel"), text).unwrap();
         let output = work.join("dev.mod");
@@ -199,8 +199,18 @@ fn run(sources: bool) {
         let start = hirsel_rt_kernel::tasks::clock::monotonic_ns();
         serde_json::to_writer(client.get_mut(), &request).unwrap();
         client.get_mut().write_all(b"\n").unwrap();
-        let mut reply = String::new();
-        client.read_line(&mut reply).unwrap();
+        let mut admitted_roots = Vec::new();
+        let reply = loop {
+            let mut line = String::new();
+            client.read_line(&mut line).unwrap();
+            match serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|v| v.get("Admitted").cloned())
+            {
+                Some(root) => admitted_roots.push(root),
+                None => break line,
+            }
+        };
         let mut diagnostic = || {
             diagnostics.seek(SeekFrom::Start(position)).unwrap();
             let mut trace = String::new();
@@ -212,6 +222,11 @@ fn run(sources: bool) {
             reply.contains("Built"),
             "dev reply {reply} (worker exit {exit:?}): {}",
             diagnostic()
+        );
+        assert_eq!(
+            admitted_roots,
+            [serde_json::to_value(root).unwrap()],
+            "edit {edit} announced a recipe other than the clean build's"
         );
         let replied = hirsel_rt_kernel::tasks::clock::monotonic_ns();
         let digest = launcher_digest(&output);

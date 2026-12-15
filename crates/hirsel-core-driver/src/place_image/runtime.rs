@@ -119,8 +119,12 @@ impl crate::code_admission::RuntimeRelease {
                 }))
             },
         )?;
-        let roles =
-            class_install::roles(&self.closure.export, &self.recipe().toolchain, &body_source)?;
+        let roles = class_install::roles(
+            &self.closure.export,
+            &self.recipe().toolchain,
+            &body_source,
+            None,
+        )?;
         let projection = class_install::project(
             &main.identity,
             placement,

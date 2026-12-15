@@ -140,6 +140,7 @@ pub struct PlaceLink {
     pub(super) layout: Layout,
     pub(super) written: Option<hirsel_mod::WriteState>,
     pub(super) helpers: super::place_image::Helpers,
+    pub(super) preflight: super::place_image::PreflightMemo,
     pub(super) roots: Option<Arc<Roots>>,
 }
 
