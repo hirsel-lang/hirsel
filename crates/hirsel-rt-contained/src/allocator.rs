@@ -11,6 +11,7 @@ use hirsel_core_contained::{
     wasmtime::{AsContextMut, StoreContextMut, Val},
 };
 use hirsel_rt_kernel::{causes, foreign::contained::Module};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
 pub(super) type Policy = Allocator<'static>;
@@ -86,7 +87,8 @@ pub(super) unsafe fn policy(raw: *const Module) -> Result<Option<Policy>, Stop> 
 
 struct Storage {
     state: Box<[u64]>,
-    ranges: Vec<(u64, u64)>,
+    ranges: BTreeMap<u64, u64>,
+    input: Option<(u64, u64)>,
     charges: Charges,
 }
 
@@ -136,7 +138,8 @@ impl Heap {
             return Err(Stop::Recorded);
         }
         let payer = unsafe { (*ctx).current.payer() };
-        let charge = bytes + size_of::<Self>() as u64;
+        // Logical bytes for the policy, resolved base and one call's loan range.
+        let charge = bytes + 48 + 8 + 16;
         payer.admit(Some(charge)).map_err(Stop::Capacity)?;
         let mut charges = Charges::default();
         charges.held.push((payer, charge));
@@ -146,7 +149,8 @@ impl Heap {
             base: 0,
             storage: Mutex::new(Storage {
                 state,
-                ranges: vec![],
+                ranges: BTreeMap::new(),
+                input: None,
                 charges,
             }),
         }))
@@ -219,7 +223,7 @@ impl Heap {
                     return Err(End::Boundary(b"contained allocation out of bounds"));
                 }
                 if n != 0 {
-                    unsafe { self.reserve(ctx, out, out + n, crossing.site)? };
+                    unsafe { self.reserve(ctx, out, out + n, input != 0, crossing.site)? };
                 }
             }
             _ => return Err(End::Boundary(INVALID)),
@@ -228,24 +232,39 @@ impl Heap {
         Ok(u32::from(status))
     }
 
+    pub fn finish_input(&self) {
+        self.storage().input = None;
+    }
+
     unsafe fn reserve(
         &self,
         ctx: *mut Context,
         start: u64,
         end: u64,
+        input: bool,
         site: u64,
     ) -> Result<(), End> {
         let count = self.storage().ranges.len() as u64;
-        if !unsafe { steps::take_many(ctx, 1 + count, site) } {
+        if !unsafe { steps::take_many(ctx, 1 + u64::from((count + 1).ilog2()), site) } {
             return Err(End::Recorded);
         }
-        if self
-            .storage()
-            .ranges
-            .iter()
-            .any(|&(a, b)| start < b && end > a)
         {
-            return Err(End::Boundary(b"overlapping contained allocation"));
+            let mut storage = self.storage();
+            // The intervals are disjoint. Only the last one starting
+            // before end can intersect this request.
+            if storage
+                .ranges
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &limit)| limit > start)
+                || storage.input.is_some_and(|(a, b)| start < b && end > a)
+            {
+                return Err(End::Boundary(b"overlapping contained allocation"));
+            }
+            if input {
+                storage.input = Some((start, end));
+                return Ok(());
+            }
         }
         let payer = unsafe { (*ctx).current.payer() };
         let charge = size_of::<(u64, u64)>() as u64;
@@ -255,7 +274,7 @@ impl Heap {
         }
         let mut storage = self.storage();
         storage.charges.hold(payer, charge);
-        storage.ranges.push((start, end));
+        storage.ranges.insert(start, end);
         Ok(())
     }
 }

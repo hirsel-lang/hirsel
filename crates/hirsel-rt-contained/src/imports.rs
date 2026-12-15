@@ -142,11 +142,11 @@ pub(super) struct Binding {
 
 impl Row {
     pub(super) fn is_allocator(&self) -> bool {
+        let row = self.binding();
         self.reserved == [0; 6]
-            && self.requesting == 0
-            && self
-                .lanes()
-                .is_ok_and(|(params, result)| params == [Lane::U32] && result == Some(Lane::U32))
+            && row.requesting == 0
+            && row.lanes == [v4::LANE_U32]
+            && row.result == v4::LANE_U32
     }
 
     pub(super) fn binding(&self) -> Binding {

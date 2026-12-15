@@ -790,6 +790,11 @@ unsafe fn call(
                 if outcome.status == 0 {
                     publish(live, types, arguments, area, result, outcome.value, staged);
                 }
+                if let Some(heap) = live.store.as_ref().and_then(|s| s.data().heap.as_ref())
+                    && heap.policy.place_inputs
+                {
+                    heap.finish_input();
+                }
                 if per_call {
                     Instances::of(&mut *context, module).close(key, run);
                 }

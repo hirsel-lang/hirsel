@@ -26,7 +26,7 @@ fn program(base: i32, mutable: bool, data: bool) -> Vec<u8> {
         2,
         b"\x02\x03env\x03ram\x02\0\x01\x03env\x05alloc\0\0",
     );
-    section(&mut guest, 3, &[5, 1, 2, 3, 3, 3]);
+    section(&mut guest, 3, &[6, 1, 2, 3, 3, 3, 2]);
     let mut global = vec![1, 0x7f, u8::from(mutable), 0x41];
     leb(i64::from(base), &mut global);
     global.push(0x0b);
@@ -34,9 +34,9 @@ fn program(base: i32, mutable: bool, data: bool) -> Vec<u8> {
     section(
         &mut guest,
         7,
-        b"\x06\x04base\x03\0\x0b_initialize\0\x01\x03get\0\x02\x04trap\0\x03\x04more\0\x04\x04size\0\x05",
+        b"\x07\x04base\x03\0\x0b_initialize\0\x01\x03get\0\x02\x04trap\0\x03\x04more\0\x04\x04size\0\x05\x04edit\0\x06",
     );
-    let mut code = vec![5];
+    let mut code = vec![6];
     for body in [
         &[0, 0x41, 8, 0x10, 0, 0x1a, 0x0b][..],
         // Allocate while input is live, store to that allocation, then return the input.
@@ -47,6 +47,10 @@ fn program(base: i32, mutable: bool, data: bool) -> Vec<u8> {
         &[0, 0, 0x0b],
         &[0, 0x41, 8, 0x10, 0, 0x0b],
         &[0, 0x3f, 0, 0x0b],
+        &[
+            0, 0x20, 0, 0x41, 33, 0x3a, 0, 0, 0x20, 0, 0xad, 0x20, 1, 0xad, 0x42, 32, 0x86, 0x84,
+            0x0b,
+        ],
     ] {
         code.push(body.len() as u8);
         code.extend(body);
@@ -64,6 +68,9 @@ enum Action {
     Normal,
     Offset(u32),
     OverlapInput,
+    ReuseInput,
+    GrowInput,
+    PartialInput,
     Grow(u32),
     Repeat,
     Stale,
@@ -91,6 +98,15 @@ unsafe extern "C" fn allocate(
         LOG.with_borrow_mut(|log| log.push([cursor.read(), input, resume, prev, n, base]));
         assert_eq!((n, align, base), (8, 8, 128));
         let action = ACTION.get();
+        if action == Action::GrowInput && input != 0 {
+            if resume == 0 {
+                out.write(1);
+                return 3;
+            }
+            assert_eq!(prev, 1);
+            out.write(65536);
+            return 0;
+        }
         if matches!(
             action,
             Action::Grow(_) | Action::Repeat | Action::Stale | Action::Oom
@@ -142,6 +158,11 @@ unsafe extern "C" fn allocate(
         let offset = match action {
             Action::Offset(at) => u64::from(at),
             Action::OverlapInput if input == 0 => 136,
+            Action::ReuseInput if input != 0 => {
+                out.write(256);
+                return 0;
+            }
+            Action::PartialInput if input != 0 => 136,
             _ => cursor.read().max(base),
         };
         cursor.write(offset + n);
@@ -237,7 +258,7 @@ fn init_input_and_callback_share_one_allocator_until_trap() {
                     [144, 0, 0, 0, 8, 128]
                 ]
             );
-            assert!(before - (*ctx).available() >= 65536 + 8 + 3 * 16);
+            assert_eq!(before - (*ctx).available(), 65536 + 72 + 8 + 2 * 16);
             assert_eq!(enter(ctx, &descriptor(module, b"trap"), None, 0), (2, 0));
             assert_eq!(before, (*ctx).available());
         }
@@ -425,5 +446,67 @@ fn allocator_post_admission_failure_stops_run() {
         foreign::contained::end_task(&raw mut ctx);
         assert_eq!(before, ctx.available());
         ctx.foreign = ptr::null();
+    }
+}
+
+#[test]
+fn placement_can_grow_before_copy_and_reuse_only_retired_input() {
+    let module = configured(POLICY, 2, 128);
+    with_run(|ctx, _, _| unsafe {
+        ACTION.set(Action::Normal);
+        let before = (*ctx).available();
+        assert_eq!(enter(ctx, &descriptor(module, b"size"), None, 0), (0, 1));
+        for action in [Action::GrowInput, Action::ReuseInput, Action::ReuseInput] {
+            ACTION.set(action);
+            let (status, out) = exchange(ctx, module);
+            assert_eq!(status, 0);
+            assert_eq!(take(ctx, out), b"abc");
+            assert_eq!(enter(ctx, &descriptor(module, b"size"), None, 0), (0, 2));
+        }
+        assert_eq!(enter(ctx, &descriptor(module, b"trap"), None, 0), (2, 0));
+        assert_eq!(before, (*ctx).available());
+    });
+    let partial = configured(Allocator { end: 140, ..POLICY }, 2, 128);
+    with_run(|ctx, _, _| unsafe {
+        ACTION.set(Action::PartialInput);
+        LOG.with_borrow_mut(Vec::clear);
+        assert_eq!(exchange(ctx, partial), (1, [u64::MAX; 3]));
+        assert_eq!(cause(ctx), b"contained allocation out of bounds");
+        assert_eq!(LOG.take(), [[0, 0, 0, 0, 8, 128], [136, 1, 0, 0, 8, 128]]);
+    });
+}
+
+#[test]
+fn owned_result_and_mutable_loan_publish_together() {
+    let module = configured(POLICY, 2, 128);
+    for (cap, cancel, expected) in [(3, false, 0), (3, true, 1), (2, false, 2)] {
+        with_run(|ctx, _, _| unsafe {
+            ACTION.set(Action::Normal);
+            let before = (*ctx).available();
+            let parameter = Parameter {
+                kind: ptr::null(),
+                dir: false,
+            };
+            let mut input = *b"abc";
+            let mut args = [input.as_mut_ptr() as u64, 3];
+            let mut call = byte_call(module, cap);
+            call.call.name = b"edit".as_ptr();
+            call.call.name_len = 4;
+            call.call.parameters = &parameter;
+            call.call.types = [abi::CONTAINED_ARG_MUT, abi::CONTAINED_ARG_U8].as_ptr();
+            call.call.count = 1;
+            CANCEL_STAGED.set(cancel);
+            let (status, out) = get(ctx, &call, &mut args);
+            assert_eq!(status, expected);
+            if status == 0 {
+                assert_eq!(&input, b"!bc");
+                assert_eq!(take(ctx, out), b"!bc");
+                assert_eq!(enter(ctx, &descriptor(module, b"trap"), None, 0), (2, 0));
+            } else {
+                assert_eq!(&input, b"abc");
+                assert_eq!(out, [if cancel { u64::MAX } else { 1 }, u64::MAX, u64::MAX]);
+            }
+            assert_eq!(before, (*ctx).available());
+        });
     }
 }

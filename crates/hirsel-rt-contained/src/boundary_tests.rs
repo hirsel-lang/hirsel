@@ -452,3 +452,44 @@ fn exact_initial_and_result_charges_and_failed_initialization_refund() {
 
 #[path = "allocation_tests.rs"]
 mod allocation_tests;
+
+#[test]
+fn owned_result_charges_exact_copy_steps_and_refuses_a_short_window() {
+    let module = returned(b"yes", (16385 << 32) | 128, &[]);
+    let call = byte_call(module, 16385);
+    let scalar = Call {
+        result: abi::CONTAINED_RESULT_I64,
+        ..descriptor(module, b"get")
+    };
+    with_run(|ctx, _, _| unsafe {
+        let before = (*ctx).available();
+        let mut bound = steps::Slot::new();
+        assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 128));
+        assert_eq!(enter(ctx, &scalar, None, 0), (0, (16385 << 32) | 128));
+        let guest_steps = 128 - steps::remaining(&*ctx).unwrap();
+        steps::leave(&mut *ctx);
+        for extra in [1, 2] {
+            assert!(steps::hirsel_core_step_enter(
+                ctx,
+                bound.get(),
+                guest_steps + extra
+            ));
+            let (status, out) = get(ctx, &call, ptr::null_mut());
+            assert_eq!(steps::remaining(&*ctx), Some(0));
+            if extra == 1 {
+                assert_eq!((status, out), (1, [u64::MAX; 3]));
+                let caught = steps::hirsel_core_step_catch(ctx);
+                assert!(caught.caught);
+                assert_eq!(caught.site, 73);
+            } else {
+                assert_eq!(status, 0);
+                assert_eq!(before - (*ctx).available(), 16392);
+                let bytes = take(ctx, out);
+                assert_eq!(&bytes[..3], b"yes");
+                assert_eq!(bytes.len(), 16385);
+                steps::leave(&mut *ctx);
+            }
+            assert_eq!(before, (*ctx).available());
+        }
+    });
+}
