@@ -18,6 +18,27 @@ def event(op, repo, lane, cpu, memory_kb, wall_s, cpu_s, peak_kb, end_s, attempt
 
 
 class Report(unittest.TestCase):
+    def test_rustc_profiles_follow_workspace_and_third_party_compile_requests(self):
+        checked = ['dev', 'checked', 'checked-panic-abort', 'checked-fault-laws',
+                   'checked-fault-laws-panic-abort']
+        transitions = ['hirsel-rust-host', 'hirsel-rust-test-aarch64',
+                       'hirsel-closed-component-generator', 'hirsel-closed-evaluator-producer']
+        optimized = ['release', 'release-aarch64', 'profiling', 'dist', 'dist-floor-x86_64',
+                     'runtime-x86_64-fault-laws', 'runtime-ios-sim', 'front_observer_release',
+                     'dev_diagnostics_release']
+        profiles = {f'root//tools/buck2:{name}': 'dev' for name in checked}
+        profiles.update(dict.fromkeys(transitions, 'dev'))
+        profiles.update({f'root//tools/buck2:{name}': 'release' for name in optimized})
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'events.jsonl'
+            for package in ('root//', 'root//third-party'):
+                with self.subTest(package=package):
+                    path.write_text('\n'.join(action(str(i), 'rlib', 100, 1, package=package,
+                                                     configuration=name + '#hash')
+                                              for i, name in enumerate(profiles)))
+                    commands = pool_usage.event_logs.commands([path])
+                    self.assertEqual([row['profile'] for row in commands], list(profiles.values()))
+
     def test_repeated_keys_exclude_cache_hits_and_merged_execution_records(self):
         with tempfile.TemporaryDirectory() as temp:
             first, copy = Path(temp) / 'one.jsonl', Path(temp) / 'copy.jsonl'
@@ -123,10 +144,10 @@ class Report(unittest.TestCase):
         self.assertEqual(set(categories.values()), {'rustc (phase unknown)'})
 
 
-def action(target, phase, start, wall, cached=False):
+def action(target, phase, start, wall, cached=False, *, package='root//', configuration='root//tools/buck2:dev#hash'):
     return json.dumps({'Event': {'data': {'SpanEnd': {'data': {'ActionExecution': {
-        'key': {'owner': {'TargetLabel': {'label': {'package': 'root//', 'name': target},
-                                        'configuration': {'full_name': 'root//tools/buck2:dev#hash'}}}},
+        'key': {'owner': {'TargetLabel': {'label': {'package': package, 'name': target},
+                                        'configuration': {'full_name': configuration}}}},
         'name': {'category': 'rustc', 'identifier': phase}, 'failed': False,
         'commands': [{'details': {
             'command_kind': {'command': {'RemoteCommand': {

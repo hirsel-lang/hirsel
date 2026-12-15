@@ -174,6 +174,20 @@ def lines(path, buck2=None):
                     proc.wait()
 
 
+def compile_profile(configuration):
+    """Mirror compile_request selection in rust_rules.bzl and third_party.bzl.
+
+    Only release, dist, runtime and profiling use release measurements.
+    Checked variants and the named host and generator transitions all take
+    the default dev request, regardless of their optimization flags.
+    """
+    name = configuration.partition('#')[0].rsplit(':', 1)[-1]
+    if name.partition('-')[0] in ('release', 'dist', 'runtime', 'profiling') or name in (
+            'front_observer_release', 'dev_diagnostics_release'):
+        return 'release'
+    return 'dev'
+
+
 def commands(paths, *, buck2=None):
     """Remote compile and test records; merged executions count once across logs."""
     seen = set()
@@ -198,8 +212,7 @@ def commands(paths, *, buck2=None):
                 continue
             target = label['name']
             display = target if label['package'] == 'root//' else label['package'] + ':' + target
-            profile = owner.get('configuration', {}).get('full_name', '')
-            profile = 'dev' if any(p in profile for p in (':dev#', ':checked#')) or profile.startswith('hirsel-rust-host#') else 'release'
+            profile = compile_profile(owner.get('configuration', {}).get('full_name', ''))
             for report in reports:
                 details = report.get('details', {})
                 remote = details.get('command_kind', {}).get('command', {}).get('RemoteCommand')
