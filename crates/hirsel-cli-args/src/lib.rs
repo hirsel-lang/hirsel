@@ -694,8 +694,8 @@ commands! {
         [ProductBuild] Compiler(CompilerOption), None:
             EmbedRuntime, ExecHelper, RecordingRuntime, ProfRuntime, ProfRecordingRuntime, ObservedRuntime, ObservedRecordingRuntime,
             Install, LinkKit, ConsumerCompiler, ConsumerLlvm, HELP, Json, Name, Runtime, Target, Store, Metrics, Image;
-    "env", "env [--json] [options]", "Report the compiler and selected installation, products and runtime.";
-        [EnvRead] Compiler(CompilerOption), None: HELP, Json, CoreProduct, Runtime, Target;
+    "env", "env [--json] [options]", "Report the compiler and selected installation, caches, products and runtime.";
+        [EnvRead] Compiler(CompilerOption), None: HELP, Json, Store, TestCache, CoreProduct, PackageStore, Runtime, Target;
     "fmt", "fmt [--check] [--signatures|--data] <FILE|DIR>... | --stdin", "Format source files, source directories, or standard input.";
         Fmt(FmtOption), Many: FmtCheck, FmtStdin, FmtData, Signatures, HELP;
     "explain", "explain RULE|MODULE|debug-lines|primer|first-day|cookbook [--shape SHAPE] | explain --list [--json]", "Explain specification rules, find library declarations, and read guides offline.";

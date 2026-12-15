@@ -36,7 +36,12 @@ impl PackageStore {
             Some(path) => path,
             None => hirsel_config_schema::user_config::CacheDir::Packages
                 .path()
-                .map_err(|_| "package store needs an absolute XDG_CACHE_HOME or HOME, or pass --package-store DIR")?,
+                .map_err(|err| match err.kind() {
+                    io::ErrorKind::InvalidInput => {
+                        "package store needs an absolute HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME, or pass --package-store DIR"
+                    }
+                    _ => "HIRSEL_CACHE_DIR must be absolute",
+                })?,
         };
         Ok(Self {
             path,

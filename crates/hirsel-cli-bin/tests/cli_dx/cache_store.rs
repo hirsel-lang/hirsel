@@ -206,13 +206,14 @@ fn cache_commands_leave_a_hostile_store_directory_untouched() {
     ] {
         for command in ["clean", "gc"] {
             let home = Home::new();
-            let root = home.path("cache/store");
+            let cache = home.path("custom");
+            let root = cache.join("store");
             store(&root, &[0]);
             fs::write(root.join("FORMAT"), bytes).unwrap();
             refused(
                 &format!("{label}-{command}"),
                 &home,
-                &root,
+                &cache,
                 &["cache", command],
                 "format",
             );
@@ -222,12 +223,15 @@ fn cache_commands_leave_a_hostile_store_directory_untouched() {
     let home = Home::new();
     let target = home.path("cache/real");
     store(&target, &[0]);
-    let root = home.path("cache/store");
+    let cache = home.path("custom");
+    fs::create_dir_all(&cache).unwrap();
+    let root = cache.join("store");
     symlink(&target, &root).unwrap();
-    refused("root-symlink", &home, &root, &["cache", "clean"], "format");
+    refused("root-symlink", &home, &cache, &["cache", "clean"], "format");
 
     let home = Home::new();
-    let root = home.path("cache/store");
+    let cache = home.path("custom");
+    let root = cache.join("store");
     store(&root, &[0]);
     fs::remove_file(root.join("FORMAT")).unwrap();
     fs::write(home.path("format-elsewhere"), FORMAT).unwrap();
@@ -235,20 +239,21 @@ fn cache_commands_leave_a_hostile_store_directory_untouched() {
     refused(
         "format-symlink",
         &home,
-        &root,
+        &cache,
         &["cache", "clean"],
         "FORMAT",
     );
 
     let home = Home::new();
-    let root = home.path("cache/store");
+    let cache = home.path("custom");
+    let root = cache.join("store");
     store(&root, &[0]);
     fs::remove_file(root.join("FORMAT")).unwrap();
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("src/lib.rs"), "fn main() {}\n").unwrap();
     fs::write(root.join("notes.txt"), "mine\n").unwrap();
     let first = root.join("notes.txt").display().to_string();
-    refused("user-files", &home, &root, &["cache", "clean"], &first);
+    refused("user-files", &home, &cache, &["cache", "clean"], &first);
 
     let home = Home::new();
     store(&home.path("work/store"), &[0]);
@@ -264,13 +269,14 @@ fn cache_commands_leave_a_hostile_store_directory_untouched() {
     }
 
     let home = Home::new();
-    let root = home.path("cache/store");
+    let cache = home.path("custom");
+    let root = cache.join("store");
     store(&root, &[0, 1]);
     let held_path = root.join(format!("packs/g0/{:032x}.hpack", 1));
     let held_bytes = fs::read(&held_path).unwrap();
     let mut held = fs::File::open(&held_path).unwrap();
     let newer = tree(&root.join("packs/g1"));
-    let output = home.hirsel(root.to_str().unwrap(), &["cache", "gc"]);
+    let output = home.hirsel(cache.to_str().unwrap(), &["cache", "gc"]);
     if !output.status.success() {
         failures.push(format!("gc: {}", stderr(&output)));
     }
@@ -290,18 +296,19 @@ fn cache_commands_leave_a_hostile_store_directory_untouched() {
     }
 
     let home = Home::new();
-    let root = home.path("cache/store");
+    let cache = home.path("custom");
+    let root = cache.join("store");
     fs::write(
         home.path("work/main.hirsel"),
         "pub fn main() -> Result[(), Exit] { Ok(()) }\n",
     )
     .unwrap();
-    let checked = home.hirsel(root.to_str().unwrap(), &["check", "."]);
+    let checked = home.hirsel(cache.to_str().unwrap(), &["check", "."]);
     if !checked.status.success() || !root.join("packs").is_dir() {
         failures.push(format!("control check: {}", stderr(&checked)));
     }
     let populated = tree(&root);
-    let clean = home.hirsel(root.to_str().unwrap(), &["cache", "clean"]);
+    let clean = home.hirsel(cache.to_str().unwrap(), &["cache", "clean"]);
     if !clean.status.success() || root.exists() {
         failures.push(format!("control clean: {}\n{populated}", stderr(&clean)));
     }
@@ -312,7 +319,7 @@ fn cache_commands_leave_a_hostile_store_directory_untouched() {
 #[test]
 fn cache_commands_cover_every_cache_directory() {
     let home = Home::new();
-    let cache = home.path("cache/hirsel");
+    let cache = home.path("custom-cache");
     let root = cache.join("store");
     let hex = |n: u8, len: usize| format!("{n:02x}").repeat(32)[..len].to_owned();
     let write = |path: &Path, bytes: usize, at: u64| {
@@ -337,7 +344,7 @@ fn cache_commands_cover_every_cache_directory() {
     write(&packages.join("git").join(hex(5, 64)), 70, 1);
     let verified = packages.join("registry").join(hex(6, 64)).join("verified");
     write(&verified, 30, 1);
-    let run = |args: &[&str]| home.hirsel(root.to_str().unwrap(), args);
+    let run = |args: &[&str]| home.hirsel(cache.to_str().unwrap(), args);
 
     let stats = run(&["cache", "stats", "--json"]);
     assert!(stats.status.success(), "{}", stderr(&stats));
@@ -403,4 +410,158 @@ fn cache_commands_cover_every_cache_directory() {
         .collect();
     assert_eq!(left, ["registry"]);
     assert_eq!(fs::read(&verified).unwrap(), vec![b'x'; 30]);
+}
+
+#[test]
+fn env_reports_resolved_cache_paths_and_overrides() {
+    let home = Home::new();
+    let xdg_root = home.path("cache/hirsel");
+    let out = Command::new(hirsel_bin())
+        .current_dir(home.path("work"))
+        .env("HOME", home.path("home"))
+        .env("XDG_CACHE_HOME", home.path("cache"))
+        .env("XDG_STATE_HOME", home.path("state"))
+        .env("XDG_CONFIG_HOME", home.path("config"))
+        .env("XDG_RUNTIME_DIR", home.path("run"))
+        .env_remove("HIRSEL_CACHE_DIR")
+        .args(["env", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let xdg_env: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &xdg_env["result"];
+    assert_eq!(
+        PathBuf::from(result["store"].as_str().unwrap()),
+        xdg_root.join("store")
+    );
+    assert_eq!(
+        PathBuf::from(result["test_cache"].as_str().unwrap()),
+        xdg_root.join("store")
+    );
+    assert_eq!(
+        PathBuf::from(result["core_product"].as_str().unwrap()),
+        xdg_root.join("store/products")
+    );
+    assert_eq!(
+        PathBuf::from(result["packages"].as_str().unwrap()),
+        xdg_root.join("packages")
+    );
+    assert_eq!(
+        PathBuf::from(result["guest_archives"].as_str().unwrap()),
+        xdg_root.join("guest-archives")
+    );
+
+    let custom = home.path("custom-root");
+    let out = home.hirsel(custom.to_str().unwrap(), &["env", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let custom_env: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &custom_env["result"];
+    assert_eq!(
+        PathBuf::from(result["store"].as_str().unwrap()),
+        custom.join("store")
+    );
+    assert_eq!(
+        PathBuf::from(result["test_cache"].as_str().unwrap()),
+        custom.join("store")
+    );
+    assert_eq!(
+        PathBuf::from(result["core_product"].as_str().unwrap()),
+        custom.join("store/products")
+    );
+    assert_eq!(
+        PathBuf::from(result["packages"].as_str().unwrap()),
+        custom.join("packages")
+    );
+    assert_eq!(
+        PathBuf::from(result["guest_archives"].as_str().unwrap()),
+        custom.join("guest-archives")
+    );
+
+    let text = home.hirsel(custom.to_str().unwrap(), &["env"]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    let rendered = stdout(&text);
+    assert!(rendered.contains(&format!("store: {}", custom.join("store").display())));
+    assert!(rendered.contains(&format!("test cache: {}", custom.join("store").display())));
+    assert!(rendered.contains(&format!(
+        "core product: {}",
+        custom.join("store/products").display()
+    )));
+    assert!(rendered.contains(&format!("packages: {}", custom.join("packages").display())));
+    assert!(rendered.contains(&format!(
+        "guest archives: {}",
+        custom.join("guest-archives").display()
+    )));
+
+    let explicit_store = home.path("explicit-store");
+    let explicit_test = home.path("explicit-test-cache");
+    let explicit_core = home.path("explicit-core-product");
+    let explicit_pkgs = home.path("explicit-packages");
+    let out = home.hirsel(
+        custom.to_str().unwrap(),
+        &[
+            "env",
+            "--json",
+            "--store",
+            explicit_store.to_str().unwrap(),
+            "--test-cache",
+            explicit_test.to_str().unwrap(),
+            "--core-product",
+            explicit_core.to_str().unwrap(),
+            "--package-store",
+            explicit_pkgs.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let override_env: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &override_env["result"];
+    assert_eq!(
+        PathBuf::from(result["store"].as_str().unwrap()),
+        explicit_store
+    );
+    assert_eq!(
+        PathBuf::from(result["test_cache"].as_str().unwrap()),
+        explicit_test
+    );
+    assert_eq!(
+        PathBuf::from(result["core_product"].as_str().unwrap()),
+        explicit_core
+    );
+    assert_eq!(
+        PathBuf::from(result["packages"].as_str().unwrap()),
+        explicit_pkgs
+    );
+    assert_eq!(
+        PathBuf::from(result["guest_archives"].as_str().unwrap()),
+        custom.join("guest-archives")
+    );
+
+    let relative = home.hirsel("relative/cache", &["env"]);
+    assert_eq!(relative.status.code(), Some(2));
+    assert!(
+        stderr(&relative).contains("HIRSEL_CACHE_DIR must be absolute"),
+        "{}",
+        stderr(&relative)
+    );
+}
+
+#[test]
+fn link_only_refuses_test_cache_flag_by_cli_name() {
+    let home = Home::new();
+    let cache = home.path("custom-root");
+    let output = home.hirsel(
+        cache.to_str().unwrap(),
+        &[
+            "test",
+            "--link-only",
+            "--test-cache",
+            home.path("tc").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let err = stderr(&output);
+    assert!(
+        err.contains("test --link-only cannot be combined with --test-cache"),
+        "{err}"
+    );
+    assert!(!err.contains("TestCache"), "{err}");
 }

@@ -278,7 +278,8 @@ class EmbedRealPlaceLaws(unittest.TestCase):
         cls.standalone_cache.mkdir()
         cls.standalone_exe = cls.dir / "embed_place_standalone"
         cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-        cls.cas_dir = Path(os.environ.get("HIRSEL_CACHE_DIR", cache / "hirsel/store"))
+        cache_root = Path(os.environ["HIRSEL_CACHE_DIR"]) if "HIRSEL_CACHE_DIR" in os.environ else cache / "hirsel"
+        cls.cas_dir = cache_root / "store"
         entry_grants = [
             "--dir",
             str(cls.standalone_store),

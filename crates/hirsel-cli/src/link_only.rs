@@ -10,41 +10,41 @@ pub(crate) fn requested(invocation: &Request<Opt>) -> io::Result<bool> {
     }
     for option in &invocation.options {
         let conflict = match option {
-            Opt::Laws => "Laws",
-            Opt::TestDebug | Opt::DebugReportBytes(_) => "TestDebug",
-            Opt::Coverage => "Coverage",
-            Opt::CoverageOut(_) => "CoverageOut",
-            Opt::CoverageBase(_) => "CoverageBase",
-            Opt::CoverageTargets(_) => "CoverageTargets",
-            Opt::CoverageRuns => "CoverageRuns",
-            Opt::Sim => "Sim",
-            Opt::SimSeed(_) => "SimSeed",
-            Opt::SimSeeds(_) => "SimSeeds",
-            Opt::SimSkew(_) => "SimSkew",
-            Opt::SimStrategy(_) => "SimStrategy",
-            Opt::SimMinimize => "SimMinimize",
-            Opt::NoSimMinimize => "NoSimMinimize",
-            Opt::SimReplay(_) => "SimReplay",
-            Opt::AllowBuildDrift => "AllowBuildDrift",
-            Opt::AllowHostGrants => "AllowHostGrants",
-            Opt::SeedBase(_) => "SeedBase",
-            Opt::PropertyCorpus(_) => "PropertyCorpus",
-            Opt::Replay => "Replay",
-            Opt::ExplainTests | Opt::TestSince(_) => "ExplainTests",
-            Opt::TestCache(_) => "TestCache",
-            Opt::NoCacheWrite => "NoCacheWrite",
-            Opt::TestOutputs(_) => "TestOutputs",
-            Opt::Rerun => "Rerun",
-            Opt::TestFailed => "TestFailed",
-            Opt::FailFast => "FailFast",
-            Opt::FailEach(_) => "FailEach",
-            Opt::ListTests => "ListTests",
-            Opt::TestBackend(engines) if engines.contains(',') || engines == "eval" => {
-                "TestBackend"
-            }
-            Opt::Emulator(_) => "Emulator",
-            Opt::Sysroot(_) => "Sysroot",
-            Opt::LogicalChargeReport(_) => "LogicalChargeReport",
+            Opt::Laws => "--laws",
+            Opt::TestDebug => "--debug",
+            Opt::DebugReportBytes(_) => "--debug-report-bytes",
+            Opt::Coverage => "--coverage",
+            Opt::CoverageOut(_) => "--coverage-out",
+            Opt::CoverageBase(_) => "--coverage-base",
+            Opt::CoverageTargets(_) => "--coverage-targets",
+            Opt::CoverageRuns => "--coverage-runs",
+            Opt::Sim => "--sim",
+            Opt::SimSeed(_) => "--seed",
+            Opt::SimSeeds(_) => "--seeds",
+            Opt::SimSkew(_) => "--sim-skew",
+            Opt::SimStrategy(_) => "--sim-strategy",
+            Opt::SimMinimize => "--sim-minimize",
+            Opt::NoSimMinimize => "--no-sim-minimize",
+            Opt::SimReplay(_) => "--sim-replay",
+            Opt::AllowBuildDrift => "--allow-build-drift",
+            Opt::AllowHostGrants => "--allow-host-grants",
+            Opt::SeedBase(_) => "--seed-base",
+            Opt::PropertyCorpus(_) => "--property-corpus",
+            Opt::Replay => "--replay",
+            Opt::ExplainTests => "--explain",
+            Opt::TestSince(_) => "--since",
+            Opt::TestCache(_) => "--test-cache",
+            Opt::NoCacheWrite => "--no-cache-write",
+            Opt::TestOutputs(_) => "--test-outputs",
+            Opt::Rerun => "--rerun",
+            Opt::TestFailed => "--failed",
+            Opt::FailFast => "--fail-fast",
+            Opt::FailEach(_) => "--fail-each",
+            Opt::ListTests => "--list",
+            Opt::TestBackend(engines) if engines.contains(',') || engines == "eval" => "--backend",
+            Opt::Emulator(_) => "--emulator",
+            Opt::Sysroot(_) => "--sysroot",
+            Opt::LogicalChargeReport(_) => "--logical-charge-report",
             _ => continue,
         };
         return Err(io::Error::new(
@@ -135,4 +135,54 @@ pub(crate) fn link_only(
         meter.write_metrics(path)?;
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_only_conflicts_name_cli_flags() {
+        let parse = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            let hirsel_cli_args::Action::Invoke(hirsel_cli_args::Invocation::Compiler(request)) =
+                hirsel_cli_args::parse(owned).expect("valid CLI invocation")
+            else {
+                panic!("expected compiler request");
+            };
+            requested(&request)
+        };
+
+        assert!(parse(&["test", "--link-only"]).unwrap());
+        assert!(parse(&["test", "--link-only", "-j", "2"]).unwrap());
+        for (args, expected) in [
+            (
+                vec!["test", "--link-only", "--test-cache", "/tmp/c"],
+                "--test-cache",
+            ),
+            (
+                vec!["test", "--link-only", "--no-cache-write"],
+                "--no-cache-write",
+            ),
+            (vec!["test", "--link-only", "--rerun"], "--rerun"),
+            (vec!["test", "--link-only", "--debug"], "--debug"),
+            (
+                vec!["test", "--link-only", "--debug-report-bytes", "1024"],
+                "--debug-report-bytes",
+            ),
+            (vec!["test", "--link-only", "--explain"], "--explain"),
+            (vec!["test", "--link-only", "--since", "HEAD"], "--since"),
+            (
+                vec!["test", "--link-only", "--backend", "eval"],
+                "--backend",
+            ),
+        ] {
+            let err = parse(&args).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                err.to_string(),
+                format!("test --link-only cannot be combined with {expected}")
+            );
+        }
+    }
 }

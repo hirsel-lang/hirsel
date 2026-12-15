@@ -53,7 +53,7 @@ path if the previous baseline lacks that kit.
 Build the law kit from the release toolchain, then run the cases. The crash case uses the ordinary Directory filesystem.
 
 ```sh
-export HIRSEL_CACHE_DIR="${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel/store}"
+export HIRSEL_CACHE_DIR="${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}"
 export HIRSEL_JOBS=2 HIRSEL_MEMORY_LIMIT=8G
 tools/capped python3 bench/cross-place/cross_place_bench.py prepare TOOLCHAIN LAW_KIT --laws
 tools/capped python3 bench/cross-place/cross_place_bench.py \

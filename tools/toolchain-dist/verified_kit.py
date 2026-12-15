@@ -299,7 +299,7 @@ def main():
         figments = args.figments.resolve()
         if git(figments, 'cat-file', '-t', args.figments_sha, capture=True).strip() != 'commit':
             raise ValueError('the Figments SHA must name a commit')
-        cache = Path(os.environ.get('HIRSEL_CACHE_DIR', Path.home() / '.cache/hirsel/store')).resolve()
+        cache = Path(os.environ.get('HIRSEL_CACHE_DIR', Path.home() / '.cache/hirsel')).resolve()
         receipt = publish(ROOT, args.sha, figments, args.figments_sha, args.output_root.resolve(), cache)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'verified kit: {error}\n')

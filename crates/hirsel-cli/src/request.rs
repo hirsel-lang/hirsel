@@ -191,6 +191,7 @@ fn run_compiler_request(
             (mode, Some(Ok(store)), None)
         }
     };
+    let env_package_store = environment::package_store_path(command, package_store.as_ref());
     let pack_check = workspace_app.is_some() && !test_schedule.doc;
     let mut package_stages = PackageStages::new(metrics.is_some());
     let mut foreign_symbols = None;
@@ -346,18 +347,13 @@ fn run_compiler_request(
         needs_recording,
         output_kind,
     )?;
-    let source_tree = libraries.is_some();
-    let checkout = source_core || source_std;
+    let (source_tree, checkout) = (libraries.is_some(), source_core || source_std);
     let source_libraries = checkout || source_tree || inspect_library.is_some();
-    if let Some(installed) = &installed {
-        if core_product.is_none() && !source_tree {
-            core_product = Some(installed.cache());
-        }
-        // A combined archive can only be supplied explicitly.
-        if runtime.is_none() && !(observe && charge_observation) {
-            runtime = installed.runtime(&target, flavour);
-        }
-    }
+    environment::apply_installed(
+        installed.as_ref(),
+        (source_tree, observe && charge_observation, &target, flavour),
+        (&mut core_product, &mut runtime),
+    );
     let sim_eligible = test_command
         && test_sim
         && !(needs_recording
@@ -372,14 +368,17 @@ fn run_compiler_request(
         &mut runtime,
     )?;
     if command == "env" {
-        environment::report(
-            compiler,
-            &executable,
-            installed.as_ref(),
+        let caches = (
+            store,
+            install_root.as_deref(),
+            test_cache.dir,
             core_product,
-            &target,
-            runtime.as_deref(),
-            json,
+            env_package_store,
+        );
+        environment::report(
+            (compiler, &executable, installed.as_ref()),
+            caches,
+            (&target, runtime.as_deref(), json),
         )?;
         return conclude(Outcome::Exit(0));
     }

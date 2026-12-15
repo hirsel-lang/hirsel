@@ -1119,10 +1119,12 @@ executable and detached debug file in a link slot, `links/<link key>` inside the
 content store directory, and deliver a reflink of it, or a copy where the
 filesystem has none. A build keeps its 8 most recently used link slots and
 removes the rest. A slot that fails its check is linked again. `hirsel test` links
-each test into the request's temporary directory and keeps no image. The content store is `hirsel/store` under an
-absolute `$XDG_CACHE_HOME`, or `$HOME/.cache/hirsel/store` if only `$HOME` supplies
-an absolute path. A build that needs the user cache refuses if neither path is
-available. An absolute `HIRSEL_CACHE_DIR` replaces that path. Every command
+each test into the request's temporary directory and keeps no image. The user
+cache root is an absolute `HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel` if
+`$XDG_CACHE_HOME` is absolute, else `$HOME/.cache/hirsel` if `$HOME` supplies
+an absolute path. A build that needs the user cache refuses if none is
+available. The content store is `store` beneath that root (`packages` holds
+fetched packages and `guest-archives` holds guest archives). Every command
 that reads `HIRSEL_CACHE_DIR` refuses a relative value with
 `HIRSEL_CACHE_DIR must be absolute`; it never resolves it against the working
 directory, so `cache clean` and `cache gc` act on the same tree wherever they
@@ -1349,11 +1351,12 @@ catalogs, the trusted builder IDs, trusted checker IDs, the signer ID and the
 transfer limits. It includes the compiler store path, capacity, and an
 `export_key` and `restore_prefix` for CI.
 
-The user cache keeps three directories, and `cache stats`, `gc` and `clean`
-cover each: the compiler store with its package images (`store`, or
-`HIRSEL_CACHE_DIR`), fetched packages and each registry's verified state
-(`packages`), and guest archives assembled from package sources
-(`guest-archives`). Nothing else under the cache is Hirsel's.
+The user cache root (`HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel`, else
+`$HOME/.cache/hirsel`) keeps three directories, and `cache stats`, `gc` and
+`clean` cover each: the compiler store with its package images (`store`),
+fetched packages and each registry's verified state (`packages`), and guest
+archives assembled from package sources (`guest-archives`). Nothing else under
+the cache is Hirsel's.
 
 `hirsel cache stats [--json]` reports, under `store`, the capacity and the
 allocated bytes of the whole store; the packs' allocated bytes, counts, and

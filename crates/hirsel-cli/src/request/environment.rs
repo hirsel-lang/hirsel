@@ -1,6 +1,6 @@
 use hirsel_config_schema::install_layout;
 use hirsel_core_driver::installation::{
-    DOCS_URL, Environment, Flavour, Installed, Observation, version,
+    CachePaths, DOCS_URL, Environment, Flavour, Installed, Observation, version,
 };
 use hirsel_host_tools::compiler_executable;
 use std::{
@@ -74,13 +74,6 @@ pub(super) fn store_path(explicit: Option<PathBuf>, install: Option<&Path>) -> i
     }
 }
 
-pub(super) fn core_product(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
-    match explicit {
-        Some(path) => Ok(path),
-        None => Ok(hirsel_config_schema::user_config::compiler_store()?.join("products")),
-    }
-}
-
 fn label(flavour: Flavour) -> &'static str {
     if flavour.embedded {
         return "embed runtime";
@@ -114,22 +107,78 @@ pub(super) fn print_version(compiler: hirsel_core_ids::CompilerIdentity) -> io::
     }
     Ok(())
 }
-pub(super) fn report(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    executable: &Path,
+pub(super) fn apply_installed(
     installed: Option<&Installed>,
-    cache: Option<PathBuf>,
-    target: &str,
-    runtime: Option<&Path>,
-    json: bool,
+    select: (bool, bool, &str, Flavour),
+    out: (&mut Option<PathBuf>, &mut Option<PathBuf>),
+) {
+    let (source_tree, combined_runtime, target, flavour) = select;
+    let (core_product, runtime) = out;
+    if let Some(installed) = installed {
+        if core_product.is_none() && !source_tree {
+            *core_product = Some(installed.cache());
+        }
+        // A combined archive can only be supplied explicitly.
+        if runtime.is_none() && !combined_runtime {
+            *runtime = installed.runtime(target, flavour);
+        }
+    }
+}
+
+pub(super) fn package_store_path(
+    command: &str,
+    package_store: Option<
+        &Result<hirsel_pkg_registry::package_sources::PackageSources, &'static str>,
+    >,
+) -> Option<Result<PathBuf, &'static str>> {
+    (command == "env")
+        .then_some(package_store)
+        .flatten()
+        .map(|r| {
+            r.as_ref()
+                .map(|s| s.cache.path().to_path_buf())
+                .map_err(|e| *e)
+        })
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn report(
+    tool: (hirsel_core_ids::CompilerIdentity, &Path, Option<&Installed>),
+    caches: (
+        Option<PathBuf>,
+        Option<&Path>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<Result<PathBuf, &'static str>>,
+    ),
+    out: (&str, Option<&Path>, bool),
 ) -> io::Result<()> {
+    let (compiler, executable, installed) = tool;
+    let (target, runtime, json) = out;
+    let (store, install_root, test_cache, core_product, package_store) = caches;
+    let store = store_path(store, install_root)?;
+    let test_cache = test_cache.unwrap_or_else(|| store.clone());
+    let core_product = core_product.unwrap_or_else(|| store.join("products"));
+    let packages = match package_store {
+        Some(Ok(path)) => path,
+        Some(Err(error)) => return Err(io::Error::other(error)),
+        None => hirsel_config_schema::user_config::CacheDir::Packages.path()?,
+    };
+    let guest_archives = hirsel_config_schema::user_config::CacheDir::GuestArchives.path()?;
+    let resolved = CachePaths {
+        store: &store,
+        test_cache: &test_cache,
+        core_product: &core_product,
+        packages: &packages,
+        guest_archives: &guest_archives,
+    };
     let recording_runtime =
         installed.and_then(|installed| installed.runtime(target, Flavour::RECORDING));
     let report = hirsel_core_driver::installation::environment(
         compiler,
         executable,
         installed,
-        &core_product(cache)?,
+        &resolved,
         target,
         runtime,
         recording_runtime.as_deref(),
@@ -155,6 +204,11 @@ fn print_environment(report: &Environment) {
             .as_ref()
             .map_or_else(|| "none".to_owned(), |p| p.display().to_string())
     );
+    println!("store: {}", report.store.display());
+    println!("test cache: {}", report.test_cache.display());
+    println!("core product: {}", report.core_product.display());
+    println!("packages: {}", report.packages.display());
+    println!("guest archives: {}", report.guest_archives.display());
     println!("package cache: {}", report.package_cache.display());
     println!("target: {}", report.target);
     println!(

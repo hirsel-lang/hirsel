@@ -303,7 +303,7 @@ class LawBoardEnvironmentTest(unittest.TestCase):
             law_board.default_compiler_store({
                 "HOME": "/home/alice",
                 "XDG_CACHE_HOME": "/var/cache/xdg",
-                "HIRSEL_CACHE_DIR": "/opt/hirsel/store",
+                "HIRSEL_CACHE_DIR": "/opt/hirsel",
             }),
             Path("/opt/hirsel/store"),
         )

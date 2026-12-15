@@ -77,7 +77,7 @@ def default_compiler_store(env=None):
     if explicit is not None:
         if not Path(explicit).is_absolute():
             raise ValueError("HIRSEL_CACHE_DIR must be absolute")
-        return Path(explicit)
+        return Path(explicit) / "store"
     xdg = source.get("XDG_CACHE_HOME")
     if xdg and Path(xdg).is_absolute():
         base = Path(xdg)
