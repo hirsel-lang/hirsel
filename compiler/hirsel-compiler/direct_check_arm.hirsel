@@ -26,6 +26,8 @@ const FLOATS: u64 = 8
 
 type Arm {
     locs: u64,
+    pages: List[u64],
+    words: List[u64],
     frame: u64,
     status: u64,
     // The bits of each value a constant defines, by name.
@@ -44,7 +46,9 @@ type Facts {
     kept: u64,
     closing: u64,
     floats: List[u64],
-    bits: List[u64]
+    bits: List[u64],
+    quad: Option[(u8, u64, u64)],
+    copies: Copies
 }
 
 fn arm_constants(b: ir.Body) -> List[Option[u64]] {
@@ -71,6 +75,7 @@ fn arm_constant(c: Arm, name: u64) -> Option[u64] {
 }
 
 fn forget_floats(mut f: Facts) {
+    f.quad = None
     list.clear(mut f.floats)
     list.clear(mut f.bits)
     for _ in 0u64 .. FLOATS {
@@ -118,6 +123,11 @@ fn float_write(
     if i >= FLOATS {
         return Error(Shape(block: block, op: op))
     }
+    if let Some((q, _, _)) = f.quad {
+        if q == r {
+            f.quad = None
+        }
+    }
     f.floats[i] = tag
     f.bits[i] = bits
     Ok(())
@@ -125,6 +135,80 @@ fn float_write(
 
 fn status_like(t: u64) -> bool {
     t == ZERO || t == STATUS || t == MAYBE
+}
+
+// Only words named by physical frame accesses need a cell per block. Index
+// the status first, then allocate a word directory only for each touched page.
+// The scan may include dead accesses. arm_run still proves the base at each use.
+fn index_word(mut c: Arm, off: u64) {
+    if off >= c.frame || off % 8 != 0 {
+        return
+    }
+    let page = off / direct_aarch64.PAGE
+    if c.pages[page] == UNKNOWN {
+        c.pages[page] = list.len(c.words)
+        let left = c.frame - page * direct_aarch64.PAGE
+        let size = if left < direct_aarch64.PAGE {
+            left
+        } else {
+            direct_aarch64.PAGE
+        }
+        for _ in 0u64 .. size / 8 {
+            list.push(mut c.words, UNKNOWN)
+        }
+    }
+    let at = c.pages[page] + (off % direct_aarch64.PAGE) / 8
+    if c.words[at] == UNKNOWN {
+        c.words[at] = c.locs
+        c.locs += 1
+    }
+}
+
+fn index_frame(mut c: Arm, p: direct_aarch64.Plan) {
+    list.fill(mut c.pages, 1 + (p.frame - 1) / direct_aarch64.PAGE, UNKNOWN)
+    index_word(mut c, p.status)
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        let mut far = UNKNOWN
+        for j in 0u64 .. list.len(ops) {
+            let mut base = aarch64.SP
+            let mut addr = 0u64
+            let mut pair = false
+            match ops[j] {
+                direct_aarch64.Do(
+                    aarch64.ArithImm(op: aarch64.Add, rd: rd, rn: rn, imm: imm, ..),
+                ) => {
+                    if rd == aarch64.FAR && rn == aarch64.SP {
+                        far = imm
+                    }
+                    continue
+                }
+                direct_aarch64.Do(aarch64.Scaled(rn: rn, offset: o, ..)) => {
+                    base = rn
+                    addr = o
+                }
+                direct_aarch64.Quad(rn: rn, offset: o, ..) => {
+                    base = rn
+                    addr = o
+                    pair = true
+                }
+                _ => {
+                    continue
+                }
+            }
+            if base == aarch64.FAR && far < p.frame && addr < p.frame {
+                addr += far
+            } else if base != aarch64.SP {
+                continue
+            }
+            if addr < p.frame && addr % 8 == 0 {
+                index_word(mut c, p.frame - addr - 8)
+                if pair && addr + 16 <= p.frame {
+                    index_word(mut c, p.frame - addr - 16)
+                }
+            }
+        }
+    }
 }
 
 fn arm_index(c: Arm, at: machine.Loc) -> Option[u64] {
@@ -138,10 +222,14 @@ fn arm_index(c: Arm, at: machine.Loc) -> Option[u64] {
             }
         }
         machine.Slot(off) => {
-            if off % 8 != 0 {
+            if off >= c.frame || off % 8 != 0 {
                 return None
             }
-            let i = ARM_REGS + off / 8
+            let page = c.pages[off / direct_aarch64.PAGE]
+            if page == UNKNOWN {
+                return None
+            }
+            let i = c.words[page + (off % direct_aarch64.PAGE) / 8]
             if i < c.locs {
                 Some(i)
             } else {
@@ -195,8 +283,8 @@ fn arm_join(mut c: Arm, to: u64, s: List[u64]) {
     }
 }
 
-fn arm_status_ok(c: Arm, s: List[u64]) -> bool {
-    s[ARM_REGS + c.status / 8] == STATUS
+fn arm_status_ok(s: List[u64]) -> bool {
+    s[ARM_REGS] == STATUS
 }
 
 // Control leaving machine block `from` for `to` with state `s`.
@@ -241,7 +329,7 @@ fn arm_transfer(
                     if ir.fail_of(b, b.insts[k]) != Some(ir.BlockId(id: int.narrow(t))) {
                         return Error(FailEdge(inst: k))
                     }
-                    if !arm_status_ok(c, s) {
+                    if !arm_status_ok(s) {
                         return Error(Status(block: from, op: op))
                     }
                 }
@@ -251,7 +339,7 @@ fn arm_transfer(
                             if int.widen(x.id) != t {
                                 return Error(Shape(block: from, op: op))
                             }
-                            if !arm_status_ok(c, s) {
+                            if !arm_status_ok(s) {
                                 return Error(Status(block: from, op: op))
                             }
                         }
@@ -323,7 +411,7 @@ fn arm_transfer(
                 }
                 _ => {}
             }
-            if !arm_status_ok(c, s) {
+            if !arm_status_ok(s) {
                 return Error(Status(block: from, op: op))
             }
         }
@@ -362,6 +450,7 @@ fn arm_write(
         f.kept = UNKNOWN
     }
     s[i] = tag
+    remember(mut f.copies, i, tag)
     Ok(())
 }
 
@@ -398,7 +487,7 @@ fn frame_word(
     let Some(o) = int.checked_add(base, offset) else {
         return Error(Shape(block: block, op: op))
     }
-    if o % 8 != 0 || o + 8 > c.frame {
+    if o % 8 != 0 || o >= c.frame {
         return Error(Shape(block: block, op: op))
     }
     Ok(Some(machine.Slot(c.frame - 8 - o)))
@@ -455,6 +544,9 @@ fn arm_access(
         if tag == CONST {
             tag = STATUS
         }
+    }
+    if let Some(loc) = arm_index(c, at) {
+        remember(mut f.copies, loc, tag)
     }
     arm_set(c, mut s, at, tag, block, op)
 }
@@ -724,7 +816,15 @@ fn arm_run(b: ir.Body, p: direct_aarch64.Plan, mut c: Arm, i: u64) -> Result[(),
         closing: 0,
         floats: list.new(),
         bits: list.new(),
+        quad: None,
+        copies: Copies(first: list.new(), writes: list.new()),
     )
+    if c.locs > 256 && body != None && list.len(blk.ops) > 256 {
+        list.fill(mut f.copies.first, ir.names(b), UNKNOWN)
+        for loc in 0u64 .. c.locs {
+            remember(mut f.copies, loc, s[loc])
+        }
+    }
     forget_floats(mut f)
     // The opening form: 0 before the pair store, 1 before the frame pointer, 2 while sp
     // falls, 3 once the frame is open.
@@ -868,6 +968,54 @@ fn arm_run(b: ir.Body, p: direct_aarch64.Plan, mut c: Arm, i: u64) -> Result[(),
                     return Error(Shape(block: i, op: j))
                 }
             }
+            direct_aarch64.Extremum(prec: prec, maximum: maximum) => {
+                let kind = if maximum {
+                    direct_aarch64.Maximum
+                } else {
+                    direct_aarch64.Minimum
+                }
+                let want = direct_aarch64.Float(kind: kind, prec: prec)
+                if !g.open || g.term || direct_aarch64.float_op(b, g.inst) != Some(want) {
+                    return Error(Shape(block: i, op: j))
+                }
+                float_read(f, 0, i, j)?
+                float_read(f, 1, i, j)?
+                float_write(mut f, 2, RESULT, 0, i, j)?
+            }
+            direct_aarch64.Quad(load: load, rt: rt, rn: rn, offset: off) => {
+                let machine.Edge(..) = blk.kind else {
+                    return Error(Shape(block: i, op: j))
+                }
+                if rt >= 8 || off % 16 != 0 || off >= 65536 {
+                    return Error(Shape(block: i, op: j))
+                }
+                let Some(machine.Slot(lo)) = frame_word(c, f, rn, off, i, j)? else {
+                    return Error(Shape(block: i, op: j))
+                }
+                if lo % 16 != 8 {
+                    return Error(Shape(block: i, op: j))
+                }
+                let first = machine.Slot(lo)
+                let second = machine.Slot(lo - 8)
+                if lo == c.status || lo - 8 == c.status {
+                    return Error(Status(block: i, op: j))
+                }
+                if load {
+                    let a = arm_get(c, s, first, i, j)?
+                    let b = arm_get(c, s, second, i, j)?
+                    float_write(mut f, rt, UNKNOWN, 0, i, j)?
+                    f.quad = Some((rt, a, b))
+                } else {
+                    let Some((q, a, b)) = f.quad else {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    if rt != q {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    arm_set(c, mut s, first, a, i, j)?
+                    arm_set(c, mut s, second, b, i, j)?
+                }
+            }
             direct_aarch64.Do(insn) => arm_insn(c, mut s, mut f, insn, drop_stub, i, j)?,
             direct_aarch64.Goto(toward: t, to: to) => {
                 match t {
@@ -957,8 +1105,11 @@ fn arm_run(b: ir.Body, p: direct_aarch64.Plan, mut c: Arm, i: u64) -> Result[(),
                 if have != RESULT && have != ZERO && have != CONST {
                     return Error(Result(block: i, op: j))
                 }
-                kill(mut s, name)
+                invalidate(mut f.copies, mut s, name)
                 arm_set(c, mut s, at, name, i, j)?
+                if let Some(loc) = arm_index(c, at) {
+                    remember(mut f.copies, loc, name)
+                }
                 list.push(mut g.defines, name)
             }
         }
@@ -1004,21 +1155,24 @@ pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
             return Error(Shape(block: mb, op: 0))
         }
     }
-    if p.status + 8 > p.frame {
-        return Error(Shape(block: 0, op: 0))
-    }
-    let locs = ARM_REGS + p.frame / 8
-    let Some(cells) = int.checked_mul(nb, locs) else {
+    if p.frame > direct_aarch64.FRAME_LIMIT || p.status >= p.frame {
         return Error(Shape(block: 0, op: 0))
     }
     let mut c = Arm(
-        locs: locs,
+        locs: ARM_REGS,
+        pages: list.new(),
+        words: list.new(),
         frame: p.frame,
         status: p.status,
         consts: arm_constants(b),
         states: list.new(),
         changed: false,
     )
+    index_frame(mut c, p)
+    let locs = c.locs
+    let Some(cells) = int.checked_mul(nb, locs) else {
+        return Error(Shape(block: 0, op: 0))
+    }
     list.fill(mut c.states, cells, TOP)
     for i in 0u64 .. locs {
         c.states[i] = UNKNOWN

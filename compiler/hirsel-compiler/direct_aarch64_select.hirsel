@@ -188,6 +188,65 @@ fn status(mut ops: List[Op], s: Sel, code: u32) -> Result[(), SelectFault] {
     Ok(())
 }
 
+// Decode one scheduled spill access through ip1, including its optional far base.
+fn spill(insns: List[aarch64.Insn], at: u64, access: aarch64.Access) -> Option[(u64, u64)] {
+    if at >= list.len(insns) {
+        return None
+    }
+    let mut i = at
+    let mut base = aarch64.SP
+    let mut off = 0u64
+    if let aarch64.ArithImm(
+        op: aarch64.Add,
+        width: aarch64.X64,
+        rd: rd,
+        rn: rn,
+        imm: imm,
+    ) = insns[i] {
+        if rd != aarch64.FAR || rn != aarch64.SP || i + 1 >= list.len(insns) {
+            return None
+        }
+        base = rd
+        off = imm
+        i += 1
+    }
+    let aarch64.Scaled(access: a, size: aarch64.Double, rt: rt, rn: rn, offset: o) = insns[i] else {
+        return None
+    }
+    if rt != aarch64.IP1 || rn != base || a != access {
+        return None
+    }
+    Some((off + o, i + 1))
+}
+
+fn quad(mut ops: List[Op], load: bool, off: u64) {
+    if off < 65536 {
+        list.push(mut ops, Quad(load: load, rt: 7, rn: aarch64.SP, offset: off))
+    } else {
+        adjust(mut ops, false, aarch64.FAR, aarch64.SP, off & ~0xFFFu64)
+        list.push(mut ops, Quad(load: load, rt: 7, rn: aarch64.FAR, offset: off & 0xFFF))
+    }
+}
+
+// Fuse only after cycle resolution. Aligned pairs in the same order are
+// disjoint, so loading the second word before the first store is safe.
+fn spill_pair(mut ops: List[Op], insns: List[aarch64.Insn], at: u64) -> Option[u64] {
+    let (a, i) = spill(insns, at, aarch64.Load)?
+    let (b, j) = spill(insns, i, aarch64.Store)?
+    let (c, k) = spill(insns, j, aarch64.Load)?
+    let (d, end) = spill(insns, k, aarch64.Store)?
+    if a % 16 == 0 && c == a + 8 && b % 16 == 0 && d == b + 8 {
+        quad(mut ops, true, a)
+        quad(mut ops, false, b)
+    } else if c % 16 == 0 && a == c + 8 && d % 16 == 0 && b == d + 8 {
+        quad(mut ops, true, c)
+        quad(mut ops, false, d)
+    } else {
+        return None
+    }
+    Some(end)
+}
+
 fn transfers(
     mut ops: List[Op],
     frame: u64,
@@ -201,8 +260,14 @@ fn transfers(
         list.push(mut f, loc(frame, src[i]))
     }
     let insns = aarch64.transfers(d, f) ?=> Moves
-    for i in 0u64 .. list.len(insns) {
-        emit(mut ops, insns[i])
+    let mut i = 0u64
+    while i < list.len(insns) {
+        if let Some(next) = spill_pair(mut ops, insns, i) {
+            i = next
+        } else {
+            emit(mut ops, insns[i])
+            i += 1
+        }
     }
     Ok(())
 }
@@ -547,6 +612,17 @@ fn canonical(mut ops: List[Op], p: aarch64.Prec) {
     emit(mut ops, aarch64.FSelect(prec: p, cond: aarch64.Vs, rd: 0, rn: 1, rm: 0))
 }
 
+// FMIN/FMAX propagate NaNs. Select the other input for either unordered
+// self-compare, then let canonical() handle the two-NaN case. FMINNM/FMAXNM
+// alone would still propagate a lone signalling NaN.
+fn extremum(mut ops: List[Op], p: aarch64.Prec, maximum: bool) {
+    list.push(mut ops, Extremum(prec: p, maximum: maximum))
+    emit(mut ops, aarch64.FCompare(prec: p, rn: 0, rm: 0))
+    emit(mut ops, aarch64.FSelect(prec: p, cond: aarch64.Vs, rd: 2, rn: 1, rm: 2))
+    emit(mut ops, aarch64.FCompare(prec: p, rn: 1, rm: 1))
+    emit(mut ops, aarch64.FSelect(prec: p, cond: aarch64.Vs, rd: 0, rn: 0, rm: 2))
+}
+
 // v0 as a result of precision `p`, through t0.
 fn float_result(mut ops: List[Op], s: Sel, name: u64, p: aarch64.Prec) {
     let w = float_width(p)
@@ -688,6 +764,8 @@ fn float_call(
     let mut out = p
     match f.kind {
         Arith(op) => emit(mut ops, aarch64.FArith(op: op, prec: p, rd: 0, rn: 0, rm: 1)),
+        Minimum => extremum(mut ops, p, false),
+        Maximum => extremum(mut ops, p, true),
         MulAdd => emit(mut ops, aarch64.FMadd(prec: p, rd: 0, rn: 0, rm: 1, ra: 2)),
         Unary(op) => emit(mut ops, aarch64.FUnary(op: op, prec: p, rd: 0, rn: 0)),
         Widen => {

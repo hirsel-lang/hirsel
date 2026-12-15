@@ -28,12 +28,13 @@ const MAX: u64 = 0x7FFFFFFFFFFFFFFF
 
 const ALL: u64 = 0xFFFFFFFFFFFFFFFF
 
-// Executor state: x0..x30, the low doubleword of v0..v31, sp, pc, the condition flags,
+// Executor state: x0..x30, both halves of v0..v31, sp, pc, the condition flags,
 // the stack's doublewords, the lowest stack address stored to, and the read-only image
 // (at address 0) and heap.
 type Cpu {
     x: List[u64],
     vr: List[u64],
+    upper: List[u64],
     sp: u64,
     pc: u64,
     n: bool,
@@ -75,6 +76,7 @@ fn cpu(
     list.fill(mut mem, words, 0xA5A5A5A5A5A5A5A5)
     Cpu(
         x: x,
+        upper: clone(vr),
         vr: vr,
         sp: STACK_TOP,
         pc: entry,
@@ -609,10 +611,20 @@ fn exec(mut c: Cpu, w: u32) {
         access(mut c, w, addr, size)
     } else if w & 0xFFFFFC1F == 0xD61F0000 {
         c.pc = xr(c, rn)
+    } else if w & 0xFF800000 == 0x3D800000 {
+        let addr = base_of(c, rn) + field(w, 10, 12) * 16
+        if field(w, 22, 1) == 1 {
+            c.vr[rd] = load_at(c, addr, 8)
+            c.upper[rd] = load_at(c, addr + 8, 8)
+        } else {
+            store_at(mut c, addr, 8, c.vr[rd])
+            store_at(mut c, addr + 8, 8, c.upper[rd])
+        }
     } else if (w >> 24) & 0x3F == 0x3D && field(w, 30, 2) >= 2 && field(w, 23, 1) == 0 {
         let size = 1u64 << field(w, 30, 2)
         let addr = base_of(c, rn) + field(w, 10, 12) * size
         if field(w, 22, 1) == 1 {
+            c.upper[rd] = 0
             c.vr[rd] = load_at(c, addr, size)
         } else {
             store_at(mut c, addr, size, c.vr[rd])
@@ -1711,4 +1723,119 @@ fn wide_products_floor_quotients_and_decimal_digits_use_their_widths() -> Result
     assert(fp_value(digit, [47]) == 0 && fp_value(digit, [48]) == 1)
     assert(fp_value(digit, [57]) == 1 && fp_value(digit, [58]) == 0)
     Ok(())
+}
+
+@test
+fn direct_aarch64_quad_spills_preserve_both_edge_arguments() -> Result[(), ()] {
+    assert(direct_aarch64.quad_word(true, 7, 31, 16) == Ok(0x3DC007E7u32))
+    assert(direct_aarch64.quad_word(false, 7, 31, 32) == Ok(0x3D800BE7u32))
+    assert(direct_aarch64.quad_word(true, 31, 8, 65520) == Ok(0x3DFFFD1Fu32))
+    assert(direct_aarch64.quad_word(true, 32, 31, 0) == Error(aarch64.Register(32)))
+    assert(direct_aarch64.quad_word(false, 0, 32, 0) == Error(aarch64.Register(32)))
+    assert(direct_aarch64.quad_word(true, 0, 31, 8) == Error(aarch64.Misaligned))
+    assert(direct_aarch64.quad_word(false, 0, 31, 65536) == Error(aarch64.Range))
+    for n in [1025u64, 9001u64] {
+        let text = "graph v1\nvalues \(n)\nb0(v1, v2):\n  jump b1(v1, v2)\nb1(v3, v4):\n  return v3, v4\n"
+        let args: List[u64] = [0x0123456789ABCDEFu64, 0xFEDCBA9876543210]
+        let x = returned(run_body(text, args, 100, 0))
+        assert(x[0] == args[0] && x[1] == 0 && x[2] == args[1])
+        let b = load(text)
+        let p = arm_plan_of(b)
+        let edge = arm_block(p, machine.Edge(edge: 0))
+        let ops = view p.blocks[edge].ops
+        let store = list.len(ops) - 2
+        let direct_aarch64.Quad(load: false, rt: rt, rn: rn, offset: off) = ops[store] else {
+            fail("expected a paired spill")
+        }
+        let mut bad = clone(p)
+        bad.blocks[edge].ops[
+            store
+        ] = direct_aarch64.Quad(load: false, rt: rt - 1, rn: rn, offset: off)
+        assert(direct_check.arm_plan(b, bad) == Error(direct_check.Shape(block: edge, op: store)))
+        bad.blocks[edge].ops[
+            store
+        ] = direct_aarch64.Quad(load: false, rt: rt, rn: rn, offset: off + 8)
+        assert(direct_check.arm_plan(b, bad) == Error(direct_check.Shape(block: edge, op: store)))
+        if n == 1025 {
+            let mut lost = clone(p)
+            lost.blocks[edge].ops = arm_without(ops, 0)
+            assert(direct_check.arm_plan(b, lost) == Error(direct_check.Shape(block: edge, op: 0)))
+            let mut clobbered = clone(p)
+            let scalar = aarch64.FMoveImm(prec: aarch64.F64, rd: rt, imm8: 0)
+            list.insert(mut clobbered.blocks[edge].ops, store, direct_aarch64.Do(scalar))
+            assert(
+                direct_check.arm_plan(b, clobbered)
+                    == Error(direct_check.Shape(block: edge, op: store + 1)),
+            )
+            bad.blocks[edge].ops[
+                store
+            ] = direct_aarch64.Quad(load: false, rt: rt, rn: rn, offset: p.frame - 32)
+            assert(
+                direct_check.arm_plan(b, bad) == Error(direct_check.Status(block: edge, op: store)),
+            )
+            bad.blocks[edge].ops[
+                store
+            ] = direct_aarch64.Quad(load: false, rt: rt, rn: rn, offset: p.frame)
+            assert(
+                direct_check.arm_plan(b, bad) == Error(direct_check.Shape(block: edge, op: store)),
+            )
+        }
+    }
+    Ok(())
+}
+
+@test
+fn direct_aarch64_plan_checks_sparse_frames_at_the_limit() -> Result[(), ()] {
+    let mut text = "graph v1\nvalues 2\nb0(v0, v1):\n"
+    for i in 1u64 .. 97 {
+        string.push(mut text, "  jump b\(i)\nb\(i):\n")
+    }
+    string.push(mut text, "  return v1\n")
+    let b = load(text)
+    let mut p = arm_plan_of(b)
+    // Keep the sp-relative status access fixed while padding below the frame record.
+    let mut old: List[direct_aarch64.Op] = list.new()
+    direct_aarch64.prologue(mut old, p.frame)
+    let mut entry: List[direct_aarch64.Op] = list.new()
+    direct_aarch64.prologue(mut entry, direct_aarch64.FRAME_LIMIT)
+    for i in list.len(old) .. list.len(p.blocks[0].ops) {
+        list.push(mut entry, p.blocks[0].ops[i])
+    }
+    p.blocks[0].ops = take entry
+    p.status += direct_aarch64.FRAME_LIMIT - p.frame
+    p.frame = direct_aarch64.FRAME_LIMIT
+    assert(direct_check.arm_plan(b, p) == Ok(()))
+    let last = p.body[96]
+    let at = first_op(p, last, 0, EXPECT_X0)
+    p.blocks[last].ops[at] = direct_aarch64.Expect(loc: machine.Reg(0), name: 0)
+    assert(
+        direct_check.arm_plan(b, p)
+            == Error(direct_check.Contents(block: last, op: at, want: 0, have: 1)),
+    )
+    Ok(())
+}
+
+@test
+fn direct_aarch64_plan_checks_dense_spills_across_pages() -> Result[(), ()] {
+    let mut text = "graph v1\nvalues 4096\nb0:\n"
+    for i in 0u64 .. 4096 {
+        string.push(mut text, "  v\(i) = const \(i + 1)\n")
+    }
+    string.push(mut text, "  return v0, v4095\n")
+    let b = load(text)
+    let mut p = arm_plan_of(b)
+    assert(direct_check.arm_plan(b, p) == Ok(()))
+    let body = p.body[0]
+    for j in 0u64 .. list.len(p.blocks[body].ops) {
+        let direct_aarch64.Expect(loc: at, name: 4095) = p.blocks[body].ops[j] else {
+            continue
+        }
+        p.blocks[body].ops[j] = direct_aarch64.Expect(loc: at, name: 0)
+        assert(
+            direct_check.arm_plan(b, p)
+                == Error(direct_check.Contents(block: body, op: j, want: 0, have: 4095)),
+        )
+        return Ok(())
+    }
+    fail("missing second result")
 }
