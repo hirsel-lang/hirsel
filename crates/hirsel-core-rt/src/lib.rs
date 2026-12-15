@@ -138,6 +138,8 @@ mod net_tests;
 #[cfg(test)]
 mod shared_detach_tests;
 #[cfg(test)]
+mod shared_select_caller_tests;
+#[cfg(test)]
 mod shared_select_tests;
 #[cfg(test)]
 mod sleep_subms_tests;

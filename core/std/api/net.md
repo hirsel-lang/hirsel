@@ -121,6 +121,33 @@ key, credit)` replaces the remaining allowance. Set it to zero to pause one memb
 while other members continue, then set it to the next allowance to resume.
 Both operations return `Result[(), NetError]`. [Shared receives](../../../docs/spec/net.md#net-20-shared-receives)
 
+## Selective receive and service-class control
+
+`net.SelectScheduler`, `net.SelectiveSet`, and `net.ClassSetControl` build generic
+service-class selection over `host.shared_hints` and `host.shared_take_selected`:
+
+- **Monotonic host keys.** Every admitted member receives an opaque `SelectiveTicket`
+  paired with the set's `Unique` identity and a strictly monotonic, never-reused
+  `host_key: u64`. Removing a member frees its `logical_id` for immediate reuse while
+  retiring its `host_key` permanently so a stale ticket or stale discovery hint never
+  reads a replacement socket.
+- **Priority with bounded round fairness.** Up to eight `ServiceClass` tiers (0 highest)
+  schedule in priority order up to each class's `round_budget_bytes` before yielding to
+  ready lower-priority classes, refilling all budgets once every ready class has spent its
+  round budget. `net.select_next`, `net.selective_discover_and_select`, and
+  `net.selective_take` perform zero heap allocations (`noalloc`) and report
+  `HintsOverflow(observed)` rather than ranking a truncated prefix.
+- **Pre-issue refusals.** Non-credit/unbounded, served, and simulated transports as well as
+  recorded runs and zero-room buffers are refused before issuing host discovery or reads.
+  Native credit-controlled TLS members surface incomplete-record `TimedOut` as
+  `SelectiveWouldBlock` without spending credit or rearming.
+- **Explicit park rearm protocol.** `EmptyDiscovery` does not prove a set is drained and
+  never rearms its note. `net.selective_prepare_park` requires deferred members to be
+  paused (`credit == 0`), drains `host.shared_writable` to `TimedOut` to rearm the note,
+  and re-runs `host.shared_hints` once before returning `ReadyToPark`.
+- **Separate-class-sets control.** `net.ClassSetControl` runs the same monotonic key and
+  round-budget policy across one `SharedReceive` per class using ordinary FIFO takes.
+
 ## Full writes and exact reads
 
 `send_all(mut w, first, second, until)` sends two byte spans in order using

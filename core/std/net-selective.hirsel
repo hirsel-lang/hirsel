@@ -1,0 +1,1132 @@
+/// Maximum number of distinct service classes supported by one selective scheduler.
+pub const SELECTIVE_MAX_CLASSES: u8 = 8
+
+/// Transport and registration kind of a read member submitted to a selective set.
+///
+/// Only native credit-controlled plain TCP and TLS members are admissible for
+/// selective readiness discovery and single-member selection. Plain unbounded
+/// members may prefetch ahead of takes on io_uring, and served or simulated
+/// members use distinct non-selectable host paths; all three are refused before
+/// issue rather than silently falling back to FIFO.
+pub type SelectiveTransport: key =
+    CreditNativePlain
+    | CreditNativeTls
+    | PlainUnbounded
+    | Served
+    | SimWorld
+
+/// Whether the owning run is live or recording/replaying. Selective receive is
+/// refused before issue in recorded runs.
+pub type SelectiveRecording: key = LiveRun | RecordedRun
+
+/// Opaque generation-tagged registration handle minted by a selective scheduler.
+///
+/// `host_key` is strictly monotonic per scheduler instance and is never reused
+/// after removal, even when the caller reuses `logical_id` for a new socket.
+pub opaque type SelectiveTicket: key {
+    set_id: Unique,
+    host_key: u64,
+    logical_id: u64
+}
+
+/// Configuration for one service class. Lower class ids have higher priority
+/// (0 is highest). `round_budget_bytes` caps how many bytes the class takes in
+/// one fairness round before yielding to ready lower-priority classes.
+/// `max_take_bytes` bounds any single selected take in this class.
+pub type ServiceClass: plain {
+    round_budget_bytes: u64,
+    max_take_bytes: u64
+}
+
+/// Snapshot of a registered live member's scheduling metadata.
+pub type SelectiveMember: plain {
+    host_key: u64,
+    logical_id: u64,
+    transport: SelectiveTransport,
+    class_id: u8,
+    rank: u64,
+    credit: u64,
+    deferred: bool,
+    ended: bool
+}
+
+/// Refusal and host-propagation errors for selective receive control.
+pub type SelectiveError: send =
+    WrongSelectiveSet
+    | StaleTicket
+    | DuplicateLogicalId
+    | KeySpaceExhausted
+    | InvalidServiceClass
+    | InvalidClassBudget
+    | UnsupportedSelectiveTransport(SelectiveTransport)
+    | SelectiveRecordingActive
+    | ZeroSelectiveRoom
+    | SelectiveHost(NetError)
+
+/// Result of one zero-allocation service-class selection over a discovery snapshot.
+pub type SelectDecision: key =
+    SelectMember(SelectiveTicket, u64, u8, u64)
+    | HintsOverflow(u64)
+    | EmptyDiscovery
+
+/// Outcome of servicing one selected member.
+pub type SelectiveTake: key =
+    SelectiveBytes(SelectiveTicket, u8, u64)
+    | SelectiveEnded(SelectiveTicket, u8)
+    | SelectiveWouldBlock(SelectiveTicket, u8)
+
+/// Explicit empty-discovery vs drained-set parking state.
+///
+/// An empty discovery (`host.shared_hints` returning 0) does not prove the set
+/// is drained and never rearms the automatic note. Callers must drain the rearm
+/// path (`host.shared_writable`, or `host.shared_take` when no unpaused deferred
+/// members remain) to `TimedOut`, then re-run `host.shared_hints` once before
+/// parking.
+pub type SelectivePark: key =
+    NeedRearm
+    | NeedRecheckHints
+    | ReadyToPark
+    | WorkAvailable
+    | BlockedByDeferredUnpaused
+
+const SELECTIVE_MAX_HOST_KEY: u64 = 18446744073709551615
+
+const SELECTIVE_MAX_RANK: u64 = 18446744073709551615
+
+type SelectiveParkPhase: key = ParkActive | ParkRearmedAwaitingRecheck | ParkArmedEmpty
+
+type SelectiveSlot: plain {
+    live: bool,
+    host_key: u64,
+    logical_id: u64,
+    transport: SelectiveTransport,
+    class_id: u8,
+    rank: u64,
+    credit: u64,
+    deferred: bool,
+    ended: bool
+}
+
+/// Service-class scheduler and monotonic key registry for selective shared
+/// receive sets.
+///
+/// Every admitted member receives a strictly monotonic, never-reused `host_key`
+/// paired with this scheduler's `Unique` identity. Removing a member frees its
+/// `logical_id` for immediate reuse while retiring its `host_key` permanently,
+/// so a stale ticket or stale discovery hint can never select a replacement
+/// socket.
+pub opaque type SelectScheduler {
+    set_id: Unique,
+    recording: SelectiveRecording,
+    next_host_key: u64,
+    class_count: u8,
+    class_budget: Inline[u64, 8],
+    class_max_take: Inline[u64, 8],
+    class_remaining: Inline[u64, 8],
+    slots: List[SelectiveSlot],
+    free_slots: List[u64],
+    by_host_key: Map[u64, u64],
+    by_logical_id: Map[u64, u64],
+    live_count: u64,
+    deferred_unpaused: u64,
+    park_phase: SelectiveParkPhase,
+    rounds_completed: u64
+}
+
+/// Live selective `SharedReceive` paired with its monotonic-key
+/// `SelectScheduler` and caller-owned discovery hint scratch buffer.
+pub opaque type SelectiveSet {
+    shared: SharedReceive,
+    sched: SelectScheduler,
+    hints: List[u64]
+}
+
+/// Separate-class-sets FIFO control over `SharedReceive`.
+///
+/// Uses one `SharedReceive` per service class sharing one notification channel,
+/// monotonic non-reusable host keys, and the same per-class round byte budgets
+/// as `SelectScheduler`.
+pub opaque type ClassSetControl {
+    set_id: Unique,
+    sets: List[SharedReceive],
+    class_count: u8,
+    class_budget: Inline[u64, 8],
+    class_max_take: Inline[u64, 8],
+    class_remaining: Inline[u64, 8],
+    next_host_key: u64,
+    host_key_class: Map[u64, u8],
+    host_key_logical: Map[u64, u64],
+    logical_to_host: Map[u64, u64],
+    rounds_completed: u64
+}
+
+/// Return the monotonic host key carried by `ticket`.
+pub fn selective_ticket_host_key(ticket: SelectiveTicket) -> u64 noalloc {
+    ticket.host_key
+}
+
+/// Return the application logical identifier carried by `ticket`.
+pub fn selective_ticket_logical_id(ticket: SelectiveTicket) -> u64 noalloc {
+    ticket.logical_id
+}
+
+/// Whether `transport` is admitted to a selective shared receive set.
+pub fn is_selective_transport(transport: SelectiveTransport) -> bool noalloc {
+    match transport {
+        CreditNativePlain => true,
+        CreditNativeTls => true,
+        PlainUnbounded => false,
+        Served => false,
+        SimWorld => false,
+    }
+}
+
+fn empty_selective_slot() -> SelectiveSlot noalloc {
+    SelectiveSlot(
+        live: false,
+        host_key: 0,
+        logical_id: 0,
+        transport: CreditNativePlain,
+        class_id: 0,
+        rank: 0,
+        credit: 0,
+        deferred: false,
+        ended: false,
+    )
+}
+
+fn selective_min_u64(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn selective_max_u64(a: u64, b: u64) -> u64 noalloc {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Construct a new selective-receive service-class scheduler.
+///
+/// `classes` defines 1..=8 service classes in priority order (index 0 highest).
+/// Every class must declare positive `round_budget_bytes` and `max_take_bytes`.
+pub fn new_select_scheduler(
+    recording: SelectiveRecording,
+    classes: List[ServiceClass],
+    initial_capacity: u64,
+) -> Result[SelectScheduler, SelectiveError] {
+    let count = list.len(classes)
+    if count == 0 || count > (int.widen(SELECTIVE_MAX_CLASSES) : u64) {
+        return Error(InvalidServiceClass)
+    }
+    let mut budgets: Inline[u64, 8] = [0; 8]
+    let mut max_takes: Inline[u64, 8] = [0; 8]
+    let mut remaining: Inline[u64, 8] = [0; 8]
+    for i in 0u64 .. count {
+        let cfg = classes[i]
+        if cfg.round_budget_bytes == 0 || cfg.max_take_bytes == 0 {
+            return Error(InvalidClassBudget)
+        }
+        budgets[i] = cfg.round_budget_bytes
+        max_takes[i] = cfg.max_take_bytes
+        remaining[i] = cfg.round_budget_bytes
+    }
+    let slots: List[SelectiveSlot] = list.with_capacity(initial_capacity)
+    let free_slots: List[u64] = list.with_capacity(initial_capacity)
+    let mut by_host_key: Map[u64, u64] = map.new()
+    let mut by_logical_id: Map[u64, u64] = map.new()
+    if initial_capacity != 0 {
+        map.reserve(mut by_host_key, initial_capacity)
+        map.reserve(mut by_logical_id, initial_capacity)
+    }
+    Ok(SelectScheduler(
+        set_id: unique.new(),
+        recording,
+        next_host_key: 1,
+        class_count: int.narrow(count),
+        class_budget: budgets,
+        class_max_take: max_takes,
+        class_remaining: remaining,
+        slots: take slots,
+        free_slots: take free_slots,
+        by_host_key: take by_host_key,
+        by_logical_id: take by_logical_id,
+        live_count: 0,
+        deferred_unpaused: 0,
+        park_phase: ParkActive,
+        rounds_completed: 0,
+    ))
+}
+
+/// Number of currently registered live read members.
+pub fn select_live_members(sched: SelectScheduler) -> u64 noalloc {
+    sched.live_count
+}
+
+/// Minimum hint-buffer capacity required for complete discovery without overflow.
+pub fn select_required_hint_capacity(sched: SelectScheduler) -> u64 noalloc {
+    if sched.live_count == 0 {
+        1
+    } else {
+        sched.live_count
+    }
+}
+
+/// Number of fairness budget refill rounds completed so far.
+pub fn select_rounds_completed(sched: SelectScheduler) -> u64 noalloc {
+    sched.rounds_completed
+}
+
+/// Remaining byte budget for `class_id` in the current fairness round.
+pub fn select_class_remaining(
+    sched: SelectScheduler,
+    class_id: u8,
+) -> Result[u64, SelectiveError] noalloc {
+    if class_id >= sched.class_count {
+        return Error(InvalidServiceClass)
+    }
+    Ok(sched.class_remaining[(int.widen(class_id) : u64)])
+}
+
+/// Verify pre-issue eligibility before invoking `host.shared_hints` or
+/// `host.shared_take_selected`. Refuses recorded runs and zero-room buffers
+/// before any host observation or read.
+pub fn select_check_issue(sched: SelectScheduler, room: u64) -> Result[(), SelectiveError] noalloc {
+    if room == 0 {
+        return Error(ZeroSelectiveRoom)
+    }
+    match sched.recording {
+        RecordedRun => Error(SelectiveRecordingActive),
+        LiveRun => Ok(()),
+    }
+}
+
+/// Admit a new read member, minting a fresh strictly monotonic `host_key` that
+/// will never be reused even after `logical_id` is removed and re-registered.
+pub fn select_admit_member(
+    mut sched: SelectScheduler,
+    logical_id: u64,
+    transport: SelectiveTransport,
+    class_id: u8,
+    rank: u64,
+    initial_credit: u64,
+) -> Result[SelectiveTicket, SelectiveError] {
+    if let RecordedRun = sched.recording {
+        return Error(SelectiveRecordingActive)
+    }
+    if !is_selective_transport(transport) {
+        return Error(UnsupportedSelectiveTransport(transport))
+    }
+    if class_id >= sched.class_count {
+        return Error(InvalidServiceClass)
+    }
+    if let Some(_) = map.get(sched.by_logical_id, logical_id) {
+        return Error(DuplicateLogicalId)
+    }
+    if sched.next_host_key == SELECTIVE_MAX_HOST_KEY {
+        return Error(KeySpaceExhausted)
+    }
+    let host_key = sched.next_host_key
+    let slot_state = SelectiveSlot(
+        live: true,
+        host_key,
+        logical_id,
+        transport,
+        class_id,
+        rank,
+        credit: initial_credit,
+        deferred: false,
+        ended: false,
+    )
+    let slot_index = match list.pop(mut sched.free_slots) {
+        Some(idx) => {
+            let _ = list.set(mut sched.slots, idx, slot_state)
+            idx
+        },
+        None => {
+            let idx = list.len(sched.slots)
+            list.push(mut sched.slots, slot_state)
+            idx
+        },
+    }
+    map.insert(mut sched.by_host_key, host_key, slot_index)
+    map.insert(mut sched.by_logical_id, logical_id, slot_index)
+    sched.next_host_key += 1
+    sched.live_count += 1
+    sched.park_phase = ParkActive
+    Ok(SelectiveTicket(set_id: sched.set_id, host_key, logical_id))
+}
+
+fn resolve_selective_slot(
+    sched: SelectScheduler,
+    ticket: SelectiveTicket,
+) -> Result[u64, SelectiveError] noalloc {
+    if ticket.set_id != sched.set_id {
+        return Error(WrongSelectiveSet)
+    }
+    let Some(idx_view) = map.get(sched.by_host_key, ticket.host_key) else {
+        return Error(StaleTicket)
+    }
+    let idx = idx_view
+    let slot = sched.slots[idx]
+    if !slot.live || slot.host_key != ticket.host_key || slot.logical_id != ticket.logical_id {
+        return Error(StaleTicket)
+    }
+    Ok(idx)
+}
+
+/// Inspect a live member by ticket. Fails with `WrongSelectiveSet` or
+/// `StaleTicket` if removed or replaced.
+pub fn select_member_info(
+    sched: SelectScheduler,
+    ticket: SelectiveTicket,
+) -> Result[SelectiveMember, SelectiveError] noalloc {
+    let idx = resolve_selective_slot(sched, ticket)?
+    let s = sched.slots[idx]
+    Ok(SelectiveMember(
+        host_key: s.host_key,
+        logical_id: s.logical_id,
+        transport: s.transport,
+        class_id: s.class_id,
+        rank: s.rank,
+        credit: s.credit,
+        deferred: s.deferred,
+        ended: s.ended,
+    ))
+}
+
+/// Resolve a live ticket from a caller's logical identifier.
+pub fn select_ticket_for_logical_id(
+    sched: SelectScheduler,
+    logical_id: u64,
+) -> Option[SelectiveTicket] noalloc {
+    let Some(idx_view) = map.get(sched.by_logical_id, logical_id) else {
+        return None
+    }
+    let s = sched.slots[idx_view]
+    if !s.live {
+        return None
+    }
+    Some(SelectiveTicket(set_id: sched.set_id, host_key: s.host_key, logical_id: s.logical_id))
+}
+
+/// Resolve a live ticket from a host key returned by `host.shared_hints`.
+/// Returns `None` if the key is stale or removed.
+pub fn select_resolve_hint_key(
+    sched: SelectScheduler,
+    host_key: u64,
+) -> Option[SelectiveTicket] noalloc {
+    let Some(idx_view) = map.get(sched.by_host_key, host_key) else {
+        return None
+    }
+    let s = sched.slots[idx_view]
+    if !s.live || s.host_key != host_key {
+        return None
+    }
+    Some(SelectiveTicket(set_id: sched.set_id, host_key: s.host_key, logical_id: s.logical_id))
+}
+
+/// Remove a registered member, freeing `logical_id` for immediate reuse while
+/// retiring `ticket.host_key` permanently.
+pub fn select_remove_member(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+) -> Result[u64, SelectiveError] {
+    let idx = resolve_selective_slot(sched, ticket)?
+    let old = list.set(mut sched.slots, idx, empty_selective_slot())
+    if old.deferred && old.credit != 0 && !old.ended {
+        sched.deferred_unpaused -= 1
+    }
+    let _ = map.remove(mut sched.by_host_key, old.host_key)
+    let _ = map.remove(mut sched.by_logical_id, old.logical_id)
+    list.push(mut sched.free_slots, idx)
+    sched.live_count -= 1
+    sched.park_phase = ParkActive
+    Ok(old.host_key)
+}
+
+/// Dynamically reclassify a live member without allocating.
+pub fn select_set_class(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+    new_class: u8,
+) -> Result[(), SelectiveError] noalloc {
+    if new_class >= sched.class_count {
+        return Error(InvalidServiceClass)
+    }
+    let idx = resolve_selective_slot(sched, ticket)?
+    let mut s = sched.slots[idx]
+    s.class_id = new_class
+    let _ = list.set(mut sched.slots, idx, s)
+    Ok(())
+}
+
+/// Dynamically update a live member's intra-class rank (smaller rank is higher
+/// priority; equal ranks preserve FIFO hint order).
+pub fn select_set_rank(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+    new_rank: u64,
+) -> Result[(), SelectiveError] noalloc {
+    let idx = resolve_selective_slot(sched, ticket)?
+    let mut s = sched.slots[idx]
+    s.rank = new_rank
+    let _ = list.set(mut sched.slots, idx, s)
+    Ok(())
+}
+
+/// Update tracked byte allowance after calling `host.shared_credit`.
+pub fn select_set_credit(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+    new_credit: u64,
+) -> Result[(), SelectiveError] noalloc {
+    let idx = resolve_selective_slot(sched, ticket)?
+    let mut s = sched.slots[idx]
+    let was_deferred_unpaused = s.deferred && s.credit != 0 && !s.ended
+    s.credit = new_credit
+    let now_deferred_unpaused = s.deferred && s.credit != 0 && !s.ended
+    if was_deferred_unpaused && !now_deferred_unpaused {
+        sched.deferred_unpaused -= 1
+    } else if !was_deferred_unpaused && now_deferred_unpaused {
+        sched.deferred_unpaused += 1
+    }
+    let _ = list.set(mut sched.slots, idx, s)
+    if new_credit != 0 && !s.ended {
+        sched.park_phase = ParkActive
+    }
+    Ok(())
+}
+
+/// Mark or clear application deferral for a member. To defer across a park
+/// without busy looping, callers must also set its credit to 0.
+pub fn select_set_deferred(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+    deferred: bool,
+) -> Result[(), SelectiveError] noalloc {
+    let idx = resolve_selective_slot(sched, ticket)?
+    let mut s = sched.slots[idx]
+    let was_deferred_unpaused = s.deferred && s.credit != 0 && !s.ended
+    s.deferred = deferred
+    let now_deferred_unpaused = s.deferred && s.credit != 0 && !s.ended
+    if was_deferred_unpaused && !now_deferred_unpaused {
+        sched.deferred_unpaused -= 1
+    } else if !was_deferred_unpaused && now_deferred_unpaused {
+        sched.deferred_unpaused += 1
+    }
+    let _ = list.set(mut sched.slots, idx, s)
+    if !deferred && s.credit != 0 && !s.ended {
+        sched.park_phase = ParkActive
+    }
+    Ok(())
+}
+
+fn selective_is_better(
+    cand_class: u8,
+    cand_rank: u64,
+    best_found: bool,
+    best_class: u8,
+    best_rank: u64,
+) -> bool noalloc {
+    if !best_found {
+        return true
+    }
+    if cand_class != best_class {
+        return cand_class < best_class
+    }
+    cand_rank < best_rank
+}
+
+fn selective_refill_round(mut sched: SelectScheduler) noalloc {
+    let count: u64 = int.widen(sched.class_count)
+    for i in 0u64 .. count {
+        sched.class_remaining[i] = sched.class_budget[i]
+    }
+    sched.rounds_completed += 1
+}
+
+/// Choose the next member to service from a complete discovery snapshot
+/// `(hints, overflow)` in O(R) without allocating.
+pub fn select_next(
+    mut sched: SelectScheduler,
+    hints: List[u64],
+    overflow: bool,
+) -> Result[SelectDecision, SelectiveError] noalloc {
+    if let RecordedRun = sched.recording {
+        return Error(SelectiveRecordingActive)
+    }
+    let count = list.len(hints)
+    if overflow {
+        sched.park_phase = ParkActive
+        return Ok(HintsOverflow(count))
+    }
+
+    let mut budgeted_found = false
+    let mut budgeted_slot: u64 = 0
+    let mut budgeted_class: u8 = SELECTIVE_MAX_CLASSES
+    let mut budgeted_rank: u64 = SELECTIVE_MAX_RANK
+
+    let mut fallback_found = false
+    let mut fallback_slot: u64 = 0
+    let mut fallback_class: u8 = SELECTIVE_MAX_CLASSES
+    let mut fallback_rank: u64 = SELECTIVE_MAX_RANK
+
+    for i in 0u64 .. count {
+        let hk = hints[i]
+        let Some(idx_view) = map.get(sched.by_host_key, hk) else {
+            continue
+        }
+        let idx = idx_view
+        let s = sched.slots[idx]
+        if !s.live || s.host_key != hk || s.ended || s.credit == 0 || s.deferred {
+            continue
+        }
+        let c_idx: u64 = int.widen(s.class_id)
+        if sched.class_remaining[c_idx] > 0 {
+            if selective_is_better(
+                s.class_id,
+                s.rank,
+                budgeted_found,
+                budgeted_class,
+                budgeted_rank,
+            ) {
+                budgeted_found = true
+                budgeted_slot = idx
+                budgeted_class = s.class_id
+                budgeted_rank = s.rank
+            }
+        }
+        if selective_is_better(s.class_id, s.rank, fallback_found, fallback_class, fallback_rank) {
+            fallback_found = true
+            fallback_slot = idx
+            fallback_class = s.class_id
+            fallback_rank = s.rank
+        }
+    }
+
+    let chosen_slot = if budgeted_found {
+        budgeted_slot
+    } else if fallback_found {
+        selective_refill_round(mut sched)
+        fallback_slot
+    } else {
+        if count == 0 && sched.deferred_unpaused == 0 {
+            if let ParkRearmedAwaitingRecheck = sched.park_phase {
+                sched.park_phase = ParkArmedEmpty
+            } else {
+                sched.park_phase = ParkActive
+            }
+        } else {
+            sched.park_phase = ParkActive
+        }
+        return Ok(EmptyDiscovery)
+    }
+
+    sched.park_phase = ParkActive
+    let chosen = sched.slots[chosen_slot]
+    let c_idx: u64 = int.widen(chosen.class_id)
+    let class_cap = selective_min_u64(sched.class_max_take[c_idx], sched.class_remaining[c_idx])
+    let max_bytes = selective_min_u64(chosen.credit, selective_max_u64(class_cap, 1))
+    let ticket = SelectiveTicket(
+        set_id: sched.set_id,
+        host_key: chosen.host_key,
+        logical_id: chosen.logical_id,
+    )
+    Ok(SelectMember(ticket, chosen.host_key, chosen.class_id, max_bytes))
+}
+
+/// Record a successful selected read of `bytes_taken > 0`.
+pub fn select_on_take_bytes(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+    bytes_taken: u64,
+) -> Result[SelectiveTake, SelectiveError] noalloc {
+    let idx = resolve_selective_slot(sched, ticket)?
+    let mut s = sched.slots[idx]
+    let was_deferred_unpaused = s.deferred && s.credit != 0 && !s.ended
+    s.credit = if bytes_taken >= s.credit {
+        0
+    } else {
+        s.credit - bytes_taken
+    }
+    let now_deferred_unpaused = s.deferred && s.credit != 0 && !s.ended
+    if was_deferred_unpaused && !now_deferred_unpaused {
+        sched.deferred_unpaused -= 1
+    }
+    let c_idx: u64 = int.widen(s.class_id)
+    let rem = sched.class_remaining[c_idx]
+    sched.class_remaining[c_idx] = if bytes_taken >= rem {
+        0
+    } else {
+        rem - bytes_taken
+    }
+    let _ = list.set(mut sched.slots, idx, s)
+    sched.park_phase = ParkActive
+    Ok(SelectiveBytes(ticket, s.class_id, bytes_taken))
+}
+
+/// Record a terminal `Ok(0)` from `host.shared_take_selected`.
+pub fn select_on_take_end(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+) -> Result[SelectiveTake, SelectiveError] noalloc {
+    let idx = resolve_selective_slot(sched, ticket)?
+    let mut s = sched.slots[idx]
+    if s.deferred && s.credit != 0 && !s.ended {
+        sched.deferred_unpaused -= 1
+    }
+    s.ended = true
+    let _ = list.set(mut sched.slots, idx, s)
+    sched.park_phase = ParkActive
+    Ok(SelectiveEnded(ticket, s.class_id))
+}
+
+/// Record `Error(TimedOut)` from `host.shared_take_selected` (speculative dry
+/// hint, paused member, or incomplete TLS record). Spends zero credit and zero
+/// round budget, and does not rearm the note.
+pub fn select_on_take_would_block(
+    mut sched: SelectScheduler,
+    ticket: SelectiveTicket,
+) -> Result[SelectiveTake, SelectiveError] noalloc {
+    let idx = resolve_selective_slot(sched, ticket)?
+    let s = sched.slots[idx]
+    sched.park_phase = ParkActive
+    Ok(SelectiveWouldBlock(ticket, s.class_id))
+}
+
+/// Record that the host rearm path returned `Error(TimedOut)`.
+pub fn select_on_rearm_timed_out(mut sched: SelectScheduler) -> SelectivePark noalloc {
+    if sched.deferred_unpaused != 0 {
+        sched.park_phase = ParkActive
+        return BlockedByDeferredUnpaused
+    }
+    sched.park_phase = ParkRearmedAwaitingRecheck
+    NeedRecheckHints
+}
+
+/// Inspect the current park protocol step.
+pub fn select_park_step(sched: SelectScheduler) -> SelectivePark noalloc {
+    if sched.deferred_unpaused != 0 {
+        return BlockedByDeferredUnpaused
+    }
+    match sched.park_phase {
+        ParkActive => NeedRearm,
+        ParkRearmedAwaitingRecheck => NeedRecheckHints,
+        ParkArmedEmpty => ReadyToPark,
+    }
+}
+
+/// Reset the park state after waking from the note channel.
+pub fn select_on_note_received(mut sched: SelectScheduler) noalloc {
+    sched.park_phase = ParkActive
+}
+
+/// Construct a live selective receive set with pre-sized hint scratch storage.
+pub fn new_selective_set(
+    notes: Sender[u64],
+    note: u64,
+    recording: SelectiveRecording,
+    classes: List[ServiceClass],
+    initial_capacity: u64,
+) -> Result[SelectiveSet, SelectiveError] {
+    if let RecordedRun = recording {
+        return Error(SelectiveRecordingActive)
+    }
+    let sched = new_select_scheduler(recording, classes, initial_capacity)?
+    let shared = match host.shared_receive(notes, note) {
+        Ok(take s) => take s,
+        Error(e) => return Error(SelectiveHost(e)),
+    }
+    let hint_cap: u64 = if initial_capacity == 0 {
+        1u64
+    } else {
+        initial_capacity
+    }
+    let hints: List[u64] = list.with_capacity(hint_cap)
+    Ok(SelectiveSet(shared: take shared, sched: take sched, hints: take hints))
+}
+
+/// Add a credit-controlled native read half with monotonic non-reusable host
+/// key assignment. Refuses non-selectable transports and recorded runs before
+/// touching the host set.
+pub fn selective_add(
+    mut set: SelectiveSet,
+    take half: ReadHalf,
+    logical_id: u64,
+    transport: SelectiveTransport,
+    class_id: u8,
+    rank: u64,
+    initial_credit: u64,
+) -> Result[SelectiveTicket, SelectiveError] {
+    let ticket = match select_admit_member(
+        mut set.sched,
+        logical_id,
+        transport,
+        class_id,
+        rank,
+        initial_credit,
+    ) {
+        Ok(t) => t,
+        Error(e) => {
+            let _ = take half
+            return Error(e)
+        },
+    }
+    let hk = selective_ticket_host_key(ticket)
+    match host.shared_add_credit(mut set.shared, take half, hk, initial_credit) {
+        Ok(()) => {},
+        Error(e) => {
+            let _ = select_remove_member(mut set.sched, ticket)
+            return Error(SelectiveHost(e))
+        },
+    }
+    let needed = select_required_hint_capacity(set.sched)
+    if list.capacity(set.hints) < needed {
+        list.reserve(mut set.hints, needed - list.len(set.hints))
+    }
+    Ok(ticket)
+}
+
+/// Remove a registered member and permanently retire its host key.
+pub fn selective_remove(
+    mut set: SelectiveSet,
+    ticket: SelectiveTicket,
+) -> Result[(), SelectiveError] {
+    let hk = select_remove_member(mut set.sched, ticket)?
+    match host.shared_remove(mut set.shared, hk) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(SelectiveHost(e)),
+    }
+}
+
+/// Update a member's byte credit allowance (0 pauses it for safe deferral across a park).
+pub fn selective_credit(
+    mut set: SelectiveSet,
+    ticket: SelectiveTicket,
+    credit: u64,
+) -> Result[(), SelectiveError] {
+    let _ = select_member_info(set.sched, ticket)?
+    let hk = selective_ticket_host_key(ticket)
+    match host.shared_credit(mut set.shared, hk, credit) {
+        Ok(()) => select_set_credit(mut set.sched, ticket, credit),
+        Error(e) => Error(SelectiveHost(e)),
+    }
+}
+
+/// Dynamically reclassify a live member inside `set` without allocating.
+pub fn selective_set_class(
+    mut set: SelectiveSet,
+    ticket: SelectiveTicket,
+    new_class: u8,
+) -> Result[(), SelectiveError] noalloc {
+    select_set_class(mut set.sched, ticket, new_class)
+}
+
+/// Dynamically update a live member's intra-class rank inside `set`.
+pub fn selective_set_rank(
+    mut set: SelectiveSet,
+    ticket: SelectiveTicket,
+    new_rank: u64,
+) -> Result[(), SelectiveError] noalloc {
+    select_set_rank(mut set.sched, ticket, new_rank)
+}
+
+/// Mark or clear application deferral on a live member inside `set`.
+pub fn selective_set_deferred(
+    mut set: SelectiveSet,
+    ticket: SelectiveTicket,
+    deferred: bool,
+) -> Result[(), SelectiveError] noalloc {
+    select_set_deferred(mut set.sched, ticket, deferred)
+}
+
+/// Discover ready hints without consuming bytes or credit, then select the next
+/// member in O(R) with zero allocations.
+pub fn selective_discover_and_select(
+    mut set: SelectiveSet,
+) -> Result[SelectDecision, SelectiveError] noalloc {
+    select_check_issue(set.sched, list.capacity(set.hints))?
+    list.clear(mut set.hints)
+    let (_, overflow) = match host.shared_hints(mut set.shared, mut set.hints) {
+        Ok(pair) => pair,
+        Error(e) => return Error(SelectiveHost(e)),
+    }
+    select_next(mut set.sched, set.hints, overflow)
+}
+
+/// Service one previously selected `ticket` into `out` with zero allocations.
+pub fn selective_take(
+    mut set: SelectiveSet,
+    ticket: SelectiveTicket,
+    mut out: Bytes,
+) -> Result[SelectiveTake, SelectiveError] noalloc {
+    let room = list.capacity(out) - list.len(out)
+    select_check_issue(set.sched, room)?
+    let _ = select_member_info(set.sched, ticket)?
+    let hk = selective_ticket_host_key(ticket)
+    match host.shared_take_selected(mut set.shared, hk, mut out) {
+        Ok(0) => select_on_take_end(mut set.sched, ticket),
+        Ok(n) => select_on_take_bytes(mut set.sched, ticket, n),
+        Error(TimedOut) => select_on_take_would_block(mut set.sched, ticket),
+        Error(e) => Error(SelectiveHost(e)),
+    }
+}
+
+/// One-call zero-allocation discovery, selection, and single-member take into `out`.
+pub fn selective_step(
+    mut set: SelectiveSet,
+    mut out: Bytes,
+) -> Result[Option[SelectiveTake], SelectiveError] noalloc {
+    let room = list.capacity(out) - list.len(out)
+    select_check_issue(set.sched, room)?
+    match selective_discover_and_select(mut set)? {
+        HintsOverflow(_) => Error(SelectiveHost(NoSpace)),
+        EmptyDiscovery => Ok(None),
+        SelectMember(ticket, _, _, _) => Ok(Some(selective_take(mut set, ticket, mut out)?)),
+    }
+}
+
+/// Prepare to park without lost wakes or busy looping:
+/// 1. Refuses with `BlockedByDeferredUnpaused` if any member is deferred while
+///    still having credit > 0.
+/// 2. Drains `host.shared_writable` until `TimedOut` (setting `set.armed = true`),
+///    appending any drained writer wake to `drained_writers`.
+/// 3. Re-runs `host.shared_hints` after rearm so any readable edge that landed
+///    in the unarmed window returns `WorkAvailable` instead of parking.
+pub fn selective_prepare_park(
+    mut set: SelectiveSet,
+    mut drained_writers: List[(u64, u64)],
+) -> Result[SelectivePark, SelectiveError] {
+    if let BlockedByDeferredUnpaused = select_park_step(set.sched) {
+        return Ok(BlockedByDeferredUnpaused)
+    }
+    loop {
+        match host.shared_writable(mut set.shared) {
+            Ok(wake) => list.push(mut drained_writers, wake),
+            Error(TimedOut) => break,
+            Error(e) => return Error(SelectiveHost(e)),
+        }
+    }
+    let _ = select_on_rearm_timed_out(mut set.sched)
+    select_check_issue(set.sched, list.capacity(set.hints))?
+    list.clear(mut set.hints)
+    let (written, overflow) = match host.shared_hints(mut set.shared, mut set.hints) {
+        Ok(pair) => pair,
+        Error(e) => return Error(SelectiveHost(e)),
+    }
+    if overflow || written != 0 {
+        let _ = select_next(mut set.sched, set.hints, overflow)?
+        return Ok(WorkAvailable)
+    }
+    let _ = select_next(mut set.sched, set.hints, false)?
+    Ok(select_park_step(set.sched))
+}
+
+/// Reset park state after receiving a wake note for `set`.
+pub fn selective_on_note(mut set: SelectiveSet) noalloc {
+    select_on_note_received(mut set.sched)
+}
+
+/// Inspect the current park protocol state of `set`.
+pub fn selective_park_step(set: SelectiveSet) -> SelectivePark noalloc {
+    select_park_step(set.sched)
+}
+
+/// Open one `SharedReceive` per service class, all publishing their class id
+/// (`0..class_count`) as the note on `notes`.
+pub fn new_class_set_control(
+    notes: Sender[u64],
+    classes: List[ServiceClass],
+) -> Result[ClassSetControl, SelectiveError] {
+    let count = list.len(classes)
+    if count == 0 || count > (int.widen(SELECTIVE_MAX_CLASSES) : u64) {
+        return Error(InvalidServiceClass)
+    }
+    let mut budgets: Inline[u64, 8] = [0; 8]
+    let mut max_takes: Inline[u64, 8] = [0; 8]
+    let mut remaining: Inline[u64, 8] = [0; 8]
+    let mut sets: List[SharedReceive] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let cfg = classes[i]
+        if cfg.round_budget_bytes == 0 || cfg.max_take_bytes == 0 {
+            return Error(InvalidClassBudget)
+        }
+        budgets[i] = cfg.round_budget_bytes
+        max_takes[i] = cfg.max_take_bytes
+        remaining[i] = cfg.round_budget_bytes
+        let sr = match host.shared_receive(notes, i) {
+            Ok(take s) => take s,
+            Error(e) => return Error(SelectiveHost(e)),
+        }
+        list.push(mut sets, take sr)
+    }
+    Ok(ClassSetControl(
+        set_id: unique.new(),
+        sets: take sets,
+        class_count: int.narrow(count),
+        class_budget: budgets,
+        class_max_take: max_takes,
+        class_remaining: remaining,
+        next_host_key: 1,
+        host_key_class: map.new(),
+        host_key_logical: map.new(),
+        logical_to_host: map.new(),
+        rounds_completed: 0,
+    ))
+}
+
+/// Add a credit-controlled read half to the `SharedReceive` for `class_id`,
+/// minting a strictly monotonic never-reused host key.
+pub fn class_set_add(
+    mut ctl: ClassSetControl,
+    take half: ReadHalf,
+    logical_id: u64,
+    class_id: u8,
+    initial_credit: u64,
+) -> Result[SelectiveTicket, SelectiveError] {
+    if class_id >= ctl.class_count {
+        let _ = take half
+        return Error(InvalidServiceClass)
+    }
+    if let Some(_) = map.get(ctl.logical_to_host, logical_id) {
+        let _ = take half
+        return Error(DuplicateLogicalId)
+    }
+    if ctl.next_host_key == SELECTIVE_MAX_HOST_KEY {
+        let _ = take half
+        return Error(KeySpaceExhausted)
+    }
+    let hk = ctl.next_host_key
+    let c_idx: u64 = int.widen(class_id)
+    match host.shared_add_credit(mut ctl.sets[c_idx], take half, hk, initial_credit) {
+        Ok(()) => {},
+        Error(e) => return Error(SelectiveHost(e)),
+    }
+    ctl.next_host_key += 1
+    map.insert(mut ctl.host_key_class, hk, class_id)
+    map.insert(mut ctl.host_key_logical, hk, logical_id)
+    map.insert(mut ctl.logical_to_host, logical_id, hk)
+    Ok(SelectiveTicket(set_id: ctl.set_id, host_key: hk, logical_id))
+}
+
+/// Update credit on a member inside its class set.
+pub fn class_set_credit(
+    mut ctl: ClassSetControl,
+    ticket: SelectiveTicket,
+    credit: u64,
+) -> Result[(), SelectiveError] {
+    if ticket.set_id != ctl.set_id {
+        return Error(WrongSelectiveSet)
+    }
+    let Some(c_view) = map.get(ctl.host_key_class, ticket.host_key) else {
+        return Error(StaleTicket)
+    }
+    let c_idx: u64 = int.widen(c_view)
+    match host.shared_credit(mut ctl.sets[c_idx], ticket.host_key, credit) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(SelectiveHost(e)),
+    }
+}
+
+/// Remove a member from its class set, freeing `logical_id` while retiring its
+/// monotonic host key permanently.
+pub fn class_set_remove(
+    mut ctl: ClassSetControl,
+    ticket: SelectiveTicket,
+) -> Result[(), SelectiveError] {
+    if ticket.set_id != ctl.set_id {
+        return Error(WrongSelectiveSet)
+    }
+    let Some(class_id) = map.remove(mut ctl.host_key_class, ticket.host_key) else {
+        return Error(StaleTicket)
+    }
+    let c_idx: u64 = int.widen(class_id)
+    let _ = map.remove(mut ctl.host_key_logical, ticket.host_key)
+    let _ = map.remove(mut ctl.logical_to_host, ticket.logical_id)
+    match host.shared_remove(mut ctl.sets[c_idx], ticket.host_key) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(SelectiveHost(e)),
+    }
+}
+
+fn try_take_from_class_set(
+    mut ctl: ClassSetControl,
+    class_id: u8,
+    mut out: Bytes,
+) -> Result[Option[SelectiveTake], SelectiveError] {
+    let c_idx: u64 = int.widen(class_id)
+    let max_take = selective_min_u64(
+        ctl.class_max_take[c_idx],
+        selective_max_u64(ctl.class_remaining[c_idx], 1),
+    )
+    let spare = list.capacity(out) - list.len(out)
+    if spare == 0 {
+        return Error(ZeroSelectiveRoom)
+    }
+    let mut scratch: Bytes = list.with_capacity(selective_min_u64(spare, max_take))
+    match host.shared_take(mut ctl.sets[c_idx], mut scratch) {
+        Ok((hk, n)) => {
+            let logical_id: u64 = match map.get(ctl.host_key_logical, hk) {
+                Some(lid) => {
+                    let v: u64 = lid
+                    v
+                },
+                None => 0,
+            }
+            let ticket = SelectiveTicket(set_id: ctl.set_id, host_key: hk, logical_id)
+            if n == 0 {
+                return Ok(Some(SelectiveEnded(ticket, class_id)))
+            }
+            list.append(mut out, scratch)
+            let rem = ctl.class_remaining[c_idx]
+            ctl.class_remaining[c_idx] = if n >= rem {
+                0
+            } else {
+                rem - n
+            }
+            Ok(Some(SelectiveBytes(ticket, class_id, n)))
+        },
+        Error(TimedOut) => Ok(None),
+        Error(e) => Error(SelectiveHost(e)),
+    }
+}
+
+/// Take one piece across class sets in priority + round-budget order.
+pub fn class_set_take(
+    mut ctl: ClassSetControl,
+    mut out: Bytes,
+) -> Result[Option[SelectiveTake], SelectiveError] {
+    if list.capacity(out) - list.len(out) == 0 {
+        return Error(ZeroSelectiveRoom)
+    }
+    let count: u64 = int.widen(ctl.class_count)
+    let mut any_exhausted = false
+    for i in 0u64 .. count {
+        if ctl.class_remaining[i] == 0 {
+            any_exhausted = true
+            continue
+        }
+        if let Some(outcome) = try_take_from_class_set(mut ctl, int.narrow(i), mut out)? {
+            return Ok(Some(outcome))
+        }
+    }
+    if !any_exhausted {
+        return Ok(None)
+    }
+    for i in 0u64 .. count {
+        ctl.class_remaining[i] = ctl.class_budget[i]
+    }
+    ctl.rounds_completed += 1
+    for i in 0u64 .. count {
+        if let Some(outcome) = try_take_from_class_set(mut ctl, int.narrow(i), mut out)? {
+            return Ok(Some(outcome))
+        }
+    }
+    Ok(None)
+}
