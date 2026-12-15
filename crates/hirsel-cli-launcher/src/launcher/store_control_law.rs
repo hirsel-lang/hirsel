@@ -308,3 +308,62 @@ fn seated_store_control_and_install_receive_seat_rights_and_place_dir() {
         Some(cred.as_slice())
     );
 }
+
+#[test]
+fn predecessor_install_reports_and_replays_the_deposing_claim() {
+    let mut rig = rig(&["cat answer\nexit 1"]);
+    rig.bind();
+    let work = rig.work();
+    let origin = Origin {
+        epoch: 7,
+        attempt: vec![3; 16],
+        class: ClaimClass::Continue,
+        permit_epoch: 0,
+        permit_attempt: vec![0; 16],
+    };
+    let deposed = HostReply::Deposed(7, vec![2; 16], Some(origin.clone()));
+    for (generation, reply, accepted) in [
+        (1, deposed, true),
+        (
+            2,
+            HostReply::InstallRefused(InstallRefusal::Predecessor(vec![4; 33])),
+            false,
+        ),
+        (
+            3,
+            HostReply::Deposed(8, vec![2; 16], Some(origin.clone())),
+            false,
+        ),
+        (4, HostReply::Deposed(7, vec![2; 15], Some(origin)), false),
+        (5, HostReply::Deposed(1, vec![2; 16], None), true),
+    ] {
+        let child = role(Role::Install(generation));
+        fs::write(work.join("answer"), reply.encode()).unwrap();
+        let kind = InstallKind::Class {
+            activation: 3,
+            store: (11, 12),
+            binding: vec![1; 32],
+            candidate: Vec::new(),
+            horizon: Vec::new(),
+            recipe: None,
+        };
+        rig.launcher
+            .handle(launch(0, Mode::Install(generation, kind, Vec::new())));
+        let events = rig.until(|events| ended(events, &child));
+        let replies = |events: &[Event]| {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Placed(c, reply) if c == &child => Some(reply.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = accepted.then_some(reply);
+        let end = events.iter().position(|event| matches!(event, Event::Ended(c, End { status: Status::Code(1), .. }) if c == &child)).unwrap_or_else(|| panic!("{events:?}"));
+        assert_eq!(replies(&events[..end]), expected.as_slice(), "{events:?}");
+        assert_eq!(replies(&rig.ask(Request::Hello)), expected.as_slice());
+        rig.ask(Request::Acknowledge(child.clone()));
+        assert!(replies(&rig.ask(Request::Hello)).is_empty());
+    }
+}

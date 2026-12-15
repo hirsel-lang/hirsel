@@ -763,7 +763,12 @@ pub(super) fn spawn_child(
             let selection = layout::install_fields(&mut command, kind);
             let class_install = matches!(kind, InstallKind::Class { .. });
             install_target = Some(if class_install { 0 } else { selection.max(1) });
-            answer = Some((tempfile::tempfile()?, if class_install { 44 } else { 16 }));
+            let limit = if class_install {
+                super::places::CLASS_INSTALL_REPLY_MAX
+            } else {
+                16
+            };
+            answer = Some((tempfile::tempfile()?, limit));
             #[cfg(hirsel_fault_laws)]
             if dev_workdir.is_some()
                 && let Some((out, _)) = &answer

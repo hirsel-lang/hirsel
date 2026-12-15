@@ -33,6 +33,9 @@ impl<I: Images> Launcher<I> {
     }
 }
 
+// PlaceDeposed carries the claim (36 bytes including tags) and up to one origin.
+pub(super) const CLASS_INSTALL_REPLY_MAX: u64 = 36 + 60;
+
 pub(super) fn install_reply(
     answer: &[u8],
     status: Status,
@@ -44,8 +47,20 @@ pub(super) fn install_reply(
         {
             Some(reply)
         }
+        (Ok(HostReply::InstallRefused(InstallRefusal::Predecessor(binding))), _)
+            if binding.len() != 32 =>
+        {
+            None
+        }
         (Ok(reply @ HostReply::InstallRefused(_)), Status::Code(1)) => Some(reply),
-        (Ok(reply @ HostReply::Deposed(..)), Status::Code(1)) => Some(reply),
+        (Ok(HostReply::Deposed(epoch, holder, origin)), Status::Code(1))
+            if holder.len() == 16
+                && origin.as_ref().is_none_or(|o| {
+                    o.epoch == epoch && o.attempt.len() == 16 && o.permit_attempt.len() == 16
+                }) =>
+        {
+            Some(HostReply::Deposed(epoch, holder, origin))
+        }
         _ => None,
     }
 }
