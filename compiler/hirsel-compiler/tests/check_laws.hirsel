@@ -1777,3 +1777,129 @@ fn text_scans_lower_with_checked_scalar_boundaries() -> Result[(), ()] {
     assert(image_status(code, true) == Ok(true))
     Ok(())
 }
+
+@test
+fn a_scoped_view_protects_the_whole_record_and_its_projections() -> Result[(), ()] {
+    let code =
+        #|type Data { bytes: Bytes, count: u32 }
+        #|pub opaque scoped type Entry { data: View[Data], offset: u32 }
+        #|fn start(x: Data, y: Data) -> Entry in x { Entry(data: view x, offset: 0) }
+        #|fn read(mut r: Entry) -> u32 {
+        #|    r.offset += 1
+        #|    r.data.count + r.offset + int.widen(r.data.bytes[0])
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut x = Data(bytes: [21], count: 20)
+        #|    let mut r = start(x, x)
+        #|    int.widen(read(mut r))
+        #|}
+        #|
+    assert(image_status(code, true) == Ok(true))
+    assert(checked(swap(code, "pub opaque scoped", "scoped")) == Ok(()))
+    assert(twins(
+        swap(code, "pub opaque scoped", "pub opaque"), code,
+        "a view field requires a scoped record",
+    ))
+    assert(twins(
+        swap(code, "view x", "x"), code,
+        "a scoped reader borrows its input with `view`",
+    ))
+    assert(twins(
+        swap(code, "View[Data]", "View[View[Data]]"), code,
+        "a scoped record is outside the subset",
+    ))
+    let plain = "type Data { count: u32 }\nscoped type Entry { data: View[Data] }\n"
+    let make = "\(plain)fn start(x: Data, y: Data) -> Entry in x { Entry(data: view x) }\n"
+    assert(twins(
+        swap(make, "view x", "view y"), make,
+        "returned view is not derived from its anchor",
+    ))
+    let writes: List[String] = ["r.data.count += 1", "r.data.bytes[0] = 1", "list.push(mut r.data.bytes, 1)"]
+    for i in 0u64 .. list.len(writes) {
+        assert(twins(swap(code, "r.offset += 1", writes[i]), code, "cannot replace a scoped borrow"))
+    }
+    assert(twins(
+        "\(code)fn extract(r: Entry) -> Bytes { r.data.bytes }\n", code,
+        "cannot move out of a scoped reader",
+    ))
+    let alias = swap(code, "let mut r = start(x, x)", "let y = view x\n let mut r = start(y, x)")
+    let via = "fn borrow(x: Data) -> View[Data] in x { view x }\n"
+    let relay = "\(via)\(swap(alias, "y = view x", "y = borrow(x)"))"
+    let forms: List[String] = [code, alias, relay]
+    for i in 0u64 .. list.len(forms) {
+        let s = forms[i]
+        assert(twins(swap(s, "int.widen(read", "x.count += 1\n int.widen(read"), s, "`x` is viewed"))
+        assert(twins(swap(s, "int.widen(read", "let z = take x\n int.widen(read"), s, "`x` is viewed"))
+    }
+    Ok(())
+}
+
+@test
+fn view_slots_share_an_anchor_but_do_not_own_their_referents() -> Result[(), ()] {
+    let code =
+        #|type Data { bytes: Bytes }
+        #|type Pair { first: Data, second: Data }
+        #|scoped type Entry { left: View[Data], right: View[Data] }
+        #|fn start(p: Pair) -> Entry in p { Entry(left: view p.first, right: view p.second) }
+        #|fn shift(mut r: Entry) -> u8 {
+        #|    let a = take r.left.bytes
+        #|    r.left = r.right
+        #|    a[0] + r.left.bytes[0]
+        #|}
+        #|fn main() -> i64 {
+        #|    let p = Pair(first: Data(bytes: [11]), second: Data(bytes: [20]))
+        #|    let mut r = start(p)
+        #|    let n = shift(mut r)
+        #|    int.widen(n + p.first.bytes[0])
+        #|}
+        #|
+    assert(image_status(code, true) == Ok(true))
+    assert(image_status(swap(code, "take r.left.bytes", "r.left.bytes"), true) == Ok(true))
+    let rebind = "fn update(mut r: Entry, s: Entry) { r.left = r.right }\n"
+    assert(twins(
+        "\(code)\(swap(rebind, "r.right", "s.right"))", "\(code)\(rebind)",
+        "cannot replace a scoped borrow",
+    ))
+    assert(twins(
+        swap(code, "let a =", "let a: Bytes ="), code,
+        "cannot move out of a scoped reader",
+    ))
+    let leak = "fn leak(r: Entry) -> Bytes { let a = take r.left.bytes\n a }\n"
+    assert(twins("\(code)\(leak)", code, "cannot move out of a view"))
+    let alias = "fn read(r: Entry) -> Bytes { let a = r.left\n let b = a\n clone(b.bytes) }\n"
+    assert(twins(
+        "\(code)\(swap(alias, "clone(b.bytes)", "b.bytes"))", "\(code)\(alias)",
+        "cannot move out of a scoped reader",
+    ))
+    let head = "type Item { n: u8 }\nscoped type Ref { item: View[Item] }\n"
+    let good = "\(head)fn hold(x: Item) -> Ref in x { let y = view x\n Ref(item: view y) }\n"
+    assert(twins(
+        swap(good, "y = view x", "y = x"), good,
+        "returned view is not derived from its anchor",
+    ))
+    Ok(())
+}
+
+@test
+fn a_callback_cannot_write_through_a_captured_view() -> Result[(), ()] {
+    let code =
+        #|type Data { bytes: Bytes, count: u64 }
+        #|scoped type Entry { data: View[Data], offset: u64 }
+        #|fn start(x: Data) -> Entry in x { Entry(data: view x, offset: 0) }
+        #|fn invoke(f: scoped fn()) { f() }
+        #|fn apply(mut r: Entry, x: Data) { invoke(scoped fn() { r.offset += 1 }) }
+        #|fn size(take r: Entry) -> u64 { list.len(r.data.bytes) }
+        #|fn read(x: Data) -> u64 { size(start(x)) }
+        #|
+    let writes: List[String] = ["r.data.count += 1", "list.clear(mut r.data.bytes)", "r.data = view x"]
+    for i in 0u64 .. list.len(writes) {
+        assert(twins(swap(code, "r.offset += 1", writes[i]), code, "cannot replace a scoped borrow"))
+    }
+    let borrow = "fn get(mut x: Data) -> u64 { let b = start(x).data.bytes\n list.len(b) }\n"
+    assert(twins(
+        "\(code)\(swap(borrow, "list.len(b)", "list.clear(mut x.bytes)\n list.len(b)"))",
+        "\(code)\(borrow)",
+        "`x` is viewed",
+    ))
+    Ok(())
+}
