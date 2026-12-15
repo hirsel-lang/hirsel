@@ -142,20 +142,51 @@ pub fn diagnostic(error: &(dyn Error + 'static)) -> String {
     missing_temp_dir(error, &std::env::temp_dir()).unwrap_or_else(|| error.to_string())
 }
 
-/// A temporary file under a vanished `TMPDIR` fails with a bare `ENOENT` that
-/// names no path, so the diagnostic names the missing directory.
 fn missing_temp_dir(error: &(dyn Error + 'static), temp: &Path) -> Option<String> {
     let os = match error.downcast_ref::<NativeStop>() {
         Some(NativeStop::Input(input)) => input,
         _ => error.downcast_ref::<io::Error>()?,
     };
-    if os.raw_os_error() != Some(libc::ENOENT) || temp.try_exists().unwrap_or(true) {
+    if temp.try_exists().unwrap_or(true) || !is_missing_temp_dir_error(os, temp) {
         return None;
     }
     Some(format!(
         "{error}: the temporary directory {} does not exist; create it or set TMPDIR to an existing directory",
         temp.display()
     ))
+}
+
+fn is_missing_temp_dir_error(os: &io::Error, temp: &Path) -> bool {
+    if os.raw_os_error() == Some(libc::ENOENT) {
+        return true;
+    }
+    os.kind() == io::ErrorKind::NotFound
+        && error_path(&os.to_string()).is_some_and(|path| path.starts_with(temp))
+}
+
+fn error_path(text: &str) -> Option<PathBuf> {
+    let quoted = text.rsplit_once(" at path ")?.1;
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    if !inner.contains('\\') {
+        return Some(PathBuf::from(inner));
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(PathBuf::from(out))
 }
 
 pub fn require_installation(
@@ -499,5 +530,31 @@ mod temp_dir_laws {
         assert!(super::missing_temp_dir(&enoent, scratch.path()).is_none());
         let denied = std::io::Error::from_raw_os_error(libc::EACCES);
         assert!(super::missing_temp_dir(&denied, &gone).is_none());
+    }
+
+    #[test]
+    fn a_wrapped_tempfile_not_found_under_a_vanished_temp_dir_names_the_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let gone = scratch.path().join("vanished");
+        let wrapped = tempfile::tempdir_in(&gone).unwrap_err();
+        let text = super::missing_temp_dir(&wrapped, &gone).unwrap();
+        assert!(
+            text.contains(&gone.display().to_string()) && text.contains("create it or set TMPDIR"),
+            "{text}"
+        );
+        let native = super::NativeStop::Input(tempfile::tempdir_in(&gone).unwrap_err());
+        let native_text = super::missing_temp_dir(&native, &gone).unwrap();
+        assert!(
+            native_text.contains(&gone.display().to_string())
+                && native_text.contains("create it or set TMPDIR"),
+            "{native_text}"
+        );
+        assert!(super::missing_temp_dir(&wrapped, scratch.path()).is_none());
+        let sibling = scratch.path().join("vanished-other");
+        let unrelated_temp = tempfile::tempdir_in(&sibling).unwrap_err();
+        assert!(super::missing_temp_dir(&unrelated_temp, &gone).is_none());
+        let unrelated_input =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing input file");
+        assert!(super::missing_temp_dir(&unrelated_input, &gone).is_none());
     }
 }

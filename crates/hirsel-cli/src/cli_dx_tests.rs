@@ -575,3 +575,43 @@ fn link_only_accepts_run_bounds_and_refuses_run_modes() {
     let laws = requested(&["test", ".", "--link-only", "--laws"]).unwrap_err();
     assert!(laws.to_string().contains("Laws"), "{laws}");
 }
+
+#[test]
+fn missing_tmpdir_wrapped_errors_guide_recovery_without_relabeling_unrelated_not_found() {
+    use hirsel_native_fixtures::process::{request_command_at, tape_request_output};
+
+    let exe = std::env::current_exe().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let gone = scratch.path().join("missing-tmpdir");
+    let gone_str = gone.display().to_string();
+
+    for args in [
+        vec!["sdk", "ts", ".", "-o", "out"],
+        vec!["store", "verify", "."],
+    ] {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut command = request_command_at(&exe, &owned, scratch.path());
+        command.env("TMPDIR", &gone);
+        let (status, _, stderr) = tape_request_output(command);
+        assert_eq!(status, Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&gone_str) && stderr.contains("create it or set TMPDIR"),
+            "{args:?}: {stderr}"
+        );
+    }
+
+    for args in [
+        vec!["store", "verify", "missing-store"],
+        vec!["inspect", "missing-archive.hpkg"],
+    ] {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut command = request_command_at(&exe, &owned, scratch.path());
+        command.env("TMPDIR", scratch.path());
+        let (status, _, stderr) = tape_request_output(command);
+        assert_eq!(status, Some(2), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("create it or set TMPDIR"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
