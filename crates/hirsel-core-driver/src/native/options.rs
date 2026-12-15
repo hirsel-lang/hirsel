@@ -156,6 +156,33 @@ impl EntryProvider {
     }
 }
 
+/// A supplied archive is the entire link input. For split inputs the
+/// base is always required and the contained twin may be absent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RuntimeSlots<T> {
+    Supplied,
+    Split(Option<T>),
+}
+
+/// A contained runtime archive given to a request, with the digest its
+/// installation registered (none for an explicit path).
+#[derive(Clone, Debug)]
+pub struct RuntimeArchive {
+    pub path: PathBuf,
+    pub registered: Option<ContentHash>,
+}
+
+impl RuntimeArchive {
+    /// An archive named on the command line: no registered digest, so the
+    /// marker law checks it when a link selects it.
+    pub fn explicit(path: PathBuf) -> Self {
+        Self {
+            path,
+            registered: None,
+        }
+    }
+}
+
 /// Runtime and linker inputs are explicit, independently produced artifacts.
 #[derive(Clone)]
 pub struct NativeOptions {
@@ -181,9 +208,17 @@ pub struct NativeOptions {
     pub codegen: hirsel_core_ids::CodegenProfile,
     pub debug_lines: bool,
     pub target: String,
+    /// The supplied archive, or the base of a split pair.
     pub runtime: PathBuf,
     /// Required content digest when `runtime` came from the installation.
     pub registered_runtime_digest: Option<ContentHash>,
+    /// The same flavour's contained runtime archive, the base runtime plus
+    /// the contained module engine, when the request has one. A link takes
+    /// it exactly when its checked reach calls a contained module.
+    pub(crate) contained_runtime: RuntimeSlots<RuntimeArchive>,
+    /// The engine this link's checked reach selected ([`Self::for_engine`]);
+    /// none before selection, when no runtime archive may be linked.
+    pub(crate) engine: Option<crate::native_entry::Engine>,
     pub link: Link,
     pub cas: PathBuf,
     pub output: PathBuf,
@@ -257,6 +292,110 @@ pub struct NativeOptions {
 }
 
 impl NativeOptions {
+    /// Bind split inputs before observation. Rebinding discards any previous
+    /// observations and selection, including the registered base digest.
+    pub fn bind_runtime_pair(&mut self, base: RuntimeArchive, contained: Option<RuntimeArchive>) {
+        self.runtime = base.path;
+        self.registered_runtime_digest = base.registered;
+        self.contained_runtime = RuntimeSlots::Split(contained);
+        self.engine = None;
+        self.observed = None;
+    }
+
+    /// These options with the one runtime archive a link whose checked reach
+    /// needs `engine` takes. A contained link without a contained archive, or
+    /// on a target with no contained runtime, is refused here: there is no
+    /// fallback to the base archive. An explicit archive, which no
+    /// installation vouches for, must implement the engine it is linked for.
+    pub(crate) fn for_engine(
+        &self,
+        engine: crate::native_entry::Engine,
+    ) -> Result<std::borrow::Cow<'_, Self>, NativeStop> {
+        use crate::native_entry::Engine;
+        match self.engine {
+            Some(selected) if selected == engine => return Ok(std::borrow::Cow::Borrowed(self)),
+            Some(selected) => {
+                return Err(NativeStop::Entry(format!(
+                    "this build selected the {selected:?} runtime archive but its link needs {engine:?}"
+                )));
+            }
+            None => {}
+        }
+        if engine == Engine::Contained {
+            hirsel_code_admission::contained::supported_target(&self.target).map_err(|_| {
+                NativeStop::Entry(format!(
+                    "contained modules are unsupported on {}",
+                    self.target
+                ))
+            })?;
+            if matches!(self.contained_runtime, RuntimeSlots::Split(None)) {
+                return Err(NativeStop::Entry(format!(
+                    "this program calls contained modules; the {} build has no contained runtime archive",
+                    self.target
+                )));
+            }
+        }
+        match &self.contained_runtime {
+            RuntimeSlots::Supplied => {
+                if engine == Engine::Contained {
+                    crate::installation::check_runtime_engine_file(&self.runtime, engine)?;
+                }
+            }
+            RuntimeSlots::Split(twin) => {
+                crate::installation::check_runtime_engine_file(&self.runtime, Engine::Base)?;
+                if let Some(archive) = twin {
+                    crate::installation::check_runtime_engine_file(
+                        &archive.path,
+                        Engine::Contained,
+                    )?;
+                }
+            }
+        }
+        let mut selected = self.clone();
+        selected.engine = Some(engine);
+        Ok(std::borrow::Cow::Owned(selected))
+    }
+
+    /// [`Self::for_engine`] for a link that takes a runtime archive: a module
+    /// links none, and a request without a runtime links nothing.
+    pub(crate) fn select_for_link(
+        &self,
+        engine: crate::native_entry::Engine,
+    ) -> Result<std::borrow::Cow<'_, Self>, NativeStop> {
+        match self.output_kind == OutputKind::Module || self.runtime.as_os_str().is_empty() {
+            true => Ok(std::borrow::Cow::Borrowed(self)),
+            false => self.for_engine(engine),
+        }
+    }
+
+    /// The runtime archive a link whose reached foreign leaves need `engine`
+    /// takes; empty for a request that links nothing.
+    pub(crate) fn runtime_for(
+        &self,
+        engine: crate::native_entry::Engine,
+    ) -> Result<PathBuf, NativeStop> {
+        if self.runtime.as_os_str().is_empty() {
+            return Ok(PathBuf::new());
+        }
+        Ok(self.for_engine(engine)?.linked_runtime()?.to_owned())
+    }
+
+    /// The one runtime archive this link takes, after [`Self::for_engine`].
+    pub(crate) fn linked_runtime(&self) -> io::Result<&Path> {
+        use crate::native_entry::Engine;
+        match (self.engine, &self.contained_runtime) {
+            (Some(Engine::Base), _) | (Some(Engine::Contained), RuntimeSlots::Supplied) => {
+                Ok(&self.runtime)
+            }
+            (Some(Engine::Contained), RuntimeSlots::Split(Some(archive))) => Ok(&archive.path),
+            (Some(Engine::Contained), RuntimeSlots::Split(None)) | (None, _) => {
+                Err(io::Error::other(
+                    "a runtime archive is linked before the build's reach selected it",
+                ))
+            }
+        }
+    }
+
     pub fn with_bound_exec(&self) -> Result<std::borrow::Cow<'_, Self>, NativeStop> {
         if self.exec_grants.iter().any(|grant| grant.policy.is_none()) {
             let mut bound = self.clone();
@@ -376,6 +515,8 @@ impl NativeOptions {
             target,
             runtime,
             registered_runtime_digest: None,
+            contained_runtime: RuntimeSlots::Supplied,
+            engine: None,
             link,
             cas,
             output,

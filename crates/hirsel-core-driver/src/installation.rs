@@ -60,7 +60,7 @@ pub(crate) use prepared::{Bound, PreparedLibrary, PreparedObjects, prepared_supp
 const EXECUTABLE: &str = "hirsel";
 
 pub use hirsel_pkg::installed::libexec_prefix;
-pub use hirsel_pkg::installed::registration::{Flavour, Observation, check_runtime_slot};
+pub use hirsel_pkg::installed::registration::{Engine, Flavour, Observation, check_runtime_slot};
 
 use hirsel_pkg::installed::registration::{PreparedSelection, Registration};
 
@@ -452,6 +452,56 @@ pub fn archive_defines_symbol(bytes: &[u8], symbol: &[u8]) -> bool {
         at = data_end + (size & 1);
     }
     false
+}
+
+/// Keep base and contained archives in their own slots: an archive
+/// implements the contained module engine exactly when it defines the
+/// contained call entry. This checks an archive against the slot it was
+/// given for; a link's requirement comes from its checked reach alone.
+pub fn check_runtime_engine(path: &Path, bytes: &[u8], engine: Engine) -> io::Result<()> {
+    let call = hirsel_core_layout::abi_layout::contained_v3::CALL_SYMBOL.as_bytes();
+    let contained = archive_defines_symbol(bytes, call);
+    if contained == (engine == Engine::Contained) {
+        return Ok(());
+    }
+    let required = match engine {
+        Engine::Contained => "with the contained module engine",
+        Engine::Base => "without the contained module engine",
+    };
+    Err(io::Error::other(format!(
+        "this slot requires a runtime archive {required} (hirsel_core_contained_call_v3): {}",
+        path.display()
+    )))
+}
+
+/// [`check_runtime_engine`] for an archive on disk, reading only its first
+/// member: the symbol table every runtime archive starts with.
+pub fn check_runtime_engine_file(path: &Path, engine: Engine) -> io::Result<()> {
+    use std::io::Read;
+    let read = |error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!("failed to read runtime archive {}: {error}", path.display()),
+        )
+    };
+    let mut file = std::fs::File::open(path).map_err(read)?;
+    let mut head = vec![0u8; 8 + 60];
+    file.read_exact(&mut head).map_err(read)?;
+    let size = head
+        .get(8 + 48..8 + 58)
+        .and_then(|field| std::str::from_utf8(field).ok())
+        .and_then(|field| field.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut table = Vec::new();
+    file.take(size).read_to_end(&mut table).map_err(read)?;
+    if table.len() as u64 != size || !head.starts_with(b"!<arch>\n") || size == 0 {
+        return Err(io::Error::other(format!(
+            "invalid runtime archive index: {}",
+            path.display()
+        )));
+    }
+    head.extend(table);
+    check_runtime_engine(path, &head, engine)
 }
 
 fn read_runtime(path: &Path, target: &str, flavour: Flavour) -> io::Result<Vec<u8>> {

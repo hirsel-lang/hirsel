@@ -49,7 +49,10 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         // The toolchain image and link recipe name these.
         runtime: _,
         registered_runtime_digest: _,
+        contained_runtime: _,
         link: _,
+        // The build key hashes the archive the link selected.
+        engine: _,
         observed: _,
         // The start plan carries these, and the executable key hashes the
         // plan (`native::link_objects`).

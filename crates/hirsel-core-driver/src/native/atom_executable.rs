@@ -20,7 +20,7 @@ pub(super) fn link(
     // Run the same archive, generated-symbol and system import checks on a
     // warm host as on the link which created it.
     let mut inputs = vec![entry_path.to_owned()];
-    archives.append_link_inputs(&mut inputs, members, &options.runtime, recipe)?;
+    archives.append_link_inputs(&mut inputs, members, options.linked_runtime()?, recipe)?;
     let raw = std::iter::once(Arc::from(entry))
         .chain(members.iter().map(crate::native::link_input::shared))
         .collect();
@@ -50,10 +50,11 @@ pub(super) fn link(
     let capacity = executable::data_capacity(&atoms);
     let align = u64::from(atoms.image.data_align);
     let key = key(
-        "hirsel.atom-executable-host.v1",
+        "hirsel.atom-executable-host.v2",
         &(
             options.compiler.0,
             toolchain,
+            options.engine,
             recipe.identity,
             capacity,
             align,
@@ -74,7 +75,7 @@ pub(super) fn link(
             let layout = temp.path().join("host.ld");
             std::fs::write(&layout, executable::HOST_LAYOUT)?;
             inputs.push(layout);
-            inputs.push(options.runtime.clone());
+            inputs.push(options.linked_runtime()?.to_owned());
             let host = temp.path().join("host");
             if let Err(error) =
                 super::link::direct_link(recipe, &inputs, None, &host, false, false, false)

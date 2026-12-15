@@ -3,7 +3,8 @@
 //! candidate installed since, a test's private LLVM copy) never links through
 //! a recipe another request captured with its own.
 use crate::Store;
-use crate::native::Link;
+use crate::native::{Link, RuntimeSlots};
+use crate::native_entry::Engine;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::{ObjectFormat, Os, Target};
 use hirsel_host_tools::find_program;
@@ -20,7 +21,7 @@ mod capture;
 mod install_recipe;
 mod kit_identity;
 mod registered;
-pub(crate) use registered::check as check_registered;
+pub(crate) use registered::{check as check_registered, native_toolchain};
 pub(crate) mod system;
 pub(crate) use archive_tools::{tool_digest, tool_dir};
 pub(crate) use capture::LinkEditor;
@@ -326,14 +327,31 @@ fn kit_path(path: &str) -> io::Result<&Path> {
 pub struct Toolchain {
     /// Every link input: C driver, libLLVM, linker, CRT and libc files, runtime archive.
     pub image: ContentHash,
-    /// The runtime archive alone: objects are emitted in process against its
-    /// ABI, so a different C driver or linker relinks them but compiles none.
+    /// The base runtime archive alone: objects are emitted in process against
+    /// its ABI, so a different C driver or linker relinks them but compiles none.
     pub(crate) runtime: ContentHash,
+    /// The contained runtime archive's content, when the request has one.
+    /// `image` covers it too, so changing either archive relinks.
+    pub(crate) contained: RuntimeSlots<ContentHash>,
     /// The keyed environment digest: the (name, value) pairs a capture's
     /// child tools run under ([`CAPTURE_VARIABLES`]; an installation's link
     /// takes none) and the compiler's own output reads
     /// ([`COMPILER_VARIABLES`]), and nothing else of the environment.
     pub(crate) environment: ContentHash,
+}
+
+impl Toolchain {
+    pub(crate) fn linked_runtime(&self, engine: Engine) -> io::Result<ContentHash> {
+        match (engine, self.contained) {
+            (Engine::Base, _) | (_, RuntimeSlots::Supplied) => Ok(self.runtime),
+            (Engine::Contained, RuntimeSlots::Split(Some(contained))) => {
+                Ok(runtime_identity(contained))
+            }
+            (Engine::Contained, RuntimeSlots::Split(None)) => Err(io::Error::other(
+                "this program calls contained modules; its build has no contained runtime archive",
+            )),
+        }
+    }
 }
 
 /// One cached record of every toolchain input. Stat signatures avoid
@@ -346,17 +364,6 @@ pub struct Toolchain {
 /// them, and the link uses this recipe rather than observing them again.
 pub fn toolchain(link: &Link, target: &str, runtime: &Path) -> io::Result<(Toolchain, LinkRecipe)> {
     toolchain_for_runtime(link, target, runtime, None)
-}
-
-pub(crate) fn native_toolchain(
-    options: &crate::native::NativeOptions,
-) -> io::Result<(Toolchain, LinkRecipe)> {
-    toolchain_for_runtime(
-        &options.link,
-        &options.target,
-        &options.runtime,
-        options.registered_runtime_digest,
-    )
 }
 
 pub(crate) fn toolchain_for_runtime(
@@ -397,6 +404,7 @@ pub(crate) fn module_toolchain(target: &str) -> (Toolchain, LinkRecipe) {
         Toolchain {
             image,
             runtime,
+            contained: RuntimeSlots::Supplied,
             environment,
         },
         recipe,
@@ -462,6 +470,7 @@ fn driver_toolchain_checked(
     let toolchain = Toolchain {
         image: identity,
         runtime: runtime_identity(archive),
+        contained: RuntimeSlots::Supplied,
         environment,
     };
     if old.is_none_or(|old| old.files != files || old.identity != identity) {

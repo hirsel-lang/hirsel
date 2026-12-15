@@ -73,6 +73,8 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         output_kind: _,
         runtime: _,
         registered_runtime_digest: _,
+        contained_runtime: _,
+        engine: _,
         link: _,
         observed: _,
         // The test runner builds every test with it set.

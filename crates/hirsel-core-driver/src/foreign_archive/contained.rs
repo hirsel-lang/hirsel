@@ -18,33 +18,44 @@ pub(crate) type Link<'a> = (
 );
 
 /// FFI-15 Caching: the build user's own part cache, and the compiler and
-/// toolchain image identities (`k` and `i`) its keys hold.
+/// toolchain image identities (`k` and `i`) its keys hold, with the
+/// contained runtime archive the compiled module runs on.
 pub(crate) struct PartCache {
     pub(crate) store: crate::store::Store,
     pub(crate) image: [ContentHash; 2],
+    contained: Option<ContentHash>,
 }
 
 impl PartCache {
     pub(crate) fn new(
         options: &crate::native::NativeOptions,
-        image: ContentHash,
+        toolchain: &crate::tool_inputs::Toolchain,
     ) -> std::io::Result<Self> {
         let store = crate::store::Store::cas(&options.cas)?;
         Ok(Self {
             store,
-            image: [options.compiler.0, image],
+            image: [options.compiler.0, toolchain.image],
+            contained: match toolchain.contained {
+                crate::native::RuntimeSlots::Split(content) => content,
+                crate::native::RuntimeSlots::Supplied => Some(toolchain.runtime),
+            },
         })
     }
 
     fn key(&self, pin: Sha256Digest, target: Target) -> ContentHash {
         let [compiler, image] = &self.image;
+        let contained = self
+            .contained
+            .as_ref()
+            .map_or(&[][..], |digest| &digest.0[..]);
         let parts = [
             &pin.0[..],
             target.triple().as_bytes(),
             &compiler.0,
             &image.0,
+            contained,
         ];
-        ContentHash::of_parts("hirsel.contained-object.v1", parts)
+        ContentHash::of_parts("hirsel.contained-object.v2", parts)
     }
 }
 

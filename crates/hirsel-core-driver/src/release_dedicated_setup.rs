@@ -31,13 +31,18 @@ pub(super) fn dedicated_setup(
         Some(observed) => observed.as_ref().clone(),
         None => crate::tool_inputs::native_toolchain(&options)?,
     };
+    // The recipe's checked reach selects the one runtime archive it links;
+    // its native closure names that archive.
+    let engine = crate::native_entry::reached_engine(&recipe.foreign_modules);
+    let options = options.select_for_link(engine)?.into_owned();
+    let linked = tools.linked_runtime(engine)?;
     let system = link_archives.system_libraries();
     if is_place && options.output_kind == OutputKind::Executable {
         crate::tool_inputs::system::require_place(&options.target, &system)?;
-        link_archives.require_place_p3(options.compiler, &link, tools.runtime)?;
+        link_archives.require_place_p3(options.compiler, &link, linked)?;
     }
     let link = link_archives
-        .link_recipe(options.compiler, &link, tools.runtime, options.output_kind)
+        .link_recipe(options.compiler, &link, linked, options.output_kind)
         .with_system(&system)?;
     let optimised = options.llvm_release();
     if optimised != std.is_some() {
@@ -60,11 +65,12 @@ pub(super) fn dedicated_setup(
         ),
     )?;
     let fingerprint = key(
-        "hirsel.assembly-environment.v4",
+        "hirsel.assembly-environment.v5",
         &(
             codegen,
             image,
             tools.runtime,
+            linked,
             link.identity,
             options.debug_lines,
             options.recording,
@@ -82,8 +88,7 @@ pub(super) fn dedicated_setup(
                 .map(|path| path.as_os_str().as_bytes()),
         ),
     )?;
-    let link_closure =
-        crate::foreign_archive::late_load::link_closure(link.identity, tools.runtime);
+    let link_closure = crate::foreign_archive::late_load::link_closure(link.identity, linked);
     Ok(DedicatedSetup {
         options,
         target,

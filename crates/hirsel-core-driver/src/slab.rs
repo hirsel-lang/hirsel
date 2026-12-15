@@ -164,7 +164,7 @@ fn link_host(
     let _phase = crate::meter::trace::span("slab host link");
     let target = Target::from_triple(&options.target)
         .ok_or_else(|| NativeStop::Link(format!("no link target {}", options.target)))?;
-    let names = runtime_names(&std::fs::read(&options.runtime)?)
+    let names = runtime_names(&std::fs::read(options.linked_runtime()?)?)
         .map_err(|e| NativeStop::Link(format!("slab host runtime: {e}")))?;
     if !names
         .iter()
@@ -180,7 +180,7 @@ fn link_host(
     let output = temp.path().join("host");
     super::link::direct_link(
         recipe,
-        &[object, options.runtime.clone()],
+        &[object, options.linked_runtime()?.to_owned()],
         None,
         &output,
         false,

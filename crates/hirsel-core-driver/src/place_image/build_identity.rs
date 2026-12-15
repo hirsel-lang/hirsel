@@ -102,6 +102,10 @@ pub(super) fn code_inputs(
         cores: _,
         link: _,
         runtime: _,
+        // A module links no runtime archive, so neither the contained twin
+        // nor a selection reaches its bytes.
+        contained_runtime: _,
+        engine: _,
     } = options;
     let environment =
         ContentHash::of_bytes(&crate::native::environment(options, hirsel_mod::abi())?);

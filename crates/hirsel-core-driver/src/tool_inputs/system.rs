@@ -195,13 +195,14 @@ pub(crate) fn source_link(
     archives: &LinkArchives,
     inputs: &NativeInputs,
     options: &NativeOptions,
+    engine: crate::native_entry::Engine,
 ) -> io::Result<LinkRecipe> {
     let system = archives.system_libraries();
     archives
         .link_recipe(
             options.compiler,
             &inputs.recipe,
-            inputs.toolchain.runtime,
+            inputs.toolchain.linked_runtime(engine)?,
             options.output_kind,
         )
         .with_system(&system)

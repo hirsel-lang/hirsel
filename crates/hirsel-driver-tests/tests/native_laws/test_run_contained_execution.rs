@@ -364,6 +364,57 @@ fn only_the_contained_runtime_links_contained_programs() {
     assert_eq!(status, Some(0), "contained on contained\n{log}");
     runs(&image);
     assert!(!wasm_symbols(&image).is_empty(), "the symbol scan is blind");
+
+    let twin = law.path("twin.a");
+    std::fs::copy(&execution.runtime, &twin).unwrap();
+    let bind = |options: &mut NativeOptions, registered| {
+        options.bind_runtime_pair(
+            RuntimeArchive::explicit(base.clone()),
+            Some(RuntimeArchive {
+                path: twin.clone(),
+                registered,
+            }),
+        );
+    };
+    let original = ContentHash::of_bytes(&std::fs::read(&twin).unwrap());
+    for (package, entry, contained) in [("plain", plain, false), ("wasm_laws", wasm, true)] {
+        let mut options = standalone_options(Backend::Cranelift, law.dir.path());
+        options.root_limit = 268435456;
+        if contained {
+            options
+                .foreign_grants
+                .insert("hirsel.ai/wasm_laws@1/laws/Box".into());
+        }
+        bind(&mut options, Some(original));
+        let entry = DefPath::from_full(entry).unwrap();
+        let mut request =
+            CheckRequest::program(&law.path(package), &law.libraries, &law.path("pair")).unwrap();
+        request.entry = Some(entry.clone());
+        let product = Driver::new(hirsel_compiler_id::IDENTITY)
+            .check(request, &mut Meter::new(false))
+            .unwrap();
+        let first = product.build(&entry, &options).unwrap();
+        runs(&first.executable);
+        assert_eq!(!wasm_symbols(&first.executable).is_empty(), contained);
+        let warm = product.build(&entry, &options).unwrap();
+        assert!(!warm.linked);
+        assert_eq!(first.identity, warm.identity);
+        if contained {
+            // Change the first ar member's timestamp without changing its code.
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new().write(true).open(&twin).unwrap();
+            file.seek(SeekFrom::Start(8 + 16)).unwrap();
+            file.write_all(b"1234567890  ").unwrap();
+            drop(file);
+            let stop = product.build(&entry, &options).unwrap_err();
+            assert!(stop.to_string().contains("digest mismatch"), "{stop}");
+            bind(&mut options, None);
+            let rebuilt = product.build(&entry, &options).unwrap();
+            assert!(rebuilt.linked);
+            assert_ne!(rebuilt.identity, first.identity);
+            runs(&rebuilt.executable);
+        }
+    }
 }
 
 include!("host/linux/contained_rlimit.rs");

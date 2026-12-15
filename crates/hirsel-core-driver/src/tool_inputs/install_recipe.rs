@@ -231,6 +231,7 @@ pub(super) fn installed_toolchain_checked(
             .as_slice()],
         ),
         runtime: runtime_identity(archive.content),
+        contained: crate::native::RuntimeSlots::Supplied,
         environment: keyed_environment(&[]),
     };
     if let Some(dynamic) = &mut native_foreign {

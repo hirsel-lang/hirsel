@@ -28,16 +28,19 @@ pub(crate) fn frame<'a>(
     members: &'a [crate::native::link_input::Member],
     recipe: &crate::tool_inputs::LinkRecipe,
     archive_pins: &[ContentHash],
+    toolchain: ContentHash,
     options: &crate::native::NativeOptions,
 ) -> io::Result<(ContentHash, Vec<Slot<'a>>)> {
     let frame = key(
-        "hirsel.incremental-link-frame.v3",
+        "hirsel.incremental-link-frame.v4",
         &(
             &recipe.identity,
             &recipe.linker.path,
             &recipe.args,
             archive_pins,
-            &options.runtime,
+            toolchain,
+            options.engine,
+            options.linked_runtime()?,
             &options.target,
             options.output_kind,
         ),

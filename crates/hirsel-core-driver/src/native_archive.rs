@@ -488,7 +488,7 @@ pub(super) fn archive(
     let target = Target::from_triple(&options.target)
         .ok_or_else(|| build_error(format_args!("no archive target {}", options.target)))?;
     let names = Names { target, build };
-    let runtime = crate::installation::read_runtime_archive(&options.runtime)?;
+    let runtime = crate::installation::read_runtime_archive(options.linked_runtime()?)?;
     let archives = foreign.read_archives()?;
     let mut inputs = vec![Member {
         name: "entry.o".into(),
@@ -514,7 +514,7 @@ pub(super) fn archive(
     }
     if !archives.is_empty() {
         let mut symbols = foreign.definitions(&foreign.listed_budget().debit())?;
-        symbols.check_tool_inputs(&options.runtime, recipe)?;
+        symbols.check_tool_inputs(options.linked_runtime()?, recipe)?;
         for object in std::iter::once(entry).chain(objects.iter().map(AsRef::as_ref)) {
             symbols.check_link_input(object, "the generated code")?;
         }

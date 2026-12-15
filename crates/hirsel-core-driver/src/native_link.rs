@@ -149,7 +149,9 @@ pub(super) fn recapture_checked(
 /// the entry plan, whose launch policy (grants, directories, replay plan) is
 /// the only difference between the two links of one build. The image objects
 /// are linked as their image unit; the source map enters by its digest, the
-/// runtime headers by the compiler identity, which embeds them.
+/// runtime headers by the compiler identity, which embeds them. The toolchain
+/// image binds both runtime archives' bytes and the selected engine names
+/// which of them the link takes.
 pub(super) fn build_key(
     (toolchain, recipe, objects, archives): (
         ContentHash,
@@ -162,10 +164,11 @@ pub(super) fn build_key(
     link_mode: &str,
 ) -> std::io::Result<ContentHash> {
     key(
-        "hirsel.core-build.v3",
+        "hirsel.core-build.v4",
         &(
             options.compiler.0,
             toolchain,
+            options.engine,
             recipe,
             objects,
             archives,
@@ -440,7 +443,7 @@ pub(super) fn link_bundled_once(
     }
     let bundle_path = bundle.path()?;
     inputs.insert(1, bundle_path.clone());
-    inputs.push(options.runtime.clone());
+    inputs.push(options.linked_runtime()?.to_owned());
     let run_once = |recipe: &crate::tool_inputs::LinkRecipe| {
         let _phase = crate::meter::trace::span("full link");
         crate::resident_link::full(

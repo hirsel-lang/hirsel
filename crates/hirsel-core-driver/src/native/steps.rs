@@ -513,7 +513,7 @@ impl NativeSteps for CheckProduct {
             } else {
                 vec![]
             };
-        let link = source_link(&link_archives, inputs, options)?;
+        let link = source_link(&link_archives, inputs, options, entry_plan.engine())?;
         if let Some(slot) = out_sources {
             let map = match &source_rows {
                 Some(rows) => self.source_map(rows)?,

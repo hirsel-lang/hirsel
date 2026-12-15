@@ -191,6 +191,8 @@ fn module_options(
         debug_lines: true,
         runtime: PathBuf::new(),
         registered_runtime_digest: None,
+        contained_runtime: crate::native::RuntimeSlots::Supplied,
+        engine: None,
         link: super::super::Link::Driver(PathBuf::new()),
         cas: PathBuf::new(),
         platform: None,

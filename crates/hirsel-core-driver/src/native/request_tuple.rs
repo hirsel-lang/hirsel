@@ -57,6 +57,9 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         // identities, which name their bytes.
         runtime: _,
         registered_runtime_digest: _,
+        contained_runtime: _,
+        // The checked reach the key covers selects it.
+        engine: _,
         link: _,
         // The output is rendered per request.
         output: _,

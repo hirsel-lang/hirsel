@@ -36,6 +36,7 @@ pub(crate) mod testing {
 mod child_call_class_law;
 #[cfg(test)]
 mod engine_law;
+pub(crate) use foreign::reached_engine;
 pub use hirsel_pkg::installed::registration::Engine;
 #[cfg(test)]
 mod recording_slots_law;

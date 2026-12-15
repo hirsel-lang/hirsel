@@ -89,8 +89,17 @@ impl<'a> Function<'a> {
     }
 }
 
-/// Contained exactly when a reached leaf is a contained module; native
-/// foreign leaves link against the base archive.
+/// The engine a link's reached foreign leaves need, before a plan exists:
+/// contained exactly when one of them is a contained module.
+pub(crate) fn reached_engine<'a>(
+    leaves: impl IntoIterator<Item = &'a hirsel_core_ir::release_recipe::ForeignLeaf>,
+) -> super::Engine {
+    match leaves.into_iter().any(|leaf| leaf.wasm().is_some()) {
+        true => super::Engine::Contained,
+        false => super::Engine::Base,
+    }
+}
+
 pub(super) fn engine(modules: &[Contained<'_>]) -> super::Engine {
     match modules.is_empty() {
         true => super::Engine::Base,

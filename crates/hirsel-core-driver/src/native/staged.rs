@@ -521,7 +521,12 @@ impl StagedObjectBuild {
         let record = |executable: ContentHash| -> io::Result<u64> {
             staged_reach.map_or(Ok(0), |reach| reach.publish(&store, executable))
         };
-        let link = source_link(&self.link_archives, &self.inputs, &self.options)?;
+        let link = source_link(
+            &self.link_archives,
+            &self.inputs,
+            &self.options,
+            entry_plan.engine(),
+        )?;
         let linked = link_objects(
             &entry_plan,
             &[],

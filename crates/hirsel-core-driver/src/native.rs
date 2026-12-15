@@ -60,7 +60,8 @@ pub use request_tuple::record_request;
 pub(crate) mod staged;
 pub(crate) mod variant_publish;
 pub use options::BuildProduct;
-pub use options::{EntryProvider, Link, NativeOptions, ReplayPlan, placement};
+pub(crate) use options::RuntimeSlots;
+pub use options::{EntryProvider, Link, NativeOptions, ReplayPlan, RuntimeArchive, placement};
 pub use staged::{StagedObjectBuild, StagedObjects};
 
 #[cfg(any(test, feature = "native-test-fixtures"))]

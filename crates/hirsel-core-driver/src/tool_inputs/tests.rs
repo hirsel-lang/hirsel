@@ -537,6 +537,52 @@ fn each_runtime_archive_keys_its_own_toolchain_identity() {
         driver_toolchain(&cc, target, &first).unwrap().0,
         first_identity
     );
+    use crate::native::{NativeOptions, RuntimeArchive};
+    use crate::native_entry::Engine;
+    let mut options = NativeOptions::development(
+        hirsel_core_ids::CompilerIdentity::new(ContentHash([0; 32])),
+        target.to_owned(),
+        first.clone(),
+        Link::Driver(cc.clone()),
+        work.path().join("out"),
+        work.path().join("cas"),
+    );
+    let bind = |options: &mut NativeOptions, registered| {
+        options.bind_runtime_pair(
+            RuntimeArchive::explicit(first.clone()),
+            Some(RuntimeArchive {
+                path: second.clone(),
+                registered,
+            }),
+        );
+    };
+    let original = ContentHash::of_bytes(&std::fs::read(&second).unwrap());
+    bind(&mut options, Some(original));
+    let before = native_toolchain(&options).unwrap().0;
+    assert_eq!(
+        before.linked_runtime(Engine::Base).unwrap(),
+        first_identity.runtime
+    );
+    assert_eq!(
+        before.linked_runtime(Engine::Contained).unwrap(),
+        runtime_identity(original)
+    );
+    std::fs::write(&second, b"second runtime, changed").unwrap();
+    let err = native_toolchain(&options).unwrap_err();
+    assert!(err.to_string().contains("digest mismatch"), "{err}");
+    bind(&mut options, None);
+    let after = native_toolchain(&options).unwrap().0;
+    assert_eq!(before.runtime, after.runtime);
+    assert_ne!(before.image, after.image);
+    assert_ne!(
+        before.linked_runtime(Engine::Contained).unwrap(),
+        after.linked_runtime(Engine::Contained).unwrap()
+    );
+    options.bind_runtime_pair(RuntimeArchive::explicit(first.clone()), None);
+    let base_only = native_toolchain(&options).unwrap().0;
+    assert!(base_only.linked_runtime(Engine::Contained).is_err());
+    assert_ne!(base_only.image, after.image);
+    assert_ne!(base_only.image, first_identity.image);
     let moved = work.path().join("elsewhere/first.a");
     std::fs::create_dir(moved.parent().unwrap()).unwrap();
     std::fs::copy(&first, &moved).unwrap();

@@ -201,15 +201,18 @@ impl ReleaseRecipeForeignSteps for CheckProduct {
         let native_link = if modules.is_empty() || options.runtime.as_os_str().is_empty() {
             None
         } else {
+            let engine = crate::native_entry::reached_engine(modules.values());
+            let linked = options.runtime_for(engine)?;
             let (tools, link) = crate::tool_inputs::native_toolchain(options)?;
             Some((
-                tools.runtime,
+                linked,
+                tools.linked_runtime(engine)?,
                 link,
-                contained::PartCache::new(options, tools.image)?,
+                contained::PartCache::new(options, &tools)?,
             ))
         };
         let link = (native_link.as_ref())
-            .map(|(runtime, link, cache)| (options.runtime.as_path(), *runtime, link, cache));
+            .map(|(linked, runtime, link, cache)| (linked.as_path(), *runtime, link, cache));
         let (selected, link_archives) =
             self.check_foreign_archives(&modules, options.compiler, target, link)?;
         let grants = bindings(entry, decl, options, |interface| {
@@ -332,7 +335,10 @@ impl ReleaseRecipeForeignSteps for CheckProduct {
         let modules =
             self.foreign_modules(&materialized.foreign, &materialized.contained_imports)?;
         check_initial_thread(entry, options.output_kind, modules.values())?;
-        let cache = contained::PartCache::new(options, inputs.toolchain.image)?;
+        let cache = contained::PartCache::new(options, &inputs.toolchain)?;
+        let engine = crate::native_entry::reached_engine(modules.values());
+        let linked = options.runtime_for(engine)?;
+        let linked_identity = inputs.toolchain.linked_runtime(engine)?;
         let is_place = options.output_kind == hirsel_core_layout::OutputKind::Executable
             && self.reaches_place(instances);
         if is_place {
@@ -343,15 +349,10 @@ impl ReleaseRecipeForeignSteps for CheckProduct {
             &modules,
             options.compiler,
             &options.target,
-            Some((
-                &options.runtime,
-                inputs.toolchain.runtime,
-                &inputs.recipe,
-                &cache,
-            )),
+            Some((&linked, linked_identity, &inputs.recipe, &cache)),
         )?;
         if is_place {
-            sealed.require_place_p3(options.compiler, &inputs.recipe, inputs.toolchain.runtime)?;
+            sealed.require_place_p3(options.compiler, &inputs.recipe, linked_identity)?;
         }
         Ok((sealed, modules))
     }

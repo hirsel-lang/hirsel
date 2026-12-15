@@ -26,6 +26,9 @@ pub(super) fn link_objects(
     assembly: Option<link::Assembly>,
 ) -> Result<Linked, NativeStop> {
     let _ice = hirsel_core_ids::ice::enter(hirsel_core_ids::ice::Phase::Link, None);
+    // The checked reach selects the one runtime archive this link takes.
+    let selected = options.select_for_link(entry_plan.engine())?;
+    let options = &*selected;
     let objects = ObjectProduct::link_inputs(objects);
     let objects = objects.as_slice();
     let store = Store::cas(&options.cas)?;
@@ -336,13 +339,9 @@ pub(super) fn link_objects(
                 .transpose()?;
             let link = |recipe: &crate::tool_inputs::LinkRecipe| {
                 let mut inputs = inputs.clone();
-                link_archives.append_link_inputs(
-                    &mut inputs,
-                    &members,
-                    &options.runtime,
-                    recipe,
-                )?;
-                inputs.push(options.runtime.clone());
+                let runtime = options.linked_runtime()?;
+                link_archives.append_link_inputs(&mut inputs, &members, runtime, recipe)?;
+                inputs.push(runtime.to_owned());
                 let incremental = incremental
                     .then(|| {
                         crate::resident_link::frame(
@@ -351,6 +350,7 @@ pub(super) fn link_objects(
                             &members,
                             recipe,
                             &archive_pins,
+                            toolchain,
                             options,
                         )
                     })
