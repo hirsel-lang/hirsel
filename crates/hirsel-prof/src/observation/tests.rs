@@ -140,7 +140,7 @@ fn spilled_chunked_assembly_matches_single_run_and_bounds_buffer() {
         obs.store(writer.connection()).unwrap();
         writer
             .finish(&RunMeta {
-                capture_mode: "run",
+                capture_mode: crate::CaptureMode::Run,
                 target: "x86_64-unknown-linux-gnu",
                 cmdline: "[\"fixture\"]",
                 build_id: "",
@@ -263,7 +263,7 @@ fn bounded_streaming_assembly_handles_large_out_of_order_stream_within_budget() 
     observations.store(writer.connection()).unwrap();
     writer
         .finish(&RunMeta {
-            capture_mode: "run",
+            capture_mode: crate::CaptureMode::Run,
             target: "x86_64-unknown-linux-gnu",
             cmdline: "[\"synthetic\"]",
             build_id: "",

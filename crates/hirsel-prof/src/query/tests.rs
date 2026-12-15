@@ -136,7 +136,7 @@ fn annotate_aggregates_cpu_remarks_and_allocations_before_joining_lines() {
 }
 
 pub(super) const FIXTURE_META: RunMeta<'static> = RunMeta {
-    capture_mode: "attach",
+    capture_mode: crate::CaptureMode::Attach,
     target: "x86_64-unknown-linux-gnu",
     cmdline: "[\"fixture\"]",
     build_id: "",

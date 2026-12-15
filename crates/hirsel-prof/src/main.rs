@@ -27,7 +27,9 @@ use std::process::ExitCode;
 
 use hirsel_core_ids::prof_job::{self, Job, Outcome};
 use hirsel_native_link::native_debug::resolve_symbols;
-use hirsel_prof::{CaptureOptions, Launch, ObservationOptions, Query, SourceRoots};
+use hirsel_prof::{
+    CaptureMode, CaptureOptions, Launch, ObservationOptions, Profile, Query, SourceRoots,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -128,7 +130,7 @@ fn run(job: Job) -> Result<()> {
                 source_roots(sources),
                 |path, image| resolve_symbols(path, image, debug.as_deref().map(Path::new)),
             )?;
-            report_capture(&out, false)?;
+            report_capture(&out)?;
             eprintln!("hirsel: wrote {}", out.display());
             Ok(())
         }
@@ -140,7 +142,7 @@ fn run(job: Job) -> Result<()> {
                     out.display()
                 )
             })?;
-            report_capture(&saved, true)?;
+            report_capture(&saved)?;
             println!("{}", saved.display());
             Ok(())
         }
@@ -196,7 +198,6 @@ fn capture(
     let resolve = |path: &Path, image: &[u8]| resolve_symbols(path, image, None);
     let out = PathBuf::from(&sampling.out);
     let options = options(sampling, &out);
-    let rolling = matches!(mode, prof_job::Mode::Rolling(_));
     let status = match mode {
         prof_job::Mode::Replay(out) => {
             return hirsel_prof::replay(&launch, Path::new(&out), resolve);
@@ -210,15 +211,16 @@ fn capture(
             resolve,
         )?,
     };
-    report_capture(&out, rolling)?;
+    report_capture(&out)?;
     Ok(status)
 }
 
 /// A rolling profile also reports its trigger, retained window and the
 /// disjoint fates of its runtime events, using the names in its quality JSON.
 /// Attempts are retained, evicted, dropped or omitted.
-fn report_capture(out: &Path, rolling: bool) -> Result<()> {
-    let quality = hirsel_prof::capture_quality(out)?;
+fn report_capture(out: &Path) -> Result<()> {
+    let profile = Profile::open(out)?;
+    let quality = profile.quality()?;
     eprintln!(
         "hirsel: profile build_id={} image_digest={} symbol_tier={} sidecar_sha256={} lost_fraction={} unresolved_fraction={}",
         quality["build_id"],
@@ -228,7 +230,7 @@ fn report_capture(out: &Path, rolling: bool) -> Result<()> {
         quality["lost_fraction"],
         quality["unresolved_fraction"],
     );
-    if rolling {
+    if profile.capture_mode() == CaptureMode::Rolling {
         eprintln!(
             "hirsel: rolling snapshot_trigger={} snapshot_ns={} trigger_request={} retained_first_ns={} retained_last_ns={} runtime_events_attempted={} runtime_events_retained={} runtime_events_evicted={} runtime_events_dropped={} runtime_events_omitted={} runtime_workers_active={} runtime_workers_pooled={} trigger_tracking_gaps={} verdict={}",
             quality["snapshot_trigger"],

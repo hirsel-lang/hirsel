@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Query, SourceRoots, capture_quality, query};
+use crate::{Profile, Query, SourceRoots, query};
 use hirsel_core_rt as _;
 use hirsel_rt_kernel::{
     Context, causes, context, prof,
@@ -96,6 +96,7 @@ fn live(path: PathBuf, automatic: bool) {
     let report = query(&first, Query::Stages, 20).unwrap();
     let q = &report.quality;
     assert_eq!(q["hprof_version"], 8);
+    assert_eq!(q["capture_mode"], "rolling");
     assert_eq!(q["runtime_trace_complete"], 1);
     assert_eq!(q["runtime_workers_active"], 2);
     assert_eq!(q["runtime_workers_retired"], 0);
@@ -201,7 +202,8 @@ fn exercise(case: &str, automatic: bool) {
     )
     .unwrap();
     assert!(status.success());
-    let q = capture_quality(&out).unwrap();
+    let q = Profile::open(&out).unwrap().quality().unwrap();
+    assert_eq!(q["capture_mode"], "rolling");
     assert_eq!(q["snapshot_trigger"], "exit");
     assert_eq!(q["runtime_workers_retired"], 2);
     assert_eq!(q["runtime_workers_active"], 0);
@@ -211,17 +213,50 @@ fn exercise(case: &str, automatic: bool) {
     );
     let corrupt = dir.path().join("corrupt.hprof");
     fs::copy(&out, &corrupt).unwrap();
-    rusqlite::Connection::open(&corrupt)
-        .unwrap()
-        .execute(
-            "UPDATE run_meta SET value=value+1 WHERE key='runtime_events_attempted'",
-            [],
-        )
-        .unwrap();
+    let db = rusqlite::Connection::open(&corrupt).unwrap();
+    db.execute(
+        "UPDATE run_meta SET value=value+1 WHERE key='runtime_events_attempted'",
+        [],
+    )
+    .unwrap();
     assert_eq!(
-        capture_quality(&corrupt).unwrap_err().to_string(),
+        Profile::open(&corrupt).err().unwrap().to_string(),
         "inconsistent rolling profile evidence"
     );
+    let export = dir.path().join("corrupt.pprof");
+    for (change, refusal) in [
+        (
+            "UPDATE run_meta SET value='rolling ' WHERE key='capture_mode'",
+            r#"unsupported .hprof capture_mode "rolling ""#,
+        ),
+        (
+            "UPDATE run_meta SET value=x'72756e' WHERE key='capture_mode'",
+            "invalid .hprof capture_mode: expected text",
+        ),
+        (
+            "DELETE FROM run_meta WHERE key='capture_mode'",
+            "profile is missing capture_mode",
+        ),
+    ] {
+        assert_eq!(db.execute(change, []).unwrap(), 1);
+        assert_eq!(Profile::open(&corrupt).err().unwrap().to_string(), refusal);
+        assert_eq!(
+            crate::export_pprof(&corrupt, &export)
+                .unwrap_err()
+                .to_string(),
+            refusal
+        );
+        assert!(!export.exists());
+        for (base, head) in [(&out, &corrupt), (&corrupt, &out)] {
+            let diff = Query::Diff {
+                head,
+                by: crate::By::SelfCost,
+                group: crate::Group::DefPath,
+                min_delta_pct: 0.0,
+            };
+            assert_eq!(query(base, diff, 1).err().unwrap().to_string(), refusal);
+        }
+    }
 }
 
 #[test]

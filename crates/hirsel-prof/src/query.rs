@@ -91,7 +91,7 @@ pub fn query(path: &Path, query: Query<'_>, limit: usize) -> Result<QueryResult>
     }
     let mut profile = Profile::open(path)?;
     let db = profile.connection();
-    let quality = quality(db)?;
+    let quality = profile.quality()?;
     let primary = quality["primary_event"]
         .as_str()
         .ok_or("profile primary event has invalid type")?;
@@ -133,7 +133,7 @@ pub fn query(path: &Path, query: Query<'_>, limit: usize) -> Result<QueryResult>
             by,
             group,
             min_delta_pct,
-        } => diff(db, &quality, head, by, group, min_delta_pct, limit)?,
+        } => diff(&profile, &quality, head, by, group, min_delta_pct, limit)?,
         Query::Sql { statement, timeout } => {
             sql(profile.connection_mut(), statement, timeout, limit)?
         }
@@ -656,7 +656,7 @@ fn achieved_kernel_scope(quality: &Value) -> Result<&'static str> {
 }
 
 fn diff(
-    db: &Connection,
+    base: &Profile,
     base_quality: &Value,
     head: &Path,
     by: By,
@@ -668,13 +668,13 @@ fn diff(
         return Err("--min-delta-pct must be finite and nonnegative".into());
     }
     let head = Profile::open(head)?;
-    let rhs = quality(head.connection())?;
+    let rhs = head.quality()?;
     for name in ["target", "primary_event", "primary_unit", "clock"] {
         if base_quality[name] != rhs[name] {
             return Err(format!("incompatible captures have different {name}").into());
         }
     }
-    if (base_quality["capture_mode"] == "replay") != (rhs["capture_mode"] == "replay") {
+    if base.capture_mode().is_replay() != head.capture_mode().is_replay() {
         return Err("incompatible live and replay captures".into());
     }
     let base_scope = achieved_kernel_scope(base_quality)?;
@@ -686,8 +686,10 @@ fn diff(
         .into());
     }
     let mut comparison_warnings = Vec::new();
+    if base.capture_mode() != head.capture_mode() {
+        comparison_warnings.push("capture_mode");
+    }
     for field in [
-        "capture_mode",
         "cmdline",
         "freq_hz",
         "duration_ns",
@@ -708,7 +710,7 @@ fn diff(
         .as_str()
         .ok_or("invalid primary event")?;
     let mut functions = BTreeMap::<String, (Option<u64>, Option<u64>)>::new();
-    for row in totals(db, event, by, group, "*", None)? {
+    for row in totals(base.connection(), event, by, group, "*", None)? {
         let total = row.weighted(by);
         functions.entry(row.key).or_default().0 = Some(total);
     }

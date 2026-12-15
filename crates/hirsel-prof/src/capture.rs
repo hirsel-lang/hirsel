@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::image::Image;
 use crate::import::Import;
 use crate::observation::{ImportOptions, Observation};
-use crate::profile::{ProfileWriter, Result, RunMeta};
+use crate::profile::{CaptureMode, ProfileWriter, Result, RunMeta};
 use crate::record::{Event, Identity, RUNTIME};
 
 pub(crate) use hirsel_native_link::native_debug::SymbolSource;
@@ -193,7 +193,7 @@ pub fn replay(
     finish(
         profile,
         Capture {
-            mode: "replay",
+            mode: CaptureMode::Replay,
             cmdline: cmdline(&path, launch.arguments)?,
             start,
             end,
@@ -267,7 +267,7 @@ impl Provenance {
 }
 
 pub(crate) struct Capture {
-    pub(crate) mode: &'static str,
+    pub(crate) mode: CaptureMode,
     pub(crate) cmdline: String,
     pub(crate) start: u64,
     pub(crate) end: u64,

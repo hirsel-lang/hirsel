@@ -1,7 +1,7 @@
 use super::*;
-use crate::ProfileWriter;
 use crate::profile::RunMeta;
 use crate::record::CPU_CLOCK;
+use crate::{Profile, ProfileWriter};
 
 #[test]
 fn dynamic_plt_jump_imports_a_healthy_stack() {
@@ -79,7 +79,7 @@ fn dynamic_plt_jump_imports_a_healthy_stack() {
     );
     profile
         .finish(&RunMeta {
-            capture_mode: "attach",
+            capture_mode: crate::CaptureMode::Attach,
             target: "linux",
             cmdline: "[]",
             build_id: "",
@@ -95,7 +95,7 @@ fn dynamic_plt_jump_imports_a_healthy_stack() {
             samples_lost: 0,
         })
         .unwrap();
-    let quality = crate::capture_quality(&path).unwrap();
+    let quality = Profile::open(&path).unwrap().quality().unwrap();
     assert_eq!(quality["verdict"], "healthy");
     assert_eq!(quality["unwind_failed"], 0);
 }

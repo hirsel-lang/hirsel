@@ -16,7 +16,7 @@ use crate::capture::{
 };
 use crate::import::Import;
 use crate::observation::{ImportOptions, Observation};
-use crate::profile::{ProfileWriter, Result};
+use crate::profile::{CaptureMode, ProfileWriter, Result};
 use crate::record::{CPU_CLOCK, Identity, Mapping};
 
 pub(crate) const TARGET: &str = "aarch64-apple-darwin";
@@ -130,7 +130,7 @@ pub fn run(
     finish(
         profile,
         Capture {
-            mode: "run",
+            mode: CaptureMode::Run,
             cmdline: cmdline(&path, launch.arguments)?,
             start,
             end,

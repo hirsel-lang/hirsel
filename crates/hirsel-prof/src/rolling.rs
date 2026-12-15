@@ -3,7 +3,7 @@ use crate::capture::{
     Capture, CaptureOptions, Launch, ObservationOptions, Provenance, SymbolSource, cmdline, finish,
 };
 use crate::observation::Observation;
-use crate::profile::{ProfileWriter, Result};
+use crate::profile::{CaptureMode, ProfileWriter, Result};
 use crate::record::RUNTIME;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -75,7 +75,7 @@ fn publish(
     finish(
         writer,
         Capture {
-            mode: "rolling",
+            mode: CaptureMode::Rolling,
             cmdline: command.to_owned(),
             start,
             end: observation.snapshot_end()?,

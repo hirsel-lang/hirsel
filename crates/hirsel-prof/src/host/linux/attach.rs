@@ -12,7 +12,7 @@ use super::perf::{self, Kind};
 use super::procfs;
 use crate::capture::SymbolSource;
 use crate::import::Import;
-use crate::profile::{ProfileWriter, Result};
+use crate::profile::{CaptureMode, ProfileWriter, Result};
 
 /// Profile a live process without stopping its threads.
 pub fn attach(
@@ -146,7 +146,7 @@ pub fn attach(
     finish(
         profile,
         Capture {
-            mode: "attach",
+            mode: CaptureMode::Attach,
             cmdline,
             start,
             end,
@@ -330,6 +330,7 @@ int main(void) {
         result.unwrap();
 
         let profile = Profile::open(&profile).unwrap();
+        assert_eq!(profile.capture_mode(), CaptureMode::Attach);
         let db = profile.connection();
         let tier: String = db
             .query_row(

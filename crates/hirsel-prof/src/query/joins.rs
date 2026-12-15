@@ -266,7 +266,7 @@ mod tests {
             .unwrap();
         writer
             .finish(&RunMeta {
-                capture_mode: "run",
+                capture_mode: crate::CaptureMode::Run,
                 target: "x86_64-unknown-linux-gnu",
                 cmdline: "[\"fixture\"]",
                 build_id: "",

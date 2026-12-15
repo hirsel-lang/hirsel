@@ -108,9 +108,52 @@ pub(crate) fn register_totals(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureMode {
+    Run,
+    Attach,
+    Replay,
+    Rolling,
+}
+
+impl CaptureMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Attach => "attach",
+            Self::Replay => "replay",
+            Self::Rolling => "rolling",
+        }
+    }
+
+    fn read(db: &Connection) -> Result<Self> {
+        let mut stmt = db.prepare("SELECT value FROM run_meta WHERE key='capture_mode'")?;
+        let mut rows = stmt.query([])?;
+        let row = rows.next()?.ok_or("profile is missing capture_mode")?;
+        let mode = row
+            .get_ref(0)?
+            .as_str()
+            .map_err(|_| "invalid .hprof capture_mode: expected text")?;
+        match mode {
+            "run" => Ok(Self::Run),
+            "attach" => Ok(Self::Attach),
+            "replay" => Ok(Self::Replay),
+            "rolling" => Ok(Self::Rolling),
+            _ => Err(format!("unsupported .hprof capture_mode {mode:?}").into()),
+        }
+    }
+
+    pub(crate) fn is_replay(self) -> bool {
+        match self {
+            Self::Replay => true,
+            Self::Run | Self::Attach | Self::Rolling => false,
+        }
+    }
+}
+
 /// Capture provenance. Sample-derived counters are computed during finalization.
 pub struct RunMeta<'a> {
-    pub capture_mode: &'a str,
+    pub capture_mode: CaptureMode,
     pub target: &'a str,
     pub cmdline: &'a str,
     pub build_id: &'a str,
@@ -157,7 +200,7 @@ impl ProfileWriter {
         {
             let mut insert = self.db.prepare("INSERT INTO run_meta VALUES (?1, ?2)")?;
             for (key, value) in [
-                ("capture_mode", meta.capture_mode),
+                ("capture_mode", meta.capture_mode.as_str()),
                 ("target", meta.target),
                 ("cmdline", meta.cmdline),
                 ("build_id", meta.build_id),
@@ -211,6 +254,7 @@ impl ProfileWriter {
 /// A read-only profile with the current format markers.
 pub struct Profile {
     db: Connection,
+    capture_mode: CaptureMode,
 }
 
 impl Profile {
@@ -232,20 +276,28 @@ impl Profile {
         }
         register_elapsed(&db)?;
         register_totals(&db)?;
-        if db.query_row(
-            "SELECT value='rolling' FROM run_meta WHERE key='capture_mode'",
-            [],
-            |row| row.get::<_, bool>(0),
-        )? && !db.query_row(include_str!("snapshot_valid.sql"), [], |row| {
-            row.get::<_, bool>(0)
-        })? {
+        let capture_mode = CaptureMode::read(&db)?;
+        if capture_mode == CaptureMode::Rolling
+            && !db.query_row(include_str!("snapshot_valid.sql"), [], |row| {
+                row.get::<_, bool>(0)
+            })?
+        {
             return Err("inconsistent rolling profile evidence".into());
         }
-        Ok(Self { db })
+        Ok(Self { db, capture_mode })
+    }
+
+    pub fn capture_mode(&self) -> CaptureMode {
+        self.capture_mode
     }
 
     pub fn connection(&self) -> &Connection {
         &self.db
+    }
+
+    /// Capture identity and sample quality stored in this profile.
+    pub fn quality(&self) -> Result<serde_json::Value> {
+        crate::query::quality(&self.db)
     }
 
     pub(crate) fn connection_mut(&mut self) -> &mut Connection {
@@ -286,7 +338,7 @@ mod tests {
         .unwrap();
         writer
             .finish(&RunMeta {
-                capture_mode: "run",
+                capture_mode: CaptureMode::Run,
                 target: "x86_64-unknown-linux-gnu",
                 cmdline: "workload",
                 build_id: "",
@@ -334,7 +386,7 @@ mod tests {
         ).unwrap();
         writer
             .finish(&RunMeta {
-                capture_mode: "attach",
+                capture_mode: CaptureMode::Attach,
                 target: "",
                 cmdline: "",
                 build_id: "",
@@ -388,7 +440,7 @@ mod tests {
             .unwrap();
         writer
             .finish(&RunMeta {
-                capture_mode: "attach",
+                capture_mode: CaptureMode::Attach,
                 target: "",
                 cmdline: "",
                 build_id: "",
@@ -484,7 +536,7 @@ mod tests {
         db.execute(insert, ("instructions", Unsigned(9))).unwrap();
         writer
             .finish(&RunMeta {
-                capture_mode: "run",
+                capture_mode: CaptureMode::Run,
                 target: "",
                 cmdline: "",
                 build_id: "",

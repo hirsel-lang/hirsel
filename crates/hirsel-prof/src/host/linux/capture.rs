@@ -12,7 +12,7 @@ pub(crate) use crate::capture::{
 };
 use crate::import::Import;
 use crate::observation::{ImportOptions, Observation};
-use crate::profile::{ProfileWriter, Result};
+use crate::profile::{CaptureMode, ProfileWriter, Result};
 
 /// Profile a just-built executable, starting its counters at successful exec.
 pub fn run(
@@ -123,7 +123,7 @@ pub fn run(
     finish(
         profile,
         Capture {
-            mode: "run",
+            mode: CaptureMode::Run,
             cmdline: cmdline(&path, launch.arguments)?,
             start,
             end,
@@ -366,6 +366,7 @@ int main(void) {
         fs::remove_file(&executable).unwrap();
         fs::remove_file(&source).unwrap();
         let opened = Profile::open(&profile).unwrap();
+        assert_eq!(opened.capture_mode(), CaptureMode::Run);
         let db = opened.connection();
         let samples: i64 = db
             .query_row("SELECT count(*) FROM cpu_sample", [], |r| r.get(0))
@@ -443,7 +444,7 @@ int main(void) {
         drop(import);
         profile
             .finish(&RunMeta {
-                capture_mode: "attach",
+                capture_mode: CaptureMode::Attach,
                 target: "linux",
                 cmdline: "[]",
                 build_id: "",

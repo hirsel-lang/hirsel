@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ProfileWriter, Query, RunMeta, query};
+use crate::{Profile, ProfileWriter, Query, RunMeta, query};
 use hirsel_rt_kernel::prof::testing::Stream;
 use serde_json::json;
 
@@ -16,7 +16,7 @@ fn profile(dir: &tempfile::TempDir, name: &str, bytes: Option<Vec<u8>>) -> std::
     }
     writer
         .finish(&RunMeta {
-            capture_mode: "run",
+            capture_mode: crate::CaptureMode::Run,
             target: "x86_64-unknown-linux-gnu",
             cmdline: "[]",
             build_id: "",
@@ -58,11 +58,11 @@ fn disabled_and_quiet_captures_are_distinct_from_missing_workers() {
     s.on_this_thread(32, || {});
     let mut bytes = s.finish();
     let quiet = profile(&dir, "quiet.hprof", Some(bytes.clone()));
-    let disabled_quality = crate::capture_quality(&disabled).unwrap();
+    let disabled_quality = Profile::open(&disabled).unwrap().quality().unwrap();
     assert_eq!(disabled_quality["cpu_enabled"], 1);
     assert_eq!(disabled_quality["tasks_enabled"], 0);
     assert_eq!(disabled_quality["joins_enabled"], 0);
-    let quality = crate::capture_quality(&quiet).unwrap();
+    let quality = Profile::open(&quiet).unwrap().quality().unwrap();
     assert_eq!(quality["tasks_enabled"], 1);
     assert_eq!(quality["memory_enabled"], 0);
     assert_eq!(quality["runtime_workers_expected"], 2);
@@ -79,7 +79,7 @@ fn disabled_and_quiet_captures_are_distinct_from_missing_workers() {
     let size = HEADER_BYTES + 5 * 8;
     bytes.drain(8..8 + size);
     let missing = profile(&dir, "missing.hprof", Some(bytes));
-    let quality = crate::capture_quality(&missing).unwrap();
+    let quality = Profile::open(&missing).unwrap().quality().unwrap();
     assert_eq!(quality["runtime_trace_complete"], 1);
     assert_eq!(quality["runtime_workers_retired"], 1);
     assert_eq!(quality["runtime_workers_observed"], 1);
@@ -312,7 +312,7 @@ fn history_depth_scales_and_churn_reconciles_every_attempt() {
         let mut bytes = Vec::new();
         r.snapshot(&mut bytes).unwrap();
         let path = profile(&dir, "churn.hprof", Some(bytes));
-        let q = crate::capture_quality(&path).unwrap();
+        let q = Profile::open(&path).unwrap().quality().unwrap();
         assert_eq!(q["runtime_events_attempted"], 10101);
         assert_eq!(q["runtime_events_omitted"], 1);
         assert_eq!(q["runtime_workers_active"], 1);
@@ -385,7 +385,7 @@ fn producer_progress_survives_reader_pressure_and_slow_output() {
     assert_eq!(rows(&first, gap), rows(&last, gap));
     assert_eq!(rows(&first, gap)[0][2], 10000);
     for (path, attempts) in [(&first, 20000), (&last, 30000)] {
-        let q = crate::capture_quality(path).unwrap();
+        let q = Profile::open(path).unwrap().quality().unwrap();
         assert_eq!(q["runtime_events_attempted"], attempts);
         assert_eq!(q["runtime_events_lost"], 10000);
         assert_eq!(
@@ -463,7 +463,7 @@ fn wrapped_begin_keeps_trigger_evidence_and_no_fictitious_interval() {
     let mut bytes = Vec::new();
     r.threshold_snapshot(&mut bytes).unwrap();
     let path = profile(&dir, "wrapped.hprof", Some(bytes));
-    let q = crate::capture_quality(&path).unwrap();
+    let q = Profile::open(&path).unwrap().quality().unwrap();
     assert_eq!(q["snapshot_trigger"], "threshold");
     assert_eq!(q["trigger_request"], 41);
     assert_eq!(
@@ -529,7 +529,7 @@ fn empty_census_and_interrupted_sink_keep_coverage_separate() {
     let mut bytes = Vec::new();
     r.snapshot(&mut bytes).unwrap();
     let path = profile(&dir, "empty.hprof", Some(bytes));
-    let q = crate::capture_quality(&path).unwrap();
+    let q = Profile::open(&path).unwrap().quality().unwrap();
     assert_eq!(q["runtime_trace_complete"], 1);
     assert_eq!(q["runtime_workers_observed"], 1);
     assert_eq!(q["runtime_workers_retired"], 0);
@@ -546,7 +546,7 @@ fn empty_census_and_interrupted_sink_keep_coverage_separate() {
     let mut bytes = Vec::new();
     r.snapshot(&mut bytes).unwrap();
     let path = profile(&dir, "recovered.hprof", Some(bytes));
-    let q = crate::capture_quality(&path).unwrap();
+    let q = Profile::open(&path).unwrap().quality().unwrap();
     assert_eq!(q["runtime_events_attempted"], 20_000);
     assert_eq!(q["runtime_workers_observed"], 2);
     assert_eq!(

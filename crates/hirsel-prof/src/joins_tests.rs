@@ -505,7 +505,7 @@ fn finish_profile(path: &std::path::Path, stream: Stream) {
         .unwrap();
     writer
         .finish(&crate::RunMeta {
-            capture_mode: "run",
+            capture_mode: crate::CaptureMode::Run,
             target: "x86_64-unknown-linux-gnu",
             cmdline: "[\"fixture\"]",
             build_id: "",
@@ -798,7 +798,7 @@ fn truncated_stream_is_surfaced_in_loss_ledger_and_quality() {
         .unwrap();
     writer
         .finish(&crate::RunMeta {
-            capture_mode: "run",
+            capture_mode: crate::CaptureMode::Run,
             target: "x86_64-unknown-linux-gnu",
             cmdline: "[\"fixture\"]",
             build_id: "",

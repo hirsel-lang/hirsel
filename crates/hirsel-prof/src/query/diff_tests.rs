@@ -1,23 +1,67 @@
 use super::tests::{FIXTURE_META, write_fixture};
 use super::*;
-use crate::RunMeta;
+use crate::{CaptureMode, RunMeta};
+
+fn run_diff(base: &Path, head: &Path, by: By, group: Group) -> Result<QueryResult> {
+    query(
+        base,
+        Query::Diff {
+            head,
+            by,
+            group,
+            min_delta_pct: 0.0,
+        },
+        20,
+    )
+}
+
+fn compare(base: &Path, head: &Path) -> Result<QueryResult> {
+    run_diff(base, head, By::SelfCost, Group::DefPath)
+}
+
+#[test]
+fn diff_warns_across_live_modes_and_refuses_mixing_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let [run, attach, replay] = [
+        (CaptureMode::Run, "run"),
+        (CaptureMode::Attach, "attach"),
+        (CaptureMode::Replay, "replay"),
+    ]
+    .map(|(capture_mode, name)| {
+        let path = dir.path().join(name);
+        write_fixture(
+            &path,
+            &RunMeta {
+                capture_mode,
+                ..FIXTURE_META
+            },
+            None,
+            &[(2, 17)],
+        );
+        assert_eq!(
+            Profile::open(&path).unwrap().quality().unwrap()["capture_mode"],
+            name
+        );
+        path
+    });
+    let live = compare(&run, &attach).unwrap();
+    assert_eq!(live.result["comparison_warnings"], json!(["capture_mode"]));
+    assert_eq!(live.result["rows"][0]["delta"], 0);
+    assert_eq!(
+        compare(&replay, &replay).unwrap().result["comparison_warnings"],
+        json!([])
+    );
+    for (base, head) in [(&replay, &run), (&attach, &replay)] {
+        assert_eq!(
+            compare(base, head).err().unwrap().to_string(),
+            "incompatible live and replay captures"
+        );
+    }
+}
 
 #[test]
 fn diff_compares_sampled_periods_at_the_same_achieved_scope() {
     let dir = tempfile::tempdir().unwrap();
-    let run_diff = |base: &Path, head: &Path, by, group| {
-        query(
-            base,
-            Query::Diff {
-                head,
-                by,
-                group,
-                min_delta_pct: 0.0,
-            },
-            20,
-        )
-    };
-    let diff = |base: &Path, head: &Path| run_diff(base, head, By::SelfCost, Group::DefPath);
     let base_samples = [(2, 9_007_199_254_740_993)];
     let scopes = [
         Some("enabled"),
@@ -38,7 +82,7 @@ fn diff_compares_sampled_periods_at_the_same_achieved_scope() {
     ];
     for (base, expected) in profiles.iter().zip(compatible) {
         for (head, accepted) in profiles.iter().zip(expected) {
-            let report = diff(base, head);
+            let report = compare(base, head);
             if accepted {
                 let report = report.unwrap().result;
                 assert_eq!(report["statistical_noise"], true);
@@ -79,7 +123,7 @@ fn diff_compares_sampled_periods_at_the_same_achieved_scope() {
             &base_samples,
         );
     }
-    let error = diff(&cycles, &fallback)
+    let error = compare(&cycles, &fallback)
         .err()
         .expect("different events must refuse");
     assert!(
@@ -158,6 +202,6 @@ fn diff_compares_sampled_periods_at_the_same_achieved_scope() {
             }
         }
     }
-    let reverse = diff(&head, base).unwrap().result;
+    let reverse = compare(&head, base).unwrap().result;
     assert_eq!(reverse["rows"][0]["delta"], "-9223372036854775812");
 }

@@ -225,7 +225,7 @@ mod tests {
             .unwrap();
             writer
                 .finish(&RunMeta {
-                    capture_mode: "replay",
+                    capture_mode: crate::CaptureMode::Replay,
                     target: "x86_64-unknown-linux-gnu",
                     cmdline: "fixture",
                     build_id: "",
