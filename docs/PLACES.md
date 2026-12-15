@@ -11,6 +11,8 @@ hirsel dev
 
 Open the sign-in link printed in your terminal and save a note. Open the link in a second tab. Edit the same numbered note in the first tab and watch it update in the second. Dev generates browser bindings in `web/dist/sdk/main/`.
 
+`hirsel test` runs the two tests in `tests.hirsel`. `only_the_local_caller_can_write` calls `put_note` in a memory Store transaction to check the write rule. `the_served_place_admits_only_the_local_caller` serves the Place with `runner.fixture.start` through the same `place_service`, `bind` and `register` that dev serves, on a memory Store and with a signing key the test makes for itself. It checks that a stranger cannot open an editing session and leaves the notes unchanged, that the local caller's edit reads back through the `notes` query, and that the Place shuts down cleanly. Its loopback `Net`, `Tasks` and `Telemetry` grants are listed only under `tests` in `hirsel.hcfg`. The Place's own grants stay unchanged, and the test never reads `.dev-issuer.jwk`.
+
 ## Follow a write into the live view
 
 The starter declares a table keyed by `u32`. Its value codec comes from the `Note` record. The schema keeps the table handle in `Tables`.

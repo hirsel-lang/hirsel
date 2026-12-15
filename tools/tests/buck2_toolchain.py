@@ -174,7 +174,7 @@ class ToolchainActions(unittest.TestCase):
 
         common = {'pack_host', 'supervisor', 'local_bucket', 'fleet_control', 'fleet_janitor'}
         for name, prefix, helpers in [
-                ('place-test-install', 'place-test', common | {'store_desk'}),
+                ('place-test-install', 'place-test', common | {'store_desk', 'places_harness'}),
                 ('place-fault-install', 'place-fault', common | {'store_desk'}),
                 ('board-served-install', 'place-test', common | {'places_harness', 'platform_main'})]:
             for profile in ('checked', 'release'):

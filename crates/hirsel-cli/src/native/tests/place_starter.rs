@@ -194,6 +194,51 @@ fn generated_place_builds_a_checked_serving_factory() {
     assert!(image.binding_table().unwrap().unwrap().schema.is_some());
 }
 
+const TRANSACTION_TEST: &str = "local/app@1/main/only_the_local_caller_can_write";
+const SERVICE_TEST: &str = "local/app@1/main/the_served_place_admits_only_the_local_caller";
+
+// Bug: the generated tests skip the request binding, so a `bind` that admits any
+// verified caller still passes `hirsel test`. Oracle: the starter's own rule that
+// only the `local` subject may edit.
+#[test]
+fn generated_service_test_alone_catches_a_binding_that_admits_strangers() {
+    let law = PackageLaw::new();
+    let cli = starter(&law);
+    let test = || {
+        let output = cli("test").args(["--rerun", "-j1"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), format!("{stdout}{stderr}"))
+    };
+    let (passed, report) = test();
+    assert!(passed, "{report}");
+    for name in [TRANSACTION_TEST, SERVICE_TEST] {
+        assert!(
+            report.contains(&format!("pass executed {name}")),
+            "{report}"
+        );
+    }
+    let main = law.path("app/main.hirsel");
+    let source = fs::read_to_string(&main).unwrap();
+    let check = "    if !auth.can_edit(caller) {\n        return Error(Rejected)\n    }\n";
+    assert_eq!(source.matches(check).count(), 1, "{source}");
+    fs::write(&main, source.replacen(check, "", 1)).unwrap();
+    let (passed, report) = test();
+    assert!(!passed, "{report}");
+    assert!(
+        report.contains(&format!("pass executed {TRANSACTION_TEST}")),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("fail executed {SERVICE_TEST}")),
+        "{report}"
+    );
+    assert!(
+        report.contains("the service let a stranger open an editing session"),
+        "{report}"
+    );
+}
+
 pub(super) fn starter(law: &PackageLaw) -> impl Fn(&str) -> Command {
     starter_at(law, installed(law))
 }

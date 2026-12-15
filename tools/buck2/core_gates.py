@@ -85,7 +85,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     starter = [*dev, "store_desk"]
     for name, compiler, runtime, installs in (
         ("place-test", "//:hirsel-cli-bin-hirsel", "//:core-driver-runtime-pic",
-         {"place-test-install": starter, "board-served-install": [*dev, "places_harness", "platform_main"]}),
+         {"place-test-install": [*starter, "places_harness"], "board-served-install": [*dev, "places_harness", "platform_main"]}),
         ("place-fault", "//:hirsel-cli-fault-laws", "//:core-driver-fault-runtime-pic",
          {"place-fault-install": starter}),
     ):

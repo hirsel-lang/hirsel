@@ -13,7 +13,7 @@ hirsel test --locked --rerun -j 2
 
 A pure `@test` (taking no capabilities and reaching no [`Foreign`](/docs/foreign/) code) is a function of its checked inputs and limits, so `hirsel test` can reuse a passing verdict across runs unless you pass `--rerun`. Test-only library dependencies live under `tests.dependencies` in `hirsel.hcfg` with their own `hirsel.test.lock`, keeping the production dependency closure clean.
 
-To test a full Place (transactions, live query diffs, wire codecs, and relative deadlines), start it in-process with `runner.fixture.start`. The fixture runs `runner.operate` over the real wire path with typed calls, durable replies, `seen_at`, and relative bounds on the Place's clock. Call `runner.fixture.end` to stop and join the Place.
+To test a full Place (transactions, live query diffs, wire codecs, and relative deadlines), start it in-process with `runner.fixture.start`. The fixture runs `runner.operate` over the real wire path with typed calls, durable replies, `seen_at`, and relative bounds on the Place's clock. Call `runner.fixture.end` to stop and join the Place. The `tests.hirsel` that `hirsel new --place` generates follows this pattern. Its service test builds the Place from the same configuration, entries and request binding that `hirsel dev` serves.
 
 ## Property testing (`std.prop`)
 

@@ -1705,7 +1705,7 @@ request at the same time; there is no process-wide offline switch.
 
 | Form | Does |
 |---|---|
-| `hirsel new DIR\|SCOPED_NAME [--lib \| --place]` | Creates an application, a library with a runnable main (`--lib`), or a Runner Place with live notes, a local issuer, a browser client, and tests (`--place`). The flags are mutually exclusive. |
+| `hirsel new DIR\|SCOPED_NAME [--lib \| --place]` | Creates an application, a library with a runnable main (`--lib`), or a Runner Place with live notes, a local issuer, a browser client, a transaction test, and a service test that serves the Place through its real request binding (`--place`). The flags are mutually exclusive. |
 
 A directory argument such as `app` or `examples/app` creates `local/app` at
 version `1.0.0`. A relative argument with a dotted first component followed

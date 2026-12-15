@@ -321,6 +321,8 @@ run, slots)` for a `query_as_via` view, and `client.transact_via_entry(definitio
 forms (`fixture.query_as_via_entry` and `fixture.transact_via_entry` in the fixture). The key
 is `definition`'s identity with the fingerprints of `A` and the result that `run` fixes. The
 descriptor and its type `Env` are not part of the key, so the client never holds either.
+`fixture.emitting_entry(f)` names a transaction registered with
+`transact_emitting_recovered`.
 
 Subscriptions with the same key and argument bytes share one **view**, and for
 `query_as` and `query_as_via` only when the Callers' bytes are equal too. A view runs once per round,
