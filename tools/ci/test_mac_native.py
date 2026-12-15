@@ -227,7 +227,7 @@ class DriverBuildTest(unittest.TestCase):
     def test_cold_parts_supply_the_exact_driver_and_native_assembly_inputs(self):
         @contextmanager
         def patched(_env):
-            yield {"CARGO_HOME": "patched", "RUSTFLAGS": "rpath"}
+            yield {"CARGO_HOME": "patched", "RUSTFLAGS": "rpath", "LLVM_SYS_231_PREFIX": str(self.root)}
 
         run = subprocess.run
 
@@ -236,6 +236,9 @@ class DriverBuildTest(unittest.TestCase):
                 return self.cargo(command, **kwargs)
             return run(command, **kwargs)
 
+        engine = self.root / "lib" / mac_native.LLVM_ENGINE
+        engine.parent.mkdir()
+        engine.write_text("pinned engine")
         with (patch.object(mac_native, "patched_cargo_home", patched),
               patch.object(mac_native, "cargo_executable", self.cargo),
               patch.object(subprocess, "run", execute)):
@@ -274,10 +277,18 @@ class DriverBuildTest(unittest.TestCase):
             else:
                 self.fail(command)
 
+        engine.write_text("assembly host engine")
+        staged = []
+
+        def install(compiler, *_args):
+            # The compiler outside its Cargo profile resolves the engine from lib/ beside it.
+            staged.append((compiler.parent / "lib" / mac_native.LLVM_ENGINE).read_text())
+
         argv = ["mac_native", "build-driver", str(self.bundle), str(inputs), "--parts", str(self.parts)]
         with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", assemble),
-              patch.object(mac_native, "place_test_install") as install):
+              patch.object(mac_native, "place_test_install", side_effect=install) as install):
             self.assertEqual(mac_native.main(), 0)
+        self.assertEqual(staged, ["pinned engine"])
         self.assertEqual(links, [self.bundle / "store-retain"])
         self.assertEqual(install.call_args.args[0], self.bundle / "compiler")
         self.assertEqual(install.call_args.args[-1], self.bundle / "pack_host")
@@ -286,9 +297,12 @@ class DriverBuildTest(unittest.TestCase):
                                         ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")])
         files = {name: f"{part} {target}" for part, outputs in expected.items() for name, target in outputs.items()
                  if name != "libhirsel_store_retain.a"}
-        self.assertEqual({p.name: p.read_text() for p in self.bundle.iterdir()}, files)
+        files["lib/" + mac_native.LLVM_ENGINE] = "pinned engine"
+        self.assertEqual({str(p.relative_to(self.bundle)): p.read_text()
+                          for p in self.bundle.rglob("*") if p.is_file()}, files)
         for name in files:
-            self.assertEqual(os.access(self.bundle / name, os.X_OK), name not in ("fault-runtime.a", "scripted_record"))
+            self.assertEqual(os.access(self.bundle / name, os.X_OK),
+                             name not in ("fault-runtime.a", "scripted_record", "lib/" + mac_native.LLVM_ENGINE))
 
     def test_stale_mixed_or_damaged_parts_fail_before_assembly(self):
         for part, files in mac_native.DRIVER_PARTS.items():
