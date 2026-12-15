@@ -21,6 +21,7 @@ pub struct Options {
     pub build: Vec<String>,
     pub exec: Vec<String>,
     ts_output: TsOutput,
+    describe_out: Option<PathBuf>,
 }
 impl Options {
     pub fn read(invocation: Request<Opt>) -> Result<Self, Error> {
@@ -37,12 +38,14 @@ impl Options {
             .into();
         let mut out = None;
         let mut ts_output = TsOutput::default();
+        let mut describe_out = None;
         let mut settings = settings::Assignments::default();
         let mut build = Vec::new();
         for option in invocation.options {
             match option {
                 Opt::Output(text) => out = Some(PathBuf::from(text)),
                 Opt::BrowserOnly => ts_output = TsOutput::BrowserOnly,
+                Opt::DescribeOut(text) => describe_out = Some(PathBuf::from(text)),
                 Opt::OptGoal(_) => {
                     return Err("sdk ts --opt-goal requires a Wasm compute target".into());
                 }
@@ -127,6 +130,7 @@ impl Options {
             build,
             exec,
             ts_output,
+            describe_out,
         })
     }
 }
@@ -287,8 +291,29 @@ fn launch_and_generate(
         &[]
     };
     let response = describe(&executable, options.n_place, options.timeout, exec)?;
-    generate(Describe::read(&response)?, options.out)?;
+    let description = Describe::read(&response)?;
+    let staged = (options.describe_out.as_deref())
+        .map(|path| stage(path, &response))
+        .transpose()?;
+    generate(description, options.out)?;
+    if let (Some(staged), Some(path)) = (staged, &options.describe_out) {
+        hirsel_durable_publish::durable_publish(&staged, path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let _ = staged.keep();
+    }
     Ok(0)
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> Result<tempfile::TempPath, Error> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let named = |error: std::io::Error| format!("{}: {error}", path.display());
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(named)?;
+    file.write_all(bytes).map_err(named)?;
+    Ok(file.into_temp_path())
 }
 
 #[cfg(test)]
@@ -383,6 +408,7 @@ mod tests {
             build: vec![],
             exec: vec!["--hirsel-exec=profiles.hcfg probe".into()],
             ts_output: TsOutput::Packaged,
+            describe_out: None,
         };
         let error = run_with(options, |_, n_place, _, exec| {
             assert_eq!(n_place, 7);
@@ -443,6 +469,7 @@ mod tests {
                 build: vec![],
                 exec: vec![],
                 ts_output: TsOutput::Packaged,
+                describe_out: None,
             };
             assert_eq!(run(options).unwrap_err().to_string(), expected);
             assert_eq!(std::fs::read_to_string(&marker).unwrap(), "unchanged");

@@ -730,7 +730,7 @@ commands! {
         Sdk(SdkOption), One: Setting as Repeatable,
             PackageStore, Locked, Offline, Frozen, HELP, SourceCore, SourceStd, CoreProduct,
             Release, OptGoal as Once, DebugLines, Backend, Runtime, Cc, Target, Output, Entry, Libraries, Store,
-            Inputs, Emit, ComputeState, Package, BrowserOnly;
+            Inputs, Emit, ComputeState, Package, BrowserOnly, DescribeOut;
     "sdk ts-protocol", "sdk ts-protocol -o DIR [--browser-only]", "Generate the shared TypeScript protocol codecs.";
         Sdk(SdkOption), None: HELP, Output, BrowserOnly;
     "sdk json", "sdk json <program> [options]", "Write the SDK schema manifest to stdout.";

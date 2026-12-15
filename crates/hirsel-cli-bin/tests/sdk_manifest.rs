@@ -16,6 +16,33 @@ fn run(command: &mut Command) -> Vec<u8> {
     output.stdout
 }
 
+fn assert_describe_generates(describe: &Path, bindings: &Path, format: hirsel_sdk::TsOutput) {
+    let bytes = std::fs::read(describe).unwrap();
+    let description = hirsel_sdk::Describe::read(&bytes).unwrap();
+    let regenerated = tempfile::tempdir().unwrap();
+    let out = regenerated.path().join("sdk");
+    hirsel_sdk::write_with_frame_as(&description, hirsel_bundled::FRAME_SCHEMA, &out, format)
+        .unwrap();
+    assert_eq!(tree(bindings), tree(&out));
+}
+
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let name = path.strip_prefix(root).unwrap().to_path_buf();
+                files.insert(name, std::fs::read(path).unwrap());
+            }
+        }
+    }
+    files
+}
+
 #[test]
 fn sdk_ts_describes_a_library_place() {
     let package_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -69,7 +96,14 @@ fn sdk_ts_describes_a_library_place() {
         command
     };
     let bindings = work.path().join("sdk/main");
-    run(sdk("ts").current_dir(work.path()));
+    run(sdk("ts")
+        .current_dir(work.path())
+        .args(["--describe-out", "place.describe"]));
+    assert_describe_generates(
+        &work.path().join("place.describe"),
+        &bindings,
+        hirsel_sdk::TsOutput::Packaged,
+    );
     let package: Value =
         serde_json::from_slice(&std::fs::read(bindings.join("package.json")).unwrap()).unwrap();
     assert_eq!(package, json!({"type": "module"}));
@@ -126,7 +160,14 @@ pub fn another(mut _registry: runner.Registry[(), Handles]) -> Result[(), runner
     std::fs::write(&config, &manifest).unwrap();
     lock();
     let refused = work.path().join("refused");
-    let result = sdk("ts").arg("-o").arg(&refused).output().unwrap();
+    let refused_describe = work.path().join("refused.describe");
+    let result = sdk("ts")
+        .arg("-o")
+        .arg(&refused)
+        .arg("--describe-out")
+        .arg(&refused_describe)
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success());
     assert!(
@@ -135,11 +176,37 @@ pub fn another(mut _registry: runner.Registry[(), Handles]) -> Result[(), runner
             && stderr.contains("local/sdk_test@1/packed_consumer/place"),
         "{stderr}"
     );
-    assert!(!refused.exists());
-    let selected =
-        manifest_json(sdk("json").args(["--entry", "local/sdk_test@1/packed_consumer/another"]));
+    assert!(!refused.exists() && !refused_describe.exists());
+    let another = ["--entry", "local/sdk_test@1/packed_consumer/another"];
+    let selected = manifest_json(sdk("json").args(another));
     assert_eq!(selected["entries"], json!([]));
     assert_eq!(selected["tables"], direct["tables"]);
+    let browser = work.path().join("browser/main");
+    let browser_describe = work.path().join("browser.describe");
+    std::fs::create_dir_all(&browser).unwrap();
+    std::fs::write(browser.join("package.json"), "{}").unwrap();
+    let select = |command: &mut Command| {
+        command
+            .args(another)
+            .arg("--browser-only")
+            .arg("-o")
+            .arg(&browser)
+            .arg("--describe-out")
+            .arg(&browser_describe);
+    };
+    let mut stale = sdk("ts");
+    select(&mut stale);
+    assert!(!stale.output().unwrap().status.success());
+    assert!(!browser_describe.exists());
+    std::fs::remove_dir_all(&browser).unwrap();
+    let mut fresh = sdk("ts");
+    select(&mut fresh);
+    run(&mut fresh);
+    assert_describe_generates(
+        &browser_describe,
+        &browser,
+        hirsel_sdk::TsOutput::BrowserOnly,
+    );
 
     std::fs::write(&config, program("place")).unwrap();
     lock();

@@ -18,6 +18,12 @@ asset tree. It omits `package.json` and, for native bindings, the sibling client
 Generate into a separate tree from Node-enabled output. This option does not apply
 to freestanding Wasm exports, which use `--package NAME` to add package metadata.
 The output contains `manifest.json` from the same Describe response.
+`--describe-out FILE` also writes that Describe response, the exact binary
+payload the bindings were generated from, to `FILE`. It accepts any native
+`sdk ts` program, including a library Place selected with `--entry`, and works
+with `--browser-only`. The command builds once and describes once. `FILE` is
+published only after generation succeeds, so a failed build, describe or
+generation leaves no file. Freestanding Wasm exports refuse the option.
 Each generated directory has a `modules.json` array of its public asset paths.
 Paths are relative to that directory. A `hirsel.ai/assets` site with `sdk: true`
 serves those paths from the `sdk/` directory under `Site.path`.

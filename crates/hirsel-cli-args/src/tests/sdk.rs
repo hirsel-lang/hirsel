@@ -17,6 +17,25 @@ fn browser_only_is_a_typescript_output_option() {
 }
 
 #[test]
+fn describe_out_is_a_typescript_sdk_option_with_a_file() {
+    let parse = |args: &[&str]| parse(args.iter().map(|word| (*word).to_owned()));
+    let Action::Invoke(Invocation::Sdk(request)) =
+        parse(&["sdk", "ts", "place", "--describe-out", "place.describe"]).unwrap()
+    else {
+        panic!("expected an SDK request");
+    };
+    assert_eq!(
+        request.options,
+        [SdkOption::DescribeOut("place.describe".into())]
+    );
+    assert!(parse(&["sdk", "ts", "place", "--describe-out"]).is_err());
+    for command in ["json", "hirsel", "swift", "swift-remote", "rust-remote"] {
+        assert!(parse(&["sdk", command, "place"]).is_ok(), "{command}");
+        assert!(parse(&["sdk", command, "place", "--describe-out", "d"]).is_err());
+    }
+}
+
+#[test]
 fn opt_goal_is_a_single_value_on_source_codegen_commands() {
     for command in [
         vec!["build"],

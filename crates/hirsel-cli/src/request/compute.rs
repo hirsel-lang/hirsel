@@ -47,6 +47,9 @@ pub(super) fn sdk(
             S::BrowserOnly => {
                 return Err("sdk ts --browser-only applies only to native Places".into());
             }
+            S::DescribeOut(_) => {
+                return Err("sdk ts --describe-out applies only to native Places".into());
+            }
             S::Package(v) => {
                 package_name = Some(v);
                 continue;

@@ -641,6 +641,9 @@ For native Place bindings, `sdk ts`, `sdk json`, `sdk swift-remote`, and
 With no executable entry, the command discovers a sole public registration.
 Use `--entry DEFINITION` to choose among several registrations. See
 [Library Places](sdk.md#library-places) for Store schema selection.
+Native `sdk ts --describe-out FILE` also writes the binary Describe payload
+behind the generated bindings to `FILE` from the same build; see
+[Generated client bindings](sdk.md).
 `vendor --archive FILE` writes one file in place of the directory.
 
 ## Output kinds
