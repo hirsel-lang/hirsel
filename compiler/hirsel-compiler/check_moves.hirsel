@@ -15,6 +15,7 @@ const MAYBE: u8 = 2
 // the token that names it, and whether it is available.
 type Flow {
     base: u64,
+    codec_params: Option[u32],
     owning: List[bool],
     // In a function returning a view, locals derived from the declared parameter.
     anchored: List[bool],
@@ -44,7 +45,7 @@ pub fn mentions_view(m: source.syntax.Module, t: source.syntax.TypeId) -> bool {
 }
 
 // A scoped result borrows a place even when its declaration hides all
-// views. It still cannot be instantiated until scoped layouts are supported.
+// views. Its result still needs an explicit anchor.
 fn scoped_result(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId) -> bool {
     let children = match source.syntax.type_expr_of(m, t) {
         Named(name: name, args: args) => {
@@ -85,6 +86,11 @@ fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64) -> Re
     let n = end - base
     let mut w = Flow(
         base: base,
+        codec_params: if m.functions[f].codec_value {
+            Some(m.functions[f].params.len)
+        } else {
+            None
+        },
         owning: list.new(),
         anchored: list.new(),
         names: list.new(),
@@ -151,6 +157,9 @@ fn walk(
     moving: bool,
 ) -> Result[bool, Refusal] {
     let at: u64 = int.widen(e.index)
+    if moving && (scoped_reader(m, c, c.types[at]) || reader_borrow(m, c, e)) {
+        return Error(refuse(m, token_of(m, e), "cannot move out of a scoped reader"))
+    }
     let alive = match source.syntax.expr(m, e) {
         Name(token: n) => {
             if c.kind[at] == LOCAL {
@@ -328,7 +337,9 @@ fn walk(
             if moving && md == source.syntax.VIEW && owning_type(m, c, c.types[at]) {
                 return Error(refuse(m, token_of(m, e), "cannot move out of a view"))
             }
-            walk(m, mut c, mut w, x, md == source.syntax.TAKE)?
+            let alive = walk(m, mut c, mut w, x, md == source.syntax.TAKE)?
+            codec_mode(m, c, mut w, x, md)?
+            alive
         }
         Closure(token: t, ..) => {
             let k: u64 = int.widen(c.target[at])
@@ -382,7 +393,7 @@ fn repeated(
 fn repeats(m: source.syntax.Module, w: Flow, t: u32) -> Result[(), Refusal] {
     let top = list.len(w.heads) - 1
     for k in 0u64 .. w.heads[top].outer {
-        if w.owning[k] && w.state[k] != w.heads[top].entry[k] {
+        if w.state[k] != w.heads[top].entry[k] {
             let name = token_text(m, w.names[k])
             return Error(refuse(
                 m,
@@ -416,7 +427,7 @@ fn closing(m: source.syntax.Module, b: source.syntax.ExprId) -> u32 {
 // Refuse a use at token `t` of owning slot `local` once it is moved.
 fn available(m: source.syntax.Module, w: Flow, local: u32, t: u32) -> Result[(), Refusal] {
     let k = int.widen(local) - w.base
-    if w.owning[k] && w.state[k] != LIVE {
+    if w.state[k] != LIVE {
         return Error(refuse(m, t, "`\(token_text(m, w.names[k]))` was moved"))
     }
     Ok(())
@@ -476,7 +487,16 @@ fn moving_call(
     }
     for i in 0u64 .. int.widen(r.len) {
         let a = arg(m, r, i)
-        let borrowed_payload = kind == VARIANT
+        if a.mode == source.syntax.MUT
+            && (
+                reader_borrow(m, c, a.value)
+                    || kind != FUNCTION && scoped_reader(m, c, c.types[int.widen(a.value.index)])
+            ) {
+            return Error(refuse(m, token_of(m, a.value), "cannot replace a scoped borrow"))
+        }
+        let borrowed_payload = (
+            kind == VARIANT || kind == RECORD && scoped_reader(m, c, c.types[at])
+        )
             && list.len(w.anchored) != 0
             && a.mode == source.syntax.VIEW
         let moving = a.mode != source.syntax.MUT
@@ -485,8 +505,40 @@ fn moving_call(
         if !walk(m, mut c, mut w, a.value, moving)? {
             return Ok(false)
         }
+        codec_mode(m, c, mut w, a.value, a.mode)?
     }
     Ok(true)
+}
+
+// A scalar normally copies. An explicit take of a codec local still
+// consumes that binding, and every parameter is borrowed (OWN-5..8).
+fn codec_mode(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: Flow,
+    e: source.syntax.ExprId,
+    mode: u8,
+) -> Result[(), Refusal] {
+    let Some(params) = w.codec_params else {
+        return Ok(())
+    }
+    if mode != source.syntax.TAKE && mode != source.syntax.VIEW {
+        return Ok(())
+    }
+    let at: u64 = int.widen(e.index)
+    let n = token_of(m, e)
+    if c.kind[at] != LOCAL {
+        return Error(refuse(m, n, "expected a local place"))
+    }
+    if mode == source.syntax.TAKE {
+        let k = int.widen(c.target[at]) - w.base
+        if k < int.widen(params) {
+            return Error(refuse(m, n, "cannot move out of a view"))
+        }
+        w.names[k] = n
+        w.state[k] = MOVED
+    }
+    Ok(())
 }
 
 // Whether argument `i` of a call of `kind` to `target` is moved into it.
@@ -543,6 +595,9 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
         }
         Eval(x) => walk(m, mut c, mut w, x, false),
         Assign(op: op, target: x, value: v, ..) => {
+            if reader_borrow(m, c, x) || scoped_reader(m, c, c.types[int.widen(x.index)]) {
+                return Error(refuse(m, token_of(m, x), "cannot replace a scoped borrow"))
+            }
             if !walk(m, mut c, mut w, v, op == source.syntax.SET)? {
                 return Ok(false)
             }
@@ -685,7 +740,7 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
             if k == LIST_SLICE || k == STRING_SLICE || k == SAME_WORDS || k == LIBRARY_CALL {
                 return r.len > 0 && anchored(m, c, w, arg(m, r, 0).value)
             }
-            if k != VARIANT {
+            if k != VARIANT && !(k == RECORD && scoped_reader(m, c, c.types[at])) {
                 let Tuple(..) = source.syntax.expr(m, e) else {
                     return false
                 }
@@ -697,6 +752,31 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
                 }
             }
             true
+        }
+        _ => false,
+    }
+}
+
+fn scoped_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.RecordOf(i) => m.records[int.widen(i)].is_scoped,
+        _ => false,
+    }
+}
+
+// A mutable reader may advance its position but cannot replace or
+// mutate the borrowed storage, including through an indexed place.
+fn reader_borrow(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Index(base: b, ..) => reader_borrow(m, c, b),
+        Field(base: b, ..) => {
+            let at: u64 = int.widen(e.index)
+            c.kind[at] == FIELD
+                && scoped_reader(m, c, c.types[int.widen(b.index)])
+                && owning_type(m, c, c.types[at])
         }
         _ => false,
     }

@@ -1120,172 +1120,305 @@ fn feeds(
     }
 }
 
-// A comparison of parameters must be justified by the template itself,
-// including when no use has requested a concrete instance.
-fn comparison_bound(
+// A template operand still has its written type. Each projection records
+// the arguments that bind the field owner's parameters, so nested fields
+// can be followed back to the original function parameter before copying.
+type Projection: plain {
+    unit: u32,
+    formals: source.syntax.Range,
+    actuals: source.syntax.Range
+}
+
+type TemplateType {
+    unit: u32,
+    ty: source.syntax.TypeId,
+    path: List[Projection]
+}
+
+type TemplateLocal {
+    name: u32,
+    ty: Option[TemplateType]
+}
+
+fn written_type(unit: u32, ty: source.syntax.TypeId) -> TemplateType {
+    TemplateType(unit: unit, ty: ty, path: list.new())
+}
+
+// Substitute only a bare parameter. A concrete field and a parameter
+// with the same spelling in a different declaration are independent.
+fn projected_type(m: source.syntax.Module, take t: TemplateType) -> TemplateType {
+    let mut out = take t
+    loop {
+        let Named(name: n, args: a) = source.syntax.type_expr_of(m, out.ty) else {
+            break
+        }
+        let size = list.len(out.path)
+        if size == 0 || a.len != 0 {
+            break
+        }
+        let p = out.path[size - 1]
+        let mut found = false
+        for i in 0u64 .. int.widen(p.formals.len) {
+            if same_name(m, n, m.generics[low(p.formals) + i].name) {
+                out.unit = p.unit
+                out.ty = m.type_args[low(p.actuals) + i]
+                list.truncate(mut out.path, size - 1)
+                found = true
+                break
+            }
+        }
+        if !found {
+            break
+        }
+    }
+    take out
+}
+
+fn template_field(
     m: source.syntax.Module,
-    def: source.syntax.Function,
-    hidden: List[u32],
+    take base: TemplateType,
+    n: u32,
+) -> Option[TemplateType] {
+    let mut t = take base
+    if let TupleType(items: r, ..) = source.syntax.type_expr_of(m, t.ty) {
+        let Some(i) = position(m, n) else {
+            return None
+        }
+        if i >= int.widen(r.len) {
+            return None
+        }
+        t.ty = m.type_args[low(r) + i]
+        return Some(projected_type(m, take t))
+    }
+    let Some((u, name, args)) = named_in(m, t.unit, t.ty) else {
+        return None
+    }
+    let Some(k) = record_in(m, u, name) else {
+        return None
+    }
+    let r = m.records[int.widen(k)]
+    if r.generics.len != args.len {
+        return None
+    }
+    for i in low(r.fields) .. high(r.fields) {
+        if same_name(m, m.fields[i].name, n) {
+            list.push(mut t.path, Projection(unit: t.unit, formals: r.generics, actuals: args))
+            t.unit = u
+            t.ty = m.fields[i].ty
+            return Some(projected_type(m, take t))
+        }
+    }
+    None
+}
+
+fn template_type(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    locals: List[TemplateLocal],
+    e: source.syntax.ExprId,
+) -> Option[TemplateType] {
+    match source.syntax.expr(m, e) {
+        Name(token: n) => {
+            let mut k = list.len(locals)
+            while k > 0 {
+                k -= 1
+                if same_name(m, locals[k].name, n) {
+                    return clone(locals[k].ty)
+                }
+            }
+            for i in low(f.params) .. high(f.params) {
+                if same_name(m, m.params[i].name, n) {
+                    return Some(written_type(f.unit, m.params[i].ty))
+                }
+            }
+            None
+        }
+        Field(base: b, name: n) => {
+            let Some(take base) = template_type(m, f, locals, b) else {
+                return None
+            }
+            template_field(m, take base, n)
+        }
+        Moved(operand: x, ..) | Unary(operand: x, ..) => template_type(m, f, locals, x),
+        Ascribe(ty: t, ..) => Some(written_type(f.unit, t)),
+        _ => None,
+    }
+}
+
+fn operand_bound(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    locals: List[TemplateLocal],
     e: source.syntax.ExprId,
     op: u8,
 ) -> Result[(), Refusal] {
-    let Name(token: n) = source.syntax.expr(m, e) else {
+    let Some(t) = template_type(m, f, locals, e) else {
         return Ok(())
     }
-    for i in 0u64 .. list.len(hidden) {
-        if same_name(m, hidden[i], n) {
-            return Ok(())
-        }
-    }
-    for k in low(def.params) .. high(def.params) {
-        let p = m.params[k]
-        if same_name(m, p.name, n) {
-            return parameter_bound(m, def, n, p.ty, op)
-        }
-    }
-    Ok(())
-}
-
-fn parameter_bound(
-    m: source.syntax.Module,
-    def: source.syntax.Function,
-    n: u32,
-    ty: source.syntax.TypeId,
-    op: u8,
-) -> Result[(), Refusal] {
-    let Named(name: t, args: a) = source.syntax.type_expr_of(m, ty) else {
+    let Named(name: name, args: a) = source.syntax.type_expr_of(m, t.ty) else {
         return Ok(())
     }
-    if a.len != 0 {
+    if a.len != 0 || list.len(t.path) != 0 {
         return Ok(())
     }
     let equality = op == source.syntax.EQ || op == source.syntax.NE
-    let required = if equality {
-        "key"
-    } else {
-        "ordered"
-    }
-    for i in low(def.generics) .. high(def.generics) {
+    let arithmetic = op < source.syntax.EQ
+    let floats = op == source.syntax.ADD
+        || op == source.syntax.SUB
+        || op == source.syntax.MUL
+        || op == source.syntax.DIV
+    for i in low(f.generics) .. high(f.generics) {
         let g = m.generics[i]
-        if same_name(m, g.name, t) {
-            for j in low(g.bounds) .. high(g.bounds) {
-                let b = type_token(m, m.type_args[j])
-                if spelled(m, b, required)
-                    || spelled(m, b, "integer")
-                    || !equality && spelled(m, b, "float") {
-                    return Ok(())
-                }
-            }
-            return Error(refuse(m, n, "comparison requires `\(required)` on `\(token_text(m, t))`"))
+        if !same_name(m, g.name, name) {
+            continue
         }
+        for j in low(g.bounds) .. high(g.bounds) {
+            let b = type_token(m, m.type_args[j])
+            if spelled(m, b, "integer")
+                || spelled(m, b, "float") && (floats || op >= source.syntax.LT)
+                || equality && spelled(m, b, "key")
+                || op >= source.syntax.LT && spelled(m, b, "ordered") {
+                return Ok(())
+            }
+        }
+        let n = token_of(m, e)
+        let param = token_text(m, name)
+        if arithmetic {
+            let needed = if floats {
+                "`integer` or `float`"
+            } else {
+                "`integer`"
+            }
+            return Error(refuse(m, n, "arithmetic requires \(needed) on `\(param)`"))
+        }
+        let required = if equality {
+            "key"
+        } else {
+            "ordered"
+        }
+        return Error(refuse(m, n, "comparison requires `\(required)` on `\(param)`"))
     }
     Ok(())
 }
 
-fn hide_pattern(m: source.syntax.Module, mut hidden: List[u32], p: source.syntax.PatId) {
+fn hide_pattern(m: source.syntax.Module, mut locals: List[TemplateLocal], p: source.syntax.PatId) {
     match source.syntax.pattern_of(m, p) {
-        Bind(name: n, ..) => list.push(mut hidden, n),
+        Bind(name: n, ..) => list.push(mut locals, TemplateLocal(name: n, ty: None)),
         Ctor(fields: r, ..)
             | TuplePattern(items: r, ..)
             | Alt(items: r) => for i in low(r) .. high(r) {
-            hide_pattern(m, mut hidden, m.pat_fields[i].pattern)
+            hide_pattern(m, mut locals, m.pat_fields[i].pattern)
         },
         _ => {}
     }
 }
 
-fn template_comparisons(
+fn template_operators(
     m: source.syntax.Module,
     f: source.syntax.Function,
-    mut hidden: List[u32],
+    mut locals: List[TemplateLocal],
     e: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
-    let mark = list.len(hidden)
+    let mark = list.len(locals)
     match source.syntax.expr(m, e) {
         Binary(op: op, left: a, right: b, ..) => {
-            if op >= source.syntax.EQ && op <= source.syntax.GE {
-                comparison_bound(m, f, hidden, a, op)?
-                comparison_bound(m, f, hidden, b, op)?
+            if op <= source.syntax.GE {
+                operand_bound(m, f, locals, a, op)?
+                operand_bound(m, f, locals, b, op)?
             }
-            template_comparisons(m, f, mut hidden, a)?
-            template_comparisons(m, f, mut hidden, b)?
+            template_operators(m, f, mut locals, a)?
+            template_operators(m, f, mut locals, b)?
         }
         Block(stmts: r, tail: t, ..) => {
             for i in low(r) .. high(r) {
                 match m.stmts[i] {
-                    Let(name: n, value: v, ..) => {
-                        template_comparisons(m, f, mut hidden, v)?
-                        list.push(mut hidden, n)
+                    Let(name: n, ty: ty, value: v, ..) => {
+                        template_operators(m, f, mut locals, v)?
+                        let inferred = match ty {
+                            Some(t) => Some(written_type(f.unit, t)),
+                            None => template_type(m, f, locals, v),
+                        }
+                        list.push(mut locals, TemplateLocal(name: n, ty: take inferred))
                     }
-                    Eval(x) => template_comparisons(m, f, mut hidden, x)?,
-                    Assign(target: x, value: v, ..) => {
-                        template_comparisons(m, f, mut hidden, x)?
-                        template_comparisons(m, f, mut hidden, v)?
+                    Eval(x) => template_operators(m, f, mut locals, x)?,
+                    Assign(op: op, target: x, value: v, ..) => {
+                        if op != source.syntax.SET {
+                            operand_bound(m, f, locals, x, op)?
+                            operand_bound(m, f, locals, v, op)?
+                        }
+                        template_operators(m, f, mut locals, x)?
+                        template_operators(m, f, mut locals, v)?
                     }
                 }
             }
             if let Some(x) = t {
-                template_comparisons(m, f, mut hidden, x)?
+                template_operators(m, f, mut locals, x)?
             }
         }
         Match(subject: v, arms: r, ..) => {
-            template_comparisons(m, f, mut hidden, v)?
+            template_operators(m, f, mut locals, v)?
             for i in low(r) .. high(r) {
                 let a = m.arms[i]
-                hide_pattern(m, mut hidden, a.pattern)
+                hide_pattern(m, mut locals, a.pattern)
                 if let Some(g) = a.guard {
-                    template_comparisons(m, f, mut hidden, g)?
+                    template_operators(m, f, mut locals, g)?
                 }
-                template_comparisons(m, f, mut hidden, a.body)?
-                list.truncate(mut hidden, mark)
+                template_operators(m, f, mut locals, a.body)?
+                list.truncate(mut locals, mark)
             }
         }
         For(pattern: p, iter: x, body: b, ..) => {
-            template_comparisons(m, f, mut hidden, x)?
-            hide_pattern(m, mut hidden, p)
-            template_comparisons(m, f, mut hidden, b)?
+            template_operators(m, f, mut locals, x)?
+            hide_pattern(m, mut locals, p)
+            template_operators(m, f, mut locals, b)?
         }
         Closure(params: ps, body: b, ..) => {
             for i in low(ps) .. high(ps) {
-                list.push(mut hidden, m.params[i].name)
+                list.push(
+                    mut locals,
+                    TemplateLocal(
+                        name: m.params[i].name,
+                        ty: Some(written_type(f.unit, m.params[i].ty)),
+                    ),
+                )
             }
-            template_comparisons(m, f, mut hidden, b)?
+            template_operators(m, f, mut locals, b)?
         }
         TryMap(value: x, param: n, mapper: b, ..) => {
-            template_comparisons(m, f, mut hidden, x)?
+            template_operators(m, f, mut locals, x)?
             if n != source.syntax.NO_TOKEN {
-                list.push(mut hidden, n)
+                list.push(mut locals, TemplateLocal(name: n, ty: None))
             }
-            template_comparisons(m, f, mut hidden, b)?
+            template_operators(m, f, mut locals, b)?
         }
         If(condition: a, yes: b, no: t, ..) | While(condition: a, body: b, limit: t, ..) => {
-            template_comparisons(m, f, mut hidden, a)?
-            template_comparisons(m, f, mut hidden, b)?
+            template_operators(m, f, mut locals, a)?
+            template_operators(m, f, mut locals, b)?
             if let Some(x) = t {
-                template_comparisons(m, f, mut hidden, x)?
+                template_operators(m, f, mut locals, x)?
             }
         }
         Loop(body: b, limit: t, ..) => {
-            template_comparisons(m, f, mut hidden, b)?
+            template_operators(m, f, mut locals, b)?
             if let Some(x) = t {
-                template_comparisons(m, f, mut hidden, x)?
+                template_operators(m, f, mut locals, x)?
             }
         }
         Return(value: t, ..) | Break(value: t, ..) => if let Some(x) = t {
-            template_comparisons(m, f, mut hidden, x)?
+            template_operators(m, f, mut locals, x)?
         },
         Call(args: r, ..)
             | Tuple(items: r, ..)
             | Elements(items: r, ..)
             | Format(fields: r, ..) => for i in low(r) .. high(r) {
-            template_comparisons(m, f, mut hidden, m.args[i].value)?
+            template_operators(m, f, mut locals, m.args[i].value)?
         },
         Index(base: a, index: b, ..)
             | Interval(low: a, high: b, ..)
             | StepBound(size: a, body: b, ..)
             | Bound(size: a, body: b, ..) => {
-            template_comparisons(m, f, mut hidden, a)?
-            template_comparisons(m, f, mut hidden, b)?
+            template_operators(m, f, mut locals, a)?
+            template_operators(m, f, mut locals, b)?
         }
         Field(base: x, ..)
             | Unary(operand: x, ..)
@@ -1294,9 +1427,9 @@ fn template_comparisons(
             | Try(value: x, ..)
             | Repeat(value: x, ..)
             | RegionBlock(body: x, ..)
-            | Entered(body: x, ..) => template_comparisons(m, f, mut hidden, x)?,
+            | Entered(body: x, ..) => template_operators(m, f, mut locals, x)?,
         _ => {}
     }
-    list.truncate(mut hidden, mark)
+    list.truncate(mut locals, mark)
     Ok(())
 }

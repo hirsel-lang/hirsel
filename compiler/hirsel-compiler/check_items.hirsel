@@ -166,16 +166,25 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
     type_names(m, c)?
     extension_members(m)?
     for i in 0u64 .. c.generic.functions {
-        if m.functions[i].codec_value {
-            return Error(refuse(
-                m,
-                m.functions[i].name,
-                "codec value functions are outside the subset",
-            ))
-        }
         known_bounds(m, m.functions[i].generics)?
         let f = m.functions[i]
         if f.generics.len > 0 {
+            if f.codec_value {
+                // A phantom parameter is harmless, but instantiating a
+                // parameter later cannot make the signature scalar.
+                let mut unbound: List[u32] = list.new()
+                list.fill(mut unbound, int.widen(f.generics.len), NONE)
+                for k in low(f.params) .. high(f.params) {
+                    if open(m, f.generics, unbound, m.params[k].ty) {
+                        return Error(refuse(m, f.name, CODEC_SIGNATURE))
+                    }
+                }
+                if let Some(t) = f.result {
+                    if open(m, f.generics, unbound, t) {
+                        return Error(refuse(m, f.name, CODEC_SIGNATURE))
+                    }
+                }
+            }
             let _ = view_parameter(m, f)?
             for j in low(f.params) .. high(f.params) {
                 region_names(m, f, m.params[j].ty)?
@@ -183,8 +192,8 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
             if let Some(t) = f.result {
                 region_names(m, f, t)?
             }
-            let mut hidden: List[u32] = list.new()
-            template_comparisons(m, f, mut hidden, f.body)?
+            let mut locals: List[TemplateLocal] = list.new()
+            template_operators(m, f, mut locals, f.body)?
         }
     }
     for i in 0u64 .. list.len(m.fields) {
@@ -218,7 +227,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
             ))
         }
         if r.is_scoped {
-            return Error(refuse(m, r.name, "a scoped record is outside the subset"))
+            reader_fields(m, i)?
         }
         if r.is_resource {
             if r.generics.len > 0 {
@@ -311,6 +320,19 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         }
     }
     for i in 0u64 .. list.len(m.records) {
+        if m.records[i].is_scoped {
+            let r = m.records[i]
+            for k in low(r.fields) .. high(r.fields) {
+                if !mentions_view(m, m.fields[k].ty)
+                    && !types.plain(m, c.tys, c.field_ty, c.field_ty[k]) {
+                    return Error(refuse(
+                        m,
+                        m.fields[k].name,
+                        "a scoped reader may only own plain fields",
+                    ))
+                }
+            }
+        }
         let at = m.records[i].plain
         if at != source.syntax.NO_TOKEN && m.records[i].generics.len == 0 {
             let t = intern(mut c, types.RecordOf(int.narrow(i)))
@@ -353,7 +375,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         }
         let mut params: List[u32] = list.new()
         let mut modes: List[u8] = list.new()
-        if f.generics.len > 0 {
+        if f.generics.len > 0 && !f.codec_value {
             list.push(mut c.signatures, Signature(params: params, modes: modes, result: types.UNIT))
             continue
         }
@@ -365,7 +387,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
                     return Error(refuse(m, p.name, "parameter named twice"))
                 }
             }
-            let pt = slot_type(m, mut c, f.unit, p.ty)?
+            let pt = signature_type(m, mut c, f.unit, p.ty, p.mode, false)?
             if p.mode == source.syntax.BYTE_COUNT && pt != types.U64 {
                 return Error(refuse(m, p.name, "a `bytes` parameter must be u64"))
             }
@@ -380,11 +402,12 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         let _ = view_parameter(m, f)?
         let result = match f.result {
             Some(r) => {
-                let mut ty = r
-                ty.anchor = source.syntax.NO_TOKEN
-                resolve_type(m, mut c, f.unit, ty)?
+                signature_type(m, mut c, f.unit, r, source.syntax.PLAIN, true)?
             }
             None => types.UNIT,
+        }
+        if f.codec_value {
+            codec_signature(m, f, params, result)?
         }
         if f.unit + 1 == units && spelled(m, f.name, "main") {
             entry = Some(int.narrow(i))
@@ -406,7 +429,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
     for i in 0u64 .. list.len(m.functions) {
         let f = m.functions[i]
         list.push(mut local_base, int.narrow(list.len(c.local_ty)))
-        if f.generics.len > 0 {
+        if f.generics.len > 0 && !f.codec_value {
             continue
         }
         enter_item(m, mut c, GENERIC_FUNCTION, int.narrow(i))
@@ -422,6 +445,9 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
         c.waits = f.waits || entry == Some(int.narrow(i))
         c.noalloc = f.noalloc
         let got = expr(m, mut c, f.body, c.result)?
+        if f.codec_value {
+            codec_arithmetic(m, c, f.body)?
+        }
         if got != c.result && got != types.NEVER {
             return Error(refuse(
                 m,
@@ -433,7 +459,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
     // instance still points to a template with no concrete signature.
     if !requested(c) {
         for i in 0u64 .. list.len(m.functions) {
-            if m.functions[i].generics.len == 0 {
+            if m.functions[i].generics.len == 0 || m.functions[i].codec_value {
                 c.unit = m.functions[i].unit
                 let end: u64 = if i + 1 == list.len(local_base) {
                     list.len(c.local_ty)
@@ -561,4 +587,192 @@ fn region_names(
         UnitType(..) | Inferred(..) => {}
     }
     Ok(())
+}
+
+// SEM-10 checks the resolved scalar types and call targets, not the spelling
+// of a function. In particular a local callable is never a codec helper.
+const CODEC_SIGNATURE: String = "a codec_value function maps borrowed scalars to a scalar"
+
+fn codec_signature(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    params: List[u32],
+    result: u32,
+) -> Result[(), Refusal] {
+    if f.waits || !scalar(result) {
+        return Error(refuse(m, f.name, CODEC_SIGNATURE))
+    }
+    if let Some(t) = f.result {
+        if mentions_view(m, t) {
+            return Error(refuse(m, f.name, CODEC_SIGNATURE))
+        }
+    }
+    for i in 0u64 .. list.len(params) {
+        let p = m.params[low(f.params) + i]
+        if p.mode != source.syntax.PLAIN || !scalar(params[i]) || mentions_view(m, p.ty) {
+            return Error(refuse(m, f.name, CODEC_SIGNATURE))
+        }
+    }
+    Ok(())
+}
+
+// The checker folds some calls, but even a folded call (or a reference
+// to such a constant) makes a computed constant ineligible for a codec.
+const MANIFEST: u8 = 2
+
+const COMPUTED: u8 = 3
+
+fn manifest_scalar(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Literal(..) => true,
+        Unary(operand: x, ..) => manifest_scalar(m, c, x),
+        Binary(left: a, right: b, ..) => manifest_scalar(m, c, a) && manifest_scalar(m, c, b),
+        Name(..) | Field(..) => {
+            if c.kind[at] == CONSTANT {
+                return c.const_state[int.widen(c.target[at])] == MANIFEST
+            }
+            is_constant(c, e)
+        }
+        _ => false,
+    }
+}
+
+fn codec_arithmetic(
+    m: source.syntax.Module,
+    c: Ctx,
+    e: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    let at: u64 = int.widen(e.index)
+    let k = c.kind[at]
+    let why = "a codec_value function may only compute with scalars"
+    match source.syntax.expr(m, e) {
+        Name(..) | Field(..) => {
+            if k != LOCAL && !(scalar(c.types[at]) && manifest_scalar(m, c, e)) {
+                return Error(refuse(m, token_of(m, e), take why))
+            }
+        }
+        Literal(token: t) => {
+            let kind = source.syntax.token(m, t).kind
+            if kind != source.lex.INTEGER && kind != source.lex.FLOAT && kind != source.lex.BOOL {
+                return Error(refuse(m, t, take why))
+            }
+        }
+        Call(args: args, token: t, ..) => {
+            let helper = k == FUNCTION && m.functions[int.widen(c.target[at])].codec_value
+            let widen = k == SAME_WORDS
+                && types.is_integer(c.types[at])
+                && types.is_integer(c.types[int.widen(arg(m, args, 0).value.index)])
+            if !helper && !widen && k != TRUNCATE {
+                return Error(refuse(m, t, take why))
+            }
+            for i in low(args) .. high(args) {
+                codec_arithmetic(m, c, m.args[i].value)?
+            }
+        }
+        Block(stmts: r, tail: tail, ..) => {
+            for i in low(r) .. high(r) {
+                match m.stmts[i] {
+                    Let(name: n, value: v, ..) => {
+                        if spelled(m, n, "_") {
+                            return Error(refuse(m, n, take why))
+                        }
+                        codec_arithmetic(m, c, v)?
+                    }
+                    Eval(x) => codec_arithmetic(m, c, x)?,
+                    Assign(target: a, value: v, ..) => {
+                        codec_arithmetic(m, c, a)?
+                        codec_arithmetic(m, c, v)?
+                    }
+                }
+            }
+            if let Some(x) = tail {
+                codec_arithmetic(m, c, x)?
+            }
+        }
+        For(pattern: p, iter: x, body: b, token: t) => {
+            let Bind(..) = source.syntax.pattern_of(m, p) else {
+                return Error(refuse(m, t, take why))
+            }
+            let Interval(low: a, high: z, ..) = source.syntax.expr(m, x) else {
+                return Error(refuse(m, t, take why))
+            }
+            codec_arithmetic(m, c, a)?
+            codec_arithmetic(m, c, z)?
+            codec_arithmetic(m, c, b)?
+        }
+        If(condition: a, yes: b, no: no, ..) => {
+            codec_arithmetic(m, c, a)?
+            codec_arithmetic(m, c, b)?
+            if let Some(x) = no {
+                codec_arithmetic(m, c, x)?
+            }
+        }
+        Binary(left: a, right: b, ..) => {
+            codec_arithmetic(m, c, a)?
+            codec_arithmetic(m, c, b)?
+        }
+        Unary(operand: x, ..) | Moved(operand: x, ..) => codec_arithmetic(m, c, x)?,
+        Return(value: v, ..) => if let Some(x) = v {
+            codec_arithmetic(m, c, x)?
+        },
+        _ => return Error(refuse(m, token_of(m, e), take why)),
+    }
+    Ok(())
+}
+
+// A concrete opaque reader can borrow byte storage and keep plain
+// position/state fields. No owned storage or captured callable is erased.
+fn reader_fields(m: source.syntax.Module, i: u64) -> Result[(), Refusal] {
+    let r = m.records[i]
+    let mut borrowed = false
+    for j in low(r.fields) .. high(r.fields) {
+        let t = m.fields[j].ty
+        if !mentions_view(m, t) {
+            continue
+        }
+        let Named(name: n, args: a) = source.syntax.type_expr_of(m, t) else {
+            return Error(refuse(m, r.name, "a scoped record is outside the subset"))
+        }
+        if !spelled(m, n, "View")
+            || a.len != 1
+            || !spelled(m, type_token(m, m.type_args[low(a)]), "Bytes") {
+            return Error(refuse(m, r.name, "a scoped record is outside the subset"))
+        }
+        borrowed = true
+    }
+    if !r.sealed || r.generics.len != 0 || r.bounds.len != 0 || !borrowed {
+        return Error(refuse(m, r.name, "a scoped record is outside the subset"))
+    }
+    Ok(())
+}
+
+// Scoped readers are not ordinary storage types. Only the declaring
+// unit's direct borrowed parameters and anchored results can name one.
+fn signature_type(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    unit: u32,
+    id: source.syntax.TypeId,
+    mode: u8,
+    result: bool,
+) -> Result[u32, Refusal] {
+    if let Named(name: n, args: a) = source.syntax.type_expr_of(m, id) {
+        if let Some(r) = record_in(m, unit, n) {
+            if m.records[int.widen(r)].is_scoped {
+                if a.len != 0
+                    || mode == source.syntax.TAKE
+                    || result == (id.anchor == source.syntax.NO_TOKEN) {
+                    return Error(refuse(m, n, "a scoped reader requires a borrow"))
+                }
+                return Ok(intern(mut c, types.RecordOf(r)))
+            }
+        }
+    }
+    if !result {
+        return slot_type(m, mut c, unit, id)
+    }
+    let mut ty = id
+    ty.anchor = source.syntax.NO_TOKEN
+    resolve_type(m, mut c, unit, ty)
 }

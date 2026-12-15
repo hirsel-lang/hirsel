@@ -841,7 +841,7 @@ fn codec_clauses_keep_the_wire_type_and_both_conversions() -> Result[(), ()] {
     assert(twins(
         "@codec_value\nfn f() {}\n",
         "fn f() {}\n",
-        "codec value functions are outside the subset",
+        "a codec_value function maps borrowed scalars to a scalar",
     ))
     Ok(())
 }
@@ -958,12 +958,12 @@ fn image_only(text: String) -> Result[bool, ()] {
 
 @test
 fn a_native_entry_follows_references_but_checks_resources_globally() -> Result[(), ()] {
-    let lib = "fn fused(x: f64) -> f64 { float.mul_add(x, x, x) }\n"
+    let lib = "fn prefix(x: String) -> bool { string.starts_with(x, x) }\n"
     let run = "fn run(f: scoped fn(i64) -> i64) -> i64 { f(41) }\n"
     let main =
         "fn main() -> i64 { let xs: List[String] = [\"a\"]\n let ys = clone(xs)\n run(fn(x) -> i64 { x + 1 }) }\n"
     assert(image_only("\(lib)\(run)\(main)") == Ok(true))
-    assert(image_only("\(lib)fn main() -> i64 { let _ = fused(1.0f64)\n 42 }\n") == Ok(false))
+    assert(image_only("\(lib)fn main() -> i64 { let _ = prefix(\"a\")\n 42 }\n") == Ok(false))
     assert(
         image_only("pub opaque resource type R { n: u64 } drop(r) {}\nfn main() -> i64 { 42 }\n")
             == Ok(false),
@@ -995,5 +995,171 @@ fn schema_annotations_cannot_be_treated_as_ordinary_data() -> Result[(), ()] {
     )
     assert(syntax_code("type Id: codec = @json(other) X | Y\n") == Some(source.syntax.UNSUPPORTED))
     assert(syntax_code("type Id: codec = @wire(123) X | Y\n") == Some(source.syntax.EXPECTED_TOKEN))
+    Ok(())
+}
+
+@test
+fn codec_values_require_borrowed_scalar_signatures() -> Result[(), ()] {
+    let why = "a codec_value function maps borrowed scalars to a scalar"
+    for f in [
+        "fn f(mut x: u8) -> u8 { x }",
+        "fn f(take x: u8) -> u8 { x }",
+        "fn f(x: u8) -> u8 waits { x }",
+        "fn f(x: Bytes) -> u64 { list.len(x) }",
+        "fn f(x: u8) -> Option[u8] { Some(x) }",
+        "fn f[T](x: T) -> T { x }",
+    ] {
+        assert(twins("@codec_value\n\(f)\n", "\(f)\n", why))
+    }
+    assert(checked("@codec_value fn f[T](x: u8) -> u8 { x }\n") == Ok(()))
+    assert(checked("@codec_value\nfn f(x: bool) -> bool { !x }\n") == Ok(()))
+    assert(syntax_code("@codec_value\nconst X: u8 = 0\n") == Some(source.syntax.UNSUPPORTED))
+    Ok(())
+}
+
+@test
+fn codec_values_check_every_child_and_resolved_call() -> Result[(), ()] {
+    let why = "a codec_value function may only compute with scalars"
+    let helper = "fn lo(x: u64) -> u8 { int.truncate(x) }\n"
+    let body = "@codec_value\nfn pack(v: u64) -> u8 { lo(0xC0u64 | (v >> 16u64)) }\n"
+    assert(twins("\(helper)\(body)", "@codec_value\n\(helper)\(body)", why))
+    let fixed = "const SHIFT: u64 = 8 + 8\n"
+    let shifted = "@codec_value\nfn f(x: u64) -> u64 { x >> SHIFT }\n"
+    assert(twins(
+        "const W: u64 = int.widen(16u8)\nconst SHIFT: u64 = W\n\(shifted)", "\(fixed)\(shifted)",
+        why,
+    ))
+    let head = "fn f(x: u8) -> u8 {"
+    for expr in [
+        "int.wrapping_add(x, 1)",
+        "if x == 0 { x } else { int.narrow(1u64) }",
+        "let mut n = x\n while n > 0 { n -= 1 }\n n",
+        "let _ = x\n x",
+        "let b = b'a'\n b",
+        "let pair = (x, x)\n pair.0",
+        "let n = char.to_u32('a')\n x",
+        "match x { 0 => 1, _ => x, }",
+    ] {
+        let f = "\(head) \(expr) }\n"
+        assert(twins("@codec_value\n\(f)", f, why))
+    }
+    let valid =
+        "@codec_value\nfn f(x: u8) -> u64 { let mut n = x\n for i in 0u8 ..= 2 { n += i }\n if n == 0 { return 1 }\n int.widen(n) }\n"
+    assert(checked(valid) == Ok(()))
+    Ok(())
+}
+
+@test
+fn codec_scalar_modes_distinguish_places_and_moved_locals() -> Result[(), ()] {
+    let f = "@codec_value fn f(x: u8) -> u8 { x }\n"
+    assert(syntax_code("@codec_value\n\(f)") == Some(source.syntax.UNSUPPORTED))
+    let g = "\(f)@codec_value fn g(x: u8) -> u8 {"
+    assert(checked("\(g) let y = copy x\n f(take y) }\n") == Ok(()))
+    assert(checked("\(g) let y = view x\n take y }\n") == Ok(()))
+    assert(checked("\(g) f(take x) }\n") == Error("cannot move out of a view"))
+    assert(checked("\(g) f(view 1u8) }\n") == Error("expected a local place"))
+    assert(checked("\(g) let y = x\n f(take y) + y }\n") == Error("`y` was moved"))
+    Ok(())
+}
+
+@test
+fn template_operators_follow_locals_and_projected_parameters() -> Result[(), ()] {
+    let eq = "comparison requires `key` on `T`"
+    let tail =
+        "(a: T, b: T) -> bool { let x = a\n let y = b\n x == y }\nfn g() -> bool { same(1u8, 2) }\n"
+    assert(twins("fn same[T]\(tail)", "fn same[T: key]\(tail)", eq))
+    let pair = "type Pair[A] { a: A, b: A }\n"
+    let use_it = "fn g() -> bool { same(Pair(a: 1u8, b: 2u8)) }\n"
+    let fields = "(p: Pair[T]) -> bool { p.a == p.b }\n\(use_it)"
+    assert(twins("\(pair)fn same[T]\(fields)", "\(pair)fn same[T: key]\(fields)", eq))
+    let nested = "(p: Pair[Pair[T]]) -> bool { let q = p.b\n let x = q.a\n x < p.a.b }\n"
+    assert(twins(
+        "\(pair)fn less[T]\(nested)", "\(pair)fn less[T: ordered]\(nested)",
+        "comparison requires `ordered` on `T`",
+    ))
+    let numeric = "arithmetic requires `integer` or `float` on `T`"
+    let sum = "(a: T, b: T) -> T { a + b }\nfn g() -> u8 { sum(1u8, 2) }\n"
+    assert(twins("fn sum[T]\(sum)", "fn sum[T: integer]\(sum)", numeric))
+    let compound = "(mut a: T, b: T) { a += b }\n"
+    assert(twins("fn add[T: key]\(compound)", "fn add[T: float]\(compound)", numeric))
+    let remainder = "(x: T, y: T) -> T { x % y }\n"
+    assert(twins(
+        "fn rem[T: float]\(remainder)", "fn rem[T: integer]\(remainder)",
+        "arithmetic requires `integer` on `T`",
+    ))
+    assert(checked("fn f[T](a: T) -> bool { let b = a\n let b = 1u8\n b == 1 }\n") == Ok(()))
+    assert(checked("type R[A] { n: u8, value: A }\nfn f[T](p: R[T]) -> u8 { p.n + 1 }\n") == Ok(()))
+    Ok(())
+}
+
+@test
+fn a_scoped_byte_reader_keeps_the_input_borrowed() -> Result[(), ()] {
+    let reader = "pub opaque scoped type Reader { input: View[Bytes], pos: u64 }\n"
+    let new = "fn new(x: Bytes, y: Bytes) -> Reader in x { Reader(input: view x, pos: 0) }\n"
+    let good = "\(reader)\(new)fn step(mut r: Reader) { r.pos += 1 }\n"
+    assert(checked(good) == Ok(()))
+    assert(twins(
+        "\(reader)fn new(x: Bytes, y: Bytes) -> Reader in x { Reader(input: view y, pos: 0) }\n",
+        good,
+        "returned view is not derived from its anchor",
+    ))
+    assert(
+        checked("\(reader)fn f(x: Bytes) -> Reader { Reader(input: view x, pos: 0) }\n")
+            == Error("a scoped reader requires a borrow"),
+    )
+    assert(
+        checked("\(reader)type Saved { r: Reader }\n")
+            == Error("a scoped reader is only a parameter or anchored result"),
+    )
+    assert(
+        checked("\(reader)fn f(mut r: Reader) { r.input[0] = 4 }\n")
+            == Error("cannot replace a scoped borrow"),
+    )
+    assert(
+        checked("\(reader)fn f(r: Reader) -> Bytes { r.input }\n")
+            == Error("cannot move out of a scoped reader"),
+    )
+    assert(image_only("\(good)fn main() -> i64 { 42 }\n") == Ok(false))
+    Ok(())
+}
+
+@test
+fn decimal_imports_preserve_addresses_results_and_failure_edges() -> Result[(), ()] {
+    let text =
+        "fn f(mut d: core_decimal.Decimal, x: u64) -> (u64, i64) { core_decimal.shift_left(mut d, x)\n core_ryu.shortest64(x) }\n"
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        return Error(())
+    }
+    let mut m = take parsed
+    let Ok(take c) = check.check(mut m) else {
+        return Error(())
+    }
+    let Ok(bs) = native.bodies(m, c) else {
+        return Error(())
+    }
+    let b = bs[0]
+    let mut seen = 0u64
+    for i in 0u64 .. list.len(b.calls) {
+        let row = b.calls[i]
+        let ir.Runtime(name) = row.callee else {
+            continue
+        }
+        if ir.spelled(b, name, "core_decimal_shift_left") {
+            assert(row.args.len == 2 && row.results.len == 0 && row.fail != None)
+            seen += 1
+        } else if ir.spelled(b, name, "core_ryu_shortest64") {
+            assert(row.args.len == 1 && row.results.len == 2 && row.fail != None)
+            seen += 2
+        }
+    }
+    assert(seen == 3)
+    let Ok(_) = graph.parse(graph.print(b)) else {
+        return Error(())
+    }
+    if let Ok(_) = native.functions(m, c) {
+        return Error(())
+    }
     Ok(())
 }
