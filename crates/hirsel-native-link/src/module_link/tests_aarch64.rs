@@ -219,3 +219,223 @@ fn a_misaligned_site_is_refused_even_when_its_endpoint_shares_the_residue() {
         );
     }
 }
+
+#[test]
+fn macho_text_aliases_do_not_shadow_exported_place_entries() {
+    let mut obj = Object::new(
+        BinaryFormat::MachO,
+        Architecture::Aarch64,
+        Endianness::Little,
+    );
+    let ret = 0xd65f_03c0u32.to_le_bytes();
+    let code: Vec<u8> = std::iter::repeat_n(ret, 8).flatten().collect();
+    let text = obj.add_section(b"__TEXT".to_vec(), b"__text".to_vec(), SectionKind::Text);
+    obj.append_section_data(text, &code, 4);
+
+    let add_text_sym = |obj: &mut Object<'_>, name: &str, value: u64, global: bool| {
+        obj.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value,
+            size: 0,
+            kind: SymbolKind::Text,
+            scope: if global {
+                SymbolScope::Linkage
+            } else {
+                SymbolScope::Compilation
+            },
+            weak: false,
+            section: Home::Section(text),
+            flags: SymbolFlags::None,
+        })
+    };
+
+    let act_name = "h1111111111111111111111111111111111111111111111111111111111111111";
+    let fact_name = "h2222222222222222222222222222222222222222222222222222222222222222";
+    let key_name = "h3333333333333333333333333333333333333333333333333333333333333333";
+    let rel_name = "h4444444444444444444444444444444444444444444444444444444444444444";
+
+    // Local FDE / assembler aliases and global debug aliases at the exact same
+    // addresses as the exported Place entry points.
+    add_text_sym(&mut obj, "ltmp0", 0, false);
+    add_text_sym(&mut obj, "hirsel.fde.0", 0, false);
+    add_text_sym(&mut obj, "__hirsel_debug_factory_0", 0, true);
+    let factory_sym = add_text_sym(&mut obj, hirsel_mod::SERVING_FACTORY, 0, true);
+
+    add_text_sym(&mut obj, "hirsel.fde.1", 4, false);
+    add_text_sym(&mut obj, "__hirsel_debug_install_0", 4, true);
+    add_text_sym(&mut obj, hirsel_mod::CLASS_INSTALL, 4, true);
+
+    add_text_sym(&mut obj, "hirsel.fde.2", 8, false);
+    add_text_sym(&mut obj, "__hirsel_debug_prepare_0", 8, true);
+    add_text_sym(&mut obj, hirsel_mod::PREPARE, 8, true);
+
+    add_text_sym(&mut obj, "hirsel.fde.3", 12, false);
+    let act_sym = add_text_sym(&mut obj, act_name, 12, true);
+
+    add_text_sym(&mut obj, "hirsel.fde.4", 16, false);
+    let fact_sym = add_text_sym(&mut obj, fact_name, 16, true);
+
+    add_text_sym(&mut obj, "hirsel.fde.5", 20, false);
+    let key_sym = add_text_sym(&mut obj, key_name, 20, true);
+
+    add_text_sym(&mut obj, "hirsel.fde.6", 24, false);
+    let rel_sym = add_text_sym(&mut obj, rel_name, 24, true);
+
+    // Standalone local helper with no global at its offset must retain its span.
+    add_text_sym(&mut obj, "local_helper", 28, false);
+
+    let desc_sec = obj.add_section(
+        b"__DATA".to_vec(),
+        b"__const".to_vec(),
+        SectionKind::ReadOnlyData,
+    );
+    let mut add_descriptor = |obj: &mut Object<'_>, name: &str, target: SymbolId| {
+        let offset = obj.append_section_data(desc_sec, &[0u8; hirsel_mod::DESCRIPTOR], 8);
+        let desc = obj.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value: offset,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope: SymbolScope::Linkage,
+            weak: false,
+            section: Home::Section(desc_sec),
+            flags: SymbolFlags::None,
+        });
+        obj.add_relocation(
+            desc_sec,
+            Relocation {
+                offset,
+                symbol: target,
+                addend: 0,
+                flags: RelocationFlags::MachO {
+                    r_type: object::macho::ARM64_RELOC_UNSIGNED,
+                    r_pcrel: false,
+                    r_length: 3,
+                },
+            },
+        )
+        .unwrap();
+        obj.add_relocation(
+            desc_sec,
+            Relocation {
+                offset,
+                symbol: desc,
+                addend: 0,
+                flags: RelocationFlags::MachO {
+                    r_type: object::macho::ARM64_RELOC_SUBTRACTOR,
+                    r_pcrel: false,
+                    r_length: 3,
+                },
+            },
+        )
+        .unwrap();
+    };
+
+    let act_desc = format!("{act_name}$static");
+    let srv_desc = format!("{}$static", hirsel_mod::SERVING_FACTORY);
+    add_descriptor(&mut obj, &act_desc, act_sym);
+    add_descriptor(&mut obj, &srv_desc, factory_sym);
+    add_descriptor(
+        &mut obj,
+        &format!("{fact_name}{}", hirsel_core_ir::PACK_CALLABLE_SUFFIX),
+        fact_sym,
+    );
+    add_descriptor(
+        &mut obj,
+        &format!("{key_name}{}", hirsel_core_ir::PACK_CALLABLE_SUFFIX),
+        key_sym,
+    );
+    add_descriptor(
+        &mut obj,
+        &format!("{rel_name}{}", hirsel_core_ir::PACK_CALLABLE_SUFFIX),
+        rel_sym,
+    );
+
+    let bytes = obj.write().unwrap();
+    let roots = [
+        Root {
+            role: hirsel_mod::EntryRole::Activation,
+            identity: Some(ContentHash([0x11; 32])),
+            symbol: act_name,
+            descriptor: Some(&act_desc),
+            signature: ContentHash([0x21; 32]),
+            waits: false,
+        },
+        Root {
+            role: hirsel_mod::EntryRole::ServingFactory,
+            identity: Some(ContentHash([0x12; 32])),
+            symbol: hirsel_mod::SERVING_FACTORY,
+            descriptor: Some(&srv_desc),
+            signature: ContentHash([0x22; 32]),
+            waits: false,
+        },
+        Root {
+            role: hirsel_mod::EntryRole::ClassInstall,
+            identity: Some(ContentHash([0x13; 32])),
+            symbol: hirsel_mod::CLASS_INSTALL,
+            descriptor: None,
+            signature: ContentHash([0x23; 32]),
+            waits: false,
+        },
+        Root {
+            role: hirsel_mod::EntryRole::Prepare,
+            identity: Some(ContentHash([0x14; 32])),
+            symbol: hirsel_mod::PREPARE,
+            descriptor: None,
+            signature: ContentHash([0x24; 32]),
+            waits: false,
+        },
+    ];
+    let binding = Binding {
+        accessors: [
+            Some(ContentHash([0x22; 32])),
+            Some(ContentHash([0x33; 32])),
+            Some(ContentHash([0x44; 32])),
+        ],
+        class_install: Some(hirsel_mod::PinnedDescriptor {
+            identity: vec![hirsel_core_ids::CODE_IDENTITY_VERSION, 1],
+            revision: ContentHash([0x51; 32]),
+        }),
+        prepare: Some(hirsel_mod::PinnedDescriptor {
+            identity: vec![hirsel_core_ids::CODE_IDENTITY_VERSION, 2],
+            revision: ContentHash([0x52; 32]),
+        }),
+        table: (8, 8),
+        ..Default::default()
+    };
+
+    let encoded = link(
+        Header {
+            target: Target::Aarch64Darwin,
+            ..header()
+        },
+        &[&bytes],
+        &roots,
+        vec![],
+        Some(binding),
+    )
+    .unwrap()
+    .encode();
+
+    let module = Module::parse(&encoded).expect("Mach-O Place module must pass Module::parse");
+    let spans: Vec<(&str, u32)> = module
+        .spans()
+        .map(|(span, name)| (name, span.length))
+        .collect();
+    assert!(
+        spans.contains(&(hirsel_mod::SERVING_FACTORY, 4)),
+        "{spans:?}"
+    );
+    assert!(spans.contains(&(hirsel_mod::CLASS_INSTALL, 4)), "{spans:?}");
+    assert!(spans.contains(&(hirsel_mod::PREPARE, 4)), "{spans:?}");
+    assert!(spans.contains(&(hirsel_mod::ACTIVATOR, 4)), "{spans:?}");
+    assert!(spans.contains(&("local_helper", 4)), "{spans:?}");
+    assert!(
+        spans
+            .iter()
+            .all(|(name, _)| !name.starts_with("hirsel.fde.")
+                && !name.starts_with("__hirsel_debug_")
+                && *name != "ltmp0"),
+        "alias symbols must not appear as function spans: {spans:?}"
+    );
+}

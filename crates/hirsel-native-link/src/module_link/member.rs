@@ -516,6 +516,7 @@ impl MemberHeader {
                 flags,
             });
             if symbol.kind() == object::SymbolKind::Text
+                && !name.starts_with(DEBUG_ALIAS)
                 && let Some(pos) = section_pos
             {
                 sections[pos].1.push(Function {
@@ -527,6 +528,8 @@ impl MemberHeader {
         }
         symbols.sort_unstable_by_key(|s| s.index);
 
+        let backing = backing.unwrap_or_else(|| Arc::new(names.into_boxed_slice()));
+        let backing_bytes = backing.as_ref().as_ref();
         let sections = sections
             .into_iter()
             .map(|(mut section, mut functions, dedup_eligible)| {
@@ -536,9 +539,21 @@ impl MemberHeader {
                 match format {
                     ObjectFormat::Elf => (),
                     ObjectFormat::MachO => {
-                        // Mach-O nlist entries have no size. Function extents end at the
-                        // next text symbol (or section end), regardless of its nlist order.
-                        functions.sort_by_key(|f| f.address);
+                        // Mach-O nlist entries have no size, and local aliases such as
+                        // FDE labels precede globals in the symbol table. Keep the
+                        // exported symbol at each address before computing extents to
+                        // the next text symbol or section end.
+                        functions.sort_by(|a, b| {
+                            let key = |f: &Function| {
+                                let sym = &symbols[symbols
+                                    .binary_search_by_key(&(f.name.0 as u32), |s| s.index)
+                                    .expect("function symbol was recorded")];
+                                let name =
+                                    &backing_bytes[sym.name_start..][..sym.name_len as usize];
+                                (f.address, !sym.global(), name)
+                            };
+                            key(a).cmp(&key(b))
+                        });
                         functions.dedup_by_key(|f| f.address);
                         let mut end = section.size;
                         for function in functions.iter_mut().rev() {
@@ -555,7 +570,6 @@ impl MemberHeader {
             .collect::<Result<Vec<_>, String>>()?
             .into_boxed_slice();
 
-        let backing = backing.unwrap_or_else(|| Arc::new(names.into_boxed_slice()));
         let digest = ContentHash::of_bytes(bytes);
         let mut defined: Vec<&[u8]> = symbols
             .iter()

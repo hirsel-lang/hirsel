@@ -95,6 +95,7 @@ b0:
                 root_limit: 1 << 20,
                 n_place: 1,
                 exit_status: false,
+                unit: false,
                 accepts_place_links: false,
                 sizing: None,
                 grants: Vec::new(),
