@@ -25,7 +25,7 @@ pub(super) fn prepare_host() -> io::Result<()> {
         hirsel_rt_kernel::host::sys::exit_with_parent(expected)?;
     }
     hirsel_rt_kernel::host::sys::raise_fd_limit();
-    hirsel_compiler::check_library::seal_when_confined()?;
+    crate::host::seal_when_confined()?;
     Ok(())
 }
 

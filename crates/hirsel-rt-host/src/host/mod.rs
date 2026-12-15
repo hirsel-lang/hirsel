@@ -178,5 +178,18 @@ pub fn mapping_perms(addr: usize) -> Option<String> {
     }
 }
 
+/// Install the confined worker's final syscall filter before `main` when
+/// launched with `HIRSEL_WORKER_SEAL`.
+pub(crate) fn seal_when_confined() -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        hirsel_compiler::check_library::seal_when_confined()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Ok(())
+    }
+}
+
 #[cfg(all(hirsel_fault_laws, any(target_os = "linux", target_os = "macos")))]
 pub(crate) mod disk_fault;
