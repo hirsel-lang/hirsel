@@ -783,3 +783,90 @@ fn owner_control(
         _ => None,
     }
 }
+
+fn drain_pending_pub_cleanup(mut outbox: ServeCrossOutbox, now: u64) -> bool {
+    if outbox.pub_lost {
+        outbox.pub_retry_at = None
+        while let Some(_) = deque.pop_front(mut outbox.pending_pub_cleanup) {}
+        return false
+    }
+    while let Some(take msg) = deque.pop_front(mut outbox.pending_pub_cleanup) {
+        match conn.try_send(outbox.to_pub, take msg) {
+            Ok(()) => (),
+            Error(Full(take back)) => {
+                deque.push_front(mut outbox.pending_pub_cleanup, take back)
+                outbox.pub_retry_at = Some(std.clock.deadline_after_ms(now, 2u64))
+                return false
+            },
+            Error(_) => {
+                outbox.pub_lost = true
+                outbox.pub_retry_at = None
+                while let Some(_) = deque.pop_front(mut outbox.pending_pub_cleanup) {}
+                return false
+            },
+        }
+    }
+    outbox.pub_retry_at = None
+    true
+}
+
+fn queue_cross_pub_cleanup(mut outbox: ServeCrossOutbox, take msg: CrossPubIn, now: u64) {
+    if outbox.pub_lost {
+        return
+    }
+    deque.push_back(mut outbox.pending_pub_cleanup, take msg)
+    let _ = drain_pending_pub_cleanup(mut outbox, now)
+}
+
+fn wire_flush_owner_posts(
+    pub_to: PublisherPost,
+    take owed: List[PubIn],
+    mut effects: Deque[ServeInput],
+) waits {
+    let (take retry_pub, pub_closed) = wire_flush_post_retaining(pub_to, take owed)
+    for (who, sub) in retry_pub {
+        deque.push_back(mut effects, CrossPubCleanup(who, sub))
+    }
+    if pub_closed {
+        deque.push_back(mut effects, CrossPubClosed)
+    }
+}
+
+fn wire_drain_orphaned_admits(mut mail: Deque[WireEvent], pub_to: PublisherPost) {
+    while let Some(WireEvent(e: take ev)) = deque.pop_front(mut mail) {
+        if let CrossPubAdmittedEv(who, _) = take ev {
+            if who != 0u64 {
+                let _ = try_input(pub_to, Left(who))
+            }
+        }
+    }
+}
+
+fn wire_owner_join[C: send](mut st: WireRow[C], mut effects: Deque[ServeInput]) waits {
+    if let None = st.work.state.writes.join {
+        return
+    }
+    match wire_join_send_status(mut st.work, st.turn.turn_route.pub_to) {
+        Ok(()) => (),
+        Error(Full(())) => if is_cross_pub_post(st.turn.turn_route.pub_to) {
+            let _ = wire_owner_step(
+                mut st,
+                WCrossAdmit(0u64, latest.new(arc.new(std.http.ReleaseRound(at: 0u64)))),
+            )
+        },
+        Error(Closed(())) => if is_cross_pub_post(st.turn.turn_route.pub_to) {
+            deque.push_back(mut effects, CrossPubClosed)
+            let _ = wire_owner_step(
+                mut st,
+                WCrossAdmit(0u64, latest.new(arc.new(std.http.ReleaseRound(at: 0u64)))),
+            )
+        },
+    }
+    if let Ok(Some(take frame)) = wire_owner_step(mut st, WPoll(false)) {
+        if option.is_none(st.turn.output.done) {
+            st.turn.output.done = Some(box.new(wire_event(Published(take frame))))
+        } else {
+            deque.push_front(mut st.transport.mail, wire_event(Published(take frame)))
+        }
+    }
+}

@@ -29,9 +29,12 @@ fn serve_input_coalescable(msg: ServeInput) -> bool noalloc {
 
 type ServeCrossOutbox {
     to_head: core.Client[ServeToHead],
+    to_pub: core.Client[CrossPubIn],
     held_to_head: Option[ServeToHead],
     held_retry_at: Option[u64],
     head_lost: bool,
+    pub_lost: bool,
+    pub_retry_at: Option[u64],
     staged_cursors: List[CrossRowCursors],
     staged_batches: List[CrossRowPosts],
     staged_batch_index: Map[u64, u64],
@@ -40,17 +43,22 @@ type ServeCrossOutbox {
     staged_bytes: u64,
     staged_limit: u64,
     pending_owner_left: Deque[u64],
+    pending_pub_cleanup: Deque[CrossPubIn],
 }
 
 fn new_serve_cross_outbox(
     take to_head: core.Client[ServeToHead],
+    take to_pub: core.Client[CrossPubIn],
     staged_limit: u64,
 ) -> ServeCrossOutbox {
     ServeCrossOutbox(
         to_head: take to_head,
+        to_pub: take to_pub,
         held_to_head: None,
         held_retry_at: None,
         head_lost: false,
+        pub_lost: false,
+        pub_retry_at: None,
         staged_cursors: list.new(),
         staged_batches: list.new(),
         staged_batch_index: map.new(),
@@ -59,6 +67,7 @@ fn new_serve_cross_outbox(
         staged_bytes: 0u64,
         staged_limit,
         pending_owner_left: deque.new(),
+        pending_pub_cleanup: deque.new(),
     )
 }
 
@@ -149,7 +158,13 @@ fn flush_cross_turn_batch(mut outbox: ServeCrossOutbox, now: u64) -> bool {
 }
 
 fn sync_cross_retry_due(outbox: ServeCrossOutbox, mut due: ServeDeadlines) {
-    match outbox.held_retry_at {
+    let retry_at = match (outbox.held_retry_at, outbox.pub_retry_at) {
+        (Some(a), Some(b)) => Some(order.min(a, b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+    match retry_at {
         Some(at) => deadline_set(mut due, CROSS_RETRY_ID, at),
         None => deadline_remove(mut due, CROSS_RETRY_ID),
     }
@@ -492,6 +507,7 @@ fn serve_rows_cross[C: send, S: send](
             cx,
         ) => Some(new_serve_cross_outbox(
             conn.client(cx.to_head),
+            conn.client(cx.to_pub),
             order.max(4096u64, serve_to_head_bytes(config.socket.max_frame, config.n_pool) / 4u64),
         )),
         None => None,
@@ -544,8 +560,13 @@ fn serve_rows_cross[C: send, S: send](
                     )
                 }
                 if let Some(mut outbox) = cross_outbox {
-                    let _ = flush_cross_turn_batch(mut outbox, host.mono_ns(time))
+                    let now = host.mono_ns(time)
+                    let _ = flush_cross_turn_batch(mut outbox, now)
+                    let _ = drain_pending_pub_cleanup(mut outbox, now)
                     sync_cross_retry_due(outbox, mut queues.due)
+                    if outbox.pub_lost {
+                        deque.push_back(mut queues.effects, CrossPubClosed)
+                    }
                 }
                 Ok(RowDone)
             },
@@ -673,7 +694,26 @@ fn serve_rows_cross[C: send, S: send](
                 Ok(RowDone)
             },
             DeliverEvent(id, take arrived) => {
-                deliver_row_event(mut owners, mut queues.ready, id, box.unbox(take arrived))
+                let ev = box.unbox(take arrived)
+                let orphan_who: Option[u64] = match view ev {
+                    WireEvent(e: CrossPubAdmittedEv(who, _)) if who != 0u64 => Some(who),
+                    _ => None,
+                }
+                if !deliver_row_event_checked(mut owners, mut queues.ready, id, take ev) {
+                    if let Some(who) = orphan_who {
+                        if let Some(mut outbox) = cross_outbox {
+                            queue_cross_pub_cleanup(
+                                mut outbox,
+                                CrossPubLeft(who),
+                                host.mono_ns(time),
+                            )
+                            sync_cross_retry_due(outbox, mut queues.due)
+                            if outbox.pub_lost {
+                                deque.push_back(mut queues.effects, CrossPubClosed)
+                            }
+                        }
+                    }
+                }
                 Ok(RowDone)
             },
             DeliverNudge(id, nudge) => {
@@ -981,8 +1021,13 @@ fn serve_rows_cross[C: send, S: send](
             },
             WakeHeldPostRows => {
                 if let Some(mut outbox) = cross_outbox {
-                    let cleared = try_flush_held_to_head(mut outbox, host.mono_ns(time))
+                    let now = host.mono_ns(time)
+                    let cleared = try_flush_held_to_head(mut outbox, now)
+                    let _ = drain_pending_pub_cleanup(mut outbox, now)
                     sync_cross_retry_due(outbox, mut queues.due)
+                    if outbox.pub_lost {
+                        deque.push_back(mut queues.effects, CrossPubClosed)
+                    }
                     if !cleared {
                         return Ok(RowDone)
                     }
@@ -996,6 +1041,20 @@ fn serve_rows_cross[C: send, S: send](
                     }
                     if held {
                         deliver_row_event(mut owners, mut queues.ready, id, wire_event(HeadRetry))
+                    }
+                }
+                Ok(RowDone)
+            },
+            QueueCrossPubCleanup(who, sub) => {
+                if let Some(mut outbox) = cross_outbox {
+                    let msg: CrossPubIn = match sub {
+                        Some(s) => CrossPubUnsubscribed(who, s),
+                        None => CrossPubLeft(who),
+                    }
+                    queue_cross_pub_cleanup(mut outbox, take msg, host.mono_ns(time))
+                    sync_cross_retry_due(outbox, mut queues.due)
+                    if outbox.pub_lost {
+                        deque.push_back(mut queues.effects, CrossPubClosed)
                     }
                 }
                 Ok(RowDone)
@@ -1894,8 +1953,17 @@ fn deliver_row_event[C: send, S: send](
     id: u64,
     take arrived: WireEvent,
 ) {
+    let _ = deliver_row_event_checked(mut owners, mut ready, id, take arrived)
+}
+
+fn deliver_row_event_checked[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut ready: Deque[u64],
+    id: u64,
+    take arrived: WireEvent,
+) -> bool {
     let Some(i) = seat_position(owners, id) else {
-        return
+        return false
     }
     let delivered = match owners.rows[i].1.row {
         Some(Parked(mut row, _)) => {
@@ -1911,4 +1979,5 @@ fn deliver_row_event[C: send, S: send](
     if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
         deque.push_back(mut ready, id)
     }
+    delivered
 }

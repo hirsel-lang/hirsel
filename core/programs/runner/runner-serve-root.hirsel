@@ -9,6 +9,7 @@ type RootRowLease: send {
 type RootHeadIngressJob[G: send, H: shareable + inert + send]: send {
     from_serve: Inbox[ServeToHead],
     head_to: Sender[HeadInput],
+    pub_to: PublisherPost,
     to_serve: core.Client[HeadToServe],
     bind_grant: Option[BindGrant[G]],
     call_grant: Option[CallGrant[G]],
@@ -144,6 +145,7 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
     let RootHeadIngressJob(
         from_serve: take from_serve,
         head_to: take head_to,
+        pub_to: take pub_to,
         to_serve: take to_serve,
         bind_grant: take bind_grant,
         call_grant: take call_grant,
@@ -162,16 +164,18 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
     ))
     let mut rows: Map[u64, RootRowLease] = map.new()
     let mut helpers: List[Task[()]] = list.new()
+    let pub_opt = Some(take pub_to)
     loop {
         prune_root_helpers(mut helpers)
         let Ok(take first) = conn.receive(from_serve) else {
             break
         }
-        if !handle_serve_to_head(
+        if !handle_serve_to_head_with_pub(
             take first,
             mut rows,
             mut helpers,
             head_to,
+            pub_opt,
             to_serve,
             bind_grant,
             call_grant,
@@ -182,11 +186,12 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
             break
         }
         while let Ok(take more) = conn.try_receive(from_serve) {
-            if !handle_serve_to_head(
+            if !handle_serve_to_head_with_pub(
                 take more,
                 mut rows,
                 mut helpers,
                 head_to,
+                pub_opt,
                 to_serve,
                 bind_grant,
                 call_grant,
@@ -204,7 +209,7 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
     while let Some(take h) = list.pop(mut helpers) {
         let _ = task.cancel_join(take h)
     }
-    for (_, entry) in rows {
+    for (row_id, entry) in rows {
         if latest.read(entry.live).active {
             latest.publish(entry.live, arc.new(HeadLife(active: false)))
             let owner = latest.read(entry.identity).number
@@ -212,6 +217,9 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
                 // wake-only: live is already published false; Head sweeps inactive owners on arrival
                 let _ = channel.try_send(head_to, OwnerLeft(owner))
             }
+        }
+        if let Some(to_pub) = view pub_opt {
+            let _ = try_input(to_pub, CrossRowLeft(row_id))
         }
     }
 }
@@ -422,6 +430,34 @@ fn handle_serve_to_head[G: send, H: shareable + inert + send](
     tasks: Tasks,
     clock: Clock,
 ) -> bool waits {
+    handle_serve_to_head_with_pub(
+        take msg,
+        mut rows,
+        mut helpers,
+        head_to,
+        None,
+        to_serve,
+        bind_grant,
+        call_grant,
+        mut registration,
+        tasks,
+        clock,
+    )
+}
+
+fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
+    take msg: ServeToHead,
+    mut rows: Map[u64, RootRowLease],
+    mut helpers: List[Task[()]],
+    head_to: Sender[HeadInput],
+    pub_to: Option[PublisherPost],
+    to_serve: core.Client[HeadToServe],
+    bind_grant: Option[BindGrant[G]],
+    call_grant: Option[CallGrant[G]],
+    mut registration: Option[IngressGeneration[G, H]],
+    tasks: Tasks,
+    clock: Clock,
+) -> bool waits {
     match take msg {
         CrossRunBatch(row_id, session, take payload) => {
             let codec: std.codec.Codec[List[CrossHeadItem]] = std.codec.of()
@@ -617,6 +653,9 @@ fn handle_serve_to_head[G: send, H: shareable + inert + send](
             }
             if let Error(_) = channel.send(head_to, CrossHeadOwnerLeft(row_id)) {
                 return false
+            }
+            if let Some(to_pub) = view pub_to {
+                let _ = send_input(to_pub, CrossRowLeft(row_id))
             }
         },
         CrossRetireCaller(take caller) => {
@@ -1223,6 +1262,7 @@ fn run_root_pub_relay(take job: RootPubRelayJob) waits {
         pub_to: take pub_to,
         to_serve: take to_serve,
     ) = take job
+    let (dummy_admit_to, _dummy_admit_from): (Sender[Admit], Receiver[Admit]) = channel.new(1u64)
     while let Ok(take msg) = conn.receive(from_serve) {
         let forwarded: Option[PubIn] = match take msg {
             CrossPubJoin(row_id, take first_raw) => {
@@ -1230,10 +1270,9 @@ fn run_root_pub_relay(take job: RootPubRelayJob) waits {
                     Some(raw) => decode_cross_join_first(raw),
                     None => None,
                 }
-                let (admit_to, _admit_from): (Sender[Admit], Receiver[Admit]) = channel.new(1u64)
                 Some(Joined(Join(
                     to: CrossPort(row_id, conn.client(to_serve)),
-                    told: take admit_to,
+                    told: channel.sender(dummy_admit_to),
                     mark: None,
                     closed: None,
                     identity: None,
