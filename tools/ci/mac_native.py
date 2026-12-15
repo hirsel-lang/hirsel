@@ -257,14 +257,15 @@ INTEGRATION_TESTS = {
     "command": COMMAND, "record": COMMAND, "native": COMMAND,
     "check": "hirsel-check-tests", "link": "hirsel-check-tests",
 }
-# The pinned LLVM engine the compiler was built against; resolve_engine loads it
-# from lib/ beside a compiler outside its Cargo profile directory.
-LLVM_ENGINE = "libLLVM.23.1.dylib"
+# The pinned LLVM tree a compiler outside its Cargo profile directory needs beside
+# it: resolve_engine loads lib/libLLVM.23.1.dylib, and std-product installs the
+# bin/ld.lld and archive tools next to that engine, which load it from ../lib.
+LLVM_FILES = ("lib/libLLVM.23.1.dylib", "bin/ld.lld", "bin/llvm-ar", "bin/llvm-objcopy")
 DRIVER_PARTS = {
     "unit": tuple(UNIT_TESTS),
     "integration": tuple(INTEGRATION_TESTS),
     "tools": ("compiler_identity", "compiler", "pack_host", "scripted_record", "libhirsel_store_retain.a",
-              LLVM_ENGINE),
+              *(Path(path).name for path in LLVM_FILES)),
     "fault": ("package", "fault-cli", "fault-compiler", "fault-resolver", "fault-runtime.a"),
 }
 
@@ -301,7 +302,7 @@ def driver_cargo_outputs(part, env):
         "compiler_identity": identity, "compiler": compiler, "pack_host": pack_host,
         "scripted_record": checked / "libhirsel_core_rt.a",
         "libhirsel_store_retain.a": checked / "libhirsel_store_retain.a",
-        LLVM_ENGINE: Path(env["LLVM_SYS_231_PREFIX"]) / "lib" / LLVM_ENGINE,
+        **{Path(path).name: Path(env["LLVM_SYS_231_PREFIX"]) / path for path in LLVM_FILES},
     }
 
 
@@ -369,13 +370,14 @@ def collect_driver_parts(parts, destination):
             files[name] = directory / name
     archive = files.pop("libhirsel_store_retain.a")
     destination.mkdir(parents=True)
-    (destination / "lib").mkdir()
-    shutil.copyfile(files.pop(LLVM_ENGINE), destination / "lib" / LLVM_ENGINE)
+    for path in LLVM_FILES:
+        files[path] = files.pop(Path(path).name)
     for name, path in files.items():
         output = destination / name
+        output.parent.mkdir(exist_ok=True)
         shutil.copyfile(path, output)
         # upload-artifact does not preserve executable permissions.
-        if name not in ("scripted_record", "fault-runtime.a"):
+        if name not in ("scripted_record", "fault-runtime.a", LLVM_FILES[0]):
             output.chmod(0o755)
     return archive
 

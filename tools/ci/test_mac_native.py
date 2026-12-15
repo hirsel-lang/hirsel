@@ -236,9 +236,12 @@ class DriverBuildTest(unittest.TestCase):
                 return self.cargo(command, **kwargs)
             return run(command, **kwargs)
 
-        engine = self.root / "lib" / mac_native.LLVM_ENGINE
-        engine.parent.mkdir()
-        engine.write_text("pinned engine")
+        # What the compiler reads beside the engine it loads: installation_linker's
+        # ../bin/ld.lld and archive_tools' llvm-ar and llvm-objcopy.
+        llvm = ("lib/libLLVM.23.1.dylib", "bin/ld.lld", "bin/llvm-ar", "bin/llvm-objcopy")
+        for name in llvm:
+            (self.root / name).parent.mkdir(exist_ok=True)
+            (self.root / name).write_text(f"pinned {name}")
         with (patch.object(mac_native, "patched_cargo_home", patched),
               patch.object(mac_native, "cargo_executable", self.cargo),
               patch.object(subprocess, "run", execute)):
@@ -277,18 +280,19 @@ class DriverBuildTest(unittest.TestCase):
             else:
                 self.fail(command)
 
-        engine.write_text("assembly host engine")
+        for name in llvm:
+            (self.root / name).write_text("assembly host file")
         staged = []
 
         def install(compiler, *_args):
-            # The compiler outside its Cargo profile resolves the engine from lib/ beside it.
-            staged.append((compiler.parent / "lib" / mac_native.LLVM_ENGINE).read_text())
+            # The compiler outside its Cargo profile resolves the engine and its tools beside it.
+            staged.append({name: (compiler.parent / name).read_text() for name in llvm})
 
         argv = ["mac_native", "build-driver", str(self.bundle), str(inputs), "--parts", str(self.parts)]
         with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", assemble),
               patch.object(mac_native, "place_test_install", side_effect=install) as install):
             self.assertEqual(mac_native.main(), 0)
-        self.assertEqual(staged, ["pinned engine"])
+        self.assertEqual(staged, [{name: f"pinned {name}" for name in llvm}])
         self.assertEqual(links, [self.bundle / "store-retain"])
         self.assertEqual(install.call_args.args[0], self.bundle / "compiler")
         self.assertEqual(install.call_args.args[-1], self.bundle / "pack_host")
@@ -297,12 +301,12 @@ class DriverBuildTest(unittest.TestCase):
                                         ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")])
         files = {name: f"{part} {target}" for part, outputs in expected.items() for name, target in outputs.items()
                  if name != "libhirsel_store_retain.a"}
-        files["lib/" + mac_native.LLVM_ENGINE] = "pinned engine"
+        files.update({name: f"pinned {name}" for name in llvm})
         self.assertEqual({str(p.relative_to(self.bundle)): p.read_text()
                           for p in self.bundle.rglob("*") if p.is_file()}, files)
         for name in files:
             self.assertEqual(os.access(self.bundle / name, os.X_OK),
-                             name not in ("fault-runtime.a", "scripted_record", "lib/" + mac_native.LLVM_ENGINE))
+                             name not in ("fault-runtime.a", "scripted_record", "lib/libLLVM.23.1.dylib"))
 
     def test_stale_mixed_or_damaged_parts_fail_before_assembly(self):
         for part, files in mac_native.DRIVER_PARTS.items():
