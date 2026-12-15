@@ -476,7 +476,7 @@ export class Queues {
      */
     finishStore(queue, items, ok) {
         if (!ok)
-            throw new ClientError('Fenced');
+            this.failStore(items, new ClientError('Fenced'));
         for (let i = 0; i < items.length; i++) {
             const item = items[i];
             if (!item.withdrawn) {

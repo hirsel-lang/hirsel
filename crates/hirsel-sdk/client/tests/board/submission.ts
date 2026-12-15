@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {ClientError} from '../../client/live.js';
+import {fresh, queueKey, queueLock, tryMemoryLock, unlockMemoryLock} from '../../client/persistence.js';
+import {Loopback, RealInstallation} from './real-client.ts';
+
+for (const ahead of ['idle', 'runIssue', 'active', 'reset'] as const) {
+  test(`memory submission order with ${ahead} work`, async t => {
+    const net = new Loopback({project: 7n, cards: [], comments: [], tallies: [{counter: 1n, value: 4n}],
+      roster: {A: {read: true, write: true}}});
+    t.after(() => net.close());
+    const a = await RealInstallation.install(net, 'A', 'A');
+    const client = a['client'], storage = a['store'];
+    const send = (by: bigint) => a.api.increment({counter: 1n, by});
+    const returned = (value: bigint) => ({tag: 'Returned', value: {tag: 'Ok', value: {counter: 1n, value}}});
+    assert.deepEqual(await send(1n), returned(5n));
+    await client['enqueue'](() => {});
+    const before = (await storage.read())!;
+    assert.deepEqual(before.queue, {});
+    const token = Object.values(before.streams).find(row => row.ordered)!.ordered!.token;
+    assert.equal(await storage.lock(queueLock(before, token), false), null);
+    const reset = fresh(before.installation);
+    let release!: () => void, entered!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const running = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = ahead === 'active' || ahead === 'reset';
+    const work = blocked && client['enqueue'](async () => {
+      entered();
+      await barrier;
+      if (ahead === 'reset') await storage.write(reset);
+    });
+    try {
+      if (ahead === 'active') await running;
+      if (ahead === 'runIssue') client['enqueueVoid'](client['runIssue']);
+      assert.ok(storage[tryMemoryLock]!());
+      storage[unlockMemoryLock]!();
+      const next = send(2n);
+      assert.ok(next.stored);
+      const settled: unknown[] = [];
+      [next.stored, next].forEach((promise, i) => promise.then(
+        value => { settled[i] = {value}; }, error => { settled[i] = {error}; }));
+      const snapshot = storage.read();
+      if (blocked) await running;
+      const queue = (await snapshot)!.queue;
+      if (blocked) {
+        assert.deepEqual(queue, {}, 'submission must wait behind earlier work');
+        assert.deepEqual(settled, []);
+        assert.deepEqual(await storage.read(), before);
+        assert.deepEqual(a.logs.outbox_appends.map(row => row.intent), ['a1']);
+        assert.deepEqual(a.logs.sends.map(row => row.intent), ['a1']);
+      } else {
+        assert.deepEqual(settled, [{value: undefined}]);
+        const key = queueKey(token, 2n);
+        assert.ok(Number.isSafeInteger(queue[key]?.at));
+        assert.deepEqual(queue, {[key]: {queue: token, key: '', order: 2n, intent: next.intent, caller: before.caller,
+          want: net.binding.entries.increment.want, args: net.binding.args('increment', {counter: 1n, by: 2n}), at: queue[key]?.at}});
+      }
+      release();
+      await work;
+      await client['enqueue'](() => {});
+      if (ahead === 'reset') {
+        const rejected = {error: new ClientError('Fenced')};
+        assert.deepEqual(settled, [rejected, rejected]);
+        assert.equal(client.state, 'Fenced');
+        assert.deepEqual(await storage.read(), reset);
+      } else {
+        assert.deepEqual(await next, returned(7n));
+        assert.deepEqual(settled, [{value: undefined}, {value: returned(7n)}]);
+        assert.deepEqual((await storage.read())!.queue, {});
+      }
+      const labels = ahead === 'reset' ? ['a1'] : ['a1', 'a2'];
+      assert.deepEqual(a.logs.outbox_appends.map(row => row.intent), labels);
+      assert.deepEqual(a.logs.sends.map(row => row.intent), labels);
+      assert.deepEqual(await net.effects(), labels.map((intent, i) => ({intent, op: i + 1})));
+    } finally { release(); }
+  });
+}

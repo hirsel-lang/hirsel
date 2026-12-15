@@ -273,7 +273,7 @@ export class Queues {
   sealSubmissions(): void { this.submitQueue = undefined; this.submitItems = undefined; this.submitReceipt = undefined; }
 
   private finishStore(queue: Queue, items: Item[], ok: boolean): void {
-    if (!ok) throw new ClientError('Fenced');
+    if (!ok) this.failStore(items, new ClientError('Fenced'));
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       if (!item.withdrawn) {
