@@ -33,7 +33,7 @@ impl Packs {
     }
 
     pub(super) fn write(
-        &self,
+        &mut self,
         generation: u64,
         stamp: &str,
         entries: Vec<Put<Entry>>,
@@ -56,6 +56,7 @@ impl Packs {
                 let file = FileId::of(&file.metadata()?);
                 verified::renamed(&staged, &target, file, &self.key);
             }
+            self.written.push((target, std::time::Instant::now()));
             Ok(allocated)
         })();
         match written {

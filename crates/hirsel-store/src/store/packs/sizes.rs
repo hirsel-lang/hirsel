@@ -45,7 +45,7 @@ impl Packs {
             .sum())
     }
 
-    pub(super) fn account_pack(&self, written_bytes: u64) -> io::Result<()> {
+    pub(super) fn account_pack(&mut self, written_bytes: u64) -> io::Result<()> {
         if written_bytes > 0 {
             if self.root.file_name() == Some(std::ffi::OsStr::new(crate::store::PACKS))
                 && let Some(store_root) = self.root.parent()

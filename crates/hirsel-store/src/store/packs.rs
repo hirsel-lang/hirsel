@@ -86,6 +86,7 @@ pub struct Packs {
     forward: FxHashMap<Keyed, Forwarded>,
     pairs: FxHashMap<Keyed, Keyed>,
     sizes: FxHashMap<(u64, String), sizes::Size>,
+    written: Vec<(PathBuf, std::time::Instant)>,
 }
 
 impl Packs {
@@ -114,6 +115,7 @@ impl Packs {
             forward: FxHashMap::default(),
             pairs: FxHashMap::default(),
             sizes: FxHashMap::default(),
+            written: Vec::new(),
         }
     }
 

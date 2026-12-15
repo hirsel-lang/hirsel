@@ -26,23 +26,17 @@ impl Packs {
         self.drop_clean_pack_cache();
     }
 
-    pub(crate) fn drop_clean_pack_cache(&self) {
-        let Ok(generations) = self.generations() else {
-            return;
-        };
-        for &generation in generations.iter().rev().take(2) {
-            let Ok(entries) = std::fs::read_dir(self.generation(generation)) else {
-                continue;
+    /// Only packs this store wrote: their pages stay dirty, and undroppable,
+    /// until writeback. Dropping read-only packs' cache sends later lookups to disk.
+    pub(crate) fn drop_clean_pack_cache(&mut self) {
+        const WRITEBACK: std::time::Duration = std::time::Duration::from_secs(60);
+        self.written.retain(|(path, written)| {
+            let Ok(file) = std::fs::File::open(path) else {
+                return false;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "hpack")
-                    && let Ok(file) = std::fs::File::open(&path)
-                {
-                    hirsel_host_tools::drop_page_cache(&file);
-                }
-            }
-        }
+            hirsel_host_tools::drop_page_cache(&file);
+            written.elapsed() < WRITEBACK
+        });
     }
 }
 
