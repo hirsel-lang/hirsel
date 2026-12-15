@@ -453,7 +453,16 @@ impl TestCache {
         observe: bool,
         coverage: bool,
     ) -> Option<Pass> {
-        self.lookup(key, claim, observe, coverage).ok()
+        let (pass, from_remote) = self.lookup_sourced(key, claim, observe, coverage).ok()?;
+        hirsel_meter::cache::record(
+            if from_remote {
+                hirsel_meter::cache::CacheCount::TestVerdictRemoteHit
+            } else {
+                hirsel_meter::cache::CacheCount::TestVerdictLocalHit
+            },
+            1,
+        );
+        Some(pass)
     }
 
     pub(super) fn lookup(

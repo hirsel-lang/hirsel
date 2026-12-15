@@ -195,6 +195,11 @@ fn serve_records_opt_in_cache_hits_and_miss_reasons() {
         .expect("second serve hits local pass");
     assert_eq!(hit.stdout, b"ok\n");
 
+    let (proxy_hit, ..) = cache
+        .get(key, &claim, false, false)
+        .expect("proxy fast-path get hits local pass");
+    assert_eq!(proxy_hit.stdout, b"ok\n");
+
     let rerun_exec = cache
         .serve(key, claim.clone(), true, false, false)
         .err()
@@ -204,7 +209,7 @@ fn serve_records_opt_in_cache_hits_and_miss_reasons() {
 
     meter.finish("cache");
     let stats = meter.result.cache;
-    assert_eq!(stats.local_hits.test_verdicts, 1);
+    assert_eq!(stats.local_hits.test_verdicts, 2);
     assert_eq!(stats.remote_hits.test_verdicts, 0);
     assert_eq!(stats.misses.test_verdicts, 2);
     assert_eq!(stats.miss_reasons.test_cold, 1);
