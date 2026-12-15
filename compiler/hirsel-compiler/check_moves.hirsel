@@ -60,6 +60,14 @@ fn scoped_result(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId) ->
             }
             args
         }
+        Qualified(..) => {
+            if let Some((u, n, _)) = named_in(m, unit, t) {
+                if let Some(i) = record_in(m, u, n) {
+                    return m.records[int.widen(i)].is_scoped
+                }
+            }
+            return false
+        }
         TupleType(items: items, ..) => items,
         _ => return false,
     }
@@ -172,7 +180,8 @@ fn walk(
     moving: bool,
 ) -> Result[bool, Refusal] {
     let at: u64 = int.widen(e.index)
-    if moving && (scoped_reader(m, c, c.types[at]) || reader_borrow(m, c, e)) {
+    if moving && (scoped_reader(m, c, c.types[at]) || reader_borrow(m, c, e)
+        || owning_type(m, c, c.types[at]) && scoped_part(m, c, e)) {
         return Error(refuse(m, token_of(m, e), "cannot move out of a scoped reader"))
     }
     let alive = match source.syntax.expr(m, e) {
@@ -324,7 +333,8 @@ fn walk(
                 }
                 let at: u64 = int.widen(x.index)
                 let mut frozen = false
-                if c.kind[at] == SPLIT_BYTE || is_view_option(c, c.types[at]) {
+                if c.kind[at] == SPLIT_BYTE || is_view_option(c, c.types[at])
+                    || scoped_reader(m, c, c.types[at]) {
                     let bound = borrowed_pattern(m, c, mut w, a.pattern)?
                     frozen = bound && borrows_first(c.kind[at]) && freeze(m, mut c, x)
                 }
@@ -497,6 +507,10 @@ fn moved_place(
     moving: bool,
 ) -> Result[(), Refusal] {
     if moving && owning_type(m, c, c.types[int.widen(e.index)]) {
+        let at: u64 = int.widen(e.index)
+        if c.kind[at] != LOCAL && unique_storage(m, c, c.types[at]) {
+            return Error(refuse(m, token_of(m, e), "only a whole resource slot can move"))
+        }
         unfrozen(m, c, e)?
     }
     Ok(())
@@ -624,7 +638,8 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             let at: u64 = int.widen(v.index)
             let by_view = match source.syntax.expr(m, v) {
                 Moved(mode: md, ..) => md == source.syntax.VIEW,
-                Call(..) => c.kind[at] == FUNCTION && borrowed(m, c, w, v),
+                Call(..) => c.kind[at] == FUNCTION
+                    && (borrowed(m, c, w, v) || scoped_reader(m, c, c.types[at])),
                 _ => false,
             }
             if !walk(m, mut c, mut w, v, !by_view)? {
@@ -802,7 +817,8 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
         return true
     }
     match source.syntax.expr(m, e) {
-        Name(..) => k == VARIANT || k == LOCAL && w.anchored[int.widen(c.target[at]) - w.base],
+        Name(..) => k == VARIANT || k == LOCAL && !scoped_reader(m, c, c.types[at])
+            && w.anchored[int.widen(c.target[at]) - w.base],
         Field(base: b, ..) | Index(base: b, ..) => anchored(m, c, w, b),
         Moved(mode: md, operand: x, ..) => md == source.syntax.VIEW && anchored(m, c, w, x),
         Ascribe(value: x, ..) | Try(value: x, ..) => anchored(m, c, w, x),
@@ -844,6 +860,11 @@ fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -
             for i in low(r) .. high(r) {
                 let x = m.args[i].value
                 let t = c.types[int.widen(x.index)]
+                // Fresh owned fields carry no borrow. The ordinary move
+                // walk has already checked their transfers.
+                if k == RECORD && !borrowed_field(m, c, c.types[at], i - low(r)) {
+                    continue
+                }
                 if (owning_type(m, c, t) || scoped_reader(m, c, t)
                     || types.callable_parts(c.tys, t) != None) && !anchored(m, c, w, x) {
                     return false
@@ -861,21 +882,42 @@ fn scoped_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
     }
     match c.tys[int.widen(t)] {
         types.RecordOf(i) => m.records[int.widen(i)].is_scoped,
+        types.OptionOf(x) => scoped_reader(m, c, x),
         _ => false,
     }
 }
 
-// A mutable reader may advance its position but cannot replace or
-// mutate the borrowed storage, including through an indexed place.
+// Even an owned part may not be moved separately out of its holder.
+fn scoped_part(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Field(base: b, ..) | Index(base: b, ..) => {
+            scoped_reader(m, c, c.types[int.widen(b.index)]) || scoped_part(m, c, b)
+        }
+        _ => false,
+    }
+}
+
+// Field types erase View, so consult the declaration, including on an
+// instantiated record. An owned list may be mutated through a mutable
+// holder. A view or callback may never be replaced that way.
+fn borrowed_field(m: source.syntax.Module, c: Ctx, t: u32, i: u64) -> bool {
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let def = m.records[int.widen(r)]
+    let j = low(def.fields) + i
+    def.is_scoped && (mentions_view(m, m.fields[j].ty)
+        || scoped_reader(m, c, c.field_ty[j])
+        || types.callable_parts(c.tys, c.field_ty[j]) != None)
+}
+
 fn reader_borrow(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, e) {
         Index(base: b, ..) => reader_borrow(m, c, b),
         Field(base: b, ..) => {
             let at: u64 = int.widen(e.index)
-            c.kind[at] == FIELD
-                && scoped_reader(m, c, c.types[int.widen(b.index)])
-                && !scoped_reader(m, c, c.types[at])
-                && (owning_type(m, c, c.types[at]) || types.callable_parts(c.tys, c.types[at]) != None)
+            c.kind[at] == FIELD && !scoped_reader(m, c, c.types[at])
+                && borrowed_field(m, c, c.types[int.widen(b.index)], int.widen(c.target[at]))
         }
         _ => false,
     }
@@ -886,4 +928,47 @@ fn is_view_option(c: Ctx, t: u32) -> bool {
         types.OptionViewOf(_) => true,
         _ => false,
     }
+}
+
+// A list can close a recursive type. Visit each row at most once while
+// checking whether a copy would duplicate a resource or scoped value.
+fn unique_storage(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    let mut pending: List[u32] = [t]
+    let mut seen: List[u32] = list.new()
+    loop {
+        let Some(x) = list.pop(mut pending) else {
+            break
+        }
+        if x == types.UDP_SOCKET {
+            return true
+        }
+        if int.widen(x) < types.FIRST_COMPOSITE {
+            continue
+        }
+        let mut visited = false
+        for i in 0u64 .. list.len(seen) {
+            visited = visited || seen[i] == x
+        }
+        if visited {
+            continue
+        }
+        list.push(mut seen, x)
+        match c.tys[int.widen(x)] {
+            types.RecordOf(r) if m.records[int.widen(r)].is_resource
+                || m.records[int.widen(r)].is_scoped => return true,
+            types.ListOf(el) | types.DequeOf(el) | types.ColumnsOf(el)
+                | types.InlineOf(element: el, ..) => list.push(mut pending, el),
+            types.MapOf(k: k, v: v) => {
+                list.push(mut pending, k)
+                list.push(mut pending, v)
+            }
+            _ => {
+                let n = if types.is_product(c.tys, x) { 1u32 } else { types.tags(m, c.tys, x) }
+                for tag in 0u32 .. n {
+                    list.append(mut pending, types.payload(m, c.tys, c.field_ty, x, tag))
+                }
+            }
+        }
+    }
+    false
 }
