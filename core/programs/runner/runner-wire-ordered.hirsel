@@ -7,7 +7,7 @@ type WireQueueHandle: send {
 
 type WireOrdered: send {
     port: QueueSendPort,
-    replies: Map[u64, Receiver[QueueAnswer]],
+    answers: Option[AnswerInbox],
     handles: Map[u64, u64],
     staged: Deque[QueueStaged],
     checking: Option[Receiver[List[QueueHandoff]]],
@@ -24,7 +24,7 @@ type WireOrdered: send {
 fn wire_ordered(epoch: u64) -> WireOrdered {
     WireOrdered(
         port: queue_send_port(epoch),
-        replies: map.new(),
+        answers: None,
         handles: map.new(),
         staged: deque.new(),
         checking: None,
@@ -37,6 +37,55 @@ fn wire_ordered(epoch: u64) -> WireOrdered {
         queued_check: None,
         next_check_id: 1u64,
     )
+}
+
+// The session's one channel for its ordered answers. Each posted send holds a sender and owns
+// one slot until its answer is taken, so the Head's try_send never meets a full inbox. A full
+// inbox retires behind a larger one and drains until its last sender is gone.
+type AnswerInbox: send {
+    to: Sender[QueueAnswer],
+    from: Receiver[QueueAnswer],
+    room: u64,
+    owed: u64,
+    retired: List[Receiver[QueueAnswer]],
+}
+
+const ANSWER_INBOX_MIN: u64 = 4u64
+
+// `demand` counts this send and the funded sends still queued behind it in the turn.
+fn answer_sender(mut slot: Option[AnswerInbox], demand: u64) -> Sender[QueueAnswer] {
+    if let Some(mut inbox) = slot {
+        if inbox.owed < inbox.room {
+            inbox.owed += 1u64
+            return channel.sender(inbox.to)
+        }
+    }
+    let mut room = order.max(demand, ANSWER_INBOX_MIN)
+    let mut retired: List[Receiver[QueueAnswer]] = list.new()
+    if let Some(take full) = replace(mut slot, None) {
+        let AnswerInbox(from: take draining, room: held, retired: take older, ..) = take full
+        retired = take older
+        list.push(mut retired, take draining)
+        room = order.max(room, held * 2u64)
+    }
+    let (to, from): (Sender[QueueAnswer], Receiver[QueueAnswer]) = channel.new(room)
+    let sender = channel.sender(to)
+    slot = Some(AnswerInbox(to: take to, from: take from, room, owed: 1u64, retired: take retired))
+    take sender
+}
+
+// A send the Head never took gives its slot back; its sender was dropped with the request.
+fn answer_unsent(mut slot: Option[AnswerInbox]) noalloc {
+    if let Some(mut inbox) = slot {
+        inbox.owed -= 1u64
+    }
+}
+
+fn answers_owed(slot: Option[AnswerInbox]) -> bool noalloc {
+    match view slot {
+        Some(inbox) => inbox.owed != 0u64 || list.len(inbox.retired) != 0u64,
+        None => false,
+    }
 }
 
 fn wire_end_argument[G: send](
@@ -312,11 +361,23 @@ fn wire_post_ordered[G: send](
         work.state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch)))
     }
     if let Some(mut wire) = work.state.retained.ordered {
-        let (
-            take prepared,
+        let demand = 1u64 + deque.len(work.state.requests.call_credits)
+        let answer = answer_sender(mut wire.answers, demand)
+        let mut request = match queue_send(
+            mut wire.port,
+            lease,
+            owner,
+            s.origin.clock,
+            take op,
+            take parts,
             take answer,
-        ) = queue_send(mut wire.port, lease, owner, s.origin.clock, take op, take parts)?
-        let mut request = take prepared
+        ) {
+            Ok(take prepared) => take prepared,
+            Error(code) => {
+                answer_unsent(mut wire.answers)
+                return Error(code)
+            },
+        }
         let mut why = take refusal
         match request {
             Requested(mut q) => if let Ordered(mut route) = q.origin {
@@ -329,7 +390,6 @@ fn wire_post_ordered[G: send](
             },
             _ => return Error(1011u16),
         }
-        map.insert(mut wire.replies, id, take answer)
         map.insert(mut wire.handles, id, number)
         wire.retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(s.origin.clock), 10u64))
         list.push(mut work.state.requests.posts, take request)
@@ -446,34 +506,49 @@ fn take_ordered_rows(mut wire: WireOrdered, maximum: u64) -> List[QueueStaged] {
 }
 
 // Runs on every poll, ahead of the write gates, so a head part frees as soon as its answer arrives.
-fn wire_ordered_answers(mut work: WireWork) -> Result[(), u16] {
+fn wire_ordered_answers(mut work: WireWork) {
     let Some(take boxed_wire) = replace(mut work.state.retained.ordered, None) else {
-        return Ok(())
+        return
     }
     let mut wire = take boxed_wire
-    let taken = ordered_take_answers(mut wire, mut work.state.writes.freed)
+    ordered_take_answers(mut wire, mut work.state.writes.freed)
     work.state.retained.ordered = Some(take wire)
-    take taken
 }
 
-fn ordered_take_answers(mut wire: WireOrdered, mut freed: List[CreditPart]) -> Result[(), u16] {
-    let mut taken: List[u64] = list.new()
-    for (id, reply) in wire.replies {
-        match channel.try_receive(reply) {
-            Ok(take answer) => {
-                let QueueAnswer(row: take row, head: take head) = take answer
-                credit_free_some(mut freed, take head)
-                deque.push_back(mut wire.staged, take row);
-                list.push(mut taken, id)
-            },
-            Error(Empty) => (),
-            Error(_) => return Error(1013u16),
+// Retired inboxes drain first; each closes once every send it served has answered or dropped.
+fn ordered_take_answers(mut wire: WireOrdered, mut freed: List[CreditPart]) {
+    if let Some(mut inbox) = wire.answers {
+        if list.len(inbox.retired) != 0u64 {
+            let mut open: List[Receiver[QueueAnswer]] = list.new()
+            for take draining in replace(mut inbox.retired, list.new()) {
+                loop {
+                    match channel.try_receive(draining) {
+                        Ok(take answer) => answer_arrived(mut wire.staged, mut freed, take answer),
+                        Error(Empty) => {
+                            list.push(mut open, take draining);
+                            break
+                        },
+                        Error(Closed) => break,
+                    }
+                }
+            }
+            inbox.retired = take open
+        }
+        while let Ok(take answer) = channel.try_receive(inbox.from) {
+            inbox.owed -= 1u64
+            answer_arrived(mut wire.staged, mut freed, take answer)
         }
     }
-    for id in taken {
-        let _ = map.remove(mut wire.replies, id)
-    }
-    Ok(())
+}
+
+fn answer_arrived(
+    mut staged: Deque[QueueStaged],
+    mut freed: List[CreditPart],
+    take answer: QueueAnswer,
+) {
+    let QueueAnswer(row: take row, head: take head) = take answer
+    credit_free_some(mut freed, take head)
+    deque.push_back(mut staged, take row)
 }
 
 fn wire_ordered_output[G: send](

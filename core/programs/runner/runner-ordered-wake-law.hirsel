@@ -207,3 +207,317 @@ fn ordered_batch_wakes_a_retired_session(
     }
     Ok(())
 }
+
+fn law_queue_send(
+    mut port: QueueSendPort,
+    lease: HeadLease,
+    authority: store.QueueOwner,
+    clock: Clock,
+    take operation: QueueOperation,
+    take parts: CreditParts,
+) -> Result[(HeadIn, Receiver[QueueAnswer]), u16] {
+    let (to, reply): (Sender[QueueAnswer], Receiver[QueueAnswer]) = channel.new(1u64)
+    let item = queue_send(mut port, lease, authority, clock, take operation, take parts, take to)?
+    Ok((take item, take reply))
+}
+
+fn inbox_law_rig(tasks: Tasks, clock: Clock, random: Random, sink: Telemetry) -> W3cRig waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    wire_install_queue(
+        mut rig.work,
+        stream,
+        1u64,
+        latest.new(arc.new(true)),
+        QueueReady(take owner, None, None),
+    )
+    let _ = replace(mut rig.work.state.requests.queue_ready, None)
+    take rig
+}
+
+// Writer and head parts return on their own channels, so the relay messages tell them apart.
+fn inbox_law_part(to: Sender[CreditRelease], sequence: u64, size: u64) -> CreditPart {
+    result
+        .unwrap(CreditPart(
+        to: channel.sender(to),
+        epoch: 1u64,
+        sequence,
+        byte_count: int.narrow(size),
+        reply_max: int.narrow(DEFAULT_REPLY_MAX),
+    ))
+}
+
+// One Call frame of ordered sends at `calls` (position, slot), through the session's plan path.
+fn inbox_law_frame(
+    mut rig: W3cRig,
+    writers: Sender[CreditRelease],
+    heads: Sender[CreditRelease],
+    calls: List[(u64, u32)],
+    take cursors: List[SettledCursor],
+) -> Result[(), String] {
+    let key: Bytes = match view rig.owner.seat.handshake {
+        Open(entries, ..) => clone(entries[0u64].0),
+        _ => return Error("session is not open"),
+    }
+    let mut starts: List[CallStart] = list.new()
+    for (p, slot) in calls {
+        let arg = w3c_arg(int.narrow(p))
+        let size = QUEUE_ITEM_HEADER_BYTES + 4u64 + list.len(key)
+        deque.push_back(
+            mut rig.work.state.requests.call_credits,
+            CreditParts(
+                owner: inbox_law_part(writers, p, size),
+                head: inbox_law_part(heads, p, size),
+                digest: Some(store.request_digest(key, arg)),
+            ),
+        )
+        let item = QueueCallItem(
+            handle: 1u64,
+            epoch: 1u64,
+            key: clone(key),
+            position: p,
+            slot,
+            deadline_ms: 30000u32,
+            arg: take arg,
+            trace: None,
+        )
+        list.push(mut starts, NumberedStart(4u32, take item))
+    }
+    let at = host.mono_ns(rig.owner.origin.clock)
+    let _ = wire_step(mut rig.owner, mut rig.work, WClient(Call(take starts, take cursors), at))
+        ?=> |code| "Call closed with \(code)"
+    let plan = wire_service_allocate(
+        mut rig.owner,
+        rig.head.r,
+        wire_key_catalog(rig.head.r),
+        PlanCall,
+    )
+        ?=> |code| "Call planning closed with \(code)"
+    wire_apply_plan(mut rig.owner, mut rig.work, take plan) ?=> |code| "Call closed with \(code)"
+    Ok(())
+}
+
+// (room, answers owed, retired inboxes) of the session's answer inbox.
+fn inbox_law_shape(rig: W3cRig) -> (u64, u64, u64) {
+    let Some(wire) = view rig.work.state.retained.ordered else {
+        return (0u64, 0u64, 0u64)
+    }
+    match view wire.answers {
+        Some(inbox) => (inbox.room, inbox.owed, list.len(inbox.retired)),
+        None => (0u64, 0u64, 0u64),
+    }
+}
+
+fn inbox_law_queued(rig: W3cRig) -> u64 {
+    let Some(wire) = view rig.work.state.retained.ordered else {
+        return 0u64
+    }
+    let Some(inbox) = view wire.answers else {
+        return 0u64
+    }
+    let mut queued = channel.depth(inbox.from)
+    for draining in inbox.retired {
+        queued += channel.depth(draining)
+    }
+    queued
+}
+
+fn inbox_law_post(mut rig: W3cRig) -> Result[(), String] waits {
+    if let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+        return Error("the ordered sends were not posted")
+    }
+    cursor_backpressure_drain(mut rig)
+    Ok(())
+}
+
+// Waits on the session's wakes until `n` answers sit unread in its inboxes. A publish batch sends
+// its rows before its one wake per session, so the wake that completes `n` is consumed here.
+fn ordered_answers_arrived(mut rig: W3cRig, n: u64) waits {
+    loop {
+        let _ = result.unwrap(channel.receive(rig.inbox))
+        if inbox_law_queued(rig) >= n {
+            return
+        }
+    }
+}
+
+fn inbox_law_note(mut seen: Map[u64, u64], msg: CreditRelease) -> bool {
+    let CallReleased(call) = view msg else {
+        return false
+    }
+    let count = option.unwrap_or(option.copied(map.get(seen, call.sequence)), 0u64)
+    map.insert(mut seen, call.sequence, count + 1u64)
+    true
+}
+
+// Each sequence in `want` returned exactly once on `returned`, and nothing else. With `wait`
+// it first waits for one message per wanted sequence.
+fn inbox_law_relayed(returned: Receiver[CreditRelease], want: List[u64], wait: bool) -> bool waits {
+    let mut seen: Map[u64, u64] = map.new()
+    if wait {
+        for _ in 0u64 .. list.len(want) {
+            if !inbox_law_note(mut seen, result.unwrap(channel.receive(returned))) {
+                return false
+            }
+        }
+    }
+    while let Ok(msg) = channel.try_receive(returned) {
+        if !inbox_law_note(mut seen, msg) {
+            return false
+        }
+    }
+    if map.len(seen) != list.len(want) {
+        return false
+    }
+    for sequence in want {
+        if option.copied(map.get(seen, sequence)) != Some(1u64) {
+            return false
+        }
+    }
+    true
+}
+
+// The poll frees each arrived head part to the turn, and the sent write frees each writer part.
+fn inbox_law_deliver(mut rig: W3cRig, want: List[u64]) -> Result[(), String] waits {
+    let _ = wire_step(mut rig.owner, mut rig.work, WPoll(true))
+        ?=> |code| "answer poll closed with \(code)"
+    let freed = freed_calls(mut rig.work)
+    if list.len(freed) != list.len(want) {
+        return Error("the poll did not free one head part per answer")
+    }
+    for i in 0u64 .. list.len(want) {
+        if freed[i].sequence != want[i] || freed[i].epoch != 1u64 {
+            return Error("head parts were freed out of answer order")
+        }
+    }
+    cursor_backpressure_drain(mut rig)
+    let Some(
+        Batch(_, _, _, _, _, _, replies, _, _),
+    ) = wire_step(mut rig.owner, mut rig.work, WPoll(true))
+        ?=> |code| "reply drain closed with \(code)" else {
+        return Error("the answers did not reach the writer")
+    }
+    if list.len(replies) != list.len(want) {
+        return Error("a taken answer is missing from the Batch")
+    }
+    for i in 0u64 .. list.len(want) {
+        if replies[i].send_id != want[i] || replies[i].position != want[i] {
+            return Error("the Batch replies are out of position order")
+        }
+    }
+    wire_sent(mut rig.owner, mut rig.work)
+    let written = freed_calls(mut rig.work)
+    if list.len(written) != list.len(want) {
+        return Error("the sent Batch did not free one writer part per reply")
+    }
+    while let Ok(_) = channel.try_receive(rig.inbox) {}
+    Ok(())
+}
+
+@test
+fn ordered_sends_share_the_session_answer_inbox(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = inbox_law_rig(tasks, clock, random, sink)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (writers, _written): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    let (heads, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    inbox_law_frame(
+        mut rig,
+        writers,
+        heads,
+        [(0u64, 0u32), (1u64, 0u32), (2u64, 0u32), (3u64, 0u32)],
+        [],
+    )?
+    if inbox_law_shape(rig) != (4u64, 4u64, 0u64) {
+        return Error("four sends in one frame did not share one inbox")
+    }
+    inbox_law_post(mut rig)?
+    ordered_answers_arrived(mut rig, 4u64)
+    inbox_law_deliver(mut rig, [0u64, 1u64, 2u64, 3u64])?
+    if result.is_ok(channel.try_receive(returned)) {
+        return Error("a delivered answer returned its head part through the relay")
+    }
+    // The next frame reuses the drained inbox, a refused send included.
+    let cursor: List[SettledCursor] = [SettledCursor(handle: 1u64, epoch: 1u64, through: 3u64)]
+    inbox_law_frame(
+        mut rig,
+        writers,
+        heads,
+        [(4u64, 0u32), (5u64, 0u32), (6u64, 9u32)],
+        take cursor,
+    )?
+    if inbox_law_shape(rig) != (4u64, 3u64, 0u64) {
+        return Error("a later frame did not reuse the session's inbox")
+    }
+    inbox_law_post(mut rig)?
+    ordered_answers_arrived(mut rig, 3u64)
+    inbox_law_deliver(mut rig, [4u64, 5u64, 6u64])?
+    if result.is_ok(channel.try_receive(returned)) || inbox_law_shape(rig) != (4u64, 0u64, 0u64) {
+        return Error("a delivered answer left its slot owed or reached the relay")
+    }
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
+@test
+fn ordered_unread_answers_return_heads_once(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = inbox_law_rig(tasks, clock, random, sink)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (writers, written): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    let (heads, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    inbox_law_frame(mut rig, writers, heads, [(0u64, 0u32), (1u64, 0u32)], [])?
+    let more: List[(u64, u32)] = [(2u64, 0u32), (3u64, 0u32), (4u64, 0u32), (5u64, 0u32)]
+    inbox_law_frame(mut rig, writers, heads, take more, [])?
+    // The fifth send found the first inbox full: it retired behind one twice its room.
+    if inbox_law_shape(rig) != (8u64, 2u64, 1u64) {
+        return Error("a full inbox did not retire behind a larger one")
+    }
+    inbox_law_post(mut rig)?
+    ordered_answers_arrived(mut rig, 6u64)
+    let _ = replace(mut rig.work.state.retained.ordered, None)
+    let all: List[u64] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    if list.len(rig.work.state.writes.freed) != 0u64
+        || !inbox_law_relayed(returned, all, false)
+        || !inbox_law_relayed(written, all, false) {
+        return Error("closing over unread answers did not return each part exactly once")
+    }
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
+@test
+fn ordered_answers_to_a_dropped_inbox_return_heads_once(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = inbox_law_rig(tasks, clock, random, sink)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (writers, _written): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
+    let (heads, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
+    inbox_law_frame(mut rig, writers, heads, [(0u64, 0u32), (1u64, 0u32)], [])?
+    if let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+        return Error("the late sends were not posted")
+    }
+    let _ = replace(mut rig.work.state.retained.ordered, None)
+    cursor_backpressure_drain(mut rig)
+    if !inbox_law_relayed(returned, [0u64, 1u64], true) {
+        return Error("an answer sent to a dropped inbox did not return its head part once")
+    }
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
