@@ -6,7 +6,10 @@ https://github.com/hirsel-lang/checkboxes. Benchmark runners (`bench/awfy/`,
 `bench/multicore/`, `bench/perf-canary/`) and `core/tools/sdk_events.py` load
 the build, SDK generation, and launch helpers from this file."""
 import argparse
+import json
+import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -40,14 +43,16 @@ SERVER_EDITS = {
 }
 
 def build(compiler, work, libraries=ROOT / "core", *, prefix=(), flags=(), env=None, stdout=None,
-          entry="main"):
+          entry="main", source_core=True, store=None):
     """Build the checkbox fixture into `work` and create its `data` and `web` grant dirs."""
     for name in ("data", "web/dist"):
         (work / name).mkdir(parents=True, exist_ok=True)
     executable = work / "checkbox"
+    store_dir = Path(store) if store is not None else work / "compiler-store"
+    source_flags = ("--source-core",) if source_core else ()
     subprocess.run([
         *prefix, compiler, "build", libraries / "programs/checkbox", "--libraries", libraries, *flags,
-        "--source-core", "--store", work / "compiler-store", "--entry", ENTRY + "/" + entry,
+        *source_flags, "--store", store_dir, "--entry", ENTRY + "/" + entry,
         "-o", executable,
     ], check=True, cwd=ROOT, env=env, stdout=stdout)
     return executable
@@ -137,22 +142,43 @@ def scratch_libraries(work, case, mutant):
     return library_root(work / "libraries", ("claim_rule", "store", "runner", "checkbox", "checkbox_rules", "wasm_numbers"),
                         {paths[module]: text for module, text in changed.items()})
 
-def qualify(compiler, work, case, mutant, flags=(), capture=False, timeout=None):
-    """The wire law's exit status against a fresh server, or (status, output) when `capture`.
+def variant_key(case, mutant):
+    if mutant is not None:
+        return f"{case}:{mutant}"
+    return "toggle_no_rerun" if case == "toggle_no_rerun" else "base"
 
-    A law still running after `timeout` seconds is killed and raises subprocess.TimeoutExpired."""
+
+def prepare_prebuilt(compiler, out_dir, case, mutant=None, *, flags=(), source_core=True, store=None):
+    """Build the checkbox executable and TS SDK into `out_dir` for later bounded wire-law runs."""
+    out_dir = Path(out_dir).resolve()
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+    with TemporaryDirectory(prefix="checkbox-lib-") as lib_tmp:
+        libraries = scratch_libraries(Path(lib_tmp), case, mutant)
+        executable = build(compiler, out_dir, libraries, flags=flags, source_core=source_core, store=store)
+    prepare_web(compiler, executable, out_dir)
+    (out_dir / "meta.json").write_text(json.dumps({"variant": variant_key(case, mutant)}) + "\n", encoding="utf-8")
+    return out_dir
+
+
+def run_case(executable, web_dir, work, case, *, node="node", capture=False, timeout=None):
+    """Run one wire law against `executable` with private `work/data` and `work/web`."""
+    (work / "data").mkdir(parents=True, exist_ok=True)
+    work_web = work / "web"
+    if web_dir.resolve() != work_web.resolve():
+        shutil.copytree(web_dir, work_web)
+    sdk = work_web / "dist/sdk/board"
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     listen = f"127.0.0.1:{port}"
     origin = f"http://{listen}/"
-    executable = build(compiler, work, scratch_libraries(work, case, mutant), flags=flags)
-    sdk = prepare_web(compiler, executable, work)
     law = ["wire-laws.mjs", case, origin, sdk]
     with subprocess.Popen(command(executable, listen, []), cwd=work) as server:
         try:
             wait_for_listener(server, listen)
-            ran = subprocess.run(["node", PROGRAM / law[0], *map(str, law[1:])], cwd=ROOT,
+            ran = subprocess.run([node, PROGRAM / law[0], *map(str, law[1:])], cwd=ROOT,
                                  stdout=subprocess.PIPE if capture else None,
                                  stderr=subprocess.STDOUT if capture else None, text=True,
                                  timeout=timeout)
@@ -161,17 +187,69 @@ def qualify(compiler, work, case, mutant, flags=(), capture=False, timeout=None)
             if not stop_process(server, grace=30):
                 print(f"checkbox server ignored SIGTERM for 30 s after {case}; killed", file=sys.stderr, flush=True)
 
+
+def run_prebuilt(prebuilt, work, case, mutant=None, *, node="node", capture=False, timeout=None):
+    prebuilt = Path(prebuilt).resolve()
+    meta_path = prebuilt / "meta.json"
+    executable = prebuilt / "checkbox"
+    web_dir = prebuilt / "web"
+    if not meta_path.is_file() or not executable.is_file() or not (web_dir / "dist/sdk/board").is_dir():
+        raise SystemExit(f"Incomplete prebuilt checkbox directory: {prebuilt}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    expected = variant_key(case, mutant)
+    if meta.get("variant") != expected:
+        raise SystemExit(f"Prebuilt checkbox variant mismatch: have {meta.get('variant')!r}, need {expected!r}")
+    return run_case(executable, web_dir, work, case, node=node, capture=capture, timeout=timeout)
+
+
+def qualify(compiler, work, case, mutant, flags=(), capture=False, timeout=None, *,
+            source_core=True, store=None, node="node"):
+    """The wire law's exit status against a fresh server, or (status, output) when `capture`.
+
+    A law still running after `timeout` seconds is killed and raises subprocess.TimeoutExpired."""
+    executable = build(compiler, work, scratch_libraries(work, case, mutant), flags=flags,
+                       source_core=source_core, store=store)
+    prepare_web(compiler, executable, work)
+    return run_case(executable, work / "web", work, case, node=node, capture=capture, timeout=timeout)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hirsel", type=Path, required=True)
+    parser.add_argument("--hirsel", type=Path)
     parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--store", type=Path)
+    parser.add_argument("--no-source-core", action="store_true")
+    parser.add_argument("--build-only", type=Path)
+    parser.add_argument("--prebuilt", type=Path)
+    parser.add_argument("--node", default="node")
     parser.add_argument("--mutant", choices=sorted(MUTANT_CASES))
-    parser.add_argument("case", choices=sorted(WIRE))
+    parser.add_argument("cases", nargs="+", choices=sorted(WIRE))
     args = parser.parse_args()
-    if args.mutant and args.case != MUTANT_CASES[args.mutant]:
+    if args.build_only and args.prebuilt:
+        parser.error("--build-only and --prebuilt are mutually exclusive")
+    if args.mutant and (len(args.cases) != 1 or args.cases[0] != MUTANT_CASES[args.mutant]):
         parser.error(f"{args.mutant} requires {MUTANT_CASES[args.mutant]}")
-    with TemporaryDirectory(prefix="checkbox-", dir=args.scratch) as directory:
-        return qualify(args.hirsel.resolve(), Path(directory), args.case, args.mutant)
+    if not args.prebuilt and not args.hirsel:
+        parser.error("--hirsel is required unless --prebuilt is supplied")
+    store = args.store.resolve() if args.store else None
+    if args.build_only:
+        if len(args.cases) != 1:
+            parser.error("--build-only takes a single representative case")
+        if store is None and os.environ.get("HIRSEL_CACHE_DIR"):
+            store = Path(os.environ["HIRSEL_CACHE_DIR"]).resolve()
+        prepare_prebuilt(args.hirsel.resolve(), args.build_only, args.cases[0], args.mutant,
+                         source_core=not args.no_source_core, store=store)
+        return 0
+    for case in args.cases:
+        with TemporaryDirectory(prefix=f"checkbox-{case}-", dir=args.scratch) as directory:
+            if args.prebuilt:
+                rc = run_prebuilt(args.prebuilt, Path(directory), case, args.mutant, node=args.node)
+            else:
+                rc = qualify(args.hirsel.resolve(), Path(directory), case, args.mutant,
+                             source_core=not args.no_source_core, store=store, node=args.node)
+        if rc:
+            return rc
+    return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())

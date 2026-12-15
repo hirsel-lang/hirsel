@@ -27,7 +27,7 @@ const jwk = generateKeyPairSync('ed25519').privateKey.export({format: 'jwk'});
 process.stdout.write(JSON.stringify(jwk));'''
 
 
-def preflight(hirsel, platform, node, modules):
+def preflight(hirsel, platform, node, modules=None):
     helpers = hirsel.parent / 'libexec/hirsel'
     names = ('pack_host', 'supervisor', 'local_bucket', 'fleet_control', 'fleet_janitor')
     required = [hirsel, platform, *(helpers / name for name in names)]
@@ -36,9 +36,50 @@ def preflight(hirsel, platform, node, modules):
         missing.append(node)
     if missing:
         raise SystemExit('Missing or non-executable board helpers: ' + ', '.join(missing))
-    tsc = modules / 'typescript/bin/tsc'
-    if not tsc.is_file():
-        raise SystemExit(f'Missing board TypeScript compiler: {tsc}')
+    if modules is not None:
+        tsc = modules / 'typescript/bin/tsc'
+        if not tsc.is_file():
+            raise SystemExit(f'Missing board TypeScript compiler: {tsc}')
+
+
+def prepare_board(hirsel, platform, node, dest, libraries=()):
+    dest = dest.resolve()
+    if dest.exists():
+        shutil.rmtree(dest)
+    package = dest / 'board'
+    package.mkdir(parents=True)
+    shutil.copy(BOARD / 'board.hirsel', package / 'main.hirsel')
+    shutil.copy(BOARD / 'board.hcfg', package / 'hirsel.hcfg')
+    subprocess.run([hirsel, 'sdk', 'ts', package, *libraries], cwd=dest, check=True)
+    jwks = issuer(node, package)
+    log = dest / 'prepare-dev.log'
+    dev, _ = serve(hirsel, platform, package, jwks, log, None, libraries)
+    shut(hirsel, package, dev)
+    for stale in (package / '.dev-issuer.jwk', log):
+        if stale.exists():
+            stale.unlink()
+    dev_dir = package / '.hirsel-dev'
+    for name in ('gen', 'stores', 'scratch', 'addresses.json', 'state.json', 'trace.json', 'dev.lock', 'compiler.lock'):
+        target = dev_dir / name
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+    print(f'BOARD_PREPARED={dest}')
+
+
+def restore_prepared(prep, package):
+    prep = prep.resolve()
+    required = (prep / 'sdk/main', prep / 'sdk/client', prep / 'board/main.hirsel',
+                prep / 'board/hirsel.hcfg', prep / 'board/.hirsel-dev/compiler')
+    missing = [str(path) for path in required if not path.exists()]
+    if missing:
+        raise SystemExit('Incomplete prepared board directory: ' + ', '.join(missing))
+    shutil.copytree(prep / 'board', package)
+    for private in (package / '.hirsel-dev', package / '.hirsel-dev/compiler', package / '.hirsel-dev/code'):
+        if private.is_dir():
+            private.chmod(0o700)
+    return prep / 'sdk'
 
 
 def issuer(node, package):
@@ -115,9 +156,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--hirsel', required=True, type=Path, help="the kit's hirsel binary")
     p.add_argument('--platform-host', type=Path, help='override the installed libexec/hirsel/platform_main')
-    p.add_argument('--node-modules', required=True, type=Path, help='a node_modules holding typescript and @types/node')
+    p.add_argument('--node-modules', type=Path, help='a node_modules holding typescript and @types/node')
     p.add_argument('--libraries', type=Path, help='source library root for a kit without packaged libraries')
     p.add_argument('--sdk', type=Path, help='reuse the sdk directory emitted by hirsel sdk ts for this board')
+    p.add_argument('--prepare', type=Path, help='prebuild the board SDK and warm dev cache into DIR, then exit')
+    p.add_argument('--prepared', type=Path, help='reuse a directory produced by --prepare')
     p.add_argument('--observed', type=Path, help='run board.test.ts and write BOARD_OBSERVED JSONL records')
     p.add_argument('--traces', type=Path, help='separate JSONL for tally delivery examples')
     p.add_argument('--limits', type=Path, help='served receive-limit counters (only this test without --observed)')
@@ -126,10 +169,23 @@ def main():
     a = p.parse_args()
     hirsel = a.hirsel.resolve()
     platform = a.platform_host.resolve() if a.platform_host else hirsel.parent / 'libexec/hirsel/platform_main'
+    if a.prepare and a.prepared:
+        p.error('--prepare and --prepared are mutually exclusive')
+    if a.prepare:
+        if a.observed or a.limits or a.traces or a.playwright or a.sdk:
+            p.error('--prepare cannot be combined with test or --sdk options')
+        preflight(hirsel, platform, a.node, a.node_modules)
+        libraries = ('--libraries', a.libraries.resolve()) if a.libraries else ()
+        prepare_board(hirsel, platform, a.node, a.prepare, libraries)
+        return 0
+    if not a.node_modules:
+        p.error('--node-modules is required')
     if os.environ.get('BOARD_MODE', 'served') != 'served':
         p.error('produce.py requires BOARD_MODE=served')
     if not a.observed and (not a.limits or a.traces or a.playwright):
         p.error('supply --observed for the board suite or --limits alone for receive limits')
+    if a.prepared and a.sdk:
+        p.error('--prepared already supplies the SDK; omit --sdk')
     preflight(hirsel, platform, a.node, a.node_modules)
     observed = a.observed.resolve() if a.observed else None
     extra = [x.resolve() for x in (a.traces, a.limits) if x]
@@ -138,12 +194,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix='local-board-') as tmp, socket.socket() as page:
         work = Path(tmp)
         package = work / 'board'
-        package.mkdir()
-        shutil.copy(BOARD / 'board.hirsel', package / 'main.hirsel')
-        shutil.copy(BOARD / 'board.hcfg', package / 'hirsel.hcfg')
+        if a.prepared:
+            sdk = restore_prepared(a.prepared, package)
+        else:
+            package.mkdir()
+            shutil.copy(BOARD / 'board.hirsel', package / 'main.hirsel')
+            shutil.copy(BOARD / 'board.hcfg', package / 'hirsel.hcfg')
+            sdk = a.sdk
         jwks = issuer(a.node, package)
         libraries = ('--libraries', a.libraries.resolve()) if a.libraries else ()
-        root = stage(hirsel, package, work, a.node_modules.resolve(), a.sdk, libraries)
+        root = stage(hirsel, package, work, a.node_modules.resolve(), sdk, libraries)
         subprocess.run([a.node, root / 'node_modules/typescript/bin/tsc', '-p', 'tests/board/tsconfig.json'],
                        cwd=root, check=True, timeout=300)
         origin = None
@@ -168,8 +228,10 @@ def main():
             if a.limits:
                 limits = work / 'limits.jsonl'
                 env['BOARD_LIMITS'] = str(limits)
-            suite = 'board.test.ts' if observed else 'receive-limit.ts'
-            laws = subprocess.run([a.node, '--test', '--test-concurrency=1', f'tests/board/{suite}'], cwd=root,
+            suites = ['tests/board/board.test.ts'] if observed else ['tests/board/receive-limit.ts']
+            if not observed and os.environ.get('BOARD_PRESSURE'):
+                suites.append('tests/board/pressure.ts')
+            laws = subprocess.run([a.node, '--test', '--test-concurrency=1', *suites], cwd=root,
                                   env=env, timeout=1800)
             if laws.returncode:
                 return laws.returncode
