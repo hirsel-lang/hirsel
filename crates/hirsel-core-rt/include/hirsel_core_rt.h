@@ -149,9 +149,7 @@ void hirsel_core_telemetry_add(uint32_t cell, uint64_t n);
 uint64_t hirsel_core_telemetry_drain(uint64_t region, uint64_t sink, uint8_t *data, uint64_t cap);
 uint64_t hirsel_core_telemetry_cell(uint64_t region, uint64_t sink, uint64_t cell);
 
-/* Passive profiling join markers (HIRSOBS4 kinds 24-27). Empty no-ops in the
-   default runtime archive; emit bounded-ID records when the profiling runtime
-   archive is linked and capture is active. */
+/* Profiling archives only. Join markers emit bounded-ID records during capture. */
 void hirsel_core_prof_mark(uint64_t stage, uint64_t edge, uint64_t entity_kind,
                            uint64_t entity_id, uint64_t width, uint64_t bytes,
                            uint64_t reason);

@@ -189,6 +189,8 @@ pub struct NativeOptions {
     pub compiler: hirsel_core_ids::CompilerIdentity,
     /// Recording runtime (`build --set build.recording=true`, `run --record`, `replay`, `test --replay`).
     pub recording: bool,
+    /// Emit join markers for a profiling runtime, independently of recording and charge probes.
+    pub profiling: bool,
     pub store_teardown: bool,
     /// Capture build (`docs/capture-build.md`): the capture rewrite runs and
     /// the entry calls the capture runtime. Only `hirsel debug` sets it.
@@ -532,6 +534,7 @@ impl NativeOptions {
             accepts_place_links: false,
             instance_limit: DEFAULT_INSTANCE_LIMIT,
             recording: false,
+            profiling: false,
             store_teardown: false,
             capture: false,
             law_timing: false,
@@ -643,6 +646,7 @@ fn prepare_bound(
     reach: Option<&std::sync::Arc<hirsel_core_ir::law::Tripwires>>,
 ) -> Result<(Module, Vec<hirsel_core_layout::RecipeRow>), String> {
     shared.law_observation = options.recording;
+    shared.profiling = options.profiling;
     shared.law_reach = reach.cloned();
     shared.store_teardown = options.store_teardown;
     shared.track_pack_owners = options.output_kind != OutputKind::Executable;
@@ -684,6 +688,7 @@ pub fn environment(options: &NativeOptions, runtime: ContentHash) -> io::Result<
         options.backend,
         ("hirsel.native-codegen.v1", options.codegen),
         options.recording,
+        options.profiling,
         options.logical_charge_report.is_some(),
         !options.foreign_grants.is_empty(),
         matches!(options.backend, Backend::Llvm) && !hirsel_llvm_lazy::core::facts_enabled(),

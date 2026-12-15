@@ -495,11 +495,13 @@ pub fn runtime(
                 )));
             }
         }
-        if observe && !installation::archive_defines_symbol(&bytes, b"hirsel_core_prof_runtime") {
-            return Err(io::Error::other(format!(
-                "this profile requires a profiling runtime archive: {}",
-                runtime.display()
-            )));
+        if observe != installation::archive_defines_symbol(&bytes, b"hirsel_core_prof_runtime") {
+            let reason = if observe {
+                "this profile requires a profiling runtime archive"
+            } else {
+                "an unobserved build requires a non-profiling runtime archive"
+            };
+            return Err(io::Error::other(format!("{reason}: {}", runtime.display())));
         }
         if charge_observation
             && !installation::archive_defines_symbol(&bytes, b"hirsel_core_observe_charge")

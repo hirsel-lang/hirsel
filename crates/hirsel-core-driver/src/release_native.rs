@@ -146,6 +146,7 @@ fn emit_release_image(
     );
     joined.external_call_sites = !options.foreign_grants.is_empty();
     joined.law_observation = options.recording;
+    joined.profiling = options.profiling;
     joined.track_pack_owners = options.output_kind != hirsel_core_layout::OutputKind::Executable;
     joined.pack_module = options.output_kind == hirsel_core_layout::OutputKind::Module;
     joined.store_teardown = options.store_teardown;
@@ -267,6 +268,7 @@ fn emit_release_image(
         &options.target,
         runtime,
         options.logical_charge_report.is_some(),
+        options.profiling,
     );
     let module = &modules[0];
     // The checked module's codec omits fields added by native preparation.

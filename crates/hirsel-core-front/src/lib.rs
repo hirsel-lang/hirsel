@@ -224,7 +224,7 @@ impl SiblingReads {
         )
     }
 }
-pub const SIBLING_READS: [(&str, &str, &str, SiblingReads); 8] = {
+pub const SIBLING_READS: [(&str, &str, &str, SiblingReads); 9] = {
     use CoreHelper::*;
     use SiblingReads::*;
     [
@@ -246,6 +246,7 @@ pub const SIBLING_READS: [(&str, &str, &str, SiblingReads); 8] = {
         ("core", "list", "fill", Core(&[ListGrowBy])),
         ("core", "string", "push", Core(&[ListGrowBy])),
         ("core", "string", "reserve", Core(&[ListGrow, ListGrowBy])),
+        ("core", "prof", "enabled", Named("prof", &["Word"])),
     ]
 };
 pub const TUPLE_CODEC_READS: [&str; 7] = [

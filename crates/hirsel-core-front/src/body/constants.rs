@@ -396,12 +396,31 @@ impl Cx<'_, '_, '_> {
         );
     }
 
-    pub(super) fn condition_branch(&mut self, at: NodeId, cv: ValueId, yes: BlockId, no: BlockId) {
+    /// Return the selected arm for a build-time profiling guard. Both arms
+    /// are checked, but only the selected one can supply runtime cleanup sites.
+    pub(super) fn condition_branch(
+        &mut self,
+        at: NodeId,
+        cv: ValueId,
+        yes: BlockId,
+        no: BlockId,
+    ) -> Option<bool> {
+        if let Some(Inst::Const { result, bits }) = self.open.last()
+            && *result == cv
+            && self.kind(at) == NodeKind::Call
+            && let Some(f) = self.named_callee(self.kids(at)[0])
+            && self.p.fns[f].path.is_core("prof.enabled")
+        {
+            let enabled = *bits != 0;
+            self.targeted_switch([enabled; BuildTarget::ALL.len()], yes, no, at);
+            return Some(enabled);
+        }
         if let Some(values) = self.constant_branch(at)
             && values[0].ty == BOOL
         {
             let taken = values.map(|v| v.data == crate::ConstData::Bits(1));
-            return self.targeted_switch(taken, yes, no, at);
+            self.targeted_switch(taken, yes, no, at);
+            return None;
         }
         let (yes, no) = (self.edge(yes, &[]), self.edge(no, &[]));
         self.decide(
@@ -412,6 +431,7 @@ impl Cx<'_, '_, '_> {
             },
             at,
         );
+        None
     }
 
     pub(super) fn arm_tests(

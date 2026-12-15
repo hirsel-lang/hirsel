@@ -31,6 +31,10 @@ impl FunctionEmitter<'_> {
             }
             CopyLen::Bytes(bytes) => self.constants[bytes.index()],
         };
+        // Even a zero-length memmove would make a local slot address-taken.
+        if length == Some(0) {
+            return;
+        }
         let pieces = hirsel_core_ir::native_layout::copies::split(
             self.module,
             self.recipes,

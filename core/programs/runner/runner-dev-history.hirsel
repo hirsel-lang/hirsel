@@ -469,9 +469,14 @@ fn history_switch(control: ServeControl) -> Option[u64] {
     None
 }
 
+// The port names the Wire session. Ordinary calls are unique by local id
+// within that session while outstanding. Ordered calls carry the session's
+// send sequence through delivery, even when queues reuse a position.
+type HistoryLocal = LocalCallAt(u64, u64) | OrderedCallAt(u64, u64)
+
 type HistoryStart {
     attempt: store.DeskAttempt,
-    local: Option[u64],
+    local: Option[HistoryLocal],
     after: (u64, u64),
 }
 
@@ -557,6 +562,17 @@ fn history_request_start[G: send, H: shareable + inert + send](
             if ordinal_recovery(entries, ord) != Some(Unrecovered) {
                 return None
             }
+            // history_number_posts rewrites the outer send id to an occurrence.
+            // Ordered delivery keeps the original sequence in the queue metadata.
+            let local = match q.origin {
+                Ordered(recipient) => {
+                    let Some(meta) = view recipient.cross else {
+                        return None
+                    }
+                    OrderedCallAt(meta.row_id, meta.send_id)
+                },
+                _ => LocalCallAt(int.widen(route.row), q.id),
+            }
             let attempt = store.desk_attempt(
                 mut history.outbox,
                 db,
@@ -572,18 +588,43 @@ fn history_request_start[G: send, H: shareable + inert + send](
                 false,
                 None,
             )?
-            Some(HistoryStart(attempt, local: Some(q.request), after: std.rand.state(tel.ids.pcg)))
+            Some(HistoryStart(attempt, local: Some(local), after: std.rand.state(tel.ids.pcg)))
         },
     }
 }
 
-fn history_local(group: List[GroupReply], request: u64) -> Option[View[Bytes]] in group {
+fn history_local(
+    group: List[GroupReply],
+    ports: HeadPorts,
+    request: HistoryLocal,
+) -> Option[View[Bytes]] in group {
     for reply in group {
         match reply {
             LocalReply(
-                CallAnswer(_, id, LocalDelivery(_, Immediate(Returned(value)), _)),
-            ) if id == request => return Some(view value),
-            LocalReply(OrderedAnswer(delivery)) if delivery.request == request => {
+                CallAnswer(owner: owner, row: LocalDelivery(id, Immediate(Returned(value)), _), ..),
+            ) => {
+                let LocalCallAt(row, wanted) = request else {
+                    continue
+                }
+                if id != wanted {
+                    continue
+                }
+                if let Some(port) = map.get(ports.known, owner) {
+                    if cross_port_row(port.to) == Some(row) {
+                        return Some(view value)
+                    }
+                }
+            },
+            LocalReply(OrderedAnswer(delivery)) => {
+                let OrderedCallAt(row, send_id) = request else {
+                    continue
+                }
+                let Some(meta) = view delivery.cross else {
+                    continue
+                }
+                if meta.row_id != row || meta.send_id != send_id {
+                    continue
+                }
                 let raw = view delivery.payload
                 if list.len(raw) >= 8 && list.word_le(raw, 0) == 0u32 {
                     let n: u32 = list.word_le(raw, 4)
@@ -607,7 +648,7 @@ fn history_decide[G: send, H: shareable + inert + send](mut head: Head[G, H], st
         if let Some(request) = start.local {
             for held in head.held {
                 if let EventSealed(pending) = view held {
-                    if let Some(reply) = history_local(pending.group, request) {
+                    if let Some(reply) = history_local(pending.group, head.ports, request) {
                         store.desk_decided(
                             mut history.outbox,
                             head.db,
@@ -622,7 +663,7 @@ fn history_decide[G: send, H: shareable + inert + send](mut head: Head[G, H], st
                 mut history.outbox,
                 head.db,
                 start.attempt,
-                history_local(head.group, request),
+                history_local(head.group, head.ports, request),
             )
         } else {
             store.desk_decided(mut history.outbox, head.db, start.attempt, None)

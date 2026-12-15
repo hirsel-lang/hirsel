@@ -274,6 +274,9 @@ impl Dfn<'_, '_> {
         results: &[ValueId],
         fail: Option<BlockId>,
     ) -> Lower<()> {
+        if op.is_profile_marker() {
+            return Ok(());
+        }
         let a: Vec<(Value, Type)> = args.iter().map(|&x| self.arg(x)).collect();
         let site = (self.site.clone(), Type::I64);
         let result = |this: &mut Self, i: usize, x: Value, t: Type| this.put_as(results[i], &x, &t);

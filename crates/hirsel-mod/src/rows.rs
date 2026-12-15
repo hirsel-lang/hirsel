@@ -4,6 +4,7 @@ macro_rules! table {
     ($($symbol:ident $class:ident $($authority:ident)?,)*) => {
         pub const ROWS: &[(&str, $crate::Class)] =
             &[$((stringify!($symbol), $crate::Class::$class)),*];
+        pub(super) const CLASSES: &[$crate::Class] = &[$($crate::Class::$class),*];
         const RUNNER_ONLY: &[bool] = &[$(table!(@private $($authority)?)),*];
     };
 }
@@ -35,4 +36,15 @@ const fn precedes(a: &str, b: &str) -> bool {
 
 pub fn private_runner_row(row: u32) -> bool {
     RUNNER_ONLY.get(row as usize).copied().unwrap_or(false)
+}
+
+// Resolve fixed loader imports without linking the compiler's name table.
+pub const fn registered_row(symbol: hirsel_core_ids::native_import::Symbol) -> u32 {
+    let name = symbol.name();
+    let mut i = 0;
+    while i < ROWS.len() && precedes(ROWS[i].0, name) {
+        i += 1;
+    }
+    assert!(i < ROWS.len() && !precedes(name, ROWS[i].0));
+    i as u32
 }

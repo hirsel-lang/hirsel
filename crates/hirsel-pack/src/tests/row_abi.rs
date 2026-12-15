@@ -4,7 +4,23 @@ use crate::rows;
 fn pack_rows_preserve_function_and_data_addresses() {
     use hirsel_core_rt::pack_rows;
 
+    let config = crate::config(0, hirsel_mod::Mask::PURE, 0, 0, 0);
+    assert_eq!(config.abi, hirsel_mod::abi());
+
     macro_rules! expected {
+        (hirsel_core_prof_mark) => {
+            None
+        };
+        (hirsel_core_prof_link) => {
+            None
+        };
+        (hirsel_core_prof_unit_state) => {
+            None
+        };
+        (hirsel_core_prof_count) => {
+            None
+        };
+
         (hirsel_core_cause_owner) => {
             Some((&raw const hirsel_rt_kernel::cause_data::hirsel_core_cause_owner).addr())
         };
@@ -50,7 +66,13 @@ fn pack_rows_preserve_function_and_data_addresses() {
     macro_rules! check {
         ($($symbol:ident $class:ident $($authority:ident)?,)*) => {{
             let expected = [$(expected!($symbol)),*];
+            let symbols = [$(hirsel_core_ids::native_import::$symbol),*];
             for (index, address) in expected.into_iter().enumerate() {
+                let row = index as u32;
+                assert_eq!(hirsel_mod::registered_row(symbols[index]), row);
+                assert_eq!(hirsel_mod::row(symbols[index].name()), Some(row));
+                let class = hirsel_mod::ROWS[index].1;
+                assert!(hirsel_mod::Mask::of(&[class]).admits_row(row, true));
                 assert_eq!(rows::address(index as u32), address, "{}", hirsel_mod::ROWS[index].0);
             }
         }};

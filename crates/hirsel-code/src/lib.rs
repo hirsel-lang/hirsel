@@ -188,6 +188,8 @@ impl PrelinkedEntry {
 }
 
 impl Config {
+    pub const MODULE_ABI: ContentHash =
+        ContentHash(*include_bytes!(concat!(env!("OUT_DIR"), "/module-abi")));
     pub const BATCH: Duration = Duration::from_micros(250);
 }
 

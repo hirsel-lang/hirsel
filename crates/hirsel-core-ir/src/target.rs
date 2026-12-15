@@ -37,7 +37,8 @@ pub fn select(
                 };
             }
         }
-        for term in &mut body.terminators {
+        let mut selected = Vec::new();
+        for (i, term) in body.terminators.iter_mut().enumerate() {
             if let Terminator::Switch {
                 value,
                 arms,
@@ -51,10 +52,74 @@ pub fn select(
                     .find(|a| a.value == index)
                     .map_or(otherwise, |a| a.edge);
                 *term = Terminator::Jump(chosen);
+                selected.push(i);
             }
+        }
+        if !selected.is_empty() {
+            fold_selected(body, &selected);
         }
     }
     std::borrow::Cow::Owned(module)
+}
+
+/// Splice the selected arm into its predecessor before normal retention.
+/// In particular, an absent arm is an empty jump to the continuation. Leaving
+/// those jumps in place changes live ranges and spills at development settings.
+fn fold_selected(body: &mut crate::Body, selected: &[usize]) {
+    use crate::{BlockId, PoolRange, Terminator};
+    // Count only reachable predecessors, including unwinds. The discarded
+    // arm can still name the continuation until normal retention drops it.
+    let mut incoming = vec![0usize; body.blocks.len()];
+    incoming[0] = 1;
+    let mut pending = vec![0];
+    while let Some(i) = pending.pop() {
+        crate::ir::for_each_successor(body, i, |target| {
+            let count = &mut incoming[target.index()];
+            *count += 1;
+            if *count == 1 {
+                pending.push(target.index());
+            }
+        });
+    }
+    let mut chain = Vec::new();
+    for &head in selected {
+        if incoming[head] == 0 {
+            continue;
+        }
+        chain.clear();
+        chain.push(head);
+        let mut last = head;
+        while let Terminator::Jump(id) = body.terminators[last] {
+            let edge = &body.edges[id.index()];
+            let next = edge.target.index();
+            if edge.cold || incoming[next] != 1 || body.blocks[next].params.len != 0 {
+                break;
+            }
+            chain.push(next);
+            incoming[next] = 0;
+            last = next;
+            if body.blocks[last].insts.len != 0 && selected.binary_search(&last).is_err() {
+                break;
+            }
+        }
+        if last == head {
+            continue;
+        }
+        let start = body.insts.len();
+        for &i in &chain {
+            let r = body.blocks[i].insts;
+            let range = r.start as usize..(r.start + r.len) as usize;
+            body.insts.extend_from_within(range.clone());
+            body.inst_anchors.extend_from_within(range);
+        }
+        body.blocks[head].insts = PoolRange::new(start as u32, (body.insts.len() - start) as u32);
+        body.blocks[head].anchor = body.blocks[last].anchor;
+        body.blocks[head].decision = body.blocks[last].decision;
+        body.terminators[head] = body.terminators[last].clone();
+        if body.parked_returns.remove(&BlockId(last as u32)) {
+            body.parked_returns.insert(BlockId(head as u32));
+        }
+    }
 }
 
 pub fn unsupported(module: &crate::Module, function: crate::FuncId) -> Option<String> {

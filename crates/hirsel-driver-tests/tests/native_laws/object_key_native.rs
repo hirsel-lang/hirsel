@@ -854,3 +854,138 @@ fn opt_goal_cranelift_objects_miss_across_goals_and_hit_on_return() {
         }
     }
 }
+
+#[test]
+fn marker_objects_follow_profiling_in_both_cache_orders() {
+    use object::{Object as _, ObjectSymbol as _};
+    const SOURCE: &str = r#"
+fn sample[T: plain](item: T, id: u64) noalloc {
+    prof.mark(10u64, 1u64, 5u64, id, 1u64, 64u64, 1u64)
+    prof.link(1u64, id, 5u64, 8u64)
+    prof.unit_state(id, 1u64, 0u64, 3u64)
+    prof.count(10u64, 6u64, id, 1u64)
+}
+pub fn main(t: Telemetry) -> Result[(), Exit] {
+    sample(7u64, 3u64)
+    telemetry.add(t, telemetry.Cell(index: 0), 1)
+    Ok(())
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(
+            object_request(SOURCE, dir.path(), "store"),
+            &mut Meter::new(false),
+        )
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let expected = ["count", "link", "mark", "unit_state"].map(|s| format!("hirsel_core_prof_{s}"));
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        for first in [false, true] {
+            let mut options = native_options(backend, dir.path());
+            // Use identical compiler, source and runtime inputs. No runtime
+            // archive participates in a packed caller's emission.
+            options.output_kind = hirsel_core_layout::OutputKind::Module;
+            options.cas = dir.path().join(format!("{backend:?}-{first}"));
+            for (i, profiling) in [first, !first, first, !first].into_iter().enumerate() {
+                options.profiling = profiling;
+                let objects = objects_of(&product, &options);
+                assert!(!objects.is_empty());
+                let mut imports = BTreeSet::new();
+                for (compiled, bytes, _) in objects.values() {
+                    assert_eq!(*compiled, i < 2, "{backend:?} {first} step {i}");
+                    let file = object::File::parse(&**bytes).unwrap();
+                    for symbol in file.symbols().filter(|s| s.is_undefined()) {
+                        let name = symbol.name().unwrap().trim_start_matches('_');
+                        imports.insert(name.to_owned());
+                    }
+                }
+                assert!(imports.contains("hirsel_core_telemetry_add"));
+                for name in &expected {
+                    assert_eq!(
+                        imports.contains(name),
+                        profiling,
+                        "{name} {backend:?} step {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn marker_free_control_and_erased_guard_have_the_same_native_debits() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    const SOURCE: &str = r#"
+type WithId { id: prof.Word, live: u64 }
+type Plain { live: u64 }
+type Envelope = Item(u64, prof.Word, Plain) | Empty
+type BareEnvelope = BareItem(u64, Plain) | BareEmpty
+
+fn wrap(n: u64) -> Envelope noalloc {
+    Item(n, prof.word(0u64), Plain(live: n))
+}
+
+fn bare_wrap(n: u64) -> BareEnvelope noalloc {
+    BareItem(n, Plain(live: n))
+}
+
+fn instrumented(n: u64) -> u64 noalloc {
+    let state = WithId(id: prof.word(0u64), live: n)
+    if prof.enabled() {
+        for i in 0u64 .. n {
+            prof.link(1u64, i, 5u64, prof.value(state.id))
+        }
+    }
+    prof.count(10u64, 6u64, n, 1u64)
+    state.live
+}
+
+fn control(n: u64) -> u64 noalloc {
+    let state = Plain(live: n)
+    state.live
+}
+
+pub fn main() -> Result[(), Exit] {
+    let first = wrap(3u64)
+    let second = bare_wrap(3u64)
+    if instrumented(3u64) == control(3u64) { Ok(()) } else { Error(Exit(status: 1)) }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(
+            object_request(SOURCE, dir.path(), "store"),
+            &mut Meter::new(false),
+        )
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        let objects = product
+            .emit_reachable(&entry, &native_options(backend, dir.path()))
+            .unwrap();
+        let text = |name: &str| {
+            let code = objects
+                .iter()
+                .find(|o| o.instance.definition.0.name == name)
+                .unwrap();
+            let bytes = code.read();
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            for symbol in file.symbols().filter(|s| s.is_undefined()) {
+                let import = symbol.name().unwrap().trim_start_matches('_');
+                assert_ne!(import, "hirsel_core_step_out", "{backend:?} {name}");
+                assert!(!import.starts_with("hirsel_core_prof_"));
+            }
+            let text: Vec<_> = file
+                .sections()
+                .filter(|s| s.kind() == object::SectionKind::Text)
+                .flat_map(|s| s.data().unwrap().iter().copied())
+                .collect();
+            assert!(!text.is_empty());
+            text
+        };
+        assert_eq!(text("instrumented"), text("control"), "{backend:?}");
+        assert_eq!(text("wrap"), text("bare_wrap"), "{backend:?}");
+    }
+}

@@ -231,6 +231,18 @@ fn main() {
     core_sources(&core_root, &core_root, &mut core_sources_list);
     core_sources_list.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     let core = package(&core_root, "SOURCES", &core_sources_list, &mut generated);
+    // Keep the callable interface identical in both library products. Only
+    // the private representation of the last declaration differs.
+    let ordinary = fs::read_to_string(core_root.join("prof.hirsel")).unwrap();
+    let common = ordinary
+        .strip_suffix("pub opaque type Word: send {}\n")
+        .expect("core.prof ends with the empty ordinary Word declaration");
+    let profiled = format!("{common}pub opaque type Word: send {{ bits: u64 }}\n");
+    writeln!(
+        generated,
+        "pub const PROFILE_INTERFACE: &str = {profiled:?};"
+    )
+    .unwrap();
     let std_root = root.join("std");
     let std_manifest = hirsel_config_schema::std_package(&std_root)
         .unwrap_or_else(|error| panic!("{}: {error}", std_root.display()));

@@ -50,6 +50,7 @@ pub(super) fn code_inputs(
         compiler: _,
         recording: _,
         store_teardown: _,
+        profiling: _,
         capture: _,
         coverage: _,
         backend: _,

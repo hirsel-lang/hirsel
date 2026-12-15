@@ -36,7 +36,7 @@ pub(crate) fn config(
     retired_bytes: u64,
 ) -> Config {
     Config {
-        abi: hirsel_mod::abi(),
+        abi: Config::MODULE_ABI,
         policy,
         mask,
         band_bytes,

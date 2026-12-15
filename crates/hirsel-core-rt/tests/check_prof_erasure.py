@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check x86-64 release archives, including local symbols and unresolved calls.
+"""Check x86-64 release archives, including unresolved calls and embedded marker names.
 
 Pass the x86_64 outputs of hirsel-core-rt-{,record-,prof-,prof-record-,
 observed-,observed-record-,embed-}archives in that order, built with
@@ -20,7 +20,7 @@ RUNTIME = re.compile(
     r"|hirsel_rt_kernel::(?:code::frames|fiber::profile_stack_top|tasks::\w+::prof_)"
 )
 MARKERS = {"hirsel_core_prof_" + name for name in ("count", "link", "mark", "unit_state")}
-SIGNATURES = (b"HIRSOBS4", b"HIRSEL_PROFILE", b"hirsel-sampler", b"hirsel-profile")
+SIGNATURES = (b"hirsel_core_prof_", b"HIRSOBS4", b"HIRSEL_PROFILE", b"hirsel-sampler", b"hirsel-profile")
 
 
 def check(path, mode):

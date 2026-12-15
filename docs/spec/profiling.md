@@ -651,8 +651,17 @@ with explicit warnings and surfaces in `prof summary`, `prof stages`,
 Hirsel code can emit join records through `core.prof::{mark, link,
 unit_state, count}` (`hirsel_core_prof_mark`, `hirsel_core_prof_link`,
 `hirsel_core_prof_unit_state`, `hirsel_core_prof_count`). Each call is
-`noalloc`, takes no step, and compiles to an empty no-op in the default
-runtime archive.
+`noalloc` and takes no step. Builds without runtime observation omit marker
+calls and imports in every optimization mode. Unguarded arguments still
+evaluate normally. Use a direct `if prof.enabled() { ... }` around work that
+exists only for these records, including loops, counter updates and argument
+preparation. Both arms are checked. Only the selected arm reaches native code.
+Task or memory observation and profiling replay select the profiling runtime.
+
+For transient IDs use `prof.Word` in a field or variant payload. Initialize it
+with `prof.word(id)` and read it with `prof.value(word)`. It holds one `u64`
+when observed and occupies zero bytes otherwise, when reads return zero.
+Keep this representation out of persistent data and external interfaces.
 
 ## Tape replay
 

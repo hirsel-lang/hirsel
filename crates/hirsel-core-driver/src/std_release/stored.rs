@@ -210,6 +210,7 @@ pub(super) struct Generator<'a> {
     pub(super) target: &'a str,
     pub(super) observe_charge: bool,
     pub(super) recording: bool,
+    pub(super) profiling: bool,
     pub(super) track_pack_owners: bool,
     pub(super) pack_module: bool,
     /// A capture build's std (`docs/capture-build.md`): its bodies hold
@@ -225,6 +226,7 @@ impl<'a> Generator<'a> {
             target: &options.target,
             observe_charge: options.logical_charge_report.is_some(),
             recording: options.recording,
+            profiling: options.profiling,
             track_pack_owners: options.output_kind != hirsel_core_layout::OutputKind::Executable,
             pack_module: options.output_kind == hirsel_core_layout::OutputKind::Module,
             capture: options.capture,
@@ -246,6 +248,7 @@ impl<'a> Generator<'a> {
                 self.codegen,
                 self.observe_charge,
                 self.recording,
+                self.profiling,
                 self.track_pack_owners,
                 !hirsel_llvm_lazy::core::facts_enabled(),
             ),

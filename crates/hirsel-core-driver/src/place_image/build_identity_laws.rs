@@ -16,10 +16,11 @@ fn options() -> NativeOptions {
 #[test]
 fn every_code_affecting_option_changes_the_identity_and_no_other_option_does() {
     let base = code_inputs(&options(), None).unwrap();
-    let changed: [(&str, fn(&mut NativeOptions)); 10] = [
+    let changed: [(&str, fn(&mut NativeOptions)); 11] = [
         ("compiler", |o| {
             o.compiler = hirsel_core_ids::CompilerIdentity::new(ContentHash([2; 32]))
         }),
+        ("profiling", |o| o.profiling = true),
         ("recording", |o| o.recording = true),
         ("capture", |o| o.capture = true),
         ("store teardown", |o| o.store_teardown = true),

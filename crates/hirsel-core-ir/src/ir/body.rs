@@ -122,6 +122,7 @@ impl Module {
         self.external_call_sites = false;
         self.descriptor_revisions.clear();
         self.law_observation = false;
+        self.profiling = false;
         self.law_reach = None;
         self.store_teardown = false;
         self.pack_module = false;

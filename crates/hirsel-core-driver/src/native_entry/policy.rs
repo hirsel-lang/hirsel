@@ -44,6 +44,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         coverage: _,
         test_sweep: _,
         store_teardown: _,
+        profiling: _,
         capture: _,
         output_kind: _,
         // The toolchain image and link recipe name these.

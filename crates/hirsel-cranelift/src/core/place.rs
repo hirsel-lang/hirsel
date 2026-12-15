@@ -7,9 +7,26 @@ use hirsel_core_layout::{FieldTy, Fixed, Layout, Recipe, RecipeRow, Repr};
 
 pub(super) enum SlotHome {
     Stack(ir::StackSlot),
-    Result(Value),
+    Address(Value),
     ScalarVar(cranelift_frontend::Variable, ir::Type),
     CarrierVars([cranelift_frontend::Variable; 3]),
+}
+
+pub(super) fn local_home(b: &mut FunctionBuilder<'_>, size: u64, align: u64) -> Result<SlotHome> {
+    // Empty values can still be borrowed. Use an aligned, non-null
+    // address without rounding the slot up into the physical frame.
+    if size == 0 {
+        return Ok(SlotHome::Address(b.ins().iconst(types::I64, align as i64)));
+    }
+    let bytes = u32::try_from(size)
+        .map_err(|_| error("native stack slot exceeds Cranelift's u32 representation"))?;
+    Ok(SlotHome::Stack(b.create_sized_stack_slot(
+        ir::StackSlotData::new(
+            ir::StackSlotKind::ExplicitSlot,
+            bytes,
+            align.trailing_zeros() as u8,
+        ),
+    )))
 }
 
 pub(super) fn is_carrier_slot(input: &c::Module, p: PlaceTy) -> bool {
@@ -238,7 +255,7 @@ impl<'c> Function<'_, '_, 'c> {
             let ptr = match a.base {
                 AddressBase::Slot(s) => match self.slots[s.index()] {
                     SlotHome::Stack(slot) => self.b.ins().stack_addr(types::I64, slot, 0).into(),
-                    SlotHome::Result(value) => value.into(),
+                    SlotHome::Address(value) => value.into(),
                     SlotHome::ScalarVar(_, _) | SlotHome::CarrierVars(_) => {
                         unreachable!("promoted slot address materialized")
                     }

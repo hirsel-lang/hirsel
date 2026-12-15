@@ -40,6 +40,7 @@ pub fn record_request(
 pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
     let NativeOptions {
         compiler,
+        profiling,
         recording,
         store_teardown,
         capture,
@@ -125,7 +126,7 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         (secret_grants, cred_grants),
         (foreign_grants, exec_grants, loader_pools),
         env_patterns,
-        recording,
+        (recording, profiling),
         replay,
         toolchain.image,
         toolchain.environment,

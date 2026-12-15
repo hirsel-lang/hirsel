@@ -181,6 +181,7 @@ fn module_options(
         standalone: false,
         codegen: hirsel_core_ids::CodegenProfile::Dev,
         recording: false,
+        profiling: false,
         store_teardown: false,
         capture: false,
         law_timing: false,

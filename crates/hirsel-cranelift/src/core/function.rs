@@ -361,7 +361,7 @@ pub(super) fn emit(
     for (i, &s) in body.slots.iter().enumerate() {
         if returns.slots.get(i) == Some(&true) {
             let dest = body.blocks[0].params.get(&body.pools.values).unwrap()[0];
-            slots.push(place::SlotHome::Result(values[dest.index()]));
+            slots.push(place::SlotHome::Address(values[dest.index()]));
             continue;
         }
         if slot_plan.scalar[i] {
@@ -389,15 +389,7 @@ pub(super) fn emit(
             continue;
         }
         let (size, align) = super::place::storage(input, layouts, s)?;
-        slots.push(place::SlotHome::Stack(b.create_sized_stack_slot(
-            StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                u32::try_from(size.max(1)).map_err(|_| {
-                    error("native stack slot exceeds Cranelift's u32 representation")
-                })?,
-                align.trailing_zeros() as u8,
-            ),
-        )));
+        slots.push(place::local_home(&mut b, size, align)?);
     }
     let coverage = coverage.map(|record| super::coverage::Flags::new(record, object, b.func));
     let scope_omitted = (!empty_bounds.is_empty()).then(|| b.declare_var(types::I8));

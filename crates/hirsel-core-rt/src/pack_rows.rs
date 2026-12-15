@@ -75,6 +75,7 @@ mod functions {
     pub(super) use hirsel_rt_kernel::latest::*;
     pub(super) use hirsel_rt_kernel::object_abi::*;
     pub(super) use hirsel_rt_kernel::posted::*;
+    #[cfg(feature = "prof")]
     pub(super) use hirsel_rt_kernel::prof_join::{
         hirsel_core_prof_count, hirsel_core_prof_link, hirsel_core_prof_mark,
         hirsel_core_prof_unit_state,
@@ -101,7 +102,34 @@ mod functions {
     }
 }
 
+// Keep native import indices fixed. A non-profiling host has no marker addresses.
+#[cfg(feature = "prof")]
+macro_rules! marker {
+    ($symbol:ident) => {
+        Some(functions::$symbol as *const ())
+    };
+}
+#[cfg(not(feature = "prof"))]
+macro_rules! marker {
+    ($symbol:ident) => {
+        None
+    };
+}
+
 macro_rules! address {
+    (hirsel_core_prof_mark) => {
+        marker!(hirsel_core_prof_mark)
+    };
+    (hirsel_core_prof_link) => {
+        marker!(hirsel_core_prof_link)
+    };
+    (hirsel_core_prof_unit_state) => {
+        marker!(hirsel_core_prof_unit_state)
+    };
+    (hirsel_core_prof_count) => {
+        marker!(hirsel_core_prof_count)
+    };
+
     (hirsel_core_law_observe) => {
         None
     };

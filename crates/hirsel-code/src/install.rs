@@ -141,7 +141,9 @@ impl Loader {
     ) -> Result<Arc<Image>, Refusal> {
         let shared = &*self.0;
         let config = &shared.config;
-        let cause_owner_row = hirsel_mod::row("hirsel_core_cause_owner");
+        let cause_owner_row = const {
+            hirsel_mod::registered_row(hirsel_core_ids::native_import::hirsel_core_cause_owner)
+        };
         // Row `r`'s slot is the data word at `8 * r`.
         let mut slots = Vec::with_capacity(module.imports().len());
         for row in module.imports() {
@@ -235,16 +237,16 @@ impl Loader {
             }
             _ => None,
         };
-        if let Some(handle) = cause_data {
-            if let Some(row) = cause_owner_row.filter(|row| slots.iter().any(|s| s.0 == *row)) {
-                let slot_off = 8 * row as usize;
-                // SAFETY: `data_ptr..data_ptr + data_len` is exclusively ours in the open window.
-                host::write(&mut || unsafe {
-                    let data_dst = std::slice::from_raw_parts_mut(data_ptr, data_len);
-                    data_dst[slot_off..slot_off + 8]
-                        .copy_from_slice(&(handle.slot_addr as u64).to_le_bytes());
-                });
-            }
+        if let Some(handle) = cause_data
+            && slots.iter().any(|s| s.0 == cause_owner_row)
+        {
+            let slot_off = 8 * cause_owner_row as usize;
+            // SAFETY: `data_ptr..data_ptr + data_len` is exclusively ours in the open window.
+            host::write(&mut || unsafe {
+                let data_dst = std::slice::from_raw_parts_mut(data_ptr, data_len);
+                data_dst[slot_off..slot_off + 8]
+                    .copy_from_slice(&(handle.slot_addr as u64).to_le_bytes());
+            });
         }
         let data_range = match cause_data {
             Some(handle) if handle.ro_literals_len != 0 => {

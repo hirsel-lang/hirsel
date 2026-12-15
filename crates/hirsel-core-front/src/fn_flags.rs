@@ -21,7 +21,7 @@ pub(crate) const FN_CORE_INLINE_AS_LIST: u32 = 1 << 12;
 pub(crate) const FN_CORE_FLOW_STAGE: u32 = 1 << 13;
 pub(crate) const FN_CORE_CLONE: u32 = 1 << 14;
 pub(crate) const FN_CORE_BUILTIN_INTRINSIC: u32 = 1 << 15;
-pub(crate) const FN_CORE_PREFETCH: u32 = 1 << 16;
+pub(crate) const FN_CORE_NO_STEP: u32 = 1 << 16;
 pub(crate) const FN_CORE_SORT_ORDERED_COMPARISON: u32 = 1 << 17;
 pub(crate) const FN_CORE_STRING_FROM: u32 = 1 << 18;
 pub(crate) const FN_CORE_TEMPLATE_SINK: u32 = 1 << 19;
@@ -90,7 +90,11 @@ impl Program<'_> {
                     ("list", "push") => flags |= FN_CORE_LIST_PUSH,
                     ("list", "set") => flags |= FN_CORE_LIST_SET,
                     ("inline", "as_list") => flags |= FN_CORE_INLINE_AS_LIST,
-                    ("list", "prefetch") | ("inline", "prefetch") => flags |= FN_CORE_PREFETCH,
+                    ("list" | "inline", "prefetch") => flags |= FN_CORE_NO_STEP,
+                    (
+                        "prof",
+                        "enabled" | "word" | "value" | "mark" | "link" | "unit_state" | "count",
+                    ) if g.body.is_none() => flags |= FN_CORE_NO_STEP,
                     ("flow", "stage") => flags |= FN_CORE_FLOW_STAGE,
                     ("core", "clone" | "clone_in") => flags |= FN_CORE_CLONE,
                     ("core", "assert") => flags |= FN_CORE_ASSERT,

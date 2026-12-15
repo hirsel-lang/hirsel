@@ -56,6 +56,7 @@ fn eligible(options: &NativeOptions) -> bool {
         && options.foreign_grants.is_empty()
         && !options.capture
         && !options.recording
+        && !options.profiling
         && options.replay.is_none()
         && options.logical_charge_report.is_none()
         && !DevDiag::LlvmPrintedOracle.is_set()

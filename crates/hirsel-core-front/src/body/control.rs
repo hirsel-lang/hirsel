@@ -245,6 +245,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return self.if_let(n, want);
         }
         let cv = self.condition(c[0]);
+        let mut profile = None;
         let full = self.is_full_test(cv);
         let join = self.new_result_join();
         let mut no_block = None;
@@ -253,15 +254,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         {
             let yes = self.new_block(&[]);
             let no = self.new_block(&[]);
-            self.condition_branch(c[0], cv, yes, no);
+            profile = self.condition_branch(c[0], cv, yes, no);
             self.start(yes);
             no_block = Some(no);
         }
         let (was_dead, mark) = (self.dead, self.log.len());
+        // An erased arm must not lend its first failing expression's
+        // source site to a later, live cleanup with the same owner state.
+        let prior_cleanup = self.fail_cache;
         let Some(&other) = c.get(2) else {
             let (_, _) = self.true_arm(full, |cx| cx.expr(c[1], expect(UNIT)));
             let yes = self.arm_edge(mark);
             self.goto(join, UNIT, None, c[1]);
+            if profile == Some(false) {
+                self.fail_cache = prior_cleanup;
+            }
             if let Some(no) = no_block {
                 self.start(no);
             }
@@ -274,6 +281,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let (yt, yv) = self.true_arm(full, |cx| cx.arm_expr(n, c[1], want));
         let yes = self.arm_edge(mark);
         self.goto(join, yt, yv, c[1]);
+        let yes_cleanup = self.fail_cache;
+        if profile == Some(false) {
+            self.fail_cache = prior_cleanup;
+        }
         if let Some(no) = no_block {
             self.start(no);
         }
@@ -282,6 +293,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let no = self.arm_edge(mark);
         let ty = if yt == NEVER { ot } else { yt };
         self.goto(join, ty, ov, other);
+        if profile == Some(true) {
+            self.fail_cache = yes_cleanup;
+        }
         let v = self.land(join);
         self.merge_arms(mark, [yes, no], was_dead, n);
         (ty, v)

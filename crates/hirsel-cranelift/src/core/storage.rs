@@ -426,7 +426,7 @@ impl Function<'_, '_, '_> {
                 super::place::SlotHome::Stack(slot) => {
                     self.b.ins().stack_addr(types::I64, slot, 0).into()
                 }
-                super::place::SlotHome::Result(value) => value.into(),
+                super::place::SlotHome::Address(value) => value.into(),
                 super::place::SlotHome::ScalarVar(_, _)
                 | super::place::SlotHome::CarrierVars(_) => {
                     unreachable!("array repeat slot is not promoted")
@@ -590,7 +590,7 @@ impl Function<'_, '_, '_> {
         let (size, _) = super::place::storage(self.input, self.layouts, PlaceTy::Declared(t))?;
         let at = match self.slots[slot.index()] {
             super::place::SlotHome::Stack(s) => self.b.ins().stack_addr(types::I64, s, 0),
-            super::place::SlotHome::Result(v) => v,
+            super::place::SlotHome::Address(v) => v,
             super::place::SlotHome::CarrierVars(vars) => {
                 let zero = self.b.ins().iconst(types::I64, 0);
                 for var in vars {

@@ -7,8 +7,9 @@ const FOOTER: usize = 7 * 4;
 const SCHEMA: usize = 32;
 
 pub fn has_bindings_getter(mut imports: impl Iterator<Item = u32>) -> bool {
-    let getter = crate::row(hirsel_core_ids::native_import::hirsel_core_installed_bindings.name())
-        .expect("registered Runner getter");
+    let getter = const {
+        crate::registered_row(hirsel_core_ids::native_import::hirsel_core_installed_bindings)
+    };
     imports.any(|row| row == getter)
 }
 

@@ -667,6 +667,9 @@ pub struct Module {
     pub descriptor_revisions: std::collections::BTreeMap<FuncId, RevisionRoot>,
     #[serde(skip)]
     pub law_observation: bool,
+    /// Native emission policy. Never selected by a serialized module.
+    #[serde(skip)]
+    pub profiling: bool,
     #[serde(skip)]
     pub law_reach: Option<std::sync::Arc<crate::law::Tripwires>>,
     #[serde(skip)]

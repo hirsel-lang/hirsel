@@ -69,6 +69,7 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         coverage: _,
         test_sweep: _,
         store_teardown: _,
+        profiling: _,
         capture: _,
         output_kind: _,
         runtime: _,

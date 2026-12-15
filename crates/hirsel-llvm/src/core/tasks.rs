@@ -189,6 +189,9 @@ impl FunctionEmitter<'_> {
         values
     }
     pub(super) fn runtime_call(&mut self, op: RtOp, site: &CallSite) -> Result<()> {
+        if !self.module.profiling && op.is_profile_marker() {
+            return Ok(());
+        }
         let args = site
             .args
             .get(&self.body.pools.args)

@@ -20,6 +20,44 @@ pub struct CheckRequest {
     pub manifest: Option<PathBuf>,
 }
 impl CheckRequest {
+    /// Select the profiling library before computing source, image or body
+    /// identities. The ordinary core has an empty opaque Word. Its profiling
+    /// counterpart carries one private word, including in nested aggregates.
+    pub fn capture_for_build(&mut self, profiling: bool) -> io::Result<()> {
+        self.capture_sources()?;
+        if !profiling {
+            return Ok(());
+        }
+        let Some(core) = self
+            .inputs
+            .packages
+            .iter_mut()
+            .find(|p| p.package == self.inputs.core)
+        else {
+            return Ok(());
+        };
+        let Some(source) = core
+            .sources
+            .iter_mut()
+            .find(|s| s.modules == ["prof"] && s.signatures)
+        else {
+            return Ok(());
+        };
+        let captured = source.captured.as_mut().expect("captured above");
+        let ordinary = hirsel_bundled::SOURCES
+            .iter()
+            .find(|(_, module, _)| *module == "prof")
+            .expect("bundled core.prof")
+            .2;
+        if captured.bytes.as_ref() != ordinary.as_bytes() {
+            return Err(io::Error::other(
+                "profiling requires the matching core.prof interface",
+            ));
+        }
+        captured.bytes = hirsel_bundled::PROFILE_INTERFACE.as_bytes().into();
+        Ok(())
+    }
+
     pub fn capture_sources(&mut self) -> io::Result<()> {
         for package in &mut self.inputs.packages {
             for source in &mut package.sources {

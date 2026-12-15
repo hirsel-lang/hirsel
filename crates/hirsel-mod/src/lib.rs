@@ -21,7 +21,7 @@ pub use read::{
     Malformed, Module, PinnedDescriptor, PrepareRecipe, RegistrationKind, ServingRecipe,
     has_bindings_getter,
 };
-pub use rows::{ROWS, private_runner_row};
+pub use rows::{ROWS, private_runner_row, registered_row};
 
 #[cfg(test)]
 hirsel_guard::install!();
@@ -83,8 +83,9 @@ impl Mask {
     /// PACK-7 admission for a runtime row, before the host binds its address.
     /// Only the launcher's serving installer can install Runner-only rows.
     pub fn admits_row(self, row: u32, serving: bool) -> bool {
-        ROWS.get(row as usize)
-            .is_some_and(|&(_, class)| self.admits(class))
+        rows::CLASSES
+            .get(row as usize)
+            .is_some_and(|&class| self.admits(class))
             && (serving || !private_runner_row(row))
     }
 }

@@ -84,6 +84,8 @@ fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
         ("telemetry", "dim") => (1, 1),
         ("telemetry", "drain") => (1, 4),
         ("telemetry", "cell") => (0, 4),
+        ("prof", "enabled") => (0, 0),
+        ("prof", "word" | "value") => (0, 1),
         ("prof", "mark") => (0, 7),
         ("prof", "link" | "unit_state" | "count") => (0, 4),
         ("sha1", "blocks") | ("sha1" | "sha256" | "sha512", "block") => (0, 2),
@@ -324,6 +326,38 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         if module == ["prof"] {
             let op = match name {
+                "enabled" => {
+                    let word = self.p.decl(&hirsel_core_ids::DefPath::core("prof.Word"))?;
+                    let enabled = !word.fields(None).is_empty();
+                    return Some(self.konst(Ty::Scalar(Scalar::Bool), u64::from(enabled), n));
+                }
+                "word" => {
+                    let row = self.runtime_type(result, n)?;
+                    let slot = self.result_slot(PlaceTy::Declared(row), n);
+                    if self.e.holder_field_ty(row).is_some() {
+                        self.runtime_store(
+                            slot,
+                            &[Step::Field(0)],
+                            Ty::Scalar(Scalar::U64),
+                            vals[0]?,
+                            n,
+                        );
+                    }
+                    return Some(Some(self.pointer(slot, n)));
+                }
+                "value" => {
+                    let value = vals[0]?;
+                    let Some(Pointee::Place(PlaceTy::Declared(row))) =
+                        self.e.pointee_of(self.b.values[value.index()])
+                    else {
+                        return None;
+                    };
+                    return Some(if self.e.holder_field_ty(*row).is_some() {
+                        Some(self.runtime_handle(value, n))
+                    } else {
+                        self.konst(Ty::Scalar(Scalar::U64), 0, n)
+                    });
+                }
                 "mark" => RtOp::ProfMark,
                 "link" => RtOp::ProfLink,
                 "unit_state" => RtOp::ProfUnitState,

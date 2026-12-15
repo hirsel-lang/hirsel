@@ -22,6 +22,9 @@ const B: Ty = Ty::Scalar(Scalar::Bool);
 
 impl Function<'_, '_, '_> {
     pub fn runtime_call(&mut self, op: RtOp, call: &CallSite) -> Result<()> {
+        if !self.input.profiling && op.is_profile_marker() {
+            return Ok(());
+        }
         let mut args = [Value::from_u32(0); 13];
         let inputs = call.args.get(&self.body.pools.args).unwrap();
         for (operand, arg) in args[..inputs.len()].iter_mut().zip(inputs) {

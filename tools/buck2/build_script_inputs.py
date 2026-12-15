@@ -3,6 +3,7 @@ import compiler_source
 # Workspace files each Cargo-style build script reads at run time.
 
 BUILD_SCRIPT_INPUTS = {
+    "hirsel-code": [],
     "hirsel-config-schema": ["crates/hirsel-config-schema/schemas/*.hirsel", "crates/hirsel-config-schema/rules/*", "core/programs/platform/host-settings.hirsel", "core/programs/runner/edge-policy-schema.hirsel", "core/programs/registry_policy/policy-schema.hirsel"],
     "hirsel-core-ids": ["core/core/launch_grant.hirsel"],
     "hirsel-core-diag": [

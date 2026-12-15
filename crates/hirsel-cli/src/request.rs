@@ -334,9 +334,7 @@ fn run_compiler_request(
     let runner = flags::runner(emulator, sysroot, &target)?;
     let executable = hirsel_host_tools::compiler_executable()?;
     let installed = hirsel_core_driver::installation::Installed::discover(&executable)?;
-    let observe = profile
-        .as_ref()
-        .is_some_and(crate::prof_command::Run::observes);
+    let observe = profile.as_ref().is_some_and(|run| run.observes());
     let charge_observation = logical_charge_report.is_some();
     let test_sweep = test_schedule.test_sweep;
     let flavour = output::flavour(
@@ -385,7 +383,7 @@ fn run_compiler_request(
     let installed_std = output::installed_std_image(
         compiler,
         &mut meter,
-        source_libraries,
+        source_libraries || observe,
         image_path.as_deref(),
         workspace_app.as_ref(),
         installed.as_ref(),
@@ -432,6 +430,7 @@ fn run_compiler_request(
         options.debug_lines = debug_lines.unwrap_or(options.debug_lines);
         options.workers = workers;
         options.recording = needs_recording;
+        options.profiling = observe;
         Ok(options)
     };
     if let Some(publication) = stored_recipe {
@@ -601,7 +600,7 @@ fn run_compiler_request(
         *path = std::path::absolute(&*path)?;
     }
     let mut selected_entry = request.entry.clone();
-    request.capture_sources()?;
+    request.capture_for_build(observe)?;
     let mut driver = launch::driver(compiler, diagnostic_paths.clone());
     test_command::configure_grants(&mut driver, test_runs.as_ref(), test_sim, &corpus_path);
     if recipe_command && let Some(install) = &installed {

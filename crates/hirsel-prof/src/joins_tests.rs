@@ -52,6 +52,55 @@ impl Capture {
     }
 }
 
+#[test]
+fn c_abi_prof_join_markers_accept_valid_and_ignore_unknown_codes() {
+    use hirsel_rt_kernel::prof_join::{
+        Counter, hirsel_core_prof_count, hirsel_core_prof_link, hirsel_core_prof_mark,
+        hirsel_core_prof_unit_state,
+    };
+    let mut stream = Stream::new(64 * 1024);
+    stream.on_this_thread(3, || {
+        let group = Entity::Group as u64;
+        for edge in [Edge::Begin, Edge::End] {
+            hirsel_core_prof_mark(
+                Stage::Store as u64,
+                edge as u64,
+                group,
+                41,
+                2,
+                96,
+                MarkReason::Commit as u64,
+            );
+        }
+        hirsel_core_prof_link(Entity::Request as u64, 17, group, 41);
+        hirsel_core_prof_unit_state(29, UnitState::Blocked as u64, UnitCause::Wake as u64, 4);
+        hirsel_core_prof_count(Counter::Syncs as u64, Entity::Sync as u64, 53, 7);
+
+        hirsel_core_prof_mark(Stage::Store as u64, 999, group, 42, 0, 0, 0);
+        hirsel_core_prof_link(999, 18, group, 42);
+        hirsel_core_prof_unit_state(30, 999, UnitCause::Wake as u64, 0);
+        hirsel_core_prof_count(999, Entity::Sync as u64, 54, 0);
+    });
+    let capture = Capture::import(stream);
+    assert_eq!(
+        capture.rows("SELECT stage, entity_kind, entity_id, width, bytes, reason, boundary FROM stage_interval"),
+        ["store|group|41|2|96|commit|-"],
+    );
+    assert_eq!(
+        capture
+            .rows("SELECT member_kind, member_id, container_kind, container_id FROM entity_link"),
+        ["request|17|group|41"],
+    );
+    assert_eq!(
+        capture.rows("SELECT unit_id, tid, state, cause, pending FROM unit_state_slice"),
+        ["29|3|blocked|wake|4"],
+    );
+    assert_eq!(
+        capture.rows("SELECT counter, entity_kind, entity_id, value FROM runtime_counter"),
+        ["syncs|sync|53|7"],
+    );
+}
+
 fn mark(s: &mut Stream, tid: u32, ts: u64, stage: Stage, edge: Edge, (entity, id): (Entity, u64)) {
     marked(s, tid, ts, stage, edge, (entity, id), 1, MarkReason::None);
 }

@@ -90,6 +90,7 @@ pub fn specialize_stack_leaves<'a>(
                         | RtOp::MapHashAddBytes
                         | RtOp::MapHashFinish,
                     ) => (0, 0),
+                    Callee::Runtime(op) if !module.profiling && op.is_profile_marker() => (0, 0),
                     Callee::Direct(f) => chains[f.index()]?,
                     _ => return None,
                 };

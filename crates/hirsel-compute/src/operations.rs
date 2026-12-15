@@ -48,7 +48,8 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
     match op {
         // Static carriers refer to the one fixed module's own immutable data.
         // Fixed images have no pack owner to register on resource construction.
-        RtOp::ResourceOrigin { .. }
+        RtOp::ProfMark | RtOp::ProfLink | RtOp::ProfUnitState | RtOp::ProfCount
+        | RtOp::ResourceOrigin { .. }
         | RtOp::StaticString
         | RtOp::StaticFrozen
         | RtOp::DropStaticStrings
@@ -202,10 +203,6 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::TelemetryAdd
         | RtOp::TelemetryDrain
         | RtOp::TelemetryCell
-        | RtOp::ProfMark
-        | RtOp::ProfLink
-        | RtOp::ProfUnitState
-        | RtOp::ProfCount
         | RtOp::DescribeEmit
         | RtOp::Flow(_)
         | RtOp::FrontSession

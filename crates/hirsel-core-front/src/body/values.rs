@@ -3,6 +3,16 @@ mod fields;
 mod tuple;
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    fn empty_payload(&self, field: TypeId) -> bool {
+        // A placeholder for an unresolved generic may also have size zero.
+        !self.e.generic_names.contains_key(&field)
+            && self.e.recipes[field.index()].plain
+            && self.e.module.types[field.index()]
+                .fields(None)
+                .is_some_and(<[_]>::is_empty)
+            && self.e.size(field) == 0
+    }
+
     pub(super) fn string_literal_bytes(&self, n: NodeId) -> Option<Vec<u8>> {
         self.item.tree.string_literal_bytes(self.item.text, n)
     }
@@ -663,11 +673,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             vals[i] = match self.known(f.ty, &found) {
                 Some(t) => {
+                    // Taking the address of an empty field can force its parent
+                    // into memory or write a variant tag before any real payload.
                     let field = if can_place_fields
                         && lit.is_none()
                         && self.live()
                         && !self.is_view(t)
                         && let Ok(Rep::Place(field)) = self.rep(t)
+                        && !self.empty_payload(field)
                         && let Some(ty) = self.known(own, &found)
                         && let Ok(Rep::Place(id)) = self.rep(ty)
                     {
@@ -786,6 +799,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             };
             if vals[i].is_none() {
                 return self.gap_ty(n, "this field value is not built");
+            }
+            // The initializer has already run, including any argument effects.
+            if let PlaceTy::Declared(field) = place
+                && self.empty_payload(field)
+            {
+                continue;
             }
             let at = match field_places[i] {
                 Some(at) => at,

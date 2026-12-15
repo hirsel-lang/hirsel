@@ -985,3 +985,4 @@ pub fn main(tasks: Tasks, c: Clock) -> Result[(), Exit] waits {
 }
 
 include!("prof_slab_native.rs");
+include!("prof_markers_native.rs");

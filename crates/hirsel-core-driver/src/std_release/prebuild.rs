@@ -29,6 +29,7 @@ impl PrebuiltStd {
             target: &self.target,
             observe_charge: false,
             recording: false,
+            profiling: false,
             track_pack_owners: pack,
             pack_module: pack,
             capture: false,
@@ -760,6 +761,7 @@ fn emit_module(
     let mut module = prepared.module.clone();
     module.track_pack_owners = options.track_pack_owners;
     module.pack_module = options.pack_module;
+    module.profiling = options.profiling;
     let target =
         hirsel_core_layout::Target::from_triple(options.target).expect("supported native target");
     let facts = hirsel_core_ir::roles::Facts::program(&[&module], &[]);
