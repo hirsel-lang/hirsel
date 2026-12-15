@@ -30,6 +30,7 @@ class CanaryTest(unittest.TestCase):
         self.git("init", "--quiet", "-b", "main")
         self.git("remote", "add", "origin", str(self.remote))
         self.commit("docs/spec/package-minimum-base", "0.4.4\n")
+        self.first_reader("0.4.4")
         with patch.dict(os.environ, HOME=str(self.home), HIRSEL_CANARY_REPOSITORY=str(self.remote),
                         HIRSEL_CANARY_PUBLISH="0", TMPDIR=str(self.home / "tmp")):
             self.main = runpy.run_path(str(HERE / "canary"))["main"]
@@ -54,18 +55,47 @@ class CanaryTest(unittest.TestCase):
         self.git("commit", "--quiet", "-m", path)
         return self.git("rev-parse", "HEAD")
 
+    def first_reader(self, core):
+        major, minor, patch = core.split(".")
+        return self.commit("crates/hirsel-pkg/src/package_content.rs",
+                           f"pub const fn encoding_first_reader() -> Core {{\n    Core::new({major}, {minor}, {patch})\n}}\n")
+
+    def vendor(self, encoding, core):
+        # Canonical content opens with the encoding, then (from 7) min_hirsel, as unsigned LEB128.
+        file = self.remote / "core/vendor/ab" / ("cd" * 31)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(bytes([encoding, *map(int, core.split("."))]) + b"\x19rest-of-content")
+        self.git("add", "core/vendor")
+        self.git("commit", "--quiet", "-m", "vendor")
+        return self.git("rev-parse", "HEAD")
+
     def attempt(self):
         return json.loads(self.state.read_text())["last_attempt"]
 
-    def test_tag_core_meets_the_package_minimum(self):
-        self.git("tag", "v0.4.2-pre")
-        commit = self.git("rev-parse", "HEAD")
-
+    def test_tag_core_meets_the_commits_distribution_floor(self):
         def finish_build(*args):
             raise self.main.__globals__["Red"]("test builder stops before signing")
 
-        self.assertEqual(self.tick(build=finish_build), 1)
-        self.assertRegex(self.attempt()["tag"], rf"^v0\.4\.4-canary\.[0-9]{{14}}\.g{commit[:7]}$")
+        def tag():
+            self.assertEqual(self.tick(build=finish_build), 1)
+            return self.attempt()["tag"]
+
+        # The package minimum base alone floors the tag.
+        self.git("tag", "v0.4.2-pre")
+        commit = self.git("rev-parse", "HEAD")
+        self.assertRegex(tag(), rf"^v0\.4\.4-canary\.[0-9]{{14}}\.g{commit[:7]}$")
+        # A later encoding's first reader lifts it above the next patch, with the base still 0.4.4.
+        self.git("tag", "v0.5.2-pre")
+        commit = self.first_reader("0.6.0")
+        self.assertRegex(tag(), rf"^v0\.6\.0-canary\.[0-9]{{14}}\.g{commit[:7]}$")
+        # So does a vendored package's declared minimum; an older encoding declares none.
+        commit = self.vendor(6, "9.9.9")
+        self.assertRegex(tag(), rf"^v0\.6\.0-canary\.")
+        commit = self.vendor(7, "0.7.0")
+        self.assertRegex(tag(), rf"^v0\.7\.0-canary\.[0-9]{{14}}\.g{commit[:7]}$")
+        # A release past the floor takes precedence with its next patch.
+        self.git("tag", "v0.7.4")
+        self.assertRegex(tag(), rf"^v0\.7\.5-canary\.[0-9]{{14}}\.g{commit[:7]}$")
 
     def test_tag_orders_off_main_release_above_main_and_ignores_rolling_tags(self):
         main = self.git("rev-parse", "HEAD")
@@ -160,6 +190,25 @@ class CanaryTest(unittest.TestCase):
         changed = self.commit("NOTICES.md", "different")
         self.assertEqual(self.tick(in_checkout=builder), 1)
         self.assertEqual(checks, [failed, changed])
+
+    def test_release_gate_tag_refusal_retries_the_same_commit(self):
+        # A stale caller tag is no verdict on source: the gate records no inputs,
+        # so the next tick rebuilds the unchanged commit instead of skipping it.
+        self.git("tag", "v0.5.2-pre")
+        commit = self.first_reader("0.6.0")
+        tags = []
+
+        def gates(*command, **kwargs):
+            tags.append(command[command.index("--tag") + 1])
+            if len(tags) == 1:
+                raise subprocess.CalledProcessError(3, command)
+            raise self.main.__globals__["Red"]("stop after the gates")
+
+        self.assertEqual(self.tick(in_checkout=gates), 1)
+        self.assertNotIn("input_red", self.attempt())
+        self.assertEqual(self.tick(in_checkout=gates), 1)
+        self.assertEqual(len(tags), 2)
+        self.assertEqual(self.attempt()["commit"], commit)
 
     def test_failed_install_run_prevents_signing_and_publication(self):
         self.git("tag", "v0.4.3-pre")

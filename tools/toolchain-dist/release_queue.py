@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 import time
 
 from release_record import check, rolling_instant, tag_class
-from release_version import RELEASE_TAG, MINIMUM_FILE
+from release_version import RELEASE_TAG, distribution_floor
 
 MAIN = "refs/hirsel-release/main"
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -117,12 +117,12 @@ class Queue:
         return subprocess.run(["git", "-C", self.repository, "merge-base", "--is-ancestor", older, newer],
                               stderr=subprocess.DEVNULL).returncode == 0
 
-    def minimum(self, commit):
-        return version_core("v" + self.git("show", f"{commit}:{MINIMUM_FILE}"))
+    def floor(self, commit):
+        return distribution_floor(self.repository, commit)
 
     def rolling_tag(self, commit, now, floor):
         check(COMMIT.fullmatch(commit), "expected a full source commit")
-        major, minor, patch = max(floor, self.minimum(commit))
+        major, minor, patch = max(floor, self.floor(commit))
         stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%d%H%M%S")
         return f"v{major}.{minor}.{patch}-canary.{stamp}.g{commit[:7]}"
 
@@ -130,8 +130,8 @@ class Queue:
         check(COMMIT.fullmatch(commit), "expected a full source commit")
         check(self.git("cat-file", "-t", commit) == "commit" and any(self.ancestor(commit, head) for head in heads),
               f"{commit} is outside the release's origin ancestry")
-        check(version_core(tag) >= self.minimum(commit) and tag_class(tag) == kind,
-              f"{tag} does not match the candidate's class and package minimum")
+        check(version_core(tag) >= self.floor(commit) and tag_class(tag) == kind,
+              f"{tag} does not match the candidate's class and distribution floor")
         if kind == "canary":
             check(tag.endswith(".g" + commit[:7]) and rolling_instant(tag) <= int(time.time()),
                   "rolling version must bind this commit and a current or earlier instant")

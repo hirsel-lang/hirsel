@@ -28,6 +28,10 @@ import check_workflows
 import doc_gate
 
 
+FLOOR_INPUTS = (
+    'tools/toolchain-dist/release_version.py', 'docs/spec/package-minimum-base',
+    'crates/hirsel-pkg/src/package_content.rs', 'core/vendor',
+)
 EDITOR = 'editors/tree-sitter-hirsel'
 EDITOR_WORDS = 'crates/hirsel-core-syntax/src/symbols.rs'
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / EDITOR))
@@ -94,6 +98,9 @@ def checks(changes):
         ('doc gate', full or docs, lambda: check_docs(doc_gate.check(ROOT))),
         ('workflows', full or touches('.github'), lambda: check_workflows.check(ROOT)),
         ('notices', full or any(map(notices_input, paths)), lambda: script('tools/toolchain-dist/notices.py', '--check')),
+        # The rolling and release tags read this floor; it must stay derivable from its terms.
+        ('distribution floor', full or touches(*FLOOR_INPUTS),
+         lambda: script('tools/toolchain-dist/release_version.py', '--floor')),
         ('pool budgets', full or touches('tools/buck2') or any(Path(path).name == 'BUCK' for path in paths),
          lambda: check_pool_budgets.check(ROOT)),
         ('test runners', full or changes.graph or touches('tools/ci', 'tools/check_test_runners.py'),

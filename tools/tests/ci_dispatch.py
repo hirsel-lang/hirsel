@@ -47,6 +47,8 @@ class Dispatch(unittest.TestCase):
         for name in ('release_version.py', 'release_decision.py'):
             shutil.copyfile(DIST / name, self.root / 'tools/toolchain-dist' / name)
         self.file('docs/spec/package-minimum-base', '1.2.0\n')
+        self.file('crates/hirsel-pkg/src/package_content.rs',
+                  'pub const fn encoding_first_reader() -> Core {\n    Core::new(0, 6, 0)\n}\n')
         self.git('add', '.')
         self.git('commit', '-qm', 'candidate')
         self.git('push', '-q', 'origin', 'main')

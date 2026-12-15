@@ -39,6 +39,8 @@ class ReadyCutTest(unittest.TestCase):
         self.git("init", "--quiet", "-b", "main")
         self.git("remote", "add", "origin", str(self.origin))
         self.commit("docs/spec/package-minimum-base", "0.4.4\n")
+        self.commit("crates/hirsel-pkg/src/package_content.rs",
+                    "pub const fn encoding_first_reader() -> Core {\n    Core::new(0, 4, 4)\n}\n")
         self.commit(CANARY_EVIDENCE, "schema 3")
         self.first = self.commit("tools/toolchain-dist/archive_members.py", "packager")
         self.git("tag", "v0.4.4-pre")
@@ -142,6 +144,18 @@ class ReadyCutTest(unittest.TestCase):
         self.assertNotEqual(selected["tag"], old["tag"])
         self.assertTrue(selected["tag"].startswith("v0.4.17-canary."))
         self.assertEqual(selected["commit"], self.first)
+
+    def test_commit_distribution_floor_lifts_the_rolling_tag_and_refuses_one_below_it(self):
+        commit = self.commit("crates/hirsel-pkg/src/package_content.rs",
+                             "pub const fn encoding_first_reader() -> Core {\n    Core::new(0, 6, 0)\n}\n")
+        floor = channel_floor({"pre": "v0.5.2-pre"})
+        now = int(time.time())
+        self.assertTrue(self.queue.rolling_tag(commit, now, floor).startswith("v0.6.0-canary."))
+        self.assertTrue(self.queue.rolling_tag(commit, now, channel_floor({"pre": "v0.6.4"}))
+                        .startswith("v0.6.5-canary."))
+        stale = f"v0.5.3-canary.{time.strftime('%Y%m%d%H%M%S', time.gmtime(now))}.g{commit[:7]}"
+        with self.assertRaisesRegex(Exception, "distribution floor"):
+            self.queue.validate("canary", commit, stale, (commit,))
 
     def test_background_cools_down_exact_failed_inputs_and_runs_after_a_source_change(self):
         self.first = self.commit("compiler/front.rs", "broken")

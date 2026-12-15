@@ -357,8 +357,11 @@ string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next
    same branch for prerelease and stable cuts with that version. Each pushed tag is final. If
    a cut needs fixes, land them on the release branch and choose the next unused version; a
    prerelease whose qualification fails pushed no tag, so its version stays unused. The
-   dispatcher and Release plan refuse tags below the version in
-   `docs/spec/package-minimum-base`.
+   dispatcher, Release plan and release gates refuse tags below the source's toolchain
+   distribution floor: the highest of `docs/spec/package-minimum-base`, the first Hirsel that
+   reads the package encoding the source writes, and every vendored package's `min_hirsel`
+   (`tools/toolchain-dist/release_version.py --terms`). A toolchain below it refuses its own
+   vendored packages.
 2. A stable tag starts the hosted Release workflow, which runs the full Linux
    qualification and uses `_dist-pipeline.yml` to build and smoke both Linux
    bundles. A prerelease uses `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`
@@ -433,8 +436,8 @@ absent release for the reader.
 The signing host prepares a canary by its exact class, main commit and version.
 The host can prepare new main ancestors in the background. A new head replaces
 pending background work after the active build finishes. Explicit commit
-requests retain their identity. The version core covers the package minimum
-on that commit and the highest verified rolling channel. It advances at
+requests retain their identity. The version core covers the distribution floor
+of that commit and the highest verified rolling channel. It advances at
 least one patch beyond the highest verified tagged channel. Promotion
 checks that the new canary sorts above the current signed prerelease.
 
