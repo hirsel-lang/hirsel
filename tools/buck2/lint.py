@@ -13,6 +13,7 @@ from gate_paths import Changes, ROOT, under
 sys.path.insert(0, str(ROOT / 'tools'))
 import check_boundaries
 import check_bug_classes
+import check_core_names
 import check_doc_refs
 import check_engine_free
 import check_env_vars
@@ -89,6 +90,8 @@ def checks(changes):
          or touches('tools/check_engine_free.py'), lambda: check_engine_free.check(ROOT)),
         ('runtime kit closure', full or any(Path(path).name in ('Cargo.toml', 'Cargo.lock') for path in paths)
          or touches('tools/check_runtime_kit.py', 'tools/runtime_kit_baseline.tsv'), lambda: check_runtime_kit.check(ROOT)),
+        ('core names', full or touches(check_core_names.CORE, check_core_names.NAMES, 'tools/check_core_names.py'),
+         lambda: check_core_names.check(ROOT)),
         ('bug classes', full or rust, lambda: check_bug_classes.check(ROOT)),
         ('developer environment', full or rust, lambda: check_env_vars.check(ROOT)),
         ('unreachable rationale', full or rust, lambda: check_unreachable_rationale.check(ROOT)),
