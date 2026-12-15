@@ -3,7 +3,7 @@
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST", "BUILT_HELPERS", "EMBED_RUNTIME_TARGETS", "EXEC_HELPER_TARGETS", "RUNTIME_TARGETS")
 load(":platforms.bzl", "budget_constraint", "pool_budget_name")
 load(":exec_sizes.bzl", "SPECIAL_REQUESTS")
-load(":rust_rules.bzl", "DIST_BOLT", "SCRATCH_SH")
+load(":rust_rules.bzl", "DIST_BOLT", "SCRATCH_SH", "component_target")
 load(":script_tests.bzl", _HCFG_LIB = "HCFG_LIB")
 load(":runtime_archives.bzl", "runtime_target_key", _bundle_runtime = "bundle_runtime")
 load("@toolchains//:apple.bzl", "APPLE_TARGETS")
@@ -941,12 +941,15 @@ def _data_decode_component_impl(ctx):
         views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive)]
     return [DefaultInfo(default_output = ctx.actions.symlinked_dir(ctx.label.name, entries), sub_targets = views)]
 
-hirsel_data_decode_component = rule(
+_data_decode_component = rule(
     impl = _data_decode_component_impl,
     attrs = {
-        "hirsel": attrs.transition_dep(cfg = "root//tools/buck2:component_transition"),
+        "hirsel": attrs.configured_dep(),
         "sources": attrs.list(attrs.source()),
         "_component": attrs.source(default = "root//tools/toolchain-dist:data_decode_component.py"),
         "_llvm": attrs.dep(default = "toolchains//:clang"),
     },
 )
+
+def hirsel_data_decode_component(hirsel, **kwargs):
+    _data_decode_component(hirsel = (component_target(hirsel), "root//tools/buck2:checked"), **kwargs)

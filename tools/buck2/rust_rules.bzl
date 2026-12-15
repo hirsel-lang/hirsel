@@ -254,7 +254,16 @@ CLIPPY_TWINS = read_root_config("hirsel", "clippy", "false") == "true"
 RUNTIME_CLIPPY_DENY = ["hirsel_core_rt", "hirsel_rt_contained", "hirsel_rt_host", "hirsel_rt_kernel"]
 RUNTIME_CLIPPY_LINTS = ["-Dclippy::" + lint for lint in ["disallowed_methods", "expect_used", "missing_safety_doc", "panic", "unreachable", "unwrap_used"]]
 
-def _rust(rule, name, **attrs):
+def component_target(label):
+    return label + "-component"
+
+def _component_deps(deps):
+    identities = [dep for dep in deps if dep == "//:hirsel-compiler-id" or dep.startswith("//:hirsel-compiler-id-features-")]
+    if len(identities) != 1:
+        fail("the component producer requires exactly one compiler identity")
+    return [component_target(dep) if dep == identities[0] else dep for dep in deps]
+
+def _rust(rule, name, component = None, **attrs):
     if name in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
         attrs["labels"] = attrs.get("labels", []) + ["hirsel_fault_laws"]
     elif attrs.get("crate_root", "").split("/")[1:2] in [[package] for package in _FAULT_PACKAGES]:
@@ -288,6 +297,8 @@ def _rust(rule, name, **attrs):
                 "root//tools/buck2:dev_diagnostics_enabled": ["dev-diagnostics"], "DEFAULT": [],
             })
     rule(name = name, **attrs)
+    if component != None:
+        rule(name = component_target(name), **(attrs | component | {"visibility": []}))
     if CLIPPY_TWINS:
         twin = attrs | dict(exec_compatible_with = [budget_constraint(pool_budget_name(*CLIPPY_REQUEST))], visibility = ["PUBLIC"])
         twin["srcs"] = selects.apply(attrs["srcs"], lambda paths: paths + ["clippy.toml"])
@@ -442,9 +453,14 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
         deps = deps + select({_FAULT_CFG: ["//:hirsel-test-platform"], "DEFAULT": []})
     if package_name == "hirsel-rt-host":
         deps = deps + select({_FAULT_CFG: ["//:hirsel-client"], "DEFAULT": []})
+    component = None
+    if package_name == "hirsel-compiler-id":
+        script = selects.apply(build_script, lambda target: component_target(target) if target else None)
+        component = {"env": _compile_env(package_name, crate, version, script)}
     _rust(
         native.rust_library,
         name = name,
+        component = component,
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,
@@ -471,9 +487,12 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
         _compile_env(package_name, crate, version, build_script),
         lambda env: env | {"CARGO_BIN_NAME": bin_name},
     )
+    # The shipped identity depends on the very archive this compiler emits.
+    component = {"deps": _component_deps(deps)} if name == "hirsel-cli-bin-hirsel" else None
     _rust(
         native.rust_binary,
         name = name,
+        component = component,
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,
@@ -925,21 +944,21 @@ def hirsel_build_script(name, crate_root, srcs, deps, inputs, features, manifest
         rustc_flags = _flags(manifest_dir, host_code = True, target = name + "-bin"),
         exec_compatible_with = _compile_constraints(name + "-bin"),
     )
-    if package_name == "hirsel-compiler-id":
-        evidence = ".hirsel-native-inputs/foreign-x86-closure"
-        if evidence not in input_paths:
-            fail("the compiler requires its shipped Foreign closure")
-        input_paths = select({
-            "root//tools/buck2:component_generator": {path: src for path, src in input_paths.items() if path != evidence},
-            "DEFAULT": input_paths,
-        })
-    _workspace_build_script_run(
-        name = name,
+    run = dict(
         script = ":" + name + "-bin",
         inputs = inputs + [manifest_dir + "/Cargo.toml"],
-        input_paths = input_paths,
         features = features,
         manifest_dir = manifest_dir,
         package_name = package_name,
         version = version,
     )
+    _workspace_build_script_run(name = name, input_paths = input_paths, **run)
+    if package_name == "hirsel-compiler-id":
+        evidence = ".hirsel-native-inputs/foreign-x86-closure"
+        if evidence not in input_paths:
+            fail("the compiler requires its shipped Foreign closure")
+        _workspace_build_script_run(
+            name = component_target(name),
+            input_paths = {path: src for path, src in input_paths.items() if path != evidence},
+            **run
+        )

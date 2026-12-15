@@ -90,6 +90,49 @@ class ToolchainActions(unittest.TestCase):
             [buck, 'aquery', '--target-platforms', f'//tools/buck2:{profile}', query,
              '--json', '-a', '^category$|^cmd$'], cwd=sync.ROOT))
 
+    def test_decode_producer_shares_checked_libraries_except_compiler_identity(self):
+        buck = sync.ROOT / '.buck2/bin/buck2'
+        cli = 'root//:hirsel-cli-bin-hirsel'
+        archive = 'root//:hirsel-data-decode-component'
+        graph = json.loads(subprocess.check_output([
+            buck, 'cquery', f'deps({cli} + {archive})', '--json', '-a', r'^(buck\.deps|deps|input_paths)$',
+        ], cwd=sync.ROOT))
+
+        def one(labels, prefix):
+            matches = [label for label in labels if label.startswith(prefix)]
+            self.assertEqual(len(matches), 1, (prefix, matches))
+            return matches[0]
+
+        shipped = one(graph, cli + ' (')
+        component = one(graph, archive + ' (')
+        producer = one(graph[component]['buck.deps'], cli + '-component (')
+        self.assertIn('(root//tools/buck2:checked#', shipped)
+        self.assertEqual(producer, shipped.replace(cli, cli + '-component'))
+        shipped_id, producer_id = [one(graph[binary]['deps'], 'root//:hirsel-compiler-id')
+                                   for binary in (shipped, producer)]
+        self.assertNotEqual(shipped_id, producer_id)
+        self.assertEqual(graph[producer]['deps'], [
+            producer_id if dep == shipped_id else dep for dep in graph[shipped]['deps']
+        ])
+        self.assertEqual(graph[shipped_id]['deps'], graph[producer_id]['deps'])
+        one(graph[producer_id]['deps'], 'root//:hirsel-core-ids')
+
+        def inputs(identity):
+            script = one(graph[identity]['buck.deps'], 'root//:hirsel-compiler-id-build-script')
+            return graph[script]['input_paths']
+
+        expected = inputs(shipped_id).copy()
+        evidence = expected.pop('.hirsel-native-inputs/foreign-x86-closure')
+        self.assertTrue(evidence.startswith('root//:foreign-x86-closure ('))
+        self.assertEqual(inputs(producer_id), expected)
+
+        for profile in ('checked-fault-laws', 'release', 'dist-aarch64'):
+            with self.subTest(profile=profile):
+                deps = subprocess.check_output([
+                    buck, 'cquery', '--target-platforms', f'//tools/buck2:{profile}', f'deps({archive}, 1)',
+                ], cwd=sync.ROOT, text=True).splitlines()
+                self.assertIn(producer, deps)
+
     def test_repro_installs_only_its_transitive_archives_and_checks_on_demand(self):
         for name, archives in [('hirsel-repro', []), ('hirsel-repro-runner', ['claim_rule', 'runner', 'store'])]:
             with self.subTest(name=name):
