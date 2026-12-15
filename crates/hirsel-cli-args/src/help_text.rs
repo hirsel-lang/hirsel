@@ -240,7 +240,7 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
             ReadContract::Fix => (
                 "workspace",
                 "local",
-                "fixes applied to a fixed point and package checked",
+                "fixes checked and applied to a fixed point and package checked",
                 false,
             ),
             ReadContract::Build => ("workspace", "local", "package built", false),
@@ -440,7 +440,7 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
             ]);
             spec["result"]["payload"] = payload;
         }
-        if matches!(contract, ReadContract::RegistrySubmit) {
+        if matches!(contract, ReadContract::RegistrySubmit | ReadContract::Fix) {
             spec["result"]["--dry-run"] = json!({"contract":"plan","effect":"none"});
         }
         if matches!(contract, ReadContract::ConfigExport) {

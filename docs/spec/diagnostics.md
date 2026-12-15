@@ -151,50 +151,93 @@ nothing of it, for one of these reasons:
 | `unavailable` | An edit names a file the applier may not write, such as a dependency's source. |
 | `stale` | The text at an edit's span is not the edit's `old`, or the file on disk is no longer the file the check read. |
 | `overlap` | An edit overlaps or starts where another edit of the same fix does, or overlaps a fix already taken in this round. |
-| `regressed` | The round introduced a diagnostic and its writes were reverted. |
+| `introduced` | The check of its round's candidate files introduced a diagnostic. Nothing of the round was written. |
+| `inconclusive` | The check of its round's candidate files could not say what they mean. Nothing of the round was written. |
 | `rounds` | Five rounds have already applied fixes. |
 
-A run of the applier proceeds in rounds. A round checks the sources, takes the
-diagnostics in order of module, span and rule, applies every fix it does not
-refuse, and writes each changed file once. With `--maybe`, candidate rows
-have priority in the recheck budget. A single `maybe` fix with a rejected
-verdict waits while other fixes can apply. Once only deferred fixes can apply,
-they go into one round together. Without `--maybe`, the applier skips
-candidate verification. The recheck compares diagnostics
-at their source sites, accounting for edits that shift those sites. If the
-recheck finds a new diagnostic, the run restores every file written by that
-round, reports its fixes as `regressed`, and checks the restored sources.
-This applies to every admitted applicability. Earlier rounds stay applied.
-A fix refused for `overlap` with
-another fix of the round is offered again by the next round's check, against
-the new text. The run ends at a fixed point, when a round applies nothing. At
-most five rounds apply fixes. A sixth check reports what is left, and refuses
-with `rounds` any fix it would have applied. The last check of a run is always
-made after the last write, so its diagnostics describe the files as the run
-left them.
+A run of the applier proceeds in rounds. A round takes the diagnostics of the
+current check in order of module, span and rule and resolves every fix it does
+not refuse, giving one candidate text per changed file. The toolchain's
+manifest, `hirsel.hcfg`, is one of those files: a grant fix edits it like a
+source. The round then checks all its candidate files together, with the
+files it did not change, before it writes any of them. That check runs against
+a scratch copy of the store and reads neither the files on disk nor the
+manifest on disk. Fixes that are each correct alone but conflict together are
+caught there. This holds for every admitted applicability, `safe` included.
 
-The run's report is JSON: `{ rounds, converged, applied, refused, reverted }`.
-`rounds` counts the rounds whose fixes stayed applied. `converged` is true when
-the last check found no fix to apply. It is false after a reverted round or
-when the round cap left a fix unapplied. Each element of
-`applied` is `{ round, rule, module, span, applicability, edits }`, with the
-diagnostic's rule and primary site and the edits as they were applied in that
-round. Each element of `refused` is `{ rule, module, span, reason }` and
-describes a fix the last check left unapplied. Its site is in the files as the
-run left them.
+The candidate check passes when it finds no diagnostic that the current check
+lacks, comparing diagnostics at their source sites and accounting for edits
+that shift those sites. When it finds one, the round is refused as
+`introduced`. When it cannot finish, for example because the candidate
+manifest does not parse, a resource limit stopped it or its scratch store was
+damaged, the round is refused as `inconclusive`. A refused round writes
+nothing and ends the run. Earlier rounds stay applied.
 
-`reverted` is null unless a round was reverted. Then it is
-`{ round, introduced, fixes, sources }`. `round` is the reverted round's number.
-`introduced` is `{ rule, message, module, span }` for the first diagnostic the
-recheck introduced, in order of module, span and rule. `fixes` lists every fix
-the round tried, in the shape of `applied`. `sources` lists each file the round
-wrote as `{ module, sha256 }`, with the SHA-256 of the bytes it wrote. The
-spans in `introduced` and in the edits of `fixes` refer to those candidate
-bytes, which the run restored. They do not refer to the files on disk. The
-introduced diagnostic belongs to the round as a whole. It is not attributed to
-any one of its fixes. The run's diagnostics come from the check of the
-restored sources and never include it. The text output prints the same record
-after the applied fixes.
+A round that passes is published. Just before writing, the run reads every file
+of the round again. If any one no longer holds the bytes the round was checked
+from, the run writes none of them and refuses the round as `stale`. Otherwise
+it writes each changed file once. If a write fails, the run restores the files
+of the round it already wrote and stops with the error. A file that changed
+again since the run wrote it is left alone and named in the error. A round's
+files are written one by one, so a crash between two writes can leave some
+written; the run makes no claim across files.
+
+With `--maybe`, candidate rows have priority in the verification budget. A
+single `maybe` fix with a rejected verdict waits while other fixes can apply.
+Once only deferred fixes can apply, they go into one round together. Without
+`--maybe`, the applier skips per-fix verification, but still checks each
+round's candidate files. A fix refused for `overlap` with another fix of the
+round is offered again by the next round, against the new text. The next round
+starts from the check of the candidate files the last round published. The run
+ends at a fixed point, when a round applies nothing. At most five rounds apply
+fixes. A sixth round reports what is left, and refuses with `rounds` any fix
+it would have applied.
+
+When a run wrote files, its last check is made of the files on disk after the
+last write, so its diagnostics describe the files as the run left them. If
+that check differs from the check of the last published candidate, something
+else changed the files and `converged` is false.
+
+`hirsel fix --dry-run` runs the same rounds and checks and writes no file, not
+even `hirsel.lock`. Each round continues from the candidate files of the round
+before, as the files would be had it written them. Its diagnostics are those of the last candidate
+it would have written. A dry run and a run that writes, from the same files,
+make the same rounds, fixes, refusals and grant changes.
+
+The run's report is JSON:
+`{ rounds, converged, applied, refused, grants, rejected }`. `rounds` counts
+the rounds that were applied, or with `--dry-run` would have been. `converged`
+is true when the last round found no fix to apply. It is false after a refused
+round, when the round cap left a fix unapplied, or when the files changed
+under the run. Each element of `applied` is
+`{ round, rule, module, span, applicability, edits }`, with the diagnostic's
+rule and primary site and the edits as they were applied in that round. Each
+element of `refused` is `{ rule, module, span, reason }` and describes a fix
+the last round left unapplied. Its site is in the files the run's diagnostics
+describe.
+
+Each element of `grants` is one grant list of `hirsel.hcfg` that an applied
+round changed: `{ round, declaration, run, variant, before, after }`.
+`declaration` is `program.grants`, `tests.grants` or
+`tests.runs[<test>].grants`. For a `tests.runs` entry, `run` names its test
+and `variant` its `grant_change` variant (`ReplaceAll`, `ReplaceNonDir` or
+`Add`); both are absent otherwise. `before` and `after` are the list's items
+as written. The entry describes the edited declaration only. It does not say
+which grants a test or program receives when it runs, which other
+declarations and the runner decide.
+
+`rejected` is null unless a round was refused whole. Then it is
+`{ round, reason, introduced, fixes, candidates }`. `round` is the refused
+round's number and `reason` is `introduced`, `inconclusive` or `stale`.
+`introduced`, present only for `introduced`, is `{ rule, message, module, span }`
+for the first diagnostic the candidate check introduced, in order of module,
+span and rule. `fixes` lists every fix the round tried, in the shape of
+`applied`. `candidates` lists each file the round would have written as
+`{ module, sha256 }`, with the SHA-256 of its candidate bytes. The spans in
+`introduced` and in the edits of `fixes` refer to those candidate bytes, which
+were never written. The introduced diagnostic belongs to the round as a whole.
+It is not attributed to any one of its fixes, and the run's diagnostics never
+include it. The text output prints the same records after the applied fixes.
 
 The language server offers every fix the applier resolves against the text the
 editor shows, including `maybe` and `placeholder` fixes, because a person

@@ -30,27 +30,58 @@ pub(crate) fn load(manifest_dir: Option<&Path>) -> ManifestGrants {
     let Ok(raw) = std::fs::read(&path) else {
         return ManifestGrants::default();
     };
-    let bytes = bytes::Bytes::from(raw);
-    let Ok(manifest) = hirsel_pkg::package_manifest::Manifest::parse(&bytes, &path) else {
-        return ManifestGrants::default();
-    };
-    let Some(pkg) = manifest.package else {
-        return ManifestGrants::default();
-    };
-    let tests = pkg
-        .tests
+    let (grants, _) = parse(path, raw.into());
+    grants
+}
+
+/// The grants a manifest declares, with the first error that left a list
+/// undeclared. The manifest's bytes are kept either way.
+fn parse(path: PathBuf, bytes: bytes::Bytes) -> (ManifestGrants, Option<io::Error>) {
+    let mut refused = None;
+    let package = hirsel_pkg::package_manifest::Manifest::parse(&bytes, &path)
+        .map_err(|error| refused = Some(io::Error::new(io::ErrorKind::InvalidData, error)))
+        .ok()
+        .and_then(|manifest| manifest.package);
+    let tests = package
         .as_ref()
-        .and_then(|tests| TestRuns::from_config(tests, &path).ok());
-    let program = pkg
-        .program
+        .and_then(|pkg| pkg.tests.as_ref())
+        .and_then(|tests| {
+            TestRuns::from_config(tests, &path)
+                .map_err(|error| {
+                    refused.get_or_insert(error);
+                })
+                .ok()
+        });
+    let program = package
         .as_ref()
+        .and_then(|pkg| pkg.program.as_ref())
         .and_then(|program| program.grants.as_ref())
-        .and_then(|grants| hirsel_pkg::package_dir::grants::decode(grants.iter().cloned()).ok());
-    ManifestGrants {
+        .and_then(|grants| {
+            hirsel_pkg::package_dir::grants::decode(grants.iter().cloned())
+                .map_err(|error| {
+                    refused.get_or_insert(io::Error::new(io::ErrorKind::InvalidData, error));
+                })
+                .ok()
+        });
+    let grants = ManifestGrants {
         tests,
         program,
         manifest_file: Some((path, bytes)),
-    }
+    };
+    (grants, refused)
+}
+
+fn keyed(
+    grants: ManifestGrants,
+    fixtures: &BTreeMap<String, String>,
+    auto_env: bool,
+) -> io::Result<(ManifestGrants, ContentHash)> {
+    let manifest_bytes = grants.manifest_file.as_ref().map(|(_, b)| b.as_ref());
+    let key = ContentHash::of_parts(
+        "hirsel.manifest-grants.v1",
+        [&encode(&(manifest_bytes, fixtures, auto_env))?[..]],
+    );
+    Ok((grants, key))
 }
 
 pub(crate) fn prepare(
@@ -58,13 +89,7 @@ pub(crate) fn prepare(
     fixtures: &BTreeMap<String, String>,
     auto_env: bool,
 ) -> io::Result<(ManifestGrants, ContentHash)> {
-    let grants = load(manifest_dir);
-    let manifest_bytes = grants.manifest_file.as_ref().map(|(_, b)| b.as_ref());
-    let key = ContentHash::of_parts(
-        "hirsel.manifest-grants.v1",
-        [&encode(&(manifest_bytes, fixtures, auto_env))?[..]],
-    );
-    Ok((grants, key))
+    keyed(load(manifest_dir), fixtures, auto_env)
 }
 
 impl crate::Driver {
@@ -79,13 +104,28 @@ impl crate::Driver {
         )
     }
 
+    /// The grants of a candidate's manifest. A list that does not decode
+    /// fails the check rather than leaving it unchecked.
+    pub(crate) fn captured_manifest_grants(
+        &self,
+        manifest: Option<(PathBuf, bytes::Bytes)>,
+    ) -> io::Result<(ManifestGrants, ContentHash)> {
+        let grants = match manifest {
+            Some((path, bytes)) => match parse(path, bytes) {
+                (grants, None) => grants,
+                (_, Some(refused)) => return Err(refused),
+            },
+            None => ManifestGrants::default(),
+        };
+        keyed(grants, &self.test_runtime_fixtures, self.test_runtime_env)
+    }
+
     pub(crate) fn check_manifest_grants(
         &self,
         product: &mut CheckProduct,
         p: &Program<'_>,
         grants: &ManifestGrants,
     ) {
-        product.manifest_file = grants.manifest_file.clone();
         check(
             product,
             p,
@@ -344,16 +384,134 @@ pub fn grant_insertion(bytes: &[u8], manifest_key: &str, literal: &str) -> Optio
     })
 }
 
-fn find_grants_list(bytes: &[u8], manifest_key: &str) -> Option<(Span, bool, bool)> {
-    let text = std::str::from_utf8(bytes).ok()?;
+/// A grant list a manifest edit changed, named by the declaration that holds it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct GrantChange {
+    /// `program.grants`, `tests.grants` or `tests.runs[<test>].grants`.
+    pub declaration: String,
+    /// The test a `tests.runs` entry configures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// The `grant_change` variant of a `tests.runs` entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+}
+
+/// The editable grant lists of `before` that hold one of `edits`, with their
+/// items before and in `after`.
+pub fn grant_changes<'e>(
+    before: &[u8],
+    after: &[u8],
+    edits: impl IntoIterator<Item = &'e Edit>,
+) -> Vec<GrantChange> {
+    let edits = edits.into_iter().collect::<Vec<_>>();
+    let mut changes = Vec::new();
+    for (declaration, run, variant, span) in grant_lists(before) {
+        if !edits
+            .iter()
+            .any(|edit| edit.span.start >= span.start && edit.span.end < span.end)
+        {
+            continue;
+        }
+        let Some((after_span, _, true)) = find_grants_list(after, &declaration) else {
+            continue;
+        };
+        changes.push(GrantChange {
+            before: list_items(before, span),
+            after: list_items(after, after_span),
+            declaration,
+            run,
+            variant,
+        });
+    }
+    changes
+}
+
+type GrantList = (String, Option<String>, Option<String>, Span);
+
+fn grant_lists(bytes: &[u8]) -> Vec<GrantList> {
+    let mut lists = Vec::new();
+    for key in ["program.grants", "tests.grants"] {
+        if let Some((span, _, true)) = find_grants_list(bytes, key) {
+            lists.push((key.to_owned(), None, None, span));
+        }
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return lists;
+    };
+    let toks = tokens(text);
+    let Some(runs) = find_top_call_parens(&toks)
+        .and_then(|top| find_field_value(&toks, top, "tests"))
+        .and_then(|tests| find_inner_parens(&toks, tests, "Tests"))
+        .and_then(|inner| find_field_value(&toks, inner, "runs"))
+    else {
+        return lists;
+    };
+    for i in runs.0..runs.1 {
+        let (token, _) = toks[i];
+        let Some(test) = token
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        else {
+            continue;
+        };
+        if toks.get(i + 1).map(|t| t.0) != Some(",")
+            || toks.get(i + 2).map(|t| t.0) != Some("TestRun")
+        {
+            continue;
+        }
+        let key = format!("tests.runs[{test}].grants");
+        if let Some((span, _, true)) = find_grants_list(bytes, &key)
+            && let Some(open) = toks.iter().position(|t| t.1.start == span.start)
+            && open >= 2
+            && toks[open - 1].0 == "("
+        {
+            let variant = toks[open - 2].0.to_owned();
+            lists.push((key, Some(test.to_owned()), Some(variant), span));
+        }
+    }
+    lists
+}
+
+fn list_items(bytes: &[u8], span: Span) -> Vec<String> {
+    let inner = &bytes[span.start as usize + 1..span.end as usize - 1];
+    let mut items = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, byte) in inner.iter().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                items.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&inner[start..]);
+    items
+        .into_iter()
+        .map(|item| String::from_utf8_lossy(item).trim().to_owned())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn tokens(text: &str) -> Vec<(&str, Span)> {
     let mut symbols = Symbols::default();
     let lexed = hirsel_core_syntax::lex(text, &mut symbols);
-    let toks: Vec<(&str, Span)> = lexed
+    lexed
         .tokens
         .iter()
         .filter(|t| !t.kind.is_trivia() && t.span.end > t.span.start)
         .map(|t| (&text[t.span.start as usize..t.span.end as usize], t.span))
-        .collect();
+        .collect()
+}
+
+fn find_grants_list(bytes: &[u8], manifest_key: &str) -> Option<(Span, bool, bool)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let toks = tokens(text);
     let top_parens = find_top_call_parens(&toks)?;
     if manifest_key == "tests.grants" {
         let tests_val = find_field_value(&toks, top_parens, "tests")?;

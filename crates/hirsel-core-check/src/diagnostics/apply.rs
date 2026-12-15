@@ -41,8 +41,10 @@ pub enum Reason {
     Stale,
     /// An edit overlaps another edit of its fix or one applied earlier this round.
     Overlap,
-    /// Applying the round introduced a diagnostic, so its writes were reverted.
-    Regressed,
+    /// The check of the round's candidate files introduced a diagnostic.
+    Introduced,
+    /// The check of the round's candidate files could not tell what they mean.
+    Inconclusive,
     /// [`ROUNDS`] rounds already applied fixes; the run applies no more.
     Rounds,
 }
@@ -111,23 +113,47 @@ pub struct Refused {
     pub reason: Reason,
 }
 
-/// The bytes one reverted round wrote to a file before its recheck.
+/// One candidate file of a rejected round, which was never written.
 #[derive(Debug, Serialize)]
 pub struct Candidate {
     pub module: String,
     pub sha256: String,
 }
 
-/// The round a recheck rejected, kept after its writes were restored. Its
-/// locations refer to the candidate sources, not to the restored files.
+impl Candidate {
+    pub fn of(module: &str, text: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            module: module.to_owned(),
+            sha256: Sha256::digest(text)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        }
+    }
+}
+
+/// The round whose candidate files were refused before any was written. Its
+/// locations refer to the candidate files.
 #[derive(Debug, Serialize)]
-pub struct Reverted {
+pub struct Rejected {
     pub round: usize,
-    /// The first diagnostic the recheck introduced, in module, span and rule
-    /// order. It is not attributed to any one fix of the round.
-    pub introduced: Introduced,
+    /// [`Reason::Introduced`], [`Reason::Inconclusive`] or [`Reason::Stale`].
+    pub reason: Reason,
+    /// The first diagnostic the candidate check introduced, in module, span
+    /// and rule order. It is not attributed to any one fix of the round.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub introduced: Option<Introduced>,
     pub fixes: Vec<Applied>,
-    pub sources: Vec<Candidate>,
+    pub candidates: Vec<Candidate>,
+}
+
+/// A grant list of the manifest that an applied round changed.
+#[derive(Debug, Serialize)]
+pub struct Granted {
+    pub round: usize,
+    #[serde(flatten)]
+    pub change: crate::grant_check::GrantChange,
 }
 
 /// What one run applied, and what its last round left unapplied.
@@ -136,24 +162,31 @@ pub struct Report {
     /// The rounds that applied at least one fix.
     pub rounds: usize,
     /// Whether the last round found no fix left to apply; false when the round
-    /// cap ended the run with one outstanding.
+    /// cap ended the run with one outstanding or a round was rejected.
     pub converged: bool,
     pub applied: Vec<Applied>,
     pub refused: Vec<Refused>,
-    pub reverted: Option<Reverted>,
+    /// The declared grant lists the applied rounds changed.
+    pub grants: Vec<Granted>,
+    pub rejected: Option<Rejected>,
 }
 
 impl Report {
-    /// The first diagnostic a recheck introduced, if any. Compare occurrences
-    /// at the same source site, allowing surviving sites to move with the edits.
-    pub fn regressed(&self, before: &[Diagnostic], after: &[Diagnostic]) -> Option<Introduced> {
-        let edits = self
-            .applied
+    /// The edits of the round [`Report::round`] last applied.
+    pub fn last_round(&self) -> impl Iterator<Item = &Edit> {
+        self.applied
             .iter()
             .rev()
             .take_while(|applied| applied.round == self.rounds)
-            .flat_map(|applied| &applied.edits);
-        let first = introduced(before, after, edits).min_by(|a, b| compare_rows(a, b))?;
+            .flat_map(|applied| &applied.edits)
+    }
+
+    /// The first diagnostic of `after`, the check of the last round's
+    /// candidate, with no occurrence in `before` at the site the round's
+    /// edits carry it to.
+    pub fn introduced(&self, before: &[Diagnostic], after: &[Diagnostic]) -> Option<Introduced> {
+        let first =
+            introduced(before, after, self.last_round()).min_by(|a, b| compare_rows(a, b))?;
         Some(Introduced {
             rule: first.rule.clone(),
             message: first.message.clone(),
@@ -162,9 +195,13 @@ impl Report {
         })
     }
 
-    /// Record the rollback of the last provisional round, which wrote
-    /// `sources` and whose recheck introduced `introduced`.
-    pub fn record_regression(&mut self, introduced: Introduced, sources: Vec<Candidate>) {
+    /// Withdraw the last round, none of whose `candidates` was written.
+    pub fn reject(
+        &mut self,
+        reason: Reason,
+        introduced: Option<Introduced>,
+        candidates: Vec<Candidate>,
+    ) {
         let start = self
             .applied
             .partition_point(|applied| applied.round < self.rounds);
@@ -173,16 +210,33 @@ impl Report {
             rule: row.rule.clone(),
             module: row.module.clone(),
             span: row.span,
-            reason: Reason::Regressed,
+            reason,
         }));
-        self.reverted = Some(Reverted {
+        self.rejected = Some(Rejected {
             round: self.rounds,
+            reason,
             introduced,
             fixes,
-            sources,
+            candidates,
         });
         self.rounds -= 1;
         self.converged = false;
+    }
+
+    /// Record the grant lists the last round changed from `before` to `after`,
+    /// the manifest's text without and with the round.
+    pub fn declare(&mut self, before: &[u8], after: &[u8]) {
+        let edits = self
+            .last_round()
+            .filter(|edit| edit.module == hirsel_pkg::package_dir::MANIFEST)
+            .cloned()
+            .collect::<Vec<_>>();
+        let round = self.rounds;
+        self.grants.extend(
+            crate::grant_check::grant_changes(before, after, &edits)
+                .into_iter()
+                .map(|change| Granted { round, change }),
+        );
     }
 
     /// Run `round` until it changes no file. Each call checks the current

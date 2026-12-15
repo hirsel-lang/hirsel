@@ -272,9 +272,9 @@ commands! {
     "data check", "data check FILE [--schema MODULE.FUNCTION] [--package NAME] [--json]", "Check a data document against its built-in or package-registered schema.";
         [DataCheck] DataCheck(DataCheckOption), One: HELP, DataSchema as Once, DataPackage as Once, Json as Once;
         exits Finite [Refused, NeedsFlag, Transient];
-    "fix", "fix [package-dir] [--maybe] [--placeholder] [options]", "Apply the safe fixes of a package's diagnostics and check it again.";
+    "fix", "fix [package-dir] [--maybe] [--placeholder] [--dry-run] [options]", "Apply the safe fixes of a package's diagnostics, each round checked before it is written.";
         [Fix] Compiler(CompilerOption), One: Setting as Repeatable,
-            PackageStore, Locked, Offline, Frozen, HELP, Json, FixMaybe, FixPlaceholder, Libraries, Store;
+            PackageStore, Locked, Offline, Frozen, HELP, Json, FixMaybe, FixPlaceholder, FixDryRun as Once, Libraries, Store;
     "lsp", "lsp", "Serve editor diagnostics over the Language Server Protocol on stdio.";
         Lsp(NoOption), None: HELP;
     "eval", "eval (EXPR | FILE.hirsel | -) [--dev] [--in-package DIR] [--store SOURCE [--at SELECTOR]] [--what-if] [--step-limit N] [--byte-limit BYTES] [--row-limit N] [--read-limit BYTES] [--trace] [--json]", "Check and run a Hirsel expression or module on the pure evaluator, optionally reading a live dev Store.";

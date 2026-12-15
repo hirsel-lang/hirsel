@@ -190,8 +190,9 @@ impl Driver {
                 store,
                 prepared,
                 parse,
+                manifest,
             } => {
-                probe = Some((store, prepared, parse));
+                probe = Some((store, prepared, parse, manifest));
                 (None, None, None)
             }
             CheckReuse::Ordinary => (None, None, None),
@@ -217,7 +218,7 @@ impl Driver {
             }
         });
         let prepared_image = match &probe {
-            Some((_, prepared, _)) => *prepared,
+            Some((_, prepared, _, _)) => *prepared,
             None => (self.prepared_image.take()).or_else(|| image.as_ref().map(|i| i.identity)),
         };
         let image_directory = image.as_ref().map(|i| i.directory()).transpose()?;
@@ -236,8 +237,10 @@ impl Driver {
         let produce = request.library.produces();
         let reachable_only = matches!(request.library, LibraryInput::ReachableImage(_));
         let program_exports = program_exports::declared(&request);
-        let (manifest_grants, grants_key) =
-            self.prepare_manifest_grants(request.manifest.as_deref())?;
+        let (manifest_grants, grants_key) = match &mut probe {
+            Some((_, _, _, manifest)) => self.captured_manifest_grants(manifest.take())?,
+            None => self.prepare_manifest_grants(request.manifest.as_deref())?,
+        };
         let parts = encode(&(
             environment,
             image.as_ref().map(|i| i.identity),
@@ -260,7 +263,7 @@ impl Driver {
         }
         let snapshot = checked::snapshot(&parts, &sources, |s| s.3)?;
         let (store, peek) = match probe {
-            Some((store, _, parse)) => (store, parse),
+            Some((store, _, parse, _)) => (store, parse),
             None => (self.check_store(&request.store, produce)?, None),
         };
         meter.finish("load/request identity and store");
@@ -422,6 +425,7 @@ impl Driver {
         };
         result.prepared_image = prepared_image;
         result.check_store = Some(store.clone());
+        result.manifest_file = manifest_grants.manifest_file.clone();
         result.authority_report = report_authority;
         if let Some(directory) = &image_directory {
             result

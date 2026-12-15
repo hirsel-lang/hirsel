@@ -947,18 +947,26 @@ text. `error.code` is `schema_refused` when the plan has a refusal,
 writes no snapshot, `not_a_place` when the package is not a Place, and the
 operator refusal's class when the host does not answer the snapshot.
 
-`hirsel fix [package-dir] [--maybe] [--placeholder]` applies the fixes of a
-package's diagnostics to its files and checks it again, as
+`hirsel fix [package-dir] [--maybe] [--placeholder] [--dry-run]` applies the
+fixes of a package's diagnostics to its files and checks it again, as
 [Applying fixes](diagnostics.md#prog-7-one-rule-one-site) specifies. It applies
 `safe` fixes only. `--maybe` also admits `maybe` fixes and `--placeholder` also
 admits `placeholder` fixes. It writes only source files of the workspace's own
-packages. Each round is a whole `check` request that reads the files again.
-The command exits as `check` does for the files it leaves.
+packages and their `hirsel.hcfg`, where a `safe` fix adds a missing grant.
+It checks each round's changed files together before it writes any of them, and
+writes nothing of a round that check refuses. After a run that wrote files, a
+last `check` request reads the files again. The command exits as `check` does
+for the files it leaves.
 
-With `--json` it writes the v2 envelope with contract `execute`. The outcome
-effect is `committed` when a file was written and `none` otherwise. `result`
-is `{ check, fix }`: `check` is the `check` result of the last round, and `fix`
-is the applier's report.
+`--dry-run` makes the same rounds and checks and writes no file, `hirsel.lock`
+included. Its diagnostics and exit are those of the files the run would leave.
+
+With `--json` it writes the v2 envelope. Its contract is `execute`, and the
+outcome effect is `committed` when a file was written and `none` otherwise.
+With `--dry-run` the contract is `plan` and the effect is `none`. `result` is
+`{ check, fix }`: `check` is the `check` result of the files the run leaves or
+would leave, and `fix` is the applier's report, with the grant lists it
+changed and any round it refused.
 
 ## Building packages
 

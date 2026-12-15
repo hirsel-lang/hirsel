@@ -344,6 +344,7 @@ impl CompilerFlags {
                 | Opt::Dependents(_)
                 | Opt::FixMaybe
                 | Opt::FixPlaceholder
+                | Opt::FixDryRun
                 | Opt::FleetHosts(_)
                 | Opt::FleetPartitions(_)
                 | Opt::FleetPlacement

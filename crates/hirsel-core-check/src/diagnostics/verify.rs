@@ -1,12 +1,15 @@
-//! Recheck one proposed edit at a time against the captured request.
+//! Check candidate edits against the captured request without writing them.
 use super::{Applicability, Diagnostic, Fix, apply, source_name};
 use crate::checked::{CheckReuse, Checked, RejectedCheck};
 use crate::parse_cache::ParseCache;
 use crate::{CheckProduct, CheckRequest, Driver, Meter, working_sets};
+use bytes::Bytes;
 use hirsel_core_ids::{input_watch, published};
 use hirsel_core_resolve::ModulePath;
+use hirsel_pkg::package_dir::MANIFEST;
 use std::collections::BTreeMap;
 use std::io;
+use std::path::{Path, PathBuf};
 
 pub struct Budget<'a> {
     pub probes: usize,
@@ -59,9 +62,9 @@ impl Driver {
         parse: Option<&ParseCache>,
         budget: &mut Budget<'_>,
     ) -> io::Result<()> {
-        let Some(store) = &product.check_store else {
+        if product.check_store.is_none() {
             return Ok(());
-        };
+        }
         let mut candidates = rows
             .iter()
             .enumerate()
@@ -89,7 +92,8 @@ impl Driver {
         if candidates.is_empty() || budget.probes == 0 || (budget.obsolete)() {
             return Ok(());
         }
-        let sources = Sources::new(base)?;
+        let inputs = Inputs::of(base.clone(), product);
+        let files = inputs.files()?;
         let mut verified = Vec::new();
         'rows: for row in candidates {
             for (index, fix) in rows[row].fixes.iter().enumerate() {
@@ -99,56 +103,35 @@ impl Driver {
                 if budget.probes == 0 || (budget.obsolete)() {
                     break 'rows;
                 }
-                let Some(request) = sources.edited(base, fix) else {
+                let Ok(edited) = apply::resolve(fix, |module| files.locate(module)) else {
+                    continue;
+                };
+                let Some(candidate) = inputs.edited(
+                    edited
+                        .into_iter()
+                        .map(|(module, edits)| {
+                            let text = apply::splice(files.text(&module), &edits);
+                            (module, text)
+                        })
+                        .collect(),
+                ) else {
                     continue;
                 };
                 budget.probes -= 1;
                 let _probe = crate::meter::trace::span("fix probe");
-                let overlay = store.overlay();
-                let checked = working_sets::probe(|| {
-                    input_watch::without(|| {
-                        published::catch_io(|| {
-                            self.check_inner::<false>(
-                                request,
-                                &mut Meter::new(false),
-                                None,
-                                product.authority_report,
-                                &[],
-                                None,
-                                CheckReuse::Probe {
-                                    store: overlay.clone(),
-                                    prepared: product.prepared_image,
-                                    parse,
-                                },
-                            )?
-                            .product()
-                        })
-                    })
-                });
-                if overlay.overlay_damaged() || (budget.obsolete)() {
+                let Some(checked) = self.probe(&candidate, product, parse) else {
                     continue;
-                }
-                let product = match &checked {
-                    Ok(product) => product.as_ref(),
-                    Err(error) => match rejected(error) {
-                        Some(refusal) if !refusal.product.authority_violations().is_empty() => {
-                            refusal.product.as_ref()
-                        }
-                        _ => continue,
-                    },
                 };
-                if product.comptime_resource_stop
-                    || product
-                        .image
-                        .as_ref()
-                        .is_some_and(|image| image.probe_damaged())
-                {
+                if (budget.obsolete)() {
                     continue;
                 }
-                if let Ok(after) = diagnostic_rows(product, false) {
-                    let verdict = apply::verdict(rows, &after, &rows[row], fix);
-                    verified.push((row, index, verdict));
-                }
+                let Some(after) = self::product(&checked)
+                    .and_then(|product| diagnostic_rows(product, false).ok())
+                else {
+                    continue;
+                };
+                let verdict = apply::verdict(rows, &after, &rows[row], fix);
+                verified.push((row, index, verdict));
             }
         }
         if !(budget.obsolete)() {
@@ -158,17 +141,83 @@ impl Driver {
         }
         Ok(())
     }
+
+    /// Check `inputs` against `product`'s store without touching it, the
+    /// files on disk or the published state. `None` when the check cannot
+    /// say what the candidate's diagnostics are.
+    pub fn probe(
+        &mut self,
+        inputs: &Inputs,
+        product: &CheckProduct,
+        parse: Option<&ParseCache>,
+    ) -> Option<io::Result<Checked>> {
+        let overlay = product.check_store.as_ref()?.overlay();
+        let checked = working_sets::probe(|| {
+            input_watch::without(|| {
+                published::catch_io(|| {
+                    self.check_inner::<false>(
+                        inputs.request.clone(),
+                        &mut Meter::new(false),
+                        None,
+                        product.authority_report,
+                        &[],
+                        None,
+                        CheckReuse::Probe {
+                            store: overlay.clone(),
+                            prepared: product.prepared_image,
+                            parse,
+                            manifest: inputs.manifest.clone(),
+                        },
+                    )
+                })
+            })
+        });
+        if overlay.overlay_damaged() {
+            return None;
+        }
+        let checked = match checked {
+            Ok(Checked::Product(product, key)) => Ok(Checked::Product(product, key)),
+            Ok(_) => return None,
+            Err(error) => match rejected(&error) {
+                Some(refusal) if !refusal.product.authority_violations().is_empty() => Err(error),
+                _ => return None,
+            },
+        };
+        let product = self::product(&checked)?;
+        if product.comptime_resource_stop
+            || product
+                .image
+                .as_ref()
+                .is_some_and(|image| image.probe_damaged())
+        {
+            return None;
+        }
+        Some(checked)
+    }
 }
 
-type File = (usize, usize);
+/// The files one check read: the captured request and the manifest its
+/// grants were checked against.
+#[derive(Clone)]
+pub struct Inputs {
+    pub request: CheckRequest,
+    pub manifest: Option<(PathBuf, Bytes)>,
+}
 
-struct Sources<'a>(BTreeMap<String, Option<(File, &'a [u8])>>);
+impl Inputs {
+    /// The inputs `product` was checked from, with `request` its captured request.
+    pub fn of(request: CheckRequest, product: &CheckProduct) -> Self {
+        Self {
+            request,
+            manifest: product.manifest_file.clone(),
+        }
+    }
 
-impl<'a> Sources<'a> {
-    fn new(base: &'a CheckRequest) -> io::Result<Self> {
+    /// Each file by the module name a fix edit uses.
+    pub fn files(&self) -> io::Result<Files<'_>> {
         let mut files = BTreeMap::new();
-        for (i, package) in base.inputs.packages.iter().enumerate() {
-            for (j, source) in package.sources.iter().enumerate() {
+        for package in &self.request.inputs.packages {
+            for source in &package.sources {
                 let Some(capture) = &source.captured else {
                     return Err(io::Error::other(
                         "fix verification requires captured sources",
@@ -178,35 +227,103 @@ impl<'a> Sources<'a> {
                     package: package.package.clone(),
                     modules: source.modules.clone(),
                 };
-                let name = source_name(source.name(base.manifest.as_deref())?.as_deref(), &module);
+                let name = source_name(
+                    source.name(self.request.manifest.as_deref())?.as_deref(),
+                    &module,
+                );
+                let file = File {
+                    path: &source.file,
+                    on_disk: capture.on_disk,
+                    text: &capture.bytes,
+                };
                 files
                     .entry(name)
                     .and_modify(|file| *file = None)
-                    .or_insert(Some(((i, j), capture.bytes.as_ref())));
+                    .or_insert(Some(file));
             }
         }
-        Ok(Self(files))
+        if let Some((path, bytes)) = &self.manifest {
+            files.insert(
+                MANIFEST.to_owned(),
+                Some(File {
+                    path,
+                    on_disk: true,
+                    text: bytes,
+                }),
+            );
+        }
+        Ok(Files(files))
     }
 
-    fn edited(&self, base: &CheckRequest, fix: &Fix) -> Option<CheckRequest> {
-        let files = apply::resolve(fix, |module| {
-            self.0
-                .get(module)
-                .copied()
-                .flatten()
-                .ok_or(apply::Reason::Unavailable)
-        })
-        .ok()?;
-        if files.is_empty() {
-            return None;
+    /// These inputs with each named file's text replaced. `None` when a name
+    /// is not one file of the inputs.
+    pub fn edited(&self, texts: BTreeMap<String, Vec<u8>>) -> Option<Self> {
+        let mut names = BTreeMap::new();
+        for (i, package) in self.request.inputs.packages.iter().enumerate() {
+            for (j, source) in package.sources.iter().enumerate() {
+                let module = ModulePath {
+                    package: package.package.clone(),
+                    modules: source.modules.clone(),
+                };
+                let name = source_name(
+                    source
+                        .name(self.request.manifest.as_deref())
+                        .ok()?
+                        .as_deref(),
+                    &module,
+                );
+                names
+                    .entry(name)
+                    .and_modify(|file| *file = None)
+                    .or_insert(Some((i, j)));
+            }
         }
-        let mut request = base.clone();
-        for ((package, file), edits) in files {
-            let capture = request.inputs.packages[package].sources[file]
+        let mut edited = self.clone();
+        for (name, text) in texts {
+            if name == MANIFEST {
+                edited.manifest.as_mut()?.1 = text.into();
+                continue;
+            }
+            let (package, file) = (*names.get(&name)?)?;
+            edited.request.inputs.packages[package].sources[file]
                 .captured
-                .as_mut()?;
-            capture.bytes = apply::splice(&capture.bytes, &edits).into();
+                .as_mut()?
+                .bytes = text.into();
         }
-        Some(request)
+        Some(edited)
+    }
+}
+
+pub struct File<'a> {
+    pub path: &'a Path,
+    /// Whether the check read the file from disk, where a fix may write it.
+    pub on_disk: bool,
+    pub text: &'a [u8],
+}
+
+/// The files of [`Inputs`] by module name; a name two files share names neither.
+pub struct Files<'a>(BTreeMap<String, Option<File<'a>>>);
+
+impl<'a> Files<'a> {
+    pub fn get(&self, module: &str) -> Option<&File<'a>> {
+        self.0.get(module)?.as_ref()
+    }
+
+    /// The files the check read from disk.
+    pub fn on_disk(&self) -> impl Iterator<Item = (&str, &File<'a>)> {
+        self.0.iter().filter_map(|(module, file)| {
+            file.as_ref()
+                .filter(|file| file.on_disk)
+                .map(|file| (module.as_str(), file))
+        })
+    }
+
+    fn locate(&self, module: &str) -> apply::Located<'a, String> {
+        let file = self.get(module).ok_or(apply::Reason::Unavailable)?;
+        Ok((module.to_owned(), file.text))
+    }
+
+    fn text(&self, module: &str) -> &'a [u8] {
+        self.get(module).map_or(&[], |file| file.text)
     }
 }

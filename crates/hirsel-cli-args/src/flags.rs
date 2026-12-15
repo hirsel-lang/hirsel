@@ -207,6 +207,7 @@ flags! {
     DataPackage ["--package"] "NAME" => "Select the owning package when several register the document root.";
     FixMaybe ["--maybe"] => "Also apply fixes that need review.";
     FixPlaceholder ["--placeholder"] => "Also apply fixes that insert code the author must complete.";
+    FixDryRun ["--dry-run"] => "Check the fixes a run would apply and write no file.";
     SourceCore ["--source-core"] => "Check supplied core and std sources.";
     SourceStd ["--source-std"] => "Check std from source instead of its product.";
     Name ["--name"] "DEFINITION" => "Demand one published declaration as <package>@<major>/<module>/<definition>.";

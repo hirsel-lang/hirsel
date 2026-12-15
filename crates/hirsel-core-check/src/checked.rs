@@ -173,6 +173,7 @@ pub enum CheckReuse<'a, 'cache> {
         store: crate::Store,
         prepared: Option<ContentHash>,
         parse: Option<&'a crate::parse_cache::ParseCache>,
+        manifest: Option<(std::path::PathBuf, bytes::Bytes)>,
     },
     Publication(&'a mut crate::publication_proof::PinProofs),
     Sdk(&'a mut crate::sdk_place::Selection),

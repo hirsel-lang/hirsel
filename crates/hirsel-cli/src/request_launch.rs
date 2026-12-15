@@ -501,15 +501,20 @@ pub(super) fn finish(
         if let Some(sizing) = &output.sizing {
             result_val["sizing"] = sizing.json.clone();
         }
-        if let Some(report) = output.fix {
-            env.contract = ContractMode::Execute;
-            let effect = if report.applied.is_empty() {
+        if let Some(run) = output.fix {
+            let effect = if run.dry_run {
+                env.contract = ContractMode::Plan;
                 Effect::None
             } else {
-                Effect::Committed
+                env.contract = ContractMode::Execute;
+                if run.report.applied.is_empty() {
+                    Effect::None
+                } else {
+                    Effect::Committed
+                }
             };
             env.set_outcome("Checked", effect);
-            result_val = serde_json::json!({"check":result_val,"fix":report});
+            result_val = serde_json::json!({"check":result_val,"fix":run.report});
         } else if build {
             env.contract = ContractMode::Execute;
             let effect = if output.native.is_some() {

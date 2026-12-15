@@ -222,7 +222,7 @@ limit in `hirsel.hcfg`. With `--lib` it also creates `lib.hirsel`.
 `hirsel check DIR` checks every definition and declaration in it; `--json` prints one
 versioned document whose `result` holds the outcome, diagnostics, incomplete features, and
 resource refusals; `hirsel build DIR --json` prints the same document with the build's `native`
-output added. `hirsel fix DIR` applies the diagnostics' safe fixes and checks again. When the compiler refuses
+output added. `hirsel fix DIR` applies the diagnostics' safe fixes, checking each round before it writes it; `hirsel fix DIR --dry-run` checks the same rounds and writes nothing. When the compiler refuses
 code it prints a short rule code; `hirsel explain RULE` prints the rule and a refused
 example, and `hirsel explain --list` lists them all.
 

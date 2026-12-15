@@ -751,15 +751,17 @@ pub(in crate::request) fn run_compiler(
         .transpose()?;
     let admit = (invocation.command.name == "fix").then(|| {
         let mut admit = hirsel_core_driver::diagnostics::apply::Admit::default();
+        let mut dry_run = false;
         for option in invocation.options.extract_if(.., |option| {
-            matches!(option, Opt::FixMaybe | Opt::FixPlaceholder)
+            matches!(option, Opt::FixMaybe | Opt::FixPlaceholder | Opt::FixDryRun)
         }) {
             match option {
                 Opt::FixMaybe => admit.maybe = true,
-                _ => admit.placeholder = true,
+                Opt::FixPlaceholder => admit.placeholder = true,
+                _ => dry_run = true,
             }
         }
-        admit
+        (admit, dry_run)
     });
     let command = if invocation.command.name == "fleet sim" {
         if let Some(simulator) = launch::fleet_cli::prepare(&mut invocation)? {
@@ -843,8 +845,8 @@ pub(in crate::request) fn run_compiler(
             package_out,
             remote,
         )
-    } else if let Some(admit) = admit {
-        let mut run = super::output::fix::Run::new(admit);
+    } else if let Some((admit, dry_run)) = admit {
+        let mut run = super::output::fix::Run::new(admit, dry_run);
         loop {
             let round = hirsel_cli_args::Request {
                 command: invocation.command,
@@ -871,7 +873,6 @@ pub(in crate::request) fn run_compiler(
             );
             match outcome {
                 Err(error) => {
-                    run.abort_pending()?;
                     if json
                         && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
                             error.get_ref().is_some_and(|cause| {
@@ -880,6 +881,9 @@ pub(in crate::request) fn run_compiler(
                         })
                     {
                         let mut env = error_to_envelope(name.into(), &[], error);
+                        if run.dry_run {
+                            env.contract = hirsel_cli_output::ContractMode::Plan;
+                        }
                         run.decorate(&mut env.diagnostics);
                         env.set_result(
                             serde_json::json!({"check": {"accepted": false}, "fix": run.report}),

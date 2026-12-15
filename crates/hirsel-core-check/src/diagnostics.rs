@@ -875,13 +875,12 @@ impl SourceFiles {
         Self { paths, files }
     }
 
-    /// The disk path and checked bytes of the request file `module` names,
-    /// when the request read it from a file its caller owns.
-    pub fn disk_file(&self, module: &str) -> Option<(&Path, &[u8])> {
-        self.files
-            .iter()
-            .find(|(name, _, on_disk, _)| *on_disk && name == module)
-            .map(|(_, path, _, text)| (path.as_path(), text.as_ref()))
+    /// Render the file `module` names from `text` in place of the bytes the
+    /// request read.
+    pub fn overlay(&mut self, module: &str, text: bytes::Bytes) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.0 == module) {
+            file.3 = text;
+        }
     }
 
     pub fn render(&self, site: &SourceSite) -> String {

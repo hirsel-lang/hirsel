@@ -195,7 +195,8 @@ fn run_compiler_request(
     let mut package_stages = PackageStages::new(metrics.is_some());
     let mut foreign_symbols = None;
     let mut minimum = packages::Minimums::default();
-    let explicit_definition = entry.is_some() || !test_exact.is_empty();
+    let dry_run = fix.as_ref().is_some_and(|run| run.dry_run);
+    let defer_lock = dry_run || entry.is_some() || !test_exact.is_empty();
     let mut pending_lock = None;
     if manifest.is_some() {
         package_mode.require_workspace("--inputs")?;
@@ -255,8 +256,7 @@ fn run_compiler_request(
                         Lock::compare(&resolved, package_mode)?;
                     }
                 } else if vector.is_none() && (!test_explain || package_mode.flag().is_some()) {
-                    deferred_lock =
-                        package_stages.lock(&resolved, package_mode, explicit_definition)?;
+                    deferred_lock = package_stages.lock(&resolved, package_mode, defer_lock)?;
                 }
                 if dependency == Some("std") {
                     inspect_library = Some("std");
@@ -270,9 +270,7 @@ fn run_compiler_request(
                         )
                     })?);
                 }
-                if let Some(lock) = deferred_lock {
-                    pending_lock = Some((lock, resolved.workspace));
-                }
+                pending_lock = deferred_lock.map(|lock| (lock, resolved.workspace));
             } else {
                 if let Some(name) = dependency {
                     return Err(format!("cannot resolve dependency {name} without a package manifest in the current directory").into());
@@ -571,7 +569,7 @@ fn run_compiler_request(
     if remote_build {
         remote_build::admit_launch(needs_recording, &grants)?;
     }
-    if let Some((lock, workspace)) = pending_lock {
+    if let Some((lock, workspace)) = pending_lock.filter(|_| !dry_run) {
         package_stages.measure("lock publication", || lock.commit(&workspace))?;
     }
     meter.result.package_layer = package_stages.into_stages();
@@ -611,7 +609,7 @@ fn run_compiler_request(
     if recipe_command && let Some(install) = &installed {
         driver.select_prepared_library(install, &target, &mut request)?;
     }
-    let sources = hirsel_core_driver::SourceFiles::of(&request, diagnostic_paths);
+    let mut sources = hirsel_core_driver::SourceFiles::of(&request, diagnostic_paths);
     if command != "image" && inspect_library.is_none() {
         let product = core_product
             .clone()
@@ -745,8 +743,8 @@ fn run_compiler_request(
             );
         }
         meter.trace_build = recipe_command && hirsel_meter::trace::enabled();
-        let verification = fix.as_deref().and_then(|run| run.capture(&request));
-        let checked = request.and_then(|request| {
+        let captured = fix.as_deref().and_then(|run| run.capture(&request));
+        let mut checked = request.and_then(|request| {
             if sdk_describe && let Some(package) = &package_owner {
                 let (checked, entry) = driver.check_for_sdk(request, package, &mut meter)?;
                 packages::select_sdk_entry(entry, &mut selected_entry, prepared.as_mut());
@@ -756,12 +754,12 @@ fn run_compiler_request(
                 Some(build) => {
                     driver.check_for_dev(request, &mut meter, build, request_key.as_ref(), record)
                 }
-                None if verification.is_some() => warm_check(&mut driver, request, &mut meter),
+                None if captured.is_some() => warm_check(&mut driver, request, &mut meter),
                 None => driver.check_recorded(request, &mut meter, record),
             }
         });
         if let Some(run) = &mut fix
-            && run.after(&checked, &sources, json, (&mut driver, verification))?
+            && run.after(&mut checked, &mut sources, json, (&mut driver, captured))?
         {
             return Ok(Outcome::Exit(0));
         }
@@ -1008,7 +1006,7 @@ fn run_compiler_request(
                         &mut meter,
                     );
                     let mut output = output.inspect_err(|_| bundle.clear())?;
-                    output.fix = fix.as_deref().map(|run| &run.report);
+                    output.fix = fix.as_deref();
                     bundle.finish(staged, output.native.as_ref())?;
                     return finish_build(&output, &mut meter, metrics);
                 }

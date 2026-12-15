@@ -103,7 +103,7 @@ pub(super) struct Output<'a> {
     #[serde(skip)]
     pub(super) module_unsupported: Option<String>,
     #[serde(skip)]
-    pub(super) fix: Option<&'a hirsel_core_driver::diagnostics::apply::Report>,
+    pub(super) fix: Option<&'a fix::Run>,
     #[serde(skip)]
     pub(super) stopped: Option<String>,
     #[serde(skip)]
@@ -177,7 +177,7 @@ impl<'a> Output<'a> {
             image,
             native,
             module_unsupported,
-            fix: fix.map(|run| &run.report),
+            fix,
             stopped: stopped.or_else(|| {
                 reach
                     .and_then(|r| r.instances.as_ref().err())

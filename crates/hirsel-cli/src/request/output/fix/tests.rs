@@ -1,28 +1,36 @@
 use hirsel_native_fixtures::PackageLaw;
 use serde_json::Value;
 
-#[test]
-fn maybe_reverts_a_regressing_round_and_preserves_earlier_writes() {
-    use super::*;
+mod rounds {
+    use super::super::*;
     use hirsel_core_driver::{Applicability, DiagnosticKind, Edit, Fix, RefusalCode, SourceSite};
-    use hirsel_envelope::Span;
+    use hirsel_envelope::{Span, Verified};
+    use std::os::unix::fs::MetadataExt;
 
-    fn row(rule: &str, start: u32, end: u32, edits: Vec<Edit>) -> Diagnostic {
+    fn row(
+        rule: &str,
+        module: &str,
+        span: (u32, u32),
+        fix: Option<(Applicability, Vec<Edit>)>,
+    ) -> Diagnostic {
         let mut diag = Diagnostic::error(DiagnosticKind::Refusal, RefusalCode::CheckRefused, rule);
         diag.rule = Some(rule.to_owned());
         diag.primary = Some(SourceSite {
-            module: "a.hirsel".into(),
-            span: Span { start, end },
+            module: module.into(),
+            span: Span {
+                start: span.0,
+                end: span.1,
+            },
             line: None,
             column: None,
             end_line: None,
             end_column: None,
             line_text: None,
         });
-        if !edits.is_empty() {
+        if let Some((applicability, edits)) = fix {
             diag.fixes.push(Fix {
                 verified: None,
-                applicability: Applicability::Maybe,
+                applicability,
                 edits,
                 signature: None,
             });
@@ -30,12 +38,12 @@ fn maybe_reverts_a_regressing_round_and_preserves_earlier_writes() {
         diag
     }
 
-    fn edit(module: &str, old: &str, text: &str) -> Edit {
+    fn edit(module: &str, start: u32, old: &str, text: &str) -> Edit {
         Edit {
             module: module.into(),
             span: Span {
-                start: 0,
-                end: old.len() as u32,
+                start,
+                end: start + old.len() as u32,
             },
             line: None,
             column: None,
@@ -46,108 +54,463 @@ fn maybe_reverts_a_regressing_round_and_preserves_earlier_writes() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("a.hirsel");
-    let b = dir.path().join("b.hirsel");
-    std::fs::write(&a, "old tail").unwrap();
-    std::fs::write(&b, "other").unwrap();
-    let mut run = Run::new(Admit {
-        maybe: true,
-        placeholder: false,
-    });
-    let mut bad = row("LANG-11", 4, 8, vec![edit("b.hirsel", "other", "broken")]);
-    bad.fixes[0].verified = Some(hirsel_envelope::Verified {
-        answered: false,
-        introduced: vec![],
-    });
-    let mut good = row("LANG-7", 0, 3, vec![edit("a.hirsel", "old", "kept")]);
-    good.fixes[0].verified = Some(hirsel_envelope::Verified {
-        answered: true,
-        introduced: vec![],
-    });
-    run.round(vec![bad.clone(), good], |module| match module {
-        "a.hirsel" => Some((&a, b"old tail")),
-        "b.hirsel" => Some((&b, b"other")),
-        _ => None,
-    })
-    .unwrap();
-    assert!(run.again);
-    assert_eq!(std::fs::read(&a).unwrap(), b"kept tail");
-    assert_eq!(std::fs::read(&b).unwrap(), b"other");
-    assert!(run.report.refused.is_empty());
-
-    bad.primary.as_mut().unwrap().span = Span { start: 5, end: 9 };
-    run.round(vec![bad], |module| match module {
-        "a.hirsel" => Some((&a, b"kept tail")),
-        "b.hirsel" => Some((&b, b"other")),
-        _ => None,
-    })
-    .unwrap();
-    assert!(run.again);
-    assert_eq!(std::fs::read(&a).unwrap(), b"kept tail");
-    assert_eq!(std::fs::read(&b).unwrap(), b"broken");
-    assert!(run.report.reverted.is_none());
-
-    run.round(
-        vec![row("LANG-11", 4, 8, vec![]), row("LANG-11", 0, 3, vec![])],
-        |_| None,
-    )
-    .unwrap();
-    assert!(run.again);
-    assert_eq!(std::fs::read(&a).unwrap(), b"kept tail");
-    assert_eq!(std::fs::read(&b).unwrap(), b"other");
-    run.round(vec![row("LANG-11", 5, 9, vec![])], |_| None)
-        .unwrap();
-    assert!(!run.again);
-    assert!(!run.report.converged);
-    assert_eq!(run.report.rounds, 1);
-    assert_eq!(run.report.applied.len(), 1);
-    assert_eq!(run.report.applied[0].rule, "LANG-7");
-    assert_eq!(run.report.refused.len(), 1);
-    assert_eq!(run.report.refused[0].reason, Reason::Regressed);
-    assert_eq!(run.report.refused[0].span, Span { start: 5, end: 9 });
-    assert_eq!(
-        run.terminal
+    fn files(dir: &Path, files: &[(&str, &str)]) -> BTreeMap<String, (PathBuf, Vec<u8>)> {
+        files
             .iter()
-            .map(|row| row.primary.as_ref().unwrap().span)
-            .collect::<Vec<_>>(),
-        [Span { start: 5, end: 9 }]
-    );
+            .map(|(module, text)| {
+                let path = dir.join(module);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap();
+                ((*module).to_owned(), (path, text.as_bytes().to_vec()))
+            })
+            .collect()
+    }
 
-    let broken = "f526795c95399cea27c055c842c3d6ab018ed0fa4f66f701c28ab22dec28237b";
-    let report = serde_json::to_value(&run.report).unwrap();
-    assert_eq!(
-        report["reverted"],
-        serde_json::json!({
-            "round": 2,
-            "introduced": {
-                "rule": "LANG-11",
-                "message": "LANG-11",
-                "module": "a.hirsel",
-                "span": {"start": 0, "end": 3},
-            },
-            "fixes": [{
-                "round": 2,
+    fn read(path: &Path) -> String {
+        String::from_utf8(std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn safe() -> Admit {
+        Admit::default()
+    }
+
+    /// Round 1 fixes `a.hirsel`; round 2's candidate writes `broken` into
+    /// `b.hirsel` and its check reports a new diagnostic in `a.hirsel`.
+    #[test]
+    fn a_rejected_round_is_never_written_and_the_round_before_stays() {
+        let mut reports = Vec::new();
+        for dry_run in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = files(
+                dir.path(),
+                &[("a.hirsel", "old tail"), ("b.hirsel", "other")],
+            );
+            let (a, b) = (files["a.hirsel"].0.clone(), files["b.hirsel"].0.clone());
+            let b_inode = std::fs::metadata(&b).unwrap().ino();
+            let mut bad = row(
+                "LANG-11",
+                "a.hirsel",
+                (4, 8),
+                Some((
+                    Applicability::Maybe,
+                    vec![edit("b.hirsel", 0, "other", "broken")],
+                )),
+            );
+            bad.fixes[0].verified = Some(Verified {
+                answered: false,
+                introduced: vec![],
+            });
+            let mut good = row(
+                "LANG-7",
+                "a.hirsel",
+                (0, 3),
+                Some((
+                    Applicability::Maybe,
+                    vec![edit("a.hirsel", 0, "old", "kept")],
+                )),
+            );
+            good.fixes[0].verified = Some(Verified {
+                answered: true,
+                introduced: vec![],
+            });
+            let mut moved = bad.clone();
+            moved.primary.as_mut().unwrap().span = Span { start: 5, end: 9 };
+            let mut run = Run::new(
+                Admit {
+                    maybe: true,
+                    placeholder: false,
+                },
+                dry_run,
+            );
+            let mut writes = Vec::new();
+            let tree = run
+                .settle(
+                    Tree {
+                        state: (),
+                        rows: vec![bad, good],
+                        files,
+                    },
+                    |(), texts| {
+                        let mut rows = vec![moved.clone()];
+                        if texts.get("b.hirsel").is_some_and(|text| text == b"broken") {
+                            rows.push(row("LANG-11", "a.hirsel", (0, 3), None));
+                        }
+                        Some(((), rows))
+                    },
+                    |path, bytes| {
+                        writes.push((path.to_owned(), bytes.to_vec()));
+                        hirsel_pkg::fs::atomic_write(path, bytes)
+                    },
+                )
+                .unwrap();
+            assert_eq!(read(&b), "other");
+            assert_eq!(std::fs::metadata(&b).unwrap().ino(), b_inode);
+            if dry_run {
+                assert!(writes.is_empty());
+                assert_eq!(read(&a), "old tail");
+            } else {
+                assert_eq!(writes, [(a.clone(), b"kept tail".to_vec())]);
+                assert_eq!(read(&a), "kept tail");
+            }
+            assert_eq!(tree.files["a.hirsel"].1, b"kept tail");
+            assert_eq!(tree.files["b.hirsel"].1, b"other");
+            assert_eq!(tree.rows, [moved]);
+            reports.push(serde_json::to_value(&run.report).unwrap());
+        }
+        assert_eq!(reports[0], reports[1]);
+        let report = &reports[0];
+        assert_eq!(report["rounds"], 1);
+        assert_eq!(report["converged"], false);
+        assert_eq!(report["applied"].as_array().unwrap().len(), 1);
+        assert_eq!(report["applied"][0]["rule"], "LANG-7");
+        assert_eq!(
+            report["refused"],
+            serde_json::json!([{
                 "rule": "LANG-11",
                 "module": "a.hirsel",
                 "span": {"start": 5, "end": 9},
-                "applicability": "maybe",
-                "edits": report["reverted"]["fixes"][0]["edits"],
-            }],
-            "sources": [{"module": "b.hirsel", "sha256": broken}],
-        })
-    );
-    let edits = &run.report.reverted.as_ref().unwrap().fixes[0].edits;
-    assert_eq!(edits, &[edit("b.hirsel", "other", "broken")]);
-    assert_eq!(
-        run.text(),
-        format!(
-            "fixed LANG-7 in a.hirsel (round 1)\n\
-             reverted round 2: the recheck first introduced LANG-11 at a.hirsel 0..3: LANG-11\n  \
-             tried LANG-11 in a.hirsel: b.hirsel 0..5\n  \
-             candidate b.hirsel sha256 {broken}\n\
-             not fixed LANG-11 in a.hirsel: the recheck found a new diagnostic and the round was reverted\n"
+                "reason": "introduced",
+            }])
+        );
+        assert_eq!(
+            report["rejected"],
+            serde_json::json!({
+                "round": 2,
+                "reason": "introduced",
+                "introduced": {
+                    "rule": "LANG-11",
+                    "message": "LANG-11",
+                    "module": "a.hirsel",
+                    "span": {"start": 0, "end": 3},
+                },
+                "fixes": [{
+                    "round": 2,
+                    "rule": "LANG-11",
+                    "module": "a.hirsel",
+                    "span": {"start": 5, "end": 9},
+                    "applicability": "maybe",
+                    "edits": [serde_json::to_value(edit("b.hirsel", 0, "other", "broken")).unwrap()],
+                }],
+                "candidates": [{
+                    "module": "b.hirsel",
+                    "sha256": "f526795c95399cea27c055c842c3d6ab018ed0fa4f66f701c28ab22dec28237b",
+                }],
+            })
+        );
+    }
+
+    /// Each fix adds the same helper definition; either alone is clean (the
+    /// other name stays unresolved), both together define it twice.
+    #[test]
+    fn safe_fixes_that_conflict_only_together_are_refused_unwritten() {
+        let source = "fn f() -> u64 { missing }\nfn h() -> u64 { absent }\n";
+        let helper = "fn helper() -> u64 { 0u64 }\n";
+        let missing = source.find("missing").unwrap() as u32;
+        let absent = source.find("absent").unwrap() as u32;
+        let x = row(
+            "NAME-1",
+            "m.hirsel",
+            (missing, missing + 7),
+            Some((
+                Applicability::Safe,
+                vec![
+                    edit("m.hirsel", missing, "missing", "helper()"),
+                    edit("m.hirsel", source.len() as u32, "", helper),
+                ],
+            )),
+        );
+        let y = row(
+            "NAME-1",
+            "m.hirsel",
+            (absent, absent + 6),
+            Some((
+                Applicability::Safe,
+                vec![
+                    edit("m.hirsel", 0, "", helper),
+                    edit("m.hirsel", absent, "absent", "helper()"),
+                ],
+            )),
+        );
+        let check = |(): &(), texts: &BTreeMap<String, Vec<u8>>| {
+            let text = String::from_utf8(texts["m.hirsel"].clone()).unwrap();
+            let mut rows = Vec::new();
+            for (at, _) in text.match_indices(helper).skip(1) {
+                rows.push(row(
+                    "NAME-2",
+                    "m.hirsel",
+                    (at as u32 + 3, at as u32 + 9),
+                    None,
+                ));
+            }
+            for name in ["missing", "absent"] {
+                if let Some(at) = text.find(name) {
+                    rows.push(row(
+                        "NAME-1",
+                        "m.hirsel",
+                        (at as u32, (at + name.len()) as u32),
+                        None,
+                    ));
+                }
+            }
+            Some(((), rows))
+        };
+        for alone in [&x, &y] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut run = Run::new(safe(), false);
+            run.settle(
+                Tree {
+                    state: (),
+                    rows: [&x, &y]
+                        .map(|row| {
+                            let mut row = row.clone();
+                            if row != *alone {
+                                row.fixes.clear();
+                            }
+                            row
+                        })
+                        .into(),
+                    files: files(dir.path(), &[("m.hirsel", source)]),
+                },
+                check,
+                |path, bytes| hirsel_pkg::fs::atomic_write(path, bytes),
+            )
+            .unwrap();
+            assert_eq!(run.report.rounds, 1);
+            assert!(run.report.rejected.is_none());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Run::new(safe(), false);
+        let tree = run
+            .settle(
+                Tree {
+                    state: (),
+                    rows: vec![x, y],
+                    files: files(dir.path(), &[("m.hirsel", source)]),
+                },
+                check,
+                |path, _| panic!("wrote {}", path.display()),
+            )
+            .unwrap();
+        assert_eq!(read(&tree.files["m.hirsel"].0), source);
+        assert_eq!(run.report.rounds, 0);
+        let rejected = run.report.rejected.as_ref().unwrap();
+        assert_eq!(rejected.reason, Reason::Introduced);
+        assert_eq!(rejected.fixes.len(), 2);
+        assert_eq!(
+            rejected.introduced.as_ref().unwrap().rule.as_deref(),
+            Some("NAME-2")
+        );
+    }
+
+    fn renames(names: &[(&str, &str, &str)]) -> Vec<Diagnostic> {
+        names
+            .iter()
+            .map(|(module, old, text)| {
+                row(
+                    "NAME-1",
+                    module,
+                    (0, old.len() as u32),
+                    Some((Applicability::Safe, vec![edit(module, 0, old, text)])),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_changed_while_its_round_was_checked_keeps_its_bytes_and_the_round_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(dir.path(), &[("a.hirsel", "one"), ("b.hirsel", "two")]);
+        let (a, b) = (files["a.hirsel"].0.clone(), files["b.hirsel"].0.clone());
+        let mut run = Run::new(safe(), false);
+        run.settle(
+            Tree {
+                state: (),
+                rows: renames(&[("a.hirsel", "one", "uno"), ("b.hirsel", "two", "dos")]),
+                files,
+            },
+            |(), _| {
+                std::fs::write(&b, "concurrent").unwrap();
+                Some(((), Vec::new()))
+            },
+            |path, _| panic!("wrote {}", path.display()),
         )
+        .unwrap();
+        assert_eq!(read(&a), "one");
+        assert_eq!(read(&b), "concurrent");
+        assert_eq!(run.report.rounds, 0);
+        assert_eq!(run.report.rejected.as_ref().unwrap().reason, Reason::Stale);
+    }
+
+    #[test]
+    fn a_round_whose_check_cannot_decide_is_refused_unwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(dir.path(), &[("a.hirsel", "one")]);
+        let a = files["a.hirsel"].0.clone();
+        let mut run = Run::new(safe(), false);
+        run.settle(
+            Tree {
+                state: (),
+                rows: renames(&[("a.hirsel", "one", "uno")]),
+                files,
+            },
+            |(), _| None,
+            |path, _| panic!("wrote {}", path.display()),
+        )
+        .unwrap();
+        assert_eq!(read(&a), "one");
+        assert_eq!(
+            run.report.rejected.as_ref().unwrap().reason,
+            Reason::Inconclusive
+        );
+        assert!(!run.report.converged);
+    }
+
+    #[test]
+    fn a_failed_write_restores_the_files_its_round_wrote() {
+        for third_party in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = files(dir.path(), &[("a.hirsel", "one"), ("z/b.hirsel", "two")]);
+            let a = files["a.hirsel"].0.clone();
+            let mut run = Run::new(safe(), false);
+            let error = run
+                .settle(
+                    Tree {
+                        state: (),
+                        rows: renames(&[("a.hirsel", "one", "uno"), ("z/b.hirsel", "two", "dos")]),
+                        files,
+                    },
+                    |(), _| Some(((), Vec::new())),
+                    |path, bytes| {
+                        if path == a {
+                            return hirsel_pkg::fs::atomic_write(path, bytes);
+                        }
+                        if third_party {
+                            std::fs::write(&a, "edited").unwrap();
+                        }
+                        Err(io::Error::other("no space left"))
+                    },
+                )
+                .err()
+                .unwrap()
+                .to_string();
+            if third_party {
+                assert!(
+                    error.contains("changed after hirsel fix wrote it"),
+                    "{error}"
+                );
+                assert_eq!(read(&a), "edited");
+            } else {
+                assert_eq!(error, "no space left");
+                assert_eq!(read(&a), "one");
+            }
+            assert_eq!(read(&dir.path().join("z/b.hirsel")), "two");
+        }
+    }
+}
+
+const GRANTS_MANIFEST: &str = r#"sources: [("main.hirsel", "main")], dependencies: [],
+    program: Some(Program(grants: Some([]))),
+    tests: Some(Tests(
+        sources: [("tests.hirsel", "tests")],
+        root_limit: Some(1048576),
+        grants: [],
+        runs: [
+            ("local/app@1/tests/ticks", TestRun(grant_change: Some(ReplaceAll([])))),
+            ("local/app@1/tests/other", TestRun(grant_change: Some(ReplaceAll([Stdout])))),
+        ],
+    )),"#;
+
+fn grants_law() -> PackageLaw {
+    let law = PackageLaw::new();
+    law.manifest("app", "local/app", "1.0.0", GRANTS_MANIFEST);
+    law.write(
+        "app/main.hirsel",
+        "pub fn main(a: Args, c: Clock, r: Random) -> Result[(), Exit] { Ok(()) }\n",
+    );
+    law.write(
+        "app/tests.hirsel",
+        "@test\nfn ticks(c: Clock) -> Result[(), ()] { Ok(()) }\n\
+         @test\nfn other(o: Stdout) -> Result[(), ()] { Ok(()) }\n\
+         @test\nfn plain(c: Clock) -> Result[(), ()] { Ok(()) }\n",
+    );
+    law
+}
+
+fn fix(law: &PackageLaw, extra: &[&str]) -> String {
+    let libraries = law.libraries.to_str().unwrap();
+    let mut args = vec!["fix", "app", "--libraries", libraries];
+    args.extend(extra);
+    PackageLaw::pass(law.run(&args))
+}
+
+/// Two missing program grants share one insertion site, so the second is
+/// added by round 2 against round 1's manifest; a dry run must chain the
+/// same way without the manifest on disk changing.
+#[test]
+fn grant_fixes_preview_and_apply_the_same_declared_lists() {
+    let preview = grants_law();
+    let manifest = std::fs::read_to_string(preview.path("app/hirsel.hcfg")).unwrap();
+    let planned: Value = serde_json::from_str(&fix(&preview, &["--dry-run", "--json"])).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(preview.path("app/hirsel.hcfg")).unwrap(),
+        manifest
+    );
+    assert!(!preview.path("app/hirsel.lock").exists());
+    assert_eq!(planned["contract"], "plan");
+    assert_eq!(planned["outcome"]["effect"], "none");
+
+    let apply = grants_law();
+    let applied: Value = serde_json::from_str(&fix(&apply, &["--json"])).unwrap();
+    assert_eq!(applied["contract"], "execute");
+    assert_eq!(applied["outcome"]["effect"], "committed");
+    let ticks = "tests.runs[local/app@1/tests/ticks].grants";
+    assert_eq!(
+        applied["result"]["fix"]["grants"],
+        serde_json::json!([
+            {"round": 1, "declaration": "program.grants", "before": [], "after": ["Clock"]},
+            {"round": 1, "declaration": "tests.grants", "before": [], "after": ["Clock"]},
+            {"round": 1, "declaration": ticks, "run": "local/app@1/tests/ticks",
+             "variant": "ReplaceAll", "before": [], "after": ["Clock"]},
+            {"round": 2, "declaration": "program.grants", "before": ["Clock"], "after": ["Clock", "Random"]},
+        ])
+    );
+    assert_eq!(applied["result"]["fix"], planned["result"]["fix"]);
+    assert_eq!(applied["result"]["check"], planned["result"]["check"]);
+    assert_eq!(applied["result"]["check"]["accepted"], true);
+    let expected = manifest
+        .replace(
+            "program: Some(Program(grants: Some([])))",
+            "program: Some(Program(grants: Some([Clock, Random])))",
+        )
+        .replace("        grants: [],", "        grants: [Clock],")
+        .replace(
+            "TestRun(grant_change: Some(ReplaceAll([]))))",
+            "TestRun(grant_change: Some(ReplaceAll([Clock]))))",
+        );
+    assert_eq!(
+        std::fs::read_to_string(apply.path("app/hirsel.hcfg")).unwrap(),
+        expected
+    );
+
+    let again: Value = serde_json::from_str(&fix(&apply, &["--json"])).unwrap();
+    assert_eq!(again["outcome"]["effect"], "none");
+    assert_eq!(again["result"]["fix"]["grants"], serde_json::json!([]));
+    assert_eq!(
+        std::fs::read_to_string(apply.path("app/hirsel.hcfg")).unwrap(),
+        expected
+    );
+
+    let preview = fix(&grants_law(), &["--dry-run"]);
+    let apply = fix(&grants_law(), &[]);
+    assert_eq!(
+        preview.strip_prefix("dry run: no file was written\n"),
+        Some(apply.as_str())
+    );
+    assert!(
+        apply.contains(
+            "granted in hirsel.hcfg program.grants: [Clock] -> [Clock, Random] (round 2)\n"
+        ),
+        "{apply}"
     );
 }
 

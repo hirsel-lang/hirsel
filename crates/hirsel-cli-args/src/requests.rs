@@ -698,6 +698,7 @@ pub enum CompilerOption {
     Filter(String),
     FixMaybe,
     FixPlaceholder,
+    FixDryRun,
     FleetHosts(String),
     FleetPartitions(String),
     FleetPlacement,
