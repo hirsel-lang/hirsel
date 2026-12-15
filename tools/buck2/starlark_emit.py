@@ -296,9 +296,9 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          crate_root="tools/tests/test_tool_profile.rs", srcs=["tools/tests/test_tool_profile.rs"],
          features=[], deps=[], manifest_dir=".", package_name="test-tool-profile",
          version="0.1.0", edition="2024")
-    emit(out, "hirsel_dev_fixture_cache", name="dev-fixture-cache", hirsel="//:hirsel-cli-bin-hirsel",
+    emit(out, "hirsel_dev_fixture_cache", name="dev-fixture-cache", install="//:place-test-install",
          runtime="//:core-driver-runtime-pic")
-    emit(out, "hirsel_dev_fixture_cache", name="dev-fault-cache", hirsel="//:hirsel-cli-fault-laws",
+    emit(out, "hirsel_dev_fixture_cache", name="dev-fault-cache", install="//:place-fault-install",
          runtime="//:core-driver-fault-runtime-pic", dedicated=True)
     emit_distribution_gates()
     # The evaluator laws run as 8 shards (gate_evaluator.SHARDS); the compiler-worker laws stay one leaf.

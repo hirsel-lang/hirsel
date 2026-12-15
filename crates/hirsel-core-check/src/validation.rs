@@ -190,11 +190,8 @@ impl CheckProduct {
         };
         let (root, _, units) = self.units_of(entry, target).map_err(refused)?;
         let revisions = revised
-            .then(|| Self::revisions(&units, &root))
-            .transpose()
-            .map_err(|()| {
-                EvaluateRefused::Unbuilt(format!("{entry} reaches a unit without its revision"))
-            })?;
+            .then(|| Self::revisions(entry, &units, &root))
+            .transpose()?;
         let (mut module, func) = Self::join_units(&units, &root).map_err(refused)?;
         drop(units);
         admit_with_scopes(&module, func, allowed, allow_scopes).map_err(EvaluateRefused::Code)?;
@@ -304,10 +301,16 @@ impl CheckProduct {
         Ok((root, address, Units::new(reached, set)))
     }
 
-    fn revisions(units: &Units, root: &Identity) -> Result<Revisions, ()> {
+    fn revisions(
+        entry: &DefPath,
+        units: &Units,
+        root: &Identity,
+    ) -> Result<Revisions, EvaluateRefused> {
         let mut revisions: Revisions = units
             .revisions()
-            .ok_or(())?
+            .ok_or_else(|| {
+                EvaluateRefused::Unbuilt(format!("{entry} reaches a unit without its revision"))
+            })?
             .into_iter()
             .map(|(identity, revision)| (identity.digest(), revision))
             .collect();

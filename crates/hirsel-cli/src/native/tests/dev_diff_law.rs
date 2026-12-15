@@ -1,52 +1,14 @@
-use super::{Dev, FIXTURE, Fixture, PUBLIC};
-use std::{fs, process::Command};
+use super::{Dev, Fixture, PUBLIC, place_starter};
+use std::{fs, path::Path, process::Command};
 
 pub(super) fn write_dev_diff_fixture(fixture: &Fixture) {
-    let mut source = FIXTURE.to_owned();
-    let transact_fns = r#"
-type DevPutInput: codec + send {
-    k: u64,
-    v: u64
-}
-
-type DevSwapInput: codec + send {
-    k: u64,
-    v: u64,
-    del: u64
-}
-
-fn dev_fixture_put_row(
-    mut tx: store.Tx,
-    h: DevFixtureTables,
-    _caller: Caller,
-    take input: DevPutInput,
-) -> Result[u64, ()] {
-    result.unwrap(store.put(mut tx, h.data, input.k, input.v))
-    Ok(input.v)
-}
-
-fn dev_fixture_swap_rows(
-    mut tx: store.Tx,
-    h: DevFixtureTables,
-    _caller: Caller,
-    take input: DevSwapInput,
-) -> Result[u64, ()] {
-    result.unwrap(store.put(mut tx, h.data, input.k, input.v))
-    let _ = result.unwrap(store.delete(mut tx, h.data, input.del))
-    Ok(input.v)
-}
-"#;
-    let reg_anchor = "    granted(mut target_registry, code.describe(dev_fixture_run), 131072u64, DEFAULT_STEPS)";
-    let reg_replace = r#"    transact_unrecovered(mut target_registry, code.describe(dev_fixture_put_row), 65536u64, DEFAULT_STEPS)?
-    transact_unrecovered(mut target_registry, code.describe(dev_fixture_swap_rows), 65536u64, DEFAULT_STEPS)?
-    granted(mut target_registry, code.describe(dev_fixture_run), 131072u64, DEFAULT_STEPS)"#;
-    assert!(
-        source.contains(reg_anchor),
-        "dev fixture registration anchor moved"
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata");
+    place_starter::checked(
+        Command::new("/bin/sh")
+            .arg(testdata.join("dev_diff_fixture.sh"))
+            .arg(&testdata)
+            .arg(fixture.law.path("runner/dev_place.hirsel")),
     );
-    source = source.replace(reg_anchor, reg_replace);
-    source.push_str(transact_fns);
-    fixture.law.write("runner/dev_place.hirsel", source);
 }
 
 pub(super) fn dev_public_address(dev: &Dev) -> String {

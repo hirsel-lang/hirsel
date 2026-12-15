@@ -199,14 +199,13 @@ def hirsel_repro_install(name, hirsel, runtime, packages):
                   visibility = ["PUBLIC"])
 
 def _dev_fixture_cache_impl(ctx):
-    # The content store ($XDG_CACHE_HOME/hirsel/store) and the store key that
-    # vouches for its code packs (state/hirsel/store.key) after the dev_laws
-    # fixture's builds: the workspace dev_fixture.sh lays out, at each release
-    # the laws install, built with the flags `hirsel dev` gives its build child
-    # (dev.rs Options::read). Its objects are keyed by the compiler and the
-    # sources, never by paths, so the dev_laws Fixture copies it in and the dev
-    # child's builds find them; the cold build runs here, once per compiler,
-    # outside the tests' startup waits.
+    # The dev_laws fixture's compiler and code stores after the builds
+    # `hirsel dev` runs (dev_options.rs build_args and module_args) over the
+    # workspace dev_fixture.sh lays out, at each release and source variant the
+    # laws serve. The installed compiler runs them, as in the laws, so module
+    # builds publish the same prepared coverage. Objects are keyed by the
+    # compiler and the sources, never by paths, so the Fixture moves both stores
+    # into .hirsel-dev and the laws' builds hit them.
     libraries = ctx.actions.symlinked_dir("libraries", {
         src.short_path.removeprefix("core/"): src
         for src in ctx.attrs.libraries
@@ -214,34 +213,50 @@ def _dev_fixture_cache_impl(ctx):
     testdata = ctx.actions.symlinked_dir("testdata", {src.basename: src for src in ctx.attrs.testdata})
     cache = ctx.actions.declare_output("cache", dir = True)
     net = "Net=Listen 127.0.0.1/32 0-65535"
+    dedicated_net = net + ";UdpBind 127.0.0.1/32 32000-32000"
     if ctx.attrs.dedicated:
-        net += ";UdpBind 127.0.0.1/32 32000-32000"
+        net = dedicated_net
     script = ctx.actions.write("seed.sh", [
         "set -eu",
         SCRATCH_SH,
         'absolute() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }',
-        'compiler="$(absolute "$1")"; libraries="$(cd "$2" && pwd)"; testdata="$(cd "$3" && pwd)"; runtime="$(absolute "$4")"',
+        'compiler="$(cd "$1" && pwd)/hirsel"; libraries="$(cd "$2" && pwd)"; testdata="$(cd "$3" && pwd)"; runtime="$(absolute "$4")"',
         'mkdir -p "$5"; cache="$(cd "$5" && pwd)"; work="$scratch"',
         'export LLVM_SYS_231_PREFIX="$(cd "$6" && pwd)" TMPDIR="$work/tmp"; mkdir -p "$TMPDIR"',
         '/bin/sh "$testdata/dev_fixture.sh" "$libraries" "$testdata" "$work/workspace"',
-        'dev="$work/workspace/runner/.hirsel-dev"; mkdir -p "$dev/stores/1/app"; cd "$work/workspace"',
+        'dev="$work/workspace/runner/.hirsel-dev"; mkdir -p "$dev/stores/1/app" "$dev/code"; cd "$work/workspace"',
+        'place="$work/workspace/runner/dev_place.hirsel"',
+        'release() { sed "s/DEV_FIXTURE_RELEASE: u64 = 0u64/DEV_FIXTURE_RELEASE: u64 = $1u64/" "$testdata/dev_place.hirsel" > "$place"; }',
+        # build <backend> <Net grant> [flags]: the build `hirsel dev` gives its
+        # build child (dev_options.rs build_args), and with
+        # `--emit module --code-store` its packed module build (module_args).
         'build() {',
-        '  sed "s/DEV_FIXTURE_RELEASE: u64 = 0u64/DEV_FIXTURE_RELEASE: u64 = $1u64/" "$testdata/dev_place.hirsel" > "$work/workspace/runner/dev_place.hirsel"',
+        '  backend="$1"; grant="$2"; shift 2',
         '  XDG_CACHE_HOME="$cache" XDG_STATE_HOME="$cache/state" "$compiler" build "$work/workspace/runner" --store "$dev/compiler" --dir "$dev/stores/1/app"'
-        + ' --backend "$2" --source-core --source-std --runtime "$runtime" --libraries "$work/workspace/libraries"'
+        + ' --backend "$backend" --source-core --source-std --runtime "$runtime" --libraries "$work/workspace/libraries"'
         + ' --set build.root_limit=1610612736 --set place.n_place=8388608'
-        + ' --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Process --grant Stderr --grant "' + net + '"'
-        + ' --output "$work/place" > /dev/null',
+        + ' --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Process --grant Stderr --grant "$grant"'
+        + ' "$@" --output "$work/place" > /dev/null',
         '}',
+        'module() { build cranelift "$1" --emit module --code-store "$dev/code"; }',
         # Each release the laws install (Fixture::release), and the release
         # persistence_and_fencing reopens with --backend llvm.
-        'for release in {}; do build $release cranelift; done'.format("0 1 2 3 4" if ctx.attrs.dedicated else "0 1 2 3"),
-        ': ' if ctx.attrs.dedicated else 'build 2 llvm',
-        'mv "$dev/compiler" "$cache/compiler"',
+        'for r in {}; do release $r; build cranelift "{}"{}; done'.format(
+            "0 1 2 3 4" if ctx.attrs.dedicated else "0 1 2 3",
+            net,
+            "" if ctx.attrs.dedicated else '; module "{}"'.format(net),
+        ),
+        ': ' if ctx.attrs.dedicated else 'release 2; build llvm "{}"'.format(net),
+        # The diff laws' source (dev_diff_fixture.sh), served packed and,
+        # under Fixture::dedicated's grant, by the dedicated executor.
+        ': ' if ctx.attrs.dedicated else 'diff_source() {{ module "{0}"; module "{1}"; build cranelift "{1}"; }}; release 0; /bin/sh "$testdata/dev_diff_fixture.sh" "$testdata" "$place"; diff_source'.format(net, dedicated_net + ";Resolve localhost"),
+        # and after the calls laws' watch edit (dev_calls_law.rs).
+        ': ' if ctx.attrs.dedicated else 'awk \'!d && $0 == "    Ok(input.v)" { $0 = "    Ok(input.v + 1u64)"; d = 1 } 1\' "$place" > "$place.t"; mv "$place.t" "$place"; diff_source',
+        'mv "$dev/compiler" "$cache/compiler"; mv "$dev/code" "$cache/code"',
     ])
     llvm = ctx.attrs._llvm[DefaultInfo].default_outputs[0]
     ctx.actions.run(
-        cmd_args("/bin/sh", script, ctx.attrs.hirsel[DefaultInfo].default_outputs[0], libraries, testdata,
+        cmd_args("/bin/sh", script, ctx.attrs.install[DefaultInfo].default_outputs[0], libraries, testdata,
                  ctx.attrs.runtime[DefaultInfo].default_outputs[0], cache.as_output(), llvm,
                  hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
         env = _product_env(ctx),
@@ -253,7 +268,7 @@ _dev_fixture_cache = rule(
     impl = _dev_fixture_cache_impl,
     attrs = {
         "product_jobs": attrs.int(),
-        "hirsel": attrs.dep(),
+        "install": attrs.dep(),
         "runtime": attrs.dep(),
         "dedicated": attrs.bool(default = False),
         "libraries": attrs.list(attrs.source()),
@@ -263,14 +278,14 @@ _dev_fixture_cache = rule(
     },
 )
 
-def hirsel_dev_fixture_cache(name, hirsel, runtime, dedicated = False):
+def hirsel_dev_fixture_cache(name, install, runtime, dedicated = False):
     libraries = native.glob(["core/core/**", "core/std/**"])
     for package in ["claim_rule", "runner", "store"]:
         libraries += native.glob(["core/programs/{}/*.hirsel".format(package)]) + ["core/programs/{}/hirsel.hcfg".format(package)]
     libraries += native.glob(["core/programs/runner/tests/*.hirsel", "core/programs/runner/fixtures/**/*.hirsel", "core/programs/runner/refusals/*.hirsel", "core/programs/store/refusals/*.hirsel"])
     libraries += native.glob(["core/programs/runner/observe/*.hirsel"])
-    testdata = ["crates/hirsel-cli/src/testdata/" + file for file in ["dev_fixture.sh", "dev_place.hirsel"]]
-    _product_rule(_dev_fixture_cache, "dev_fixture_cache", name = name, hirsel = hirsel, runtime = runtime,
+    testdata = ["crates/hirsel-cli/src/testdata/" + file for file in ["dev_diff_entries.hirsel", "dev_diff_fixture.sh", "dev_fixture.sh", "dev_place.hirsel"]]
+    _product_rule(_dev_fixture_cache, "dev_fixture_cache", name = name, install = install, runtime = runtime,
                   dedicated = dedicated, libraries = libraries, testdata = testdata, visibility = ["PUBLIC"])
 
 def _pin_source(ctx, binary, worker):

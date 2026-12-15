@@ -1,5 +1,6 @@
 //! HCFG-VALIDATE-1 identity laws the corpus cannot state: they compare the
 //! artifacts of related requests.
+use crate::instances::{InstanceSet, Units};
 use crate::test_requests::request;
 use crate::{CheckRequest, Driver, Meter, PackageManifest, package};
 use std::path::Path;
@@ -231,6 +232,88 @@ fn an_evaluated_guest_reads_revisions_without_a_revision_table() {
     let mut matched = 0u32.to_le_bytes().to_vec();
     matched.extend_from_slice(&42u64.to_le_bytes());
     assert_eq!(value, Evaluated::Returned(matched));
+}
+
+struct NoHost;
+
+impl hirsel_core_eval::eval_host::EvalHost for NoHost {
+    fn handles(&self, _: &hirsel_core_ids::DefPath) -> bool {
+        false
+    }
+    fn call(
+        &mut self,
+        _: &hirsel_core_eval::eval_host::EvalHostCall<'_>,
+    ) -> Result<(hirsel_core_eval::eval_host::EvalHostResult, u64), hirsel_core_eval::PureStop>
+    {
+        unreachable!("the probe calls no host function")
+    }
+}
+
+const DESCRIBES_OWN: &str = "fn own(n: u64) -> u64 { n }\n\
+     pub fn probe() -> u64 {\n\
+     \x20   match code.revision(code.describe(own)) {\n\
+     \x20       Some(_) => 1u64,\n\
+     \x20       None => 0u64,\n\
+     \x20   }\n}\n";
+
+#[test]
+fn an_evaluation_given_revisions_refuses_a_described_item_the_map_lacks() {
+    use hirsel_core_eval::eval_host::{EvalStatus, run_eval};
+    let (_store, product) = product(DESCRIBES_OWN);
+    assert!(product.diagnostics.is_empty(), "{:?}", product.diagnostics);
+    let target = hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET);
+    let probe = hirsel_core_ids::DefPath::from_full("app@1/main/probe").unwrap();
+    let own = hirsel_core_ir::Identity::plain(
+        hirsel_core_ids::DefPath::from_full("app@1/main/own").unwrap(),
+    );
+    let (module, entry, revisions) = product.eval_code(&probe, target, &[]).unwrap();
+    let run = |revisions| {
+        run_eval(
+            module.clone(),
+            entry,
+            1 << 20,
+            1 << 20,
+            64,
+            &mut NoHost,
+            revisions,
+        )
+    };
+    assert_eq!(run(&revisions).status, EvalStatus::Returned);
+    let mut partial = revisions.clone();
+    assert!(partial.remove(&own.digest()).is_some(), "{revisions:?}");
+    assert!(
+        matches!(
+            run(&partial).status,
+            EvalStatus::Stopped(hirsel_core_eval::PureStop::Code, _)
+        ),
+        "a revision map without `own` must stop, not read no revision"
+    );
+}
+
+#[test]
+fn admission_refuses_a_reached_unit_without_a_revision() {
+    let (_store, product) = product(DESCRIBES_OWN);
+    let target = hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET);
+    let probe = hirsel_core_ids::DefPath::from_full("app@1/main/probe").unwrap();
+    let root = hirsel_core_ir::Identity::plain(probe.clone());
+    let mut set = InstanceSet::for_reach().for_target(Some(target));
+    let mut reached = product
+        .instances_into(
+            [root.clone()],
+            crate::InstanceLimit::fixed(crate::instance_walk::DEFAULT_INSTANCE_LIMIT),
+            &mut set,
+        )
+        .unwrap();
+    reached.push(hirsel_core_ir::Identity::plain(
+        hirsel_core_ids::DefPath::from_full("app@1/main/unwalked").unwrap(),
+    ));
+    let refused = crate::CheckProduct::revisions(&probe, &Units::new(reached, set), &root);
+    match refused {
+        Err(super::EvaluateRefused::Unbuilt(why)) => {
+            assert_eq!(why, "app@1/main/probe reaches a unit without its revision");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 mod host_corpus {

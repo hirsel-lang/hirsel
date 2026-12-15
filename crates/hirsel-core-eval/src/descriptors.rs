@@ -52,9 +52,12 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     } else {
                         let at = self.try_block(40, None, 0, None)?;
                         let revision = match &root {
-                            RevisionRoot::Item(identity) => {
-                                revisions.and_then(|r| r.get(&identity.digest())).copied()
-                            }
+                            RevisionRoot::Item(identity) => match revisions {
+                                Some(r) => Some(
+                                    *r.get(&identity.digest()).ok_or(Stop::Run(PureStop::Code))?,
+                                ),
+                                None => None,
+                            },
                             RevisionRoot::Intrinsic(identity) => Some(intrinsic_revision(identity)),
                         };
                         if let Some(revision) = revision {

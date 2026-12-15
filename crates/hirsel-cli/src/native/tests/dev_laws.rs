@@ -101,15 +101,21 @@ impl Fixture {
         );
         let seed = place_starter::input(cache);
         let copy = match hirsel_core_driver::host::HOST_TARGET.os() {
+            // Stores write only their small metadata files (FORMAT, bytes, packs/rev,
+            // records, locks) in place, so those get copies and the packs, images and
+            // code objects are shared by hard link.
             hirsel_core_layout::Os::Linux => {
-                "cp -R --reflink=auto \"$1\"/. \"$2\" && chmod -R u+w \"$2\""
+                "{ cp -Rl \"$1\"/. \"$2\" 2>/dev/null && find \"$2\" -type f -not -path \"$2/code/*\" -size -64k \
+                 -exec sh -c 'for f do cp \"$f\" \"$f.copy\" && mv \"$f.copy\" \"$f\" || exit 1; done' copy {} + \
+                 || { rm -rf \"$2\" && mkdir -p \"$2\" && cp -R --reflink=auto \"$1\"/. \"$2\"; }; } \
+                 && chmod -R u+w \"$2\""
             }
             hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => "cp -cR \"$1\"/. \"$2\"",
         };
         let seeded = Command::new("/bin/sh")
             .args([
                 "-c",
-                &format!("mkdir -p \"$2\" && {copy} && chmod 700 \"$2/compiler\""),
+                &format!("mkdir -p \"$2\" && {copy} && chmod 700 \"$2/compiler\" \"$2/code\""),
                 "seed",
             ])
             .arg(&seed)
@@ -123,6 +129,7 @@ impl Fixture {
         );
         let dev = crate::launcher::private_dir(law.path("runner/.hirsel-dev")).unwrap();
         fs::rename(law.path("cache/compiler"), dev.join("compiler")).unwrap();
+        fs::rename(law.path("cache/code"), dev.join("code")).unwrap();
         fs::create_dir(law.path("run")).unwrap();
         let fixture = Self {
             law,
@@ -516,6 +523,7 @@ fn dedicated_first_build_skips_packed_publication() {
     let code = fixture.law.path("runner/.hirsel-dev/code");
     let recipes = code.join("recipes");
     let bodies = code.join("bodies");
+    fs::remove_dir_all(&code).unwrap();
     fs::create_dir_all(&recipes).unwrap();
     fs::create_dir_all(&bodies).unwrap();
 
