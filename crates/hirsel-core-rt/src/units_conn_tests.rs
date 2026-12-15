@@ -38,6 +38,44 @@ fn lone_item_stays_with_its_inbox() {
     assert_eq!(u.current_used(), 0, "the root kept a charge");
 }
 
+#[cfg(feature = "record")]
+#[test]
+fn replay_takes_preseal_items_before_the_single_seal_answer() {
+    use hirsel_rt_kernel::unit::{ledger::Body, packing::CrossSend};
+
+    let mut u = UnitCtx::root(|| hirsel_rt_kernel::limit::Scheduler::root(4096));
+    let (inbox, client) = u.conn_new_cross(1, 8, 0, 1, &[]).unwrap();
+    let replay = |u: &mut UnitCtx, byte: u8| {
+        // SAFETY: the item is one flat byte, pinned until replay copies it.
+        unsafe { u.replay_item(&inbox.0, CrossSend::new(&byte), 0) }
+    };
+    u.park();
+    u.seal(&inbox);
+    for byte in [7, 11] {
+        assert!(replay(&mut u, byte));
+        assert_eq!(u.take().unwrap().0, Took::Item);
+        assert!(!replay(&mut u, 99), "full slot admitted another item");
+        assert!(u.take().is_none());
+        let received = inbox.0.receive_cross(|_, flat, _, _| {
+            // SAFETY: this slot holds the one initialized byte above.
+            assert_eq!(unsafe { *flat }, byte);
+            Ok::<_, ()>(())
+        });
+        assert_eq!(received, Some(Ok(())));
+    }
+    assert!(u.admit_parked(|b| matches!(b, Body::SealAnswer(_))));
+    assert_eq!(u.take().unwrap().0, Took::SealAnswer);
+    assert!(!replay(&mut u, 13), "an item arrived after the answer");
+    assert!(u.take().is_none());
+    assert!(!u.reach_oldest(), "an extra answer was published");
+    u.drop_client(client);
+    let (causes, took) = u.clean(&inbox);
+    assert!(causes.is_empty() && took.is_empty());
+    assert!(u.admit_parked(|b| matches!(b, Body::LastRelease(..))));
+    assert_eq!(u.take().unwrap().0, Took::LastRelease);
+    assert_eq!(u.current_used(), 0);
+}
+
 /// An edge queued before the send belongs to the receiving registration.
 #[test]
 fn socket_crosses_pending_readiness() {

@@ -57,38 +57,15 @@ pub struct Side {
     pub taken: TakenQueue,
     #[cfg(feature = "record")]
     guest_files: crate::unit::files::HostFiles,
-    /// Reached reservations that have not yet been released; bounded by capacity.
-    reservations: u32,
+    seal: Seal,
     #[cfg(feature = "unit-check")]
     pub(crate) intaken: u64,
-    pub closed: bool,
-    pub seal_taken: bool,
-    sealed: bool,
 }
 
-impl Side {
-    // Before sealing this counts reached reservations. At the seal the
-    // owner replaces it with the number of accepted items still to arrive.
-    // A replay's seal finds none (each item is admitted at its `TAKE`) and
-    // answers at once; an item it admits after the seal answers nothing.
-    pub(super) fn intake(&mut self, replaying: bool) -> bool {
-        if self.sealed && replaying && self.reservations == 0 {
-            return false;
-        }
-        if self.sealed {
-            self.reservations -= 1;
-            self.reservations == 0
-        } else {
-            self.reservations += 1;
-            false
-        }
-    }
-
-    fn release(&mut self) {
-        if !self.sealed {
-            self.reservations -= 1;
-        }
-    }
+enum Seal {
+    Open { reached: u32 },
+    Sealed { due: u32 },
+    Answered,
 }
 
 type ArrivalSlot = UnsafeCell<MaybeUninit<Arrival>>;
@@ -151,6 +128,7 @@ pub struct ConnCore {
     cleaned: std::sync::atomic::AtomicBool,
     slow: Mutex<Slow>,
     side: UnsafeCell<Side>,
+    pub(super) closed: Cell<bool>,
     #[cfg(feature = "sim-world")]
     sim_id: crate::sim_hooks::SimObjectId,
     #[cfg(feature = "record")]
@@ -161,7 +139,7 @@ pub struct ConnCore {
 
 // SAFETY: slots pass from sender to port to taker. Reuse follows the
 // connection word's bitmap, or the free-list lock on larger connections.
-// The owner alone touches `side`, `guest_payer` and the guest charge.
+// The owner alone touches `side`, `closed`, `guest_payer` and the guest charge.
 unsafe impl Send for ConnCore {}
 unsafe impl Sync for ConnCore {}
 
@@ -408,6 +386,12 @@ impl ConnCore {
         unsafe { &*self.side.get() }
     }
 
+    /// # Safety
+    /// Only the inbox owner may observe the peer's close.
+    pub(crate) unsafe fn owner_closed(&self) -> bool {
+        self.closed.get()
+    }
+
     #[allow(clippy::mut_from_ref)]
     pub(crate) fn side(&self) -> &mut Side {
         // SAFETY: only the owner calls this, from its own thread, and never
@@ -623,16 +607,14 @@ impl UnitCtx {
                 waiters: None,
                 clients: 1,
             }),
+            closed: Cell::new(false),
             side: UnsafeCell::new(Side {
                 taken: TakenQueue::default(),
                 #[cfg(feature = "record")]
                 guest_files: crate::unit::files::HostFiles::Installed(std::ptr::null_mut()),
-                reservations: 0,
+                seal: Seal::Open { reached: 0 },
                 #[cfg(feature = "unit-check")]
                 intaken: 0,
-                closed: false,
-                seal_taken: false,
-                sealed: false,
             }),
             #[cfg(feature = "sim-world")]
             sim_id: crate::sim_hooks::alloc_object_id().unwrap_or_default(),
@@ -963,7 +945,7 @@ impl UnitCtx {
         };
         let side = c.side();
         let Some(front) = side.taken.front(c) else {
-            return if side.closed {
+            return if c.closed.get() {
                 Received::Closed
             } else {
                 Received::Empty

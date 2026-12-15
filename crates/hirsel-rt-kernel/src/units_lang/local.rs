@@ -54,7 +54,7 @@ pub unsafe fn inbox_watch(inbox: *mut InboxH, token: u64, wake: RoomWake) -> boo
             crate::tasks::host_input::pump_unit(u, false, None);
         }
         let side = c.owner_side();
-        if !side.taken.is_empty() || side.closed {
+        if !side.taken.is_empty() || c.owner_closed() {
             return false;
         }
         u.local.0.push((inbox.addr(), token, wake));

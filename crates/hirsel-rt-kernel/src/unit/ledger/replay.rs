@@ -75,7 +75,7 @@ impl UnitCtx {
     /// within the room's slots and bytes. Once the seal answer is taken no
     /// accepted item is left to arrive, and the take is refused.
     fn replay_sealed_item(&mut self, c: &ConnCore, item: Outgoing, bytes: u64) -> bool {
-        if c.side().seal_taken {
+        if c.side().seal_answered() {
             return false;
         }
         let Ok(before) = c

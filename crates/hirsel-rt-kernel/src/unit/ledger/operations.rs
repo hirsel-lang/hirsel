@@ -614,6 +614,7 @@ impl UnitCtx {
         }
     }
 
+    #[inline(always)]
     pub(super) fn intake_one(&mut self, #[allow(unused_mut)] mut a: ArrivalRef) -> ArrivalRef {
         if let Body::Item(c, _) = a.body {
             // SAFETY: an item's connection is held by its owner, this unit.
@@ -754,7 +755,7 @@ impl UnitCtx {
             #[expect(clippy::unreachable, reason = "items are taken through take_item")]
             Body::Item(..) => unreachable!(),
             Body::Close(c) => {
-                c.side().closed = true;
+                c.closed.set(true);
                 let id = Arc::as_ptr(&c).addr();
                 #[cfg(feature = "record")]
                 {
@@ -764,7 +765,7 @@ impl UnitCtx {
             }
             Body::SealAnswer(c) => {
                 // SAFETY: as in `intake_one`.
-                unsafe { &*c }.side().seal_taken = true;
+                unsafe { &*c }.side().take_seal_answer();
                 (Took::SealAnswer, c.addr())
             }
             Body::Cancel => (Took::Cancel, 0),

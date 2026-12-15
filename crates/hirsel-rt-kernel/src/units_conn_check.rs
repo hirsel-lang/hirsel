@@ -388,7 +388,7 @@ fn reuse(id: u32, flat: bool) -> u8 {
                 if got.is_some() {
                     assert_eq!(Some(item), tag, "slot reuse changed the flat bytes");
                     (item, None)
-                } else if unsafe { inbox.0.owner_side() }.closed {
+                } else if unsafe { inbox.0.owner_closed() } {
                     break;
                 } else {
                     cx.wait();

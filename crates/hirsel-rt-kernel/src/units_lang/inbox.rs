@@ -33,7 +33,7 @@ pub unsafe extern "C" fn hirsel_core_inbox_drop(context: *mut Context, inbox: *m
                 u.reach();
             }
             pump(u);
-            if unsafe { h.owner_side() }.seal_taken {
+            if unsafe { h.owner_side() }.seal_answered() {
                 break;
             }
             if tasks::park_unit_alone(tasks::current_task(), false, || false) {
@@ -353,7 +353,7 @@ unsafe fn conn_receive<const REC: bool>(
                     Err(e) => out(2, e.requested, e.available),
                 };
             }
-            if unsafe { c.owner_side() }.closed {
+            if unsafe { c.owner_closed() } {
                 if waited {
                     u.ctx.wait_sub();
                 }

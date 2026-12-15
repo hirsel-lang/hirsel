@@ -2,14 +2,56 @@
 //! releasing its clients.
 use super::*;
 
+impl Side {
+    pub(in super::super) fn intake(&mut self, replaying: bool) -> bool {
+        match &mut self.seal {
+            Seal::Open { reached } => {
+                *reached += 1;
+                false
+            }
+            // Replay admits the recorded item at TAKE, after publishing the answer.
+            Seal::Sealed { due: 0 } => {
+                assert!(replaying, "unexpected item after the last accepted arrival");
+                false
+            }
+            Seal::Sealed { due } => {
+                *due -= 1;
+                *due == 0
+            }
+            #[expect(
+                clippy::unreachable,
+                reason = "the seal answer follows every accepted item"
+            )]
+            Seal::Answered => unreachable!("item after the seal answer"),
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        if let Seal::Open { reached } = &mut self.seal {
+            *reached -= 1;
+        }
+    }
+
+    pub(in super::super) fn take_seal_answer(&mut self) {
+        assert!(matches!(self.seal, Seal::Sealed { due: 0 }));
+        self.seal = Seal::Answered;
+    }
+
+    pub(crate) fn seal_answered(&self) -> bool {
+        matches!(self.seal, Seal::Answered)
+    }
+}
+
 impl UnitCtx {
     /// Seal: every waiting send settles `Closed`; the seal answer comes after
     /// the items accepted before the seal.
     pub fn seal(&mut self, inbox: &Inbox) {
         let c = &*inbox.0;
         let side = c.side();
-        assert!(!side.sealed, "sealed twice");
-        side.sealed = true;
+        #[expect(clippy::panic, reason = "only the owner can seal its inbox, once")]
+        let Seal::Open { reached } = side.seal else {
+            panic!("sealed twice");
+        };
         let mut s = c.slow.lock().unwrap_or_else(PoisonError::into_inner);
         let w = c
             .hot
@@ -18,6 +60,8 @@ impl UnitCtx {
                 Some((w | SEALED) & !WAITERS)
             })
             .unwrap_or_else(|w| w);
+        let due = c.room.occupied(w) as u32 - reached;
+        side.seal = Seal::Sealed { due };
         for wt in s.waiters.take().into_iter().flat_map(|queue| *queue) {
             if let Some(hold) = &wt.hold {
                 hold.closed();
@@ -32,13 +76,13 @@ impl UnitCtx {
             wt.sender.publish_for_conn(a, c.sim_id());
         }
         drop(s);
-        let due = c.room.occupied(w) as u32 - side.reservations;
-        side.reservations = due;
         if due == 0 {
             self.seal_answer(c);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in super::super) fn seal_answer(&mut self, c: &ConnCore) {
         let a = named!(
             self.port,
@@ -61,12 +105,11 @@ impl UnitCtx {
         let c = &*inbox.0;
         let side = c.side();
         assert!(
-            side.seal_taken && !c.cleaned.load(Ordering::Relaxed),
+            side.seal_answered() && !c.cleaned.load(Ordering::Relaxed),
             "cleaning before the seal answer, or twice"
         );
         let mut causes = Vec::new();
         while let Some(Taken { slot, value, .. }) = side.taken.pop_back(c) {
-            side.release();
             if let Some(room) = value.cross_room() {
                 c.release_item(slot, Value::cross_bytes(room));
             } else {
