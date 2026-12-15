@@ -34,10 +34,7 @@ impl ChildSupervisor {
 pub(super) fn stage_verdict(reply: &HostReply) -> Option<bool> {
     match reply {
         HostReply::Staged(..) => Some(true),
-        HostReply::InstallRefused(_) => Some(false),
-        HostReply::Refused(why) => {
-            matches!(why.as_str(), "StageBusy" | "StageExpired").then_some(false)
-        }
+        HostReply::InstallRefused(_) | HostReply::StageDeclined(_) => Some(false),
         _ => None,
     }
 }

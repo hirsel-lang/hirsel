@@ -166,6 +166,40 @@ pub(crate) enum AwakeWhy {
     DeployHold,
 }
 
+/// Runner's definitive pre-install answer to the outstanding stage command.
+/// Only the recovery case attests that startup is both authorized and required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageDecline {
+    Denied,
+    Stale,
+    Busy,
+    Expired,
+    StartupKeyedRecovery,
+}
+
+impl Wire for StageDecline {
+    fn put(&self, w: &mut Writer) {
+        w.u32(match self {
+            Self::Denied => 0,
+            Self::Stale => 1,
+            Self::Busy => 2,
+            Self::Expired => 3,
+            Self::StartupKeyedRecovery => 4,
+        });
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(match r.u32()? {
+            0 => Self::Denied,
+            1 => Self::Stale,
+            2 => Self::Busy,
+            3 => Self::Expired,
+            4 => Self::StartupKeyedRecovery,
+            _ => return Err(malformed("stage decline tag")),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostReply {
     Opened(PlaceReady),
@@ -207,6 +241,7 @@ pub enum HostReply {
     OwnedClosing(HubTicket),
     OwnedFinished(HubTicket, bool),
     History(u64, Vec<u8>),
+    StageDeclined(StageDecline),
 }
 
 pub use super::places::InstallRefusal;

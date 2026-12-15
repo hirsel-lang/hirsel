@@ -9,13 +9,9 @@ pub enum Packing {
     Unproved(String),
 }
 
-/// The verdict on a candidate before publication.
-pub enum PackedStage {
-    Staged(u64, Vec<u8>),
-    Cold,
-    Refused(HostReply),
-    Unproved(String),
-}
+#[path = "dev_stage.rs"]
+mod stage;
+pub use stage::PackedStage;
 
 /// Dev's packed serving (docs/spec/launch.md "Serving executor"): an in-process launcher
 /// whose dev Catalog holds one group per App member, named by its exact member key, each on
@@ -476,6 +472,7 @@ impl Packed {
         image: Image,
         (revision, target): (Vec<u8>, String),
         (store, activation, predecessor): (StoreId, u64, [u8; 32]),
+        report_install: impl FnOnce(session::InstallRefusal),
         stopped: impl Fn() -> bool,
     ) -> io::Result<PackedStage> {
         history::allowed(self.timing, image.recording)?;
@@ -502,29 +499,13 @@ impl Packed {
             self.timing,
             &stopped,
         )?;
-        let result = match self.answer(member, &child, &stopped)? {
-            Ok(_) if self.serving(member)?.child.is_none() => {
-                PackedStage::Unproved("the Place ended during stage".into())
-            }
-            Ok(HostReply::Staged(version, describe)) => PackedStage::Staged(version, describe),
-            Ok(HostReply::Refused(why))
-                if why == "the replacement names other grants than its head" =>
-            {
-                PackedStage::Cold
-            }
-            Ok(HostReply::Refused(why))
-                if why == "the child has no live endpoint"
-                    || why.starts_with("the pack host was lost") =>
-            {
-                PackedStage::Unproved(why)
-            }
-            Ok(reply @ (HostReply::InstallRefused(_) | HostReply::Refused(_))) => {
-                PackedStage::Refused(reply)
-            }
-            Ok(reply) => PackedStage::Unproved(format!("{reply:?}")),
-            Err(why) => PackedStage::Unproved(why),
+        let answer = self.answer(member, &child, &stopped)?;
+        let result = if self.serving(member)?.child.as_ref() == Some(&child) {
+            PackedStage::from_answer(answer, report_install)
+        } else {
+            PackedStage::Unproved("the Place ended during stage".into())
         };
-        if matches!(result, PackedStage::Refused(_) | PackedStage::Cold) {
+        if !matches!(result, PackedStage::Staged(..) | PackedStage::Unproved(_)) {
             self.images.remove(member, digest);
         }
         Ok(result)

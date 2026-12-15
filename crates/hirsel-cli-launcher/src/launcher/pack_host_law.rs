@@ -237,7 +237,7 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
     .unwrap();
     fs::write(work.join("refusal"), refusal).unwrap();
     let mut busy = Vec::new();
-    write_frame(&mut busy, &HostReply::Refused("StageBusy".into())).unwrap();
+    write_frame(&mut busy, &HostReply::StageDeclined(StageDecline::Busy)).unwrap();
     fs::write(work.join("busy"), busy).unwrap();
     let packed = serving(3);
     fs::write(work.join("child"), packed.encode()).unwrap();
@@ -311,11 +311,16 @@ fn assembly_with_a_place_module_is_served_by_the_pack_host() {
             .iter()
             .any(|e| matches!(e, Event::Placed(c, HostReply::InstallRefused(_)) if c == &packed))
     });
-    let mut events = rig.ask(Request::Command(packed.clone(), stage(0, old)));
-    if !refusal(&events) {
-        events.extend(rig.until(refusal));
+    let busy = |events: &[Event]| {
+        events.contains(&Event::Placed(
+            packed.clone(),
+            HostReply::StageDeclined(StageDecline::Busy),
+        ))
+    };
+    let events = rig.ask(Request::Command(packed.clone(), stage(0, old)));
+    if !busy(&events) {
+        rig.until(busy);
     }
-    assert_eq!(refused(events).as_deref(), Some("StageBusy"));
     rig.ask(Request::Command(packed.clone(), HostCommand::Published));
     assert_eq!(
         refused(rig.until(refusal)).as_deref(),

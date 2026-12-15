@@ -446,7 +446,7 @@ fn switch(install: &Path, work: &Path) {
             order(&mut host, runtime, Order::Stage(changed), &[]);
             assert_eq!(
                 notice(&mut launcher),
-                Notice::Unstaged(child.clone(), Unstaged::Grants)
+                Notice::Unstaged(child.clone(), Unstaged::Generation)
             );
 
             let route = status_route(&mut ingress);

@@ -11,7 +11,7 @@ use super::{
     spawn,
 };
 use crate::fd_message::write_part;
-use crate::launcher::session::{Wire, Writer};
+use crate::launcher::session::{StageDecline, Wire, Writer};
 use crate::launcher::spawn::layout::Pack;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -796,6 +796,10 @@ impl ChildSupervisor {
             .ok()
     }
 
+    pub(super) fn awaiting_dev_stage(&self, child: &Child) -> bool {
+        self.dev_members.is_some() && self.packs().any(|pack| pack.answering.contains(child))
+    }
+
     pub(super) fn answer_packed(&mut self, child: &Child, accepted: bool) {
         let Some(pack) = self.pack_for_child(child) else {
             return;
@@ -917,7 +921,11 @@ impl ChildSupervisor {
                     }
                     if !self.send_command(&child, &relay.command) {
                         self.answer_packed(&child, false);
-                        let gone = HostReply::Refused("the child has no live endpoint".into());
+                        let gone = if staging && self.dev_members.is_some() {
+                            HostReply::Uncertain
+                        } else {
+                            HostReply::Refused("the child has no live endpoint".into())
+                        };
                         notices.push(ChildNotice::Reply(child, gone));
                     }
                 }
@@ -925,21 +933,28 @@ impl ChildSupervisor {
                     let Some(relay) = pack.answered(&child) else {
                         continue;
                     };
-                    let why = match (why, relay.cold) {
-                        (Unstaged::Grants, Some(launch)) => {
+                    let reply = match (why, relay.cold) {
+                        (Unstaged::Generation | Unstaged::LaunchResources, Some(launch)) => {
+                            // Only the deployment supervisor supplies a cold launch.
                             pack.cold.insert(child.clone(), launch);
                             self.signal(&child, libc::SIGTERM);
-                            "the replacement names other grants than its head; the Place is replaced cold".into()
+                            HostReply::Refused("the replacement names other grants than its head; the Place is replaced cold".into())
                         }
-                        (Unstaged::Grants, None) => {
-                            "the replacement names other grants than its head".into()
+                        (Unstaged::Generation, None) => {
+                            HostReply::StageDeclined(StageDecline::Stale)
                         }
-                        (Unstaged::Draining(handle), _) => {
-                            format!("the preceding generation {handle} is still draining")
+                        (Unstaged::LaunchResources, None) => HostReply::Refused(
+                            "the replacement requires incompatible launch resources".into(),
+                        ),
+                        (Unstaged::Draining(_), None) => {
+                            HostReply::StageDeclined(StageDecline::Busy)
                         }
-                        (Unstaged::Failed(why), _) => why,
+                        (Unstaged::Draining(handle), Some(_)) => HostReply::Refused(format!(
+                            "the preceding generation {handle} is still draining"
+                        )),
+                        (Unstaged::Failed(why), _) => HostReply::Refused(why),
                     };
-                    notices.push(ChildNotice::Reply(child, HostReply::Refused(why)));
+                    notices.push(ChildNotice::Reply(child, reply));
                 }
             }
         }

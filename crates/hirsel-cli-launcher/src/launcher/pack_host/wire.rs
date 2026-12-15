@@ -170,7 +170,8 @@ impl Wire for Notice {
                 w.u32(6);
                 child.put(w);
                 match why {
-                    Unstaged::Grants => w.u32(0),
+                    Unstaged::LaunchResources => w.u32(0),
+                    Unstaged::Generation => w.u32(3),
                     Unstaged::Failed(why) => {
                         w.u32(1);
                         w.bytes(why.as_bytes());
@@ -201,7 +202,8 @@ impl Wire for Notice {
             6 => {
                 let child = Child::get(r)?;
                 let why = match r.u32()? {
-                    0 => Unstaged::Grants,
+                    0 => Unstaged::LaunchResources,
+                    3 => Unstaged::Generation,
                     1 => Unstaged::Failed(r.string()?),
                     2 => Unstaged::Draining(r.u64()?),
                     _ => return Err(malformed("pack host unstaged reason")),

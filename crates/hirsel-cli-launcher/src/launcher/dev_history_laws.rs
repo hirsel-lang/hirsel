@@ -182,7 +182,10 @@ fn packed_replacement_routes_only_the_accepted_open_and_published_activation() {
             .is_empty()
         );
         assert!(packed.launcher.take_events().is_empty());
-        send(&mut packed, HostReply::Refused("StageBusy".into()));
+        send(
+            &mut packed,
+            HostReply::StageDeclined(session::StageDecline::Busy),
+        );
         let (id, _, size, offset) = ask(&mut packed, 7, 2);
         assert_eq!((size, offset), (3, 0));
         send(&mut packed, HostReply::Staged(8, vec![]));

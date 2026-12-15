@@ -3,7 +3,6 @@ pub mod front;
 #[cfg(test)]
 mod front_law;
 pub use admitted::dev_pack_service_refusal;
-use admitted::same_grants;
 mod describe;
 mod notices;
 pub use describe::{inspect_admitted_place, inspect_packed_place};
@@ -139,7 +138,8 @@ pub(super) enum Order {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Unstaged {
-    Grants,
+    Generation,
+    LaunchResources,
     Draining(u64),
     Failed(String),
 }
@@ -536,9 +536,7 @@ impl Host<'_> {
             )
             .map_err(failed)?;
         let held = self.places.get_mut(&stage.child).expect("checked above");
-        if held.generation != stage.generation || !same_grants(&held.plan, &plan) {
-            return Err(Unstaged::Grants);
-        }
+        admitted::check_launch(held.generation, stage.generation, &held.plan, &plan)?;
         Self::abandon(runtime, held).map_err(failed)?;
         let staged = held
             .slot

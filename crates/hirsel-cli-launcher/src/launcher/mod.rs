@@ -721,8 +721,8 @@ impl<I: Images> Launcher<I> {
             return;
         }
         if let Some(ordered) = self.replace_packed(&child, command) {
-            if let Err(why) = ordered {
-                self.emit(Event::Placed(child, HostReply::Refused(why)));
+            if let Err(reply) = ordered {
+                self.emit(Event::Placed(child, *reply));
             }
             return;
         }
@@ -741,7 +741,7 @@ impl<I: Images> Launcher<I> {
         &mut self,
         child: &Child,
         command: &HostCommand,
-    ) -> Option<Result<(), String>> {
+    ) -> Option<Result<(), Box<HostReply>>> {
         let digest = match command {
             HostCommand::Stage { digest, .. } => Some(digest),
             HostCommand::Published => None,
@@ -757,7 +757,11 @@ impl<I: Images> Launcher<I> {
                     .and_then(|digest| self.objects.images.for_image(digest))
             })
             .transpose();
-        Some(image.and_then(|image| self.supervisor.relay_packed(child, command, image.as_ref())))
+        Some(
+            image
+                .map_err(|why| Box::new(HostReply::Refused(why)))
+                .and_then(|image| self.supervisor.relay_packed(child, command, image.as_ref())),
+        )
     }
 
     pub(super) fn supervise_telemetry(

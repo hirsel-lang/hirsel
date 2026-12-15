@@ -66,7 +66,18 @@ impl AdmittedCache {
     }
 }
 
-pub(super) fn same_grants(head: &LaunchPlan, next: &LaunchPlan) -> bool {
+/// The resident Execution retains its entry arguments, streams and OS bindings.
+/// Runner separately resolves the candidate's operation list during HostStage.
+/// The slot accounts for replacement limits and the loader admits the target.
+pub(super) fn check_launch(
+    generation: [u8; 32],
+    expected: [u8; 32],
+    head: &LaunchPlan,
+    next: &LaunchPlan,
+) -> Result<(), super::Unstaged> {
+    if generation != expected {
+        return Err(super::Unstaged::Generation);
+    }
     let LaunchPlan {
         parameters,
         net_rules,
@@ -77,11 +88,15 @@ pub(super) fn same_grants(head: &LaunchPlan, next: &LaunchPlan) -> bool {
         accepts_place_links,
         target: _,
     } = head;
-    *parameters == next.parameters
-        && *accepts_place_links == next.accepts_place_links
-        && *net_rules == next.net_rules
-        && *unix_roots == next.unix_roots
-        && *env_patterns == next.env_patterns
+    if *parameters != next.parameters
+        || *accepts_place_links != next.accepts_place_links
+        || *net_rules != next.net_rules
+        || *unix_roots != next.unix_roots
+        || *env_patterns != next.env_patterns
+    {
+        return Err(super::Unstaged::LaunchResources);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -118,6 +133,45 @@ mod tests {
                 prepare: install(),
                 schema: ContentHash([5; 32]),
             },
+        }
+    }
+
+    #[test]
+    fn launch_resources_and_stale_generation_are_independent_of_runner_policy() {
+        use super::super::Unstaged;
+        use hirsel_core_net::{EnvPatterns, LaunchBinding, LaunchParameter};
+        let plan = fake_admitted(ContentHash([1; 32])).plan;
+        let mut next = plan.clone();
+        next.root_limit *= 2;
+        assert_eq!(check_launch([0; 32], [0; 32], &plan, &next), Ok(()));
+        assert_eq!(
+            check_launch([1; 32], [0; 32], &plan, &next),
+            Err(Unstaged::Generation)
+        );
+        for change in 0..4 {
+            let mut changed = next.clone();
+            match change {
+                0 => changed.accepts_place_links = true,
+                1 => changed.parameters.push(LaunchParameter {
+                    index: 0,
+                    name: "work".into(),
+                    binding: LaunchBinding::Dir(Some("work".into())),
+                }),
+                2 => changed.env_patterns = Some(EnvPatterns::parse("TEST_*").unwrap()),
+                _ => {
+                    changed.unix_roots.insert("local".into(), "work".into());
+                }
+            }
+            for (head, candidate) in [(&plan, &changed), (&changed, &plan)] {
+                assert_eq!(
+                    check_launch([0; 32], [0; 32], head, candidate),
+                    Err(Unstaged::LaunchResources)
+                );
+                assert_eq!(
+                    check_launch([0; 32], [1; 32], head, candidate),
+                    Err(Unstaged::Generation)
+                );
+            }
         }
     }
 

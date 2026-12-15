@@ -323,6 +323,10 @@ impl<'a> Supervisor<'a> {
             host,
             facts,
             (store, proof.version, old.identity),
+            |reason| {
+                self.control
+                    .failed(super::control::Cause::InstallRefused { reason })
+            },
             stopped,
         );
         let staged = staged.unwrap_or_else(|error| PackedStage::Unproved(error.to_string()));
@@ -356,19 +360,21 @@ impl<'a> Supervisor<'a> {
                 };
                 self.serve(candidate, None, Some(proof), None)
             }
-            PackedStage::Refused(reply) => {
-                if let HostReply::InstallRefused(reason) = &reply {
-                    self.control.failed(super::control::Cause::InstallRefused {
-                        reason: reason.clone(),
-                    });
-                }
-                self.reject_candidate(
-                    candidate.reference.number,
-                    "stage refused",
-                    format!("{reply:?}"),
-                )
+            PackedStage::Denied(why) => {
+                self.reject_candidate(candidate.reference.number, "stage refused", why)
             }
-            PackedStage::Cold => {
+            PackedStage::Stale => self.reject_candidate(
+                candidate.reference.number,
+                "stale edit",
+                "the serving generation or Store predecessor changed",
+            ),
+            PackedStage::Busy => self.reject_candidate(
+                candidate.reference.number,
+                "stage busy",
+                "the previous work has not settled within the pause",
+            ),
+            PackedStage::NeedsRestart(why) => {
+                eprintln!("hirsel dev: restarting because {why}. Active sessions may disconnect.");
                 self.current.lock().unwrap().switching(false);
                 self.migrate(
                     candidate,

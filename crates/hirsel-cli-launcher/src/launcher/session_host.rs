@@ -813,6 +813,10 @@ impl Wire for HostReply {
                 w.u64(*ask);
                 w.bytes(body);
             }
+            Self::StageDeclined(reason) => {
+                w.u32(40);
+                reason.put(w);
+            }
             Self::OwnedFinished(ticket, released) => {
                 w.u32(37);
                 ticket.put(w);
@@ -953,6 +957,7 @@ impl Wire for HostReply {
                 }
                 Self::History(ask, body.to_vec())
             }
+            40 => Self::StageDeclined(super::StageDecline::get(r)?),
             _ => return Err(malformed("host reply tag")),
         })
     }

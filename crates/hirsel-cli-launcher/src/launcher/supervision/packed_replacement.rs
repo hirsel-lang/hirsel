@@ -1,4 +1,4 @@
-use super::{Child, ChildSupervisor, HostCommand, Image, Launch, Mode, Order, Relay};
+use super::{Child, ChildSupervisor, HostCommand, HostReply, Image, Launch, Mode, Order, Relay};
 use crate::launcher::pack_host::Stage;
 
 impl ChildSupervisor {
@@ -7,8 +7,19 @@ impl ChildSupervisor {
         child: &Child,
         command: &HostCommand,
         image: Option<&Image>,
-    ) -> Result<(), String> {
-        let pack = self.pack_for_child(child).ok_or("the pack host was lost")?;
+    ) -> Result<(), Box<HostReply>> {
+        let dev_stage = self.dev_members.is_some() && matches!(command, HostCommand::Stage { .. });
+        let lost = |why: String| {
+            Box::new(if dev_stage {
+                HostReply::Uncertain
+            } else {
+                HostReply::Refused(why)
+            })
+        };
+        let refused = |why: String| Box::new(HostReply::Refused(why));
+        let pack = self
+            .pack_for_child(child)
+            .ok_or_else(|| lost("the pack host was lost".into()))?;
         let (order, cold) = match (command, image) {
             (
                 HostCommand::Stage {
@@ -18,19 +29,22 @@ impl ChildSupervisor {
                 },
                 Some(image),
             ) => {
-                let packed = image
-                    .place()
-                    .ok_or("the staged release serves in a dedicated process")?;
+                let packed = image.place().ok_or_else(|| {
+                    refused("the staged release serves in a dedicated process".into())
+                })?;
                 if *generation != [0; 32]
                     && pack
                         .launches
                         .get(child)
                         .is_none_or(|head| head.generation != *generation)
                 {
-                    drop(crate::launcher::assets::open_tree(
-                        &pack.config.protected.state,
-                        generation,
-                    )?);
+                    drop(
+                        crate::launcher::assets::open_tree(
+                            &pack.config.protected.state,
+                            generation,
+                        )
+                        .map_err(refused)?,
+                    );
                 }
                 let order = Order::Stage(Box::new(Stage {
                     generation: *generation,
@@ -51,11 +65,14 @@ impl ChildSupervisor {
                 )
             }
             (HostCommand::Published, None) => (Order::Publish(child.clone()), None),
-            _ => return Err("invalid packed replacement command".into()),
+            _ => return Err(refused("invalid packed replacement command".into())),
         };
-        let running = pack.running.as_mut().ok_or("the pack host was lost")?;
+        let running = pack
+            .running
+            .as_mut()
+            .ok_or_else(|| lost("the pack host was lost".into()))?;
         if let Err(error) = running.order(&order, vec![]) {
-            return Err(format!("the pack host was lost: {error}"));
+            return Err(lost(format!("the pack host was lost: {error}")));
         }
         pack.relays.push_back(Relay {
             child: child.clone(),

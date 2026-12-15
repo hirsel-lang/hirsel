@@ -854,6 +854,7 @@ impl ChildSupervisor {
     }
 
     fn drain_endpoint(&mut self, child: &Child, notices: &mut Vec<ChildNotice>) {
+        let awaiting_dev_stage = self.awaiting_dev_stage(child);
         let Some(kept) = self.children.get_mut(child) else {
             return;
         };
@@ -866,9 +867,17 @@ impl ChildSupervisor {
         let mut refused = false;
         let mut staged = None;
         let flight = &mut self.flight;
-        for reply in process.report.read(conn, &child.group.name, |reply| {
+        for mut reply in process.report.read(conn, &child.group.name, |reply| {
             super::flight::consume(flight, reply)
         }) {
+            // An unsolicited or superseded reply cannot authorize a development restart.
+            if matches!(
+                reply,
+                HostReply::StageDeclined(super::session::StageDecline::StartupKeyedRecovery)
+            ) && (!awaiting_dev_stage || staged.is_some())
+            {
+                reply = HostReply::Uncertain;
+            }
             staged = dev::stage_verdict(&reply).or(staged);
             if let HostReply::Child(key, ..) = &reply {
                 front::wake_mark(key, 0, "launcher_lookup_answer");
