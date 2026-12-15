@@ -4,6 +4,9 @@
 //! unlinking a chosen member and taking the front touch a constant number of
 //! nodes and never allocate. Only registration may grow the node table.
 
+#[cfg(test)]
+use std::cell::Cell;
+
 const NIL: u32 = u32::MAX;
 
 struct Node {
@@ -21,6 +24,8 @@ pub(super) struct ReadyList {
     head: u32,
     tail: u32,
     len: usize,
+    #[cfg(test)]
+    node_visits: Cell<usize>,
 }
 
 impl Default for ReadyList {
@@ -31,11 +36,32 @@ impl Default for ReadyList {
             head: NIL,
             tail: NIL,
             len: 0,
+            #[cfg(test)]
+            node_visits: Cell::new(0),
         }
     }
 }
 
 impl ReadyList {
+    #[inline]
+    fn node(&self, id: u32) -> &Node {
+        #[cfg(test)]
+        self.node_visits.set(self.node_visits.get() + 1);
+        &self.nodes[id as usize]
+    }
+
+    #[inline]
+    fn node_mut(&mut self, id: u32) -> &mut Node {
+        #[cfg(test)]
+        self.node_visits.set(self.node_visits.get() + 1);
+        &mut self.nodes[id as usize]
+    }
+
+    #[cfg(test)]
+    fn take_node_visits(&self) -> usize {
+        self.node_visits.replace(0)
+    }
+
     /// A node for the member `socket`, named `user`, not yet queued.
     pub(super) fn register(&mut self, socket: u64, user: u64) -> u32 {
         let node = Node {
@@ -52,8 +78,10 @@ impl ReadyList {
             id
         } else {
             let id = self.free;
-            self.free = self.nodes[id as usize].next;
-            self.nodes[id as usize] = node;
+            let slot = self.node_mut(id);
+            let next_free = slot.next;
+            *slot = node;
+            self.free = next_free;
             id
         }
     }
@@ -61,8 +89,8 @@ impl ReadyList {
     /// Unlink `id` if queued and release it for a later registration.
     pub(super) fn release(&mut self, id: u32) {
         self.unlink(id);
-        let node = &mut self.nodes[id as usize];
-        node.next = self.free;
+        let free = self.free;
+        self.node_mut(id).next = free;
         self.free = id;
     }
 
@@ -75,34 +103,34 @@ impl ReadyList {
     }
 
     pub(super) fn socket(&self, id: u32) -> u64 {
-        self.nodes[id as usize].socket
+        self.node(id).socket
     }
 
     pub(super) fn push_back(&mut self, id: u32) {
-        debug_assert!(!self.nodes[id as usize].linked);
         let tail = self.tail;
-        let node = &mut self.nodes[id as usize];
+        let node = self.node_mut(id);
+        debug_assert!(!node.linked);
         node.linked = true;
         node.prev = tail;
         node.next = NIL;
         match tail {
             NIL => self.head = id,
-            tail => self.nodes[tail as usize].next = id,
+            tail => self.node_mut(tail).next = id,
         }
         self.tail = id;
         self.len += 1;
     }
 
     pub(super) fn push_front(&mut self, id: u32) {
-        debug_assert!(!self.nodes[id as usize].linked);
         let head = self.head;
-        let node = &mut self.nodes[id as usize];
+        let node = self.node_mut(id);
+        debug_assert!(!node.linked);
         node.linked = true;
         node.prev = NIL;
         node.next = head;
         match head {
             NIL => self.tail = id,
-            head => self.nodes[head as usize].prev = id,
+            head => self.node_mut(head).prev = id,
         }
         self.head = id;
         self.len += 1;
@@ -119,7 +147,7 @@ impl ReadyList {
 
     /// Take `id` out of the queue wherever it stands. Others keep their order.
     pub(super) fn unlink(&mut self, id: u32) {
-        let node = &mut self.nodes[id as usize];
+        let node = self.node_mut(id);
         if !node.linked {
             return;
         }
@@ -127,11 +155,11 @@ impl ReadyList {
         let (prev, next) = (node.prev, node.next);
         match prev {
             NIL => self.head = next,
-            prev => self.nodes[prev as usize].next = next,
+            prev => self.node_mut(prev).next = next,
         }
         match next {
             NIL => self.tail = prev,
-            next => self.nodes[next as usize].prev = prev,
+            next => self.node_mut(next).prev = prev,
         }
         self.len -= 1;
     }
@@ -144,7 +172,7 @@ impl ReadyList {
             if id == NIL {
                 break;
             }
-            let node = &self.nodes[id as usize];
+            let node = self.node(id);
             *slot = node.user;
             id = node.next;
         }
@@ -214,5 +242,87 @@ mod tests {
                 assert_eq!(*name, list.socket(id) * 3);
             }
         }
+    }
+
+    #[test]
+    fn ready_list_unlink_and_queue_operations_stay_constant_time() {
+        const M: usize = 1024;
+        let mut list = ReadyList::default();
+        let mut ids = Vec::with_capacity(M);
+        for i in 0..M {
+            let id = list.register(i as u64, (i as u64) + 1);
+            ids.push(id);
+            let _ = list.take_node_visits();
+            list.push_back(id);
+            let visits = list.take_node_visits();
+            assert!(
+                visits <= 2,
+                "push_back at len={} visited {visits} nodes",
+                list.len()
+            );
+        }
+
+        // Unlinking the tail touches only the target node and its predecessor.
+        let tail = ids[M - 1];
+        let _ = list.take_node_visits();
+        list.unlink(tail);
+        let tail_visits = list.take_node_visits();
+        assert!(
+            tail_visits <= 2,
+            "unlink(tail) at M={M} visited {tail_visits} nodes"
+        );
+
+        // Unlinking an already-unlinked node touches only the target node.
+        list.unlink(tail);
+        assert_eq!(list.take_node_visits(), 1);
+
+        // Re-pushing the tail stays O(1).
+        list.push_back(tail);
+        assert!(list.take_node_visits() <= 2);
+
+        // Unlinking the middle touches only the target node and its two neighbors.
+        let middle = ids[M / 2];
+        let _ = list.take_node_visits();
+        list.unlink(middle);
+        let middle_visits = list.take_node_visits();
+        assert!(
+            middle_visits <= 3,
+            "unlink(middle) at M={M} visited {middle_visits} nodes"
+        );
+
+        // Unlinking the head touches only the target node and its successor.
+        let head = ids[0];
+        let _ = list.take_node_visits();
+        list.unlink(head);
+        let head_visits = list.take_node_visits();
+        assert!(
+            head_visits <= 2,
+            "unlink(head) at M={M} visited {head_visits} nodes"
+        );
+
+        // push_front and pop_front stay O(1).
+        list.push_front(head);
+        assert!(list.take_node_visits() <= 2);
+        assert_eq!(list.pop_front(), Some(head));
+        assert!(list.take_node_visits() <= 2);
+
+        // Releasing a queued node near the tail stays O(1).
+        let near_tail = ids[M - 2];
+        let _ = list.take_node_visits();
+        list.release(near_tail);
+        let release_visits = list.take_node_visits();
+        assert!(
+            release_visits <= 4,
+            "release(near_tail) at M={M} visited {release_visits} nodes"
+        );
+
+        // Order of the remaining M - 3 entries is preserved.
+        let expected: Vec<u64> = (0..M)
+            .filter(|&i| i != 0 && i != M / 2 && i != M - 2)
+            .map(|i| (i as u64) + 1)
+            .collect();
+        let mut actual = vec![0u64; expected.len()];
+        assert_eq!(list.names(&mut actual), expected.len());
+        assert_eq!(actual, expected);
     }
 }
