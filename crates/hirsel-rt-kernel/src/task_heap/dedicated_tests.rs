@@ -362,6 +362,7 @@ fn first_large_drop_discards_one_granule_then_reuses_warm_pages() {
         assert_eq!(resident(first, bytes), pages);
         free_dedicated(&ctx, first, bytes);
         assert_eq!(resident(first, bytes), pages - SLAB / page_bytes());
+        assert_eq!(resident(first, bytes / 2), pages / 2);
         assert_eq!(retained_bytes(&ctx), bytes);
         for _ in 0..16 {
             let next = alloc_fixed(&ctx, bytes);

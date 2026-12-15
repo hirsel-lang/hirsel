@@ -194,10 +194,11 @@ impl DedicatedCache {
             && backing.first_use()
             && backing.prefix() == 0
         {
-            // Keep the first granule hot. Limit the first refill to one
-            // granule of refaults and leave repeated uses fully resident.
+            // Preserve the hot prefix for smaller refills. Stay below the
+            // last quarter, which may contain untouched size-class padding.
+            let end = (bytes - bytes / 4) & !(SLAB - 1);
             let payload = unsafe { (*page.as_ref().slots.get()).first };
-            super::release::discard(payload.addr().get() + SLAB, SLAB);
+            super::release::discard(payload.addr().get() + end - SLAB, SLAB);
         }
         let seq = Reverse(self.next_retained);
         self.next_retained += 1;
