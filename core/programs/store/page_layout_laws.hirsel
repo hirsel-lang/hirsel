@@ -930,6 +930,415 @@ fn collection_map_leaf_holds() -> bool {
         )
 }
 
+fn filled_bytes(n: u64, byte: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    list.fill(mut out, n, byte)
+    out
+}
+
+fn wide_collection_key(lead: u8) -> Bytes {
+    let mut key: Bytes = list.with_capacity(page_layout.COLLECTION_KEY_MAX)
+    list.push(mut key, lead)
+    list.fill(mut key, page_layout.COLLECTION_KEY_MAX - 1, 0)
+    key
+}
+
+fn shared_prefix_key(lead: u8) -> Bytes {
+    let mut key: Bytes = list.with_capacity(3000)
+    list.fill(mut key, 2990, 0x41)
+    list.push(mut key, lead)
+    list.fill(mut key, 9, 0)
+    key
+}
+
+fn shared_prefix_separator(lead: u8) -> Bytes {
+    let mut sep: Bytes = list.with_capacity(2991)
+    list.fill(mut sep, 2990, 0x41)
+    list.push(mut sep, lead)
+    sep
+}
+
+fn collection_leaf_row_charge(key: Bytes, value: Bytes) -> u64 {
+    page_layout.row_charge(list.len(key) + 4, list.len(value))
+}
+
+fn branch_matches_child(row: page_layout.Entry, id: u64, rows: u64, charge: u64) -> bool {
+    match row.cell {
+        Child(b) => b.child.stamp == id && b.rows == rows && b.charge == charge,
+        _ => false,
+    }
+}
+
+fn check_level_one_collection_split(
+    root: Arc[page_layout.Page],
+    expected_children: List[List[(Bytes, Bytes)]],
+    expected_separators: List[Bytes],
+    missing_keys: List[Bytes],
+) -> bool {
+    let root_image = page_layout.image_of(root)
+    let child_count = list.len(expected_children)
+    if page_layout.level(root_image) != 1
+        || page_layout.count(root_image) != child_count
+        || list.len(expected_separators) + 1 != child_count {
+        return false
+    }
+    let (take sealed_root, _) = result.unwrap(page_layout.seal(root))
+    let decoded_root = result
+        .unwrap(page_layout.decode(clone(page_layout.payload(sealed_root)), Collection))
+    if page_layout.level(decoded_root) != 1
+        || page_layout.count(decoded_root) != child_count
+        || page_layout.stamp(decoded_root) != page_layout.stamp(root_image) {
+        return false
+    }
+    let slot0_live = option.unwrap(page_layout.entry(root_image, 0))
+    let slot0_sealed = option.unwrap(page_layout.entry(decoded_root, 0))
+    if list.len(slot0_live.key) != 0 || list.len(slot0_sealed.key) != 0 {
+        return false
+    }
+    for i in 1u64 .. child_count {
+        let left_rows = expected_children[i - 1]
+        let right_rows = expected_children[i]
+        let mut computed_sep: Bytes = list.new()
+        result
+            .unwrap(page_layout.separator(
+            mut computed_sep,
+            left_rows[list.len(left_rows) - 1].0,
+            right_rows[0u64].0,
+        ))
+        let want_sep = expected_separators[i - 1]
+        let live_row = option.unwrap(page_layout.entry(root_image, i))
+        let sealed_row = option.unwrap(page_layout.entry(decoded_root, i))
+        if computed_sep != want_sep
+            || live_row.key != want_sep
+            || sealed_row.key != want_sep
+            || page_layout.descend(root_image, want_sep) != Some(i)
+            || page_layout.descend(decoded_root, want_sep) != Some(i) {
+            return false
+        }
+    }
+    let mut total_rows = 0u64
+    let mut total_charge = 0u64
+    for i in 0u64 .. child_count {
+        let rows = expected_children[i]
+        let row_count = list.len(rows)
+        let child = option.unwrap(page_layout.child(root, i))
+        let child_image = page_layout.image_of(child)
+        let child_id = page_layout.stamp(child_image)
+        if page_layout.level(child_image) != 0 || page_layout.count(child_image) != row_count {
+            return false
+        }
+        let (take sealed_leaf, _) = result.unwrap(page_layout.seal(child))
+        let decoded_leaf = result
+            .unwrap(page_layout.decode(clone(page_layout.payload(sealed_leaf)), Collection))
+        if page_layout.level(decoded_leaf) != 0
+            || page_layout.count(decoded_leaf) != row_count
+            || page_layout.stamp(decoded_leaf) != child_id {
+            return false
+        }
+        let mut child_charge = 0u64
+        for j in 0u64 .. row_count {
+            let pair = rows[j]
+            let key = pair.0
+            let value = pair.1
+            if j > 0 && list.compare_bytes(rows[j - 1].0, key) != Less {
+                return false
+            }
+            if i > 0 && list.compare_bytes(key, expected_separators[i - 1]) == Less {
+                return false
+            }
+            if i + 1 < child_count && list.compare_bytes(key, expected_separators[i]) != Less {
+                return false
+            }
+            if !unpacked(child_image, j, key, value)
+                || !unpacked(decoded_leaf, j, key, value)
+                || page_layout.search(child_image, key) != (j, true)
+                || page_layout.search(decoded_leaf, key) != (j, true)
+                || page_layout.descend(root_image, key) != Some(i)
+                || page_layout.descend(decoded_root, key) != Some(i) {
+                return false
+            }
+            match page_layout.lookup(root, key) {
+                Some(got) => if got != value {
+                    return false
+                },
+                None => return false,
+            }
+            child_charge += collection_leaf_row_charge(key, value)
+        }
+        let (leaf_rows, leaf_charge) = page_layout.totals(child)
+        let live_branch = option.unwrap(page_layout.entry(root_image, i))
+        let sealed_branch = option.unwrap(page_layout.entry(decoded_root, i))
+        if leaf_rows != row_count
+            || leaf_charge != child_charge
+            || !branch_matches_child(live_branch, child_id, row_count, child_charge)
+            || !branch_matches_child(sealed_branch, child_id, row_count, child_charge) {
+            return false
+        }
+        total_rows += row_count
+        total_charge += child_charge
+    }
+    if page_layout.totals(root) != (total_rows, total_charge) {
+        return false
+    }
+    for missing in missing_keys {
+        if page_layout.lookup(root, missing) != None {
+            return false
+        }
+    }
+    true
+}
+
+fn singleton_rows(take key: Bytes, take value: Bytes) -> List[(Bytes, Bytes)] {
+    let mut rows: List[(Bytes, Bytes)] = list.with_capacity(1)
+    list.push(mut rows, (take key, take value))
+    rows
+}
+
+fn pair_rows(
+    take k0: Bytes,
+    take v0: Bytes,
+    take k1: Bytes,
+    take v1: Bytes,
+) -> List[(Bytes, Bytes)] {
+    let mut rows: List[(Bytes, Bytes)] = list.with_capacity(2)
+    list.push(mut rows, (take k0, take v0))
+    list.push(mut rows, (take k1, take v1))
+    rows
+}
+
+fn must_insert(
+    mut root: Arc[page_layout.Page],
+    key: Bytes,
+    value: Bytes,
+    mut next: u64,
+    take on_page_limit: String,
+    take on_other: String,
+) {
+    match page_layout.insert(mut root, key, value, None, 1024, 1, mut next) {
+        Ok(()) => (),
+        Error(PageLimit) => fail(take on_page_limit),
+        Error(_) => fail(take on_other),
+    }
+}
+
+fn three_way_leaf_split_insert_holds() -> bool {
+    let mut root = page_layout.empty(0, 10, Collection)
+    let mut next = 11u64
+    let k_lo = hex("10")
+    let v_lo = hex("aa11")
+    let k_hi = hex("30")
+    let v_hi = hex("cc33")
+    let k_mid = wide_collection_key(0x20)
+    let v_mid = filled_bytes(1024, 0x5a)
+    must_insert(
+        mut root,
+        clone(k_lo),
+        clone(v_lo),
+        mut next,
+        string.from("three-way insert setup low key hit PageLimit"),
+        string.from("three-way insert setup low key failed"),
+    )
+    must_insert(
+        mut root,
+        clone(k_hi),
+        clone(v_hi),
+        mut next,
+        string.from("three-way insert setup high key hit PageLimit"),
+        string.from("three-way insert setup high key failed"),
+    )
+    if page_layout.level(page_layout.image_of(root)) != 0
+        || page_layout.count(page_layout.image_of(root)) != 2 {
+        return false
+    }
+    must_insert(
+        mut root,
+        clone(k_mid),
+        clone(v_mid),
+        mut next,
+        string.from("three-way insert split failed with PageLimit"),
+        string.from("three-way insert split failed"),
+    )
+    let mid_leaf = option.unwrap(page_layout.child(root, 1))
+    let (take sealed_mid, _) = result.unwrap(page_layout.seal(mid_leaf))
+    if list.len(page_layout.payload(sealed_mid)) != 5147 {
+        return false
+    }
+    let mut expected_children: List[List[(Bytes, Bytes)]] = list.with_capacity(3)
+    list.push(mut expected_children, singleton_rows(clone(k_lo), clone(v_lo)))
+    list.push(mut expected_children, singleton_rows(clone(k_mid), clone(v_mid)))
+    list.push(mut expected_children, singleton_rows(clone(k_hi), clone(v_hi)))
+    let mut expected_separators: List[Bytes] = list.with_capacity(2)
+    list.push(mut expected_separators, hex("20"))
+    list.push(mut expected_separators, hex("30"))
+    let mut missing_keys: List[Bytes] = list.with_capacity(5)
+    list.push(mut missing_keys, hex("00"))
+    list.push(mut missing_keys, hex("15"))
+    list.push(mut missing_keys, hex("20"))
+    list.push(mut missing_keys, hex("25"))
+    list.push(mut missing_keys, hex("ff"))
+    check_level_one_collection_split(root, expected_children, expected_separators, missing_keys)
+}
+
+fn two_way_leaf_split_control_holds() -> bool {
+    let k_lo = hex("10")
+    let v_lo = hex("aa11")
+    let k_hi = hex("30")
+    let v_hi = hex("cc33")
+    let v_wide = filled_bytes(1024, 0x5a)
+    let mut high_root = page_layout.empty(0, 10, Collection)
+    let mut high_next = 11u64
+    let k_wide_hi = wide_collection_key(0x40)
+    must_insert(
+        mut high_root,
+        clone(k_lo),
+        clone(v_lo),
+        mut high_next,
+        string.from("two-way high control setup low key hit PageLimit"),
+        string.from("two-way high control setup low key failed"),
+    )
+    must_insert(
+        mut high_root,
+        clone(k_hi),
+        clone(v_hi),
+        mut high_next,
+        string.from("two-way high control setup high key hit PageLimit"),
+        string.from("two-way high control setup high key failed"),
+    )
+    must_insert(
+        mut high_root,
+        clone(k_wide_hi),
+        clone(v_wide),
+        mut high_next,
+        string.from("two-way high control split failed with PageLimit"),
+        string.from("two-way high control split failed"),
+    )
+    let mut high_children: List[List[(Bytes, Bytes)]] = list.with_capacity(2)
+    list.push(mut high_children, pair_rows(clone(k_lo), clone(v_lo), clone(k_hi), clone(v_hi)))
+    list.push(mut high_children, singleton_rows(clone(k_wide_hi), clone(v_wide)))
+    let mut high_separators: List[Bytes] = list.with_capacity(1)
+    list.push(mut high_separators, hex("40"))
+    let mut high_missing: List[Bytes] = list.with_capacity(4)
+    list.push(mut high_missing, hex("00"))
+    list.push(mut high_missing, hex("20"))
+    list.push(mut high_missing, hex("40"))
+    list.push(mut high_missing, hex("ff"))
+    let high_ok = check_level_one_collection_split(
+        high_root,
+        high_children,
+        high_separators,
+        high_missing,
+    )
+    let mut low_root = page_layout.empty(0, 10, Collection)
+    let mut low_next = 11u64
+    let k_wide_lo = wide_collection_key(0x05)
+    must_insert(
+        mut low_root,
+        clone(k_lo),
+        clone(v_lo),
+        mut low_next,
+        string.from("two-way low control setup low key hit PageLimit"),
+        string.from("two-way low control setup low key failed"),
+    )
+    must_insert(
+        mut low_root,
+        clone(k_hi),
+        clone(v_hi),
+        mut low_next,
+        string.from("two-way low control setup high key hit PageLimit"),
+        string.from("two-way low control setup high key failed"),
+    )
+    must_insert(
+        mut low_root,
+        clone(k_wide_lo),
+        clone(v_wide),
+        mut low_next,
+        string.from("two-way low control split failed with PageLimit"),
+        string.from("two-way low control split failed"),
+    )
+    let mut low_children: List[List[(Bytes, Bytes)]] = list.with_capacity(2)
+    list.push(mut low_children, singleton_rows(clone(k_wide_lo), clone(v_wide)))
+    list.push(mut low_children, pair_rows(clone(k_lo), clone(v_lo), clone(k_hi), clone(v_hi)))
+    let mut low_separators: List[Bytes] = list.with_capacity(1)
+    list.push(mut low_separators, hex("10"))
+    let mut low_missing: List[Bytes] = list.with_capacity(4)
+    list.push(mut low_missing, hex("00"))
+    list.push(mut low_missing, hex("05"))
+    list.push(mut low_missing, hex("20"))
+    list.push(mut low_missing, hex("ff"))
+    let low_ok = check_level_one_collection_split(
+        low_root,
+        low_children,
+        low_separators,
+        low_missing,
+    )
+    high_ok && low_ok
+}
+
+fn three_way_leaf_split_update_holds() -> bool {
+    let mut root = page_layout.empty(0, 10, Collection)
+    let mut next = 11u64
+    let k0 = shared_prefix_key(0x10)
+    let v0 = filled_bytes(40, 0x11)
+    let k1 = shared_prefix_key(0x20)
+    let v1_init: Bytes = list.new()
+    let v1_wide = filled_bytes(1024, 0x22)
+    let k2 = shared_prefix_key(0x30)
+    let v2 = filled_bytes(40, 0x33)
+    must_insert(
+        mut root,
+        clone(k0),
+        clone(v0),
+        mut next,
+        string.from("three-way update setup key 0 hit PageLimit"),
+        string.from("three-way update setup key 0 failed"),
+    )
+    must_insert(
+        mut root,
+        clone(k1),
+        clone(v1_init),
+        mut next,
+        string.from("three-way update setup key 1 hit PageLimit"),
+        string.from("three-way update setup key 1 failed"),
+    )
+    must_insert(
+        mut root,
+        clone(k2),
+        clone(v2),
+        mut next,
+        string.from("three-way update setup key 2 hit PageLimit"),
+        string.from("three-way update setup key 2 failed"),
+    )
+    if page_layout.level(page_layout.image_of(root)) != 0
+        || page_layout.count(page_layout.image_of(root)) != 3
+        || page_layout.sealed_size(page_layout.image_of(root)) != 3145 {
+        return false
+    }
+    must_insert(
+        mut root,
+        clone(k1),
+        clone(v1_wide),
+        mut next,
+        string.from("three-way update split failed with PageLimit"),
+        string.from("three-way update split failed"),
+    )
+    let mut expected_children: List[List[(Bytes, Bytes)]] = list.with_capacity(3)
+    list.push(mut expected_children, singleton_rows(clone(k0), clone(v0)))
+    list.push(mut expected_children, singleton_rows(clone(k1), clone(v1_wide)))
+    list.push(mut expected_children, singleton_rows(clone(k2), clone(v2)))
+    let sep1 = shared_prefix_separator(0x20)
+    let sep2 = shared_prefix_separator(0x30)
+    let mut expected_separators: List[Bytes] = list.with_capacity(2)
+    list.push(mut expected_separators, clone(sep1))
+    list.push(mut expected_separators, clone(sep2))
+    let mut missing_keys: List[Bytes] = list.with_capacity(5)
+    list.push(mut missing_keys, shared_prefix_separator(0x00))
+    list.push(mut missing_keys, take sep1)
+    list.push(mut missing_keys, take sep2)
+    list.push(mut missing_keys, shared_prefix_key(0x25))
+    list.push(mut missing_keys, shared_prefix_key(0x40))
+    check_level_one_collection_split(root, expected_children, expected_separators, missing_keys)
+}
+
 fn hex_bytes(text: Bytes) -> Bytes {
     let mut out: Bytes = list.new()
     assert(std.hex.decode(mut out, text))
@@ -1119,6 +1528,30 @@ fn split_and_branch_delete() -> Result[(), ()] {
 fn collection_map_leaf() -> Result[(), ()] {
     if !collection_map_leaf_holds() {
         fail("collection_map_leaf")
+    }
+    Ok(())
+}
+
+@test
+fn three_way_leaf_split_insert() -> Result[(), ()] {
+    if !three_way_leaf_split_insert_holds() {
+        fail("three_way_leaf_split_insert")
+    }
+    Ok(())
+}
+
+@test
+fn two_way_leaf_split_control() -> Result[(), ()] {
+    if !two_way_leaf_split_control_holds() {
+        fail("two_way_leaf_split_control")
+    }
+    Ok(())
+}
+
+@test
+fn three_way_leaf_split_update() -> Result[(), ()] {
+    if !three_way_leaf_split_update_holds() {
+        fail("three_way_leaf_split_update")
     }
     Ok(())
 }
