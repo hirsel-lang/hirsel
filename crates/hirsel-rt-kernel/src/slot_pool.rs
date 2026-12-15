@@ -1,6 +1,5 @@
 //! Stable native handles. A page stays in its pool after its last live slot
-//! ends. Pages share aligned anonymous mappings, trimmed to their alignment,
-//! so a fresh page is demand-zero and dirties only what its slots touch.
+//! ends. Fresh pages are demand-zero and dirty only what their slots touch.
 //! Each optional payload is reserved beside the hot array, so reserving
 //! a handle leaves the payload's pages untouched until it is written.
 use std::{
@@ -26,6 +25,7 @@ struct Page {
 struct Available {
     head: *mut Page,
     batch: usize,
+    first_mapping: Option<NonNull<u8>>,
 }
 // SAFETY: only the arena mutex grants access to page headers and vacant slots.
 // Owners access exclusively claimed hot slots and their corresponding payloads.
@@ -33,8 +33,23 @@ unsafe impl Send for Available {}
 
 impl Available {
     unsafe fn refill(&mut self) {
+        // Leave the first page's alignment padding demand-zero while
+        // the pool fits in one page. Release it before asking for more.
+        if let Some(raw) = self.first_mapping.take() {
+            // SAFETY: this pool owns the original two-page mapping. Its
+            // aligned middle page can still have live slots.
+            unsafe { trim_padding(raw, PAGE) };
+        }
+        let first = self.batch == 1;
         let pages = loop {
-            if let Some(pages) = map_pages(self.batch) {
+            if let Some(raw) = map_pages(self.batch) {
+                let pages = raw.as_ptr().map_addr(|addr| addr.next_multiple_of(PAGE));
+                if first {
+                    self.first_mapping = Some(raw);
+                } else {
+                    // SAFETY: the fresh mapping includes one page of padding.
+                    unsafe { trim_padding(raw, self.batch * PAGE) };
+                }
                 break pages;
             }
             if self.batch == 1 {
@@ -88,35 +103,43 @@ impl Available {
     }
 }
 
-/// `count` fresh `PAGE`-aligned pages for the life of the process, mapped
-/// directly so the alignment costs no allocator padding or header pages.
-fn map_pages(count: usize) -> Option<*mut u8> {
-    let len = count.checked_mul(PAGE)?;
-    let padded = len.checked_add(PAGE)?;
-    // SAFETY: a fresh private anonymous mapping; only its aligned `len`
-    // bytes are kept, and the unaligned head and tail are returned.
-    unsafe {
-        let raw = libc::mmap(
+/// A fresh mapping with room for an aligned run of `count` pages.
+fn map_pages(count: usize) -> Option<NonNull<u8>> {
+    let padded = count.checked_add(1)?.checked_mul(PAGE)?;
+    // SAFETY: request a fresh private anonymous mapping.
+    let raw = unsafe {
+        libc::mmap(
             ptr::null_mut(),
             padded,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
             0,
-        );
-        if raw == libc::MAP_FAILED {
-            return None;
-        }
-        let raw = raw.cast::<u8>();
-        let head = raw.addr().next_multiple_of(PAGE) - raw.addr();
-        let tail = PAGE - head;
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        None
+    } else if let Some(base) = NonNull::new(raw.cast()) {
+        Some(base)
+    } else {
+        // SAFETY: a successful mapping at address zero cannot hold a Rust page.
+        unsafe { libc::munmap(raw, padded) };
+        None
+    }
+}
+
+/// # Safety
+/// The caller owns a fresh `len + PAGE` mapping from `map_pages`. Only
+/// the aligned `len` bytes starting at the first page boundary may be live.
+unsafe fn trim_padding(raw: NonNull<u8>, len: usize) {
+    let head = raw.as_ptr().align_offset(PAGE);
+    let tail = PAGE - head;
+    // SAFETY: head and tail are disjoint from the aligned page run.
+    unsafe {
+        libc::munmap(raw.as_ptr().add(head + len).cast(), tail);
         if head != 0 {
-            libc::munmap(raw.cast(), head);
+            libc::munmap(raw.as_ptr().cast(), head);
         }
-        if tail != 0 {
-            libc::munmap(raw.add(head + len).cast(), tail);
-        }
-        Some(raw.add(head))
     }
 }
 
@@ -141,6 +164,7 @@ impl<T, D: Copy> SlotPool<T, D> {
             available: Mutex::new(Available {
                 head: ptr::null_mut(),
                 batch: 1,
+                first_mapping: None,
             }),
             types: PhantomData,
         }
@@ -296,5 +320,39 @@ impl<T, D: Copy> SlotPool<T, D> {
 impl<T, D: Copy> Default for SlotPool<T, D> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_pools_keep_disjoint_slots_and_payloads_across_refills() {
+        type Pool = SlotPool<u64, [u64; 8]>;
+        static A: Pool = Pool::new();
+        static B: Pool = Pool::new();
+        let mut slots = Vec::new();
+        for index in 0..=u64::from(Pool::COUNT) {
+            for (pool, value) in [(&A, 2 * index), (&B, 2 * index + 1)] {
+                let slot = pool.reserve();
+                let pending = pool.available.lock().expect("pool lock").first_mapping;
+                assert_eq!(pending.is_some(), index < u64::from(Pool::COUNT));
+                // SAFETY: this test exclusively owns the slot and its payload.
+                unsafe {
+                    slot.cast::<u64>().write(value);
+                    Pool::payload(slot.cast()).write([!value; 8]);
+                }
+                slots.push((pool, slot, value));
+            }
+        }
+        for (pool, slot, value) in slots {
+            // SAFETY: both arrays were initialized before the subsequent refills.
+            unsafe {
+                assert_eq!(slot.cast::<u64>().read(), value);
+                assert_eq!(Pool::payload(slot.cast()).read(), [!value; 8]);
+                pool.release(slot);
+            }
+        }
     }
 }

@@ -30,6 +30,8 @@ pub(super) struct DedicatedCache {
     /// Backing that can be resident in live mappings, including reuse slack.
     demand: usize,
     peak_demand: usize,
+    /// Backing of the first allocation since demand last reached zero.
+    initial: usize,
 }
 
 impl DedicatedCache {
@@ -43,6 +45,9 @@ impl DedicatedCache {
     /// extents without unbounded physical retention.
     #[inline(never)]
     pub(super) fn add_live(&mut self, from: usize, to: usize, grew: bool) {
+        if self.demand == 0 {
+            self.initial = to;
+        }
         self.demand = self.demand - from + to;
         self.peak_demand = self.peak_demand.max(self.demand);
         if !grew {
@@ -51,12 +56,27 @@ impl DedicatedCache {
         let margin = (self.peak_demand / 6)
             .next_multiple_of(page_bytes())
             .min(DEDICATED_REUSE_MARGIN);
-        while !self.retained.is_empty()
-            && self.demand + self.retained_bytes > self.peak_demand + margin
-        {
+        let room = self.peak_demand - self.demand + margin;
+        while self.retained_bytes > room {
             #[expect(clippy::unwrap_used, reason = "the loop runs while pages are retained")]
             let oldest = self.remove_oldest().unwrap();
             self.purge(oldest);
+        }
+        // A lone oversized extent that crowds out the first allocation
+        // would be evicted unused on restart. Preserve grown reservations,
+        // which can serve their original stride regardless of slack.
+        if self.demand == self.peak_demand
+            && self.retained.len() == 1
+            && room - self.retained_bytes < self.initial
+            && let Some((_, &page)) = self.retained.last_key_value()
+        {
+            let (_, _, used, grown) = Self::retained_key(page);
+            if !grown
+                && used / DEDICATED_REUSE_WASTE > self.initial
+                && let Some(oldest) = self.remove_oldest()
+            {
+                self.purge(oldest);
+            }
         }
     }
 

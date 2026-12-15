@@ -289,3 +289,44 @@ fn constrained_memory_and_many_heaps_preserve_refusal_and_zero_idle_retention() 
     drop(contexts);
     assert_eq!(deferred_trim_bytes(), 0);
 }
+
+#[test]
+fn doubling_reclaims_unusable_slack_and_reuses_both_large_extents() {
+    let _guard = DEDICATED_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    purge();
+    const LIMIT: u64 = 16 << 20;
+    let ctx = context::new(LIMIT);
+    let fill = || {
+        let pages = [64, 128, 256, 512, 1024, 2048, 4096];
+        let mut previous = None;
+        let pointers = pages.map(|kib| {
+            let bytes = kib << 10;
+            let ptr = alloc_dedicated(&ctx, bytes, block::PLAIN);
+            if let Some((old, size)) = previous.replace((ptr, bytes)) {
+                free_dedicated(&ctx, old, size);
+            }
+            assert_eq!(ctx.available(), LIMIT - bytes as u64);
+            ptr
+        });
+        (pointers, previous.expect("nonempty growth sequence"))
+    };
+    let (first, (last, size)) = fill();
+    assert_eq!(retained_bytes(&ctx), 2 << 20);
+    assert!(!is_first_page_resident(first[4]));
+    assert!(is_first_page_resident(first[5]));
+    free_dedicated(&ctx, last, size);
+    assert_eq!(ctx.available(), LIMIT);
+    assert_eq!(retained_bytes(&ctx), 6 << 20);
+
+    let (second, (last, size)) = fill();
+    assert_eq!(&first[5..], &second[5..]);
+    free_dedicated(&ctx, last, size);
+    assert_eq!(ctx.available(), LIMIT);
+    purge();
+    assert_eq!(retained_bytes(&ctx), 0);
+    for ptr in second {
+        assert!(!is_first_page_resident(ptr));
+    }
+}
