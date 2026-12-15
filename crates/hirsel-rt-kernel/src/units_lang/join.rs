@@ -3,6 +3,8 @@ use super::*;
 
 /// Consume an ended helper. A join delivers the result or the cause chain.
 /// The spawn's charge is released except what the delivered owners keep.
+/// Refunds the helper posted before its end are folded here, so the joiner's
+/// next admission sees them.
 #[expect(clippy::unreachable, reason = "join runs before end take")]
 pub(super) unsafe fn consume(
     context: *mut Context,
@@ -67,6 +69,7 @@ pub(super) unsafe fn consume(
         }
         u.ctx.drop_value(value);
         drop(held);
+        (*context).current.drain();
         (ended.failed, chain)
     }
 }
