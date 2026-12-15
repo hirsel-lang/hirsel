@@ -144,7 +144,7 @@ pub enum EvalStatus {
     Activations,
     HostMemory,
     Failed(Vec<String>),
-    Stopped(PureStop),
+    Stopped(PureStop, Option<&'static str>),
 }
 
 #[derive(Debug)]
@@ -290,6 +290,7 @@ pub fn run_eval(
     bytes: u64,
     activations: usize,
     host: &mut dyn EvalHost,
+    revisions: &Revisions,
 ) -> EvalOutcome {
     let prepared = PureModule::owned(module);
     let prices = frame_prices(&prepared);
@@ -306,7 +307,7 @@ pub fn run_eval(
         unit_work: true,
         ..PureInput::default()
     };
-    let run = pure::run_with_eval_host(&prepared, entry, &input, &account, host);
+    let run = pure::run_with_eval_host(&prepared, entry, &input, &account, host, revisions);
     let taken = run.instructions.saturating_add(run.steps.saturating_sub(1));
     let status = if taken > steps {
         EvalStatus::OutOfTime
@@ -317,7 +318,7 @@ pub fn run_eval(
             Outcome::Stopped(PureStop::Capacity) => EvalStatus::Capacity,
             Outcome::Stopped(PureStop::Activations) => EvalStatus::Activations,
             Outcome::Stopped(PureStop::HostMemory) => EvalStatus::HostMemory,
-            Outcome::Stopped(other) => EvalStatus::Stopped(other),
+            Outcome::Stopped(other) => EvalStatus::Stopped(other, run.reached),
             Outcome::Failed(causes) => EvalStatus::Failed(causes),
         }
     };

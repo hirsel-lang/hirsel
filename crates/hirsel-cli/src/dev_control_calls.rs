@@ -13,7 +13,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::AtomicUsize,
     thread,
     time::{Duration, Instant},
@@ -23,6 +23,7 @@ pub(super) const CALLS_CMD: &[u8] = b"calls";
 pub(super) const REPLAY_PREFIX: &[u8] = b"replay ";
 const MAX_CONCURRENT_REPLAY: usize = 8;
 const REPLAY_IO_WAIT: Duration = Duration::from_secs(90);
+const SETTLE_POLL: Duration = Duration::from_millis(20);
 
 static ACTIVE_REPLAYS: AtomicUsize = AtomicUsize::new(0);
 
@@ -196,6 +197,7 @@ fn execute_replay(state: &State, req: &ReplayWireRequest) -> ReplayWireReply {
             return refused_reply(mode, Some(&record), None, old_outcome, why);
         }
         (true, Some(history)) => {
+            history.catch_up();
             let leased = match mode {
                 ReplayMode::Exact => history.lease_call(&record, Instant::now()),
                 ReplayMode::Latest => history.lease_latest(Instant::now()),
@@ -574,6 +576,7 @@ pub(super) fn run_replay(
         if current_edit == last_edit {
             continue;
         }
+        settled(&project, &files, &current_edit, &wait);
         last_edit = current_edit;
         match send_replay(&project, &pinned_selector, latest) {
             Ok(reply) => {
@@ -588,4 +591,20 @@ pub(super) fn run_replay(
         }
     }
     0
+}
+
+fn settled(project: &Path, files: &[PathBuf], stamp: &str, wait: &Wait) {
+    let Ok(socket) = socket_path(project) else {
+        return;
+    };
+    while wait.remaining().is_ok() && edit(files) == stamp {
+        match hirsel_cli_launcher::dev_client::query(&socket, stamp.as_bytes()) {
+            Ok(Some(reply)) => match hirsel_cli_launcher::dev_client::outcome(&reply) {
+                Ok(None | Some(super::Outcome::Building)) => {}
+                _ => return,
+            },
+            _ => return,
+        }
+        thread::sleep(SETTLE_POLL);
+    }
 }

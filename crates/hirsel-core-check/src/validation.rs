@@ -5,6 +5,7 @@
 //! a change that moves or documents a declaration changes only the map.
 use std::collections::{HashMap, VecDeque};
 
+use hirsel_core_eval::Revisions;
 use hirsel_core_front::{SourceMapRow, ValidationHook};
 use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_ir::{Callee, FuncId, Identity, Inst, Module, RtOp};
@@ -138,7 +139,8 @@ impl CheckProduct {
         adapter: &DefPath,
         target: Target,
     ) -> Result<(Module, FuncId), EvaluateRefused> {
-        self.eval_code(adapter, target, &[])
+        let (module, func, _) = self.admitted(adapter, target, &[], false, false)?;
+        Ok((module, func))
     }
 
     /// `hirsel eval`: the closed module of `entry` on `target` with its
@@ -150,7 +152,7 @@ impl CheckProduct {
         entry: &DefPath,
         target: Target,
         allowed: &[&str],
-    ) -> Result<(Module, FuncId), EvaluateRefused> {
+    ) -> Result<(Module, FuncId, Revisions), EvaluateRefused> {
         self.eval_code_with_scopes(entry, target, allowed, false)
     }
 
@@ -164,22 +166,42 @@ impl CheckProduct {
         target: Target,
         allowed: &[&str],
         allow_scopes: bool,
-    ) -> Result<(Module, FuncId), EvaluateRefused> {
-        let (_, mut module, func) =
-            self.joined(entry, target)
-                .map_err(|refused| match refused {
-                    Refused::Code(cause) => EvaluateRefused::Code(cause),
-                    Refused::Elsewhere(why) => {
-                        EvaluateRefused::Unbuilt(format!("{entry} is not built: {why}"))
-                    }
-                })?;
+    ) -> Result<(Module, FuncId, Revisions), EvaluateRefused> {
+        let (module, func, revisions) =
+            self.admitted(entry, target, allowed, allow_scopes, true)?;
+        Ok((module, func, revisions.unwrap_or_default()))
+    }
+
+    fn admitted(
+        &self,
+        entry: &DefPath,
+        target: Target,
+        allowed: &[&str],
+        allow_scopes: bool,
+        revised: bool,
+    ) -> Result<(Module, FuncId, Option<Revisions>), EvaluateRefused> {
+        let refused = |refused| match refused {
+            Refused::Code(cause) => EvaluateRefused::Code(cause),
+            Refused::Elsewhere(why) => {
+                EvaluateRefused::Unbuilt(format!("{entry} is not built: {why}"))
+            }
+        };
+        let (root, _, units) = self.units_of(entry, target).map_err(refused)?;
+        let revisions = revised
+            .then(|| Self::revisions(&units, &root))
+            .transpose()
+            .map_err(|()| {
+                EvaluateRefused::Unbuilt(format!("{entry} reaches a unit without its revision"))
+            })?;
+        let (mut module, func) = Self::join_units(&units, &root).map_err(refused)?;
+        drop(units);
         admit_with_scopes(&module, func, allowed, allow_scopes).map_err(EvaluateRefused::Code)?;
         module
             .bind_constants(|p| self.computed(p, target).value.ok().map(|v| v.value.clone()))
             .map_err(|constant| {
                 EvaluateRefused::Unbuilt(format!("{entry} reads {constant}, which has no value"))
             })?;
-        Ok((module, func))
+        Ok((module, func, revisions))
     }
 
     /// Run the package's closed sizing adapter under the pure evaluator. The
@@ -239,6 +261,16 @@ impl CheckProduct {
         function: &DefPath,
         target: Target,
     ) -> Result<(Option<ContentHash>, Module, FuncId), Refused> {
+        let (root, address, units) = self.units_of(function, target)?;
+        let (module, entry) = Self::join_units(&units, &root)?;
+        Ok((address, module, entry))
+    }
+
+    fn units_of(
+        &self,
+        function: &DefPath,
+        target: Target,
+    ) -> Result<(Identity, Option<ContentHash>, Units), Refused> {
         let root = Identity::plain(function.clone());
         let mut set = InstanceSet::for_reach().for_target(Some(target));
         let reached = self
@@ -261,13 +293,27 @@ impl CheckProduct {
         let address = set
             .addresses(&reached, None)
             .and_then(|addresses| addresses.get(&root).copied());
-        let units = Units::new(reached, set);
+        Ok((root, address, Units::new(reached, set)))
+    }
+
+    fn revisions(units: &Units, root: &Identity) -> Result<Revisions, ()> {
+        let mut revisions: Revisions = units
+            .revisions()
+            .ok_or(())?
+            .into_iter()
+            .map(|(identity, revision)| (identity.digest(), revision))
+            .collect();
+        if let Some(revision) = units.revision(root) {
+            revisions.insert(root.digest(), revision);
+        }
+        Ok(revisions)
+    }
+
+    fn join_units(units: &Units, root: &Identity) -> Result<(Module, FuncId), Refused> {
         let modules = units
             .modules()
             .map_err(|e| Refused::Elsewhere(e.to_string()))?;
-        let (module, entry) =
-            hirsel_core_materialize::join(&modules, &root).map_err(Refused::Elsewhere)?;
-        Ok((address, module, entry))
+        hirsel_core_materialize::join(&modules, root).map_err(Refused::Elsewhere)
     }
 
     fn string_row(module: &Module) -> Option<(ContentHash, usize)> {

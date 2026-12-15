@@ -288,11 +288,19 @@ impl Evaluator {
         }
         let entry = DefPath::from_full("local/composition@1/adapter/evaluate").unwrap();
         let def = DefPath::from_full("local/composition@1/adapter/receive").unwrap();
-        let (module, func) = checked
+        let (module, func, revisions) = checked
             .eval_code(&entry, crate::host::HOST_TARGET.into(), &[&def.to_string()])
             .map_err(|e| site.error("APP-ADMIT", format!("pure composition refused: {e:?}")))?;
         let mut sink = Sink { def, result: None };
-        let outcome = run_eval(module, func, 16_777_216, 64 << 20, 1024, &mut sink);
+        let outcome = run_eval(
+            module,
+            func,
+            16_777_216,
+            64 << 20,
+            1024,
+            &mut sink,
+            &revisions,
+        );
         if outcome.status != EvalStatus::Returned {
             return Err(site.error(
                 "APP-EVAL",

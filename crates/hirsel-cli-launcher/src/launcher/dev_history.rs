@@ -1,5 +1,8 @@
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{
+    Condvar, Mutex,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 #[path = "dev_history_wire.rs"]
 mod wire;
@@ -44,6 +47,8 @@ struct Account {
     used: AtomicU64,
     peak: AtomicU64,
     next_open: AtomicU64,
+    routes: Mutex<Vec<(u64, Option<Instant>)>>,
+    synced: Condvar,
 }
 
 #[derive(Clone)]
@@ -84,6 +89,39 @@ impl Budget {
             bytes,
         })
     }
+
+    pub fn synced(&self, since: Instant, deadline: Instant) {
+        let mut routes = self.0.routes.lock().unwrap_or_else(|p| p.into_inner());
+        while !routes
+            .iter()
+            .all(|(_, at)| at.is_some_and(|at| at >= since))
+        {
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            routes = self
+                .0
+                .synced
+                .wait_timeout(routes, wait)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    fn mark(&self, open: u64, at: Option<Instant>) {
+        let mut routes = self.0.routes.lock().unwrap_or_else(|p| p.into_inner());
+        match routes.iter_mut().find(|(o, _)| *o == open) {
+            Some(entry) => entry.1 = at,
+            None => routes.push((open, at)),
+        }
+        self.0.synced.notify_all();
+    }
+
+    fn unmark(&self, open: u64) {
+        let mut routes = self.0.routes.lock().unwrap_or_else(|p| p.into_inner());
+        routes.retain(|(o, _)| *o != open);
+        self.0.synced.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -116,6 +154,8 @@ impl History {
                 used: AtomicU64::new(base),
                 peak: AtomicU64::new(base),
                 next_open: AtomicU64::new(1),
+                routes: Mutex::default(),
+                synced: Condvar::new(),
             })),
             ledger,
         })
@@ -175,6 +215,7 @@ impl History {
             return None;
         }
         let charge = self.budget.reserve(transport + grant)?;
+        self.budget.mark(open, None);
         Some(Box::new(Route {
             ledger: self.ledger.clone(),
             source: Source { scope, store, open },
@@ -271,6 +312,7 @@ impl Route {
     pub(super) fn teardown(&mut self) {
         if !self.sealed {
             self.sealed = true;
+            self.charge.budget.unmark(self.source.open);
             self.charge.bytes -= self.grant;
             self.charge.budget.0.used.fetch_sub(self.grant, Relaxed);
             self.ledger.closed(self.source);
@@ -285,7 +327,9 @@ impl Route {
         if self.sealed || self.ask != ask {
             return;
         }
-        let Some((op, _)) = self.pending else { return };
+        let Some((op, sent)) = self.pending else {
+            return;
+        };
         let Ok(reply) = Response::read(body) else {
             return;
         };
@@ -389,8 +433,10 @@ impl Route {
             };
             self.next = Op::Fetch;
         } else if self.draining && op == Op::Status {
+            self.charge.budget.mark(self.source.open, Some(sent));
             self.next = Op::Close;
         } else {
+            self.charge.budget.mark(self.source.open, Some(sent));
             self.next = Op::Status;
             if !self.draining {
                 self.due = Instant::now() + self.poll;
@@ -402,6 +448,7 @@ impl Route {
 
 impl Drop for Route {
     fn drop(&mut self) {
+        self.charge.budget.unmark(self.source.open);
         // Loss of the endpoint is not proof that the writer has freed its grant.
         if !self.sealed && self.ask != 0 {
             self.charge.bytes -= self.grant;

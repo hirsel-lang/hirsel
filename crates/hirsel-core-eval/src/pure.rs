@@ -173,7 +173,7 @@ impl<'a> PureModule<'a> {
 }
 
 pub fn run_pure(m: &PureModule<'_>, f: FuncId, args: &[u64], input: PureInput) -> PureRun {
-    pure_root(m, f, args, &input, None, None, None)
+    pure_root(m, f, args, &input, None, None, None, None)
 }
 
 pub fn run_pure_scoped(
@@ -187,7 +187,7 @@ pub fn run_pure_scoped(
         engine: Engine::Flat,
         ..input
     };
-    pure_root(m, f, args, &input, Some(scope), None, None)
+    pure_root(m, f, args, &input, Some(scope), None, None, None)
 }
 
 pub(super) trait Embed<'m> {
@@ -213,7 +213,7 @@ pub(super) fn frame_prices(prepared: &PureModule<'_>) -> Vec<Option<u64>> {
         pending: None,
         budget: false,
         unit_work: false,
-        embedded: true,
+        revised: true,
         eval_host: None,
         reached: None,
         foreign: None,
@@ -238,7 +238,7 @@ pub(super) fn run_embedded<'m>(
     scope: &'m dyn PureScope,
     embed: &mut dyn Embed<'m>,
 ) -> PureRun {
-    pure_root(m, f, &[], &input, Some(scope), Some(embed), None)
+    pure_root(m, f, &[], &input, Some(scope), Some(embed), None, None)
 }
 
 pub(super) fn run_with_eval_host<'m>(
@@ -247,8 +247,18 @@ pub(super) fn run_with_eval_host<'m>(
     input: &PureInput,
     scope: &'m dyn PureScope,
     host: &'m mut dyn crate::eval_host::EvalHost,
+    revisions: &Revisions,
 ) -> PureRun {
-    pure_root(m, f, &[], input, Some(scope), None, Some(host as *mut _))
+    pure_root(
+        m,
+        f,
+        &[],
+        input,
+        Some(scope),
+        None,
+        Some(host as *mut _),
+        Some(revisions),
+    )
 }
 
 fn pure_root<'m>(
@@ -259,6 +269,7 @@ fn pure_root<'m>(
     scope: Option<&'m dyn PureScope>,
     mut embed: Option<&mut dyn Embed<'m>>,
     eval_host: Option<*mut (dyn crate::eval_host::EvalHost + 'm)>,
+    revisions: Option<&Revisions>,
 ) -> PureRun {
     #[cfg(feature = "host-instructions")]
     let (counter, before) = {
@@ -308,7 +319,7 @@ fn pure_root<'m>(
         pending,
         budget: input.steps.is_some(),
         unit_work: input.unit_work,
-        embedded: embed.is_some(),
+        revised: embed.is_some() || revisions.is_some(),
         eval_host,
         reached: None,
         foreign: None,
@@ -329,7 +340,7 @@ fn pure_root<'m>(
     let mut destination = None;
     let run = (|| {
         mach.install_statics()?;
-        mach.install_descriptors(None)?;
+        mach.install_descriptors(revisions)?;
         destination = mach.destination(f, None)?;
         let installed = match &mut embed {
             Some(embed) => embed.install(&mut mach),
@@ -460,7 +471,7 @@ pub(super) struct Pure<'m> {
     pub(super) pending: Option<FrameReservation<'m>>,
     budget: bool,
     unit_work: bool,
-    embedded: bool,
+    revised: bool,
     pub(super) eval_host: Option<*mut (dyn crate::eval_host::EvalHost + 'm)>,
     reached: Option<u8>,
     foreign: Option<FuncId>,
@@ -560,7 +571,7 @@ impl<'m> Host<'m> for Pure<'m> {
     fn rt(m: &mut Machine<'m, Self>, _: &mut Task, op: RtOp, a: &[u64]) -> X<Vec<u64>> {
         match op {
             RtOp::CodeBind => Ok(vec![a[0] | 1]),
-            RtOp::CodeRevision if m.host.embedded => Ok(vec![m.code_revision(a[0], a[1])]),
+            RtOp::CodeRevision if m.host.revised => Ok(vec![m.code_revision(a[0], a[1])]),
             RtOp::CodeRevision => {
                 let index = hirsel_core_ir::CLOSED
                     .iter()
@@ -590,7 +601,7 @@ impl<'m> Host<'m> for Pure<'m> {
         Ok(())
     }
     fn closed(m: &mut Machine<'m, Self>, i: u8) -> X<()> {
-        if m.host.embedded && hirsel_core_ir::CLOSED.get(usize::from(i)) == Some(&"code.revision") {
+        if m.host.revised && hirsel_core_ir::CLOSED.get(usize::from(i)) == Some(&"code.revision") {
             return Ok(());
         }
         Err(m.host.stop_closed(usize::from(i)))

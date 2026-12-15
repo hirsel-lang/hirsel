@@ -730,6 +730,7 @@ impl Host<'_> {
                         let mut board = self.board.lock().unwrap();
                         board.tell(Notice::Refused(child, error.to_string()));
                     }
+                    dirty_reap = true;
                 }
                 Order::Stop(child) => self.stop(&child, false),
                 Order::Kill(child) => self.stop(&child, true),
@@ -739,6 +740,7 @@ impl Host<'_> {
                         Err(why) => Notice::Unstaged(stage.child, why),
                     };
                     self.board.lock().unwrap().tell(notice);
+                    dirty_reap = true;
                 }
                 Order::Publish(child) => {
                     let notice = match self.publish(runtime, &child) {
@@ -746,6 +748,7 @@ impl Host<'_> {
                         Err(error) => Notice::Unstaged(child, Unstaged::Failed(error.to_string())),
                     };
                     self.board.lock().unwrap().tell(notice);
+                    dirty_reap = true;
                 }
                 Order::Abandon(child) => {
                     if let Some(held) = self.places.get_mut(&child)

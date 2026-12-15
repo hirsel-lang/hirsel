@@ -45,6 +45,7 @@ const ROWS_MAX: u64 = 1024;
 const READ_BYTES_MAX: u64 = 1 << 20;
 const LEASE: Duration = Duration::from_secs(60);
 const AGE: Duration = Duration::from_secs(600);
+const CATCH_UP: Duration = Duration::from_secs(5);
 const PINS_MAX: usize = 8;
 const READERS_MAX: usize = 8;
 const ARC_HEADER: usize = 2 * size_of::<usize>();
@@ -267,6 +268,14 @@ impl DevHistory {
         self.session
     }
 
+    pub(crate) fn catch_up(&self) {
+        let budget = self.lock().budget.clone();
+        if let Some(budget) = budget {
+            let now = Instant::now();
+            budget.synced(now, now + CATCH_UP);
+        }
+    }
+
     /// Admits one Runner-issued connection join, refusing any join seen before.
     pub(crate) fn claim(&self, open: u64, connection: u64) -> bool {
         let mut state = self.lock();
@@ -405,16 +414,15 @@ impl DevHistory {
         state.epoch == lease.epoch && state.leases.items.iter().any(|l| l.token == lease.token)
     }
 
-    /// The image a reader lease holds, restarting its lease.
+    /// The image a reader lease holds.
     pub(crate) fn leased(&self, token: u64, now: Instant) -> Option<Arc<Image>> {
         let mut state = self.lock();
         state.sweep(now);
         let lease = state
             .leases
             .items
-            .iter_mut()
+            .iter()
             .find(|lease| lease.token == token && lease.holder == Holder::Reader)?;
-        lease.ends = (now + LEASE).min(lease.dies);
         Some(Arc::clone(&lease.at))
     }
 
@@ -593,7 +601,10 @@ impl State {
             holder,
             at,
             base,
-            ends: now + LEASE,
+            ends: match holder {
+                Holder::Desk => now + LEASE,
+                Holder::Reader => now + AGE,
+            },
             dies: now + AGE,
         });
         Ok(token)

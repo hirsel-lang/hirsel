@@ -409,13 +409,13 @@ fn execute_at_head(
         }
     }
     let host_target = hirsel_core_driver::host::HOST_TARGET.into();
-    let (module, entry_func) = match product.eval_code_with_scopes(
+    let (module, entry_func, revisions) = match product.eval_code_with_scopes(
         &entry_def,
         host_target,
         &allowed,
         req.replay.is_some(),
     ) {
-        Ok(pair) => pair,
+        Ok(admitted) => admitted,
         Err(EvaluateRefused::Code(cause)) => {
             return EvalWireReply::error_reply(1, format!("eval refused: {cause}"), "EVAL-ADMIT");
         }
@@ -437,6 +437,7 @@ fn execute_at_head(
         req.byte_limit,
         DEFAULT_ACTIVATIONS,
         &mut host,
+        &revisions,
     );
     let eval_ms = eval_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -545,12 +546,15 @@ fn execute_at_head(
             },
             desk_head: None,
         },
-        EvalStatus::Stopped(stop) => EvalWireReply {
+        EvalStatus::Stopped(stop, reached) => EvalWireReply {
             exit_code: 2,
             value: None,
             json: None,
             diagnostics: Vec::new(),
-            causes: vec![format!("stopped: {stop:?}")],
+            causes: vec![match reached {
+                Some(name) => format!("stopped: {stop:?} at {name}"),
+                None => format!("stopped: {stop:?}"),
+            }],
             trace,
             diff: Vec::new(),
             receipt: EvalReceipt {
