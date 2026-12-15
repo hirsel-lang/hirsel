@@ -100,7 +100,18 @@ pub fn query(path: &Path, query: Query<'_>, limit: usize) -> Result<QueryResult>
         Query::Schema => schema(db, limit)?,
         Query::Tail => crate::tail::tail(db, limit)?,
         Query::PeakMem => peak_mem(db, &quality, limit)?,
-        Query::Stages => joins::stages(db, &quality, limit)?,
+        Query::Stages => {
+            let mut result = joins::stages(db, &quality, limit)?;
+            if quality.get("runtime_workers_retired").is_some() {
+                result["linked_waits"] =
+                    select_result(db, include_str!("linked_waits.sql"), [], limit)?;
+            }
+            result["resource_totals"] =
+                select_result(db, include_str!("resource_totals.sql"), [], limit)?;
+            result["interval_costs"] =
+                select_result(db, include_str!("resource_cost.sql"), [], limit)?;
+            result
+        }
         Query::Units => joins::units(db, limit)?,
         Query::Losses => joins::losses(db, limit)?,
         Query::Top {
@@ -662,6 +673,25 @@ fn diff(
         )
         .into());
     }
+    let mut comparison_warnings = Vec::new();
+    for field in [
+        "capture_mode",
+        "cmdline",
+        "freq_hz",
+        "duration_ns",
+        "mem_mode",
+        "cpu_enabled",
+        "tasks_enabled",
+        "joins_enabled",
+        "memory_enabled",
+    ] {
+        if base_quality[field] != rhs[field] {
+            comparison_warnings.push(field);
+        }
+    }
+    if base_quality["verdict"] != "healthy" || rhs["verdict"] != "healthy" {
+        comparison_warnings.push("capture_quality");
+    }
     let event = base_quality["primary_event"]
         .as_str()
         .ok_or("invalid primary event")?;
@@ -708,6 +738,7 @@ fn diff(
         .collect::<Vec<_>>();
     Ok(
         json!({"head_quality": rhs, "event": event, "statistical_noise": true,
+        "comparison_warnings": comparison_warnings,
         "rows": rows, "truncated": truncated}),
     )
 }

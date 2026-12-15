@@ -52,6 +52,15 @@ class RuntimeKit(unittest.TestCase):
             self.assertEqual(found, {('hirsel-data', 'hirsel-core-syntax')})
             self.assertFalse(check_runtime_kit.check(root))
 
+    def test_recording_cannot_enable_profiling_even_through_a_weak_feature(self):
+        for feature in ('prof', 'hirsel-rt-contained?/prof'):
+            with self.subTest(feature=feature), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                runtime = RUNTIME.replace('[features]', '[features]\nprof = []')
+                runtime = runtime.replace('hirsel-rt-contained?/record', feature)
+                workspace(root, [('hirsel-data', 'hirsel-core-syntax')], runtime)
+                self.assertFalse(check_runtime_kit.check(root))
+
     def test_a_listed_edge_passes_and_a_stale_row_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

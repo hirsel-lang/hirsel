@@ -94,6 +94,25 @@ fn annotate_aggregates_cpu_remarks_and_allocations_before_joining_lines() {
     )
     .unwrap();
 
+    register_totals(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO thread VALUES (1,1,1,'main',0,NULL);
+         INSERT INTO cpu_sample VALUES
+             (1,1,1,NULL,NULL,0,1,'0x10','instructions',20,'fiber','fiber_root'),
+             (2,2,1,NULL,NULL,0,2,'0x20','instructions',15,'fiber','fiber_root');
+         INSERT INTO entity_link VALUES ('request',31,'group',9,0), ('request',32,'group',9,0);",
+    )
+    .unwrap();
+    let totals = select_result(&db, include_str!("../resource_totals.sql"), [], 10).unwrap();
+    assert_eq!(
+        totals["rows"],
+        json!([
+            ["allocated_bytes", "region", 2, 40],
+            ["allocations", "region", 2, 2],
+            ["cpu", "instructions", 2, 35]
+        ])
+    );
+
     let by_definition = annotate(&db, "app/math/f", 20).unwrap();
     assert_eq!(by_definition["returned_rows"], 2);
     assert_eq!(

@@ -43,6 +43,9 @@ fn diff_compares_sampled_periods_at_the_same_achieved_scope() {
                 let report = report.unwrap().result;
                 assert_eq!(report["statistical_noise"], true);
                 assert_eq!(report["rows"][0]["delta"], 0);
+                if base == head && base == &profiles[1] {
+                    assert_eq!(report["comparison_warnings"], json!([]));
+                }
             } else {
                 let error = report.err().expect("different scopes must refuse");
                 assert!(
@@ -135,6 +138,10 @@ fn diff_compares_sampled_periods_at_the_same_achieved_scope() {
         ] {
             let report = run_diff(base, &head, by, group).unwrap();
             assert_eq!(report.quality["freq_hz"], 997);
+            assert_eq!(
+                report.result["comparison_warnings"],
+                json!(["freq_hz", "duration_ns", "capture_quality"])
+            );
             assert_eq!(report.result["head_quality"]["freq_hz"], 499);
             let base_top = top(base, by, group);
             let head_top = top(&head, by, group);

@@ -31,7 +31,7 @@ FORBIDDEN = {
     'hirsel-core-contract-eval', 'hirsel-core-diag', 'hirsel-core-driver', 'hirsel-core-eval', 'hirsel-core-front',
     'hirsel-core-ir', 'hirsel-core-materialize', 'hirsel-core-resolve', 'hirsel-core-syntax',
     'hirsel-core-contained', 'hirsel-cranelift', 'hirsel-llvm', 'hirsel-llvm-lazy', 'hirsel-native-link',
-    'regalloc2', 'wasmtime',
+    'hirsel-prof', 'regalloc2', 'wasmtime',
 }
 FORBIDDEN_PREFIXES = ('cranelift-', 'wasmtime-')
 
@@ -91,15 +91,18 @@ class Workspace:
         for dep, wanted in weak:
             if dep in deps:
                 deps[dep].add(wanted)
-        return deps
+        return features, deps
 
-    def crossings(self, root, features=()):
-        """Every (crate, forbidden dependency) edge in `root`'s link closure under `features`."""
+    def closure(self, root, features=()):
+        """Return forbidden edges and the crates that enabled profiling."""
         requested = {root: {'default', *features}}
         found, outside, queue = set(), set(), [root]
+        profiled = set()
         while queue:
             name = queue.pop()
-            turned_on = self.enabled(name, requested[name])
+            enabled, turned_on = self.enabled(name, requested[name])
+            if 'prof' in enabled:
+                profiled.add(name)
             names = set()
             for package, key, spec in self.linked(name):
                 if spec.get('optional') and key not in turned_on:
@@ -127,16 +130,17 @@ class Workspace:
                         found.add((node[0], edge[0]))
                     else:
                         third.append(edge)
-        return found
+        return found, profiled
 
 
 def crossings(root):
     """The base configurations' edges, and the edges `contained` adds to the runtime."""
     workspace = Workspace(root)
     runtime = set(workspace.manifests[RUNTIME].get('features', {})) - {'default'}
-    base = workspace.crossings(RUNTIME, sorted(runtime - {CONTAINED_FEATURE}))
-    found = base.union(*(workspace.crossings(name) for name in ROOTS))
-    return found, workspace.crossings(RUNTIME, sorted(runtime)) - base
+    base, _ = workspace.closure(RUNTIME, runtime - {CONTAINED_FEATURE})
+    full, _ = workspace.closure(RUNTIME, runtime)
+    found = base.union(*(workspace.closure(name)[0] for name in ROOTS))
+    return found, full - base
 
 
 def baseline(root):
@@ -148,8 +152,21 @@ def baseline(root):
     return rows
 
 
+def implicit_profiling(root):
+    workspace = Workspace(root)
+    profiled = set()
+    for name in (RUNTIME, 'hirsel-rt-host', 'hirsel-rt-kernel', 'hirsel-rt-contained'):
+        features = set(workspace.manifests[name].get('features', {})) - {'prof'}
+        _, enabled = workspace.closure(name, features)
+        profiled.update(enabled)
+    return profiled
+
+
 def check(root=ROOT):
     (found, added), known = crossings(root), baseline(root)
+    profiled = implicit_profiling(root)
+    for name in sorted(profiled):
+        print(f'{name} enables profiling without an explicit prof feature', file=sys.stderr)
     for crate, dependency in sorted(found - known):
         print(f'runtime kit links a compiler or engine crate: {crate} -> {dependency}', file=sys.stderr)
     for crate, dependency in sorted(known - found):
@@ -158,7 +175,7 @@ def check(root=ROOT):
         state = 'adds' if (crate, dependency) in added else 'no longer adds'
         print(f'`{CONTAINED_FEATURE}` {state} {crate} -> {dependency}; it adds exactly {sorted(CONTAINED)}',
               file=sys.stderr)
-    return found == known and added == CONTAINED
+    return not profiled and found == known and added == CONTAINED
 
 
 if __name__ == '__main__':

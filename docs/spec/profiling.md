@@ -362,6 +362,10 @@ one capture. `--min-delta-pct` defaults to 1.0 and filters matched functions
 by absolute percent change. `statistical_noise` flags possible sampling
 noise for all events, including `instructions`. The result includes
 `head_quality` alongside the outer `quality` for the base capture.
+`comparison_warnings` names differences in capture mode, command line,
+sampling frequency, duration, enabled collections and memory mode. It includes `capture_quality`
+if either verdict differs from `healthy`. An empty list cannot establish
+that the workload or the environment matched.
 
 ### Annotate
 
@@ -567,6 +571,37 @@ attribution never crosses a missing boundary. `request_latency` ranks the
 requests by duration, and `tail_stage` sums the spans of the requests at or
 above the nearest-rank p99 by stage. One sync appears in the latency of
 every request it released and once in `stage_busy`.
+
+`prof stages` also returns three tables computed from the profile. Each
+[query](../../crates/hirsel-prof/src/linked_waits.sql) can run through
+`prof sql` on an existing v7 profile.
+
+- `linked_waits` follows membership from each request and its members to
+  their containers. A wait reached through several paths appears once per
+  request. `overlap_ns` clips a closed wait to the request. Concurrent waits
+  can overlap. Use `request_stage_span` for an exclusive split. Within each
+  request and wait stage, `slack_ns` measures how much earlier the wait
+  ended than the last observed end and `latest_count` includes every tie.
+  Membership alone cannot establish that the request needed every branch.
+  Missing boundaries, reused request IDs, possible missing links and
+  unknown coverage qualify the request and withhold the comparison. A
+  later located gap leaves earlier closed requests observable. Loss in
+  a different category leaves the wait comparison intact. A null
+  interval ID means no linked wait was observed. This table requires
+  a runtime stream with writer coverage metadata.
+- [`interval_costs`](../../crates/hirsel-prof/src/resource_cost.sql)
+  gives each service or wait interval once. `attributed_requests` and
+  `attributed_ns` report the exclusive spans assigned to it. An interval
+  without an attributed span keeps both fields null.
+- [`resource_totals`](../../crates/hirsel-prof/src/resource_totals.sql)
+  sums observed CPU sample periods by event, allocation counts and bytes
+  by kind, counter deltas by name, closed wall durations by stage and
+  exclusive wait exposure by stage. The observation count counts input
+  rows, including aggregate rows for memory. Missing groups supply no
+  measurement. The totals cover recorded rows only. Consult the loss
+  ledger before comparing them. CPU samples and callsite allocation
+  summaries carry no request membership. Separate totals can describe
+  the same work and must not be added together.
 
 The scheduler keeps each Unit's time per state and cause in cycle-counter
 ticks on the Unit and stores the totals as UnitTime records when the Unit
