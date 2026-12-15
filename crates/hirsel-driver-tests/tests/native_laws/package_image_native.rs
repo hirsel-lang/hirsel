@@ -566,13 +566,23 @@ fn package_l58_non_test_requests_compose_shipped_package_images() {
 struct CheckLibraryHost {
     law: PackageLaw,
     compiler: std::path::PathBuf,
+    worker: std::path::PathBuf,
 }
 
 impl CheckLibraryHost {
     fn new() -> Self {
         let law = PackageLaw::new();
         let compiler = installed_compiler(&law);
-        Self { law, compiler }
+        let worker = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(std::env::var_os("HIRSEL_ENGINE_FREE_WORKER").expect("the engine-free worker"))
+            .canonicalize()
+            .unwrap();
+        Self {
+            law,
+            compiler,
+            worker,
+        }
     }
 
     fn pack(&self, name: &str, source: &str, rows: &[&(String, String)]) -> String {
@@ -648,8 +658,13 @@ impl CheckLibraryHost {
         )
         .unwrap();
         let scratch = tempfile::tempdir_in(law.dir.path()).unwrap();
-        let mut worker = std::process::Command::new(&self.compiler)
+        // The worker seals itself before reading the request. As the compiler
+        // service does, run it under no_new_privs and on one thread.
+        let mut worker = std::process::Command::new(&self.worker);
+        without_new_privs(&mut worker);
+        let mut worker = worker
             .arg(WORKER_ARG)
+            .env("HIRSEL_JOBS", "1")
             .current_dir(scratch.path())
             .env(wire::STORE_ENV, scratch.path().join("store"))
             .env(wire::STAGING_ENV, law.path("host-images"))
@@ -676,6 +691,8 @@ impl CheckLibraryHost {
         }
     }
 }
+
+include!("host/check_library_worker.rs");
 
 #[test]
 fn package_l55_check_library_checks_the_head_over_its_dependencies_images() {

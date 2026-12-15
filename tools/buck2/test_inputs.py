@@ -18,6 +18,7 @@ TEST_NATIVE_FILES = {
     "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
     "HIRSEL_RUNTIME_LAUNCHER": "//:hirsel-distribution-bin-hirsel-launcher",
     "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
+    "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-worker-bin-hirsel-worker",
 }
 
 TEST_FILES_ENV = {
