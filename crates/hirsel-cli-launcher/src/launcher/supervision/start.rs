@@ -20,6 +20,16 @@ pub(in crate::launcher) enum StartCheck {
     Ready(ChildProgram),
 }
 
+// The Catalog assigns a Place to every published child. Only the modes that
+// open its Store receive a seat, including during an explicit upgrade.
+fn valid_child_backing(launch: &Launch) -> bool {
+    let opens_store = match launch.mode {
+        Mode::Describe(_) | Mode::Preview(..) | Mode::Prepare(..) => false,
+        Mode::Serving(..) | Mode::Install(..) | Mode::StoreControl(..) | Mode::Reader(..) => true,
+    };
+    launch.place.is_some() && launch.seat.is_some() == opens_store
+}
+
 impl ChildSupervisor {
     pub(in crate::launcher) fn start_reserved(
         &mut self,
@@ -159,11 +169,7 @@ impl ChildSupervisor {
                 Some(Refusal::Held)
             }
             Some(_) if launch.assembly.len() != 32 => Some(Refusal::Mismatch),
-            Some(_)
-                if self.dev_members.is_some()
-                    && !member
-                    && (launch.place.is_none() || launch.seat.is_none()) =>
-            {
+            Some(_) if self.dev_members.is_some() && !member && !valid_child_backing(launch) => {
                 Some(Refusal::Mismatch)
             }
             Some(_)

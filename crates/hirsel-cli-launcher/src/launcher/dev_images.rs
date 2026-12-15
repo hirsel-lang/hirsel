@@ -190,24 +190,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_published_child_reopens_by_assembly_and_checks_its_recipe() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = {
-            let launcher = open(dir.path());
-            publish_packed_fixture(&launcher.objects.images.published, 43).0
-        };
-        let launcher = open(dir.path());
-        let mut rig = Rig { dir, launcher };
-        rig.bind();
-        let launcher = &mut rig.launcher;
-        let mut serve = serve_fixture(0, None);
-        serve.recipe = Some([0xff; 32]);
-        let mut start = Launch {
+    fn child_launch(assembly: Vec<u8>, mode: Mode) -> Launch {
+        Launch {
             group: group(),
-            assembly: record.identity.0.to_vec(),
+            assembly,
             args: Vec::new(),
-            mode: Mode::Serving(1, serve),
+            mode,
             recording: None,
             generation: [0; 32],
             place: Some((7, 1)),
@@ -223,7 +211,69 @@ mod tests {
             memory: None,
             net_allowances: None,
             core_allowances: None,
+        }
+    }
+
+    #[test]
+    fn published_child_helpers_use_the_assigned_place_without_a_store_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = open(dir.path());
+        let mut rig = Rig { dir, launcher };
+        rig.bind();
+        let images = &mut rig.launcher.objects.images;
+        let supervisor = &mut rig.launcher.supervisor;
+        let record = publish_packed_fixture(&images.published, 44).0;
+        for mode in [
+            Mode::Describe(attempt(1)),
+            Mode::Preview(attempt(2), vec![]),
+            Mode::Prepare(attempt(3), "export".into(), vec![]),
+        ] {
+            let mut start = child_launch(record.identity.0.to_vec(), mode);
+            assert!(matches!(
+                supervisor.check_start(&start, images),
+                StartCheck::Refused(Refusal::Mismatch)
+            ));
+            start.seat = None;
+            let child = start.child();
+            assert!(
+                matches!(
+                    supervisor.check_start(&start, images),
+                    StartCheck::Ready(ChildProgram::Application(image, _)) if image.assembly == record.identity.0
+                ),
+                "{child:?}"
+            );
+            supervisor.release_claim(&child);
+            start.place = None;
+            assert!(matches!(
+                supervisor.check_start(&start, images),
+                StartCheck::Refused(Refusal::Mismatch)
+            ));
+        }
+        let mut start = child_launch(
+            record.identity.0.to_vec(),
+            Mode::Serving(1, serve_fixture(0, None)),
+        );
+        start.seat = None;
+        assert!(matches!(
+            supervisor.check_start(&start, images),
+            StartCheck::Refused(Refusal::Mismatch)
+        ));
+    }
+
+    #[test]
+    fn a_published_child_reopens_by_assembly_and_checks_its_recipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = {
+            let launcher = open(dir.path());
+            publish_packed_fixture(&launcher.objects.images.published, 43).0
         };
+        let launcher = open(dir.path());
+        let mut rig = Rig { dir, launcher };
+        rig.bind();
+        let launcher = &mut rig.launcher;
+        let mut serve = serve_fixture(0, None);
+        serve.recipe = Some([0xff; 32]);
+        let mut start = child_launch(record.identity.0.to_vec(), Mode::Serving(1, serve));
         let child = start.child();
         assert_eq!(
             launcher.ask_request(Request::Start(start.clone())),
