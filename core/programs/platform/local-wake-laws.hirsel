@@ -309,3 +309,292 @@ fn test_local_concurrent_fresh_access_wakes(
 ) -> Result[(), String] waits {
     law_local_concurrent_fresh_access_wakes(parent, clock, random, tasks, net, trace_sink)
 }
+
+fn read_cold_key_and_version(source: store.ReadOnly, arg: Bytes) -> Result[Bytes, String] waits {
+    let key = match std.codec.decode(std.codec.of_u64(), arg) {
+        Ok(k) => k,
+        Error(_) => return Error("decode key"),
+    }
+    let h = store.bind_read_only(source, schema) ?=> |_| "bind_read_only"
+    let reader = store.read_only_reader(source, 0u64) ?=> |_| "read_only_reader"
+    let snap = store.read_only_snapshot(source)
+    let found = store.get(reader, snap, h.t, key) ?=> |_| "get"
+    let version = store.version(snap)
+    let mut out: Bytes = list.new()
+    let codec: std.codec.Codec[(Option[u64], u64)] = std.codec.of()
+    std.codec.encode(codec, mut out, (found, version)) ?=> |_| "encode"
+    Ok(take out)
+}
+
+fn decode_cold_read(raw: Bytes) -> Result[(Option[u64], u64), String] {
+    let codec: std.codec.Codec[(Option[u64], u64)] = std.codec.of()
+    match std.codec.decode(codec, raw) {
+        Ok(pair) => Ok(pair),
+        Error(_) => Error("decode cold read"),
+    }
+}
+
+fn cold_read_entry(
+    door: local.Door,
+    id: u64,
+    key: u64,
+) -> Result[(Option[u64], u64), String] waits {
+    let read = local.ColdRead(arg: u64_arg(key), read: code.describe(read_cold_key_and_version))
+    match local.read_cold(door, id, take read) {
+        Ok(take raw) => decode_cold_read(take raw),
+        Error(Failed(why)) => Error("read_cold failed: \(why)"),
+        Error(_) => Error("read_cold refused"),
+    }
+}
+
+fn write_unactivated_store(
+    dir: Dir,
+    session_name: String,
+    key: u64,
+    value: u64,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let _ = std.dir.remove_all(dir, session_name)
+    std.dir.create_dir(dir, session_name) ?=> |_| "create_dir"
+    let sub = std.dir.narrow(dir, session_name) ?=> |_| "narrow"
+    let mut opening = disk_options()
+    opening.settings.limits = Some(store.small_place_limits())
+    let mut db = store.open(tasks, sub, clock, random, take opening) ?=> |_| "store.open"
+    let mut decl = store.declare_migrate(mut db) ?=> |_| "declare_migrate"
+    let h = schema(mut decl) ?=> |_| "schema"
+    let _ = store.seal(mut db, take decl) ?=> |_| "seal"
+    let _ = store.run(
+        mut db,
+        None,
+        (store.copy_env(h), key, value),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            store.put(mut tx, env.0.t, env.1, env.2)
+        },
+    )
+        ?=> |_| "put"
+    let _ = store.close(take db)
+    Ok(())
+}
+
+fn install_activation_in_dir(
+    session_dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut config = result
+        .unwrap(pin_place(local.Supplied(
+        name: string.from("install"),
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        net: net,
+        telemetry: trace_sink,
+    )))
+    config.backing = runner.disk_backing(session_dir)
+    config.sizes = disk_options().settings
+    config.selection = Install(runner.fate.none())
+    let (_keep, stop): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let status = result.unwrap(runner.status_root())
+    match platform.serve(take config, take stop, latest.handle(status), None) {
+        Ok(Unstarted) => Ok(()),
+        Ok(_) => Error("standalone install did not return Unstarted"),
+        Error(e) => Error("standalone install failed: \(runner.start_text(e))"),
+    }
+}
+
+fn assert_route_and_access_not_current(
+    door: local.Door,
+    label: String,
+) -> Result[(), String] waits {
+    if local.marks(door, A).ups != 0u64 {
+        return Error("\(label): read_cold woke the Place")
+    }
+    match local.route(door, A) {
+        Error(NotCurrent) => (),
+        Error(
+            Failed(why),
+        ) => return Error("\(label): route flattened NotCurrent to Failed(\(why))"),
+        Error(_) => return Error("\(label): route returned unexpected refusal"),
+        Ok(take l) => {
+            let _ = take l
+            return Error("\(label): route unexpectedly succeeded")
+        },
+    }
+    let allow = local.ColdCheck(
+        caller: store.Caller(issuer: 1u8, subject: b"caller"),
+        check: code.describe(allow_cold),
+    )
+    match local.access(door, A, take allow, true) {
+        Error(NotCurrent) => (),
+        Error(
+            Failed(why),
+        ) => return Error("\(label): access flattened NotCurrent to Failed(\(why))"),
+        Error(_) => return Error("\(label): access returned unexpected refusal"),
+        Ok(Some(take l)) => {
+            let _ = take l
+            return Error("\(label): access unexpectedly returned Lease")
+        },
+        Ok(None) => return Error("\(label): access unexpectedly returned None"),
+    }
+    if local.marks(door, A).ups != 0u64 {
+        return Error("\(label): refused NotCurrent Place became Ready")
+    }
+    Ok(())
+}
+
+@test
+fn test_local_not_current_refused_and_read_cold(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let session = local.name_of(A)
+
+    // Case 1: NotCurrent(Empty)
+    let run1 = start_local(parent, pin_place, 60000u64, clock, random, tasks, net, trace_sink)
+    let lease1 = result.unwrap(local.route(run1.door, A))
+    let _ = take lease1
+    let LocalRun(local: take made1, door: _, dir_name: take dir1_name) = take run1
+    let _ = local.stop(take made1)
+    let dir1 = result.unwrap(std.dir.narrow(parent, dir1_name))
+    write_unactivated_store(dir1, session, 7u64, 42u64, tasks, clock, random)?
+    let host1b = start_local_in(
+        dir1,
+        string.from(dir1_name),
+        pin_place,
+        60000u64,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    let (empty_val_before, empty_ver_before) = cold_read_entry(host1b.door, A, 7u64)?
+    if empty_val_before != Some(42u64) {
+        let _ = end_local(parent, take host1b)
+        return Error("Case 1 read_cold before did not return seeded value")
+    }
+    if let Error(msg) = assert_route_and_access_not_current(host1b.door, "empty") {
+        let _ = end_local(parent, take host1b)
+        return Error(take msg)
+    }
+    let (empty_val_after, empty_ver_after) = cold_read_entry(host1b.door, A, 7u64)?
+    if empty_val_after != Some(42u64) || empty_ver_after != empty_ver_before {
+        let _ = end_local(parent, take host1b)
+        return Error("Case 1 read_cold after differed or mutated store")
+    }
+    let _ = end_local(parent, take host1b)
+
+    // Case 2: NotCurrent(Active) release binding mismatch at activation 1
+    let run2 = start_local(parent, pin_place, 60000u64, clock, random, tasks, net, trace_sink)
+    let lease2 = result.unwrap(local.route(run2.door, A))
+    let wanted = small_keys()
+    let client = connect_lease(lease2, tasks, net, clock, random, wanted)
+    let _ = ping_call(client, wanted, wanted[0u64], 0u64, 7u64)
+    let _ = runner.wire_client.close(take client)
+    let _ = take lease2
+    let LocalRun(local: take made2, door: _, dir_name: take dir2_name) = take run2
+    let _ = local.stop(take made2)
+    let dir2 = result.unwrap(std.dir.narrow(parent, dir2_name))
+    let host2b = start_local_in(
+        dir2,
+        string.from(dir2_name),
+        quick_place,
+        60000u64,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    let (act1_val_before, act1_ver_before) = cold_read_entry(host2b.door, A, 7u64)?
+    if act1_val_before != Some(1007u64) {
+        let _ = end_local(parent, take host2b)
+        return Error("Case 2 read_cold before did not return committed value")
+    }
+    if let Error(msg) = assert_route_and_access_not_current(host2b.door, "active-binding") {
+        let _ = end_local(parent, take host2b)
+        return Error(take msg)
+    }
+    let (act1_val_after, act1_ver_after) = cold_read_entry(host2b.door, A, 7u64)?
+    if act1_val_after != Some(1007u64) || act1_ver_after != act1_ver_before {
+        let _ = end_local(parent, take host2b)
+        return Error("Case 2 read_cold after differed or mutated store")
+    }
+    let LocalRun(local: take made2b, ..) = take host2b
+    let _ = local.stop(take made2b)
+
+    // Case 3a: NotCurrent(Active) replacement activation while catalog expects activation 1
+    let s0_dir = result.unwrap(std.dir.narrow(dir2, session))
+    install_activation_in_dir(s0_dir, clock, random, tasks, net, trace_sink)?
+    let host3a = start_local_in(
+        dir2,
+        string.from(dir2_name),
+        pin_place,
+        60000u64,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    let (act2_val_before, act2_ver_before) = cold_read_entry(host3a.door, A, 7u64)?
+    if act2_val_before != Some(1007u64) || act2_ver_before <= act1_ver_before {
+        let _ = end_local(parent, take host3a)
+        return Error("Case 3a read_cold before did not see replacement activation store")
+    }
+    if let Error(msg) = assert_route_and_access_not_current(host3a.door, "active-replacement") {
+        let _ = end_local(parent, take host3a)
+        return Error(take msg)
+    }
+    let (act2_val_after, act2_ver_after) = cold_read_entry(host3a.door, A, 7u64)?
+    if act2_val_after != Some(1007u64) || act2_ver_after != act2_ver_before {
+        let _ = end_local(parent, take host3a)
+        return Error("Case 3a read_cold after differed or mutated store")
+    }
+    let LocalRun(local: take made3a, ..) = take host3a
+    let _ = local.stop(take made3a)
+
+    // Case 3b: NotCurrent(Active) replacement release when catalog starts at activation 0
+    copy_tree(dir2, session, "kept")
+    result.unwrap(std.dir.remove_all(dir2, "host"))
+    let host3b = start_local_in(
+        dir2,
+        take dir2_name,
+        quick_place,
+        60000u64,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    empty_tree(dir2, session)
+    copy_tree(dir2, "kept", session)
+    let (act3b_val_before, act3b_ver_before) = cold_read_entry(host3b.door, A, 7u64)?
+    if act3b_val_before != Some(1007u64) || act3b_ver_before != act2_ver_before {
+        let _ = end_local(parent, take host3b)
+        return Error("Case 3b read_cold before did not see replaced store")
+    }
+    if let Error(
+        msg,
+    ) = assert_route_and_access_not_current(host3b.door, "active-replacement-from-0") {
+        let _ = end_local(parent, take host3b)
+        return Error(take msg)
+    }
+    let (act3b_val_after, act3b_ver_after) = cold_read_entry(host3b.door, A, 7u64)?
+    if act3b_val_after != Some(1007u64) || act3b_ver_after != act3b_ver_before {
+        let _ = end_local(parent, take host3b)
+        return Error("Case 3b read_cold after differed or mutated store")
+    }
+    let _ = end_local(parent, take host3b)
+    Ok(())
+}
