@@ -287,7 +287,7 @@ pub(super) fn shared_listener(fd: OwnedFd) -> io::Result<OwnedFd> {
     let domain = hirsel_rt_kernel::host::sys::socket_domain(fd.as_raw_fd())?;
     if !matches!(domain, libc::AF_INET | libc::AF_INET6)
         || rights::option(&fd, libc::SOL_SOCKET, libc::SO_TYPE)? != libc::SOCK_STREAM
-        || rights::option(&fd, libc::SOL_SOCKET, libc::SO_ACCEPTCONN)? != 1
+        || !hirsel_rt_kernel::host::sys::listening(fd.as_raw_fd())?
     {
         return Err(refusal());
     }

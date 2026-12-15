@@ -621,7 +621,7 @@ impl Mapping {
         if unsafe { libc::fstat(raw, &mut stat) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        if !crate::host::sys::shared_memory_object(raw, stat.st_mode) {
             return Err(refused("not a shared memory object"));
         }
         if !crate::host::sys::shared_memory_fixed(raw) {

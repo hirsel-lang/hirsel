@@ -747,3 +747,56 @@ fn sealed_grant_enters_only_with_its_pipe_right() {
         );
     }
 }
+
+#[test]
+fn directory_slot_is_pinned_and_refuses_a_regular_file() {
+    use hirsel_rt_host::os::directory_grant::{Directory, open_read_only};
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = File::open(root.path()).unwrap();
+    let expected = dir.metadata().unwrap();
+    let path = format!("/dev/fd/{}", dir.as_raw_fd());
+    let writable = Directory::prepare(Path::new(&path))
+        .unwrap()
+        .finish()
+        .unwrap();
+    let reader = open_read_only(None, None, Path::new(&path)).unwrap();
+    drop(dir);
+    for fd in [writable, reader] {
+        let actual = File::from(fd).metadata().unwrap();
+        assert_eq!(
+            (actual.dev(), actual.ino()),
+            (expected.dev(), expected.ino())
+        );
+    }
+    let file = tempfile::tempfile().unwrap();
+    let path = format!("/dev/fd/{}", file.as_raw_fd());
+    assert!(
+        matches!(Directory::prepare(Path::new(&path)), Err(e) if e.raw_os_error() == Some(libc::ENOTDIR))
+    );
+    assert_eq!(
+        open_read_only(None, None, Path::new(&path))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENOTDIR)
+    );
+}
+
+#[test]
+fn sink_refuses_an_ordinary_file_even_at_the_right_size() {
+    use hirsel_rt_kernel::telemetry::{Config, Mapping};
+    use std::os::fd::AsFd;
+    let shape = Config {
+        units: 2,
+        tied: 1,
+        ring_bytes: 4096,
+        open_spans: 8,
+        counters: 4,
+        histograms: 4,
+    };
+    let file = tempfile::tempfile().unwrap();
+    let size = hirsel_rt_kernel::host::sys::shared_memory_size(shape.region_bytes().unwrap());
+    file.set_len(size).unwrap();
+    assert!(Mapping::open(file.as_fd(), Some(shape)).is_err());
+}

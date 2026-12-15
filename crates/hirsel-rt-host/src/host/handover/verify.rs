@@ -38,7 +38,8 @@ pub(super) fn identity(
     let raw = fd.as_raw_fd();
     let socket = |key| get_int(raw, libc::SOL_SOCKET, key).map_err(|_| Error::UnsupportedSocket);
     if socket(libc::SO_TYPE)? != libc::SOCK_STREAM
-        || (socket(libc::SO_ACCEPTCONN)? != 0) != listener
+        || hirsel_rt_kernel::host::sys::listening(raw).map_err(|_| Error::UnsupportedSocket)?
+            != listener
     {
         return Err(Error::UnsupportedSocket);
     }

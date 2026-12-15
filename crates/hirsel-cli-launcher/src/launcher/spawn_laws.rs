@@ -45,7 +45,7 @@ fn edge_http_ingress_inherits_listener_and_telemetry() {
     std::fs::write(
         &program,
         r#"#!/usr/bin/env python3
-import os, socket, struct, sys
+import mmap, os, socket, struct, sys
 if sys.argv[1] == "ctl":
     operator = socket.socket(fileno=3)
     operator.settimeout(8)
@@ -66,14 +66,17 @@ http = socket.socket(fileno=6)
 https = socket.socket(fileno=5)
 quic = socket.socket(fileno=7)
 assert http.getsockname() != https.getsockname() == quic.getsockname()
-assert https.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
+with socket.create_connection(https.getsockname()) as client:
+    peer, _ = https.accept()
+    peer.close()
 assert quic.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_DGRAM
 with socket.create_connection(http.getsockname()) as client:
     client.sendall(b"http")
     peer, _ = http.accept()
     assert peer.recv(4, socket.MSG_WAITALL) == b"http"
 assert os.environ["HIRSEL_TELEMETRY_SINK"] == f"{parent}:9"
-assert struct.unpack("<6Q", os.pread(9, 48, 0)) == (3, 2, 4096, 8, 4, 4)
+with mmap.mmap(9, 48, access=mmap.ACCESS_READ) as sink:
+    assert struct.unpack("<6Q", sink[:]) == (3, 2, 4096, 8, 4, 4)
 with socket.socket(socket.AF_UNIX) as ctl:
     ctl.connect("operator.sock")
     ctl.sendall(b"edge HTTP and sink received")

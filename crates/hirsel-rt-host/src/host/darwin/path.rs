@@ -13,6 +13,23 @@ use std::{
 
 use hirsel_core_ids::darwin_abi::O_RESOLVE_BENEATH;
 
+/// The launcher's /dev/fd/N is a device node. O_DIRECTORY would reject
+/// the node before Darwin can duplicate the slot. Check the duplicate,
+/// never a path reconstructed from the descriptor.
+pub(crate) fn directory_slot(path: &std::path::Path) -> Option<io::Result<OwnedFd>> {
+    use std::os::unix::ffi::OsStrExt;
+    let number = path.as_os_str().as_bytes().strip_prefix(b"/dev/fd/")?;
+    if number.is_empty() || !number.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(std::fs::File::open(path).and_then(|file| {
+        if !file.metadata()?.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        Ok(file.into())
+    }))
+}
+
 /// Current filesystem name of this pinned file.
 pub(crate) fn file_path(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
     hirsel_rt_kernel::host::sys::file_path(file.as_raw_fd())

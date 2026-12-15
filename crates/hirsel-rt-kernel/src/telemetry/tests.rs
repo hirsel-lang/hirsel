@@ -377,3 +377,17 @@ fn packed_slot_reuse_isolates_executions() {
         "Place B must never see Place A's records"
     );
 }
+
+#[test]
+fn sink_requires_shared_memory_of_the_declared_size() {
+    let shape = config(4096);
+    let fd = Mapping::create(shape).unwrap();
+    assert_eq!(
+        Mapping::open(fd.as_fd(), None).unwrap().region().config(),
+        shape
+    );
+    assert!(Mapping::open(fd.as_fd(), Some(config(1 << 20))).is_err());
+    let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let error = Mapping::open(stream.as_fd(), Some(shape)).err().unwrap();
+    assert!(error.to_string().contains("not a shared memory object"));
+}

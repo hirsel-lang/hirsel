@@ -97,17 +97,14 @@ fn assigned_reader_attaches_and_withdraws_without_holder_tenure() {
     const ISOLATED: &str = "HIRSEL_LAW_READER_CONFIG";
     if std::env::var_os(ISOLATED).is_none() {
         let config = tempfile::tempdir_in("/tmp").unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "launcher::laws::assigned_reader_attaches_and_withdraws_without_holder_tenure",
-                "--nocapture",
-            ])
+        let mut child = hirsel_test_platform::process::command();
+        child
             .env(ISOLATED, "1")
-            .env("XDG_CONFIG_HOME", config.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+            .env("XDG_CONFIG_HOME", config.path());
+        hirsel_test_platform::process::run_exactly(
+            child,
+            "launcher::laws::assigned_reader_attaches_and_withdraws_without_holder_tenure",
+        );
         return;
     }
     let mut rig = rig(&[

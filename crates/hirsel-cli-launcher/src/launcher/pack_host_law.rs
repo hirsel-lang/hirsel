@@ -9,12 +9,17 @@ const PACK_HOST: &str = r#"#!/usr/bin/env python3
 import os, socket, struct
 orders = socket.socket(fileno=3)
 child = open("child", "rb").read()
+def exact(stream, size, data=b""):
+    while len(data) < size:
+        part = stream.recv(size - len(data))
+        if not part:
+            raise EOFError(f"{stream}: received {len(data)} of {size} bytes")
+        data += part
+    return data
 def order():
     head, fds, _, _ = socket.recv_fds(orders, 4, 8)
-    size = struct.unpack("<I", head)[0]
-    body = b""
-    while len(body) < size:
-        body += orders.recv(size - len(body))
+    size = struct.unpack("<I", exact(orders, 4, head))[0]
+    body = exact(orders, size)
     return struct.unpack("<I", body[:4])[0], body, fds
 def tell(body):
     orders.sendall(struct.pack("<I", len(body)) + body)
@@ -48,8 +53,8 @@ while True:
             tag, body, _ = order()
             assert tag == 4 and body[4:4 + len(child)] == child and quiet()
             tell(struct.pack("<I", 4) + child)
-            head = life.recv(4, socket.MSG_WAITALL)
-            frame = head + life.recv(struct.unpack("<I", head)[0], socket.MSG_WAITALL)
+            head = exact(life, 4)
+            frame = head + exact(life, struct.unpack("<I", head)[0])
             open("relayed.part", "wb").write(frame)
             os.rename("relayed.part", "relayed")
             life.sendall(open(refusal, "rb").read())
@@ -633,7 +638,8 @@ def tell(body):
     orders.sendall(struct.pack("<I", len(body)) + body)
 tag, body, fds = order()
 assert tag == 1 and len(fds) == 6 and child[:-12] in body, (tag, len(fds))
-assert open(os.path.join("/dev/fd", str(fds[4]), "web/index.html"), "rb").read() == b"<h1>held</h1>"
+with os.fdopen(os.open("web/index.html", os.O_RDONLY, dir_fd=fds[4]), "rb") as page:
+    assert page.read() == b"<h1>held</h1>"
 open("ordered", "wb").close()
 while not os.path.exists("go"):
     time.sleep(0.01)

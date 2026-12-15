@@ -56,7 +56,7 @@ fn group_requests_touch_only_their_own_directory() {
     fs::write(
         rig.dir.path().join("image-0"),
         format!(
-            "#!/bin/sh\nstat -c '%d %i' . >> '{}'\nexec sleep 30\n",
+            "#!/bin/sh\npython3 -c 'import os; s = os.stat(\".\"); print(s.st_dev, s.st_ino)' >> '{}'\nexec sleep 30\n",
             record(&rig).display()
         ),
     )
@@ -65,7 +65,7 @@ fn group_requests_touch_only_their_own_directory() {
     fs::write(
         &worker,
         format!(
-            "#!/bin/sh\nstat -L -c '%d %i' /dev/fd/8 >> '{0}'\nstat -c '%d %i' . >> '{0}'\n",
+            "#!/bin/sh\npython3 -c 'import os; s = os.fstat(8); print(s.st_dev, s.st_ino)' >> '{0}'\npython3 -c 'import os; s = os.stat(\".\"); print(s.st_dev, s.st_ino)' >> '{0}'\n",
             record(&rig).display()
         ),
     )
@@ -153,9 +153,17 @@ fn group_requests_touch_only_their_own_directory() {
                         fs::create_dir_all(leaf.join("sub")).unwrap();
                         symlink(&sentinel, leaf.join("escape")).unwrap();
                         symlink(&other, leaf.join("b")).unwrap();
-                        fs::write(leaf.join(OsStr::from_bytes(b"\xff")), b"raw").unwrap();
-                        symlink(&sentinel, leaf.join("sub").join(OsStr::from_bytes(b"\xfe")))
-                            .unwrap();
+                        fs::write(
+                            leaf.join(OsStr::from_bytes(crate::host::fixtures::REAP_NAMES[0])),
+                            b"raw",
+                        )
+                        .unwrap();
+                        symlink(
+                            &sentinel,
+                            leaf.join("sub")
+                                .join(OsStr::from_bytes(crate::host::fixtures::REAP_NAMES[1])),
+                        )
+                        .unwrap();
                     }
                     Leaf::Link => symlink(&other, &leaf).unwrap(),
                 }
@@ -335,7 +343,7 @@ fn place_directories_refuse_links_reap_older_and_drop_safely() {
     fs::write(
         rig.dir.path().join("image-0"),
         format!(
-            "#!/bin/sh\nstat -c '%d %i' . >> '{}'\nexec sleep 30\n",
+            "#!/bin/sh\npython3 -c 'import os; s = os.stat(\".\"); print(s.st_dev, s.st_ino)' >> '{}'\nexec sleep 30\n",
             record.display()
         ),
     )
@@ -500,7 +508,12 @@ fn place_directories_refuse_links_reap_older_and_drop_safely() {
     fs::create_dir_all(p41.join("1")).unwrap();
     fs::write(p41.join("1/stale"), b"old").unwrap();
     symlink(&sentinel, p41.join("1/escape")).unwrap();
-    fs::write(p41.join("1").join(OsStr::from_bytes(b"\xff")), b"raw").unwrap();
+    fs::write(
+        p41.join("1")
+            .join(OsStr::from_bytes(crate::host::fixtures::REAP_NAMES[0])),
+        b"raw",
+    )
+    .unwrap();
     let c3 = Child {
         group: g1.clone(),
         role: Role::Serving(3),

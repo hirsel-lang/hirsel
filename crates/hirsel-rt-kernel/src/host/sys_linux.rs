@@ -661,6 +661,11 @@ pub unsafe fn writev_pipe_nosigpipe(fd: i32, parts: &[libc::iovec; 2]) -> Result
     }
 }
 
+/// A memfd reports a regular file. Its seals are checked separately.
+pub(crate) fn shared_memory_object(_fd: RawFd, mode: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFREG
+}
+
 /// An unnamed shared memory object of `bytes`, sealed against growing and shrinking: a
 /// telemetry sink region (launch.md "The Telemetry Unit").
 pub fn shared_memory(bytes: u64) -> io::Result<OwnedFd> {

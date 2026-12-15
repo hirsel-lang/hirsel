@@ -22,16 +22,15 @@ pub enum Directory {
 }
 
 pub fn open(path: &Path) -> io::Result<OwnedFd> {
-    File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY)
-        .open(path)
-        .map(Into::into)
+    open_in(None, path)
 }
 
 /// Open `path` with `base` as the directory a relative path starts from.
 /// Without a base that is the process's working directory.
 pub(crate) fn open_in(base: Option<BorrowedFd<'_>>, path: &Path) -> io::Result<OwnedFd> {
+    if let Some(fd) = crate::host::path::directory_slot(path) {
+        return fd;
+    }
     open_directory_at(base, path, libc::O_RDONLY | libc::O_DIRECTORY)
 }
 

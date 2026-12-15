@@ -188,6 +188,12 @@ pub fn socket_domain(fd: RawFd) -> io::Result<libc::c_int> {
     Ok(libc::c_int::from(address.ss_family))
 }
 
+/// iOS has no launcher descriptor inspection. Refuse unverified sockets.
+#[cfg(target_os = "ios")]
+pub fn listening(_fd: RawFd) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Whether the socket `fd` is listening. Darwin's `getsockopt` refuses
 /// `SO_ACCEPTCONN` with ENOPROTOOPT, so the flag is read from the socket's
 /// `so_options` in `proc_pidfdinfo`'s `socket_fdinfo` (792 bytes, options
@@ -795,6 +801,31 @@ pub unsafe fn writev_pipe_nosigpipe(fd: i32, parts: &[libc::iovec; 2]) -> Result
             }
         }
     }
+}
+
+/// XNU's pshm_stat returns only permissions. PROC_PIDFDPSHMINFO
+/// verifies DTYPE_PSXSHM before copying out a pshm_fdinfo record.
+#[cfg(target_os = "macos")]
+pub(crate) fn shared_memory_object(fd: RawFd, mode: libc::mode_t) -> bool {
+    const PROC_PIDFDPSHMINFO: libc::c_int = 5;
+    let mut info = [0u8; 2048];
+    // SAFETY: the kernel checks the buffer size and writes at most that many bytes.
+    mode & libc::S_IFMT == 0
+        && unsafe {
+            libc::proc_pidfdinfo(
+                libc::getpid(),
+                fd,
+                PROC_PIDFDPSHMINFO,
+                info.as_mut_ptr().cast(),
+                info.len() as libc::c_int,
+            ) > 0
+        }
+}
+
+/// iOS has no proc_pidfdinfo to verify a launcher-supplied sink.
+#[cfg(target_os = "ios")]
+pub(crate) fn shared_memory_object(_fd: RawFd, _mode: libc::mode_t) -> bool {
+    false
 }
 
 /// An unlinked POSIX shared memory object of `bytes`: a telemetry sink region

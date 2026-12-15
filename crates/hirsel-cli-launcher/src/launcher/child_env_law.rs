@@ -38,7 +38,9 @@ const COMPILER: [&str; 11] = [
 
 const RESERVED: [&str; 4] = ["HIRSEL_", "LISTEN_", "LD_", "DYLD_"];
 
-const NAMES: &str = "env -0 | sed -z 's/=.*//' | tr '\\0' '\\n' | grep -vx PWD | sort";
+// Read the environment directly. A shell synthesizes variables, and BSD
+// sed cannot split the output of GNU env -0.
+const NAMES: &str = r#"print "$_\n" for sort grep { $_ ne "PWD" } keys %ENV;"#;
 
 fn names(bytes: &[u8]) -> BTreeSet<String> {
     String::from_utf8(bytes.to_vec())
@@ -59,7 +61,7 @@ fn fresh_reports(dir: &Path) {
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::write(&path, format!("#!/usr/bin/perl\n{body}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
@@ -171,9 +173,8 @@ fn children_inherit_only_their_allowlist() {
             .unwrap()
             .subsec_nanos();
         let tag = format!("{:X}X{nanos:X}", std::process::id());
-        let mut law = std::process::Command::new(std::env::current_exe().unwrap());
-        law.args(["--exact", LAW, "--nocapture"])
-            .env(ROLE, &tag)
+        let mut law = hirsel_test_platform::process::command();
+        law.env(ROLE, &tag)
             .env(format!("UNLISTED_{tag}"), "secret")
             .env(format!("GRANTED_{tag}"), "granted")
             .env("HIRSEL_NETWORK_SETTINGS", "/nonexistent")
@@ -195,8 +196,7 @@ fn children_inherit_only_their_allowlist() {
         }
         let host_config = tempfile::tempdir().unwrap();
         law.env("XDG_CONFIG_HOME", host_config.path());
-        let status = law.status().unwrap();
-        assert!(status.success(), "the launcher process failed: {status}");
+        hirsel_test_platform::process::run_exactly(law, LAW);
         return;
     }
     let tag = std::env::var(ROLE).unwrap();
@@ -205,12 +205,18 @@ fn children_inherit_only_their_allowlist() {
     let work = dir.path();
 
     let report = format!(
-        "{NAMES} > \"$PWD/names\"; \
-         printf '%s\\n' \"$XDG_CONFIG_HOME\" \"$XDG_CACHE_HOME\" \"$XDG_DATA_HOME\" \
-         \"$XDG_STATE_HOME\" > \"$PWD/bases\""
+        r#"
+open STDOUT, ">", "names" or die $!;
+{NAMES}
+open STDOUT, ">", "bases" or die $!;
+print "$ENV{{$_}}\n" for qw(XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME);
+"#
     );
     let state = super::super::private_dir(work.join("state")).unwrap();
-    let scripts = images(work, &[&report, &report, &report]);
+    let mut scripts = images(work, &[]);
+    scripts.scripts = (0..3)
+        .map(|i| script(work, &format!("image-{i}"), &report))
+        .collect();
     let launcher = Launcher::new(&state, Leader, || Ok(Granted(scripts))).unwrap();
     let mut rig = Rig {
         dir: tempfile::tempdir().unwrap(),
@@ -297,7 +303,7 @@ fn children_inherit_only_their_allowlist() {
     rig.launcher.supervisor.store_control = Some(script(
         work,
         "store-control",
-        &format!("{NAMES} > \"$PWD/names\""),
+        &format!(r#"open STDOUT, ">", "names" or die $!; {NAMES}"#),
     ));
     let control = role(Role::StoreControl(1));
     rig.ask(Request::Start(Launch {
@@ -533,15 +539,12 @@ const RESERVED_LAW: &str =
 fn reserved_env_overrides_or_clears_the_invokers_value() {
     use hirsel_core_net::{EnvPatterns, ReservedEnv, ReservedEnvRefusal};
     if std::env::var_os(ROLE).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", RESERVED_LAW, "--nocapture"])
-            .env(ROLE, "reserved")
+        let mut law = hirsel_test_platform::process::command();
+        law.env(ROLE, "reserved")
             .env("APPLINK_ABSENT", "shell")
             .env("APPLINK_BOUND", "shell")
-            .env("APPLINK_OTHER", "kept")
-            .status()
-            .unwrap();
-        assert!(status.success(), "the launcher process failed: {status}");
+            .env("APPLINK_OTHER", "kept");
+        hirsel_test_platform::process::run_exactly(law, RESERVED_LAW);
         return;
     }
     let patterns = EnvPatterns::parse("APPLINK_*,TMPDIR,XDG_*").unwrap();

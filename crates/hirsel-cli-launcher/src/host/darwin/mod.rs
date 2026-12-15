@@ -35,3 +35,6 @@ pub(crate) fn fd_report(fd: RawFd) -> String {
 }
 
 pub(crate) const SESSION_LEADER: &str = "case $(ps -o stat= -p $$) in *s*) ;; *) exit 24 ;; esac";
+
+// APFS requires Unicode names. Linux also exercises non-UTF-8 directory entries.
+pub(crate) const REAP_NAMES: [&[u8]; 2] = ["λ".as_bytes(), "δ".as_bytes()];

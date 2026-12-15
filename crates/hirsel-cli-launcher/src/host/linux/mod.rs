@@ -22,3 +22,6 @@ pub(crate) fn fd_report(fd: RawFd) -> String {
 }
 
 pub(crate) const SESSION_LEADER: &str = "read -r pid name state parent pgrp sid rest < /proc/$$/stat; test \"$sid\" = \"$$\" || exit 24";
+
+// APFS requires Unicode names. Linux also exercises non-UTF-8 directory entries.
+pub(crate) const REAP_NAMES: [&[u8]; 2] = [b"\xff", b"\xfe"];

@@ -656,7 +656,11 @@ fn asset_collection_keeps_what_the_roots_and_fence_name_and_removes_the_rest() {
 
 #[test]
 fn a_dedicated_child_reads_its_tree_and_keeps_its_generation_while_held() {
-    let mut rig = rig(&["cat /dev/fd/$HIRSEL_ASSETS/web/page.txt > asset-read\nexec sleep 30"]);
+    let mut rig = rig(&[r#"python3 -c 'import os
+fd = os.open("web/page.txt", os.O_RDONLY, dir_fd=int(os.environ["HIRSEL_ASSETS"]))
+with os.fdopen(fd, "rb") as page:
+    os.write(1, page.read())' > asset-read
+exec sleep 30"#]);
     let work = rig.work();
     rig.bind();
     let digest = stage_assets(&mut rig, 1, &[("web/page.txt", b"page")]);

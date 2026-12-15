@@ -322,18 +322,23 @@ fn dev_start_drops_inherited_recording_and_launch_rights() {
 
 #[test]
 fn dev_slab_keeps_the_callers_environment() {
-    const LAW: &str = "launcher::laws::dev_slab_keeps_the_callers_environment";
-    const REPORT: &str = "SLAB_ENVIRONMENT_LAW_REPORT";
-    if let Some(report) = std::env::var_os(REPORT) {
-        let seen = |name| std::env::var(name).unwrap_or_else(|_| "unset".into());
-        fs::write(report, format!("{} {}", seen("PWD"), seen("A.B"))).unwrap();
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
     let program = dir.path().join("place");
-    let host = std::env::current_exe().unwrap();
+    // A shell would rewrite PWD and discard A.B. Read the host's environment directly.
+    let host = dir.path().join("slab-host");
+    fs::write(
+        &host,
+        r#"#!/usr/bin/perl
+use strict;
+die unless @ARGV == 2 && $ARGV[0] eq $ENV{SLAB_PATH} && $ARGV[1] eq "marker";
+open my $out, ">", $ENV{SLAB_REPORT} or die $!;
+print $out "$ENV{PWD} $ENV{'A.B'}";
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
     let image = hirsel_mod::slab::Image {
         target: hirsel_core_layout::Target::X86_64Linux,
         text_align: 16,
@@ -353,10 +358,10 @@ fn dev_slab_keeps_the_callers_environment() {
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     let report = dir.path().join("report");
     let elsewhere = dir.path().display().to_string();
-    let mut command =
-        super::dev::plain(&program, &[LAW, "--exact", "--nocapture"].map(String::from));
+    let mut command = super::dev::plain(&program, &["marker".into()]);
     command
-        .env(REPORT, &report)
+        .env("SLAB_PATH", &program)
+        .env("SLAB_REPORT", &report)
         .env("PWD", &elsewhere)
         .env("A.B", "1");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -367,6 +372,7 @@ fn dev_slab_keeps_the_callers_environment() {
         assert!(Instant::now() < end, "dev slab did not exit");
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(child.exited().unwrap(), Some(Status::Code(0)));
     assert_eq!(
         fs::read_to_string(&report).unwrap(),
         format!("{elsewhere} 1")
@@ -525,13 +531,9 @@ fn streamed_seat_rights_and_object_link() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let xdg = dir.path().join("xdg");
         fs::create_dir_all(&xdg).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", LAW, "--nocapture"])
-            .env(ISOLATED, dir.path())
-            .env("XDG_CONFIG_HOME", &xdg)
-            .status()
-            .unwrap();
-        assert!(status.success(), "streamed seat law failed: {status}");
+        let mut child = hirsel_test_platform::process::command();
+        child.env(ISOLATED, dir.path()).env("XDG_CONFIG_HOME", &xdg);
+        hirsel_test_platform::process::run_exactly(child, LAW);
         return;
     }
 
@@ -591,7 +593,7 @@ def checkpoint_receipt(rights):
 def check_unnamed_stream(fd):
     s = socket.socket(fileno=fd)
     assert s.family == socket.AF_UNIX and s.type == socket.SOCK_STREAM
-    assert s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 0
+    # A successful peer query proves this is connected, never listening.
     assert s.getsockname() == "" and s.getpeername() == ""
     return s
 "#;

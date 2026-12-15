@@ -45,8 +45,7 @@ exec sleep 30"]);
         format!(
             r#"#!/bin/sh
 set -eu
-test -d /dev/fd/8
-test -d /dev/fd/9
+python3 -c 'import os, stat; assert all(stat.S_ISDIR(os.fstat(fd).st_mode) for fd in (8, 9))'
 printf '%s' "$1" > control-input
 cat opened
 dd bs=1 count={} of=command 2>/dev/null
@@ -181,7 +180,7 @@ fn seated_store_control_and_install_receive_seat_rights_and_place_dir() {
     fs::write(
         &worker,
         format!(
-            "#!/bin/sh\nset -eu\nstat -c '%d %i' . > '{}'\nprintf '%s' \"${{HIRSEL_SECRET_RIGHTS-unset}}\" > '{}'\ncat /dev/fd/3 > '{}'\n",
+            "#!/bin/sh\nset -eu\npython3 -c 'import os; s = os.stat(\".\"); print(s.st_dev, s.st_ino)' > '{}'\nprintf '%s' \"${{HIRSEL_SECRET_RIGHTS-unset}}\" > '{}'\ncat <&3 > '{}'\n",
             ctrl_cwd.display(),
             ctrl_env.display(),
             ctrl_rights.display(),
@@ -269,7 +268,7 @@ fn seated_store_control_and_install_receive_seat_rights_and_place_dir() {
     fs::write(
         rig.dir.path().join("image-0"),
         format!(
-            "#!/bin/sh\nset -eu\nstat -c '%d %i' . > '{}'\ncat /dev/fd/3 > '{}'\n",
+            "#!/bin/sh\nset -eu\npython3 -c 'import os; s = os.stat(\".\"); print(s.st_dev, s.st_ino)' > '{}'\ncat <&3 > '{}'\n",
             inst_cwd.display(),
             inst_rights.display(),
         ),

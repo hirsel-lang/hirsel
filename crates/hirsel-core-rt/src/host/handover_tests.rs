@@ -120,3 +120,23 @@ fn handover_rejects_non_tcp_descriptors_before_prepared() {
         ));
     }
 }
+
+#[test]
+fn listener_state_distinguishes_both_sides_of_a_connection() {
+    use hirsel_rt_kernel::host::sys::listening;
+    use std::os::fd::AsRawFd;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    let (journal, _peer) = UnixStream::pair().unwrap();
+    assert!(listening(listener.as_raw_fd()).unwrap());
+    for fd in [
+        client.as_raw_fd(),
+        accepted.as_raw_fd(),
+        journal.as_raw_fd(),
+    ] {
+        assert!(!listening(fd).unwrap());
+    }
+    let (pipe, _) = std::io::pipe().unwrap();
+    assert!(listening(pipe.as_raw_fd()).is_err());
+}

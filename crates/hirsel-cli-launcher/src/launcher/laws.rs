@@ -485,6 +485,7 @@ fn group_one_head() {
 #[test]
 fn workload_residents_sample_only_the_requested_live_leader() {
     let mut rig = rig(&[r#"
+touch sample-ready
 while ! test -f report-depth; do sleep .01; done
 printf "\024\000\000\000\037\000\000\000\021\000\000\000\000\000\000\000\003\000\000\000\000\000\000\000" >&4
 printf "\010\000\000\000\032\000\000\000\001\000\000\000" >&4
@@ -506,6 +507,12 @@ exec sleep 30
             .unwrap()
             .as_millis() as u64
     };
+    // A newly spawned leader can still have a zero resident set during exec.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !work.join("sample-ready").exists() {
+        assert!(Instant::now() < deadline, "the live leader never ran");
+        rig.launcher.turn(Duration::from_millis(20)).unwrap();
+    }
     let before = clock();
     let sampled = rig.ask(query.clone());
     let [Event::WorkloadsSampled(15, samples)] = sampled.as_slice() else {
@@ -713,7 +720,8 @@ fn session_admission() {
     )
     .unwrap();
     rig.launcher.admit_with(admission).unwrap();
-    let fixture = Fixture::leaf();
+    let mut fixture = Fixture::leaf();
+    fixture.recipe.launch.target = hirsel_core_driver::host::HOST_TARGET.triple().to_owned();
     let (root, _) = fixture.request();
     let admit = |a: u64, root: &[u8], deadline_ms| {
         Request::Admit(
@@ -868,8 +876,10 @@ fn session_admission() {
                 "Release must discard the unpublished recipe"
             );
         } else {
-            rig.until(|events| events.iter().any(finished));
-            assert_eq!(fs::read(&recipe_path).unwrap(), fixture.recipe.encode());
+            let events = rig.until(|events| events.iter().any(finished));
+            let published = fs::read(&recipe_path)
+                .unwrap_or_else(|e| panic!("recipe publication: {e}, events: {events:?}"));
+            assert_eq!(published, fixture.recipe.encode());
         }
     }
 }

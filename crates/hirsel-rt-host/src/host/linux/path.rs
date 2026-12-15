@@ -11,6 +11,11 @@ use std::{
 
 pub(crate) use std::fs::canonicalize;
 
+/// Linux follows the descriptor link with O_DIRECTORY in openat.
+pub(crate) fn directory_slot(_path: &std::path::Path) -> Option<io::Result<OwnedFd>> {
+    None
+}
+
 /// Current filesystem name of this pinned file.
 pub(crate) fn file_path(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
     hirsel_rt_kernel::host::sys::file_path(file.as_raw_fd())

@@ -106,17 +106,7 @@ fn verify_journal_stream(fd: OwnedFd) -> io::Result<OwnedFd> {
         {
             return Err(refusal());
         }
-        let mut listening: libc::c_int = 0;
-        let mut listening_len = std::mem::size_of_val(&listening) as libc::socklen_t;
-        if libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_ACCEPTCONN,
-            (&raw mut listening).cast(),
-            &mut listening_len,
-        ) < 0
-            || listening != 0
-        {
+        if hirsel_rt_kernel::host::sys::listening(fd.as_raw_fd()).map_err(|_| refusal())? {
             return Err(refusal());
         }
         let mut addr: libc::sockaddr_storage = std::mem::zeroed();

@@ -49,7 +49,7 @@ fn serving_process_worker_caps_follow_the_launcher_mode() {
         )
     });
 
-    let program = Path::new("/bin/true");
+    let program = Path::new("/usr/bin/true");
     let mut rig = laws::rig(&[]);
     let cwd = rig.dir.path();
     let supervisor = &mut rig.launcher.supervisor;

@@ -527,7 +527,16 @@ mod tests {
         let mut events = [ReadyEvent::EMPTY; 16];
         loop {
             let left = end.saturating_duration_since(std::time::Instant::now());
-            assert!(!left.is_zero(), "Directory fork worker did not answer");
+            if left.is_zero() {
+                let job = forks.running.as_ref().expect("pending Directory fork");
+                panic!(
+                    "Directory fork worker {} did not answer generation {} (exited {}, output bytes {:?})",
+                    job.child.pid(),
+                    job.generation,
+                    job.child.exited(),
+                    job.out.metadata().map(|m| m.len()),
+                );
+            }
             let n = poll.wait(Some(left), &mut events).unwrap();
             if let Some(answer) = forks.turn(&events[..n]) {
                 return answer;

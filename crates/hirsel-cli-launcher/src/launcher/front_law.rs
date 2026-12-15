@@ -840,18 +840,24 @@ open("rights_received", "x").close()
         .env(PROVISION, work.path())
         .env("XDG_CONFIG_HOME", &config);
     hirsel_test_platform::process::run_exactly(provision, LAW);
+    let log = work.path().join("launcher.log");
     let mut launcher = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", LAW, "--nocapture"])
         .env(WORK, work.path())
         .env("XDG_CONFIG_HOME", config)
+        .stdout(fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = launcher.try_wait().unwrap() {
-            assert!(
-                status.success(),
-                "secret rights test launcher exited {status}"
+            hirsel_test_platform::process::assert_exact_pass(
+                LAW,
+                &std::process::Output {
+                    status,
+                    stdout: fs::read(&log).unwrap(),
+                    stderr: vec![],
+                },
             );
             break;
         }
