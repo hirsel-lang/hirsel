@@ -31,6 +31,9 @@ fn round_up(bytes: usize, page: usize) -> usize {
 
 struct Mapping(*mut u8, usize);
 
+#[cfg(test)]
+mod reservations;
+
 // SAFETY: a mapping is owned by exactly one holder at a time, and shared
 // references only read its address and length.
 unsafe impl Send for Mapping {}
@@ -38,6 +41,8 @@ unsafe impl Sync for Mapping {}
 
 impl Mapping {
     fn reserve(len: usize) -> std::io::Result<Self> {
+        #[cfg(test)]
+        let mut totals = reservations::lock();
         // SAFETY: a fresh anonymous mapping aliases nothing.
         let at = unsafe {
             libc::mmap(
@@ -50,8 +55,14 @@ impl Mapping {
             )
         };
         if at == libc::MAP_FAILED {
+            #[cfg(test)]
+            {
+                totals.failures += 1;
+            }
             return Err(std::io::Error::last_os_error());
         }
+        #[cfg(test)]
+        totals.reserve(len);
         Ok(Self(at.cast(), len))
     }
 
@@ -95,8 +106,15 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
+        #[cfg(test)]
+        let mut totals = reservations::lock();
         // SAFETY: the mapping is owned and no longer used.
-        unsafe { libc::munmap(self.0.cast(), self.1) };
+        let _status = unsafe { libc::munmap(self.0.cast(), self.1) };
+        #[cfg(test)]
+        {
+            assert_eq!(_status, 0, "{}", std::io::Error::last_os_error());
+            totals.release(self.1);
+        }
     }
 }
 
@@ -112,6 +130,10 @@ impl Idle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = slots.iter().rposition(|slot| slot.1 == len)?;
+        #[cfg(test)]
+        {
+            reservations::lock().reuses += 1;
+        }
         Some(slots.swap_remove(at))
     }
 

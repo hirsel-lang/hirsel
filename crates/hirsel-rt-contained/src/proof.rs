@@ -543,15 +543,19 @@ fn unbounded_loop_observes_a_pending_request_at_the_first_fuel_yield() {
     assert_eq!(observed, [tasks::CANCELLED]);
 }
 
-#[test]
-fn growth_debits_and_refusals_return_to_the_task() {
-    let guest = module(
+pub(super) fn growth_module() -> Guest {
+    module(
         b"\x00asm\x01\x00\x00\x00\
         \x01\x06\x01\x60\x01\x7f\x01\x7f\
         \x03\x02\x01\x00\x05\x05\x01\x01\x01\x80\x20\
         \x07\x11\x02\x06memory\x02\x00\x04grow\x00\x00\
         \x0a\x08\x01\x06\x00\x20\x00\x40\x00\x0b",
-    );
+    )
+}
+
+#[test]
+fn growth_debits_and_refusals_return_to_the_task() {
+    let guest = growth_module();
     let events = root(|ctx| unsafe {
         let before = (*ctx).available();
         let mut fixture = Fixture::new(ctx, &guest, "grow");
