@@ -181,8 +181,7 @@ fn seal_group_frames(
 
 pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] waits {
     let limit = group_payload(int.widen(input.group_bytes))
-    let inbox_room = option
-        .unwrap(charge.seq(bytes[u8], log_chunk_bytes(int.widen(input.group_bytes))))
+    let inbox_room = log_inbox_room(int.widen(input.group_bytes))
     let made: Result[
         (core.Client[DirJournalMsg], Inbox[DirJournalMsg]),
         Capacity,
@@ -283,6 +282,26 @@ fn terminal_cause(failure: types.Failure) -> IoError {
     }
 }
 
+fn return_credit(returned: core.Client[()]) {
+    // Each credit was consumed before sending its group. Close can discard returns.
+    if let Error(Full(_)) = conn.try_send(returned, ()) {
+        fail("store: duplicate group credit")
+    }
+}
+
+fn log_issue(number: u64, frames: u64, size: u64, sync: u64) {
+    prof.mark(
+        prof.STAGE_LOG_ISSUE,
+        prof.EDGE_END,
+        prof.ENTITY_GROUP,
+        number,
+        frames,
+        size,
+        prof.REASON_NONE,
+    )
+    prof.link(prof.ENTITY_GROUP, number, prof.ENTITY_SYNC, sync)
+}
+
 fn log_unit_run(
     d: Dir,
     clock: Clock,
@@ -320,10 +339,14 @@ fn log_unit_run(
     let mut schema_binding = take initial_binding
     let mut oversized_bytes = 0u64
     let mut timing: Option[WaitBatch] = None
+    let mut pending_command: Option[DirJournalMsg] = None
     loop forever {
-        let mut next_message: Option[DirJournalMsg] = None
+        let mut next_message = replace(mut pending_command, None)
         let mut closing = false
-        if groups != 0 && oversized_bytes == 0 && list.len(active) == 0 {
+        if option.is_none(next_message)
+            && groups != 0
+            && oversized_bytes == 0
+            && list.len(active) == 0 {
             let pending: Result[DirJournalMsg, InboxPoll] = if let Some(due) = end_due {
                 if host.mono_ns(clock) >= due {
                     Error(Empty)
@@ -383,11 +406,13 @@ fn log_unit_run(
         let mut rotate_target: Option[(u64, u64)] = None
         let mut group_bytes = 0u64
         let mut last_frame = 0u64
-        let frames: u64 = match next_message {
+        let mut frames: u64 = match next_message {
             Some(Group(_, _, _, count)) => int.widen(count),
             Some(OversizedEnd(..)) => 1u64,
             _ => 0u64,
         }
+        let first_frames = frames
+        let mut first_ack: Option[(u64, u64)] = None
         if option.is_some(trace_writer) && option.is_none(timing) {
             match next_message {
                 Some(Group(..))
@@ -416,32 +441,54 @@ fn log_unit_run(
                 continue
             },
             Some(Group(take chunk, number, size, _)) => {
-                prof.mark(
-                    prof.STAGE_LOG_ISSUE,
-                    prof.EDGE_END,
-                    prof.ENTITY_GROUP,
-                    number,
-                    frames,
-                    size,
-                    prof.REASON_NONE,
-                )
-                prof.link(prof.ENTITY_GROUP, number, prof.ENTITY_SYNC, number)
+                group_bytes = size
+                last_frame = number
+                let mut second: Option[Bytes] = None
+                // The two credits bound this drain. Keep a non-fitting command
+                // at the front, including a partial group, barrier or rotation.
+                if buffered_groups + groups + 1 < int.widen(cadence_spec.end_groups) {
+                    match conn.try_receive(receive) {
+                        Ok(Group(take more, next, n, count)) if n <= group_room - size => {
+                            second = Some(take more)
+                            group_bytes += n
+                            last_frame = next
+                            log_issue(next, int.widen(count), n, next)
+                            first_ack = Some((number, written + size))
+                            frames += int.widen(count)
+                        },
+                        Ok(take other) => {
+                            pending_command = Some(take other)
+                        },
+                        Error(Capacity(c)) => return Error(Full(Allocation(c))),
+                        Error(Empty) | Error(Closed) => (),
+                    }
+                }
+                log_issue(number, first_frames, size, last_frame)
                 prof.mark(
                     prof.STAGE_LOG_SYNC,
                     prof.EDGE_BEGIN,
                     prof.ENTITY_SYNC,
-                    number,
+                    last_frame,
                     frames,
-                    size,
+                    group_bytes,
                     prof.REASON_NONE,
                 )
-                if list.len(active) == 0u64 {
+                if list.len(active) == 0u64 && option.is_none(second) {
                     let mut batch = take chunk
+                    return_credit(returned)
                     seal_group_frames(mut batch, size, id, seq, end, mut schema_binding)
                     journal_append(mut segment_file, end, batch, clock, mut timing)?
                 } else {
+                    if list.capacity(active) == 0u64 {
+                        active = list.with_capacity(group_room)
+                    }
                     list.append(mut active, chunk)
-                    seal_group_frames(mut active, size, id, seq, end, mut schema_binding)
+                    return_credit(returned)
+                    if let Some(take more) = take second {
+                        list.append(mut active, more)
+                        return_credit(returned)
+                    }
+                    seal_group_frames(mut active, group_bytes, id, seq, end, mut schema_binding)
                     journal_append(mut segment_file, end, active, clock, mut timing)?
                     list.clear(mut active)
                 }
@@ -449,15 +496,11 @@ fn log_unit_run(
                     prof.STAGE_LOG_SYNC,
                     prof.EDGE_END,
                     prof.ENTITY_SYNC,
-                    number,
+                    last_frame,
                     frames,
-                    size,
+                    group_bytes,
                     prof.REASON_COMMIT,
                 )
-                // try_send-drop-ok: cap 1 is the one group buffer; the head sends no group until acquire_ready takes it back
-                let _ = conn.try_send(returned, ())
-                group_bytes = size
-                last_frame = number
             },
             Some(OversizedPart(take chunk)) => {
                 append_oversized_part(
@@ -482,6 +525,7 @@ fn log_unit_run(
                     total_size,
                     prof.REASON_NONE,
                 )
+                return_credit(returned)
                 append_oversized_part(
                     mut segment_file,
                     mut active,
@@ -512,8 +556,6 @@ fn log_unit_run(
                     total_size,
                     prof.REASON_COMMIT,
                 )
-                // try_send-drop-ok: cap 1 is the one group buffer; the head sends no group until acquire_ready takes it back
-                let _ = conn.try_send(returned, ())
                 group_bytes = total_size
                 last_frame = number
             },
@@ -552,6 +594,13 @@ fn log_unit_run(
                 0u64,
                 prof.REASON_NONE,
             )
+            if let Some((number, prefix)) = first_ack {
+                if let Error(_) = conn.send(send, DirJournaled(number, prefix)) {
+                    let _ = host.close(take segment_file)
+                    let _ = host.close(take end_handle)
+                    return Ok(())
+                }
+            }
             if let Error(_) = conn.send(send, DirJournaled(last_frame, written)) {
                 let _ = host.close(take segment_file)
                 let _ = host.close(take end_handle)
@@ -563,7 +612,11 @@ fn log_unit_run(
             // After the ack, so a writer woken by this notice finds it.
             // wake-only: a pending wake already wakes the receiver
             let _ = conn.try_send(synced, ())
-            groups += 1
+            groups += if option.is_some(first_ack) {
+                2u64
+            } else {
+                1u64
+            }
         }
         let rotate_now = option.is_some(rotate_target)
         let load_end = buffered_groups + groups >= int.widen(cadence_spec.end_groups)

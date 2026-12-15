@@ -1492,3 +1492,238 @@ fn journal_follow_publishes_byte_cap_prefix(
     assert(get(reading, sealed, rows, 6)? == None)
     close(take db)
 }
+
+type JournalGate: send {
+    port: core.Served[DirOp],
+    gates: Receiver[Sender[Sender[()]]],
+    clock: Clock,
+    refuse: bool,
+}
+
+fn journal_gate_server(take input: JournalGate) -> std.sim.fs.Fs waits {
+    let JournalGate(port: take port, gates: take gates, clock: c, refuse) = take input
+    let mut image = std.sim.fs.new()
+    let mut plan = std.sim.world.plan(1)
+    if refuse {
+        std.sim.world.script(mut plan, 6, Eio)
+    }
+    std.sim.fs.serve_with_write_gate(mut image, mut plan, c, take port, take gates)
+    take image
+}
+
+fn journal_held_append(
+    tasks: Tasks,
+    c: Clock,
+    refuse: bool,
+    width: u64,
+) -> Result[(), Error] waits {
+    let (d, port) = provide.dir(bytes 65536)
+    let (arm, gates): (Sender[Sender[Sender[()]]], Receiver[Sender[Sender[()]]]) = channel.new(2)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        JournalGate(port: take port, gates: take gates, clock: c, refuse),
+        journal_gate_server,
+    )
+    let id = StoreId(hi: 1, lo: 2)
+    let ctx = format.DiskContext(store: store_key_to_rep(id), role: 2, seq: 7)
+    let journal.DirJournalChannels(
+        acks: take acks,
+        received: take received,
+        ready: take ready,
+        waiting: take waiting,
+        written_send: take notices,
+        written_receive: take written,
+        synced_send: take synced_send,
+        synced_receive: take synced,
+        returned_send: take returned,
+        returned_receive: take recycled,
+    ) = result.unwrap(journal.dir_journal_channels())
+    let group = journal.group_head(65536, take recycled)
+    let (take trace, take events, take counts) = result.unwrap(journal.capture_wait(8))
+    let (take _head, take log) = journal.wait_writers(take trace)
+    let input = journal.LogUnitStart(
+        d,
+        clock: c,
+        store: ctx.store,
+        seq: 7,
+        prev_end: 0,
+        poll_ns: DEFAULT_LOCK_POLL_NS,
+        group_bytes: 65536,
+        cadence: journal.directory_cadence(0, 0, 64),
+        zero_extension: false,
+        acks: take acks,
+        ready: take ready,
+        written: take notices,
+        synced: take synced_send,
+        returned: take returned,
+        trace: Some(take log),
+    )
+    let worker = result
+        .unwrap(task.spawn_unit(
+        tasks,
+        bytes journal.log_unit_grant(65536),
+        take input,
+        journal.log_unit_worker,
+    ))
+    let send = failure_result_from_rep(result.unwrap(conn.receive(waiting)))?
+    let (first, started): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    result.unwrap(channel.send(arm, take first))
+    cadence_frame(group, send, ctx, 1)
+    result.unwrap(journal.seal_group(group, send, true))
+    let release = result.unwrap(channel.receive(started))
+    let middle = 1 + width
+    let last = middle + width
+    for start in [2u64, middle + 1] {
+        for n in start .. start + width {
+            cadence_frame(group, send, ctx, n)
+        }
+        result.unwrap(journal.seal_group(group, send, true))
+        assert(!journal.group_pending(group))
+    }
+    let Error(Empty) = conn.try_receive(received) else {
+        fail("journal acknowledged a held write")
+    }
+    let Error(Empty) = conn.try_receive(synced) else {
+        fail("journal signalled a held write")
+    }
+    let (second, next): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    result.unwrap(channel.send(arm, take second))
+    result.unwrap(channel.send(release, ()))
+    if refuse {
+        cadence_frame(group, send, ctx, 4)
+        let Error(Poisoned(Closed)) = journal.seal_group(group, send, true) else {
+            fail("journal credit did not close after failure")
+        }
+        let DirBroken(Other(5)) = result.unwrap(conn.receive(received)) else {
+            fail("failed append acknowledged a prefix")
+        }
+        result.unwrap(conn.receive(synced))
+        let WriteFailed(Other(5)) = result.unwrap(conn.receive(written)) else {
+            fail("missing terminal write notice")
+        }
+        drop(take send)
+        let Error(Io(Other(5))) = result.unwrap(task.join(take worker)) else {
+            fail("lost append error")
+        }
+        let _ = sim_disk_unmount(take d, take server)
+        return Ok(())
+    }
+    let finish = result.unwrap(channel.receive(next))
+    cadence_ack(received, synced, 1)
+    let Error(Empty) = conn.try_receive(synced) else {
+        fail("second write signalled before completion")
+    }
+    result.unwrap(channel.send(finish, ()))
+    result.unwrap(conn.receive(synced))
+    for n in [middle, last] {
+        let DirJournaled(last, total) = result.unwrap(conn.receive(received)) else {
+            fail("missing cumulative ack")
+        }
+        assert(last == n && total == n * 42)
+    }
+    drop(take send)
+    failure_result_from_rep(result.unwrap(task.join(take worker)))?
+    let Synced(one) = result.unwrap(conn.receive(events)) else {
+        fail("missing first write")
+    }
+    let Synced(pair) = result.unwrap(conn.receive(events)) else {
+        fail("missing coalesced write")
+    }
+    assert(one.first == 1 && one.last == 1 && one.bytes == 42 && one.sync_count == 1)
+    let totals = result.unwrap(conn.receive(counts))
+    assert(totals.lost == 0)
+    if width == 1 {
+        assert(pair.first == 2 && pair.last == 3 && pair.bytes == 84 && pair.sync_count == 1)
+        assert(totals.offered == 2)
+    } else {
+        let Synced(tail) = result.unwrap(conn.receive(events)) else {
+            fail("missing deferred write")
+        }
+        assert(pair.first == 2 && pair.last == middle && pair.bytes == width * 42)
+        assert(tail.first == middle + 1 && tail.last == last && tail.bytes == width * 42)
+        assert(pair.sync_count == 1 && tail.sync_count == 1 && totals.offered == 3)
+    }
+    let mut image = sim_disk_unmount(take d, take server)
+    let mut cut = l66_cut(0)
+    std.sim.fs.crash(mut image, mut cut)
+    let (after, reopened) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(2), 1048576)
+    let recovered = journal_recover(after, id, 7, c, journal_initial())?
+    let end = 72 + 42 * last
+    assert(recovered.end == end && recovered.replay.state.tips[0].head == last)
+    let raw = failure_result_from_rep(manifest.disk_read_paged_file(after, "j-7", end))?
+    for n in 1u64 .. last + 1 {
+        let offset = 72 + (n - 1) * 42
+        assert(list.slice(raw, offset, offset + 42) == journal_empty_commit(ctx, offset, n))
+    }
+    let _ = sim_disk_unmount(take after, take reopened)
+    Ok(())
+}
+
+@test
+fn journal_pipelined_append_and_replay(tasks: Tasks, c: Clock) -> Result[(), Error] waits {
+    journal_held_append(tasks, c, false, 1)
+}
+
+@test
+fn journal_pipelined_failure_wakes_waiters(tasks: Tasks, c: Clock) -> Result[(), Error] waits {
+    journal_held_append(tasks, c, true, 1)
+}
+
+@test
+fn journal_pipelined_room_boundary(tasks: Tasks, c: Clock) -> Result[(), Error] waits {
+    // Two 18,480-byte groups exceed the 36,864-byte staging buffer.
+    journal_held_append(tasks, c, false, 440)
+}
+
+@test
+fn journal_seal_without_scratch() -> Result[(), ()] waits {
+    let (returned, recycled): (core.Client[()], Inbox[()]) = result.unwrap(conn.new(2, bytes 0))
+    let (
+        send,
+        receive,
+    ): (
+        core.Client[journal.DirJournalMsg],
+        Inbox[journal.DirJournalMsg],
+    ) = result.unwrap(conn.new(2, bytes 256))
+    let group = journal.group_head(256, take recycled)
+    for n in 1u64 .. 5u64 {
+        let mut bytes_in: Bytes = list.with_capacity(128)
+        list.fill(mut bytes_in, 125, int.truncate(n))
+        result.unwrap(journal.append_frame(group, send, take bytes_in, n))
+        let cell_ref = journal.group_buffer(group)
+        let mut active = cell.replace(cell_ref, list.new())
+        list.append(mut active, b"xyz")
+        cell.set(cell_ref, take active)
+        let keep = if n == 4 {
+            3u64
+        } else {
+            0u64
+        }
+        if keep == 0 {
+            result.unwrap(result.unwrap(
+                bound bytes 0u64 {
+                    journal.seal_group(group, send, true)
+                },
+            ))
+        } else {
+            result.unwrap(journal.seal_group_keep(group, send, true, keep))
+        }
+        let Group(take raw, number, size, frames) = result.unwrap(conn.receive(receive)) else {
+            fail("expected one complete group")
+        }
+        assert(number == n && size == 125 && frames == 1 && list.len(raw) == 125)
+        for byte in raw {
+            assert(int.widen(byte) == n)
+        }
+        let kept = cell.replace(cell_ref, list.new())
+        if keep == 0 {
+            assert(list.len(kept) == 0)
+        } else {
+            assert(kept == b"xyz")
+        }
+        cell.set(cell_ref, take kept)
+        result.unwrap(conn.send(returned, ()))
+    }
+    Ok(())
+}
