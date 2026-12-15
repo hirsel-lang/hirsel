@@ -107,6 +107,7 @@ fn context(
         alias_state: list.new(),
         result: types.UNIT,
         unit: 0,
+        waits: false,
         noalloc: false,
         loops: 0,
         breaks: list.new(),
@@ -166,6 +167,18 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
     extension_members(m)?
     for i in 0u64 .. c.generic.functions {
         known_bounds(m, m.functions[i].generics)?
+        let f = m.functions[i]
+        if f.generics.len > 0 {
+            let _ = view_parameter(m, f)?
+            for j in low(f.params) .. high(f.params) {
+                region_names(m, f, m.params[j].ty)?
+            }
+            if let Some(t) = f.result {
+                region_names(m, f, t)?
+            }
+            let mut hidden: List[u32] = list.new()
+            template_comparisons(m, f, mut hidden, f.body)?
+        }
     }
     for i in 0u64 .. c.generic.records {
         known_bounds(m, m.records[i].generics)?
@@ -177,6 +190,20 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
     for i in 0u64 .. list.len(m.records) {
         let r = m.records[i]
         region_data(m, r.compact)?
+        if r.is_scoped {
+            return Error(refuse(m, r.name, "a scoped record is outside the subset"))
+        }
+        if r.is_resource {
+            if r.generics.len > 0 {
+                return Error(refuse(m, r.name, "generic resources are outside the subset"))
+            }
+            for j in low(r.bounds) .. high(r.bounds) {
+                let b = type_token(m, m.type_args[j])
+                if !spelled(m, b, "send") {
+                    return Error(refuse(m, b, "only `send` is supported on a resource"))
+                }
+            }
+        }
         if r.generics.len > 0 {
             continue
         }
@@ -287,6 +314,9 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
                 }
             }
             let pt = slot_type(m, mut c, f.unit, p.ty)?
+            if p.mode == source.syntax.BYTE_COUNT && pt != types.U64 {
+                return Error(refuse(m, p.name, "a `bytes` parameter must be u64"))
+            }
             if types.callable_parts(c.tys, pt) != None
                 && p.mode != source.syntax.PLAIN
                 && p.mode != source.syntax.VIEW {
@@ -295,8 +325,13 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
             list.push(mut params, pt)
             list.push(mut modes, p.mode)
         }
+        let _ = view_parameter(m, f)?
         let result = match f.result {
-            Some(r) => resolve_type(m, mut c, f.unit, r)?,
+            Some(r) => {
+                let mut ty = r
+                ty.anchor = source.syntax.NO_TOKEN
+                resolve_type(m, mut c, f.unit, ty)?
+            }
             None => types.UNIT,
         }
         if f.unit + 1 == units && spelled(m, f.name, "main") {
@@ -332,6 +367,7 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
             let _ = bind(mut c, p.name, pt, p.mode == source.syntax.MUT)
         }
         c.result = c.signatures[i].result
+        c.waits = f.waits || entry == Some(int.narrow(i))
         c.noalloc = f.noalloc
         let got = expr(m, mut c, f.body, c.result)?
         if got != c.result && got != types.NEVER {
@@ -340,7 +376,23 @@ fn round(m: source.syntax.Module, mut c: Ctx) -> Result[(Option[u32], List[u32])
                 f.name, "body is \(text(m, c, got)), not \(text(m, c, c.result))",
             ))
         }
-        moves(m, mut c, i, int.widen(local_base[i]))?
+    }
+    // Move checking reads the callee's parameter modes. A call awaiting its
+    // instance still points to a template with no concrete signature.
+    if !requested(c) {
+        for i in 0u64 .. list.len(m.functions) {
+            if m.functions[i].generics.len == 0 {
+                c.unit = m.functions[i].unit
+                let end: u64 = if i + 1 == list.len(local_base) {
+                    list.len(c.local_ty)
+                } else {
+                    int.widen(local_base[i + 1])
+                }
+                moves(m, mut c, i, int.widen(local_base[i]), end)?
+            }
+        }
+        leave_items(mut c)
+        finalizers(m, mut c)?
     }
     Ok((entry, local_base))
 }
@@ -391,4 +443,70 @@ fn finish(take c: Ctx, entry: Option[u32], take local_base: List[u32]) -> Checke
         statics: take statics,
         entry: entry,
     )
+}
+
+// Cleanup runs shielded. Its receiver is a mutable borrow and its noalloc
+// promise applies to the whole body.
+fn finalizers(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] {
+    for i in 0u64 .. list.len(m.records) {
+        let r = m.records[i]
+        let Some(dropper) = r.finalizer else {
+            continue
+        }
+        list.clear(mut c.scope.names)
+        list.clear(mut c.scope.locals)
+        c.unit = r.unit
+        c.waits = true
+        c.noalloc = dropper.noalloc
+        c.result = types.UNIT
+        let ty = intern(mut c, types.RecordOf(int.narrow(i)))
+        let _ = bind(mut c, dropper.name, ty, true)
+        let got = expr(m, mut c, dropper.body, types.UNIT)?
+        expect(m, c, dropper.body, got, types.UNIT)?
+    }
+    Ok(())
+}
+
+// Check region names even in signatures that have no concrete instance.
+// A view result has a place anchor, checked separately by view_parameter.
+fn region_names(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    t: source.syntax.TypeId,
+) -> Result[(), Refusal] {
+    if t.anchor != source.syntax.NO_TOKEN && !mentions_view(m, t) {
+        let mut found = false
+        for i in low(f.generics) .. high(f.generics) {
+            let g = m.generics[i]
+            if g.is_region && same_name(m, g.name, t.anchor) {
+                found = true
+            }
+        }
+        for i in low(f.params) .. high(f.params) {
+            let p = m.params[i]
+            if same_name(m, p.name, t.anchor) && spelled(m, type_token(m, p.ty), "Region") {
+                found = true
+            }
+        }
+        if !found {
+            return Error(refuse(m, t.anchor, "unknown region parameter"))
+        }
+    }
+    match source.syntax.type_expr_of(m, t) {
+        Named(args: r, ..) | Qualified(args: r, ..) | TupleType(items: r, ..) => {
+            for j in low(r) .. high(r) {
+                region_names(m, f, m.type_args[j])?
+            }
+        }
+        FnType(params: r, result: x, ..) => {
+            for j in low(r) .. high(r) {
+                region_names(m, f, m.params[j].ty)?
+            }
+            if let Some(res) = x {
+                region_names(m, f, res)?
+            }
+        }
+        UnitType(..) => {}
+    }
+    Ok(())
 }

@@ -16,6 +16,8 @@ const MAYBE: u8 = 2
 type Flow {
     base: u64,
     owning: List[bool],
+    // In a function returning a view, locals derived from the declared parameter.
+    anchored: List[bool],
     names: List[u32],
     state: List[u8],
     next: u64,
@@ -52,11 +54,12 @@ fn any_view(m: source.syntax.Module, r: source.syntax.Range) -> bool {
 
 // Refuse a use of a moved slot in the body of function `f`, whose first local is `base`, and
 // a loop that repeats with a slot declared before it in another state than at its head.
-fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64) -> Result[(), Refusal] {
-    let n = list.len(c.local_ty) - base
+fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64) -> Result[(), Refusal] {
+    let n = end - base
     let mut w = Flow(
         base: base,
         owning: list.new(),
+        anchored: list.new(),
         names: list.new(),
         state: list.new(),
         next: 0,
@@ -72,7 +75,11 @@ fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64) -> Result[(), R
         w.names[k] = p.name
         w.next = k + 1
     }
-    let _ = walk(m, mut c, mut w, def.body, true)?
+    if let Some(k) = view_parameter(m, def)? {
+        list.fill(mut w.anchored, n, false)
+        w.anchored[k] = true
+    }
+    let _ = returned(m, mut c, mut w, def.body)?
     Ok(())
 }
 
@@ -145,7 +152,15 @@ fn walk(
                 walk(m, mut c, mut w, b, false)?
             }
         }
-        Call(callee: f, args: r, ..) => moving_call(m, mut c, mut w, e, f, r)?,
+        Call(callee: f, args: r, ..) => {
+            if moving
+                && c.kind[at] == FUNCTION
+                && borrowed(m, c, w, e)
+                && owning_type(m, c, c.types[at]) {
+                return Error(refuse(m, token_of(m, e), "cannot move out of a view"))
+            }
+            moving_call(m, mut c, mut w, e, f, r)?
+        }
         If(condition: x, yes: y, no: n, ..) => {
             if !walk(m, mut c, mut w, x, false)? {
                 return Ok(false)
@@ -172,7 +187,7 @@ fn walk(
         }
         Return(value: v, ..) => {
             if let Some(x) = v {
-                let _ = walk(m, mut c, mut w, x, true)?
+                let _ = returned(m, mut c, mut w, x)?
             }
             false
         }
@@ -246,6 +261,9 @@ fn walk(
             for i in low(r) .. high(r) {
                 w.state = clone(before)
                 let a = m.arms[i]
+                if list.len(w.anchored) > 0 && anchored(m, c, w, x) {
+                    anchor_pattern(m, c, mut w, a.pattern)
+                }
                 let mut through = match a.guard {
                     Some(g) => walk(m, mut c, mut w, g, false)?,
                     None => true,
@@ -279,7 +297,12 @@ fn walk(
             true
         }
         Ascribe(value: x, ..) => walk(m, mut c, mut w, x, moving)?,
-        Moved(mode: md, operand: x, ..) => walk(m, mut c, mut w, x, md == source.syntax.TAKE)?,
+        Moved(mode: md, operand: x, ..) => {
+            if moving && md == source.syntax.VIEW && owning_type(m, c, c.types[at]) {
+                return Error(refuse(m, token_of(m, e), "cannot move out of a view"))
+            }
+            walk(m, mut c, mut w, x, md == source.syntax.TAKE)?
+        }
         Closure(token: t, ..) => {
             let k: u64 = int.widen(c.target[at])
             let caps = clone(c.lifted[k].captures)
@@ -385,6 +408,12 @@ fn used(
     available(m, w, local, n)?
     moved_place(m, c, e, moving)?
     let k = int.widen(local) - w.base
+    if moving
+        && !w.owning[k]
+        && w.names[k] != source.syntax.NO_TOKEN
+        && owning_type(m, c, c.local_ty[int.widen(local)]) {
+        return Error(refuse(m, n, "cannot move out of a view"))
+    }
     if moving && w.owning[k] {
         w.state[k] = MOVED
     }
@@ -420,7 +449,11 @@ fn moving_call(
     }
     for i in 0u64 .. int.widen(r.len) {
         let a = arg(m, r, i)
+        let borrowed_payload = kind == VARIANT
+            && list.len(w.anchored) != 0
+            && a.mode == source.syntax.VIEW
         let moving = a.mode != source.syntax.MUT
+            && !borrowed_payload
             && (a.mode == source.syntax.TAKE || takes(c, kind, c.target[at], i))
         if !walk(m, mut c, mut w, a.value, moving)? {
             return Ok(false)
@@ -450,7 +483,13 @@ fn takes(c: Ctx, kind: u8, target: u32, i: u64) -> bool {
 fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result[bool, Refusal] {
     match m.stmts[s] {
         Let(name: n, value: v, ..) => {
-            if !walk(m, mut c, mut w, v, true)? {
+            let at: u64 = int.widen(v.index)
+            let by_view = match source.syntax.expr(m, v) {
+                Moved(mode: md, ..) => md == source.syntax.VIEW,
+                Call(..) => c.kind[at] == FUNCTION && borrowed(m, c, w, v),
+                _ => false,
+            }
+            if !walk(m, mut c, mut w, v, !by_view)? {
                 return Ok(false)
             }
             let local = c.binds[s]
@@ -459,6 +498,15 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             }
             let k = int.widen(local) - w.base
             w.owning[k] = owning_type(m, c, c.local_ty[int.widen(local)]) && !borrowed(m, c, w, v)
+            if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] {
+                let derived = anchored(m, c, w, v)
+                w.anchored[k] = derived
+            }
+            if !w.owning[k]
+                && c.local_mut[int.widen(local)]
+                && owning_type(m, c, c.local_ty[int.widen(local)]) {
+                return Error(refuse(m, n, "cannot make a view mutable"))
+            }
             w.names[k] = n
             w.state[k] = LIVE
             if k + 1 > w.next {
@@ -492,7 +540,11 @@ fn borrowed(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -
         Field(..) | Index(..) => c.kind[at] != CONSTANT,
         Moved(mode: md, operand: x, ..) => md == source.syntax.VIEW || borrowed(m, c, w, x),
         Ascribe(value: x, ..) => borrowed(m, c, w, x),
-        Name(..) => c.kind[at] == LOCAL && !w.owning[int.widen(c.target[at]) - w.base],
+        Name(
+            ..,
+        ) => c.kind[at] == LOCAL
+            && !w.owning[int.widen(c.target[at]) - w.base]
+            && w.names[int.widen(c.target[at]) - w.base] != source.syntax.NO_TOKEN,
         Call(..) => if c.kind[at] == FUNCTION {
             match m.functions[int.widen(c.target[at])].result {
                 Some(t) => mentions_view(m, t),
@@ -501,6 +553,124 @@ fn borrowed(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -
         } else {
             false
         },
+        _ => false,
+    }
+}
+
+// An explicit result anchor denotes a borrowed parameter, never a transferred owner.
+fn view_parameter(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+) -> Result[Option[u64], Refusal] {
+    let Some(t) = f.result else {
+        return Ok(None)
+    }
+    if t.anchor == source.syntax.NO_TOKEN {
+        return Ok(None)
+    }
+    for k in low(f.params) .. high(f.params) {
+        let p = m.params[k]
+        if same_name(m, p.name, t.anchor)
+            && !spelled(m, p.name, "_")
+            && p.mode != source.syntax.TAKE {
+            if mentions_view(m, t) {
+                return Ok(Some(k - low(f.params)))
+            }
+            if f.generics.len > 0 && spelled(m, type_token(m, p.ty), "Region") {
+                return Ok(None)
+            }
+            return Error(refuse(m, t.anchor, "expected a view result"))
+        }
+    }
+    for i in low(f.generics) .. high(f.generics) {
+        if m.generics[i].is_region && same_name(m, m.generics[i].name, t.anchor) {
+            return Ok(None)
+        }
+    }
+    Error(refuse(m, t.anchor, "expected a borrowed parameter as the result anchor"))
+}
+
+fn returned(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut w: Flow,
+    e: source.syntax.ExprId,
+) -> Result[bool, Refusal] {
+    let view_result = list.len(w.anchored) != 0
+    let alive = walk(m, mut c, mut w, e, !view_result)?
+    if alive && view_result && !anchored(m, c, w, e) {
+        return Error(refuse(m, token_of(m, e), "returned view is not derived from its anchor"))
+    }
+    Ok(alive)
+}
+
+fn anchor_pattern(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax.PatId) {
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        Bind(..) => if c.pat_kind[at] == patterns.P_BIND {
+            w.anchored[int.widen(c.pat_target[at]) - w.base] = true
+        },
+        Ctor(fields: r, ..)
+            | TuplePattern(items: r, ..)
+            | Alt(items: r) => for i in low(r) .. high(r) {
+            anchor_pattern(m, c, mut w, m.pat_fields[i].pattern)
+        },
+        _ => {}
+    }
+}
+
+// Every path producing a view must trace back to the same input. A path that
+// exits or a variant carrying no view contributes no borrow.
+fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    let k = c.kind[at]
+    if c.types[at] == types.NEVER {
+        return true
+    }
+    match source.syntax.expr(m, e) {
+        Name(..) => k == VARIANT || k == LOCAL && w.anchored[int.widen(c.target[at]) - w.base],
+        Field(base: b, ..) | Index(base: b, ..) => anchored(m, c, w, b),
+        Moved(mode: md, operand: x, ..) => md == source.syntax.VIEW && anchored(m, c, w, x),
+        Ascribe(value: x, ..) | Try(value: x, ..) => anchored(m, c, w, x),
+        Block(tail: t, ..) => match t {
+            Some(x) => anchored(m, c, w, x),
+            None => false,
+        },
+        If(yes: y, no: n, ..) => match n {
+            Some(x) => anchored(m, c, w, y) && anchored(m, c, w, x),
+            None => false,
+        },
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) {
+                if !anchored(m, c, w, m.arms[i].body) {
+                    return false
+                }
+            }
+            true
+        }
+        Call(args: r, ..) | Tuple(items: r, ..) => {
+            if k == FUNCTION {
+                let Ok(Some(i)) = view_parameter(m, m.functions[int.widen(c.target[at])]) else {
+                    return false
+                }
+                return anchored(m, c, w, arg(m, r, i).value)
+            }
+            if k == LIST_SLICE || k == STRING_SLICE || k == SAME_WORDS || k == LIBRARY_CALL {
+                return r.len > 0 && anchored(m, c, w, arg(m, r, 0).value)
+            }
+            if k != VARIANT {
+                let Tuple(..) = source.syntax.expr(m, e) else {
+                    return false
+                }
+            }
+            for i in low(r) .. high(r) {
+                let x = m.args[i].value
+                if owning_type(m, c, c.types[int.widen(x.index)]) && !anchored(m, c, w, x) {
+                    return false
+                }
+            }
+            true
+        }
         _ => false,
     }
 }

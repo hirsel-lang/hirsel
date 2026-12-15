@@ -11,7 +11,9 @@ pub type ExprId: plain + key {
 
 /// The position of a row in a module's type expression table.
 pub type TypeId: plain + key {
-    index: u32
+    index: u32,
+    // Root name of a trailing `in place`, or of a standalone region argument.
+    anchor: u32
 }
 
 /// The position of a row in a module's pattern table.
@@ -81,6 +83,8 @@ pub const VIEW: u8 = 3
 
 pub const COPY: u8 = 4
 
+pub const BYTE_COUNT: u8 = 6
+
 /// The scope of a `scoped fn` type.
 pub const SCOPED: u8 = 5
 
@@ -106,7 +110,14 @@ pub type TypeExpr: key =
     | Qualified(module: u32, name: u32, args: Range)
     | UnitType(token: u32)
     | TupleType(items: Range, token: u32)
-    | FnType(scope: u8, params: Range, result: Option[TypeId], noalloc: bool, token: u32)
+    | FnType(
+        scope: u8,
+        params: Range,
+        result: Option[TypeId],
+        waits: bool,
+        noalloc: bool,
+        token: u32,
+    )
 
 /// Tokens are indexes into `Module.tokens`, which holds no comment rows.
 pub type Expr: key =
@@ -151,6 +162,7 @@ pub type Expr: key =
         scope: u8,
         params: Range,
         result: Option[TypeId],
+        waits: bool,
         noalloc: bool,
         body: ExprId,
         token: u32,
@@ -197,6 +209,7 @@ pub type Stmt: key =
 
 /// A type parameter: its name and its bounds, a range of `Module.type_args` naming each.
 pub type Generic: plain + key {
+    is_region: bool,
     name: u32,
     bounds: Range
 }
@@ -236,8 +249,17 @@ pub type FieldDef: plain + key {
     ty: TypeId
 }
 
+pub type Finalizer: plain + key {
+    name: u32,
+    noalloc: bool,
+    body: ExprId
+}
+
 /// A record type: its fields are a range of `Module.fields`.
 pub type Record: key {
+    is_resource: bool,
+    is_scoped: bool,
+    finalizer: Option[Finalizer],
     name: u32,
     generics: Range,
     fields: Range,
@@ -457,12 +479,21 @@ fn labelled(p: Parser) -> bool {
 }
 
 fn push_type(mut p: Parser, take t: TypeExpr) -> TypeId {
-    let id = TypeId(index: int.narrow(list.len(p.types)))
+    let id = TypeId(index: int.narrow(list.len(p.types)), anchor: NO_TOKEN)
     list.push(mut p.types, take t)
     id
 }
 
 fn type_expr(mut p: Parser) -> Result[TypeId, Fault] {
+    let mut ty = type_atom(mut p)?
+    if keyword_is(p, "in") {
+        p.at += 1
+        ty.anchor = name(mut p)?
+    }
+    Ok(ty)
+}
+
+fn type_atom(mut p: Parser) -> Result[TypeId, Fault] {
     if kind_is(p, lex.LPAREN) {
         return tuple_type(mut p)
     }
@@ -493,7 +524,13 @@ fn type_expr(mut p: Parser) -> Result[TypeId, Fault] {
         p.at += 1
         enter(mut p)?
         while !kind_is(p, lex.RBRACKET) {
-            if kind_is(p, lex.INTEGER) {
+            if keyword_is(p, "in") {
+                let at = here(p)
+                p.at += 1
+                let mut place = type_with(mut p, None, at, at, list.new())
+                place.anchor = name(mut p)?
+                list.push(mut items, place)
+            } else if kind_is(p, lex.INTEGER) {
                 let n = here(p)
                 p.at += 1
                 list.push(mut items, type_with(mut p, None, n, n, list.new()))
@@ -531,6 +568,8 @@ fn fn_type(mut p: Parser) -> Result[TypeId, Fault] {
             MUT
         } else if keyword_is(p, "take") {
             TAKE
+        } else if keyword_is(p, "bytes") {
+            BYTE_COUNT
         } else if kind_is(p, lex.KEYWORD) {
             return Error(refuse(p, UNSUPPORTED))
         } else {
@@ -559,6 +598,10 @@ fn fn_type(mut p: Parser) -> Result[TypeId, Fault] {
         p.at += 1
         result = Some(type_expr(mut p)?)
     }
+    let waits = word_is(p, lex.IDENT, "waits")
+    if waits {
+        p.at += 1
+    }
     let noalloc = word_is(p, lex.IDENT, "noalloc")
     if noalloc {
         p.at += 1
@@ -566,7 +609,14 @@ fn fn_type(mut p: Parser) -> Result[TypeId, Fault] {
     let params = param_range(mut p, items)
     Ok(push_type(
         mut p,
-        FnType(scope: scope, params: params, result: result, noalloc: noalloc, token: at),
+        FnType(
+            scope: scope,
+            params: params,
+            result: result,
+            waits: waits,
+            noalloc: noalloc,
+            token: at,
+        ),
     ))
 }
 
@@ -918,6 +968,8 @@ fn call_args(mut p: Parser, callee: ExprId) -> Result[ExprId, Fault] {
             TAKE
         } else if keyword_is(p, "view") {
             VIEW
+        } else if keyword_is(p, "bytes") && !next_is(p, lex.LBRACKET) {
+            BYTE_COUNT
         } else if keyword_is(p, "copy") {
             COPY
         } else {
@@ -1200,6 +1252,10 @@ fn closure(mut p: Parser) -> Result[ExprId, Fault] {
         p.at += 1
         result = Some(type_expr(mut p)?)
     }
+    let waits = word_is(p, lex.IDENT, "waits")
+    if waits {
+        p.at += 1
+    }
     let noalloc = word_is(p, lex.IDENT, "noalloc")
     if noalloc {
         p.at += 1
@@ -1214,6 +1270,7 @@ fn closure(mut p: Parser) -> Result[ExprId, Fault] {
             scope: scope,
             params: params,
             result: result,
+            waits: waits,
             noalloc: noalloc,
             body: body,
             token: at,
@@ -1581,6 +1638,16 @@ fn pattern_binding(mut p: Parser, at: u32) -> Result[ExprId, Fault] {
         }
         None => {}
     }
+    binding_arms(mut p, at, token, pattern, value)
+}
+
+fn binding_arms(
+    mut p: Parser,
+    at: u32,
+    token: u32,
+    pattern: PatId,
+    value: ExprId,
+) -> Result[ExprId, Fault] {
     let mut otherwise: Option[ExprId] = None
     if keyword_is(p, "else") {
         p.at += 1
@@ -1619,9 +1686,6 @@ fn binding(mut p: Parser) -> Result[Stmt, Fault] {
     }
     p.at += 1
     let value = expression(mut p)?
-    if keyword_is(p, "else") {
-        return Error(refuse(p, UNSUPPORTED))
-    }
     Ok(Let(name: n, mutable: mutable, ty: ty, value: value))
 }
 
@@ -1683,7 +1747,18 @@ fn block_rest(mut p: Parser, at: u32) -> Result[ExprId, Fault] {
             break
         }
         if keyword_is(p, "let") {
-            list.push(mut items, binding(mut p)?)
+            let token = here(p)
+            let item = binding(mut p)?
+            if keyword_is(p, "else") {
+                let Let(name: n, mutable: false, ty: None, value: v) = item else {
+                    return Error(refuse(p, UNSUPPORTED))
+                }
+                let pat = push_pattern(mut p, Bind(name: n, mutable: false))
+                tail = Some(binding_arms(mut p, at, token, pat, v)?)
+                closed = true
+                break
+            }
+            list.push(mut items, item)
             statement_end(mut p)?
             continue
         }
