@@ -22,7 +22,15 @@ fn journal(cx: &mut Context) -> &mut Option<ManuallyDrop<Pending>> {
     unsafe { cx.decode_journal() }
 }
 
+/// Each `reclaim`: its thread, the plan blocks it received, and the payer's
+/// available bytes after its refund.
+#[cfg(test)]
+static RECLAIMED: std::sync::Mutex<Vec<(std::thread::ThreadId, usize, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
 fn reclaim(pending: Pending, cx: &Context) {
+    #[cfg(test)]
+    let blocks = pending.image.blocks.len();
     for b in pending.image.blocks.into_iter().skip(1) {
         if let Some(p) = NonNull::new(b.address as *mut u8) {
             // SAFETY: the block has never been published. Its children
@@ -35,6 +43,11 @@ fn reclaim(pending: Pending, cx: &Context) {
     if pending.scratch != 0 {
         unsafe { cx.current.payer() }.refund(pending.scratch);
     }
+    #[cfg(test)]
+    RECLAIMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((std::thread::current().id(), blocks, cx.available()));
 }
 
 unsafe fn borrowed<'a>(header: *const hirsel_rt_kernel::provider::Buffer) -> &'a [u8] {

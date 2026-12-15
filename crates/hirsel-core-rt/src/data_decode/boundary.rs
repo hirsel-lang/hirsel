@@ -276,27 +276,28 @@ pub unsafe fn decode(
                     execute,
                     workspace: &mut workspace,
                 };
-                component.run(call, &mut admit)
+                let product = component.run(call, &mut admit);
+                // Journal the plan before leaving the host stack: a run that
+                // ended while the component ran abandons the fiber on return,
+                // and so can any later step checkpoint.
+                let fault = match product.result {
+                    Ok(image) => {
+                        #[expect(clippy::unwrap_used, reason = "the journal is installed")]
+                        let pending = journal(context).as_mut().unwrap();
+                        pending.image = image;
+                        None
+                    }
+                    Err(failure) => Some(failure),
+                };
+                (product.validator_steps, fault)
             },
         )
     };
-    // Journal the plan before settling: a step checkpoint can abandon the fiber.
-    let context = unsafe { &mut *cx };
-    let fault = match product.result {
-        Ok(image) => {
-            #[expect(clippy::unwrap_used, reason = "the journal is installed")]
-            let pending = journal(context).as_mut().unwrap();
-            pending.image = image;
-            None
-        }
-        Err(failure) => Some(failure),
-    };
+    let (validator_steps, fault) = product;
     // Validation steps are the enclosing task's: its own refusal wins over
     // any fault or report the component returned.
     // SAFETY: back on the task fiber, with every admitted byte journalled.
-    if product.validator_steps != 0
-        && !unsafe { steps::take_many(cx, product.validator_steps, site) }
-    {
+    if validator_steps != 0 && !unsafe { steps::take_many(cx, validator_steps, site) } {
         discard(unsafe { &mut *cx });
         return Settled::Stopped;
     }

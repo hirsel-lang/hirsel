@@ -713,3 +713,110 @@ mod native_abi {
         assert_eq!((seen.held, seen.output), (0, UNTOUCHED));
     }
 }
+
+/// A sibling ends the run while the component runs, so the host stack
+/// returns into an ended run and abandons the fiber. Teardown must still hand
+/// `reclaim` the whole plan once and refund every scratch row, and nothing is
+/// published.
+mod ended_inside {
+    use super::*;
+    use crate::data_decode::RECLAIMED;
+    use hirsel_rt_kernel::process::{Config, MainResult};
+    use hirsel_rt_kernel::run_stop::{EndReason, Execution, Stop, record, run_contained_worker};
+
+    struct Ended(Stub);
+
+    impl Component for Ended {
+        fn digest(&self) -> Digest {
+            self.0.digest()
+        }
+
+        fn run(&mut self, call: Call<'_>, admit: &mut Admit<'_>) -> Product {
+            let product = self.0.run(call, admit);
+            record(Stop::from_static(b"Sibling"));
+            product
+        }
+    }
+
+    struct Run {
+        worker: Option<std::thread::ThreadId>,
+        before: u64,
+        out: [u64; 2],
+        settled: Option<Settled>,
+    }
+
+    unsafe extern "C" fn entry(cx: *mut Context, cfg: *const Config, _: *mut MainResult) -> u8 {
+        // SAFETY: the test pins `Run` in the config across the run, and the
+        // root task owns its context.
+        unsafe {
+            let run = &mut *(*cfg).state.cast::<Run>();
+            run.worker = Some(std::thread::current().id());
+            run.before = (*cx).available();
+            run.settled = Some(boundary::decode(
+                cx,
+                &mut Ended(Stub::new()),
+                witness(LINKED, b"ops"),
+                &INPUT,
+                limits(),
+                run.out.as_mut_ptr().cast(),
+                9,
+            ));
+        }
+        0
+    }
+
+    unsafe extern "C" fn silent(_: *mut u8, _: *const u8, _: usize) {}
+
+    #[test]
+    fn a_run_ended_inside_the_component_reclaims_its_plan_once_and_every_scratch_byte() {
+        let mut run = Run {
+            worker: None,
+            before: 0,
+            out: UNTOUCHED,
+            settled: None,
+        };
+        let config = Config {
+            launch: std::ptr::null(),
+            describe_output: None,
+            root_limit: 1 << 16,
+            args: std::ptr::null(),
+            args_len: 0,
+            grants: std::ptr::null(),
+            grants_len: 0,
+            provider: std::ptr::null(),
+            state: (&raw mut run).cast(),
+            diagnostic: silent,
+            describe: None,
+            scheduler: hirsel_rt_kernel::tasks::SchedulerProvider::default(),
+            stop_fd: 2,
+            capabilities: std::ptr::null(),
+            capabilities_len: 0,
+            close_grants: None,
+        };
+        let generation = Execution::contained();
+        // SAFETY: `generation`, `config` and `run` outlive the run.
+        let end = unsafe { run_contained_worker(&generation, &config, entry) };
+        assert!(
+            matches!(&end, Err(EndReason::RunStop(s)) if s.name() == "Sibling"),
+            "{end:?}"
+        );
+        // The ended run wins over the plan the component returned.
+        assert_eq!(run.settled, None);
+        assert_eq!(run.out, UNTOUCHED);
+        // The run's worker thread tore it down.
+        let reclaimed: Vec<_> = RECLAIMED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|r| Some(r.0) == run.worker)
+            .map(|r| (r.1, r.2))
+            .collect();
+        // Blocks, apart from bytes: the whole plan reaches `reclaim` once.
+        assert_eq!(
+            reclaimed.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [plan().blocks.len()]
+        );
+        // Bytes: every admitted scratch row is back with the payer.
+        assert_eq!(reclaimed[0].1, run.before);
+    }
+}
