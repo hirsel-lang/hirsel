@@ -1,7 +1,9 @@
 from collections import Counter
 from dataclasses import dataclass, field
+from enum import StrEnum
 from heapq import nlargest
 import json
+import math
 
 
 TIMING_ORDER = (
@@ -15,6 +17,109 @@ SLOWEST_LOOKUPS = 32
 TASK_EVENTS = ("started", "cache_hit", "cached", "executed", "checked", "stopped", "not_run")
 
 
+class Source(StrEnum):
+    """Where a row's verdict came from: `source` on the `hirsel test --json` row."""
+    EXECUTED = "executed"
+    CACHED = "cached"
+    CHECKED = "checked"  # a refusal case: compiled and compared, no body
+
+
+class Terminal(StrEnum):
+    """How one `result.tests` row ended, in `Summary::from_rows` precedence order.
+
+    STOPPED refines Summary's `failed` bucket: the native launch stopped before the
+    body ran (`source: executed`, `wall_ms: null`), so it carries no body evidence.
+    """
+    NOT_RUN = "not_run"
+    TIMED_OUT = "timed_out"
+    INCOMPLETE = "incomplete"
+    STOPPED = "stopped"
+    FAILED = "failed"
+    CACHED = "cached"
+    PASSED = "passed"
+
+    @property
+    def summary(self):
+        return "failed" if self is Terminal.STOPPED else self.value
+
+    @property
+    def fails_run(self):
+        """The run exits 1 (`finish.rs`: failed, timed_out or incomplete)."""
+        return self.summary in ("failed", "timed_out", "incomplete")
+
+
+@dataclass(frozen=True)
+class Verdict:
+    terminal: Terminal
+    source: Source | None
+    row: dict
+
+    @property
+    def definition(self):
+        return self.row["definition"]
+
+    @property
+    def ran_body(self):
+        """A body ran to a verdict in this invocation."""
+        return self.source is Source.EXECUTED and self.terminal in (Terminal.PASSED, Terminal.FAILED)
+
+    def describe(self):
+        failure = self.row.get("failure")
+        if isinstance(failure, dict):
+            summary = ": ".join(str(failure[key]) for key in ("kind", "detail") if failure.get(key))
+            summary = summary or json.dumps(failure, sort_keys=True)
+            if failure.get("site"):
+                summary = f"{summary} at {failure['site']}"
+        elif failure:
+            summary = str(failure)
+        else:
+            summary = "; ".join(str(item) for item in self.row.get("failures") or ())
+        return f"{self.definition} ({summary})" if summary else self.definition
+
+
+def verdict(row):
+    """Classify one `result.tests` row exactly as `Summary::from_rows` buckets it."""
+    if not isinstance(row, dict) or not isinstance(row.get("definition"), str):
+        raise ValueError("test row without a definition")
+    if row.get("not_run") is True:
+        if row.get("passed") is not False or "source" in row:
+            raise ValueError(f"not_run row {row['definition']} has a verdict")
+        return Verdict(Terminal.NOT_RUN, None, row)
+    try:
+        source = Source(row.get("source"))
+    except ValueError:
+        raise ValueError(f"test row {row['definition']} has source {row.get('source')!r}") from None
+    passed = row.get("passed")
+    if type(passed) is not bool:
+        raise ValueError(f"test row {row['definition']} has passed {passed!r}")
+    elapsed = row.get("wall_ms")
+    if row.get("timed_out") is True:
+        terminal = Terminal.TIMED_OUT
+    elif row.get("incomplete") is True:
+        terminal = Terminal.INCOMPLETE
+    elif source is Source.EXECUTED and elapsed is None:
+        if passed:
+            raise ValueError(f"executed pass {row['definition']} has no wall time")
+        terminal = Terminal.STOPPED
+    elif not passed:
+        terminal = Terminal.FAILED
+    elif source is Source.CACHED:
+        terminal = Terminal.CACHED
+    else:
+        terminal = Terminal.PASSED
+    if source is Source.EXECUTED and elapsed is not None and (
+            type(elapsed) not in (int, float) or not 0 <= elapsed < math.inf):
+        raise ValueError(f"test row {row['definition']} has wall_ms {elapsed!r}")
+    return Verdict(terminal, source, row)
+
+
+def verdicts(result):
+    """The typed verdicts of a v2 `hirsel test --json` `result`."""
+    if not isinstance(result, dict) or not isinstance(result.get("tests"), list):
+        raise ValueError("test result without a tests array")
+    return [verdict(row) for row in result["tests"]]
+
+
 @dataclass
 class Evidence:
     # Preserve file order. Timestamps from different workers can tie, and the
@@ -25,6 +130,7 @@ class Evidence:
     open_phases: list = field(default_factory=list)
     torn: bool = False
     report: dict = field(default_factory=dict)
+    tests: list = field(default_factory=list)
 
     def label(self, row):
         task = row.get("task")
@@ -65,13 +171,17 @@ def read_test_report(path):
         for number, line in enumerate(stream, 1):
             if not line.endswith(b"\n"):
                 evidence.torn = True
-                evidence.report = {}
+                evidence.report, evidence.tests = {}, []
                 break
             row = json.loads(line)
             if not isinstance(row, dict) or evidence.report:
                 raise ValueError(f"invalid record or data after final envelope at {path}:{number}")
             if (row.get("v") == 2 and isinstance(row.get("result"), dict)
                     and isinstance(row["result"].get("tests"), list)):
+                try:
+                    evidence.tests = verdicts(row["result"])
+                except ValueError as error:
+                    raise ValueError(f"{error} at {path}:{number}") from None
                 evidence.report = row["result"]
                 continue
             evidence.records.append(row)

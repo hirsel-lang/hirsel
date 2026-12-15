@@ -16,7 +16,7 @@ import tempfile
 import time
 
 import external_pins
-from law_report import read_test_report, render_timing
+from law_report import Source, Terminal, read_test_report, render_timing, verdicts
 import sdk_package
 import scratch_owner
 
@@ -120,26 +120,25 @@ def run_test_report(command, env, output, errors):
         evidence = read_test_report(output)
     except ValueError as error:
         print(f"  {error}", flush=True)
-        return status or 1, {}
+        return status or 1, None
     render_timing(evidence, wall_ns)
-    report = evidence.report
-    if not report:
+    if not evidence.report:
         print("  test report incomplete", flush=True)
-    return status or int(not report), report
+        return status or 1, None
+    return status, evidence.tests
 
 
 def package_id(manifest):
     return f"{manifest['name']}@{manifest['version'].split('.')[0]}"
 
 
-def law_labels(package, status, report):
-    rows = report.get("tests") or []
-    if status == 2 and report.get("tests") == []:
+def law_labels(package, status, tests):
+    """Red labels for one `--rerun` member: a cached verdict proves nothing here."""
+    if status == 2 and tests == []:
         return []
-    red = sorted({row.get("definition") or "?" for row in rows
-                  if row.get("passed") is not True or row.get("source") not in ("executed", "checked")})
+    red = sorted({test.definition for test in tests or () if test.terminal is not Terminal.PASSED})
     labels = [f"law:{name}" if name.startswith(f"{package}/") else f"law:{package}/{name}" for name in red]
-    return labels or ([f"law:{package}:infra"] if status or not rows else [])
+    return labels or ([f"law:{package}:infra"] if status or not tests else [])
 
 
 def run_package(args, member, env, compiler_scratch):
@@ -158,9 +157,9 @@ def run_package(args, member, env, compiler_scratch):
     with removed(compiler_scratch / member):
         if args.mode != "workspace":
             return run_tests(member, command, env, logs)
-        status, report = run_test_report(command + ["--rerun"], env, logs / "tests.jsonl",
-                                         logs / "stderr.log")
-    labels = law_labels(package_id(manifest), status, report)
+        status, tests = run_test_report(command + ["--rerun"], env, logs / "tests.jsonl",
+                                        logs / "stderr.log")
+    labels = law_labels(package_id(manifest), status, tests)
     print(f"{member}: {'no tests' if status == 2 and not labels else f'exit {status}'}", flush=True)
     for label in labels:
         print(f"  red {label}", flush=True)
@@ -170,11 +169,10 @@ def run_package(args, member, env, compiler_scratch):
 
 
 def run_tests(label, command, env, logs):
-    status, report = run_test_report(command, env, logs / "tests.jsonl", logs / "stderr.log")
-    empty = status == 2 and report.get("tests") == []
+    status, tests = run_test_report(command, env, logs / "tests.jsonl", logs / "stderr.log")
+    empty = status == 2 and tests == []
     print(f"{label}: {'no tests' if empty else f'exit {status}'}", flush=True)
-    cached = sorted(row["definition"] for row in report.get("tests", [])
-                    if row.get("source") == "cached")
+    cached = sorted({test.definition for test in tests or () if test.source is Source.CACHED})
     if cached:
         test = cached[date.today().toordinal() % len(cached)]
         print(f"  repeat {test}", flush=True)
@@ -267,18 +265,15 @@ def run_durable_counts(compiler, logs, compiler_scratch):
                     command += ["--exact", case]
                 with output.open("w") as stdout, output.with_suffix(".stderr").open("w") as stderr:
                     status = subprocess.run(command, cwd=ROOT, env=env, stdout=stdout, stderr=stderr).returncode
-            tests = json.loads(output.read_text())["result"]["tests"]
-            if (status not in (0, 1) or sorted(test["definition"] for test in tests) != sorted(expected)
-                    or status != int(any(test.get("passed") is not True for test in tests))):
+            tests = verdicts(json.loads(output.read_text())["result"])
+            if (status not in (0, 1) or sorted(test.definition for test in tests) != sorted(expected)
+                    or status != int(any(test.terminal.fails_run for test in tests))):
                 raise ValueError(f"unexpected cases or exit {status}")
             for test in tests:
-                elapsed = test.get("wall_ms")
-                if (test["source"] == "executed" and test.get("timed_out") is False
-                        and type(elapsed) in (int, float) and 0 <= elapsed < float("inf")
-                        and type(test.get("passed")) is bool):
-                    cases[test["definition"]] = "ok" if test["passed"] else "failed"
+                if not test.ran_body:
+                    cases[test.definition] = "incomplete"
                 else:
-                    cases[test["definition"]] = "incomplete"
+                    cases[test.definition] = "ok" if test.terminal is Terminal.PASSED else "failed"
         except (OSError, KeyError, TypeError, ValueError) as problem:
             problems.append(f"{output.name}: {problem}")
     incomplete = [case for expected in S4_DURABLE.values() for case in expected

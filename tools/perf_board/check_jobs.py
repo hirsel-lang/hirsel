@@ -242,28 +242,9 @@ def launcher_cgroup(w):
     return verdict(w.command([BUCK, "test", "-j4", "//:core-driver-cgroup"], affinity=None))
 
 
-def _format_law_failure(test):
-    definition = test["definition"]
-    failure = test.get("failure")
-    if not failure:
-        return definition
-    if isinstance(failure, dict):
-        parts = []
-        if failure.get("kind"):
-            parts.append(str(failure["kind"]))
-        if failure.get("detail"):
-            parts.append(str(failure["detail"]))
-        summary = ": ".join(parts) if parts else json.dumps(failure, sort_keys=True)
-        if failure.get("site"):
-            summary = f"{summary} at {failure['site']}"
-    else:
-        summary = str(failure)
-    return f"{definition} ({summary})"
-
-
 def _law_failure_lines(logs, out):
     sys.path.insert(0, str(ROOT / "core/tools"))
-    from law_report import read_test_report
+    from law_report import Terminal, read_test_report
 
     lines = []
     for path in sorted([*logs.rglob("tests.jsonl"), *logs.rglob("repeat.jsonl")]):
@@ -279,114 +260,107 @@ def _law_failure_lines(logs, out):
             for row in evidence.records:
                 if "event" in row:
                     lines.append(f"  {row['event']} {evidence.label(row)}")
-        for test in evidence.report.get("tests", ()):
-            if test.get("passed") is not False:
+        for test in evidence.tests:
+            if test.terminal in (Terminal.PASSED, Terminal.CACHED):
                 continue
-            status = test.get("status")
+            label = "failure" if test.terminal is Terminal.FAILED else test.terminal.value
+            status = test.row.get("status")
             suffix = f" [status {status}]" if status is not None else ""
-            lines.append(f"failure: {_format_law_failure(test)}{suffix} (see {rel})")
-            if test.get("repro"):
-                lines.append(f"repro: {test['repro']}")
+            lines.append(f"{label}: {test.describe()}{suffix} (see {rel})")
+            if test.row.get("repro"):
+                lines.append(f"repro: {test.row['repro']}")
     return lines
-
-
-def _executed(test):
-    # A native stop before launch also has source "executed" in the CLI
-    # verdict, but has no measured execution time.
-    return (test.get("source") == "executed" and test.get("wall_ms") is not None
-            and not any(test.get(key) for key in ("not_run", "incomplete", "timed_out")))
 
 
 def law_receipt(logs, code, *, root=None):
     sys.path.insert(0, str(ROOT / "core/tools"))
-    from law_report import read_test_report
+    from law_report import Source, Terminal, read_test_report
 
-    checked = expected = 0
-    first_red = None
-    first_evidence = None
+    checked = expected = executed = 0
+    # Only a body that ran to a failing verdict names a failure. A stop before launch,
+    # a timeout, a skip or a simulation that never reached its verdict leaves the
+    # package without evidence for that test: the receipt is incomplete, never green.
+    failure = unfinished = interrupted = None
     timed_out = code == 124
     reports = []
-    incomplete = None
-    executed = 0
-    interrupted = None
-    interrupted_path = None
+
+    def cite(path):
+        return path.relative_to(root).as_posix() if root is not None and path.is_relative_to(root) else None
 
     def read(path):
-        nonlocal interrupted, interrupted_path
+        nonlocal interrupted
         try:
             evidence = read_test_report(path)
             if evidence.report:
-                return evidence.report
+                return evidence
             reason = f"incomplete {path.name}: {evidence.progress()}"
         except (OSError, ValueError, KeyError) as error:
             reason = f"invalid {path.name}: {error}"
-        if interrupted is None:
-            interrupted = reason
-            if root is not None and path.is_relative_to(root):
-                interrupted_path = path.relative_to(root).as_posix()
-        return {}
+        interrupted = interrupted or (reason, cite(path))
+        return None
 
     packages = sorted(logs.rglob("tests.jsonl"))
     for path in packages:
-        report = read(path)
-        tests = report.get("tests", [])
-        if not tests:
+        evidence = read(path)
+        if evidence is None or not evidence.tests:
             continue
+        tests = evidence.tests
         expected += len(tests)
         repeat = path.with_name("repeat.jsonl")
-        cached = {t["definition"] for t in tests if t.get("source") == "cached"}
-        repeated = read(repeat).get("tests", []) if repeat.is_file() else []
-        if cached and not any(t["definition"] in cached and _executed(t) for t in repeated):
-            incomplete = incomplete or "missing repeated body receipt"
+        repeated = read(repeat) if repeat.is_file() else None
+        repeated = repeated.tests if repeated else []
+        cached = {test.definition for test in tests if test.source is Source.CACHED}
+        if cached and not any(test.definition in cached and test.ran_body for test in repeated):
+            unfinished = unfinished or ("missing repeated body receipt", cite(path))
         for source, rows in ((path, tests), (repeat, repeated)):
             for test in rows:
-                expired = test.get("timed_out", False)
-                timed_out |= expired
-                if test.get("not_run") or test.get("incomplete"):
-                    incomplete = incomplete or "incomplete test selection"
-                elif not expired:
-                    checked += source == path
-                    executed += _executed(test)
-                if test.get("passed") is False and first_red is None:
-                    first_red = _format_law_failure(test)
-                    if root is not None and source.is_relative_to(root):
-                        first_evidence = source.relative_to(root).as_posix()
-        if timed_out or incomplete:
+                if test.terminal in (Terminal.NOT_RUN, Terminal.TIMED_OUT, Terminal.INCOMPLETE,
+                                     Terminal.STOPPED):
+                    timed_out |= test.terminal is Terminal.TIMED_OUT
+                    unfinished = unfinished or (f"{test.terminal.value}: {test.describe()}", cite(source))
+                    continue
+                checked += source == path
+                executed += test.ran_body
+                if test.terminal is Terminal.FAILED and failure is None:
+                    failure = (test.describe(), cite(source))
+        if timed_out or unfinished:
             continue
-        reach = report.get("reach")
-        if not reach or reach.get("unobserved") or report["summary"].get("not_run"):
-            incomplete = incomplete or (reach or {}).get("unobserved") or "incomplete package reach"
+        reach = evidence.report.get("reach")
+        if not reach or reach.get("unobserved"):
+            unfinished = ((reach or {}).get("unobserved") or "incomplete package reach", cite(path))
             continue
         witnesses = []
         laws = 0
         for test in tests:
-            if test.get("source") == "checked":
+            if test.source is Source.CHECKED:
                 continue
-            for law in test["laws"]:
+            for law in test.row["laws"]:
                 laws += law["callee"] != "sometimes"
-                witnesses.extend([test["definition"], law["site"], label, hits]
+                witnesses.extend([test.definition, law["site"], label, hits]
                                  for label, hits in sorted(law["witnessed"].items()))
         reports.append(dict(package=reach["package"], tests=len(tests), law_count=laws,
                             witnesses=witnesses, tripwires=reach["tripwires"],
                             definitions={row["definition"]: len(row["unreached"])
                                          for row in reach["definitions"]},
                             reached_outside=reach["reached_outside"]))
+    # A genuine failure leads every reason; the first unfinished test follows it.
+    reason = "; ".join(part[0] for part in (failure, unfinished) if part) or None
+    cited = (failure or unfinished or (None, None))[1]
     if interrupted:
-        return Result("timed-out" if timed_out else "partial", checked, None, interrupted,
-                      evidence=interrupted_path)
+        return Result("timed-out" if timed_out else "partial", checked, None, interrupted[0],
+                      evidence=interrupted[1])
     if timed_out:
-        return Result("timed-out", checked, None, first_red or "package wall budget expired (exit 124)",
-                      evidence=first_evidence)
+        return Result("timed-out", checked, None, reason or "package wall budget expired (exit 124)",
+                      evidence=cited)
     if not packages:
         if code:
             return Result("startup-failed", expected=None, reason=f"law driver exit {code}")
         return Result("partial", expected=None, reason="missing package receipt")
-    if incomplete or not executed or not reports or code == 2:
-        return Result("partial", checked, expected, incomplete or first_red or "zero executed law bodies",
-                      evidence=first_evidence)
-    if code or first_red:
-        return Result("failed", checked, expected, first_red or f"law driver exit {code}", True, reports,
-                      evidence=first_evidence)
+    if unfinished or not executed or not reports or code == 2:
+        return Result("partial", checked, expected, reason or "zero executed law bodies", evidence=cited)
+    if code or failure:
+        return Result("failed", checked, expected, reason or f"law driver exit {code}", True, reports,
+                      evidence=cited)
     return Result("ok", checked, expected, complete=True, laws=reports)
 
 

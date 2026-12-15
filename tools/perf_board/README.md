@@ -167,6 +167,18 @@ the store.
 tail leaves the run incomplete. Only the final v2 envelope with `result.tests`
 supplies a verdict.
 
+`law_report.verdict` classifies each `result.tests` row once, at that boundary,
+in `Summary::from_rows` order: `not_run`, `timed_out`, `incomplete` (simulation
+outside its wait), `stopped` (an executed row with no `wall_ms`: the launch
+stopped before the body ran), `failed`, `cached`, `passed`. The row's `source`
+(`executed`, `cached` or `checked` for a refusal case) is its provenance. Only
+an executed `passed` or `failed` row ran a body. A row with an unknown source,
+a missing `passed`, or an executed pass without wall time invalidates the file.
+The law receipt, the run log, workspace red labels and the durable S4 counts
+all read these verdicts. Only `failed` rows are named failures. Every other
+non-passing terminal leaves the receipt incomplete or timed out, so missing
+evidence is never green.
+
 Each `scheduled` array assigns task IDs from `first` in selection order, including
 the seed, engine and workspace member where applicable. An empty array records
 zero selections. Before the plan arrives the selection is unknown. A staging
