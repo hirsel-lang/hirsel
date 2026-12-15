@@ -324,7 +324,7 @@ impl Function<'_, '_, '_> {
                 hirsel_core_alloc,
                 &[P, P, U, U, U, B, K],
                 &[P, U, U],
-                &[reserved, size, align_value, charge, overflow, native],
+                &[reserved, size, align_value, size, overflow, native],
             )?;
             return Ok([values[0], values[2]]);
         }

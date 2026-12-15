@@ -191,6 +191,10 @@ pub fn run_pure_scoped(
 }
 
 pub(super) trait Embed<'m> {
+    fn prices_writer_frames(&self) -> bool {
+        false
+    }
+    fn reclaim(&mut self, _: &mut Machine<'m, Pure<'m>>) {}
     fn root(&self) -> Limit;
     fn install(&mut self, m: &mut Machine<'m, Pure<'m>>) -> Vec<u64>;
     fn finish(&mut self, m: &Machine<'m, Pure<'m>>, destination: Option<u64>);
@@ -204,29 +208,33 @@ pub(super) trait Embed<'m> {
 }
 
 pub(super) fn frame_prices(prepared: &PureModule<'_>) -> Vec<Option<u64>> {
-    let core = Core::default();
-    let m = prepared.module.as_ref();
-    let recipes = std::borrow::Cow::Borrowed(prepared.recipes.as_slice());
-    let host = Pure {
-        lowered: &prepared.lowered,
-        scope: None,
-        pending: None,
-        budget: false,
-        unit_work: false,
-        revised: true,
-        eval_host: None,
-        reached: None,
-        foreign: None,
-        calls: Vec::new(),
-        stopped_calls: None,
-    };
-    let mach = Machine::with_host(m, recipes, 0, &core, host);
+    frame_charges(prepared.module.as_ref(), &prepared.recipes)
+}
+
+/// Schedule 1 uses the evaluator's fixed layouts even for a non-native target.
+pub fn frame_charges(m: &Module, recipes: &[RecipeRow]) -> Vec<Option<u64>> {
     m.functions
         .iter()
         .map(|f| {
             let b = f.body.as_ref()?;
-            let slots = b.slots.iter().map(|&p| mach.place_size(p)).sum::<u64>();
-            Some(64 + 8 * b.values.len() as u64 + 16 * b.addresses.len() as u64 + slots)
+            let mut price = 64 + 8 * b.values.len() as u64 + 16 * b.addresses.len() as u64;
+            for slot in &b.slots {
+                price = price.checked_add(match *slot {
+                    PlaceTy::Value(t) => bytes_of(t) as u64,
+                    PlaceTy::Declared(t) => match m.types[t.index()].repr {
+                        hirsel_core_layout::Repr::Region | hirsel_core_layout::Repr::Resource => 8,
+                        _ => {
+                            let hirsel_core_layout::Layout::Fixed(layout) =
+                                &recipes[t.index()].layout
+                            else {
+                                return None;
+                            };
+                            layout.size
+                        }
+                    },
+                })?;
+            }
+            Some(price)
         })
         .collect()
 }
@@ -258,6 +266,27 @@ pub(super) fn run_with_eval_host<'m>(
         None,
         Some(host as *mut _),
         Some(revisions),
+    )
+}
+
+#[cfg(not(eval_package_producer))]
+pub(super) fn run_package<'m>(
+    m: &'m PureModule<'_>,
+    f: FuncId,
+    input: &PureInput,
+    scope: &'m dyn PureScope,
+    embed: &mut dyn Embed<'m>,
+    host: Option<&'m mut dyn crate::eval_host::EvalHost>,
+) -> PureRun {
+    pure_root(
+        m,
+        f,
+        &[],
+        input,
+        Some(scope),
+        Some(embed),
+        host.map(|h| h as *mut _),
+        None,
     )
 }
 
@@ -320,6 +349,7 @@ fn pure_root<'m>(
         budget: input.steps.is_some(),
         unit_work: input.unit_work,
         revised: embed.is_some() || revisions.is_some(),
+        price_writer_frames: embed.as_ref().is_some_and(|e| e.prices_writer_frames()),
         eval_host,
         reached: None,
         foreign: None,
@@ -390,6 +420,9 @@ fn pure_root<'m>(
         },
         _ => None,
     };
+    if let Some(embed) = &mut embed {
+        embed.reclaim(&mut mach);
+    }
     PureRun {
         #[cfg(feature = "host-instructions")]
         host,
@@ -472,6 +505,7 @@ pub(super) struct Pure<'m> {
     budget: bool,
     unit_work: bool,
     revised: bool,
+    price_writer_frames: bool,
     pub(super) eval_host: Option<*mut (dyn crate::eval_host::EvalHost + 'm)>,
     reached: Option<u8>,
     foreign: Option<FuncId>,
@@ -551,6 +585,17 @@ impl<'m> Host<'m> for Pure<'m> {
         } else {
             work.steps_sum(units)
         }
+    }
+    fn writer_call(m: &mut Machine<'m, Self>, t: &mut Task, f: FuncId, args: &[u64]) -> X<()> {
+        if !m.host.price_writer_frames {
+            return m.call(t, f, args);
+        }
+        m.host.admit(PureOperation::Enter(f))?;
+        m.reserve_frame(t, f)?;
+        let result = m.execute(t, f, args);
+        // A short prepaid run belongs to the callback, not the suspended call.
+        m.owed = 0;
+        result
     }
     fn prepare_finalizer(m: &mut Machine<'m, Self>, t: &Task, f: FuncId) -> X<()> {
         m.reserve_frame(t, f)

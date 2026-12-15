@@ -223,14 +223,14 @@ impl OsConfig {
         )
     }
 
-    pub(crate) fn with_default_operations(&self) -> Self {
+    pub(crate) fn with_default_operations(&self, compiler: *const CompilerOperations) -> Self {
         Self {
             directory_ops: &hirsel_core_os_directory_ops,
             process_ops: &hirsel_core_os_process_ops,
             socket_activation: &hirsel_core_os_socket_activation,
             secret_ops: &crate::secret::hirsel_core_os_secret_ops,
             env_ops: &hirsel_core_os_env_ops,
-            compiler_ops: &crate::host::compiler::hirsel_core_os_compiler_ops,
+            compiler_ops: compiler,
             stdin_secret_ops: &crate::stdin_secret::hirsel_core_os_stdin_secret_ops,
             cred_ops: &crate::cred::hirsel_core_os_cred_ops,
             places_ops: &super::startup::hirsel_core_os_places_ops,

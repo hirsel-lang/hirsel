@@ -529,8 +529,27 @@ impl Function<'_, '_, '_> {
                 )?;
             }
             Inst::Free { block, charge } => {
+                let charge = if self.calls.component {
+                    use c::native_layout::{ComponentRelease, component_release};
+                    match component_release(self.input, self.layouts, self.body, block)
+                        .ok_or_else(|| unsupported("unknown component release extent"))?
+                    {
+                        ComponentRelease::Fixed(size) => {
+                            self.b.ins().iconst(types::I64, size as i64)
+                        }
+                        ComponentRelease::Capacity(edge, v) => {
+                            self.storage_bytes(&edge, self.get(v))
+                        }
+                        ComponentRelease::Carrier(edge, at) => {
+                            let data = self.addr(at);
+                            let capacity = self.load_word(data, 16);
+                            self.storage_bytes(&edge, capacity)
+                        }
+                    }
+                } else {
+                    self.get(charge)
+                };
                 let block = self.get(block);
-                let charge = self.get(charge);
                 let ctx = self.ctx();
                 fast::free(
                     &mut self.b,
@@ -703,6 +722,12 @@ impl Function<'_, '_, '_> {
                 let (moved, capacity, refund) =
                     (self.get(moved), self.get(capacity), self.get(refund));
                 let size = self.storage_bytes(&edge, capacity);
+                let refund = if self.calls.component {
+                    let old_capacity = self.load_word(at, 16);
+                    self.storage_bytes(&edge, old_capacity)
+                } else {
+                    refund
+                };
                 let hirsel_core_layout::FieldTy::Seq(item) = edge else {
                     unreachable!("grow sequence")
                 };

@@ -117,11 +117,17 @@ unsafe impl Sync for EmbedGrantOps {}
 
 impl EmbedGrantOps {
     pub const fn all() -> Self {
+        Self::with_compiler(hirsel_rt_host::host::compiler::operations())
+    }
+
+    pub(super) const fn with_compiler(
+        compiler: *const hirsel_rt_host::entry::CompilerOperations,
+    ) -> Self {
         Self {
             net: &hirsel_embed_net_ops,
             secret: &hirsel_embed_secret_ops,
             exec: &hirsel_embed_exec_ops,
-            compiler: &hirsel_rt_host::host::compiler::hirsel_core_os_compiler_ops,
+            compiler,
         }
     }
 }

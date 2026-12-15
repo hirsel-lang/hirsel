@@ -27,7 +27,13 @@ def _pic_staticlib_archive(library):
                 return linkable.archive.artifact
     fail("Rust native static_pic provider has no bundled archive")
 
-def bundle_runtime(ctx, library, path, role, keep_dwarf = False, fixture = None):
+_COMPONENT = "libhirsel_data_decode_component.a"
+
+def _companion(ctx, target):
+    key = runtime_target_key(target)
+    return ctx.attrs._decode[DefaultInfo].sub_targets[key][DefaultInfo].default_outputs[0]
+
+def bundle_runtime(ctx, library, path, role, keep_dwarf = False, fixture = None, companion = None):
     """`role` is `runtime_parts.py`'s: "program" for an archive the program link
     kit links into Hirsel images, "host" for a standalone host tool's main."""
     archive = ctx.actions.declare_output(path)
@@ -36,6 +42,8 @@ def bundle_runtime(ctx, library, path, role, keep_dwarf = False, fixture = None)
         "--archive", _pic_staticlib_archive(library), "--output", archive.as_output(),
         "--role", role,
     )
+    if companion:
+        command.add("--component", companion, "--table", ctx.attrs._table, "--adapter", ctx.attrs._adapter)
     if keep_dwarf:
         command.add("--keep-dwarf")
     # Buck separates native link dependencies from rustc's bundled staticlib.
@@ -68,15 +76,27 @@ def bundle_runtime(ctx, library, path, role, keep_dwarf = False, fixture = None)
         command.add("--native-object", obj)
     command.add(cmd_args(hidden = list(thin)))
     ctx.actions.run(command, category = "core_runtime_parts", identifier = path.replace("/", "-"))
+    if companion:
+        # Keep the pair together even after realpath resolves a Buck output.
+        directory = ctx.actions.copied_dir("sealed/" + path.split("/")[0] if "/" in path else "sealed",
+                                           {archive.basename: archive, _COMPONENT: companion})
+        return directory.project(archive.basename).with_associated_artifacts([directory])
     return archive
 
+_DECODE_INPUTS = {
+    "_decode": attrs.dep(default = "//:hirsel-data-decode-component"),
+    "_table": attrs.source(default = "root//:decode-operation-table"),
+    "_adapter": attrs.source(default = "root//:decode-native-adapter"),
+}
+
 def _pic_staticlib_impl(ctx):
-    archive = bundle_runtime(ctx, ctx.attrs.library, "libhirsel_core_rt.a", "program", fixture = ctx.attrs.fixture)
+    archive = bundle_runtime(ctx, ctx.attrs.library, "libhirsel_core_rt.a", "program", fixture = ctx.attrs.fixture,
+                             companion = _companion(ctx, BUCK_HOST))
     return [DefaultInfo(default_output = archive)]
 
 _pic_staticlib = rule(
     impl = _pic_staticlib_impl,
-    attrs = {
+    attrs = _DECODE_INPUTS | {
         "library": attrs.dep(providers = [MergedLinkInfo, RustLinkInfo]),
         "fixture": attrs.option(attrs.dep(providers = [MergedLinkInfo]), default = None),
         "_parts": attrs.source(default = "//tools/buck2:runtime_parts.py"),
@@ -227,16 +247,20 @@ def _core_runtime_archives_impl(ctx):
     entries = {}
     views = {}
     for triple, dep in ctx.attrs.archives.items():
+        companion = None
+        if ctx.attrs.role == "program":
+            companion = _companion(ctx, triple)
+            entries[triple + "/" + _COMPONENT] = companion
         archive = bundle_runtime(ctx, dep, triple + "/" + ctx.attrs.archive_name, ctx.attrs.role,
                                  ctx.attrs.linux_dwarf and triple.endswith("-unknown-linux-gnu"),
-                                 fixture = ctx.attrs.fixtures.get(triple))
+                                 fixture = ctx.attrs.fixtures.get(triple), companion = companion)
         entries[triple + "/" + ctx.attrs.archive_name] = archive
         views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive)]
     return [DefaultInfo(default_output = ctx.actions.symlinked_dir(ctx.label.name, entries), sub_targets = views)]
 
 _core_runtime_archives = rule(
     impl = _core_runtime_archives_impl,
-    attrs = {
+    attrs = _DECODE_INPUTS | {
         "archives": attrs.dict(attrs.string(), attrs.dep()),
         "fixtures": attrs.dict(attrs.string(), attrs.dep(providers = [MergedLinkInfo]), default = {}),
         "archive_name": attrs.string(),

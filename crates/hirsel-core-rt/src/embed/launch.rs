@@ -451,7 +451,7 @@ fn build_embed_process(
         });
     }
     let compiler = compiler_ops
-        .map(|ops| (ops.bind)("/usr/local/bin/hirsel".into(), None, &[]))
+        .map(|ops| ops.bind("/usr/local/bin/hirsel".into(), None, &[]))
         .transpose()
         .map_err(|e| e.to_string())?;
     use GrantKind::{Compiler, Net, Process};

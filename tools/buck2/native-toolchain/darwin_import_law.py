@@ -57,6 +57,9 @@ def main():
         if not archive.is_file() or archive.stat().st_size == 0:
             raise SystemExit(f'darwin import law: no archive at {archive}')
         names = roots(llvm, archive)
+        inputs = [archive]
+        if '_hirsel_core_data_decode' in names:
+            inputs.append(archive.with_name('libhirsel_data_decode_component.a'))
         with tempfile.TemporaryDirectory(prefix='hirsel-darwin-imports-') as raw:
             temporary = Path(raw)
             exported = temporary / 'roots'
@@ -67,7 +70,7 @@ def main():
                  '-platform_version', target['platform_version_name'], floor, floor, '-dylib', '-dead_strip',
                  '-dead_strip_dylibs', '-exported_symbols_list', str(exported),
                  *[arg for name in names for arg in ('-u', name)],
-                 str(archive), *stubs, '-o', str(image)],
+                 *inputs, *stubs, '-o', str(image)],
                 capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
             if link.returncode:
                 print(f'darwin import law: {archive} reaches names off the Darwin allowlists '

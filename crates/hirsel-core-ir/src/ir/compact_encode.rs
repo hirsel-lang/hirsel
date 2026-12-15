@@ -753,7 +753,7 @@ impl<'a> FastVec<'a> {
                     self.var_u32_u(*align);
                     self.bytes(bytes);
                 }
-                Static::Aggregate { .. } => self.serde_fallback(s),
+                Static::Aggregate { .. } | Static::DataWitness { .. } => self.serde_fallback(s),
                 Static::Computed { ty, constant } => {
                     self.ensure(1);
                     self.u8_u(2);

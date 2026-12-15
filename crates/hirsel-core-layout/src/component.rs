@@ -71,6 +71,18 @@ pub fn extend(bytes: u64, spares: u64) -> Option<u64> {
         .checked_add(spares.checked_mul(8)?)
 }
 
+/// A component's box stores its native payload followed by the same spare
+/// continuation words as the allocation. It has no guest payer prefix.
+pub fn box_bytes(shapes: &[Row], recipes: &[RecipeRow], ty: TypeRef) -> Option<u64> {
+    let crate::Layout::Fixed(fixed) = &recipes[ty.index()].layout else {
+        return None;
+    };
+    extend(
+        fixed.size,
+        crate::spare_words(shapes, recipes, &FieldTy::Box(ty)),
+    )
+}
+
 /// Why a component's cleanup has no static drain bound.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Refusal {

@@ -1,0 +1,188 @@
+// Map entries use the native owned record order. Only the slots before
+// the private lookup index participate in cleanup.
+type Entry {
+    size: u64,
+    meta: u64,
+    key: u64,
+    value: u64,
+}
+
+fn map_entry(src: Bytes, r: Rule, key: u64, value: u64) -> Result[Entry, Refusal] {
+    let sizes = [8u64, stride(src, r, key), stride(src, r, value)]
+    let aligns = [
+        8u64,
+        list.word_le::[u64](src, r.layouts[key] + 24),
+        list.word_le::[u64](src, r.layouts[value] + 24),
+    ]
+    let mut ids = [0u64, 1u64, 2u64]
+    for i in 0u64 .. 3 {
+        for j in i + 1 .. 3 {
+            let a = ids[i]
+            let b = ids[j]
+            if aligns[a] < aligns[b]
+                || (
+                    aligns[a] == aligns[b]
+                        && (sizes[a] < sizes[b] || (sizes[a] == sizes[b] && a > b))
+                ) {
+                ids[i] = b
+                ids[j] = a
+            }
+        }
+    }
+    let mut offsets = [0u64, 0u64, 0u64]
+    let mut end = 0u64
+    for i in ids {
+        if aligns[i] > 4294967296 || sizes[i] > 4294967295 {
+            return Error(Malformed(i))
+        }
+        offsets[i] = (end + aligns[i] - 1) / aligns[i] * aligns[i]
+        end = offsets[i] + sizes[i]
+    }
+    let align = aligns[ids[0]]
+    Ok(Entry(
+        size: (end + align - 1) / align * align,
+        meta: offsets[0],
+        key: offsets[1],
+        value: offsets[2],
+    ))
+}
+
+fn fold_product(x: u64, y: u64) -> u64 {
+    let (hi, lo) = int.mul_wide(x, y)
+    hi ^ lo
+}
+
+fn place_bytes(h: Heap, p: Cell, n: u64, s0: u64, s1: u64) -> Result[u64, Refusal] {
+    if n != 0 {
+        let _ = access(h, p, n, 1, false)?
+    }
+    let mut at = 0u64
+    let mut z = s0
+    while n - at > 16 {
+        let lo = packed_read(h, p, at, n, 8)?
+        let hi = packed_read(h, p, at + 8, n, 8)?
+        z = fold_product(z ^ lo, s1 ^ hi)
+        at += 16
+    }
+    let mut lo = 0u64
+    let mut hi = 0u64
+    if n != at {
+        lo = packed_read(h, p, at, n, order.min(n - at, 8))?
+    }
+    if n - at > 8 {
+        hi = packed_read(h, p, at + 8, n, n - at - 8)?
+    }
+    let t = fold_product(z ^ lo, int.wrapping_add(s1 ^ hi, n))
+    Ok(fold_product(t, 0x9e3779b97f4a7c15))
+}
+
+fn hash_word(mut s: decode.Sip, x: u64) {
+    decode.compress(mut s, x)
+    s.length = int.wrapping_add(s.length, 8u64)
+}
+
+fn hash_bytes(mut s: decode.Sip, h: Heap, p: Cell, n: u64) -> Result[(), Refusal] {
+    if n != 0 {
+        let _ = access(h, p, n, 1, false)?
+    }
+    hash_word(mut s, n)
+    let mut at = 0u64
+    while at < n {
+        let size = order.min(n - at, 8)
+        hash_word(mut s, packed_read(h, p, at, n, size)?)
+        at += size
+    }
+    Ok(())
+}
+
+fn map_op(mut h: Heap, op: u8, args: List[Cell]) -> Result[List[Cell], Refusal] {
+    let a = read(args, 0)?
+    if op == 17 || op == 18 {
+        let salt = decode.derived_key(string.as_bytes("hirsel.map.fast.0"))
+        if op == 17 {
+            return Ok([number(fold_product(a.bits ^ salt, 0x9e3779b97f4a7c15))])
+        }
+        let other = decode.derived_key(string.as_bytes("hirsel.map.fast.1"))
+        let len = read(args, 1)?
+        return Ok([number(place_bytes(h, a, len.bits, salt, other)?)])
+    }
+    let mut s = decode.Sip(
+        v0: 0x736f6d6570736575,
+        v1: 0x646f72616e646f6d,
+        v2: 0x6c7967656e657261,
+        v3: 0x7465646279746573,
+        length: 0,
+    )
+    if op >= 19 {
+        let key = decode.validation_key()
+        s = decode.Sip(v0: key.k0, v1: key.k1, v2: key.k2, v3: key.k3, length: 0)
+    } else if op >= 14 && op <= 16 {
+        let _ = access(h, a, 40, 8, false)?
+        s.v0 = packed_read(h, a, 0, 40, 8)?
+        s.v1 = packed_read(h, a, 8, 40, 8)?
+        s.v2 = packed_read(h, a, 16, 40, 8)?
+        s.v3 = packed_read(h, a, 24, 40, 8)?
+        s.length = packed_read(h, a, 32, 40, 8)?
+    }
+    match op {
+        11 | 20 => {
+            let len = read(args, 1)?
+            hash_bytes(mut s, h, a, len.bits)?
+        },
+        12 | 19 => hash_word(mut s, a.bits),
+        14 => {
+            let x = read(args, 1)?
+            hash_word(mut s, x.bits)
+        },
+        15 => {
+            let len = read(args, 2)?
+            hash_bytes(mut s, h, read(args, 1)?, len.bits)?
+        },
+        13 | 16 | 21 => {},
+        _ => {
+            return Error(Malformed(int.widen(op)))
+        },
+    }
+    if op == 13 || op == 14 || op == 15 || op == 21 {
+        let words = [s.v0, s.v1, s.v2, s.v3, s.length]
+        for j in 0u64 .. 5 {
+            store(mut h, plus(a, j * 8)?, 8, number(words[j]))?
+        }
+        return Ok(list.new())
+    }
+    let tail = s.length << 56
+    decode.compress(mut s, tail)
+    s.v2 ^= 255
+    decode.round(mut s)
+    decode.round(mut s)
+    decode.round(mut s)
+    Ok([number(s.v0 ^ s.v1 ^ s.v2 ^ s.v3)])
+}
+
+fn groups_size(cap: u64) -> Result[u64, Refusal] {
+    if cap == 0 || cap > 4294967295 {
+        return Error(Malformed(cap))
+    }
+    let mut groups = 1u64
+    while groups * 8 < cap {
+        groups *= 2
+    }
+    Ok(groups * 80)
+}
+
+fn map_offsets(src: Bytes, r: Rule, ty: u64, cap: u64) -> Result[(u64, u64), Refusal] {
+    let row = row_at(src, r, ty)?
+    let (_, at) = member(src, r, row, 0, 0)?
+    let mut c = rest(src, at)
+    if byte(src, mut c)? != 15 {
+        return Error(Malformed(at))
+    }
+    let key = index(src, mut c, list.len(r.layouts))?
+    let value = index(src, mut c, list.len(r.layouts))?
+    let layout = map_entry(src, r, key, value)?
+    let header = extent(cap, layout.size)?
+    if header > 4294967295 {
+        return Error(Malformed(at))
+    }
+    Ok((header, groups_size(cap)?))
+}

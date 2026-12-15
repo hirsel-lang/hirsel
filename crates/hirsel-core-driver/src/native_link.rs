@@ -444,7 +444,7 @@ pub(super) fn link_bundled_once(
     }
     let bundle_path = bundle.path()?;
     inputs.insert(1, bundle_path.clone());
-    inputs.push(options.linked_runtime()?.to_owned());
+    let _component = crate::native_entry::component::binding::append(&mut inputs, options)?;
     let run_once = |recipe: &crate::tool_inputs::LinkRecipe| {
         let _phase = crate::meter::trace::span("full link");
         crate::resident_link::full(

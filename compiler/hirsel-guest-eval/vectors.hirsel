@@ -1,0 +1,409 @@
+// Vector registers are values. Copies, branches and calls move their
+// lane bits without allocating storage or synthesizing a pointer.
+fn load_lanes(h: Heap, p: Cell, n: u64) -> Result[Cell, Refusal] {
+    if n != 16 && n != 32 {
+        return Error(Malformed(n))
+    }
+    let _ = access(h, p, n, 1, false)?
+    let mut x = cell(packed_read(h, p, 0, n, 8)?, 7)
+    x.w1 = packed_read(h, p, 8, n, 8)?
+    if n == 32 {
+        x.w2 = packed_read(h, p, 16, n, 8)?
+        x.w3 = packed_read(h, p, 24, n, 8)?
+    }
+    Ok(x)
+}
+
+fn store_lanes(mut h: Heap, p: Cell, x: Cell, n: u64) -> Result[(), Refusal] {
+    if n > 32 || x.kind != 7 {
+        return Error(Malformed(n))
+    }
+    let _ = access(h, p, n, 1, true)?
+    let words = [x.bits, x.w1, x.w2, x.w3]
+    let mut j = 0u64
+    while j < n {
+        packed_write(mut h, p, j, order.min(8, n - j), words[j / 8])?
+        j += 8
+    }
+    Ok(())
+}
+
+fn lane_kind(src: Bytes, ty: u64) -> Result[u8, Refusal] {
+    if src[ty] != 2 {
+        return Error(Malformed(ty))
+    }
+    let v = src[ty + 1]
+    Ok(
+        if v < 16 {
+            2 + v % 8
+        } else if v < 18 {
+            10
+        } else {
+            11
+        },
+    )
+}
+
+fn lane(x: Cell, i: u64, n: u64) -> Result[u64, Refusal] {
+    if x.kind != 7 || i >= 32 / n {
+        return Error(Malformed(i))
+    }
+    let words = [x.bits, x.w1, x.w2, x.w3]
+    let value = words[i * n / 8] >> (8 * (i * n % 8))
+    Ok(value & (int.U64_MAX >> (64 - 8 * n)))
+}
+
+fn put_lane(mut x: Cell, i: u64, n: u64, y: u64) {
+    let w = (y & (int.U64_MAX >> (64 - 8 * n))) << (8 * (i * n % 8))
+    match i * n / 8 {
+        0 => {
+            x.bits |= w
+        },
+        1 => {
+            x.w1 |= w
+        },
+        2 => {
+            x.w2 |= w
+        },
+        _ => {
+            x.w3 |= w
+        }
+    }
+}
+
+fn vector_int(op: u8, s: u8, x: u64, y: u64) -> Result[u64, Refusal] {
+    let m = mask(s)?
+    let sign = sign_bit(s, m)
+    match op {
+        0 => Ok(int.wrapping_add(x, y)),
+        1 => Ok(int.wrapping_sub(x, y)),
+        2 | 3 => {
+            let (v, _) = integer_op(s, op - 2, 1, x, y)?
+            Ok(v.bits)
+        },
+        4 => Ok(
+            if x == y {
+                m
+            } else {
+                0
+            },
+        ),
+        5 => Ok(
+            if (x ^ sign) < (y ^ sign) {
+                m
+            } else {
+                0
+            },
+        ),
+        12 => Ok(x & y),
+        13 => Ok(x | y),
+        14 => Ok(x ^ y),
+        15 => Ok(x ^ m),
+        16 | 17 => {
+            let (v, _) = integer_op(s, op - 11, 3, x, y)?
+            Ok(v.bits)
+        },
+        19 => Ok(int.wrapping_mul(x, y)),
+        21 => {
+            let a = if (x & sign) != 0 {
+                x | (int.U64_MAX ^ m)
+            } else {
+                x
+            }
+            let b = if (y & sign) != 0 {
+                y | (int.U64_MAX ^ m)
+            } else {
+                y
+            }
+            Ok(int.wrapping_mul(a, b) >> 16)
+        },
+        _ => Error(Malformed(int.widen(op))),
+    }
+}
+
+fn vectors(src: Bytes, mut c: Cursor, inst: u8, mut f: Frame, mut h: Heap) -> Result[(), Refusal] {
+    let dst = id32(src, mut c)?
+    if inst == 45 {
+        let p = read(f.addresses, dst)?
+        let v = id32(src, mut c)?
+        let n = bits(src, mut c, f)?
+        let ty = f.code.values[v]
+        if src[ty] != 2 || n > vector_size(src[ty + 1])? {
+            return Error(Malformed(ty))
+        }
+        return store_lanes(mut h, p, read(f.values, v)?, n)
+    }
+    let op: u8 = if inst == 41 || inst == 42 {
+        byte(src, mut c)?
+    } else {
+        0
+    }
+    let first = id32(src, mut c)?
+    let x = read(f.values, first)?
+    let ty = f.code.values[first]
+    let out = f.code.values[dst]
+    let mut y = cell(0, 0)
+    if inst == 41 {
+        if let Some(second) = maybe_id(src, mut c)? {
+            y = read(f.values, second)?
+        }
+        f.failure = maybe_id(src, mut c)?
+        if op == 7 || op == 18 {
+            if src[out] != 2 {
+                return Error(Malformed(out))
+            }
+            f.values[dst] = load_lanes(h, x, vector_size(src[out + 1])?)?
+            return Ok(())
+        }
+        if op == 9 && x.kind == 7 {
+            f.values[dst] = x
+            return Ok(())
+        }
+    } else if inst == 42 || inst == 43 {
+        y = reg(src, mut c, f)?
+    }
+    if inst == 41 && (op == 28 || op == 29 || op == 30 || op == 48) {
+        let s = lane_kind(src, ty)?
+        let n = scalar_size(s)?
+        let count = vector_size(src[ty + 1])? / n
+        f.values[dst] = number(reduce_float(s, n, count, op, x, y)?)
+        return Ok(())
+    }
+    if inst == 44 || (inst == 41 && (op == 10 || op == 11)) {
+        let n = scalar_size(lane_kind(src, ty)?)?
+        let count = vector_size(src[ty + 1])? / n
+        let mut result = 0u64
+        if inst == 44 {
+            let j: u64 = int.widen(byte(src, mut c)?)
+            if j >= count {
+                return Error(Malformed(c.at))
+            }
+            result = lane(x, j, n)?
+            let kind = lane_kind(src, ty)?
+            if kind >= 10 {
+                result = float_word(kind, float_value(kind, result))
+            }
+
+        } else {
+            for j in 0u64 .. count {
+                let b = lane(x, j, n)?
+                if op == 10 && b != 0 {
+                    result = 1
+                }
+                if op == 11 {
+                    result |= (b >> (8 * n - 1)) << j
+                }
+            }
+        }
+        f.values[dst] = number(result)
+        return Ok(())
+    }
+    let s = lane_kind(src, out)?
+    let n = scalar_size(s)?
+    let count = vector_size(src[out + 1])? / n
+    let mut z = cell(0, 7)
+    let mut third = cell(0, 0)
+    if inst == 42 {
+        third = reg(src, mut c, f)?
+    }
+    if inst == 43 {
+        let tag = byte(src, mut c)?
+        if tag > 4 || 2u64 << int.widen::[u8, u64](tag) != count {
+            return Error(Malformed(c.at))
+        }
+    }
+    for i in 0u64 .. count {
+        let mut word = 0u64
+        if inst == 43 {
+            let j: u64 = int.widen(byte(src, mut c)?)
+            if j >= 2 * count {
+                return Error(Malformed(c.at))
+            }
+            word = lane(
+                if j < count {
+                    x
+                } else {
+                    y
+                },
+                j % count,
+                n,
+            )?
+        } else if inst == 42 && op == 1 {
+            word = lane(
+                if (lane(x, i, n)? >> (8 * n - 1)) != 0 {
+                    y
+                } else {
+                    third
+                },
+                i,
+                n,
+            )?
+        } else if inst == 42 && op == 0 {
+            word = float_op(s, 16, lane(x, i, n)?, lane(y, i, n)?, lane(third, i, n)?)?
+
+        } else if inst != 41 {
+            return Error(Malformed(c.at))
+        } else if op == 6 {
+            word = if s >= 10 {
+                float_word(s, float_value(s, x.bits))
+            } else {
+                x.bits
+            }
+        } else if op == 20 {
+            word = int.wrapping_add(wide_product(x, y, i * 2)?, wide_product(x, y, i * 2 + 1)?)
+        } else if op == 22 {
+            let from = lane_kind(src, ty)?
+            let before = scalar_size(from)?
+            let half = vector_size(src[ty + 1])? / before
+            let v = lane(
+                if i < half {
+                    x
+                } else {
+                    y
+                },
+                i % half,
+                before,
+            )?
+            let negative = (v & sign_bit(from, mask(from)?)) != 0
+            let bound = mask(s)?
+            let sign = sign_bit(s, bound)
+            if negative {
+                word = magnitude(order.min(magnitude(v, mask(from)?, true), sign), bound, true)
+            } else {
+                word = order.min(v, bound - sign)
+            }
+        } else if op >= 23 || lane_kind(src, ty)? >= 10 {
+            let from = lane_kind(src, ty)?
+            let step = scalar_size(from)?
+            let length = vector_size(src[ty + 1])? / step
+            let j = if op == 35 {
+                i + length / 2
+            } else {
+                i
+            }
+            let a = if op == 49 && j >= length {
+                lane(y, j - length, step)?
+            } else {
+                lane(x, j, step)?
+            }
+            let b = if y.kind == 7 && op != 49 {
+                lane(y, j, step)?
+            } else {
+                0u64
+            }
+            word = vector_float(op, from, s, a, b)?
+        } else if op == 8 {
+            let j = lane(y, i, 1)?
+            if j < count {
+                word = lane(x, j, 1)?
+            }
+        } else {
+            let a = lane(x, i, n)?
+            let b = if op == 16 || op == 17 || op == 15 {
+                y.bits
+            } else {
+                lane(y, i, n)?
+            }
+            word = vector_int(op, s, a, b)?
+        }
+        put_lane(mut z, i, n, word)
+    }
+    f.values[dst] = z
+    Ok(())
+}
+
+fn reduce_float(s: u8, n: u64, count: u64, op: u8, x: Cell, y: Cell) -> Result[u64, Refusal] {
+    if count > 8 || count == 0 {
+        return Error(Malformed(count))
+    }
+    let mut values = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0u64 .. count {
+        let v = lane(x, i, n)?
+        values[i] = if op == 48 {
+            float_op(s, 2, v, lane(y, i, n)?, 0)?
+        } else {
+            v
+        }
+    }
+    let kind: u8 = match op {
+        29 => 12,
+        30 => 13,
+        _ => 0
+    }
+    let mut size = count
+    while size > 1 {
+        size /= 2
+        for i in 0u64 .. size {
+            values[i] = float_op(s, kind, values[2 * i], values[2 * i + 1], 0)?
+        }
+    }
+    Ok(values[0])
+}
+
+fn vector_float(op: u8, from: u8, to: u8, a: u64, b: u64) -> Result[u64, Refusal] {
+    match op {
+        4 | 5 | 44 | 45 | 46 | 47 => {
+            let test: u8 = match op {
+                4 => 0,
+                5 => 2,
+                44 => 1,
+                45 => 3,
+                46 => 4,
+                _ => 5
+            }
+            Ok(
+                if compare_float(from, test, a, b) {
+                    int.U64_MAX
+                } else {
+                    0
+                },
+            )
+        },
+        23 => unary_float(from, 7, a),
+        24 => unary_float(from, 6, a),
+        25 => unary_float(from, 0, a),
+        26 | 27 => {
+            let x = float_value(from, a)
+            let yes = if op == 26 {
+                std.float.is_nan(x)
+            } else {
+                !std.float.is_nan(x) && !std.float.is_infinite(x)
+            }
+            Ok(
+                if yes {
+                    int.U64_MAX
+                } else {
+                    0
+                },
+            )
+        },
+        31 | 32 | 33 | 34 | 35 | 36 | 37 | 49 => {
+            let mode: u8 = match op {
+                31 | 32 => 5,
+                37 => 4,
+                _ => 6
+            }
+            let (word, _) = convert_scalar(from, to, mode, a)?
+            Ok(word)
+        },
+        38 | 39 | 40 | 41 => float_op(from, op - 38, a, b, 0),
+        42 | 43 => float_op(from, op - 30, a, b, 0),
+        _ => Error(Malformed(int.widen(op))),
+    }
+}
+
+fn wide_product(x: Cell, y: Cell, i: u64) -> Result[u64, Refusal] {
+    let a = lane(x, i, 2)?
+    let b = lane(y, i, 2)?
+    let left = if a < 32768 {
+        a
+    } else {
+        a | (int.U64_MAX ^ 65535)
+    }
+    let right = if b < 32768 {
+        b
+    } else {
+        b | (int.U64_MAX ^ 65535)
+    }
+    Ok(int.wrapping_mul(left, right))
+}

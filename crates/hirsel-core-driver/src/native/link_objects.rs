@@ -347,7 +347,8 @@ pub(super) fn link_objects(
                 let mut inputs = inputs.clone();
                 let runtime = options.linked_runtime()?;
                 link_archives.append_link_inputs(&mut inputs, &members, runtime, recipe)?;
-                inputs.push(runtime.to_owned());
+                let _component =
+                    crate::native_entry::component::binding::append(&mut inputs, options)?;
                 let incremental = incremental
                     .then(|| {
                         crate::resident_link::frame(

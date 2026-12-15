@@ -104,6 +104,12 @@ def _llvm_rpath(target):
 
 LLVM_RPATH = llvm_for_target(_llvm_rpath)
 
+def _decode_link(target):
+    key = "aarch64-apple-darwin" if target.macho else target.arch
+    return ["-Clink-arg=$(location //:hirsel-data-decode-component[{}])".format(key)]
+
+_DECODE_LINK = llvm_for_target(_decode_link)
+
 # Line tables were 61% of a whole-compiler executable (128 of 210 MB), which
 # every link uploads to the cache and every test run fetches. lld compresses
 # them; std's backtraces read zlib sections (zstd ones lose file and line), so
@@ -257,6 +263,20 @@ def _rust(rule, name, **attrs):
         trust = ["tools/toolchain-dist/release-trust/" + file for file in ["keys.json", "root.pub"]]
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}
+    if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
+        attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-guest-eval/witness.hirsel"]
+    if attrs.get("crate_root") == "crates/hirsel-core-eval/src/lib.rs":
+        attrs["mapped_srcs"] = select({
+            "root//tools/buck2:eval_generator": {},
+            "DEFAULT": {
+                "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
+                "//:eval-package[digest]": "crates/hirsel-core-eval/evaluator.digest",
+            },
+        })
+        attrs["rustc_flags"] = attrs["rustc_flags"] + select({
+            "root//tools/buck2:eval_generator": ["--cfg=eval_package_producer"],
+            "DEFAULT": [],
+        })
     if attrs.get("crate") == "hirsel_core_ids":
         attrs["features"] = attrs.get("features", []) + select({
             "root//tools/buck2:front_observer_enabled": ["front-observer"], "DEFAULT": [],
@@ -302,15 +322,117 @@ def dist_link_probe(name, crate_root, srcs):
         visibility = ["PUBLIC"],
     )
 
+def _eval_package_impl(ctx):
+    tree = ctx.actions.symlinked_dir("inputs", {src.short_path: src for src in ctx.attrs.sources})
+    package = ctx.actions.declare_output("evaluator.ir")
+    digest = ctx.actions.declare_output("evaluator.digest")
+    ctx.actions.run(
+        cmd_args("/bin/sh", "-ec", SCRATCH_SH + 'exec "$@" "$scratch"', "sh",
+                 ctx.attrs.producer[DefaultInfo].default_outputs[0], tree,
+                 package.as_output(), digest.as_output()),
+        category = "closed_evaluator",
+        env = {"HIRSEL_NO_RESIDENT": "1", "HIRSEL_JOBS": "1"},
+    )
+    return [DefaultInfo(default_output = package, sub_targets = {
+        "digest": [DefaultInfo(default_output = digest)],
+    })]
+
+_eval_package = rule(
+    impl = _eval_package_impl,
+    attrs = {
+        "producer": attrs.transition_dep(cfg = "root//tools/buck2:eval_transition"),
+        "sources": attrs.list(attrs.source()),
+    },
+)
+
+def _eval_producer(deps):
+    source = "crates/hirsel-core-check/tools/evaluator.rs"
+    native.rust_binary(
+        name = "eval-package-producer",
+        crate = "eval_package_producer",
+        crate_root = source,
+        srcs = [source],
+        edition = "2024",
+        deps = [":hirsel-core-check"] + [dep for dep in deps if dep.startswith((
+            "//:hirsel-core-ids-", "//:hirsel-core-ir-", "//:hirsel-core-layout-", "//:hirsel-core-resolve-",
+        ))],
+        rustc_flags = _flags("crates/hirsel-core-check", EXECUTABLE_LINK_FLAGS),
+        exec_compatible_with = _compile_constraints("eval-package-producer"),
+        target_compatible_with = ["root//tools/buck2:eval_generator"],
+    )
+    _eval_package(
+        name = "eval-package",
+        producer = ":eval-package-producer",
+        sources = native.glob([
+            "core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg",
+            "compiler/hirsel-guest-eval/*.hirsel", "compiler/hirsel-source/*.hirsel",
+        ], exclude = ["core/core/tests/**", "core/std/tests/**", "compiler/**/*_laws.hirsel"]),
+    )
+
+def _pool_opener_impl(ctx):
+    rust = ctx.attrs._rust_toolchain[RustToolchainInfo]
+    obj = ctx.actions.declare_output("hirsel_pack_open_pool.o")
+    ctx.actions.run(
+        cmd_args(rust.compiler, ctx.attrs.src, "--sysroot", rust.sysroot_path,
+                 "--edition=2024", "--target", rust.rustc_target_triple,
+                 "--crate-type=rlib", "--emit=obj", "-Cpanic=abort", "-Copt-level=s",
+                 "-Crelocation-model=pic", "-o", obj.as_output()),
+        env = rust.rustc_env,
+        category = "pool_opener",
+    )
+    archive = ctx.actions.declare_output("libhirsel_pack_open_pool.a")
+    llvm = ctx.attrs._llvm[DefaultInfo].default_outputs[0]
+    ctx.actions.run(
+        cmd_args(cmd_args(llvm, format = "{}/bin/llvm-ar"), "rcsD", archive.as_output(), obj),
+        env = {"LD_LIBRARY_PATH": cmd_args(llvm, format = "{}/lib")},
+        category = "pool_opener_archive",
+    )
+    return [DefaultInfo(default_output = archive)]
+
+_pool_opener = rule(
+    impl = _pool_opener_impl,
+    attrs = {
+        "src": attrs.source(),
+        "_rust_toolchain": attrs.toolchain_dep(default = "toolchains//:rust"),
+        "_llvm": attrs.dep(default = "toolchains//:clang"),
+    },
+)
+
 def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, package_name, version, edition, build_script = None, staticlib = False, doctests = False):
     """A workspace library. With `doctests` it is also the test of its
     documentation examples, as `cargo test` runs them (label `doctest`)."""
+    if name == "hirsel-core-check":
+        _eval_producer(deps)
     if package_name == "hirsel-core-driver":
         driver_srcs = srcs
         srcs = selects.apply(features, lambda enabled: driver_srcs if "native-test-fixtures" in enabled else [
             path for path in driver_srcs if not path.startswith("crates/hirsel-core-driver/tests/support/")
         ])
+    elif package_name == "hirsel-native-host":
+        deps = deps + [":pool-opener"]
     elif package_name == "hirsel-core-rt":
+        if name == "hirsel-core-rt":
+            native.export_file(name = "decode-operation-table", src = "compiler/hirsel-guest-eval/witness.hirsel", mode = "reference")
+            native.export_file(name = "decode-native-adapter", src = "crates/hirsel-core-rt/src/data_decode/native.rs", mode = "reference")
+            _pool_opener(name = "pool-member", src = "crates/hirsel-native-host/src/opener.rs")
+            native.prebuilt_cxx_library(
+                name = "pool-opener",
+                static_pic_lib = ":pool-member",
+                static_lib = ":pool-member",
+                preferred_linkage = "static",
+            )
+            for member, sources in {
+                "data-decode-entry": ["data_decode/entry.c", "host/compiler.c", "host/defaults.c"],
+                "embed-defaults": ["embed/defaults_embed.c"],
+            }.items():
+                native.cxx_library(
+                    name = member,
+                    srcs = ["crates/hirsel-core-rt/src/" + path for path in sources],
+                    headers = {path.split("/")[-1]: path for path in native.glob(["crates/hirsel-core-rt/include/*.h"])},
+                    header_namespace = "",
+                    preferred_linkage = "static",
+                )
+        deps = deps + [":data-decode-entry"] + selects.apply(features, lambda enabled: [] if "standalone" in enabled else [":embed-defaults"])
         # Only the standalone runtime defines the global allocator in lib.rs.
         runtime_srcs = srcs
         srcs = selects.apply(features, lambda enabled: runtime_srcs if "standalone" in enabled else [
@@ -342,6 +464,8 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
     if name == _DISTRIBUTION_FAULT_WORKER:
         deps = deps + ["//:" + _FAULT_PROTOCOL]
     link_flags = DIST_COMPILER_LINK_FLAGS if name == "hirsel-cli-bin-hirsel" else []
+    if bin_name == "hirsel-pack-host" or package_name == "hirsel-pack":
+        link_flags = link_flags + _DECODE_LINK
     rpath = [] if package_name == "hirsel-distribution" or bin_name in ("hirsel-pack-host", "hirsel-worker") else LLVM_RPATH
     env = selects.apply(
         _compile_env(package_name, crate, version, build_script),
@@ -392,6 +516,13 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     `bin_exes` are the package's binaries, as Cargo's CARGO_BIN_EXE_<name>.
     `data` are the files the test reads at run time.
     """
+    if name == "hirsel-core-rt-unittest":
+        deps = deps + [":data-decode-entry", ":embed-defaults"]
+    decode = package_name == "hirsel-pack" or name in [
+        "hirsel-core-rt-unittest",
+        "hirsel-cli-launcher-unittest",
+        "hirsel-driver-tests-test-native_laws",
+    ]
     harness = name + "-harness"
     bin_exe_dir = "{}/{}".format(BIN_EXE_DIR, harness)
     exes = [_env_set("CARGO_BIN_EXE_" + bin, _from_package(manifest_dir, "{}/{}".format(bin_exe_dir, bin))) for bin in sorted(bin_exes)]
@@ -406,7 +537,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
         deps = deps,
         edition = edition,
         env = _compile_env(package_name, crate, version, build_script),
-        rustc_flags = _flags(manifest_dir, ["--test", _env_set("CARGO_TARGET_TMPDIR", _from_package(manifest_dir, TEST_TMPDIR))] + exes + LLVM_RPATH + EXECUTABLE_LINK_FLAGS, target = harness) + _test_crate_flags(crate_root),
+        rustc_flags = _flags(manifest_dir, ["--test", _env_set("CARGO_TARGET_TMPDIR", _from_package(manifest_dir, TEST_TMPDIR))] + exes + LLVM_RPATH + EXECUTABLE_LINK_FLAGS + (_DECODE_LINK if decode else []), target = harness) + _test_crate_flags(crate_root),
         exec_compatible_with = _compile_constraints(harness),
         visibility = ["PUBLIC"],
     )
@@ -440,7 +571,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             deps = deps,
             edition = edition,
             env = _compile_env(package_name, crate, version, build_script),
-            rustc_flags = _flags(manifest_dir, ["--test"], target = "hirsel-core-rt-aarch64-harness"),
+            rustc_flags = _flags(manifest_dir, ["--test"] + _DECODE_LINK, target = "hirsel-core-rt-aarch64-harness"),
             exec_compatible_with = _compile_constraints("hirsel-core-rt-aarch64-harness"),
             labels = ["gate"],
             visibility = ["PUBLIC"],
@@ -726,12 +857,17 @@ def _workspace_build_script_run_impl(ctx):
     inputs = {f.short_path: f for f in ctx.attrs.inputs}
     inputs.update(ctx.attrs.input_paths)
     tree = ctx.actions.symlinked_dir("workspace", inputs)
+    checks = []
+    if ctx.attrs.package_name == "hirsel-compiler-id":
+        evidence = ".hirsel-native-inputs/foreign-x86-closure"
+        checks = [('test -s ' if evidence in inputs else 'test ! -e ') + '"$tree/' + evidence + '"']
     out_dir = ctx.actions.declare_output("OUT_DIR", dir = True)
     script = ctx.actions.write(
         "run.sh",
         [
             "set -eu",
             'tree="$(cd "$1" && pwd)"; script="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; mkdir -p "$3"; out="$(cd "$3" && pwd)"',
+        ] + checks + [
             'cd "$tree/{}"'.format(ctx.attrs.manifest_dir),
             'CARGO_MANIFEST_DIR="$tree/{}" OUT_DIR="$out" "$script" > /dev/null'.format(ctx.attrs.manifest_dir),
         ],
@@ -789,6 +925,14 @@ def hirsel_build_script(name, crate_root, srcs, deps, inputs, features, manifest
         rustc_flags = _flags(manifest_dir, host_code = True, target = name + "-bin"),
         exec_compatible_with = _compile_constraints(name + "-bin"),
     )
+    if package_name == "hirsel-compiler-id":
+        evidence = ".hirsel-native-inputs/foreign-x86-closure"
+        if evidence not in input_paths:
+            fail("the compiler requires its shipped Foreign closure")
+        input_paths = select({
+            "root//tools/buck2:component_generator": {path: src for path, src in input_paths.items() if path != evidence},
+            "DEFAULT": input_paths,
+        })
     _workspace_build_script_run(
         name = name,
         script = ":" + name + "-bin",

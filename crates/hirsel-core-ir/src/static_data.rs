@@ -19,7 +19,7 @@ impl Static {
     pub fn literal_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Bytes { bytes, .. } => Some(bytes),
-            Self::Aggregate { .. } | Self::Computed { .. } => None,
+            Self::Aggregate { .. } | Self::Computed { .. } | Self::DataWitness { .. } => None,
         }
     }
 
@@ -64,6 +64,7 @@ impl Static {
                 );
                 (layout.align as u32, Cow::Owned(bytes))
             }
+            Self::DataWitness { .. } => unreachable!("materialization binds each data witness"),
             Self::Computed { constant, .. } => {
                 unreachable!("computed constant {constant} reached emission unbound")
             }

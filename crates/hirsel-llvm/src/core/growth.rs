@@ -5,7 +5,7 @@
 use super::memory_layout::*;
 use super::storage::{Payer, zeroext};
 use super::*;
-use hirsel_core_layout::{FieldTy, field_size};
+use hirsel_core_layout::{FieldTy, TypeRef, field_size};
 
 impl FunctionEmitter<'_> {
     #[allow(clippy::too_many_arguments)]
@@ -347,6 +347,12 @@ impl FunctionEmitter<'_> {
             self.numeric(refund),
         );
         let size = self.storage_bytes(&edge, &capacity);
+        let refund = if self.items.component {
+            let old_capacity = self.load_native(&at, 16, Type::I64);
+            self.storage_bytes(&edge, &old_capacity)
+        } else {
+            refund
+        };
         let (block, room) = self.grow_buffer(
             edge, &at, &old, &charge, &size, align, overflow, &capacity, &moved, &refund,
         );
@@ -425,5 +431,38 @@ impl FunctionEmitter<'_> {
                 arg(Type::I1, FALSE),
             ],
         );
+    }
+}
+
+impl FunctionEmitter<'_> {
+    pub(super) fn box_size(&self, t: TypeRef, logical: u64) -> u64 {
+        if self.items.component {
+            hirsel_core_layout::component::box_bytes(&self.module.types, self.recipes, t)
+                .expect("verified box extent")
+        } else {
+            hirsel_core_layout::charge::boxed(logical).unwrap()
+        }
+    }
+
+    pub(super) fn release_size(&mut self, block: ValueId, charge: ValueId) -> Result<Value> {
+        Ok(if self.items.component {
+            use hirsel_core_ir::native_layout::{ComponentRelease, component_release};
+            match component_release(self.module, self.recipes, self.body, block)
+                .ok_or_else(|| Error::Unsupported("unknown component release extent".into()))?
+            {
+                ComponentRelease::Fixed(size) => int(size),
+                ComponentRelease::Capacity(edge, v) => {
+                    let capacity = self.numeric(v);
+                    self.storage_bytes(&edge, &capacity)
+                }
+                ComponentRelease::Carrier(edge, at) => {
+                    let data = self.address(at);
+                    let capacity = self.load_native(&data, 16, Type::I64);
+                    self.storage_bytes(&edge, &capacity)
+                }
+            }
+        } else {
+            self.numeric(charge)
+        })
     }
 }

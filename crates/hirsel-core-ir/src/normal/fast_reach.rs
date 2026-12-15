@@ -621,7 +621,7 @@ impl FastReachState<'_, '_> {
         self.statics_seen[row] = self.epoch;
         match &self.module.statics[row] {
             Static::Bytes { .. } => {}
-            Static::Aggregate { ty, .. } => {
+            Static::Aggregate { ty, .. } | Static::DataWitness { string: ty, .. } => {
                 self.visit_type(ty.index(), false);
             }
             Static::Computed { ty, .. } => {

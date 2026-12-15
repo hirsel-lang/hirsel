@@ -699,7 +699,7 @@ pub unsafe extern "C" fn issue(state: *mut u8, request: *mut Request, token: u64
         match ((*request).operation, (*request).mode) {
             (operation, _) if compiler_operation(operation) => {
                 if let Some(operations) = (*state.cast::<OsProvider>()).compiler_ops {
-                    return (operations.step)(&mut *request, token, true);
+                    return (operations.methods.step)(&mut *request, token, true);
                 }
                 return Step {
                     outcome: Outcome {
@@ -832,7 +832,7 @@ unsafe extern "C" fn resume(state: *mut u8, request: *mut Request, token: u64) -
         if compiler_operation((*request).operation) {
             #[expect(clippy::unwrap_used, reason = "issue parks it with its table")]
             let operations = (*state.cast::<OsProvider>()).compiler_ops.unwrap();
-            (operations.step)(&mut *request, token, false)
+            (operations.methods.step)(&mut *request, token, false)
         } else if (*request).operation == PLACES_CALL {
             crate::places::step(&mut *request, token, false)
         } else if (*request).operation == EXEC_WAIT {
@@ -861,7 +861,7 @@ unsafe extern "C" fn abort(
         if compiler_operation((*request).operation) {
             #[expect(clippy::unwrap_used, reason = "issue parks it with its table")]
             let operations = (*state.cast::<OsProvider>()).compiler_ops.unwrap();
-            (operations.abort)(&mut *request)
+            (operations.methods.abort)(&mut *request)
         } else if (*request).operation == PLACES_CALL {
             crate::places::abort(&mut *request)
         } else if (*request).operation == EXEC_WAIT {

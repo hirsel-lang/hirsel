@@ -30,7 +30,7 @@ pub const MODULES: &[(&str, &[&str], bool)] = &[
     ("workloads_v1", &["Config"], true),
 ];
 
-pub const ARTIFACT: &str = "hirsel.builtin.rules.v1";
+pub const ARTIFACT: &str = "hirsel.builtin.rules.v2";
 
 pub fn parts(module: &str, with_grants: bool) -> Vec<String> {
     let mut parts = vec![if module == "registry" {
@@ -58,21 +58,17 @@ pub fn source_digest(source: &str) -> String {
         .collect()
 }
 
-pub fn artifact(source_digest: &str, witness: &[u8], image: &[u8]) -> Vec<u8> {
+pub fn artifact(source_digest: &str, witness: &[u8]) -> Vec<u8> {
     let mut out = format!(
         "{ARTIFACT}\nsource {source_digest}\nwitness {}\n",
         witness.len()
     )
     .into_bytes();
     out.extend_from_slice(witness);
-    out.extend_from_slice(image);
     out
 }
 
-pub fn open_artifact<'a>(
-    bytes: &'a [u8],
-    source_digest: &str,
-) -> Result<(&'a [u8], &'a [u8]), String> {
+pub fn open_artifact<'a>(bytes: &'a [u8], source_digest: &str) -> Result<&'a [u8], String> {
     let mut rest = bytes;
     let mut line = || -> Result<&str, String> {
         let end = rest
@@ -99,8 +95,16 @@ pub fn open_artifact<'a>(
             "built from source {digest}, but the schema source is now {source_digest}"
         ));
     }
-    if len > rest.len() {
+    if len != rest.len() {
         return Err("truncated witness".into());
     }
-    Ok(rest.split_at(len))
+    // A changed operation table makes the entire witness stale. Keep the
+    // generator buildable, with reads of this hooked schema refused until
+    // it has emitted a matching envelope.
+    let envelope = hirsel_data::guest::Envelope::open(rest)
+        .map_err(|_| "invalid or stale compiler witness")?;
+    if envelope.ops.is_empty() {
+        return Err("missing validation operations".into());
+    }
+    Ok(rest)
 }

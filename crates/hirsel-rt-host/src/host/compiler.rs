@@ -1,6 +1,6 @@
 //! Each designation has a funded helper pool and a bounded FIFO. Only owned
 //! input and completion state cross to helpers. The task owns its reply.
-use crate::entry::{CompilerBinding, CompilerOperations};
+use crate::entry::{CompilerBinding, CompilerMethods, CompilerOperations};
 use crate::provider::{COMPILER_CHECK_LIBRARY_INPUT, COMPILER_LIBRARY_PIPE};
 use hirsel_rt_kernel::provider::{Outcome, Request, STEP_PENDING, Step};
 use hirsel_rt_kernel::tasks::Outside;
@@ -112,8 +112,22 @@ struct Lane {
 
 pub(crate) struct Binding(Arc<Lane>);
 
-#[unsafe(no_mangle)]
-pub static hirsel_core_os_compiler_ops: CompilerOperations = CompilerOperations {
+unsafe extern "C" {
+    static hirsel_core_os_compiler_ops: CompilerOperations;
+}
+
+pub const fn operations() -> &'static CompilerOperations {
+    // SAFETY: the independent grant member owns this immutable table.
+    unsafe { &hirsel_core_os_compiler_ops }
+}
+
+#[cfg(target_vendor = "apple")]
+core::arch::global_asm!(".private_extern ___hirsel_compiler_methods");
+#[cfg(not(target_vendor = "apple"))]
+core::arch::global_asm!(".hidden __hirsel_compiler_methods");
+
+#[unsafe(export_name = "__hirsel_compiler_methods")]
+static METHODS: CompilerMethods = CompilerMethods {
     bind: |worker, file, assignments| {
         let binding = Binding::new(worker, file, assignments)?;
         Ok(CompilerBinding {
@@ -136,13 +150,6 @@ pub static hirsel_core_os_compiler_ops: CompilerOperations = CompilerOperations 
     abort,
 };
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-unsafe extern "Rust" {
-    /// Installs the canonical validation engine in `hirsel-core-rt` before
-    /// reading a hooked host settings schema (`registry::Settings`).
-    fn hirsel_rt_install_validation_engine();
-}
-
 impl Binding {
     pub(crate) fn new(
         worker: PathBuf,
@@ -158,9 +165,6 @@ impl Binding {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            // SAFETY: `hirsel-core-rt` provides this idempotent registration hook
-            // only for binaries that link `hirsel_core_os_compiler_ops`.
-            unsafe { hirsel_rt_install_validation_engine() };
             let memory = hirsel_rt_kernel::host::envelope::HostEnvelope::observe()?
                 .memory_limit
                 .unwrap_or(isize::MAX as u64);

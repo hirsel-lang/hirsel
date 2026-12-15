@@ -1,6 +1,5 @@
 //! Composition root for the native archive. Only a granted Loader entry references
 //! the pool resolver. Other executables link just their required runtime members.
-use hirsel_rt_kernel::process::View;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -13,41 +12,66 @@ use pools::pool;
 mod runtime;
 mod slab_host;
 
+enum Row {
+    Fixed(Option<*const ()>),
+    Decode,
+}
+
+macro_rules! address {
+    (hirsel_core_data_decode) => {
+        Row::Decode
+    };
+    ($symbol:ident) => {
+        Row::Fixed(hirsel_core_rt::pack_rows::$symbol)
+    };
+}
+
 macro_rules! allowed {
     ($symbol:ident $class:ident) => {
         match hirsel_mod::Class::$class {
             hirsel_mod::Class::Pure | hirsel_mod::Class::Metered | hirsel_mod::Class::Task => {
-                hirsel_core_rt::pack_rows::$symbol
+                address!($symbol)
             }
-            _ => None,
+            _ => Row::Fixed(None),
         }
     };
 }
 macro_rules! addresses {
     ($($symbol:ident $class:ident $($authority:ident)?,)*) => { &[$(allowed!($symbol $class)),*] };
 }
-#[forbid(unsafe_code)]
-fn address(index: u32) -> Option<usize> {
-    const ROWS: &[Option<*const ()>] = hirsel_core_ids::native_imports!(addresses);
-    ROWS.get(index as usize)?.map(<*const ()>::addr)
+
+#[cfg(target_vendor = "apple")]
+core::arch::global_asm!(
+    ".private_extern ___hirsel_pool_address",
+    ".private_extern ___hirsel_open_bound"
+);
+#[cfg(not(target_vendor = "apple"))]
+core::arch::global_asm!(
+    ".hidden __hirsel_pool_address",
+    ".hidden __hirsel_open_bound"
+);
+
+#[unsafe(export_name = "__hirsel_pool_address")]
+fn address(index: u32, decode: usize) -> Option<usize> {
+    const ROWS: &[Row] = hirsel_core_ids::native_imports!(addresses);
+    match ROWS.get(index as usize)? {
+        Row::Fixed(pointer) => pointer.map(<*const ()>::addr),
+        Row::Decode => Some(decode),
+    }
 }
 
-/// Resolve a named zero-capability pool for a native entry.
-///
-/// # Safety
-/// The linker supplies a view into the executable's immutable pool name table.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_pack_open_pool(name: View) -> u64 {
+#[unsafe(export_name = "__hirsel_open_bound")]
+unsafe fn open_pool(data: *const u8, len: usize, resolve: fn(u32) -> Option<usize>) -> u64 {
     static POOLS: OnceLock<Mutex<HashMap<Vec<u8>, u64>>> = OnceLock::new();
     // SAFETY: the generated entry pins the name for the call.
-    let name = unsafe { std::slice::from_raw_parts(name.data, name.len) };
+    let name = unsafe { std::slice::from_raw_parts(data, len) };
     let mut pools = POOLS.get_or_init(Mutex::default).lock().unwrap();
     if let Some(handle) = pools.get(name) {
         return *handle;
     }
     let installed = hirsel_compiler::Caps::HOST.output_bytes;
     let config = pools::config(
-        address,
+        resolve,
         0,
         hirsel_mod::Mask::PURE,
         installed as usize,

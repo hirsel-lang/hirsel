@@ -613,11 +613,41 @@ pub struct Function {
     pub pack_export: bool,
 }
 
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash,
+)]
+pub struct DataWitness {
+    pub plan: Vec<u8>,
+    pub result_slot: (u64, u64),
+    pub entries: Vec<(DefPath, DefPath)>,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash,
+)]
+pub enum Deferred {
+    Constant(DefPath),
+    Witness(std::sync::Arc<DataWitness>),
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Static {
-    Bytes { align: u32, bytes: Vec<u8> },
-    Aggregate { ty: TypeId, value: StaticValue },
-    Computed { ty: FieldTy, constant: DefPath },
+    Bytes {
+        align: u32,
+        bytes: Vec<u8>,
+    },
+    Aggregate {
+        ty: TypeId,
+        value: StaticValue,
+    },
+    Computed {
+        ty: FieldTy,
+        constant: DefPath,
+    },
+    DataWitness {
+        string: TypeId,
+        request: std::sync::Arc<DataWitness>,
+    },
 }
 
 #[derive(serde::Deserialize, Clone, Debug, Default, Eq, PartialEq, Hash)]

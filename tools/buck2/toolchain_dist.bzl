@@ -911,7 +911,7 @@ def _data_decode_component_impl(ctx):
     sources = ctx.actions.symlinked_dir("component-sources", {source.short_path: source for source in ctx.attrs.sources})
     entries = {}
     views = {}
-    for triple in RUNTIME_TARGETS:
+    for triple in RUNTIME_TARGETS.keys() + EMBED_RUNTIME_TARGETS.keys():
         archive = ctx.actions.declare_output(triple + "/libhirsel_data_decode_component.a")
         ctx.actions.run(
             cmd_args("/bin/sh", "-c", SCRATCH_SH + 'exec python3 "$@" "$scratch"', "sh",
@@ -929,7 +929,7 @@ def _data_decode_component_impl(ctx):
 hirsel_data_decode_component = rule(
     impl = _data_decode_component_impl,
     attrs = {
-        "hirsel": attrs.dep(),
+        "hirsel": attrs.transition_dep(cfg = "root//tools/buck2:component_transition"),
         "sources": attrs.list(attrs.source()),
         "_component": attrs.source(default = "root//tools/toolchain-dist:data_decode_component.py"),
         "_llvm": attrs.dep(default = "toolchains//:clang"),

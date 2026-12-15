@@ -11,21 +11,23 @@ def _host_transition_impl(ctx):
     cpu = ctx.attrs.cpu[ConstraintValueInfo]
     configuration_name = ctx.attrs.configuration_name
     extra_constraints = [dep[ConstraintValueInfo] for dep in ctx.attrs.extra_constraints]
+    fixed = ctx.attrs.fixed
     def apply(platform):
-        constraints = dict(platform.configuration.constraints)
+        constraints = {} if fixed else dict(platform.configuration.constraints)
         constraints.pop(budget.label, None)
         constraints.pop(panic.label, None)
         for value in [profile, cpu] + extra_constraints:
             constraints[value.setting.label] = value
         return PlatformInfo(
             label = configuration_name,
-            configuration = ConfigurationInfo(constraints = constraints, values = platform.configuration.values),
+            configuration = ConfigurationInfo(constraints = constraints, values = {} if fixed else platform.configuration.values),
         )
     return [DefaultInfo(), TransitionInfo(impl = apply)]
 
 host_transition = rule(
     impl = _host_transition_impl,
     attrs = {
+        "fixed": attrs.bool(default = False),
         "extra_constraints": attrs.list(attrs.dep(providers = [ConstraintValueInfo]), default = []),
         "configuration_name": attrs.string(default = "hirsel-rust-host"),
         "budget": attrs.dep(providers = [ConstraintSettingInfo]),

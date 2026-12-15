@@ -966,7 +966,7 @@ impl FunctionEmitter<'_> {
             }
             Inst::Free { block, charge } => {
                 let p = self.numeric(block);
-                let n = self.numeric(charge);
+                let n = self.release_size(block, charge)?;
                 self.free_block(&p, &n);
             }
             Inst::PromoteFrame { carrier } => {

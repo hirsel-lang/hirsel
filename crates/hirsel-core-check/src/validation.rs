@@ -12,7 +12,13 @@ use hirsel_core_ir::{Callee, FuncId, Identity, Inst, Module, RtOp};
 use hirsel_core_layout::BuildTarget as Target;
 
 use crate::CheckProduct;
+use crate::comptime::Value;
+use hirsel_core_ir::DataWitness;
+use std::sync::Arc;
+mod closed_ops;
 use crate::instances::{InstanceSet, Units};
+
+pub use hirsel_data::guest::component_digest;
 
 /// The layout of `data.Check`'s findings and of `data.Report`.
 pub const REPORT_ABI: u32 = 1;
@@ -118,11 +124,7 @@ impl CheckProduct {
     /// The compiler witness and rule image that `function`, a function of no
     /// arguments returning `data.Witness[T]`, builds on `target`: what a host
     /// reader validates `T` with (`hirsel_data::Descriptor::validated`).
-    pub fn witness_artifact(
-        &self,
-        function: &DefPath,
-        target: Target,
-    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    pub fn witness_artifact(&self, function: &DefPath, target: Target) -> Result<Vec<u8>, String> {
         let (_, mut module, entry) = self
             .joined(function, target)
             .map_err(|_| format!("{function} is not built"))?;
@@ -249,11 +251,17 @@ impl CheckProduct {
         &self,
         hook: &DefPath,
         target: Target,
-    ) -> Result<(ContentHash, Module, FuncId), Refused> {
-        let (address, module, entry) = self.joined(hook, target)?;
+    ) -> Result<(ContentHash, closed_ops::Code), Refused> {
+        let (address, mut module, entry) = self.joined(hook, target)?;
         admit(&module, entry).map_err(Refused::Code)?;
         let address = address.ok_or_else(|| Refused::Elsewhere("it has no code address".into()))?;
-        Ok((address, module, entry))
+        module
+            .bind_constants(|p| self.computed(p, target).value.ok().map(|v| v.value.clone()))
+            .map_err(|constant| {
+                Refused::Elsewhere(format!("{hook} reads {constant}, which has no value"))
+            })?;
+        let code = closed_ops::lower(&module, entry).map_err(Refused::Code)?;
+        Ok((address, code))
     }
 
     fn joined(
@@ -316,106 +324,123 @@ impl CheckProduct {
         hirsel_core_materialize::join(&modules, root).map_err(Refused::Elsewhere)
     }
 
-    fn string_row(module: &Module) -> Option<(ContentHash, usize)> {
-        module
-            .types
-            .iter()
-            .position(|row| row.name == "core@1/core/String")
-            .map(|i| (module.closure(hirsel_core_ir::TypeId(i as u32)).hash, i))
+    pub fn bind_data_witnesses(
+        &self,
+        module: &mut std::borrow::Cow<'_, Module>,
+        target: Target,
+    ) -> Result<(), String> {
+        bind_witnesses(module, |request| self.witness_value(request, target))
     }
 
-    pub(crate) fn rule_image(&self, path: &DefPath, target: Target) -> Rules {
-        let entries = path.0.name.strip_prefix(RULES).expect("a rules constant");
-        let mut digests = Vec::new();
-        let mut rules = Vec::new();
-        let mut string = None;
-        for entry in entries.split(',') {
-            let mut parts = entry.splitn(3, ':');
-            let (modules, ty, hook) = (
-                parts.next().unwrap_or_default(),
-                parts.next().unwrap_or_default(),
-                parts.next().unwrap_or_default(),
+    pub(crate) fn witness_value(
+        &self,
+        request: &Arc<DataWitness>,
+        target: Target,
+    ) -> Result<Arc<Value>, String> {
+        let key = (request.clone(), target);
+        let cache = &self.constant_values.witnesses;
+        if let Some(value) = cache.lock().unwrap().get(&key) {
+            return Ok(value.clone());
+        }
+        if !BUILDING.with_borrow_mut(|stack| stack.insert(key.clone())) {
+            return Err("cyclic data witness".into());
+        }
+        let result = self.envelope(request, target);
+        BUILDING.with_borrow_mut(|stack| stack.remove(&key));
+        let bytes = result?;
+        let hash = ContentHash::of_parts("hirsel.data-witness.v1", [bytes.as_slice()]);
+        let value = Arc::new(Value {
+            hash,
+            value: hirsel_core_ir::StaticValue::Bytes(bytes),
+            steps: 0,
+        });
+        Ok(cache.lock().unwrap().entry(key).or_insert(value).clone())
+    }
+
+    fn envelope(&self, request: &DataWitness, target: Target) -> Result<Vec<u8>, String> {
+        let (schema, plan) = hirsel_data::guest::Plan::from_compiler(&request.plan)
+            .map_err(|_| "invalid compiler data plan")?;
+        if plan.hooks.len() != request.entries.len()
+            || plan.nodes.get(plan.result).map(|row| (row.size, row.align))
+                != Some(request.result_slot)
+        {
+            return Err("inconsistent compiler data plan".into());
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"HDW\x01");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let digest = if plan.hooks.is_empty() {
+            [0; 32]
+        } else {
+            component_digest()
+        };
+        bytes.extend_from_slice(&digest);
+        for word in [
+            request.result_slot.0,
+            request.result_slot.1,
+            request.plan.len() as u64,
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(&request.plan);
+        if !plan.hooks.is_empty() {
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(
+                &u32::try_from(plan.hooks.len())
+                    .map_err(|_| "too many hooks")?
+                    .to_le_bytes(),
             );
-            let at = |name: &str| {
-                DefPath::from(hirsel_core_ids::ItemPath {
-                    package: path.0.package.clone(),
-                    modules: modules
-                        .split('.')
-                        .filter(|m| !m.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                    name: name.to_owned(),
-                })
-            };
-            let (ty, hook) = (at(ty), at(hook));
-            let (address, mut module, entry) = match self.validation_code(&hook, target) {
-                Ok(code) => code,
-                Err(Refused::Code(cause)) => {
-                    return Rules::refused(
-                        format!("validation hook {hook} is refused: {cause}"),
-                        false,
-                    );
+            for (row, (ty, hook)) in plan.hooks.iter().zip(&request.entries) {
+                let nominal = schema
+                    .types()
+                    .get(row.nominal)
+                    .ok_or("missing hook nominal")?;
+                if nominal.name != ty.0.name || nominal.validate.as_ref() != Some(&hook.0.name) {
+                    return Err("inconsistent compiler validation hook".into());
                 }
-                Err(Refused::Elsewhere(_)) => {
-                    return Rules::refused(format!("validation hook {hook} is not built"), true);
-                }
-            };
-            let bound = module
-                .bind_constants(|p| self.computed(p, target).value.ok().map(|v| v.value.clone()));
-            if let Err(constant) = bound {
-                return Rules::refused(
-                    format!("{hook} reads {constant}, which has no value"),
-                    true,
-                );
+                let (address, code) =
+                    self.validation_code(hook, target)
+                        .map_err(|cause| match cause {
+                            Refused::Code(cause) => {
+                                format!("validation hook {hook} is refused: {cause}")
+                            }
+                            Refused::Elsewhere(why) => why,
+                        })?;
+                let artifact = artifact_digest(&ty.to_string(), address);
+                let source = format!("{}.{}", nominal.module, hook.0.name);
+                code.append(&mut bytes, row.nominal, artifact, &source)?;
             }
-            digests.push(artifact_digest(&ty.to_string(), address));
-            if string.is_none() {
-                string = Self::string_row(&module);
-            }
-            rules.push((entry, hirsel_core_ir::text::print(&module)));
         }
-        let image = hirsel_core_eval::validate::encode_rules(&rules);
-        let address = ContentHash::of_parts(RULES_DOMAIN, digests.iter().map(|d| d.0.as_slice()));
-        // A hook that never touches a String reaches no String row; the image's
-        // own type is then read from `core.string.from`, whose result is one.
-        if string.is_none() {
-            string = match self.joined(&DefPath::core("string.from"), target) {
-                Ok((_, module, _)) => Self::string_row(&module),
-                Err(_) => return Rules::refused("core.string.from is not built".into(), true),
-            };
-        }
-        let (closure, row) = string.expect("core.string.from returns a String");
-        let ty = hirsel_core_layout::FieldTy::Inline(hirsel_core_layout::TypeRef(row as u32));
-        let value = hirsel_core_ir::StaticValue::Bytes(image);
-        let hash = hirsel_core_ir::static_data::value_hash(closure, &ty, &value, &[], &[]);
-        Rules {
-            address: Some(address),
-            value: Ok((value, hash)),
-            refused_elsewhere: false,
-        }
+        Ok(bytes)
     }
 }
 
-/// The prefix of the computed constant naming a witness's rule image. The
-/// rest lists its hooks in plan order, comma-separated, each as
-/// `modules:Type:hook`, the modules dot-separated, in the witness's package.
-pub const RULES: &str = "#rules:";
-const RULES_DOMAIN: &str = "hirsel validation rules";
+type Request = (Arc<DataWitness>, Target);
+pub(crate) type Witnesses = std::sync::Mutex<HashMap<Request, Arc<Value>>>;
 
-pub(crate) struct Rules {
-    pub address: Option<ContentHash>,
-    pub value: Result<(hirsel_core_ir::StaticValue, ContentHash), String>,
-    pub refused_elsewhere: bool,
+thread_local! {
+    static BUILDING: std::cell::RefCell<std::collections::HashSet<Request>> = Default::default();
 }
 
-impl Rules {
-    fn refused(cause: String, refused_elsewhere: bool) -> Self {
-        Self {
-            address: None,
-            value: Err(cause),
-            refused_elsewhere,
+pub(crate) fn bind_witnesses(
+    module: &mut std::borrow::Cow<'_, Module>,
+    mut resolve: impl FnMut(&Arc<DataWitness>) -> Result<Arc<Value>, String>,
+) -> Result<(), String> {
+    use hirsel_core_ir::Static;
+    if module
+        .statics
+        .iter()
+        .any(|s| matches!(s, Static::DataWitness { .. }))
+    {
+        for data in &mut module.to_mut().statics {
+            if let Static::DataWitness { string, request } = data {
+                let ty = hirsel_core_layout::FieldTy::Inline(hirsel_core_layout::TypeRef(string.0));
+                *data =
+                    hirsel_core_ir::static_data::bound_static(&ty, resolve(request)?.value.clone());
+            }
         }
     }
+    Ok(())
 }
 
 fn artifact_digest(ty: &str, code: ContentHash) -> ContentHash {

@@ -433,7 +433,7 @@ impl FunctionEmitter<'_> {
             FieldTy::Box(t) => {
                 let block = self.load(&Type::Ptr, p, 1);
                 let logical = self.recipes[t.index()].logical_size.unwrap();
-                let charge = hirsel_core_layout::charge::boxed(logical).unwrap();
+                let charge = self.box_size(*t, logical);
                 self.free_block(&block, &int(charge));
             }
             _ => self.clean_field(field, p, Some(status))?,
@@ -474,7 +474,7 @@ impl FunctionEmitter<'_> {
             &CallAttrs::default(),
         );
         let logical = self.recipes[t.index()].logical_size.unwrap();
-        let charge = hirsel_core_layout::charge::boxed(logical).unwrap();
+        let charge = self.box_size(t, logical);
         self.runtime_void(
             hirsel_core_free_box,
             &[ptr(CONTEXT), ptr(block.clone()), word(int(charge))],
@@ -673,7 +673,7 @@ impl FunctionEmitter<'_> {
                 let node = self.load(&Type::Ptr, p, 1);
                 let logical = held_logical(self.module, self.recipes, t.index());
                 let charge = if matches!(field, FieldTy::Box(_)) {
-                    hirsel_core_layout::charge::boxed(logical).unwrap()
+                    self.box_size(*t, logical)
                 } else {
                     hirsel_core_layout::charge::counted(logical).unwrap()
                 };

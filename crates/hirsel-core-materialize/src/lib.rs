@@ -76,6 +76,14 @@ pub fn materialize(
     arguments: &[&Closure],
     target: impl Into<Target>,
 ) -> Result<RetainedUnit, String> {
+    if own
+        .module
+        .statics
+        .iter()
+        .any(|s| matches!(s, hirsel_core_ir::Static::DataWitness { .. }))
+    {
+        return Err("unbound data witness".into());
+    }
     let Some(template) = own.template else {
         if !identity.closures.is_empty() || !identity.dictionaries.is_empty() {
             return Err("a non-generic body has no type or dictionary arguments".into());

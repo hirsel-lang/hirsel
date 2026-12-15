@@ -18,6 +18,21 @@ pub fn bind_values(module: &mut Module, values: &[(DefPath, hirsel_core_ir::Stat
         .unwrap_or_else(|path| panic!("constant {path} has no value bound"));
 }
 
+pub(super) fn bind_witnesses(
+    module: &mut std::borrow::Cow<'_, Module>,
+    values: &[(hirsel_core_ir::Deferred, Arc<crate::comptime::Value>)],
+) -> Result<(), String> {
+    crate::validation::bind_witnesses(module, |request| {
+        values
+            .iter()
+            .find_map(|(key, value)| match key {
+                hirsel_core_ir::Deferred::Witness(w) if w == request => Some(value.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| "unbound data witness".into())
+    })
+}
+
 pub(super) struct MaterializedModule {
     pub(super) sites: Arc<CompactSites>,
     decoded: std::sync::OnceLock<Box<Module>>,
@@ -107,7 +122,7 @@ pub(super) fn materialise(
     observe: &(dyn Fn(&Identity, &'static str) + Sync),
     verifier: Option<DefPath>,
     target: hirsel_core_layout::BuildTarget,
-    values: &[(DefPath, Arc<crate::comptime::Value>)],
+    values: &[(hirsel_core_ir::Deferred, Arc<crate::comptime::Value>)],
 ) -> Result<Materialised, InstanceStop> {
     let input = |message: String| InstanceStop::Input {
         definition: key.definition.clone(),
@@ -127,6 +142,7 @@ pub(super) fn materialise(
             let mut module = product
                 .transient_ir()
                 .map_err(|e| InstanceStop::from_io(key.definition.clone(), e))?;
+            bind_witnesses(&mut module, values).map_err(input)?;
             if let Some(verifier) = verifier {
                 teardown::pin_verifier(module.to_mut(), product.check.function.unwrap(), verifier)
                     .map_err(input)?;
@@ -153,7 +169,7 @@ pub(super) fn materialise(
         for path in constants {
             let value = values
                 .iter()
-                .find(|(p, _)| p == &path)
+                .find(|(p, _)| matches!(p, hirsel_core_ir::Deferred::Constant(c) if c == &path))
                 .ok_or_else(|| input(format!("constant {path} has no value")))?;
             bindings.push((path, value.1.value.clone()));
             value_hashes.push(value.1.hash);
@@ -283,7 +299,7 @@ impl CheckProduct {
         key: &Identity,
         product: Option<&DefinitionProduct>,
         target: hirsel_core_layout::BuildTarget,
-    ) -> Result<Vec<(DefPath, Arc<crate::comptime::Value>)>, InstanceStop> {
+    ) -> Result<Vec<(hirsel_core_ir::Deferred, Arc<crate::comptime::Value>)>, InstanceStop> {
         match product {
             Some(p) if !p.check.computed.is_empty() => {
                 self.constant_values(&key.definition, &p.check.computed, target)

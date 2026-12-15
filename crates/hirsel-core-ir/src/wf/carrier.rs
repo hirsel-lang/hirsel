@@ -116,7 +116,7 @@ pub(super) fn check(c: &mut Ctx, to: AddressId, kind: CarrierKind) -> R {
                 || format!("a{}: carrier static_computed requires seq u8", to.0),
             )?;
             let valid_static = match c.m.statics.get(data.index()) {
-                Some(Static::Computed { .. }) => true,
+                Some(Static::Computed { .. } | Static::DataWitness { .. }) => true,
                 Some(Static::Bytes { align: 8, bytes }) if bytes.len() >= 8 => {
                     let len = u64::from_le_bytes(bytes[..8].try_into().unwrap());
                     len.checked_add(8) == Some(bytes.len() as u64)

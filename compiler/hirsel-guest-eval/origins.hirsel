@@ -1,0 +1,198 @@
+// The document is the occurrence tree. Walk a selector from the pending
+// node, following labelled fields in schema order and sequence ordinals in
+// document order. Only named fields contribute to an issue's path.
+type Selection {
+    shape: Shape,
+    id: source.hcfg.NodeId,
+    origin: Origin,
+    payload: Option[u64],
+}
+
+fn select_node(doc: source.hcfg.Document, mut at: Selection, id: source.hcfg.NodeId, shape: Shape) {
+    at.origin = Origin(role: Value, span: source.hcfg.node(doc, id).span)
+    at.id = decode.unwrap_groups(doc, id)
+    at.shape = shape
+}
+
+fn select_field(
+    s: Schema,
+    doc: source.hcfg.Document,
+    mut at: Selection,
+    fields: List[Field],
+    name: String,
+    mut path: List[String],
+) -> bool {
+    for f in fields {
+        if f.name == name {
+            list.push(mut path, clone(f.name))
+            let shape = s.shapes[int.widen::[u32, u64](f.shape)]
+            if let Some(id) = decode.labelled(doc, at.id, name) {
+                select_node(doc, mut at, id, shape)
+            } else {
+                let close = source.lex.end(source.hcfg.node(doc, at.id).span) - 1
+                let role: Role = match shape {
+                    OptionOf(_) => Omitted,
+                    _ => DeclaredDefault
+                }
+                at.origin = Origin(role: role, span: source.lex.span(close, close))
+                at.shape = shape
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn select(
+    s: Schema,
+    doc: source.hcfg.Document,
+    mut at: Selection,
+    step: String,
+    ordinal: Option[u64],
+    mut path: List[String],
+) -> bool {
+    if at.origin.role != Value {
+        return false
+    }
+    while let OptionOf(inner) = at.shape {
+        let n = source.hcfg.node(doc, at.id)
+        if n.kind != source.hcfg.CALL || n.count != 1 {
+            return false
+        }
+        let id = source.hcfg.child(doc, at.id, 0)
+        select_node(doc, mut at, id, s.shapes[int.widen::[u32, u64](inner)])
+    }
+    let n = source.hcfg.node(doc, at.id)
+    match at.shape {
+        ListOf(item) | MapOf(item) => {
+            let Some(i) = ordinal else {
+                return false
+            }
+            if step != "[]" || i >= int.widen::[u32, u64](n.count) {
+                return false
+            }
+            let mut id = source.hcfg.child(doc, at.id, int.narrow(i))
+            if let MapOf(_) = at.shape {
+                id = source.hcfg.child(doc, id, 1)
+            }
+            select_node(doc, mut at, id, s.shapes[int.widen::[u32, u64](item)])
+            true
+        },
+        TupleOf(t) => {
+            let Ok(i) = int.parse::[u64](step) else {
+                return false
+            }
+            let slots = view s.tuples[int.widen::[u32, u64](t)]
+            if i >= list.len(slots) {
+                return false
+            }
+            let id = source.hcfg.child(doc, at.id, int.narrow(i))
+            select_node(doc, mut at, id, s.shapes[int.widen::[u32, u64](slots[i])])
+            true
+        },
+        Named(i) => {
+            let nominal = view s.nominals[int.widen::[u32, u64](i)]
+            match nominal.body {
+                Product(fs) => select_field(s, doc, mut at, fs, step, mut path),
+                Sum(cases) => {
+                    if let Some(k) = replace(mut at.payload, None) {
+                        let c = view cases[k]
+                        if c.labelled {
+                            return select_field(s, doc, mut at, c.fields, step, mut path)
+                        }
+                        let Ok(slot) = int.parse::[u64](step) else {
+                            return false
+                        }
+                        if slot >= list.len(c.fields) {
+                            return false
+                        }
+                        let id = source.hcfg.child(doc, at.id, int.narrow(slot))
+                        let shape = s.shapes[int.widen::[u32, u64](c.fields[slot].shape)]
+                        select_node(doc, mut at, id, shape)
+                        return true
+                    }
+                    if !spelled(doc, n, step) {
+                        return false
+                    }
+                    for k in 0u64 .. list.len(cases) {
+                        if cases[k].name == step {
+                            at.payload = Some(k)
+                            return true
+                        }
+                    }
+                    false
+                },
+            }
+        },
+        _ => false,
+    }
+}
+
+fn place(
+    s: Schema,
+    doc: source.hcfg.Document,
+    p: Pending,
+    nominal: u32,
+    mark: hook_ops.Mark,
+    mut path: List[String],
+) -> Option[Origin] {
+    let mut at = Selection(
+        shape: Named(nominal),
+        id: p.id,
+        origin: Origin(role: Value, span: p.span),
+        payload: None,
+    )
+    let raw = string.as_bytes(mark.selector)
+    let mut lo = 0u64
+    while lo < list.len(raw) {
+        let mut hi = lo
+        while hi < list.len(raw) && raw[hi] != b'.' {
+            hi += 1
+        }
+        if hi == lo || hi + 1 == list.len(raw) {
+            return None
+        }
+        let mut part: Bytes = list.new()
+        list.append(mut part, list.slice(raw, lo, hi))
+        let Ok(step) = string.from_utf8(take part) else {
+            return None
+        }
+        if !select(s, doc, mut at, step, mark.ordinal, mut path) {
+            return None
+        }
+        lo = hi + 1
+    }
+    Some(at.origin)
+}
+
+fn resolve(
+    s: Schema,
+    doc: source.hcfg.Document,
+    p: Pending,
+    nominal: u32,
+    finding: hook_ops.Finding,
+) -> Option[Issue] {
+    let mut path = clone(p.path)
+    let Some(primary) = place(s, doc, p, nominal, finding.primary, mut path) else {
+        return None
+    }
+    let mut related: Option[source.lex.Span] = None
+    let mut role: Role = Value
+    if let Some(mark) = finding.related {
+        let mut other: List[String] = list.new()
+        let Some(origin) = place(s, doc, p, nominal, mark, mut other) else {
+            return None
+        }
+        related = Some(origin.span)
+        role = origin.role
+    }
+    Some(Issue(
+        code: Rule,
+        detail: Some((clone(finding.code), clone(finding.message))),
+        path: take path,
+        role: primary.role,
+        primary: primary.span,
+        related: related,
+        related_role: role,
+    ))
+}

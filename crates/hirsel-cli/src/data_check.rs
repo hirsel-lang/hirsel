@@ -321,8 +321,8 @@ pub(crate) fn witness(product: &CheckProduct, function: &DefPath) -> Result<Desc
     }
     hirsel_core_eval::validate::install();
     let target = hirsel_core_layout::BuildTarget::Native(hirsel_core_driver::host::HOST_TARGET);
-    let (witness, rules) = product.witness_artifact(function, target)?;
-    Descriptor::validated(&witness, rules).map_err(|fault| Report::from(fault).to_string())
+    let witness = product.witness_artifact(function, target)?;
+    Descriptor::validated(&witness).map_err(|fault| Report::from(fault).to_string())
 }
 
 /// The one budget the CLI and the editor read a document with, so both give

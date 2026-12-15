@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn static_value(value: &StaticValue) -> String {
+fn static_value(value: &StaticValue) -> String {
     match value {
         StaticValue::Bits(bits) => bits.to_string(),
         StaticValue::Bytes(_) => unreachable!("static bytes are bound as a bytes static"),
@@ -67,6 +67,42 @@ impl Line<'_> {
             Ok(StaticValue::Fields { case, fields })
         } else {
             Ok(StaticValue::Bits(self.num()?))
+        }
+    }
+}
+
+impl Printer {
+    pub(super) fn static_row(&mut self, i: usize, s: &Static) {
+        match s {
+            Static::Bytes { align, bytes } => {
+                let hex = hirsel_core_ids::hex::encode(bytes);
+                self.line(&format!("static d{i} = align {align} hex {hex}"));
+            }
+            Static::Aggregate { ty, value } => {
+                self.line(&format!(
+                    "static d{i} = aggregate t{} {}",
+                    ty.0,
+                    static_value(value)
+                ));
+            }
+            Static::DataWitness { string, request } => {
+                let (size, align) = request.result_slot;
+                let plan = hirsel_core_ids::hex::encode(&request.plan);
+                let entries = list(&request.entries, |(ty, hook)| {
+                    format!("{} {}", def_path(ty), def_path(hook))
+                });
+                self.line(&format!(
+                    "static d{i} = witness t{} {size} {align} hex {plan} [{entries}]",
+                    string.0
+                ));
+            }
+            Static::Computed { ty, constant } => {
+                self.line(&format!(
+                    "static d{i} = computed {} {}",
+                    field_ty(ty),
+                    def_path(constant)
+                ));
+            }
         }
     }
 }

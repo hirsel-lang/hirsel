@@ -77,7 +77,7 @@ pub fn shape(map: &mut impl Renumber, shape: &mut Shape) {
 pub fn data(map: &mut impl Renumber, data: &mut Static) {
     match data {
         Static::Bytes { .. } => {}
-        Static::Aggregate { ty, .. } => *ty = map.ty(*ty),
+        Static::Aggregate { ty, .. } | Static::DataWitness { string: ty, .. } => *ty = map.ty(*ty),
         Static::Computed { ty, .. } => ty.map_refs(&mut RenumberRefs(map)),
     }
 }

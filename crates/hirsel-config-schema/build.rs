@@ -86,9 +86,8 @@ fn main() {
             let hooked = match (schema.hooked(), fs::read(&artifact)) {
                 (None, _) => false,
                 (Some(_), Ok(bytes)) => match open_artifact(&bytes, &source_digest) {
-                    Ok((witness, image)) => {
+                    Ok(witness) => {
                         fs::write(dir.join(format!("{file}.witness")), witness).unwrap();
-                        fs::write(dir.join(format!("{file}.rules")), image).unwrap();
                         true
                     }
                     Err(e) => {
@@ -110,7 +109,7 @@ fn main() {
             };
             let load = if hooked {
                 format!(
-                    "Descriptor::validated(include_bytes!(concat!(env!(\"OUT_DIR\"),\"/{file}.witness\")),include_bytes!(concat!(env!(\"OUT_DIR\"),\"/{file}.rules\")).to_vec())"
+                    "Descriptor::validated(include_bytes!(concat!(env!(\"OUT_DIR\"),\"/{file}.witness\")))"
                 )
             } else {
                 format!(

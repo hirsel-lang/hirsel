@@ -248,3 +248,71 @@ fn foreign_place(libraries: &Path, dir: &Path, installed: &Path, runtime: &Path)
     assert!(run.status.success(), "{run:?}");
     assert_eq!(run.stderr, b"freed 1\n");
 }
+
+#[test]
+#[ignore = "requires the shipped x86_64 runtime and link kit"]
+fn decode_runtime_binds_the_reviewed_closure() {
+    let path = |name| PathBuf::from(std::env::var_os(name).unwrap());
+    let runtime = path("HIRSEL_SHIPPED_X86_RUNTIME");
+    let kit = path("HIRSEL_LINK_KIT");
+    let llvm = path("LLVM_SYS_231_PREFIX").join("bin");
+    let target = Target::X86_64Linux.triple();
+    let work = tempfile::tempdir().unwrap();
+    let linker = std::fs::read(kit.join("ld.lld")).unwrap();
+    let recipe = install_recipe(&kit, &linker, &llvm, target, work.path()).unwrap();
+    let (tools, link) = installed_toolchain(&work.path().join(recipe), target, &runtime).unwrap();
+    let closure = link_closure(link.identity, tools.runtime);
+    let compiler = hirsel_compiler_id::IDENTITY;
+    assert_eq!(compiler.reviewed_x86_closure(), Some(closure));
+    let generator = compiler.reviewing(None);
+    assert_eq!(compiler.0, generator.0);
+    assert_eq!(compiler.checker().0, generator.checker().0);
+    let bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/programs/ffi_laws/libffi_laws.a"),
+    )
+    .unwrap();
+    let object = ObjectRef {
+        hash: crate::code_store::ObjectKind::ForeignArchive.hash(&bytes),
+        len: bytes.len() as u64,
+    };
+    let mut archives = LinkArchives::default();
+    let leaf = ForeignLeaf {
+        module: DefPath::from_full("ffi_laws@1/native").unwrap(),
+        symbols: "hfl_".into(),
+        code: ForeignCode::Native {
+            thread: hirsel_core_ids::ForeignThread::Any,
+            targets: Vec::new(),
+        },
+        functions: vec![],
+    };
+    archives
+        .admit(
+            object,
+            &leaf,
+            target,
+            Some("libffi_laws.a"),
+            &DecodeBudget::fixture().debit(),
+            || Ok(bytes),
+        )
+        .unwrap();
+    archives
+        .require_place_p3(compiler, &link, tools.runtime)
+        .unwrap();
+    let error = archives
+        .require_place_p3(generator, &link, tools.runtime)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the selected link closure is unqualified")
+    );
+    use crate::native_entry::component::binding;
+    let rt = std::fs::read(&runtime).unwrap();
+    let mut component = binding::read(&runtime, target, &rt).unwrap();
+    let copy = work.path().join("libhirsel_core_rt.a");
+    let half = component.len() / 2;
+    component[half] ^= 1;
+    std::fs::write(copy.with_file_name(binding::ARCHIVE), &component).unwrap();
+    let refusal = binding::read(&copy, target, &rt).unwrap_err();
+    assert!(refusal.to_string().contains("archive digest mismatch"));
+}

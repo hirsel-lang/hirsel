@@ -306,8 +306,8 @@ mod host_corpus {
             for ty in TYPES {
                 let path = hirsel_core_ids::DefPath::from_full(&format!("app@1/main/witness_{ty}"))
                     .unwrap();
-                let (witness, rules) = product.witness_artifact(&path, target).unwrap();
-                schemas.insert(ty, Descriptor::validated(&witness, rules).unwrap());
+                let witness = product.witness_artifact(&path, target).unwrap();
+                schemas.insert(ty, Descriptor::validated(&witness).unwrap());
             }
             Self(schemas)
         }
@@ -356,6 +356,294 @@ mod host_corpus {
             }
             assert_eq!(at(hi - 1), kind, "{ty} {source}");
             hi
+        }
+    }
+
+    fn adjacent(source: &str, cases: &[(&str, u64, u64, Verdict)]) {
+        let (_store, product) = product(source);
+        assert!(product.diagnostics.is_empty(), "{:?}", product.diagnostics);
+        assert_eq!(product.validation.len(), 1);
+        assert!(product.validation[0].digests.iter().all(Option::is_some));
+        hirsel_core_eval::validate::install();
+        let target = hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET);
+        let path = hirsel_core_ids::DefPath::from_full("app@1/main/witness_input").unwrap();
+        let witness = product.witness_artifact(&path, target).unwrap();
+        let descriptor = Descriptor::validated(&witness).unwrap();
+        let corpus = Corpus(std::collections::HashMap::from([("Input", descriptor)]));
+        for &(input, steps, bytes, ref verdict) in cases {
+            let run = |s, b| corpus.verdict("Input", input, s, b);
+            assert_eq!(run(steps - 1, bytes), Verdict::Steps, "{input}");
+            assert_eq!(run(steps, bytes - 1), Verdict::Bytes, "{input}");
+            assert_eq!(run(steps, bytes), *verdict, "{input}");
+            assert_eq!(run(steps + 1, bytes + 1), *verdict, "{input}");
+        }
+    }
+
+    #[test]
+    fn closed_stops_observe_the_reached_instruction_and_preserve_unused_references() {
+        use Verdict::*;
+        adjacent(
+            r#"
+@validate(check_input)
+type Input { n: u64 }
+fn check_input(p: Input, mut c: std.data.Check[Input]) -> () {
+    if p.n == 4 { return }
+    let n = p.n
+    let h = code.hold(take n)
+    let result: Result[u64, (code.TakeError, Held)] = code.take_as(take h)
+    match result {
+        Ok(v) => assert(v == p.n),
+        Error(_) => fail("wrong type"),
+    }
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[
+                ("app.Input(n: 4)", 17, 1338, Ok),
+                ("app.Input(n: 5)", 38, 1338, Fault),
+            ],
+        );
+        adjacent(
+            r#"
+fn inc(n: u64) -> u64 { n + 1 }
+@validate(check_input)
+type Input { n: u64 }
+fn check_input(p: Input, mut c: std.data.Check[Input]) -> () {
+    if p.n == 4 { return }
+    let h = code.bind(inc)
+    let other = code.share(h)
+    let _ = code.identity(other)
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[
+                ("app.Input(n: 4)", 17, 458, Ok),
+                ("app.Input(n: 5)", 35, 458, Fault),
+            ],
+        );
+        adjacent(
+            r#"
+fn inc(n: u64) -> u64 { n + 1 }
+@validate(check_input)
+type Input { n: u64 }
+fn check_input(p: Input, mut c: std.data.Check[Input]) -> () {
+    if p.n == 4 { return }
+    let h = code.bind(inc)
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[
+                ("app.Input(n: 4)", 17, 265, Ok),
+                ("app.Input(n: 5)", 31, 297, Fault),
+            ],
+        );
+        adjacent(
+            r#"
+fn propagate(take cs: Causes) -> u64 {
+    let mut count: u64 = 0
+    for _ in cs { count = count + 1 }
+    if count > 0 { fail_causes(take cs) }
+    count
+}
+@validate(check_input)
+type Input { n: u64 }
+fn check_input(p: Input, mut c: std.data.Check[Input]) -> () {
+    let f: fn(take Causes) -> u64 = propagate
+    let _ = f
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[("app.Input(n: 1)", 13, 120, Ok)],
+        );
+        adjacent(
+            r#"
+fn stop(mut m: foreign.GuestMemory, n: u32) -> Result[u64, foreign.Request] {
+    if n == 0 { return Error(RequestTrap) }
+    Error(RequestExit(n))
+}
+@validate(check_input)
+type Input { n: u64 }
+fn check_input(p: Input, mut c: std.data.Check[Input]) -> () {
+    let f: fn(mut foreign.GuestMemory, u32) -> Result[u64, foreign.Request] = stop
+    let _ = f
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[("app.Input(n: 1)", 12, 112, Ok)],
+        );
+        adjacent(
+            r#"
+resource type Local { n: u64 } drop(x) {
+    if x.n == 2 { fail("cleanup") }
+}
+@validate(validate_input)
+type Input { n: u64 }
+fn validate_input(p: Input, mut c: std.data.Check[Input]) {
+    let v = result.unwrap(Local(n: p.n))
+    assert(v.n == p.n)
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[
+                ("app.Input(n: 1)", 24, 833, Fault),
+                ("app.Input(n: 2)", 24, 833, Fault),
+            ],
+        );
+    }
+
+    #[test]
+    fn local_storage_keeps_layout_bounds_and_cleanup_prices() {
+        use Verdict::*;
+        adjacent(
+            r#"
+@validate(validate_input)
+type Input { n: u64 }
+
+type Row { k: u8, value: String, n: u64 }
+
+fn validate_input(p: Input, mut c: std.data.Check[Input]) {
+    let mut xs: Columns[Row] = columns.with_capacity(3)
+    columns.push(mut xs, Row(k: 1u8, value: string.from("one"), n: p.n))
+    columns.push(mut xs, Row(k: 2u8, value: string.from("two"), n: 33))
+    assert(xs.n[0] == p.n && xs.k[1] == 2u8)
+    if p.n == 1 {
+        let Some(last) = columns.pop(mut xs) else { fail("missing row") }
+        assert(last.value == "two" && last.n == 33)
+    } else {
+        columns.truncate(mut xs, 1)
+    }
+    assert(columns.len(xs) == 1)
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[
+                ("app.Input(n: 1)", 498, 5979, Ok),
+                ("app.Input(n: 2)", 412, 5979, Ok),
+            ],
+        );
+        adjacent(
+            r#"
+@validate(validate_input)
+type Input { n: u64 }
+
+fn old(mut xs: List[u64]) -> List[u64] {
+    replace(mut xs, list.new())
+}
+
+fn validate_input(p: Input, mut c: std.data.Check[Input]) {
+    let mut xs: List[u64] = [p.n, 2u64]
+    if p.n == 1 {
+        let ys = old(mut xs)
+        assert(list.len(ys) == 2 && ys[0] == 1)
+    } else {
+        let ys = replace(mut xs, list.new())
+        assert(list.len(ys) == 2 && ys[0] == p.n)
+    }
+    assert(list.len(xs) == 0)
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[
+                ("app.Input(n: 1)", 169, 2339, Ok),
+                ("app.Input(n: 2)", 157, 2067, Ok),
+            ],
+        );
+        adjacent(
+            r#"
+type Local { n: u64 }
+@validate(validate_input)
+type Input { n: u64 }
+fn validate_input(p: Input, mut c: std.data.Check[Input]) {
+    let v = box.new(Local(n: p.n))
+    let a = rc.new(Local(n: p.n))
+    let b = arc.new(Local(n: p.n))
+    assert(v.n == p.n && a.n == p.n && b.n == p.n)
+    let xs: Inline[Inline[u64, 2], 2] = [[3, 5], [17, 19]]
+    assert(xs[p.n][1] == 19)
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[
+                ("app.Input(n: 1)", 216, 2355, Ok),
+                ("app.Input(n: 2)", 208, 2355, Fault),
+            ],
+        );
+        adjacent(
+            r#"
+@validate(validate_input)
+type Input {}
+fn validate_input(p: Input, mut c: std.data.Check[Input]) {}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+            &[("app.Input()", 3, 96, Ok)],
+        );
+    }
+
+    #[test]
+    fn writer_callbacks_and_their_callees_hold_each_activation_once() {
+        use Verdict::*;
+        let (_store, product) = product(
+            r#"
+fn write_text[in r](take w: Writer[Text, in r], n: u64) -> Result[Child[Text], BuildError] {
+    if n == 0 { fail("callback") }
+    writer.push(mut w, "x")?
+    writer.close(take w)
+}
+
+@validate(check_input)
+type Input { n: u64 }
+fn check_input(p: Input, mut c: std.data.Check[Input]) -> () {
+    region r {
+        match build_stream_in(
+            r,
+            bytes 64,
+            fn(take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+                if p.n == 1 {
+                    writer.push(mut w, "x")?
+                    writer.close(take w)
+                } else {
+                    write_text(take w, p.n)
+                }
+            },
+        ) {
+            Ok(take built) => assert(text.len(finish_trim(take built)) == 1),
+            Error(Overflow) => fail("overflow"),
+        }
+    }
+}
+pub fn witness_input() -> std.data.Witness[Input] { std.data.witness("app") }
+"#,
+        );
+        assert!(product.diagnostics.is_empty(), "{:?}", product.diagnostics);
+        hirsel_core_eval::validate::install();
+        let target = hirsel_core_layout::BuildTarget::Native(crate::host::HOST_TARGET);
+        let path = hirsel_core_ids::DefPath::from_full("app@1/main/witness_input").unwrap();
+        let witness = product.witness_artifact(&path, target).unwrap();
+        let descriptor = Descriptor::validated(&witness).unwrap();
+        let corpus = Corpus(std::collections::HashMap::from([("Input", descriptor)]));
+        let callback = 8 + 1544 + 64 + 891;
+        let nested = callback + 875;
+        for (n, steps, bytes, outcome) in [
+            (1, 163, callback + 32, Ok),
+            (2, 174, nested + 32, Ok),
+            (0, 64, nested, Fault),
+        ] {
+            let input = format!("app.Input(n: {n})");
+            let run = |s, b| corpus.verdict("Input", &input, s, b);
+            assert_eq!(run(steps - 1, bytes), Steps);
+            assert_eq!(run(steps, bytes - 1), Bytes);
+            assert_eq!(run(steps, bytes), outcome);
+            assert_eq!(run(steps + 1, bytes + 1), outcome);
+        }
+        let run = |s, b| corpus.verdict("Input", "app.Input(n: 2)", s, b);
+        assert_eq!(run(28, callback - 1), Steps);
+        assert_eq!(run(29, callback - 1), Steps);
+        assert_eq!(run(30, callback - 1), Bytes);
+        assert_eq!(run(43, nested - 1), Steps);
+        assert_eq!(run(45, nested - 1), Steps);
+        assert_eq!(run(46, nested - 1), Bytes);
+        for steps in 31..174 {
+            assert_eq!(run(steps, nested + 32), Steps, "steps={steps}");
         }
     }
 
@@ -673,3 +961,5 @@ fn guest_checked_cache_recovers_from_killed_staging_dir_and_meters_failures() {
         "persistent stage failure must be recorded on the meter"
     );
 }
+
+mod descriptors;

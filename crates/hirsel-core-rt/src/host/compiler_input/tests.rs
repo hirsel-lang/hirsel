@@ -5,7 +5,7 @@ use hirsel_rt_kernel::Joined;
 hirsel_guard::install!();
 use hirsel_core_rt as _;
 use hirsel_rt_host::{
-    host::compiler::{Call, hirsel_core_os_compiler_ops, queue_usage},
+    host::compiler::{Call, operations, queue_usage},
     host_file::Files,
     host_ops::{
         hirsel_core_check_library, hirsel_core_compiler_check_library_input,
@@ -124,19 +124,20 @@ fn library_input_queue_custody_and_hcl2() {
             .canonicalize()
             .unwrap()
     };
-    let operations = &hirsel_core_os_compiler_ops;
-    let binding = (operations.bind)(
-        worker,
-        None,
-        &[
-            "host.compiler.workers=1",
-            "host.compiler.queue=1",
-            "host.registry.check.output_bytes=65536",
-            "host.registry.check.diagnostics_bytes=65536",
-            "host.compiler.evaluate_bytes=1024",
-        ],
-    )
-    .unwrap();
+    let operations = operations();
+    let binding = operations
+        .bind(
+            worker,
+            None,
+            &[
+                "host.compiler.workers=1",
+                "host.compiler.queue=1",
+                "host.registry.check.output_bytes=65536",
+                "host.registry.check.diagnostics_bytes=65536",
+                "host.compiler.evaluate_bytes=1024",
+            ],
+        )
+        .unwrap();
     let mut os = OsProvider::from_streams(None, None);
     let provider = os.provider_with(None, Some(operations), None);
     let grant = Grant {

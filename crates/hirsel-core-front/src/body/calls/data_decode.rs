@@ -98,12 +98,7 @@ impl Cx<'_, '_, '_> {
                 return None;
             };
             let hook = &self.p.fns[hook as usize].path;
-            entries.push(format!(
-                "{}:{}:{}",
-                decl.path.0.modules.join("."),
-                decl.path.0.name,
-                hook.0.name
-            ));
+            entries.push((decl.path.clone(), hook.clone()));
             let value = self.t.mk(TyKind::Adt(d, vec![]));
             let mut check = witness.clone();
             check.item_mut().name = "Check".into();
@@ -117,7 +112,8 @@ impl Cx<'_, '_, '_> {
                 check: self.data_node(check, &mut nodes, &mut seen, n)?,
             });
         }
-        let bytes = Plan {
+        let result_slot = (nodes[result_row].size, nodes[result_row].align);
+        let plan = Plan {
             nodes,
             result: result_row,
             hooks,
@@ -127,42 +123,30 @@ impl Cx<'_, '_, '_> {
         let dest = self.new_slot(PlaceTy::Declared(dest), n);
         let string = self.p.core_decl("String")?;
         let string = self.t.mk(TyKind::Adt(string, vec![]));
-        let value = self.static_string(&bytes, string, true, n)?;
-        let rep = self.rep_at(string, n)?;
-        let field = self.runtime_field(dest, &[Step::Field(0)], string, n)?;
-        self.install(field, rep, Some(value), n);
-        let rules = if entries.is_empty() {
-            self.static_string(&[], string, true, n)?
-        } else {
-            self.rule_image(path, &entries, string, n)?
-        };
-        let field = self.runtime_field(dest, &[Step::Field(1)], string, n)?;
-        self.install(field, rep, Some(rules), n);
-        let ptr = self.pointer(dest, n);
-        self.temp(result, Some(ptr));
-        Some(ptr)
-    }
-
-    fn rule_image(
-        &mut self,
-        root: &DefPath,
-        entries: &[String],
-        string: TyId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let mut constant = root.clone();
-        constant.item_mut().name = format!("#rules:{}", entries.join(","));
+        let request = std::sync::Arc::new(hirsel_core_ir::DataWitness {
+            plan,
+            result_slot,
+            entries,
+        });
         let row = self.runtime_type(string, n)?;
-        self.out.computed.insert(constant.clone());
+        self.out
+            .computed
+            .insert(hirsel_core_ir::Deferred::Witness(request.clone()));
         let data = hirsel_core_ir::StaticId(self.e.module.statics.len() as u32);
         self.e
             .module
             .statics
-            .push(hirsel_core_ir::Static::Computed {
-                ty: hirsel_core_layout::FieldTy::Inline(hirsel_core_layout::TypeRef(row.0)),
-                constant,
+            .push(hirsel_core_ir::Static::DataWitness {
+                string: row,
+                request,
             });
-        self.computed_bytes(data, string, false, n)
+        let value = self.computed_bytes(data, string, false, n)?;
+        let rep = self.rep_at(string, n)?;
+        let field = self.runtime_field(dest, &[Step::Field(0)], string, n)?;
+        self.install(field, rep, Some(value), n);
+        let ptr = self.pointer(dest, n);
+        self.temp(result, Some(ptr));
+        Some(ptr)
     }
 
     fn data_selector(&mut self, root: TyId, selector: NodeId, ordinals: usize) {

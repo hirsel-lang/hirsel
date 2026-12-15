@@ -128,7 +128,7 @@ pub(super) fn keep_named(m: &mut Module, mut named: Named) {
             }
             Ref::Pointee(p) => renumber::pointee(&mut named, &mut m.pointees[p.index()].clone()),
             Ref::Static(d) => {
-                if let Static::Computed { .. } = m.statics[d.index()] {
+                if let Static::Computed { .. } | Static::DataWitness { .. } = m.statics[d.index()] {
                     renumber::data(&mut named, &mut m.statics[d.index()].clone());
                 }
             }

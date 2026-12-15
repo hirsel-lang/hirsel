@@ -75,7 +75,7 @@ pub(super) fn link(
             let layout = temp.path().join("host.ld");
             std::fs::write(&layout, executable::HOST_LAYOUT)?;
             inputs.push(layout);
-            inputs.push(options.linked_runtime()?.to_owned());
+            let _component = crate::native_entry::component::binding::append(&mut inputs, options)?;
             let host = temp.path().join("host");
             if let Err(error) =
                 super::link::direct_link(recipe, &inputs, None, &host, false, false, false)

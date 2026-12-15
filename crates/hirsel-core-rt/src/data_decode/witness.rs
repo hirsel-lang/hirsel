@@ -24,9 +24,7 @@ pub struct Slot {
 #[derive(Clone, Copy, Debug)]
 pub struct Witness<'a> {
     pub digest: Digest,
-    /// `None` only for the in-tree compiler witness, whose slot the FORM call
-    /// fixes until the compiler emits this envelope.
-    pub slot: Option<Slot>,
+    pub slot: Slot,
     /// The compiler's schema and construction plan.
     pub plan: &'a [u8],
     /// The closed validator operations. Empty rules need no executor.
@@ -88,7 +86,7 @@ impl<'a> Witness<'a> {
             .ok_or(Refusal::Truncated)?;
         Ok(Self {
             digest,
-            slot: Some(slot),
+            slot,
             plan: &body[..plan],
             ops: &body[plan..],
         })

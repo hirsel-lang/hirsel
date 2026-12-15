@@ -161,11 +161,9 @@ pub enum PlanFault {
 
 /// Check the whole plan before any admission. Parents precede children, so
 /// a passing plan is a tree rooted at block 0.
-pub fn check(image: &Image, slot: Option<Slot>) -> Result<(), PlanFault> {
+pub fn check(image: &Image, slot: Slot) -> Result<(), PlanFault> {
     let root = image.blocks.first().ok_or(PlanFault::Empty)?;
-    if root.parent.is_some()
-        || slot.is_some_and(|s| s.size != root.bytes.len() as u64 || s.align != root.align)
-    {
+    if root.parent.is_some() || slot.size != root.bytes.len() as u64 || slot.align != root.align {
         return Err(PlanFault::Root);
     }
     let mut slots = Vec::with_capacity(image.blocks.len());
@@ -221,7 +219,7 @@ pub enum Settled {
 ///
 /// # Safety
 /// `cx` is the exclusively running task's context. `output` is writable for
-/// the root block, which [`check`] holds to the witness's slot when it names one.
+/// the root block, which [`check`] holds to the witness's slot.
 pub unsafe fn decode(
     cx: *mut Context,
     component: &mut dyn Component,

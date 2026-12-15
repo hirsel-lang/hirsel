@@ -117,6 +117,12 @@ impl FunctionEmitter<'_> {
         let at = self.offset(carrier, offset);
         self.load(&Type::I64, &at, 1)
     }
+    fn buffer_size(&mut self, field: &FieldTy, capacity: &Value, logical: u64) -> Value {
+        if self.items.component {
+            return self.storage_bytes(field, capacity);
+        }
+        self.collection_charge(capacity, logical)
+    }
     fn collection_charge(&mut self, capacity: &Value, logical: u64) -> Value {
         let i64 = Type::I64;
         let bytes = self.bin(Binary::Mul, &i64, capacity, &int(logical));
@@ -153,7 +159,7 @@ impl FunctionEmitter<'_> {
         self.cond(&allocated, present, done);
         self.block(present);
         self.release_literal_or_continue(byte_seq, &capacity, done, n);
-        let charge = self.collection_charge(&capacity, entries.logical);
+        let charge = self.buffer_size(field, &capacity, entries.logical);
         // A List of direct elements: cleaned here from index 0 up (SEM-9), each
         // element as its own ordinary release, then freed as the drain frees it.
         let direct = !terminal
@@ -238,7 +244,7 @@ impl FunctionEmitter<'_> {
         self.block(present);
         let byte_seq = matches!(field, FieldTy::Seq(e) if **e == FieldTy::Scalar(Scalar::U8));
         self.release_literal_or_continue(byte_seq, &capacity, empty, n);
-        let charge = self.collection_charge(&capacity, entries.logical);
+        let charge = self.buffer_size(field, &capacity, entries.logical);
         if hirsel_core_layout::terminal(&self.module.types, self.recipes, field) {
             self.free_block(&buffer, &charge);
         } else {

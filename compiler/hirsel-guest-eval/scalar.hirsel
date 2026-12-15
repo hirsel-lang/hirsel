@@ -1,0 +1,492 @@
+fn mask(s: u8) -> Result[u64, Refusal] {
+    let n = scalar_size(s)?
+    Ok(18446744073709551615u64 >> (64 - 8 * n))
+}
+
+fn scalar(src: Bytes, at: u64) -> Result[u8, Refusal] {
+    if src[at] != 0 {
+        return Error(Malformed(at))
+    }
+    Ok(src[at + 1])
+}
+
+fn unary_int(s: u8, op: u8, x: u64) -> Result[Cell, Refusal] {
+    let w = scalar_size(s)? * 8
+    let shift = 64 - w
+    let result: u64 = match op {
+        7 => int.widen::[u32, u64](int.leading_zeros(x)) - shift,
+        8 => order.min(int.widen::[u32, u64](int.trailing_zeros(x)), w),
+        9 => int.widen(int.count_ones(x)),
+        10 => int.swap_bytes(x) >> shift,
+        11 => int.reverse_bits(x) >> shift,
+        _ => {
+            return Error(Malformed(int.widen(op)))
+        },
+    }
+    Ok(number(result))
+}
+
+fn sign_bit(s: u8, m: u64) -> u64 {
+    if s >= 2 && s <= 5 {
+        m / 2 + 1
+    } else {
+        0
+    }
+}
+
+fn magnitude(x: u64, m: u64, negative: bool) -> u64 {
+    if negative {
+        int.wrapping_sub(0u64, x) & m
+    } else {
+        x
+    }
+}
+
+fn integer_op(s: u8, op: u8, mode: u8, x: u64, y: u64) -> Result[(Cell, bool), Refusal] {
+    let m = mask(s)?
+    let sign = sign_bit(s, m)
+    let w = scalar_size(s)? * 8
+    if x > m || y > m || s > 9 {
+        return Error(Malformed(int.widen(s)))
+    }
+    let nx = (x & sign) != 0
+    let ny = (y & sign) != 0
+    let a = magnitude(x, m, nx)
+    let b = magnitude(y, m, ny)
+    let mut negative = nx
+    let mut z = 0u64
+    let mut overflow = false
+    match op {
+        0 => {
+            z = int.wrapping_add(x, y) & m
+            overflow = if sign == 0 {
+                z < x
+            } else {
+                nx == ny && ((z & sign) != 0) != nx
+            }
+        },
+        1 => {
+            z = int.wrapping_sub(x, y) & m
+            overflow = if sign == 0 {
+                x < y
+            } else {
+                nx != ny && ((z & sign) != 0) != nx
+            }
+            if sign == 0 {
+                negative = true
+            }
+        },
+        2 => {
+            negative = nx != ny
+            let limit = if negative {
+                sign
+            } else {
+                m - sign
+            }
+            z = int.wrapping_mul(x, y) & m
+            overflow = b != 0 && a > limit / b
+        },
+        3 => {
+            negative = nx != ny
+            overflow = b == 0 || (sign != 0 && x == sign && y == m)
+            if !overflow {
+                z = magnitude(a / b, m, negative)
+            }
+        },
+        4 => {
+            if b == 0 {
+                return Error(Failed)
+            }
+            z = magnitude(a % b, m, nx)
+        },
+        5 | 6 => {
+            if y >= w {
+                return Error(Failed)
+            }
+            if op == 5 {
+                z = (x << y) & m
+            } else if nx {
+                z = ((x | (int.U64_MAX ^ m)) >> y) & m
+            } else {
+                z = x >> y
+            }
+        },
+        7 => {
+            z = x & y
+        },
+        8 => {
+            z = x | y
+        },
+        9 => {
+            z = x ^ y
+        },
+        10 | 11 => {
+            z = if ((x ^ sign) < (y ^ sign)) == (op == 10) {
+                x
+            } else {
+                y
+            }
+        },
+        14 => {
+            let n = y % w
+            z = x
+            if n != 0 {
+                z = ((x << n) | (x >> (w - n))) & m
+            }
+        },
+        15 => {
+            let (hi, _) = int.mul_wide(x, y)
+            z = hi
+        },
+        _ => {
+            return Error(Malformed(int.widen(op)))
+        },
+    }
+    if overflow {
+        if mode == 3 {
+            return Error(Failed)
+        }
+        if mode == 1 {
+            z = if negative {
+                sign
+            } else {
+                m - sign
+            }
+        }
+    }
+    Ok((number(z), overflow))
+}
+
+fn convert_integer(from: u8, to: u8, mode: u8, x: u64) -> Result[(u64, u64), Refusal] {
+    let source = mask(from)?
+    let target = mask(to)?
+    let negative = (x & sign_bit(from, source)) != 0
+    let sign = sign_bit(to, target)
+    if mode == 1 {
+        return Ok((x & target, 0))
+    }
+    let bits = if negative {
+        x | (int.U64_MAX ^ source)
+    } else {
+        x
+    }
+    if mode == 0 {
+        return Ok((bits & target, 0))
+    }
+    if mode != 2 {
+        return Error(Malformed(int.widen(mode)))
+    }
+    if to == 1 {
+        let valid = x < 0xD800 || (x >= 0xE000 && x <= 0x10FFFF)
+        return Ok(
+            if valid {
+                (x, 1)
+            } else {
+                (0, 0)
+            },
+        )
+    }
+    let fits = if negative {
+        magnitude(x, source, true) <= sign
+    } else {
+        x <= target - sign
+    }
+    Ok((
+        bits & target,
+        if fits {
+            1
+        } else {
+            0
+        },
+    ))
+}
+
+fn float_value(s: u8, x: u64) -> f64 {
+    if s == 10 {
+        float.widen(float.from_bits32(int.truncate(x)))
+    } else {
+        float.from_bits64(x)
+    }
+}
+
+fn float_word(s: u8, x: f64) -> u64 {
+    if s == 10 {
+        int.widen(float.to_bits32(float.narrow(x)))
+    } else {
+        float.to_bits64(x)
+    }
+}
+
+fn compare_float(s: u8, op: u8, a: u64, b: u64) -> bool {
+    let x = float_value(s, a)
+    let y = float_value(s, b)
+    match op {
+        0 => float.eq(x, y),
+        1 => !float.eq(x, y),
+        2 => float.lt(x, y),
+        3 => float.le(x, y),
+        4 => float.gt(x, y),
+        _ => float.ge(x, y),
+    }
+}
+
+fn binary_float[F: float](op: u8, x: F, y: F) -> F {
+    match op {
+        0 => x + y,
+        1 => x - y,
+        2 => x * y,
+        3 => x / y,
+        _ => {
+            if !float.eq(x, x) {
+                return if op >= 12 {
+                    y
+                } else {
+                    x
+                }
+            }
+            if !float.eq(y, y) {
+                return if op >= 12 {
+                    x
+                } else {
+                    y
+                }
+            }
+            let minimum = op == 10 || op == 12
+            if (float.total_order(x, y) == Less) == minimum {
+                x
+            } else {
+                y
+            }
+        },
+    }
+}
+
+fn float_op(s: u8, op: u8, x: u64, y: u64, z: u64) -> Result[u64, Refusal] {
+    if op == 16 && (s == 10 || s == 11) {
+        return Ok(fused(s, x, y, z))
+    }
+    if op > 3 && (op < 10 || op > 13) && op != 16 {
+        return Error(Malformed(int.widen(op)))
+    }
+    if s == 10 {
+        let a = float.from_bits32(int.truncate(x))
+        let b = float.from_bits32(int.truncate(y))
+        return Ok(int.widen(float.to_bits32(binary_float(op, a, b))))
+    }
+    if s != 11 {
+        return Error(Malformed(int.widen(s)))
+    }
+    Ok(float.to_bits64(binary_float(op, float.from_bits64(x), float.from_bits64(y))))
+}
+
+fn float_unary[F: float](op: u8, x: F) -> F {
+    match op {
+        0 => float.sqrt(x),
+        1 => float.floor(x),
+        2 => float.ceil(x),
+        3 => float.trunc(x),
+        4 => {
+            let one: F = float.from_int(1u64)
+            let half = one / (one + one)
+            let whole = float.trunc(x)
+            let fraction = x - whole
+            if float.ge(fraction, half) {
+                whole + one
+            } else if float.le(fraction, -half) {
+                whole - one
+            } else {
+                whole
+            }
+        },
+        5 => float.round_even(x),
+        6 => float.abs(x),
+        _ => -x,
+    }
+}
+
+fn unary_float(s: u8, op: u8, x: u64) -> Result[u64, Refusal] {
+    if op > 7 || (s != 10 && s != 11) {
+        return Error(Malformed(int.widen(op)))
+    }
+    if s == 10 {
+        let a = float.from_bits32(int.truncate(x))
+        return Ok(int.widen(float.to_bits32(float_unary(op, a))))
+    }
+    Ok(float.to_bits64(float_unary(op, float.from_bits64(x))))
+}
+
+fn convert_scalar(from: u8, to: u8, mode: u8, x: u64) -> Result[(u64, u64), Refusal] {
+    if mode <= 2 {
+        return convert_integer(from, to, mode, x)
+    }
+    if mode == 3 {
+        let f = float_value(from, x)
+        if !float.eq(f, f) {
+            return Ok((0, 1))
+        }
+        let negative = float.lt(float.trunc(f), 0.0)
+        let m = mask(to)?
+        let sign = sign_bit(to, m)
+        let Ok(value) = float.to_int::[f64, u64](float.abs(f)) else {
+            return Ok((0, 2))
+        }
+        if (negative && value > sign) || (!negative && value > m - sign) {
+            return Ok((0, 2))
+        }
+        return Ok((magnitude(value, m, negative), 0))
+    }
+    if mode == 4 {
+        let m = mask(from)?
+        let negative = (x & sign_bit(from, m)) != 0
+        let n = magnitude(x, m, negative)
+        if to == 10 {
+            let f: f32 = float.from_int(n)
+            return Ok((
+                int.widen(float.to_bits32(
+                    if negative {
+                        -f
+                    } else {
+                        f
+                    },
+                )),
+                0,
+            ))
+        }
+        let f: f64 = float.from_int(n)
+        return Ok((
+            float.to_bits64(
+                if negative {
+                    -f
+                } else {
+                    f
+                },
+            ),
+            0,
+        ))
+    }
+    if mode == 5 {
+        let s = if from >= 10 {
+            from
+        } else {
+            to
+        }
+        return Ok((float_word(s, float_value(s, x)), 0))
+    }
+    if mode == 6 {
+        return Ok((float_word(to, float_value(from, x)), 0))
+    }
+    Error(Malformed(int.widen(mode)))
+}
+
+// A finite binary64 product occupies bits -2148 through 2047. Keep the
+// product and addend exact in this fixed window until the single rounding
+// step. This also covers binary32 without a double rounding through f64.
+fn deposit(mut words: Inline[u64, 66], shift: u64, bits: u64) {
+    let i = shift / 64
+    let r = shift % 64
+    words[i] = words[i] | (bits << r)
+    if r != 0 {
+        words[i + 1] = words[i + 1] | (bits >> (64 - r))
+    }
+}
+
+fn significand(bits: u64, unit: u64) -> u64 {
+    if bits < unit {
+        bits
+    } else {
+        unit | (bits & (unit - 1))
+    }
+}
+
+pkg fn fused(s: u8, x: u64, y: u64, z: u64) -> u64 {
+    let f = if s == 10 {
+        23u64
+    } else {
+        52u64
+    }
+    let unit = 1u64 << f
+    let max_exp = if s == 10 {
+        255u64
+    } else {
+        2047u64
+    }
+    let base = max_exp / 2 - 1 + f
+    let inf = max_exp * unit
+    let nan = inf + unit / 2
+    let sign = inf + unit
+    let a = x & (sign - 1)
+    let b = y & (sign - 1)
+    let c = z & (sign - 1)
+    let ps = (x ^ y) & sign
+    let cs = z & sign
+    if a > inf || b > inf || c > inf {
+        return nan
+    }
+    if a == inf || b == inf {
+        if a == 0 || b == 0 || (c == inf && ps != cs) {
+            return nan
+        }
+        return ps | inf
+    }
+    if c == inf {
+        return cs | inf
+    }
+    let mut product: Inline[u64, 66] = [0; 66]
+    let mut addend: Inline[u64, 66] = [0; 66]
+    let (hi, lo) = int.mul_wide(significand(a, unit), significand(b, unit))
+    let shift = order.max(1u64, a >> f) + order.max(1u64, b >> f) - 2
+    deposit(mut product, shift, lo)
+    deposit(mut product, shift + 64, hi)
+    deposit(mut addend, base + order.max(1u64, c >> f) - 1, significand(c, unit))
+    let mut larger = false
+    for i in 0u64 .. 66 {
+        if product[i] != addend[i] {
+            larger = addend[i] > product[i]
+        }
+    }
+    let mut carry = false
+    let mut top = 0u64
+    for i in 0u64 .. 66 {
+        let (word, next) = if ps == cs {
+            int.add_carry(product[i], addend[i], carry)
+        } else if larger {
+            int.sub_borrow(addend[i], product[i], carry)
+        } else {
+            int.sub_borrow(product[i], addend[i], carry)
+        }
+        carry = next
+        product[i] = word
+        if word != 0 {
+            top = 64 * i + 63 - int.widen::[u32, u64](int.leading_zeros(word))
+        }
+    }
+    if top == 0 && product[0] == 0 {
+        return ps & cs
+    }
+    let polarity = if larger {
+        cs
+    } else {
+        ps
+    }
+    let cut = order.max(base + f, top) - f
+    let i = cut / 64
+    let r = cut % 64
+    let mut rounded = product[i] >> r
+    if r != 0 {
+        rounded = rounded | (product[i + 1] << (64 - r))
+    }
+    let g = (cut - 1) / 64
+    let guard = 1u64 << ((cut - 1) % 64)
+    let mut sticky = product[g] & (guard - 1)
+    for k in 0u64 .. g {
+        sticky = sticky | product[k]
+    }
+    if (product[g] & guard) != 0 && (sticky != 0 || (rounded & 1) != 0) {
+        rounded += 1
+    }
+    // Carry out of the significand increments the encoded exponent directly.
+    if cut - base >= max_exp {
+        return polarity | inf
+    }
+    polarity | order.min(inf, (cut - base) * unit + rounded)
+}

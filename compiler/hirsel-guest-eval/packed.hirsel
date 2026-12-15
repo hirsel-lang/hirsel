@@ -1,0 +1,869 @@
+// Compact storage is byte-addressed. Only these accesses and explicit
+// byte projections may use unaligned scalar words.
+fn packed_read(h: Heap, data: Cell, pos: u64, limit: u64, n: u64) -> Result[u64, Refusal] {
+    if n > 8 || pos > limit || n > limit - pos {
+        return Error(Failed)
+    }
+    let p = plus(data, pos)?
+    let i = access(h, p, n, 1, false)?
+    let mut x = 0u64
+    for j in 0u64 .. n {
+        x |= int.widen::[u8, u64](h.blocks[i].bytes[offset(p) + j]) << (8 * j)
+    }
+    Ok(x)
+}
+
+fn packed_write(mut h: Heap, data: Cell, pos: u64, n: u64, x: u64) -> Result[(), Refusal] {
+    if n > 8 {
+        return Error(Malformed(n))
+    }
+    let p = plus(data, pos)?
+    let i = access(h, p, n, 1, true)?
+    let start = offset(p)
+    invalidate(mut h.blocks[i], start, n)
+    for j in 0u64 .. n {
+        h.blocks[i].bytes[start + j] = int.truncate(x >> (8 * j))
+    }
+    Ok(())
+}
+
+fn compact_width(src: Bytes, r: Rule, row: u64) -> u64 {
+    match src[r.layouts[row] + 32] {
+        3 => 2,
+        5 => 4,
+        6 => 8,
+        _ => 0
+    }
+}
+
+fn compact_recipe(src: Bytes, r: Rule, row: u64, w: u64) -> Result[Cursor, Refusal] {
+    if compact_width(src, r, row) == 0 {
+        return Error(Malformed(row))
+    }
+    let mut c = rest(src, r.layouts[row] + 33)
+    let mut width = 2u64
+    while width < w {
+        if flag(src, mut c)? {
+            let _ = word(src, mut c)?
+        }
+        let _ = tag(src, mut c, 18446744073709551615)?
+        let n = count(src, mut c, 4)?
+        for _ in 0u64 .. n {
+            let m = count(src, mut c, 9)?
+            for i in 0u64 .. m {
+                position(src, mut c, i, list.len(r.layouts))?
+                field(src, mut c, list.len(r.layouts), list.len(r.signatures))?
+            }
+        }
+        width *= 2
+    }
+    if width != w {
+        return Error(Malformed(w))
+    }
+    Ok(c)
+}
+
+fn case_fields(src: Bytes, r: Rule, mut c: Cursor, arm: u64) -> Result[u64, Refusal] {
+    let n = count(src, mut c, 4)?
+    if arm >= n {
+        return Error(Failed)
+    }
+    for _ in 0u64 .. arm {
+        let m = count(src, mut c, 9)?
+        for i in 0u64 .. m {
+            position(src, mut c, i, list.len(r.layouts))?
+            field(src, mut c, list.len(r.layouts), list.len(r.signatures))?
+        }
+    }
+    count(src, mut c, 9)
+}
+
+fn case_info(
+    src: Bytes,
+    r: Rule,
+    row: u64,
+    w: u64,
+    arm: u64,
+) -> Result[(u64, u64, Cursor), Refusal] {
+    let mut c = compact_recipe(src, r, row, w)?
+    if flag(src, mut c)? {
+        let _ = word(src, mut c)?
+    }
+    let mut n = 0u64
+    if flag(src, mut c)? {
+        if word(src, mut c)? != 0 {
+            return Error(Malformed(c.at))
+        }
+        n = int.widen(byte(src, mut c)?)
+        if flag(src, mut c)? {
+            let _ = fork(mut c, 20)?
+        }
+    }
+    let fields = case_fields(src, r, mut c, arm)?
+    Ok((n, fields, c))
+}
+
+fn packed_arm(src: Bytes, r: Rule, row: u64, h: Heap, v: Window) -> Result[(u64, u64), Refusal] {
+    let mut c = compact_recipe(src, r, row, v.width)?
+    if flag(src, mut c)? {
+        let _ = word(src, mut c)?
+    }
+    if !flag(src, mut c)? {
+        return Ok((0, 0))
+    }
+    let off = word(src, mut c)?
+    if off > v.len - v.at {
+        return Error(Failed)
+    }
+    let n: u64 = int.widen(byte(src, mut c)?)
+    let x = packed_read(h, v.base, v.at + off, v.len, n)?
+    if !flag(src, mut c)? {
+        return Ok((x, n))
+    }
+    let full = id32(src, mut c)?
+    let first = id32(src, mut c)?
+    let last = id32(src, mut c)?
+    let start = word(src, mut c)?
+    if x >= start && x - start <= last - first {
+        return Ok((first + x - start, 0))
+    }
+    Ok((full, 0))
+}
+
+fn packed_end(h: Heap, v: Window, kind: u8, size: u64) -> Result[u64, Refusal] {
+    if v.at > v.len {
+        return Error(Failed)
+    }
+    if kind == 0 {
+        if size > v.len - v.at {
+            return Error(Failed)
+        }
+        return Ok(v.at + size)
+    }
+    let w = v.width
+    let n = packed_read(h, v.base, v.at, v.len, w)?
+    let first = v.at + w
+    if kind == 1 {
+        if size != 0 && n > (v.len - first) / size {
+            return Error(Failed)
+        }
+        return Ok(first + n * size)
+    }
+    let payload = packed_read(h, v.base, first, v.len, w)?
+    if payload > v.len - (first + w) {
+        return Error(Failed)
+    }
+    let end = first + w + payload
+    if kind == 2 {
+        return Ok(end)
+    }
+    if kind != 3 || n > (v.len - end) / w {
+        return Error(Failed)
+    }
+    Ok(end + n * w)
+}
+
+type Walk {
+    cursor: Cursor,
+    left: u64,
+    count: u64,
+    start: u64,
+    end: u64,
+    ends: List[u64],
+}
+
+fn position_at(
+    src: Bytes,
+    mut c: Cursor,
+    start: u64,
+    ends: List[u64],
+    limit: u64,
+) -> Result[u64, Refusal] {
+    let base = if flag(src, mut c)? {
+        ends[index(src, mut c, list.len(ends))?]
+    } else {
+        start
+    }
+    let delta = word(src, mut c)?
+    if base > limit || delta > limit - base {
+        return Error(Failed)
+    }
+    Ok(base + delta)
+}
+
+// Skip inline children with explicit continuations. Sequence payloads
+// carry their byte length, so this never expands a declared element count.
+fn skip_item(src: Bytes, r: Rule, h: Heap, v: Window, leaf: u64) -> Result[u64, Refusal] {
+    let mut stack: List[Walk] = list.new()
+    let mut row = leaf
+    let mut at = v.at
+    let mut end = at
+    loop {
+        if at > v.len || list.len(stack) >= list.len(r.layouts) {
+            return Error(Malformed(row))
+        }
+        let here = Window(base: v.base, len: v.len, at: at, width: v.width)
+        if compact_width(src, r, row) == 0 {
+            let (_, item) = member(src, r, row, 0, 0)?
+            let mut k = rest(src, item + 1)
+            end = match src[item] {
+                16 => packed_end(h, here, 1, 1)?,
+                18 => packed_end(h, here, 2, 0)?,
+                19 => packed_end(h, here, 3, 0)?,
+                17 => packed_end(
+                    h,
+                    here,
+                    1,
+                    stride(src, r, index(src, mut k, list.len(r.layouts))?),
+                )?,
+                0 => packed_end(h, here, 0, scalar_size(byte(src, mut k)?)?)?,
+                _ => {
+                    return Error(Malformed(item))
+                },
+            }
+        } else {
+            let mut c = compact_recipe(src, r, row, v.width)?
+            if flag(src, mut c)? {
+                end = packed_end(h, here, 0, word(src, mut c)?)?
+            } else {
+                let (arm, n) = packed_arm(src, r, row, h, here)?
+                let _ = tag(src, mut c, 18446744073709551615)?
+                let fields = case_fields(src, r, mut c, arm)?
+                end = at + n
+                list.push(
+                    mut stack,
+                    Walk(
+                        cursor: c,
+                        left: fields,
+                        count: fields,
+                        start: at,
+                        end: end,
+                        ends: list.new(),
+                    ),
+                )
+            }
+        }
+        loop {
+            let Some(frame) = list.pop(mut stack) else {
+                return Ok(end)
+            }
+            let mut step = take frame
+            if list.len(step.ends) < step.count - step.left {
+                list.push(mut step.ends, end)
+                if end > step.end {
+                    step.end = end
+                }
+            }
+            if step.left == 0 {
+                end = step.end
+                continue
+            }
+            at = position_at(src, mut step.cursor, step.start, step.ends, v.len)?
+            let kind = byte(src, mut step.cursor)?
+            step.left -= 1
+            if kind == 4 {
+                row = index(src, mut step.cursor, list.len(r.layouts))?
+                field(src, mut step.cursor, list.len(r.layouts), list.len(r.signatures))?
+                list.push(mut stack, take step)
+                break
+            }
+            let size: u64 = if kind <= 1 {
+                word(src, mut step.cursor)?
+            } else {
+                0
+            }
+            end = packed_end(
+                h,
+                Window(base: v.base, len: v.len, at: at, width: v.width),
+                kind,
+                size,
+            )?
+            field(src, mut step.cursor, list.len(r.layouts), list.len(r.signatures))?
+            list.push(mut stack, take step)
+        }
+    }
+}
+
+fn holder(src: Bytes, r: Rule, row: u64) -> Result[u64, Refusal] {
+    let (_, pos) = member(src, r, row, 0, 0)?
+    if src[pos] != 21 {
+        return Error(Malformed(pos))
+    }
+    field_target(src, r, pos)
+}
+
+fn linked(src: Bytes, r: Rule, row: u64, w: u64) -> Result[bool, Refusal] {
+    let mut pending: List[u64] = [row]
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, list.len(r.layouts), false)
+    while let Some(t) = list.pop(mut pending) {
+        if seen[t] {
+            continue
+        }
+        seen[t] = true
+        let compact = compact_width(src, r, t) != 0
+        let mut c = rest(src, r.layouts[t] + 33)
+        if compact {
+            c = compact_recipe(src, r, t, w)?
+            if flag(src, mut c)? {
+                let _ = word(src, mut c)?
+            }
+        }
+        let _ = tag(src, mut c, 18446744073709551615)?
+        let n = count(src, mut c, 4)?
+        for _ in 0u64 .. n {
+            let m = count(src, mut c, 9)?
+            for i in 0u64 .. m {
+                if compact {
+                    position(src, mut c, i, list.len(r.layouts))?
+                } else {
+                    let _ = word(src, mut c)?
+                }
+                match src[c.at] {
+                    20 => {
+                        return Ok(true)
+                    },
+                    2 | 9 | 17 | 18 | 19 => {
+                        list.push(mut pending, field_target(src, r, c.at)?)
+                    },
+                    0 | 16 => {},
+                    _ => {
+                        return Error(Malformed(c.at))
+                    },
+                }
+                field(src, mut c, list.len(r.layouts), list.len(r.signatures))?
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn at_offset(v: Window, at: u64, end: u64) -> Result[Window, Refusal] {
+    if at > end || end > v.len {
+        return Error(Failed)
+    }
+    Ok(Window(base: v.base, len: end, at: at, width: v.width))
+}
+
+fn project_field(
+    src: Bytes,
+    r: Rule,
+    h: Heap,
+    v: Window,
+    row: u64,
+    arm: u64,
+    which: u64,
+) -> Result[u64, Refusal] {
+    let (active, _) = packed_arm(src, r, row, h, v)?
+    if active != arm {
+        return Error(Failed)
+    }
+    let (_, n, positions) = case_info(src, r, row, v.width, arm)?
+    if which >= n {
+        return Error(Malformed(which))
+    }
+    let mut c = positions
+    let mut ends: List[u64] = list.new()
+    for i in 0u64 .. which + 1 {
+        let start = position_at(src, mut c, v.at, ends, v.len)?
+        let kind = byte(src, mut c)?
+        let here = at_offset(v, start, v.len)?
+        let mut size = 0u64
+        if kind <= 1 {
+            size = word(src, mut c)?
+        }
+        if kind == 4 {
+            size = index(src, mut c, list.len(r.layouts))?
+        }
+        if i == which {
+            if src[c.at] == 20 {
+                let distance = packed_read(h, v.base, start, v.len, v.width)?
+                if distance == 0 || distance > start {
+                    return Error(Failed)
+                }
+                return Ok(start - distance)
+            }
+            return Ok(start)
+        }
+        let end = if kind == 4 {
+            skip_item(src, r, h, here, size)?
+        } else {
+            packed_end(h, here, kind, size)?
+        }
+        list.push(mut ends, end)
+        field(src, mut c, list.len(r.layouts), list.len(r.signatures))?
+    }
+    Error(Malformed(c.at))
+}
+
+fn project(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    mut c: Cursor,
+    op: u8,
+    args: List[Cell],
+    mut h: Heap,
+    mut a: Account,
+) -> Result[(), Refusal] {
+    let input = holder(src, r, index(src, mut c, list.len(r.layouts))?)?
+    let output = holder(src, r, index(src, mut c, list.len(r.layouts))?)?
+    if list.len(args) != int.widen::[u8, u64](46 - op) {
+        return Error(Malformed(c.at))
+    }
+    let v = locator(h, args[1])?
+    let w = v.width
+    let mut start = v.at
+    let mut end = v.len
+    if op == 44 {
+        let arm = id32(src, mut c)?
+        let which = id32(src, mut c)?
+        start = project_field(src, r, h, v, input, arm, which)?
+    } else {
+        let (_, pos) = member(src, r, input, 0, 0)?
+        if (src[pos] != 18 && src[pos] != 19) || field_target(src, r, pos)? != output {
+            return Error(Malformed(pos))
+        }
+        let count = packed_read(h, v.base, v.at, v.len, w)?
+        let size = packed_read(h, v.base, v.at + w, v.len, w)?
+        let ix = args[2].bits
+        start = v.at + w * 2
+        if ix >= count || size > v.len - start {
+            return Error(Failed)
+        }
+        end = start + size
+        if src[pos] == 19 {
+            if count > (v.len - end) / w {
+                return Error(Failed)
+            }
+            let off = packed_read(h, v.base, end + ix * w, v.len, w)?
+            if off > size {
+                return Error(Failed)
+            }
+            start += off
+        } else {
+            for _ in 0u64 .. ix {
+                checkpoint(mirror, mut a)?
+                start = skip_item(src, r, h, at_offset(v, start, end)?, output)?
+            }
+        }
+    }
+    let whole = linked(src, r, output, w)?
+    if !whole || op == 43 {
+        end = skip_item(src, r, h, at_offset(v, start, end)?, output)?
+    }
+    if whole {
+        return put_window(mut h, args[0], v.base, v.len, start, w)
+    }
+    put_window(mut h, args[0], plus(v.base, start)?, end - start, 0, w)
+}
+
+// A copied locator owns one region allocation. Only the guest charge
+// survives until region close. Text and clones exclude the 16-byte header
+// while an index admits its entire extent.
+fn local_window(
+    mut h: Heap,
+    mut a: Account,
+    arena: Cell,
+    dest: Cell,
+    len: u64,
+    at: u64,
+    w: u64,
+    header: bool,
+) -> Result[Cell, Refusal] {
+    let _ = region_block(h, arena)?
+    if len > int.U64_MAX - 23 {
+        return Error(Capacity)
+    }
+    let Some(rounded) = meter.round8(len) else {
+        return Error(Capacity)
+    }
+    let price = if header {
+        rounded + 16
+    } else {
+        rounded
+    }
+    if !meter.reserve(mut a.bytes, price) {
+        return Error(Capacity)
+    }
+    let b = allocate(mut h, zeros(len + 16)?, false, price)?
+    let i = access(h, b, 16, 8, true)?
+    h.blocks[i].owner = arena.bits
+    store(mut h, b, 8, number(len))?
+    store(mut h, plus(b, 8)?, 8, number(w))?
+    let data = plus(b, 16)?
+    put_window(mut h, dest, data, len, at, w)?
+    Ok(data)
+}
+
+fn copy_text(mut h: Heap, dest: Cell, data: Cell, len: u64) -> Result[(), Refusal] {
+    if len == 0 {
+        return Ok(())
+    }
+    let i = access(h, data, len, 1, false)?
+    let start = offset(data)
+    let mut at = 0u64
+    while at < len {
+        let Some(head) = string.utf8_head(h.blocks[i].bytes[start + at]) else {
+            return Error(Failed)
+        }
+        if head.width > len - at {
+            return Error(Failed)
+        }
+        for j in 1u64 .. head.width {
+            let b = h.blocks[i].bytes[start + at + j]
+            if j == 1 {
+                if b < head.low || b > head.high {
+                    return Error(Failed)
+                }
+            } else if (b & 192) != 128 {
+                return Error(Failed)
+            }
+        }
+        at += head.width
+    }
+    copy_range(mut h, dest, data, len)
+}
+
+fn copy_locator(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    mut c: Cursor,
+    op: u8,
+    args: List[Cell],
+    mut h: Heap,
+    mut a: Account,
+) -> Result[(), Refusal] {
+    let row = index(src, mut c, list.len(r.layouts))?
+    let dest = args[0]
+    let arena = args[1]
+    let source = args[2]
+    if op == 47 {
+        let data = load(h, source, 8, true)?
+        let len = load(h, plus(source, 8)?, 8, false)?
+        if len.bits > int.U64_MAX - 31 {
+            return Error(Capacity)
+        }
+        let target = local_window(mut h, mut a, arena, dest, len.bits + 8, 0, 8, false)?
+        store(mut h, target, 8, len)?
+        return copy_text(mut h, plus(target, 8)?, data, len.bits)
+    }
+    let v = locator(h, source)?
+    let w = v.width
+    let leaf = holder(src, r, row)?
+    if op == 46 {
+        let whole = linked(src, r, leaf, w)?
+        let start = if whole {
+            0u64
+        } else {
+            v.at
+        }
+        let end = if whole {
+            v.len
+        } else {
+            skip_item(src, r, h, v, leaf)?
+        }
+        let to = local_window(mut h, mut a, arena, dest, end - start, v.at - start, w, false)?
+        return copy_range(mut h, to, plus(v.base, start)?, end - start)
+    }
+    let (_, pos) = member(src, r, leaf, 0, 0)?
+    let child = field_target(src, r, pos)?
+    let n = packed_read(h, v.base, v.at, v.len, w)?
+    let mut first = v.at + w
+    let mut end = v.len
+    if src[pos] == 17 {
+        if n > (v.len - first) / 8 {
+            return Error(Failed)
+        }
+    } else if src[pos] == 18 {
+        let size = packed_read(h, v.base, first, v.len, w)?
+        first += w
+        if size > v.len - first {
+            return Error(Failed)
+        }
+        end = first + size
+    } else {
+        return Error(Malformed(pos))
+    }
+    if n > (int.U64_MAX - 24) / 8 {
+        return Error(Capacity)
+    }
+    let target = local_window(mut h, mut a, arena, dest, 8 + n * 8, 0, 8, true)?
+    store(mut h, target, 8, number(n))?
+    if src[pos] == 17 {
+        return copy_range(mut h, plus(target, 8)?, plus(v.base, first)?, n * 8)
+    }
+    let mut at = first
+    for j in 0u64 .. n {
+        checkpoint(mirror, mut a)?
+        let next = skip_item(src, r, h, at_offset(v, at, end)?, child)?
+        store(mut h, plus(target, 8 + j * 8)?, 8, number(at - first))?
+        at = next
+    }
+    if at != end {
+        return Error(Failed)
+    }
+    Ok(())
+}
+
+fn next_element(
+    src: Bytes,
+    r: Rule,
+    mut c: Cursor,
+    op: u8,
+    args: List[Cell],
+    mut h: Heap,
+) -> Result[(), Refusal] {
+    let _ = index(src, mut c, list.len(r.layouts))?
+    let output = holder(src, r, index(src, mut c, list.len(r.layouts))?)?
+    let v = locator(h, args[1])?
+    let size = packed_read(h, v.base, v.at + v.width, v.len, v.width)?
+    let first = v.at + 2 * v.width
+    if size > v.len - first {
+        return Error(Failed)
+    }
+    let mut off = 0u64
+    if op == 50 {
+        let cursor = load(h, args[2], 8, false)?
+        off = cursor.bits
+    } else {
+        let table = locator(h, plus(args[1], 32)?)?
+        let n = packed_read(h, table.base, table.at, table.len, table.width)?
+        let ix = args[2].bits
+        let head = table.at + table.width
+        if ix >= n || ix >= (table.len - head) / 8 {
+            return Error(Failed)
+        }
+        off = packed_read(h, table.base, head + 8 * ix, table.len, 8)?
+    }
+    if off >= size {
+        return Error(Failed)
+    }
+    let start = first + off
+    let next = skip_item(src, r, h, at_offset(v, start, first + size)?, output)?
+    if op == 50 {
+        store(mut h, args[2], 8, number(next - first))?
+    }
+    if linked(src, r, output, v.width)? {
+        return put_window(mut h, args[0], v.base, v.len, start, v.width)
+    }
+    put_window(mut h, args[0], plus(v.base, start)?, next - start, 0, v.width)
+}
+
+fn packed_size(src: Bytes, r: Rule, row: u64) -> u64 {
+    list.word_le(src, r.layouts[row] + 16)
+}
+
+// A repeat continuation keeps array storage bounded by nesting depth.
+// Variants write a logical u64 tag and zero-fill the inactive tail.
+type PackJob = PackRows(Cell, u64, u64) | PackFields(Cell, Cursor, u64) | Pad(u64)
+
+fn pack_rows(
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    data: Cell,
+    start: u64,
+    end: u64,
+    source: Cell,
+    row: u64,
+    copies: u64,
+) -> Result[(), Refusal] {
+    let mut jobs: List[PackJob] = [PackRows(source, row, copies)]
+    let mut pos = start
+    while let Some(job) = list.pop(mut jobs) {
+        if list.len(jobs) > 3 * list.len(r.layouts) + 2 {
+            return Error(Malformed(row))
+        }
+        match job {
+            Pad(stop) => {
+                if pos > stop || stop > end {
+                    return Error(Malformed(pos))
+                }
+                while pos < stop {
+                    packed_write(mut h, data, pos, 1, 0)?
+                    pos += 1
+                }
+            },
+            PackRows(p, t, n) => {
+                let size = packed_size(src, r, t)
+                if n == 0 || size == 0 {
+                    continue
+                }
+                let at = r.layouts[t]
+                if (src[at + 32] != 0 && src[at + 32] != 7) || n > (end - pos) / size {
+                    return Error(Malformed(at))
+                }
+                let step = stride(src, r, t)
+                if step == 0 {
+                    return Error(Malformed(at))
+                }
+                let _ = access(h, p, step, 1, false)?
+                if n > 1 {
+                    list.push(mut jobs, PackRows(plus(p, step)?, t, n - 1))
+                }
+                let mut c = rest(src, at + 33)
+                let _ = tag(src, mut c, step)?
+                let mut arm = 0u64
+                if src[at + 33] != 0 {
+                    if size < 8 {
+                        return Error(Malformed(at))
+                    }
+                    arm = tag_value(src, r, mut h, p, t, None)?
+                    packed_write(mut h, data, pos, 8, arm)?
+                    list.push(mut jobs, Pad(pos + size))
+                    pos += 8
+                }
+                let cases = count(src, mut c, 4)?
+                if arm >= cases {
+                    return Error(Failed)
+                }
+                for _ in 0u64 .. arm {
+                    let fields = count(src, mut c, 9)?
+                    for _ in 0u64 .. fields {
+                        let _ = word(src, mut c)?
+                        field(src, mut c, list.len(r.layouts), list.len(r.signatures))?
+                    }
+                }
+                let fields = count(src, mut c, 9)?
+                list.push(mut jobs, PackFields(p, c, fields))
+            },
+            PackFields(p, fields, n) => {
+                if n == 0 {
+                    continue
+                }
+                let mut c = fields
+                let base = plus(p, word(src, mut c)?)?
+                let mut next = c
+                field(src, mut next, list.len(r.layouts), list.len(r.signatures))?
+                if n > 1 {
+                    list.push(mut jobs, PackFields(p, next, n - 1))
+                }
+                match byte(src, mut c)? {
+                    0 => {
+                        let kind = byte(src, mut c)?
+                        let size = scalar_size(kind)?
+                        if size > end - pos {
+                            return Error(Malformed(pos))
+                        }
+                        let x = load(h, base, size, false)?
+                        valid_leaf(kind, x.bits)?
+                        packed_write(mut h, data, pos, size, x.bits)?
+                        pos += size
+                    },
+                    2 => {
+                        list.push(
+                            mut jobs,
+                            PackRows(base, index(src, mut c, list.len(r.layouts))?, 1),
+                        )
+                    },
+                    9 => {
+                        let item = index(src, mut c, list.len(r.layouts))?
+                        list.push(mut jobs, PackRows(base, item, word(src, mut c)?))
+                    },
+                    _ => {
+                        return Error(Malformed(c.at))
+                    },
+                }
+            },
+        }
+    }
+    if pos != end {
+        return Error(Malformed(pos))
+    }
+    Ok(())
+}
+
+fn emit_plain(
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    i: u64,
+    flavor: u8,
+    item: u64,
+    input: u64,
+    p: Cell,
+) -> Result[bool, Refusal] {
+    let s = h.streams[i]
+    if s.overflow {
+        return Ok(false)
+    }
+    let w = s.width
+    let data = plus(s.block, 16)?
+    let room = s.capacity - s.used
+    if flavor == 16 || flavor == 17 {
+        let base = load(h, p, 8, true)?
+        let n = load(h, plus(p, 8)?, 8, false)?
+        if w > room || n.bits > int.U64_MAX >> (64 - 8 * w) {
+            return Ok(false)
+        }
+        let size = if flavor == 16 {
+            1u64
+        } else {
+            packed_size(src, r, item)
+        }
+        if size != 0 && n.bits > (room - w) / size {
+            return Ok(false)
+        }
+        let end = s.used + w + n.bits * size
+        packed_write(mut h, data, s.used, w, n.bits)?
+        if flavor == 16 {
+            copy_text(mut h, plus(data, s.used + w)?, base, n.bits)?
+        } else {
+            pack_rows(src, r, mut h, data, s.used + w, end, base, item, n.bits)?
+        }
+        h.streams[i].used = end
+    } else {
+        let size = packed_size(src, r, input)
+        if size > room {
+            return Ok(false)
+        }
+        pack_rows(src, r, mut h, data, s.used, s.used + size, p, input, 1)?
+        h.streams[i].used += size
+    }
+    Ok(true)
+}
+
+fn completed_plain(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    mut c: Cursor,
+    args: List[Cell],
+    mut h: Heap,
+    mut a: Account,
+) -> Result[(), Refusal] {
+    if list.len(h.streams) == 0 {
+        return Error(Malformed(c.at))
+    }
+    let s = h.streams[list.len(h.streams) - 1]
+    let _ = fork(mut c, 8)?
+    let last = flag(src, mut c)?
+    let step = packed_size(src, r, s.leaf)
+    if s.writer != args[1]
+        || s.arena != args[2]
+        || s.closed
+        || step == 0
+        || s.first > s.used
+        || extent(s.count, step)? != s.used - s.first {
+        return Error(Malformed(s.id))
+    }
+    let mut base = cell(0, 2)
+    let mut n = 0u64
+    if s.count != 0 && (last || args[3].bits < s.count) {
+        let mut start = s.last
+        if !last {
+            start = s.first
+            for _ in 0u64 .. args[3].bits {
+                checkpoint(mirror, mut a)?
+                start += step
+            }
+        }
+        base = plus(s.block, 16 + start)?
+        n = step
+    }
+    store(mut h, args[0], 8, base)?
+    store(mut h, plus(args[0], 8)?, 8, number(n))?
+    store(mut h, plus(args[0], 16)?, 8, number(n))
+}

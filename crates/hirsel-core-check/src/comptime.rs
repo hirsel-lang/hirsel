@@ -7,7 +7,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use hirsel_core_ids::{ContentHash, DefPath};
-use hirsel_core_ir::{Identity, StaticValue};
+use hirsel_core_ir::{Deferred, Identity, StaticValue};
 use hirsel_core_layout::{BuildTarget as Target, FieldTy, Ty};
 
 use crate::CheckProduct;
@@ -79,6 +79,7 @@ pub struct Evaluation {
 #[derive(Default)]
 pub struct Values {
     evaluations: Mutex<HashMap<(DefPath, Target), Evaluation>>,
+    pub(crate) witnesses: crate::validation::Witnesses,
     runs: Mutex<HashMap<ContentHash, Run>>,
 }
 
@@ -150,25 +151,6 @@ impl CheckProduct {
     }
 
     fn evaluate(&self, path: &DefPath, target: Target) -> Evaluation {
-        if path.0.name.starts_with(crate::validation::RULES) {
-            // HCFG-VALIDATE-1: a witness's rule image, built from its hooks.
-            let rules = self.rule_image(path, target);
-            return Evaluation {
-                address: rules.address,
-                value: rules
-                    .value
-                    .map(|(value, hash)| {
-                        Arc::new(Value {
-                            value,
-                            hash,
-                            steps: 0,
-                        })
-                    })
-                    .map_err(|e| Failure::Language(e.into())),
-                refused_elsewhere: rules.refused_elsewhere,
-                target_independent: false,
-            };
-        }
         let root = Identity::plain(path.clone());
         let mut set = InstanceSet::for_reach().for_target(Some(target));
         // An initializer's walk has a fixed limit: no build setting changes it.
@@ -186,10 +168,14 @@ impl CheckProduct {
                                 !p.check.refusals.is_empty()
                                     || !p.incomplete.is_empty()
                                     || p.check.function.is_none()
-                                    || p.check
-                                        .computed
-                                        .iter()
-                                        .any(|c| self.computed(c, target).refused_elsewhere)
+                                    || p.check.computed.iter().any(|c| match c {
+                                        Deferred::Constant(path) => {
+                                            self.computed(path, target).refused_elsewhere
+                                        }
+                                        Deferred::Witness(request) => {
+                                            self.witness_value(request, target).is_err()
+                                        }
+                                    })
                             })
                     }
                     _ => false,
@@ -587,23 +573,38 @@ impl CheckProduct {
     pub(crate) fn constant_values(
         &self,
         definition: &DefPath,
-        computed: &std::collections::BTreeSet<DefPath>,
+        computed: &std::collections::BTreeSet<Deferred>,
         target: Target,
-    ) -> Result<Vec<(DefPath, Arc<Value>)>, crate::instances::InstanceStop> {
+    ) -> Result<Vec<(Deferred, Arc<Value>)>, crate::instances::InstanceStop> {
         computed
             .iter()
-            .map(|path| match self.computed(path, target).value {
-                Ok(value) => Ok((path.clone(), value)),
-                Err(Failure::Implementation(stop)) => Err((*stop).clone()),
-                Err(cause) => Err(crate::instances::InstanceStop::Incomplete {
-                    definition: definition.clone(),
-                    // A cycle names its constants already.
-                    message: if ACTIVE.with_borrow(|a| a.iter().any(|(p, _)| p == path)) {
-                        cause.to_string()
-                    } else {
-                        refusal(path, &cause.to_string(), None)
+            .map(|data| {
+                let value = match data {
+                    Deferred::Witness(request) => {
+                        self.witness_value(request, target).map_err(|message| {
+                            InstanceStop::Incomplete {
+                                definition: definition.clone(),
+                                message,
+                            }
+                        })?
+                    }
+                    Deferred::Constant(path) => match self.computed(path, target).value {
+                        Ok(value) => value,
+                        Err(Failure::Implementation(stop)) => return Err((*stop).clone()),
+                        Err(cause) => {
+                            return Err(InstanceStop::Incomplete {
+                                definition: definition.clone(),
+                                message: if ACTIVE.with_borrow(|a| a.iter().any(|(p, _)| p == path))
+                                {
+                                    cause.to_string()
+                                } else {
+                                    refusal(path, &cause.to_string(), None)
+                                },
+                            });
+                        }
                     },
-                }),
+                };
+                Ok((data.clone(), value))
             })
             .collect()
     }
@@ -630,7 +631,7 @@ pub(crate) fn instance_own(
 /// folded in, so a changed value misses every record and memo keyed by it.
 pub(crate) fn own_with_values(
     record: ContentHash,
-    values: &[(DefPath, Arc<Value>)],
+    values: &[(Deferred, Arc<Value>)],
 ) -> ContentHash {
     if values.is_empty() {
         return record;

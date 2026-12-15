@@ -738,17 +738,7 @@ impl Glue<'_, '_, '_> {
             FieldTy::Box(t) => {
                 let p = self.load(at, 0);
                 self.drop_type(p, *t);
-                let n = self.icon(
-                    charge::boxed(
-                        field_size(
-                            &self.tables.input.types,
-                            self.tables.layouts,
-                            &FieldTy::Inline(*t),
-                        )
-                        .2,
-                    )
-                    .unwrap(),
-                );
+                let n = self.box_size(*t);
                 fast::free(&mut self.b, &mut self.calls, self.object, self.ctx, p, n)?;
             }
             FieldTy::Rc(payload) | FieldTy::Arc(payload) => {
@@ -904,6 +894,32 @@ impl Glue<'_, '_, '_> {
         }
         Ok(())
     }
+    fn box_size(&mut self, ty: TypeRef) -> Value {
+        let types = &self.tables.input.types;
+        let recipes = self.tables.layouts;
+        let size = if self.tables.component {
+            hirsel_core_layout::component::box_bytes(types, recipes, ty)
+        } else {
+            charge::boxed(field_size(types, recipes, &FieldTy::Inline(ty)).2)
+        };
+        self.icon(size.expect("verified box extent"))
+    }
+    // A component has no guest payer. Reconstruct the very same backing
+    // extent as alloc/grow, including in deferred cleanup recipes.
+    fn buffer_size(&mut self, field: &FieldTy, cap: Value, logical: u64) -> Value {
+        if self.tables.component {
+            return hirsel_core_layout::storage::StorageBytes::of(
+                hirsel_core_layout::PhysicalLayout::Native64,
+                &self.tables.input.types,
+                self.tables.layouts,
+                field,
+            )
+            .expect("a buffer owns carrier storage")
+            .lower(&mut super::storage::Steps::new(&mut self.b), &cap);
+        }
+        let bytes = self.b.ins().imul_imm_s(cap, logical as i64);
+        self.round8(bytes)
+    }
     /// Seq or Map storage: terminal storage is an inline free; any other is
     /// released by the drain from its buffer recipe (LANG-19). A static
     /// carrier (capacity 0) owns nothing except a loaded byte literal's CauseData.
@@ -924,7 +940,7 @@ impl Glue<'_, '_, '_> {
         let cap = self.load(carrier, 16);
         let byte_seq = matches!(t, FieldTy::Seq(e) if **e == FieldTy::Scalar(Scalar::U8));
         if hirsel_core_layout::terminal(&self.tables.input.types, self.tables.layouts, t) {
-            return self.free_buffer(p, cap, logical, byte_seq);
+            return self.free_buffer(t, p, cap, logical, byte_seq);
         }
         let done = self.b.create_block();
         let free = self.b.create_block();
@@ -935,8 +951,7 @@ impl Glue<'_, '_, '_> {
             .ins()
             .brif(present, free, &[], done, &[incoming.into()]);
         self.b.switch_to_block(free);
-        let bytes = self.b.ins().imul_imm_s(cap, logical as i64);
-        let charge = self.round8(bytes);
+        let charge = self.buffer_size(t, cap, logical);
         let function = self.glues.buffers.iter().find(|(b, _)| b == t).unwrap().1;
         let reference = self.calls.reference(self.object, &mut self.b, function);
         let recipe = self.b.ins().func_addr(types::I64, reference);

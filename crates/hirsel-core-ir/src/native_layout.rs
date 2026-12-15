@@ -6,6 +6,62 @@ use std::borrow::Cow;
 
 pub mod copies;
 
+/// Source of the native size for an explicit Free in a closed component.
+/// A take from a carrier consumes its data word, leaving the capacity for
+/// the release. A constant-only receipt has no backing in a component.
+pub enum ComponentRelease {
+    Fixed(u64),
+    Capacity(FieldTy, crate::ValueId),
+    Carrier(FieldTy, crate::AddressId),
+}
+
+pub fn component_release(
+    module: &Module,
+    recipes: &[RecipeRow],
+    body: &crate::Body,
+    block: crate::ValueId,
+) -> Option<ComponentRelease> {
+    use crate::{AllocPlace, AllocSize, Pointee, ReadMode, SeqWord, Step};
+    let Ty::Ptr(pt) = body.values[block.index()] else {
+        return None;
+    };
+    match &module.pointees[pt.index()] {
+        Pointee::Node(FieldTy::Box(t)) => {
+            hirsel_core_layout::component::box_bytes(&module.types, recipes, *t)
+                .map(ComponentRelease::Fixed)
+        }
+        Pointee::Storage(field) => body.insts.iter().find_map(|inst| match *inst {
+            Inst::Alloc {
+                result,
+                place: AllocPlace::ConstantCharge,
+                ..
+            } if result == block => Some(ComponentRelease::Fixed(0)),
+            Inst::Alloc {
+                result,
+                size: AllocSize::Capacity(cap),
+                ..
+            } if result == block => Some(ComponentRelease::Capacity(field.clone(), cap)),
+            Inst::Read {
+                result,
+                address,
+                mode: ReadMode::Take,
+            } if result == block
+                && matches!(
+                    body.addresses[address.index()]
+                        .steps
+                        .get(&body.pools.steps)?
+                        .last(),
+                    Some(Step::Seq(SeqWord::Data))
+                ) =>
+            {
+                Some(ComponentRelease::Carrier(field.clone(), address))
+            }
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 impl LayoutQuery {
     pub fn for_each_ref(&self, visit: &mut impl hirsel_core_layout::RefVisit) {
         match self {

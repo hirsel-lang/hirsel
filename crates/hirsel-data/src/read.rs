@@ -202,7 +202,7 @@ fn read_document<'s>(
         Ok(checked.map(|(schema, value, index)| (schema, syntax, value, index)))
     })();
     let (schema, syntax, value, index) = collector.finish(result)?;
-    if admit && let Some(report) = crate::validate::host(schema, &value, &index, limits)? {
+    if admit && let Some(report) = crate::validate::host(bytes, schema, &value, &index, limits)? {
         return Err(report);
     }
     Ok(Document {

@@ -542,7 +542,8 @@ impl FunctionEmitter<'_> {
                     ptr(Value::Null),
                     word(bytes.clone()),
                     word(int(align)),
-                    word(charge.clone()),
+                    // Implementation memory is admitted by native extent.
+                    word(bytes.clone()),
                     zeroext(Type::I1, overflow),
                     zeroext(Type::I8, int(native_kind)),
                 ],

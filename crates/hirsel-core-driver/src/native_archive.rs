@@ -504,6 +504,12 @@ pub(super) fn archive(
         inputs.extend(members(label, bytes, false)?);
     }
     inputs.extend(members("runtime", &runtime, true)?);
+    let component = crate::native_entry::component::binding::read(
+        options.linked_runtime()?,
+        &options.target,
+        &runtime,
+    )?;
+    inputs.extend(members("data_decode", &component, true)?);
     let (defined, imports) = symbols(&inputs, target)?;
     for &export in EXPORTS_V4 {
         if !defined.contains(names.source(export).as_bytes()) {

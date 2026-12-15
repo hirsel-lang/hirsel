@@ -135,7 +135,8 @@ impl<'a, 'p> Proof<'a, 'p> {
             {
                 return Err("incomplete checked body".into());
             }
-            let ir = def.transient_ir().map_err(|e| e.to_string())?;
+            let mut ir = def.transient_ir().map_err(|e| e.to_string())?;
+            self.product.bind_data_witnesses(&mut ir, target)?;
             let published = Published {
                 module: &ir,
                 function: def.check.function.ok_or("missing checked body")?,
@@ -159,13 +160,7 @@ impl<'a, 'p> Proof<'a, 'p> {
             .collect();
         // A published constant value cannot substitute for proving its initializer.
         children.extend(made.code.described.iter().cloned());
-        // A rule image's hooks are admitted with their witness's check.
-        let initialized = made
-            .code
-            .constants
-            .iter()
-            .filter(|path| !path.0.name.starts_with(crate::validation::RULES));
-        for path in initialized {
+        for path in &made.code.constants {
             let init = Identity::plain(path.clone());
             self.calls.entry(init.digest());
             children.push(init);

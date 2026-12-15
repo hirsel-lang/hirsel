@@ -6,6 +6,8 @@ archive order. These give program libraries the same integer and float helpers
 the runtime archive gives executables. Both archives are deterministic.
 """
 import argparse
+import hashlib
+import json
 from pathlib import Path
 import re
 import struct
@@ -151,6 +153,54 @@ def gate_aws_lc_lifecycle(tool, archive, environment, scratch):
     subprocess.run([ar, "rcsD", archive, bcm, cpu], check=True, env=environment, cwd=scratch)
 
 
+def bind_component(ar, runtime, component, table, adapter, environment):
+    literal = table.read_text().split("pub const TABLE: String =", 1)[1].lstrip()
+    value, _ = json.JSONDecoder().raw_decode(literal)
+    digest = hashlib.sha256(value.encode()).digest()
+    pin = adapter.read_text().split("pub const COMPONENT: Digest = [", 1)[1].split("]", 1)[0]
+    if bytes(int(n, 16) for n in re.findall(r"0x[0-9a-f]{2}", pin)) != digest:
+        raise ValueError("the decode adapter and component have different tables")
+    members = subprocess.check_output([ar, "t", component], text=True, env=environment).splitlines()
+    if members != ["hirsel_data_decode_component.o"]:
+        raise ValueError(f"{component}: expected one closed object")
+    obj = subprocess.check_output([ar, "p", component, members[0]], env=environment)
+    archive = Path(runtime)
+    data = archive.read_bytes()
+    marker = b"HDWseal1"
+    if data.count(marker + bytes(96)) != 1:
+        raise ValueError(f"{runtime}: expected one unbound decode entry")
+    seal = digest + hashlib.sha256(obj).digest() + hashlib.sha256(component.read_bytes()).digest()
+    archive.write_bytes(data.replace(marker + bytes(96), marker + seal))
+
+
+def check_decode_members(nm, archive, environment):
+    names = ("hirsel_core_data_decode", "hirsel_data_decode_component",
+             "hirsel_pack_open_pool", "hirsel_core_step_leave")
+    defined = {name: [] for name in names}
+    imported = {name: [] for name in names}
+    listing = subprocess.check_output(
+        [nm, "-A", "--extern-only", archive], text=True, env=environment)
+    for line in listing.splitlines():
+        member, _, fields = line.rpartition(": ")
+        parts = fields.split()
+        if len(parts) < 2:
+            continue
+        kind, name = parts[-2:]
+        name = name.removeprefix("_")
+        if name in defined:
+            if kind not in ("T", "U"):
+                raise ValueError(f"{archive}: expected a strong function or import: {line}")
+            (defined if kind == "T" else imported)[name].append(member)
+    form, component, pool, step = names
+    if not defined[step]:
+        return
+    if (len(defined[form]) != 1 or defined[component] or
+            imported[component] != defined[form] or imported[form] != defined[pool] or
+            len(defined[pool]) > 1 or imported[pool] or
+            len(set(defined[step] + defined[form] + defined[pool])) != 2 + len(defined[pool])):
+        raise ValueError(f"{archive}: decode members are not independent: {defined}, {imported}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--llvm", required=True, help="the pinned LLVM tree")
@@ -159,6 +209,9 @@ def main():
     parser.add_argument("--keep-dwarf", action="store_true")
     parser.add_argument("--role", required=True, choices=ROLES)
     parser.add_argument("--builtins")
+    parser.add_argument("--component", type=Path)
+    parser.add_argument("--table", type=Path)
+    parser.add_argument("--adapter", type=Path)
     parser.add_argument("--native-archive", action="append", default=[])
     parser.add_argument("--native-object", action="append", default=[])
     args = parser.parse_args()
@@ -184,7 +237,10 @@ def main():
                        check=True, env=environment)
         if args.role == "program":
             refuse_macho_initializers(args.output)
+            check_decode_members(tool("llvm-nm"), args.output, environment)
         gate_aws_lc_lifecycle(tool, args.output, environment, Path(scratch))
+        if args.component:
+            bind_component(tool("llvm-ar"), args.output, args.component, args.table, args.adapter, environment)
     if args.builtins:
         members = subprocess.check_output([tool("llvm-ar"), "t", args.output], text=True, env=environment).split()
         chosen = [m for m in members if m.startswith("compiler_builtins-")]

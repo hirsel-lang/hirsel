@@ -160,7 +160,15 @@ impl Fixture {
             net_rules_len: 0,
         };
         // SAFETY: every input/name view and diagnostic fd stays live through this run.
-        unsafe { run_with_probe(&input, names.as_ptr(), entry, probe) }
+        unsafe {
+            run_with_probe(
+                &input,
+                names.as_ptr(),
+                entry,
+                probe,
+                hirsel_rt_host::host::compiler::operations(),
+            )
+        }
     }
 }
 unsafe extern "C" fn entered(

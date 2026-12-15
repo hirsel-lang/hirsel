@@ -171,7 +171,16 @@ fn body(product: &CheckProduct, path: &DefPath) -> io::Result<Result<BTreeSet<De
         .calls
         .iter()
         .map(|call| call.definition.clone())
-        .chain(record.check.computed.iter().cloned())
+        .chain(record.check.computed.iter().flat_map(|data| {
+            let (constant, entries) = match data {
+                hirsel_core_ir::Deferred::Constant(path) => (Some(path), &[][..]),
+                hirsel_core_ir::Deferred::Witness(request) => (None, request.entries.as_slice()),
+            };
+            constant
+                .into_iter()
+                .chain(entries.iter().map(|(_, hook)| hook))
+                .cloned()
+        }))
         .collect()))
 }
 

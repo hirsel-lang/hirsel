@@ -1,0 +1,1298 @@
+// Validation has independent instruction and explicit work ceilings. The
+// caller settles their sum once, after observing the sink on every exit.
+type Account {
+    instructions: meter.Steps,
+    work: meter.Steps,
+    bytes: meter.Workspace,
+}
+
+type Frame {
+    function: u64,
+    code: Body,
+    values: List[Cell],
+    slots: List[Cell],
+    addresses: List[Cell],
+    types: List[u64],
+    packed: List[bool],
+    charges: List[Cell],
+    block: u64,
+    pc: Cursor,
+    left: u64,
+    results: Cursor,
+    failure: Option[u64],
+    writer: bool,
+}
+
+type Action = Next | Enter(target: u64, arguments: List[Cell]) | Return(List[Cell]) | Propagate
+
+fn committed(a: Account) -> u64 {
+    a.instructions.spent + order.min(a.work.spent, meter.left(a.instructions))
+}
+
+fn instruction(mirror: scoped fn(u64), mut a: Account) -> Result[(), Refusal] {
+    let paid = meter.debit(mut a.instructions, 1)
+    mirror(committed(a))
+    if !paid {
+        return Error(Steps)
+    }
+    Ok(())
+}
+
+fn spend(mirror: scoped fn(u64), mut a: Account, n: u64) -> Result[(), Refusal] {
+    let paid = meter.debit(mut a.work, n)
+    mirror(committed(a))
+    if !paid {
+        return Error(Steps)
+    }
+    Ok(())
+}
+
+fn cells(n: u64) -> List[Cell] {
+    let mut xs: List[Cell] = list.new()
+    for _ in 0u64 .. n {
+        list.push(mut xs, cell(0, 0))
+    }
+    take xs
+}
+
+fn read(xs: List[Cell], i: u64) -> Result[Cell, Refusal] {
+    if i >= list.len(xs) || xs[i].kind == 0 {
+        return Error(Malformed(i))
+    }
+    Ok(xs[i])
+}
+
+fn assign(
+    src: Bytes,
+    mut c: Cursor,
+    mut values: List[Cell],
+    args: List[Cell],
+) -> Result[(), Refusal] {
+    let n = count(src, mut c, 4)?
+    if list.len(args) != n {
+        return Error(Malformed(c.at))
+    }
+    for i in 0u64 .. n {
+        let dst = index(src, mut c, list.len(values))?
+        values[dst] = args[i]
+    }
+    Ok(())
+}
+
+fn begin(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    mut f: Frame,
+    mut a: Account,
+    target: u64,
+    args: List[Cell],
+) -> Result[(), Refusal] {
+    instruction(mirror, mut a)?
+    if target >= list.len(f.code.blocks) {
+        return Error(Malformed(target))
+    }
+    let mut pc = f.code.blocks[target]
+    assign(src, mut pc, mut f.values, args)?
+    f.left = count(src, mut pc, 1)?
+    f.block = target
+    f.pc = pc
+    Ok(())
+}
+
+fn enter(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    mut a: Account,
+    depth: u64,
+    target: u64,
+    args: List[Cell],
+) -> Result[Frame, Refusal] {
+    if meter.left(a.instructions) == 0 {
+        return Error(Steps)
+    }
+    if target >= list.len(r.functions) {
+        return Error(Malformed(target))
+    }
+    let code = body(src, r, target)?
+    if !meter.reserve(mut a.bytes, code.frame) {
+        return Error(Capacity)
+    }
+    if depth >= meter.ACTIVATIONS {
+        meter.release(mut a.bytes, code.frame)
+        return Error(Activations)
+    }
+    let mut slots: List[Cell] = list.new()
+    for at in code.slots {
+        let mut c = rest(src, at)
+        let n = slot_type(src, mut c, r.layouts)?
+        let p = allocate(mut h, zeros(n)?, false, 0)?
+        list.push(mut slots, p)
+    }
+    let values = cells(list.len(code.values))
+    let addresses = cells(list.len(code.addresses))
+    let mut types: List[u64] = list.new()
+    list.fill(mut types, list.len(code.addresses), 0u64)
+    let mut packed: List[bool] = list.new()
+    list.fill(mut packed, list.len(code.addresses), false)
+    let charges = cells(list.len(code.addresses))
+    let mut f = Frame(
+        packed: take packed,
+        charges: take charges,
+        function: target,
+        code: take code,
+        values: take values,
+        slots: take slots,
+        addresses: take addresses,
+        types: take types,
+        block: 0,
+        pc: rest(src, 0),
+        left: 0,
+        results: rest(src, 0),
+        failure: None,
+        writer: false,
+    )
+    begin(mirror, src, mut f, mut a, 0, args)?
+    Ok(take f)
+}
+
+fn leave(mut h: Heap, mut a: Account, f: Frame) -> Result[(), Refusal] {
+    for p in f.slots {
+        end_slot(mut h, p)?
+    }
+    meter.release(mut a.bytes, f.code.frame)
+    Ok(())
+}
+
+fn arguments(src: Bytes, mut c: Cursor, values: List[Cell]) -> Result[List[Cell], Refusal] {
+    let n = count(src, mut c, 4)?
+    let mut args: List[Cell] = list.new()
+    for _ in 0u64 .. n {
+        list.push(mut args, read(values, id32(src, mut c)?)?)
+    }
+    Ok(take args)
+}
+
+fn jump(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    mut c: Cursor,
+    mut f: Frame,
+    mut a: Account,
+) -> Result[(), Refusal] {
+    let target = index(src, mut c, list.len(f.code.blocks))?
+    let args = arguments(src, mut c, f.values)?
+    begin(mirror, src, mut f, mut a, target, args)
+}
+
+fn terminate(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    mut f: Frame,
+    mut a: Account,
+) -> Result[Action, Refusal] {
+    let mut c = f.pc
+    match byte(src, mut c)? {
+        64 => jump(mirror, src, mut c, mut f, mut a)?,
+        65 => {
+            let pred = read(f.values, id32(src, mut c)?)?
+            if pred.bits == 0 {
+                edge(src, mut c, f.code)?
+            }
+            jump(mirror, src, mut c, mut f, mut a)?
+        },
+        66 => {
+            let selector = read(f.values, id32(src, mut c)?)?
+            let n = count(src, mut c, 16)?
+            for _ in 0u64 .. n {
+                if word(src, mut c)? == selector.bits {
+                    break
+                }
+                edge(src, mut c, f.code)?
+            }
+            jump(mirror, src, mut c, mut f, mut a)?
+        },
+        67 => {
+            return Ok(Return(arguments(src, mut c, f.values)?))
+        },
+        69 => {
+            let Some(target) = raise_edge(src, mut c, f.code)? else {
+                return Ok(Propagate)
+            }
+            begin(mirror, src, mut f, mut a, target, list.new())?
+        },
+        70 => {
+            return Ok(Propagate)
+        },
+        _ => {
+            return Error(Failed)
+        },
+    }
+    Ok(Next)
+}
+
+fn maybe_id(src: Bytes, mut c: Cursor) -> Result[Option[u64], Refusal] {
+    if flag(src, mut c)? {
+        return Ok(Some(id32(src, mut c)?))
+    }
+    Ok(None)
+}
+
+fn row_at(src: Bytes, r: Rule, at: u64) -> Result[u64, Refusal] {
+    if src[at] != 1 && src[at] != 2 {
+        return Error(Malformed(at))
+    }
+    let mut c = rest(src, at + 1)
+    index(src, mut c, list.len(r.layouts))
+}
+
+fn member(src: Bytes, r: Rule, row: u64, arm: u64, which: u64) -> Result[(u64, u64), Refusal] {
+    let at = r.layouts[row]
+    let mut c = rest(src, at + 33)
+    let _ = tag(src, mut c, list.word_le(src, at))?
+    let n = count(src, mut c, 4)?
+    if arm >= n {
+        return Error(Malformed(at))
+    }
+    for i in 0u64 .. arm + 1 {
+        let fields = count(src, mut c, 9)?
+        for j in 0u64 .. fields {
+            let delta = word(src, mut c)?
+            if i == arm && j == which {
+                return Ok((delta, c.at))
+            }
+            field(src, mut c, list.len(r.layouts), list.len(r.signatures))?
+        }
+    }
+    Error(Malformed(c.at))
+}
+
+fn locate(src: Bytes, r: Rule, h: Heap, mut f: Frame, dst: u64) -> Result[(), Refusal] {
+    let mut c = rest(src, f.code.addresses[dst])
+    let base = byte(src, mut c)?
+    let i = id32(src, mut c)?
+    let mut p = match base {
+        0 => read(f.slots, i)?,
+        1 => read(f.values, i)?,
+        _ => read(f.addresses, i)?,
+    }
+    let mut ty = match base {
+        0 => f.code.slots[i],
+        1 => f.code.values[i],
+        _ => f.types[i],
+    }
+    let n = count(src, mut c, 1)?
+    f.packed[dst] = false
+    let mut indexed: Option[u64] = None
+    let mut carrier: Option[Cell] = None
+    let mut selected = false
+    for _ in 0u64 .. n {
+        let op = byte(src, mut c)?
+        match op {
+            0 => {
+                carrier = Some(p)
+                p = load(h, p, 8, true)?
+                if selected {
+                    let edge = src[ty]
+                    if edge == 6 || edge == 7 || edge == 23 {
+                        let _ = count_ref(h, p, edge)?
+                        p = plus(p, 8)?
+                        carrier = None
+                    } else if edge == 3 || edge == 8 || edge == 27 || edge == 31 {
+                        let _ = access(h, p, 0, 1, false)?
+                        carrier = None
+                    }
+                }
+            },
+            1 | 2 => {
+                let arm: u64 = if op == 2 {
+                    id32(src, mut c)?
+                } else {
+                    0
+                }
+                let which = id32(src, mut c)?
+                let mut row = row_at(src, r, ty)?
+                let repr = src[r.layouts[row] + 32]
+                if repr == 7 || repr == 8 || repr == 10 || repr == 11 {
+                    let (_, child) = member(src, r, row, 0, 0)?
+                    let edge = src[child]
+                    if repr == 10 || (repr == 8 && (edge == 6 || edge == 7 || edge == 23)) {
+                        if op != 1 || which > 1 || (repr == 10 && which == 0) {
+                            return Error(Malformed(c.at))
+                        }
+                        let id = access(h, p, 8, 8, false)?
+                        if h.blocks[id].counted
+                            != (
+                                if repr == 10 {
+                                    11u8
+                                } else {
+                                    edge
+                                }
+                            ) {
+                            return Error(Malformed(c.at))
+                        }
+                        if which == 1 {
+                            p = plus(p, 8)?
+                        }
+                        ty = child
+                        continue
+                    }
+                    if edge == 2 || edge == 3 {
+                        let mut field = rest(src, child + 1)
+                        row = index(src, mut field, list.len(r.layouts))?
+                    }
+                }
+                if let Some(base) = carrier {
+                    let cap = load(h, plus(base, 16)?, 8, false)?
+                    let (_, edge_at) = member(src, r, row, 0, 0)?
+                    if src[edge_at] == 5 {
+                        let part = column(src, r, ty, cap.bits, which)?
+                        p = plus(p, part.base)?
+                        carrier = None
+                        continue
+                    }
+                    let (header, _) = map_offsets(src, r, ty, cap.bits)?
+                    let delta: u64 = match which {
+                        0 => 0,
+                        1 => header,
+                        2 => header + 32,
+                        _ => {
+                            return Error(Malformed(c.at))
+                        },
+                    }
+                    p = plus(p, delta)?
+                    carrier = None
+                    continue
+                }
+                let (delta, child) = member(src, r, row, arm, which)?
+                p = plus(p, delta)?
+                ty = child
+                selected = true
+
+            },
+            3 => {
+                indexed = Some(bits(src, mut c, f)?)
+            },
+            4 => {
+                let ix = bits(src, mut c, f)?
+                if !selected || src[ty] != 9 {
+                    return Error(Malformed(ty))
+                }
+                let mut array = rest(src, ty + 1)
+                let child = index(src, mut array, list.len(r.layouts))?
+                if ix >= word(src, mut array)? {
+                    return Error(Failed)
+                }
+                p = plus(p, extent(ix, stride(src, r, child))?)?
+                if src[r.layouts[child] + 32] == 7 {
+                    ty = one_field(src, r.layouts[child])?
+                } else {
+                    selected = false
+                }
+            },
+            5 => {
+                let amount = read(f.values, id32(src, mut c)?)?
+                f.packed[dst] = true
+                p = plus(p, amount.bits)?
+            },
+            6 => {
+                p = plus(p, int.widen::[u8, u64](byte(src, mut c)?) * 8)?
+            },
+            _ => {
+                return Error(Malformed(c.at))
+            },
+        }
+    }
+    f.types[dst] = c.at
+    let size = slot_type(src, mut c, r.layouts)?
+    if let Some(ix) = indexed {
+        p = plus(p, extent(ix, size)?)?
+    }
+    let _ = access(h, p, size, 1, false)?
+    f.addresses[dst] = p
+    Ok(())
+}
+
+fn width(src: Bytes, r: Rule, at: u64) -> Result[u64, Refusal] {
+    let mut c = rest(src, at)
+    value_type(src, mut c, list.len(r.layouts))
+}
+
+fn compare(op: u8, x: u64, y: u64) -> Cell {
+    let yes = match op {
+        0 => x == y,
+        1 => x != y,
+        2 => x < y,
+        3 => x <= y,
+        4 => x > y,
+        _ => x >= y,
+    }
+    number(
+        if yes {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+fn invoke(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    mut c: Cursor,
+    r: Rule,
+    mut f: Frame,
+    mut h: Heap,
+    mut a: Account,
+) -> Result[Action, Refusal] {
+    let kind = byte(src, mut c)?
+    let payload = c.at + 1
+    let mut op = 255u8
+    let mut target = 0u64
+    match kind {
+        0 => {
+            target = index(src, mut c, list.len(r.functions))?
+        },
+        1 => {
+            let code = reg(src, mut c, f)?
+            if code.kind != 3 || code.bits < 4096 || code.bits - 4096 >= list.len(r.functions) {
+                return Error(Malformed(c.at))
+            }
+            target = code.bits - 4096
+        },
+        2 => {
+            target = id32(src, mut c)?
+        },
+        3 => {
+            op = primitive(src, mut c, r)?
+        },
+        _ => {
+            return Error(Malformed(c.at))
+        },
+    }
+    let requested = index(src, mut c, list.len(r.signatures))?
+    let n = count(src, mut c, 5)?
+    let mut args: List[Cell] = list.new()
+    for _ in 0u64 .. n {
+        let place = flag(src, mut c)?
+        let arg = id32(src, mut c)?
+        let x = if place {
+            read(f.addresses, arg)?
+        } else {
+            read(f.values, arg)?
+        }
+        list.push(mut args, x)
+    }
+    f.results = c
+    let _ = registers(src, mut c, list.len(f.values))?
+    f.failure = maybe_id(src, mut c)?
+    if kind == 3 {
+        if op >= 32 && op <= 57 {
+            return stream_op(mirror, src, r, payload, op, args, mut f, mut h, mut a)
+        }
+        if (op >= 86 && op <= 105) || op == 107 || op == 108 {
+            return stop_site(src, r, op, payload, args, h)
+        }
+        let answers = if op >= 24 && op <= 27 {
+            glue(src, r, payload, op, args, mut h)?
+        } else if op >= 28 && op <= 30 {
+            let mut reader = rest(src, payload)
+            let row = index(src, mut reader, list.len(r.layouts))?
+            shared(src, r, row, op, args, mut h, mut a)?
+        } else {
+            intrinsic(mirror, op, args, mut h, mut a)?
+        }
+        let mut results = f.results
+        assign(src, mut results, mut f.values, answers)?
+        return Ok(Next)
+    }
+    if kind == 2 {
+        let (code, env) = closure(h, r, read(f.addresses, target)?)?
+        target = code
+        checked_env(src, r, target, requested)?
+        let hidden = int.widen::[u8, u64](src[r.signatures[requested]])
+        if hidden > n {
+            return Error(Malformed(c.at))
+        }
+        list.push(mut args, env)
+        let mut i = n
+        while i > hidden {
+            list.swap(mut args, i, i - 1)
+            i -= 1
+        }
+    } else if kind == 1 {
+        let mut function = r.functions[target]
+        if id32(src, mut function)? != requested {
+            return Error(Malformed(c.at))
+        }
+    }
+    Ok(Enter(target: target, arguments: take args))
+}
+
+fn execute(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    mut a: Account,
+    mut f: Frame,
+    mut c: Cursor,
+) -> Result[Action, Refusal] {
+    let op = byte(src, mut c)?
+    match op {
+        0 => {
+            let dst = id32(src, mut c)?
+            let bits = word(src, mut c)?
+            if src[f.code.values[dst]] == 1 {
+                if bits != 0 {
+                    return Error(Malformed(c.at))
+                }
+                f.values[dst] = cell(0, 2)
+            } else {
+                f.values[dst] = number(bits)
+            }
+        },
+        1 | 2 | 3 => {
+            let dst = id32(src, mut c)?
+            let i = id32(src, mut c)?
+            f.values[dst] = match op {
+                1 => read(h.statics, i)?,
+                2 => cell(4096 + i, 3),
+                _ => read(h.descriptors, i)?,
+            }
+        },
+        4 => {
+            let dst = id32(src, mut c)?
+            let kind = byte(src, mut c)?
+            let x = bits(src, mut c, f)?
+            f.failure = maybe_id(src, mut c)?
+            let s = scalar(src, f.code.values[dst])?
+            let m = mask(s)?
+            if s >= 10 {
+                if kind != 0 {
+                    return Error(Malformed(c.at))
+                }
+                f.values[dst] = number(unary_float(s, 7, x)?)
+                return Ok(Next)
+            }
+            if kind == 0 && x == sign_bit(s, m) && x != 0 {
+                return Error(Failed)
+            }
+            f.values[dst] = number(
+                match kind {
+                    0 => int.wrapping_sub(0u64, x) & m,
+                    1 => x ^ 1,
+                    _ => x ^ m,
+                },
+            )
+        },
+        5 | 6 => {
+            let dst = id32(src, mut c)?
+            let kind = byte(src, mut c)?
+            let v = id32(src, mut c)?
+            let x = read(f.values, v)?
+            let y = reg(src, mut c, f)?
+            if op == 5 {
+                f.failure = maybe_id(src, mut c)?
+            }
+            let at = f.code.values[v]
+            if op == 6 && src[at] == 1 {
+                f.values[dst] = compare(kind, x.bits, y.bits)
+            } else {
+                let s = scalar(src, at)?
+                if s >= 10 {
+                    f.values[dst] = if op == 5 {
+                        number(float_op(s, kind, x.bits, y.bits, 0)?)
+                    } else {
+                        number(
+                            if compare_float(s, kind, x.bits, y.bits) {
+                                1
+                            } else {
+                                0
+                            },
+                        )
+                    }
+                } else if op == 5 {
+                    let (z, _) = integer_op(s, kind, 3, x.bits, y.bits)?
+                    f.values[dst] = z
+                } else {
+                    let sign = sign_bit(s, mask(s)?)
+                    f.values[dst] = compare(kind, x.bits ^ sign, y.bits ^ sign)
+                }
+            }
+        },
+        7 => {
+            let dst = id32(src, mut c)?
+            let flag = maybe_id(src, mut c)?
+            let v = id32(src, mut c)?
+            let x = read(f.values, v)?
+            let mode = byte(src, mut c)?
+            if mode == 7 {
+                if src[f.code.values[v]] != 1 || x.kind == 1 {
+                    return Error(Malformed(c.at))
+                }
+                f.values[dst] = number(x.bits)
+            } else {
+                let from = scalar(src, f.code.values[v])?
+                let to = scalar(src, f.code.values[dst])?
+                let (z, test) = convert_scalar(from, to, mode, x.bits)?
+                f.values[dst] = number(z)
+                if let Some(ok) = flag {
+                    f.values[ok] = number(test)
+                }
+            }
+        },
+        8 => {
+            let dst = id32(src, mut c)?
+            let overflow = maybe_id(src, mut c)?
+            let kind = byte(src, mut c)?
+            let mode = byte(src, mut c)?
+            let x = bits(src, mut c, f)?
+            let y = bits(src, mut c, f)?
+            let (z, failed) = integer_op(scalar(src, f.code.values[dst])?, kind, mode, x, y)?
+            f.values[dst] = z
+            if let Some(v) = overflow {
+                f.values[v] = number(
+                    if failed {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            }
+        },
+        9 => {
+            let dst = id32(src, mut c)?
+            let s = scalar(src, f.code.values[dst])?
+            let a = bits(src, mut c, f)?
+            let b = bits(src, mut c, f)?
+            let d = bits(src, mut c, f)?
+            f.values[dst] = number(float_op(s, 16, a, b, d)?)
+        },
+        10 => {
+            let dst = id32(src, mut c)?
+            let kind = byte(src, mut c)?
+            let v = id32(src, mut c)?
+            let x = read(f.values, v)?
+            let s = scalar(src, f.code.values[v])?
+            f.values[dst] = if s >= 10 {
+                number(unary_float(s, kind, x.bits)?)
+            } else {
+                unary_int(s, kind, x.bits)?
+            }
+        },
+        11 => {
+            let dst = id32(src, mut c)?
+            f.failure = maybe_id(src, mut c)?
+            locate(src, r, h, mut f, dst)?
+        },
+        12 => {
+            let dst = id32(src, mut c)?
+            let address = id32(src, mut c)?
+            let p = read(f.addresses, address)?
+            let mode = byte(src, mut c)?
+            if mode == 4 || mode == 5 {
+                let loc = locator(h, p)?
+                f.values[dst] = number(
+                    if mode == 4 {
+                        loc.at
+                    } else {
+                        loc.width
+                    },
+                )
+                return Ok(Next)
+            }
+            if mode == 1 {
+                if p.kind != 2 || (p.bits & 1) != 0 || descriptor(h, p)? != p {
+                    return Error(Malformed(c.at))
+                }
+                let relative = load(h, p, 8, false)?
+                let code = int.wrapping_add(p.bits, relative.bits)
+                if code < 4096 || code - 4096 >= list.len(r.functions) {
+                    return Error(Malformed(c.at))
+                }
+                f.values[dst] = cell(code, 3)
+                return Ok(Next)
+            }
+            if mode != 0 && mode != 2 {
+                return Error(Malformed(c.at))
+            }
+            let at = f.code.values[dst]
+            let n = width(src, r, at)?
+            if src[at] == 2 {
+                f.values[dst] = load_lanes(h, p, n)?
+                return Ok(Next)
+            }
+            f.values[dst] = if f.packed[address] && src[at] == 0 {
+                number(packed_read(h, p, 0, n, n)?)
+            } else {
+                load(h, p, n, src[at] == 1)?
+            }
+        },
+        13 => {
+            let address = id32(src, mut c)?
+            let p = read(f.addresses, address)?
+            let v = id32(src, mut c)?
+            let x = read(f.values, v)?
+            let at = f.code.values[v]
+            let n = width(src, r, at)?
+            if src[at] == 2 {
+                store_lanes(mut h, p, x, n)?
+            } else if f.packed[address] && src[at] == 0 {
+                packed_write(mut h, p, 0, n, x.bits)?
+            } else {
+                store(mut h, p, n, x)?
+            }
+        },
+        14 | 15 => {
+            let slot = id32(src, mut c)?
+            let p = read(f.slots, slot)?
+            let i = storage_index(h, p)?
+            if h.blocks[i].lent != None {
+                return Error(Malformed(c.at))
+            }
+            h.blocks[i].dead = op == 15
+            let mut ty = rest(src, f.code.slots[slot])
+            let size: u64 = if op == 14 {
+                slot_type(src, mut ty, r.layouts)?
+            } else {
+                0
+            }
+            h.blocks[i].bytes = zeros(size)?
+            h.blocks[i].pointers = list.new()
+        },
+        16 => {
+            let dst = id32(src, mut c)?
+            let mask = bits(src, mut c, f)?
+            let field = id32(src, mut c)?
+            if field >= 64 {
+                return Error(Malformed(c.at))
+            }
+            let bit = 1u64 << field
+            f.values[dst] = number(
+                if flag(src, mut c)? {
+                    mask | bit
+                } else {
+                    mask & (int.U64_MAX ^ bit)
+                },
+            )
+        },
+        17 => {
+            return invoke(mirror, src, mut c, r, mut f, mut h, mut a)
+        },
+        18 => {
+            let dst = id32(src, mut c)?
+            f.values[dst] = read(f.addresses, id32(src, mut c)?)?
+        },
+        19 => create(src, mut c, r, mut f, mut h, mut a)?,
+        20 => {
+            let p = reg(src, mut c, f)?
+            let price = bits(src, mut c, f)?
+            if discard(mut h, p)? != price {
+                return Error(Malformed(c.at))
+            }
+            meter.release(mut a.bytes, price)
+        },
+        21 | 22 | 23 => {
+            let addr = id32(src, mut c)?
+            let old = f.charges[addr]
+            if op == 21 {
+                let admitted = id32(src, mut c)?
+                let available = id32(src, mut c)?
+                let charge = reserve_charge(src, mut c, f, mut a)?
+                if flag(src, mut c)? != (old.kind == 1) {
+                    return Error(Malformed(c.at))
+                }
+                if old.kind == 1 {
+                    meter.release(mut a.bytes, old.bits)
+                }
+                f.charges[addr] = number(charge)
+                f.values[admitted] = number(1)
+                f.values[available] = number(0)
+            } else if op == 22 {
+                f.values[id32(src, mut c)?] = number(
+                    if old.kind == 1 {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            } else {
+                if old.kind != 1 {
+                    return Error(Malformed(c.at))
+                }
+                meter.release(mut a.bytes, old.bits)
+                f.charges[addr] = cell(0, 0)
+            }
+        },
+        24 | 48 => {
+            let dst = id32(src, mut c)?
+            let to = read(f.addresses, dst)?
+            let from = read(f.addresses, id32(src, mut c)?)?
+            let mut place = rest(src, f.types[dst])
+            let size = slot_type(src, mut place, r.layouts)?
+            let n = match byte(src, mut c)? {
+                0 => size,
+                1 => extent(size, bits(src, mut c, f)?)?,
+                _ => bits(src, mut c, f)?,
+            }
+            if op == 24 {
+                let _ = byte(src, mut c)?
+            }
+            copy_range(mut h, to, from, n)?
+        },
+        25 => grow(src, mut c, r, mut f, mut h, mut a)?,
+        28 => {
+            let p = allocate(mut h, list.new(), false, 0)?
+            f.values[id32(src, mut c)?] = cell(p.bits, 5)
+        },
+        29 => close_region(mut h, mut a, reg(src, mut c, f)?)?,
+        30 => {
+            let data = reg(src, mut c, f)?
+            let arena = reg(src, mut c, f)?
+            let _ = region_block(h, arena)?
+            let _ = bits(src, mut c, f)?
+            let was = bits(src, mut c, f)?
+            let now = bits(src, mut c, f)?
+            let i = access(h, data, 0, 1, true)?
+            if offset(data) != 0
+                || h.blocks[i].owner != arena.bits
+                || h.blocks[i].charge != was
+                || was < now {
+                return Error(Malformed(c.at))
+            }
+            h.blocks[i].charge = now
+            meter.release(mut a.bytes, was - now)
+        },
+        38 => promote(src, r, f, id32(src, mut c)?, mut h)?,
+        49 => {
+            let _ = reg(src, mut c, f)?
+            let _ = reg(src, mut c, f)?
+        },
+        40 => {
+            let dst = id32(src, mut c)?
+            let size = bits(src, mut c, f)?
+            let _ = index(src, mut c, list.len(r.layouts))?
+            if size != 2 && size != 4 && size != 8 {
+                return Error(Malformed(c.at))
+            }
+            f.values[dst] = number(size)
+        },
+        41 | 42 | 43 | 44 | 45 => vectors(src, mut c, op, mut f, mut h)?,
+        51 => {
+            let p = read(f.addresses, id32(src, mut c)?)?
+            let code = reg(src, mut c, f)?
+            let env = reg(src, mut c, f)?
+            if code.kind != 3 || env.kind != 2 {
+                return Error(Malformed(c.at))
+            }
+            store(mut h, p, 8, code)?
+            store(mut h, plus(p, 8)?, 8, env)?
+        },
+        26 => {
+            let dst = id32(src, mut c)?
+            let addr = id32(src, mut c)?
+            let p = read(f.addresses, addr)?
+            let row = row_at(src, r, f.types[addr])?
+            f.values[dst] = number(tag_value(src, r, mut h, p, row, None)?)
+        },
+        27 => {
+            let addr = id32(src, mut c)?
+            let p = read(f.addresses, addr)?
+            let row = row_at(src, r, f.types[addr])?
+            let _ = tag_value(src, r, mut h, p, row, Some(id32(src, mut c)?))?
+        },
+        33 => {
+            let p = read(f.addresses, id32(src, mut c)?)?
+            let row = index(src, mut c, list.len(r.layouts))?
+            f.failure = maybe_id(src, mut c)?
+            cleanup(src, r, mut h, mut a, p, row)?
+        },
+        34 | 36 => {
+            let dst = id32(src, mut c)?
+            let node = reg(src, mut c, f)?
+            let kind = byte(src, mut c)? + 6
+            f.values[dst] = if op == 34 {
+                share(mut h, node, kind)?
+            } else {
+                number(
+                    if count_ref(h, node, kind)? == 1 {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            }
+        },
+        35 => {
+            let node = reg(src, mut c, f)?
+            let kind = byte(src, mut c)? + 6
+            let row = index(src, mut c, list.len(r.layouts))?
+            let _ = count_ref(h, node, kind)?
+            clean_job(src, r, mut h, mut a, Release(node, row))?
+        },
+        52 => init_carrier(src, mut c, r, f, mut h)?,
+        53 | 54 => sequence_item(src, mut c, r, f, mut h, op == 54)?,
+        55 => {
+            let addr = id32(src, mut c)?
+            let n = bits(src, mut c, f)?
+            let _ = index(src, mut c, list.len(r.layouts))?
+            f.failure = maybe_id(src, mut c)?
+            truncate_rows(src, r, f, addr, n, mut h, mut a)?
+        },
+        56 => exchange(src, mut c, r, f, mut h)?,
+        37 | 50 => {
+            f.failure = maybe_id(src, mut c)?
+            if op == 37 {
+                spend(mirror, mut a, 1)?
+            }
+        },
+        _ => {
+            return Error(Malformed(c.at - 1))
+        },
+    }
+    Ok(Next)
+}
+
+fn dispatch(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    mut a: Account,
+    args: List[Cell],
+) -> Result[(), Refusal] {
+    let mut callers: List[Frame] = list.new()
+    let mut f = enter(mirror, src, r, mut h, mut a, 0, 0, args)?
+    loop {
+        let action = if f.left == 0 {
+            terminate(mirror, src, mut f, mut a)?
+        } else {
+            instruction(mirror, mut a)?
+            f.left -= 1
+            let mut c = f.pc
+            f.failure = None
+            let action = match execute(mirror, src, r, mut h, mut a, mut f, mut c) {
+                Ok(x) => x,
+                Error(Failed) => {
+                    if let Some(target) = f.failure {
+                        begin(mirror, src, mut f, mut a, target, list.new())?
+                        continue
+                    }
+                    Propagate
+                },
+                Error(reason) => {
+                    return Error(reason)
+                },
+            }
+            f.pc = c
+            take action
+        }
+        match action {
+            Next => {},
+            Enter(target, arguments) => {
+                let depth = list.len(callers) + 1
+                let child = enter(mirror, src, r, mut h, mut a, depth, target, arguments)?
+                list.push(mut callers, take f)
+                f = take child
+            },
+            Return(results) => {
+                leave(mut h, mut a, f)?
+                let Some(parent) = list.pop(mut callers) else {
+                    return Ok(())
+                }
+                f = take parent
+                if f.writer {
+                    f.writer = false
+                    accept_stream(src, r, mut h)?
+                }
+                let mut dst = f.results
+                assign(src, mut dst, mut f.values, results)?
+            },
+            Propagate => {
+                loop {
+                    leave(mut h, mut a, f)?
+                    let Some(parent) = list.pop(mut callers) else {
+                        return Error(Failed)
+                    }
+                    f = take parent
+                    if f.writer {
+                        f.writer = false
+                        abort_stream(mut h)?
+                    }
+                    if let Some(target) = f.failure {
+                        begin(mirror, src, mut f, mut a, target, list.new())?
+                        break
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub type Block: send {
+    bytes: Bytes,
+    parent: u64,
+    offset: u64,
+}
+
+pub type Run: send {
+    heap: Heap,
+    sink: Cell,
+    outcome: Result[(), Refusal],
+    spent: u64,
+    instructions: u64,
+    work: u64,
+    peak: u64,
+}
+
+fn image(mut h: Heap, mut blocks: List[Block]) -> Result[Cell, Refusal] {
+    if list.len(blocks) == 0 {
+        return allocate(mut h, list.new(), false, 0)
+    }
+    let mut places: List[Cell] = list.new()
+    for i in 0u64 .. list.len(blocks) {
+        let data = replace(mut blocks[i].bytes, list.new())
+        let p = allocate(mut h, take data, false, 0)?
+        if i != 0 {
+            let at = plus(read(places, blocks[i].parent)?, blocks[i].offset)?
+            store(mut h, at, 8, p)?
+        }
+        list.push(mut places, p)
+    }
+    Ok(places[0])
+}
+
+fn start(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    mut a: Account,
+    mut input: List[Block],
+    mut check: List[Block],
+    mut sink: Cell,
+) -> Result[(), Refusal] {
+    install(src, r, mut h)?
+    let value = image(mut h, mut input)?
+    sink = image(mut h, mut check)?
+    let mut c = r.functions[0]
+    let sig = index(src, mut c, list.len(r.signatures))?
+    c = rest(src, r.signatures[sig])
+    if flag(src, mut c)? {
+        return Error(Malformed(c.at))
+    }
+    let n = count(src, mut c, 3)?
+    let mut args: List[Cell] = list.new()
+    if n == 2 {
+        let mode = byte(src, mut c)?
+        if mode == 0 {
+            let size = value_type(src, mut c, list.len(r.layouts))?
+            list.push(mut args, load(h, value, size, false)?)
+        } else {
+            if mode != 1 {
+                return Error(Malformed(c.at))
+            }
+            let _ = slot_type(src, mut c, r.layouts)?
+            list.push(mut args, value)
+        }
+    }
+    if (n != 2 && n != 1) || byte(src, mut c)? != 2 {
+        return Error(Malformed(c.at))
+    }
+    list.push(mut args, sink)
+    dispatch(mirror, src, r, mut h, mut a, args)
+}
+
+pub fn run(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    canonical: u64,
+    steps: u64,
+    cap: u64,
+    take input: List[Block],
+    take check: List[Block],
+) -> Run {
+    if canonical > steps || canonical > cap {
+        let exhausted = canonical > steps
+        return Run(
+            heap: empty_heap(),
+            sink: number(0),
+            outcome: Error(
+                if exhausted {
+                    Steps
+                } else {
+                    Capacity
+                },
+            ),
+            spent: if exhausted {
+                steps
+            } else {
+                0
+            },
+            instructions: 0,
+            work: 0,
+            peak: 0,
+        )
+    }
+    let limit = steps - canonical
+    let mut a = Account(
+        instructions: meter.steps(limit),
+        work: meter.steps(limit),
+        bytes: meter.workspace(cap),
+    )
+    let _ = meter.reserve(mut a.bytes, canonical)
+    let mut h = empty_heap()
+    let mut sink = number(0)
+    let mut outcome = start(mirror, src, r, mut h, mut a, mut input, mut check, mut sink)
+    let mut spent = steps
+    if a.work.spent > meter.left(a.instructions) {
+        outcome = Error(Steps)
+    } else {
+        spent = canonical + a.instructions.spent + a.work.spent
+    }
+    Run(
+        heap: take h,
+        sink: sink,
+        outcome: take outcome,
+        spent: spent,
+        instructions: a.instructions.spent,
+        work: a.work.spent,
+        peak: a.bytes.peak,
+    )
+}
+
+fn bytes_order(h: Heap, lhs: Cell, n: u64, rhs: Cell, m: u64) -> Result[Cell, Refusal] {
+    if n > 0 {
+        let _ = access(h, lhs, n, 1, false)?
+    }
+    if m > 0 {
+        let _ = access(h, rhs, m, 1, false)?
+    }
+    let count = if n < m {
+        n
+    } else {
+        m
+    }
+    for i in 0u64 .. count {
+        let x = load(h, plus(lhs, i)?, 1, false)?
+        let y = load(h, plus(rhs, i)?, 1, false)?
+        if x.bits != y.bits {
+            return Ok(number(
+                if x.bits < y.bits {
+                    255
+                } else {
+                    1
+                },
+            ))
+        }
+    }
+    Ok(number(
+        if n < m {
+            255
+        } else if n > m {
+            1
+        } else {
+            0
+        },
+    ))
+}
+
+fn intrinsic(
+    mirror: scoped fn(u64),
+    op: u8,
+    args: List[Cell],
+    mut h: Heap,
+    mut a: Account,
+) -> Result[List[Cell], Refusal] {
+    if op >= 11 && op <= 21 {
+        return map_op(mut h, op, args)
+    }
+    match op {
+        0 | 1 => {
+            let x = read(args, 0)?
+            spend(mirror, mut a, x.bits)?
+            Ok(list.new())
+        },
+        2 => {
+            let x = read(args, 0)?
+            let slice = (a.work.spent % 65536 + 1) % 65536
+            let window = order.min(meter.left(a.work), 65536 - slice)
+            Ok([
+                number(
+                    if x.bits < window && x.bits < int.U64_MAX - a.work.spent {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+            ])
+        },
+        3 => {
+            let x = read(args, 0)?
+            let n = read(args, 1)?
+            let y = read(args, 2)?
+            let m = read(args, 3)?
+            Ok([bytes_order(h, x, n.bits, y, m.bits)?])
+        },
+        4 => {
+            let p = read(args, 1)?
+            let size = read(args, 2)?
+            if size.bits > 0 {
+                let i = access(h, p, size.bits, 1, true)?
+                let at = offset(p)
+                invalidate(mut h.blocks[i], at, size.bits)
+                for j in 0u64 .. size.bits {
+                    h.blocks[i].bytes[at + j] = 0
+                }
+            }
+            Ok(list.new())
+        },
+        5 => Ok([read(args, 0)?, number(0)]),
+        6 => Ok([read(args, 0)?, number(1)]),
+        9 => Ok([number(0)]),
+        7 => Ok([read(args, 0)?]),
+        8 | 10 | 81 => Ok(list.new()),
+        31 => {
+            h.dests += 1
+            Ok([number(h.dests)])
+        },
+        22 => {
+            let d = read(args, 0)?
+            if d.kind != 2 || d.bits == 0 {
+                return Error(Malformed(d.bits))
+            }
+            let mut found = false
+            for desc in h.descriptors {
+                if desc.bits == d.bits {
+                    found = true
+                }
+            }
+            if !found {
+                return Error(Malformed(d.bits))
+            }
+            Ok([cell(d.bits | 1, 4)])
+        },
+        23 => {
+            bound_code(h, read(args, 0)?)?
+            revision(mut h, args)
+        },
+        58 | 59 | 60 | 61 => sha_blocks(op, args, mut h),
+        62 | 63 | 64 => xxh(op, args, mut h),
+        65 | 66 | 67 => crc(op, args, h),
+        68 => Ok([read(args, 0)?]),
+        69 | 70 | 75 | 76 => Ok([number(0)]),
+        71 | 72 | 73 | 74 | 77 | 78 | 79 | 80 => Ok(list.new()),
+        82 => verify_sig(args, h),
+        83 => argon(mirror, args, mut h, mut a),
+        84 | 85 | 106 => {
+            // A cause chain can only be delivered by an isolate. No delivery
+            // operation or cause input is admitted to a validation graph.
+            let holder = read(args, 0)?
+            Error(Malformed(holder.bits))
+        },
+        _ => Error(Malformed(int.widen(op))),
+    }
+}

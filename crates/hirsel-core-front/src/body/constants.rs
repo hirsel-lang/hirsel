@@ -185,9 +185,9 @@ impl Cx<'_, '_, '_> {
             return None;
         }
         let ty = self.p.constants[constant as usize].ty;
-        self.out
-            .computed
-            .insert(self.p.constants[constant as usize].path.clone());
+        self.out.computed.insert(hirsel_core_ir::Deferred::Constant(
+            self.p.constants[constant as usize].path.clone(),
+        ));
         let rep = self.rep_at(ty, n)?;
         if matches!(rep, Rep::None) {
             return None;

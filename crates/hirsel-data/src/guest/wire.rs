@@ -12,7 +12,7 @@ use std::fmt::Write;
 type Result<T> = std::result::Result<T, data::ReadFault>;
 
 /// A carrier the compiler did not write: the runtime refuses it as its witness.
-fn malformed() -> data::ReadFault {
+pub(super) fn malformed() -> data::ReadFault {
     data::ReadFault::resource(data::ErrorKind::Invalid("compiler witness"))
 }
 

@@ -24,10 +24,10 @@ pub fn artifacts(
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for root in hooked {
-        let (witness, image) = compile(compiler, repo, &root)?;
+        let witness = compile(compiler, repo, &root)?;
         out.push((
             crate_dir.join(format!("rules/{}.{}.witness", root.module, root.root)),
-            rules::artifact(&rules::source_digest(&root.source), &witness, &image),
+            rules::artifact(&rules::source_digest(&root.source), &witness),
         ));
     }
     Ok(out)
@@ -37,7 +37,7 @@ fn compile(
     compiler: CompilerIdentity,
     repo: &Path,
     root: &hirsel_config_schema::HookedRoot,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
+) -> Result<Vec<u8>, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = dir.path().join("schema.hirsel");
     let source = format!(

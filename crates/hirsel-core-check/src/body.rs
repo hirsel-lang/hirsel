@@ -181,7 +181,7 @@ struct DiskCheckRef<'a> {
     authority: &'a Dependencies,
     imports_views: bool,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    computed: &'a BTreeSet<DefPath>,
+    computed: &'a BTreeSet<hirsel_core_ir::Deferred>,
     #[serde(skip)]
     columns: std::borrow::Cow<'a, hirsel_core_front::ColumnsChecks>,
 }
@@ -328,7 +328,7 @@ pub(crate) fn visit_head_sites(
 
 pub(crate) type DecodedHead = (
     DiskCheck,
-    BTreeSet<DefPath>,
+    BTreeSet<hirsel_core_ir::Deferred>,
     hirsel_core_front::ColumnsChecks,
 );
 
@@ -338,7 +338,8 @@ pub(crate) fn decode_head(bytes: &[u8]) -> Option<DecodedHead> {
     if suffix.is_empty() {
         return Some((disk, BTreeSet::new(), Default::default()));
     }
-    let (computed, suffix): (BTreeSet<DefPath>, _) = encoding::read_compact_prefix(suffix).ok()?;
+    let (computed, suffix): (BTreeSet<hirsel_core_ir::Deferred>, _) =
+        encoding::read_compact_prefix(suffix).ok()?;
     let columns = if suffix.is_empty() {
         if computed.is_empty() {
             return None;

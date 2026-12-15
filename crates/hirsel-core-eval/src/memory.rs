@@ -193,7 +193,9 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     );
                     p
                 }
-                Static::Computed { .. } => return Err(Stop::Run(PureStop::Code)),
+                Static::Computed { .. } | Static::DataWitness { .. } => {
+                    return Err(Stop::Run(PureStop::Code));
+                }
             };
             self.mem[split(p).0].fixed = true;
         }

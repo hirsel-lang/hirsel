@@ -55,7 +55,7 @@ fn limits() -> Limits {
 fn witness<'a>(digest: Digest, ops: &'a [u8]) -> Witness<'a> {
     Witness {
         digest,
-        slot: Some(SLOT),
+        slot: SLOT,
         plan: &PLAN,
         ops,
     }
@@ -359,7 +359,7 @@ fn the_envelope_opens_only_its_own_version_and_splits_plan_from_ops() {
     let w = Witness::open(&good).unwrap();
     assert_eq!(
         (w.digest, w.slot, w.plan, w.ops),
-        (LINKED, Some(SLOT), &b"abc"[..], &b"ops"[..])
+        (LINKED, SLOT, &b"abc"[..], &b"ops"[..])
     );
     assert_eq!(w.bind(LINKED), Ok(true));
     assert_eq!(w.bind([0; 32]), Err(Refusal::Digest));
@@ -402,9 +402,9 @@ fn a_malformed_plan_is_refused_before_any_admission() {
         (|p| p.blocks[2].parent = Some((0, 4)), PlanFault::Overlap(2)),
     ];
     for (f, fault) in cases {
-        assert_eq!(check(&broken(f), Some(SLOT)), Err(fault));
+        assert_eq!(check(&broken(f), SLOT), Err(fault));
     }
-    assert_eq!(check(&plan(), Some(SLOT)), Ok(()));
+    assert_eq!(check(&plan(), SLOT), Ok(()));
     // Through the boundary: no block is admitted, scratch returns, nothing is written.
     let mut stub = Stub::new();
     stub.plan = || broken(|p| p.blocks[2].parent = Some((1, usize::MAX - 4)));

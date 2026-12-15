@@ -7,7 +7,17 @@ use convert::convert;
 mod cleanup;
 mod closed;
 mod crc;
+#[cfg(not(eval_package_producer))]
 mod data_decode;
+#[cfg(not(eval_package_producer))]
+mod sealed;
+
+#[cfg(eval_package_producer)]
+impl<'m, H: Host<'m>> Machine<'m, H> {
+    fn data_decode(&mut self, _: &mut Task, _: &[u64]) -> X<Vec<u64>> {
+        Err(Stop::Run(PureStop::Code))
+    }
+}
 mod descriptors;
 mod engine;
 pub mod eval_host;
@@ -88,7 +98,7 @@ mod net_tests;
 mod tests;
 pub use pure::{
     EnclosingRefusal, Engine, PureInput, PureModule, PureOperation, PureRun, PureScope, PureStop,
-    PureWorkspace, WorkspaceCapacity, run_pure, run_pure_scoped,
+    PureWorkspace, WorkspaceCapacity, frame_charges, run_pure, run_pure_scoped,
 };
 
 #[cfg(test)]
@@ -480,6 +490,9 @@ trait Host<'m>: Sized {
     }
     fn work_steps(&self, work: hirsel_core_ids::work_steps::Work, units: &[u64]) -> u64 {
         work.steps_sum(units)
+    }
+    fn writer_call(m: &mut Machine<'m, Self>, t: &mut Task, f: FuncId, args: &[u64]) -> X<()> {
+        m.call(t, f, args)
     }
     fn prepare_finalizer(_: &mut Machine<'m, Self>, _: &Task, _: FuncId) -> X<()> {
         Ok(())

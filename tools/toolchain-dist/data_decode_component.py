@@ -37,7 +37,7 @@ def build(compiler, sources, llvm_ar, output, target, work):
                         '--source-core', '--source-std', '--libraries', staged,
                         '--store', directory / 'cas', '-o', objects / MEMBER],
                        stdout=subprocess.DEVNULL, check=True)
-        archive_format = 'darwin' if target.endswith('-darwin') else 'gnu'
+        archive_format = 'darwin' if '-apple-' in target else 'gnu'
         subprocess.run([llvm_ar.resolve(), 'rcsD', f'--format={archive_format}', output.resolve(), MEMBER],
                        cwd=objects, check=True)
 

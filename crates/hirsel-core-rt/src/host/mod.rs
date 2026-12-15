@@ -8,15 +8,8 @@
 #[cfg(all(feature = "contained", any(target_os = "linux", target_os = "macos")))]
 extern crate hirsel_rt_contained as _;
 
-/// Host settings schemas with `@validate` hooks (`registry::Settings` behind
-/// `Compiler` grants) reach the canonical evaluator through this link contract,
-/// keeping `hirsel-rt-host` independent of `hirsel-core-eval` and keeping the
-/// evaluator out of binaries without a `Compiler` grant.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[unsafe(no_mangle)]
-pub extern "Rust" fn hirsel_rt_install_validation_engine() {
-    hirsel_core_eval::validate::install();
-}
+mod settings;
 
 #[cfg(test)]
 mod entry {

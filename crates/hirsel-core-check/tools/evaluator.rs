@@ -1,0 +1,122 @@
+//! Closed evaluator package producer. Its only inputs are the fixed library
+//! and module inventories staged by the build. No project, manifest resolver,
+//! resident worker or shared store participates in this check.
+use hirsel_core_check::{CheckRequest, Driver, LibraryInput, Meter, package};
+use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath, encoding};
+use hirsel_core_layout::{BuildTarget, Target};
+use hirsel_core_resolve::{CorpusManifest, PackageManifest};
+use std::io;
+use std::path::Path;
+
+fn modules(
+    root: &Path,
+    name: &str,
+    files: &[(&str, &str)],
+    dependencies: &[&str],
+) -> PackageManifest {
+    PackageManifest::mapped(
+        root,
+        package(name),
+        files
+            .iter()
+            .map(|(file, module)| (format!("{file}.hirsel"), module.to_string()))
+            .collect(),
+        false,
+        dependencies.iter().map(|dep| package(dep)).collect(),
+    )
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [sources, output, digest, scratch] = args.as_slice() else {
+        return Err(io::Error::other(
+            "expected staged sources, output, digest and work directory",
+        ));
+    };
+    let sources = Path::new(sources);
+    let inputs = CorpusManifest {
+        core: package("core"),
+        packages: vec![
+            modules(
+                &sources.join("compiler/hirsel-guest-eval"),
+                "hirsel.ai/guest_eval",
+                &[
+                    ("crypto", "hook_ops"),
+                    ("digests", "hook_ops"),
+                    ("ml_verify", "ml_verify"),
+                    ("argon2_kernel", "hook_kernel"),
+                    ("argon2_blake", "hook_blake"),
+                    ("argon2_block", "hook_block"),
+                    ("meter", "meter"),
+                    ("exec", "exec"),
+                    ("hook_ops", "hook_ops"),
+                    ("signatures", "hook_ops"),
+                    ("storage", "hook_ops"),
+                    ("machine", "hook_ops"),
+                    ("cleanup", "hook_ops"),
+                    ("packed", "hook_ops"),
+                    ("stream", "hook_ops"),
+                    ("maps", "hook_ops"),
+                    ("scalar", "hook_ops"),
+                    ("vectors", "hook_ops"),
+                    ("sink", "hook_ops"),
+                    ("origins", "validate"),
+                    ("evaluator", "evaluator"),
+                    ("validate", "validate"),
+                    ("plan", "plan"),
+                    ("witness", "witness"),
+                    ("decode", "decode"),
+                    ("component", "component"),
+                ],
+                &["core", "std", "hirsel.ai/source"],
+            ),
+            modules(
+                &sources.join("compiler/hirsel-source"),
+                "hirsel.ai/source",
+                &[
+                    ("lex", "lex"),
+                    ("number", "number"),
+                    ("hcfg", "hcfg"),
+                    ("keys", "hcfg"),
+                    ("syntax", "syntax"),
+                    ("syntax_items", "syntax"),
+                ],
+                &["core"],
+            ),
+            PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
+            CheckRequest::source_std(&sources.join("core/std"))?,
+        ],
+    };
+    let request = CheckRequest {
+        manifest: None,
+        inputs,
+        store: Path::new(scratch).join("package-store"),
+        library: LibraryInput::Sources,
+        entry: None,
+    };
+    // This producer has no shared cache or Foreign link. Its in-request
+    // namespace is disjoint from any compiler that consumes its output.
+    let identity = CompilerIdentity::new(ContentHash::of_parts(
+        "hirsel.closed-evaluator-producer.v1",
+        [include_bytes!("evaluator.rs").as_slice()],
+    ));
+    let product = Driver::new(identity).check(request, &mut Meter::new(false))?;
+    if let Some(error) = product.diagnostics.first() {
+        return Err(io::Error::other(format!("{error:?}")));
+    }
+    let mut bytes = Vec::new();
+    for root in ["evaluator/document", "evaluator/rule"] {
+        let path = DefPath::from_full(&format!("hirsel.ai/guest_eval@1/{root}")).unwrap();
+        let (module, entry) = product
+            .evaluate_code(&path, BuildTarget::Native(Target::X86_64Linux))
+            .map_err(|why| io::Error::other(format!("{path}: {why:?}")))?;
+        hirsel_core_ir::wf::module(&module)
+            .map_err(|why| io::Error::other(format!("{path}: {why}")))?;
+        encoding::write_compact_vec(&mut bytes, &(entry, &module))?;
+    }
+    std::fs::write(output, &bytes)?;
+    std::fs::write(
+        digest,
+        ContentHash::of_parts("hirsel.closed-evaluator.v1", [&bytes[..]]).0,
+    )
+}

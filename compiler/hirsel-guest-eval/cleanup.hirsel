@@ -1,0 +1,449 @@
+fn field_drop(src: Bytes, r: Rule, at: u64, drops: Bytes) -> Result[bool, Refusal] {
+    let mut c = rest(src, at)
+    match byte(src, mut c)? {
+        2 => Ok(drops[index(src, mut c, list.len(r.layouts))?] == 2),
+        4 | 5 => Ok(stride(src, r, index(src, mut c, list.len(r.layouts))?) != 0),
+        9 => {
+            let item = index(src, mut c, list.len(r.layouts))?
+            Ok(word(src, mut c)? != 0 && drops[item] == 2)
+        },
+        14 => Ok(byte(src, mut c)? != 8),
+        3 | 6 | 7 | 11 | 15 | 22 | 23 | 26 | 29 => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+// Inline and array children must form a DAG. A sequence edge breaks the
+// inline chain. Use a postorder walk so the children determine drop needs.
+fn drop_rows(src: Bytes, r: Rule) -> Result[Bytes, Refusal] {
+    let n = list.len(r.layouts)
+    let mut state: Bytes = list.new()
+    list.fill(mut state, n, 0u8)
+    let mut stack: List[(u64, bool)] = list.new()
+    for root in 0u64 .. n {
+        list.push(mut stack, (root, false))
+        while let Some((id, finish)) = list.pop(mut stack) {
+            if state[id] == 2 || state[id] == 3 {
+                continue
+            }
+            let at = r.layouts[id]
+            if !finish && state[id] == 1 {
+                return Error(Malformed(at))
+            }
+            let repr = src[at + 32]
+            if repr == 3 || repr == 5 || repr == 6 {
+                state[id] = 3
+                continue
+            }
+            if !finish {
+                state[id] = 1
+                list.push(mut stack, (id, true))
+            }
+            let mut drop = repr == 1
+            let mut c = rest(src, at + 33)
+            let size: u64 = list.word_le(src, at)
+            let _ = tag(src, mut c, size)?
+            let cases = count(src, mut c, 4)?
+            if repr >= 7 && (src[at + 33] != 0 || cases != 1) {
+                return Error(Malformed(at))
+            }
+            for _ in 0u64 .. cases {
+                let fields = count(src, mut c, 9)?
+                if repr >= 7 && fields != 1 {
+                    return Error(Malformed(at))
+                }
+                for _ in 0u64 .. fields {
+                    let off = word(src, mut c)?
+                    let field_at = c.at
+                    let kind = src[field_at]
+                    if off > size || field_width(src, r, field_at)? > size - off {
+                        return Error(Malformed(field_at))
+                    }
+                    if repr >= 7 {
+                        if off != 0 || field_width(src, r, field_at)? != size {
+                            return Error(Malformed(field_at))
+                        }
+                        let legal = match repr {
+                            8 => kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 23,
+                            9 => kind == 4 || kind == 5 || kind == 15,
+                            10 => kind == 2,
+                            11 => kind == 2 || kind == 9,
+                            12 => kind == 10,
+                            13 => kind == 28,
+                            14 => kind == 26,
+                            15 => kind == 29,
+                            17 => kind == 14,
+                            18 => kind == 25,
+                            19 => kind == 24,
+                            20 | 21 | 22 | 23 | 24 => kind == 0 && src[field_at + 1] == 9,
+                            _ => true,
+                        }
+                        if !legal {
+                            return Error(Malformed(field_at))
+                        }
+                    }
+                    if kind == 2 || kind == 9 {
+                        let mut child = rest(src, field_at + 1)
+                        let row = index(src, mut child, n)?
+                        if !finish {
+                            list.push(mut stack, (row, false))
+                        }
+                        let copies: u64 = if kind == 9 {
+                            word(src, mut child)?
+                        } else {
+                            1
+                        }
+                        if stride(src, r, row) != 0 && copies > (size - off) / stride(src, r, row) {
+                            return Error(Malformed(field_at))
+                        }
+                    }
+                    if finish && field_drop(src, r, field_at, state)? {
+                        drop = true
+                    }
+                    field(src, mut c, n, list.len(r.signatures))?
+                }
+            }
+            let finalizer = flag(src, mut c)?
+            if repr >= 7 && finalizer {
+                return Error(Malformed(c.at))
+            }
+            if finish {
+                state[id] = if drop || finalizer {
+                    2
+                } else {
+                    3
+                }
+            }
+        }
+    }
+    Ok(take state)
+}
+
+type Job =
+    Value(Cell, u64)
+    | Field(Cell, u64)
+    | Free(Cell)
+    | Rows(Cell, u64, u64)
+    | Stripes(Cell, u64, u64, u64, u64)
+    | Entries(Cell, u64, u64, u64, Entry)
+    | Release(Cell, u64)
+
+fn release_once(mut h: Heap, mut jobs: List[Job], data: Cell) -> Result[(), Refusal] {
+    let i = access(h, data, 0, 1, true)?
+    if offset(data) != 0 || h.blocks[i].reclaiming || h.blocks[i].owner != 0 {
+        return Error(Malformed(data.bits))
+    }
+    h.blocks[i].reclaiming = true
+    list.push(mut jobs, Free(data))
+    Ok(())
+}
+
+fn cleanup_room(mut a: Account, mut held: u64, n: u64) -> Result[(), Refusal] {
+    let Some(needed) = int.checked_mul(n, 32u64) else {
+        return Error(Capacity)
+    }
+    if needed > held {
+        if !meter.reserve(mut a.bytes, needed - held) {
+            return Error(Capacity)
+        }
+        held = needed
+    }
+    Ok(())
+}
+
+fn release_work(
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    mut a: Account,
+    first: Job,
+    mut held: u64,
+) -> Result[(), Refusal] {
+    let mut jobs: List[Job] = [first]
+    while let Some(job) = list.pop(mut jobs) {
+        match job {
+            Value(at, id) => {
+                if r.drops[id] != 2 {
+                    continue
+                }
+                let base = r.layouts[id]
+                let mut c = rest(src, base + 33)
+                let arm: u64 = if src[c.at] == 0 {
+                    0
+                } else {
+                    tag_value(src, r, mut h, at, id, None)?
+                }
+                let _ = tag(src, mut c, list.word_le(src, base))?
+                if arm >= count(src, mut c, 4)? {
+                    return Error(Malformed(base))
+                }
+                let first = list.len(jobs)
+                for i in 0u64 .. arm + 1 {
+                    let n = count(src, mut c, 9)?
+                    for _ in 0u64 .. n {
+                        let off = word(src, mut c)?
+                        if i == arm && field_drop(src, r, c.at, r.drops)? {
+                            list.push(mut jobs, Field(plus(at, off)?, c.at))
+                        }
+                        field(src, mut c, list.len(r.layouts), list.len(r.signatures))?
+                    }
+                }
+                let end = list.len(jobs)
+                for i in 0u64 .. (end - first) / 2 {
+                    list.swap(mut jobs, first + i, end - 1 - i)
+                }
+            },
+            Field(at, ty) => {
+                let mut c = rest(src, ty + 1)
+                match src[ty] {
+                    2 => {
+                        list.push(mut jobs, Value(at, id32(src, mut c)?))
+                    },
+                    4 | 5 => {
+                        let child = id32(src, mut c)?
+                        let data = load(h, at, 8, true)?
+                        let length = load(h, plus(at, 8)?, 8, false)?
+                        let cap = load(h, plus(at, 16)?, 8, false)?
+                        let unit = stride(src, r, child)
+                        if unit == 0 {
+                            continue
+                        }
+                        if cap.bits != 0 {
+                            if cap.bits < length.bits {
+                                return Error(Malformed(ty))
+                            }
+                            let physical = if src[ty] == 5 {
+                                let (_, size) = stripes(src, r, child, cap.bits)?
+                                size
+                            } else {
+                                extent(cap.bits, unit)?
+                            }
+                            let _ = access(h, data, physical, 1, true)?
+                            release_once(mut h, mut jobs, data)?
+                        }
+                        if length.bits != 0 && r.drops[child] == 2 {
+                            if src[ty] == 5 {
+                                if cap.bits == 0 {
+                                    return Error(Malformed(ty))
+                                }
+                                list.push(mut jobs, Stripes(data, child, cap.bits, 0, length.bits))
+                                cleanup_room(mut a, mut held, list.len(jobs))?
+                                continue
+                            }
+                            let _ = access(h, data, extent(length.bits, unit)?, 1, false)?
+                            list.push(mut jobs, Rows(data, child, length.bits))
+                        }
+                    },
+                    3 => {
+                        let child = index(src, mut c, list.len(r.layouts))?
+                        let data = load(h, at, 8, true)?
+                        release_once(mut h, mut jobs, data)?
+                        list.push(mut jobs, Value(data, child))
+                    },
+                    11 => {
+                        let env = load(h, plus(at, 8)?, 8, true)?
+                        if env.bits == 0 {
+                            continue
+                        }
+                        let i = access(h, env, 8, 8, true)?
+                        let id = load(h, env, 8, false)?
+                        if h.blocks[i].counted != 11
+                            || id.bits < 0x700000
+                            || id.bits - 0x700000 >= list.len(r.layouts) {
+                            return Error(Malformed(env.bits))
+                        }
+                        cleanup_room(mut a, mut held, list.len(jobs) + 2)?
+                        release_once(mut h, mut jobs, env)?
+                        list.push(mut jobs, Value(plus(env, 8)?, id.bits - 0x700000))
+                    },
+                    6 | 7 | 23 => {
+                        let child = index(src, mut c, list.len(r.layouts))?
+                        let data = load(h, at, 8, true)?
+                        let _ = count_ref(h, data, src[ty])?
+                        list.push(mut jobs, Release(data, child))
+                    },
+                    9 => {
+                        let child = index(src, mut c, list.len(r.layouts))?
+                        let n = word(src, mut c)?
+                        let unit = stride(src, r, child)
+                        if unit == 0 {
+                            return Error(Malformed(ty))
+                        }
+                        let _ = access(h, at, extent(n, unit)?, 1, false)?
+                        cleanup_room(mut a, mut held, list.len(jobs) + n)?
+                        for j in 0u64 .. n {
+                            list.push(mut jobs, Value(plus(at, (n - 1 - j) * unit)?, child))
+                        }
+                    },
+                    15 => {
+                        let key = index(src, mut c, list.len(r.layouts))?
+                        let value = index(src, mut c, list.len(r.layouts))?
+                        let layout = map_entry(src, r, key, value)?
+                        let data = load(h, at, 8, true)?
+                        let slots = load(h, plus(at, 8)?, 8, false)?
+                        let cap = load(h, plus(at, 16)?, 8, false)?
+                        if slots.bits > cap.bits {
+                            return Error(Malformed(ty))
+                        }
+                        if cap.bits != 0 {
+                            let _ = access(h, data, extent(cap.bits, layout.size)?, 8, true)?
+                            release_once(mut h, mut jobs, data)?
+                        }
+                        list.push(mut jobs, Entries(data, slots.bits, key, value, layout))
+                    },
+                    22 => {
+                        let size = load(h, plus(at, 8)?, 8, false)?
+                        let cap = load(h, plus(at, 16)?, 8, false)?
+                        if cap.bits != 0 && size.bits & 1 == 0 {
+                            let data = load(h, at, 8, true)?
+                            let price = discard(mut h, data)?
+                            meter.release(mut a.bytes, price)
+                        }
+                    },
+                    14 | 29 => {
+                        return Error(Malformed(ty))
+                    },
+                    26 => {
+                        bound_code(h, load(h, at, 8, true)?)?
+                        return Error(WorldHandle)
+                    },
+                    _ => {
+                        return Error(Malformed(ty))
+                    },
+                }
+            },
+            Release(data, child) => {
+                let refs = load(h, data, 8, false)?
+                if refs.bits == 0 {
+                    return Error(Malformed(data.bits))
+                }
+                if refs.bits == 1 {
+                    cleanup_room(mut a, mut held, list.len(jobs) + 2)?
+                    release_once(mut h, mut jobs, data)?
+                    list.push(mut jobs, Value(plus(data, 8)?, child))
+                }
+                store(mut h, data, 8, number(refs.bits - 1))?
+            },
+            Entries(block, slots, key, value, layout) => {
+                let mut data = block
+                let mut left = slots
+                while left != 0 {
+                    let meta = load(h, plus(data, layout.meta)?, 8, false)?
+                    let next = plus(data, layout.size)?
+                    left -= 1
+                    if meta.bits != 0 {
+                        cleanup_room(mut a, mut held, list.len(jobs) + 3)?
+                        list.push(mut jobs, Entries(next, left, key, value, layout))
+                        list.push(mut jobs, Value(plus(data, layout.value)?, value))
+                        list.push(mut jobs, Value(plus(data, layout.key)?, key))
+                        break
+                    }
+                    data = next
+                }
+            },
+            Free(data) => {
+                let price = discard(mut h, data)?
+                meter.release(mut a.bytes, price)
+            },
+            Stripes(data, row, cap, i, n) => {
+                if i == n {
+                    continue
+                }
+                let (parts, _) = stripes(src, r, row, cap)?
+                cleanup_room(mut a, mut held, list.len(jobs) + 1 + list.len(parts))?
+                list.push(mut jobs, Stripes(data, row, cap, i + 1, n))
+                for j in 0u64 .. list.len(parts) {
+                    let part = parts[list.len(parts) - 1 - j]
+                    let p = plus(plus(data, part.base)?, extent(i, part.unit)?)?
+                    if part.field == 0 {
+                        list.push(mut jobs, Value(p, row))
+                    } else if field_drop(src, r, part.field, r.drops)? {
+                        list.push(mut jobs, Field(p, part.field))
+                    }
+                }
+            },
+            Rows(at, child, n) => {
+                if n != 0 {
+                    list.push(mut jobs, Rows(plus(at, stride(src, r, child))?, child, n - 1))
+                    list.push(mut jobs, Value(at, child))
+                }
+            },
+        }
+        cleanup_room(mut a, mut held, list.len(jobs))?
+    }
+    Ok(())
+}
+
+fn cleanup(
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    mut a: Account,
+    p: Cell,
+    row: u64,
+) -> Result[(), Refusal] {
+    clean_job(src, r, mut h, mut a, Value(p, row))
+}
+
+fn clean_job(src: Bytes, r: Rule, mut h: Heap, mut a: Account, first: Job) -> Result[(), Refusal] {
+    let mut held = 0u64
+    let result = release_work(src, r, mut h, mut a, first, mut held)
+    meter.release(mut a.bytes, held)
+    take result
+}
+
+fn truncate_rows(
+    src: Bytes,
+    r: Rule,
+    f: Frame,
+    addr: u64,
+    n: u64,
+    mut h: Heap,
+    mut a: Account,
+) -> Result[(), Refusal] {
+    let at = read(f.addresses, addr)?
+    let len = plus(at, 8)?
+    let old = load(h, len, 8, false)?
+    let capacity = load(h, plus(at, 16)?, 8, false)?
+    if n > old.bits || old.bits > capacity.bits {
+        return Error(Malformed(addr))
+    }
+    store(mut h, len, 8, number(n))?
+    if n == old.bits {
+        return Ok(())
+    }
+    let row = row_at(src, r, f.types[addr])?
+    let (_, pos) = member(src, r, row, 0, 0)?
+    let mut c = rest(src, pos)
+    let kind = byte(src, mut c)?
+    let key = index(src, mut c, list.len(r.layouts))?
+    let data = load(h, at, 8, true)?
+    if kind == 4 {
+        let size = stride(src, r, key)
+        if size == 0 {
+            return Ok(())
+        }
+        let _ = access(h, data, extent(old.bits, size)?, 1, true)?
+        clean_job(src, r, mut h, mut a, Rows(plus(data, extent(n, size)?)?, key, old.bits - n))
+    } else if kind == 5 {
+        if stride(src, r, key) == 0 {
+            return Ok(())
+        }
+        let (_, size) = stripes(src, r, key, capacity.bits)?
+        let _ = access(h, data, size, 1, true)?
+        clean_job(src, r, mut h, mut a, Stripes(data, key, capacity.bits, n, old.bits))
+    } else if kind == 15 {
+        let value = index(src, mut c, list.len(r.layouts))?
+        let layout = map_entry(src, r, key, value)?
+        let _ = access(h, data, extent(old.bits, layout.size)?, 8, true)?
+        clean_job(
+            src,
+            r,
+            mut h,
+            mut a,
+            Entries(plus(data, extent(n, layout.size)?)?, old.bits - n, key, value, layout),
+        )
+    } else {
+        Error(Malformed(pos))
+    }
+}

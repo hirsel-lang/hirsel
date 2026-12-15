@@ -178,15 +178,11 @@ fn link_host(
     let object = temp.path().join("host.o");
     std::fs::write(&object, entry)?;
     let output = temp.path().join("host");
-    super::link::direct_link(
-        recipe,
-        &[object, options.linked_runtime()?.to_owned()],
-        None,
-        &output,
-        false,
-        false,
-        false,
-    )?;
+    // The shared host exports every runtime entry, including the pool opener
+    // and FORM. Link their verified companion without adding it to that table.
+    let mut inputs = vec![object];
+    let _component = crate::native_entry::component::binding::append(&mut inputs, options)?;
+    super::link::direct_link(recipe, &inputs, None, &output, false, false, false)?;
     Ok(Some(std::fs::read(&output)?))
 }
 

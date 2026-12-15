@@ -1,29 +1,6 @@
-// The restricted, metered executor shared by guest evaluation and HCFG
-// validation hooks. It runs closed programs of plain
-// operations from an explicit budget and returns a canonical stop, the logical
-// steps taken and the bytes still held. It never debits a task: the caller
-// settles `taken` once (see `meter`).
-//
-// Guest and Reference schedule: every executed operation costs one step. Live
-// workspace is one byte account holding each activation's frame price, 8 bytes
-// per live operand and every `Alloc` (charge-v1 `round8`), all released when
-// the activation returns or the run stops.
-//
-// Hook schedule (`hook`), HCFG price schedule 1 over a one-to-one lowering of
-// the hook's CoreIR: `Block(n)` opens a block and charges its terminator and
-// the `n - 1` instructions no closed operation stands for; every other
-// operation is one instruction and costs one step, except the terminators
-// `Jump`, `Branch`, `Return` and `Fail`, which their block already paid, and
-// `Issue(k)`, which runs the std `data.issue` call at its site: finding `k`'s
-// own price, plus the growth of the hook's findings list when it is full.
-// `Same` compares two text
-// fields and first charges one unit per byte of both. A function's `frame` is
-// its activation price (`64 + 8 * values + 16 * addresses + slots`), which
-// covers its operands, so operands cost no bytes. Every function entry, jump
-// target and branch fall-through is a `Block` of at least one step, so no
-// block runs free.
-//
-// Cancellation is observed before each operation.
+// Guest and Reference execution. Each operation costs one step. Each
+// activation holds its frame price, 8 bytes per live operand and every
+// allocation until return or stop. Cancellation precedes each operation.
 
 /// One closed operation. Indices are request-local: `Jump`/`Branch` name an
 /// operation of the same function, `Call` a function of the program.
@@ -44,11 +21,7 @@ pub type Op: send =
     | Call(u32)
     | Return
     | Alloc(u64)
-    | Issue(u32)
     | Fail(u32)
-    | Block(u64)
-    | Field(u32)
-    | Same(left: u32, right: u32)
     | Div
     | Unwrap
     | Make(u32)
@@ -62,41 +35,6 @@ pub type Shape: send {
     parts: u32,
     list: bool,
     size: u64,
-}
-
-/// The price of the call that files one finding, from the lowering of the
-/// std `data.path`/`data.issue` bodies at its site: `steps`, the bytes it holds
-/// at its `peak`, the bytes it holds when the findings list grows (`grown`)
-/// and the bytes it leaves `held` until the hook returns when room is left;
-/// `cut` steps and `cut_peak` bytes when no room is left and the call stops
-/// the hook. `held <= peak`.
-pub type Price: send + key {
-    steps: u64,
-    peak: u64,
-    grown: u64,
-    held: u64,
-    cut: u64,
-    cut_peak: u64,
-}
-
-/// How a hook's findings list grows, from the lowering of `list.push` in the
-/// std `data.issue` body. The list starts empty with no storage; a filing that
-/// finds it full first grows it to 4 slots, or doubles it, for `first` steps
-/// from empty and `again` steps otherwise. Growing reserves the new storage,
-/// `slot` bytes per slot, beside the old and the filing's `grown` bytes, then
-/// frees the old. The storage is held until the hook returns.
-pub type Growth: send + key {
-    slot: u64,
-    first: u64,
-    again: u64,
-}
-
-/// What a hook reads: its record's field words, each field's text (`None`
-/// for a field that is not a string), and the diagnostics room left.
-pub type Hooked {
-    words: List[i64],
-    texts: List[Option[Bytes]],
-    room: u64,
 }
 
 /// A closed function: its operations, frame price, source site and owning
@@ -115,9 +53,9 @@ pub type Program: send {
     revision: u64,
 }
 
-/// Guest code reads its input and returns a value. Hook code also files issues.
+/// Guest code reads its input and returns a value.
 /// Reference code owns values and runs finalizers (see `effects`).
-pub type Mode: send + key = Guest | Hook | Reference
+pub type Mode: send + key = Guest | Reference
 
 /// A program refused before it runs.
 pub type Malformed: send + key =
@@ -125,15 +63,13 @@ pub type Malformed: send + key =
     | Target(function: u32, op: u32)
     | Callee(function: u32, op: u32)
     | Open(u32)
-    | IssueInGuest(function: u32, op: u32)
     | Unsupported(function: u32, op: u32)
     | Slot(function: u32, op: u32)
     | NoShape(function: u32, op: u32)
     | Finalizer(u32)
-    | Unblocked(function: u32, op: u32)
 
 /// How a run ended. `Failed` carries the failing site, `Fault` the function
-/// whose operand stack underflowed, `Full` a hook's issue past its room.
+/// whose operand stack underflowed.
 /// `Cancelled` is not a canonical stop.
 pub type Outcome: send + key =
     Returned(i64)
@@ -141,25 +77,15 @@ pub type Outcome: send + key =
     | Capacity
     | Activations
     | Failed(u32)
-    | Full
     | Fault(u32)
     | Cancelled
 
-/// The outcome, the logical steps taken (never more than the limit), the issues
-/// a hook filed in program order, and the account at exit.
+/// The outcome, spent steps and workspace account at exit.
 pub type Run: send {
     outcome: Outcome,
     taken: u64,
-    issues: List[u32],
     held: u64,
     peak: u64,
-}
-
-/// What a hook's filings hold until it returns: their bytes, the findings
-/// list's storage included, and the list's slots.
-type Kept {
-    bytes: u64,
-    slots: u64,
 }
 
 type Frame {
@@ -170,21 +96,7 @@ type Frame {
     held: u64,
 }
 
-/// Whether hook code may enter at operation `i`: a `Block` of at least one step.
-fn opens(ops: List[Op], i: u64) -> bool {
-    if i >= list.len(ops) {
-        return false
-    }
-    match ops[i] {
-        Block(n) => n != 0,
-        _ => false,
-    }
-}
-
-/// Refuse a program whose indices leave it, whose function can run off its
-/// end, that files issues outside hook mode, that uses an operation its
-/// mode's schedule does not define, or whose hook code can enter a block
-/// that charges nothing.
+/// Check the entry, control flow and mode-specific operations.
 pub fn verify(p: Program, entry: u32, mode: Mode) -> Result[(), Malformed] {
     let count = list.len(p.functions)
     if int.widen::[u32, u64](entry) >= count {
@@ -198,9 +110,6 @@ pub fn verify(p: Program, entry: u32, mode: Mode) -> Result[(), Malformed] {
         if n == 0 || mode == Reference && function.slots == 0 {
             return Error(Open(fi))
         }
-        if mode == Hook && !opens(function.ops, 0) {
-            return Error(Unblocked(function: fi, op: 0))
-        }
         let mut i: u64 = 0
         while i < n {
             let at: u32 = int.narrow(i)
@@ -210,33 +119,10 @@ pub fn verify(p: Program, entry: u32, mode: Mode) -> Result[(), Malformed] {
                     if target >= n {
                         return Error(Target(function: fi, op: at))
                     }
-                    if mode == Hook && !opens(function.ops, target) {
-                        return Error(Unblocked(function: fi, op: t))
-                    }
-                    let falls = match function.ops[i] {
-                        Branch(_) => true,
-                        _ => false,
-                    }
-                    if mode == Hook && falls && !opens(function.ops, i + 1) {
-                        return Error(Unblocked(function: fi, op: int.narrow(i + 1)))
-                    }
-                },
-                Block(_) | Field(_) | Same(..) => {
-                    if mode != Hook {
-                        return Error(Unsupported(function: fi, op: at))
-                    }
                 },
                 Call(g) => {
                     if int.widen::[u32, u64](g) >= count {
                         return Error(Callee(function: fi, op: at))
-                    }
-                },
-                Issue(_) => {
-                    if mode == Guest {
-                        return Error(IssueInGuest(function: fi, op: at))
-                    }
-                    if mode == Reference {
-                        return Error(Unsupported(function: fi, op: at))
                     }
                 },
                 Div | Unwrap | Make(_) | Store(_) | Take(_) => {
@@ -299,7 +185,7 @@ pub fn evaluate(
     }
     match left {
         Some(cap) => run(p, entry, input, step_limit, cap, cancel),
-        None => Run(outcome: Capacity, taken: 0, issues: list.new(), held: 0, peak: 0),
+        None => Run(outcome: Capacity, taken: 0, held: 0, peak: 0),
     }
 }
 
@@ -313,123 +199,20 @@ pub fn run(
     byte_limit: u64,
     cancel: scoped[view] fn(u64) -> bool,
 ) -> Run {
-    let texts: List[Option[Bytes]] = list.new()
-    let prices: List[Price] = list.new()
-    let mut room: u64 = 0
-    let growth = Growth(slot: 0, first: 0, again: 0)
-    start(
-        p,
-        entry,
-        false,
-        input,
-        texts,
-        prices,
-        growth,
-        mut room,
-        step_limit,
-        byte_limit,
-        cancel,
-        unseen,
-    )
-}
-
-fn unseen(_: u64) {}
-
-/// Run hook `entry` of a program verified in `Hook` mode on its record, under
-/// the hook schedule; `Issue(k)` pays `prices[k]` and grows the findings list
-/// by `growth`. `mirror` sees the hook's spent steps after every debit, a
-/// refused one included.
-pub fn hook(
-    p: Program,
-    entry: u32,
-    h: Hooked,
-    prices: List[Price],
-    growth: Growth,
-    step_limit: u64,
-    byte_limit: u64,
-    cancel: scoped[view] fn(u64) -> bool,
-    mirror: scoped fn(u64),
-) -> Run {
-    let mut room = h.room
-    start(
-        p,
-        entry,
-        true,
-        h.words,
-        h.texts,
-        prices,
-        growth,
-        mut room,
-        step_limit,
-        byte_limit,
-        cancel,
-        mirror,
-    )
-}
-
-fn start(
-    p: Program,
-    entry: u32,
-    hooked: bool,
-    input: List[i64],
-    texts: List[Option[Bytes]],
-    prices: List[Price],
-    growth: Growth,
-    mut room: u64,
-    step_limit: u64,
-    byte_limit: u64,
-    cancel: scoped[view] fn(u64) -> bool,
-    mirror: scoped fn(u64),
-) -> Run {
     let mut s = meter.steps(step_limit)
     let mut b = meter.workspace(byte_limit)
     let mut stack: List[i64] = list.new()
     let mut frames: List[Frame] = list.new()
-    let mut issues: List[u32] = list.new()
-    let mut kept = Kept(bytes: 0, slots: 0)
-    let cx = Context(
-        hooked: hooked,
-        operand: if hooked {
-            0
-        } else {
-            8
-        },
-    )
-    let outcome = execute(
-        p,
-        entry,
-        cx,
-        input,
-        texts,
-        prices,
-        growth,
-        mut room,
-        mut kept,
-        mut s,
-        mut b,
-        mut stack,
-        mut frames,
-        mut issues,
-        cancel,
-        mirror,
-    )
-    unwind(cx, mut b, mut frames, mut stack)
-    meter.release(mut b, kept.bytes)
-    Run(outcome: outcome, taken: s.spent, issues: take issues, held: b.used, peak: b.peak)
-}
-
-/// The schedule a run prices by: whether it is a hook's, and the bytes one
-/// live operand holds.
-type Context {
-    hooked: bool,
-    operand: u64,
+    let outcome = execute(p, entry, input, mut s, mut b, mut stack, mut frames, cancel)
+    unwind(mut b, mut frames, mut stack)
+    Run(outcome: outcome, taken: s.spent, held: b.used, peak: b.peak)
 }
 
 /// Release every live activation and operand.
-fn unwind(cx: Context, mut b: meter.Workspace, mut frames: List[Frame], mut stack: List[i64]) {
+fn unwind(mut b: meter.Workspace, mut frames: List[Frame], mut stack: List[i64]) {
     while list.len(stack) != 0 {
         let _ = list.pop(mut stack)
-        meter.release(mut b, cx.operand)
+        meter.release(mut b, 8)
     }
     while list.len(frames) != 0 {
         let frame = option.unwrap(list.pop(mut frames))
@@ -459,63 +242,31 @@ fn enter(
     None
 }
 
-fn push(cx: Context, mut b: meter.Workspace, mut stack: List[i64], v: i64) -> bool {
-    if !meter.reserve(mut b, cx.operand) {
+fn push(mut b: meter.Workspace, mut stack: List[i64], v: i64) -> bool {
+    if !meter.reserve(mut b, 8) {
         return false
     }
     list.push(mut stack, v)
     true
 }
 
-fn pop(cx: Context, mut b: meter.Workspace, mut stack: List[i64], base: u64) -> Option[i64] {
+fn pop(mut b: meter.Workspace, mut stack: List[i64], base: u64) -> Option[i64] {
     if list.len(stack) <= base {
         return None
     }
-    meter.release(mut b, cx.operand)
+    meter.release(mut b, 8)
     list.pop(mut stack)
-}
-
-/// The steps `op` costs before it runs, `Same`'s units aside.
-fn cost(cx: Context, op: Op) -> u64 noalloc {
-    if !cx.hooked {
-        return 1
-    }
-    match op {
-        Block(n) => n,
-        Jump(_) | Branch(_) | Return | Fail(_) | Issue(_) => 0,
-        _ => 1,
-    }
-}
-
-/// The bytes of text field `i`, or `None` when the field is not a string.
-fn text(texts: List[Option[Bytes]], i: u32) -> Option[u64] {
-    let k: u64 = int.widen(i)
-    if k >= list.len(texts) {
-        return None
-    }
-    match texts[k] {
-        Some(t) => Some(list.len(t)),
-        None => None,
-    }
 }
 
 fn execute(
     p: Program,
     entry: u32,
-    cx: Context,
     input: List[i64],
-    texts: List[Option[Bytes]],
-    prices: List[Price],
-    growth: Growth,
-    mut room: u64,
-    mut kept: Kept,
     mut s: meter.Steps,
     mut b: meter.Workspace,
     mut stack: List[i64],
     mut frames: List[Frame],
-    mut issues: List[u32],
     cancel: scoped[view] fn(u64) -> bool,
-    mirror: scoped fn(u64),
 ) -> Outcome {
     if let Some(stop) = enter(p, entry, 0, mut b, mut frames, stack) {
         return stop
@@ -529,36 +280,24 @@ fn execute(
         let function = view p.functions[int.widen::[u32, u64](frame.function)]
         let op = function.ops[frame.pc]
         let fault = Fault(frame.function)
-        let mut price = cost(cx, op)
-        if let Same(left: l, right: r) = op {
-            let Some(x) = text(texts, l) else {
-                return fault
-            }
-            let Some(y) = text(texts, r) else {
-                return fault
-            }
-            price = option.unwrap_or(int.checked_add(price, x), MAX)
-            price = option.unwrap_or(int.checked_add(price, y), MAX)
-        }
-        let paid = meter.debit(mut s, price)
-        mirror(s.spent)
+        let paid = meter.debit(mut s, 1)
         if !paid {
             return OutOfTime
         }
         let mut next = frame.pc + 1
         match op {
             Const(v) => {
-                if !push(cx, mut b, mut stack, v) {
+                if !push(mut b, mut stack, v) {
                     return Capacity
                 }
             },
             Arg => {
-                if !push(cx, mut b, mut stack, frame.arg) {
+                if !push(mut b, mut stack, frame.arg) {
                     return Capacity
                 }
             },
             Input => {
-                let Some(k) = pop(cx, mut b, mut stack, frame.base) else {
+                let Some(k) = pop(mut b, mut stack, frame.base) else {
                     return fault
                 }
                 let Some(i) = int.try_narrow::[i64, u64](k) else {
@@ -567,40 +306,21 @@ fn execute(
                 if i >= list.len(input) {
                     return Failed(function.site)
                 }
-                if !push(cx, mut b, mut stack, input[i]) {
+                if !push(mut b, mut stack, input[i]) {
                     return Capacity
                 }
             },
             InputLen => {
                 let n: i64 = int.narrow(list.len(input))
-                if !push(cx, mut b, mut stack, n) {
-                    return Capacity
-                }
-            },
-            Field(f) => {
-                let i: u64 = int.widen(f)
-                if i >= list.len(input) {
-                    return fault
-                }
-                if !push(cx, mut b, mut stack, input[i]) {
-                    return Capacity
-                }
-            },
-            Same(left: l, right: r) => {
-                let v: i64 = if texts[int.widen::[u32, u64](l)] == texts[int.widen::[u32, u64](r)] {
-                    1
-                } else {
-                    0
-                }
-                if !push(cx, mut b, mut stack, v) {
+                if !push(mut b, mut stack, n) {
                     return Capacity
                 }
             },
             Add | Sub | Mul | Less | Equal => {
-                let Some(y) = pop(cx, mut b, mut stack, frame.base) else {
+                let Some(y) = pop(mut b, mut stack, frame.base) else {
                     return fault
                 }
-                let Some(x) = pop(cx, mut b, mut stack, frame.base) else {
+                let Some(x) = pop(mut b, mut stack, frame.base) else {
                     return fault
                 }
                 let r = match op {
@@ -625,20 +345,20 @@ fn execute(
                 let Some(v) = r else {
                     return Failed(function.site)
                 }
-                if !push(cx, mut b, mut stack, v) {
+                if !push(mut b, mut stack, v) {
                     return Capacity
                 }
             },
             Dup => {
-                let Some(v) = pop(cx, mut b, mut stack, frame.base) else {
+                let Some(v) = pop(mut b, mut stack, frame.base) else {
                     return fault
                 }
-                if !push(cx, mut b, mut stack, v) || !push(cx, mut b, mut stack, v) {
+                if !push(mut b, mut stack, v) || !push(mut b, mut stack, v) {
                     return Capacity
                 }
             },
             Pop => {
-                if pop(cx, mut b, mut stack, frame.base) == None {
+                if pop(mut b, mut stack, frame.base) == None {
                     return fault
                 }
             },
@@ -646,7 +366,7 @@ fn execute(
                 next = int.widen(t)
             },
             Branch(t) => {
-                let Some(v) = pop(cx, mut b, mut stack, frame.base) else {
+                let Some(v) = pop(mut b, mut stack, frame.base) else {
                     return fault
                 }
                 if v != 0 {
@@ -654,7 +374,7 @@ fn execute(
                 }
             },
             Call(g) => {
-                let Some(arg) = pop(cx, mut b, mut stack, frame.base) else {
+                let Some(arg) = pop(mut b, mut stack, frame.base) else {
                     return fault
                 }
                 frames[top].pc = next
@@ -664,24 +384,18 @@ fn execute(
                 continue
             },
             Return => {
-                // A hook's unit body returns with nothing pushed.
-                let v = match pop(cx, mut b, mut stack, frame.base) {
-                    Some(v) => v,
-                    None => if cx.hooked {
-                        0
-                    } else {
-                        return fault
-                    },
+                let Some(v) = pop(mut b, mut stack, frame.base) else {
+                    return fault
                 }
                 while list.len(stack) > frame.base {
-                    let _ = pop(cx, mut b, mut stack, frame.base)
+                    let _ = pop(mut b, mut stack, frame.base)
                 }
                 let done = option.unwrap(list.pop(mut frames))
                 meter.release(mut b, done.held)
                 if list.len(frames) == 0 {
                     return Returned(v)
                 }
-                if !push(cx, mut b, mut stack, v) {
+                if !push(mut b, mut stack, v) {
                     return Capacity
                 }
                 continue
@@ -695,73 +409,9 @@ fn execute(
                 }
                 frames[top].held += charge
             },
-            Issue(code) => {
-                let k: u64 = int.widen(code)
-                if !cx.hooked || k >= list.len(prices) {
-                    return fault
-                }
-                let price = prices[k]
-                if room == 0 {
-                    let paid = meter.debit(mut s, price.cut)
-                    mirror(s.spent)
-                    if !paid {
-                        return OutOfTime
-                    }
-                    if !meter.reserve(mut b, price.cut_peak) {
-                        return Capacity
-                    }
-                    meter.release(mut b, price.cut_peak)
-                    return Full
-                }
-                if price.held > price.grown || price.grown > price.peak {
-                    return fault
-                }
-                let full = list.len(issues) == kept.slots
-                let (steps, slots) = if !full {
-                    (Some(price.steps), kept.slots)
-                } else if kept.slots == 0 {
-                    (int.checked_add(price.steps, growth.first), 4)
-                } else {
-                    (int.checked_add(price.steps, growth.again), kept.slots * 2)
-                }
-                let Some(steps) = steps else {
-                    return OutOfTime
-                }
-                let paid = meter.debit(mut s, steps)
-                mirror(s.spent)
-                if !paid {
-                    return OutOfTime
-                }
-                if !meter.reserve(mut b, price.peak) {
-                    return Capacity
-                }
-                meter.release(mut b, price.peak)
-                if full {
-                    let old = kept.slots * growth.slot
-                    let Some(storage) = int.checked_mul(slots, growth.slot) else {
-                        return Capacity
-                    }
-                    let Some(need) = int.checked_add(price.grown, storage) else {
-                        return Capacity
-                    }
-                    if !meter.reserve(mut b, need) {
-                        return Capacity
-                    }
-                    meter.release(mut b, price.grown + old)
-                    kept.bytes = kept.bytes - old + storage
-                    kept.slots = slots
-                }
-                if !meter.reserve(mut b, price.held) {
-                    return Capacity
-                }
-                kept.bytes += price.held
-                room -= 1
-                list.push(mut issues, code)
-            },
             Fail(site) => {
                 return Failed(site)
             },
-            Block(_) => {},
             Div | Unwrap | Make(_) | Store(_) | Take(_) => {
                 return fault
             },
@@ -769,5 +419,3 @@ fn execute(
         frames[top].pc = next
     }
 }
-
-const MAX: u64 = 18446744073709551615

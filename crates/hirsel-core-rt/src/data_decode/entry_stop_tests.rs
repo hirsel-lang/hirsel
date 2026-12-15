@@ -1,6 +1,6 @@
-//! A witness or plan the linked component refuses, a plan carrier the
-//! compiler never writes, and a fault inside the component stop the run by
-//! name; none panics or aborts.
+//! A witness or plan the linked component refuses, an envelope the compiler
+//! never writes, and a fault inside the component stop the run by name; none
+//! panics or aborts.
 use super::boundary::{PlanFault, Settled};
 use super::witness::Refusal;
 use crate::process::*;
@@ -16,17 +16,17 @@ fn buffer(bytes: &'static [u8]) -> Buffer {
     }
 }
 
-/// The real entry with a plan the compiler never writes (F4: garbage,
-/// truncated, empty) and no rules.
-unsafe fn decode(context: *mut Context, plan: &'static [u8]) -> u8 {
-    let witness = [buffer(plan), buffer(b"")];
+/// The real entry with an envelope the compiler never writes (F4: garbage,
+/// truncated, empty).
+unsafe fn decode(context: *mut Context, envelope: &'static [u8]) -> u8 {
+    let witness = buffer(envelope);
     let input = buffer(b"x");
     let mut out = [0u64; 4];
     // SAFETY: both headers and the destination outlive the call.
     unsafe {
         super::hirsel_core_data_decode(
             context,
-            witness.as_ptr(),
+            &witness,
             &input,
             1 << 10,
             64,

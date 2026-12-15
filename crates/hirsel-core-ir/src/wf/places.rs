@@ -182,7 +182,9 @@ fn pointee_walk(m: &Module, pt: PtId, i: usize) -> Result<(At, bool), String> {
                 ty: FieldTy::Inline(t),
                 ..
             }) => Ok((held(m, TypeId(t.0)), true)),
-            Some(Static::Bytes { .. } | Static::Computed { .. }) => Ok((At::Static(*d), true)),
+            Some(Static::Bytes { .. } | Static::Computed { .. } | Static::DataWitness { .. }) => {
+                Ok((At::Static(*d), true))
+            }
             None => Err(format!("a{i}: unknown static d{}", d.0)),
         },
         Pointee::Descriptor(g) => Ok((At::Descriptor(*g), true)),

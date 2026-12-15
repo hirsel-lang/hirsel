@@ -69,14 +69,20 @@ fn maybe_capture_dialer(client: &hirsel_rt_kernel::unit::ledger::conn::Client) {
     launch::maybe_capture_dialer(client);
 }
 
+#[cfg(target_vendor = "apple")]
+core::arch::global_asm!(".private_extern ___hirsel_default_embed");
+#[cfg(not(target_vendor = "apple"))]
+core::arch::global_asm!(".hidden __hirsel_default_embed");
+
 /// Register a compiled Hirsel program from its generated `OsConfig` link tables
 /// plus native-Describe manifest JSON bytes.
 ///
 /// # Safety
 /// `input`, `parameter_names`, `sources`, and `manifest` must point to valid
 /// memory with the declared extents.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_embed_harness_register(
+#[unsafe(export_name = "__hirsel_default_embed")]
+unsafe extern "C" fn default_embed(
+    compiler: *const hirsel_rt_host::entry::CompilerOperations,
     input: *const hirsel_rt_host::entry::OsConfig,
     parameter_names: *const hirsel_rt_kernel::process::View,
     sources: *const SourceTable,
@@ -169,7 +175,7 @@ pub unsafe extern "C" fn hirsel_embed_harness_register(
         sources,
         entry,
         probe_dir: None,
-        ops: EmbedGrantOps::all(),
+        ops: EmbedGrantOps::with_compiler(compiler),
     }));
     register_program(program);
     0

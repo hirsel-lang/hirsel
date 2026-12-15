@@ -49,9 +49,11 @@ impl CheckProduct {
             let product = self
                 .demand_body(&id.definition)
                 .map_err(|e| input(e.to_string()))?;
-            let ir = product
+            let mut ir = product
                 .transient_ir()
                 .map_err(|e| InstanceStop::from_io(id.definition.clone(), e))?;
+            let values = self.instance_constants(id, Some(&product), target)?;
+            super::materialise::bind_witnesses(&mut ir, &values).map_err(input)?;
             let published = Published {
                 module: &ir,
                 function: product
@@ -67,12 +69,12 @@ impl CheckProduct {
                 .map_err(input)?;
             let function = built.root();
             let mut ir = built.module;
-            let values = self.instance_constants(id, Some(&product), target)?;
+
             if !values.is_empty() {
                 ir.bind_constants(|p| {
                     values
                         .iter()
-                        .find(|(path, _)| path == p)
+                        .find(|(key, _)| matches!(key, hirsel_core_ir::Deferred::Constant(path) if path == p))
                         .map(|(_, v)| v.value.clone())
                 })
                 .map_err(|e| input(format!("view import has no constant {e}")))?;

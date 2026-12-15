@@ -60,7 +60,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 signature: sig,
                 callee: code,
             });
-            let returned = machine.call(t, code, &words);
+            let returned = H::writer_call(machine, t, code, &words);
             machine.frozen.truncate(held);
             if let Err(failure) = returned {
                 machine.free(dest);
@@ -164,7 +164,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 signature: sig,
                 callee: code,
             });
-            let returned = machine.call(t, code, &words);
+            let returned = H::writer_call(machine, t, code, &words);
             machine.frozen.truncate(held);
             if let Err(failure) = returned {
                 machine.free(dest);
@@ -289,7 +289,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 signature: plan.signature,
                 callee: code,
             });
-            let result = machine.call(t, code, &words);
+            let result = H::writer_call(machine, t, code, &words);
             machine.frozen.truncate(held);
             result?;
             let returned_tag = machine.load(returned + ((plan.callback >> 8) & 255), 1);

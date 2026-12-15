@@ -10,7 +10,9 @@ use hirsel_core_layout::{Arch, ObjectFormat, Target};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind};
 use std::collections::BTreeSet;
 
+pub(crate) mod binding;
 mod close;
+mod executable;
 
 pub struct Row {
     pub abi: &'static str,
@@ -151,9 +153,10 @@ pub(crate) fn emit(
     let units = product
         .units_for([root.clone()], options.instances(), target)
         .map_err(NativeStop::Instances)?;
-    let (mut module, function) = units.joined(&root).map_err(|e| stop(e.to_string()))?;
+    let (module, function) = units.joined(&root).map_err(|e| stop(e.to_string()))?;
     drop(units);
     hirsel_core_ir::wf::module(&module).map_err(|e| stop(format!("not well formed: {e}")))?;
+    let (mut module, function) = executable::project(module, function).map_err(&stop)?;
     close::close(&mut module);
     let object = match options.backend {
         Backend::Cranelift => {

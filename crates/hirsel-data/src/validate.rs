@@ -48,7 +48,7 @@ pub trait Rules {
 /// on the installed [`Engine`] exactly as a guest decode runs them.
 pub struct Validation {
     plan: Plan,
-    rules: Vec<u8>,
+    witness: Vec<u8>,
 }
 
 impl std::fmt::Debug for Validation {
@@ -57,10 +57,37 @@ impl std::fmt::Debug for Validation {
     }
 }
 
-/// Builds the executor of a rule image. The canonical evaluator installs
-/// itself in each host process; `hirsel-data` sits below it.
+mod report_image;
+
+pub struct Document<'a> {
+    pub witness: &'a [u8],
+    pub input: &'a [u8],
+    pub limits: Limits,
+    schema: &'a Descriptor,
+    plan: &'a Plan,
+    value: &'a Decoded<'a>,
+    index: &'a Index<'a>,
+}
+
+impl Document<'_> {
+    pub fn admit(self, rules: &mut dyn Rules) -> Result<Option<Report>> {
+        admit(
+            self.schema,
+            self.plan,
+            self.value,
+            self.index,
+            self.limits,
+            rules,
+        )
+    }
+
+    pub fn report(self, image: &Image) -> Result<Option<Report>> {
+        report_image::read(self.plan, image, self.limits.diagnostics)
+    }
+}
+
 pub trait Engine: Sync {
-    fn rules<'a>(&'a self, image: &[u8], limits: &Limits) -> Box<dyn Rules + 'a>;
+    fn validate(&self, document: Document<'_>) -> Result<Option<Report>>;
 }
 
 static ENGINE: std::sync::OnceLock<&'static dyn Engine> = std::sync::OnceLock::new();
@@ -73,9 +100,15 @@ pub fn install(engine: &'static dyn Engine) {
 impl Descriptor {
     /// A root a host reader validates: the compiler witness of its type and
     /// the rule image the compiler built with it.
-    pub fn validated(witness: &[u8], rules: Vec<u8>) -> Result<Self> {
-        let (mut schema, plan) = Plan::from_compiler(witness)?;
-        schema.validation = Some(std::sync::Arc::new(Validation { plan, rules }));
+    pub fn validated(witness: &[u8]) -> Result<Self> {
+        let envelope = guest::Envelope::open(witness)?;
+        let (mut schema, plan) = envelope.construction()?;
+        let mut bytes = storage(witness.len())?;
+        bytes.extend_from_slice(witness);
+        schema.validation = Some(std::sync::Arc::new(Validation {
+            plan,
+            witness: bytes,
+        }));
         Ok(schema)
     }
 
@@ -96,6 +129,7 @@ impl Descriptor {
 }
 
 pub(crate) fn host(
+    input: &[u8],
     schema: &Descriptor,
     value: &Decoded,
     index: &Index,
@@ -104,8 +138,15 @@ pub(crate) fn host(
     let (Some(validation), Some(engine)) = (&schema.validation, ENGINE.get()) else {
         return Ok(None);
     };
-    let mut rules = engine.rules(&validation.rules, &limits);
-    admit(schema, &validation.plan, value, index, limits, &mut *rules)
+    engine.validate(Document {
+        witness: &validation.witness,
+        input,
+        limits,
+        schema,
+        plan: &validation.plan,
+        value,
+        index,
+    })
 }
 
 pub(crate) fn admit(

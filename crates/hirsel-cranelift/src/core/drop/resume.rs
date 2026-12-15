@@ -285,8 +285,7 @@ impl Glue<'_, '_, '_> {
         self.b.ins().brif(allocated, present, &[], done, &[]);
         self.b.switch_to_block(present);
         self.release_literal_or_continue(cap, byte_seq, done)?;
-        let bytes = self.b.ins().imul_imm_s(cap, logical as i64);
-        let charge = self.round8(bytes);
+        let charge = self.buffer_size(field, cap, logical);
         if hirsel_core_layout::terminal(&self.tables.input.types, self.tables.layouts, field) {
             fast::free(
                 &mut self.b,
@@ -557,17 +556,7 @@ impl Glue<'_, '_, '_> {
                         self.stage(list, env, descriptor, point);
                     }
                     FieldTy::Box(t) => {
-                        let charge = self.icon(
-                            charge::boxed(
-                                field_size(
-                                    &self.tables.input.types,
-                                    self.tables.layouts,
-                                    &FieldTy::Inline(*t),
-                                )
-                                .2,
-                            )
-                            .unwrap(),
-                        );
+                        let charge = self.box_size(*t);
                         if hirsel_core_layout::terminal(
                             &self.tables.input.types,
                             self.tables.layouts,
@@ -740,13 +729,13 @@ impl Glue<'_, '_, '_> {
 
     pub(super) fn free_buffer(
         &mut self,
+        field: &FieldTy,
         p: Value,
         cap: Value,
         logical: u64,
         byte_seq: bool,
     ) -> Result<()> {
-        let bytes = self.b.ins().imul_imm_s(cap, logical as i64);
-        let charge = self.round8(bytes);
+        let charge = self.buffer_size(field, cap, logical);
         let done = self.b.create_block();
         let free = self.b.create_block();
         let present = self.b.ins().icmp_imm_s(IntCC::NotEqual, cap, 0);

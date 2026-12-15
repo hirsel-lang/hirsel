@@ -273,6 +273,10 @@ impl<'e> Join<'e> {
                         || append(joined.clone()),
                     )
                 }
+                Static::DataWitness { string, request } => append(Static::DataWitness {
+                    string: map.types[string.index()],
+                    request: request.clone(),
+                }),
                 // One slot per constant: every reader binds the same value.
                 Static::Computed { ty, constant } => self.computed.intern(
                     constant,

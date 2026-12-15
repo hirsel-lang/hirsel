@@ -1,0 +1,147 @@
+// Findings are read before the invocation heap is released. The plan names
+// every field, including the two independently optional ordinals.
+pub type Mark: send {
+    selector: String,
+    ordinal: Option[u64],
+}
+
+pub type Finding: send {
+    code: String,
+    message: String,
+    primary: Mark,
+    related: Option[Mark],
+}
+
+pub type Findings: send {
+    items: List[Finding],
+    truncated: bool,
+}
+
+type Part: key {
+    at: Cell,
+    node: u64,
+}
+
+fn part(p: plan.Plan, base: Part, name: String) -> Result[Part, Refusal] {
+    if base.node >= list.len(p.nodes) {
+        return Error(Malformed(base.node))
+    }
+    let Record(fields) = p.nodes[base.node].body else {
+        return Error(Malformed(base.node))
+    }
+    for f in fields {
+        if f.name == name {
+            return Ok(Part(at: plus(base.at, f.offset)?, node: int.widen(f.node)))
+        }
+    }
+    Error(Malformed(base.node))
+}
+
+fn some(p: plan.Plan, h: Heap, base: Part) -> Result[Option[Part], Refusal] {
+    let Sum(tag: tag, cases: cases) = p.nodes[base.node].body else {
+        return Error(Malformed(base.node))
+    }
+    let mut i = 0u64
+    if let Some(t) = tag {
+        let w = load(h, plus(base.at, t.offset)?, t.width, false)?
+        i = w.bits
+        if let Some(n) = t.niche {
+            let mask: u64 = if t.width == 8 {
+                18446744073709551615
+            } else {
+                (1u64 << (8 * t.width)) - 1
+            }
+            let delta = int.wrapping_sub(i, n.start) & mask
+            if n.first > n.last {
+                return Error(Malformed(base.node))
+            }
+            i = if delta <= int.widen::[u32, u64](n.last - n.first) {
+                delta + int.widen::[u32, u64](n.first)
+            } else {
+                int.widen(n.dataful)
+            }
+        }
+    }
+    if i >= list.len(cases) {
+        return Error(Malformed(base.node))
+    }
+    if cases[i].name == "None" {
+        return Ok(None)
+    }
+    if cases[i].name != "Some" || list.len(cases[i].fields) != 1 {
+        return Error(Malformed(base.node))
+    }
+    let f = view cases[i].fields[0]
+    Ok(Some(Part(at: plus(base.at, f.offset)?, node: int.widen(f.node))))
+}
+
+fn string_at(h: Heap, base: Part) -> Result[String, Refusal] {
+    let n = load(h, plus(base.at, 8)?, 8, false)?
+    if n.bits == 0 {
+        return Ok("")
+    }
+    let data = load(h, base.at, 8, true)?
+    let i = access(h, data, n.bits, 1, false)?
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, list.slice(h.blocks[i].bytes, offset(data), offset(data) + n.bits))
+    let Ok(s) = string.from_utf8(take raw) else {
+        return Error(Malformed(base.node))
+    }
+    Ok(s)
+}
+
+fn mark(p: plan.Plan, h: Heap, base: Part) -> Result[Mark, Refusal] {
+    let selector = string_at(h, part(p, base, "selector")?)?
+    let mut ordinal: Option[u64] = None
+    if let Some(inner) = some(p, h, part(p, base, "ordinal")?)? {
+        let n = load(h, inner.at, p.nodes[inner.node].size, false)?
+        ordinal = Some(n.bits)
+    }
+    Ok(Mark(selector: take selector, ordinal: ordinal))
+}
+
+pub fn findings(p: plan.Plan, check: u32, run: Run, room: u64) -> Result[Findings, Refusal] {
+    let mut items: List[Finding] = list.new()
+    if run.sink.kind != 2 {
+        return Ok(Findings(items: take items, truncated: false))
+    }
+    let sink = Part(at: run.sink, node: int.widen(check))
+    let h = view run.heap
+    let flag = part(p, sink, "truncated")?
+    let truncated = load(h, flag.at, 1, false)?
+    let rows = part(p, sink, "findings")?
+    let Sequence(item: id, graph: _) = p.nodes[rows.node].body else {
+        return Error(Malformed(rows.node))
+    }
+    let node: u64 = int.widen(id)
+    let size = p.nodes[node].size
+    let n = load(h, plus(rows.at, 8)?, 8, false)?
+    let data = load(h, rows.at, 8, true)?
+    if size == 0 || n.bits > room || truncated.bits > 1 {
+        return Error(Malformed(node))
+    }
+    if n.bits != 0 {
+        let _ = access(h, data, extent(n.bits, size)?, 1, false)?
+    }
+    for i in 0u64 .. n.bits {
+        let row = Part(at: plus(data, i * size)?, node: node)
+        let code = string_at(h, part(p, row, "code")?)?
+        let message = string_at(h, part(p, row, "message")?)?
+        let primary = mark(p, h, part(p, row, "primary")?)?
+        let other = some(p, h, part(p, row, "related")?)?
+        let related = match other {
+            Some(inner) => Some(mark(p, h, inner)?),
+            None => None,
+        }
+        list.push(
+            mut items,
+            Finding(
+                code: take code,
+                message: take message,
+                primary: take primary,
+                related: take related,
+            ),
+        )
+    }
+    Ok(Findings(items: take items, truncated: truncated.bits != 0))
+}

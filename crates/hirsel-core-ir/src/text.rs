@@ -7,7 +7,7 @@ mod tokens;
 mod value_text;
 pub use runtime::rt;
 use tokens::{def_path, tokens};
-use value_text::{constant, static_value};
+use value_text::constant;
 
 use crate::ir::*;
 use hirsel_core_ids::DefPath;
@@ -157,26 +157,7 @@ impl Printer {
             self.line(&format!("type t{i} = {}", shape(t)));
         }
         for (i, s) in m.statics.iter().enumerate() {
-            match s {
-                Static::Bytes { align, bytes } => {
-                    let hex = hirsel_core_ids::hex::encode(bytes);
-                    self.line(&format!("static d{i} = align {align} hex {hex}"));
-                }
-                Static::Aggregate { ty, value } => {
-                    self.line(&format!(
-                        "static d{i} = aggregate t{} {}",
-                        ty.0,
-                        static_value(value)
-                    ));
-                }
-                Static::Computed { ty, constant } => {
-                    self.line(&format!(
-                        "static d{i} = computed {} {}",
-                        field_ty(ty),
-                        def_path(constant)
-                    ));
-                }
-            }
+            self.static_row(i, s);
         }
         for (i, s) in m.signatures.iter().enumerate() {
             let (params, results, dest) = signature::print(s);

@@ -31,24 +31,7 @@ fn omit_digest_entry_selection_for_standalone_and_digest_readers() {
         dir.path().join("entry.o"),
         dir.path().join("cas"),
     );
-    let binding = EntryAbi {
-        parameters: vec![],
-        recipe: Recipe {
-            layout: Layout::Fixed(Fixed {
-                size: 0,
-                align: 1,
-                tag: None,
-                offsets: vec![vec![]],
-                niche: None,
-            }),
-            logical_size: Some(0),
-            plain: true,
-            has_buffer: false,
-            drop: None,
-        },
-        exit_offset: None,
-        error_text: None,
-    };
+    let binding = empty_binding();
     let launch = launch_plan("main", &[], &options).unwrap();
     let sources = SourceMap::default();
     let emit_relocs = |plan: &Plan<'_>, uses: RuntimeUses| {
@@ -167,4 +150,82 @@ fn omit_digest_entry_selection_for_standalone_and_digest_readers() {
     .unwrap()
     .with_closed_image(true);
     assert!(!cleanup_plan.omit_digest(no_digest_uses));
+}
+
+fn empty_binding() -> EntryAbi {
+    EntryAbi {
+        parameters: vec![],
+        recipe: Recipe {
+            layout: Layout::Fixed(Fixed {
+                size: 0,
+                align: 1,
+                tag: None,
+                offsets: vec![vec![]],
+                niche: None,
+            }),
+            logical_size: Some(0),
+            plain: true,
+            has_buffer: false,
+            drop: None,
+        },
+        exit_offset: None,
+        error_text: None,
+    }
+}
+
+#[test]
+fn only_live_loader_grants_reference_the_pool_opener() {
+    use hirsel_core_net::{LaunchBinding, LaunchParameter};
+    let dir = tempfile::tempdir().unwrap();
+    let target = crate::host::HOST_TARGET.triple();
+    let options = NativeOptions::development(
+        CompilerIdentity::new(ContentHash([0; 32])),
+        target.to_owned(),
+        std::path::PathBuf::new(),
+        crate::native::Link::Driver(std::path::PathBuf::new()),
+        dir.path().join("entry.o"),
+        dir.path().join("cas"),
+    );
+    let binding = empty_binding();
+    let launch = launch_plan("main", &[], &options).unwrap();
+    let replay = crate::native::ReplayPlan {
+        path: "replay".into(),
+        diagnose: false,
+    };
+    for (granted, replaying) in [(false, false), (true, false), (true, true)] {
+        let parameters = [LaunchParameter {
+            index: 0,
+            name: "loader".into(),
+            binding: LaunchBinding::Loader(granted.then(|| "metered".into())),
+        }];
+        let mut plan = Plan::new(
+            "h_entry".into(),
+            "app@1/main/main".into(),
+            &binding,
+            None,
+            false,
+            &launch,
+            &options,
+        )
+        .unwrap();
+        plan.parameters = &parameters;
+        plan.replay = replaying.then_some(&replay);
+        let bytes = plan
+            .emit(
+                target,
+                &SourceMap::default(),
+                ContentHash([0; 32]),
+                &[0; 32],
+                &[0; 32],
+                &[],
+                (false, RuntimeUses::default(), (&[], &[])),
+            )
+            .unwrap();
+        let names = emitted_reloc_names(&bytes);
+        assert_eq!(
+            names.contains("hirsel_pack_open_pool"),
+            granted && !replaying,
+            "{names:?}"
+        );
+    }
 }
