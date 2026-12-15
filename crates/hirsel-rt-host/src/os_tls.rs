@@ -226,6 +226,14 @@ pub fn seed_test_slot(tail: u8) -> usize {
 }
 
 #[cfg(feature = "unit-check")]
+pub fn test_session(
+    files: &mut crate::host_file::Files,
+    key: u64,
+) -> Option<&mut dyn SecureStream> {
+    Some(files.tls_sessions.get_mut(&key)?.as_mut())
+}
+
+#[cfg(feature = "unit-check")]
 pub fn inspect_test_slots(inspect: impl FnOnce(&[Box<[u8]>])) {
     FREE.with_borrow(|free| inspect(free));
 }
@@ -307,6 +315,12 @@ impl Slot {
         self.end = 0;
     }
 
+    fn discard(&mut self) {
+        self.start = 0;
+        self.end = 0;
+        self.release();
+    }
+
     fn consume(&mut self, n: usize) {
         Self::consume_cursor(&mut self.start, &mut self.end, n);
     }
@@ -363,8 +377,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.start = self.end;
-        self.release();
+        self.discard();
     }
 }
 

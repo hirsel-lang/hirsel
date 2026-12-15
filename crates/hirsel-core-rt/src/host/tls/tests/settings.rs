@@ -1,3 +1,4 @@
+mod abort;
 use super::*;
 use hirsel_rt_host::net::{DENIED, tls_failure};
 use hirsel_rt_kernel::Joined;

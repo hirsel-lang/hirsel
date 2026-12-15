@@ -21,5 +21,8 @@ pub trait SecureStream: Send + Commit {
     /// The send waiting on this stream was abandoned: hand back any send
     /// the kernel still holds, keeping its bytes for the next send.
     fn cancel_send(&mut self) {}
+    /// End both directions without socket I/O. A surviving reader must see
+    /// reset and must never flush a record, key update or alert.
+    fn discard(&mut self);
     fn shutdown(&mut self, fd: i32);
 }

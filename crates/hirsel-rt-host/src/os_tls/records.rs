@@ -2,8 +2,6 @@ use super::packet_cipher::PacketCipher;
 use super::*;
 use hirsel_core_net::{secret_aead::AeadAlg, tls::CONTROL_HEADROOM};
 use hirsel_rt_reactor::{TxSlot, TxState};
-#[cfg(all(feature = "unit-check", target_arch = "x86_64"))]
-use ring::aead::{self, Aad, LessSafeKey, UnboundKey};
 use rustls::{
     AlertDescription, ConnectionTrafficSecrets, ExtractedSecrets,
     client::ClientConnectionData,
@@ -36,55 +34,9 @@ thread_local! {
 }
 
 #[cfg(all(feature = "unit-check", target_arch = "x86_64"))]
-#[expect(
-    clippy::unwrap_used,
-    reason = "unit check: a failed step fails the check"
-)]
-pub fn check_fallback_seal() {
-    let key = [0x42; 32];
-    let iv = [0x5a; 12];
-    let plain = b"fallback";
-    let header = [23, 3, 3, 0, 25];
-    for (algorithm, secret) in [
-        (
-            &aead::AES_256_GCM,
-            ConnectionTrafficSecrets::Aes256Gcm {
-                key: key.into(),
-                iv: iv.into(),
-            },
-        ),
-        (
-            &aead::CHACHA20_POLY1305,
-            ConnectionTrafficSecrets::Chacha20Poly1305 {
-                key: key.into(),
-                iv: iv.into(),
-            },
-        ),
-    ] {
-        let mut sending = TrafficKey::new((255, secret)).unwrap();
-        assert!(!sending.key.writes_into());
-        let opening = LessSafeKey::new(UnboundKey::new(algorithm, &key).unwrap());
-        let mut slot = Slot::new(HEADER + usize::from(header[4]));
-        for seq in 255u64..=257 {
-            sending.seal(&mut slot, APPLICATION, plain).unwrap();
-            assert_eq!(slot.end, slot.bytes.len());
-            assert_eq!(slot.bytes[..HEADER], header);
-            let mut nonce = iv;
-            for (byte, seq_byte) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
-                *byte ^= seq_byte;
-            }
-            let opened = opening
-                .open_in_place(
-                    aead::Nonce::assume_unique_for_key(nonce),
-                    Aad::from(header),
-                    &mut slot.bytes[HEADER..slot.end],
-                )
-                .unwrap();
-            assert_eq!(opened, b"fallback\x17");
-            slot.consume(slot.end);
-        }
-    }
-}
+mod checks;
+#[cfg(all(feature = "unit-check", target_arch = "x86_64"))]
+pub use checks::check_fallback_seal;
 
 struct TrafficKey {
     key: PacketCipher,
@@ -891,6 +843,18 @@ impl<D: Side> SecureStream for Records<D> {
 
     fn cancel_send(&mut self) {
         self.tx.cancel();
+    }
+
+    fn discard(&mut self) {
+        self.read_end = Some(crate::net::RESET);
+        self.write_end = Some(crate::net::RESET);
+        self.reply_update = false;
+        self.plaintext = 0..0;
+        self.rx.discard();
+        self.tx.plain.discard();
+        // ZcTx drops its claim and cancels any flight. Only the ring
+        // retains submitted storage until the kernel releases it.
+        self.tx.zc = None;
     }
 
     fn shutdown(&mut self, fd: i32) {

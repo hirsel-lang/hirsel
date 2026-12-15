@@ -480,6 +480,10 @@ unsafe extern "C" fn detach_errors_and_done_root(
             hirsel_core_host_shared_detach_writer(context, sr, 30, 15).error,
             unsupported
         );
+        assert_eq!(
+            hirsel_core_host_shared_abort_writer(context, sr, 30, 16).error,
+            unsupported
+        );
         // Member and writer are still intact in `sr`, so `shared_remove*` succeeds.
         assert_eq!(
             hirsel_core_host_shared_remove(context, sr, 30, 16).error,

@@ -124,6 +124,12 @@ unsafe extern "C" fn recorded_info_fail_closed_root(
             hirsel_core_host_shared_detach_writer(context, sr, 999, 15).error,
             want
         );
+        for name in [20, 999] {
+            assert_eq!(
+                hirsel_core_host_shared_abort_writer(context, sr, name, 16).error,
+                want
+            );
+        }
         assert_eq!(residual.len, 0);
 
         hirsel_core_socket_drop(context, sr);

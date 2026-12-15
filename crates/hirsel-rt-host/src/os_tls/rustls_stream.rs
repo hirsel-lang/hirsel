@@ -294,6 +294,15 @@ impl SecureStream for RustlsStream {
         (committed != 0 || matches!(result, Ok(true))).then(|| count(committed))
     }
 
+    fn discard(&mut self) {
+        self.read_end = Some(crate::net::RESET);
+        self.write_error = Some(crate::net::RESET);
+        self.offered = 0;
+        self.rx.discard();
+        self.plaintext.discard();
+        self.tx.discard();
+    }
+
     fn shutdown(&mut self, fd: i32) {
         if self.write_error.is_none() {
             self.tx.compact();

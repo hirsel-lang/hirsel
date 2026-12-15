@@ -36,6 +36,7 @@ mod served;
 #[cfg(feature = "sim-world")]
 mod sim_world;
 mod stamps;
+mod writer;
 pub use local::{
     hirsel_core_host_shared_forget, hirsel_core_host_shared_reserve, hirsel_core_host_shared_watch,
 };
@@ -44,6 +45,7 @@ pub use stamps::{
     hirsel_core_host_shared_send_stamped, hirsel_core_host_shared_take_stamped,
     hirsel_core_host_shared_tx_stamp, hirsel_core_host_shared_tx_stamps_dropped,
 };
+pub use writer::{hirsel_core_host_shared_abort_writer, hirsel_core_host_shared_remove_writer};
 
 /// The carrier tag of a shared receive: above every socket carrier and UDP
 /// handle, below a process handle.
@@ -339,28 +341,6 @@ unsafe fn release(files: *mut host_file::Files, carrier: u64) {
     }
 }
 
-/// Close a lent write half, as its drop would.
-unsafe fn release_writer(files: *mut host_file::Files, carrier: u64) {
-    // SAFETY: the set owned this half; the run pins its files.
-    unsafe {
-        (*files).tls_writes.remove(&(carrier & !3));
-        match source(files, carrier) {
-            Some(source) => {
-                if let Some(stream) = (*files).tls_sessions.get_mut(&(source & !3)) {
-                    stream.shutdown((*files).sockets.fd(source));
-                }
-                if (*files).sockets.shared_unlend(source) {
-                    (*files).tcp_routes.remove(&(carrier & !3));
-                    (*files).tls_sessions.remove(&(source & !3));
-                }
-            }
-            None => {
-                (*files).tcp_routes.remove(&(carrier & !3));
-            }
-        }
-    }
-}
-
 /// Whether `half`, of direction `direction`, is a stream socket's own half:
 /// not a served socket's, a process pipe's or a datagram socket's.
 unsafe fn stream_half(
@@ -515,37 +495,6 @@ pub unsafe extern "C" fn hirsel_core_host_shared_add_writer(
                 served: None,
             },
         );
-        Outcome::default()
-    }
-}
-
-/// # Safety
-/// A live shared receive.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_host_shared_remove_writer(
-    _context: *mut Context,
-    shared: u64,
-    name: u64,
-    _site: u64,
-) -> Outcome {
-    // SAFETY: the task pins its run's files.
-    unsafe {
-        let set = set_of(shared);
-        let Some(mut writer) = set.writers.remove(&name) else {
-            return crate::os_net::error(libc::ENOENT);
-        };
-        match writer.served.take() {
-            Some(sender) => set.remove_served_writer(name, writer.carrier, sender),
-            None => {
-                #[cfg(feature = "sim-world")]
-                if let Some(&sim_id) = (*set.files).sim_sockets.get(&(writer.carrier & !3)) {
-                    set.sim.remove_writer(sim_id, name);
-                    hirsel_rt_kernel::sim_hooks::net_release(sim_id, (writer.carrier & 3) as u8);
-                    return Outcome::default();
-                }
-                release_writer(set.files, writer.carrier);
-            }
-        }
         Outcome::default()
     }
 }
@@ -956,22 +905,8 @@ pub(crate) unsafe fn drop_shared(key: u64) {
                 }
             }
         }
-        for (name, mut writer) in std::mem::take(&mut set.writers) {
-            match writer.served.take() {
-                Some(sender) => set.remove_served_writer(name, writer.carrier, sender),
-                None => {
-                    #[cfg(feature = "sim-world")]
-                    if let Some(&sim_id) = (*set.files).sim_sockets.get(&(writer.carrier & !3)) {
-                        set.sim.remove_writer(sim_id, name);
-                        hirsel_rt_kernel::sim_hooks::net_release(
-                            sim_id,
-                            (writer.carrier & 3) as u8,
-                        );
-                        continue;
-                    }
-                    release_writer(set.files, writer.carrier);
-                }
-            }
+        for (name, writer) in std::mem::take(&mut set.writers) {
+            set.drop_writer(name, writer);
         }
         #[cfg(feature = "sim-world")]
         set.sim.close();

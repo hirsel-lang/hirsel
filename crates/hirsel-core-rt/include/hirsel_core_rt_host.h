@@ -93,6 +93,8 @@ HirselCoreHostOutcome hirsel_core_host_shared_hints(HirselCoreContext *, uint64_
 HirselCoreHostOutcome hirsel_core_host_shared_take_selected(HirselCoreContext *, uint64_t shared, uint64_t name, HirselCoreBuffer *operand, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_add_writer(HirselCoreContext *, uint64_t shared, uint64_t half, uint64_t name, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_remove_writer(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t site);
+/* Dedicated native TCP only. On success the writer is consumed without flushing. */
+HirselCoreHostOutcome hirsel_core_host_shared_abort_writer(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_detach_writer(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_send(HirselCoreContext *, uint64_t shared, uint64_t name, const HirselCoreBuffer *prefix, const HirselCoreBuffer *tail, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_commit(HirselCoreContext *, uint64_t shared, uint64_t name, const HirselCoreBuffer *prefix, const HirselCoreBuffer *tail, uint64_t site);
