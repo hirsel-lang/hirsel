@@ -148,3 +148,74 @@ pub(super) fn board_entries() -> Vec<Exported> {
     );
     vec![cards, move_card]
 }
+
+// Keep the browser decoder's golden bytes tied to the same writer and reader as the SDK laws.
+fn client_describe() -> Vec<u8> {
+    let mut wire = u32::MAX.to_le_bytes().to_vec();
+    wire.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
+    blob(&mut wire, &[7; 32]);
+    blob(&mut wire, "café".as_bytes());
+    wire.extend(u64::MAX.to_le_bytes());
+    blob(&mut wire, &[8; 32]);
+    wire.extend(4u32.to_le_bytes());
+
+    let mut query = query_result(0, 2);
+    slot(
+        &mut query,
+        "cards",
+        0,
+        &[4, 0, 0, 0, 0, 6],
+        &scalar(6),
+        &scalar(13),
+        true,
+    );
+    slot(&mut query, "count", 1, &[], &scalar(0), &scalar(5), false);
+    wire.extend(exported_wire(
+        "m",
+        "view",
+        EntryKind::Query,
+        &scalar(0),
+        &query,
+        None,
+    ));
+    wire.extend(exported_wire(
+        "m",
+        "move",
+        EntryKind::Transact,
+        &scalar(6),
+        &scalar(6),
+        Some(Recovery::Participating),
+    ));
+    wire.extend(exported_wire(
+        "m",
+        "chat",
+        EntryKind::Room,
+        &scalar(0),
+        &room_result(4, 8, 64),
+        None,
+    ));
+    let mut event = Vec::new();
+    blob(&mut event, b"hirsel.event.v1");
+    event.extend(query);
+    blob(&mut event, &scalar(13));
+    wire.extend(exported_wire(
+        "m",
+        "news",
+        EntryKind::Event,
+        &scalar(6),
+        &event,
+        None,
+    ));
+    wire.extend([0; 20]); // tables, HTTP, hooks, Hub, sizing
+    wire
+}
+
+#[test]
+fn browser_describe_golden() {
+    let wire = client_describe();
+    Describe::read(&wire).unwrap();
+    assert_eq!(
+        hirsel_core_ids::hex::encode(&wire),
+        include_str!("../../client/tests/board/describe.hex").trim()
+    );
+}

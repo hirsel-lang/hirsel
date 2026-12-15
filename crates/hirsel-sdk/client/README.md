@@ -71,6 +71,34 @@ give the session's smoothed round trip, its variation and its least sample in
 microseconds, and `RoomPlayouts` with `onPeerState` lets a Worker own the link while
 the render thread samples ([Link in a Worker](../../../docs/spec/sdk.md#link-in-a-worker)).
 
+## Dynamic bindings
+
+When the Place is only known at runtime, decode its binary Describe v13 once. The generated
+`sdk/client/` directory can be installed as `@hirsel/client`. In a browser serving the SDK
+directly, import the same exports from `./sdk/client/live.js`.
+
+```ts
+import {Client, decodeDescribe, bindDynamic} from '@hirsel/client';
+import {MemoryStorage} from '@hirsel/client/memory.js';
+
+const description = decodeDescribe(bytes);
+const client = await Client.open({...description, url, storage: new MemoryStorage()});
+const api = bindDynamic(description, client);
+const view = api.subscribe('board/cards', undefined);
+const outcome = await api.call('board/move', move);
+view.unsubscribe();
+await client.close();
+```
+
+`decodeDescribe` expects one complete `Uint8Array` and throws `Malformed` on invalid wire data.
+It returns the client options `identity`, `wants`, `kinds` and `stubs`, plus `revision`, `tables`,
+`bindings`, `hooks`, `hostEntries` and optional `sizing`. Each stub has its canonical export
+`key`, argument and result codecs, and the original `want`. Query, event and room slots carry
+`disclosed`, ordered `key`, `keyJson` and `row` codecs. Use the stub's key verbatim for
+`call(key, args, options?)`, `subscribe(key, args)` (queries and events) or
+`room(key, args, handlers?)`. Values are decoded at runtime and typed as `unknown`.
+Observe publications and close handles as with generated bindings.
+
 ## Runtime development
 
 The `.ts` sources generate the runtime modules in `dist/`. For a source change,

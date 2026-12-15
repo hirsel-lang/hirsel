@@ -1,3 +1,4 @@
+export * from './dynamic.js';
 import {resolveSettings, ClientError, StorageVersion, WindowRefused, connectionError, type EventTransport, type Options, type State} from './client-api.js';
 export {Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused} from './client-api.js';
 export type {EntryKind, EventTransport, Identity, Options, State, Transport} from './client-api.js';
@@ -29,7 +30,7 @@ import {localFeeds, type FeedSpec, type LocalFeeds} from './local-feed.js';
 export type {RoundTrip} from './round-trip.js';
 export type {Artifact, Attestation, Basis, CodeRef, KeptHeader, KeptImages, OfflinePolicy, OpenResult, PinRequest, PinResult, Progress, QueueProof, Restored} from './kept.js';
 export {lookup, type Answer, type Cover, type SlotCover, type Span} from './cover.js';
-import {subprotocol} from './protocol/frame.js';
+import {subprotocol, type CallItem, type Done, type Frame, type LocalItem, type Refusal, type Want, type WindowWant} from './protocol/frame.js';
 // Offered after `subprotocol`. A Place on another wire revision selects it, then sends Close 4405.
 const neutralSubprotocol = 'hirsel';
 // The fixed prefix of the subprotocol entry that carries a page's credential; the rest of the
@@ -40,10 +41,9 @@ function base64url(bytes: Uint8Array): string {
   for (let at = 0; at < bytes.length; at += 8192) binary += String.fromCharCode(...bytes.subarray(at, at + 8192));
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
-import type {CallItem, Done, Frame, LocalItem, Refusal, Want, WindowWant} from './protocol/frame.js';
 import type {Outcome} from './outcome.js';
 export type {Done, Entry, Fault, Frame, Group, Part, Refusal, Room, RoomUpdate, Row as SlotRow, Want} from './protocol/frame.js';
-export type {Option, Codec} from './protocol/codec.js';
+export {Malformed, type Option, type Codec} from './protocol/codec.js';
 export type {Outcome, SubscriptionEnd} from './outcome.js';
 import {callStarts, callDemand, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation,
   recoverLanes, refused, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall, type Binding, type Completion, type Lane, type QueuedCall, type Waiter} from './lanes.js';

@@ -22,6 +22,7 @@ import {coverWindowLaws} from './cover-window.ts';
 import type {BoardTransport, Installation, Seed} from './transport.ts';
 import './receive-limit.ts';
 import './pressure.ts';
+import './describe.ts';
 
 type Open = (s: Seed, mutants?: Mutants) => BoardTransport;
 const opened: BoardTransport[] = [];

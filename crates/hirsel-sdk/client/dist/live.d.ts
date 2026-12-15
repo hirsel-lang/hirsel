@@ -1,3 +1,4 @@
+export * from './dynamic.js';
 import { type EventTransport, type Options } from './client-api.js';
 export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } from './client-api.js';
 export type { EntryKind, EventTransport, Identity, Options, State, Transport } from './client-api.js';
@@ -22,10 +23,10 @@ import { type FeedSpec, type LocalFeeds } from './local-feed.js';
 export type { RoundTrip } from './round-trip.js';
 export type { Artifact, Attestation, Basis, CodeRef, KeptHeader, KeptImages, OfflinePolicy, OpenResult, PinRequest, PinResult, Progress, QueueProof, Restored } from './kept.js';
 export { lookup, type Answer, type Cover, type SlotCover, type Span } from './cover.js';
-import type { Done, Frame, Want } from './protocol/frame.js';
+import { type Done, type Frame, type Want } from './protocol/frame.js';
 import type { Outcome } from './outcome.js';
 export type { Done, Entry, Fault, Frame, Group, Part, Refusal, Room, RoomUpdate, Row as SlotRow, Want } from './protocol/frame.js';
-export type { Option, Codec } from './protocol/codec.js';
+export { Malformed, type Option, type Codec } from './protocol/codec.js';
 export type { Outcome, SubscriptionEnd } from './outcome.js';
 import { type Completion, type Waiter } from './lanes.js';
 import { Session } from './session.js';

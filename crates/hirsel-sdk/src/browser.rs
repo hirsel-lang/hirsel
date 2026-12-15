@@ -29,6 +29,10 @@ browser_sources!(
     "deadlines.d.ts",
     "delivery.js",
     "delivery.d.ts",
+    "describe.js",
+    "describe.d.ts",
+    "dynamic.js",
+    "dynamic.d.ts",
     "durable-browser.js",
     "durable-browser.d.ts",
     "event.js",
@@ -128,7 +132,10 @@ pub(super) fn write_client(parent: &Path, format: crate::TsOutput) -> Result<(),
         }
     }
     if !browser {
-        files.insert("package.json".into(), crate::ESM.into());
+        files.insert(
+            "package.json".into(),
+            include_str!("../client/package.json").into(),
+        );
     }
     let modules = module_manifest(
         files

@@ -1,3 +1,4 @@
+export * from './dynamic.js';
 /**
  * @import {EventTransport, Options, State} from './client-api.js'
  */
@@ -49,6 +50,9 @@ import { LinkProbe } from './round-trip.js';
  */
 import { localFeeds } from './local-feed.js';
 export { lookup } from './cover.js';
+/**
+ * @import {CallItem, Done, Frame, LocalItem, Refusal, Want, WindowWant} from './protocol/frame.js'
+ */
 import { subprotocol } from './protocol/frame.js';
 // Offered after `subprotocol`. A Place on another wire revision selects it, then sends Close 4405.
 const neutralSubprotocol = 'hirsel';
@@ -66,11 +70,9 @@ function base64url(bytes) {
     return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 /**
- * @import {CallItem, Done, Frame, LocalItem, Refusal, Want, WindowWant} from './protocol/frame.js'
- */
-/**
  * @import {Outcome} from './outcome.js'
  */
+export { Malformed } from './protocol/codec.js';
 /**
  * @import {Binding, Completion, Lane, QueuedCall, Waiter} from './lanes.js'
  */
