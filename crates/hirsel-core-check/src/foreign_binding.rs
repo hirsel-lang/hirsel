@@ -80,6 +80,8 @@ struct Live<'p> {
     /// walks none, admits the bindings alone.
     instances: Option<&'p InstanceSet>,
     non_waiting: Option<&'p DefPath>,
+    allocator: Option<u32>,
+    ordinal: usize,
 }
 
 impl Bindings for Live<'_> {
@@ -108,6 +110,25 @@ impl Bindings for Live<'_> {
                             "{path} is waits and contained execution cannot suspend"
                         ));
                     }
+                }
+                let allocator = self
+                    .allocator
+                    .is_some_and(|slot| slot as usize == self.ordinal);
+                self.ordinal += 1;
+                if allocator {
+                    use hirsel_core_layout::abi_layout::contained_v4::Lane;
+                    if !lanes.is_allocator() {
+                        return Err(format!("{path} does not match the allocator signature"));
+                    }
+                    return Ok((
+                        Lanes {
+                            state: None,
+                            params: vec![Lane::U32],
+                            result: Some(Lane::U32),
+                            requesting: false,
+                        },
+                        path.clone(),
+                    ));
                 }
                 Ok((
                     Lanes {
@@ -307,6 +328,13 @@ impl CheckProduct {
                     product: self,
                     package,
                     namespaces,
+                    allocator: capture
+                        .binding()
+                        .unwrap()
+                        .host_allocator
+                        .as_ref()
+                        .map(|a| a.slot),
+                    ordinal: 0,
                     instances: None,
                     non_waiting: self.foreign_headers.iter().find_map(|(f, (_, header))| {
                         (&f.0.package == package
@@ -404,6 +432,13 @@ impl CheckProduct {
             package: &leaf.module.0.package,
             namespaces,
             instances: Some(&closed),
+            allocator: capture
+                .binding()
+                .unwrap()
+                .host_allocator
+                .as_ref()
+                .map(|a| a.slot),
+            ordinal: 0,
             non_waiting: leaf
                 .functions
                 .iter()

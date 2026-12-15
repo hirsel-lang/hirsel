@@ -264,7 +264,7 @@ fn release_recipe_canonical_frame() {
     ];
     rows.extend_from_slice(&[2, 1, 6, 3, 1]);
     target.encode(&mut rows);
-    rows.extend([0; 6]);
+    rows.extend([0; 8]);
     let table = b"hfl_\0\x01\x01\x06target";
     let at = bytes.windows(table.len()).position(|w| w == table).unwrap() + 4;
     let mut wasm = bytes.clone();
@@ -304,6 +304,27 @@ fn release_recipe_canonical_frame() {
     assert_ne!(low, high);
     imports.binding.byte_results[0].1.max_bytes -= 1;
     assert_ne!(high, imports.digest("hfl_"));
+    imports.binding.imported_memory = Some(hirsel_core_ids::PrivateMemory {
+        namespace: "env".into(),
+        field: "ram".into(),
+        initial: 1,
+        maximum: 3,
+    });
+    let large = imports.digest("hfl_");
+    imports.binding.imported_memory.as_mut().unwrap().maximum = 2;
+    assert_ne!(large, imports.digest("hfl_"));
+    imports.binding.host_allocator = Some(hirsel_core_ids::Allocator {
+        slot: 0,
+        heap_base: "base".into(),
+        start: 128,
+        end: 131072,
+        alignment: 8,
+        place_inputs: true,
+        grow: false,
+    });
+    let fixed = imports.digest("hfl_");
+    imports.binding.host_allocator.as_mut().unwrap().grow = true;
+    assert_ne!(fixed, imports.digest("hfl_"));
     let mut encoded = owned.encode();
     assert_eq!(decode(&encoded), Ok(owned));
     let offset = encoded

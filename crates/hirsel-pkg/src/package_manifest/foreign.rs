@@ -43,6 +43,8 @@ pub(super) fn modules<'a>(
                 imports,
                 export,
                 byte_results,
+                imported_memory,
+                allocator,
                 loans,
                 memory,
                 initialize,
@@ -113,6 +115,15 @@ pub(super) fn modules<'a>(
                 if results.windows(2).any(|p| p[0].0 == p[1].0) {
                     return Err(format!("{field}: duplicate Wasm byte result"));
                 }
+                use hirsel_core_ids::{Allocator, PrivateMemory};
+                if allocator.as_ref().is_some_and(|a| {
+                    a.heap_base.as_ref().is_some_and(String::is_empty)
+                        || (a.place_inputs && loans.is_some())
+                }) {
+                    return Err(format!(
+                        "{field}: empty heap base or conflicting loan allocators"
+                    ));
+                }
                 Code::Wasm {
                     binding: WasmBinding {
                         instances: match instances {
@@ -125,6 +136,21 @@ pub(super) fn modules<'a>(
                         loans: loans.clone().unwrap_or_default(),
                         exports,
                         byte_results: results,
+                        imported_memory: imported_memory.as_ref().map(|m| PrivateMemory {
+                            namespace: m.namespace.clone(),
+                            field: m.field.clone(),
+                            initial: m.initial,
+                            maximum: m.maximum,
+                        }),
+                        host_allocator: allocator.as_ref().map(|a| Allocator {
+                            slot: a.slot,
+                            heap_base: a.heap_base.clone().unwrap_or_default(),
+                            start: a.start,
+                            end: a.end,
+                            alignment: a.alignment,
+                            place_inputs: a.place_inputs,
+                            grow: a.grow,
+                        }),
                     },
                     module: Archive {
                         file: file.clone(),

@@ -59,6 +59,7 @@ fn host_state(
     program: &Program<'_>,
     module: &DefPath,
     imports: &BTreeMap<String, Vec<String>>,
+    allocator: bool,
 ) -> io::Result<Option<String>> {
     if imports.is_empty() {
         return Ok(None);
@@ -69,7 +70,13 @@ fn host_state(
             function.path.0.package == module.0.package && bound.contains(&function.path.0.modules)
         })
         .filter_map(|function| program.contained_callback(function).ok())
-        .map(|lanes| lanes.state)
+        .map(|lanes| {
+            if allocator && lanes.is_allocator() {
+                None
+            } else {
+                lanes.state
+            }
+        })
         .collect();
     let mut states = states.into_iter();
     match (states.next(), states.next()) {
@@ -194,7 +201,7 @@ pub fn header(
         .ok_or_else(|| io::Error::other(format!("{module} is not a checked foreign module")))?;
     signatures.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let state = if *contained {
-        host_state(&program, module, imports)?
+        host_state(&program, module, imports, binding.host_allocator.is_some())?
     } else {
         None
     };

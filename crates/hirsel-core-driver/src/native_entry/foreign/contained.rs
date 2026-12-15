@@ -15,12 +15,14 @@ pub(in crate::native_entry) struct Import {
     /// Whether the target takes the interface's host state first.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     state: bool,
+    allocator: bool,
 }
 
 impl Import {
-    pub(super) fn new(row: &ContainedImport, state: bool) -> Self {
+    pub(super) fn new(row: &ContainedImport, state: bool, allocator: bool) -> Self {
         Self {
-            state,
+            state: state || allocator,
+            allocator,
             namespace: row.namespace.clone(),
             field: row.field.clone(),
             params: row.params.iter().map(|lane| lane.tag()).collect(),
@@ -31,11 +33,22 @@ impl Import {
     }
 
     fn lanes(&self) -> impl Iterator<Item = Lane> + '_ {
-        (self.params.iter()).map(|&tag| Lane::from_tag(tag).expect("an admitted lane tag"))
+        let params = if self.allocator {
+            &[v4::LANE_U32; 6][..]
+        } else {
+            self.params.as_slice()
+        };
+        params
+            .iter()
+            .map(|&tag| Lane::from_tag(tag).expect("an admitted lane tag"))
     }
 
     fn result(&self) -> Option<Lane> {
-        Lane::from_tag(self.result)
+        if self.allocator {
+            Some(Lane::U64)
+        } else {
+            Lane::from_tag(self.result)
+        }
     }
 }
 
@@ -87,9 +100,45 @@ pub(super) fn module_data(
         bytes[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
     }
     bytes[v4::MODULE_MODE] = module.mode;
+    let heap_base = if let Some(a) = module.allocator {
+        bytes.resize(v4::ALLOCATOR_MODULE_BYTES, 0);
+        bytes[v4::MODULE_RESERVED] = 1;
+        bytes[v4::HEAP_BASE_LEN..v4::HEAP_BASE_LEN + 8]
+            .copy_from_slice(&(a.heap_base.len() as u64).to_le_bytes());
+        bytes[v4::HEAP_END..v4::HEAP_END + 8].copy_from_slice(&a.end.to_le_bytes());
+        for (at, value) in [
+            (v4::HEAP_START, a.start),
+            (v4::HEAP_ALIGNMENT, a.alignment),
+            (
+                v4::HEAP_STATE_BYTES,
+                hirsel_core_ids::Allocator::STATE_BYTES,
+            ),
+            (v4::HEAP_SLOT, a.slot),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[v4::HEAP_PLACE_INPUTS] = u8::from(a.place_inputs);
+        bytes[v4::HEAP_GROW] = u8::from(a.grow);
+        if a.heap_base.is_empty() {
+            None
+        } else {
+            Some(data::bytes(
+                object,
+                None,
+                a.heap_base.as_bytes().to_vec(),
+                1,
+            )?)
+        }
+    } else {
+        None
+    };
     let mut data = DataDescription::new();
     data.define(bytes.into_boxed_slice());
     data.set_align(8);
+    if let Some(id) = heap_base {
+        let address = object.declare_data_in_data(id, &mut data);
+        data.write_data_addr(v4::HEAP_BASE, address, 0);
+    }
     let code = object.declare_func_in_data(code, &mut data);
     data.write_function_addr(v4::MODULE_ARTIFACT, code);
     let name = object.declare_data_in_data(name, &mut data);
@@ -266,6 +315,20 @@ fn invoke(
     let code = f.b.ins().iconst(I8, i64::from(v4::RECORDED_CAUSE));
     f.b.ins().return_(&[code]);
     f.b.switch_to_block(done);
+    if import.allocator {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let reply = values[0];
+        let tag = f.b.ins().ushr_imm_s(reply, 32);
+        let grow = f.b.ins().icmp_imm_s(IntCC::Equal, tag, 1);
+        let (request, offset) = f.if_nonzero(grow);
+        f.b.switch_to_block(request);
+        let pages = f.b.ins().ireduce(I32, reply);
+        let pages = f.b.ins().uextend(I64, pages);
+        f.store(pages, out, 0);
+        let status = f.b.ins().iconst(I8, i64::from(v4::REQUEST_GROW));
+        f.b.ins().return_(&[status]);
+        f.b.switch_to_block(offset);
+    }
     if let Some((layout, dest)) = request {
         layout.respond(&mut f, dest, out, reply);
     } else if let Some(&value) = values.first() {

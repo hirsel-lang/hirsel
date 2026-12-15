@@ -3,8 +3,31 @@ use crate::{
     AdmissionError,
     foreign_header::{Abi, Argument, Return, contained_state_refusal},
 };
+use hirsel_contained_admission::{
+    Allocator, Boundaries, Export, Names, PrivateMemory, Reached, ValType,
+};
 pub use hirsel_contained_admission::{Bindings, CheckedModule, Lanes};
-use hirsel_contained_admission::{Export, Names, Reached, ValType, admit};
+
+fn boundaries(binding: &hirsel_core_ids::WasmBinding) -> Boundaries<'_> {
+    Boundaries {
+        imported: binding.imported_memory.as_ref().map(|m| PrivateMemory {
+            namespace: &m.namespace,
+            field: &m.field,
+            initial: m.initial,
+            maximum: m.maximum,
+        }),
+        allocator: binding.host_allocator.as_ref().map(|a| Allocator {
+            heap_base: &a.heap_base,
+            start: a.start,
+            end: a.end,
+            alignment: a.alignment,
+            state_bytes: hirsel_core_ids::Allocator::STATE_BYTES,
+            slot: a.slot,
+            place_inputs: a.place_inputs,
+            grow: a.grow,
+        }),
+    }
+}
 use hirsel_core_ir::release_recipe::{ContainedImports, ForeignLeaf, MemberBinding};
 use hirsel_core_layout::{Scalar, Target};
 
@@ -151,7 +174,7 @@ pub fn admit_with<'a, B: Bindings>(
         }
         Ok(Some(Reached { exports, loans }))
     };
-    admit(
+    hirsel_contained_admission::admit_with(
         bytes,
         pin,
         path,
@@ -164,6 +187,7 @@ pub fn admit_with<'a, B: Bindings>(
         },
         reached,
         bindings,
+        boundaries(binding),
     )
     .map_err(AdmissionError::Refused)
 }
@@ -178,7 +202,7 @@ pub fn admit_imports<'a, B: Bindings>(
     bytes: &'a [u8],
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, AdmissionError> {
-    admit(
+    hirsel_contained_admission::admit_with(
         bytes,
         pin,
         path,
@@ -191,6 +215,7 @@ pub fn admit_imports<'a, B: Bindings>(
         },
         |_| Ok(None),
         bindings,
+        boundaries(binding),
     )
     .map_err(AdmissionError::Refused)
 }

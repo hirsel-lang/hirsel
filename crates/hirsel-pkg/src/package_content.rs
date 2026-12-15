@@ -19,6 +19,7 @@ pub use assets::{ASSET_BYTES, ASSET_OVERFLOW};
 pub(crate) use assets::{asset_count, asset_path};
 mod path_tree;
 mod stamp;
+mod wasm;
 pub(crate) use archive::archive_file;
 pub use archive::{LockArchive, frame_encoder, frame_reader_bytes};
 pub use path_tree::PathTree;
@@ -558,55 +559,11 @@ impl Content {
                         let target = input.module()?;
                         imports.insert(namespace, target);
                     }
-                    use hirsel_core_ids::{Instances, WasmBinding};
-                    let mut binding = WasmBinding::default();
-                    if tag == 3 {
-                        binding.instances = match input.number(2)? {
-                            0 => Instances::Task,
-                            1 => Instances::PerCall,
-                            _ => Instances::Owned,
-                        };
-                        binding.memory = input.text()?.into();
-                        binding.initialize = input.text()?.into();
-                        binding.loans = input.text()?.into();
-                        for _ in 0..input.count()? {
-                            let key = input.text()?;
-                            let value = input.text()?;
-                            if key.is_empty()
-                                || value.is_empty()
-                                || binding
-                                    .exports
-                                    .last()
-                                    .is_some_and(|(prev, _)| prev.as_str() >= key)
-                            {
-                                return Err("invalid Wasm export map".into());
-                            }
-                            binding.exports.push((key.into(), value.into()));
-                        }
-                        use hirsel_core_ids::{ByteResult, PackedLayout};
-                        for _ in 0..input.count()? {
-                            let key = input.text()?;
-                            if key.is_empty()
-                                || binding
-                                    .byte_results
-                                    .last()
-                                    .is_some_and(|(prev, _)| prev.as_str() >= key)
-                            {
-                                return Err("invalid Wasm byte result map".into());
-                            }
-                            let layout = match input.number(1)? {
-                                0 => PackedLayout::OffsetLow,
-                                _ => PackedLayout::LengthLow,
-                            };
-                            let max_bytes = input.number(u32::MAX.into())? as u32;
-                            binding
-                                .byte_results
-                                .push((key.into(), ByteResult { layout, max_bytes }));
-                        }
-                        if binding == WasmBinding::default() {
-                            return Err("redundant Wasm binding".into());
-                        }
-                    }
+                    let binding = if tag == 3 {
+                        wasm::read(&mut input)?
+                    } else {
+                        Default::default()
+                    };
                     ForeignCode::Wasm {
                         binding,
                         module: row,
@@ -719,21 +676,7 @@ impl ContentInventory<'_> {
                         out.module(target);
                     }
                     if extended {
-                        out.number(binding.instances as usize);
-                        out.text(&binding.memory);
-                        out.text(&binding.initialize);
-                        out.text(&binding.loans);
-                        out.number(binding.exports.len());
-                        for (key, value) in &binding.exports {
-                            out.text(key);
-                            out.text(value);
-                        }
-                        out.number(binding.byte_results.len());
-                        for (key, result) in &binding.byte_results {
-                            out.text(key);
-                            out.number(result.layout as usize);
-                            out.number(result.max_bytes as usize);
-                        }
+                        wasm::write(&mut out, binding);
                     }
                 }
             }

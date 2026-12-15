@@ -19,6 +19,7 @@ pub(super) struct ForeignSlot<'a> {
     pub(super) archive: ObjectRef,
     pub(super) imports: &'a [ContainedImport],
     pub(super) state: Option<&'a str>,
+    pub(super) allocator: Option<u32>,
     pub(super) reached: bool,
 }
 
@@ -86,6 +87,10 @@ impl<'a> ForeignIndex<'a> {
                     abi,
                     archive,
                     state: leaf.imports().and_then(|table| table.state.as_deref()),
+                    allocator: leaf
+                        .imports()
+                        .and_then(|t| t.binding.host_allocator.as_ref())
+                        .map(|a| a.slot),
                     imports: leaf.imports().map_or(&[], |table| &table.rows),
                     reached: false,
                 });
@@ -114,12 +119,14 @@ impl<'a> ForeignIndex<'a> {
 /// scalars and result are exactly the row's recorded lanes.
 pub(super) fn callback_matches(
     row: &ContainedImport,
+    allocator: bool,
     state: Option<&str>,
     signature: &hirsel_core_ir::Signature,
     module: &hirsel_core_ir::Module,
 ) -> bool {
     use hirsel_core_ir::{Loan, Param, PlaceTy, Result_};
     use hirsel_core_layout::Ty;
+    let state = if allocator { Some("u64") } else { state };
     let params = match state {
         None => &signature.params[..],
         Some(state) => match signature.params.split_first() {
@@ -138,6 +145,22 @@ pub(super) fn callback_matches(
             && shape.finalizer.is_none()
             && matches!(shape.fields(None), Some([token]) if token.ty == FieldTy::Scalar(Scalar::U64))
     }));
+    if allocator {
+        use hirsel_core_layout::Scalar;
+        return memory
+            && signature.anchors.is_empty()
+            && !signature.never
+            && signature.dest.is_none()
+            && matches!(
+                signature.params.first(),
+                Some(Param::Address {
+                    place: PlaceTy::Value(Ty::Scalar(Scalar::U64)),
+                    loan: Loan::Mut
+                })
+            )
+            && params == [Param::Value(Ty::Scalar(Scalar::U32)); 6]
+            && signature.results == [Result_::Value(Ty::Scalar(Scalar::U64))];
+    }
     let result = if row.requesting {
         let reply = row
             .result

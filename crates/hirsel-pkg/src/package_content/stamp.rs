@@ -36,21 +36,9 @@ impl Content {
                         binding,
                     } => {
                         part(&[1])?;
-                        part(&[binding.instances as u8])?;
-                        part(binding.memory.as_bytes())?;
-                        part(binding.initialize.as_bytes())?;
-                        part(binding.loans.as_bytes())?;
-                        part(&(binding.exports.len() as u64).to_le_bytes())?;
-                        for (key, value) in &binding.exports {
-                            part(key.as_bytes())?;
-                            part(value.as_bytes())?;
-                        }
-                        part(&(binding.byte_results.len() as u64).to_le_bytes())?;
-                        for (key, result) in &binding.byte_results {
-                            part(key.as_bytes())?;
-                            part(&[result.layout as u8])?;
-                            part(&result.max_bytes.to_le_bytes())?;
-                        }
+                        let mut out = super::Writer::new(usize::MAX);
+                        super::wasm::write(&mut out, binding);
+                        part(&out.bytes)?;
                         part(&row.pin.0)?;
                         part(&(row.bytes.len() as u64).to_le_bytes())?;
                         part(&archive_digest(&row.bytes))?;

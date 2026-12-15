@@ -571,3 +571,4 @@ include!("test_run_contained_guest.rs");
 include!("test_run_contained_state.rs");
 include!("test_run_contained_bindings.rs");
 include!("test_run_contained_memory.rs");
+include!("test_run_contained_allocator.rs");

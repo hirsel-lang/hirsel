@@ -39,6 +39,7 @@ pub(super) struct Contained<'a> {
     abi: u8,
     pin: String,
     loan_area: String,
+    allocator: Option<&'a hirsel_core_ids::Allocator>,
     mode: u8,
     memory: String,
     initialize: String,
@@ -65,6 +66,7 @@ impl<'a> Function<'a> {
                     abi: v4::VERSION,
                     pin: module.hash.to_string(),
                     loan_area: binding.allocator(&leaf.symbols),
+                    allocator: binding.host_allocator.as_ref(),
                     mode: binding.instances as u8,
                     memory: binding.memory_name().to_owned(),
                     initialize: if binding.initialize.is_empty() {
@@ -76,10 +78,16 @@ impl<'a> Function<'a> {
                     imports: (leaf.imports().into_iter())
                         .flat_map(|table| {
                             let state = table.state.is_some();
-                            table
-                                .rows
-                                .iter()
-                                .map(move |row| contained::Import::new(row, state))
+                            table.rows.iter().enumerate().map(move |(i, row)| {
+                                contained::Import::new(
+                                    row,
+                                    state,
+                                    binding
+                                        .host_allocator
+                                        .as_ref()
+                                        .is_some_and(|a| a.slot as usize == i),
+                                )
+                            })
                         })
                         .collect(),
                     artifact: archives.and_then(|archives| archives.artifact(module.hash, digest)),

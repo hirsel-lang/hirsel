@@ -280,7 +280,7 @@ pub(super) fn check_bindings(
                             let function = foreign
                                 .reach(address)
                                 .ok_or(AdmissionError::Missing(address))?;
-                            for row in function.imports {
+                            for (ordinal, row) in function.imports.iter().enumerate() {
                                 budget.check()?;
                                 let target = *addresses
                                     .get(&row.target.address)
@@ -303,6 +303,9 @@ pub(super) fn check_bindings(
                                         &module.signatures[module.functions[0].signature.index()];
                                     if !closure_foreign::callback_matches(
                                         row,
+                                        function
+                                            .allocator
+                                            .is_some_and(|slot| slot as usize == ordinal),
                                         function.state,
                                         signature,
                                         module,

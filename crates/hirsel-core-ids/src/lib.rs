@@ -21,6 +21,31 @@ pub struct WasmBinding {
     pub loans: String,
     pub exports: Vec<(String, String)>,
     pub byte_results: Vec<(String, ByteResult)>,
+    pub imported_memory: Option<PrivateMemory>,
+    pub host_allocator: Option<Allocator>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateMemory {
+    pub namespace: String,
+    pub field: String,
+    pub initial: u32,
+    pub maximum: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Allocator {
+    pub slot: u32,
+    pub heap_base: String,
+    pub start: u32,
+    pub end: u64,
+    pub alignment: u32,
+    pub place_inputs: bool,
+    pub grow: bool,
+}
+
+impl Allocator {
+    pub const STATE_BYTES: u32 = 8;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -76,7 +101,9 @@ impl WasmBinding {
     }
 
     pub fn allocator(&self, prefix: &str) -> String {
-        if self.loans.is_empty() && !prefix.is_empty() {
+        if self.host_allocator.as_ref().is_some_and(|a| a.place_inputs) {
+            String::new()
+        } else if self.loans.is_empty() && !prefix.is_empty() {
             format!("{prefix}loan_area")
         } else {
             self.loans.clone()

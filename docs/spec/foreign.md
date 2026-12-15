@@ -921,6 +921,14 @@ foreign: Some([
   `initialize: Some("seed")` selects a required initializer. Omission selects
   `_initialize` if exported. `loans: Some("alloc")` names the loan allocator.
   A nonempty prefix supplies the shorthand `<prefix>loan_area` when omitted.
+- `imported_memory: Some(PrivateMemory(namespace: "env", field: "ram", initial: 1, maximum: 3))`
+  supplies that sole memory import for each instance. Page counts are explicit.
+  Initial pages must meet the imported minimum and must not exceed the supplied
+  maximum. The maximum must fit both wasm32 and any imported upper bound.
+  The original pin remains the hash of the unmodified module. Compilation
+  lowers the import to a private definition with these limits, adding the
+  memory name internally when absent. A name collision with a different
+  export is refused. No caller buffer or live memory enters the binding.
 - `byte_results: Some([("read", ByteResult(layout: OffsetLow, max_bytes: 4096))])`
   declares the owned byte result of header `read`. Each such header requires
   exactly one declaration. Other headers cannot have one.
@@ -957,8 +965,8 @@ build. Sites and `P`, `F` and `S` are as in FFI-3.
 | its SHA-256 equals the pin (first, before any byte is parsed) | `FFI-11: module F of P does not match its pin: expected sha256 E, found sha256 O` |
 | it starts with `\0asm` and has version 1: a core module, not a component (layer 1) | `FFI-11: module F of P is not a core WebAssembly module` |
 | it validates under exactly the **admitted features** (below), with Wasmtime's `wasmparser` at the pinned version (FFI-15) | `FFI-11: module F of P is not valid with the admitted features: D`, `D` being the validator's first error |
-| it defines exactly one memory and imports none, and the memory is exported under its declared name `N` (validation has already refused a second memory, a shared memory and a 64-bit memory) | `FFI-11: module F of P: X`, where `X` is `no memory`, `an imported memory` or `a memory not exported as N` |
-| every import is a distinct function with an exact static binding, signature and checked body (FFI-12) | `FFI-11: module F of P imports (MOD, NAME): D` |
+| it defines one memory exported under its declared name `N`, or imports exactly the declared private memory (validation has already refused a second memory, a shared memory and a 64-bit memory) | `FFI-11: module F of P: X`, where `X` is `no memory`, `an imported memory` or `a memory not exported as N` |
+| every remaining import is a distinct function with an exact static binding, signature and checked body (FFI-12) | `FFI-11: module F of P imports (MOD, NAME): D` |
 | it has no start function and exports no `_start` | `FFI-11: module F of P has a start function` or `… exports _start` |
 | the chosen initializer exists if declared and has type `[] -> []` | `… does not export N, declared at FFI-10` or `… exports N with a type other than [] -> []` |
 | each reached guest export exists with the core type derived from its header, and the allocator for any reached loan has type `[i32] -> [i32]` | `… does not export S, declared at SITE`, `… exports S as T, but its header gives U` or `… has loan parameters but no declared allocator` |
@@ -1036,6 +1044,41 @@ Failure leaves no partial output. The owned allocation remains charged
 until released. This grants no memory borrow and does not roll back direct
 host mutations.
 
+**Host allocation.** An optional declaration such as
+`allocator: Some(Allocator(slot: 0, heap_base: Some("base"), start: 128, end: 131072, alignment: 8, place_inputs: true, grow: false))`
+selects a function import by its zero-based position among function imports.
+That import has type `[i32] -> [i32]`. Its ordinary checked Hirsel target has
+the following signature, with the same body restrictions as every import.
+
+```hirsel
+pub fn alloc(mut state: u64, mut m: foreign.GuestMemory, n: u32,
+             alignment: u32, base: u32, input: u32, resume: u32, previous: u32) -> u64
+```
+
+The runtime charges and zeros one private state word per instance before
+initialization. Other imports use unit host state. The optional heap base
+names an immutable exported i32 whose unsigned value must fit initial memory
+and be at most start. Without this declaration the target receives zero.
+The guest reserves the nonempty region from a nonzero aligned start through
+end exclusive. It must fit the ceiling and exclude active data. Alignment
+is a power of two of at least eight. The runtime checks each allocation
+against current memory, the region, alignment and earlier live allocations.
+State and reservations end with the instance. There is no individual free. The policy, resolved base and input interval
+cost 72 bytes in addition to the 8-byte state. Each live nonempty guest
+allocation costs 16 bytes. Each nonempty allocation checks existing ranges
+for 1 + floor(log2(existing allocation count + 1)) steps.
+
+With `place_inputs`, this target also chooses the loan area before copying,
+with input set to one instead of zero. It cannot coexist with an explicit
+guest loan allocator. The low u32 of the reply gives the offset with zero
+high word. High word one instead requests that many additional pages as
+given by the low word. This requires `grow` and an initial invocation.
+Any other high word is invalid. The borrow ends before ordinary metered
+growth. The wrapper resumes once with fresh scoped access, resume set to
+one and previous set to the old page count or the u32 all-ones value on
+refusal. Both fields start at zero. The target branches on resume to continue the pending allocation without
+repeating earlier side effects. An admitted host allocation failure stops the run.
+
 **Loans are copies.** Linear memory is the module's, so a loan is never a pointer into Hirsel
 storage. FFI-5's loan rule gives each loan's elements, their representation and its length
 in elements, and a loan's **bytes** are its length times its element's size. When a call has
@@ -1052,8 +1095,7 @@ own place in the layout, which is nonzero, with length 0. After successful settl
 each exclusive loan's bytes are copied back into its Hirsel list, each NaN of a float loan as
 SEM-2's one NaN. The list's length never
 changes. On a guest stop, failure or cancellation, nothing is copied back, so an exclusive loan
-keeps its bytes from before the call. The allocator is the module's own code, and its fuel
-counts toward the call (FFI-13). Because a loan is a copy, a module that keeps a loan's address
+keeps its bytes from before the call. The guest allocator's fuel counts toward the call (FFI-13). With host placement the loan area reservation ends at publication. Because a loan is a copy, a module that keeps a loan's address
 after the call reads only its own memory. The FFI-1 native contract on loans has nothing left
 to protect, and a contained module is not bound by it.
 
@@ -1102,7 +1144,7 @@ and drops. Refuse borrowed storage, resources, user finalizers, shared mutable
 storage, capabilities, tasks, channels, regions, foreign pointers, code and
 callables at any depth.
 
-**Import signatures.** Each target is a named monomorphic capture-free
+**Import signatures.** Except for the declared host allocator, each target is a named monomorphic capture-free
 `pub fn` with parameters `(mut s: S, mut m: foreign.GuestMemory, p0: T0, ...)`.
 Only the trailing by-value scalars and result cross into Wasm. Each parameter
 and the single result may be `i32` or `u32` (core `i32`), `i64` or `u64`
@@ -1128,7 +1170,7 @@ cannot establish purity. Report the first forbidden edge with a deterministic pa
 during that invocation of the callback (OWN-19, OWN-21). Only direct helper
 reborrows are allowed. It cannot be constructed, copied, taken, returned, stored
 even inside another value, captured, compared, serialized, sent or yielded.
-No operation exposes an address or view of guest storage or grows it.
+No scoped operation exposes an address or view of guest storage or grows it. Only an authorized allocator may request growth after its borrow ends.
 
 The following `foreign` intrinsics take the memory first, by exclusive reborrow
 for stores and writes. Offsets and lengths are `u32`.
@@ -1477,7 +1519,11 @@ After the rows come the instance mode byte, memory, initializer and allocator
 names (empty for shorthand), then the export map count and text pairs in
 strictly increasing header-name order. The byte-result map follows in the same
 order, with a count and rows of header name, layout byte (0 for `OffsetLow`,
-1 for `LengthLow`) and little-endian u32 maximum. No machine pointer enters a recipe. Compute callback addresses first.
+1 for `LengthLow`) and little-endian u32 maximum. A presence byte and optional private memory
+row follow (namespace, field, initial, maximum), then a presence byte and
+optional allocator row (slot, heap base name or empty, start, end, alignment,
+input placement and growth). Presence and permission bytes are zero or one.
+No machine pointer enters a recipe. Compute callback addresses first.
 A cycle back to the guest is refused. Changing a helper changes the caller's
 revision even with identical guest bytes.
 

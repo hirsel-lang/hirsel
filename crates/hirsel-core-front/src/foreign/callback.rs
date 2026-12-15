@@ -17,6 +17,16 @@ pub struct CallbackLanes {
     pub waits: bool,
 }
 
+impl CallbackLanes {
+    pub fn is_allocator(&self) -> bool {
+        self.state.as_deref() == Some("u64")
+            && self.params == [Lane::U32; 6]
+            && self.result == Some(Lane::U64)
+            && !self.requesting
+            && !self.waits
+    }
+}
+
 impl Program<'_> {
     pub fn contained_callback(&self, function: &FnDecl) -> Result<CallbackLanes, String> {
         if !function.visibility.is_public() {

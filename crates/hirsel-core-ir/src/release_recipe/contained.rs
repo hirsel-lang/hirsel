@@ -69,6 +69,22 @@ impl ContainedImports {
             bytes.push(result.layout as u8);
             bytes.extend_from_slice(&result.max_bytes.to_le_bytes());
         }
+        bytes.push(u8::from(binding.imported_memory.is_some()));
+        if let Some(m) = &binding.imported_memory {
+            text(bytes, &m.namespace);
+            text(bytes, &m.field);
+            uleb(bytes, m.initial.into());
+            uleb(bytes, m.maximum.into());
+        }
+        bytes.push(u8::from(binding.host_allocator.is_some()));
+        if let Some(a) = &binding.host_allocator {
+            uleb(bytes, a.slot.into());
+            text(bytes, &a.heap_base);
+            uleb(bytes, a.start.into());
+            uleb(bytes, a.end);
+            uleb(bytes, a.alignment.into());
+            bytes.extend([u8::from(a.place_inputs), u8::from(a.grow)]);
+        }
     }
 
     pub(super) fn decode(input: &mut Read<'_, '_>) -> DecodeResult<Self> {
@@ -127,7 +143,7 @@ impl ContainedImports {
         };
         let memory = Wire::read(input)?;
         let initialize = Wire::read(input)?;
-        let loans = Wire::read(input)?;
+        let loans: String = Wire::read(input)?;
         let count = input.count()?;
         let exports = input.read_vec(count, |input| {
             let key: String = Wire::read(input)?;
@@ -158,8 +174,45 @@ impl ContainedImports {
         if !byte_results.windows(2).all(|pair| pair[0].0 < pair[1].0) {
             return Err(invalid("unordered Wasm byte results"));
         }
+        use hirsel_core_ids::{Allocator, PrivateMemory};
+        fn flag(input: &mut Read<'_, '_>) -> DecodeResult<bool> {
+            match input.take(1)?[0] {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(invalid("invalid Wasm binding flag")),
+            }
+        }
+        let imported_memory = if flag(input)? {
+            Some(PrivateMemory {
+                namespace: Wire::read(input)?,
+                field: Wire::read(input)?,
+                initial: input.index()?,
+                maximum: input.index()?,
+            })
+        } else {
+            None
+        };
+        let host_allocator = if flag(input)? {
+            let a = Allocator {
+                slot: input.index()?,
+                heap_base: Wire::read(input)?,
+                start: input.index()?,
+                end: input.unsigned()?,
+                alignment: input.index()?,
+                place_inputs: flag(input)?,
+                grow: flag(input)?,
+            };
+            if a.place_inputs && !loans.is_empty() {
+                return Err(invalid("conflicting loan allocators"));
+            }
+            Some(a)
+        } else {
+            None
+        };
         Ok(Self {
             binding: WasmBinding {
+                imported_memory,
+                host_allocator,
                 byte_results,
                 instances,
                 memory,

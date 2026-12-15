@@ -160,6 +160,17 @@ pub mod contained_v4 {
     pub const MODULE_MEMORY_LEN: usize = 72;
     pub const MODULE_INITIALIZE: u32 = 80;
     pub const MODULE_INITIALIZE_LEN: usize = 88;
+    pub const ALLOCATOR_MODULE_BYTES: usize = 144;
+    pub const HEAP_BASE: u32 = 96;
+    pub const HEAP_BASE_LEN: usize = 104;
+    pub const HEAP_END: usize = 112;
+    pub const HEAP_START: usize = 120;
+    pub const HEAP_ALIGNMENT: usize = 124;
+    pub const HEAP_STATE_BYTES: usize = 128;
+    pub const HEAP_SLOT: usize = 132;
+    pub const HEAP_PLACE_INPUTS: usize = 136;
+    pub const HEAP_GROW: usize = 137;
+    pub const REQUEST_GROW: u8 = 3;
 
     pub const MODE_TASK: u8 = 0;
     pub const MODE_PER_CALL: u8 = 1;
