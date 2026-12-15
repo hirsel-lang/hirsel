@@ -78,7 +78,6 @@ pub unsafe fn try_grow_in_place(
         let Backing::Dedicated(backing) = &header.backing else {
             return false;
         };
-        let reused_reservation = class.stride <= backing.extent(payload);
         if !backing.extend(payload, class.stride) {
             return false;
         }
@@ -89,7 +88,7 @@ pub unsafe fn try_grow_in_place(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .dedicated
-            .add_live(before, after, after > before, reused_reservation);
+            .add_live(before, after, after > before);
         #[cfg(any(
             feature = "unit-check",
             feature = "charge-observation",

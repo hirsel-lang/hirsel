@@ -38,27 +38,19 @@ impl DedicatedCache {
         self.retained.into_values().rev()
     }
 
-    /// When backing grows, return older stock above the live high-water mark.
-    /// Reusing a reservation can bring back a later phase of the same
-    /// workload, so leave room for its other extents.
+    /// When backing grows, return older stock above the live high-water mark
+    /// plus a bounded reuse margin so active growth sequences keep warm
+    /// extents without unbounded physical retention.
     #[inline(never)]
-    pub(super) fn add_live(
-        &mut self,
-        from: usize,
-        to: usize,
-        grew: bool,
-        reused_reservation: bool,
-    ) {
+    pub(super) fn add_live(&mut self, from: usize, to: usize, grew: bool) {
         self.demand = self.demand - from + to;
         self.peak_demand = self.peak_demand.max(self.demand);
         if !grew {
             return;
         }
-        let margin = if reused_reservation {
-            (self.peak_demand / 6).min(DEDICATED_REUSE_MARGIN)
-        } else {
-            0
-        };
+        let margin = (self.peak_demand / 6)
+            .next_multiple_of(page_bytes())
+            .min(DEDICATED_REUSE_MARGIN);
         while !self.retained.is_empty()
             && self.demand + self.retained_bytes > self.peak_demand + margin
         {
@@ -206,3 +198,7 @@ fn fitting_key(
         })
         .min()
 }
+
+#[cfg(test)]
+#[path = "dedicated_tests.rs"]
+mod tests;

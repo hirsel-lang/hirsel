@@ -479,13 +479,25 @@ mod tests {
         assert_eq!(reused, small);
         free(reused, SMALL);
 
-        // 1 MiB cannot reuse the 8 KiB page and raises the peak to 1 MiB, so
-        // keeping the 8 KiB page would hold more than the peak.
+        // 1 MiB cannot reuse the 64 KiB page, but 64 KiB fits within the
+        // bounded reuse margin above the 1 MiB peak. Retaining an additional
+        // 256 KiB exceeds that margin and evicts the oldest extent.
+        let large = allocate(LARGE, block::PLAIN);
+        // SAFETY: the test owns LARGE writable bytes.
+        unsafe { large.add(page_bytes()).write(0x5a) };
+        assert!(resident(small));
+        free(large, LARGE);
+        assert!(resident(large));
+        let over_margin = allocate(256 * 1024, block::GRAPH);
+        free(over_margin, 256 * 1024);
+        let next_peak = allocate(LARGE + 256 * 1024, block::PLAIN);
+        assert!(!resident(small));
+        free(next_peak, LARGE + 256 * 1024);
+        purge();
         let large = allocate(LARGE, block::PLAIN);
         let (base, len) = mapping(large);
         // SAFETY: the test owns LARGE writable bytes.
         unsafe { large.add(page_bytes()).write(0x5a) };
-        assert!(!resident(small));
         free(large, LARGE);
         assert!(resident(large));
 

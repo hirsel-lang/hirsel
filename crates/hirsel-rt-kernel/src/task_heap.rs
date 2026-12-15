@@ -36,7 +36,7 @@ pub fn before_foreign_return(pause: impl FnOnce() + 'static) {
 use crate::heap::SLAB;
 const _: () = assert!(size_of::<Payer>() == size_of::<*mut crate::limit::LimitRecord>());
 const NATIVE_KINDS: usize = abi_layout::NATIVE_PRIVATE_BYTES as usize + 1;
-// A reused reservation may coexist with other warm extents from its growth sequence.
+// Bounded physical slack above peak demand kept for warm extents in growth sequences.
 const DEDICATED_REUSE_MARGIN: usize = 4 << 20;
 // A block of another stride reuses a resident extent of at most this many
 // times its size, so live slack that only `free` returns stays bounded.
@@ -851,14 +851,14 @@ impl Heap {
             if !slab {
                 let payload = (*page.as_ref().slots.get()).first;
                 let backing = page.as_ref().backing.dedicated();
-                let reused_reservation = backing.start_allocation(class.stride);
+                let _ = backing.start_allocation(class.stride);
                 let before = backing.backed(payload);
                 let after = backing.use_extent(payload, class.stride);
                 heap.cache()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .dedicated
-                    .add_live(0, after, after > before, reused_reservation);
+                    .add_live(0, after, after > before);
             } else if (*page.as_ref().slots.get()).free.is_null() {
                 extend(heap, pages, page, class);
             }
