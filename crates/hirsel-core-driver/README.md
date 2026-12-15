@@ -392,6 +392,18 @@ It adds these independent measurements at each native phase and at run end:
 | `slack_bytes` | Unassigned region chunk tails, including tails stranded by refill. |
 | `peak_charged_bytes`, `peak_retained_bytes`, `peak_slack_bytes` | Independent lifetime maxima; the old peak field aliases peak charged. |
 | `phases` | `run_start`, `startup`, `main`, `run_end`, each with current fields and interval peaks. |
+| `budget_scopes` | One row per observed `bound bytes` attempt, in entry order. |
+| `budget_scopes_lost` | Attempts omitted after the report reaches the memory observer's default entry budget. A nonzero value means coverage is incomplete. |
+
+A row identifies the scheduler task (`task_id`, zero for the root), the
+run-local `scope_id` and the enclosing `parent_scope_id` or null. Its
+`peak_charged_bytes` is the maximum of `limit_bytes` minus available room.
+A parent reserves a nested budget once. Spending inside that budget does
+not charge the parent again. The `outcome` is `closed` for normal scope
+cleanup (including cancellation cleanup), `unwound` for context teardown,
+`open` at observation end, or `refused` for a failed entry with zero peak.
+Only closed and unwound scopes have complete lifetime peaks. Retained and
+slack measurements remain separate run and phase figures.
 
 Program stdout, stderr, exit status, Capacity boundaries and refund delivery stay
 the same. These are separate units: `retained - charged` is not slack, because
@@ -420,9 +432,13 @@ be used as performance samples. The compiler prints the same timing warning.
 Mixing observed emission with a shipping runtime fails at link time. Enabled
 mode samples successful runtime and inline admissions; it also retains actual
 empty-bound reservations that ordinary emission may cancel. Sampling changes
-execution cost, not language-visible event order. This mode currently follows
-the single-worker cooperative scheduler; a future multi-worker scheduler must
-provide a synchronized run observer before using it.
+execution cost while preserving language-visible event order. The observer
+travels with the executing unit across worker changes. It covers the tasks
+of that unit, including overlapping scopes. A separate unit contributes its
+reservation to the payer but has its own execution and scope identities.
+The report describes the observed schedule. Serial replay can have a different
+high water. Ordinary builds omit the scope table and its hooks. Live sampled
+memory profiles retain their own sampling and refusal rules.
 
 `hirsel test <package-dir> --set tests.root_limit=BYTES --runtime <archive>` discovers
 `@test` functions in the request's source modules, including private functions.

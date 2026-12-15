@@ -32,6 +32,10 @@ fn reserve(n: u64) -> u64 {
 pub fn main() -> Result[(), Exit] {
     let first = result.unwrap(bound bytes 160 { reserve(136) })
     let second = result.unwrap(bound bytes 160 { reserve(120) })
+    let nested = result.unwrap(bound bytes 160 {
+        result.unwrap(bound bytes 128 { reserve(112) })
+    })
+    if nested != 112 { return Error(Exit(status: 5)) }
     let refused = bound bytes 160 {
         bound bytes 300 { reserve(8) }
     }
@@ -71,6 +75,57 @@ pub fn main() -> Result[(), Exit] {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
+    let live_profiler = root.join(std::env::var_os("HIRSEL_CORE_RT_PROF_ARCHIVE").unwrap());
+    let refused = hirsel_native_fixtures::process::tape_request_command(
+        &args(
+            &["prof", "run"],
+            &live_profiler,
+            &["--mem=exact", "--out", profile.to_str().unwrap()],
+        ),
+        dir.path(),
+    )
+    .output()
+    .unwrap();
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && error.contains("a live memory profile is sampled"),
+        "{error}"
+    );
+    assert!(!profile.exists());
+    let live_runtime = root.join(std::env::var_os("HIRSEL_CORE_RT_OBSERVED_ARCHIVE").unwrap());
+    let live_path = dir.path().join("live.json");
+    let (code, _, err) = hirsel_native_fixtures::process::tape_request(
+        &args(
+            &["run"],
+            &live_runtime,
+            &["--logical-charge-report", live_path.to_str().unwrap()],
+        ),
+        dir.path(),
+    );
+    assert_eq!(code, Some(0), "live: {err}");
+    let live: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(live_path).unwrap()).unwrap();
+    assert_eq!(live["budget_scopes_lost"], 0);
+    let rows = live["budget_scopes"].as_array().unwrap();
+    let expected = [
+        (160, 136, None, "closed"),
+        (160, 120, None, "closed"),
+        (160, 128, None, "closed"),
+        (128, 112, Some(3), "closed"),
+        (160, 0, None, "closed"),
+        (300, 0, Some(5), "refused"),
+    ];
+    assert_eq!(rows.len(), expected.len(), "{live}");
+    for (i, (limit, peak, parent, outcome)) in expected.into_iter().enumerate() {
+        let row = &rows[i];
+        assert_eq!(row["scope_id"], i + 1);
+        assert_eq!(row["task_id"], 0);
+        assert_eq!(row["limit_bytes"], limit);
+        assert_eq!(row["peak_charged_bytes"], peak);
+        assert_eq!(row["parent_scope_id"], serde_json::json!(parent));
+        assert_eq!(row["outcome"], outcome);
+    }
+
     let (code, _, err) = hirsel_native_fixtures::process::tape_request_output(
         hirsel_native_fixtures::process::tape_request_command(
             &args(&["run"], &recording, &["--record", tape.to_str().unwrap()]),
@@ -97,6 +152,8 @@ pub fn main() -> Result[(), Exit] {
     assert_eq!(code, Some(0), "runtime metrics replay: {err}");
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(charges).unwrap()).unwrap();
+    assert_eq!(report["budget_scopes_lost"], 0);
+    assert_eq!(live["budget_scopes"], report["budget_scopes"]);
     let out = hirsel_native_fixtures::process::tape_request_command(
         &args(
             &["prof", "replay"],
@@ -176,6 +233,11 @@ pub fn main() -> Result[(), Exit] {
     .map(|(metric, expected)| {
         let measured = report[format!("peak_{metric}")].as_i64().unwrap();
         assert_eq!(measured, expected, "runtime peak {metric}");
+        assert_eq!(
+            live[format!("peak_{metric}")],
+            expected,
+            "live peak {metric}"
+        );
         (metric.to_owned(), measured, measured)
     });
     assert_eq!(peaks, runtime_peaks);
@@ -200,10 +262,28 @@ pub fn main() -> Result[(), Exit] {
         budgets,
         [
             (160, 136, false, false),
+            (160, 128, false, false),
             (160, 120, false, false),
+            (128, 112, false, false),
             (300, 0, true, true),
         ]
     );
+    let replay_scopes = db
+        .prepare(
+            "SELECT total_bytes FROM peak_snapshot WHERE metric='charged_bytes'
+         AND scope_id IS NOT NULL ORDER BY scope_id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let live_scopes = rows
+        .iter()
+        .filter(|row| row["outcome"] == "closed")
+        .map(|row| row["peak_charged_bytes"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(replay_scopes, live_scopes);
     let task_bytes: i64 = db.query_row(
         "SELECT sum(observed_count-freed_count) FROM mem_alloc_agg WHERE allocation_kind='task_storage'",
         [], |row| row.get(0),

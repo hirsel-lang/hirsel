@@ -75,7 +75,11 @@ impl Payer {
                 self.resize(true, bytes);
             } else {
                 // SAFETY: the running owner exclusively owns its local record.
-                unsafe { (*self.local()).available += bytes };
+                unsafe {
+                    #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
+                    self.observe((*self.local()).available);
+                    (*self.local()).available += bytes;
+                }
             }
             return;
         }

@@ -287,12 +287,26 @@ impl crate::funding::Operations for Scheduler {
     fn before_commit(&self) {
         crate::tasks::before_commit();
     }
-    #[cfg(feature = "prof")]
+    #[cfg(any(
+        feature = "prof",
+        feature = "charge-observation",
+        feature = "unit-check"
+    ))]
     fn slot(&self, slot: usize, available: u64) {
+        #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
+        crate::peak::scopes::sample(slot, available);
+        #[cfg(feature = "prof")]
         crate::mem_prof::slot(slot, available);
     }
-    #[cfg(feature = "prof")]
+    #[cfg(any(
+        feature = "prof",
+        feature = "charge-observation",
+        feature = "unit-check"
+    ))]
     fn forward(&self, original: usize, winner: usize) {
+        #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
+        crate::peak::scopes::forward(original, winner);
+        #[cfg(feature = "prof")]
         crate::mem_prof::forward(original, winner);
     }
     #[cfg(any(feature = "unit-check", feature = "charge-observation"))]

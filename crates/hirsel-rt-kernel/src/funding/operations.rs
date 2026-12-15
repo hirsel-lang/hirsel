@@ -64,9 +64,17 @@ pub trait Operations: Sync {
     }
     #[cfg(feature = "record")]
     fn before_commit(&self) {}
-    #[cfg(feature = "prof")]
+    #[cfg(any(
+        feature = "prof",
+        feature = "charge-observation",
+        feature = "unit-check"
+    ))]
     fn slot(&self, _slot: usize, _available: u64) {}
-    #[cfg(feature = "prof")]
+    #[cfg(any(
+        feature = "prof",
+        feature = "charge-observation",
+        feature = "unit-check"
+    ))]
     fn forward(&self, _original: usize, _winner: usize) {}
     #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
     fn sample(&self) {}

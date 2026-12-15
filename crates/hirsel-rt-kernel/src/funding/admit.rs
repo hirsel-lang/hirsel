@@ -30,7 +30,11 @@ impl Funding {
                     .operations
                     .refused(cap.requested, cap.available)
             })?;
-        #[cfg(feature = "prof")]
+        #[cfg(any(
+            feature = "prof",
+            feature = "charge-observation",
+            feature = "unit-check"
+        ))]
         parent.observe(record.available);
         #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
         parent.domain().operations.sample();
@@ -59,7 +63,11 @@ impl Payer {
     pub fn refund_frame(self, bytes: u64) {
         // SAFETY: the current record is canonical and task-exclusive.
         let r = unsafe { &mut *self.local() };
-        #[cfg(feature = "prof")]
+        #[cfg(any(
+            feature = "prof",
+            feature = "charge-observation",
+            feature = "unit-check"
+        ))]
         self.observe(r.available);
         r.available = r.available.wrapping_add(bytes);
     }
@@ -94,7 +102,11 @@ impl Payer {
                 .operations
                 .refused(cap.requested, cap.available)
         })?;
-        #[cfg(feature = "prof")]
+        #[cfg(any(
+            feature = "prof",
+            feature = "charge-observation",
+            feature = "unit-check"
+        ))]
         payer.observe(r.available);
         #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
         payer.domain().operations.sample();

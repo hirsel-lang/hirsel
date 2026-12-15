@@ -74,11 +74,19 @@ impl Payer {
             record.available = charge;
             record.outstanding = 0;
             let available = (*parent.local()).available;
-            #[cfg(feature = "prof")]
+            #[cfg(any(
+                feature = "prof",
+                feature = "charge-observation",
+                feature = "unit-check"
+            ))]
             parent.observe(available);
             (*target.links.get()).rank = root.rank.max(1);
             (*parent.local()).available = available.wrapping_add(charge);
-            #[cfg(feature = "prof")]
+            #[cfg(any(
+                feature = "prof",
+                feature = "charge-observation",
+                feature = "unit-check"
+            ))]
             parent
                 .domain()
                 .operations
@@ -129,7 +137,11 @@ impl Funding {
         // SAFETY: the task exclusively owns its live canonical context record.
         unsafe {
             let r = &mut *self.raw_local();
-            #[cfg(feature = "prof")]
+            #[cfg(any(
+                feature = "prof",
+                feature = "charge-observation",
+                feature = "unit-check"
+            ))]
             self.payer.get().observe(r.available);
             r.available = r.available.wrapping_add(ISOLATE_CELL);
         }

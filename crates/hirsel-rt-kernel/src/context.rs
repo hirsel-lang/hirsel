@@ -416,7 +416,17 @@ impl Context {
 
     #[inline]
     pub fn limit_enter(&mut self, bytes: u64) -> Result<(), Capacity> {
-        self.current.enter(bytes)?;
+        #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
+        let parent = self.limit_record().addr();
+        let admitted = self.current.enter(bytes);
+        #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
+        crate::peak::scopes::enter(
+            parent,
+            admitted.is_ok().then(|| self.limit_record().addr()),
+            self.running_id(),
+            bytes,
+        );
+        admitted?;
         self.entered_bound();
         Ok(())
     }
@@ -439,12 +449,19 @@ impl Context {
 
     fn unwind_bounds(&mut self) {
         while self.bound_depth != 0 {
-            self.limit_exit();
+            self.leave_bound(true);
         }
     }
 
     #[inline]
     pub fn limit_exit(&mut self) {
+        self.leave_bound(false);
+    }
+
+    #[inline]
+    fn leave_bound(&mut self, _unwind: bool) {
+        #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
+        crate::peak::scopes::exit(self.limit_record().addr(), self.available(), _unwind);
         self.bound_depth = self.bound_depth.wrapping_sub(1);
         #[cfg(feature = "prof")]
         {

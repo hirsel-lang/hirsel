@@ -48,7 +48,11 @@ impl Payer {
     pub(super) fn local(self) -> *mut LimitRecord {
         self.0.as_ptr().cast()
     }
-    #[cfg(feature = "prof")]
+    #[cfg(any(
+        feature = "prof",
+        feature = "charge-observation",
+        feature = "unit-check"
+    ))]
     pub(super) fn observe(self, available: u64) {
         self.domain()
             .operations
@@ -126,7 +130,11 @@ impl Payer {
                 // outstanding bytes prevent reuse of its stored payer slot.
                 unsafe {
                     let r = &mut *self.local();
-                    #[cfg(feature = "prof")]
+                    #[cfg(any(
+                        feature = "prof",
+                        feature = "charge-observation",
+                        feature = "unit-check"
+                    ))]
                     self.observe(r.available);
                     r.refund_block(bytes);
                 }
@@ -179,7 +187,11 @@ impl Payer {
             let links = &*self.links();
             let r = &mut *self.local();
             if links.parent.is_none() && (links.refs != 0 || r.outstanding != bytes) {
-                #[cfg(feature = "prof")]
+                #[cfg(any(
+                    feature = "prof",
+                    feature = "charge-observation",
+                    feature = "unit-check"
+                ))]
                 self.observe(r.available);
                 r.refund_block(bytes);
                 return;
@@ -298,7 +310,11 @@ impl Payer {
         // original slot.
         if bytes != 0 && root == self && unsafe { (*self.links_expanded()).refs != 0 } {
             let r = unsafe { &mut *self.local() };
-            #[cfg(feature = "prof")]
+            #[cfg(any(
+                feature = "prof",
+                feature = "charge-observation",
+                feature = "unit-check"
+            ))]
             self.observe(r.available);
             r.refund_block(bytes);
         } else {

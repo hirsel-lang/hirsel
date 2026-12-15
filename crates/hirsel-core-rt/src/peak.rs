@@ -460,3 +460,167 @@ mod tests {
         drop(outer);
     }
 }
+
+#[test]
+fn cancelling_a_child_preserves_both_overlapping_budget_peaks() {
+    use crate::tasks_tests::{layout, run};
+    use hirsel_rt_kernel::{block::Block, causes::Causes, tasks::*};
+
+    unsafe extern "C" fn child(c: *mut Context, _: *mut u8, input: *mut u8) -> u8 {
+        // SAFETY: parent pins the task id destination until join.
+        unsafe {
+            input.cast::<*mut u64>().read().write(running::current_id());
+            (*c).limit_enter(48).unwrap();
+            let block = Block::new(&*c, Some(40), 40, 8).unwrap();
+            hirsel_rt_kernel::tasks::checkpoint();
+            let status = hirsel_core_check_cancel(c, 9);
+            drop(block);
+            (*c).limit_exit();
+            status
+        }
+    }
+
+    unsafe extern "C" fn parent(c: *mut Context, out: *mut u8, _: *mut u8) -> u8 {
+        // SAFETY: root owns the child, its result and the id slot until join.
+        unsafe {
+            let observation = Run::start(&*c);
+            (*c).limit_enter(512).unwrap();
+            let mut id = 0u64;
+            let mut dest = &raw mut id;
+            let h = hirsel_core_spawn(
+                c,
+                0,
+                64,
+                (&raw mut dest).cast(),
+                child,
+                layout::<*mut u64, ()>(0),
+                0,
+            );
+            assert!(!h.task.is_null());
+            hirsel_rt_kernel::tasks::checkpoint();
+            assert_ne!(id, 0);
+            let held = Block::new(&*c, Some(80), 80, 8).unwrap();
+            hirsel_core_cancel(c, h.task);
+            let mut unit = 0u8;
+            let join = hirsel_core_join(c, h.task, &raw mut unit, 10);
+            assert_eq!((join.kind, join.status), (2, 0));
+            drop(Causes::from_raw(join.causes));
+            drop(held);
+            (*c).limit_exit();
+            drop(observation);
+            out.cast::<u64>().write(id);
+        }
+        0
+    }
+
+    let (id, _) = run(parent, ());
+    assert_eq!(LAST.get(), 256 + 32 + 512);
+    LAST_REPORT.with_borrow(|json| {
+        assert!(json.contains(r#""task_id":0,"parent_scope_id":null,"limit_bytes":512,"peak_charged_bytes":432,"outcome":"closed""#), "{json}");
+        assert!(json.contains(&format!(r#""task_id":{id},"parent_scope_id":null,"limit_bytes":48,"peak_charged_bytes":40,"outcome":"closed""#)), "{json}");
+    });
+}
+
+#[test]
+fn charged_scope_follows_a_unit_between_workers() {
+    use hirsel_rt_kernel::units::{here, launch, one_turn, park, spawn_job};
+    use std::{sync::mpsc::channel, time::Duration};
+    if hirsel_test_platform::process::run_isolated(
+        "peak::charged_scope_follows_a_unit_between_workers",
+    ) {
+        return;
+    }
+    let timeout = Duration::from_secs(5);
+    let (release, other) = channel();
+    let other = std::sync::Mutex::new(other);
+    let status = launch(2, 2, 0, 2, &|| {
+        let start = here().unwrap();
+        if start.unit != 0 {
+            let unit = other.lock().unwrap().recv_timeout(timeout).unwrap();
+            hirsel_rt_kernel::unit::wake_key(unit);
+            return 0;
+        }
+        let mut c = context::new(1024);
+        let observation = Run::start(&c);
+        c.limit_enter(224).unwrap();
+        c.current.admit(Some(96)).unwrap();
+        let unit = hirsel_rt_kernel::unit::current_key();
+        let (done, original) = channel();
+        let release = release.clone();
+        // The helper inherits the parking worker's private slot. Hold that
+        // worker until the second root has woken this unit on its own worker.
+        spawn_job(one_turn(move || {
+            release.send(unit).unwrap();
+            original.recv_timeout(timeout).unwrap();
+        }))
+        .unwrap();
+        park(None);
+        let end = here().unwrap();
+        done.send(()).unwrap();
+        assert_eq!(start.unit, end.unit);
+        assert_ne!(start.slot, end.slot);
+        c.current.admit(Some(64)).unwrap();
+        c.current.refund(160);
+        c.limit_exit();
+        drop(observation);
+        assert_eq!(LAST.get(), 224);
+        LAST_REPORT.with_borrow(|json| {
+            assert!(
+                json.contains(r#""limit_bytes":224,"peak_charged_bytes":160,"outcome":"closed""#),
+                "{json}"
+            );
+        });
+        0
+    });
+    assert_eq!(status, 0);
+}
+
+#[test]
+fn forwarding_and_unwind_preserve_logical_scope_identity() {
+    let mut c = context::new(2048);
+    let observation = Run::start(&c);
+    c.limit_enter(768).unwrap();
+    let original = c.limit_record();
+    c.limit_enter(256).unwrap();
+    c.limit_enter(96).unwrap();
+    c.current.admit(Some(32)).unwrap();
+    // SAFETY: the outstanding charge pins the payer through both merges.
+    let payer = unsafe { c.current.payer() };
+    c.limit_exit();
+    c.limit_exit();
+    assert_ne!(original, c.limit_record());
+    c.current.admit(Some(360)).unwrap();
+    payer.refund(32);
+    c.current.refund(360);
+    drop(c);
+    drop(observation);
+    LAST_REPORT.with_borrow(|json| {
+        assert!(json.contains(r#""limit_bytes":768,"peak_charged_bytes":392,"outcome":"unwound""#), "{json}");
+        assert!(json.contains(r#""parent_scope_id":1,"limit_bytes":256,"peak_charged_bytes":96,"outcome":"closed""#), "{json}");
+        assert!(json.contains(r#""parent_scope_id":2,"limit_bytes":96,"peak_charged_bytes":32,"outcome":"closed""#), "{json}");
+    });
+}
+
+#[test]
+fn exhausted_report_counts_omissions_without_closing_a_tracked_parent() {
+    let mut c = context::new(1024);
+    let observation = Run::start(&c);
+    c.limit_enter(128).unwrap();
+    let capacity = hirsel_core_ids::prof_settings::MEM_ENTRIES.default;
+    for _ in 1..capacity {
+        c.limit_enter(8).unwrap();
+        c.limit_exit();
+    }
+    c.limit_enter(48).unwrap();
+    assert!(c.limit_enter(49).is_err());
+    c.limit_exit();
+    c.current.admit(Some(80)).unwrap();
+    c.current.refund(80);
+    c.limit_exit();
+    drop(observation);
+    LAST_REPORT.with_borrow(|json| {
+        assert_eq!(json.matches("\"scope_id\":").count() as u64, capacity);
+        assert!(json.contains(r#""budget_scopes_lost":2,"budget_scopes":["#));
+        assert!(json.contains(r#""limit_bytes":128,"peak_charged_bytes":80,"outcome":"closed""#));
+    });
+}

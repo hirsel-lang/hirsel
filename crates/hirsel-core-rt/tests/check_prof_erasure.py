@@ -43,6 +43,11 @@ def check(path, mode):
         if (symbol in defined) != enabled:
             errors.append(f"unexpected presence or absence of {symbol}")
     data = path.read_bytes()
+    if (b"budget_scopes_lost" in data) != observed:
+        errors.append("unexpected presence or absence of charged scope report")
+    if not observed:
+        errors.extend(sorted({line.strip() for line in symbols.splitlines()
+                              if "hirsel_rt_kernel::peak::" in line}))
     for signature in SIGNATURES:
         if (signature in data) != prof:
             errors.append(f"unexpected presence or absence of {signature!r}")

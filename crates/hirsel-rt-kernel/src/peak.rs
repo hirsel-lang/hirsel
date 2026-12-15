@@ -9,6 +9,9 @@ use std::{
     fmt::Write,
 };
 
+#[path = "peak_scopes.rs"]
+pub(crate) mod scopes;
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Figures {
     pub charged: u64,
@@ -51,6 +54,7 @@ pub struct Observation {
     allocations: BTreeMap<usize, usize>,
     regions: BTreeMap<usize, Region>,
     phases: Vec<Phase>,
+    scopes: scopes::Scopes,
 }
 impl Observation {
     pub fn sample(&mut self) {
@@ -104,7 +108,9 @@ impl Observation {
             phase.peak.json(&mut out, "peak_");
             out.push('}');
         }
-        out.push_str("]}\n");
+        out.push(']');
+        self.scopes.json(&mut out);
+        out.push_str("}\n");
         out
     }
 }
@@ -199,6 +205,7 @@ impl Run {
                 allocations: BTreeMap::new(),
                 regions: BTreeMap::new(),
                 phases: Vec::new(),
+                scopes: scopes::Scopes::default(),
             })
         });
         LAST.set(0);
@@ -384,7 +391,7 @@ pub unsafe extern "C" fn hirsel_core_memory_report(len: *mut usize) -> *const u8
     })
 }
 #[cfg(feature = "charge-observation")]
-const EMPTY_REPORT: &str = "{\"observation_mode\":true,\"metric_version\":2,\"peak_root_reserved_bytes\":0,\"charged_bytes\":0,\"retained_bytes\":0,\"slack_bytes\":0,\"peak_charged_bytes\":0,\"peak_retained_bytes\":0,\"peak_slack_bytes\":0,\"phases\":[]}\n";
+const EMPTY_REPORT: &str = "{\"observation_mode\":true,\"metric_version\":2,\"peak_root_reserved_bytes\":0,\"charged_bytes\":0,\"retained_bytes\":0,\"slack_bytes\":0,\"peak_charged_bytes\":0,\"peak_retained_bytes\":0,\"peak_slack_bytes\":0,\"phases\":[],\"budget_scopes_lost\":0,\"budget_scopes\":[]}\n";
 /// Record a native harness phase endpoint and start the next peak interval.
 /// No language operation, admission, refund delivery or scheduler event.
 /// # Safety

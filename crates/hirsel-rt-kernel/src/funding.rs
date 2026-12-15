@@ -289,7 +289,11 @@ impl Forest {
         // SAFETY: the recipient owns both the original parent and the merged
         // record through this fold.
         let available = unsafe { (*parent.local()).available };
-        #[cfg(feature = "prof")]
+        #[cfg(any(
+            feature = "prof",
+            feature = "charge-observation",
+            feature = "unit-check"
+        ))]
         parent.observe(available);
         let parent_available = available.wrapping_add(unused);
         let parent_live = self.record(parent).live;
@@ -311,7 +315,11 @@ impl Forest {
         }
         self.record_mut(winner).live = parent_live;
         unsafe { (*winner.local()).available = parent_available };
-        #[cfg(feature = "prof")]
+        #[cfg(any(
+            feature = "prof",
+            feature = "charge-observation",
+            feature = "unit-check"
+        ))]
         parent
             .domain()
             .operations
@@ -341,7 +349,11 @@ impl Forest {
         // SAFETY: the recipient owns credits along this ordered route.
         let outstanding = unsafe {
             let recipient = root.local();
-            #[cfg(feature = "prof")]
+            #[cfg(any(
+                feature = "prof",
+                feature = "charge-observation",
+                feature = "unit-check"
+            ))]
             root.observe((*recipient).available);
             (*recipient).available = (*recipient).available.wrapping_add(bytes);
             let original = payer.local();
@@ -714,7 +726,11 @@ impl Funding {
         }
         // SAFETY: the restored parent is live and canonical.
         unsafe {
-            #[cfg(feature = "prof")]
+            #[cfg(any(
+                feature = "prof",
+                feature = "charge-observation",
+                feature = "unit-check"
+            ))]
             self.payer.get().observe((*self.raw_local()).available);
             (*self.raw_local()).available = (*self.raw_local()).available.wrapping_add(unused);
         }
@@ -750,7 +766,11 @@ impl Funding {
         }
         let unused = unsafe { (*child.local()).available };
         unsafe {
-            #[cfg(feature = "prof")]
+            #[cfg(any(
+                feature = "prof",
+                feature = "charge-observation",
+                feature = "unit-check"
+            ))]
             parent.observe((*parent.local()).available);
             (*parent.local()).available = (*parent.local()).available.wrapping_add(unused);
         }

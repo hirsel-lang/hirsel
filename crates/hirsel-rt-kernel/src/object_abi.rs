@@ -771,6 +771,8 @@ pub unsafe fn inline_own_free_current(
     }
     // SAFETY: lowering proves the current record paid these outstanding bytes.
     unsafe {
+        #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
+        crate::peak::scopes::sample(context.limit_record().addr(), context.available());
         (*context.limit_record()).available =
             (*context.limit_record()).available.wrapping_add(charge);
         (*context.limit_record()).outstanding =
