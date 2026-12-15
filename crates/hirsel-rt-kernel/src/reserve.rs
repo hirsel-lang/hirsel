@@ -105,19 +105,28 @@ pub unsafe extern "C" fn hirsel_core_reserve_enter(
     context: *mut Context,
     word: u64,
 ) -> IsolateEnter {
-    // SAFETY: the caller passes its live context and exclusively owned reserve.
-    let (context, reserve) = unsafe { (&mut *context, reserve(word)) };
-    let entered = reserve.cell.is_some();
-    if entered {
+    IsolateEnter {
+        // SAFETY: the caller passes its live context and exclusively owned reserve.
+        entered: unsafe { enter(&mut *context, word) },
+        available: 0,
+    }
+}
+
+/// # Safety
+/// `word` is the task's exclusively owned reserve with no open step.
+#[inline(always)]
+pub unsafe fn enter(context: &mut Context, word: u64) -> bool {
+    // SAFETY: the caller owns the live reserve.
+    let reserve = unsafe { reserve(word) };
+    if reserve.cell.is_some() {
         debug_assert!(
             context.scratch.is_some(),
             "hirsel_core_reserve_new made the scratch"
         );
         reserve.frame.open(context, None);
-    }
-    IsolateEnter {
-        entered,
-        available: 0,
+        true
+    } else {
+        false
     }
 }
 
@@ -127,11 +136,16 @@ pub unsafe extern "C" fn hirsel_core_reserve_enter(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_reserve_leave(context: *mut Context, _word: u64) {
     // SAFETY: the producer closes the reserve's own top frame.
-    unsafe {
-        let context = &mut *context;
-        let frame = isolate::close(context);
-        context.causes = std::mem::take(&mut frame.saved);
-    }
+    unsafe { leave(&mut *context) }
+}
+
+/// # Safety
+/// The top frame belongs to the reserve whose body just returned.
+#[inline]
+pub unsafe fn leave(context: &mut Context) {
+    // SAFETY: the caller holds the returned step's open frame.
+    let frame = unsafe { isolate::close(context) };
+    context.causes = std::mem::take(&mut frame.saved);
 }
 
 /// Catch a failed step under FAIL-16. When the body used the current

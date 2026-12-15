@@ -60,7 +60,7 @@ impl FunctionEmitter<'_> {
     pub(super) fn contain_enter(
         &mut self,
         order: u64,
-        bytes: &Value,
+        operand: &Value,
         steps: &Value,
         step_row: usize,
     ) -> (Value, Value) {
@@ -76,7 +76,7 @@ impl FunctionEmitter<'_> {
                 ptr(CONTEXT),
                 ptr(Local::Bound(step_row)),
                 word(int(order)),
-                word(bytes.clone()),
+                word(operand.clone()),
                 word(steps.clone()),
                 word(site),
             ],
@@ -89,6 +89,11 @@ impl FunctionEmitter<'_> {
     /// row leaves for every row of the group and records how many; each later
     /// row then spends one, and calls for itself only when reached another way.
     pub(super) fn leave(&mut self, name: native_import::Symbol) {
+        if self.contain.prepared_leaves.contains(&self.row) {
+            self.neutral_step_call = false;
+            self.runtime_void(hirsel_core_contain_leave, &[ptr(CONTEXT), word(int(0x42))]);
+            return;
+        }
         if let Some(&layers) = self.contain.leaves.get(&self.row) {
             let steps = (0..16).any(|n| (layers >> (4 * n)) & 15 == Layer::Steps as u64);
             self.neutral_step_call &= !steps;

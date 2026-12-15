@@ -284,7 +284,7 @@ impl Cx<'_, '_, '_> {
         self.dead |= was_dead;
         (result, value)
     }
-    pub(super) fn step_error(
+    pub(in crate::body) fn step_error(
         &mut self,
         error: TyId,
         steps: Option<ValueId>,

@@ -697,7 +697,7 @@ pub(crate) fn ledger_of(
 
 fn handler(b: &Body, bi: usize) -> bool {
     let insts = b.blocks[bi].insts.get(&b.insts).unwrap_or_default();
-    insts.iter().position(|i| catch(b, i)) == Some(0)
+    insts.first().is_some_and(|i| catch(b, i))
 }
 fn catch(b: &Body, i: &Inst) -> bool {
     matches!(*i, Inst::Call { call } if matches!(b.calls[call.index()].callee, Callee::Runtime(RtOp::IsolateCatch { .. })))
@@ -728,11 +728,8 @@ fn no_catch(b: &Body, budget: &Debit<'_>) -> Result<(), Error> {
         })
         .map_err(Error::Invalid)?;
     }
-    for e in &b.edges {
-        need(!handler(b, e.target.index()), || {
-            format!("b{}: a handler entered by an edge", e.target.0)
-        })
-        .map_err(Error::Invalid)?;
+    if b.edges.iter().any(|e| handler(b, e.target.index())) {
+        raised::reserve_continuations(b, &scratch)?;
     }
     need(b.blocks.is_empty() || !handler(b, 0), || {
         "the entry block is a handler".into()

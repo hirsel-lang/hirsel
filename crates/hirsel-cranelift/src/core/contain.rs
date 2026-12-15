@@ -9,7 +9,7 @@ const P: Ty = RAW_PTR;
 const U: Ty = Ty::Scalar(Scalar::U64);
 
 pub(super) struct State {
-    plan: Plan,
+    pub(super) plan: Plan,
     pub row: usize,
     entered: HashMap<usize, (Value, Value)>,
     leave_credit: Option<StackSlot>,
@@ -70,7 +70,7 @@ impl Function<'_, '_, '_> {
     pub fn contain_enter(
         &mut self,
         order: i64,
-        bytes: Value,
+        operand: Value,
         steps: Value,
         step_row: usize,
     ) -> Result<(Value, Value)> {
@@ -85,7 +85,7 @@ impl Function<'_, '_, '_> {
             hirsel_core_contain_enter,
             &[P, P, U, U, U, U],
             &[U, U],
-            &[bound, order, bytes, steps, site],
+            &[bound, order, operand, steps, site],
         )?;
         let made = (values[0], values[1]);
         self.contain.entered.insert(self.contain.row, made);
@@ -132,6 +132,16 @@ impl Function<'_, '_, '_> {
     /// row leaves for every row of the group and records how many; each later
     /// row then spends one, and calls for itself only when reached another way.
     pub fn leave(&mut self, name: native_import::Symbol) -> Result<()> {
+        if self
+            .contain
+            .plan
+            .prepared_leaves
+            .contains(&self.contain.row)
+        {
+            let layers = self.b.ins().iconst(types::I64, 0x42);
+            self.ctx_call(hirsel_core_contain_leave, &[P, U], &[], &[layers])?;
+            return Ok(());
+        }
         if let Some(&layers) = self.contain.plan.leaves.get(&self.contain.row) {
             let slot = self.contain.leave_credit.unwrap();
             let word = self.b.ins().iconst(types::I64, layers as i64);

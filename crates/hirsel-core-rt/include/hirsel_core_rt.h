@@ -201,12 +201,13 @@ void hirsel_core_free(void *, uint64_t remaining_charge);
 HirselCoreAllocation hirsel_core_limit_enter(HirselCoreContext *, uint64_t bytes);
 void hirsel_core_limit_exit(HirselCoreContext *);
 /* PACK-12. One call for two enters and one for a run of leaves. order 0 enters
-   the byte bound then the step bound, 1 the reverse; layers counts the enters
+   the byte bound then the step bound, 1 the reverse, 2 a live reserve then
+   the step bound. word is the byte limit or reserve. layers counts the enters
    made and room is the byte bound's available result. Leave takes its scopes
-   innermost first, four bits each from the low end: 1 bytes, 2 steps, 3 isolate. */
+   innermost first, four bits each from the low end: 1 bytes, 2 steps, 3 isolate, 4 reserve. */
 typedef struct { uint64_t layers; uint64_t room; } HirselCoreEntered;
 HirselCoreEntered hirsel_core_contain_enter(HirselCoreContext *, void *bound,
-    uint64_t order, uint64_t bytes, uint64_t steps, uint64_t site);
+    uint64_t order, uint64_t word, uint64_t steps, uint64_t site);
 void hirsel_core_contain_leave(HirselCoreContext *, uint64_t layers);
 typedef struct HirselCoreRegion HirselCoreRegion;
 HirselCoreRegion *hirsel_core_region_open(const HirselCoreContext *);

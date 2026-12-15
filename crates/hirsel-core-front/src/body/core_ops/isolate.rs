@@ -12,7 +12,7 @@ impl Cx<'_, '_, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        let at = usize::from(prepared);
+        let at = if prepared { 2 } else { 0 };
         let args = self.kids(n);
         let argument = args.get(at + 1).copied().unwrap_or(n);
         let body = vals.get(at).copied().flatten();
@@ -43,7 +43,7 @@ impl Cx<'_, '_, '_> {
             .map(|p| subst(&mut self.t, p.ty, types))
             .unwrap_or(ERROR);
         let reserve = if prepared {
-            Some(vals.first().copied().flatten()?)
+            Some((vals[0]?, vals[1]?))
         } else {
             None
         };
@@ -97,7 +97,7 @@ impl Cx<'_, '_, '_> {
         &mut self,
         body_ty: TyId,
         body: ValueId,
-        reserve: Option<ValueId>,
+        reserve: Option<(ValueId, ValueId)>,
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
@@ -126,7 +126,7 @@ impl Cx<'_, '_, '_> {
             })
             .is_none_or(|(_, _, fresh)| fresh);
         let to = self.result_place(result, result_id, n);
-        let word = reserve.map(Arg::Value);
+        let word = reserve.map(|(word, _)| Arg::Value(word));
         let word = word.as_slice();
         let prepared = reserve.is_some();
         let enter = RtOp::IsolateEnter { reserve: prepared };
@@ -173,10 +173,27 @@ impl Cx<'_, '_, '_> {
             }
             _ => None,
         };
-        let outer = std::mem::replace(&mut self.destination, payload_at.map(|at| (n, at, fresh)));
-        let returned = self.call_lowered_fail(body_ty, body, n, handler);
-        self.destination = outer;
-        self.runtime_row(RtOp::IsolateLeave { reserve: prepared }, word, n);
+        let returned = if let Some((_, steps)) = reserve {
+            self.prepared_body(
+                body_ty,
+                body,
+                steps,
+                word,
+                handler,
+                payload,
+                payload_at?,
+                fresh,
+                n,
+            )?;
+            None
+        } else {
+            let outer =
+                std::mem::replace(&mut self.destination, payload_at.map(|at| (n, at, fresh)));
+            let value = self.call_lowered_fail(body_ty, body, n, handler);
+            self.destination = outer;
+            self.runtime_row(RtOp::IsolateLeave { reserve: false }, &[], n);
+            value
+        };
         self.inst(
             Inst::SetCase {
                 address: to,
@@ -272,5 +289,89 @@ impl Cx<'_, '_, '_> {
         let value = self.pointer(to, n);
         self.temp(result, Some(value));
         Some(value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepared_body(
+        &mut self,
+        body_ty: TyId,
+        body: ValueId,
+        steps: ValueId,
+        word: &[Arg],
+        handler: BlockId,
+        timed: TyId,
+        to: AddressId,
+        fresh: bool,
+        n: NodeId,
+    ) -> Option<()> {
+        let Some((_, output, Some(error))) = self.result_parts(timed) else {
+            self.gap(n, "prepared step needs a timed result");
+            return None;
+        };
+        // The callback charge belongs to the caller's window, inside the reserve.
+        self.callback_step_to(n, Some(handler));
+        let [entered, site, ..] = self.runtime_row(RtOp::StepEnter, &[Arg::Value(steps)], n)?;
+        let run = self.new_block(&[]);
+        let failed = self.new_block(&[]);
+        let timeout = self.new_block(&[Ty::Scalar(Scalar::U64)]);
+        let done = self.new_block(&[]);
+        let yes = self.edge(run, &[]);
+        let no = self.edge(timeout, &[site]);
+        self.end(
+            Terminator::Branch {
+                condition: entered,
+                yes,
+                no,
+            },
+            Some(n),
+        );
+
+        self.start(run);
+        self.inst(
+            Inst::SetCase {
+                address: to,
+                case: 0,
+            },
+            n,
+        );
+        let id = self.runtime_type(output, n)?;
+        let dest = self.field_destination(to, &[Step::CaseField { case: 0, field: 0 }], id, n);
+        let outer = self.destination.replace((n, dest, fresh));
+        let value = self.call_lowered_with_fail(
+            body_ty,
+            body,
+            &[],
+            &[],
+            n,
+            closures::CallFailure::Handler(failed),
+            closures::Entry::Core,
+        );
+        self.destination = outer;
+        self.runtime_row(RtOp::StepLeave, &[], n);
+        self.runtime_row(RtOp::IsolateLeave { reserve: true }, word, n);
+        self.install(dest, Rep::Place(id), value, n);
+        self.jump(done, &[], n);
+
+        self.start(failed);
+        let [caught, site, ..] = self.runtime_row(RtOp::StepCatch, &[], n)?;
+        let yes = self.edge(timeout, &[site]);
+        let no = self.edge(handler, &[]);
+        self.end(
+            Terminator::Branch {
+                condition: caught,
+                yes,
+                no,
+            },
+            Some(n),
+        );
+
+        self.start(timeout);
+        self.runtime_row(RtOp::IsolateLeave { reserve: true }, word, n);
+        let site = self.block_params(timeout)[0];
+        let value = self.step_error(error, Some(steps), site, n);
+        self.runtime_case_payload(to, 1, error, value, n);
+        self.jump(done, &[], n);
+        self.start(done);
+        Some(())
     }
 }

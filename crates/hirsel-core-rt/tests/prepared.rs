@@ -1,6 +1,7 @@
 //! Prepared steps (1B): a step entered through its reserve makes no allocator
 //! call, free or mutex acquisition on its own thread, on success, failure,
 //! timeout, cancellation and refusal, and its cell's charge stays exact.
+use hirsel_core_rt::contain::{hirsel_core_contain_enter, hirsel_core_contain_leave};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::{
@@ -103,17 +104,16 @@ fn step(context: &mut Context, reserve: u64, body: Body) -> Outcome {
     let mut bound = steps::Slot::new();
     // SAFETY: the fixture owns the context and reserve exclusively and pairs rows.
     unsafe {
-        let enter = hirsel_core_reserve_enter(context, reserve);
-        if !enter.entered {
+        let enter = hirsel_core_contain_enter(context, bound.get(), 2, reserve, LIMIT, 0);
+        if enter.layers == 0 {
             // The lowering reads every refusal as the spent variant.
-            assert_eq!(enter.available, 0);
+            assert_eq!(enter.room, 0);
             return Outcome::Refused;
         }
-        assert!(steps::hirsel_core_step_enter(context, bound.get(), LIMIT));
+        assert_eq!(enter.layers, 2);
         match body {
             Body::Returns => {
-                steps::hirsel_core_step_leave(context);
-                hirsel_core_reserve_leave(context, reserve);
+                hirsel_core_contain_leave(context, 0x42);
                 Outcome::Returned
             }
             Body::TimesOut => {
@@ -130,7 +130,7 @@ fn step(context: &mut Context, reserve: u64, body: Body) -> Outcome {
                     cause::CANCELLED
                 };
                 causes::record(context, Cause::new(kind, 7));
-                steps::hirsel_core_step_leave(context);
+                assert!(!steps::hirsel_core_step_catch(context).caught);
                 let caught = hirsel_core_reserve_catch(context, reserve);
                 if caught.status == 1 {
                     assert!(caught.causes.is_null());
@@ -263,6 +263,15 @@ fn a_step_nested_in_outer_scopes_stays_quiet() {
     }
     // Prepared at this depth: the step's own bound is the third.
     let reserve = prepared(ctx);
+    quiet("unfunded step bound", || {
+        let mut slot = steps::Slot::new();
+        // SAFETY: only the reserve opens on refusal by the 5,000-step parent.
+        unsafe {
+            let enter = hirsel_core_contain_enter(ctx, slot.get(), 2, reserve, 5_001, 7);
+            assert_eq!((enter.layers, enter.room), (1, 0));
+            hirsel_core_reserve_leave(ctx, reserve);
+        }
+    });
     for body in [Body::Returns, Body::TimesOut, Body::Faults] {
         let outcome = quiet("nested step", || step(ctx, reserve, body));
         assert_ne!(outcome, Outcome::Refused, "{body:?}");

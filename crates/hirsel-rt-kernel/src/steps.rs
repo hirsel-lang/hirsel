@@ -575,10 +575,16 @@ pub unsafe extern "C" fn hirsel_core_step_enter_at(
     context: *mut Context,
     bound: *mut u8,
     steps: u64,
-    _site: u64,
+    site: u64,
 ) -> bool {
-    // SAFETY: the caller provides its live exclusive task context.
-    let context = unsafe { &mut *context };
+    // SAFETY: the caller provides its exclusive task context and frame slot.
+    unsafe { enter_at(&mut *context, bound, steps, site) }
+}
+
+/// # Safety
+/// As for [`hirsel_core_step_enter_at`].
+#[inline(always)]
+pub unsafe fn enter_at(context: &mut Context, bound: *mut u8, steps: u64, _site: u64) -> bool {
     #[cfg(feature = "testing")]
     let steps = context
         .step_observation

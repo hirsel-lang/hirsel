@@ -341,11 +341,19 @@ impl FunctionEmitter<'_> {
             RtOp::IsolateEnter { reserve: false } => {
                 self.native_call(hirsel_core_isolate_enter, &[B, U], &[ptr(CONTEXT)])
             }
-            RtOp::IsolateEnter { reserve: true } => self.native_call(
-                hirsel_core_reserve_enter,
-                &[B, U],
-                &[ptr(CONTEXT), word(args[0].clone())],
-            ),
+            RtOp::IsolateEnter { reserve: true } => {
+                if let Some(enter) = self.contain.enters.get(&self.row).copied() {
+                    let steps = self.contain_operand(enter.operand);
+                    let (made, room) = self.contain_enter(2, &args[0], &steps, enter.second);
+                    vec![self.made(Predicate::Ne, &made, 0), room]
+                } else {
+                    self.native_call(
+                        hirsel_core_reserve_enter,
+                        &[B, U],
+                        &[ptr(CONTEXT), u(&args[0])],
+                    )
+                }
+            }
             RtOp::ReserveRefill => self.native_call(
                 hirsel_core_reserve_refill,
                 &[B, U],
@@ -356,10 +364,9 @@ impl FunctionEmitter<'_> {
                 Vec::new()
             }
             RtOp::IsolateLeave { reserve: true } => {
-                self.runtime_void(
-                    hirsel_core_reserve_leave,
-                    &[ptr(CONTEXT), word(args[0].clone())],
-                );
+                if !self.contain.closed_reserve(self.row) {
+                    self.runtime_void(hirsel_core_reserve_leave, &[ptr(CONTEXT), u(&args[0])]);
+                }
                 Vec::new()
             }
             RtOp::ReserveDrop => {

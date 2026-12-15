@@ -596,10 +596,10 @@
 //!   ... Error(Capacity { available: room })   ; the body is not called
 //! ```
 //!
-//! A **handler** is a block whose first instruction is `rt.isolate_catch`. wf
-//! refuses a catch anywhere else, a handler entered by an edge (only failure
-//! successors enter it, so the chain is never empty there), and an entry block that
-//! is one; its failure-path walk (FAIL-14) stops at a handler. Between `enter` and
+//! A **handler** starts with `rt.isolate_catch` or `rt.reserve_catch`. Only failure
+//! continuations enter it. A sole `rt.step_catch` reached only on failure can pass
+//! the live chain on false as the only edge to a reserve handler. The failure-path
+//! walk (FAIL-14) stops at a handler. Between `enter` and
 //! its `leave` or catch, the producer names the body's call (and the cleanup of
 //! anything the isolate's own frame made since `enter`) with failure successors
 //! that reach the handler, so every exit of the activation passes exactly one of the

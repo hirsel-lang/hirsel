@@ -55,3 +55,48 @@ impl Ctx<'_> {
         Ok(())
     }
 }
+
+// A failed step catch still carries the failure. Its false edge can enter
+// the reserve handler only when no ordinary edge can reach the catch itself.
+pub(super) fn reserve_continuations(b: &Body, budget: &Debit<'_>) -> Result<(), Error> {
+    let mut incoming = Vec::new();
+    budget.reserve(&mut incoming, b.blocks.len())?;
+    incoming.resize(b.blocks.len(), 0usize);
+    for (bi, term) in b.terminators.iter().enumerate() {
+        budget.check()?;
+        if !matches!(term, Terminator::Raise { .. }) {
+            crate::ir::terminator_successors(b, bi, |next| incoming[next.index()] += 1);
+        }
+    }
+    let mut allowed = Vec::new();
+    budget.reserve(&mut allowed, b.edges.len())?;
+    allowed.resize(b.edges.len(), false);
+    for (bi, term) in b.terminators.iter().enumerate().skip(1) {
+        budget.check()?;
+        if let Terminator::Branch { condition, no, .. } = *term
+            && incoming[bi] == 0
+            && b.blocks[bi].insts.len == 1
+            && step_catch(b, bi) == Some(condition)
+        {
+            let target = b.edges[no.index()].target.index();
+            if incoming[target] == 1
+                && let Some(Inst::Call { call }) = b.blocks[target]
+                    .insts
+                    .get(&b.insts)
+                    .and_then(|rows| rows.first())
+                && b.calls[call.index()].callee
+                    == Callee::Runtime(RtOp::IsolateCatch { reserve: true })
+            {
+                allowed[no.index()] = true;
+            }
+        }
+    }
+    for (i, e) in b.edges.iter().enumerate() {
+        budget.check()?;
+        need(!handler(b, e.target.index()) || allowed[i], || {
+            format!("b{}: a handler entered by an edge", e.target.0)
+        })
+        .map_err(Error::Invalid)?;
+    }
+    Ok(())
+}

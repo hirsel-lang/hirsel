@@ -1,4 +1,5 @@
 use super::*;
+use cranelift_codegen::ir::condcodes::IntCC;
 
 impl Function<'_, '_, '_> {
     /// FAIL-16 isolate rows and a prepared step's reserve rows (PACK-14), which name the
@@ -20,6 +21,13 @@ impl Function<'_, '_, '_> {
                 Ok(2)
             }
             RtOp::IsolateEnter { reserve: true } | RtOp::ReserveRefill => {
+                if let Some(enter) = self.contain.plan.enters.get(&self.contain.row).copied() {
+                    let steps = self.contain_operand(enter.operand);
+                    let (made, room) = self.contain_enter(2, args[0], steps, enter.second)?;
+                    outputs[0] = self.b.ins().icmp_imm_s(IntCC::NotEqual, made, 0);
+                    outputs[1] = room;
+                    return Ok(2);
+                }
                 let name = if op == RtOp::ReserveRefill {
                     hirsel_core_reserve_refill
                 } else {
@@ -35,6 +43,9 @@ impl Function<'_, '_, '_> {
                 Ok(0)
             }
             RtOp::IsolateLeave { reserve: true } | RtOp::ReserveDrop => {
+                if self.contain.plan.closed_reserve(self.contain.row) {
+                    return Ok(0);
+                }
                 let name = if op == RtOp::ReserveDrop {
                     hirsel_core_reserve_drop
                 } else {
