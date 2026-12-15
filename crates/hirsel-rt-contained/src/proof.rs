@@ -838,6 +838,34 @@ fn trap_checkpoint_follows_the_surcharge_and_exhaustion_never_returns_a_stop() {
 }
 
 #[test]
+fn guest_trap_survives_when_the_surcharge_exceeds_remaining_steps() {
+    // go(n) = 1 / n. The trapping block may not flush its fuel before the trap.
+    let guest = module(
+        b"\0asm\x01\0\0\0\x01\x06\x01\x60\x01\x7f\x01\x7f\x03\x02\x01\0\x05\x03\x01\0\x01\
+        \x07\x0f\x02\x06memory\x02\0\x02go\0\0\x0a\x09\x01\x07\0\x41\x01\x20\0\x6d\x0b",
+    );
+    for available in [1, 1023, 1024, 1025, 1026] {
+        root(|ctx| unsafe {
+            let mut f = Fixture::new(ctx, &guest, "go");
+            let mut bound = steps::Slot::new();
+            assert!(steps::hirsel_core_step_enter(ctx, bound.get(), available));
+            let result = f.call(ctx, 0, &mut |_, _, _, _| panic!("no import"));
+            let left = f.store.as_ref().unwrap().get_fuel().unwrap();
+            assert!(left > 0);
+            let used = available * 16 + 1 - left;
+            let due = (used + 16384).div_ceil(16);
+            assert!((1024..=1025).contains(&due));
+            assert!(
+                matches!(result, Err(End::Engine(e)) if e.downcast_ref::<Trap>() == Some(&Trap::IntegerDivisionByZero))
+            );
+            assert_eq!(steps::remaining(&*ctx), Some(available.saturating_sub(due)));
+            assert!((*ctx).causes.is_empty());
+            steps::leave(&mut *ctx);
+        });
+    }
+}
+
+#[test]
 fn request_pays_dispatch_and_consumed_fuel_only() {
     let guest = module(NUMERIC);
     for steps in [1, 2, 2048] {
