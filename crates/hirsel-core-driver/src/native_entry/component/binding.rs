@@ -68,7 +68,9 @@ fn verify(target: &str, runtime: &[u8], bytes: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) fn read(runtime: &Path, target: &str, bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let component = std::fs::read(runtime.with_file_name(ARCHIVE))?;
+    let path = runtime.with_file_name(ARCHIVE);
+    let component = std::fs::read(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     verify(target, bytes, &component)?;
     Ok(component)
 }
