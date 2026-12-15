@@ -325,9 +325,13 @@ fn peak_mem(db: &Connection, quality: &Value, limit: usize) -> Result<Value> {
     } else {
         "c.live_bytes"
     };
+    // Stored profiles can contain the line program's file register for a
+    // Hirsel frame without a source line.
+    let site = "f.def_path,CASE WHEN f.module_kind='hirsel' AND fr.line IS NULL
+                THEN NULL ELSE fr.file END AS file,fr.line";
     let callsites = select_result(
         db,
-        &format!("SELECT p.metric,p.id AS snapshot_id,c.callsite_id,{callsite_bytes},c.live_count,f.def_path,fr.file,fr.line
+        &format!("SELECT p.metric,p.id AS snapshot_id,c.callsite_id,{callsite_bytes},c.live_count,{site}
          FROM peak_snapshot p JOIN peak_callsite c ON c.snapshot_id=p.id
          JOIN callsite s ON s.id=c.callsite_id JOIN frame fr ON fr.id=s.frame_id
          LEFT JOIN function f ON f.id=fr.function_id
@@ -335,13 +339,13 @@ fn peak_mem(db: &Connection, quality: &Value, limit: usize) -> Result<Value> {
          ORDER BY length(CAST({order_bytes} AS TEXT)) DESC,{order_bytes} DESC,p.id,c.callsite_id LIMIT ?1"),
          [limit_sql], limit)?;
     let allocations = select_result(db,
-        "SELECT a.callsite_id,a.allocation_kind,a.observed_count,a.observed_bytes,
+        &format!("SELECT a.callsite_id,a.allocation_kind,a.observed_count,a.observed_bytes,
                 a.estimated_count,a.estimated_bytes,a.freed_count,a.lifetime_ns,
                 a.estimated_bytes*1e9/(SELECT CAST(value AS REAL) FROM run_meta WHERE key='duration_ns') AS bytes_per_s,
-                f.def_path,fr.file,fr.line
+                {site}
          FROM mem_alloc_agg a JOIN callsite s ON s.id=a.callsite_id JOIN frame fr ON fr.id=s.frame_id
          LEFT JOIN function f ON f.id=fr.function_id
-         ORDER BY a.estimated_bytes DESC,a.callsite_id,a.allocation_kind LIMIT ?1", [limit_sql], limit)?;
+         ORDER BY a.estimated_bytes DESC,a.callsite_id,a.allocation_kind LIMIT ?1"), [limit_sql], limit)?;
     let budgets = if live {
         Value::Null
     } else {

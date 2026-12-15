@@ -258,3 +258,62 @@ fn grouping_instances_counts_an_event_once_per_definition() {
     assert_eq!(instances["rows"][1]["self_total"], "9007199254740993");
     assert_eq!(instances["rows"][0]["inclusive_total"], "9007199254740993");
 }
+
+#[test]
+fn memory_views_ignore_unsourced_hirsel_files_in_stored_profiles() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../schema.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO function VALUES
+            (1,'core@1/map/try_reserve','reserve','reserve','hirsel'),
+            (2,'app@1/main/start','start','start','hirsel'),
+            (3,'dep@1/lib/buffer','buffer','buffer','hirsel');
+         INSERT INTO frame(id,function_id,file,line,inlined) VALUES
+            (1,1,'idle@1/src/lib.hirsel',NULL,0),
+            (2,2,'app@1/src/lib.hirsel',7,0),
+            (3,3,'dep@1/src/lib.hirsel',2,1);
+         INSERT INTO callsite VALUES (1,NULL,1,0),(2,NULL,2,0),(3,2,3,1);
+         INSERT INTO mem_alloc_agg VALUES
+            (1,'region',1,32,1,32,0,0),(2,'region',1,16,1,16,0,0),(3,'region',1,8,1,8,0,0);
+         INSERT INTO peak_snapshot VALUES (1,'retained_bytes',NULL,1,56,NULL);
+         INSERT INTO peak_callsite VALUES (1,1,32,1,NULL),(1,2,16,1,NULL),(1,3,8,1,NULL);",
+    )
+    .unwrap();
+    let report = peak_mem(&db, &json!({"mem_mode":"exact"}), 10).unwrap();
+    for (view, bytes) in [
+        ("peak_callsites", "live_bytes"),
+        ("allocations", "observed_bytes"),
+    ] {
+        let table = &report[view];
+        let column = |key: &str| {
+            table["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|v| v == key)
+                .unwrap()
+        };
+        let rows = table["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                json!([
+                    row[column("def_path")],
+                    row[column("file")],
+                    row[column("line")],
+                    row[column(bytes)]
+                ])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                json!(["core@1/map/try_reserve", null, null, 32]),
+                json!(["app@1/main/start", "app@1/src/lib.hirsel", 7, 16]),
+                json!(["dep@1/lib/buffer", "dep@1/src/lib.hirsel", 2, 8]),
+            ],
+            "{view}"
+        );
+    }
+}

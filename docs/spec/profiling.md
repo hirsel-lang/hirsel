@@ -88,7 +88,12 @@ the host does not report which CPU ran the sampled thread.
 Source snippets and symbol names are recorded in the database so it can travel
 without the source tree, executable or debug files.
 
-Hirsel frames use a logical package and source path. `prof attach` looks for
+Hirsel frames use a logical package and source path. Instruction and inline
+call-site lines take precedence. A DWARF row with line zero gives no source
+location, even when it names a file. Without a statement line the profiler
+uses the frame's own DWARF declaration or leaves the location unknown.
+
+`prof attach` looks for
 the file under `--source-root DIR` first, then in the workspace containing the
 invocation's working directory, then in the toolchain's bundled std sources.
 An explicit directory can hold the package tree named by the site or be a
@@ -229,9 +234,6 @@ files. A directory can contain a `.build-id` tree or files named for the
 image's build ID or digest. Attach checks the selected file against the
 [image identity](#dwarf-and-symbol-resolution). A bundle file can travel
 without the directory.
-Instruction and inline call-site lines take precedence. Where a generated Hirsel frame
-has no statement line, the profiler reports its definition’s DWARF declaration location,
-not a nearby instruction’s line.
 
 The profiler enables mapping, command and task records before it
 reads the target's thread list or mappings. It snapshots the vDSO build ID

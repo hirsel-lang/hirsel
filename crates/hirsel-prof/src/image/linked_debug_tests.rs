@@ -101,3 +101,88 @@ fn detached_profile_keeps_the_native_idle_search_inline() {
     };
     assert!(idle.ends_with("idle_search"), "{observed:?}");
 }
+
+#[test]
+fn line_zero_does_not_inherit_the_line_programs_file() {
+    use gimli::write::{
+        Address, AttributeValue as Attr, DwarfUnit, EndianVec, LineProgram, LineString, Sections,
+    };
+
+    let encoding = gimli::Encoding {
+        format: gimli::Format::Dwarf32,
+        version: 5,
+        address_size: 8,
+    };
+    let mut dwarf = DwarfUnit::new(encoding);
+    let mut lines = LineProgram::new(
+        encoding,
+        gimli::LineEncoding::default(),
+        LineString::String(b"/hirsel-source".to_vec()),
+        None,
+        LineString::String(b"Hirsel".to_vec()),
+        None,
+    );
+    let file = lines.add_file(
+        LineString::String(b"idle@1/src/lib.hirsel".to_vec()),
+        lines.default_directory(),
+        None,
+    );
+    lines.begin_sequence(Some(Address::Constant(0x401000)));
+    for (offset, line) in [(0, 7), (4, 0)] {
+        let row = lines.row();
+        row.file = file;
+        row.address_offset = offset;
+        row.line = line;
+        row.is_statement = line != 0;
+        lines.generate_row();
+    }
+    lines.end_sequence(8);
+    let unit = &mut dwarf.unit;
+    unit.line_program = lines;
+    let root = unit.root();
+    unit.get_mut(root)
+        .set(gimli::DW_AT_producer, Attr::String(b"Hirsel".to_vec()));
+    for (offset, name) in [(0, "idle@1/lib/f"), (4, "core@1/map/try_reserve")] {
+        let id = unit.add(root, gimli::DW_TAG_subprogram);
+        let entry = unit.get_mut(id);
+        entry.set(gimli::DW_AT_name, Attr::String(name.as_bytes().to_vec()));
+        entry.set(
+            gimli::DW_AT_low_pc,
+            Attr::Address(Address::Constant(0x401000 + offset)),
+        );
+        entry.set(gimli::DW_AT_high_pc, Attr::Udata(4));
+    }
+    let mut sections = Sections::new(EndianVec::new(LittleEndian));
+    dwarf.write(&mut sections).unwrap();
+    let dwarf = gimli::Dwarf::load(|id| -> Result<_> {
+        let bytes = sections.get(id).map_or(&[][..], |s| s.slice());
+        Ok(EndianArcSlice::new(Arc::from(bytes), LittleEndian))
+    })
+    .unwrap();
+    let mut image = Image::parse(
+        include_bytes!("../../testdata/host-guest.elf"),
+        SymbolSource::OffsetsOnly,
+        true,
+    )
+    .unwrap();
+    image.dwarf = Some(addr2line::Context::from_dwarf(dwarf).unwrap());
+    let known = &image.frames(0x401000).unwrap()[0];
+    assert_eq!(
+        (known.file.as_deref(), known.line),
+        (Some("idle@1/src/lib.hirsel"), Some(7))
+    );
+    let unknown = &image.frames(0x401004).unwrap()[0];
+    assert_eq!(
+        unknown.function.as_ref().unwrap().def_path.as_deref(),
+        Some("core@1/map/try_reserve")
+    );
+    assert_eq!(
+        (
+            &unknown.file,
+            unknown.line,
+            unknown.col,
+            unknown.source_digest
+        ),
+        (&None, None, None, None)
+    );
+}

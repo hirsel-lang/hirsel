@@ -498,7 +498,11 @@ impl Image {
                     (Some(unit), Some(offset)) => dwarf_name(unit, offset, &[gimli::DW_AT_name])?,
                     _ => None,
                 };
-                let loc = frame.location;
+                // A Hirsel line-zero row retains the DWARF file register, which
+                // can still point at an unrelated package.
+                let loc = frame
+                    .location
+                    .filter(|loc| !hirsel_unit || loc.line.is_some());
                 let linkage = match (raw.as_ref(), unit, frame.dw_die_offset) {
                     (None, Some(unit), Some(offset)) => dwarf_name(
                         unit,
@@ -526,9 +530,7 @@ impl Image {
                 // no source statement. Attribute that frame to its own DWARF
                 // declaration, never to a neighbouring PC or another frame.
                 let decl = match (hirsel_unit, unit, frame.dw_die_offset) {
-                    (true, Some(unit), Some(offset))
-                        if loc.as_ref().and_then(|l| l.line).is_none() =>
-                    {
+                    (true, Some(unit), Some(offset)) if loc.is_none() => {
                         dwarf_origin(unit, offset, declaration)?
                     }
                     _ => None,
