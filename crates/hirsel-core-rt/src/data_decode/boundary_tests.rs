@@ -2,10 +2,11 @@
 //! (`Context::available`) and step account (`hirsel_core_step_remaining`)
 //! observe the guest's debit; the destination bytes observe publication.
 use super::boundary::{
-    self, Admit, Call, Component, PlanFault, Product, Settled, WORKSPACE_FLOOR, check,
+    self, Admit, Call, Component, Failure, PlanFault, Product, Refused, Settled, WORKSPACE_FLOOR,
+    check,
 };
 use super::witness::{Digest, MAGIC, Refusal, Slot, UNBOUND, VERSION, Witness};
-use hirsel_data::{ErrorKind, Limits, ReadFault, image::BlockImage, image::Image};
+use hirsel_data::{Limits, image::BlockImage, image::Image};
 use hirsel_rt_kernel::steps::{
     hirsel_core_step_catch, hirsel_core_step_enter, hirsel_core_step_leave,
     hirsel_core_step_remaining,
@@ -87,7 +88,7 @@ struct Stub {
     host_steps: u64,
     scratch: Vec<u64>,
     validator_steps: u64,
-    fault: Option<ErrorKind>,
+    fault: Option<Failure>,
     plan: fn() -> Image,
     ran: Option<bool>,
 }
@@ -125,8 +126,8 @@ impl Component for Stub {
                 x = std::hint::black_box(x.wrapping_add(i));
             }
             call.workspace.release(self.host_bytes);
-            match self.fault.clone() {
-                Some(kind) => Err(ReadFault::resource(kind)),
+            match self.fault {
+                Some(failure) => Err(failure),
                 None => Ok((self.plan)()),
             }
         })();
@@ -202,7 +203,8 @@ fn decode_with<C: Component + 'static>(
         let settled = if entered && scoped && caught {
             settled
         } else {
-            Settled::Refused(ErrorKind::Invalid("fixture"))
+            // No boundary law expects this refusal from a stub.
+            Settled::Witness(Refusal::Magic)
         };
         Seen {
             settled,
@@ -233,7 +235,7 @@ fn guest_bytes_are_scratch_plus_output_once_at_one_less_exact_and_one_more() {
             // The child was physically allocated; the grandchild's 16 is refused.
             assert_eq!(
                 seen.settled,
-                Settled::Refused(ErrorKind::Capacity {
+                Settled::Refused(Refused::Capacity {
                     requested: 16,
                     available: 15
                 })
@@ -278,24 +280,25 @@ fn host_workspace_and_implementation_steps_never_reach_the_guest() {
     let mut over = Stub::new();
     over.host_bytes = u64::MAX;
     let over = decode(over, witness(LINKED, b"ops"), ROOM, ROOM);
-    assert_eq!(over.settled, Settled::Refused(ErrorKind::HostMemory));
+    assert_eq!(over.settled, Settled::Refused(Refused::HostMemory));
     assert_eq!((over.steps, over.held), (WORK + VALIDATOR, 0));
 }
 
 #[test]
 fn validator_steps_settle_on_a_fault_and_the_scope_stop_wins_over_it() {
-    let fault = ErrorKind::Capacity {
+    let refused = Refused::Capacity {
         requested: 9,
         available: 8,
     };
+    let fault = Failure::Refused(refused);
     let mut rejected = Stub::new();
-    rejected.fault = Some(fault.clone());
+    rejected.fault = Some(fault);
     let seen = decode(rejected, witness(LINKED, b"ops"), ROOM, ROOM);
-    assert_eq!(seen.settled, Settled::Refused(fault.clone()));
+    assert_eq!(seen.settled, Settled::Refused(refused));
     assert_eq!((seen.steps, seen.held), (WORK + VALIDATOR, 0));
     assert_eq!(seen.output, UNTOUCHED);
     let mut stopped = Stub::new();
-    stopped.fault = Some(fault.clone());
+    stopped.fault = Some(fault);
     let seen = decode(stopped, witness(LINKED, b"ops"), ROOM, WORK + VALIDATOR - 1);
     assert_eq!(seen.settled, Settled::Stopped);
     assert_eq!((seen.held, seen.output), (0, UNTOUCHED));
@@ -308,7 +311,7 @@ fn a_refusal_mid_decode_releases_every_admitted_scratch_row_once() {
     let seen = decode(stub, witness(LINKED, b"ops"), 350, ROOM);
     assert_eq!(
         seen.settled,
-        Settled::Refused(ErrorKind::Capacity {
+        Settled::Refused(Refused::Capacity {
             requested: 300,
             available: 50
         })
@@ -415,12 +418,14 @@ fn a_malformed_plan_is_refused_before_any_admission() {
 mod native_abi {
     use super::*;
     use crate::data_decode::native::{
-        Bytes, CAPACITY, Capacity, Host, Native, NativeBlock, NativeCall, NativeReturn, OK, ROOT,
-        SUCCESS, WITNESS,
+        Bytes, CAPACITY, Capacity, FAULT, Native, NativeBlock, NativeCall, NativeReturn, OK, ROOT,
+        SUCCESS, WITNESS, hirsel_data_decode_admit as admit, hirsel_data_decode_alloc as alloc,
+        hirsel_data_decode_block as block, hirsel_data_decode_free as free,
     };
+    use std::ffi::c_void;
 
-    /// Push `image` through the host table; false once the host refuses.
-    unsafe fn push(host: &Host, image: &Image) -> bool {
+    /// Push `image` through the block provider; false once the host refuses.
+    unsafe fn push(state: *mut c_void, image: &Image) -> bool {
         image.blocks.iter().all(|b| {
             let nb = NativeBlock {
                 bytes: Bytes {
@@ -433,19 +438,15 @@ mod native_abi {
                 parent: b.parent.map_or(ROOT, |p| p.0 as u64),
                 offset: b.parent.map_or(0, |p| p.1 as u64),
             };
-            unsafe { (host.block)(host.state, &nb) == OK }
+            unsafe { block(state, &nb) == OK }
         })
     }
 
     /// The stub's behaviour over the C ABI, honouring every refusal. A call
     /// whose borrowed parts do not arrive intact returns an unknown status.
-    unsafe extern "C" fn faithful(
-        call: *const NativeCall,
-        host: *const Host,
-        ret: *mut NativeReturn,
-    ) {
+    unsafe extern "C" fn faithful(call: *const NativeCall, ret: *mut NativeReturn) {
         unsafe {
-            let (call, host, ret) = (&*call, &*host, &mut *ret);
+            let (call, ret) = (&*call, &mut *ret);
             ret.validator_steps = VALIDATOR;
             let part = |b: Bytes| std::slice::from_raw_parts(b.data, b.len as usize);
             if part(call.plan) != PLAN
@@ -459,25 +460,30 @@ mod native_abi {
             }
             for n in SCRATCH {
                 let mut c = Capacity::default();
-                if (host.admit)(host.state, n, &mut c) != OK {
+                if admit(call.state, n, &mut c) != OK {
                     ret.status = CAPACITY;
                     ret.capacity = c;
                     return;
                 }
             }
-            ret.status = if push(host, &plan()) { SUCCESS } else { 1 };
+            ret.status = if push(call.state, &plan()) {
+                SUCCESS
+            } else {
+                1
+            };
         }
     }
 
     /// Ignores every refusal and reports success.
-    unsafe extern "C" fn deaf(_: *const NativeCall, host: *const Host, ret: *mut NativeReturn) {
+    unsafe extern "C" fn deaf(call: *const NativeCall, ret: *mut NativeReturn) {
         unsafe {
-            let (host, ret) = (&*host, &mut *ret);
+            let state = (*call).state;
             for n in SCRATCH {
-                (host.admit)(host.state, n, std::ptr::null_mut());
+                admit(state, n, std::ptr::null_mut());
             }
-            (host.reserve)(host.state, u64::MAX);
-            push(host, &plan());
+            let mut p = std::ptr::null_mut();
+            alloc(state, u64::MAX, 8, &mut p);
+            push(state, &plan());
             *ret = NativeReturn {
                 status: SUCCESS,
                 validator_steps: VALIDATOR,
@@ -499,17 +505,20 @@ mod native_abi {
         (s.settled, s.steps, s.held, s.output == UNTOUCHED, s.mark)
     }
 
+    fn steps() -> u64 {
+        WORK + VALIDATOR
+    }
+
     #[test]
     fn the_c_abi_component_settles_exactly_as_the_pinned_stub_at_every_limit_edge() {
         let bytes = SCRATCH.iter().sum::<u64>() + OUTPUT;
-        let steps = WORK + VALIDATOR;
         let edges = [
             (bytes - 1, ROOM),
             (bytes, ROOM),
             (bytes + 1, ROOM),
             (SCRATCH[0] + 1, ROOM),
-            (ROOM, steps - 1),
-            (ROOM, steps),
+            (ROOM, steps() - 1),
+            (ROOM, steps()),
         ];
         for (b, s) in edges {
             let stub = decode(Stub::new(), witness(LINKED, b"ops"), b, s);
@@ -527,7 +536,7 @@ mod native_abi {
         let seen = native(deaf, 50, ROOM);
         assert_eq!(
             seen.settled,
-            Settled::Refused(ErrorKind::Capacity {
+            Settled::Refused(Refused::Capacity {
                 requested: 24,
                 available: 10
             })
@@ -538,35 +547,28 @@ mod native_abi {
         );
         // Room for every admission: the dropped workspace refusal stands.
         let seen = native(deaf, ROOM, ROOM);
-        assert_eq!(seen.settled, Settled::Refused(ErrorKind::HostMemory));
+        assert_eq!(seen.settled, Settled::Refused(Refused::HostMemory));
         assert_eq!(
             (seen.steps, seen.held, seen.output),
             (steps(), 0, UNTOUCHED)
         );
     }
 
-    /// The compiler's export: reserve the whole workspace once, then decode.
-    unsafe extern "C" fn greedy(
-        call: *const NativeCall,
-        host: *const Host,
-        ret: *mut NativeReturn,
-    ) {
+    /// The compiler's export: allocate the whole workspace once, then decode.
+    unsafe extern "C" fn greedy(call: *const NativeCall, ret: *mut NativeReturn) {
         let l = limits();
         let cap =
             l.input_bytes as u64 + l.decoded_bytes as u64 + l.validation_bytes + WORKSPACE_FLOOR;
         unsafe {
-            if ((*host).reserve)((*host).state, cap) != OK {
+            let state = (*call).state;
+            let mut p = std::ptr::null_mut();
+            if alloc(state, cap, 16, &mut p) != OK {
                 (*ret).status = 1;
                 return;
             }
-            faithful(call, host, ret);
-            ((*host).release)((*host).state, cap);
+            faithful(call, ret);
+            free(state, p, cap, 16);
         }
-    }
-
-    /// Refuses the witness after binding, before any admission.
-    unsafe extern "C" fn refuses(_: *const NativeCall, _: *const Host, ret: *mut NativeReturn) {
-        unsafe { (*ret).status = WITNESS };
     }
 
     #[test]
@@ -576,17 +578,129 @@ mod native_abi {
         assert_eq!(shape(native(greedy, ROOM, ROOM)), shape(stub));
     }
 
-    #[test]
-    fn a_witness_refused_after_binding_publishes_nothing_and_charges_only_the_work() {
-        let seen = native(refuses, ROOM, ROOM);
-        assert_eq!(
-            seen.settled,
-            Settled::Refused(ErrorKind::Invalid("data_decode witness"))
-        );
-        assert_eq!((seen.steps, seen.held, seen.output), (WORK, 0, UNTOUCHED));
+    /// Takes blocks at several sizes and alignments, uses and returns them
+    /// (one is left for teardown), then decodes. Any misplaced block faults.
+    unsafe extern "C" fn tidy(call: *const NativeCall, ret: *mut NativeReturn) {
+        unsafe {
+            let state = (*call).state;
+            for (n, align, release) in [
+                (0, 1, true),
+                (24, 64, true),
+                (3, 4096, true),
+                (40, 8, false),
+            ] {
+                let mut p = std::ptr::null_mut();
+                if alloc(state, n, align, &mut p) != OK || p as u64 % align != 0 {
+                    (*ret).status = 9;
+                    return;
+                }
+                std::ptr::write_bytes(p, 0x5A, n as usize);
+                if release {
+                    free(state, p, n, align);
+                }
+            }
+            faithful(call, ret);
+        }
     }
 
-    fn steps() -> u64 {
-        WORK + VALIDATOR
+    #[test]
+    fn workspace_blocks_come_back_aligned_and_return_by_their_own_layout() {
+        let stub = decode(Stub::new(), witness(LINKED, b"ops"), ROOM, ROOM);
+        assert_eq!(shape(native(tidy, ROOM, ROOM)), shape(stub));
+    }
+
+    /// Decodes faithfully, then returns memory its ledger does not match.
+    unsafe extern "C" fn misfree(call: *const NativeCall, ret: *mut NativeReturn) {
+        let mode = MISFREE.with(|m| m.get());
+        unsafe {
+            let state = (*call).state;
+            let mut p = std::ptr::null_mut();
+            alloc(state, 32, 8, &mut p);
+            faithful(call, ret);
+            match mode {
+                0 => free(state, p.add(8), 24, 8),
+                1 => free(state, p, 16, 8),
+                2 => free(state, p, 32, 16),
+                _ => {
+                    free(state, p, 32, 8);
+                    free(state, p, 32, 8);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static MISFREE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_release_the_ledger_does_not_match_is_a_component_fault_that_publishes_nothing() {
+        // Interior address, wrong size, wrong alignment, double release.
+        for mode in 0..4 {
+            MISFREE.with(|m| m.set(mode));
+            let seen = native(misfree, ROOM, ROOM);
+            assert_eq!(seen.settled, Settled::Fault, "mode {mode}");
+            assert_eq!(
+                (seen.steps, seen.held, seen.output),
+                (steps(), 0, UNTOUCHED),
+                "mode {mode}"
+            );
+        }
+    }
+
+    /// Admits its scratch, spends its validator steps, then returns `STATUS`.
+    unsafe extern "C" fn ends(call: *const NativeCall, ret: *mut NativeReturn) {
+        unsafe {
+            for n in SCRATCH {
+                admit((*call).state, n, std::ptr::null_mut());
+            }
+            (*ret).validator_steps = VALIDATOR;
+            (*ret).status = STATUS.with(|s| s.get());
+        }
+    }
+
+    thread_local! {
+        static STATUS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+
+    fn ending(status: u8, bytes: u64, steps: u64) -> Seen {
+        STATUS.with(|s| s.set(status));
+        native(ends, bytes, steps)
+    }
+
+    #[test]
+    fn only_a_witness_status_is_a_witness_and_every_other_failure_is_a_fault() {
+        let seen = ending(WITNESS, ROOM, ROOM);
+        assert_eq!(seen.settled, Settled::Witness(Refusal::Rejected));
+        assert_eq!(
+            (seen.steps, seen.held, seen.output),
+            (steps(), 0, UNTOUCHED)
+        );
+        for status in [FAULT, 5, 9, u8::MAX] {
+            let seen = ending(status, ROOM, ROOM);
+            // Settled validation steps, every admitted row released once.
+            assert_eq!(seen.settled, Settled::Fault, "status {status}");
+            assert_eq!(
+                (seen.steps, seen.held, seen.output),
+                (steps(), 0, UNTOUCHED),
+                "status {status}"
+            );
+            // The enclosing stop wins over the fault.
+            let seen = ending(status, ROOM, steps() - 1);
+            assert_eq!(
+                (seen.settled, seen.held, seen.output),
+                (Settled::Stopped, 0, UNTOUCHED)
+            );
+        }
+        // The first admission refusal wins over a later fault.
+        let seen = ending(FAULT, SCRATCH[0] + 1, ROOM);
+        assert_eq!(
+            seen.settled,
+            Settled::Refused(Refused::Capacity {
+                requested: SCRATCH[1],
+                available: 1
+            })
+        );
+        assert_eq!((seen.held, seen.output), (0, UNTOUCHED));
     }
 }

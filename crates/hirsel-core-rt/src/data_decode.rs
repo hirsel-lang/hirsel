@@ -1,6 +1,6 @@
 //! FORM data_decode. A task owns its uncommitted decode image across step
 //! checkpoints and task-heap allocations, either of which can abandon a fiber.
-use hirsel_data::{ErrorKind, Limits, guest::Plan, image::Image};
+use hirsel_data::{Limits, guest::Plan, image::Image};
 use hirsel_rt_kernel::data_decode::Pending;
 use hirsel_rt_kernel::{Context, block, causes};
 use std::{mem::ManuallyDrop, ptr::NonNull};
@@ -13,7 +13,7 @@ mod entry_stop_tests;
 pub mod native;
 pub mod witness;
 
-use boundary::{Admit, Call, Component, Product, Settled};
+use boundary::{Admit, Call, Component, Failure, Product, Refused, Settled};
 use witness::Witness;
 
 fn journal(cx: &mut Context) -> &mut Option<ManuallyDrop<Pending>> {
@@ -89,7 +89,7 @@ impl Component for CoreIr<'_> {
         })();
         Product {
             validator_steps: executor.flatten().map_or(0, |e| e.spent),
-            result,
+            result: result.map_err(Failure::from),
         }
     }
 }
@@ -151,8 +151,9 @@ fn status(cx: &mut Context, settled: Settled, site: u64) -> u8 {
     match settled {
         Settled::Committed => 0,
         Settled::Stopped => 1,
-        Settled::Refused(kind) => refusal(cx, kind, site),
+        Settled::Refused(refused) => refusal(cx, refused, site),
         Settled::Witness(_) | Settled::Plan(_) => mismatched(),
+        Settled::Fault => faulted(),
     }
 }
 
@@ -163,10 +164,17 @@ fn mismatched() -> ! {
     hirsel_rt_kernel::run_stop::stop_static(b"DataWitness")
 }
 
-fn refusal(cx: &mut Context, kind: ErrorKind, site: u64) -> u8 {
-    match kind {
-        ErrorKind::HostMemory => hirsel_rt_kernel::run_stop::stop_static(b"HostMemory"),
-        ErrorKind::Capacity {
+/// The linked component broke its contract: a fault in loaded code. Nothing
+/// was published and every admitted byte has returned.
+#[cold]
+fn faulted() -> ! {
+    hirsel_rt_kernel::run_stop::stop_static(b"Code")
+}
+
+fn refusal(cx: &mut Context, refused: Refused, site: u64) -> u8 {
+    match refused {
+        Refused::HostMemory => hirsel_rt_kernel::run_stop::stop_static(b"HostMemory"),
+        Refused::Capacity {
             requested,
             available,
         } => {
@@ -183,7 +191,5 @@ fn refusal(cx: &mut Context, kind: ErrorKind, site: u64) -> u8 {
             }
             1
         }
-        // Document errors are guest values: a reader fault is the witness's.
-        ErrorKind::Invalid(_) | ErrorKind::Limit(_) => mismatched(),
     }
 }

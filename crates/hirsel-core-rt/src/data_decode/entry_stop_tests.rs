@@ -1,9 +1,9 @@
-//! A witness or plan the linked component refuses, and a plan carrier the
-//! compiler never writes, stop the run by name; none panics or aborts.
+//! A witness or plan the linked component refuses, a plan carrier the
+//! compiler never writes, and a fault inside the component stop the run by
+//! name; none panics or aborts.
 use super::boundary::{PlanFault, Settled};
 use super::witness::Refusal;
 use crate::process::*;
-use hirsel_data::ErrorKind;
 use hirsel_rt_kernel::Context;
 use hirsel_rt_kernel::process::*;
 use hirsel_rt_kernel::provider::Buffer;
@@ -61,7 +61,9 @@ unsafe extern "C" fn entry(context: *mut Context, _: *const Config, _: *mut Main
     let refused = match mode.as_str() {
         "plan" => Settled::Plan(PlanFault::Offset(1)),
         // A component's `WITNESS` status, as `native::Native` reports it.
-        "component" => Settled::Refused(ErrorKind::Invalid("data_decode witness")),
+        "component" => Settled::Witness(Refusal::Rejected),
+        // A component's `FAULT` or unknown status.
+        "fault" => Settled::Fault,
         _ => Settled::Witness(Refusal::Digest),
     };
     // SAFETY: the run's entry owns its context.
@@ -105,14 +107,15 @@ fn refused_witness_child() {
 }
 
 #[test]
-fn every_refused_or_malformed_witness_stops_the_run_as_data_witness() {
-    for refusal in [
-        "witness",
-        "plan",
-        "component",
-        "garbage",
-        "truncated",
-        "empty",
+fn every_bad_witness_stops_as_data_witness_and_a_component_fault_as_code() {
+    for (refusal, stop) in [
+        ("witness", "DataWitness"),
+        ("plan", "DataWitness"),
+        ("component", "DataWitness"),
+        ("garbage", "DataWitness"),
+        ("truncated", "DataWitness"),
+        ("empty", "DataWitness"),
+        ("fault", "Code"),
     ] {
         let result = hirsel_test_platform::process::command()
             .args([
@@ -131,6 +134,10 @@ fn every_refused_or_malformed_witness_stops_the_run_as_data_witness() {
             result.status,
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_eq!(result.stderr, b"run stop: DataWitness\n", "{refusal}");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr),
+            format!("run stop: {stop}\n"),
+            "{refusal}"
+        );
     }
 }

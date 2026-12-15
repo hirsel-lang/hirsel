@@ -1,21 +1,32 @@
-//! The private C ABI a compiled decode component implements behind
-//! [`boundary`](super::boundary). The component receives borrowed witness
-//! parts, input, limits and the map key, and a host table. Through the table
-//! it reserves guest scratch in order (`admit`), takes and returns its own
-//! host workspace (`reserve`, `release`) and appends plan blocks in
-//! parent-before-child order (`block`). It returns its validator steps and a
-//! status. It never sees an address: native code commits the plan.
+//! The private C ABI `data_decode/1` a compiled decode component implements
+//! behind [`boundary`](super::boundary). The component exports one entry,
+//! [`SYMBOL`], which receives borrowed witness parts, input, limits, the map
+//! key and an opaque per-call `state`. It calls back into nothing: it imports
+//! exactly four fixed core-rt providers, each taking that `state`:
 //!
-//! The component may reserve its whole workspace at entry: block copies draw on
-//! a separate allowance of the same size, so they never compete with it.
+//! - [`hirsel_data_decode_admit`] reserves guest scratch, in call order;
+//! - [`hirsel_data_decode_alloc`] and [`hirsel_data_decode_free`] take and
+//!   return its own implementation memory, charged to the host workspace;
+//! - [`hirsel_data_decode_block`] appends a plan block in parent-before-child
+//!   order, copied before it returns.
+//!
+//! It returns its validator steps and a status. It never sees an address:
+//! native code commits the plan. All mutable state lives in the call's
+//! `State`; dropping it frees every allocation the component left.
+//!
+//! The component may allocate its whole workspace at entry: block copies draw
+//! on a separate allowance of the same size, so they never compete with it.
 //!
 //! The first refusal the host gives poisons the call. Every later `admit`,
-//! `reserve` and `block` is refused, and the product is that refusal whatever
+//! `alloc` and `block` is refused, and the product is that refusal whatever
 //! status the component returns, so a component that drops a refusal cannot
-//! commit past it.
-use super::boundary::{Admit, Call, Component, Product, Workspace};
+//! commit past it. A `free` the call's ledger does not match is a component
+//! fault, never undefined behaviour.
+use super::boundary::{Admit, Call, Component, Failure, Product, Refused, Workspace};
 use super::witness::Digest;
-use hirsel_data::{ErrorKind, ReadFault, image::BlockImage, image::Image};
+use hirsel_data::image::{BlockImage, Image};
+use std::alloc::Layout;
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 /// A borrowed byte range. `data` may dangle when `len` is zero.
@@ -38,6 +49,8 @@ impl Bytes {
 /// One private call. `limits` is the FORM call's nine limit words in order.
 #[repr(C)]
 pub struct NativeCall {
+    /// The call's state: the first argument of every provider.
+    pub state: *mut c_void,
     pub plan: Bytes,
     pub ops: Bytes,
     pub input: Bytes,
@@ -75,23 +88,20 @@ pub struct Capacity {
     pub available: u64,
 }
 
-#[repr(C)]
-pub struct Host {
-    pub state: *mut c_void,
-    pub admit: unsafe extern "C" fn(*mut c_void, u64, *mut Capacity) -> u8,
-    pub reserve: unsafe extern "C" fn(*mut c_void, u64) -> u8,
-    pub release: unsafe extern "C" fn(*mut c_void, u64),
-    pub block: unsafe extern "C" fn(*mut c_void, *const NativeBlock) -> u8,
-}
-
 /// Return statuses.
 pub const SUCCESS: u8 = 0;
 pub const HOST_MEMORY: u8 = 1;
 pub const CAPACITY: u8 = 2;
 /// The component refused the witness after binding (unbound hooks, a plan,
-/// ops, rule or site it cannot run): the run stop `DataWitness`.
+/// ops, rule or site it cannot run): the run stop `DataWitness`. Only witness
+/// causes return it; a rule's `ValidatorFault` is a report under [`SUCCESS`].
 pub const WITNESS: u8 = 3;
+/// The component trapped or broke an invariant. Any status outside this list
+/// is treated the same: the run stop `Code`.
+pub const FAULT: u8 = 4;
 
+/// The ABI revision the entry and providers carry.
+pub const ABI: &str = "data_decode/1";
 /// The symbol the compiled `hirsel.ai/guest_eval` component exports.
 pub const SYMBOL: &str = "hirsel_data_decode_component";
 /// SHA-256 of `witness.TABLE` (closed ops v1) in
@@ -111,7 +121,7 @@ pub struct NativeReturn {
 }
 
 /// The component's exported entry.
-pub type Entry = unsafe extern "C" fn(*const NativeCall, *const Host, *mut NativeReturn);
+pub type Entry = unsafe extern "C" fn(*const NativeCall, *mut NativeReturn);
 
 /// A linked compiled component: its closed identity and its entry.
 pub struct Native {
@@ -124,13 +134,25 @@ struct State<'c, 'a> {
     workspace: &'c mut Workspace,
     copies: Workspace,
     blocks: Vec<BlockImage>,
-    poisoned: Option<ReadFault>,
+    /// Live implementation allocations: address to layout.
+    held: HashMap<usize, Layout>,
+    poisoned: Option<Failure>,
 }
 
 impl State<'_, '_> {
-    fn refuse(&mut self, fault: ReadFault) -> u8 {
-        self.poisoned.get_or_insert(fault);
+    fn refuse(&mut self, failure: Failure) -> u8 {
+        self.poisoned.get_or_insert(failure);
         REFUSED
+    }
+}
+
+impl Drop for State<'_, '_> {
+    fn drop(&mut self) {
+        for (p, layout) in self.held.drain() {
+            // SAFETY: the ledger holds exactly the live blocks `alloc` returned.
+            unsafe { std::alloc::dealloc(p as *mut u8, layout) };
+            self.workspace.release(layout.size() as u64);
+        }
     }
 }
 
@@ -140,77 +162,136 @@ unsafe fn state<'s>(state: *mut c_void) -> &'s mut State<'s, 's> {
     unsafe { &mut *state.cast() }
 }
 
-unsafe extern "C" fn admit(s: *mut c_void, n: u64, out: *mut Capacity) -> u8 {
-    // SAFETY: the host table lives only for the call that owns `s`.
+fn write_capacity(out: *mut Capacity, failure: Failure) {
+    if let Failure::Refused(Refused::Capacity {
+        requested,
+        available,
+    }) = failure
+        && !out.is_null()
+    {
+        // SAFETY: the component passes a writable `Capacity` or null.
+        unsafe {
+            out.write(Capacity {
+                requested,
+                available,
+            })
+        };
+    }
+}
+
+/// Admit `n` guest scratch bytes. On [`REFUSED`] `out` (when not null) holds
+/// the guest's capacity refusal.
+///
+/// # Safety
+/// `s` is the `state` of the call in progress; `out` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_data_decode_admit(
+    s: *mut c_void,
+    n: u64,
+    out: *mut Capacity,
+) -> u8 {
+    // SAFETY: as this provider's contract.
     let s = unsafe { state(s) };
-    if let Some(fault) = &s.poisoned {
-        if let ErrorKind::Capacity {
-            requested,
-            available,
-        } = fault.kind
-            && !out.is_null()
-        {
-            // SAFETY: the component passes a writable `Capacity` or null.
-            unsafe {
-                out.write(Capacity {
-                    requested,
-                    available,
-                })
-            };
-        }
+    if let Some(failure) = s.poisoned {
+        write_capacity(out, failure);
         return REFUSED;
     }
     match (s.admit)(n) {
         Ok(()) => OK,
         Err(fault) => {
-            if let ErrorKind::Capacity {
-                requested,
-                available,
-            } = fault.kind
-                && !out.is_null()
-            {
-                // SAFETY: as above.
-                unsafe {
-                    out.write(Capacity {
-                        requested,
-                        available,
-                    })
-                };
-            }
-            s.refuse(fault)
+            let failure = Failure::from(fault);
+            write_capacity(out, failure);
+            s.refuse(failure)
         }
     }
 }
 
-unsafe extern "C" fn reserve(s: *mut c_void, n: u64) -> u8 {
-    // SAFETY: as `admit`.
+/// Allocate `n` bytes at `align` (a power of two) from the host workspace.
+///
+/// # Safety
+/// `s` is the `state` of the call in progress; `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_data_decode_alloc(
+    s: *mut c_void,
+    n: u64,
+    align: u64,
+    out: *mut *mut u8,
+) -> u8 {
+    // SAFETY: as this provider's contract.
     let s = unsafe { state(s) };
     if s.poisoned.is_some() {
         return REFUSED;
     }
-    match s.workspace.reserve(n) {
-        Ok(()) => OK,
-        Err(fault) => s.refuse(fault),
+    if out.is_null() || !align.is_power_of_two() {
+        return s.refuse(Failure::Fault);
     }
+    // Charged before use. A zero-size block still takes one byte, so every
+    // allocation has a distinct address.
+    let size = n.max(1);
+    if s.workspace.reserve(size).is_err() {
+        return s.refuse(Failure::Refused(Refused::HostMemory));
+    }
+    let layout = usize::try_from(size)
+        .ok()
+        .zip(usize::try_from(align).ok())
+        .and_then(|(size, align)| Layout::from_size_align(size, align).ok());
+    // SAFETY: the layout has a non-zero size.
+    let p = layout.map_or(std::ptr::null_mut(), |l| unsafe { std::alloc::alloc(l) });
+    let Some(layout) = layout.filter(|_| !p.is_null()) else {
+        s.workspace.release(size);
+        return s.refuse(Failure::Refused(Refused::HostMemory));
+    };
+    s.held.insert(p as usize, layout);
+    // SAFETY: as this provider's contract.
+    unsafe { out.write(p) };
+    OK
 }
 
-unsafe extern "C" fn release(s: *mut c_void, n: u64) {
-    // SAFETY: as `admit`.
-    unsafe { state(s) }.workspace.release(n);
+/// Return a block `alloc` gave this call, with the size and alignment it was
+/// taken at. Any other address, size or alignment is a component fault. A
+/// poisoned call still returns its blocks.
+///
+/// # Safety
+/// `s` is the `state` of the call in progress.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_data_decode_free(s: *mut c_void, p: *mut u8, n: u64, align: u64) {
+    // SAFETY: as this provider's contract.
+    let s = unsafe { state(s) };
+    let matches = s
+        .held
+        .get(&(p as usize))
+        .is_some_and(|l| l.size() as u64 == n.max(1) && l.align() as u64 == align);
+    if !matches {
+        s.poisoned.get_or_insert(Failure::Fault);
+        return;
+    }
+    #[expect(clippy::unwrap_used, reason = "matched above")]
+    let layout = s.held.remove(&(p as usize)).unwrap();
+    // SAFETY: `p` is a live block this call allocated at `layout`.
+    unsafe { std::alloc::dealloc(p, layout) };
+    s.workspace.release(layout.size() as u64);
 }
 
-unsafe extern "C" fn block(s: *mut c_void, b: *const NativeBlock) -> u8 {
-    // SAFETY: as `admit`.
+/// Append one plan block, copying its bytes before returning.
+///
+/// # Safety
+/// `s` is the `state` of the call in progress; `b` is a live block whose
+/// `len` bytes at `data` are initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_data_decode_block(s: *mut c_void, b: *const NativeBlock) -> u8 {
+    // SAFETY: as this provider's contract.
     let s = unsafe { state(s) };
     if s.poisoned.is_some() {
         return REFUSED;
     }
-    // SAFETY: the component passes a live block whose bytes it borrows for
-    // this call only; they are copied before it returns.
+    if b.is_null() {
+        return s.refuse(Failure::Fault);
+    }
+    // SAFETY: as this provider's contract.
     let b = unsafe { &*b };
     // The copy is host memory held until commit: it draws on its own allowance.
-    if let Err(fault) = s.copies.reserve(b.bytes.len) {
-        return s.refuse(fault);
+    if s.copies.reserve(b.bytes.len).is_err() {
+        return s.refuse(Failure::Refused(Refused::HostMemory));
     }
     let bytes = if b.bytes.len == 0 {
         Vec::new()
@@ -235,9 +316,18 @@ impl Component for Native {
         self.digest
     }
 
-    fn run(&mut self, call: Call<'_>, admit_fn: &mut Admit<'_>) -> Product {
+    fn run(&mut self, call: Call<'_>, admit: &mut Admit<'_>) -> Product {
         let l = call.limits;
+        let mut s = State {
+            admit,
+            workspace: call.workspace,
+            copies: Workspace::for_limits(&l),
+            blocks: Vec::new(),
+            held: HashMap::new(),
+            poisoned: None,
+        };
         let native = NativeCall {
+            state: (&raw mut s).cast(),
             plan: Bytes::of(call.witness.plan),
             ops: Bytes::of(call.witness.ops),
             input: Bytes::of(call.input),
@@ -255,38 +345,22 @@ impl Component for Native {
             key: call.key.words(),
             execute: u8::from(call.execute),
         };
-        let mut s = State {
-            admit: admit_fn,
-            workspace: call.workspace,
-            copies: Workspace::for_limits(&l),
-            blocks: Vec::new(),
-            poisoned: None,
-        };
-        let host = Host {
-            state: (&raw mut s).cast(),
-            admit,
-            reserve,
-            release,
-            block,
-        };
         let mut ret = NativeReturn::default();
-        // SAFETY: every pointer in `native` and `host` outlives the call, and
-        // the entry is the linked component's exported ABI entry.
-        unsafe { (self.entry)(&native, &host, &mut ret) };
+        // SAFETY: every pointer in `native` outlives the call, and the entry
+        // is the linked component's exported ABI entry.
+        unsafe { (self.entry)(&native, &mut ret) };
         let result = match (s.poisoned, ret.status) {
-            (Some(fault), _) => Err(fault),
-            (None, SUCCESS) => Ok(Image { blocks: s.blocks }),
-            (None, HOST_MEMORY) => Err(ReadFault::resource(ErrorKind::HostMemory)),
-            (None, CAPACITY) => Err(ReadFault::resource(ErrorKind::Capacity {
+            (Some(failure), _) => Err(failure),
+            (None, SUCCESS) => Ok(Image {
+                blocks: std::mem::take(&mut s.blocks),
+            }),
+            (None, HOST_MEMORY) => Err(Failure::Refused(Refused::HostMemory)),
+            (None, CAPACITY) => Err(Failure::Refused(Refused::Capacity {
                 requested: ret.capacity.requested,
                 available: ret.capacity.available,
             })),
-            (None, WITNESS) => Err(ReadFault::resource(ErrorKind::Invalid(
-                "data_decode witness",
-            ))),
-            (None, _) => Err(ReadFault::resource(ErrorKind::Invalid(
-                "data_decode component status",
-            ))),
+            (None, WITNESS) => Err(Failure::Witness),
+            (None, _) => Err(Failure::Fault),
         };
         Product {
             validator_steps: ret.validator_steps,

@@ -42,6 +42,8 @@ pub enum Refusal {
     Digest,
     /// The slot is empty or its alignment is not a power of two.
     Slot,
+    /// The linked component refused it after binding.
+    Rejected,
 }
 
 fn word(bytes: &[u8], at: usize) -> u64 {

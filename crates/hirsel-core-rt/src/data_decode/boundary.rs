@@ -81,13 +81,50 @@ pub struct Call<'a> {
     pub workspace: &'a mut Workspace,
 }
 
+/// A host refusal: the guest's payer or the host's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    HostMemory,
+    Capacity { requested: u64, available: u64 },
+}
+
+/// Why a component returned no plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Refused(Refused),
+    /// The component refused the witness after binding: a plan, operations,
+    /// rule or site it cannot run.
+    Witness,
+    /// The component broke its own contract: a trap, an unknown status or a
+    /// release of memory it does not hold.
+    Fault,
+}
+
+impl From<ReadFault> for Failure {
+    fn from(fault: ReadFault) -> Self {
+        match fault.kind {
+            ErrorKind::HostMemory => Self::Refused(Refused::HostMemory),
+            ErrorKind::Capacity {
+                requested,
+                available,
+            } => Self::Refused(Refused::Capacity {
+                requested,
+                available,
+            }),
+            // Document errors are reports inside a plan: a reader fault is
+            // the witness's.
+            ErrorKind::Invalid(_) | ErrorKind::Limit(_) => Self::Witness,
+        }
+    }
+}
+
 /// What the component hands back. `validator_steps` travels outside the
 /// result so a rejection or fault still settles them.
 pub struct Product {
     pub validator_steps: u64,
-    /// The plan in parent-before-child order, or the fault that ended the
-    /// work. A document report is a successful plan holding `Error`.
-    pub result: Result<Image, ReadFault>,
+    /// The plan in parent-before-child order, or why the work ended. A
+    /// document report is a successful plan holding `Error`.
+    pub result: Result<Image, Failure>,
 }
 
 /// The private runtime component behind `data_decode`.
@@ -166,11 +203,13 @@ pub enum Settled {
     /// The enclosing step scope stopped; its cause is recorded.
     Stopped,
     /// A resource refusal: nothing published, the destination untouched.
-    Refused(ErrorKind),
-    /// The witness was refused before execution.
+    Refused(Refused),
+    /// The witness was refused, before execution or by the component.
     Witness(Refusal),
     /// The component's plan was refused before any admission.
     Plan(PlanFault),
+    /// The component broke its contract: nothing published.
+    Fault,
 }
 
 /// Run one decode through `component` and commit its plan into `output`.
@@ -247,7 +286,7 @@ pub unsafe fn decode(
             pending.image = image;
             None
         }
-        Err(fault) => Some(fault.kind),
+        Err(failure) => Some(failure),
     };
     // Validation steps are the enclosing task's: its own refusal wins over
     // any fault or report the component returned.
@@ -259,9 +298,13 @@ pub unsafe fn decode(
         return Settled::Stopped;
     }
     let context = unsafe { &mut *cx };
-    if let Some(kind) = fault {
+    if let Some(failure) = fault {
         discard(context);
-        return Settled::Refused(kind);
+        return match failure {
+            Failure::Refused(r) => Settled::Refused(r),
+            Failure::Witness => Settled::Witness(Refusal::Rejected),
+            Failure::Fault => Settled::Fault,
+        };
     }
     #[expect(clippy::unwrap_used, reason = "the journal is installed")]
     let checked = check(&journal(context).as_ref().unwrap().image, witness.slot);
@@ -291,7 +334,7 @@ unsafe fn commit(context: &mut Context, output: *mut u8) -> Settled {
         );
         if let Err(c) = block::admit_storage(payer, Some(charge)) {
             discard(context);
-            return Settled::Refused(ErrorKind::Capacity {
+            return Settled::Refused(Refused::Capacity {
                 requested: c.requested,
                 available: c.available,
             });
