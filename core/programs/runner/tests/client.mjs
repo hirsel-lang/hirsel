@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {getEventListeners, once} from 'node:events';
 import {inspect} from 'node:util';
-import {cp, mkdir, mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
+import {cp, mkdir, mkdtemp, readdir, readFile, writeFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL, fileURLToPath} from 'node:url';
@@ -281,8 +281,10 @@ export async function loadRuntime(mutant) {
     await writeFile(join(root,'package.json'),'{"type":"module"}');
     await cp(new URL('protocol/',source),join(dir,'protocol'),{recursive:true});
     await cp(new URL('http-subscribe.js',source),join(dir,'http-subscribe.js'));
-    for(const name of ['bindings','browser','live','client-api','cover','credit','deadlines','delivery','durable-browser','event','fifo','image','inbox','kept','kernel','lanes','local','local-domain','local-feed','memory','node','node-kept','ordered','outcome','persistence','publication','publication-driver','queues','recovery-driver','room','round-trip','session','signals','snapshots','state','subscriptions','tap','testing']) {
-      let text=await readFile(new URL(name+'.ts',source),'utf8');
+    for(const file of await readdir(source)) {
+      if(!file.endsWith('.ts') || file.endsWith('.d.ts'))continue;
+      const name=file.slice(0,-3);
+      let text=await readFile(new URL(file,source),'utf8');
       if(mutant)text=mutant(name,text);
       await writeFile(join(dir,name+'.js'),stripTypeScriptTypes(text,{mode:'transform'}));
     }

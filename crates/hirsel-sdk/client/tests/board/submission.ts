@@ -4,8 +4,8 @@ import {ClientError} from '../../client/live.js';
 import {fresh, queueKey, queueLock, tryMemoryLock, unlockMemoryLock} from '../../client/persistence.js';
 import {Loopback, RealInstallation} from './real-client.ts';
 
-for (const ahead of ['idle', 'runIssue', 'active', 'reset'] as const) {
-  test(`memory submission order with ${ahead} work`, async t => {
+for (const ahead of ['idle', 'runIssue', 'active', 'reset'] as const) for (const pump of [false, true]) {
+  test(`memory submission order with ${ahead} work${pump ? ' and a queued pump' : ''}`, async t => {
     const net = new Loopback({project: 7n, cards: [], comments: [], tallies: [{counter: 1n, value: 4n}],
       roster: {A: {read: true, write: true}}});
     t.after(() => net.close());
@@ -24,13 +24,17 @@ for (const ahead of ['idle', 'runIssue', 'active', 'reset'] as const) {
     const barrier = new Promise<void>(resolve => { release = resolve; });
     const running = new Promise<void>(resolve => { entered = resolve; });
     const blocked = ahead === 'active' || ahead === 'reset';
+    if (pump && ahead !== 'active') client['enqueueVoid'](client['runPump']);
     const work = blocked && client['enqueue'](async () => {
       entered();
       await barrier;
       if (ahead === 'reset') await storage.write(reset);
     });
     try {
-      if (ahead === 'active') await running;
+      if (ahead === 'active') {
+        await running;
+        if (pump) client['enqueueVoid'](client['runPump']);
+      }
       if (ahead === 'runIssue') client['enqueueVoid'](client['runIssue']);
       assert.ok(storage[tryMemoryLock]!());
       storage[unlockMemoryLock]!();

@@ -2,7 +2,7 @@ export * from './dynamic.js';
 import {resolveSettings, ClientError, StorageVersion, WindowRefused, connectionError, type EventTransport, type Options, type State} from './client-api.js';
 export {Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused} from './client-api.js';
 export type {EntryKind, EventTransport, Identity, Options, State, Transport} from './client-api.js';
-import {afterTurn, listenForBrowserWake, openBrowserSocket, type Socket} from './browser.js';
+import {listenForBrowserWake, openBrowserSocket, type Socket} from './browser.js';
 import {aliasWants, copyWant, indexWants} from './bindings.js';
 import {applyQueue, claimStream, leaseIdleStream, leaseStreams, sameCaller, emptyStream, fresh, hex, maxU64, randomGeneration, streamHex,
   replaceStream, RECOVERY_VERSION, u64, validCaller, validHttpRequest, type Caller, type HttpRequest, type Installation, type Lease, type QueueEdits, type Stored, type StreamId, type StreamRecord} from './persistence.js';
@@ -517,7 +517,7 @@ export class Client extends Session implements EventTransport {
     }
     this.schedulePump();
   }
-  private pump(): void | Promise<void> {
+  protected pump(): void | Promise<void> {
     if (this.phase.tag !== 'Ready' || !this.window) return;
     const {epoch} = this.phase, window = this.window;
     if (this.queues.deadlines.dueClock(this.clock)) return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
@@ -591,19 +591,6 @@ export class Client extends Session implements EventTransport {
     const update = window.request(this.callDemand(), this.windowCursors);
     if (update) this.writeFrame(update, epoch);
   }
-  protected schedulePump(): void {
-    if (this.pumpQueued) return;
-    this.pumpQueued = true;
-    const queued = this.queues.width;
-    if (queued > 1) afterTurn(this.enqueuePump);
-    else if (this.window) {
-      const depth = this.kernel.pending.size - Number(this.kernel.stored.work) + queued;
-      const waiting = this.calls.size + this.pendingLanes.unsent + Math.max(0, queued - this.ordered.inFlight);
-      this.window.flush(depth === 1 && waiting === 0 ? 0 : depth, this.clock, this.enqueuePump);
-    } else this.enqueuePump();
-  }
-  private readonly enqueuePump = () => { this.enqueueVoid(this.runPump); };
-  private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };
   private async dispatch(take: readonly QueuedCall[], free: readonly (Lane | undefined)[], ready: Lane[], state?: Installation): Promise<boolean | undefined> {
     if (this.phase.tag !== 'Ready') return;
     for (const call of take) this.calls.delete(call);

@@ -6,7 +6,7 @@ import { ClientError, connectionError } from './client-api.js';
 /**
  * @import {Clock, Socket} from './browser.js'
  */
-import { defaultClock } from './browser.js';
+import { afterTurn, defaultClock } from './browser.js';
 /**
  * @import {Caller, Installation, InstallationRows, Lease, MemoryLedger, MemorySlot, QueueEdits, Stored, StreamEdits, StreamId, StreamRecord} from './persistence.js'
  */
@@ -1131,9 +1131,29 @@ export class Session {
      */
     send(_frame, _epoch, _operation) { return absent(); }
     /**
+     * @returns {void | Promise<void>}
+     */
+    pump() { return absent(); }
+    /**
      * @returns {void}
      */
-    schedulePump() { return absent(); }
+    schedulePump() {
+        if (this.pumpQueued)
+            return;
+        this.pumpQueued = true;
+        const queued = this.queues.width;
+        if (queued > 1)
+            afterTurn(this.enqueuePump);
+        else if (this.window) {
+            const depth = this.kernel.pending.size - Number(this.kernel.stored.work) + queued;
+            const waiting = this.calls.size + this.pendingLanes.unsent + Math.max(0, queued - this.ordered.inFlight);
+            this.window.flush(depth === 1 && waiting === 0 ? 0 : depth, this.clock, this.enqueuePump);
+        }
+        else
+            this.enqueuePump();
+    }
+    enqueuePump = () => { this.enqueueVoid(this.runPump); };
+    runPump = () => { this.pumpQueued = false; return this.pump(); };
     /**
      * @returns {void}
      */
@@ -1145,16 +1165,20 @@ export class Session {
         this.schedulePump();
     }
     issueQueued = false;
-    // Nothing but a pending issue is queued: it only sends what is durable, so a write made now
-    // keeps the order a queued write would have had.
+    // A burst can queue both dispatch callbacks. They consume durable submissions in order.
+    // Active work or any other queued operation separates writes, even behind a pending pump.
     /**
      * @returns {boolean}
      */
     workIdle() {
         if (this.workRunning)
             return false;
-        const queued = this.workTail - this.workHead;
-        return queued === 0 || (queued === 1 && this.workFns[this.workHead] === this.runIssue);
+        for (let i = this.workHead; i < this.workTail; i++) {
+            const fn = this.workFns[i];
+            if (fn !== this.runIssue && fn !== this.runPump)
+                return false;
+        }
+        return true;
     }
     runIssue = () => {
         this.issueQueued = false;

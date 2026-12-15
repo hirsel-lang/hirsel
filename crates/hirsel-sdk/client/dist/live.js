@@ -7,7 +7,7 @@ export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } fr
 /**
  * @import {Socket} from './browser.js'
  */
-import { afterTurn, listenForBrowserWake, openBrowserSocket } from './browser.js';
+import { listenForBrowserWake, openBrowserSocket } from './browser.js';
 import { aliasWants, copyWant, indexWants } from './bindings.js';
 /**
  * @import {Caller, HttpRequest, Installation, Lease, QueueEdits, Stored, StreamId, StreamRecord} from './persistence.js'
@@ -1003,26 +1003,6 @@ export class Client extends Session {
         if (update)
             this.writeFrame(update, epoch);
     }
-    /**
-     * @returns {void}
-     */
-    schedulePump() {
-        if (this.pumpQueued)
-            return;
-        this.pumpQueued = true;
-        const queued = this.queues.width;
-        if (queued > 1)
-            afterTurn(this.enqueuePump);
-        else if (this.window) {
-            const depth = this.kernel.pending.size - Number(this.kernel.stored.work) + queued;
-            const waiting = this.calls.size + this.pendingLanes.unsent + Math.max(0, queued - this.ordered.inFlight);
-            this.window.flush(depth === 1 && waiting === 0 ? 0 : depth, this.clock, this.enqueuePump);
-        }
-        else
-            this.enqueuePump();
-    }
-    enqueuePump = () => { this.enqueueVoid(this.runPump); };
-    runPump = () => { this.pumpQueued = false; return this.pump(); };
     /**
      * @param {readonly QueuedCall[]} take
      * @param {readonly (Lane | undefined)[]} free

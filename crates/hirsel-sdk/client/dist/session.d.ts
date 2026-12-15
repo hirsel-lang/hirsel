@@ -59,7 +59,7 @@ export declare abstract class Session {
     private workTail;
     private workRunning;
     private workScheduled;
-    protected pumpQueued: boolean;
+    private pumpQueued;
     protected readonly keyed: KeyedTime;
     protected timer?: unknown;
     protected stableTimer?: unknown;
@@ -159,7 +159,10 @@ export declare abstract class Session {
     protected roomFrame(_frame: Frame): void;
     protected subscribeAll(): Promise<void>;
     protected send(_frame: Frame, _epoch: number, _operation?: bigint): Promise<void>;
+    protected pump(): void | Promise<void>;
     protected schedulePump(): void;
+    private readonly enqueuePump;
+    private readonly runPump;
     protected scheduleIssue(): void;
     private issueQueued;
     private workIdle;

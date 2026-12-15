@@ -1,6 +1,6 @@
 import {OrderedDispatch} from './ordered.js';
 import {ClientError, connectionError, type BoundSettings, type Options, type State} from './client-api.js';
-import {defaultClock, type Clock, type Socket} from './browser.js';
+import {afterTurn, defaultClock, type Clock, type Socket} from './browser.js';
 import {fresh, runMemoryInstallation, sameCaller, validCaller, tryMemoryLock, unlockMemoryLock, maxU64, randomGeneration, type Caller, type Installation, type InstallationRows,
   type Lease, type MemoryLedger, type MemorySlot, type QueueEdits, type Stored, type StreamEdits, type StreamId, type StreamRecord} from './persistence.js';
 import {Subscriptions} from './subscriptions.js';
@@ -67,7 +67,7 @@ export abstract class Session {
   private workTail = 0;
   private workRunning = false;
   private workScheduled = false;
-  protected pumpQueued = false;
+  private pumpQueued = false;
   protected readonly keyed: KeyedTime;
   protected timer?: unknown;
   protected stableTimer?: unknown;
@@ -583,7 +583,20 @@ export abstract class Session {
   protected roomFrame(_frame: Frame): void { return absent(); }
   protected subscribeAll(): Promise<void> { return absent(); }
   protected send(_frame: Frame, _epoch: number, _operation?: bigint): Promise<void> { return absent(); }
-  protected schedulePump(): void { return absent(); }
+  protected pump(): void | Promise<void> { return absent(); }
+  protected schedulePump(): void {
+    if (this.pumpQueued) return;
+    this.pumpQueued = true;
+    const queued = this.queues.width;
+    if (queued > 1) afterTurn(this.enqueuePump);
+    else if (this.window) {
+      const depth = this.kernel.pending.size - Number(this.kernel.stored.work) + queued;
+      const waiting = this.calls.size + this.pendingLanes.unsent + Math.max(0, queued - this.ordered.inFlight);
+      this.window.flush(depth === 1 && waiting === 0 ? 0 : depth, this.clock, this.enqueuePump);
+    } else this.enqueuePump();
+  }
+  private readonly enqueuePump = () => { this.enqueueVoid(this.runPump); };
+  private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };
   protected scheduleIssue(): void {
     if (!this.issueQueued && this.queues.width > 1) {
       this.issueQueued = true;
@@ -592,12 +605,15 @@ export abstract class Session {
     this.schedulePump();
   }
   private issueQueued = false;
-  // Nothing but a pending issue is queued: it only sends what is durable, so a write made now
-  // keeps the order a queued write would have had.
+  // A burst can queue both dispatch callbacks. They consume durable submissions in order.
+  // Active work or any other queued operation separates writes, even behind a pending pump.
   private workIdle(): boolean {
     if (this.workRunning) return false;
-    const queued = this.workTail - this.workHead;
-    return queued === 0 || (queued === 1 && this.workFns[this.workHead] === this.runIssue);
+    for (let i = this.workHead; i < this.workTail; i++) {
+      const fn = this.workFns[i];
+      if (fn !== this.runIssue && fn !== this.runPump) return false;
+    }
+    return true;
   }
   private readonly runIssue = () => {
     this.issueQueued = false;
