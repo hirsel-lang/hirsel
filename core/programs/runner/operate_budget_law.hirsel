@@ -1627,3 +1627,369 @@ fn explicit_store_share_shortfall_and_transient_host_overlap(
     result.unwrap(host.remove_tree(d, leaf))
     overlap_res
 }
+
+fn n_granted_iso_mint(_seed: (), _h: (), _ctx: TriggerContext) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn n_granted_iso_body(
+    _g: (),
+    _ctx: TriggerContext,
+    _who: Caller,
+    take x: u64,
+) -> Result[u64, Capacity] waits {
+    Ok(x)
+}
+
+fn n_granted_iso_place(mut reg: Registry[(), ()]) -> Result[(), RegisterError] {
+    granted_attempt(mut reg, n_granted_iso_body, 4194304u64, DEFAULT_STEPS)
+}
+
+fn place_store_with_held(
+    take job: (PlaceConfig[(), (), (), ()], u64),
+) -> Result[(u64, u64, u64), (StartError, u64)] waits {
+    let (take cfg, hold_bytes) = take job
+    let mut held: Bytes = list.with_capacity(hold_bytes)
+    list.fill(mut held, hold_bytes, 1u8)
+    let (_, limit) = current_byte_grant()
+    let free_before = match (bound bytes limit {}) {
+        Ok(()) => limit,
+        Error(cap) => cap.available,
+    }
+    let used_before = limit - free_before
+    let n_place = launch_n_place(cfg.n_place)
+    let res = reserve_local_store(
+        shape_of(placed(cfg.place, n_place)),
+        operator.defaults(),
+        cfg,
+        n_place,
+        n_place,
+        true,
+        scoped fn(short: store.Shortage, cap: Capacity) -> () waits {
+            report_store_shortage(None, short, cap)
+        },
+    )
+    drop(take held)
+    match take res {
+        Ok((_, share, total, _, (_, _, _, _, head_extra))) => Ok((share, total, head_extra)),
+        Error(take err) => Error((take err, used_before)),
+    }
+}
+
+@test
+fn default_remainder_exact_short_share_over_and_n_granted_isolation(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut leaf = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut leaf))
+    let make_disk_cfg = scoped fn() -> PlaceConfig[(), (), (), ()] {
+        let mut cfg = budget_config(disk_backing(dir), c, r, tasks, n, trace_sink)
+        cfg.sizes.group_bytes = Some(65536u64)
+        cfg.sizes.pack_bytes = Some(65536u64)
+        cfg.sizes.checkpoint_bytes = Some(65536u64)
+        cfg.sizes.resident_limit = Some(1048576u64)
+        cfg.sizes.limits = Some(store.small_place_limits())
+        take cfg
+    }
+    let base_cfg = make_disk_cfg()
+    let floor = result.unwrap(store.place_need(Directory, base_cfg.sizes))
+    let op_bytes = operate_bytes(base_cfg) ?=> |e| start_text(e)
+    let fr_bytes = front_bytes(base_cfg) ?=> |e| start_text(e)
+    let o_term = op_bytes + fr_bytes
+    let k_term = PLACE_KEEP + launch_n_place(base_cfg.n_place)
+    let required = o_term + k_term
+    let min_root = required + floor
+    if (operate_task_bytes(base_cfg) ?=> |e| start_text(e)) != min_root {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("A3/A4: operate_task_bytes differed from O + K + F")
+    }
+
+    // A4: 1 byte short on default remainder (U = 0) reports HostingTask with minimum == O + K + F.
+    let short_zero = task.spawn(
+        tasks,
+        bytes (min_root - 1u64),
+        make_disk_cfg(),
+        insufficient_operate,
+    )
+    let err_zero = result.unwrap(task.join(take short_zero))
+    let Full(
+        StartCapacity(grant: HostingTask, requested: req0, available: avail0, minimum: min0),
+    ) = view err_zero else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("A4 (U=0): expected HostingTask, got \(start_text(err_zero))")
+    }
+    if req0 != floor || avail0 != floor - 1u64 || min0 != min_root {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("A4 (U=0): unexpected amounts req=\(req0) avail=\(avail0) min=\(min0)")
+    }
+
+    // A4: with host bytes U > K already held, minimum == max(O + K + W + F, U + O + H).
+    let held_limit = min_root + 131072u64
+    let held_probe = task.spawn(
+        tasks,
+        bytes held_limit,
+        (make_disk_cfg(), k_term + 262144u64),
+        place_store_with_held,
+    )
+    let Error((held_err, used_before)) = result.unwrap(task.join(take held_probe)) else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("A4 (U>K): expected refusal when host bytes exceed headroom")
+    }
+    let Full(StartCapacity(grant: HostingTask, minimum: min_u, ..)) = view held_err else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("A4 (U>K): expected HostingTask, got \(start_text(held_err))")
+    }
+    let expected_min_u = order.max(min_root, used_before + o_term + floor)
+    if min_u < expected_min_u || min_u <= min_root {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error(
+            "A4 (U>K): minimum \(min_u) did not reflect max(O+K+F, U+O+H) \(expected_min_u)",
+        )
+    }
+
+    // A6: explicit share == nominal_share + 1 refuses with requested == required + share, available == limit.
+    let over_limit = min_root + 65536u64
+    let nominal_share = floor + 65536u64
+    let mut over_cfg = make_disk_cfg()
+    over_cfg.backing.share = Some(nominal_share + 1u64)
+    let over_child = task.spawn(tasks, bytes over_limit, take over_cfg, insufficient_operate)
+    let over_err = result.unwrap(task.join(take over_child))
+    let Full(
+        StartCapacity(grant: HostingTask, requested: o_req, available: o_avail, ..),
+    ) = view over_err else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("A6 (+1): expected HostingTask, got \(start_text(over_err))")
+    }
+    if o_req != required + nominal_share + 1u64 || o_avail != over_limit {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("A6 (+1): wrong amounts req=\(o_req) avail=\(o_avail) limit=\(over_limit)")
+    }
+
+    // Trap 6: wire session n_granted pool is completely separate from head operation_budget (no double count).
+    let make_granted_cfg = scoped fn(n_granted: u64) -> PlaceConfig[(), (), (), ()] {
+        let mut cfg = make_disk_cfg()
+        cfg.backing.share = Some(floor)
+        cfg.place = code.describe(n_granted_iso_place)
+        cfg.max_sessions = 2u64
+        cfg.session.n_granted = n_granted
+        cfg
+            .grants = Some(Grants(
+            attempt: Some(Mint(
+                seed: (),
+                mint: n_granted_iso_mint,
+                mint_bytes: 65536u64,
+                mint_steps: DEFAULT_STEPS,
+            )),
+            call: None,
+            claim: None,
+            bind: None,
+        ))
+        take cfg
+    }
+    let delta = 2097152u64
+    let cfg0 = make_granted_cfg(0u64)
+    let cfg_ng = make_granted_cfg(delta)
+    let ob0 = operate_bytes(cfg0) ?=> |e| start_text(e)
+    let ob_ng = operate_bytes(cfg_ng) ?=> |e| start_text(e)
+    if ob_ng != ob0 + 2u64 * delta {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error(
+            "Trap 6: n_granted changed operate_bytes by \(ob_ng - ob0), expected \(2u64 * delta)",
+        )
+    }
+    let rooms0 = fold_rooms(result.unwrap(placed(n_granted_iso_place, 262144u64)))
+    let base_ops = result.unwrap(head_base_operation_bytes(rooms0, true))
+    let min0_g = operate_task_bytes(cfg0) ?=> |e| start_text(e)
+    let min_ng = operate_task_bytes(cfg_ng) ?=> |e| start_text(e)
+    if min_ng != min0_g + 2u64 * delta {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("Trap 6: operate_task_bytes double-counted n_granted")
+    }
+    let extra = 4194304u64
+    let plan0 = place_operation_plan(cfg0, min0_g + extra) ?=> |e| start_text(e)
+    let plan_ng = place_operation_plan(cfg_ng, min_ng + extra) ?=> |e| start_text(e)
+    if plan0.usable_bytes != base_ops + extra || plan_ng.usable_bytes != plan0.usable_bytes {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("Trap 6: n_granted affected head usable operation space")
+    }
+    let probe0 = task.spawn(tasks, bytes (min0_g + extra), (take cfg0, 0u64), place_store_with_held)
+    let probe_ng = task.spawn(
+        tasks,
+        bytes (min_ng + extra),
+        (take cfg_ng, 0u64),
+        place_store_with_held,
+    )
+    let Ok((sh0, _, he0)) = result.unwrap(task.join(take probe0)) else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("Trap 6: cfg0 store probe failed")
+    }
+    let Ok((sh_ng, _, he_ng)) = result.unwrap(task.join(take probe_ng)) else {
+        result.unwrap(host.remove_tree(d, leaf))
+        return Error("Trap 6: cfg_ng store probe failed")
+    }
+    result.unwrap(host.remove_tree(d, leaf))
+    if sh0 != floor || sh_ng != floor || he0 != extra || he_ng != he0 {
+        return Error("Trap 6: head_extra diverged with n_granted: \(he0) vs \(he_ng)")
+    }
+    Ok(())
+}
+
+@test
+fn granted_pending_10k_stays_bounded(
+    parent: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) waits {
+    // A21: 10,000 accepted pending rows behind a saturated head stay inside planned head grant with 0 queue.
+    let e8 = result.unwrap(triggers.granted_attempt(barrier_body_8m))
+    let mut name_10k = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_10k = result.unwrap(host.mkdtemp(parent, mut name_10k))
+    let mut opts_10k = triggers.law_options()
+    opts_10k.settings.resident_limit = Some(33554432u64)
+    opts_10k.settings.group_bytes = Some(4194304u64)
+    let mut db_10k = result.unwrap(store.open(tasks, dir_10k, c, r, take opts_10k))
+    let h_10k = result.unwrap(store.bind_declaration(mut db_10k, Migrate, trigger_law_schema))
+    let (k_to, k_entered): (Sender[BarrierEntry], Receiver[BarrierEntry]) = channel.new(16u64)
+    let k_run = barrier_grant_task(tasks, h_10k, take k_to)
+    let k_reg = result.unwrap(placed(barrier_law_place, 1048576u64))
+    let (k_in_to, k_inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(16u64)
+    let (
+        k_built,
+        k_pub,
+    ) = trigger_law_head_with_publisher(
+        take db_10k,
+        take h_10k,
+        take k_reg,
+        c,
+        tasks,
+        take k_in_to,
+        barrier_law_entries(),
+        grant_attempts_of(k_run),
+        32u64,
+        trace_sink,
+    )
+    let mut head_10k = take k_built
+    if let Some(take drive) = replace(mut head_10k.trigger_drive, None) {
+        let mut owned = take drive
+        owned.operation_budget = Some(MIB16)
+        head_10k.trigger_drive = Some(take owned)
+    }
+    for batch in 0 .. 20u64 {
+        let seeded = store.run(
+            mut head_10k.db,
+            None,
+            (store.copy_env(head_10k.h.triggers), clone(e8), batch),
+            fn(
+                mut tx: store.Tx,
+                env: (triggers.Tables, triggers.Entry[u64], u64),
+            ) -> Result[(), triggers.Error] {
+                let entries = barrier_law_entries()
+                for j in 0 .. 500u64 {
+                    let _ = triggers.write_for(
+                        mut tx,
+                        env.0,
+                        entries,
+                        env.1,
+                        env.2 * 500u64 + j,
+                        AfterCommit,
+                        Obligation(list.new()),
+                    )?
+                }
+                Ok(())
+            },
+        )
+        let done_b = result.unwrap(trigger_commit(take seeded))
+        result.unwrap(store.durable(mut head_10k.db, done_b.ticket))
+    }
+    let bound_10k = result.unwrap(head_fixed_and_settle_bytes(fold_rooms(head_10k.r), false))
+        + MIB16
+    result.unwrap(
+        bound bytes bound_10k {
+            assert(result.unwrap(advance_triggers(mut head_10k)))
+            assert(result.unwrap(advance_triggers(mut head_10k)))
+            assert(!result.unwrap(advance_triggers(mut head_10k)))
+            if let Some(drive) = view head_10k.trigger_drive {
+                assert(
+                    map.len(drive.active) == 2u64
+                        && map.len(drive.deferred) == 0u64
+                        && deque.len(drive.retries) == 0u64,
+                )
+            }
+            let bk1 = result.unwrap(channel.receive(k_entered))
+            let bk2 = result.unwrap(channel.receive(k_entered))
+            result.unwrap(channel.send(bk1.resume, ()))
+            let _ = barrier_join_one(mut head_10k, k_inbox, k_pub)
+            assert(result.unwrap(advance_triggers(mut head_10k)))
+            let bk3 = result.unwrap(channel.receive(k_entered))
+            assert(bk3.tag == 2u64)
+            result.unwrap(channel.send(bk2.resume, ()))
+            result.unwrap(channel.send(bk3.resume, ()))
+            let _ = barrier_join_one(mut head_10k, k_inbox, k_pub)
+            let _ = barrier_join_one(mut head_10k, k_inbox, k_pub)
+        },
+    )
+    let _ = take k_pub
+    let _ = take k_run
+    close_law_head(take head_10k)
+    result.unwrap(std.dir.remove_all(parent, name_10k))
+}
+
+fn close_law_head[G: send, H: shareable + inert + send](take hd: Head[G, H]) waits {
+    let Head(db: take db_end, trigger_drive: take d_end, ..) = take hd
+    if let Some(take s) = take d_end {
+        let _ = stop_triggers(take s)
+    }
+    result.unwrap(store.close(take db_end))
+}
+
+fn park_budget_join_one(
+    mut hd: Head[Sender[BarrierEntry], ParkBudgetTables],
+    inbox: Receiver[HeadInput],
+    pub_in: PublisherInbox,
+) -> triggers.Id waits {
+    drain_published(pub_in)
+    loop {
+        match result.unwrap(channel.receive(inbox)) {
+            TriggerDone(a, take outcome) => {
+                let id = triggers.run_id(a)
+                result.unwrap(trigger_done(mut hd, a, take outcome, false))
+                drain_published(pub_in)
+                return id
+            },
+            HeadWake | TriggerWake(_) => (),
+            _ => fail("expected TriggerDone for park_budget op"),
+        }
+    }
+}
+
+fn park_budget_place(
+    mut reg: Registry[Sender[BarrierEntry], ParkBudgetTables],
+) -> Result[(), RegisterError] {
+    let oh = barrier_u64_overhead()
+    use_trigger_tables(
+        mut reg,
+        fn(h: ParkBudgetTables) -> triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    transact_recovered(mut reg, park_budget_wake, 131072u64, DEFAULT_STEPS)?
+    granted_attempt(mut reg, park_budget_op_8m, MIB8 - oh, DEFAULT_STEPS)
+}
+
+fn park_budget_entries() -> triggers.Entries {
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, result.unwrap(triggers.transact(park_budget_wake))))
+    result
+        .unwrap(triggers.allow(
+        mut entries,
+        result.unwrap(triggers.granted_attempt(park_budget_op_8m)),
+    ))
+    take entries
+}

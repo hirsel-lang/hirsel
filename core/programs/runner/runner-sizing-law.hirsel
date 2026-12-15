@@ -1592,3 +1592,402 @@ fn sizing_store_names_impossible_setting_shortfalls() -> Result[(), ()] {
     assert(r_path == "store.resident_limit" && r_need > r_avail && r_avail == min_writer)
     Ok(())
 }
+
+type ParkBudgetTables: shareable + send {
+    triggers: triggers.Tables,
+    parks: park.Tables[u64],
+    seen: store.Table[u64, u64],
+}
+
+fn park_budget_schema(mut d: store.Declare) -> Result[ParkBudgetTables, store.Error] {
+    let t = triggers.declare_tables(mut d)?
+    let p: park.Tables[u64] = park.declare_tables(mut d, "park-budget.state", clone(t))?
+    let s: store.TableDecl[u64, u64] = store.declare_table(mut d, "park-budget.seen")?
+    Ok(ParkBudgetTables(triggers: take t, parks: take p, seen: store.finish(mut d, take s)?))
+}
+
+fn park_budget_wake(
+    mut tx: store.Tx,
+    h: ParkBudgetTables,
+    _who: Caller,
+    take id: park.ParkId,
+) -> Result[(), u32] {
+    let Some(Due(val)) = park.take_wake(mut tx, h.parks, id) ?=> |_| 1u32 else {
+        return Ok(())
+    }
+    store.put(mut tx, h.seen, 1u64, val) ?=> |_| 2u32
+    Ok(())
+}
+
+fn park_budget_mint(
+    entered: Sender[BarrierEntry],
+    _h: ParkBudgetTables,
+    _ctx: TriggerContext,
+) -> Result[Sender[BarrierEntry], Capacity] {
+    Ok(channel.sender(entered))
+}
+
+fn park_budget_op_8m(
+    entered: Sender[BarrierEntry],
+    ctx: TriggerContext,
+    _who: Caller,
+    take tag: u64,
+) -> Result[u64, Capacity] waits {
+    if tag == 72u64 {
+        assert(triggers.is_first_attempt(trigger_attempt(ctx)))
+    }
+    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result.unwrap(channel.send(entered, BarrierEntry(tag, resume: take resume)))
+    let _ = channel.receive(wait)
+    Ok(tag)
+}
+
+fn park_budget_head(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+    usable: u64,
+    reopen: bool,
+) -> (
+    Head[Sender[BarrierEntry], ParkBudgetTables],
+    Receiver[HeadInput],
+    Receiver[BarrierEntry],
+    PublisherInbox,
+    PlaceGrants[Sender[BarrierEntry]],
+) waits {
+    let mut db = result.unwrap(store.open(tasks, d, c, r, triggers.law_options()))
+    let h = result.unwrap(store.bind_declaration(
+        mut db,
+        if reopen {
+            Open
+        } else {
+            Migrate
+        },
+        park_budget_schema,
+    ))
+    let (to, entered): (Sender[BarrierEntry], Receiver[BarrierEntry]) = channel.new(8u64)
+    let grants: Grants[
+        Sender[BarrierEntry],
+        ParkBudgetTables,
+        Sender[BarrierEntry],
+    ] = Grants(
+        attempt: Some(Mint(
+            seed: take to,
+            mint: park_budget_mint,
+            mint_bytes: 65536u64,
+            mint_steps: DEFAULT_STEPS,
+        )),
+        call: None,
+        claim: None,
+        bind: None,
+    )
+    let run = start_grants(tasks, h, grant_start(take grants))
+    let reg = result.unwrap(placed(park_budget_place, 1048576u64))
+    let (in_to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(16u64)
+    let mut owned = result
+        .unwrap(make_trigger_drive(
+        clone(h.triggers),
+        c,
+        tasks,
+        take in_to,
+        b"park-r1",
+        trigger_law_config(park_budget_entries()),
+        grant_attempts_of(run),
+    ))
+    owned.operation_budget = Some(usable)
+    let (out, pub_in): (PublisherPost, PublisherInbox) = publisher_channel(32u64, RowsOnly)
+    let hd = Head(
+        publisher_funded: store.reader_pins_active(db),
+        db: take db,
+        publish_images: true,
+        anonymous: anonymous_streams(),
+        r: take reg,
+        h: arc.new(take h),
+        out: take out,
+        busy: map.new(),
+        waiting: list.new(),
+        group: list.new(),
+        last: None,
+        held: list.new(),
+        wakes: false,
+        minted: 0u64,
+        ports: head_ports(),
+        cut: false,
+        trigger_drive: Some(take owned),
+        parked: list.new(),
+        recovery: None,
+        session: None,
+        desk: no_desk(),
+        upkeep: upkeep(operator.upkeep_defaults()),
+        tel: HeadTelemetry(t: Some(trace_sink), ids: trace_ids(1, 1, 1000000)),
+    )
+    (take hd, take inbox, take entered, take pub_in, take run)
+}
+
+@test
+fn granted_park_deadline_step_bound_and_abrupt_reopen(
+    parent: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) waits {
+    // A19: park.until deadline fires immediately behind a waiting granted trigger at 0 free.
+    let mut name_pk = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_pk = result.unwrap(host.mkdtemp(parent, mut name_pk))
+    let (pk_clock, take pk_hand0) = provide.clock(0u64, 1000u64)
+    let mut pk_hand = take pk_hand0
+    let (
+        pk_built,
+        _pk_inbox,
+        pk_entered,
+        pk_pub,
+        pk_run,
+    ) = park_budget_head(dir_pk, pk_clock, r, tasks, trace_sink, MIB8, false)
+    let mut head_pk = take pk_built
+    let e_pk8 = result.unwrap(triggers.granted_attempt(park_budget_op_8m))
+    let e_pkw = result.unwrap(triggers.transact(park_budget_wake))
+    let seeded_pk = store.run(
+        mut head_pk.db,
+        None,
+        (
+            store.copy_env(head_pk.h.triggers),
+            store.copy_env(head_pk.h.parks),
+            clone(e_pk8),
+            clone(e_pkw),
+        ),
+        fn(
+            mut tx: store.Tx,
+            env: (
+                triggers.Tables,
+                park.Tables[u64],
+                triggers.Entry[u64],
+                triggers.Entry[park.ParkId],
+            ),
+        ) -> Result[(), park.Error] {
+            let entries = park_budget_entries()
+            let _ = triggers.write_for(mut tx, env.0, entries, env.2, 1u64, AfterCommit, Invocation)
+                ?=> Trigger
+            let _ = triggers.write_for(mut tx, env.0, entries, env.2, 2u64, AfterCommit, Invocation)
+                ?=> Trigger
+            let _ = park.until(mut tx, env.1, entries, env.3, 4242u64, 1500u64)?
+            Ok(())
+        },
+    )
+    let Ok(Committed(pk_done)) = take seeded_pk else {
+        fail("A19 park.until seed failed")
+    }
+    result.unwrap(store.durable(mut head_pk.db, pk_done.ticket))
+    assert(result.unwrap(advance_triggers(mut head_pk)))
+    let bpk = result.unwrap(channel.receive(pk_entered))
+    assert(bpk.tag == 1u64)
+    assert(!result.unwrap(advance_triggers(mut head_pk)))
+    if let Some(drive) = view head_pk.trigger_drive {
+        assert(option.is_some(drive.timer))
+    }
+    clock.set_wall(mut pk_hand, 1500u64)
+    assert(result.unwrap(advance_triggers(mut head_pk)))
+    assert(
+        result
+            .unwrap(store.get(
+            result.unwrap(store.reader(head_pk.db)),
+            store.snapshot(head_pk.db),
+            head_pk.h.seen,
+            1u64,
+        ))
+            == Some(4242u64),
+    )
+    result.unwrap(channel.send(bpk.resume, ()))
+    let _ = take pk_pub
+    let _ = take pk_run
+    close_law_head(take head_pk)
+    result.unwrap(std.dir.remove_all(parent, name_pk))
+
+    // A19 (step bound + NotDue + due order), A17 (abrupt drop + InDoubt + double reopen).
+    let mut name_s = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_s = result.unwrap(host.mkdtemp(parent, mut name_s))
+    let (v_clock, take v_hand0) = provide.clock(0u64, 5000u64)
+    let mut v_hand = take v_hand0
+    let (
+        built_s,
+        inbox_s,
+        entered_s,
+        pub_s,
+        run_s,
+    ) = barrier_head_budgeted(dir_s, v_clock, r, tasks, trace_sink, MIB16, false)
+    let mut head_s = take built_s
+    let e8 = result.unwrap(triggers.granted_attempt(barrier_body_8m))
+    let estep = result.unwrap(triggers.granted_attempt(barrier_body_step_bounded))
+    let bound_s = result.unwrap(head_fixed_and_settle_bytes(fold_rooms(head_s.r), false)) + MIB16
+    result.unwrap(
+        bound bytes bound_s {
+            let _ = barrier_arm_u64(mut head_s, e8, 1u64, AfterCommit, Invocation)
+            let _ = barrier_arm_u64(mut head_s, e8, 2u64, AfterCommit, Invocation)
+            let s_late = barrier_arm_u64(mut head_s, estep, 10u64, At(5200u64), Invocation)
+            let s_early = barrier_arm_u64(mut head_s, estep, 11u64, At(5000u64), Invocation)
+            assert(result.unwrap(advance_triggers(mut head_s)))
+            assert(result.unwrap(advance_triggers(mut head_s)))
+            for _ in 0 .. 4u64 {
+                assert(!result.unwrap(advance_triggers(mut head_s)))
+            }
+            let bs1 = result.unwrap(channel.receive(entered_s))
+            let bs2 = result.unwrap(channel.receive(entered_s))
+            result.unwrap(channel.send(bs1.resume, ()))
+            result.unwrap(channel.send(bs2.resume, ()))
+            let _ = barrier_join_one(mut head_s, inbox_s, pub_s)
+            let _ = barrier_join_one(mut head_s, inbox_s, pub_s)
+            assert(result.unwrap(advance_triggers(mut head_s)))
+            let be = result.unwrap(channel.receive(entered_s))
+            assert(be.tag == 11u64)
+            assert(!result.unwrap(advance_triggers(mut head_s)))
+            if let Some(drive) = view head_s.trigger_drive {
+                assert(option.is_some(drive.timer))
+            }
+            result.unwrap(channel.send(be.resume, ()))
+            assert(barrier_join_one(mut head_s, inbox_s, pub_s) == s_early)
+            assert(option.is_some(trigger_law_outcome(head_s, s_early)))
+            clock.set_wall(mut v_hand, 5200u64)
+            assert(result.unwrap(advance_triggers(mut head_s)))
+            let bl = result.unwrap(channel.receive(entered_s))
+            assert(bl.tag == 10u64)
+            result.unwrap(channel.send(bl.resume, ()))
+            assert(barrier_join_one(mut head_s, inbox_s, pub_s) == s_late)
+            assert(option.is_some(trigger_law_outcome(head_s, s_late)))
+        },
+    )
+
+    let _ = take pub_s
+    let _ = take run_s
+    close_law_head(take head_s)
+    result.unwrap(std.dir.remove_all(parent, name_s))
+
+    // A17: abrupt drop with InDoubt op + 2 unjoined running ops + waiting op -> double reopen.
+    let mut name_a = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_a = result.unwrap(host.mkdtemp(parent, mut name_a))
+    let (
+        a_built,
+        _a_in,
+        a_ent,
+        a_pub,
+        a_run,
+    ) = park_budget_head(dir_a, v_clock, r, tasks, trace_sink, MIB16, false)
+    let mut head_a = take a_built
+    let seeded_a = store.run(
+        mut head_a.db,
+        None,
+        (store.copy_env(head_a.h.triggers), clone(e_pk8)),
+        fn(
+            mut tx: store.Tx,
+            env: (triggers.Tables, triggers.Entry[u64]),
+        ) -> Result[(triggers.Id, triggers.Id, triggers.Id, triggers.Id), triggers.Error] {
+            let es = park_budget_entries()
+            let i0 = triggers.write_for(mut tx, env.0, es, env.1, 70u64, AfterCommit, Invocation)?
+            let a0 = effect_budget_law_attempt(mut tx, env.0, i0)?
+            triggers.park_doubt(mut tx, env.0, a0, 0u64, 5200u64)?
+            let i1 = triggers.write_for(mut tx, env.0, es, env.1, 71u64, AfterCommit, Invocation)?
+            let i2 = triggers.write_for(mut tx, env.0, es, env.1, 73u64, AfterCommit, Invocation)?
+            let iw = triggers.write_for(mut tx, env.0, es, env.1, 72u64, AfterCommit, Invocation)?
+            Ok((i0, i1, i2, iw))
+        },
+    )
+    let a_done = result.unwrap(trigger_commit(take seeded_a))
+    result.unwrap(store.durable(mut head_a.db, a_done.ticket))
+    let (id_doubt, id_r1, id_r2, id_wait) = a_done.value
+    assert(result.unwrap(advance_triggers(mut head_a)))
+    assert(result.unwrap(advance_triggers(mut head_a)))
+    assert(!result.unwrap(advance_triggers(mut head_a)))
+    let _bd1 = result.unwrap(channel.receive(a_ent))
+    let _bd2 = result.unwrap(channel.receive(a_ent))
+    let wait_pre = option
+        .unwrap(result
+        .unwrap(triggers.pending_at(
+        result.unwrap(store.reader(head_a.db)),
+        store.snapshot(head_a.db),
+        head_a.h.triggers,
+        id_wait,
+    )))
+    let wait_due = triggers.due_time(wait_pre)
+    assert(triggers.attempts(wait_pre) == 0u64)
+    let _ = take a_pub
+    let _ = take a_run
+    close_law_head(take head_a)
+
+    let (
+        re1,
+        in1,
+        ent1,
+        pub1,
+        run1,
+    ) = park_budget_head(dir_a, v_clock, r, tasks, trace_sink, MIB16, true)
+    let mut head_r1 = take re1
+    let p_doubt_r1 = option
+        .unwrap(result
+        .unwrap(triggers.pending_at(
+        result.unwrap(store.reader(head_r1.db)),
+        store.snapshot(head_r1.db),
+        head_r1.h.triggers,
+        id_doubt,
+    )))
+    if let Some(InDoubt(1u64, 0u64, 5200u64)) = triggers.parked_by(p_doubt_r1) {} else {
+        fail("A17 InDoubt op lost its park across abrupt drop")
+    }
+    let p_wait_r1 = option
+        .unwrap(result
+        .unwrap(triggers.pending_at(
+        result.unwrap(store.reader(head_r1.db)),
+        store.snapshot(head_r1.db),
+        head_r1.h.triggers,
+        id_wait,
+    )))
+    assert(triggers.attempts(p_wait_r1) == 0u64 && triggers.due_time(p_wait_r1) == wait_due)
+    let mut saw_wait = false
+    for _ in 0 .. 4u64 {
+        if !result.unwrap(advance_triggers(mut head_r1)) {
+            break
+        }
+        let entry = result.unwrap(channel.receive(ent1))
+        assert(entry.tag != 70u64)
+        if entry.tag == 72u64 {
+            saw_wait = true
+        }
+        result.unwrap(channel.send(entry.resume, ()))
+        let _ = park_budget_join_one(mut head_r1, in1, pub1)
+    }
+    let r1_rd = result.unwrap(store.reader(head_r1.db))
+    let r1_sn = store.snapshot(head_r1.db)
+    assert(saw_wait)
+    assert(option.is_some(result.unwrap(triggers.outcome(r1_rd, r1_sn, head_r1.h.triggers, id_r1))))
+    assert(option.is_some(result.unwrap(triggers.outcome(r1_rd, r1_sn, head_r1.h.triggers, id_r2))))
+    assert(option
+        .is_some(result.unwrap(triggers.outcome(r1_rd, r1_sn, head_r1.h.triggers, id_wait))))
+    let _ = take pub1
+    let _ = take run1
+    close_law_head(take head_r1)
+
+    let (
+        re2,
+        _in2,
+        ent2,
+        pub2,
+        run2,
+    ) = park_budget_head(dir_a, v_clock, r, tasks, trace_sink, MIB16, true)
+    let mut head_r2 = take re2
+    assert(!result.unwrap(advance_triggers(mut head_r2)))
+    if let Error(Empty) = channel.try_receive(ent2) {} else {
+        fail("A17 double reopen re-entered a trigger")
+    }
+    assert(option
+        .is_some(result
+        .unwrap(triggers.outcome(
+        result.unwrap(store.reader(head_r2.db)),
+        store.snapshot(head_r2.db),
+        head_r2.h.triggers,
+        id_wait,
+    ))))
+    let _ = take pub2
+    let _ = take run2
+    close_law_head(take head_r2)
+    result.unwrap(std.dir.remove_all(parent, name_a))
+}

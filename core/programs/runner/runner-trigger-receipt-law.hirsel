@@ -360,3 +360,832 @@ fn trigger_launch_refusal_reaches_live_client_and_reopens(
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
+
+type LiveOpTables: shareable + send {
+    runs: store.Table[u64, triggers.Id],
+    counts: store.Table[u64, u64],
+    triggers: triggers.Tables,
+}
+
+fn live_op_schema(mut d: store.Declare) -> Result[LiveOpTables, store.Error] {
+    let runs: store.TableDecl[u64, triggers.Id] = store.declare_table(mut d, "live_runs")?
+    let counts: store.TableDecl[u64, u64] = store.declare_table(mut d, "live_counts")?
+    Ok(LiveOpTables(
+        runs: store.finish(mut d, take runs)?,
+        counts: store.finish(mut d, take counts)?,
+        triggers: triggers.declare_tables(mut d)?,
+    ))
+}
+
+type LiveOpGrant: send {
+    entered: Sender[ReceiptEntry],
+}
+
+fn live_op_mint(
+    entered: Sender[ReceiptEntry],
+    _h: LiveOpTables,
+    _ctx: runner.TriggerContext,
+) -> Result[LiveOpGrant, Capacity] {
+    Ok(LiveOpGrant(entered: channel.sender(entered)))
+}
+
+fn live_op_record_effect(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    _attempt: triggers.Attempt,
+    take run: u64,
+    _env: (),
+) -> Result[u64, store.Error] {
+    let prev = match store.fetch(tx, h.counts, run)? {
+        Some(n) => n,
+        None => 0u64,
+    }
+    store.put(mut tx, h.counts, run, prev + 1u64)?
+    Ok(prev + 1u64)
+}
+
+fn live_op_run_body(
+    g: LiveOpGrant,
+    ctx: runner.TriggerContext,
+    run: u64,
+) -> Result[u64, Capacity] waits {
+    assert(triggers.is_first_attempt(runner.trigger_attempt(ctx)))
+    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result.unwrap(channel.send(g.entered, ReceiptEntry(run, resume: take resume)))
+    let _ = channel.receive(wait)
+    let c: std.codec.Codec[u64] = std.codec.of()
+    let key = result.unwrap(runner.attempt_key(live_op_record_effect, c, c))
+    let mut arg: Bytes = list.new()
+    std.codec.put_u64(mut arg, run)
+    let mut ret: Bytes = list.new()
+    std.codec.put_u64(mut ret, run)
+    if let Ok(
+        Returned(_),
+    ) = runner.trigger_call_finish(ctx, take key, take arg, Returned(take ret)) {} else {
+        fail("live op body did not settle")
+    }
+    Ok(run)
+}
+
+fn live_op_body_8m(
+    g: LiveOpGrant,
+    ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take run: u64,
+) -> Result[u64, Capacity] waits {
+    live_op_run_body(g, ctx, run)
+}
+
+fn live_op_body_4m(
+    g: LiveOpGrant,
+    ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take run: u64,
+) -> Result[u64, Capacity] waits {
+    live_op_run_body(g, ctx, run)
+}
+
+fn live_op_entries() -> triggers.Entries {
+    let mut entries = triggers.empty_entries()
+    result
+        .unwrap(triggers.allow(
+        mut entries,
+        result.unwrap(triggers.granted_attempt(live_op_body_8m)),
+    ))
+    result
+        .unwrap(triggers.allow(
+        mut entries,
+        result.unwrap(triggers.granted_attempt(live_op_body_4m)),
+    ))
+    take entries
+}
+
+fn live_op_arm_batch(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    _caller: runner.Caller,
+    take items: List[(u64, u8, bool)],
+) -> Result[u64, u32] {
+    let e8 = result.unwrap(triggers.granted_attempt(live_op_body_8m))
+    let e4 = result.unwrap(triggers.granted_attempt(live_op_body_4m))
+    let entries = live_op_entries()
+    for (run, size_kind, is_obl) in take items {
+        let work: triggers.Work = if is_obl {
+            Obligation(list.new())
+        } else {
+            Invocation
+        }
+        let id = if size_kind == 8u8 {
+            triggers.write_for(mut tx, h.triggers, entries, e8, run, AfterCommit, take work)
+                ?=> |_| 1u32
+        } else {
+            triggers.write_for(mut tx, h.triggers, entries, e4, run, AfterCommit, take work)
+                ?=> |_| 2u32
+        }
+        store.put(mut tx, h.runs, run, id) ?=> |_| 3u32
+    }
+    Ok(0u64)
+}
+
+fn live_op_cancel_run(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    _caller: runner.Caller,
+    take run: u64,
+) -> Result[bool, u32] {
+    let Some(id) = store.fetch(tx, h.runs, run) ?=> |_| 1u32 else {
+        return Ok(false)
+    }
+    match triggers.request_cancel(mut tx, h.triggers, id) {
+        Ok(()) => Ok(true),
+        Error(_) => Ok(false),
+    }
+}
+
+fn live_op_read_state(
+    tx: store.Tx,
+    h: LiveOpTables,
+    take run: u64,
+) -> Result[runner.Answer[(Option[(u64, u64)], Option[triggers.Terminal], u64)], Capacity] {
+    let count = match result.unwrap(store.fetch(tx, h.counts, run)) {
+        Some(n) => n,
+        None => 0u64,
+    }
+    let Some(id) = result.unwrap(store.fetch(tx, h.runs, run)) else {
+        return Ok(runner.Answer(value: (None, None, count), covers: runner.covers()))
+    }
+    let pending_info = match result.unwrap(triggers.fetch_pending(tx, h.triggers, id)) {
+        Some(p) => Some((triggers.attempts(p), triggers.due_time(p))),
+        None => None,
+    }
+    let out = result.unwrap(triggers.fetch_outcome(tx, h.triggers, id))
+    Ok(runner.Answer(value: (pending_info, take out, count), covers: runner.covers()))
+}
+
+const LIVE_OP_8M_ALLOWANCE: u64 = 8380416u64
+
+const LIVE_OP_4M_ALLOWANCE: u64 = 4186112u64
+
+fn live_op_place(
+    mut reg: runner.Registry[LiveOpGrant, LiveOpTables],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: LiveOpTables) -> triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    runner.transact_recovered(mut reg, live_op_arm_batch, 262144u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut reg, live_op_cancel_run, 131072u64, runner.DEFAULT_STEPS)?
+    runner.query(mut reg, live_op_read_state, runner.slots(), 131072u64, runner.DEFAULT_STEPS)?
+    runner.register_attempt(
+        mut reg,
+        live_op_record_effect,
+        (),
+        live_op_record_effect,
+        131072u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.granted_attempt(mut reg, live_op_body_8m, LIVE_OP_8M_ALLOWANCE, runner.DEFAULT_STEPS)?
+    runner.granted_attempt(mut reg, live_op_body_4m, LIVE_OP_4M_ALLOWANCE, runner.DEFAULT_STEPS)
+}
+
+type LiveOpConfig = runner.PlaceConfig[LiveOpGrant, LiveOpTables, Sender[ReceiptEntry], ()]
+
+type LiveOpJob: send {
+    settings: LiveOpConfig,
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]],
+}
+
+fn live_op_run(take job: LiveOpJob) -> Result[runner.Ended, runner.StartError] waits {
+    let LiveOpJob(
+        settings: take settings,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take job
+    runner.operate(take settings, take stop, status, Some(take watch))
+}
+
+fn live_op_make_config(
+    dir: Dir,
+    place_clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    entered: Sender[ReceiptEntry],
+    take selection: runner.Selection,
+    capped_store: bool,
+) -> LiveOpConfig {
+    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session.n_pool = 4194304u64
+    let mut sizes = store.default_settings()
+    let small = store.small_place_limits()
+    sizes.limits = Some(small)
+    sizes.checkpoint_bytes = Some(65536u64)
+    sizes.group_bytes = Some(65536u64)
+    if capped_store {
+        sizes.pack_bytes = Some(65536u64)
+        sizes.resident_limit = Some(1048576u64)
+        sizes.journal_limit = Some(65536u64 + small.frame)
+    }
+    runner.PlaceConfig(
+        startup: None,
+        backing: runner.disk_backing(dir),
+        sizes: take sizes,
+        selection: take selection,
+        place: code.describe(live_op_place),
+        n_place: 1048576u64,
+        schema: code.describe(live_op_schema),
+        session,
+        max_sessions: 1u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net,
+        tasks,
+        clock: place_clock,
+        random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: Some(runner.wire_plain(plain_probe_caller, 4096u64, 65536u64)),
+        grants: Some(runner.Grants(
+            attempt: Some(runner.Mint(
+                seed: channel.sender(entered),
+                mint: live_op_mint,
+                mint_bytes: 65536u64,
+                mint_steps: runner.DEFAULT_STEPS,
+            )),
+            call: None,
+            claim: None,
+            bind: None,
+        )),
+        triggers: Some(runner.TriggerConfig(
+            entries: live_op_entries(),
+            author: store.Caller(issuer: 0u8, subject: list.new()),
+        )),
+        idle: None,
+        http: None,
+        members: None,
+    )
+}
+
+fn live_op_open(
+    take settings: LiveOpConfig,
+    root_bytes: u64,
+    client_clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> (ReceiptPlace, client.Client) waits {
+    let (stop, halt): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        watch,
+        phases,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
+    let status = result.unwrap(runner.status_root())
+    let job = LiveOpJob(
+        settings: take settings,
+        stop: take halt,
+        status: latest.handle(status),
+        watch: take watch,
+    )
+    let running = task.spawn(tasks, bytes root_bytes, take job, live_op_run)
+    let events = result.unwrap(channel.receive(phases))
+    loop {
+        match channel.receive(events) {
+            Ok(Ready) => break,
+            Ok(Starting(_)) => (),
+            _ => fail("live op place did not become ready"),
+        }
+    }
+    let c = result
+        .unwrap(client.client_at(
+        tasks,
+        client.worker_cost(SocketWithProvider),
+        net,
+        client_clock,
+        random,
+        result.unwrap(client.entry_keys(live_op_place)),
+        std.wsock.defaults(std.http_origin.native_origin()),
+        managed_address(latest.read(status)),
+        b"127.0.0.1",
+        runner.credential.fixed(fixture.token(b"\x01")),
+        None,
+        5000u64,
+    ))
+    (ReceiptPlace(running: take running, stop: take stop), take c)
+}
+
+fn live_op_stop_any(take place: ReceiptPlace) waits {
+    let ReceiptPlace(running: take running, stop: take stop) = take place
+    result.unwrap(channel.send(stop, ()))
+    let Ok(Ok(Stopped(_))) = task.join(take running) else {
+        fail("live op place did not stop cleanly")
+    }
+}
+
+fn live_op_receive(entered: Receiver[ReceiptEntry], real_clock: Clock) -> ReceiptEntry waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(real_clock), 5000u64)
+    result.unwrap(channel.receive_until(entered, At(real_clock, until)))
+}
+
+fn live_op_wait_settled(
+    mut c: client.Client,
+    tasks: Tasks,
+    run: u64,
+) -> (Option[triggers.Terminal], u64) waits {
+    let read = client.query_entry(live_op_read_state, runner.slots())
+    let sub = result.unwrap(client.subscribe(mut c, read, run, 5000u64))
+    let mut cur = option.unwrap(result.unwrap(client.current(c, sub, 0u64)))
+    loop {
+        if option.is_none(cur.value.0) {
+            let _ = client.unsubscribe(mut c, sub)
+            return (clone(cur.value.1), cur.value.2)
+        }
+        cur = result.unwrap(client.changed(mut c, sub, cur.version, 5000u64))
+    }
+}
+
+@test
+fn operate_capacity_return_wakeup_without_clock_and_stop_reopen(
+    parent: Dir,
+    real_clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(16u64)
+    // Frozen virtual clock for operate/head: zero clock time ever advances during capacity wait/wakeup.
+    let (place_clock, _frozen_hand) = provide.clock(0u64, 1000u64)
+    let probe_cfg = live_op_make_config(
+        dir,
+        place_clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        to,
+        Current(0u64),
+        true,
+    )
+    let min_root = result.unwrap(runner.operate_task_bytes(probe_cfg))
+    let base_plan = result.unwrap(runner.place_operation_plan(probe_cfg, min_root))
+    let arg_copy = option.unwrap(charge.seq(bytes[u8], 8u64))
+    let op8_all_in = base_plan.entries[0u64].all_in_bytes + arg_copy
+    let op4_all_in = base_plan.entries[1u64].all_in_bytes + arg_copy
+    assert(op8_all_in + 2u64 * op4_all_in <= 2u64 * op8_all_in)
+    let usable_target = 2u64 * op8_all_in
+    let root_16m = min_root - base_plan.usable_bytes + usable_target
+    let plan_16m = result.unwrap(runner.place_operation_plan(probe_cfg, root_16m))
+    assert(plan_16m.usable_bytes == usable_target)
+
+    // Real operate-level config (Trap 4): no manual drive.operation_budget override.
+    let (place, first) = live_op_open(take probe_cfg, root_16m, real_clock, random, tasks, net)
+    let mut c = take first
+    let arm = client.transact_entry(live_op_arm_batch)
+    let read = client.query_entry(live_op_read_state, runner.slots())
+
+    // M2 killer + A14 (waiting Obligation) + A16 (durable pending + side-effect counters):
+    // 3 x 8m armed; 2 saturate exact usable_target, 3rd (Obligation) waits at attempts == 0.
+    let _ = result
+        .unwrap(client.call(
+        mut c,
+        arm,
+        [(1u64, 8u8, false), (2u64, 8u8, false), (3u64, 8u8, true)],
+        5000u32,
+    ))
+    let b1 = live_op_receive(entered, real_clock)
+    let b2 = live_op_receive(entered, real_clock)
+    if let Error(Empty) = channel.try_receive(entered) {} else {
+        fail("third 8m op entered body while saturated")
+    }
+    let (
+        p3_before,
+        out3_before,
+        cnt3_before,
+    ) = result.unwrap(client.fence(mut c, read, 3u64, tasks, 5000u64)).value
+    assert(p3_before == Some((0u64, 1000u64)) && option.is_none(out3_before) && cnt3_before == 0u64)
+
+    // Release 1st running op: with ZERO advance on place_clock, TriggerDone join wakes 3rd op immediately.
+    result.unwrap(channel.send(b1.resume, ()))
+    let b3 = live_op_receive(entered, real_clock)
+    assert(b3.run == 3u64)
+    result.unwrap(channel.send(b2.resume, ()))
+    result.unwrap(channel.send(b3.resume, ()))
+    for run in [1u64, 2u64, 3u64] {
+        let (_, cnt) = live_op_wait_settled(mut c, tasks, run)
+        assert(cnt == 1u64)
+    }
+
+    // A1: literal 8 + 8 + 4 all-in in exact 2*op8 usable space on live operate.
+    let _ = result
+        .unwrap(client.call(
+        mut c,
+        arm,
+        [(11u64, 8u8, false), (12u64, 8u8, false), (13u64, 4u8, false)],
+        5000u32,
+    ))
+    let m1 = live_op_receive(entered, real_clock)
+    let m2 = live_op_receive(entered, real_clock)
+    if let Error(Empty) = channel.try_receive(entered) {} else {
+        fail("A1 8+8+4: 4m op started while two 8m ops saturated space")
+    }
+    let (p13, out13, cnt13) = result.unwrap(client.fence(mut c, read, 13u64, tasks, 5000u64)).value
+    assert(p13 == Some((0u64, 1000u64)) && option.is_none(out13) && cnt13 == 0u64)
+    result.unwrap(channel.send(m1.resume, ()))
+    let m3 = live_op_receive(entered, real_clock)
+    assert(m3.run == 13u64)
+    result.unwrap(channel.send(m2.resume, ()))
+    result.unwrap(channel.send(m3.resume, ()))
+    let (out13_done, cnt13_done) = live_op_wait_settled(mut c, tasks, 13u64)
+    assert(option.is_some(out13_done) && cnt13_done == 1u64)
+    let _ = live_op_wait_settled(mut c, tasks, 11u64)
+    let _ = live_op_wait_settled(mut c, tasks, 12u64)
+
+    // A18: cancel + capacity-return race on live operate ends in strictly Cancelled(0) or Returned(1).
+    let _ = result
+        .unwrap(client.call(
+        mut c,
+        arm,
+        [(21u64, 8u8, false), (22u64, 8u8, false), (23u64, 8u8, false)],
+        5000u32,
+    ))
+    let r1 = live_op_receive(entered, real_clock)
+    let r2 = live_op_receive(entered, real_clock)
+    result.unwrap(channel.send(r1.resume, ()))
+    let _ = result
+        .unwrap(client.call(mut c, client.transact_entry(live_op_cancel_run), 23u64, 5000u32))
+    result.unwrap(channel.send(r2.resume, ()))
+    let _ = live_op_wait_settled(mut c, tasks, 21u64)
+    let _ = live_op_wait_settled(mut c, tasks, 22u64)
+    if let Ok(r3) = channel.try_receive(entered) {
+        assert(r3.run == 23u64)
+        result.unwrap(channel.send(r3.resume, ()))
+    }
+    let (out23, cnt23) = live_op_wait_settled(mut c, tasks, 23u64)
+    match out23 {
+        Some(Cancelled) => assert(cnt23 == 0u64),
+        Some(Returned(_)) => assert(cnt23 == 1u64),
+        _ => fail("A18 race ended in unexpected state"),
+    }
+
+    // A9 + A17: saturate at 0 free bytes with a 3rd waiting op (run 33), Stop drain at 0 free,
+    // Reopen #1 runs run 33 once AND refills full 2x8m (no stale charge), Reopen #2 runs nothing.
+    let _ = result
+        .unwrap(client.call(
+        mut c,
+        arm,
+        [(31u64, 8u8, false), (32u64, 8u8, false), (33u64, 8u8, false)],
+        5000u32,
+    ))
+    let s1 = live_op_receive(entered, real_clock)
+    let s2 = live_op_receive(entered, real_clock)
+    let (
+        p33_pre,
+        out33_pre,
+        cnt33_pre,
+    ) = result.unwrap(client.fence(mut c, read, 33u64, tasks, 5000u64)).value
+    assert(p33_pre == Some((0u64, 1000u64)) && option.is_none(out33_pre) && cnt33_pre == 0u64)
+    client.close(take c)
+    // Stop while s1 and s2 hold 100% of usable operation space (0 free bytes).
+    live_op_stop_any(take place)
+    let _ = take s1
+    let _ = take s2
+
+    // Reopen #1: waiting run 33 runs once, and place refills to full 2 x 8m without stale charge.
+    let cfg_r1 = live_op_make_config(
+        dir,
+        place_clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        to,
+        Reopen,
+        true,
+    )
+    let (place_r1, c_r1_open) = live_op_open(take cfg_r1, root_16m, real_clock, random, tasks, net)
+    let mut c_r1 = take c_r1_open
+    let b33 = live_op_receive(entered, real_clock)
+    assert(b33.run == 33u64)
+    result.unwrap(channel.send(b33.resume, ()))
+    let (out33_r1, cnt33_r1) = live_op_wait_settled(mut c_r1, tasks, 33u64)
+    assert(option.is_some(out33_r1) && cnt33_r1 == 1u64)
+    let _ = result
+        .unwrap(client.call(mut c_r1, arm, [(41u64, 8u8, false), (42u64, 8u8, false)], 5000u32))
+    let f1 = live_op_receive(entered, real_clock)
+    let f2 = live_op_receive(entered, real_clock)
+    result.unwrap(channel.send(f1.resume, ()))
+    result.unwrap(channel.send(f2.resume, ()))
+    let (_, cnt41) = live_op_wait_settled(mut c_r1, tasks, 41u64)
+    let (_, cnt42) = live_op_wait_settled(mut c_r1, tasks, 42u64)
+    assert(cnt41 == 1u64 && cnt42 == 1u64)
+    client.close(take c_r1)
+    live_op_stop_any(take place_r1)
+
+    // Reopen #2 (double reopen): nothing re-runs, side-effect counter stays 1.
+    let cfg_r2 = live_op_make_config(
+        dir,
+        place_clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        to,
+        Reopen,
+        true,
+    )
+    let (place_r2, c_r2_open) = live_op_open(take cfg_r2, root_16m, real_clock, random, tasks, net)
+    let mut c_r2 = take c_r2_open
+    let (
+        p33_r2,
+        out33_r2,
+        cnt33_r2,
+    ) = result.unwrap(client.fence(mut c_r2, read, 33u64, tasks, 5000u64)).value
+    assert(option.is_none(p33_r2) && option.is_some(out33_r2) && cnt33_r2 == 1u64)
+    if let Error(Empty) = channel.try_receive(entered) {} else {
+        fail("A17 double reopen re-entered a completed trigger")
+    }
+    client.close(take c_r2)
+    live_op_stop_any(take place_r2)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
+
+@test
+fn operate_default_remainder_exact_fit_launches_max_op(
+    parent: Dir,
+    real_clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(4u64)
+    let (place_clock, _frozen_hand) = provide.clock(0u64, 1000u64)
+    // A3: uncapped default remainder (backing.share == None, no resident/cache cap) at exact min_root.
+    let cfg = live_op_make_config(
+        dir,
+        place_clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        to,
+        Current(0u64),
+        false,
+    )
+    let min_root = result.unwrap(runner.operate_task_bytes(cfg))
+    let (place, c_open) = live_op_open(take cfg, min_root, real_clock, random, tasks, net)
+    let mut c = take c_open
+    let _ = result
+        .unwrap(client.call(
+        mut c,
+        client.transact_entry(live_op_arm_batch),
+        [(1u64, 8u8, false)],
+        5000u32,
+    ))
+    let b1 = live_op_receive(entered, real_clock)
+    assert(b1.run == 1u64)
+    result.unwrap(channel.send(b1.resume, ()))
+    let (out1, cnt1) = live_op_wait_settled(mut c, tasks, 1u64)
+    assert(option.is_some(out1) && cnt1 == 1u64)
+    client.close(take c)
+    live_op_stop_any(take place)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
+
+type TightMintGrant: send {
+    entered: Sender[ReceiptEntry],
+    held: Bytes,
+}
+
+fn tight_mint_live(
+    entered: Sender[ReceiptEntry],
+    _h: LiveOpTables,
+    _ctx: runner.TriggerContext,
+) -> Result[TightMintGrant, Capacity] {
+    let mut held: Bytes = list.new()
+    list.try_reserve(mut held, 65536u64)?
+    list.fill(mut held, 65536u64, 3u8)
+    Ok(TightMintGrant(entered: channel.sender(entered), held: take held))
+}
+
+fn tight_mint_live_body(
+    g: TightMintGrant,
+    _ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take run: u64,
+) -> Result[u64, Capacity] waits {
+    let _ = list.len(g.held)
+    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result.unwrap(channel.send(g.entered, ReceiptEntry(run, resume: take resume)))
+    let _ = channel.receive(wait)
+    Ok(run)
+}
+
+fn tight_mint_live_entries() -> triggers.Entries {
+    let mut entries = triggers.empty_entries()
+    result
+        .unwrap(triggers.allow(
+        mut entries,
+        result.unwrap(triggers.granted_attempt(tight_mint_live_body)),
+    ))
+    take entries
+}
+
+fn tight_mint_live_arm(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    _caller: runner.Caller,
+    take run: u64,
+) -> Result[u64, u32] {
+    let id = triggers.write_for(
+        mut tx,
+        h.triggers,
+        tight_mint_live_entries(),
+        result.unwrap(triggers.granted_attempt(tight_mint_live_body)),
+        run,
+        AfterCommit,
+        Invocation,
+    )
+        ?=> |_| 1u32
+    store.put(mut tx, h.runs, run, id) ?=> |_| 2u32
+    Ok(run)
+}
+
+fn tight_mint_live_place(
+    mut reg: runner.Registry[TightMintGrant, LiveOpTables],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: LiveOpTables) -> triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    runner.transact_recovered(mut reg, tight_mint_live_arm, 131072u64, runner.DEFAULT_STEPS)?
+    runner.query(mut reg, live_op_read_state, runner.slots(), 131072u64, runner.DEFAULT_STEPS)?
+    runner.granted_attempt(mut reg, tight_mint_live_body, 1048576u64, runner.DEFAULT_STEPS)
+}
+
+type TightMintConfig = runner.PlaceConfig[TightMintGrant, LiveOpTables, Sender[ReceiptEntry], ()]
+
+type TightMintJob: send {
+    settings: TightMintConfig,
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]],
+}
+
+fn tight_mint_run(take job: TightMintJob) -> Result[runner.Ended, runner.StartError] waits {
+    let TightMintJob(
+        settings: take settings,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take job
+    runner.operate(take settings, take stop, status, Some(take watch))
+}
+
+@test
+fn operate_mint_bound_refuses_second_concurrent_attempt_terminally(
+    parent: Dir,
+    real_clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    // A12: attempt.mint_bytes sized for one G refuses second concurrent attempt with OutOfBytes
+    // while head has ample operation space for both.
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(8u64)
+    let (place_clock, _frozen_hand) = provide.clock(0u64, 1000u64)
+    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session.n_pool = 4194304u64
+    let small = store.small_place_limits()
+    let mut sizes = store.default_settings()
+    sizes.limits = Some(small)
+    sizes.checkpoint_bytes = Some(65536u64)
+    sizes.group_bytes = Some(65536u64)
+    sizes.pack_bytes = Some(65536u64)
+    sizes.resident_limit = Some(1048576u64)
+    sizes.journal_limit = Some(65536u64 + small.frame)
+    let cfg: TightMintConfig = runner.PlaceConfig(
+        startup: None,
+        backing: runner.disk_backing(dir),
+        sizes: take sizes,
+        selection: Current(0u64),
+        place: code.describe(tight_mint_live_place),
+        n_place: 1048576u64,
+        schema: code.describe(live_op_schema),
+        session,
+        max_sessions: 1u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net,
+        tasks,
+        clock: place_clock,
+        random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: Some(runner.wire_plain(plain_probe_caller, 4096u64, 65536u64)),
+        grants: Some(runner.Grants(
+            attempt: Some(runner.Mint(
+                seed: channel.sender(to),
+                mint: tight_mint_live,
+                mint_bytes: 98304u64,
+                mint_steps: runner.DEFAULT_STEPS,
+            )),
+            call: None,
+            claim: None,
+            bind: None,
+        )),
+        triggers: Some(runner.TriggerConfig(
+            entries: tight_mint_live_entries(),
+            author: store.Caller(issuer: 0u8, subject: list.new()),
+        )),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let min_root = result.unwrap(runner.operate_task_bytes(cfg))
+    let root_bytes = min_root + 8388608u64
+    let (stop, halt): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        watch,
+        phases,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
+    let status = result.unwrap(runner.status_root())
+    let running = task.spawn(
+        tasks,
+        bytes root_bytes,
+        TightMintJob(
+            settings: take cfg,
+            stop: take halt,
+            status: latest.handle(status),
+            watch: take watch,
+        ),
+        tight_mint_run,
+    )
+    let events = result.unwrap(channel.receive(phases))
+    loop {
+        match channel.receive(events) {
+            Ok(Ready) => break,
+            Ok(Starting(_)) => (),
+            _ => fail("A12 place did not become ready"),
+        }
+    }
+    let mut c = result
+        .unwrap(client.client_at(
+        tasks,
+        client.worker_cost(SocketWithProvider),
+        net,
+        real_clock,
+        random,
+        result.unwrap(client.entry_keys(tight_mint_live_place)),
+        std.wsock.defaults(std.http_origin.native_origin()),
+        managed_address(latest.read(status)),
+        b"127.0.0.1",
+        runner.credential.fixed(fixture.token(b"\x01")),
+        None,
+        5000u64,
+    ))
+    let arm = client.transact_entry(tight_mint_live_arm)
+    let _ = result.unwrap(client.call(mut c, arm, 1u64, 5000u32))
+    let b1 = live_op_receive(entered, real_clock)
+    assert(b1.run == 1u64)
+    let _ = result.unwrap(client.call(mut c, arm, 2u64, 5000u32))
+    let (out2, _) = live_op_wait_settled(mut c, tasks, 2u64)
+    let Some(OutOfBytes(_, _)) = out2 else {
+        fail("A12 second concurrent attempt did not settle OutOfBytes on mint limit")
+    }
+    if let Error(Empty) = channel.try_receive(entered) {} else {
+        fail("A12 mint-refused attempt entered body")
+    }
+    result.unwrap(channel.send(b1.resume, ()))
+    let (out1, _) = live_op_wait_settled(mut c, tasks, 1u64)
+    assert(option.is_some(out1))
+    let _ = result.unwrap(client.call(mut c, arm, 3u64, 5000u32))
+    let b3 = live_op_receive(entered, real_clock)
+    assert(b3.run == 3u64)
+    result.unwrap(channel.send(b3.resume, ()))
+    let (out3, _) = live_op_wait_settled(mut c, tasks, 3u64)
+    assert(option.is_some(out3))
+    client.close(take c)
+    live_op_stop_any(ReceiptPlace(running: take running, stop: take stop))
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
