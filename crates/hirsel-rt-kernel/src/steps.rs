@@ -301,12 +301,13 @@ use crate::{Context, causes};
 use hirsel_core_ids::work_steps::Work;
 
 #[inline(always)]
-pub(crate) fn initial_unbounded_steps() -> i64 {
-    if crate::run_stop::is_contained() {
-        EMBED_QUANTUM
-    } else {
-        UNBOUNDED
-    }
+pub(crate) fn initial_unbounded_steps(context: &Context) -> i64 {
+    // SAFETY: a run's record outlives every task context made under it.
+    let contained = match unsafe { context.execution.as_ref() } {
+        Some(execution) => execution.is_contained(),
+        None => crate::run_stop::is_contained(),
+    };
+    if contained { EMBED_QUANTUM } else { UNBOUNDED }
 }
 
 /// Start observing this context before a native fixture enters its bound.
@@ -491,7 +492,7 @@ pub fn end(context: &mut Context) {
     while let Some(bound) = context.step_bounds.pop() {
         bound.close(0, context.step_bounds.last_mut());
     }
-    context.steps = initial_unbounded_steps();
+    context.steps = initial_unbounded_steps(context);
 }
 
 /// The task's stack is going without its frames returning (a run stop): close
@@ -531,10 +532,8 @@ pub fn leave(context: &mut Context) {
         if let Some(credit) = &mut context.import_credit {
             *credit += window;
         }
-        if context.step_bounds.only_inline() {
-            // The unpublished root has neither a funder nor another participant.
-            drop(context.step_bounds.pop());
-        } else {
+        // The unpublished root has neither a funder nor another participant.
+        if !context.step_bounds.pop_only_inline() {
             context.steps -= window as i64;
             #[expect(clippy::expect_used, reason = "the scope being closed is open")]
             let bound = context.step_bounds.pop().expect("an open step scope");
@@ -542,12 +541,10 @@ pub fn leave(context: &mut Context) {
         }
     });
     if context.step_bounds.is_empty() {
-        context.steps = context
-            .import_credit
-            .as_mut()
-            .map_or_else(initial_unbounded_steps, |credit| {
-                std::mem::take(credit) as i64
-            });
+        context.steps = match context.import_credit.as_mut() {
+            Some(credit) => std::mem::take(credit) as i64,
+            None => initial_unbounded_steps(context),
+        };
     } else {
         draw(context);
     }
@@ -661,7 +658,7 @@ pub unsafe extern "C" fn hirsel_core_step_enter_clamped(
 ///
 /// # Safety
 /// As [`Bounds::push`].
-#[inline]
+#[inline(always)]
 unsafe fn open_inline(context: &mut Context, steps: u64, slot: *mut u8) {
     if context.step_bounds.is_empty() && context.import_credit.is_some() {
         context.import_credit = Some(window_left(context));
@@ -756,7 +753,7 @@ pub fn leave_import(ctx: &mut Context) {
     flush(ctx);
     ctx.import_credit = None;
     if ctx.step_bounds.is_empty() {
-        ctx.steps = initial_unbounded_steps();
+        ctx.steps = initial_unbounded_steps(ctx);
     } else {
         draw(ctx);
     }
@@ -853,7 +850,7 @@ pub unsafe extern "C" fn hirsel_core_step_out(context: *mut Context, site: u64) 
             // SAFETY: the unbounded callback just finished a window.
             return u8::from(!unsafe { contained_checkpoint(context, site) });
         }
-        ctx.steps = initial_unbounded_steps();
+        ctx.steps = initial_unbounded_steps(ctx);
         return 0;
     }
     if ctx.execution_ended() {

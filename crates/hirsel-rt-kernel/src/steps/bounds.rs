@@ -145,13 +145,22 @@ impl Bounds {
         }
     }
 
-    /// Only the innermost scope is open, an unpublished one.
-    pub(super) fn only_inline(&self) -> bool {
+    /// Close the only open scope when it is an unpublished one, which owns
+    /// nothing to release; false, with nothing changed, otherwise.
+    pub(super) fn pop_only_inline(&mut self) -> bool {
         // SAFETY: a linked record is live in its open scope's frame.
         let only = match unsafe { self.top.as_ref() } {
             Some(node) => node.below.is_null() && self.base.is_none(),
             None => true,
         };
-        only && matches!(self.last(), Some(Bound::Inline { .. }))
+        if !(only && matches!(self.last(), Some(Bound::Inline { .. }))) {
+            return false;
+        }
+        if self.top.is_null() {
+            self.base = None;
+        } else {
+            self.top = std::ptr::null_mut();
+        }
+        true
     }
 }
