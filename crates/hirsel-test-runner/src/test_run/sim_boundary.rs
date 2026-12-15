@@ -66,17 +66,12 @@ pub(crate) fn grant_parameters(decl: &EntryDecl, options: &mut NativeOptions) {
     rebind_entry_providers(decl, options);
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct SimBoundaryCheck {
-    pub host_nondeterministic: bool,
-}
-
 pub(super) fn apply_sim_world_grants(
     decl: &EntryDecl,
     options: &mut NativeOptions,
-) -> Result<SimBoundaryCheck, NativeStop> {
+) -> Result<Vec<String>, NativeStop> {
     if !options.sim_providers.sim_world {
-        return Ok(SimBoundaryCheck::default());
+        return Ok(Vec::new());
     }
     let allow_host_grants = options
         .sim_config
@@ -88,9 +83,10 @@ pub(super) fn apply_sim_world_grants(
 
     let mut dir_index = 0usize;
     let mut promote_sim_fs = false;
+    let mut host_dirs = Vec::new();
     let mut bind_sim_net = false;
 
-    for param in &decl.parameters {
+    for (index, param) in decl.parameters.iter().enumerate() {
         let Some(tag) = kind_of(&param.ty) else {
             continue;
         };
@@ -98,13 +94,16 @@ pub(super) fn apply_sim_world_grants(
             continue;
         };
         match kind {
-            GrantKind::Exec => {
-                host_grants.push(format!("Exec parameter `{}`", param.name));
-            }
-            GrantKind::Process => {
-                host_grants.push(format!("Process parameter `{}`", param.name));
-            }
-            GrantKind::Places | GrantKind::Hub | GrantKind::ChildCall => {
+            GrantKind::Exec
+            | GrantKind::Process
+            | GrantKind::Places
+            | GrantKind::Hub
+            | GrantKind::ChildCall
+            | GrantKind::Stdin
+            | GrantKind::Loader
+            | GrantKind::Secret
+            | GrantKind::Cred
+            | GrantKind::Compiler => {
                 host_grants.push(format!("{kind:?} parameter `{}`", param.name));
             }
             GrantKind::Clock => {
@@ -154,12 +153,9 @@ pub(super) fn apply_sim_world_grants(
                     None | Some(SIM_DIR_SLOT) | Some(SIM_FS_SLOT) => {
                         promote_sim_fs = true;
                     }
-                    Some(host_path) => {
-                        host_grants.push(format!(
-                            "HostDir parameter `{}` (`{}`)",
-                            param.name,
-                            hirsel_core_ids::launch::dir_display(host_path)
-                        ));
+                    Some(_) => {
+                        host_dirs.push(index);
+                        host_grants.push(format!("HostDir parameter `{}`", param.name));
                     }
                 }
             }
@@ -185,6 +181,16 @@ pub(super) fn apply_sim_world_grants(
         )));
     }
 
+    if !host_grants.is_empty()
+        && options
+            .sim_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.replay.is_some() || cfg.fail_on_starvation)
+    {
+        return Err(NativeStop::Entry(
+            "SimHostGrant: replay and --sim-fail-on-starvation require closed simulation".into(),
+        ));
+    }
     if bind_sim_net {
         options.sim_providers.net = Some(SimNet);
         options.grant_mask |= GrantKind::Net.bit();
@@ -199,10 +205,10 @@ pub(super) fn apply_sim_world_grants(
     }
 
     rebind_entry_providers(decl, options);
-
-    Ok(SimBoundaryCheck {
-        host_nondeterministic: !host_grants.is_empty(),
-    })
+    for index in host_dirs {
+        options.entry_providers[index] = EntryProvider::Host;
+    }
+    Ok(host_grants)
 }
 
 pub(super) fn rebind_entry_providers(decl: &EntryDecl, options: &mut NativeOptions) {
@@ -280,4 +286,49 @@ pub(super) fn check_sim_foreign(
         )));
     }
     Ok(())
+}
+
+#[test]
+fn sim_mixed_directories_keep_host_bindings_in_parameter_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = NativeOptions::development(
+        hirsel_compiler_id::IDENTITY,
+        hirsel_core_driver::host::HOST_TARGET.triple().into(),
+        dir.path().join("rt.a"),
+        hirsel_core_driver::native::Link::Driver(dir.path().join("cc")),
+        dir.path().join("program"),
+        dir.path().join("cas"),
+    );
+    options.sim_providers.sim_world = true;
+    options.sim_config = Some(hirsel_core_ids::sim_token::SimRunConfig {
+        allow_host_grants: true,
+        ..Default::default()
+    });
+    let decl = EntryDecl {
+        unit: false,
+        exit: false,
+        error: None,
+        parameters: ["in_memory", "real", "implicit"]
+            .into_iter()
+            .map(|name| hirsel_core_ir::normal::EntryParameter {
+                ty: "core@1/core/Dir".into(),
+                name: name.into(),
+                hub: None,
+            })
+            .collect(),
+    };
+    options.directories = vec![SIM_DIR_SLOT.into(), "fixture".into()];
+    assert_eq!(
+        apply_sim_world_grants(&decl, &mut options).unwrap(),
+        ["HostDir parameter `real`"]
+    );
+    assert_eq!(options.directories, ["fixture"]);
+    assert_eq!(
+        options.entry_providers,
+        [
+            EntryProvider::sim_fs(),
+            EntryProvider::Host,
+            EntryProvider::sim_fs()
+        ]
+    );
 }

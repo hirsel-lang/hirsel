@@ -54,6 +54,7 @@ pub enum SimMove {
 pub struct SimUnitEntry {
     pub id: SimUnitId,
     pub state: UnitSimState,
+    pub ran: bool,
     pub crossings: u64,
     pub last_crossing: Option<CrossingPoint>,
     pub blocked_object: Option<SimObjectId>,
@@ -255,6 +256,7 @@ impl SimCoordinator {
             SimUnitEntry {
                 id,
                 state: UnitSimState::Runnable,
+                ran: false,
                 crossings: 0,
                 last_crossing: None,
                 blocked_object: None,
@@ -324,6 +326,7 @@ impl SimCoordinator {
         }
         self.world.clock.cancel_unit_park_timer(id);
         self.ready_units.remove(&id);
+        entry.ran = true;
         entry.state = UnitSimState::Running;
         self.current_unit = Some(id);
         self.last_unit = Some(id);

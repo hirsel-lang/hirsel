@@ -425,6 +425,7 @@ fn publish(
     for (sequence, mut result) in rows.into_iter().enumerate() {
         let row = result.as_object_mut().ok_or("invalid target test report")?;
         row.remove("repro");
+        row.remove("sim_replay");
         row.remove("replay");
         row.remove("tape_release");
         let kept = row.remove("tape");

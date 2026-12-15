@@ -161,7 +161,7 @@ commands! {
         [Test] Compiler(CompilerOption), One: Setting as Repeatable, ShowSettings, Watch as Once,
             PackageStore, Locked, Offline, Frozen, Replay, Tape, ExpectVerdict, Laws, TestDoc, TestDebug, DebugReportBytes as Once, HELP,
             Workspace, Json, SourceCore, SourceStd, CoreProduct, Dir as Repeatable, RebindDir as Repeatable, Grant as Repeatable, Filter, TestExact as Repeatable, Entry as Repeatable, TestJobs,
-            LinkOnly, TestTimeout, Rerun, TestFailed, Remote as Once, TestFixture as Repeatable, FailFast, FailEach, ListTests, TestCache, NoCacheWrite, TestOutputs, ExplainTests, TestSince, PropertyCorpus, Sim, SimSeeds, SimSeed, SimSkew as Once, SimStrategy as Once, SimMinimize as Once, NoSimMinimize as Once, SimReplay as Once, AllowBuildDrift as Once, AllowHostGrants as Once, Release, OptGoal as Once,
+            LinkOnly, TestTimeout, Rerun, TestFailed, Remote as Once, TestFixture as Repeatable, FailFast, FailEach, ListTests, TestCache, NoCacheWrite, TestOutputs, ExplainTests, TestSince, PropertyCorpus, Sim, SimSeeds, SimSeed, SimSkew as Once, SimStrategy as Once, SimFailOnStarvation as Once, SimMinimize as Once, NoSimMinimize as Once, SimReplay as Once, AllowBuildDrift as Once, AllowHostGrants as Once, Release, OptGoal as Once,
             DebugLines, TestBackend, Runtime, LogicalChargeReport, Cc, Target, Emulator, Sysroot, Output,
             Libraries, Store, Inputs, Metrics, Image, Coverage, CoverageOut, CoverageBase, CoverageTargets,
             CoverageRuns, SeedBase, Emit;

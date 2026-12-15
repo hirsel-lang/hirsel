@@ -213,6 +213,7 @@ mod active {
         pub on_host_io_wait: fn(bool),
         pub unit_id_for_key: fn(UnitKey) -> Option<SimUnitId>,
         pub current_unit_id: fn() -> Option<SimUnitId>,
+        pub on_task: fn(u64, bool),
         pub intra_unit_task_seed: fn() -> Option<u64>,
         pub enqueue_arrival: fn(ArrivalLaneKey, SimArrival) -> Result<(), SimArrival>,
         pub register_object: fn(usize) -> SimObjectId,
@@ -438,6 +439,13 @@ mod active {
     }
 
     #[inline(always)]
+    pub fn on_task(id: u64, dispatched: bool) {
+        if let Some(hooks) = SIM_HOOKS.get() {
+            (hooks.on_task)(id, dispatched);
+        }
+    }
+
+    #[inline(always)]
     pub fn intra_unit_task_seed() -> Option<u64> {
         SIM_HOOKS
             .get()
@@ -590,7 +598,7 @@ pub use active::{
     current_unit_id, enqueue_arrival, install_sim_hooks, intra_unit_task_seed, is_active,
     now_world_ns, object_id, on_crossing, on_host_io_wait, on_outside_begin,
     on_register_last_release, on_register_new, on_register_publish, on_register_read,
-    on_step_slice, on_unit_spawned, register_object, sim_telemetry_stamp, unit_id_for_key,
+    on_step_slice, on_task, on_unit_spawned, register_object, sim_telemetry_stamp, unit_id_for_key,
     unregister_object,
 };
 

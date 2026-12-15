@@ -76,6 +76,13 @@ pub(super) fn contradiction(outcome: &TestOutcome) -> Option<String> {
 }
 
 fn of_run(outcome: &TestOutcome) -> Value {
+    if outcome
+        .sim
+        .as_ref()
+        .is_some_and(|sim| sim.starvation_failure)
+    {
+        return failure("starvation", None, Some("ready work never ran".into()));
+    }
     if outcome.timed_out {
         return failure("timed_out", None, None);
     }
@@ -390,6 +397,29 @@ impl Repro {
 }
 
 impl Repro {
+    pub fn sim_replay(
+        &self,
+        test: &DefPath,
+        engine: Option<Engine>,
+        sim: &super::SimFailureInfo,
+    ) -> Option<String> {
+        let token =
+            hirsel_core_ids::sim_token::SimScheduleToken::parse(sim.token.as_deref()?).ok()?;
+        if token.build_digest_short != sim.build_digest_short
+            || token.root_seed != sim.root_seed
+            || token.skew_mode != sim.skew_mode
+            || sim.withheld_reason.is_some()
+        {
+            return None;
+        }
+        let mut settings = self.clone();
+        settings
+            .settings
+            .retain(|word| word != "--allow-host-grants");
+        let base = settings.line(test, None, engine);
+        Some(format!("{base} --sim-replay {}", token.encode()))
+    }
+
     pub fn replay(
         &self,
         test: &DefPath,

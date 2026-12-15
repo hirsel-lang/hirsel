@@ -831,6 +831,8 @@ impl RunPtr {
                     (*run).record_turn(task);
                 }
                 unsafe { crate::tasks::running::bind(task.cast()) };
+                #[cfg(feature = "sim-world")]
+                crate::sim_hooks::on_task((*task).running.id, true);
                 (*task).state = State::Running;
                 (*run).mark_warm(task);
                 #[cfg(feature = "prof")]

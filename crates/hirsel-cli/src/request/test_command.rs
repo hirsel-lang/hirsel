@@ -504,11 +504,8 @@ pub(super) fn repro(invocation: &Invocation<Opt>) -> Repro {
                     | Opt::Entry(_)
                     | Opt::TestFailed
                     | Opt::ListTests
-                    | Opt::Sim
                     | Opt::SimSeed(_)
                     | Opt::SimSeeds(_)
-                    | Opt::SimSkew(_)
-                    | Opt::SimStrategy(_)
                     | Opt::SimMinimize
                     | Opt::NoSimMinimize
                     | Opt::SimReplay(_)

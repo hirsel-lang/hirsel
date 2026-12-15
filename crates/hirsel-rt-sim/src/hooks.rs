@@ -576,6 +576,16 @@ static SIM_HOOKS_TABLE: SimHooks = SimHooks {
     on_host_io_wait: hook_on_host_io_wait,
     unit_id_for_key: hook_unit_id_for_key,
     current_unit_id: hook_current_unit_id,
+    on_task: |id, dispatched| {
+        with_active(|state| {
+            let coordinator = &mut state.coordinator;
+            if let (Some(unit), Some(recorder)) =
+                (coordinator.current_unit, &mut coordinator.recorder)
+            {
+                *recorder.tasks.entry((unit.0, id)).or_default() |= dispatched;
+            }
+        });
+    },
     intra_unit_task_seed: hook_intra_unit_task_seed,
     enqueue_arrival: hook_enqueue_arrival,
     register_object: hook_register_object,

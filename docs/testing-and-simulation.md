@@ -76,18 +76,19 @@ Key `--sim` flags:
 | `--seed S`, `--seeds N`, `--seed-base K` | Select an exact root seed or sweep `N` seeds starting at `K` (default `0`) |
 | `--sim-strategy pct\|pct2\|pct3\|pct4\|uniform\|adversarial` | Override the seed's swarm-selected cross-Unit scheduling strategy (`PCT-d`, uniform, or adversarial arrival delay) |
 | `--sim-skew off\|bounded\|adversarial` | Override the crossing-point clock skew mode |
-| `--sim-minimize` / `--no-sim-minimize` | Toggle two-phase failure schedule minimization (default on): shrinks failing traces to a minimal preemption count and emits a copy-pasteable `hsim1:...` replay token |
-| `--sim-replay TOKEN` | Deterministically replay a minimized `hsim1:...` schedule token and report its interleaving trace |
+| `--sim-minimize` / `--no-sim-minimize` | Try to reduce schedule and skew overrides after a failure (default on). Disabling reduction still verifies a script before publishing it |
+| `--sim-fail-on-starvation` | Fail a closed simulation if a ready Unit or task never ran, even if the test returned success |
+| `--sim-replay TOKEN` | Run an `hsim1:...` script using its embedded seed and skew mode. Retain the original strategy and test settings |
 | `--allow-build-drift` | With `--sim-replay`, permit replaying a token from a different build digest for diagnostics |
-| `--allow-host-grants` | Admit raw host grants under `--sim`, downgrading the test verdict to `host-nondeterministic` and bypassing the test cache |
+| `--allow-host-grants` | Admit real host dependencies for a diagnostic run. Incompatible with replay |
 
 ### Fail-closed `--sim` boundaries
 
 Three fail-closed guards keep `--sim` runs honest and reproducible:
 
 1. **`SimForeign`:** Any `@test` whose checked reach includes native `Foreign` code (`FFI-8`) is refused under `--sim`. Wasmtime-contained `Foreign` modules (`FFI-10` to `FFI-16`) preserve determinism and remain admitted.
-2. **`SimHostGrant`:** Requesting raw host capabilities (`HostClock`, `HostNet`, `HostDir`, `HostRandom`, `Exec`) fails closed under `--sim` unless explicitly opted into `--allow-host-grants` (which marks the run `host-nondeterministic` and never caches its pass).
-3. **`SimDeadlock`:** If whole-world quiescence is reached with live parked Units and zero pending timers, in-flight arrivals, or world-provider events, the run stops immediately with `SimDeadlock` (exit 102) and prints every live Unit's park state, blocked objects, `T_world`, and reproducing seed instead of waiting for `--test-timeout`.
+2. **`SimHostGrant`** refuses real dependencies such as a host Clock, Net, Dir, Random or Exec by default. With `--allow-host-grants`, the report names the host parameters in `host_grants` and marks the observed result `host-nondeterministic`. A failed assertion stays a failure. The seed can vary the schedule but cannot reproduce a host response. Mixed runs bypass deterministic pass caching, automatic reduction and token generation. They cannot use `--sim-fail-on-starvation`.
+3. **`SimDeadlock`** requires live parked Units and no simulated events or possible outside wake. A host socket or another outstanding external operation can still wake the run. In that case the runtime returns `SimOutsideWait` (exit 102) and the runner reports `incomplete` with no token.
 
 ### Stdlib simulation control plane (`std.sim`)
 
@@ -112,7 +113,13 @@ fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.si
 }
 ```
 
-Re-running a failing test with the same `--seed` or `--sim-replay hsim1:...` token on the same build repeats the cross-Unit crossing-point schedule, disk cut, virtual timestamps, and failure site bit for bit, independent of `-j` parallelism or host CPU count.
+### Reading a simulation failure
+
+For a closed deterministic run, the original seed, build and simulation settings are authoritative. Start with the JSON `repro` command on the build identified by `sim.build_digest_short`. The original trace is identified by `sim.original_trace_digest`.
+
+The runner replays the exact encoded candidate on the same executable before offering `sim_replay`. It checks the seed, strategy, skew, script decisions, failure signature, standard output and participation. A verified script is a debugging aid. Matching symptoms can have different causes. Put application-specific requirements in the test, for example by checking that a helper processed the request before testing its reply. Dispatch alone cannot prove that the request was handled.
+
+`sim.participation` lists Units and tasks that ran and those that became ready but never ran. Task IDs are pairs of Unit ID and local task ID. A changed set, a passing replay, an incomplete capture or a different failure withholds the token. See `sim.withheld_reason` and, when participation changed, `sim.rejected_participation`. Starvation already present in the original run must survive reduction. The optional starvation check changes the test verdict without changing scheduling or imposing fairness. A successful process can therefore have status 0 and a failed test verdict of `starvation`.
 
 ## Record and replay (`hirsel run --record`, `hirsel tape replay`)
 

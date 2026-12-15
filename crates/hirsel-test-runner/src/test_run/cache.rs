@@ -665,6 +665,8 @@ impl Execution {
 
     pub(super) fn publish(self, outcome: &mut super::TestOutcome, laws: bool) -> io::Result<()> {
         let complete = !outcome.incomplete()
+            && outcome.host_grants.is_empty()
+            && outcome.sim.is_none()
             && matches!(
                 (&outcome.laws, laws),
                 (LawReport::Off, false) | (LawReport::Observed(_), true)

@@ -257,19 +257,11 @@ impl Unit {
             }
             (Phase::Run(tape, execution, sim_ctx), Some(mut outcome)) => {
                 if let Some(sim_ctx) = sim_ctx {
-                    outcome.host_nondeterministic = sim_ctx.host_nondeterministic;
-                    if !outcome.passed() && !outcome.is_sim_outside_wait() {
-                        outcome.sim = super::sim_minimize::capture_and_minimize(
-                            test,
-                            &sim_ctx.spec,
-                            &outcome,
-                            &sim_ctx.build_digest_short,
-                            sim_ctx.root_seed,
-                            sim_ctx.enable_minimize,
-                            sim_ctx.explicit_replay_token.as_deref(),
-                            super::sim_minimize::DEFAULT_MINIMIZE_BUDGET,
-                        );
+                    if sim_ctx.host_grants.is_empty() && !outcome.is_sim_outside_wait() {
+                        outcome.sim =
+                            super::sim_minimize::capture_and_minimize(test, &sim_ctx, &outcome)?;
                     }
+                    outcome.host_grants = sim_ctx.host_grants;
                 }
                 if let Some(execution) = execution {
                     execution.publish(&mut outcome, cx.laws)?;
@@ -428,7 +420,7 @@ fn evaluate(
         sweep_failure: None,
         outcome_record: run.outcome_record,
         sim: None,
-        host_nondeterministic: false,
+        host_grants: Vec::new(),
     })
 }
 

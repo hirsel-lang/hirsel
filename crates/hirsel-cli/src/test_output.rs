@@ -51,6 +51,66 @@ impl Listing {
     }
 }
 
+pub(crate) fn host_note(grants: &[String]) -> String {
+    if grants.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " [host-nondeterministic: {}. A seed cannot reproduce host responses]",
+            grants.join(", ")
+        )
+    }
+}
+
+pub(crate) fn sim_notes(sim: &hirsel_test_runner::test_run::SimFailureInfo) {
+    if sim.authoritative == "seed-build-settings" {
+        println!(
+            "  authoritative: seed {} on build {} with strategy {} and skew {}",
+            sim.root_seed, sim.build_digest_short, sim.strategy, sim.skew_mode
+        );
+    } else {
+        println!("  input script on build {}", sim.build_digest_short);
+    }
+    if let Some(facts) = &sim.participation {
+        if facts.starved() {
+            println!(
+                "  ready but never ran: Units {:?}, tasks (Unit, task) {:?}",
+                facts.unrun_units, facts.unrun_tasks
+            );
+        }
+        if let Some(rejected) = &sim.rejected_participation {
+            println!(
+                "  rejected replay lost Units {:?}, tasks {:?}. Ready but never ran: Units {:?}, tasks {:?}",
+                facts
+                    .ran_units
+                    .difference(&rejected.ran_units)
+                    .collect::<Vec<_>>(),
+                facts
+                    .ran_tasks
+                    .difference(&rejected.ran_tasks)
+                    .collect::<Vec<_>>(),
+                rejected.unrun_units,
+                rejected.unrun_tasks
+            );
+        }
+    }
+    if let Some(reason) = &sim.withheld_reason {
+        println!("  replay token withheld: {reason}");
+    } else if let Some(token) = &sim.token
+        && sim.authoritative == "seed-build-settings"
+    {
+        let strict = if sim.starvation_failure {
+            "--sim-fail-on-starvation "
+        } else {
+            ""
+        };
+        println!(
+            "  debugging aid for the same symptom: {strict}--sim-strategy {} --sim-replay {token}",
+            sim.strategy
+        );
+    }
+}
+
 pub(crate) struct Output;
 
 impl Reporter for Output {
@@ -69,13 +129,12 @@ impl Reporter for Output {
             println!("pass {source} {label}{laws_note}");
             return;
         };
+        let host_note = host_note(&outcome.host_grants);
         if passed {
-            let host_note = if outcome.host_nondeterministic {
-                " [host-nondeterministic]"
-            } else {
-                ""
-            };
             println!("pass {source} {label}{corpus_note}{laws_note}{host_note} ({wall_ms:.3} ms)");
+            if let Some(sim) = &outcome.sim {
+                sim_notes(sim);
+            }
             return;
         }
         if outcome.incomplete() {
@@ -90,7 +149,7 @@ impl Reporter for Output {
                 );
             }
             println!(
-                "incomplete {source} {label}{corpus_note}{laws_note}: {reason} ({wall_ms:.3} ms)"
+                "incomplete {source} {label}{corpus_note}{laws_note}{host_note}: {reason} ({wall_ms:.3} ms)"
             );
             for line in String::from_utf8_lossy(&outcome.output.stdout).lines() {
                 println!("  stdout: {line}");
@@ -100,7 +159,7 @@ impl Reporter for Output {
         }
         if let (Some(recorded), Some(detail)) = (&outcome.recorded, outcome.nondeterminism()) {
             println!(
-                "fail {source} {label}{corpus_note}{laws_note}: nondeterministic, {detail} ({wall_ms:.3} ms)"
+                "fail {source} {label}{corpus_note}{laws_note}{host_note}: nondeterministic, {detail} ({wall_ms:.3} ms)"
             );
             let lines = |name: &str, bytes: &[u8]| {
                 for line in String::from_utf8_lossy(bytes).lines() {
@@ -154,7 +213,11 @@ impl Reporter for Output {
                 "FAILED {} [sim seed 0x{:016x} profile={} skew={}]",
                 outcome.definition, sim.root_seed, sim.strategy, sim.skew_mode
             );
+            if sim.starvation_failure {
+                reason = "starvation: ready work never ran".into();
+            }
             println!("  reason: {reason} ({wall_ms:.3} ms)");
+            sim_notes(sim);
             if sim.minimized {
                 println!(
                     "  minimized: {} -> {} preemptions ({} overrides, {} skews)",
@@ -176,7 +239,9 @@ impl Reporter for Output {
             println!("  repro: {repro}");
             return;
         }
-        println!("fail {source} {label}{corpus_note}{laws_note}: {reason} ({wall_ms:.3} ms)");
+        println!(
+            "fail {source} {label}{corpus_note}{laws_note}{host_note}: {reason} ({wall_ms:.3} ms)"
+        );
         for line in String::from_utf8_lossy(&outcome.output.stdout).lines() {
             println!("  stdout: {line}");
         }

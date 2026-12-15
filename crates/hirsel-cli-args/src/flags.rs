@@ -248,11 +248,12 @@ flags! {
     SimSeed ["--seed"] "S" => "Run exactly simulation seed S.";
     SimSkew ["--sim-skew"] "off|bounded|adversarial" => "With --sim, override crossing-point clock skew mode.";
     SimStrategy ["--sim-strategy"] "pct|pct2|pct3|pct4|uniform|adversarial" => "With --sim, override the cross-Unit scheduling strategy.";
+    SimFailOnStarvation ["--sim-fail-on-starvation"] => "With --sim, fail if any ready Unit or task never ran.";
     SimMinimize ["--sim-minimize"] => "With --sim, enable 2-phase schedule minimization on failure (default on).";
     NoSimMinimize ["--no-sim-minimize"] => "With --sim, disable 2-phase schedule minimization on failure.";
     SimReplay ["--sim-replay"] "TOKEN" => "Replay a minimized --sim failure token (hsim1:...).";
     AllowBuildDrift ["--allow-build-drift"] => "With --sim-replay, allow replaying a token produced for a different build digest.";
-    AllowHostGrants ["--allow-host-grants"] => "With --sim, permit raw host grants and mark those runs host-nondeterministic (uncached).";
+    AllowHostGrants ["--allow-host-grants"] => "With --sim, permit diagnostic host grants (uncached, no reduction or replay).";
     RecoveryRecipient ["--recovery-recipient"] "HEX" => "Operator-held recovery public key.";
     Recipient ["--recipient"] "HEX" => "Pinned X25519 public sealing key of the target host.";
     SecretGeneration ["--generation"] "N" => "The generation the recipient must be ready to install.";

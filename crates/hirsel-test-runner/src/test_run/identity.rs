@@ -352,7 +352,7 @@ impl CheckedLaunch<'_> {
         if options.sim_providers.sim_world && outside.as_deref() == Some("helper unit") {
             outside = None;
         }
-        if self.host_nondeterministic && live.is_none() {
+        if !self.host_grants.is_empty() && live.is_none() {
             live = Some("host-nondeterministic".into());
         }
         live = live.or(outside);

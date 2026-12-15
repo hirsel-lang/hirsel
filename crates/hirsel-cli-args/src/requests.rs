@@ -787,6 +787,7 @@ pub enum CompilerOption {
     SimSeeds(String),
     SimSkew(String),
     SimStrategy(String),
+    SimFailOnStarvation,
     SimMinimize,
     NoSimMinimize,
     SimReplay(String),

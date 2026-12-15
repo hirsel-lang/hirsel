@@ -23,6 +23,7 @@ pub(crate) fn requested(invocation: &Request<Opt>) -> io::Result<bool> {
             Opt::SimSeeds(_) => "--seeds",
             Opt::SimSkew(_) => "--sim-skew",
             Opt::SimStrategy(_) => "--sim-strategy",
+            Opt::SimFailOnStarvation => "--sim-fail-on-starvation",
             Opt::SimMinimize => "--sim-minimize",
             Opt::NoSimMinimize => "--no-sim-minimize",
             Opt::SimReplay(_) => "--sim-replay",

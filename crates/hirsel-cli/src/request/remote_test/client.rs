@@ -181,6 +181,16 @@ fn report(
                 && let Some(test) = result["definition"].as_str().and_then(DefPath::from_full)
             {
                 result["repro"] = repro.line(&test, result["seed"].as_u64(), None).into();
+                if let Ok(sim) = serde_json::from_value::<
+                    hirsel_test_runner::test_run::SimFailureInfo,
+                >(result["sim"].clone())
+                    && let Some(command) = repro.sim_replay(&test, None, &sim)
+                {
+                    if sim.authoritative == "input-script" {
+                        result["repro"] = command.clone().into();
+                    }
+                    result["sim_replay"] = command.into();
+                }
             }
             result
         })
@@ -262,10 +272,16 @@ fn report(
                 _ => "fail",
             };
             let name = row["definition"].as_str().unwrap_or_default();
+            let grants = serde_json::from_value::<Vec<String>>(row["host_grants"].clone())
+                .unwrap_or_default();
+            let note = crate::test_output::host_note(&grants);
             if let Some(seed) = row["seed"].as_u64() {
-                println!("{category} remote {name} (seed {seed})");
+                println!("{category} remote {name} (seed {seed}){note}");
             } else {
-                println!("{category} remote {name}");
+                println!("{category} remote {name}{note}");
+            }
+            if let Ok(sim) = serde_json::from_value(row["sim"].clone()) {
+                crate::test_output::sim_notes(&sim);
             }
             if let Some(path) = row["tape"].as_str() {
                 println!("  tape: {path}");
@@ -435,7 +451,13 @@ fn run(
             .result
             .as_object_mut()
             .ok_or_else(|| Failure::Invalid("invalid remote test row".into()))?;
-        for local in ["replay", "repro", "tape_release", "tape_unavailable"] {
+        for local in [
+            "replay",
+            "repro",
+            "sim_replay",
+            "tape_release",
+            "tape_unavailable",
+        ] {
             result.remove(local);
         }
         let Some(tape) = row.tape.take() else {

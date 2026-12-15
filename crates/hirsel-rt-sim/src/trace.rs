@@ -27,6 +27,7 @@ pub struct SimDecision {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimTraceRecorder {
+    pub tasks: BTreeMap<(u64, u64), bool>,
     decisions: Vec<u16>,
     sparse_overrides: BTreeMap<u64, u16>,
     skew_events: BTreeMap<u64, u64>,
@@ -38,26 +39,13 @@ pub struct SimTraceRecorder {
 
 impl SimTraceRecorder {
     pub fn compact() -> Self {
-        Self {
-            decisions: Vec::new(),
-            sparse_overrides: BTreeMap::new(),
-            skew_events: BTreeMap::new(),
-            events: Vec::new(),
-            record_events: false,
-            last_unit: None,
-            preemptions: 0,
-        }
+        Self::default()
     }
 
     pub fn verbose() -> Self {
         Self {
-            decisions: Vec::new(),
-            sparse_overrides: BTreeMap::new(),
-            skew_events: BTreeMap::new(),
-            events: Vec::new(),
             record_events: true,
-            last_unit: None,
-            preemptions: 0,
+            ..Self::default()
         }
     }
 

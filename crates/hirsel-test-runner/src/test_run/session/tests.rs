@@ -1,5 +1,5 @@
 use super::super::launch::Observe;
-use super::super::sim_minimize::{DEFAULT_MINIMIZE_BUDGET, SimLaunchContext, capture_and_minimize};
+use super::super::sim_minimize::SimLaunchContext;
 use super::*;
 use hirsel_envelope::{CauseLinkKind, RefusalCode};
 use hirsel_observation_format::outcome::{self, OutcomeRecord};
@@ -74,7 +74,6 @@ fn sim_unit_in_run_phase(
     seed: u64,
     spec: LaunchSpec,
     enable_minimize: bool,
-    explicit_replay_token: Option<String>,
     host_nondeterministic: bool,
 ) -> Unit {
     Unit {
@@ -93,9 +92,16 @@ fn sim_unit_in_run_phase(
                 spec,
                 build_digest_short: "0123456789abcdef".to_owned(),
                 root_seed: seed,
-                enable_minimize,
-                explicit_replay_token,
-                host_nondeterministic,
+                config: hirsel_core_ids::sim_token::SimRunConfig {
+                    minimize: enable_minimize,
+                    ..Default::default()
+                },
+                capture: None,
+                host_grants: if host_nondeterministic {
+                    vec!["HostClock parameter `c`".into()]
+                } else {
+                    Vec::new()
+                },
             })),
         ),
         pending: None,
@@ -178,23 +184,12 @@ fn sim_outside_wait_maps_to_incomplete_and_skips_capture_minimization_and_tokens
         &format!("touch '{}'\nexit 102", marker.display()),
     );
     let test = test_path("outside_wait");
-    let cases = [
-        (true, None, false),
-        (false, None, true),
-        (
-            true,
-            Some("hsim1:0123456789abcdef:0000000000000007:off:AAAA".to_owned()),
-            true,
-        ),
-    ];
-
-    for (enable_minimize, explicit_token, host_nondeterministic) in cases {
+    for (enable_minimize, host_nondeterministic) in [(true, false), (false, true), (true, true)] {
         let mut unit = sim_unit_in_run_phase(
             test.clone(),
             7,
             spec.clone_for_sim(),
             enable_minimize,
-            explicit_token,
             host_nondeterministic,
         );
         let ran = Ran::from_exit_record(
@@ -223,6 +218,7 @@ fn sim_outside_wait_maps_to_incomplete_and_skips_capture_minimization_and_tokens
         assert_eq!(row["incomplete"], true, "{row}");
         assert_eq!(row["verdict"], "incomplete", "{row}");
         assert_eq!(row["status"], 102, "{row}");
+        assert_eq!(row.get("host_grants").is_some(), host_nondeterministic);
         assert!(row.get("sim").is_none(), "{row}");
         assert_eq!(row["failure"]["kind"], "incomplete", "{row}");
         assert_eq!(row["failure"]["detail"], "SimOutsideWait", "{row}");
@@ -260,82 +256,199 @@ fn sim_outside_wait_maps_to_incomplete_and_skips_capture_minimization_and_tokens
     }
 }
 
+fn capture_json() -> serde_json::Value {
+    serde_json::json!({
+        "root_seed": 11, "strategy": "uniform", "skew_mode": "off",
+        "trace_digest": "original", "preemptions": 3, "step_count": 5,
+        "decisions_len": 4, "outcome": "exited:1", "script_matched": true,
+        "sparse_overrides": [[0, 1]], "skew_events": [], "interleaving": [],
+        "ran_units": [0, 1], "unrun_units": [],
+        "ran_tasks": [[0,0],[1,0]], "unrun_tasks": []
+    })
+}
+
+fn set_capture(unit: &mut Unit, value: &serde_json::Value) {
+    let Phase::Run(_, _, Some(ctx)) = &mut unit.phase else {
+        panic!()
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), value.to_string()).unwrap();
+    ctx.capture = Some(file);
+}
+
 #[test]
-fn sim_outside_wait_capture_withholds_minimization_and_replay_token() {
+fn sim_mixed_failure_keeps_observation_without_reexecution() {
     let dir = tempfile::tempdir().unwrap();
-    let count_file = dir.path().join("invocations");
-    let test = test_path("outside_wait_capture");
-
-    let guard_spec = write_script(
+    let marker = dir.path().join("capture-ran");
+    let spec = write_script(
         dir.path(),
-        "must_not_run.sh",
-        &format!("printf x >> '{}'\nexit 102", count_file.display()),
+        "host.sh",
+        &format!("touch '{}'", marker.display()),
     );
-    let outside_outcome = Ran::from_exit_record(
-        102,
-        b"run stop: SimOutsideWait\n".to_vec(),
-        Some(run_stop_record("SimOutsideWait")),
-    )
-    .outcome(&test);
-    assert!(
-        capture_and_minimize(
-            &test,
-            &guard_spec,
-            &outside_outcome,
-            "0123456789abcdef",
-            11,
-            true,
-            None,
-            DEFAULT_MINIMIZE_BUDGET,
-        )
-        .is_none()
-    );
-    assert!(!count_file.exists());
+    let test = test_path("observed");
+    let mut unit = sim_unit_in_run_phase(test.clone(), 11, spec, true, true);
+    let ran = Ran::from_exit_record(101, b"assertion failed".to_vec(), None);
+    let Err((outcome, Source::Executed)) = unit
+        .advance(None, &Context::default(), Some(Ok(ran)))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!marker.exists());
+    assert_eq!(outcome.output.stderr, b"assertion failed");
+    let row = report_single_outcome(dir.path(), test, 11, outcome);
+    assert_eq!(row["status"], 101);
+    assert_eq!(row["verdict"], "host-nondeterministic");
+    assert_eq!(row["host_grants"][0], "HostClock parameter `c`");
+    assert!(row.get("sim").is_none());
+    assert!(row.get("sim_replay").is_none());
+}
 
-    let outside_capture_json = serde_json::json!({
-        "root_seed": 11,
-        "strategy": "uniform",
-        "skew_mode": "off",
-        "trace_digest": "abcd",
-        "preemptions": 3,
-        "now_world_ns": 100,
-        "step_count": 5,
-        "decisions_len": 4,
-        "outcome": "outside-wait",
-        "sparse_overrides": [[0, 1], [1, 1]],
-        "skew_events": [],
-        "interleaving": ["step 0 run Unit(0)"]
-    });
-    let capture_payload = dir.path().join("outside-capture.json");
-    std::fs::write(&capture_payload, outside_capture_json.to_string()).unwrap();
-    let capture_spec = write_script(
-        dir.path(),
-        "outside_capture.sh",
-        &format!(
-            "printf x >> '{}'\ncp '{}' \"$HIRSEL_TEST_SIM_CAPTURE\"\nexit 1",
-            count_file.display(),
-            capture_payload.display()
-        ),
-    );
-    let initial_fail = Ran::from_exit_record(1, b"error\n".to_vec(), None).outcome(&test);
-    assert!(
-        capture_and_minimize(
-            &test,
-            &capture_spec,
-            &initial_fail,
-            "0123456789abcdef",
-            11,
-            true,
-            None,
-            DEFAULT_MINIMIZE_BUDGET,
-        )
-        .is_none()
-    );
-    assert_eq!(
-        std::fs::read_to_string(&count_file).unwrap().len(),
-        1,
-        "capture returning outcome=outside-wait must stop before any minimization probes"
-    );
+#[test]
+fn sim_final_replay_withholds_unverified_scripts_even_after_matching_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let test = test_path("verify");
+    for variant in [
+        "pass",
+        "failure",
+        "outside-wait",
+        "missing",
+        "seed",
+        "strategy",
+        "skew",
+        "script",
+        "unit",
+        "task",
+        "output",
+        "trace",
+        "absent-evidence",
+    ] {
+        let marker = dir.path().join(variant);
+        let mut final_cap = capture_json();
+        let mut status = 1;
+        let mut stderr = "original";
+        let mut stdout = "";
+        match variant {
+            "pass" => {
+                status = 0;
+                final_cap["outcome"] = "exited:0".into();
+            }
+            "failure" => stderr = "different",
+            "outside-wait" => final_cap["outcome"] = "outside-wait".into(),
+            "missing" => final_cap = serde_json::Value::Null,
+            "seed" => final_cap["root_seed"] = 12.into(),
+            "strategy" => final_cap["strategy"] = "pct4".into(),
+            "skew" => final_cap["skew_mode"] = "bounded".into(),
+            "trace" => final_cap["trace_digest"] = "different".into(),
+            "script" => final_cap["script_matched"] = false.into(),
+            "unit" => {
+                final_cap["ran_units"] = serde_json::json!([0]);
+                final_cap["unrun_units"] = serde_json::json!([1]);
+                final_cap["ran_tasks"] = serde_json::json!([[0, 0]]);
+            }
+            "task" => {
+                final_cap["ran_tasks"] = serde_json::json!([[0, 0]]);
+                final_cap["unrun_tasks"] = serde_json::json!([[1, 0]]);
+            }
+            "output" => stdout = "different",
+            "absent-evidence" => {
+                final_cap.as_object_mut().unwrap().remove("ran_tasks");
+            }
+            _ => panic!(),
+        }
+        let spec = write_script(
+            dir.path(),
+            "probe.sh",
+            &format!(
+                r#"test -n "$HIRSEL_TEST_SIM_SCRIPT"
+if [ ! -f '{marker}' ]; then
+  printf '%s' '{initial}' > "$HIRSEL_TEST_SIM_CAPTURE"
+  printf original >&2
+else
+  printf '%s' '{final_cap}' > "$HIRSEL_TEST_SIM_CAPTURE"
+  printf '{stderr}' >&2
+  printf '%s' '{stdout}'
+  printf x >> '{marker}'
+  exit {status}
+fi
+printf x >> '{marker}'
+exit 1"#,
+                marker = marker.display(),
+                initial = capture_json()
+            ),
+        );
+        let mut unit = sim_unit_in_run_phase(test.clone(), 11, spec, true, false);
+        set_capture(&mut unit, &capture_json());
+        let ran = Ran::from_exit_record(1, b"original".to_vec(), None);
+        let Err((outcome, Source::Executed)) = unit
+            .advance(None, &Context::default(), Some(Ok(ran)))
+            .unwrap()
+        else {
+            panic!()
+        };
+        let row = report_single_outcome(dir.path(), test.clone(), 11, outcome);
+        assert_eq!(std::fs::read(marker).unwrap(), b"xx", "{variant}");
+        assert_eq!(row["sim"]["authoritative"], "seed-build-settings");
+        assert_eq!(row["sim"]["trace_digest"], "original");
+        assert_eq!(row["sim"]["minimized"], false);
+        assert!(
+            row["sim"]["withheld_reason"].is_string(),
+            "{variant}: {row}"
+        );
+        assert!(
+            row["sim"]["token"].is_null() && row.get("sim_replay").is_none(),
+            "{variant}: {row}"
+        );
+        assert!(row["repro"].as_str().unwrap().contains("--seed 11"));
+        if matches!(variant, "unit" | "task") {
+            assert_eq!(row["sim"]["withheld_reason"], "participation changed");
+            assert!(row["sim"]["rejected_participation"].is_object());
+        }
+    }
+}
+
+#[test]
+fn sim_starvation_can_be_the_failure_and_must_survive_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let test = test_path("starvation");
+    let mut capture = capture_json();
+    capture["outcome"] = "exited:0".into();
+    capture["unrun_units"] = serde_json::json!([2]);
+    capture["unrun_tasks"] = serde_json::json!([[0, 1]]);
+    for strict in [false, true] {
+        let spec = write_script(
+            dir.path(),
+            "starve.sh",
+            &format!("printf '%s' '{capture}' > \"$HIRSEL_TEST_SIM_CAPTURE\""),
+        );
+        let mut unit = sim_unit_in_run_phase(test.clone(), 11, spec, true, false);
+        set_capture(&mut unit, &capture);
+        let Phase::Run(_, _, Some(ctx)) = &mut unit.phase else {
+            panic!()
+        };
+        ctx.config.fail_on_starvation = strict;
+        let ran = Ran::from_exit_record(0, vec![], None);
+        let Err((outcome, Source::Executed)) = unit
+            .advance(None, &Context::default(), Some(Ok(ran)))
+            .unwrap()
+        else {
+            panic!()
+        };
+        let row = report_single_outcome(dir.path(), test.clone(), 11, outcome);
+        assert_eq!(row["passed"], !strict);
+        assert_eq!(
+            row["sim"]["participation"]["unrun_units"],
+            serde_json::json!([2])
+        );
+        assert_eq!(
+            row["sim"]["participation"]["unrun_tasks"],
+            serde_json::json!([[0, 1]])
+        );
+        assert_eq!(row["sim"]["token"].is_string(), strict, "{row}");
+        if strict {
+            assert_eq!(row["failure"]["kind"], "starvation");
+        }
+    }
 }
 
 #[test]
@@ -346,6 +459,8 @@ fn sim_deadlock_behavior_remains_unchanged() {
     std::fs::write(&record_path, run_stop_record("SimDeadlock")).unwrap();
     let capture_json = serde_json::json!({
         "root_seed": 42,
+        "script_matched": true, "ran_units": [0], "unrun_units": [],
+        "ran_tasks": [[0,0]], "unrun_tasks": [],
         "strategy": "uniform",
         "skew_mode": "off",
         "trace_digest": "deadbeef",
@@ -370,7 +485,8 @@ fn sim_deadlock_behavior_remains_unchanged() {
         ),
     );
 
-    let mut unit = sim_unit_in_run_phase(test.clone(), 42, spec, true, None, false);
+    let mut unit = sim_unit_in_run_phase(test.clone(), 42, spec, true, false);
+    set_capture(&mut unit, &capture_json);
     let ran = Ran::from_exit_record(
         102,
         b"run stop: SimDeadlock\nSimDeadlock: whole-world quiescence\n".to_vec(),
@@ -411,7 +527,7 @@ fn sim_deadlock_behavior_remains_unchanged() {
         "{row}"
     );
     assert!(
-        row["repro"]
+        row["sim_replay"]
             .as_str()
             .is_some_and(|repro| repro.contains("--sim-replay hsim1:")),
         "{row}"

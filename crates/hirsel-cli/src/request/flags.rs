@@ -235,6 +235,7 @@ impl CompilerFlags {
                 }
                 opt @ (Opt::SimSkew(_)
                 | Opt::SimStrategy(_)
+                | Opt::SimFailOnStarvation
                 | Opt::SimMinimize
                 | Opt::NoSimMinimize
                 | Opt::SimReplay(_)

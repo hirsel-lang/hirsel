@@ -380,6 +380,8 @@ impl Scheduler {
             #[cfg(feature = "prof")]
             prof_state(task, State::Ready, reason, 0);
             (*task).state = State::Ready;
+            #[cfg(feature = "sim-world")]
+            crate::sim_hooks::on_task((*task).running.id, false);
             self.runnable.push(&mut self.tasks, (*task).key, false);
         }
     }

@@ -61,13 +61,19 @@ impl Units {
                 if let Some((session, _)) = &mut report.coverage {
                     laws_note.push_str(&session.run(index, &test, seed, passed, &outcome.coverage));
                 }
-                let mut repro = repro;
-                if let Some(sim) = &outcome.sim
-                    && let Some(token) = &sim.token
+                let sim_replay = outcome
+                    .sim
+                    .as_ref()
+                    .and_then(|sim| self.repro.sim_replay(&test, several.then_some(engine), sim));
+                let repro = if outcome
+                    .sim
+                    .as_ref()
+                    .is_some_and(|sim| sim.authoritative == "input-script")
                 {
-                    let base = self.repro.line(&test, None, several.then_some(engine));
-                    repro = format!("{base} --sim-replay {token}");
-                }
+                    sim_replay.clone().unwrap_or(repro)
+                } else {
+                    repro
+                };
                 if !json {
                     self.reporter.outcome(
                         &outcome,
@@ -84,8 +90,14 @@ impl Units {
                 if outcome.incomplete() {
                     row["incomplete"] = true.into();
                     row["verdict"] = "incomplete".into();
-                } else if outcome.host_nondeterministic {
+                } else if !outcome.host_grants.is_empty() {
                     row["verdict"] = "host-nondeterministic".into();
+                }
+                if !outcome.host_grants.is_empty() {
+                    row["host_grants"] = serde_json::json!(outcome.host_grants);
+                }
+                if let Some(command) = sim_replay {
+                    row["sim_replay"] = command.into();
                 }
                 if let Some(sim) = &outcome.sim {
                     row["sim"] = serde_json::json!(sim);

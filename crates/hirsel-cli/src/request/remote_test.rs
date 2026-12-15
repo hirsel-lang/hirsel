@@ -97,6 +97,7 @@ fn forwarded(option: &Opt) -> bool {
         | Opt::SimSeeds(_)
         | Opt::SimSkew(_)
         | Opt::SimStrategy(_)
+        | Opt::SimFailOnStarvation
         | Opt::SimMinimize
         | Opt::NoSimMinimize
         | Opt::SimReplay(_)

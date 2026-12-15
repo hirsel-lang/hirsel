@@ -275,6 +275,7 @@ static TEST_HOOKS: SimHooks = SimHooks {
     on_host_io_wait: stub_host_io_wait,
     unit_id_for_key: stub_unit_for_key,
     current_unit_id: stub_cur_unit,
+    on_task: |_, _| {},
     intra_unit_task_seed: stub_task_seed,
     enqueue_arrival: stub_enqueue,
     register_object: stub_reg_obj,

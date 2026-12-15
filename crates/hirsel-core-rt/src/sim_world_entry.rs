@@ -117,19 +117,9 @@ pub unsafe extern "C" fn hirsel_core_os_run_sim_world(
         _ => None,
     };
     let profile = SimProfile::from_seed_with_overrides(root_seed, strategy_override, skew_override);
-    let mut coordinator = match std::env::var(TEST_SIM_SCRIPT_ENV) {
+    let script = match std::env::var(TEST_SIM_SCRIPT_ENV) {
         Ok(raw) if !raw.is_empty() => match SimScriptPayload::decode_base32(&raw) {
-            Ok(payload) => {
-                let mut coord = SimCoordinator::with_script(
-                    root_seed,
-                    profile,
-                    SimScript::sparse(payload.overrides),
-                );
-                if payload.use_explicit_skew_map {
-                    coord.set_explicit_skew(payload.skew_overrides);
-                }
-                coord
-            }
+            Ok(payload) => Some(payload),
             Err(err) => {
                 return fail_not_started(
                     stderr_fd,
@@ -137,7 +127,20 @@ pub unsafe extern "C" fn hirsel_core_os_run_sim_world(
                 );
             }
         },
-        _ => SimCoordinator::with_profile(root_seed, profile),
+        _ => None,
+    };
+    let mut coordinator = if let Some(payload) = &script {
+        let mut coord = SimCoordinator::with_script(
+            root_seed,
+            profile,
+            SimScript::sparse(payload.overrides.clone()),
+        );
+        if payload.use_explicit_skew_map {
+            coord.set_explicit_skew(payload.skew_overrides.clone());
+        }
+        coord
+    } else {
+        SimCoordinator::with_profile(root_seed, profile)
     };
     let capture_path = std::env::var_os(TEST_SIM_CAPTURE_ENV).filter(|v| !v.is_empty());
     if capture_path.is_some() {
@@ -185,7 +188,8 @@ pub unsafe extern "C" fn hirsel_core_os_run_sim_world(
     match result {
         Ok(run) => {
             if let Some(path) = capture_path {
-                let json = format_capture_json(&run.coordinator, &run.outcome);
+                let json =
+                    format_capture_json(&run.coordinator, &run.outcome, profile, script.as_ref());
                 let _ = std::fs::write(path, json);
             }
             match run.outcome {
@@ -250,7 +254,12 @@ fn fail_not_started(stderr_fd: i32, message: &str) -> u8 {
     NOT_STARTED
 }
 
-fn format_capture_json(coordinator: &SimCoordinator, outcome: &SimRunOutcome) -> String {
+fn format_capture_json(
+    coordinator: &SimCoordinator,
+    outcome: &SimRunOutcome,
+    profile: SimProfile,
+    script: Option<&SimScriptPayload>,
+) -> String {
     let mut out = String::with_capacity(1024);
     let (trace_digest, preemptions, decisions_len, sparse, skews, interleaving) =
         if let Some(rec) = coordinator.recorder.as_ref() {
@@ -287,8 +296,8 @@ fn format_capture_json(coordinator: &SimCoordinator, outcome: &SimRunOutcome) ->
         out,
         "{{\"root_seed\":{},\"strategy\":\"{}\",\"skew_mode\":\"{}\",\"trace_digest\":\"{}\",\"preemptions\":{},\"now_world_ns\":{},\"step_count\":{},\"decisions_len\":{},\"outcome\":\"",
         coordinator.root_seed,
-        coordinator.profile.strategy.as_str(),
-        coordinator.profile.skew_mode.as_str(),
+        profile.strategy.as_str(),
+        profile.skew_mode.as_str(),
         trace_digest,
         preemptions,
         coordinator.now_world_ns,
@@ -296,7 +305,19 @@ fn format_capture_json(coordinator: &SimCoordinator, outcome: &SimRunOutcome) ->
         decisions_len,
     );
     push_json_escaped(&mut out, &outcome_kind);
-    out.push_str("\",\"sparse_overrides\":[");
+    let matched = script.is_none_or(|payload| {
+        coordinator.recorder.as_ref().is_some_and(|rec| {
+            payload
+                .overrides
+                .iter()
+                .all(|(&step, index)| rec.decisions().get(step as usize) == Some(index))
+                && (!payload.use_explicit_skew_map || payload.skew_overrides == skews)
+        })
+    });
+    let _ = write!(
+        out,
+        "\",\"script_matched\":{matched},\"sparse_overrides\":["
+    );
     for (i, (&step, &idx)) in sparse.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -309,6 +330,34 @@ fn format_capture_json(coordinator: &SimCoordinator, outcome: &SimRunOutcome) ->
             out.push(',');
         }
         let _ = write!(out, "[{step},{delta_ns}]");
+    }
+    if let Some(recorder) = &coordinator.recorder {
+        for (prefix, ran) in [("ran", true), ("unrun", false)] {
+            let _ = write!(out, "],\"{prefix}_units\":[");
+            for (i, unit) in coordinator
+                .units
+                .values()
+                .filter(|unit| unit.ran == ran)
+                .enumerate()
+            {
+                if i != 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}", unit.id.0);
+            }
+            let _ = write!(out, "],\"{prefix}_tasks\":[");
+            for (i, (&(unit, task), _)) in recorder
+                .tasks
+                .iter()
+                .filter(|(_, dispatched)| **dispatched == ran)
+                .enumerate()
+            {
+                if i != 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "[{unit},{task}]");
+            }
+        }
     }
     out.push_str("],\"interleaving\":[");
     for (i, line) in interleaving.iter().enumerate() {

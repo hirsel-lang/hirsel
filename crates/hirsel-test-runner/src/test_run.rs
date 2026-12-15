@@ -200,7 +200,6 @@ impl Runner {
 }
 
 pub(crate) const SIM_OUTSIDE_WAIT: &str = "SimOutsideWait";
-pub(crate) const SIM_CAPTURE_OUTSIDE_WAIT: &str = "outside-wait";
 
 #[derive(Debug)]
 pub struct TestOutcome {
@@ -216,13 +215,14 @@ pub struct TestOutcome {
     pub(crate) sweep_failure: Option<launch::sweep::Failure>,
     pub(crate) outcome_record: Option<Vec<u8>>,
     pub sim: Option<SimFailureInfo>,
-    pub host_nondeterministic: bool,
+    pub host_grants: Vec<String>,
 }
 
 impl TestOutcome {
     pub fn passed(&self) -> bool {
         !self.timed_out
             && self.output.status.success()
+            && !self.sim.as_ref().is_some_and(|sim| sim.starvation_failure)
             && self.recorded.is_none()
             && self.sweep_failure.is_none()
             && self.unobserved_laws().is_none()
@@ -363,7 +363,7 @@ struct StagedLaunch {
     schedule: bool,
     collection: Option<candidate::Collection>,
     timeout: Option<Duration>,
-    host_nondeterministic: bool,
+    host_grants: Vec<String>,
 }
 
 impl StagedLaunch {
@@ -399,7 +399,7 @@ impl StagedLaunch {
             self.schedule,
             self.collection,
             self.timeout,
-            self.host_nondeterministic,
+            self.host_grants,
         )
     }
 }
@@ -427,11 +427,10 @@ fn finish_test_launch(
     schedule: bool,
     collection: Option<candidate::Collection>,
     timeout: Option<Duration>,
-    host_nondeterministic: bool,
+    host_grants: Vec<String>,
 ) -> Result<TestLaunch, NativeStop> {
     let executable = std::fs::canonicalize(&built.executable)?;
     let mut command = runner.test_command(&executable)?;
-    let sim_meta = sim_minimize::configure_sim_command(&mut command, options, &built.identity)?;
     if options.manifest_test_grants {
         command.env(hirsel_core_ids::launch::TEST_MANIFEST_GRANTS_ENV, "1");
     }
@@ -468,18 +467,8 @@ fn finish_test_launch(
         LaunchSpec::new(&command, slots, observe, timeout).with_image(executable.clone());
     spec.collection = collection;
     spec.test_sweep = options.test_sweep;
-    let sim_ctx = sim_meta.map(
-        |(build_digest_short, enable_minimize, explicit_replay_token)| {
-            Box::new(sim_minimize::SimLaunchContext {
-                spec: spec.clone_for_sim(),
-                build_digest_short,
-                root_seed: seed.unwrap_or(0),
-                enable_minimize,
-                explicit_replay_token,
-                host_nondeterministic,
-            })
-        },
-    );
+    let sim_ctx =
+        sim_minimize::configure_sim(&mut spec, options, &built.identity, seed, host_grants)?;
     let execution = execution.map(|mut execution| {
         execution.collect_candidate(test, seed);
         execution.basis = options
@@ -510,7 +499,7 @@ struct CheckedLaunch<'a> {
     reached: hirsel_core_driver::Reachable<'a>,
     native: Option<hirsel_core_driver::native::NativeInputs>,
     foreign_laws: bool,
-    host_nondeterministic: bool,
+    host_grants: Vec<String>,
 }
 
 impl CheckedLaunch<'_> {
@@ -670,7 +659,7 @@ impl<'product> TestProduct<'product> {
             native,
             isa,
             foreign_laws: foreign,
-            host_nondeterministic,
+            host_grants,
             ..
         } = checked;
         let slots = InheritedSlots::for_launch(&mut options, rebindings);
@@ -699,7 +688,7 @@ impl<'product> TestProduct<'product> {
                 schedule,
                 collection,
                 timeout,
-                host_nondeterministic,
+                host_grants,
             })));
         }
         let built = if recipe {
@@ -728,7 +717,7 @@ impl<'product> TestProduct<'product> {
             schedule,
             collection,
             timeout,
-            host_nondeterministic,
+            host_grants,
         )
         .map(PreparedTestLaunch::Ready)
     }
@@ -748,7 +737,7 @@ impl<'product> TestProduct<'product> {
             .as_ref()
             .map_err(|error| NativeStop::Entry(error.clone()))?;
         let mut options = self.granted(test, options);
-        let boundary = sim_boundary::apply_sim_world_grants(decl, &mut options)?;
+        let host_grants = sim_boundary::apply_sim_world_grants(decl, &mut options)?;
         if let Some(remote) = &options.remote {
             options.remote = Some(std::sync::Arc::new(remote.test_build()));
         }
@@ -792,7 +781,7 @@ impl<'product> TestProduct<'product> {
             reached,
             native,
             foreign_laws,
-            host_nondeterministic: boundary.host_nondeterministic,
+            host_grants,
         })
     }
 
@@ -959,7 +948,7 @@ fn cached_outcome(test: &DefPath, (output, laws, coverage, wall_time): cache::Pa
         sweep_failure: None,
         outcome_record: None,
         sim: None,
-        host_nondeterministic: false,
+        host_grants: Vec::new(),
     }
 }
 

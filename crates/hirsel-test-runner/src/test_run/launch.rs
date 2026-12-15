@@ -146,7 +146,7 @@ impl Ran {
             sweep_failure: self.sweep_failure,
             outcome_record: self.outcome_record,
             sim: None,
-            host_nondeterministic: false,
+            host_grants: Vec::new(),
         }
     }
 }

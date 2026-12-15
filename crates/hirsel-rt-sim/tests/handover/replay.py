@@ -66,10 +66,11 @@ def verify(root):
         for row in run(probe, SEEDS, True, *flags):
             original = row['sim']
             seed = row['seed']
-            replay, = run(probe, [seed], True, '--sim-replay', original['token'])
+            replay, = run(probe, [seed], True, '--sim-strategy', strategy,
+                          '--sim-replay', original['token'])
             if original['strategy'] != strategy or any(
                 original[k] != replay['sim'][k]
-                for k in ('token', 'trace_digest', 'build_digest_short', 'override_count')
+                for k in ('token', 'trace_digest', 'build_digest_short', 'override_count', 'participation')
             ):
                 raise RuntimeError(f'{strategy} seed {seed} replay drift')
             print(strategy, seed, original['override_count'], original['trace_digest'], flush=True)

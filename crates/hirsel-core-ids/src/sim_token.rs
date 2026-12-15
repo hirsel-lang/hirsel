@@ -122,6 +122,7 @@ pub struct SimRunConfig {
     pub skew: Option<String>,
     pub strategy: Option<String>,
     pub minimize: bool,
+    pub fail_on_starvation: bool,
     pub replay: Option<SimScheduleToken>,
     pub allow_build_drift: bool,
     pub allow_host_grants: bool,
@@ -137,6 +138,7 @@ impl SimRunConfig {
         Option<&str>,
         Option<&SimScheduleToken>,
         bool,
+        bool,
     ) {
         (
             self.sim_world,
@@ -144,6 +146,7 @@ impl SimRunConfig {
             self.strategy.as_deref(),
             self.replay.as_ref(),
             self.allow_host_grants,
+            self.fail_on_starvation,
         )
     }
 }

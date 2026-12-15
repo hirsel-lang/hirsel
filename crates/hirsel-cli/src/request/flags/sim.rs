@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct SimCliFlags {
     pub(crate) skew: Option<String>,
     pub(crate) strategy: Option<String>,
+    pub(crate) fail_on_starvation: bool,
     pub(crate) minimize: Option<bool>,
     pub(crate) replay: Option<SimScheduleToken>,
     pub(crate) allow_build_drift: bool,
@@ -16,6 +17,7 @@ impl SimCliFlags {
     pub(crate) fn any_explicit(&self) -> bool {
         self.skew.is_some()
             || self.strategy.is_some()
+            || self.fail_on_starvation
             || self.minimize.is_some()
             || self.replay.is_some()
             || self.allow_build_drift
@@ -64,6 +66,10 @@ impl SimCliFlags {
         match option {
             Opt::SimSkew(v) => self.parse_skew(v),
             Opt::SimStrategy(v) => self.parse_strategy(v),
+            Opt::SimFailOnStarvation => {
+                self.fail_on_starvation = true;
+                Ok(())
+            }
             Opt::SimMinimize => self.set_minimize(true),
             Opt::NoSimMinimize => self.set_minimize(false),
             Opt::SimReplay(v) => self.parse_replay(&v),
@@ -87,6 +93,9 @@ impl SimCliFlags {
         seed_base: Option<u64>,
     ) -> Result<bool, String> {
         let mut test_sim = test_sim;
+        if self.allow_host_grants && self.replay.is_some() {
+            return Err("--allow-host-grants conflicts with --sim-replay".into());
+        }
         if let Some(token) = &self.replay {
             if test_seed.is_some() || test_seeds.is_some() || seed_base.is_some() {
                 return Err(
@@ -102,7 +111,7 @@ impl SimCliFlags {
         }
         if !test_sim && self.any_explicit() {
             return Err(
-                "--sim-skew, --sim-strategy, --sim-minimize, --no-sim-minimize, and --allow-host-grants require --sim"
+                "--sim-skew, --sim-strategy, --sim-fail-on-starvation, --sim-minimize, --no-sim-minimize, and --allow-host-grants require --sim"
                     .into(),
             );
         }
@@ -117,6 +126,7 @@ impl SimCliFlags {
             sim_world: true,
             skew,
             strategy: self.strategy,
+            fail_on_starvation: self.fail_on_starvation,
             minimize: self.minimize.unwrap_or(true),
             replay: self.replay,
             allow_build_drift: self.allow_build_drift,
@@ -178,7 +188,7 @@ pub(crate) fn resolve_sim_world(
         let has_sim = runtime.as_deref().is_some_and(archive_has_sim_world);
         if required && !has_sim {
             return Err(
-                "--sim-skew, --sim-strategy, --sim-minimize, --sim-replay, --allow-host-grants, and SimNet/SimFs require a sim-world runtime archive"
+                "--sim-skew, --sim-strategy, --sim-fail-on-starvation, --sim-minimize, --sim-replay, --allow-host-grants, and SimNet/SimFs require a sim-world runtime archive"
                     .into(),
             );
         }
@@ -206,5 +216,37 @@ pub(crate) fn apply_sim_world(
         options.sim_providers.sim_world = true;
         options.standalone = true;
         options.sim_config = Some(sim_flags.clone().into_run_config());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_starvation_requires_world_and_mixed_replay_is_refused() {
+        let mut flags = SimCliFlags::default();
+        flags.handle(Opt::SimFailOnStarvation).unwrap();
+        assert!(flags.validate(false, &mut None, None, None).is_err());
+        assert!(flags.validate(true, &mut None, None, None).unwrap());
+        let strict = flags.clone().into_run_config();
+        assert_ne!(
+            strict.cache_key_tuple(),
+            SimCliFlags::default().into_run_config().cache_key_tuple()
+        );
+        let token = SimScheduleToken {
+            root_seed: 7,
+            build_digest_short: "1234567890abcdef".to_owned(),
+            skew_mode: "off".into(),
+            payload: Default::default(),
+        };
+        flags.parse_replay(&token.encode()).unwrap();
+        flags.handle(Opt::AllowHostGrants).unwrap();
+        assert!(
+            flags
+                .validate(true, &mut None, None, None)
+                .unwrap_err()
+                .contains("--allow-host-grants conflicts with --sim-replay")
+        );
     }
 }

@@ -915,3 +915,44 @@ mod host_stubs {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn hirsel_core_socket_drop(_context: *mut Context, _key: u64) {}
 }
+
+#[test]
+fn ready_unit_and_task_never_dispatched_before_stop_remain_visible() {
+    use hirsel_rt_kernel::run_stop::{self, Stop};
+    static CHILD_RAN: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn child(_: *mut Context, out: *mut u8, _: *mut u8) -> u8 {
+        CHILD_RAN.store(true, Ordering::Relaxed);
+        unsafe { out.cast::<u64>().write(1) };
+        0
+    }
+    unsafe extern "C" fn root(c: *mut Context, out: *mut u8, input: *mut u8) -> u8 {
+        let layout = TaskLayout {
+            input: value_layout(8),
+            result: value_layout(8),
+        };
+        // SAFETY: run_root_fn pins the u64 input and output through this turn.
+        let spawned = unsafe { tasks::hirsel_core_spawn(c, 0, 4096, input, child, layout, 0) };
+        assert!(!spawned.task.is_null());
+        unsafe { out.cast::<u64>().write(0) };
+        run_stop::record(Stop::from_static(b"ObservationStop"));
+        0
+    }
+    let _guard = SIM_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut coordinator = SimCoordinator::with_script(
+        7,
+        SimProfile::from_seed(7),
+        crate::SimScript::dense(vec![0]),
+    );
+    coordinator.enable_recording(true);
+    let result = launch_sim_with(coordinator, 2, 1 << 20, &|| run_root_fn(1 << 20, root)).unwrap();
+    assert_eq!(
+        result.outcome,
+        SimRunOutcome::Stopped(Stop::from_static(b"ObservationStop"))
+    );
+    assert!(!CHILD_RAN.load(Ordering::Relaxed));
+    assert!(result.coordinator.units[&SimUnitId(0)].ran);
+    assert!(!result.coordinator.units[&SimUnitId(1)].ran);
+    let tasks = result.coordinator.recorder.unwrap().tasks;
+    assert_eq!(tasks.get(&(0, 0)), Some(&true));
+    assert_eq!(tasks.get(&(0, 1)), Some(&false));
+}
