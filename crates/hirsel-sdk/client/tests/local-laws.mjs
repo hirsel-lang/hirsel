@@ -4,6 +4,7 @@ import test from 'node:test';
 import {normalizeSpans, slotCover, slotKey} from '../client/cover.js';
 import {all, attachLocalFeed, local, replace, rule} from '../client/local.js';
 import {frame, inputOf, ReadScope} from '../client/local-domain.js';
+import {KeyTable} from '../client/fifo.js';
 
 const utf8 = new TextEncoder();
 function encodeKey([text, n]) {
@@ -500,5 +501,36 @@ test('scoped reads answer the shared local-read corpus', () => {
   for (const c of corpus.refused) {
     const refused = corpusApply(corpus.slots, undefined, c.group);
     assert.throws(() => frame(corpus.slots, refused.image, refused.coverage), refusals[c.error], c.error);
+  }
+});
+
+test('a key table answers as a Map while it swings between empty and a working set past its shrink floor', () => {
+  let seed = 0x2545f491;
+  const rand = n => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) % n; };
+  const table = new KeyTable(), oracle = new Map(), gone = [];
+  let next = 0n;
+  const fresh = () => rand(4) === 0 ? `k${next++}` : (0xabcdn << 32n) | next++;
+  const check = phase => {
+    assert.equal(table.size, oracle.size, phase);
+    assert.deepEqual([...table.values()], [...oracle.values()], phase);
+    for (const key of gone.slice(-64)) assert.equal(table.has(key), oracle.has(key), `${phase}: ${key}`);
+  };
+  const peaks = [...Array(64).fill(40), 1, 5000, 3, 9000, 0, ...Array(8).fill(40), 64];
+  for (const peak of peaks) {
+    while (oracle.size < peak) {
+      const key = fresh(), value = Number(next);
+      table.set(key, value); oracle.set(key, value);
+      if (rand(8) === 0) { const keys = [...oracle.keys()], k = keys[rand(keys.length)]; table.set(k, -value); oracle.set(k, -value); }
+    }
+    check(`filled to ${peak}`);
+    const keep = peak > 100 ? 2 : peak >> 2;
+    while (oracle.size > keep) {
+      const keys = [...oracle.keys()], key = keys[rand(Math.min(keys.length, 48))];
+      assert.equal(table.delete(key), oracle.delete(key));
+      assert.equal(table.delete(key), false);
+      gone.push(key);
+    }
+    check(`drained from ${peak}`);
+    for (const key of oracle.keys()) assert.equal(table.get(key), oracle.get(key));
   }
 });

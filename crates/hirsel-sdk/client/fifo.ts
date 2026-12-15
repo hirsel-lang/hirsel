@@ -3,6 +3,7 @@
 export function empty(list: unknown[]): void { while (list.length !== 0) list.pop(); }
 
 type TableKey = bigint | string;
+const shrinkFloor = 4096;
 const hashKey = (key: TableKey): number => {
   if (typeof key === 'bigint') return Math.imul(Number(BigInt.asUintN(32, key)), 0x9e3779b1) >>> 2;
   let h = 0x811c9dc5;
@@ -49,7 +50,6 @@ export class KeyTable<V> {
       if (((next - home) & mask) >= ((next - hole) & mask)) { index[hole] = index[next]; hole = next; }
     }
     index[hole] = 0;
-    if (index.length > 16 && 8 * this.count < index.length) this.resize(index.length / 2);
     return true;
   }
   clear(): void {
@@ -76,10 +76,12 @@ export class KeyTable<V> {
     index[at] = entry + 1;
   }
   private resize(capacity: number): void {
-    this.index = new Int32Array(capacity);
-    this.shift = 30 - Math.log2(capacity);
+    if (capacity === this.index.length) this.index.fill(0);
+    else { this.index = new Int32Array(capacity); this.shift = 30 - Math.log2(capacity); }
     for (let entry = 0; entry < this.keys.length; entry++) if (this.keys[entry] !== undefined) this.place(entry);
   }
+  // In-flight tables swing between empty and their working size on every reply batch, so only a
+  // large, mostly empty index shrinks; shrinking a small one would rebuild it on each refill.
   private compact(): void {
     const {keys, items, hashes} = this;
     let live = 0;
@@ -87,8 +89,10 @@ export class KeyTable<V> {
       if (keys[i] === undefined) continue;
       keys[live] = keys[i]; items[live] = items[i]; hashes[live] = hashes[i]; live++;
     }
-    keys.length = items.length = hashes.length = live;
-    this.resize(this.index.length);
+    while (keys.length > live) { keys.pop(); items.pop(); hashes.pop(); }
+    let capacity = this.index.length;
+    while (capacity > shrinkFloor && 8 * live < capacity) capacity /= 2;
+    this.resize(capacity);
   }
 }
 

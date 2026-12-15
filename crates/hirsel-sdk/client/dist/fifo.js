@@ -9,6 +9,7 @@ export function empty(list) { while (list.length !== 0)
 /**
  * @typedef {bigint | string} TableKey
  */
+const shrinkFloor = 4096;
 const hashKey = (/**
  * @param {TableKey} key
  * @returns {number}
@@ -105,8 +106,6 @@ export class KeyTable {
             }
         }
         index[hole] = 0;
-        if (index.length > 16 && 8 * this.count < index.length)
-            this.resize(index.length / 2);
         return true;
     }
     /**
@@ -159,12 +158,18 @@ export class KeyTable {
      * @returns {void}
      */
     resize(capacity) {
-        this.index = new Int32Array(capacity);
-        this.shift = 30 - Math.log2(capacity);
+        if (capacity === this.index.length)
+            this.index.fill(0);
+        else {
+            this.index = new Int32Array(capacity);
+            this.shift = 30 - Math.log2(capacity);
+        }
         for (let entry = 0; entry < this.keys.length; entry++)
             if (this.keys[entry] !== undefined)
                 this.place(entry);
     }
+    // In-flight tables swing between empty and their working size on every reply batch, so only a
+    // large, mostly empty index shrinks; shrinking a small one would rebuild it on each refill.
     /**
      * @returns {void}
      */
@@ -179,8 +184,15 @@ export class KeyTable {
             hashes[live] = hashes[i];
             live++;
         }
-        keys.length = items.length = hashes.length = live;
-        this.resize(this.index.length);
+        while (keys.length > live) {
+            keys.pop();
+            items.pop();
+            hashes.pop();
+        }
+        let capacity = this.index.length;
+        while (capacity > shrinkFloor && 8 * live < capacity)
+            capacity /= 2;
+        this.resize(capacity);
     }
 }
 /**
