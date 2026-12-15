@@ -419,10 +419,88 @@ fn handle_calls_preserve_type_arguments_and_allocation_effects() -> Result[(), (
     let main = "fn main() -> i64 { 42 }\n"
     let sizes = "const _: () = assert(bytes[Shared[Bytes]] == 8u64)\n"
     assert(image_status("\(sizes)\(main)", true) == Ok(true))
-    let handles: List[String] = ["Sender[u8]", "Receiver[u8]", "Shared[u8]"]
+    let handles: List[String] = [
+        "Sender[u8]", "Receiver[u8]", "Shared[u8]", "Arc[u8]", "Client[u8]", "Inbox[u8]",
+    ]
     for i in 0u64 .. list.len(handles) {
         let release = "fn release(take x: Option[\(handles[i])]) {}\n"
         assert(image_status("\(release)\(main)", false) == Ok(true))
+    }
+    Ok(())
+}
+
+@test
+fn counted_values_preserve_payload_bounds_and_stay_within_the_unit() -> Result[(), ()] {
+    let source =
+        #|type Cache: shareable + send { rows: List[String] }
+        #|fn keep[T: shareable + send](x: Arc[T]) -> Arc[T] noalloc { arc.share(x) }
+        #|fn hold(x: Arc[Cache]) -> Arc[Cache] { keep(x) }
+        #|fn wrap(take x: Bytes) -> Arc[Bytes] { arc.new(take x) }
+        #|fn open(take x: Arc[Bytes]) -> Result[Bytes, Arc[Bytes]] noalloc { arc.try_unwrap(take x) }
+        #|
+    assert(twins(swap(source, "shareable + ", ""), source, "an Arc payload must be shareable"))
+    assert(twins(swap(source, " + send", ""), source, "an Arc payload must be send"))
+    assert(twins(swap(source, "arc.new(take", "arc.new("), source, "a moving place requires `take`"))
+    assert(twins(swap(source, "try_unwrap(take", "try_unwrap("), source, "a moving place requires `take`"))
+    assert(twins(swap(source, "{ arc.new", "noalloc { arc.new"), source, "a `noalloc` function allocates here"))
+    let read = "fn read(x: Bytes) -> View[Bytes] in x { view x }\n"
+    let store = "\(read)fn f(x: Bytes) -> Arc[Bytes] { arc.new(clone(read(x))) }\n"
+    assert(twins(swap(store, "clone(read(x))", "read(x)"), store, "cannot move out of a view"))
+    let from_text = "fn f(s: String) -> Arc[Bytes] { arc.new(clone(string.as_bytes(s))) }\n"
+    assert(twins(swap(from_text, "clone(string.as_bytes(s))", "string.as_bytes(s)"), from_text, "cannot move out of a view"))
+    let part = "type Row { data: Bytes }\nfn f(take r: Row) -> Arc[Bytes] { arc.new(clone(r.data)) }\n"
+    assert(twins(swap(part, "clone(r.data)", "take r.data"), part, "cannot move out of a view"))
+    let wrap = "type Wrapper[T: shareable + send] { value: core.Arc[T] }\n"
+    assert(twins(swap(wrap, " + send", ""), wrap, "an Arc payload must be send"))
+    let field = "type Frame: send { value: Arc[Bytes] }\n"
+    assert(twins(swap(field, "send", "cross"), field, "field type is not cross"))
+    let table = "fn f[T: shareable + send + key](m: Map[Arc[T], Bytes]) {}\n"
+    assert(twins(swap(table, " + key", ""), table, "a Map key must satisfy `key`"))
+    assert(checked(same("Arc[Bytes]")) == Ok(()))
+    assert(checked(same("Arc[f64]")) == Error("equality outside the subset: Arc[f64] is not key"))
+    assert(checked("fn f(take a: Arc[Bytes]) -> (Arc[Bytes], Arc[Bytes]) { (take a, take a) }\n")
+        == Error("`a` was moved"))
+    Ok(())
+}
+
+@test
+fn connection_endpoints_agree_on_payload_but_only_clients_cross_units() -> Result[(), ()] {
+    let names: List[String] = ["data.rows", "main"]
+    let payload = "pub type Row: cross { values: Bytes }\n"
+    let slot = "type Job: cross { reply: Client[data.rows.Row] }\n"
+    assert(program_twins(
+        names, [swap(payload, "cross", "send"), clone(slot)], [clone(payload), clone(slot)],
+        "a connection payload must be cross",
+    ))
+    let source =
+        #|type Event: cross = Update(Bytes) | Again(Client[Event])
+        #|type Pair: send { tx: Client[Event], rx: Inbox[Event], count: u64 }
+        #|fn inspect[T: cross](tx: Client[T], rx: Inbox[T]) {}
+        #|fn read(p: Pair) -> u64 { inspect(p.tx, p.rx)
+        #|    p.count }
+        #|const _: () = assert(bytes[Pair] == 24u64)
+        #|fn main() -> i64 { 42 }
+        #|
+    assert(image_status(source, true) == Ok(true))
+    assert(twins(swap(source, "p.tx, p.rx", "p.tx, p.tx"), source, "expected Inbox[Event], found Client[Event]"))
+    assert(twins(swap(source, "Pair: send", "Pair: cross"), source, "field type is not cross"))
+    let pair = "fn f() -> Result[(Client[u8], Inbox[u8]), Capacity] { conn.new(1, bytes 3) }\n"
+    assert(checked(swap(pair, "new", "new::[u8]")) == Ok(()))
+    assert(twins(swap(pair, "bytes ", ""), pair, "argument and parameter differ in `bytes` mark"))
+    assert(twins(swap(pair, "] {", "] noalloc {"), pair, "a `noalloc` function allocates here"))
+    let duplicate = "fn f(x: Client[u8]) -> Client[u8] noalloc { conn.client(x) }\n"
+    assert(twins(swap(duplicate, "x: Client", "x: Inbox"), duplicate, "wrong handle type"))
+    let ends: List[String] = ["Client", "Inbox"]
+    for i in 0u64 .. list.len(ends) {
+        let name = ends[i]
+        let open = "fn f[T: cross](x: \(name)[T]) {}\n"
+        assert(twins(swap(open, "cross", "send"), open, "a connection payload must be cross"))
+        let nested = "fn duplicate(x: Option[\(name)[u8]]) -> Option[\(name)[u8]] { clone(x) }\n"
+        assert(twins(
+            nested, swap(swap(nested, name, "Arc"), name, "Arc"), "cannot clone a resource or scoped value",
+        ))
+        let alias = "type Item[T] = View[T]\nfn f(x: \(name)[Item[u8]]) {}\n"
+        assert(twins(alias, swap(alias, "View[T]", "T"), "a scoped value cannot be a type argument"))
     }
     Ok(())
 }

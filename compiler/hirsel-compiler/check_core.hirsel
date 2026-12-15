@@ -310,6 +310,8 @@ pub fn core_name(module: String, name: String) -> bool {
 fn handle_member(m: source.syntax.Module, q: u32, n: u32) -> bool {
     spelled(m, q, "channel") && listed(" new sender depth ", token_text(m, n))
         || spelled(m, q, "shared") && listed(" new share ", token_text(m, n))
+        || spelled(m, q, "arc") && listed(" new share try_unwrap ", token_text(m, n))
+        || spelled(m, q, "conn") && listed(" new client ", token_text(m, n))
 }
 
 fn handle_call(
@@ -322,8 +324,19 @@ fn handle_call(
     want: u32,
     explicit: Option[(source.syntax.Range, u32)],
 ) -> Result[u32, Refusal] {
-    arity(m, n, args, 1)?
-    c.kind[int.widen(e.index)] = LIBRARY_CALL
+    let connection = spelled(m, q, "conn")
+    let create = spelled(m, n, "new")
+    arity(m, n, args, if connection && create { 2 } else { 1 })?
+    let arc = spelled(m, q, "arc")
+    let shared = spelled(m, q, "shared")
+    let unwrap = spelled(m, n, "try_unwrap")
+    c.kind[int.widen(e.index)] = if create && connection {
+        CONNECTION_NEW
+    } else if create && (arc || shared) || unwrap {
+        HANDLE_TAKE
+    } else {
+        HANDLE_CALL
+    }
     let mut item = types.NO_TYPE
     if let Some((r, at)) = explicit {
         if r.len != 1 {
@@ -332,52 +345,101 @@ fn handle_call(
         let id = m.type_args[low(r)]
         item = type_argument(m, mut c, c.unit, id)?
     }
-    let a = arg(m, args, 0)
-    let shared = spelled(m, q, "shared")
-    if spelled(m, n, "new") {
+    if create {
         no_alloc(m, c, n)?
-        if shared {
+        if arc || shared {
             if item == types.NO_TYPE {
-                if let types.SharedOf(t) = c.tys[int.widen(want)] {
-                    item = t
+                item = match c.tys[int.widen(want)] {
+                    types.ArcOf(t) if arc => t,
+                    types.SharedOf(t) if shared => t,
+                    _ => types.NO_TYPE,
                 }
             }
-            let t = plain_arg(m, mut c, args, 0, item)?
-            if a.mode == source.syntax.VIEW || owning_type(m, c, t)
-                && assigned(m, a.value) != None && a.mode != source.syntax.TAKE {
-                return Error(refuse(m, token_of(m, a.value), "a moving place requires `take`"))
-            }
-            let h = intern(mut c, types.SharedOf(t))
+            let t = handle_input(m, mut c, args, item)?
+            let h = intern(mut c, if arc { types.ArcOf(t) } else { types.SharedOf(t) })
             handle_bound(m, c, n, h)?
             return Ok(h)
         }
-        if item == types.NO_TYPE {
-            let pair = types.items(c.tys, want)
-            if list.len(pair) == 2 {
-                if let types.SenderOf(t) = c.tys[int.widen(pair[0])] {
-                    item = t
-                }
-            }
-            if item == types.NO_TYPE {
-                return Error(refuse(m, n, "the call does not fix the channel payload type"))
-            }
-        }
-        let _ = plain_arg(m, mut c, args, 0, types.U64)?
-        let tx = intern(mut c, types.SenderOf(item))
-        let rx = intern(mut c, types.ReceiverOf(item))
-        handle_bound(m, c, n, tx)?
-        return Ok(tuple_of(mut c, [tx, rx]))
+        return endpoint_pair(m, mut c, n, args, item, want, connection)
     }
-    let h = plain_arg(m, mut c, args, 0, types.NO_TYPE)?
+    let h = if unwrap {
+        handle_input(m, mut c, args, types.NO_TYPE)?
+    } else {
+        plain_arg(m, mut c, args, 0, types.NO_TYPE)?
+    }
     let depth = spelled(m, n, "depth")
     let t = match c.tys[int.widen(h)] {
         types.SharedOf(t) if shared => t,
+        types.ArcOf(t) if arc => t,
+        types.ClientOf(t) if connection => t,
         types.ReceiverOf(t) if depth => t,
-        types.SenderOf(t) if !shared && !depth => t,
+        types.SenderOf(t) if spelled(m, n, "sender") => t,
         _ => return Error(refuse(m, n, "wrong handle type")),
     }
-    expect(m, c, a.value, t, item)?
+    expect(m, c, arg(m, args, 0).value, t, item)?
+    if unwrap {
+        return Ok(intern(mut c, types.ResultOf(ok: t, err: h)))
+    }
     Ok(if depth { types.U64 } else { h })
+}
+
+fn handle_input(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    args: source.syntax.Range,
+    want: u32,
+) -> Result[u32, Refusal] {
+    let a = arg(m, args, 0)
+    let t = plain_arg(m, mut c, args, 0, want)?
+    if a.mode == source.syntax.VIEW || owning_type(m, c, t)
+        && assigned(m, a.value) != None && a.mode != source.syntax.TAKE {
+        return Error(refuse(m, token_of(m, a.value), "a moving place requires `take`"))
+    }
+    Ok(t)
+}
+
+fn endpoint_pair(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    n: u32,
+    args: source.syntax.Range,
+    item: u32,
+    want: u32,
+    connection: bool,
+) -> Result[u32, Refusal] {
+    let mut t = item
+    if t == types.NO_TYPE {
+        let expected = if connection {
+            match types.result_parts(c.tys, want) {
+                Some((ok, _)) => ok,
+                None => types.NO_TYPE,
+            }
+        } else {
+            want
+        }
+        let pair = types.items(c.tys, expected)
+        if list.len(pair) == 2 {
+            t = match c.tys[int.widen(pair[0])] {
+                types.ClientOf(x) if connection => x,
+                types.SenderOf(x) if !connection => x,
+                _ => types.NO_TYPE,
+            }
+        }
+        if t == types.NO_TYPE {
+            let kind = if connection { "connection" } else { "channel" }
+            return Error(refuse(m, n, "the call does not fix the \(kind) payload type"))
+        }
+    }
+    let _ = plain_arg(m, mut c, args, 0, types.U64)?
+    let tx = intern(mut c, if connection { types.ClientOf(t) } else { types.SenderOf(t) })
+    let rx = intern(mut c, if connection { types.InboxOf(t) } else { types.ReceiverOf(t) })
+    handle_bound(m, c, n, tx)?
+    let pair = tuple_of(mut c, [tx, rx])
+    if connection {
+        let _ = plain_arg(m, mut c, args, 1, types.U64)?
+        return Ok(intern(mut c, types.ResultOf(ok: pair, err: types.CAPACITY)))
+    }
+    Ok(pair)
 }
 
 // Signatures needed to check library source without its implementation.
