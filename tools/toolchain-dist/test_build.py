@@ -14,7 +14,8 @@ import unittest
 from unittest.mock import patch
 
 import product
-from version_stamp import EMPTY, MAGIC
+import struct
+from version_stamp import EMPTY, MAGIC, VERSION_BYTES, stamp
 
 
 spec = spec_from_loader('dist_build', SourceFileLoader('dist_build', str(Path(__file__).with_name('build'))))
@@ -28,6 +29,76 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def elf(sections):
+    """A little-endian ELF64 image of `(name, flags, payload)` sections."""
+    names = b'\0' + b''.join(name + b'\0' for name, _, _ in sections) + b'.shstrtab\0'
+    body, headers, cursor, name_at = b'', [bytes(64)], 64, 1
+    for name, flags, payload in sections:
+        headers.append(struct.pack('<IIQQQQIIQQ', name_at, 1, flags, 0, cursor, len(payload), 0, 0, 1, 0))
+        body, cursor, name_at = body + payload, cursor + len(payload), name_at + len(name) + 1
+    headers.append(struct.pack('<IIQQQQIIQQ', name_at, 3, 0, 0, cursor, len(names), 0, 0, 1, 0))
+    header = bytearray(64)
+    header[:6] = b'\x7fELF\x02\x01'
+    struct.pack_into('<Q', header, 0x28, cursor + len(names))
+    struct.pack_into('<HHH', header, 0x3A, 64, len(headers), len(headers) - 1)
+    return bytes(header) + body + names + b''.join(headers)
+
+
+def macho(sections):
+    """A 64-bit Mach-O image whose one `__TEXT` segment maps every `(name, payload)` section."""
+    start = 32 + 72 + 80 * len(sections)
+    body, table = b'', b''
+    for name, payload in sections:
+        table += name.ljust(16, b'\0') + b'__TEXT'.ljust(16, b'\0') + struct.pack(
+            '<QQIIIIIIII', 0, len(payload), start + len(body), 0, 0, 0, 0, 0, 0, 0)
+        body += payload
+    segment = struct.pack('<II16sQQQQIIII', 0x19, 72 + len(table), b'__TEXT', 0, start + len(body),
+                          0, start + len(body), 7, 5, len(sections), 0)
+    header = struct.pack('<IiiIIIII', 0xFEEDFACF, 0, 0, 2, 1, len(segment) + len(table), 0, 0)
+    return header + segment + table + body
+
+
+ALLOC = 0x2
+STAMPED = MAGIC + b'0.1.0'.ljust(VERSION_BYTES, b'\0')
+
+
+class VersionStampTest(unittest.TestCase):
+    def test_stamps_only_the_compiler_slot_beside_an_embedded_hosts_records(self):
+        # The platform host links its own release records (Verification 6044);
+        # on Darwin its section lies in the mapped __TEXT segment.
+        host = b'h' + EMPTY + b'h' + EMPTY + b'h'
+        for image in (elf([(b'.rodata', ALLOC, b'ro' + EMPTY + b'ro'), (b'.hirsel_host', 0, host)]),
+                      macho([(b'__const', b'ro' + EMPTY + b'ro'), (b'__hirsel_host', host)])):
+            with self.subTest(magic=image[:4]), tempfile.TemporaryDirectory() as raw:
+                compiler = Path(raw) / 'hirsel'
+                compiler.write_bytes(image)
+                stamp(compiler, 'v0.6.0-pre')
+                field = image.index(b'ro' + EMPTY) + 2 + len(MAGIC)
+                expected = image[:field] + b'0.6.0-pre'.ljust(VERSION_BYTES, b'\0') + image[field + VERSION_BYTES:]
+                self.assertEqual(compiler.read_bytes(), expected)
+
+    def test_refuses_a_compiler_without_exactly_one_empty_loaded_slot(self):
+        host = (b'.hirsel_host', 0, EMPTY + EMPTY)
+        cases = {
+            'only host records': elf([(b'.rodata', ALLOC, b'ro'), host]),
+            'two compiler slots': elf([(b'.rodata', ALLOC, EMPTY + EMPTY), host]),
+            'slots in two sections': elf([(b'.rodata', ALLOC, EMPTY), (b'.data', ALLOC, EMPTY)]),
+            'already stamped': elf([(b'.rodata', ALLOC, STAMPED), host]),
+            'stamped beside an empty slot': elf([(b'.rodata', ALLOC, STAMPED + EMPTY)]),
+            'unloaded slot': elf([(b'.comment', 0, EMPTY)]),
+            'two hosts': elf([(b'.rodata', ALLOC, EMPTY), host, host]),
+            'darwin two slots': macho([(b'__const', EMPTY + EMPTY), (b'__hirsel_host', EMPTY)]),
+            'not an executable': EMPTY,
+        }
+        for case, image in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as raw:
+                compiler = Path(raw) / 'hirsel'
+                compiler.write_bytes(image)
+                with self.assertRaises(ValueError):
+                    stamp(compiler, 'v0.6.0-pre')
+                self.assertEqual(compiler.read_bytes(), image)
+
+
 class BuildRecordTest(unittest.TestCase):
     def test_stamped_compiler_sees_release_version_before_each_command(self):
         # A cross bundle's commands run on the x86_64 builder: the AArch64
@@ -38,7 +109,7 @@ class BuildRecordTest(unittest.TestCase):
                   tempfile.TemporaryDirectory() as raw, tempfile.TemporaryDirectory() as host):
                 output = Path(raw)
                 compiler = output / 'hirsel'
-                compiler.write_bytes(EMPTY)
+                compiler.write_bytes(elf([(b'.rodata', ALLOC, EMPTY)]))
                 builder = Path(host) / 'hirsel' if cross else None
                 target = 'aarch64-unknown-linux-gnu' if cross else build.HOST_TARGET
                 record_path = output / 'hirsel-build.json'
@@ -53,7 +124,9 @@ class BuildRecordTest(unittest.TestCase):
                     if command == 'platform-pack':
                         # The pack is the bundle's target's, whichever compiler builds it.
                         self.assertEqual(rest[1:3], ['--target', target], rest)
-                    version = compiler.read_bytes()[len(MAGIC):].rstrip(b'\0').decode('ascii')
+                    image = compiler.read_bytes()
+                    slot = image.index(MAGIC)
+                    version = image[slot + len(MAGIC):slot + len(EMPTY)].rstrip(b'\0').decode('ascii')
                     self.assertEqual(version, '0.0.0-local')
                     self.assertEqual(json.loads(record_path.read_text())['version'], version)
                     commands.append(command)
