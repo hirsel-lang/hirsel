@@ -194,3 +194,60 @@ fn contained_allocator_cannot_grow_from_guest_memory_access_alone() {
         assert_eq!(counter_run(&law, engine), ["invalid contained allocator"]);
     }
 }
+
+#[test]
+fn contained_allocator_requires_its_checked_target_and_declared_region() {
+    let law = PackageLaw::new();
+    let execution = ContainedExecution::new(&law);
+    let main = r#"pub fn main(f: Foreign[api.Acc], tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    assert(result.unwrap(guest.size(f)) == 1)
+    Ok(())
+}
+"#;
+    let path = "g1_guest/hirsel.hcfg";
+    for (host, from, to, reason) in [
+        (
+            ALLOCATE_HOST.replace("mut s: u64", "mut s: u32"),
+            "slot: 0",
+            "slot: 0",
+            "does not match the allocator signature",
+        ),
+        (
+            ALLOCATE_HOST.into(),
+            "Some(\"base\")",
+            "Some(\"g1_size\")",
+            "expected immutable i32 heap base",
+        ),
+        (
+            ALLOCATE_HOST.into(),
+            "alignment: 8",
+            "alignment: 12",
+            "invalid allocator region or placement",
+        ),
+        (
+            ALLOCATE_HOST.into(),
+            "end: 131072",
+            "end: 131073",
+            "invalid allocator region or placement",
+        ),
+        (
+            ALLOCATE_HOST.into(),
+            "slot: 0",
+            "slot: 1",
+            "the binding expects",
+        ),
+    ] {
+        allocator_guest(&law, true, &host, main);
+        law.write(
+            path,
+            std::fs::read_to_string(law.path(path))
+                .unwrap()
+                .replace(from, to),
+        );
+        let image = law.path("rejected");
+        let (status, out, error) = build_guest(&law, &execution, "cranelift", &image);
+        assert_ne!(status, Some(0), "{out}");
+        assert!(error.contains(reason), "{reason}: {error}");
+        assert!(!image.exists());
+    }
+}

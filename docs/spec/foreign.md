@@ -965,7 +965,7 @@ build. Sites and `P`, `F` and `S` are as in FFI-3.
 | its SHA-256 equals the pin (first, before any byte is parsed) | `FFI-11: module F of P does not match its pin: expected sha256 E, found sha256 O` |
 | it starts with `\0asm` and has version 1: a core module, not a component (layer 1) | `FFI-11: module F of P is not a core WebAssembly module` |
 | it validates under exactly the **admitted features** (below), with Wasmtime's `wasmparser` at the pinned version (FFI-15) | `FFI-11: module F of P is not valid with the admitted features: D`, `D` being the validator's first error |
-| it defines one memory exported under its declared name `N`, or imports exactly the declared private memory (validation has already refused a second memory, a shared memory and a 64-bit memory) | `FFI-11: module F of P: X`, where `X` is `no memory`, `an imported memory` or `a memory not exported as N` |
+| it defines one memory exported under its declared name `N`, or imports exactly the declared private memory (validation has already refused a second memory, a shared memory and a 64-bit memory) | `FFI-11: module F of P: X`, where `X` is `no memory`, `an imported memory` or `a memory not exported as N`, `missing declared memory import`, `incompatible private memory import` or `memory export name collision` |
 | every remaining import is a distinct function with an exact static binding, signature and checked body (FFI-12) | `FFI-11: module F of P imports (MOD, NAME): D` |
 | it has no start function and exports no `_start` | `FFI-11: module F of P has a start function` or `… exports _start` |
 | the chosen initializer exists if declared and has type `[] -> []` | `… does not export N, declared at FFI-10` or `… exports N with a type other than [] -> []` |
@@ -981,14 +981,14 @@ bindings. One interface has one mapping and one state
 type across the checked reach, including separately compiled callers.
 
 Refuse a repeated namespace at its second spelling. At the import check walk
-the binary in order, even for unused imports. Compare namespace and field as
+the binary in order, even for unused imports. Remove the declared memory import from the function walk. Compare namespace and field as
 separate, exact UTF-8 byte strings without normalization. Refuse a non-function,
 a repeated pair, unsupported lanes, an unbound namespace, a missing or private
 function, a signature mismatch or a forbidden dependency. Give the pin, ordinal,
 escaped pair, reason, expected and actual types where applicable and the binding
 or declaration site. Refuse unused namespace mappings in byte order after this
 walk. Other helpers in a bound module need no guest declaration. The resulting
-table has one row per import in binary order.
+table has one row per function import in binary order.
 
 **Admitted features.** Hirsel accepts the
 [WebAssembly 2.0 core instruction set](https://www.w3.org/TR/wasm-core-2/),

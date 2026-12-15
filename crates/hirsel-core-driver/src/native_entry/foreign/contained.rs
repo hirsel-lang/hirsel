@@ -58,7 +58,7 @@ pub(super) fn module_data(
     object: &mut ObjectModule,
     unwind: &mut Unwind,
     c_abi: CAbi,
-    wrappers: &mut BTreeMap<String, FuncId>,
+    wrappers: &mut BTreeMap<(String, bool), FuncId>,
     index: usize,
     module: &Contained<'_>,
 ) -> Result<DataId> {
@@ -171,7 +171,7 @@ fn table(
     object: &mut ObjectModule,
     unwind: &mut Unwind,
     c_abi: CAbi,
-    wrappers: &mut BTreeMap<String, FuncId>,
+    wrappers: &mut BTreeMap<(String, bool), FuncId>,
     index: usize,
     imports: &[Import],
 ) -> Result<Option<DataId>> {
@@ -206,11 +206,12 @@ fn table(
         let namespace = text(import.namespace.as_bytes())?;
         let field = text(import.field.as_bytes())?;
         let lanes = text(&import.params)?;
-        let wrapper = match wrappers.get(&import.target) {
+        let key = (import.target.clone(), import.allocator);
+        let wrapper = match wrappers.get(&key) {
             Some(&wrapper) => wrapper,
             None => {
                 let wrapper = invoke(object, unwind, c_abi, wrappers.len(), import)?;
-                wrappers.insert(import.target.clone(), wrapper);
+                wrappers.insert(key, wrapper);
                 wrapper
             }
         };
