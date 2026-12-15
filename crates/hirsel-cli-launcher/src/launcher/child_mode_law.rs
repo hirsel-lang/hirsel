@@ -272,7 +272,7 @@ print("connected prepare endpoint")
     assert!(lines[4].ends_with("--hirsel-activation=5 app worker=unset"));
     assert_eq!(
         fs::read(work.join("retention-serving")).unwrap(),
-        delivery(1)
+        [0u32.to_le_bytes().to_vec(), delivery(1)].concat()
     );
     rig.ask(Request::Hello);
     for (child, table) in [(serving(1), bindings.as_slice()), (serving(2), &[])] {

@@ -11,6 +11,8 @@ use crate::launcher::{
 use hirsel_core_ids::ContentHash;
 use std::{io, os::fd::AsFd, path::PathBuf};
 
+mod ownership;
+
 type StartResult = io::Result<(spawn::StartOutcome, PreparedChild)>;
 
 pub(in crate::launcher) enum StartCheck {
@@ -450,6 +452,10 @@ impl ChildSupervisor {
                         Ok(path) => path.map(std::path::Path::to_owned),
                         Err(error) => return Some(Err(error)),
                     };
+                let supervision = match self.serving_evidence(&launch, &image, stream.is_some()) {
+                    Ok(value) => value,
+                    Err(error) => return Some(Err(error)),
+                };
                 let (launch, image, journal, assets) = self.start_packed(
                     poll,
                     launch,
@@ -484,6 +490,7 @@ impl ChildSupervisor {
                     &launch,
                     &image,
                     stream,
+                    supervision.as_ref(),
                     self.pack_config.as_ref().map(|pack| pack.program()),
                     self.sinks.as_ref(),
                     self.bucket.as_ref(),
@@ -787,6 +794,7 @@ impl ChildSupervisor {
         oom_kills: Option<u64>,
         notices: &mut Vec<ChildNotice>,
     ) -> io::Result<()> {
+        self.retire_exclusive(child)?;
         self.drain_endpoint(child, notices);
         self.drop_places(child);
         let mut process = self

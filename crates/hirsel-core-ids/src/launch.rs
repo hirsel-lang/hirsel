@@ -361,6 +361,7 @@ pub struct Metadata {
     describe: bool,
     wake: bool,
     serving_generation: u64,
+    supervision: Option<SupervisionEvidence>,
     asset_generation: Option<[u8; 32]>,
     idle_ms: u64,
     store_id: Option<(u64, u64)>,
@@ -385,6 +386,7 @@ pub struct Metadata {
 
 mod embedded;
 mod serving;
+pub use serving::SupervisionEvidence;
 mod slot_binding;
 pub use slot_binding::SlotBinding;
 
@@ -451,6 +453,7 @@ impl Metadata {
             describe,
             wake: false,
             serving_generation: 1,
+            supervision: None,
             asset_generation: None,
             idle_ms: 0,
             store_id: None,
@@ -551,6 +554,7 @@ impl Metadata {
     }
 
     pub fn with_serving_generation(mut self, generation: u64) -> Self {
+        self.supervision = None;
         self.serving_generation = generation;
         self
     }

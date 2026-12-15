@@ -1,4 +1,9 @@
 #[cfg(target_os = "linux")]
+mod serving_ownership {
+    include!("serving_ownership.rs");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a delegated cgroup v2 scope"]
 fn cgroup_lifecycle() {
@@ -7,6 +12,11 @@ fn cgroup_lifecycle() {
     const LAW: &str = "launcher::laws::cgroup_lifecycle";
     let exe = std::env::current_exe().unwrap();
     let args = [LAW, "--exact", "--ignored", "--nocapture"];
+    if std::env::var_os("OBSERVE_GENERATION").is_some()
+        || std::env::var_os("OWNERSHIP_LOSS").is_some()
+    {
+        return serving_ownership::check();
+    }
     if std::env::var_os(IN_SCOPE).is_none() {
         let status = std::process::Command::new("systemd-run")
             .args(["--user", "--scope", "--quiet", "-p", "Delegate=yes", "-E"])
@@ -132,6 +142,7 @@ fn cgroup_lifecycle() {
         "grandchild {pid} still exists"
     );
     assert!(directories().is_empty());
+    serving_ownership::check();
 }
 
 #[cfg(target_os = "linux")]

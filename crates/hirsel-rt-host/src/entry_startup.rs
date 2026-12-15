@@ -506,13 +506,6 @@ pub(crate) fn receive_store() -> Result<Option<OwnedFd>, StartupError> {
     receive_directory(hirsel_core_ids::launch::STORE_ENV)
 }
 
-pub(crate) fn receive_retention<const RETAIN: bool>(
-    opening: bool,
-) -> Result<Vec<u8>, StartupError> {
-    use hirsel_core_ids::launch::{MAX_RETENTION_DELIVERY, RETENTION_ENV, RETENTION_FD};
-    receive_file::<RETAIN>(opening, RETENTION_ENV, RETENTION_FD, MAX_RETENTION_DELIVERY)
-}
-
 pub(crate) fn receive_hub_bindings<const RETAIN: bool>(
     serving: bool,
 ) -> Result<Vec<u8>, StartupError> {
@@ -520,7 +513,7 @@ pub(crate) fn receive_hub_bindings<const RETAIN: bool>(
     receive_file::<RETAIN>(serving, HUB_BINDINGS_ENV, HUB_BINDINGS_FD, MAX_HUB_BINDINGS)
 }
 
-fn receive_file<const RETAIN: bool>(
+pub(super) fn receive_file<const RETAIN: bool>(
     opening: bool,
     name: &str,
     fd: i32,

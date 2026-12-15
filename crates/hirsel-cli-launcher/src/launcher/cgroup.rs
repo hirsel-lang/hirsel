@@ -100,6 +100,23 @@ fn recover_until(root: &Path, deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn retired(root: &Path, name: &str) -> io::Result<bool> {
+    let prefix = format!("c-{}-", hex::encode(name.as_bytes()));
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let leaf = entry.file_name();
+            let Some(leaf) = leaf.to_str() else {
+                return Ok(false);
+            };
+            if !is_child_name(leaf) || (leaf.starts_with(&prefix) && leaf.ends_with("-serving")) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn child_name(child: &Child) -> String {
     let (role, key) = match child.role {
         Role::Install(generation) => ("install", u128::from(generation)),

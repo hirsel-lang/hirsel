@@ -65,6 +65,26 @@ pub(crate) struct Scope<'a> {
     pub(crate) assets: Option<OwnedFd>,
 }
 
+fn receive_retention<const RETAIN: bool>(
+    wake: bool,
+    installing: bool,
+) -> Result<Vec<u8>, StartupError> {
+    use hirsel_core_ids::launch::{
+        MAX_RETENTION_DELIVERY, RETENTION_ENV, RETENTION_FD, SupervisionEvidence,
+    };
+    let extra = if wake && !installing {
+        SupervisionEvidence::MAX_DELIVERY
+    } else {
+        0
+    };
+    startup::receive_file::<RETAIN>(
+        wake || installing,
+        RETENTION_ENV,
+        RETENTION_FD,
+        MAX_RETENTION_DELIVERY + extra,
+    )
+}
+
 impl OsProcess {
     /// Collects a dedicated process's scope and builds its grants.
     /// Matching socket activation metadata is consumed during process startup,
@@ -228,7 +248,7 @@ impl OsProcess {
             let mut launch = if OUTPUT_ONLY {
                 // Keep the inherited descriptor checks, even though no linked
                 // code reads the serving metadata in this entry.
-                startup::receive_retention::<false>(wake || installing)?;
+                receive_retention::<false>(wake, installing)?;
                 startup::receive_hub_bindings::<false>(wake && !installing)?;
                 Metadata::source(target, n_place, describe_mode)
                     .with_launch_identity(revision, n_place_explicit)
@@ -250,13 +270,20 @@ impl OsProcess {
                 .with_move_envelope(move_envelope)
                 .with_classes(classes)
                 .with_caller_birth(caller_birth)
-                .with_retention(startup::receive_retention::<true>(wake || installing)?)
                 .with_hub_binding_bytes(startup::receive_hub_bindings::<true>(
                     wake && !installing,
                 )?);
                 if let Some(generation) = options.generation {
                     launch = launch.with_serving_generation(generation);
                 }
+                let delivery = receive_retention::<true>(wake, installing)?;
+                launch = if wake && !installing {
+                    launch
+                        .with_serving_delivery(delivery)
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+                } else {
+                    launch.with_retention(delivery)
+                };
                 launch.foreign = options.foreign;
                 if wake {
                     launch = launch
@@ -380,6 +407,18 @@ impl OsProcess {
             } = receive_launch(preparing)?;
             if stream && (host_control.is_none() || host_front.is_none() || listener.is_none()) {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+            }
+            if let Some(evidence) = launch.supervision() {
+                if !crate::host::inherited::supervised(evidence)?
+                    || options.generation != Some(evidence.generation)
+                    || (evidence.prior_retired && !stream)
+                    || dev_store
+                    || host_control.is_none()
+                    || host_front.is_none()
+                    || crate::os::launcher_paths::LauncherPaths::from_env()?.is_none()
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                }
             }
             use super::grants::StartupRole;
             let role = if preparing {

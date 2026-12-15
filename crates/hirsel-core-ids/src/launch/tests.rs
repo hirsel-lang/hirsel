@@ -195,7 +195,7 @@ fn serving_fields_decode_exactly_what_runner_reads() {
     assert_eq!(d.serving_fields(), bytes);
 
     let plain = Metadata::source("t", 1, false).serving_fields();
-    assert_eq!(plain.len(), 81);
+    assert_eq!(plain.len(), 85);
     let d = Metadata::from_serving_fields(&plain).expect("plain fields decode");
     assert!(d.digest().is_empty() && d.revision().is_none() && d.witness().is_none());
     assert_eq!(d.serving_fields(), plain);
@@ -205,7 +205,7 @@ fn serving_fields_decode_exactly_what_runner_reads() {
         b
     };
     let refused = [
-        ("short", plain[..80].to_vec()),
+        ("short", plain[..84].to_vec()),
         ("trailing byte", [&plain[..], &[0]].concat()),
         ("explicit flag 2", patched(8, &[2])),
         (
@@ -219,12 +219,12 @@ fn serving_fields_decode_exactly_what_runner_reads() {
         ("target not UTF-8", patched(21, &[0xff])),
         ("wake flag 2", patched(22, &[2])),
         ("store flag 2", patched(31, &[2])),
-        ("seated flag 2", patched(55, &[2])),
-        ("has_places flag 2", patched(56, &[2])),
-        ("a class count past the end", patched(57, &[1])),
-        ("window 0", patched(65, &[0])),
-        ("window 33", patched(65, &[33])),
-        ("call tables with present word 2", patched(69, &[2])),
+        ("seated flag 2", patched(59, &[2])),
+        ("has_places flag 2", patched(60, &[2])),
+        ("a class count past the end", patched(61, &[1])),
+        ("window 0", patched(69, &[0])),
+        ("window 33", patched(69, &[33])),
+        ("call tables with present word 2", patched(73, &[2])),
     ];
     for (case, bytes) in refused {
         assert!(Metadata::from_serving_fields(&bytes).is_none(), "{case}");

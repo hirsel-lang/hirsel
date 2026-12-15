@@ -47,3 +47,22 @@ pub(crate) fn receive_launch_image() -> io::Result<Option<[u8; 32]>> {
 
 #[cfg(all(feature = "unit-check", any(target_os = "linux", target_os = "macos")))]
 pub use standalone::LISTEN_FD;
+
+pub(crate) fn supervised(
+    evidence: &hirsel_core_ids::launch::SupervisionEvidence,
+) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let membership = hirsel_core_ids::cgroup::resolve(
+            &std::fs::read_to_string("/proc/self/mountinfo")?,
+            &std::fs::read_to_string("/proc/self/cgroup")?,
+        )?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        Ok(evidence.matches_membership(&membership, &boot))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = evidence;
+        Ok(false)
+    }
+}

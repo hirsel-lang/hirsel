@@ -1,5 +1,8 @@
 use super::{Executable, Image, LaunchClass, LaunchRoom, Metadata, exchange};
 
+mod supervision;
+pub use supervision::SupervisionEvidence;
+
 impl Metadata {
     pub fn serving_fields(&self) -> Vec<u8> {
         fn bytes(out: &mut Vec<u8>, data: &[u8]) {
@@ -37,6 +40,7 @@ impl Metadata {
         out.extend_from_slice(&self.witness.unwrap_or(0).to_le_bytes());
         bytes(&mut out, &self.move_envelope);
         out.extend_from_slice(&self.serving_generation.to_le_bytes());
+        SupervisionEvidence::encode(&mut out, self.supervision.as_ref());
         out.push(u8::from(self.seated));
         out.push(u8::from(self.has_places));
         out.extend_from_slice(
@@ -87,6 +91,7 @@ impl Metadata {
         let witness = Some(c.u64()?).filter(|&w| w != 0);
         let move_envelope = c.field()?.to_vec();
         let serving_generation = c.u64()?;
+        let supervision = c.supervision(serving_generation)?;
         let seated = c.flag()?;
         let has_places = c.flag()?;
         let classes = (0..c.u32()?)
@@ -109,6 +114,7 @@ impl Metadata {
         launch.witness = witness;
         launch.move_envelope = move_envelope;
         launch.serving_generation = serving_generation;
+        launch.supervision = supervision;
         launch.seated = seated;
         launch.has_places = has_places;
         launch.classes = classes;

@@ -135,13 +135,22 @@ pub(super) fn launch_files(
     slots: &mut Vec<(OwnedFd, Application)>,
     launch: &crate::launcher::session::Launch,
     stream_listener: Option<OwnedFd>,
+    supervision: Option<&SupervisionEvidence>,
 ) -> io::Result<()> {
     let mode = &launch.mode;
     command.env_remove(STREAM_LISTENER_ENV);
+    let retention = mode.retention_delivery(&launch.generation);
+    let mut delivery = Vec::new();
+    if matches!(mode, crate::launcher::session::Mode::Serving(..))
+        && (supervision.is_some() || !retention.is_empty())
+    {
+        SupervisionEvidence::encode(&mut delivery, supervision);
+    }
+    delivery.extend(retention);
     designate_file(
         command,
         slots,
-        &mode.retention_delivery(&launch.generation),
+        &delivery,
         Application::Retention,
         hirsel_core_ids::launch::RETENTION_ENV,
     )?;
