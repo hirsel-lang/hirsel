@@ -1,5 +1,37 @@
 use super::*;
 
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Void => f.write_str("void"),
+            Self::Int(bits) => write!(f, "i{bits}"),
+            Self::Float => f.write_str("float"),
+            Self::Double => f.write_str("double"),
+            Self::Ptr => f.write_str("ptr"),
+            Self::Metadata => f.write_str("metadata"),
+            Self::Array(count, element) => write!(f, "[{count} x {element}]"),
+            Self::Vector(count, element) => write!(f, "<{count} x {element}>"),
+            Self::Struct(fields, packed) => {
+                if *packed {
+                    f.write_char('<')?;
+                }
+                f.write_str("{ ")?;
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    field.fmt(f)?;
+                }
+                f.write_str(" }")?;
+                if *packed {
+                    f.write_char('>')?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -50,6 +82,9 @@ impl fmt::Display for Value {
                 f.write_char('"')
             }
             Self::RegisterName(name) => write!(f, "!{{!\"{name}\"}}"),
+            Self::InlineAsm(text, constraints) => {
+                write!(f, "asm \"{text}\", \"{constraints}\"")
+            }
             Self::Metadata(ids) => {
                 f.write_str("!{")?;
                 list(f, ids)?;

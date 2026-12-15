@@ -107,6 +107,7 @@ typedef struct {
     LLVMModuleRef (*cleanup_definition)(LLVMModuleRef, const uint8_t *);
     void (*import_cleanup)(LLVMModuleRef, const uint8_t *);
     void (*preserve_most)(LLVMValueRef);
+    LLVMValueRef (*inline_asm)(LLVMTypeRef, LLVMTypeRef const *, size_t, const char *, size_t, const char *, size_t);
 } HirselLlvmBuilderApi;
 const HirselLlvmBuilderApi *hirsel_llvm_no_folder_api(void);
 #ifdef __cplusplus

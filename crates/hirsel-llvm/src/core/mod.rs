@@ -19,6 +19,8 @@ mod context_reg;
 mod copy_tests;
 mod coverage;
 mod debug;
+mod div_wide;
+mod exit;
 pub use debug::finish_native_object;
 mod split;
 mod step_free;
@@ -670,6 +672,7 @@ fn emit_prepared(
                 })
             })
             .flatten();
+        let divq = div_wide::native(target.arch(), &definition);
         let variants = if versioned { X86_64_LEVELS.len() } else { 1 };
         let mut abi = Some(abi);
         for variant in 0..variants {
@@ -790,6 +793,14 @@ fn emit_prepared(
                 e.enter_context();
             } else {
                 context_reg::load(e.sink, target);
+            }
+            // The divided body has no steps, so it never takes a step-free stub.
+            if divq {
+                e.div_wide_divq(sig.dest.is_some());
+                if private {
+                    e.emit_public_wrapper(&mut foreign, &name, sig, role_facts, function_debug);
+                }
+                continue;
             }
             if hirsel_core_ir::source::inherits_site(&module.instances[f.instance.index()]) {
                 e.capture_caller_site_owner();
@@ -1181,18 +1192,6 @@ struct RaisedExit {
     live: Option<Vec<u64>>,
 }
 
-fn include_exit_liveness(exit_live: &mut Option<Vec<u64>>, live: &Option<Vec<u64>>) {
-    match (exit_live, live) {
-        (Some(all), Some(live)) => {
-            all.resize(live.len(), 0);
-            for (a, l) in all.iter_mut().zip(live) {
-                *a |= l;
-            }
-        }
-        (exit_live, _) => *exit_live = None,
-    }
-}
-
 struct FunctionEmitter<'a> {
     function: Option<FuncId>,
     restore_context: bool,
@@ -1308,54 +1307,6 @@ impl FunctionEmitter<'_> {
         }
         self.effect(Operation::Return(value));
     }
-    /// Branches a return to the shared exit to end scoped slots and view
-    /// invariants once.
-    /// The raised exit and returns in the entry block or after a forwarded
-    /// tail call stay put.
-    fn to_exit(&mut self, v: Option<(&Type, &Value)>) -> bool {
-        let Some(from) = self.current else {
-            return false;
-        };
-        if from == RAISED_EXIT
-            || self.scoped_ended
-            || (self.view_invariants.is_empty() && !self.scoped.slots.iter().any(|&s| s))
-        {
-            return false;
-        }
-        include_exit_liveness(&mut self.exit_live, &self.live);
-        self.exits
-            .push((v.map(|(t, v)| (t.clone(), v.clone())), from));
-        self.flush_steps();
-        self.br(Label::plain("exit"));
-        true
-    }
-    /// Emits the shared exit, if any return branched to it. Ends the view
-    /// invariants and scoped slots that may be live, then returns.
-    fn finish_exit(&mut self) {
-        if self.exits.is_empty() {
-            return;
-        }
-        let exits = std::mem::take(&mut self.exits);
-        self.live = std::mem::replace(&mut self.exit_live, Some(Vec::new()));
-        self.block(Label::plain("exit"));
-        // The phi leads the block; the ends follow it.
-        let value = exits[0].0.as_ref().map(|(t, _)| t.clone()).map(|t| {
-            let incoming: Vec<(Value, Label)> = exits
-                .into_iter()
-                .map(|(v, from)| (v.unwrap().1, from))
-                .collect();
-            let v = self.emit(Operation::Phi(&t, &incoming));
-            (t, v)
-        });
-        if !self.view_ends_before_exit {
-            self.end_view_invariants();
-        }
-        self.end_scoped();
-        if self.restore_context {
-            context_reg::leave(self.sink, self.abi.target);
-        }
-        self.effect(Operation::Return(value.as_ref().map(|(t, v)| (t, v))));
-    }
     /// Keep a raised status out of the ordinary return's result phi so LLVM
     /// can optimize the normal result and the failure path separately.
     fn to_raised_exit(&mut self) -> bool {
@@ -1365,7 +1316,7 @@ impl FunctionEmitter<'_> {
         let exit = self.raised_exit.get_or_insert_with(|| RaisedExit {
             live: Some(Vec::new()),
         });
-        include_exit_liveness(&mut exit.live, &self.live);
+        exit::include_exit_liveness(&mut exit.live, &self.live);
         self.br(RAISED_EXIT);
         true
     }

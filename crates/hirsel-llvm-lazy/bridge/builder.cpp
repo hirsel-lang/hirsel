@@ -9,6 +9,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
@@ -224,6 +225,7 @@ static void attribute(HirselLlvmBuilder *u, LLVMValueRef value, unsigned index, 
     case 14: attr = Attribute::get(u->context, Attribute::NoFree); break;
     case 15: attr = Attribute::get(u->context, Attribute::NoReturn); break;
     case 16: attr = Attribute::get(u->context, Attribute::MinSize); break;
+    case 17: attr = Attribute::getWithMemoryEffects(u->context, MemoryEffects::none()); break;
     default: attr = Attribute::getWithMemoryEffects(u->context, MemoryEffects::argMemOnly(ModRefInfo::Ref)); break;
     }
     if (auto *f = dyn_cast<Function>(unwrap(value))) f->addAttributeAtIndex(index, attr);
@@ -400,6 +402,10 @@ static LLVMMetadataRef di_location(HirselLlvmBuilder *u, unsigned line, unsigned
 static LLVMMetadataRef di_lexical_block_file(HirselLlvmBuilder *u, LLVMMetadataRef scope, LLVMMetadataRef file) {
     return wrap(DILexicalBlockFile::get(u->context, unwrap(scope), unwrap(file), 0));
 }
+static LLVMValueRef inline_asm(LLVMTypeRef result, LLVMTypeRef const *types, size_t n, const char *text, size_t len,
+                               const char *constraints, size_t constraints_len) {
+    return wrap(InlineAsm::get(signature(result, types, n), StringRef(text, len), StringRef(constraints, constraints_len), false));
+}
 static void preserve_most(LLVMValueRef value) {
     if (auto *f = dyn_cast<Function>(unwrap(value))) f->setCallingConv(CallingConv::PreserveMost);
     else cast<CallBase>(unwrap(value))->setCallingConv(CallingConv::PreserveMost);
@@ -415,6 +421,6 @@ extern "C" const HirselLlvmBuilderApi *hirsel_llvm_no_folder_api() {
         atomic_rmw, fence, branch, conditional, switch_value, return_value, unreachable,
         module_asm, metadata_ref, metadata_string, metadata_integer, metadata_tuple, metadata_bind, named_metadata,
         attach, location, metadata_value, di_file, di_compile_unit, di_subroutine_type, di_subprogram, di_location,
-        di_lexical_block_file, shuffle, extract_element, insert_element, unit_forward, end_body, used, module_print, cleanup_names, cleanup_definition, import_cleanup, preserve_most};
+        di_lexical_block_file, shuffle, extract_element, insert_element, unit_forward, end_body, used, module_print, cleanup_names, cleanup_definition, import_cleanup, preserve_most, inline_asm};
     return &api;
 }

@@ -36,38 +36,6 @@ impl Type {
         matches!(self, Self::Void)
     }
 }
-impl fmt::Display for Type {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Void => f.write_str("void"),
-            Self::Int(bits) => write!(f, "i{bits}"),
-            Self::Float => f.write_str("float"),
-            Self::Double => f.write_str("double"),
-            Self::Ptr => f.write_str("ptr"),
-            Self::Metadata => f.write_str("metadata"),
-            Self::Array(count, element) => write!(f, "[{count} x {element}]"),
-            Self::Vector(count, element) => write!(f, "<{count} x {element}>"),
-            Self::Struct(fields, packed) => {
-                if *packed {
-                    f.write_char('<')?;
-                }
-                f.write_str("{ ")?;
-                for (i, field) in fields.iter().enumerate() {
-                    if i != 0 {
-                        f.write_str(", ")?;
-                    }
-                    field.fmt(f)?;
-                }
-                f.write_str(" }")?;
-                if *packed {
-                    f.write_char('>')?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 mod label;
 mod local;
 pub(super) use label::Label;
@@ -125,6 +93,8 @@ pub(super) enum Value {
     Bytes(Vec<u8>),
     Metadata(Vec<usize>),
     RegisterName(&'static str),
+    /// A register-only `nounwind memory(none)` inline assembly callee.
+    InlineAsm(&'static str, &'static str),
 }
 pub(super) const CONTEXT: Value = Value::Local(Local::CONTEXT);
 
@@ -1011,6 +981,9 @@ impl Sink for TextSink {
                     write!(out, " {arg}").unwrap();
                 }
                 out.push(')');
+                if let Value::InlineAsm(..) = callee {
+                    out.push_str(" nounwind memory(none)");
+                }
                 call_attrs(out, attrs);
             }
             Operation::Branch(target) => write!(out, "br label %{target}").unwrap(),

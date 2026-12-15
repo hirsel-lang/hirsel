@@ -27,6 +27,7 @@ const DEREFERENCEABLE: u32 = 13;
 const NOFREE: u32 = 14;
 const NORETURN: u32 = 15;
 const MINSIZE: u32 = 16;
+const MEMORY_NONE: u32 = 17;
 const ALIAS_SCOPE: u32 = 0;
 const NOALIAS_SCOPE: u32 = 1;
 const INVARIANT: u32 = 2;
@@ -297,6 +298,7 @@ impl NativeSink {
                     let tuple = self.scope_list(ids);
                     (api.metadata_value)(self.unit, tuple)
                 }
+                Value::InlineAsm(..) => unreachable!("inline assembly is only a callee"),
             }
         }
     }
@@ -759,7 +761,19 @@ impl Sink for NativeSink {
                 Operation::Call(sig, callee, args, attrs) => {
                     let result = self.ty(&sig.result);
                     let types: Vec<_> = sig.params.iter().map(|p| self.ty(&p.ty)).collect();
-                    let callee = self.value(callee, &Type::Ptr);
+                    let asm = matches!(callee, Value::InlineAsm(..));
+                    let callee = match callee {
+                        Value::InlineAsm(text, constraints) => (api.inline_asm)(
+                            result,
+                            types.as_ptr(),
+                            types.len(),
+                            text.as_ptr().cast(),
+                            text.len(),
+                            constraints.as_ptr().cast(),
+                            constraints.len(),
+                        ),
+                        callee => self.value(callee, &Type::Ptr),
+                    };
                     let args: Vec<_> = sig
                         .params
                         .iter()
@@ -795,6 +809,10 @@ impl Sink for NativeSink {
                             c"".as_ptr(),
                             0,
                         );
+                    }
+                    if asm {
+                        self.attribute(call, FUNCTION, NOUNWIND, None, 0);
+                        self.attribute(call, FUNCTION, MEMORY_NONE, None, 0);
                     }
                     if let Some(tag) = attrs.tbaa {
                         let tag = self.md(tag);
