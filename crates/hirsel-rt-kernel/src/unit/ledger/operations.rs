@@ -619,7 +619,11 @@ impl UnitCtx {
             // SAFETY: an item's connection is held by its owner, this unit.
             let c = unsafe { &*c };
             let side = c.side();
-            let seal_answer = side.intake();
+            #[cfg(feature = "record")]
+            let replaying = self.parking;
+            #[cfg(not(feature = "record"))]
+            let replaying = false;
+            let seal_answer = side.intake(replaying);
             #[cfg(feature = "unit-check")]
             let seq = {
                 let seq = side.intaken;

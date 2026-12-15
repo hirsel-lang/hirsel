@@ -1382,6 +1382,10 @@ last. `--unit` skips the missing-stream check. Each unit replays against its own
   own `TAKE` of the helper's end. It starts nothing: the child is already replaying from its
   own stream;
 - `UNIT_CANCEL` and the drops of clients and inboxes are checked and reach no other unit.
+  A replayed inbox drop seals at once, since a replay admits each item only at its
+  `TAKE`. An item the recording accepted before the seal and took after it is still
+  admitted to the sealed room at its `TAKE`, up to the taken seal answer. An item `TAKE`
+  after that answer is refused.
 
 So no unit's replay depends on how the others are scheduled or on how many workers run
 them. A replay at any worker count of a recording made at any other worker count makes the

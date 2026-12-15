@@ -185,3 +185,71 @@ fn u5_clients_cross_and_drop_in_another_unit() {
         );
     }
 }
+
+/// A peer's `try_send` accepted into the room just before the owner drops
+/// the inbox: the item reaches the owner after the seal, and the seal answer
+/// waits for it. A replay admits that item at its recorded `TAKE`.
+const SEALED_AFTER_ACCEPT: &str = r#"
+fn pinger(take c: Client[u64]) -> u64 waits {
+    let mut n = 0u64
+    while n < 64 {
+        let _ = conn.try_send(c, n)
+        n = n + 1
+    }
+    n
+}
+
+pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    let (c, inbox): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(16, bytes 0))
+    let _ = conn.try_send(c, 1)
+    let _ = conn.try_send(c, 2)
+    let h = result.unwrap(task.spawn_unit(tasks, bytes 65536, take c, pinger))
+    drop(take inbox)
+    if result.unwrap(task.join(take h)) != 64 { return Error(Exit(status: 3)) }
+    result.unwrap(stdout.write(out, "sealed"))
+    Ok(())
+}
+"#;
+
+#[test]
+#[ignore = "explicit native integration target"]
+fn replay_admits_items_accepted_before_the_seal_and_taken_after_it() {
+    hirsel_test_platform::openat2_required::require();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = source_request(SEALED_AFTER_ACCEPT, dir.path());
+    request.inputs.packages[1] =
+        PackageManifest::directory(&root.join("core/core"), package("core"), true).unwrap();
+    let product = Driver::new(hirsel_compiler_id::IDENTITY)
+        .check(request, &mut Meter::new(false))
+        .unwrap();
+    assert!(product.accepted(), "{:?}", product.diagnostics);
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        let mut options = native_options(backend, dir.path());
+        options.runtime = env_record_runtime();
+        options.recording = true;
+        options.workers = Some(1);
+        options.grant_mask = ["Tasks", "Stdout"]
+            .iter()
+            .fold(0, |m, g| m | 1 << grant_kind(g).unwrap());
+        options.output = dir.path().join(format!("sealed-{backend:?}"));
+        let program = product.build(&entry, &options).unwrap().executable;
+        let path = dir.path().join(format!("sealed-{backend:?}.tape"));
+        let (code, out, err) = tape_run(&program, &[], Some(&path));
+        assert_eq!(
+            (code, out.as_str()),
+            (Some(0), "sealed"),
+            "{backend:?}: {err}"
+        );
+        let frames = unit_streams(&path, &format!("{backend:?}"), &["root", "root.0"]);
+        for unit in [None, Some("root")] {
+            let (code, out, err) = u4_replay(&program, &path, unit);
+            assert_eq!(
+                (code, out.as_str(), err.as_str()),
+                (Some(0), "", ""),
+                "{backend:?} {unit:?}: {frames:#?}"
+            );
+        }
+    }
+}

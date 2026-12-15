@@ -6,6 +6,8 @@
 use super::super::{Body, UnitCtx};
 use super::{ConnCore, Outgoing, Sent};
 use crate::unit::packing::CrossSend;
+use crate::unit::room::SEALED;
+use std::sync::atomic::Ordering;
 
 impl UnitCtx {
     /// From now on what is published to the unit is parked.
@@ -56,11 +58,36 @@ impl UnitCtx {
                 Self::publish_item(c, w, item, bytes);
                 Sent::Accepted
             }
+            Err(w) if w & SEALED != 0 => return self.replay_sealed_item(c, item, bytes),
             Err(_) => self.issue_slow(c, item, bytes, false, &mut 0),
         };
         if !matches!(sent, Sent::Accepted) {
             return false;
         }
+        self.admit_published();
+        true
+    }
+
+    /// An item the recording accepted before the owner sealed the
+    /// connection and took after the seal, while its seal answer waited for
+    /// it. The replayed seal answers at once, since a replay admits each item
+    /// only at its `TAKE`; so the item is admitted to the sealed room here,
+    /// within the room's slots and bytes. Once the seal answer is taken no
+    /// accepted item is left to arrive, and the take is refused.
+    fn replay_sealed_item(&mut self, c: &ConnCore, item: Outgoing, bytes: u64) -> bool {
+        if c.side().seal_taken {
+            return false;
+        }
+        let Ok(before) = c
+            .hot
+            .word
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+                c.room.admit_item(w, bytes)
+            })
+        else {
+            return false;
+        };
+        Self::publish_item(c, before, item, bytes);
         self.admit_published();
         true
     }

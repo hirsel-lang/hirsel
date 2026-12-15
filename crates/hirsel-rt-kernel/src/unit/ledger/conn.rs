@@ -69,7 +69,12 @@ pub struct Side {
 impl Side {
     // Before sealing this counts reached reservations. At the seal the
     // owner replaces it with the number of accepted items still to arrive.
-    pub(super) fn intake(&mut self) -> bool {
+    // A replay's seal finds none (each item is admitted at its `TAKE`) and
+    // answers at once; an item it admits after the seal answers nothing.
+    pub(super) fn intake(&mut self, replaying: bool) -> bool {
+        if self.sealed && replaying && self.reservations == 0 {
+            return false;
+        }
         if self.sealed {
             self.reservations -= 1;
             self.reservations == 0
