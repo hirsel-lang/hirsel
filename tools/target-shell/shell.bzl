@@ -1,6 +1,6 @@
 """The Direct target shells: real runtime programs linked by the pinned kit.
 
-Each shell is its startup object, the shipped Core runtime archive and the
+Each shell is its startup object, the base Core runtime archive and the
 shell layout script, linked by the same pinned desktop link kit and recipe as
 the Exec helper. A shell is a target kit input (`KitInput::TargetShell`); the
 kit binds its `TargetShellDescriptor` digest, which

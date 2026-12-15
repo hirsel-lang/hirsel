@@ -1,6 +1,6 @@
 //! Target shell image laws over the real x86-64 Linux shell that
 //! `//tools/target-shell:shells` links from the startup object and the
-//! shipped Core runtime archive. Run them with `//tools/target-shell:image-laws`,
+//! base Core runtime archive. Run them with `//tools/target-shell:image-laws`,
 //! which supplies the shell as `HIRSEL_TARGET_SHELL_X86_64`.
 //!
 //! The descriptor is derived from the shell's own bytes, bound into the
@@ -18,7 +18,7 @@ use hirsel_rt_host::native_kit::shell::{
     bind_target_shell, validate_target_shell,
 };
 use hirsel_rt_host::native_kit::{
-    AdmittedKit, KitInput, KitRefusal, Role, Side, admit_edge, digest,
+    AdmittedKit, Engine, Kit, KitInput, KitRefusal, Role, Side, admit_edge, digest, operation_table,
 };
 
 const X86: Target = Target::X86_64Linux;
@@ -44,17 +44,87 @@ fn find(haystack: &[u8], needle: &[u8]) -> usize {
     first
 }
 
-/// The target kit of a standalone Direct layout with `shell` bound into its
-/// inventory, admitted with its producer kit.
+fn artifact(input: KitInput) -> std::io::Result<Vec<u8>> {
+    let name = match input {
+        KitInput::Kernel => "HIRSEL_KIT_KERNEL",
+        KitInput::Provider => "HIRSEL_KIT_PROVIDER",
+        KitInput::Supervisor => "HIRSEL_KIT_SUPERVISOR",
+        KitInput::Loader => "HIRSEL_KIT_LOADER",
+        KitInput::Engine(Engine::Cranelift) => "HIRSEL_KIT_CRANELIFT",
+        KitInput::Engine(Engine::Llvm) => "HIRSEL_KIT_LLVM",
+        KitInput::Engine(Engine::Wasm) => "HIRSEL_KIT_WASM",
+        KitInput::TargetShell => "HIRSEL_TARGET_SHELL_X86_64",
+        _ => panic!("unexpected input {input:?}"),
+    };
+    let path = std::env::var_os(name).unwrap_or_else(|| panic!("missing Buck input {name}"));
+    let bytes = std::fs::read(std::path::Path::new("../..").join(path))?;
+    let magic: &[u8] = match input {
+        KitInput::Engine(Engine::Llvm) | KitInput::TargetShell => b"\x7fELF",
+        _ => b"!<arch>\n",
+    };
+    assert!(
+        bytes.starts_with(magic),
+        "{input:?} must supply linkable code"
+    );
+    Ok(bytes)
+}
+
+fn inventory(role: Role, side: Side) -> Kit {
+    Kit::from_artifacts(
+        digest(&artifact(KitInput::Provider).unwrap()),
+        X86,
+        operation_table(&[role.operation()]),
+        [(role, role.authority(side))].into(),
+        side,
+        artifact,
+    )
+    .unwrap()
+}
+
+/// Both sides of the layout use the real build artifacts. The shell
+/// descriptor the writer uses must match the one derived by the inventory.
 pub(crate) fn admitted(shell: &TargetShellDescriptor) -> AdmittedKit {
-    let producer = kit(1, X86, &EXECUTION);
-    let mut target = kit(2, X86, &[KitInput::Provider]);
-    bind_target_shell(&mut target, shell).unwrap();
+    let producer = inventory(STANDALONE, Side::Producer);
+    let target = inventory(STANDALONE, Side::Target);
+    assert_eq!(target.inputs[&KitInput::TargetShell], shell.digest());
     let edge = edge(STANDALONE, &producer, &target);
     admit_edge(STANDALONE, X86, X86, &edge, &producer, Some(&target))
         .unwrap()
         .target
         .unwrap()
+}
+
+#[test]
+#[ignore = "reads the built kit; run //tools/target-shell:image-laws"]
+fn native_kit_real_inputs_bind_each_side_and_only_the_requested_engine() {
+    for role in [STANDALONE, Role::DirectEmit]
+        .into_iter()
+        .chain(Engine::ALL.map(|engine| Role::ModuleGen { engine }))
+    {
+        let producer = inventory(role, Side::Producer);
+        let target = inventory(role, Side::Target);
+        let pins = edge(role, &producer, &target);
+        let admitted = admit_edge(role, X86, X86, &pins, &producer, Some(&target)).unwrap();
+        assert_eq!(admitted.producer.inputs, producer.inputs);
+        assert_eq!(admitted.target.unwrap().inputs, target.inputs);
+        for (side, kit) in [(Side::Producer, &producer), (Side::Target, &target)] {
+            for (&input, &pin) in &kit.inputs {
+                if input != KitInput::TargetShell {
+                    assert_eq!(pin, digest(&artifact(input).unwrap()));
+                }
+                let mut changed = kit.clone();
+                changed.inputs.get_mut(&input).unwrap()[0] ^= 1;
+                let (p, t) = match side {
+                    Side::Producer => (&changed, &target),
+                    Side::Target => (&producer, &changed),
+                };
+                assert_eq!(
+                    admit_edge(role, X86, X86, &pins, p, Some(t)),
+                    Err(KitRefusal::Inventory { side })
+                );
+            }
+        }
+    }
 }
 
 /// A plan appending code and read-only metadata at the start of the shell's

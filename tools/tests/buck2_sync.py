@@ -437,18 +437,18 @@ class CargoUnits(unittest.TestCase):
                                           lambda lib, *_imports, extra: ['//:' + lib, *extra])
         targets = {literal(call, 'name'): (call.func.id, attrs)
                    for _, call, attrs in calls(source)}
-        kind, standalone = targets['hirsel-core-rt-standalone']
-        self.assertEqual(kind, 'hirsel_library')
-        self.assertEqual(ast.literal_eval(standalone['features']), ['standalone'])
-        _, archive = targets['hirsel-core-rt-archives']
-        self.assertEqual(ast.literal_eval(archive['library']), '//:hirsel-core-rt-standalone-native-host')
-        _, native_host = targets['hirsel-core-rt-standalone-native-host']
-        self.assertIn('//:hirsel-core-rt-standalone', ast.literal_eval(native_host['deps']))
-        kind, embed = targets['hirsel-core-rt-embed']
-        self.assertEqual(kind, 'hirsel_library')
-        self.assertEqual(ast.literal_eval(embed['features']), [])
-        _, archive = targets['hirsel-core-rt-embed-archives']
-        self.assertEqual(ast.literal_eval(archive['library']), '//:hirsel-core-rt-embed')
+        for suffix, features, shipped in [('-base', [], False), ('', ['contained'], True)]:
+            for slot, extra in [('', ['standalone']), ('-embed', [])]:
+                library = 'hirsel-core-rt' + (slot or '-standalone') + suffix
+                kind, attrs = targets[library]
+                self.assertEqual(kind, 'hirsel_library')
+                self.assertEqual(ast.literal_eval(attrs['features']), features + extra)
+                _, archive = targets['hirsel-core-rt' + slot + suffix + '-archives']
+                self.assertEqual(ast.literal_eval(archive['shipped']), shipped)
+                if extra:
+                    self.assertIn('//:' + library, ast.literal_eval(targets[library + '-native-host'][1]['deps']))
+                    library += '-native-host'
+                self.assertEqual(ast.literal_eval(archive['library']), '//:' + library)
 
     def test_archive_host_keeps_its_recording_runtime_after_cargo_projection(self):
         from cargo_units import Resolution, calls, literal

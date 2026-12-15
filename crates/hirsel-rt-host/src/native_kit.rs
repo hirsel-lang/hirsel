@@ -19,6 +19,7 @@
 //! Direct layout holds executable output and consumes the target shell.
 
 pub mod batch;
+pub mod inventory;
 pub mod shell;
 
 use hirsel_core_layout::Target;
