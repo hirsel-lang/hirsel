@@ -34,9 +34,7 @@ impl Shared {
                 .instances
                 .get_or(key, || {
                     let mut made = make()?;
-                    if let Some(closures) = Arc::get_mut(&mut made.closures) {
-                        self.share_closures(closures);
-                    }
+                    self.share_closures(&mut made.closures);
                     made.code = self.intern_body(made.body, made.code);
                     Ok(made)
                 })
@@ -72,17 +70,15 @@ impl Shared {
         }
     }
 
-    /// Memoized recipes hold their child closures until emission. Intern the
-    /// closures before storing a recipe, since the walk only interns the
-    /// copies it merges into its own instance table.
-    fn share_closures(&self, child_closures: &mut [Arc<hirsel_core_ir::Closure>]) {
-        let mut closures = self.closures.lock().unwrap_or_else(PoisonError::into_inner);
-        for closure in child_closures {
-            let slot = closures.entry(closure.hash).or_default();
-            if let Some(shared) = slot.upgrade() {
-                *closure = shared;
-            } else {
-                *slot = Arc::downgrade(closure);
+    // A resident memo can own the slice even after its type interner was
+    // evicted. Copy just the handles when the request already holds the graph.
+    fn share_closures(&self, children: &mut Arc<[Arc<hirsel_core_ir::Closure>]>) {
+        for i in 0..children.len() {
+            let child = &children[i];
+            let shared = self.intern_closure(Arc::clone(child));
+            // Presentation hints are outside the closure hash.
+            if !Arc::ptr_eq(&shared, child) && *shared == **child {
+                Arc::make_mut(children)[i] = shared;
             }
         }
     }
@@ -319,5 +315,80 @@ fn second() -> u64 { shared_helper(2u64) }
         let b2 = r2.materialized.get(&helper);
         assert!(Arc::ptr_eq(&b1.code.0, &b2.code.0));
         assert!(Arc::ptr_eq(&b1.pass, &b2.pass));
+    }
+
+    #[test]
+    fn resident_walk_shares_type_graphs_across_materialisation_evictions() {
+        use crate::working_sets;
+        use hirsel_core_ids::DefPath;
+        use hirsel_core_ir::Identity;
+
+        if hirsel_test_platform::process::run_isolated(std::thread::current().name().unwrap()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = String::from("fn keep[T](take x: T) -> T { x }\ntype T0 { word: u64 }\n");
+        for i in 1..64 {
+            source.push_str(&format!("type T{i} {{ inner: T{} }}\n", i - 1));
+        }
+        let roots: Vec<_> = (0..256)
+            .map(|i| {
+                source.push_str(&format!(
+                    "fn pass{i}(take x: T63) -> T63 {{ keep(take x) }}\n"
+                ));
+                Identity::plain(DefPath::from_full(&format!("app@1/main/pass{i}")).unwrap())
+            })
+            .collect();
+        working_sets::serve(|| {
+            working_sets::sets().begin(working_sets::Input::Package(dir.path().into(), None));
+            let product = crate::Driver::new(hirsel_compiler_id::IDENTITY)
+                .check(
+                    crate::test_requests::request(&source, dir.path()),
+                    &mut crate::Meter::new(false),
+                )
+                .unwrap();
+            assert!(product.accepted(), "{:?}", product.diagnostics);
+            let mut instances = crate::instances::InstanceSet::default();
+            let reached = product
+                .instances_observed(
+                    roots.clone(),
+                    crate::InstanceLimit::fixed(1024),
+                    &mut instances,
+                    None,
+                    false,
+                    1,
+                    &|_, phase| {
+                        if phase == "start" {
+                            working_sets::release_materialisation();
+                        }
+                    },
+                )
+                .unwrap();
+            let calls: Vec<_> = reached
+                .iter()
+                .filter(|id| id.definition.0.name == "keep")
+                .collect();
+            assert_eq!(calls.len(), 1);
+            let [hash] = calls[0].closures[..] else {
+                panic!("expected one type argument")
+            };
+            let mut graphs = std::collections::HashSet::new();
+            for root in roots {
+                let record = product.demand(&root.definition).unwrap().record;
+                let key = (
+                    root,
+                    Some(record),
+                    crate::reachability::default_target().into(),
+                );
+                let made = product
+                    .shared
+                    .instance(Some(&key), || panic!("missing recipe"))
+                    .unwrap();
+                let closure = made.closures.iter().find(|c| c.hash == hash).unwrap();
+                assert!(closure.rows.len() >= 64);
+                graphs.insert(Arc::as_ptr(closure));
+            }
+            assert_eq!(graphs.len(), 1);
+        });
     }
 }
