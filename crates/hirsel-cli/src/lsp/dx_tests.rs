@@ -1,6 +1,10 @@
 use super::{Client, capture, cli, driver, file_uri, folder, has_rule, manifest, point, write};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::Stdio;
 
 #[test]
 fn detached_buffers_use_the_toolchain_without_a_disk_file() {
@@ -150,4 +154,114 @@ fn watching_manifest_and_lock_republishes_open_buffer_diagnostics() {
     client.watch(&lock, 1);
     assert!(has_rule(&client.diagnostics(&path, Some(1)), "LANG-11"));
     client.shutdown(2);
+}
+
+fn detached_edits(driver: &Path, root: &Path, cache: &Path, steps: &[(&str, &str)]) -> Vec<Value> {
+    let path = root.join("scratch.hirsel");
+    let call = "fn caller() -> u64 { pick(5u64) }";
+    let (mut client, stderr) = Client::spawn(
+        hirsel_test_platform::offline::offline_editor(driver)
+            .current_dir(root)
+            .env("XDG_CACHE_HOME", cache)
+            .env("TMPDIR", root)
+            .env("HIRSEL_LSP_STATS", "1")
+            .stderr(Stdio::piped()),
+    );
+    let mut work = BufReader::new(stderr.unwrap()).lines();
+    client.request(
+        1,
+        "initialize",
+        json!({"workspaceFolders": [folder(&root.join("workspace"))]}),
+    );
+    assert!(client.response(1)["result"].is_object());
+    let mut replies = Vec::new();
+    for (version, (name, body)) in (1..).zip(steps) {
+        let source = format!(
+            "fn pick({name}: u64) -> u64 {{ {body} }}\n{call}\nfn untouched() -> u64 {{ 9u64 }}\n"
+        );
+        if version == 1 {
+            client.open(&path, &source);
+        } else {
+            client.change(&path, version, json!([{"text": source}]));
+        }
+        let diagnostics = client.diagnostics(&path, Some(version));
+        let stats = loop {
+            let line = work.next().unwrap().unwrap();
+            if let Some(entry) = line.strip_prefix("hirsel-lsp-work ") {
+                let entry: Value = serde_json::from_str(entry).unwrap();
+                if entry["event"] == "published" {
+                    break entry["stats"].clone();
+                }
+            }
+        };
+        let id = 100 + version as u64;
+        client.request(
+            id,
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": {"uri": file_uri(&path)},
+                "position": point(call, call.find("5u64").unwrap(), 1, "utf-16"),
+            }),
+        );
+        let signature = client.response(id)["result"].clone();
+        replies.push(json!({
+            "signature": signature,
+            "diagnostics": diagnostics,
+            "work": [stats["body_checks"], stats["body_hits"]],
+        }));
+    }
+    client.shutdown(99);
+    replies
+}
+
+#[test]
+fn detached_parameter_rename_and_diagnostic_edits_match_fresh_sessions() {
+    let driver = driver();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("workspace")).unwrap();
+    let steps = [
+        ("amount", "amount", None, [3, 0]),
+        ("size", "size", None, [1, 2]),
+        ("size", "size", None, [0, 3]),
+        ("size", "true", Some("LANG-11"), [1, 2]),
+        ("size", "missing", Some("LANG-7"), [1, 2]),
+        ("size", "size", None, [0, 3]),
+        ("amount", "amount", None, [0, 3]),
+    ];
+    let texts: Vec<_> = steps
+        .iter()
+        .map(|(name, body, ..)| (*name, *body))
+        .collect();
+    let warm = detached_edits(&driver, &root, &root.join("warm"), &texts);
+    let mut fresh = BTreeMap::new();
+    for (version, (step, reply)) in (1..).zip(steps.iter().zip(&warm)) {
+        let (name, body, rule, work) = *step;
+        assert_eq!(
+            reply["signature"]["signatures"][0]["label"],
+            format!("fn pick({name}: u64) -> u64"),
+            "version {version}: {reply}"
+        );
+        let rules: Vec<_> = reply["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(rules, Vec::from_iter(rule), "version {version}: {reply}");
+        assert_eq!(
+            reply["work"],
+            json!(work),
+            "version {version}: checked/reused"
+        );
+        let fresh = fresh.entry((name, body)).or_insert_with(|| {
+            let cache = root.join(format!("fresh-{version}"));
+            detached_edits(&driver, &root, &cache, &[(name, body)]).remove(0)
+        });
+        assert_eq!(
+            [&reply["signature"], &reply["diagnostics"]],
+            [&fresh["signature"], &fresh["diagnostics"]],
+            "version {version}: {name} {body}"
+        );
+    }
 }

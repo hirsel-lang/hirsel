@@ -238,6 +238,9 @@ fn dev_workspace_edit_sequence_matches_fresh_artifacts_and_linked_code() {
     let lib_arity = lib_edit
         .replace("adjust(n: u64)", "adjust(n: u64, step: u64)")
         .replace("n +", "n + step +");
+    let lib_renamed = lib_arity
+        .replace("step: u64)", "s: u64)")
+        .replace("+ step +", "+ s +");
     let lib_private = lib_arity.replace("pub fn adjust", "fn adjust");
     let lib_const = lib_arity.replace(&format!("= {base}u64"), &format!("= {}u64", base + 7));
     let lib_type = lib_const
@@ -290,6 +293,12 @@ fn dev_workspace_edit_sequence_matches_fresh_artifacts_and_linked_code() {
             Some(0),
         ),
         (
+            "rename parameter",
+            [&main_arity, &calc_arity, &lib_renamed],
+            Some(base + dep_delta + main_delta + 5),
+            None,
+        ),
+        (
             "edit exported constant",
             [&main_arity, &calc_arity, &lib_const],
             Some(base + dep_delta + main_delta + 12),
@@ -329,6 +338,7 @@ fn dev_workspace_edit_sequence_matches_fresh_artifacts_and_linked_code() {
                 fs::write(path, text).unwrap();
             }
         }
+        let prior_shape = driver.layers.shape;
         let mut build = Build::new(&mut session, active);
         let warm_request = request(
             build.discover_workspace(&app).unwrap().unwrap(),
@@ -374,6 +384,23 @@ fn dev_workspace_edit_sequence_matches_fresh_artifacts_and_linked_code() {
                 "{name}: reuse only with unchanged declarations"
             );
         }
+        if name == "rename parameter" {
+            assert!(
+                driver.layers.shape.is_some() && driver.layers.shape != prior_shape,
+                "{name}: declaration shape keeps parameter names"
+            );
+            assert!(!driver.layers.installed, "{name}: prior declared tables");
+            let rechecked: Vec<_> = warm
+                .rechecked_paths()
+                .into_iter()
+                .map(DefPath::to_string)
+                .collect();
+            assert_eq!(
+                rechecked,
+                ["local/lib@1/lib/adjust"],
+                "{name}: rechecked bodies"
+            );
+        }
         if warm.accepted() {
             active = build.candidate();
             active_product = Some(Arc::clone(&warm));
@@ -385,7 +412,8 @@ fn dev_workspace_edit_sequence_matches_fresh_artifacts_and_linked_code() {
             root,
             cold_store.path(),
         );
-        let cold = Driver::new(hirsel_compiler_id::IDENTITY)
+        let mut cold_driver = Driver::new(hirsel_compiler_id::IDENTITY);
+        let cold = cold_driver
             .check(cold_request, &mut Meter::new(false))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(
@@ -395,6 +423,12 @@ fn dev_workspace_edit_sequence_matches_fresh_artifacts_and_linked_code() {
             cold.all_machine_diagnostics().unwrap()
         );
         compare_artifacts(name, &warm, &cold);
+        if name == "rename parameter" {
+            assert_eq!(
+                driver.layers.shape, cold_driver.layers.shape,
+                "{name}: declaration shape"
+            );
+        }
         if let Some(result) = expected {
             let export = DefPath::from_full("local/app@1/calc/total").unwrap();
             assert!(
