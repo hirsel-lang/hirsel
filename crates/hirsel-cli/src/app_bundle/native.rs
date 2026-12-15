@@ -139,7 +139,7 @@ pub(crate) fn image_request(args: &[String]) -> Result<Option<Request<CompilerOp
 
 /// The bundling command's package source flags as an image build takes them: the store made
 /// absolute, since an image build may run from its staged installation root.
-pub fn package_flags(
+pub(crate) fn package_flags(
     store: Option<&Path>,
     (locked, offline, frozen): (bool, bool, bool),
 ) -> std::io::Result<Vec<String>> {

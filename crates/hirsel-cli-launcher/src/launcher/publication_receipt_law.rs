@@ -41,6 +41,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
                 bytes: b"pub const increment: u64 = 1u64\n".as_slice().into(),
             },
         )]),
+        extension: Default::default(),
     };
     let (root, bytes) = guest.inventory().unwrap().encode().unwrap();
     let sealed = PackageSources::new(Some(dir.join("packages"))).unwrap();

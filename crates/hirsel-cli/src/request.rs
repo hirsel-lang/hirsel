@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 mod builtin_rules;
 mod check_against;
 mod debug_bundle;
-mod dispatch;
+pub(crate) mod dispatch;
 mod environment;
 mod flags;
 pub(crate) use dispatch::watch_resident_scratch;
@@ -193,7 +193,7 @@ fn run_compiler_request(
     let env_package_store = environment::package_store_path(command, package_store.as_ref());
     let pack_check = workspace_app.is_some() && !test_schedule.doc;
     let mut package_stages = PackageStages::new(metrics.is_some());
-    let mut foreign_symbols = None;
+    let mut symbol_prefix = None;
     let mut minimum = packages::Minimums::default();
     let dry_run = fix.as_ref().is_some_and(|run| run.dry_run);
     let defer_lock = dry_run || sdk_describe || entry.is_some() || !test_exact.is_empty();
@@ -208,7 +208,7 @@ fn run_compiler_request(
         package_mode.require_workspace("an archive path")?;
         let archive = hirsel_pkg::package_content::PackageArchive::open(path, true)?;
         if let Some((module, _)) = inspect_foreign {
-            foreign_symbols = Some(hirsel_core_driver::foreign_header::symbol_prefix(
+            symbol_prefix = Some(hirsel_core_driver::foreign_header::symbol_prefix(
                 archive.entries.values().map(|library| &library.content),
                 module,
             )?);
@@ -246,7 +246,7 @@ fn run_compiler_request(
                 )?;
                 minimum.resolution(&resolved, &selected)?;
                 if let Some((path, _)) = inspect_foreign {
-                    foreign_symbols = Some(packages::foreign_prefix(&resolved, path)?);
+                    symbol_prefix = Some(packages::foreign_prefix(&resolved, path)?);
                 }
                 let mut deferred_lock = None;
                 if historical && vector.is_none() {
@@ -495,23 +495,10 @@ fn run_compiler_request(
         if command == "std-product" && explicit_target && install_root.is_none() {
             installation::prebuild_release(compiler, &image, &target, llvm.as_deref(), &mut meter)?;
         }
-        let name = product_name
-            .map(|written| -> Result<_, Box<dyn std::error::Error>> {
-                let name = definition_path::resolve_product(&written, &image)?;
-                meter.finish("package name resolution");
-                let declaration = image.demand_declaration(&name)?;
-                meter.finish("package signature demand");
-                Ok(serde_json::json!({"path":name.to_string(),"found":true,"declaration":declaration}))
-            })
-            .transpose()?;
-        let product_doc = serde_json::json!({"image":image.identity.to_string(),"rebuilt":rebuilt,"name":name,"index_pages":image.checked_index_pages(),"index_rows":image.decoded_index_rows()});
-        output::emit_product(command, product_doc, rebuilt, json);
-        drop(image);
-        meter.finish("package handle teardown");
-        if let Some(path) = metrics {
-            meter.write_metrics(path)?;
-        }
-        return conclude(Outcome::Exit(0));
+        let product = (image, rebuilt, product_name);
+        return conclude(release::product_report(
+            command, product, json, &mut meter, metrics,
+        )?);
     }
     let image = image_path
         .as_ref()
@@ -525,6 +512,7 @@ fn run_compiler_request(
     }
     let (mut manifest_runs, mut refusal_cases) = (None, Vec::new());
     let (mut package_owner, mut manifest_entry) = (None, None);
+    let mut driver_content = None;
     let mut request = if let Some(manifest) = manifest {
         CheckRequest {
             inputs: serde_json::from_slice(&dispatch::watch::read_input(&manifest)?)?,
@@ -548,6 +536,7 @@ fn run_compiler_request(
             )?,
         };
         package_owner = Some(app.package.package.clone());
+        driver_content = app.driver.clone();
         manifest_runs = app.tests.take();
         refusal_cases = std::mem::take(&mut app.refusal_cases);
         let rebinding = (!dir_rebind.is_empty(), ceiling.as_deref());
@@ -562,6 +551,8 @@ fn run_compiler_request(
             .flatten();
         CheckRequest::from_app(app, libraries, &store)?
     };
+    crate::inspect::driver::select(&inspection, &request, &driver_content, &package_owner)?;
+    let host_driver = module::host_driver(&request, driver_content, command)?;
     let test_exact = test_schedule.resolve(&mut request, &mut package_owner, entry, test_exact)?;
     if remote_build {
         remote_build::admit_launch(needs_recording, &grants)?;
@@ -576,14 +567,7 @@ fn run_compiler_request(
     {
         hirsel_llvm_lazy::llvm_library()?;
     }
-    if let Some((module, print)) = inspect_foreign {
-        output::foreign_header(
-            request.inputs,
-            module,
-            foreign_symbols,
-            print,
-            &diagnostic_paths,
-        )?;
+    if output::foreign_header(inspect_foreign, &request, symbol_prefix, &diagnostic_paths)? {
         return conclude(Outcome::Exit(0));
     }
     let test_runs = test_command::runs(
@@ -713,6 +697,8 @@ fn run_compiler_request(
             && !(source_tree && source_std)
             && (native_command || core_product.is_some());
         let roots = module::exports(output_kind)?;
+        let (hosted, roots) =
+            module::driver_roots(host_driver.as_ref(), recipe_command && !emit_recipe, roots);
         let product_root =
             use_product.then(|| core_product.unwrap_or_else(|| request.store.join("products")));
         if test_command
@@ -732,11 +718,11 @@ fn run_compiler_request(
             let options = prepared.expect("module worker has native options")?;
             return module::build(
                 &mut driver,
+                (&options, &code_store, &sources),
                 request?,
-                &roots,
+                (&roots, hosted.map(|(_, content)| content)),
+                (&mut dev, channel, dev_diagnostic, request_key.as_ref()),
                 &mut meter,
-                &options,
-                &sources,
             );
         }
         meter.trace_build = recipe_command && hirsel_meter::trace::enabled();
@@ -760,6 +746,10 @@ fn run_compiler_request(
         {
             return Ok(Outcome::Exit(0));
         }
+        let checked = match crate::inspect::driver::refused(inspection.as_ref(), checked, json)? {
+            std::ops::ControlFlow::Continue(checked) => checked,
+            std::ops::ControlFlow::Break(code) => return conclude(Outcome::Exit(code)),
+        };
         let checked = output::check_result(checked, &sources, command, json)?;
         (checked, None)
     };
@@ -867,6 +857,7 @@ fn run_compiler_request(
     let accepted = reach
         .as_ref()
         .map_or_else(|| product.accepted(), |r| r.accepted());
+    let driver_view = crate::inspect::driver::partial(inspection.as_ref(), &product)?;
     if accepted && let Some(inspection) = inspection {
         inspection.write(&product, selected_entry.as_ref(), minimum.declared, json)?;
         return conclude(Outcome::Exit(0));
@@ -1036,6 +1027,7 @@ fn run_compiler_request(
         fix.as_deref(),
         stopped,
     )?;
+    output.driver_view = driver_view;
     output.size_for_check(&product, sizing_check, &target, root_limit);
     output.measure_build(command, undelivered.as_ref(), &mut meter);
     output.publish_record(

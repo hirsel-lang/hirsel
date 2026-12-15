@@ -25,7 +25,8 @@ fn run_front(args: &[&str], api_base: &str) -> (Result<i32, String>, String, Str
         panic!("expected front invocation for {args:?}");
     };
     let (res, captured) = hirsel_guard::output::capture(|| {
-        front_cli::run_with_base_url(req, Some(api_base)).map_err(|e| e.to_string())
+        front_cli::run_with_base_url(hirsel_compiler_id::IDENTITY, req, Some(api_base))
+            .map_err(|e| e.to_string())
     });
     let stdout = String::from_utf8(captured.out).unwrap();
     let stderr = String::from_utf8(captured.err).unwrap();
@@ -260,35 +261,33 @@ fn front_add_cloudflare_idempotent_a_aaaa_upsert_and_refusals() {
         1
     );
 
-    let recipe = "a".repeat(64);
-    let manifest = temp.path().join("stack.hcfg");
-    fs::write(
-        &manifest,
-        format!(
-            r#"pkg_v1.Stack(
-    members: [
-        ("web", StackMember(
-            role: Root,
-            recipe: Some("{recipe}"),
-            package: Package(
-                name: "local/web",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [("main.hirsel", "main")],
-                dependencies: [],
-                program: Some(Program(grants: Some([Clock]))),
-                deploy: Some(Deploy(
-                    places: [],
-                    serve: Some([Http(["web.example.org", "*.example.org"])]),
-                )),
-            ),
-        )),
-    ],
-)"#
-        ),
-    )
-    .unwrap();
+    let manifest = temp.path().join("release");
+    let write = |file: &str, text: &str| {
+        let path = manifest.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("hirsel.hcfg", r#"pkg_v1.Workspace(members: ["web"])"#);
+    write(
+        "web/hirsel.hcfg",
+        r#"pkg_v1.Package(name: "local/web", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([Clock]))))"#,
+    );
+    write(
+        "web/main.hirsel",
+        "pub fn main() -> Result[(), ()] { Ok(()) }",
+    );
+    write(
+        "app.hirsel",
+        r#"pub fn compose() -> app.App {
+    let web = app.place("web", "web")
+    app.new("release", [
+        app.host(web),
+        http.publish(http.site("web.example.org", web)),
+        http.publish(http.site("*.example.org", web)),
+    ])
+}
+"#,
+    );
     let (res, text_out, _) = run_front(
         &[
             "front",

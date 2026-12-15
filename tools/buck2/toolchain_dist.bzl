@@ -112,9 +112,12 @@ def _toolchain_package_impl(ctx):
     archive = ctx.actions.declare_output(ctx.attrs.archive)
     installed = _package_archives(ctx.attrs.deps)
     ctx.actions.run(
-        cmd_args("/bin/sh", "-c", SCRATCH_SH + 'p=$1 c=$2 s=$3 o=$4 n=$5; shift 5; exec python3 "$p" pack "$c" "$s" "$(dirname "$o")" "$scratch" "$n" -- "$@"', "sh",
+        # e: a driver's closed example client under its package directory, which
+        # binds its Open client for the stage and pack checks and ships nowhere.
+        cmd_args("/bin/sh", "-c", SCRATCH_SH + 'p=$1 c=$2 s=$3 o=$4 n=$5 e=$6; shift 6; exec python3 "$p" pack "$c" "$s" "$(dirname "$o")" "$scratch" "$n" ${e:+--closed-example "$n=$s/$n/$e"} -- "$@"', "sh",
                  ctx.attrs._programs, ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
                  cmd_args(sources, format = "{}/programs"), archive.as_output(), ctx.attrs.package,
+                 ctx.attrs.closed_example or "",
                  [installed[name] for name in sorted(installed)],
                  hidden = [ctx.attrs._hcfg] + ctx.attrs._hcfg_lib + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
         env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
@@ -130,6 +133,7 @@ _toolchain_package = rule(
         "hirsel": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "package": attrs.string(),
         "archive": attrs.string(),
+        "closed_example": attrs.option(attrs.string(), default = None),
         "deps": attrs.list(attrs.dep(providers = [ToolchainPackageInfo])),
         "sources": attrs.list(attrs.source()),
         "llvm_libraries": attrs.one_of(attrs.configured_dep(), attrs.dep()),
@@ -139,12 +143,15 @@ _toolchain_package = rule(
     },
 )
 
-def hirsel_toolchain_package(name, hirsel, package, archive, deps):
+def hirsel_toolchain_package(name, hirsel, package, archive, deps, closed_example = None):
     sources = native.glob(["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"], exclude = ["core/std/tests/**"])
     sources += native.glob(["core/programs/{}/**/*.hirsel".format(package)]) + ["core/programs/{}/hirsel.hcfg".format(package)]
+    if closed_example:
+        sources.append("core/programs/{}/{}/hirsel.hcfg".format(package, closed_example))
     _toolchain_package(name = name, hirsel = _arm_cross_dep(hirsel),
                        llvm_libraries = _arm_cross_dep("toolchains//:llvm-libraries"),
-                       package = package, archive = archive, deps = deps, sources = sources)
+                       package = package, archive = archive, deps = deps, sources = sources,
+                       closed_example = closed_example)
 
 def _toolchain_packages_impl(ctx):
     # The archives of the listed toolchain packages and of everything they

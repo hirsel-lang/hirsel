@@ -98,6 +98,11 @@ pub(crate) fn case_package(source: &str, name: &str) -> bool {
 
 fn fixture_packages(source: &str, inputs: &mut CorpusManifest) {
     let stated_loops = source.lines().any(|l| l == "// fixture: stated_loops");
+    let bounds: Vec<_> = source
+        .lines()
+        .filter_map(|l| l.strip_prefix("// fixture: bound "))
+        .map(fixture_bound)
+        .collect();
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let starts: Vec<(usize, Vec<&str>)> = lines
         .iter()
@@ -107,7 +112,7 @@ fn fixture_packages(source: &str, inputs: &mut CorpusManifest) {
             Some((i, words.split(' ').collect()))
         })
         .collect();
-    if starts.is_empty() && !stated_loops {
+    if starts.is_empty() && !stated_loops && bounds.is_empty() {
         return;
     }
     let app = inputs.packages.last_mut().unwrap();
@@ -127,11 +132,12 @@ fn fixture_packages(source: &str, inputs: &mut CorpusManifest) {
     };
     let first = starts.first().map_or(lines.len(), |(i, _)| *i);
     std::fs::write(&main, section(0, first)).unwrap();
-    app.namespace = stated_loops.then(|| hirsel_core_resolve::PackageNamespace {
-        test_aliases: Default::default(),
-        stated_loops,
-        ..Default::default()
-    });
+    app.namespace =
+        (stated_loops || !bounds.is_empty()).then(|| hirsel_core_resolve::PackageNamespace {
+            stated_loops,
+            bounds,
+            ..Default::default()
+        });
     for (k, (at, words)) in starts.iter().enumerate() {
         let end = starts.get(k + 1).map_or(lines.len(), |(i, _)| *i);
         let (name, module, test) = match words.as_slice() {
@@ -176,6 +182,33 @@ fn fixture_packages(source: &str, inputs: &mut CorpusManifest) {
     }
 }
 
+/// One `// fixture: bound` row: `MODULE RECORD FIELD MIN MAX`.
+fn fixture_bound(words: &str) -> hirsel_core_layout::driver_abi::FieldBoundDecl {
+    use hirsel_core_layout::driver_abi::{BoundEndpoint, FieldBoundDecl};
+    let endpoint = |w: &str| match w.parse() {
+        Ok(v) => BoundEndpoint::Literal(v),
+        Err(_) => {
+            let (module, name) = w.rsplit_once('.').expect("an endpoint is N or MODULE.NAME");
+            BoundEndpoint::Constant {
+                module: module.into(),
+                name: name.into(),
+            }
+        }
+    };
+    let [module, record, field, min, max] = words.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("// fixture: bound MODULE RECORD FIELD MIN MAX, not {words:?}");
+    };
+    FieldBoundDecl::Unsigned {
+        module: module.into(),
+        record: record.into(),
+        field: field.into(),
+        min: endpoint(min),
+        max: endpoint(max),
+    }
+}
+
+/// A source request and its immutable products, keeping their private store alive.
+/// Native and evaluator laws use the same request and instance collection.
 pub struct Checked {
     pub product: Arc<CheckProduct>,
     pub corpus: Corpus,

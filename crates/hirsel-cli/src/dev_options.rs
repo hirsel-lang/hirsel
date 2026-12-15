@@ -9,6 +9,7 @@ pub(super) struct Options {
     pub(super) workdir: PathBuf,
     build: Vec<OsString>,
     pub(super) build_root: Option<u64>,
+    /// The release memory a checked App's `app.limits` admits for this Place.
     pub(super) release_memory: Option<u64>,
     pub(super) retired_code_bytes: u64,
     net: bool,
@@ -17,13 +18,20 @@ pub(super) struct Options {
     pub(super) store: Option<PathBuf>,
     pub(super) fresh: bool,
     pub(super) n_place: u64,
-    pub(super) desired_digest: Option<String>,
     pub(super) json: bool,
     pub(super) link: bool,
     pub(super) port: u16,
     pub(super) no_reload: bool,
     pub(super) platform_host: Option<PathBuf>,
+    pub(super) driver: super::driver::DriverInputs,
+    /// The compiler this dev session runs, whose identity admits its packed Places.
     pub(super) compiler: hirsel_core_ids::CompilerIdentity,
+    /// An App member's dev state root and its session's shared Catalog; `None` for a
+    /// package session, which keeps both under its Place package's `.hirsel-dev`.
+    pub(super) app: Option<packed::AppMember>,
+    /// The class lines an App Hub member's checked plan requests, each within the developer's
+    /// approval.
+    pub(super) classes: Vec<crate::operator::ClassLine>,
 }
 
 impl Options {
@@ -38,9 +46,11 @@ impl Options {
         use crate::launch_settings as settings;
         let mut settings = settings::Assignments::default();
         let mut timing_file = None;
-        let mut deploy_settings = Vec::new();
+        let (mut provider, mut approval) = (None, None);
         for option in &invocation.options {
             match option {
+                Opt::DriverProvider(path) => provider = Some(Path::new(path)),
+                Opt::DriverApproval(text) => approval = Some(text.as_str()),
                 Opt::SettingsFile(path) => {
                     if timing_file.is_some() {
                         return Err("repeated --settings for dev".into());
@@ -49,35 +59,15 @@ impl Options {
                         hirsel_config_schema::host_v1::DevSession,
                     >(Path::new(path))?);
                 }
-                Opt::Setting(assignment)
-                    if manifest.deploy.is_some()
-                        && (assignment.starts_with("deploy.memory_bytes.")
-                            || assignment.starts_with("deploy.target=")) =>
-                {
-                    deploy_settings.push(assignment.clone());
-                }
                 Opt::Setting(assignment) => settings.insert(assignment)?,
                 _ => {}
             }
         }
-        let desired = if manifest.deploy.is_some() {
-            let path = server.join(hirsel_pkg::package_dir::MANIFEST);
-            Some(hirsel_cli_launcher::operator_cli::config::group(
-                &path,
-                None,
-                &deploy_settings,
-            )?)
-        } else {
-            None
-        };
         let mut options = Self {
-            release_memory: desired.as_ref().and_then(|plan| plan.registration.memory),
+            release_memory: None,
             retired_code_bytes: settings
                 .number(settings::MODULE_RETIRED)?
                 .unwrap_or_else(|| settings::MODULE_RETIRED.default.unwrap()),
-            desired_digest: desired
-                .as_ref()
-                .map(|plan| hirsel_core_ids::hex::encode(&plan.desired_digest)),
             timing: DevTiming::resolve(
                 &mut settings,
                 timing_file.as_ref().and_then(|s| s.host.dev.as_ref()),
@@ -95,14 +85,7 @@ impl Options {
             build_root: None,
             net: false,
             exec: Vec::new(),
-            arguments: {
-                let args = invocation.arguments.clone();
-                if let Some(plan) = desired {
-                    merge_registration_args(args, &plan.registration.args)
-                } else {
-                    args
-                }
-            },
+            arguments: invocation.arguments.clone(),
             store: None,
             fresh: false,
             n_place: settings::PLACE_DEFAULT_BYTES,
@@ -111,11 +94,22 @@ impl Options {
             port: 0,
             no_reload: false,
             platform_host: None,
+            driver: super::driver::DriverInputs::read(provider, approval)?,
             compiler,
+            app: None,
+            classes: Vec::new(),
         };
         for option in invocation.options.iter().cloned() {
             let (flag, value) = match option {
-                Opt::SettingsFile(_) | Opt::Setting(_) | Opt::DevMember(_) | Opt::DevRecord => {
+                Opt::SettingsFile(_)
+                | Opt::Setting(_)
+                | Opt::DevMember(_)
+                | Opt::DevAttach(_)
+                | Opt::DevDisconnected
+                | Opt::DevRecord
+                | Opt::DriverProvider(_)
+                | Opt::DriverApproval(_)
+                | Opt::DevApproveClasses(_) => {
                     continue;
                 }
                 Opt::Json => {
@@ -147,9 +141,6 @@ impl Options {
                 Opt::NoReload => {
                     options.no_reload = true;
                     continue;
-                }
-                Opt::Grant(_) | Opt::Dir(_) if manifest.deploy.is_some() => {
-                    return Err("a deployed Place declares grants in Program".into());
                 }
                 Opt::Grant(value) => {
                     options.net |= value.starts_with("Net");
@@ -294,64 +285,5 @@ impl Options {
                 .map_err(|_| "dev build arguments must be UTF-8".into())
         })
         .collect()
-    }
-}
-
-fn merge_registration_args(mut args: Vec<String>, registration: &[String]) -> Vec<String> {
-    let mut i = 0;
-    while i < registration.len() {
-        if i + 1 < registration.len()
-            && registration[i].starts_with("--")
-            && !registration[i + 1].starts_with("--")
-        {
-            let pair = &registration[i..i + 2];
-            if !args.windows(2).any(|existing| existing == pair) {
-                args.extend_from_slice(pair);
-            }
-            i += 2;
-        } else {
-            if !args.iter().any(|existing| existing == &registration[i]) {
-                args.push(registration[i].clone());
-            }
-            i += 1;
-        }
-    }
-    args
-}
-
-#[cfg(test)]
-mod tests {
-    use super::merge_registration_args;
-
-    #[test]
-    fn merge_registration_args_preserves_repeatable_origins_and_odd_flags() {
-        let cli = vec![
-            "--origin".into(),
-            "http://127.0.0.1:8481".into(),
-            "--origin".into(),
-            "https://stage.example.test:5181".into(),
-        ];
-        let registration = vec![
-            "--verbose".into(),
-            "--origin".into(),
-            "https://stage.example.test:5181".into(),
-            "--origin".into(),
-            "{origin}".into(),
-            "--trace".into(),
-        ];
-        let merged = merge_registration_args(cli, &registration);
-        assert_eq!(
-            merged,
-            vec![
-                "--origin",
-                "http://127.0.0.1:8481",
-                "--origin",
-                "https://stage.example.test:5181",
-                "--verbose",
-                "--origin",
-                "{origin}",
-                "--trace",
-            ]
-        );
     }
 }

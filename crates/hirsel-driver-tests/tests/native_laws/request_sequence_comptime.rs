@@ -85,6 +85,7 @@ fn published_comptime_policy_matches_source_and_composed_images() {
             min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 5, 0),
             files: [("dep.hirsel".into(), Source { module: vec!["dep".into()], bytes: "fn count(n: u64) -> u64 { let mut i: u64 = 0; while i < n { i += 1 }; i }\npub const Z: u64 = count(3)\npub const A: u64 = count(3)\n".into() })].into(),
             bindings: Default::default(), foreign: Default::default(),
+            extension: Default::default(),
         };
         let (root, encoded) = content.inventory().unwrap().encode().unwrap();
         let archive = PackageArchive::encode(

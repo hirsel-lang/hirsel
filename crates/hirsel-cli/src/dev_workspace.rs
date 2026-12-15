@@ -4,7 +4,9 @@ use super::{
 };
 use crate::cli_tools::place_starter;
 use hirsel_cli_args::{DevOption as Opt, Request};
-use hirsel_config_schema::pkg_v1::{DevArgument, DevPlace, DevSdk};
+use hirsel_core_driver::app::{
+    Binding, Capture, CheckedPlan, Command, Discovery, Kind, Protocol, discover,
+};
 use hirsel_pkg::{package_dir::MANIFEST, package_manifest::Manifest};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,14 +17,27 @@ use std::{
     thread,
 };
 
+/// The SDK a dev session writes for a served Place.
+pub(super) enum SdkLanguage {
+    Ts(String),
+    Swift(String),
+}
+
+/// One program argument of a served Place: literal text, or a peer's listener.
+enum PlaceArgument {
+    Literal(String),
+    Peer(String),
+    Origin(String),
+}
+
 pub(super) struct Output {
-    language: DevSdk,
+    language: SdkLanguage,
     path: PathBuf,
 }
 
 impl Output {
-    fn resolve(root: &Path, language: DevSdk, store: Option<&Path>) -> Result<Self, Error> {
-        let (DevSdk::Swift(path) | DevSdk::Ts(path)) = &language;
+    fn resolve(root: &Path, language: SdkLanguage, store: Option<&Path>) -> Result<Self, Error> {
+        let (SdkLanguage::Swift(path) | SdkLanguage::Ts(path)) = &language;
         let relative = Path::new(path);
         if path.is_empty()
             || !relative
@@ -60,8 +75,8 @@ impl Output {
     pub(super) fn write(&self, description: &hirsel_sdk::Describe) -> Result<(), Error> {
         let frame = hirsel_bundled::FRAME_SCHEMA;
         match self.language {
-            DevSdk::Ts(_) => hirsel_sdk::write_with_frame(description, frame, &self.path),
-            DevSdk::Swift(_) => hirsel_sdk::write_swift_remote(description, frame, &self.path),
+            SdkLanguage::Ts(_) => hirsel_sdk::write_with_frame(description, frame, &self.path),
+            SdkLanguage::Swift(_) => hirsel_sdk::write_swift_remote(description, frame, &self.path),
         }
         .map_err(|error| format!("{}: {error}", self.path.display()).into())
     }
@@ -69,7 +84,7 @@ impl Output {
 
 struct Member {
     options: Options,
-    arguments: Vec<DevArgument>,
+    arguments: Vec<PlaceArgument>,
 }
 
 struct Edge {
@@ -82,15 +97,34 @@ struct Plan {
     edges: Vec<Edge>,
 }
 
+/// A dev session served here, or one an App's program members or tools ran to completion.
+enum Served {
+    Places(Plan),
+    Session(i32),
+}
+
+#[path = "dev_app_session.rs"]
+mod app_session;
+
 fn plan(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: Request<Opt>,
-) -> Result<Plan, Error> {
+) -> Result<Served, Error> {
     let root = fs::canonicalize(invocation.positional.as_deref().unwrap_or("."))?;
     let file = hirsel_pkg::package_workspace::read_manifest(&fs::File::open(&root)?, &root)?;
-    let manifest = file
-        .map(|file| Manifest::parse(&file.bytes, &root.join(MANIFEST)))
-        .transpose()?;
+    if let Some(file) = file {
+        Manifest::parse(&file.bytes, &root.join(MANIFEST))?;
+    }
+    if let Some((app, capture)) = checked_app(compiler, &invocation)? {
+        if app_session::applies(&app)? {
+            return Ok(Served::Session(app_session::run(
+                compiler,
+                &invocation,
+                &app,
+            )?));
+        }
+        return app_plan(compiler, &invocation, &app, &capture).map(Served::Places);
+    }
     let mut selected = BTreeSet::new();
     for flag in &invocation.options {
         if let Opt::DevMember(name) = flag
@@ -99,18 +133,9 @@ fn plan(
             return Err(format!("repeated dev member {name:?}").into());
         }
     }
-    let config = manifest.and_then(|m| {
-        let workspace = m.workspace?;
-        Some((
-            workspace.dev?,
-            workspace.dev_edges,
-            workspace.members,
-            m.package.is_some(),
-        ))
-    });
-    let Some((places, edges, members, root_package)) = config else {
+    {
         if !selected.is_empty() {
-            return Err("--member requires a workspace dev declaration".into());
+            return Err("--member selects an app.hirsel Place".into());
         }
         let name = root
             .file_name()
@@ -118,111 +143,161 @@ fn plan(
             .to_string_lossy()
             .into_owned();
         let launch = hirsel_pkg::package_workspace::launch_settings(&root)?;
-        let starter = launch.deploy.is_some() && place_starter::is_local(&root);
+        let starter = place_starter::is_local(&root);
         let mut options = Options::read(compiler, &invocation, root, name, false, &launch)?;
         let arguments = if starter {
             options.sdk.push(Output::resolve(
                 &options.server,
-                DevSdk::Ts(place_starter::SDK_OUTPUT.into()),
+                SdkLanguage::Ts(place_starter::SDK_OUTPUT.into()),
                 options.store.as_deref(),
             )?);
             vec![
-                DevArgument::Literal("--origin".into()),
-                DevArgument::Origin(options.name.clone()),
+                PlaceArgument::Literal("--origin".into()),
+                PlaceArgument::Origin(options.name.clone()),
             ]
         } else {
             Vec::new()
         };
-        return Ok(Plan {
+        return Ok(Served::Places(Plan {
             members: vec![Member { options, arguments }],
             edges: Vec::new(),
-        });
+        }));
+    }
+}
+
+/// The checked dev plan of the App that applies to the invocation (APP-4), revalidated
+/// before any effect, with the capture it was revalidated against. `None` keeps a package
+/// session.
+fn checked_app(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    invocation: &Request<Opt>,
+) -> Result<Option<(CheckedPlan, Box<Capture>)>, Error> {
+    use crate::app_cli::{Planned, Planner};
+    let directory = std::env::current_dir()?;
+    let position = PathBuf::from(invocation.positional.as_deref().unwrap_or("."));
+    let selected = directory.join(&position);
+    if !(selected.is_dir()
+        || selected.is_file() && selected.extension().is_some_and(|e| e == "hirsel"))
+        || matches!(discover(&directory, &position)?, Discovery::Ordinary(_))
+    {
+        return refuse_app_inputs(invocation).map(|()| None);
+    }
+    let (selection, addresses) = dev_selection(invocation)?;
+    let mut checker = crate::app_cli::Checker::new(compiler, None);
+    match checker.plan(&directory, &position, &selection)? {
+        Planned::Ordinary => refuse_app_inputs(invocation).map(|()| None),
+        Planned::Composition(mut plan) => {
+            let capture = checker.capture(&plan)?;
+            crate::app_dev::attach::deliver(&mut plan, &addresses);
+            Ok(Some((*plan, capture)))
+        }
+    }
+}
+
+/// Each attached `(consumer, slot)` to the address the caller delivers for it.
+type Addresses = BTreeMap<(String, String), String>;
+
+/// The dev invocation's App selection: its `--member` keys, its `--attach` inputs with the
+/// address each delivers, and `--disconnected`.
+fn dev_selection(
+    invocation: &Request<Opt>,
+) -> Result<(hirsel_core_driver::app::Selection, Addresses), Error> {
+    let mut selection = hirsel_core_driver::app::Selection {
+        command: Command::Dev,
+        ..Default::default()
     };
-    if places.is_empty() {
-        return Err("workspace dev declares no Places".into());
+    let mut addresses = BTreeMap::new();
+    for o in &invocation.options {
+        match o {
+            Opt::DevMember(m) => selection.members.push(m.clone()),
+            Opt::DevAttach(text) => {
+                let (a, address) = crate::app_dev::attach::attachment(text)?;
+                addresses.insert((a.key.clone(), a.slot.clone()), address);
+                selection.attached.push(a);
+            }
+            Opt::DevDisconnected => selection.disconnected = true,
+            _ => {}
+        }
     }
-    let workspace = hirsel_pkg::package_workspace::Workspace::discover_for(&root, false)?
-        .ok_or("dev requires a workspace")?;
-    let all = selected.is_empty();
-    let declared: BTreeSet<String> = places.iter().map(|(name, _)| name.clone()).collect();
-    let mut result = Vec::new();
+    Ok((selection, addresses))
+}
+
+/// `--attach` and `--disconnected` bind an App's declared inputs and `--approve-classes`
+/// approves its classes; a package session has neither.
+fn refuse_app_inputs(invocation: &Request<Opt>) -> Result<(), Error> {
+    if invocation
+        .options
+        .iter()
+        .any(|o| matches!(o, Opt::DevAttach(_) | Opt::DevDisconnected))
+    {
+        return Err("--attach and --disconnected bind the inputs of an App (app.hirsel)".into());
+    }
+    if invocation
+        .options
+        .iter()
+        .any(|o| matches!(o, Opt::DevApproveClasses(_)))
+    {
+        return Err("--approve-classes approves the classes of an App (app.hirsel)".into());
+    }
+    Ok(())
+}
+
+/// Serve each local Place of a checked App under its exact member key, with the service
+/// arguments the plan bound and the release memory its `app.limits` admits. An App with
+/// program members or tools runs as an [`app_session`] instead.
+fn app_plan(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    invocation: &Request<Opt>,
+    app: &CheckedPlan,
+    capture: &Capture,
+) -> Result<Plan, Error> {
+    use crate::app_dev::{ServiceArg, SessionPlan};
+    let session = SessionPlan::from_checked(app, &BTreeSet::new())?;
+    let workspace = fs::canonicalize(&app.workspace)?;
     let mut outputs: Vec<PathBuf> = Vec::new();
-    for (
-        name,
-        DevPlace {
-            workdir,
-            sdk,
-            arguments,
-        },
-    ) in places
-    {
-        if !(root_package && name == "." || members.contains(&name)) {
-            return Err(format!("dev Place {name:?} is not a workspace member").into());
+    let mut members = Vec::new();
+    for m in &session.members {
+        let mut member = lower_place(compiler, invocation, app, &workspace, m, &mut outputs)?;
+        member.options.classes =
+            hirsel_cli_launcher::operator_cli::config::dev_class_lines(app, capture, &m.key)
+                .map_err(|why| app_refusal(&m.key, &why.to_string()))?;
+        for a in &m.args {
+            let e = match a {
+                ServiceArg::ArgText(text) => {
+                    member.arguments.push(PlaceArgument::Literal(text.clone()));
+                    continue;
+                }
+                ServiceArg::ArgEndpoint(e) => e,
+            };
+            let http = e.protocol == Protocol::Http;
+            member.arguments.push(match e.source {
+                Binding::Absent if e.required => {
+                    return Err(app_refusal(&m.key, "a required input has no provider"));
+                }
+                Binding::Absent => continue,
+                Binding::Contract => {
+                    return Err(app_refusal(
+                        &m.key,
+                        "a contract binding is not a local delivery",
+                    ));
+                }
+                Binding::External if http && !e.address.contains("://") => {
+                    PlaceArgument::Literal(format!("http://{}", e.address))
+                }
+                Binding::External => PlaceArgument::Literal(e.address.clone()),
+                Binding::Session if http => PlaceArgument::Origin(e.provider.clone()),
+                Binding::Session => PlaceArgument::Peer(e.provider.clone()),
+            });
         }
-        if !all && !selected.remove(&name) {
-            continue;
-        }
-        let server = fs::canonicalize(root.join(&name))?;
-        let relative = server.strip_prefix(&root)?;
-        let member = workspace
-            .members
-            .values()
-            .find(|m| m.directory == relative)
-            .ok_or_else(|| format!("dev Place {name:?} has no package"))?;
-        let mut options = Options::read(
-            compiler,
-            &invocation,
-            server,
-            name.clone(),
-            true,
-            &member.package.launch,
-        )?;
-        if let Some(workdir) = workdir {
-            let path = root.join(workdir).canonicalize()?;
-            if !path.starts_with(&root) || !path.is_dir() {
-                return Err(format!(
-                    "dev Place {name:?} requires a working directory inside the workspace"
-                )
-                .into());
-            }
-            options.workdir = path;
-        }
-        for language in sdk.unwrap_or_default() {
-            let output = Output::resolve(&root, language, options.store.as_deref())?;
-            for existing in &outputs {
-                directory::check_overlap(&output.path, existing)?;
-            }
-            outputs.push(output.path.clone());
-            options.sdk.push(output);
-        }
-        result.push(Member {
-            options,
-            arguments: arguments.unwrap_or_default(),
-        });
+        members.push(member);
     }
-    if let Some(name) = selected.first() {
-        return Err(format!("unknown dev member {name:?}").into());
+    if members.is_empty() {
+        return Err(app_refusal(
+            &app.key,
+            "the App selects no local Place to serve",
+        ));
     }
-    if result.len() > 1 && !invocation.arguments.is_empty() {
-        return Err("program arguments require one selected dev Place; select --member or declare each Place's arguments in workspace.dev".into());
-    }
-    if result.len() > 1
-        && invocation
-            .options
-            .iter()
-            .any(|o| matches!(o, Opt::Link | Opt::Store(_)))
-    {
-        return Err("--link and --store require one selected dev Place".into());
-    }
-    if result.len() > 1
-        && invocation
-            .options
-            .iter()
-            .any(|option| matches!(option, Opt::DevPort(_)))
-    {
-        return Err("--port requires one selected dev Place".into());
-    }
-    for member in &result {
+    for member in &members {
         for output in &outputs {
             if member.options.server.starts_with(output) {
                 return Err(
@@ -231,39 +306,214 @@ fn plan(
             }
         }
     }
-    // An edge serves when every member it routes to is selected, and is left
-    // out when none is. A partly selected edge would answer some paths with 404.
-    let mut served = Vec::new();
-    for (name, routes) in edges {
-        let mut unselected = Vec::new();
-        for (_, member) in &routes {
-            if !declared.contains(member) {
-                return Err(
-                    format!("dev edge {name:?} routes to unknown member {member:?}").into(),
-                );
+    single_place_options(members.len(), invocation)?;
+    let state = share_catalog(&workspace, &app.key, &mut members)?;
+    approve_classes(invocation, &members, state)?;
+    Ok(Plan {
+        members,
+        edges: Vec::new(),
+    })
+}
+
+/// Review every selected Hub member's requested class lines against the developer's approval
+/// in the session's Catalog state `state`, before anything starts. A pending review is
+/// announced, then approved only by `--approve-classes` naming its digest or by the verdict
+/// prompt on a terminal.
+fn approve_classes(
+    invocation: &Request<Opt>,
+    members: &[Member],
+    state: PathBuf,
+) -> Result<(), Error> {
+    use super::classes::{Answer, CatalogRecord, Review, settle};
+    use std::io::IsTerminal as _;
+    let requests = members
+        .iter()
+        .filter(|m| !m.options.classes.is_empty())
+        .map(|m| (m.options.name.clone(), m.options.classes.clone()))
+        .collect::<Vec<_>>();
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut record = CatalogRecord {
+        state,
+        members: members.len() as u64,
+    };
+    let review = Review::new(&record, &requests)?;
+    let json = members.iter().any(|m| m.options.json);
+    let digest = invocation.options.iter().find_map(|o| match o {
+        Opt::DevApproveClasses(digest) => Some(digest.clone()),
+        _ => None,
+    });
+    let stdin = std::io::stdin();
+    let answer = match digest {
+        Some(digest) => Answer::Digest(digest),
+        None if stdin.is_terminal() => Answer::Prompt(stdin.lock(), std::io::stderr()),
+        None => Answer::None,
+    };
+    settle(&review, &mut record, answer, |review| {
+        control::announce_classes(json, review)
+    })
+}
+
+/// Give each selected Place member of App `app` in `workspace` its own dev state root in the
+/// App's home, and the session one Catalog they share, with a Place for each. Returns the
+/// Catalog's state directory.
+fn share_catalog<'m>(
+    workspace: &Path,
+    app: &str,
+    members: impl IntoIterator<Item = &'m mut Member>,
+) -> Result<PathBuf, Error> {
+    let members: Vec<&mut Member> = members.into_iter().collect();
+    let fresh = members.iter().any(|m| m.options.fresh);
+    let home = Arc::new(directory::AppHome::open(workspace, app, fresh)?);
+    let keys: Vec<(String, PathBuf)> = members
+        .iter()
+        .map(|m| (m.options.name.clone(), m.options.server.clone()))
+        .collect();
+    let keys: Vec<(&str, &Path)> = keys
+        .iter()
+        .map(|(k, p)| (k.as_str(), p.as_path()))
+        .collect();
+    let shares = super::packed::AppMember::allocate(&home, &keys);
+    for (member, share) in members.into_iter().zip(shares) {
+        member.options.app = Some(share);
+    }
+    Ok(home.catalog())
+}
+
+/// Refuse program arguments, `--link`, `--store` and `--port` when `count` Places serve:
+/// each binds one Place.
+fn single_place_options(count: usize, invocation: &Request<Opt>) -> Result<(), Error> {
+    if count < 2 {
+        return Ok(());
+    }
+    if !invocation.arguments.is_empty() {
+        return Err("program arguments require one selected App Place; select --member".into());
+    }
+    for o in &invocation.options {
+        let flag = match o {
+            Opt::Link => "--link",
+            Opt::Store(_) => "--store",
+            Opt::DevPort(_) => "--port",
+            _ => continue,
+        };
+        return Err(format!("{flag} requires one selected App Place; select --member").into());
+    }
+    Ok(())
+}
+
+fn app_refusal(key: &str, why: &str) -> Error {
+    Box::new(crate::app_cli::refusal("APP-DEV", why, key, ""))
+}
+
+/// Lower one App Place to its dev worker's options: its package, `app.workdir`, `app.sdk`
+/// outputs (checked against every output of the session in `outputs`), the release memory
+/// its `app.limits` admits and its fixed listener. The arguments hold only what the local
+/// starter adds; the plan's service arguments are the caller's.
+fn lower_place(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    invocation: &Request<Opt>,
+    app: &CheckedPlan,
+    workspace: &Path,
+    m: &crate::app_dev::Member,
+    outputs: &mut Vec<PathBuf>,
+) -> Result<Member, Error> {
+    let refuse = app_refusal;
+    if let Some(f) = app
+        .own
+        .configuration
+        .iter()
+        .find(|f| matches!(f.kind, Kind::TemplateSdk | Kind::ProtocolSdk))
+    {
+        return Err(refuse(
+            &f.key,
+            "dev serves an App's Places with their own SDKs; shared SDKs need the session's Catalog",
+        ));
+    }
+    if !m.env.is_empty() {
+        return Err(refuse(
+            &m.key,
+            "a dev Place takes its inputs as service arguments",
+        ));
+    }
+    if m.exports.len() > 1 {
+        return Err(refuse(&m.key, "a dev Place serves one listener"));
+    }
+    let package = app
+        .ship
+        .slots
+        .iter()
+        .find(|f| f.key == m.key && matches!(f.kind, Kind::Host | Kind::Local))
+        .map(|f| f.package.as_str())
+        .ok_or_else(|| refuse(&m.key, "member is not a selected Place"))?;
+    let server = fs::canonicalize(app.workspace.join(package))?;
+    let launch = hirsel_pkg::package_workspace::launch_settings(&server)?;
+    let mut options = Options::read(
+        compiler,
+        invocation,
+        server,
+        m.key.clone(),
+        package != ".",
+        &launch,
+    )?;
+    options.release_memory = app.own.memory_for(&m.key);
+    for f in app.own.configuration.iter().filter(|f| f.key == m.key) {
+        match f.kind {
+            Kind::Workdir => options.workdir = fs::canonicalize(workspace.join(&f.value))?,
+            Kind::Sdk => {
+                let language = match f.slot.as_str() {
+                    "ts" => SdkLanguage::Ts(f.value.clone()),
+                    "swift" => SdkLanguage::Swift(f.value.clone()),
+                    _ => return Err(refuse(&m.key, "an SDK language is ts or swift")),
+                };
+                let output = Output::resolve(workspace, language, options.store.as_deref())?;
+                for existing in outputs.iter() {
+                    directory::check_overlap(&output.path, existing)?;
+                }
+                outputs.push(output.path.clone());
+                options.sdk.push(output);
             }
-            if !result.iter().any(|m| &m.options.name == member) {
-                unselected.push(member);
-            }
-        }
-        if unselected.is_empty() {
-            served.push(Edge { name, routes });
-        } else if unselected.len() < routes.len() {
-            let member = unselected[0];
-            return Err(format!("dev edge {name:?} routes to unselected member {member:?}").into());
+            _ => {}
         }
     }
-    Ok(Plan {
-        members: result,
-        edges: served,
-    })
+    if let Some(fixed) = m
+        .exports
+        .first()
+        .filter(|e| !e.fixed.is_empty() && options.port == 0)
+    {
+        let address: SocketAddr = fixed
+            .fixed
+            .parse()
+            .map_err(|_| refuse(&m.key, "a dev listener needs a loopback socket address"))?;
+        if !address.ip().is_loopback() {
+            return Err(refuse(
+                &m.key,
+                "a dev listener needs a loopback socket address",
+            ));
+        }
+        options.port = address.port();
+    }
+    let mut arguments = Vec::new();
+    if place_starter::is_local(&options.server) {
+        options.sdk.push(Output::resolve(
+            &options.server,
+            SdkLanguage::Ts(place_starter::SDK_OUTPUT.into()),
+            options.store.as_deref(),
+        )?);
+        arguments.push(PlaceArgument::Literal("--origin".into()));
+        arguments.push(PlaceArgument::Origin(m.key.clone()));
+    }
+    Ok(Member { options, arguments })
 }
 
 pub(super) fn run(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: Request<Opt>,
 ) -> Result<i32, Error> {
-    let Plan { members, edges } = plan(compiler, invocation)?;
+    let Plan { members, edges } = match plan(compiler, invocation)? {
+        Served::Places(plan) => plan,
+        Served::Session(code) => return Ok(code),
+    };
     let json = members.first().is_some_and(|member| member.options.json);
     let bind = |name: &str, port| {
         let address = SocketAddr::new(LOOPBACK.ip(), port);
@@ -344,9 +594,9 @@ pub(super) fn run(
         let mut arguments = Vec::new();
         for argument in member.arguments.drain(..) {
             arguments.push(match argument {
-                DevArgument::Literal(text) => text,
-                DevArgument::Peer(name) => peer(&name)?.to_string(),
-                DevArgument::Origin(name) => format!("http://{}", peer(&name)?),
+                PlaceArgument::Literal(text) => text,
+                PlaceArgument::Peer(name) => peer(&name)?.to_string(),
+                PlaceArgument::Origin(name) => format!("http://{}", peer(&name)?),
             });
         }
         let own = addresses[&options.name];

@@ -727,7 +727,7 @@ fn secret_status_accepts_manifest_context_state_and_json() {
         "secret",
         "status",
         "--manifest",
-        "deploy/stack.hcfg",
+        "deploy/app.hirsel",
         "--settings",
         "/etc/hirsel/host.hcfg",
         "--context",
@@ -741,7 +741,7 @@ fn secret_status_accepts_manifest_context_state_and_json() {
     assert_eq!(
         req.options,
         vec![
-            SecretOption::SecretManifest("deploy/stack.hcfg".into()),
+            SecretOption::SecretManifest("deploy/app.hirsel".into()),
             SecretOption::SettingsFile("/etc/hirsel/host.hcfg".into()),
             SecretOption::Context("prod".into()),
             SecretOption::Json,
@@ -816,7 +816,7 @@ fn front_add_parses_names_address_ttl_proxied_provider_and_host_flags() {
         "front",
         "add",
         "--manifest",
-        "deploy/stack",
+        "deploy",
         "--address",
         "203.0.113.10",
         "--context",
@@ -829,7 +829,7 @@ fn front_add_parses_names_address_ttl_proxied_provider_and_host_flags() {
     assert_eq!(
         manifest_req.options,
         vec![
-            FrontOption::FrontManifest("deploy/stack".into()),
+            FrontOption::FrontManifest("deploy".into()),
             FrontOption::FrontAddress("203.0.113.10".into()),
             FrontOption::Context("prod".into()),
         ]

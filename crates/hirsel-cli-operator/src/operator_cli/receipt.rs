@@ -20,10 +20,17 @@ pub struct Inputs {
     pub recipe: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback: Option<u64>,
+    /// The operator codec bytes, in hex, of the `deploy.assets` manifest the rollback target
+    /// staged, so a retry registers it again without reading the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_assets: Option<String>,
     pub code: Option<PathBuf>,
     pub manifest: PathBuf,
     pub member: Option<String>,
     pub settings: Vec<String>,
+    /// Every recipe binding of an `app.hirsel` release, by root, job or template key.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recipes: std::collections::BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Receipt {

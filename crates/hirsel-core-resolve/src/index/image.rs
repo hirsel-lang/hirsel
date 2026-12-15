@@ -24,6 +24,7 @@ impl NameIndex {
             dependencies: writer.table(&rows(&self.dependencies))?,
             test_aliases: Default::default(),
             test_sources: Default::default(),
+            field_bounds: Default::default(),
             bound_aliases: self
                 .bound_aliases
                 .iter()

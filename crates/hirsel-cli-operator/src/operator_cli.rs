@@ -10,6 +10,11 @@ use std::path::PathBuf;
 
 use hirsel_cli_launcher::operator_cli::{bounds, bucket, config, context, desk, pitr, wait};
 pub mod adopt;
+mod app_deploy;
+#[cfg(test)]
+mod app_deploy_law;
+#[cfg(test)]
+mod app_fixture;
 #[cfg(test)]
 mod asset_staging_law;
 mod assets;
@@ -21,8 +26,11 @@ pub mod finite;
 #[cfg(test)]
 mod grants_law;
 #[cfg(test)]
+mod historical_rollback_law;
+#[cfg(test)]
 mod laws;
 pub mod observe;
+mod offline;
 pub mod operators;
 pub mod place;
 pub mod preview;
@@ -39,9 +47,6 @@ mod scalar_law;
 mod slice2_law;
 mod source;
 mod stack;
-mod stack_bind;
-#[cfg(test)]
-mod stack_bind_law;
 #[cfg(test)]
 mod stack_rollback_law;
 mod submit;
@@ -57,7 +62,6 @@ pub use finite::get;
 #[cfg(test)]
 use hirsel_cli_launcher::operator_cli::test_root;
 pub use saved_plan::inspect;
-pub use stack_bind::stack_bind;
 pub use submit::deploy;
 
 use preview::{decision_json, grants_text, preview_json};

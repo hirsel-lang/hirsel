@@ -14,8 +14,7 @@ pub(super) fn toolchain_bound(graph: &Graph<'_>, libraries: &Libraries) -> BTree
         .values()
         .flat_map(|member| {
             member
-                .edges
-                .iter()
+                .resolution_edges()
                 .filter_map(|(id, edge)| matches!(edge, Edge::Toolchain).then_some(id))
         })
         .chain(libraries.values().flat_map(|library| {
@@ -35,10 +34,9 @@ pub(super) fn incoming(
 ) -> BTreeSet<(Id, Root)> {
     let direct = members.values().flat_map(|member| {
         member
-            .edges
-            .iter()
+            .resolution_edges()
             .filter_map(|(id, binding)| match binding {
-                Edge::Published(root, _) => Some((id.clone(), *root)),
+                Edge::Published(root, _) => Some((id.clone(), root)),
                 _ => None,
             })
     });

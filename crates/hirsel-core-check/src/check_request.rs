@@ -144,6 +144,12 @@ impl CheckRequest {
         })
     }
 
+    /// The driver the selected program runs under, if it selects one.
+    pub fn driver(&self) -> Option<&hirsel_core_resolve::DriverProgram> {
+        (self.inputs.packages.iter())
+            .find_map(|package| package.namespace.as_ref()?.driver.as_ref())
+    }
+
     pub fn program(dir: &Path, libraries: &Path, store: &Path) -> io::Result<Self> {
         Self::directory(dir, libraries, store)
     }
@@ -176,7 +182,7 @@ impl CheckRequest {
             },
             store: store.to_owned(),
             library: LibraryInput::Sources,
-            entry: Some(app.entry),
+            entry: app.entry,
         })
     }
 }

@@ -691,6 +691,61 @@ pub(super) fn announce_edge(json: bool, name: &str, address: SocketAddr) -> io::
     stdout.flush()
 }
 
+/// Announce a pending class review: a `class-approval` event, or its digest and each widened
+/// field on stderr.
+pub(super) fn announce_classes(json: bool, review: &super::classes::Review) -> io::Result<()> {
+    if json {
+        return write_record(
+            json!({"kind":"dev"}),
+            StreamKind::Event,
+            None,
+            review.event(),
+        );
+    }
+    let mut stderr = io::stderr().lock();
+    for w in &review.widened {
+        writeln!(
+            stderr,
+            "hirsel dev class-approval member={} class={} widens={}",
+            w.member, w.class, w.field
+        )?;
+    }
+    writeln!(stderr, "hirsel dev class-approval digest={}", review.digest)?;
+    stderr.flush()
+}
+
+/// Announce each class child's start, with the directory its Store is kept in, or its end:
+/// a `child` event, or one line on stderr.
+pub(super) fn announce_children(
+    json: bool,
+    changes: &[crate::launcher::dev::ClassChild],
+) -> io::Result<()> {
+    changes
+        .iter()
+        .try_for_each(|change| announce_child(json, change))
+}
+
+fn announce_child(json: bool, change: &crate::launcher::dev::ClassChild) -> io::Result<()> {
+    use crate::launcher::dev::ClassChild;
+    let payload = match change {
+        ClassChild::Started { child, store } => json!({
+            "event": "child", "phase": "started", "key": child.group.name,
+            "incarnation": child.group.incarnation,
+            "store": store.as_ref().map(|s| s.display().to_string()),
+        }),
+        ClassChild::Ended { child, status } => json!({
+            "event": "child", "phase": "ended", "key": child.group.name,
+            "incarnation": child.group.incarnation, "status": format!("{status:?}"),
+        }),
+    };
+    if json {
+        return write_record(json!({"kind":"dev"}), StreamKind::Event, None, payload);
+    }
+    let mut stderr = io::stderr().lock();
+    writeln!(stderr, "hirsel dev class child {payload}")?;
+    stderr.flush()
+}
+
 #[cfg(test)]
 #[path = "dev_control_tests.rs"]
 mod tests;

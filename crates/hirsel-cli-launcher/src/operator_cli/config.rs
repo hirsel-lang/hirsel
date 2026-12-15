@@ -1,7 +1,7 @@
 use super::{Error, finite::Failure};
 use crate::operator::{
     CeilingBinding, ClassCeiling, ClassLine, ClassRoom, Code, Disposal, Forward, Front,
-    FrontChallenge, FrontName, Record, Registration,
+    FrontChallenge, FrontName, Record, Registration, StackDependency,
 };
 use hirsel_config_schema::{
     Config,
@@ -140,7 +140,10 @@ fn ceiling(grants: Vec<G>) -> Result<ClassCeiling, Error> {
     use hirsel_core_ids::launch::GrantKind as Kind;
     use hirsel_pkg::grant::GRANT_NAMES;
 
-    let grants = hirsel_pkg::package_dir::grants::decode(grants)?;
+    use hirsel_core_driver::app::class_grants;
+    use hirsel_pkg::package_dir::grants::decode;
+    decode(grants.iter().cloned())?;
+    let grants = decode(class_grants(&grants).cloned())?;
     let mut other = Vec::new();
     let mut push = |kind, parameter, values| {
         other.push(CeilingBinding {
@@ -216,12 +219,17 @@ pub struct GroupPlan {
     pub desired_digest: [u8; 32],
     pub approvals: Vec<String>,
     pub sealed: Vec<(String, String)>,
-    pub dependencies: Vec<crate::operator::StackDependency>,
+    pub dependencies: Vec<StackDependency>,
     pub job: bool,
     pub recipe: Option<String>,
     pub manifest_digest: [u8; 32],
     pub spread: Option<Vec<String>>,
     pub assets: Vec<h::Asset>,
+    /// Where `assets` directories resolve: the workspace or the package directory.
+    pub base: PathBuf,
+    /// Pinned class templates with no bound recipe. Their lines are checked but left out of
+    /// `registration`; only [`Declaration::plan_group`] returns a plan with any.
+    pub unbound: Vec<String>,
 }
 
 fn pins(package: &h::Package) -> Result<Vec<[u8; 32]>, Error> {
@@ -245,12 +253,111 @@ fn pins(package: &h::Package) -> Result<Vec<[u8; 32]>, Error> {
         .map(|roots| roots.into_iter().collect())
 }
 
-fn group_name(id: &str, is_stack: bool) -> &str {
-    if is_stack {
-        id
-    } else {
-        id.rsplit('/').next().unwrap_or(id)
+fn published(class: &Class) -> Result<Code, Error> {
+    Ok(Code::Published(
+        pins(&class.package)?,
+        u32::try_from(class.publications)?,
+    ))
+}
+
+/// A Hub's `Places` parameter for a class it manages is the one its Catalog installs; a
+/// program grant delegating that parameter would make it another class's child-side handle.
+fn refuse_managed_delegation(hub: &[G], param: &str) -> Result<(), Error> {
+    if hub
+        .iter()
+        .any(|g| matches!(g, G::Places { parameter, .. } if parameter == param))
+    {
+        return Err(format!(
+            "Places `{param}`: the Hub manages this class, so its program grants no `Places` for `{param}`"
+        )
+        .into());
     }
+    Ok(())
+}
+
+/// The hosted line of `class` running `code`.
+fn class_line(class: &Class, code: Code) -> Result<ClassLine, Error> {
+    let grants = class
+        .package
+        .program
+        .as_ref()
+        .and_then(|p| p.grants.clone())
+        .ok_or_else(|| format!("Places `{}`: template declares no ceiling", class.param))?;
+    let line = ClassLine {
+        param: class.param.clone(),
+        code,
+        ceiling: ceiling(grants)?,
+        children: class.children,
+        memory: (class.memory > 0).then_some(class.memory),
+        retire: if class.delete {
+            Disposal::Delete
+        } else {
+            Disposal::Keep
+        },
+        room: class.process.then_some(ClassRoom::Process),
+        fork: class.fork.then_some(true),
+        origin: None,
+        asset_bytes: 0,
+        net_allowances: None,
+    };
+    line.check_room()?;
+    Ok(line)
+}
+
+mod lower;
+#[cfg(test)]
+mod lower_law;
+pub use lower::{dev_class_lines, open_release, settle};
+
+/// One site a hosted root serves through the host's front.
+#[derive(Clone, Debug)]
+enum Publication {
+    Http {
+        host: String,
+        prefix: Option<String>,
+        private: bool,
+    },
+    Stream(String),
+    Turn(String, u32),
+}
+
+impl Publication {
+    fn host(&self) -> &str {
+        match self {
+            Self::Http { host, .. } | Self::Stream(host) | Self::Turn(host, _) => host,
+        }
+    }
+}
+
+/// One Place class: its declaration and the template package that bounds it.
+struct Class {
+    param: String,
+    template: String,
+    pinned: bool,
+    publications: u64,
+    children: u64,
+    memory: u64,
+    delete: bool,
+    process: bool,
+    fork: bool,
+    package: h::Package,
+}
+
+/// One hosted root of a release before operator settings apply.
+struct Root {
+    name: String,
+    job: bool,
+    grants: Vec<G>,
+    pins: Vec<[u8; 32]>,
+    recipe: Option<String>,
+    memory: Option<u64>,
+    record: Option<Record>,
+    spread: Option<Vec<String>>,
+    publications: Vec<Publication>,
+    classes: Vec<Class>,
+    dependencies: Vec<StackDependency>,
+    assets: Vec<h::Asset>,
+    manifest_digest: [u8; 32],
 }
 
 #[derive(Default)]
@@ -259,17 +366,25 @@ struct MemberSettings {
     stream_listen: Option<String>,
     arguments: Option<String>,
     trusted: Option<bool>,
+    tenant: Option<String>,
+    memory: Option<u64>,
 }
 
+/// A checked release, or one standalone package, with the operator's settings.
 pub struct Declaration {
-    desired: hirsel_config_schema::deployment::DesiredPlan,
+    roots: Vec<Root>,
+    recipes: std::collections::BTreeMap<String, Option<String>>,
+    desired: Vec<u8>,
+    desired_digest: [u8; 32],
     settings: hirsel_config_schema::launch::Assignments,
     member_settings: std::collections::BTreeMap<String, MemberSettings>,
     trusted: bool,
     challenges: std::collections::BTreeMap<String, FrontChallenge>,
-    pub stack_name: Option<String>,
+    /// The App key. A release of an `app.hirsel` saves one host revision under it.
+    pub revision: Option<String>,
     pub previous: Option<Vec<u8>>,
-    manifest_digest: [u8; 32],
+    /// Where `LocalAssets` directories resolve.
+    pub base: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,35 +394,24 @@ pub(crate) struct SealedBinding {
     pub policies: Vec<String>,
 }
 
-pub fn resolve_manifest(path: &Path) -> Result<PathBuf, Error> {
-    let selected = std::path::absolute(path)?;
-    let direct_file = !selected.is_dir()
-        && (selected.is_file() || selected.extension().is_some_and(|e| e == "hcfg"));
-    let manifest = if direct_file {
-        selected
-    } else {
-        selected.join("hirsel.hcfg")
-    };
-    if !manifest.try_exists()? {
-        if direct_file {
-            return Err(format!("manifest not found: {}", manifest.display()).into());
-        }
-        return Err(format!("manifest requires hirsel.hcfg in {}", path.display()).into());
-    }
-    Ok(manifest)
-}
-
 pub fn group(
+    compiler: hirsel_core_ids::CompilerIdentity,
     path: &Path,
     selected: Option<&str>,
     assignments: &[String],
+    recipes: &std::collections::BTreeMap<String, String>,
 ) -> Result<GroupPlan, Failure> {
-    let declaration = Declaration::read(path, assignments)?;
+    let declaration = Declaration::open(compiler, path, assignments, recipes)?;
     let names = declaration.members();
     let name = match (selected, names.as_slice()) {
         (Some(name), _) => name,
         (None, [only]) => only,
-        _ => return Err(Failure::input("group", "select a single root of the stack")),
+        _ => {
+            return Err(Failure::input(
+                "group",
+                "select a single root of the release",
+            ));
+        }
     };
     declaration
         .group(name)
@@ -315,162 +419,100 @@ pub fn group(
 }
 
 impl Declaration {
-    pub fn read(path: &Path, assignments: &[String]) -> Result<Self, Failure> {
-        Self::parse(path, assignments).map_err(|why| Failure::input("manifest", why))
-    }
-
-    fn parse(path: &Path, assignments: &[String]) -> Result<Self, Error> {
-        use hirsel_config_schema::{deployment, launch::Assignments};
-        hirsel_core_eval::validate::install();
-        let bytes = hirsel_config_schema::read_bounded(std::fs::File::open(path)?)?;
+    /// Apply operator settings to the lowered roots. A member-scoped setting must name a root.
+    fn new(
+        roots: Vec<Root>,
+        recipes: std::collections::BTreeMap<String, Option<String>>,
+        (desired, desired_digest): (Vec<u8>, [u8; 32]),
+        revision: Option<String>,
+        base: PathBuf,
+        assignments: &[String],
+    ) -> Result<Self, Error> {
+        use hirsel_config_schema::launch::Assignments;
         let mut settings = Assignments::default();
         for assignment in assignments {
             settings.insert(assignment)?;
         }
-        let mut portable = deployment::Settings {
-            target: settings.take("deploy.target"),
-            ..Default::default()
-        };
-        for assignment in assignments {
-            let (key, _) = assignment.split_once('=').expect("checked assignment");
-            if let Some(name) = key.strip_prefix("deploy.memory_bytes.") {
-                let value = settings.take(key).expect("unique assignment");
-                portable.memory_bytes.insert(name.into(), value.parse()?);
-            }
+        if let Some(target) = settings.take("deploy.target")
+            && target != hirsel_core_driver::host::HOST_TARGET.triple()
+        {
+            return Err(format!("{target}: target is incompatible with the selected host").into());
         }
         let trusted = settings
             .take("deploy.trusted")
             .map(|v| v.parse::<bool>())
             .transpose()?
             .unwrap_or(false);
-        let desired = deployment::lower(&bytes, &portable)?;
+        let previous = settings
+            .take("deploy.stack.previous")
+            .map(|raw| {
+                hex::decode(&raw)
+                    .filter(|b| b.len() == 32)
+                    .ok_or("invalid previous stack revision digest")
+            })
+            .transpose()?;
+        let mut challenges = std::collections::BTreeMap::new();
         let mut member_settings: std::collections::BTreeMap<String, MemberSettings> =
             std::collections::BTreeMap::new();
         let stream_default = settings.take("deploy.stream_listen");
-        for (member, row) in &desired.rows {
-            if row["target"]
-                .as_str()
-                .is_some_and(|t| t != hirsel_core_driver::host::HOST_TARGET.triple())
-            {
-                return Err(
-                    format!("{member}: target is incompatible with the selected host").into(),
-                );
-            }
-            let package = h::Package::from_value(&row["package"]).expect("checked package");
-            let grants = package
-                .program
-                .expect("checked Program")
-                .grants
-                .unwrap_or_default();
-            let deploy = package.deploy.expect("checked Deploy");
-            if row["role"] == "Template"
-                && (deploy.serve.is_some()
-                    || deploy.keep.is_some()
-                    || deploy.spread.is_some()
-                    || !deploy.places.is_empty()
-                    || deploy.jobs.is_some()
-                    || deploy.readiness.is_some()
-                    || deploy.edge_policy.is_some()
-                    || deploy.memory_bytes.is_some()
-                    || deploy.tenant.is_some()
-                    || deploy.trusted.is_some()
-                    || deploy.assets.is_some())
-            {
-                return Err(format!(
-                    "{member}: class resources belong in the parent's class declaration"
-                )
-                .into());
-            }
-            if deploy
-                .serve
+        for root in &roots {
+            if root
+                .publications
                 .iter()
-                .flatten()
-                .any(|f| matches!(f, h::Serve::Stream(_) | h::Serve::Turn(..)))
+                .any(|p| matches!(p, Publication::Stream(_) | Publication::Turn(..)))
             {
-                let name = group_name(member, desired.is_stack).to_owned();
                 let address = stream_default.as_deref().unwrap_or("127.0.0.1:0");
-                member_settings.entry(name).or_default().stream_listen = Some(address.into());
+                member_settings
+                    .entry(root.name.clone())
+                    .or_default()
+                    .stream_listen = Some(address.into());
             }
-            hirsel_pkg::package_dir::grants::decode(grants)
-                .map_err(|why| format!("{member}: {why}"))?;
         }
-        let mut challenges = std::collections::BTreeMap::new();
-        for assignment in assignments {
-            let (key, _) = assignment.split_once('=').expect("checked assignment");
-            let Some(name) = key.strip_prefix("deploy.challenge.") else {
-                continue;
-            };
-            let value = settings.take(key).expect("unique assignment");
-            let challenge = match value.as_str() {
-                "dns-01" => FrontChallenge::Dns01,
-                "http-01" if !name.starts_with("*.") => FrontChallenge::Http01,
-                "tls-alpn-01" if !name.starts_with("*.") => FrontChallenge::TlsAlpn01,
-                _ => {
-                    return Err(
-                        format!("{name}: invalid certificate challenge for this name").into(),
-                    );
-                }
-            };
-            let served = desired.rows.values().any(|row| {
-                let package = h::Package::from_value(&row["package"]).expect("checked package");
-                package
-                    .deploy
-                    .and_then(|d| d.serve)
-                    .into_iter()
-                    .flatten()
-                    .any(|front| {
-                        let names = match front {
-                            h::Serve::Http(names)
-                            | h::Serve::Stream(names)
-                            | h::Serve::Turn(names, _) => names,
-                        };
-                        names.iter().any(|served| served == name)
-                    })
-            });
-            if !served {
-                return Err(
-                    format!("{name}: certificate challenge names an undeclared listener").into(),
-                );
-            }
-            challenges.insert(name.to_owned(), challenge);
-        }
-        let mut stack_name = None;
-        let mut previous = None;
-        if desired.is_stack {
-            stack_name = settings.take("deploy.stack.name");
-            previous = settings
-                .take("deploy.stack.previous")
-                .map(|raw| {
-                    hex::decode(&raw)
-                        .filter(|b| b.len() == 32)
-                        .ok_or("invalid previous stack revision digest")
-                })
-                .transpose()?;
-        }
-        let known_members: std::collections::BTreeSet<String> = desired
-            .rows
-            .iter()
-            .filter(|(_, row)| row["role"] != "Template")
-            .map(|(id, _)| group_name(id, desired.is_stack).to_owned())
-            .collect();
         if member_settings.is_empty() && stream_default.is_some() {
             return Err("deploy.stream_listen requires a Stream or Turn front".into());
         }
-        let remaining_keys: Vec<String> = settings.keys().map(str::to_owned).collect();
-        for key in remaining_keys {
+        let keys: Vec<String> = settings.keys().map(str::to_owned).collect();
+        for key in keys {
+            if let Some(name) = key.strip_prefix("deploy.challenge.") {
+                let value = settings.take(&key).expect("present assignment");
+                let challenge = match value.as_str() {
+                    "dns-01" => FrontChallenge::Dns01,
+                    "http-01" if !name.starts_with("*.") => FrontChallenge::Http01,
+                    "tls-alpn-01" if !name.starts_with("*.") => FrontChallenge::TlsAlpn01,
+                    _ => {
+                        return Err(
+                            format!("{name}: invalid certificate challenge for this name").into(),
+                        );
+                    }
+                };
+                let served = roots
+                    .iter()
+                    .flat_map(|r| &r.publications)
+                    .any(|p| p.host() == name);
+                if !served {
+                    return Err(format!(
+                        "{name}: certificate challenge names an undeclared listener"
+                    )
+                    .into());
+                }
+                challenges.insert(name.to_owned(), challenge);
+                continue;
+            }
             let scoped = [
                 "deploy.listen.",
                 "deploy.stream_listen.",
                 "deploy.arguments.",
                 "deploy.trusted.",
+                "deploy.tenant.",
+                "deploy.memory_bytes.",
             ]
             .into_iter()
             .find_map(|prefix| key.strip_prefix(prefix).map(|member| (prefix, member)));
             let Some((prefix, member)) = scoped else {
                 continue;
             };
-            if !known_members.contains(member) {
-                return Err(format!("{key}: setting refers to unknown member {member}").into());
+            if !roots.iter().any(|r| r.name == member) {
+                return Err(format!("{key}: unknown Place {member}").into());
             }
             let value = settings.take(&key).expect("present assignment");
             let entry = member_settings.entry(member.to_owned()).or_default();
@@ -484,106 +526,91 @@ impl Declaration {
                 }
                 "deploy.arguments." => entry.arguments = Some(value),
                 "deploy.trusted." => entry.trusted = Some(value.parse::<bool>()?),
+                "deploy.tenant." => entry.tenant = Some(value),
+                "deploy.memory_bytes." => entry.memory = Some(value.parse()?),
                 _ => unreachable!(),
             }
         }
         Ok(Self {
+            roots,
+            recipes,
             desired,
+            desired_digest,
             settings,
             member_settings,
             trusted,
             challenges,
-            stack_name,
+            revision,
             previous,
-            manifest_digest: <sha2::Sha256 as sha2::Digest>::digest(&bytes).into(),
+            base,
         })
     }
 
     pub fn is_stack(&self) -> bool {
-        self.desired.is_stack
+        self.revision.is_some()
     }
 
     pub fn members(&self) -> Vec<&str> {
-        self.desired
-            .rows
-            .iter()
-            .filter(|(_, row)| row["role"] != "Template")
-            .map(|(id, _)| group_name(id, self.is_stack()))
-            .collect()
+        self.roots.iter().map(|r| r.name.as_str()).collect()
     }
 
     pub fn front_names(&self) -> Vec<String> {
         let mut seen = std::collections::BTreeSet::new();
         let mut names = Vec::new();
-        for row in self.desired.rows.values() {
-            if row["role"] == "Template" {
+        for publication in self.roots.iter().flat_map(|r| &r.publications) {
+            let name = publication.host();
+            if name.parse::<std::net::IpAddr>().is_ok() {
                 continue;
             }
-            let package = h::Package::from_value(&row["package"]).expect("checked package");
-            for serve in package.deploy.and_then(|d| d.serve).into_iter().flatten() {
-                let served = match serve {
-                    h::Serve::Http(n) | h::Serve::Stream(n) | h::Serve::Turn(n, _) => n,
-                };
-                for name in served {
-                    if name.parse::<std::net::IpAddr>().is_ok() {
-                        continue;
-                    }
-                    let canonical = name.trim_end_matches('.').to_ascii_lowercase();
-                    if seen.insert(canonical.clone()) {
-                        names.push(canonical);
-                    }
-                }
+            let canonical = name.trim_end_matches('.').to_ascii_lowercase();
+            if seen.insert(canonical.clone()) {
+                names.push(canonical);
             }
         }
         names
     }
 
     pub(crate) fn sealed_bindings(&self) -> Result<Vec<SealedBinding>, Error> {
-        let mut required: std::collections::BTreeMap<
-            String,
-            (
-                std::collections::BTreeSet<String>,
-                std::collections::BTreeSet<String>,
-            ),
-        > = std::collections::BTreeMap::new();
+        type Uses = (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        );
+        let mut required: std::collections::BTreeMap<String, Uses> =
+            std::collections::BTreeMap::new();
         let mut record = |name: &str, member: &str, policy: &str| {
             let entry = required.entry(name.to_owned()).or_default();
             entry.0.insert(member.to_owned());
             entry.1.insert(policy.to_owned());
         };
-        for member in self.members() {
-            let plan = self.group(member)?;
-            for (source, policy) in plan.sealed {
-                if let Some(name) = source.strip_prefix("sealed:") {
-                    record(name, member, &policy);
-                }
-            }
-        }
-        for (id, row) in &self.desired.rows {
-            let member = group_name(id, self.is_stack());
-            let is_template = row["role"] == "Template";
-            let package = h::Package::from_value(&row["package"]).expect("checked package");
-            let grants = package
-                .program
-                .expect("checked Program")
-                .grants
-                .unwrap_or_default();
+        let mut visit = |member: &str, grants: &[G]| {
             for grant in grants {
                 match grant {
                     G::Secret {
                         source: h::Binding::Sealed(name),
                         policy,
                         ..
-                    } if is_template => record(&name, member, &policy),
+                    } => record(name, member, policy),
                     G::Cred { source, policy, .. } => {
                         if let Some(hirsel_core_net::SecretSource::Sealed(name)) =
-                            hirsel_core_net::SecretSource::parse(&source)
+                            hirsel_core_net::SecretSource::parse(source)
                         {
-                            record(&name, member, &policy);
+                            record(&name, member, policy);
                         }
                     }
                     _ => {}
                 }
+            }
+        };
+        for root in &self.roots {
+            visit(&root.name, &root.grants);
+            for class in &root.classes {
+                let grants = class
+                    .package
+                    .program
+                    .as_ref()
+                    .and_then(|p| p.grants.clone())
+                    .unwrap_or_default();
+                visit(&class.template, &grants);
             }
         }
         Ok(required
@@ -596,17 +623,52 @@ impl Declaration {
             .collect())
     }
 
+    /// Lower one class. `false` marks a Pinned template whose recipe is still unbound; its
+    /// line carries a placeholder code and must not reach a registration.
+    fn class(&self, class: &Class) -> Result<(ClassLine, bool), Error> {
+        let mut bound = true;
+        let code = if class.pinned {
+            match self.recipes.get(&class.template).cloned().flatten() {
+                Some(recipe) => Code::Pinned(
+                    hex::decode(&recipe)
+                        .and_then(|b| b.try_into().ok())
+                        .ok_or("invalid class template recipe")?,
+                ),
+                None => {
+                    bound = false;
+                    Code::Pinned([0; 32])
+                }
+            }
+        } else {
+            published(class)?
+        };
+        Ok((class_line(class, code)?, bound))
+    }
+
+    /// Lower one root for delivery. Every Pinned class template must have its recipe bound.
     pub fn group(&self, selected: &str) -> Result<GroupPlan, Error> {
-        let desired = &self.desired;
-        let (id, row) = desired
-            .rows
+        let plan = self.plan_group(selected)?;
+        if let Some(template) = plan.unbound.first() {
+            let param = self
+                .roots
+                .iter()
+                .flat_map(|r| &r.classes)
+                .find(|c| &c.template == template)
+                .map_or("", |c| c.param.as_str());
+            return Err(format!("Places `{param}`: missing required recipe {template}").into());
+        }
+        Ok(plan)
+    }
+
+    /// Lower one root for a plan. A Pinned class template with no bound recipe is checked
+    /// like any other class, then listed in `unbound` instead of the registration.
+    pub fn plan_group(&self, selected: &str) -> Result<GroupPlan, Error> {
+        let root = self
+            .roots
             .iter()
-            .find(|(id, row)| {
-                row["role"] != "Template" && selected == group_name(id, self.is_stack())
-            })
+            .find(|r| r.name == selected)
             .ok_or("selected group is absent from the deployment")?;
-        let mut settings = self.settings.clone();
-        let name = group_name(id, self.is_stack());
+        let name = root.name.as_str();
         if name.is_empty()
             || name == "."
             || name == ".."
@@ -616,11 +678,8 @@ impl Declaration {
         {
             return Err("invalid group name".into());
         }
-        let package = h::Package::from_value(&row["package"]).expect("checked package");
-        let packages = pins(&package)?;
-        let deploy = package.deploy.expect("checked Deploy");
-        let program = package.program.expect("checked Program");
-        let grants = program.grants.unwrap_or_default();
+        let mut settings = self.settings.clone();
+        let grants = root.grants.clone();
         let core_allowances = cores(&grants);
         let sealed = grants
             .iter()
@@ -637,66 +696,13 @@ impl Declaration {
             .into_iter()
             .filter(|s| s.starts_with("Foreign=") || s.starts_with("Exec="))
             .collect();
-        let recipe = row["recipe"].as_str().map(str::to_owned);
         let mut classes = Vec::new();
-        for class in deploy.places {
-            let h::DeployClass::Class {
-                param,
-                code,
-                children,
-                memory_bytes,
-                retire,
-                room,
-                fork,
-                origin,
-                asset_bytes,
-            } = class;
-            let name = match &code {
-                h::Code::Pinned(name) | h::Code::Published(name, _) => name,
-            };
-            let child = &desired.rows[name];
-            let package = h::Package::from_value(&child["package"]).expect("checked template");
-            let code = match code {
-                h::Code::Pinned(_) => Code::Pinned(
-                    child["recipe"]
-                        .as_str()
-                        .and_then(hex::decode)
-                        .and_then(|b| b.try_into().ok())
-                        .ok_or("invalid class template recipe")?,
-                ),
-                h::Code::Published(_, templates) => Code::Published(pins(&package)?, templates),
-            };
-            let program = package.program.expect("checked Program");
-            let ceiling = ceiling(program.grants.unwrap_or_default())?;
-            let room = room.map(|room| match room {
-                h::Room::Pool(name) => ClassRoom::Pool(name),
-                h::Room::Process => ClassRoom::Process,
-                h::Room::ScopedPool { max_pools } => ClassRoom::ScopedPool(max_pools),
-            });
-            let line = ClassLine {
-                param,
-                code,
-                ceiling,
-                children,
-                memory: memory_bytes,
-                retire: match retire {
-                    h::Disposition::Keep => Disposal::Keep,
-                    h::Disposition::Delete => Disposal::Delete,
-                },
-                room,
-                fork,
-                origin: origin
-                    .map(|h::ClassOrigin::Suffix(name)| crate::operator::ClassOrigin::Suffix(name)),
-                asset_bytes: asset_bytes.unwrap_or(0),
-                net_allowances: None,
-            };
-            line.check_room()?;
-            classes.push(line);
-        }
-        let spread = deploy.spread.map(|h::Spread::Regions(regions)| regions);
-        let pitr_days = deploy.keep.as_ref().and_then(|k| k.pitr_days);
-        if pitr_days == Some(0) {
-            return Err("pitr_days must be positive".into());
+        let mut unbound = Vec::new();
+        for class in &root.classes {
+            match self.class(class)? {
+                (line, true) => classes.push(line),
+                (_, false) => unbound.push(class.template.clone()),
+            }
         }
         let member = self.member_settings.get(name);
         let global_listen = settings.take("deploy.listen");
@@ -719,52 +725,59 @@ impl Declaration {
         } else {
             String::new()
         };
-        let front_name = |name: String| FrontName {
-            challenge: self.challenges.get(&name).cloned(),
-            name,
+        let front_name = |name: &str| FrontName {
+            challenge: self.challenges.get(name).cloned(),
+            name: name.to_owned(),
         };
-        let mut fronts = Vec::new();
-        let routes = deploy.edge_policy.unwrap_or_default();
+        let mut fronts: Vec<Front> = Vec::new();
         let mut args = Vec::new();
-        for serve in deploy.serve.into_iter().flatten() {
-            match serve {
-                h::Serve::Http(names) => {
-                    for name in names {
-                        let mut policies: Vec<_> = routes
-                            .iter()
-                            .filter(|r| r.hostname == name)
-                            .map(|r| r.policy.clone())
-                            .collect();
-                        if policies.is_empty() {
-                            policies.push(default_route(if routes.is_empty() {
-                                h::Exposure::Public
-                            } else {
-                                h::Exposure::Private
-                            }));
-                        }
-                        for policy in &mut policies {
-                            if policy.prefix.as_deref() == Some("/") {
-                                policy.prefix = None;
-                            }
-                        }
+        for publication in &root.publications {
+            match publication {
+                Publication::Http {
+                    host,
+                    prefix,
+                    private,
+                } => {
+                    let policy = h::EdgePolicy {
+                        prefix: prefix.clone(),
+                        exposure: if *private {
+                            h::Exposure::Private
+                        } else {
+                            h::Exposure::Public
+                        },
+                        ..default_route()
+                    };
+                    let existing = fronts.iter_mut().find(|f| {
+                        f.names.first().is_some_and(|n| &n.name == host)
+                            && matches!(f.forward, Forward::Http(_))
+                    });
+                    if let Some(Front {
+                        forward: Forward::Http(policies),
+                        ..
+                    }) = existing
+                    {
+                        policies.push(policy);
                         policies.sort_by(|a, b| a.prefix.cmp(&b.prefix));
-                        if !name.starts_with("*.") {
-                            args.extend(["--origin".into(), format!("https://{name}")]);
-                        }
-                        fronts.push(Front {
-                            names: vec![front_name(name)],
-                            forward: Forward::Http(policies),
-                        });
+                        continue;
                     }
+                    if !host.starts_with("*.") {
+                        args.extend(["--origin".into(), format!("https://{host}")]);
+                    }
+                    fronts.push(Front {
+                        names: vec![front_name(host)],
+                        forward: Forward::Http(vec![policy]),
+                    });
                 }
-                h::Serve::Stream(names) => fronts.push(Front {
-                    names: names.into_iter().map(&front_name).collect(),
+                Publication::Stream(host) => fronts.push(Front {
+                    names: vec![front_name(host)],
                     forward: Forward::Stream,
                 }),
-                h::Serve::Turn(names, max) => fronts.push(Front {
-                    names: names.into_iter().map(&front_name).collect(),
-                    forward: Forward::Turn(max),
-                }),
+                Publication::Turn(host, ttl) => {
+                    fronts.push(Front {
+                        names: vec![front_name(host)],
+                        forward: Forward::Turn(*ttl),
+                    });
+                }
             }
         }
         if !fronts.is_empty() && listen.ip().is_unspecified() {
@@ -778,94 +791,55 @@ impl Declaration {
         {
             args.extend(serde_json::from_str::<Vec<String>>(raw)?);
         }
-        let record = deploy
-            .keep
-            .and_then(|k| k.recordings_days)
-            .map(|days| Record {
-                retention_s: u64::from(days) * 86400,
-            });
         settings.finish()?;
-        if pitr_days.is_some() && record.is_some() {
-            return Err(format!(
-                "root `{name}`: a root with a reclaim horizon (`pitr_days`) cannot keep recordings (`recordings_days`): its Place is Bucket-seated, and a Bucket seat has no recording build; remove `recordings_days`, or register the root without `pitr_days`"
-            )
-            .into());
-        }
-        if let Some(regions) = spread.as_ref().filter(|r| r.len() > 1) {
+        if let Some(regions) = root.spread.as_ref().filter(|r| r.len() > 1) {
             return Err(format!(
                 "root `{name}`: declares spread over {} regions; the host cannot apply multi-region spread; declare one region or deploy through a multi-region Fleet",
                 regions.len()
             )
             .into());
         }
-        use crate::operator::{StackCondition, StackDependency};
-        let mut dependencies = Vec::new();
-        for condition in deploy.readiness.into_iter().flatten() {
-            let (group, condition, optional) = match condition {
-                h::Readiness::Started(n) => (n, StackCondition::StackStarted, false),
-                h::Readiness::Healthy(n) => (n, StackCondition::StackHealthy, false),
-                h::Readiness::Optional(n) => (n, StackCondition::StackStarted, true),
-                h::Readiness::CompletedJob(n) => (n, StackCondition::StackCompletedJob, false),
-            };
-            dependencies.push(StackDependency {
-                group,
-                condition,
-                optional,
-            });
-        }
-        dependencies.extend(
-            deploy
-                .jobs
-                .into_iter()
-                .flatten()
-                .map(|group| StackDependency {
-                    group,
-                    condition: StackCondition::StackCompletedJob,
-                    optional: false,
-                }),
-        );
-        let tenant = deploy.tenant.unwrap_or_else(|| name.into());
-        let trusted = member
-            .and_then(|m| m.trusted)
-            .or(deploy.trusted)
-            .unwrap_or(self.trusted);
         Ok(GroupPlan {
-            dependencies,
-            job: row["role"] == "Job",
+            dependencies: root.dependencies.clone(),
+            job: root.job,
             registration: Registration {
-                desired: desired.canonical.clone(),
+                desired: self.desired.clone(),
                 name: name.into(),
-                tenant,
+                tenant: member
+                    .and_then(|m| m.tenant.clone())
+                    .unwrap_or_else(|| name.into()),
                 listen: listen.to_string(),
                 stream_listen,
-                trusted,
-                memory: deploy.memory_bytes,
+                trusted: member.and_then(|m| m.trusted).unwrap_or(self.trusted),
+                memory: member.and_then(|m| m.memory).or(root.memory),
                 args,
-                packages,
+                packages: root.pins.clone(),
                 classes,
-                record,
+                record: root.record.clone(),
                 fronts,
                 assets: None,
-                pitr_days,
+                pitr_days: None,
                 affinity: None,
                 net_allowances: None,
                 core_allowances,
             },
-            desired_digest: desired.digest,
+            desired_digest: self.desired_digest,
             approvals,
             sealed,
-            recipe,
-            manifest_digest: self.manifest_digest,
-            spread,
-            assets: deploy.assets.unwrap_or_default(),
+            recipe: root.recipe.clone(),
+            manifest_digest: root.manifest_digest,
+            spread: root.spread.clone(),
+            assets: root.assets.clone(),
+            base: self.base.clone(),
+            unbound,
         })
     }
 }
 
-fn default_route(exposure: h::Exposure) -> h::EdgePolicy {
+fn default_route() -> h::EdgePolicy {
     h::EdgePolicy {
         prefix: None,
-        exposure,
+        exposure: h::Exposure::Public,
         methods: vec![],
         allow_query: true,
         trusted_peer: None,

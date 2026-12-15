@@ -20,6 +20,12 @@ impl ChildSupervisor {
         }
     }
 
+    /// The directory of the Place `child` keeps its Store in, while it runs.
+    pub(in crate::launcher) fn store_of(&self, child: &Child) -> Option<std::path::PathBuf> {
+        let &(place, incarnation) = self.child_place.get(child)?;
+        self.places.path(place, incarnation).ok()
+    }
+
     /// The process serving `child`: its own, or the pack host of the room that holds it.
     pub(in crate::launcher) fn serving_pid(&self, child: &Child) -> Option<libc::pid_t> {
         let dedicated = self

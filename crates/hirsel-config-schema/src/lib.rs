@@ -233,11 +233,7 @@ pub fn project_toolchain(
 ) -> Result<(bool, Option<pkg_v1::ToolchainPin>), Report> {
     let (root, value, _) = hirsel_data::project_field(
         bytes,
-        &[
-            pkg_v1::Package::schema(),
-            pkg_v1::Workspace::schema(),
-            pkg_v1::Stack::schema(),
-        ],
+        &[pkg_v1::Package::schema(), pkg_v1::Workspace::schema()],
         (!root_only).then_some("toolchain"),
         Limits::default(),
     )?;
@@ -249,11 +245,7 @@ pub fn project_toolchain(
 
 /// Replace only the projected field. Unrelated future fields stay byte-exact.
 pub fn set_project_toolchain(bytes: &[u8], pin: &pkg_v1::ToolchainPin) -> Result<Vec<u8>, Report> {
-    let roots = [
-        pkg_v1::Package::schema(),
-        pkg_v1::Workspace::schema(),
-        pkg_v1::Stack::schema(),
-    ];
+    let roots = [pkg_v1::Package::schema(), pkg_v1::Workspace::schema()];
     let (_, existing, span) =
         hirsel_data::project_field(bytes, &roots, Some("toolchain"), Limits::default())?;
     let value = format!(

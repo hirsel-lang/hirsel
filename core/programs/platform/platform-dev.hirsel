@@ -48,7 +48,14 @@ fn dev_stage(take command: runner.HostCommand) -> Result[DevStage, Refused] {
 
 // A Current reply ends the probe child, but the same start still has to
 // reopen the reported activation or install its successor.
-type DevSelection = DevIdle | DevSelecting(u64)
+type DevSelection = DevIdle | DevSelecting(u64) | DevPublishing(DevPublication)
+
+type DevPublication {
+    version: u64,
+    assembly: Bytes,
+    binding: Binding,
+    publishing: bool,
+}
 
 fn load_dev_members(mut h: Host) -> Result[(), Refused] waits {
     let reader = st(store.reader(h.db))?
@@ -69,6 +76,7 @@ pub fn enable_loopback_origins(mut h: Host) {
 
 pub fn enable_package_dev(mut h: Host) {
     h.package_dev = true
+    enable_loopback_origins(mut h)
 }
 
 // The Place a new member takes: one past the highest Place any member row or Fleet assignment
@@ -385,6 +393,7 @@ fn dev_intent(
     if option.is_none(backing.place) || option.is_none(backing.seat) {
         return Error(Denied("package dev has no signed Fleet seat"))
     }
+    let checked = dev_class_selection(h, key, assembly)?
     let gen = old.gen + 1
     let approved: launcher.Mode = match mode {
         ServingMode(_, supplied) => {
@@ -394,7 +403,28 @@ fn dev_intent(
             if let Some(why) = dev_class_refusal(supplied.classes, key, g) {
                 return Error(Denied(why))
             }
+            if list.len(supplied.classes) != 0u64 || list.len(supplied.hub_bindings) != 0u64 {
+                return Error(Denied("package dev class bindings belong to the Catalog"))
+            }
+            if list.len(checked) > 0u64
+                && option.is_none(bound_class_listener(h, key, g.incarnation)) {
+                return Error(Denied("an isolated dev origin requires a bound loopback listener"))
+            }
+            dev_install_classes(mut h, key, checked)?
+            let (
+                take classes,
+                take table,
+            ) = serving_grants(
+                key,
+                g,
+                gen,
+                supplied.activation,
+                assembly,
+                hub_launch_grants(h, key)?,
+            )
             let mut selected = clone(supplied)
+            selected.classes = take classes
+            selected.hub_bindings = take table
             selected.move_envelope = start_claim(g)
             selected.horizon = clone(backing.horizon)
             selected.store_id = g.store_id
@@ -500,6 +530,22 @@ fn dev_accept_open(
     if run.gen != gen || option.is_none(current(h, c)) {
         return Error(Denied("the package dev generation changed"))
     }
+    let g = group_row(h, key)? ?=> |_| Unknown
+    if option.is_some(g.store_id) && g.store_id != Some((ready.store_hi, ready.store_lo)) {
+        return Error(Denied("package dev Store changed"))
+    }
+    if ready.version < g.activation || ready.version == 0u64 {
+        return Error(Denied("package dev activation regressed"))
+    }
+    let description = runner.decode_description(ready.describe)
+        ?=> |_| Denied("invalid package dev Describe")
+    let binding = binding_of(description)
+    let read = read_place(ready.read) ?=> |_| Denied("invalid package dev Store evidence")
+    if (read.store_hi, read.store_lo) != (ready.store_hi, ready.store_lo)
+        || !matches_binding(binding, read) {
+        return Error(Denied("package dev Store evidence disagrees with the open"))
+    }
+    let _ = selected_hub_grants(h, key, binding)?
     let claim = opened_claim(ready)
     if option.is_none(claim) {
         return Error(Denied("package dev requires a streamed Store claim"))
@@ -550,6 +596,26 @@ fn dev_edit_intent(
     if !dev_child(h, c) || run_gen(h, key) != Some(gen) || option.is_none(current(h, c)) {
         return Error(Denied("the package dev generation changed"))
     }
+    if let HostStage(_, digest, ..) = command {
+        let checked = dev_class_selection(h, key, digest)?
+        if dev_class_changes(h, key, checked)? {
+            return Error(Denied("package dev class changes require a member restart"))
+        }
+    }
+    let next = match command {
+        HostPublished => {
+            let Some(DevPublishing(stage)) = map.get(h.dev_members, key) else {
+                return Error(Denied("no such package dev edit"))
+            }
+            if stage.publishing {
+                return Error(Denied("no such package dev edit"))
+            }
+            let mut sending = clone(stage)
+            sending.publishing = true
+            DevPublishing(take sending)
+        },
+        _ => DevIdle,
+    }
     let made = {
         let t = view h.t
         store.run(
@@ -572,10 +638,16 @@ fn dev_edit_intent(
                     return Error(Denied("the package dev intent changed"))
                 }
                 match view e.2 {
-                    HostStage(_, _, _, hi, lo, _, _, _, _) => {
+                    HostStage(_, _, _, hi, lo, activation, predecessor, _, _) => {
                         let g = st(store.fetch(tx, e.0.groups, name))? ?=> |_| Unknown
                         if g.store_id != Some((hi, lo)) {
                             return Error(Denied("the package dev edit selected another Store"))
+                        }
+                        let Some(active) = view g.open_binding else {
+                            return Error(Denied("missing package dev Describe"))
+                        }
+                        if g.activation != activation || active.identity != predecessor {
+                            return Error(Denied("package dev edit predecessor changed"))
                         }
                         row.staged = Some(dev_stage(clone(e.2))?)
                     },
@@ -589,16 +661,28 @@ fn dev_edit_intent(
         )
     }
     decided(mut h, take made)?
+    map.insert(mut h.dev_members, string.from(key), take next)
     list.push(mut out, Command(clone(c), clone(command)))
     Ok(None)
 }
 
-fn dev_released(mut h: Host, child: launcher.Child) {
+fn dev_serving(h: Host, child: launcher.Child) -> bool noalloc {
+    match child.role {
+        Serving(gen) => serving_ready(h, child.group.name) == Some(gen),
+        _ => false,
+    }
+}
+
+fn dev_released(mut h: Host, child: launcher.Child, mut out: List[launcher.Request]) {
     let key = view child.group.name
     let mut live = vol_read(h, key)
     match child.role {
         Serving(gen) if run_gen(h, key) == Some(gen) => {
+            hub_lookups_ended(mut h, key, child, mut out)
             live.run = None
+            if let Some(DevPublishing(_)) = map.get(h.dev_members, key) {
+                map.insert(mut h.dev_members, string.from(key), DevIdle)
+            }
         },
         Install(gen) if live.class_install == Some(gen) => {
             live.class_install = None
@@ -643,13 +727,69 @@ fn dev_stage_refused(mut h: Host, child: launcher.Child) -> Result[(), Refused] 
     decided(mut h, take made)
 }
 
+fn dev_staged(
+    h: Host,
+    key: String,
+    version: u64,
+    raw: Bytes,
+) -> Result[DevPublication, Refused] waits {
+    let member = dev_member(h, key)?
+    let Some(stage) = view member.staged else {
+        return Error(Unknown)
+    }
+    let desc = runner.decode_description(raw) ?=> |_| Denied("invalid package dev Describe")
+    if version <= stage.activation
+        || desc.digest != stage.digest
+        || desc.revision != stage.revision
+        || desc.target != stage.target {
+        return Error(Denied("the package dev Describe does not match the stage"))
+    }
+    let binding = binding_of(desc) ?=> |_| Denied("invalid package dev release")
+    let _ = selected_hub_grants(h, key, Some(clone(binding)))?
+    Ok(DevPublication(
+        version,
+        assembly: clone(stage.digest),
+        binding: take binding,
+        publishing: false,
+    ))
+}
+
+fn dev_published(mut h: Host, key: String, stage: DevPublication) -> Result[(), Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(key), store.copy_env(stage)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                let mut g = st(store.fetch(tx, e.0.groups, e.1))? ?=> |_| Unknown
+                g.activation = e.2.version
+                g.open_binding = same_release_binding(g.open_binding, Some(clone(e.2.binding)))
+                st(store.put(mut tx, e.0.groups, e.1, take g))
+            },
+        )
+    }
+    decided_route_neutral(mut h, take made)?
+    let mut live = vol_read(h, key)
+    if let Some(mut run) = live.run {
+        run.selected.activation = stage.version
+        run.selected.assembly = clone(stage.assembly)
+    }
+    vol_put(mut h, key, take live)
+    map.insert(mut h.dev_members, string.from(key), DevIdle)
+    Ok(())
+}
+
 fn dev_placed(mut h: Host, child: launcher.Child, reply: runner.HostReply) waits {
+    let key = view child.group.name
+    let Serving(gen) = child.role else {
+        return
+    }
+    if run_gen(h, key) != Some(gen) || option.is_none(current(h, child)) {
+        return
+    }
     match reply {
         PlaceCurrent(version, raw) => {
-            let Serving(gen) = child.role else {
-                return
-            }
-            let key = view child.group.name
             let Some(run) = vol_read(h, key).run else {
                 return
             }
@@ -683,8 +823,25 @@ fn dev_placed(mut h: Host, child: launcher.Child, reply: runner.HostReply) waits
                 origin,
             )
         },
-        PlaceInstallRefused(_) => {
-            let _ = dev_stage_refused(mut h, child)
+        PlaceStaged(version, raw) => {
+            if let Ok(take stage) = dev_staged(h, key, version, raw) {
+                map.insert(mut h.dev_members, string.from(key), DevPublishing(take stage))
+            }
+        },
+        PlacePublished => {
+            let pending = match map.get(h.dev_members, key) {
+                Some(DevPublishing(stage)) if stage.publishing => clone(stage),
+                _ => return,
+            }
+            if let Error(_) = dev_published(mut h, key, pending) {
+                fail_catalog(mut h)
+            }
+        },
+        PlaceInstallRefused(_) | PlaceRefused(_) => {
+            map.insert(mut h.dev_members, string.from(key), DevIdle)
+            if let Error(_) = dev_stage_refused(mut h, child) {
+                fail_catalog(mut h)
+            }
         },
         _ => (),
     }

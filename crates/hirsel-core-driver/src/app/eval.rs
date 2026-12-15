@@ -161,6 +161,7 @@ pub(super) fn composition(
                     | "app.program_input"
                     | "http.publish"
                     | "http.private_path"
+                    | "stream.publish"
                     | "turn.publish"
             ) {
                 continue;
@@ -172,7 +173,6 @@ pub(super) fn composition(
             sites.push(location(path, text, start, end));
         }
     }
-    // The isolated composition prelude imports these three std modules by their short names.
     // Qualify syntax paths only, preserving literals, comments and other packages' paths.
     let mut referenced_roots = std::collections::BTreeSet::new();
     for node in &tree.nodes {
@@ -188,7 +188,7 @@ pub(super) fn composition(
             |t: &hirsel_core_syntax::Token| &text[t.span.start as usize..t.span.end as usize];
         if tokens.next().is_some_and(|t| spelling(t) == ".") {
             let root = spelling(first);
-            if matches!(root, "app" | "http" | "turn") {
+            if matches!(root, "app" | "http" | "stream" | "turn") {
                 edits.push((first.span.start, "std.".to_string()));
             } else if !matches!(root, "std" | "core") {
                 referenced_roots.insert(root.to_owned());

@@ -1,6 +1,8 @@
 use super::*;
 #[path = "pack_activation.rs"]
 mod activation;
+#[path = "launch_thunk.rs"]
+mod launch;
 #[path = "replay_adapter.rs"]
 mod replay;
 pub use activation::PackActivation;
@@ -136,6 +138,13 @@ impl Emitter {
         let mut params = Vec::new();
         for &(mode, ty) in parameters {
             let rep = self.rep(p, t, ty).map_err(|_| no_abi(t, ty))?;
+            if mode == Mode::View
+                && matches!(rep, Rep::Place(_))
+                && let Some(word) = self.grant_word(p, t, ty)
+            {
+                params.push(carried_param(mode, word, &self.module.pointees));
+                continue;
+            }
             match (mode, rep) {
                 (Mode::Mut, Rep::Place(row)) => params.push(Param::Address {
                     place: scalar_abi::mut_place(&self.module.types, row),
@@ -180,6 +189,32 @@ impl Emitter {
         item: usize,
         args: &[TyId],
     ) -> Option<PackExportMeta> {
+        self.emit_module_root(p, item, args, true)
+    }
+
+    /// Emit the module root of a client function a driver calls only inside
+    /// its host process (DRV-3): a Hosted producer, whose result the host moves
+    /// straight into the primary launch phase, or a protocol reference the
+    /// driver passes to its provider. Neither result is a PACK-14 host output,
+    /// so it may carry grants or callables, and a reference may take the
+    /// provider's `mut runner.Registry`; it is a plain root, never a Place
+    /// activator. Everything else is as for [`Self::emit_pack_export`].
+    pub fn emit_in_process_root(
+        &mut self,
+        p: &Program,
+        item: usize,
+        args: &[TyId],
+    ) -> Option<PackExportMeta> {
+        self.emit_module_root(p, item, args, false)
+    }
+
+    fn emit_module_root(
+        &mut self,
+        p: &Program,
+        item: usize,
+        args: &[TyId],
+        host_output: bool,
+    ) -> Option<PackExportMeta> {
         let fd = &p.fns[item];
         if fd.generics.iter().any(|g| !g.region) && args.is_empty() {
             return None;
@@ -190,10 +225,14 @@ impl Emitter {
         } else {
             subst(&mut t, fd.callable, args)
         };
-        if registration_types(p, &t, ty).is_some() {
+        if host_output && registration_types(p, &t, ty).is_some() {
             return None;
         }
-        let (adapter_sig, signature, waits) = self.pack_export_signature(p, &mut t, ty)?;
+        let (adapter_sig, signature, waits) = if host_output {
+            self.pack_export_signature(p, &mut t, ty)?
+        } else {
+            self.pack_signature(p, &mut t, ty).ok()?
+        };
         let spelling = crate::identity::closed_type_text(&p.decls, &t, ty);
         let (raw, _) = self.instance(p, &mut t, item, args).ok()?;
         let entry_identity = self.module.code_identity(raw);
@@ -741,5 +780,18 @@ impl Emitter {
         let identity = c.code_identity_recipe(item, raw, &args)?.render(&[])?;
         let checked = hirsel_core_ids::module_build::ExportSelection::from_descriptor(&identity)?;
         (checked == *selection).then_some(args)
+    }
+
+    /// The handle word of a CAP-4 grant held as a one-handle record, which a
+    /// `view` parameter passes across PACK-15 as a process entry receives it.
+    fn grant_word(&mut self, p: &Program, t: &impl TyRead, ty: TyId) -> Option<Ty> {
+        let TyKind::Adt(d, _) = t.kind(ty) else {
+            return None;
+        };
+        match p.decls[d.index()].role {
+            Some(Role::Secret) => Some(Ty::Scalar(Scalar::U64)),
+            Some(Role::Cores) => Some(self.handle_ptr(hirsel_core_layout::Handle::Cores)),
+            _ => None,
+        }
     }
 }

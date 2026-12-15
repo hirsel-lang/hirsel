@@ -5,6 +5,7 @@
 extern crate hirsel_cli_output;
 
 pub mod app_bundle;
+mod app_cli;
 pub mod app_dev;
 mod cache_cli;
 pub mod call;

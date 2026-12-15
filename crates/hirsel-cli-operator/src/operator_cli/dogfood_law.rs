@@ -7,7 +7,7 @@ use hirsel_core_driver::prelude::*;
 fn offline_fixture(
     root: &std::path::Path,
     store: &hirsel_core_driver::code_store::CodeStore,
-) -> (String, String) {
+) -> String {
     use hirsel_core_driver::code_admission::ObjectKind;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{
@@ -51,24 +51,31 @@ fn offline_fixture(
         .unwrap()
         .hash
         .to_string();
-    let stack = write_offline_manifest(root, &recipe);
-    (recipe, stack)
+    write_offline_app(root);
+    recipe
 }
 
-fn write_offline_manifest(root: &std::path::Path, recipe: &str) -> String {
-    let package = r#"Package(
-        name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
-        sources: [], dependencies: [], program: Some(Program(grants: Some([Clock]))),
-        deploy: Some(Deploy(places: [], serve: Some([Http(["*.example.test", "app.example.test"])]))),
-    )"#;
-    let stack = format!(
-        r#"pkg_v1.Stack(members: [("app", StackMember(
-        role: Root, recipe: Some("{recipe}"), trusted: Some(true), package: {package},
-    ))])"#
+/// One hosted Place `app` behind a literal and a wildcard site.
+fn write_offline_app(root: &std::path::Path) {
+    use crate::operator_cli::app_fixture::{Member, workspace};
+    workspace(
+        root,
+        &[Member::plain("app")],
+        &[
+            "app.host(app)".into(),
+            r#"http.publish(http.site("*.example.test", app))"#.into(),
+            r#"http.publish(http.site("app.example.test", app))"#.into(),
+        ],
     );
-    std::fs::write(root.join("stack.hcfg"), &stack).unwrap();
-    std::fs::write(root.join("hirsel.hcfg"), format!("pkg_v1.{package}")).unwrap();
-    stack
+}
+
+/// A standalone package outside any release.
+fn write_standalone(root: &std::path::Path) {
+    std::fs::write(
+        root.join("hirsel.hcfg"),
+        r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: [], program: Some(Program(grants: Some([Clock]))))"#,
+    )
+    .unwrap();
 }
 
 fn offline_deploy(args: &[&str]) -> Result<Envelope, Failure> {
@@ -87,25 +94,26 @@ fn offline_deploy(args: &[&str]) -> Result<Envelope, Failure> {
     Ok(env)
 }
 
+/// `deploy --plan --offline ARGS` with each `(key, hash)` recipe slot bound.
+fn offline_release(args: &[&str], bound: &[(String, String)]) -> Result<Envelope, Failure> {
+    let args = ["--plan", "--offline"]
+        .iter()
+        .chain(args)
+        .copied()
+        .collect::<Vec<_>>();
+    let req = crate::operator_cli::app_fixture::deploy(&args, bound);
+    let mut env = Envelope::read("deploy");
+    submit::submit_for_test(req, &mut env)?;
+    Ok(env)
+}
+
+/// A standalone `--source` deploy names its package, and a source build takes no code store.
 #[test]
-fn dogfood_stack_source_preserves_attested_member() {
-    use hirsel_core_driver::code_store::CodeStore;
+fn dogfood_standalone_source_names_its_package() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().to_str().unwrap();
-    let (recipe, _) = offline_fixture(temp.path(), &CodeStore::new(temp.path().join("code")));
+    write_standalone(temp.path());
     let code = temp.path().join("code");
-    let env = offline_deploy(&[
-        "stack.hcfg",
-        "--source",
-        path,
-        "--code-store",
-        code.to_str().unwrap(),
-    ])
-    .unwrap();
-    let app = &env.result_ref()["roots"][0];
-    assert_eq!(app["recipe"], recipe);
-    assert_eq!(app["recipe_resolved"], true);
-
     let source = offline_deploy(&["--source", path]).unwrap();
     assert_eq!(source.result_ref()["create"]["name"], "app");
     let err = offline_deploy(&["--source", path, "--code-store", code.to_str().unwrap()]);
@@ -137,9 +145,11 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
     };
     let root = std::path::PathBuf::from(path);
     let compiler = root.join("compiler");
-    let (loose, _) = offline_fixture(&root, &CodeStore::new(compiler.join("code-store")));
-    let path = root.join("stack.hcfg");
-    let env = offline_deploy(&[path.to_str().unwrap()]).unwrap();
+    let release = root.join("release");
+    std::fs::create_dir_all(&release).unwrap();
+    let loose = offline_fixture(&release, &CodeStore::new(compiler.join("code-store")));
+    let path = release.to_str().unwrap();
+    let env = offline_deploy(&[path, "--recipe", &loose]).unwrap();
     assert_eq!(
         env.result_ref()["roots"][0]["recipe_resolved"],
         true,
@@ -175,8 +185,7 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
         .unwrap()
         .root()
         .to_string();
-    let stack = write_offline_manifest(&root, &recipe);
-    let env = offline_deploy(&["stack.hcfg", "--source", root.to_str().unwrap()]).unwrap();
+    let env = offline_deploy(&[path, "--recipe", &recipe]).unwrap();
     assert_eq!(
         env.result_ref()["roots"][0]["recipe_resolved"],
         true,
@@ -186,8 +195,7 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
     assert_eq!(env.result_ref()["roots"][0]["recipe"], recipe);
 
     let absent = "f1".repeat(32);
-    std::fs::write(&path, stack.replace(&recipe, &absent)).unwrap();
-    let env = offline_deploy(&[path.to_str().unwrap()]).unwrap();
+    let env = offline_deploy(&[path, "--recipe", &absent]).unwrap();
     let app = &env.result_ref()["roots"][0];
     assert_eq!(app["recipe_resolved"], false);
     let detail = app["recipe_unresolved"].as_str().unwrap();
@@ -204,9 +212,10 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
 #[test]
 fn dogfood_wildcard_fronts_keep_only_literal_origin_arguments() {
     let temp = tempfile::tempdir().unwrap();
-    write_offline_manifest(temp.path(), &"11".repeat(32));
-    let env = offline_deploy(&[temp.path().join("hirsel.hcfg").to_str().unwrap()]).unwrap();
-    let create = &env.result_ref()["create"];
+    write_offline_app(temp.path());
+    let recipe = "11".repeat(32);
+    let env = offline_deploy(&[temp.path().to_str().unwrap(), "--recipe", &recipe]).unwrap();
+    let create = &env.result_ref()["roots"][0]["create"];
     assert_eq!(
         create["args"],
         serde_json::json!([
@@ -218,7 +227,7 @@ fn dogfood_wildcard_fronts_keep_only_literal_origin_arguments() {
     );
     assert_eq!(
         create["fronts"][0]["names"][0],
-        serde_json::json!({"name": "*.example.test", "challenge": "dns-01"})
+        serde_json::json!({"name": "*.example.test", "wildcard": true, "challenge": "dns-01"})
     );
 }
 
@@ -309,131 +318,23 @@ fn deploy_already_at_single_and_mixed_stack() {
     let hub_hex = hub_hash.to_string();
     let int_hex = int_hash.to_string();
 
-    let single_manifest = root.join("single.hcfg");
+    let single_manifest = root.join("single");
+    fs::create_dir_all(&single_manifest).unwrap();
     fs::write(
-        &single_manifest,
-        r#"pkg_v1.Package(
-    name: "local/cenote-hub",
-    version: "1.0.0",
-    min_hirsel: "0.4.4",
-    charge: ChargeV1,
-    sources: [],
-    dependencies: [],
-    program: Some(Program(grants: Some([Clock]))),
-    deploy: Some(Deploy(places: [])),
-)"#,
+        single_manifest.join("hirsel.hcfg"),
+        r#"pkg_v1.Package(name: "local/front", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: [], program: Some(Program(grants: Some([Clock]))))"#,
     )
     .unwrap();
-
-    let stack_manifest = root.join("stack.hcfg");
-    let open =
-        r#"Class(param: "apps", code: Published("app-policy", 8), children: 4, retire: Keep)"#;
-    let fixed = r#"Class(param: "apps", code: Pinned("app-policy"), children: 4, retire: Keep)"#;
-    let package_root = "be".repeat(32);
-    let stack_source = format!(
-        r#"pkg_v1.Stack(
-    members: [
-        ("cenote-hub", StackMember(
-            role: Root,
-            recipe: Some("{hub_hex}"),
-            trusted: Some(true),
-            package: Package(
-                name: "local/cenote-hub",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [],
-                dependencies: [],
-                program: Some(Program(grants: Some([Clock]))),
-                deploy: Some(Deploy(places: [{open}])),
-            ),
-        )),
-        ("cenote-integrations", StackMember(
-            role: Root,
-            recipe: Some("{int_hex}"),
-            trusted: Some(true),
-            package: Package(
-                name: "local/cenote-integrations",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [],
-                dependencies: [],
-                program: Some(Program(grants: Some([Clock]))),
-                deploy: Some(Deploy(places: [])),
-            ),
-        )),
-        ("app-policy", StackMember(
-            role: Template,
-            package: Package(
-                name: "local/app-policy",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [],
-                dependencies: [("lib", Published(package: "local/lib", major: 1,
-                    root: "sha256:{package_root}", locator: Store, authority: []))],
-                program: Some(Program(grants: Some([Clock, Random, Tasks]))),
-                deploy: Some(Deploy(places: [])),
-            ),
-        )),
-    ],
-)"#
-    );
-    fs::write(&stack_manifest, &stack_source).unwrap();
-    let plan = |path: &std::path::Path| {
-        offline_deploy(&[
-            path.to_str().unwrap(),
-            "--code-store",
-            code_dir.to_str().unwrap(),
-        ])
-    };
-    let planned = plan(&stack_manifest).unwrap().inner.result.unwrap();
-    let hub = &planned["roots"][0];
-    assert_eq!(hub["recipe"], hub_hex);
-    assert_eq!(hub["recipe_resolved"], true);
-    assert_eq!(
-        hub["create"]["places"][0]["code"]["published"]["package_roots"],
-        serde_json::json!([package_root])
-    );
-    assert_eq!(
-        hub["create"]["places"][0]["code"]["pinned"],
-        serde_json::Value::Null
-    );
-
-    let invalid_root_manifest = root.join("invalid-root.hcfg");
-    fs::write(
-        &invalid_root_manifest,
-        stack_source.replace(&package_root, &"zz".repeat(32)),
-    )
-    .unwrap();
-    let refusal = plan(&invalid_root_manifest).err().unwrap();
-    assert_eq!(refusal.field(), Some("manifest"));
-    assert!(refusal.to_string().contains("invalid pinned package root"));
-
-    let fixed_manifest = root.join("fixed.hcfg");
-    let fixed_source = stack_source.replace(open, fixed);
-    fs::write(&fixed_manifest, &fixed_source).unwrap();
-    let refusal = plan(&fixed_manifest).err().unwrap();
-    assert_eq!(refusal.field(), Some("manifest"));
-    assert!(
-        refusal
-            .to_string()
-            .contains("app-policy requires an attested recipe")
-    );
-
-    let missing_digest = "ef".repeat(32);
-    fs::write(
-        &fixed_manifest,
-        fixed_source.replace(
-            "role: Template,",
-            &format!(r#"role: Template, recipe: Some("{missing_digest}"),"#),
-        ),
-    )
-    .unwrap();
-    let refusal = plan(&fixed_manifest).err().unwrap();
-    assert_eq!(refusal.field(), Some("template"));
-    assert!(refusal.to_string().contains("Places `apps`"));
+    let release = root.join("release");
+    {
+        use crate::operator_cli::app_fixture::{Member, workspace};
+        workspace(
+            &release,
+            &[Member::plain("front"), Member::plain("worker")],
+            &["app.host(front)".into(), "app.host(worker)".into()],
+        );
+    }
+    let bound = [("front", &hub_hex), ("worker", &int_hex)].map(|(k, v)| (k.to_owned(), v.clone()));
 
     let sock_path = state.join("operator.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
@@ -498,10 +399,10 @@ fn deploy_already_at_single_and_mixed_stack() {
 
     let server = thread::spawn(move || {
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::ObserveGroup("cenote-hub".into()));
+        assert_eq!(req, Ask::ObserveGroup("front".into()));
         write_ans(
             &mut s,
-            Answer::Precondition(existing_precondition("cenote-hub", 4)),
+            Answer::Precondition(existing_precondition("front", 4)),
         );
         drop(s);
 
@@ -517,18 +418,18 @@ fn deploy_already_at_single_and_mixed_stack() {
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::ObserveGroup("cenote-hub".into()));
+        assert_eq!(req, Ask::ObserveGroup("front".into()));
         write_ans(
             &mut s,
-            Answer::Precondition(existing_precondition("cenote-hub", 4)),
+            Answer::Precondition(existing_precondition("front", 4)),
         );
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::ObserveGroup("cenote-integrations".into()));
+        assert_eq!(req, Ask::ObserveGroup("worker".into()));
         write_ans(
             &mut s,
-            Answer::Precondition(existing_precondition("cenote-integrations", 5)),
+            Answer::Precondition(existing_precondition("worker", 5)),
         );
         drop(s);
 
@@ -546,17 +447,8 @@ fn deploy_already_at_single_and_mixed_stack() {
                 else {
                     panic!("expected an attested root");
                 };
-                if subject.name == "cenote-hub" {
+                if subject.name == "front" {
                     assert_eq!(recipe, hub_hash_bytes);
-                    let [class] = registration.classes.as_slice() else {
-                        panic!("expected one class on the Hub");
-                    };
-                    assert_eq!(class.param, "apps");
-                    assert_eq!(class.code, Code::Published(vec![[0xbe; 32]], 8));
-                    assert_eq!(
-                        class.ceiling.lines().collect::<Vec<_>>(),
-                        ["Clock", "Random", "Tasks"]
-                    );
                 }
                 StackReceipt {
                     name: subject.name,
@@ -596,7 +488,7 @@ fn deploy_already_at_single_and_mixed_stack() {
 
         let (mut s, req) = accept_pinned(&listener);
         let Ask::Begin(int_id, ..) = req else {
-            panic!("expected Begin for cenote-integrations");
+            panic!("expected Begin for worker");
         };
         for lo in 1..=4 {
             write_ans(
@@ -605,7 +497,7 @@ fn deploy_already_at_single_and_mixed_stack() {
                     int_id.clone(),
                     Principal::Uid(operator_uid()),
                     Group {
-                        name: "cenote-integrations".into(),
+                        name: "worker".into(),
                         incarnation: 5,
                     },
                     Input::Attested(int_hash_bytes.clone()),
@@ -620,7 +512,7 @@ fn deploy_already_at_single_and_mixed_stack() {
                 int_id,
                 Principal::Uid(operator_uid()),
                 Group {
-                    name: "cenote-integrations".into(),
+                    name: "worker".into(),
                     incarnation: 5,
                 },
                 Input::Attested(int_hash_bytes.clone()),
@@ -640,18 +532,18 @@ fn deploy_already_at_single_and_mixed_stack() {
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::ObserveGroup("cenote-hub".into()));
+        assert_eq!(req, Ask::ObserveGroup("front".into()));
         write_ans(
             &mut s,
-            Answer::Precondition(existing_precondition("cenote-hub", 4)),
+            Answer::Precondition(existing_precondition("front", 4)),
         );
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::ObserveGroup("cenote-integrations".into()));
+        assert_eq!(req, Ask::ObserveGroup("worker".into()));
         write_ans(
             &mut s,
-            Answer::Precondition(existing_precondition("cenote-integrations", 5)),
+            Answer::Precondition(existing_precondition("worker", 5)),
         );
         drop(s);
 
@@ -677,10 +569,10 @@ fn deploy_already_at_single_and_mixed_stack() {
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::ObserveGroup("cenote-hub".into()));
+        assert_eq!(req, Ask::ObserveGroup("front".into()));
         write_ans(
             &mut s,
-            Answer::Precondition(existing_precondition("cenote-hub", 4)),
+            Answer::Precondition(existing_precondition("front", 4)),
         );
         drop(s);
         let (mut s, req) = accept_pinned(&listener);
@@ -693,7 +585,7 @@ fn deploy_already_at_single_and_mixed_stack() {
                 id,
                 Principal::Uid(operator_uid()),
                 Group {
-                    name: "cenote-hub".into(),
+                    name: "front".into(),
                     incarnation: 4,
                 },
                 Input::Attested(hub_hash_bytes),
@@ -738,7 +630,7 @@ fn deploy_already_at_single_and_mixed_stack() {
         env.outcome.effect,
         crate::operator_cli::finite::Effect::None
     );
-    assert_eq!(env.target.as_ref().unwrap()["group"], "cenote-hub");
+    assert_eq!(env.target.as_ref().unwrap()["group"], "front");
     assert_eq!(env.target.as_ref().unwrap()["incarnation"], "4");
     assert_eq!(env.result_ref()["already_at"], true);
     assert_eq!(env.result_ref()["recipe"], hub_hex);
@@ -751,22 +643,18 @@ fn deploy_already_at_single_and_mixed_stack() {
         env.text
     );
 
-    let Action::Invoke(Invocation::Deploy(req)) = parse(
-        [
-            "deploy",
-            stack_manifest.to_str().unwrap(),
+    let req = crate::operator_cli::app_fixture::deploy(
+        &[
+            release.to_str().unwrap(),
             "--code-store",
             code_dir.to_str().unwrap(),
             "--context",
             pin.to_str().unwrap(),
             "--wait=500ms",
             "--json",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap() else {
-        panic!("expected deploy");
-    };
+        ],
+        &bound,
+    );
     let mut env = Envelope::read("deploy");
     env.contract = crate::operator_cli::finite::ContractMode::Submit;
     submit::submit_for_test(req, &mut env).unwrap();
@@ -774,37 +662,31 @@ fn deploy_already_at_single_and_mixed_stack() {
     assert_eq!(env.outcome.kind, "StackSaved");
     let roots = env.result_ref()["roots"].as_array().unwrap();
     assert_eq!(roots.len(), 2);
-    assert_eq!(roots[0]["group"], "cenote-hub");
+    assert_eq!(roots[0]["group"], "front");
     assert_eq!(roots[0]["outcome"]["kind"], "AlreadyAt");
     assert_eq!(roots[0]["result"]["recipe"], hub_hex);
-    assert_eq!(roots[1]["group"], "cenote-integrations");
+    assert_eq!(roots[1]["group"], "worker");
     assert_eq!(roots[1]["outcome"]["kind"], "Completed");
     assert!(
         env.text
             .iter()
-            .any(|line| line.contains("cenote-hub") && line.contains("already at")),
+            .any(|line| line.contains("front") && line.contains("already at")),
         "missing stack member already at text: {:?}",
         env.text
     );
 
-    let Action::Invoke(Invocation::Deploy(req)) = parse(
-        [
-            "deploy",
-            "stack.hcfg",
-            "--source",
-            root.to_str().unwrap(),
+    let req = crate::operator_cli::app_fixture::deploy(
+        &[
+            release.to_str().unwrap(),
             "--code-store",
             code_dir.to_str().unwrap(),
             "--context",
             pin.to_str().unwrap(),
             "--wait",
             "--json",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap() else {
-        panic!("expected deploy");
-    };
+        ],
+        &bound,
+    );
     let mut env = Envelope::read("deploy");
     env.contract = crate::operator_cli::finite::ContractMode::Submit;
     submit::submit_for_test(req, &mut env).unwrap();
@@ -862,97 +744,120 @@ fn deploy_already_at_single_and_mixed_stack() {
 #[path = "stack_frame_law.rs"]
 mod stack_frame;
 
+/// A pinned and a published class of one template lower to the same ceiling, and only the
+/// pinned one carries the template's recipe.
 #[test]
 fn pinned_and_published_classes_lower_the_same_valued_ceiling() {
+    use crate::operator::Code;
+    use crate::operator_cli::app_fixture::{Member, workspace};
     use crate::operator_cli::{config, preview};
 
     let temp = tempfile::tempdir().unwrap();
-    let manifest = temp.path().join("hirsel.hcfg");
-    let recipe = "a".repeat(64);
-    let grants = r#"Foreign("local/child@1/native/Interface"),
-        Exec(policy: "exec.hcfg", profiles: ["worker"]),
-        Secret(parameter: "token", source: Sealed("api"), policy: "tls_send(api.example.test)"),
-        Cred(parameter: "bucket", source: "sealed:bucket_api", policy: "mac"),
-        Net(Connect(cidr: "0.0.0.0/0", first_port: 443, last_port: 443, public_only: Some(true)))"#;
-    let write = |grants, room| {
-        std::fs::write(
-            &manifest,
-            format!(
-                r#"pkg_v1.Stack(members: [
-    ("hub", StackMember(role: Root, recipe: Some("{recipe}"), package: Package(
-        name: "local/hub", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
-        sources: [], dependencies: [], program: Some(Program()),
-        deploy: Some(Deploy(places: [
-            Class(param: "fixed", code: Pinned("child"), children: 1, retire: Delete, {room}),
-            Class(param: "apps", code: Published("child", 2), children: 1, retire: Delete,
-                  origin: Some(Suffix("*.apps.example")), {room}),
-        ])),
-    ))),
-    ("child", StackMember(role: Template, recipe: Some("{recipe}"), package: Package(
-        name: "local/child", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
-        sources: [], dependencies: [],
-        program: Some(Program({grants})), deploy: Some(Deploy(places: [])),
-    ))),
-])"#
-            ),
-        )
-        .unwrap();
+    let child = Member {
+        key: "child",
+        grants: r#"Clock, Random, Tasks, ReadOnlyDir("assets"), Dir("store"), Dir("extra")"#,
+        params: "",
     };
-    write(format!("grants: Some([{grants}])"), "");
-    let plan = config::group(&manifest, Some("hub"), &[]).unwrap();
-    let [pinned, published] = plan.registration.classes.as_slice() else {
+    workspace(
+        temp.path(),
+        &[Member::plain("hub"), child],
+        &[
+            "app.host(hub)".into(),
+            r#"app.class(hub, "fixed", app.pinned(app.template("worker", "child")), 1, 1024, app.Delete, app.Process, false)"#.into(),
+            r#"app.class(hub, "apps", app.published(app.template("worker", "child"), 2), 1, 1024, app.Delete, app.Process, false)"#.into(),
+        ],
+    );
+    let recipe = "a".repeat(64);
+    let recipes = [("hub", &recipe), ("worker", &recipe)]
+        .map(|(k, v)| (k.to_owned(), v.clone()))
+        .into();
+    let declaration =
+        config::Declaration::open(hirsel_compiler_id::IDENTITY, temp.path(), &[], &recipes)
+            .unwrap();
+    let plan = declaration.group("hub").unwrap();
+    let [published, pinned] = plan.registration.classes.as_slice() else {
         panic!("expected both classes");
     };
-    let pinned = preview::class_json(pinned, "t", "hub", false);
-    let published = preview::class_json(published, "t", "hub", false);
-    assert_eq!(pinned["ceiling"], published["ceiling"]);
-    assert_eq!(pinned["warnings"], published["warnings"]);
-    assert_eq!(published["origin"], "*.apps.example");
-    let shown = published.to_string();
-    for line in [
-        "Foreign",
-        "Exec",
-        "Secret",
-        "Cred",
-        "Connect 0.0.0.0/0 443-443 public",
-        "HOST: this code can act as this host's operator",
-        "peer can echo",
-    ] {
-        assert!(shown.contains(line), "missing {line}: {shown}");
-    }
-
-    write(
-        format!("grants: Some([{grants}])"),
-        r#"room: Some(Pool("shared"))"#,
-    );
-    let refusal = config::group(&manifest, Some("hub"), &[]).err().unwrap();
-    assert!(refusal.to_string().contains("requires room: Process"));
-
-    write(r#"grants: Some([Secret(parameter: "tls", source: Sealed("api"), policy: "tls_serve"), Cred(parameter: "aws", source: "sealed:app", policy: "kdf"), Net(Connect(cidr: "127.0.0.1/32", first_port: 443, last_port: 443))])"#.into(), "");
-    let plan = config::group(&manifest, Some("hub"), &[]).unwrap();
-    let rooms = plan
-        .registration
-        .classes
-        .iter()
-        .map(|class| preview::class_json(class, "", "hub", false)["room"].clone())
-        .collect::<Vec<_>>();
+    assert_eq!(pinned.code, Code::Pinned([0xaa; 32]));
+    assert_eq!(published.code, Code::Published(vec![], 2));
     assert_eq!(
-        rooms,
+        published.ceiling.lines().collect::<Vec<_>>(),
         [
-            serde_json::json!({"pool":"hub"}),
-            serde_json::json!({"pool":"hub/apps"})
+            "Clock",
+            "Random",
+            "Tasks",
+            "ReadOnlyDir=assets",
+            "Dir=extra"
         ]
     );
-
-    write(String::new(), r#"room: Some(Pool("shared"))"#);
-    let plan = config::group(&manifest, Some("hub"), &[]).unwrap();
-    for class in &plan.registration.classes {
-        let preview = preview::class_json(class, "t", "hub", false);
-        assert_eq!(preview["ceiling"], serde_json::json!([]));
-        assert!(
-            preview
-                .to_string()
-                .contains("every class that runs in pool `shared` share a PID")
-        );
+    let [pinned, published] =
+        [pinned, published].map(|class| preview::class_json(class, "t", "hub", false));
+    assert_eq!(pinned["ceiling"], published["ceiling"]);
+    let bound = [
+        ("hub".to_owned(), recipe.clone()),
+        ("worker".to_owned(), recipe),
+    ];
+    let env = offline_release(&[temp.path().to_str().unwrap()], &bound).unwrap();
+    let result = env.result_ref();
+    assert_eq!(
+        result["app"]["class_ceilings"]["worker"],
+        serde_json::json!([
+            "Clock",
+            "Random",
+            "Tasks",
+            r#"ReadOnlyDir("assets")"#,
+            r#"Dir("extra")"#
+        ])
+    );
+    let places = result["roots"][0]["create"]["places"].as_array().unwrap();
+    assert_eq!(places.len(), 2);
+    for expected in [pinned, published] {
+        let place = places
+            .iter()
+            .find(|p| p["param"] == expected["param"])
+            .unwrap();
+        assert_eq!(place["ceiling"], expected["ceiling"]);
     }
+}
+
+/// An unbound Pinned class template is an unresolved slot of the plan, not a refusal of it;
+/// delivery still refuses the root until the template's recipe is bound.
+#[test]
+fn unbound_pinned_template_plans_unresolved_and_refuses_delivery() {
+    use crate::operator_cli::app_fixture::{Member, workspace};
+    use crate::operator_cli::config;
+
+    let temp = tempfile::tempdir().unwrap();
+    workspace(
+        temp.path(),
+        &[Member::plain("hub"), Member::plain("child")],
+        &[
+            "app.host(hub)".into(),
+            r#"app.class(hub, "fixed", app.pinned(app.template("worker", "child")), 1, 1024, app.Delete, app.Process, false)"#.into(),
+        ],
+    );
+    let hub = [("hub".to_owned(), "a".repeat(64))];
+    let env = offline_release(&[temp.path().to_str().unwrap()], &hub).unwrap();
+    let result = env.result_ref();
+    assert!(
+        result["app"]["unresolved"]
+            .as_array()
+            .unwrap()
+            .contains(&"missing required recipe worker".into()),
+        "{result}"
+    );
+    assert_eq!(result["unresolved"], serde_json::json!(["hub"]));
+    assert_eq!(
+        result["roots"][0]["unbound_templates"],
+        serde_json::json!(["worker"])
+    );
+
+    let recipes = hub.into();
+    let declaration =
+        config::Declaration::open(hirsel_compiler_id::IDENTITY, temp.path(), &[], &recipes)
+            .unwrap();
+    assert_eq!(
+        declaration.group("hub").err().unwrap().to_string(),
+        "Places `fixed`: missing required recipe worker"
+    );
 }

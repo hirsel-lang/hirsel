@@ -359,6 +359,7 @@ pub(super) fn capture_member(
         bindings: BTreeMap::new(),
         files,
         foreign,
+        extension: package.content_extension(),
     };
     Ok((content, tests, refusal_cases))
 }
@@ -382,6 +383,7 @@ impl Member {
             directory_id: None,
             toolchain: false,
             supplied: false,
+            closed_example: false,
             ceilings: BTreeMap::new(),
             tests: BTreeMap::new(),
             refusal_cases: Vec::new(),

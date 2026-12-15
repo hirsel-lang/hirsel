@@ -644,6 +644,24 @@ session_wire!(Event, "event tag", w, r;
     45 => DevEdit(sequence, child, command) {
         w.u64(*sequence); child.put(w); command.put(w);
     } => Self::DevEdit(r.u64()?, Child::get(r)?, HostCommand::get(r)?),
+    62 => DevClasses(sequence, member, assembly, checked, approved) {
+        w.u64(*sequence); w.bytes(member.as_bytes()); w.bytes(assembly);
+        w.len(checked.len());
+        for (slot, line) in checked { w.u32(*slot); line.put(w); }
+        w.len(approved.len());
+        for line in approved { line.put(w); }
+    } => {
+        let (sequence, member, assembly) = (r.u64()?, r.string()?, r.bytes()?);
+        let n = r.count(8)?;
+        let checked = (0..n)
+            .map(|_| Ok((r.u32()?, crate::operator::ClassLine::get(r)?)))
+            .collect::<io::Result<_>>()?;
+        let n = r.count(8)?;
+        let approved = (0..n)
+            .map(|_| crate::operator::ClassLine::get(r))
+            .collect::<io::Result<_>>()?;
+        Self::DevClasses(sequence, member, assembly, checked, approved)
+    },
     48 => ForkPointRead(a, g, raw) { a.put(w); w.u64(*g); w.bytes(raw); }
         => Self::ForkPointRead(Attempt::get(r)?, r.u64()?, r.bytes()?),
     49 => BucketForkFounded(a, g, p, raw) { a.put(w); w.u64(*g); w.u64(*p); w.bytes(raw); }

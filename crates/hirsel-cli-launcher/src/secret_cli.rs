@@ -1,4 +1,4 @@
-use crate::operator_cli::config::{Declaration, SealedBinding, resolve_manifest};
+use crate::operator_cli::config::{Declaration, SealedBinding};
 use crate::sealed_store::{self, SecretMeta, Vault};
 use hirsel_cli_args::{Request, SecretOption as Opt};
 use hirsel_config_schema::host_v1::{Binding, DnsProviderSpec, FleetDnsSteering, Host};
@@ -159,14 +159,15 @@ fn reconcile(
 }
 
 fn render_manifest_status(
+    compiler: hirsel_core_ids::CompilerIdentity,
     vault: &Vault,
     state: &Path,
     manifest_arg: &Path,
     settings_arg: Option<&Path>,
     json: bool,
 ) -> Result<i32, Error> {
-    let manifest_path = resolve_manifest(manifest_arg)?;
-    let declaration = Declaration::read(&manifest_path, &[])?;
+    let declaration = Declaration::open(compiler, manifest_arg, &[], &Default::default())
+        .map_err(|f| f.to_string())?;
     let required = declaration.sealed_bindings()?;
     let host_bound = host_sealed_bindings(state, settings_arg)?;
     let (host, installed) = vault.inventory()?;
@@ -186,7 +187,7 @@ fn render_manifest_status(
             "seal": host.mode,
             "recipient": host.recipient,
             "recovery": host.recovery,
-            "manifest": manifest_path.display().to_string(),
+            "manifest": manifest_arg.display().to_string(),
             "summary": {
                 "present": present,
                 "missing": missing,
@@ -281,7 +282,10 @@ fn key(text: &str) -> Result<Key, Error> {
         .and_then(|v| v.try_into().ok())
         .ok_or_else(|| "expected a 32-byte public key in hex".into())
 }
-pub fn run(request: Request<Opt>) -> Result<i32, Error> {
+pub fn run(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    request: Request<Opt>,
+) -> Result<i32, Error> {
     let mut state = None;
     let mut context = None;
     let mut manifest = None;
@@ -343,6 +347,7 @@ pub fn run(request: Request<Opt>) -> Result<i32, Error> {
         "secret status" => {
             if let Some(manifest_arg) = manifest.as_deref() {
                 return render_manifest_status(
+                    compiler,
                     &vault,
                     &state,
                     manifest_arg,

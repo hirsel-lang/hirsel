@@ -434,3 +434,113 @@ fn recorded_edits_preserve_unaffected_callers_and_reject_damage() {
     assert_eq!(repaired.root, base.root);
     assert_eq!(run(&repaired, 3), initial);
 }
+
+#[test]
+fn a_bound_constant_edit_rechecks_the_clients_that_construct_the_record() {
+    use hirsel_core_layout::driver_abi::{BoundEndpoint, FieldBoundDecl};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let outer = "pub fn call() -> u64 { client.Budget(n: 8u64).n }\n";
+    let request = |max: u64| {
+        let source = format!("pub type Budget {{ n: u64 }}\npub const MAX: u64 = {max}\n");
+        let mut request = pair(dir, "sample", &source, outer);
+        request.inputs.packages[0]
+            .namespace
+            .as_mut()
+            .unwrap()
+            .bounds = vec![FieldBoundDecl::Unsigned {
+            module: "sample".into(),
+            record: "Budget".into(),
+            field: "n".into(),
+            min: BoundEndpoint::Literal(1),
+            max: BoundEndpoint::Constant {
+                module: "sample".into(),
+                name: "MAX".into(),
+            },
+        }];
+        request
+    };
+    let wide = check(&mut driver, request(10));
+    assert!(wide.accepted(), "{:?}", wide.diagnostics);
+    // The client's body is unchanged and names only the record; the interval it
+    // was checked against is not.
+    let narrow = check(&mut driver, request(5));
+    assert!(
+        narrow.diagnostics.iter().any(|d| d.rule == "LANG-22"),
+        "{:?}",
+        narrow.diagnostics
+    );
+}
+
+/// A bound declared in a package's `bounds:` header reaches the check of every
+/// client that constructs the record, through the manifest, the workspace and
+/// the assembled package dir. Bug: the header row is dropped on the way in, so
+/// a client constructing `Budget(n: 1025)` against `1..=MAX` with `MAX = 1024`
+/// is accepted.
+#[test]
+fn a_header_bound_refuses_a_client_construction_out_of_range() {
+    use hirsel_pkg::package_workspace::Workspace;
+    use hirsel_pkg_registry::{package_resolve::Resolution, package_sources::PackageSources};
+    use std::fs;
+
+    let tree = tempfile::tempdir().unwrap();
+    let root = tree.path();
+    fs::write(
+        root.join("hirsel.hcfg"),
+        r#"pkg_v1.Workspace(members: ["limits", "app"])"#,
+    )
+    .unwrap();
+    for name in ["limits", "app"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    fs::write(
+        root.join("limits/hirsel.hcfg"),
+        r#"pkg_v1.Package(name: "fixture.test/limits", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("budget.hirsel", "budget")], dependencies: [], bounds: Some([Unsigned(module: "budget", record: "Budget", field: "n", min: Literal(1), max: Constant(module: "budget", name: "MAX"))]))"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("limits/budget.hirsel"),
+        "pub const MAX: u64 = 1024\npub type Budget { n: u64 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/hirsel.hcfg"),
+        r#"pkg_v1.Package(name: "fixture.test/app", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [("limits", Path(package: "fixture.test/limits", major: 1, path: "../limits", authority: []))])"#,
+    )
+    .unwrap();
+
+    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let mut refused = |n: u64| {
+        fs::write(
+            root.join("app/main.hirsel"),
+            format!(
+                "pub fn budget() -> limits.budget.Budget {{ limits.budget.Budget(n: {n}u64) }}\n"
+            ),
+        )
+        .unwrap();
+        let workspace = Workspace::discover(&root.join("app")).unwrap().unwrap();
+        let member = workspace.selected().unwrap().clone();
+        let resolved = Resolution::resolve(
+            workspace,
+            PackageSources::new(Some(root.join("packages"))).unwrap(),
+            false,
+        )
+        .unwrap();
+        let pkg = resolved.package_dir(&member, false, || Ok(None)).unwrap();
+        let mut request = CheckRequest::from_app(pkg, None, &root.join("store")).unwrap();
+        request.entry = None;
+        let product = check(&mut driver, request);
+        let refused = product.diagnostics.iter().any(|d| d.rule == "LANG-22");
+        assert!(
+            refused || product.accepted(),
+            "{n}: {:?}",
+            product.diagnostics
+        );
+        refused
+    };
+    assert!(refused(1025));
+    assert!(refused(0));
+    assert!(!refused(1024));
+    assert!(!refused(1));
+}

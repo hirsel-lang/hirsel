@@ -34,6 +34,7 @@ import tempfile
 import compute_smoke
 import darwin_foreign
 import hcfg
+import toolchain_programs
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -524,8 +525,10 @@ def build(output, work, archives):
     run(['/usr/bin/codesign', '--force', '--sign', '-', pack_host])
     programs = ROOT / 'tools/toolchain-dist/toolchain_programs.py'
     packages = hcfg.read(ROOT / 'core/programs/toolchain-packages.hcfg', 'toolchain_v1.Packages')['packages']
+    examples = [arg for name, example in toolchain_programs.closed_examples(ROOT / 'core/programs', packages).items()
+                for arg in ('--closed-example', f'{name}={example}')]
     run([sys.executable, programs, 'pack', compiler, ROOT / 'core/programs', output / 'core-packages', scratch / 'packs',
-         *packages], env=install)
+         *packages, *examples], env=install)
     run([compiler, 'toolchain-images', output], env=install)
     host = scratch / 'platform_main'
     receiver = 'hirsel-store-retain'

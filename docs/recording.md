@@ -95,6 +95,13 @@ Place writes the same journal and checkpoints as an unrecorded one. `hirsel tape
 re-runs the start offline, on the same build or, with `--backend` or `--release`, on another
 build of the same revision (below).
 
+A driver release (PLANNED) records its durable release identity
+([driver host dispatch](spec/launch.md#driver-host-dispatch)) and the selected Host
+operation. Replay is a grant-free Host operation over the recorded registration and
+schema of the admitted generation; it acquires no serving input and never calls the
+producer. A recording whose release identity differs from the admitted one is refused
+before replay starts.
+
 | Entry point | Where recording starts |
 |---|---|
 | VOPR seed replay | The campaign starts a recording executable for the seed. The executable captures from the seed's entry. When it reproduces a history failure, the nightly report retains the tape and prints a same-build replay command for the group sample. The command uses the matching native executable in the night's bundle. [Seed runner](../tools/sim-campaign) |

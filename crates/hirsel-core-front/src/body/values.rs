@@ -741,6 +741,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
             }
         }
+        if case.is_none() {
+            self.check_field_bounds(d, &plan);
+        }
         if found.iter().any(Option::is_none) {
             if self.defer_for_call_context() {
                 return (self.partial(lit.unwrap_or(own), &found), None);
@@ -821,6 +824,38 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         self.temp(ty, Some(p));
         (ty, Some(p))
+    }
+}
+
+impl Cx<'_, '_, '_> {
+    /// LANG-22: each operand of a bounded field that is a constant expression is
+    /// tested against the interval on every target; any other operand is the
+    /// declaring library's to validate. Constructors, emitted and put literals all
+    /// check here.
+    pub(super) fn check_field_bounds(
+        &mut self,
+        d: DeclId,
+        plan: &[crate::constructor_fields::Supplied],
+    ) {
+        let p = self.p;
+        for bound in p.field_bounds.of(d) {
+            let i = bound.field as usize;
+            let Some(supplied) = plan.iter().find(|s| s.field == i) else {
+                continue;
+            };
+            let Some(values) = p.bounded_operands.get(&(self.at, supplied.operand)) else {
+                continue;
+            };
+            let site = p.site_span(self.at, self.span(supplied.operand));
+            if let Some(mut r) = values.iter().find_map(|v| match v.data {
+                crate::ConstData::Bits(bits) => p.bound_refusal(d, i, bits, site),
+                _ => None,
+            }) {
+                // A body's record cites only its own item; the message names the field.
+                r.causal.clear();
+                self.push_refusal(r);
+            }
+        }
     }
 }
 

@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from deploy_e2e_processes import descendants, fence_store_owner, store_holders
-from deploy_e2e_golden_manifest import SECRET_NAME, render_stack_manifest
+from deploy_e2e_golden_manifest import SECRET_NAME, golden_deploy_args, stage_golden_app
 
 
 FIXTURE_ROOT = Path("tools/tests/fixtures/deploy-golden-path")
@@ -479,22 +479,22 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
     sidecar_v1 = recipes["sidecar"]
     mark(f"built {len(build_specs)} recipes")
 
-    manifest_v1 = work / "stack-v1.hcfg"
-    manifest_hub_v2 = work / "stack-hub-v2.hcfg"
-    manifest_v2 = work / "stack-v2.hcfg"
-    manifests = [(manifest_v1, hub_v1, "1.0.0", sidecar_v1, "1.0.0")]
+    app_v1 = work / "app-v1"
+    app_hub_v2 = work / "app-hub-v2"
+    app_v2 = work / "app-v2"
+    apps = [(app_v1, hub_v1, "1.0.0", sidecar_v1, "1.0.0")]
     if not hub_calls_only:
         hub_v2, sidecar_v2 = recipes["hub-v2"], recipes["sidecar-v2"]
         assert hub_v1 != hub_v2 and sidecar_v1 != sidecar_v2
-        manifests.extend([
-            (manifest_hub_v2, hub_v2, "1.1.0", sidecar_v1, "1.0.0"),
-            (manifest_v2, hub_v2, "1.1.0", sidecar_v2, "1.1.0"),
+        apps.extend([
+            (app_hub_v2, hub_v2, "1.1.0", sidecar_v1, "1.0.0"),
+            (app_v2, hub_v2, "1.1.0", sidecar_v2, "1.1.0"),
         ])
-    for manifest, hub_recipe, hub_version, sidecar_recipe, sidecar_version in manifests:
-        manifest.write_text(render_stack_manifest(
-            hub_recipe, hub_version, sidecar_recipe, sidecar_version, item_v1, "1.0.0", sidecar_v1,
-        ))
-        run_cli(hirsel, env, "data", "check", manifest)
+    deploy_args_by_app = {}
+    for app_dir, hub_recipe, hub_version, sidecar_recipe, sidecar_version in apps:
+        stage_golden_app(app_dir, hub_version=hub_version, sidecar_version=sidecar_version, item_version="1.0.0")
+        deploy_args_by_app[app_dir] = golden_deploy_args(hub_recipe, sidecar_recipe, item_v1, sidecar_v1)
+        run_cli(hirsel, env, "inspect", app_dir, "--json")
 
     hub_addr = free_address()
     sidecar_addr = free_address()
@@ -515,18 +515,9 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
 
     plan_out = work / "offline-plan.json"
     offline = run_json(
-        hirsel,
-        env,
-        "deploy",
-        manifest_v1,
-        "--code-store",
-        code_store,
-        "--plan",
-        "--offline",
-        "--plan-out",
-        plan_out,
-        *member_settings,
-        "--json",
+        hirsel, env, "deploy", app_v1, *deploy_args_by_app[app_v1],
+        "--code-store", code_store, "--plan", "--offline", "--plan-out", plan_out,
+        *member_settings, "--json",
     )
     assert offline["exit"] == 0 and offline["result"]["mode"] == "offline", offline
     written_plan = json.loads(plan_out.read_text())
@@ -560,16 +551,17 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
         contexts_file = config_home / "hirsel/contexts.json"
         assert contexts_file.is_file(), "hirsel login --local did not persist contexts.json"
 
-        missing = run_json(hirsel, env, "secret", "status", "--manifest", manifest_v1, "--json", expected_code=1)
+        missing = run_json(hirsel, env, "secret", "status", "--manifest", app_v1, "--json", expected_code=1)
         assert missing["exit"] == 1 and missing["result"]["summary"]["missing"] == 1, missing
 
         run_cli(hirsel, env, "secret", "set", SECRET_NAME, binary_stdin=SECRET_VALUE)
-        present = run_json(hirsel, env, "secret", "status", "--manifest", manifest_v1, "--json")
+        present = run_json(hirsel, env, "secret", "status", "--manifest", app_v1, "--json")
         assert present["exit"] == 0 and present["result"]["summary"]["present"] == 1 and present["result"]["summary"]["missing"] == 0
 
         def pending_creation(*settings):
             pending = run_json(
-                hirsel, env, "deploy", manifest_v1, "--code-store", code_store, *member_settings,
+                hirsel, env, "deploy", app_v1, *deploy_args_by_app[app_v1],
+                "--code-store", code_store, *member_settings,
                 *settings, "--approve", "held", "--wait", "--json", expected_code=75,
             )
             roots = {row["group"]: row for row in pending["result"]["roots"]}
@@ -831,7 +823,8 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
             hirsel,
             env,
             "deploy",
-            manifest_hub_v2,
+            app_hub_v2,
+            *deploy_args_by_app[app_hub_v2],
             "--code-store",
             code_store,
             "--set",
@@ -914,7 +907,8 @@ def run_golden_path(hirsel, work, hub_calls_only=False):
             == "item-v1:packed-v2-val"
         )
         updated = run_json(
-            hirsel, env, "deploy", manifest_v2, "--code-store", code_store, *member_settings,
+            hirsel, env, "deploy", app_v2, *deploy_args_by_app[app_v2],
+            "--code-store", code_store, *member_settings,
             "--set", f"deploy.stack.previous={deployed_v2['result']['revision']}",
             "--approve", "held", "--wait", "--json",
         )

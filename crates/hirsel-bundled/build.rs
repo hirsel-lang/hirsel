@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "src/installed.rs"]
+mod installed;
 #[path = "src/vendor.rs"]
 mod vendor;
 
@@ -86,38 +88,14 @@ fn installed_row(path: &Path, installed: &[String]) -> (String, u32, Vec<Binding
         .next()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| panic!("{}: invalid version {:?}", path.display(), package.version));
-    let mut bindings = Vec::new();
-    for (alias, binding) in package.dependencies {
-        use pkg_v1::Dependency::{Path, Published, Toolchain};
-        bindings.push(match binding {
-            Toolchain {
-                package,
-                major,
-                authority,
-            } if authority.is_empty() && package == alias => (package, major, None),
-            Path {
-                package,
-                major,
-                path: relative,
-                ..
-            } if package == alias
-                && relative == format!("../{alias}")
-                && installed.contains(&alias) =>
-            {
-                (package, major, None)
-            }
-            Published {
-                package,
-                major,
-                root,
-                ..
-            } => (package, major, Some(pin(path, &alias, &root))),
-            _ => panic!(
-                "{}: dependencies.{alias}: an installed package binds std, a sibling toolchain package or a pinned published package",
-                path.display()
-            ),
-        });
-    }
+    let closed = installed::closed(package.dependencies, installed)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut bindings: Vec<Binding> = closed
+        .into_iter()
+        .map(|(alias, package, major, root)| {
+            (package, major, root.map(|root| pin(path, &alias, &root)))
+        })
+        .collect();
     bindings.sort_unstable();
     (package.name, major, bindings)
 }

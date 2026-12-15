@@ -6,7 +6,7 @@ fn submit_and_decide_commands() {
         |args: &[&str]| hirsel_cli_args::parse(args.iter().map(|word| word.to_string())).is_ok();
     for args in [
         vec!["deploy", "--recipe", &recipe, "--plan"],
-        vec!["deploy", "deploy/stack.hcfg", "--plan", "--offline"],
+        vec!["deploy", "deploy/app.hirsel", "--plan", "--offline"],
         vec!["deploy", "member", "--source", "root", "--wait=5s"],
         vec!["op", "decide", &operation, "--decision", "-"],
         vec!["op", "get", &operation, "--wait"],
@@ -145,238 +145,99 @@ fn terminal_and_document_choose_identical_wire_bytes() {
     }
 }
 
+/// A Place's `app.placement` region lowers to its root's spread; a region outside the
+/// accepted grammar and a second region for one Place are refused; and
+/// `--plan --offline` needs no context and refuses flags that would reach a host.
 #[test]
-fn pitr_single_region_direct_hcfg_and_offline_plan_agree() {
-    use super::{config, finite::Envelope, submit};
-    use hirsel_cli_args::{Action, Invocation, parse};
+fn placement_regions_lower_and_offline_plan_needs_no_context() {
+    use super::{
+        app_fixture::{Member, workspace},
+        config,
+        finite::Envelope,
+        submit,
+    };
     use std::fs;
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let stack_dir = root.join("stack");
-    fs::create_dir_all(&stack_dir).unwrap();
     let recipe = "a".repeat(64);
-    let manifest = format!(
-        r#"pkg_v1.Stack(
-    members: [("web", StackMember(
-        role: Root,
-        recipe: Some("{recipe}"),
-        package: Package(
-            name: "local/web",
-            version: "1.0.0",
-            min_hirsel: "0.4.4",
-            charge: ChargeV1,
-            sources: [("main.hirsel", "main")],
-            dependencies: [],
-            program: Some(Program(grants: Some([Clock]))),
-            deploy: Some(Deploy(
-                serve: Some([Http(["app.example.org"])]),
-                memory_bytes: Some(268435456),
-                places: [],
-                keep: Some(Keep(pitr_days: Some(30), recordings_days: None)),
-                spread: Some(Regions(["fr-par"])),
-            )),
-        ),
-    ))],
-)"#
-    );
-    let dir_manifest = stack_dir.join("hirsel.hcfg");
-    let direct_manifest = root.join("stack.hcfg");
-    fs::write(&dir_manifest, &manifest).unwrap();
-    fs::write(&direct_manifest, &manifest).unwrap();
+    let bound = [("web".to_owned(), recipe.clone())];
+    let release = |name: &str, regions: &[&str]| {
+        let dir = root.join(name);
+        let mut decls = vec![
+            "app.host(web)".to_owned(),
+            r#"http.publish(http.site("app.example.org", web))"#.to_owned(),
+            "app.limits(web, 268435456u64)".to_owned(),
+        ];
+        decls.extend(regions.iter().map(|r| format!("app.placement(web, {r:?})")));
+        workspace(&dir, &[Member::plain("web")], &decls);
+        dir
+    };
+    let group = |dir: &std::path::Path| -> Result<config::GroupPlan, String> {
+        let recipes = bound.iter().cloned().collect();
+        config::Declaration::open(hirsel_compiler_id::IDENTITY, dir, &[], &recipes)
+            .map_err(|f| f.to_string())?
+            .group("web")
+            .map_err(|e| e.to_string())
+    };
 
-    let decl = config::Declaration::read(&direct_manifest, &[]).unwrap();
-    assert!(decl.is_stack());
-    let plan = decl.group("web").unwrap();
-    assert_eq!(plan.registration.pitr_days, Some(30));
+    let single = release("single", &["fr-par"]);
+    let plan = group(&single).unwrap();
     assert_eq!(plan.spread.as_deref(), Some(&["fr-par".to_owned()][..]));
-    assert!(plan.registration.record.is_none());
-
-    let region_manifest = root.join("region.hcfg");
+    assert_eq!(plan.registration.pitr_days, None);
     let boundary = "é".repeat(64);
-    fs::write(&region_manifest, manifest.replace("fr-par", &boundary)).unwrap();
-    assert!(config::Declaration::read(&region_manifest, &[]).is_ok());
-    for invalid in [
-        boundary + "a",
+    group(&release("boundary", &[&boundary])).unwrap();
+    for (i, invalid) in [
+        boundary.clone() + "a",
         "eu\u{2028}west".into(),
         "eu\u{2029}west".into(),
-    ] {
-        fs::write(&region_manifest, manifest.replace("fr-par", &invalid)).unwrap();
-        let error = config::Declaration::read(&region_manifest, &[])
+    ]
+    .iter()
+    .enumerate()
+    {
+        let error = group(&release(&format!("invalid{i}"), &[invalid]))
             .err()
-            .expect("invalid region reached deployment planning");
-        assert!(error.to_string().contains("spread region"), "{error}");
+            .unwrap();
+        assert!(error.contains("spread region"), "{invalid:?}: {error}");
     }
-
-    let multi_manifest = root.join("multi.hcfg");
-    fs::write(
-        &multi_manifest,
-        manifest.replace(r#"["fr-par"]"#, r#"["fr-par", "nl-ams"]"#),
-    )
-    .unwrap();
-    let multi_decl = config::Declaration::read(&multi_manifest, &[]).unwrap();
-    let err = multi_decl
-        .group("web")
+    let error = group(&release("multi", &["fr-par", "nl-ams"]))
         .err()
-        .expect("multi-region spread must be refused on single host");
-    assert!(err.to_string().contains("multi-region"), "{err}");
+        .unwrap();
+    assert!(error.contains("conflicting destination web"), "{error}");
 
     let run_submit = |args: &[&str]| -> (Result<(), super::finite::Failure>, Envelope) {
-        let Action::Invoke(Invocation::Deploy(req)) =
-            parse(args.iter().map(|s| (*s).to_owned())).unwrap()
-        else {
-            panic!("expected deploy invocation for {args:?}");
-        };
+        let req = super::app_fixture::deploy(args, &bound);
         let mut env = Envelope::read("deploy");
         env.contract = super::finite::ContractMode::Submit;
         let res = submit::submit_for_test(req, &mut env);
         (res, env)
     };
+    let target = single.to_str().unwrap();
+    let (res, env) = run_submit(&[target, "--plan", "--offline", "--json"]);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(env.contract, super::finite::ContractMode::Plan);
+    assert_eq!(env.exit, 0);
+    assert_eq!(env.outcome.kind, "Planned");
+    assert_eq!(env.outcome.effect, super::finite::Effect::None);
+    let result = env.result_ref();
+    assert_eq!(result["mode"], "offline");
+    let roots = result["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0]["group"], "web");
+    assert_eq!(roots[0]["recipe"], recipe);
+    assert_eq!(roots[0]["recipe_resolved"], false);
+    assert_eq!(roots[0]["create"]["spread"], serde_json::json!(["fr-par"]));
 
-    let no_pitr = manifest.replace("pitr_days: Some(30)", "pitr_days: None");
-    let no_pitr_dir = root.join("stack-no-pitr");
-    fs::create_dir_all(&no_pitr_dir).unwrap();
-    let no_pitr_direct = root.join("stack-no-pitr.hcfg");
-    fs::write(no_pitr_dir.join("hirsel.hcfg"), &no_pitr).unwrap();
-    fs::write(&no_pitr_direct, &no_pitr).unwrap();
-    for target in [
-        no_pitr_dir.to_str().unwrap(),
-        no_pitr_direct.to_str().unwrap(),
-    ] {
-        let (res, env) = run_submit(&["deploy", target, "--plan", "--offline", "--json"]);
-        assert!(res.is_ok(), "{target}: {res:?}");
-        assert_eq!(env.contract, super::finite::ContractMode::Plan);
-        assert_eq!(env.exit, 0);
-        assert_eq!(env.outcome.kind, "Planned");
-        assert_eq!(env.outcome.effect, super::finite::Effect::None);
-        let result = env.result_ref();
-        assert_eq!(result["mode"], "offline");
-        assert_eq!(result["stack"], "web");
-        let roots = result["roots"].as_array().unwrap();
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0]["group"], "web");
-        assert_eq!(roots[0]["recipe"], recipe);
-        assert_eq!(roots[0]["recipe_resolved"], false);
-        assert_eq!(roots[0]["create"]["pitr_days"], serde_json::Value::Null);
-        assert_eq!(roots[0]["create"]["spread"], serde_json::json!(["fr-par"]));
-    }
-
-    let single_pitr = root.join("single-pitr.hcfg");
-    fs::write(
-        &single_pitr,
-        r#"pkg_v1.Package(
-            name: "local/web",
-            version: "1.0.0",
-            min_hirsel: "0.4.4",
-            charge: ChargeV1,
-            sources: [("main.hirsel", "main")],
-            dependencies: [],
-            program: Some(Program(grants: Some([Clock]))),
-            deploy: Some(Deploy(
-                serve: Some([Http(["app.example.org"])]),
-                memory_bytes: Some(268435456),
-                places: [],
-                keep: Some(Keep(pitr_days: Some(30), recordings_days: None)),
-                spread: Some(Regions(["fr-par"])),
-            )),
-        )"#,
-    )
-    .unwrap();
-    for target in [
-        stack_dir.to_str().unwrap(),
-        direct_manifest.to_str().unwrap(),
-        single_pitr.to_str().unwrap(),
-    ] {
-        let (res, env) = run_submit(&["deploy", target, "--plan", "--offline", "--json"]);
-        let failure = res.expect_err(target);
-        assert_eq!(
-            failure.refusal.code,
-            super::finite::RefusalCode::InvalidRetention,
-            "{target}: {failure:?}"
-        );
-        assert!(
-            failure.to_string().contains("pitr_days"),
-            "{target}: {failure}"
-        );
-        assert!(
-            !env.diagnostics
-                .iter()
-                .any(|d| d.field.as_deref() == Some("FleetArchiveLifecycle")),
-            "{target}: {:?}",
-            env.diagnostics
-        );
-    }
-
-    let child = r#"("child", StackMember(role: Template, package: Package(
-            name: "local/child", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
-            sources: [("main.hirsel", "main")], dependencies: [],
-            program: Some(Program(grants: Some([Clock]))), deploy: Some(Deploy(places: [])),
-        )))"#;
-    let with_class = manifest
-        .replace(
-            "places: [],",
-            r#"places: [Class(param: "child", code: Published("child", 1), children: 1, retire: Delete)],"#,
-        )
-        .replace("    ))],\n)", &format!("    )), {child}],\n)"));
-    assert_ne!(with_class, manifest);
-    for (label, text, check) in [
-        (
-            "recordings",
-            manifest.replace("recordings_days: None", "recordings_days: Some(7)"),
-            "cannot keep recordings (`recordings_days`)",
-        ),
-        (
-            "two regions",
-            manifest.replace(r#"["fr-par"]"#, r#"["fr-par", "nl-ams"]"#),
-            "declares spread over 2 regions",
-        ),
-        (
-            "class and two regions",
-            with_class.replace(r#"["fr-par"]"#, r#"["fr-par", "nl-ams"]"#),
-            "declares spread over 2 regions",
-        ),
-    ] {
-        let refused = root.join(format!("{}.hcfg", label.replace(' ', "-")));
-        fs::write(&refused, text).unwrap();
-        let (res, _) = run_submit(&[
-            "deploy",
-            refused.to_str().unwrap(),
-            "--plan",
-            "--offline",
-            "--json",
-        ]);
-        let failure = res.expect_err(label);
-        assert_eq!(failure.field(), Some("manifest"), "{label}");
-        let detail = failure.to_string();
-        assert!(detail.contains(check), "{label}: {detail}");
-        assert!(detail.starts_with("root `web`: "), "{label}: {detail}");
-    }
-
-    let (res, _) = run_submit(&["deploy", direct_manifest.to_str().unwrap(), "--offline"]);
+    let (res, _) = run_submit(&[target, "--offline"]);
     assert_eq!(res.unwrap_err().field(), Some("offline"));
-    let (res, _) = run_submit(&[
-        "deploy",
-        direct_manifest.to_str().unwrap(),
-        "--plan",
-        "--offline",
-        "--wait=5s",
-    ]);
+    let (res, _) = run_submit(&[target, "--plan", "--offline", "--wait=5s"]);
     assert_eq!(res.unwrap_err().field(), Some("wait"));
-    let (res, _) = run_submit(&[
-        "deploy",
-        direct_manifest.to_str().unwrap(),
-        "--plan",
-        "--offline",
-        "--context",
-        "prod",
-    ]);
+    let (res, _) = run_submit(&[target, "--plan", "--offline", "--context", "prod"]);
     assert_eq!(res.unwrap_err().field(), Some("context"));
-
     let empty_store = root.join("empty-code-store");
     fs::create_dir_all(&empty_store).unwrap();
     let (res, _) = run_submit(&[
-        "deploy",
-        direct_manifest.to_str().unwrap(),
+        target,
         "--plan",
         "--offline",
         "--code-store",
@@ -386,14 +247,8 @@ fn pitr_single_region_direct_hcfg_and_offline_plan_agree() {
         res.is_err(),
         "missing recipe in --code-store must fail offline plan"
     );
-
     let missing_file = root.join("missing.hcfg");
-    let (res, _) = run_submit(&[
-        "deploy",
-        missing_file.to_str().unwrap(),
-        "--plan",
-        "--offline",
-    ]);
+    let (res, _) = run_submit(&[missing_file.to_str().unwrap(), "--plan", "--offline"]);
     let err = res.unwrap_err();
     assert_eq!(err.field(), Some("manifest"));
     assert!(err.to_string().contains("missing.hcfg"), "{err}");
@@ -798,7 +653,7 @@ fn attested_submission_filters_grants_and_new_group_requires_trusted_flag() {
     fs::create_dir_all(&pkg).unwrap();
     fs::write(
         pkg.join("hirsel.hcfg"),
-        r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: [], program: Some(Program(grants: Some([Clock, Tasks]))), deploy: Some(Deploy(places: [])))"#,
+        r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: [], program: Some(Program(grants: Some([Clock, Tasks]))))"#,
     )
     .unwrap();
     let sock_path = state.join("operator.sock");

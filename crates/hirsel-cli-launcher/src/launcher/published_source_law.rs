@@ -32,6 +32,7 @@ fn library(source: &'static str) -> (Root, Vec<u8>) {
         )]
         .into(),
         foreign: Default::default(),
+        extension: Default::default(),
     };
     content.inventory().unwrap().encode().unwrap()
 }

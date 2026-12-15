@@ -344,8 +344,6 @@ The [`Workspace` schema][pkg-schema] declares the following fields.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `dev` | `Option[Map[String, DevPlace]]` | Member directory to [dev Place configuration](#workspace-dev). |
-| `dev_edges` | `Option[Map[String, Map[String, String]]]` | Edge name to its routes, each a path prefix and the `dev` member it reaches. See [dev edges](#dev-edges). Requires `dev`. |
 | `members` | `List[String]` | Explicit member directories relative to the workspace. The root package belongs to the workspace through `root_package`. |
 | `charge` | `Option[Charge]` | Charge policy for packages that use `WorkspaceCharge`. Only `ChargeV1` is allowed here. |
 | `dependencies` | `Option[Map[String, Dependency]]` | Explicit bindings available to members through `Inherit`. |
@@ -359,81 +357,9 @@ charge or dependency declarations. [Workspace membership and inheritance](packag
 define the checks that need the surrounding manifests, including duplicate
 identities and members claimed by a nearer workspace. [Manifest validation][manifest-loader].
 
-### Workspace dev
-
-The [`DevPlace`, `DevSdk`, and `DevArgument` schemas][pkg-schema] declare
-the following fields.
-
-| Field | Type | Meaning |
-|---|---|---|
-| `workdir` | `Option[String]` | Working directory relative to the workspace root. Defaults to the member's package directory. |
-| `sdk` | `Option[List[DevSdk]]` | `Ts(String)` or `Swift(String)` with a workspace-relative output directory. |
-| `arguments` | `Option[List[DevArgument]]` | `Literal(String)` passes an argument verbatim. `Peer(String)` passes the named member's or [edge's](#dev-edges) public address. `Origin(String)` passes `http://` and that address. A member may name itself. |
-
-Use a listed member directory as the key, or `.` for the root package.
-Dev listeners have no configured address: each takes an OS-assigned loopback port, which dev
-reports on stdout, in the member's dev state and in its status
-([dev addresses](launch.md#the-dev-loop)).
-The dev planner refuses an empty map, unknown members or peers, and work directories
-outside the workspace. SDK output directories
-must be inside the workspace and must not overlap one another.
-[Dev planner][dev-planner] and [dev command](launch.md#the-dev-loop).
-
-```hcfg
-pkg_v1.Workspace(
-    members: ["api", "chat"],
-    dev: Some([
-        ("api", DevPlace(
-            arguments: Some([Literal("--origin"), Origin("api")]),
-            sdk: Some([Ts("web/sdk/api")]),
-        )),
-        ("chat", DevPlace(
-            arguments: Some([Literal("--api"), Peer("api")]),
-            sdk: Some([Swift("swift/Chat")]),
-        )),
-    ]),
-)
-```
-
-#### Dev edges
-
-A dev edge is one listener that serves several members under one address, so a
-browser reaches all of them from one origin. `dev_edges` maps each edge name to
-its routes. A route maps a path prefix to a `dev` member key. Selected Places
-with valid keys also get routes at `/place/<key>` unless the edge declares that
-prefix. A request goes to the route with the longest prefix that matches its
-path. A prefix matches only at a path-segment boundary: `/b` matches `/b`,
-`/b/x` and `/b?q`, but not `/bx`. `/` matches every path. Dev compares the
-prefix byte for byte with the undecoded request path and passes the request to
-the member's listener with the prefix intact. A path that no route matches
-gets `404`.
-
-Edge names share one namespace with the `dev` member keys: `Peer(NAME)` and
-`Origin(NAME)` resolve either. The loader refuses an edge named like a
-workspace member or `.`, an edge with no routes, a repeated prefix in one edge,
-and a prefix that does not start with `/`, ends with `/` (other than `/`
-itself), has an empty segment, or holds anything but visible ASCII other
-than `?` and `#`. The dev planner refuses a route to a member that has no
-`dev` entry. It serves an edge when every member it routes to is selected,
-leaves it out when none is, and refuses an edge with only some of them
-selected. Every selected member also serves on its own listener.
-
-This workspace serves a page from `site` and its WebSocket from `site/live`
-at one origin. Both members compare the browser's `Origin` header with the
-origin argument dev passes them:
-
-```hcfg
-pkg_v1.Workspace(
-    members: ["site", "site/live"],
-    dev: Some([
-        ("site", DevPlace(arguments: Some([Literal("--origin"), Origin("web")]))),
-        ("site/live", DevPlace(arguments: Some([Literal("--origin"), Origin("web")]))),
-    ]),
-    dev_edges: Some([
-        ("web", [("/", "site"), ("/live/wire", "site/live")]),
-    ]),
-)
-```
+Multi-member local development, sites, SDK outputs, working directories, and
+service arguments are declared in [`app.hirsel`](app.md) rather than in
+`pkg_v1.Workspace`.
 
 ### Dependency bindings
 
@@ -801,124 +727,32 @@ backslashes, or empty, `.` or `..` path components. See
 [pkg-schema]: ../../crates/hirsel-config-schema/schemas/pkg_v1.hirsel
 [grant-schema]: ../../crates/hirsel-config-schema/schemas/grants.hirsel
 [manifest-loader]: ../../crates/hirsel-pkg/src/package_manifest.rs
-[dev-planner]: ../../crates/hirsel-cli/src/dev_workspace.rs
 [inventory]: ../../core/programs/toolchain-packages.hcfg
 [workloads-schema]: ../../crates/hirsel-config-schema/schemas/workloads_v1.hirsel
 
 ### Deployment declarations
 
-A runnable package can declare its desired Place as `deploy: Some(Deploy(...))` in
-`pkg_v1.Package`. Its Program supplies the grant bindings. A deployment declaration
-contains serving names, a memory allowance, class parameters, retention, regions,
-readiness dependencies, prerequisite jobs and route policy.
+Hosted release composition, serving sites, memory limits, class bindings,
+retention, placement, readiness prerequisites, jobs, and staged assets are
+declared in [`app.hirsel`](app.md#app-8-hosted-release-and-durable-identity)
+rather than in `hirsel.hcfg` ([APP-9](app.md#app-9-single-authoring-surface)).
+`Program.grants` in `hirsel.hcfg` remains the sole source of requested program
+authority, and operator settings supply sealed secret names, tenancy, trusted
+publisher approval, and target selection.
 
-```hcfg
-pkg_v1.Package(
-    name: "local/orders", version: "1.0.0", min_hirsel: "0.5.0",
-    charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [],
-    program: Some(Program(grants: Some([Clock]))),
-    deploy: Some(Deploy(serve: Some([Http(["orders.example"])]),
-                        memory_bytes: Some(268435456), places: [])),
-)
-```
+When a hosted root or job stages immutable release files (`app.place_assets`),
+the CLI captures local trees (preserving dotfiles such as `.well-known/` and
+`.svelte-kit/` and refusing symbolic links) and streams content-addressed blobs
+independently of `host.operator.source_bytes`. Targets cannot shadow one
+another or collide under ASCII case folding. Staging grants no authority and
+defines no routes. The host materializes each generation read-only (`0o444`
+files, `0o555` directories) named by the manifest's SHA-256 and opens matching
+relative `ReadOnlyDir` grants only in that tree, refusing `..` traversal while
+leaving absolute, `.`, and writable grants outside the tree.
 
-A `pkg_v1.Stack` contains a map of stable member names to
-`StackMember(package: Package(...), recipe: Some("..."), role: Root | Template | Job)`.
-A recipe identifies an attested release by its 64-digit hexadecimal root.
-Root and Job members require a recipe. A Template may omit it only if every
-reference to it uses `Published`. An unreferenced Template still requires a recipe.
-
-```hcfg
-pkg_v1.Package(
-    name: "local/hub", version: "1.0.0", min_hirsel: "0.5.0",
-    charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [],
-    program: Some(Program()),
-    deploy: Some(Deploy(places: [
-        Class(param: "boards", code: Pinned("board"), children: 4000, retire: Keep),
-        Class(param: "apps", code: Published("app", 256), children: 16000,
-              memory_bytes: Some(33554432), retire: Delete, room: Some(Process),
-              origin: Some(Suffix("*.apps.example"))),
-    ])),
-)
-```
-
-The `code` member name is explicit. Both classes use the Template member's
-`Program.grants` as a valued ceiling, which is empty if the grants are omitted.
-`Published` also uses that member's pinned package roots. The operator approves
-the ceiling in deploy preview before template admission. A Published class's optional `asset_bytes` bounds the sum of its release file lengths per path.
-Omitting the bound or setting it to zero disables staging release files. Every release root needs a
-matching `ReadOnlyDir` grant in the class ceiling and in the admitted recipe.
-A Hub stages unapproved library pins by package root with `places.begin_packages`.
-The frozen publish check must prove those pins `SuppliedPure`.
-Inline `vendor/packages/` entries in the publish tree are refused.
-A class can declare
-`room: Some(Pool("name"))` or `room: Some(Process)` and
-`fork: Some(true)` to approve copying retained state between children.
-The optional `origin` assigns each birth a [separate browser origin](launch.md#front-route)
-under a canonical wildcard DNS suffix.
-`Started(name)`, `Healthy(name)` and `Optional(name)` refer to roots.
-`CompletedJob(name)` and the names in `jobs` refer to Job members.
-A secret binding maps a Program Secret parameter to the host-local name in its
-`Sealed(name)` source. The launcher resolves that name when the Place starts.
-The declared target, when present on a member, agrees with its stack target.
-
-The checked root refuses cycles, unknown or mismatched references, conflicting
-serving names and invalid route limits. Each HTTP route selects a served hostname
-and path, an exposure, optional body, concurrency and rate limits, and response
-headers. Class templates and prerequisite jobs retain distinct roles in the
-desired catalog. Single-host deployments accept single-region spread and refuse multi-region spread until a multi-region Fleet can apply it. `spread` selects where the Place may be seated. A Store has no managed archive, so a root that declares `pitr_days` is refused `InvalidRetention`. Each region label is a nonblank single line of at most 128 UTF-8 bytes. A Place may serve HTTP and TURN on distinct SNI names. For example,
-`serve: Some([Http(["media.example.org"]), Turn(["turn.example.org"], 14400)])`
-selects the same owner for signaling and the four-hour TURN binding. The edge
-sends PROXY v2 to its loopback listener. Exact hostnames default to TLS-ALPN-01
-and wildcard hostnames use DNS-01. The operator can select the challenge for a
-declared name with `--set deploy.challenge.NAME=METHOD`. Each HTTP hostname has
-its own policies.
-A public `/` fallback preserves directory routing. A private `/internal` prefix
-returns 404 at the edge for that path and its descendants. Duplicate paths and
-public descendants of a private prefix are refused. Replacing a release may
-change its class declaration. Changing an existing group binding requires a new
-group.
-
-A `Deploy` or a `StackMember` with role `Root` or `Job` may stage immutable release
-files before admission. Only one of the member and its embedded `Package.deploy`
-may declare `assets`, even when the lists are identical. A `Template` cannot
-declare assets. Each entry supplies one non-overlapping target directory.
-
-```hcfg
-assets: Some([
-    LocalAssets(from: "web/build", to: "web"),
-    LibraryAssets(dependency: "gfx", files: ["web/loader.js", "web/cmd.wasm"], to: "gfx_static"),
-]),
-```
-
-`LocalAssets` captures the directory at `from`, relative to the manifest unless
-absolute. It preserves dotfiles and dot directories such as `.well-known/` and
-`.svelte-kit/` and refuses symbolic links. Its target is a plain relative path.
-
-`LibraryAssets` selects a nonempty list of distinct literal names from the
-[package assets](packages.md) of the declaring package's direct `Published`
-dependency. The example requires an explicit `ReadOnlyDir("gfx_static")` in
-the program grants. It stages exactly `gfx_static/web/loader.js` and
-`gfx_static/web/cmd.wasm`. The library target and each joined path follow the
-package path grammar. Targets cannot shadow one another or spell a shared
-directory differently under ASCII case folding. File and directory collisions
-are refused across the staged tree. Staging grants no authority and defines no
-routes. The application chooses which files to serve and their media types.
-
-The host builds the files into an immutable
-generation named by the manifest's SHA-256. Each start of that release receives the
-generation's tree as a directory descriptor. A read-only directory grant whose first
-component the generation holds opens only in that tree, so a path the generation does
-not hold is refused, never read from the working directory: with `to: "pub/dist"`, a
-grant of `pub/uploads` is refused too. Such a start refuses a relative read-only grant
-naming `..`. An absolute path, a grant of `.` and a writable grant skip the tree. The host writes nothing
-into the working directory. Both forms stream content-addressed blobs independently of
-`host.operator.source_bytes`. The host materializes files read-only with mode
-`0o444` and directories with mode `0o555`.
-
-Desired rows are keyed by member name (by package name for a standalone Place).
-Their SHA-256 covers the UTF-8 JSON encoding of the pair
+Desired rows are keyed by App member key (or by package name for a standalone
+Place). Their SHA-256 covers the UTF-8 JSON encoding of the pair
 `["hirsel.deploy.desired.v1", rows]`, with object keys in sorted order and HCFG
 integers in their decimal projection. Explicit target and memory settings take
 part in lowering. Host allocation occurs after this step. The host separately
-binds approval to the request, catalog, observed predecessor and reviewed facts.
+binds approval to the request, catalog, observed predecessor, and reviewed facts.

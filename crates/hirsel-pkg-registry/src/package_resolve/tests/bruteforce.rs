@@ -574,6 +574,7 @@ fn build(model: &Model, dir: &Path) -> Built {
                 },
             )]),
             foreign: BTreeMap::new(),
+            extension: Default::default(),
         };
         let (root, encoded) = content.inventory().unwrap().encode().unwrap();
         Content::decode_as(&bytes::Bytes::from(encoded.clone()), false).unwrap();

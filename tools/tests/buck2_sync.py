@@ -867,6 +867,23 @@ class GeneratedParts(unittest.TestCase):
         self.assertIn('doctests = True', self.library(crate.parents[1].name))
 
 
+class ToolchainPackageInputs(unittest.TestCase):
+    def test_an_installed_drivers_open_client_is_no_archive_input(self):
+        # Bug: an `Open` dependency carries no `fields`, so reading its package
+        # fails the whole Buck render, or a client enters the driver's inputs.
+        from distribution_gates import toolchain_inputs
+
+        def toolchain(package):
+            return {"case": "Toolchain", "fields": {"package": package, "major": 1, "authority": []}}
+
+        driver = {"dependencies": [["client", {"case": "Open"}], ["std", toolchain("std")],
+                                   ["places", toolchain("places")]]}
+        self.assertEqual(toolchain_inputs("driver", driver, ["places"]), ["places"])
+        driver["dependencies"].append(["other", {"case": "Open"}])
+        with self.assertRaisesRegex(AssertionError, "one Open client"):
+            toolchain_inputs("driver", driver, ["places"])
+
+
 class CompilerSourceLists(unittest.TestCase):
     def test_a_pin_added_to_the_lists_reaches_the_crate_and_buck(self):
         """The crate compiles in the very file the generator reads, so a pin

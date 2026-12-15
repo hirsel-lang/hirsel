@@ -476,6 +476,7 @@ fn content(name: &str, bindings: BTreeMap<String, (Id, Binding)>) -> (Id, Root, 
         bindings,
         files: [("lib.hirsel".into(), file)].into(),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (root, bytes) = value.inventory().unwrap().encode().unwrap();
     (id, root, bytes)

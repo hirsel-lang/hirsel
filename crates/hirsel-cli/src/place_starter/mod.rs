@@ -27,6 +27,7 @@ pub(super) struct Starter {
     key: IssuerKey,
     auth: String,
     manifest: String,
+    app: String,
     main: String,
     tests: String,
 }
@@ -75,6 +76,11 @@ impl Starter {
             key,
             auth: format_generated("auth.hirsel", &auth, ParseMode::Source)?,
             manifest: format_generated("hirsel.hcfg", &manifest, ParseMode::Data)?,
+            app: format_generated(
+                "app.hirsel",
+                &include_str!("app.hirsel").replace("APP_KEY", app_key(name)),
+                ParseMode::Source,
+            )?,
             main: format_generated(
                 "main.hirsel",
                 include_str!("main.hirsel"),
@@ -91,6 +97,7 @@ impl Starter {
     pub(super) fn files(&self) -> Vec<(&'static str, &str)> {
         vec![
             ("hirsel.hcfg", self.manifest.as_str()),
+            ("app.hirsel", self.app.as_str()),
             ("main.hirsel", self.main.as_str()),
             ("auth.hirsel", self.auth.as_str()),
             ("tests.hirsel", self.tests.as_str()),
@@ -109,6 +116,11 @@ impl Starter {
         serde_json::to_writer(&mut file, &self.key)?;
         file.write_all(b"\n")
     }
+}
+
+/// The App key of a new starter: the last segment of its package name.
+fn app_key(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
 }
 
 pub(crate) fn print_token(request: Request<DevTokenOption>) -> io::Result<()> {

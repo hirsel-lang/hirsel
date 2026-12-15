@@ -1,5 +1,16 @@
-use super::*;
+//! `deploy --plan --offline`: lower and check a release with local evidence and no host.
+use super::{
+    Approvals, config,
+    finite::{Envelope, Failure},
+    receipt::Inputs,
+    submit::intent,
+    template_audit::TemplateAudit,
+};
+use crate::operator::{Input, Registration, StackCondition};
 use hirsel_cli_launcher::toolchain::OfflinePreflight;
+use hirsel_core_ids::hex;
+use serde_json::{Value, json};
+use std::path::Path;
 
 fn registration_json(g: &Registration, spread: Option<&[String]>) -> Value {
     json!({
@@ -16,25 +27,8 @@ fn registration_json(g: &Registration, spread: Option<&[String]>) -> Value {
         })),
         "pitr_days": g.pitr_days,
         "spread": spread,
-        "places": g.classes.iter().map(|class| super::super::preview::class_json(class, &g.tenant, &g.name, true)).collect::<Vec<_>>(),
-        "fronts": g.fronts.iter().map(|front| {
-            let names: Vec<_> = front.names.iter().map(|name| {
-                let challenge = match name.challenge.as_ref() {
-                    Some(FrontChallenge::Http01) => "http-01",
-                    Some(FrontChallenge::TlsAlpn01) => "tls-alpn-01",
-                    None if name.name.starts_with("*.") => "dns-01",
-                    None => "tls-alpn-01",
-                    Some(FrontChallenge::Dns01) => "dns-01",
-                };
-                json!({"name": name.name, "challenge": challenge})
-            }).collect();
-            let forward = match &front.forward {
-                Forward::Http(_) => "http",
-                Forward::Stream => "stream",
-                Forward::Turn(_) => "turn",
-            };
-            json!({"names": names, "forward": forward})
-        }).collect::<Vec<_>>(),
+        "places": g.classes.iter().map(|class| super::preview::class_json(class, &g.tenant, &g.name, true)).collect::<Vec<_>>(),
+        "fronts": super::preview::fronts_json(&g.fronts),
         "assets": g.assets.as_ref().map(|a| json!({
             "roots": a.roots,
             "files": a.files.len(),
@@ -111,6 +105,16 @@ fn mark_unchecked(env: &mut Envelope, unchecked: &[String], stack: bool) {
     ));
 }
 
+/// Sealed Secret bindings by name and policy. The host resolves their bytes; a plan never holds them.
+fn sealed_json(sealed: &[(String, String)]) -> Value {
+    sealed
+        .iter()
+        .map(|(source, policy)| {
+            json!({"name": source.strip_prefix("sealed:").unwrap_or(source), "policy": policy})
+        })
+        .collect()
+}
+
 /// A live precondition with every optional field present at its widest, so an offline
 /// frame is never smaller than the live one.
 fn widest_subject(name: &str) -> crate::operator::Precondition {
@@ -140,7 +144,7 @@ pub(super) fn offline_plan(
         None,
     )
     .map_err(Failure::damaged)?;
-    let bounds = super::super::bounds::to_wire(
+    let bounds = super::bounds::to_wire(
         &hirsel_core_driver::code_admission::limits::control_limits(),
         policy,
         offline_state,
@@ -151,7 +155,7 @@ pub(super) fn offline_plan(
         "state": offline_state,
         "target": bounds.target,
     }));
-    env.set_outcome("Planned", super::super::finite::Effect::None);
+    env.set_outcome("Planned", super::finite::Effect::None);
     let mut preflight = OfflinePreflight::new(compiler);
     let mut unchecked = Vec::new();
     if declaration.is_stack() {
@@ -162,18 +166,17 @@ pub(super) fn offline_plan(
             ));
         }
         let mut roots = Vec::new();
+        let mut unresolved = Vec::new();
         let mut stack_roots = Some(Vec::new());
         let mut desired = None;
-        let mut first_root = None;
         for member in declaration.members() {
             let group = declaration
-                .group(member)
+                .plan_group(member)
                 .map_err(|why| Failure::input("manifest", why))?;
+            let unbound = group.unbound.clone();
             let job = group.job;
             let stack_dependencies = group.dependencies.clone();
-            if !job && first_root.is_none() {
-                first_root = Some(member.to_owned());
-            }
+            let secrets = sealed_json(&group.sealed);
             desired = Some(hex::encode(&group.desired_digest));
             let spread = group.spread.clone();
             let dependencies = group
@@ -198,6 +201,7 @@ pub(super) fn offline_plan(
                 "group": member,
                 "role": if job { "Job" } else { "Root" },
                 "dependencies": dependencies,
+                "secrets": secrets,
             });
             let (registration, input) = offline_resolve_member(
                 &mut preflight,
@@ -207,7 +211,14 @@ pub(super) fn offline_plan(
                 &mut root,
                 &mut env.text,
             )?;
-            super::super::pitr::offline_retention_refusal(member, &registration)?;
+            if !unbound.is_empty() {
+                root["unbound_templates"] = json!(unbound);
+            }
+            let input = input.filter(|_| unbound.is_empty());
+            if root.get("recipe_unresolved").is_some() || !unbound.is_empty() {
+                unresolved.push(member.to_owned());
+            }
+            super::pitr::offline_retention_refusal(member, &registration)?;
             root["create"] = registration_json(&registration, spread.as_deref());
             roots.push(root);
             if input.is_none() {
@@ -223,22 +234,18 @@ pub(super) fn offline_plan(
                         approvals,
                         true,
                     )?;
-                    stack_roots.push(super::super::stack::stack_root(
-                        &ask,
-                        stack_dependencies,
-                        job,
-                    ));
+                    stack_roots.push(super::stack::stack_root(&ask, stack_dependencies, job));
                     Some(stack_roots)
                 }
                 _ => None,
             };
         }
         let stack_name = declaration
-            .stack_name
-            .or(first_root)
-            .ok_or_else(|| Failure::input("manifest", "missing stack root"))?;
+            .revision
+            .clone()
+            .expect("a release names its revision");
         if let Some(stack_roots) = stack_roots {
-            super::super::stack::fits_frame(&crate::operator::StackPlan {
+            super::stack::fits_frame(&crate::operator::StackPlan {
                 name: stack_name.clone(),
                 previous: Some(vec![0; 32]),
                 parallel: stack_roots.len() as u64,
@@ -250,11 +257,12 @@ pub(super) fn offline_plan(
             "stack": stack_name,
             "desired_digest": desired,
             "roots": roots,
+            "unresolved": unresolved,
         }));
         mark_unchecked(env, &unchecked, true);
         return Ok(());
     }
-    inputs.member = super::super::observe::selection(selected)?.map(|(name, _)| name.to_owned());
+    inputs.member = super::observe::selection(selected)?.map(|(name, _)| name.to_owned());
     let names = declaration.members();
     let single = match (inputs.member.as_deref(), names.as_slice()) {
         (Some(name), _) => name,
@@ -262,14 +270,18 @@ pub(super) fn offline_plan(
         _ => return Err(Failure::input("group", "select a root")),
     };
     let group = declaration
-        .group(single)
+        .plan_group(single)
         .map_err(|why| Failure::input("manifest", why))?;
     let desired = hex::encode(&group.desired_digest);
     let spread = group.spread.clone();
     let mut result = json!({
         "mode": "offline",
         "desired_digest": desired,
+        "secrets": sealed_json(&group.sealed),
     });
+    if !group.unbound.is_empty() {
+        result["unbound_templates"] = json!(group.unbound);
+    }
     let (registration, input) = offline_resolve_member(
         &mut preflight,
         &inputs,
@@ -278,7 +290,7 @@ pub(super) fn offline_plan(
         &mut result,
         &mut env.text,
     )?;
-    super::super::pitr::offline_retention_refusal(single, &registration)?;
+    super::pitr::offline_retention_refusal(single, &registration)?;
     result["create"] = registration_json(&registration, spread.as_deref());
     env.set_result(result);
     if input.is_none() {

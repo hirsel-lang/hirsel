@@ -145,7 +145,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
     };
     let make_reg = |name: &str, listen: &str| Registration {
         name: name.into(),
-        tenant: "cenote".into(),
+        tenant: "example".into(),
         listen: listen.into(),
         stream_listen: String::new(),
         trusted: true,
@@ -161,6 +161,20 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         net_allowances: None,
         core_allowances: None,
         desired: vec![],
+    };
+
+    const SAVED_DESIRED: &str = include_str!("saved_desired_v1.json");
+    let saved_front_s = Registration {
+        desired: SAVED_DESIRED.as_bytes().to_vec(),
+        assets: Some(AssetManifest {
+            roots: vec!["static".into()],
+            files: vec![AssetFile {
+                path: "static/web/loader.js".into(),
+                digest: vec![0x5a; 32],
+                len: 59,
+            }],
+        }),
+        ..make_reg("front", "127.0.0.1:8400")
     };
 
     let target_rev = vec![0xab; 32];
@@ -181,22 +195,22 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         write_ans(
             &mut s,
             Answer::StackRollback(StackRollbackPlan {
-                stack: "cenote".into(),
+                stack: "example".into(),
                 revision: target_rev_s.clone(),
                 current_head: current_head_s.clone(),
                 is_current: true,
                 roots: vec![
                     StackRollbackRoot {
-                        name: "cenote-extra".into(),
+                        name: "extra".into(),
                         job: false,
-                        action: StackRollbackAction::RollbackRetire(make_pre("cenote-extra", 9, 1)),
+                        action: StackRollbackAction::RollbackRetire(make_pre("extra", 9, 1)),
                     },
                     StackRollbackRoot {
-                        name: "cenote-integrations".into(),
+                        name: "worker".into(),
                         job: false,
                         action: StackRollbackAction::RollbackRelease(
-                            make_pre("cenote-integrations", 5, 2),
-                            Box::new(make_reg("cenote-integrations", "127.0.0.1:8401")),
+                            make_pre("worker", 5, 2),
+                            Box::new(make_reg("worker", "127.0.0.1:8401")),
                             1,
                             vec![0x11; 32],
                             api_recipe_s.clone(),
@@ -208,11 +222,11 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
                         action: StackRollbackAction::RollbackUnchanged("release job".into()),
                     },
                     StackRollbackRoot {
-                        name: "cenote-hub".into(),
+                        name: "front".into(),
                         job: false,
                         action: StackRollbackAction::RollbackRelease(
-                            make_pre("cenote-hub", 4, 2),
-                            Box::new(make_reg("cenote-hub", "127.0.0.1:8400")),
+                            make_pre("front", 4, 2),
+                            Box::new(saved_front_s.clone()),
                             1,
                             vec![0x12; 32],
                             hub_recipe_s.clone(),
@@ -227,17 +241,22 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         let Ask::StackSave(plan) = req else {
             panic!("expected StackSave, got {req:?}");
         };
-        assert_eq!(plan.name, "cenote");
+        assert_eq!(plan.name, "example");
         assert_eq!(plan.previous.as_deref(), Some(current_head_s.as_slice()));
         assert_eq!(plan.roots.len(), 2);
         let receipts: Vec<StackReceipt> = plan
             .roots
             .iter()
             .map(|r| {
-                let Ask::Begin(id, subject, input, ..) = Ask::decode(&r.begin).unwrap() else {
+                let Ask::Begin(id, subject, input, _, _, registration, _) =
+                    Ask::decode(&r.begin).unwrap()
+                else {
                     panic!("expected Begin root");
                 };
                 assert!(matches!(input, BeginInput::Publication(_)));
+                if subject.name == "front" {
+                    assert_eq!(*registration, saved_front_s);
+                }
                 StackReceipt {
                     name: subject.name,
                     request: id,
@@ -265,9 +284,9 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
 
         let (mut s, req) = accept_pinned(&listener);
         let Ask::Begin(id1, sub1, BeginInput::Publication(rec1), ..) = req else {
-            panic!("expected Begin(Publication) for cenote-integrations, got {req:?}");
+            panic!("expected Begin(Publication) for worker, got {req:?}");
         };
-        assert_eq!(sub1.name, "cenote-integrations");
+        assert_eq!(sub1.name, "worker");
         assert_eq!(rec1, api_recipe_s);
         write_ans(
             &mut s,
@@ -275,7 +294,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
                 id1,
                 Principal::Uid(operator_uid()),
                 Group {
-                    name: "cenote-integrations".into(),
+                    name: "worker".into(),
                     incarnation: 5,
                 },
                 Input::Publication(api_recipe_s),
@@ -295,10 +314,11 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
-        let Ask::Begin(id2, sub2, BeginInput::Publication(rec2), ..) = req else {
-            panic!("expected Begin(Publication) for cenote-hub, got {req:?}");
+        let Ask::Begin(id2, sub2, BeginInput::Publication(rec2), _, _, reg2, _) = req else {
+            panic!("expected Begin(Publication) for front, got {req:?}");
         };
-        assert_eq!(sub2.name, "cenote-hub");
+        assert_eq!(sub2.name, "front");
+        assert_eq!(*reg2, saved_front_s);
         assert_eq!(rec2, hub_recipe_s);
         write_ans(
             &mut s,
@@ -306,7 +326,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
                 id2,
                 Principal::Uid(operator_uid()),
                 Group {
-                    name: "cenote-hub".into(),
+                    name: "front".into(),
                     incarnation: 4,
                 },
                 Input::Publication(hub_recipe_s),
@@ -327,16 +347,16 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
 
         let (mut s, req) = accept_pinned(&listener);
         let Ask::Retire(id3, sub3, Disposal::Keep) = req else {
-            panic!("expected Retire(Keep) for cenote-extra, got {req:?}");
+            panic!("expected Retire(Keep) for extra, got {req:?}");
         };
-        assert_eq!(sub3.name, "cenote-extra");
+        assert_eq!(sub3.name, "extra");
         write_ans(
             &mut s,
             Answer::State(
                 id3,
                 Principal::Uid(operator_uid()),
                 Group {
-                    name: "cenote-extra".into(),
+                    name: "extra".into(),
                     incarnation: 9,
                 },
                 Input::Publication(vec![0x22; 32]),
@@ -350,12 +370,12 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         write_ans(
             &mut s,
             Answer::StackRollback(StackRollbackPlan {
-                stack: "cenote".into(),
+                stack: "example".into(),
                 revision: target_rev_s,
                 current_head: current_head_s,
                 is_current: false,
                 roots: vec![StackRollbackRoot {
-                    name: "cenote-hub".into(),
+                    name: "front".into(),
                     job: false,
                     action: StackRollbackAction::RollbackUnchanged(
                         "already at activation 1".into(),
@@ -389,19 +409,19 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
     submit::submit_for_test(req, &mut env).unwrap();
     assert_eq!(env.exit, 0);
     assert_eq!(env.outcome.kind, "StackSaved");
-    assert_eq!(env.result_ref()["stack"], "cenote");
+    assert_eq!(env.result_ref()["stack"], "example");
     assert_eq!(env.result_ref()["rolled_back_revision"], rev_hex);
     assert_eq!(env.result_ref()["revision"], hex::encode(&new_rev));
     let roots = env.result_ref()["roots"].as_array().unwrap();
     assert_eq!(roots.len(), 4);
-    assert_eq!(roots[0]["group"], "cenote-extra");
+    assert_eq!(roots[0]["group"], "extra");
     assert_eq!(roots[0]["action"], "retire");
-    assert_eq!(roots[1]["group"], "cenote-integrations");
+    assert_eq!(roots[1]["group"], "worker");
     assert_eq!(roots[1]["action"], "rollback");
     assert_eq!(roots[1]["target_activation"], 1);
     assert_eq!(roots[2]["group"], "migrate-job");
     assert_eq!(roots[2]["action"], "unchanged");
-    assert_eq!(roots[3]["group"], "cenote-hub");
+    assert_eq!(roots[3]["group"], "front");
     assert_eq!(roots[3]["action"], "rollback");
     assert!(plan_out.is_file(), "--plan-out file was not written");
 

@@ -45,8 +45,7 @@ def law(driver, root, fault_runtime=None):
         directory.mkdir()
         (directory / "hirsel.hcfg").write_text(
             f'pkg_v1.Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.4.4", '
-            'charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()), '
-            'deploy: Some(Deploy(places: [])))\n'
+            'charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()))\n'
         )
         return ["deploy", directory, "--set", "deploy.trusted=true", "--recipe", recipe,
                 "--code-store", code_store, "--plan", "--json"]

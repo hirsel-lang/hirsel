@@ -30,6 +30,7 @@ pub(crate) mod process {
         crate::request::main(hirsel_compiler_id::IDENTITY, args)
     }
 }
+mod app_bundle_law;
 mod byte_vectors;
 mod dev_laws;
 mod link_jobs;
@@ -37,6 +38,7 @@ include!("../test_resident_native.rs");
 include!("../test_resident_settle_native.rs");
 include!("../test_run_namespace_native.rs");
 include!("../test_run_deploy_native.rs");
+include!("../driver_launch_native.rs");
 include!("../resident_grants_native.rs");
 include!("../recording_desk_native.rs");
 include!("../recording_exec_native.rs");

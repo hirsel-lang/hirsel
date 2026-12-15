@@ -11,7 +11,7 @@ pub enum LengthWhy {
 }
 
 impl LengthWhy {
-    fn message(self) -> Option<&'static str> {
+    pub(crate) fn message(self) -> Option<&'static str> {
         Some(match self {
             Self::Computed => "its initialiser calls a function, so it is computed after checking",
             Self::Target => "its value depends on `target`, and a type is the same on every target",
@@ -114,7 +114,7 @@ impl Program<'_> {
         })
     }
 
-    pub(super) fn length_constant(&mut self, def: DefinitionId) -> Result<ConstValue, LengthWhy> {
+    pub(crate) fn length_constant(&mut self, def: DefinitionId) -> Result<ConstValue, LengthWhy> {
         if let Some(id) = self.constant_ids[def.0 as usize]
             && (id as usize) < self.constants.base_len()
         {

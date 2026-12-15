@@ -24,13 +24,35 @@ def toolchain_package(reads, package, packages):
     path = reads.root / "core/programs" / package / "hirsel.hcfg"
     reads.bytes(path)
     manifest = hcfg.read(path, "pkg_v1.Package")
+    deps = toolchain_inputs(path, manifest, packages)
+    example = None
+    if any(dependency["case"] == "Open" for _, dependency in manifest["dependencies"]):
+        # A driver's body names its Open client, so it stages and packs only with its
+        # author's closed example client bound to it; the example ships nowhere.
+        example = CLOSED_EXAMPLE
+        reads.bytes(path.parent / example / "hirsel.hcfg")
+    return f"{manifest['name']}-{manifest['version'].split('.')[0]}.hpkg", deps, example
+
+
+# Where a toolchain driver keeps its closed example client, under its package directory.
+CLOSED_EXAMPLE = "fixtures/example_client"
+
+
+def toolchain_inputs(path, manifest, packages):
+    """The toolchain packages `manifest` binds closed. A driver's one `Open`
+    dependency is its client, which each selecting application binds: it
+    names no package and is no archive input."""
     deps = []
+    opens = [alias for alias, dependency in manifest["dependencies"] if dependency["case"] == "Open"]
+    assert len(opens) <= 1, f"{path}: a driver has one Open client, not {opens}"
     for _, dependency in manifest["dependencies"]:
+        if dependency["case"] == "Open":
+            continue
         bound = dependency["fields"]["package"]
         if dependency["case"] != "Published" and bound != "std":
             assert bound in packages, f"{path}: {bound} is not a toolchain package"
             deps.append(bound)
-    return f"{manifest['name']}-{manifest['version'].split('.')[0]}.hpkg", deps
+    return deps
 
 
 def archive_slots(reads):
@@ -267,11 +289,12 @@ def distribution_gates(out, call, Raw, reads, slots):
     packages = toolchain_packages(reads, reads.root)
     package_deps = {}
     for package in packages:
-        archive, deps = toolchain_package(reads, package, packages)
+        archive, deps, example = toolchain_package(reads, package, packages)
         package_deps[package] = deps
         out.append("\n" + call("hirsel_toolchain_package", name=f"toolchain-package-{package}",
                                 hirsel="//:hirsel-cli-bin-hirsel", package=package, archive=archive,
-                                deps=[f":toolchain-package-{dep}" for dep in deps]))
+                                deps=[f":toolchain-package-{dep}" for dep in deps],
+                                **({"closed_example": example} if example else {})))
     out.append("\n" + call("hirsel_toolchain_packages", name="toolchain-packages",
                             packages=[f":toolchain-package-{package}" for package in packages]))
     out.append("\n" + call("hirsel_toolchain_packages", name="place-starter-packages",
@@ -281,11 +304,13 @@ def distribution_gates(out, call, Raw, reads, slots):
                             # and the commit records of each in-tree workspace lock.
                             data=Raw('glob(["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg", "core/programs/**/hirsel.hcfg", '
                                      '"core/programs/hirsel.lock", "core/hosts/**/hirsel.hcfg", "core/hosts/**/hirsel.lock", "core/vendor/**"], '
-                                     'exclude = ["core/std/tests/**"]) + ["//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", '
+                                     'exclude = ["core/std/tests/**"]) + glob(["core/programs/runner_driver/**/*.hirsel"]) + ["//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", '
                                      '"core/programs/toolchain-packages.hcfg", "core/tools/toolchain_pins.py", "crates/hirsel-cli-package/src/registry_publish/laws/verify/hirsel.hcfg", '
                                      '"//bench/perf-canary:doc-hirsel.hcfg", "//bench/perf-canary:doc-hirsel.lock"]'),
                             files_env={"HIRSEL_PACK_COMPILER": "//:hirsel-cli-bin-hirsel",
                                        "HIRSEL_PACK_PROGRAMS": "//tools/toolchain-dist:toolchain_programs.py",
+                                       # runner_driver's closed toolchain inputs, for its closed-example stage.
+                                       "HIRSEL_DRIVER_INPUTS": "//:place-starter-packages",
                                        "HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export"},
                             extra_env={"HIRSEL_JOBS": "1"}))
     runtimes = {flag: "//:hirsel-core-rt" + slot["buck_suffix"] + "-archives"
@@ -451,6 +476,20 @@ def distribution_gates(out, call, Raw, reads, slots):
     out.append("\n" + call("hirsel_script_test", name="store-restore-directory", script="tools/tests/store_restore.py", host=True,
                             data=Raw('glob(["core/programs/store/corpus/format-25/directory/*"]) + ["core/tools/operator_fixture.py"]'),
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
+    out.append("\n" + call(
+        "hirsel_script_test", name="app-cli-and-migrations", script="tools/tests/test_app_cli_and_migrations.py",
+        host=True,
+        data=["bench/cross-place/cross_place_bench.py", "bench/cross-place/journal_gate.py",
+              "core/tools/case_progress.py", "core/tools/contract_exec.py", "core/tools/operator_fixture.py",
+              "core/tools/sdk_recovery.py", "core/tools/std_contracts.py", "core/tools/std_native.py",
+              "core/tools/store_crash_tests.py", "core/tools/store_tests.py", "tools/check_repo_hygiene.py",
+              "tools/loopback_peer.py", "tools/perf_producer.py", "tools/tests/app_acceptance_fixtures.py",
+              "tools/tests/app_acceptance_workspaces.py", "tools/tests/deploy_e2e_golden_manifest.py",
+              "tools/tests/fleet_code_prefix_law.py", "tools/tests/fleet_deploy_delivery.py",
+              "tools/tests/ingress_front.py", "tools/tests/operator_remote.py", "tools/tests/store_object_server.py",
+              "tools/tests/supplied_pure.py", "tools/tests/wire_process.py",
+              f"{lifecycle}/place.hcfg"],
+        files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
     out.append("\n" + call("hirsel_script_test", name="query-replay", script="tools/tests/replay.py", host=True,
                             data=Raw('glob(["tools/tests/fixtures/replay/*"])'),
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))

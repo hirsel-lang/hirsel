@@ -81,6 +81,7 @@ pub(crate) fn prepare(
                 .chain(invocation.arguments.drain(..).map(Into::into))
                 .collect(),
             env: Vec::new(),
+            reserved: hirsel_core_net::ReservedEnv::EMPTY,
             mode: crate::tape_cli::outputs::Mode::Run,
             keep: None,
             json_helper: json
@@ -294,6 +295,7 @@ pub(crate) fn controller(
             .chain(arguments.into_iter().map(Into::into))
             .collect(),
         env: Vec::new(),
+        reserved: hirsel_core_net::ReservedEnv::EMPTY,
         mode: crate::tape_cli::outputs::Mode::Run,
         keep: None,
         json_helper: json.then_some((

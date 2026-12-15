@@ -107,6 +107,59 @@ no mismatch report. A differing available digest, target or `n_place` produces
 a developer diagnostic only. Compatibility is decided by entry identity and
 schema fingerprints; a mismatch never rejects a compatible call.
 
+## Driver host dispatch
+
+A driver release reaches the host as its canonical driver inventory, the installed
+provider's evidence and one or more linked images. The durable release identity is
+the content hash, under `hirsel.driver-release.v1`, of the inventory digest and the
+provider evidence digest. It never includes the machine artifact digest, so a driver
+change is a new release even when the client sources are unchanged. The launcher
+computes it from exactly those inputs and admits an image only under the identity
+the operator approved.
+
+Before any guest code runs, the host checks each image against the installed
+provider, independently of the release:
+
+- the protocol's provider and version;
+- every export, reference and producer by PROG-9 identity bytes and revision, at an
+  address inside that image's code (addresses never compare across images, so an
+  offline and a live image of one release agree);
+- each grant slot's type origin and binding, and that the launch thunk's parameters
+  equal the slots in order;
+- each served root is a Host export with the release's reachability digest;
+- each linked import is declared by the release, owned by the provider at the same
+  ABI revision, permitted in every served root's phase and in the image's pool, and
+  within the host's resource mask. A combined image whose roots would widen an import
+  is refused; serve offline and live roots from separate images.
+
+A host-only release refuses a direct process launch. The host selects an admitted
+Host export by private transport and acquires only its inputs
+([CAP-4](capabilities.md#cap-4-entry-grants)).
+
+### One launch, one owner
+
+The host installs stop handling before it calls the producer. Moving the produced
+value into the primary is the single transfer point and is atomic with respect to a
+stop:
+
+| Stop arrives | Result |
+|---|---|
+| Before or while the producer runs | The producer's cancellable wait returns `Cancelled`. Anything it produced is dropped by the thunk. The consumer is never called and the start reports cancelled, not a grant refusal |
+| After the transfer | Latched for the consumer, which takes it exactly once through its stop channel |
+| After the launch finished | Nothing |
+
+A producer error skips the consumer and is the start's outcome. Readiness is
+published only by the consumer's admitted ready transition, at most once, and never
+once a stop is latched; a producer return, failed start or cancelled start publishes
+none. Host pins are released exactly once on every exit.
+
+### Provider Store authority
+
+The validated private request selects a Store backing. A Seat backing uses the
+inherited Seat for that operation and that approved Store identity, transferred once
+to its owner. A missing or mismatched Seat refuses with `NoSeat` before any open and
+never falls back to the approved directory.
+
 ## Launcher-resolved directories
 
 A manifest grants a writable directory with `Dir("path")` or `ScopedDir(kind, app)`
@@ -188,7 +241,8 @@ read-only, like `ReadOnlyDir`, and binds the next `Dir` parameter in slot order.
 - **Encoding.** The slot is the read-only tag followed by NUL, `install:` and the path, so the
   form is told from a path by its tag. Displays write `InstalledDir=path`.
 - **Scope.** A plain `Dir` or `ReadOnlyDir` path keeps its working-directory meaning
-  ("Working directory"). A start the launcher runs for a group (one it hands a launch image,
+  ("Working directory"), except that a built App program's asset slot is bound to its
+  delivered `InstalledDir` ([APP-5](app.md#app-5-files-and-private-executables)). A start the launcher runs for a group (one it hands a launch image,
   a Store, a staged asset tree, a work directory or the application's XDG home) and an
   in-process execution have no installation, and refuse an `InstalledDir` slot before
   `main`. The [law gate](#the-law-gate-and-the-settler) denies the grant.
@@ -1365,17 +1419,20 @@ Dev holds the public listener while it rebuilds and replays each client's Hello 
 Subscribe after the next Place serves. An upgraded Runner connection wakes when either
 socket has a frame or closes, when the active release changes, and when the proxy shuts
 down. It forwards ready frames in both directions. Each public listener admits up to 64 concurrent
-connections. It closes excess sockets and admits new connections as workers finish. A workspace
-can declare TS/ESM and Swift outputs for each serving Place in its package manifest.
+connections. It closes excess sockets and admits new connections as workers finish. An
+[`app.hirsel`](app.md#app-1-one-value-in-ordinary-hirsel) composition can declare TS/ESM and
+Swift SDK outputs (`app.sdk`, `app.template_sdk`, `app.template_sdk_from`) for each serving
+Place or class template.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [SERVER] [--member NAME] [--port PORT] [--link] [--store DIR] [--fresh] [--set place.n_place=BYTES] [--json]` | Runs the loop. |
+| `hirsel dev [SERVER] [--member NAME] [--port PORT] [--link] [--store DIR] [--fresh] [--approve-classes DIGEST] [--set place.n_place=BYTES] [--json]` | Runs the loop. |
 | `hirsel dev wait [SERVER] [--json]` | Waits for the selected edit to settle. |
 | `hirsel status [SERVER] --context dev [--json]` | Reads the current session. |
 | `hirsel dev stop [SERVER]` | Stops the loop for the package. |
 
-`SERVER` is a package directory with a server entry and defaults to the current directory.
+`SERVER` is a package or workspace directory (defaulting to the current directory) or an
+explicit `.hirsel` App file ([APP-2](app.md#app-2-discovery-and-selection)).
 The loop also accepts `--set build.root_limit=BYTES` and the build options `--grant`, `--dir`, `--backend`,
 `--libraries`, `--runtime`, `--source-core` and `--source-std`, and passes arguments after `--`
 to the place. [`--set host.compiler.retired_code_bytes=BYTES`](../launch-settings.md#host-compiler-retired-code-bytes)
@@ -1392,14 +1449,20 @@ for the dev profile's root allowance.
 | `--fresh` | start a new dev-owned store generation; refused with `--store` | off |
 | `--json` | one v2 [`StreamRecord`](cli.md#machine-output) per line on stdout, and nothing else there | off |
 
-At a workspace root, [`Workspace.dev`](hcfg.md#workspace-dev) declares
-which members to serve.
+At a project or workspace root, [`app.hirsel`](app.md#app-2-discovery-and-selection) declares
+the App's runnable entries (`app.entry`, `app.default`), hosted and local services (`app.host`,
+`app.local`, `app.local_program`), local tools (`app.tool`, `app.route_tool`), endpoints, and
+HTTP sites (`http.site`, `http.site_path`, `http.publish`).
 
-Dev starts every declared member. Repeat `--member NAME` to select a subset.
-Each selected peer must also be in the subset. A serving member with a valid Place key
-is reachable on its public listener at `/place/<key>/hirsel`. Dev edges also route
-`/place/<key>/` to selected Places unless the edge declares a route at that prefix.
-A more specific edge route takes precedence.
+Selection follows [APP-2](app.md#app-2-discovery-and-selection) and the checked App plan
+([APP-3](app.md#app-3-one-checker-four-independent-decisions)): when entries exist, `hirsel dev`
+selects the explicit `--member`, the declared `app.default`, or the sole entry and starts its
+required local providers; with no entries, it serves the declared service members (`app.host`
+and `app.local`). Repeat `--member NAME` to select App keys (several services and at most one
+foreground entry). A serving member with a valid Place key is reachable on its public listener
+at `/place/<key>/hirsel`. Dev edges (lowered from published HTTP sites) also route
+`/place/<key>/` to selected Places unless the site declares a route at that prefix.
+A more specific site route takes precedence.
 
 **Addresses.** Dev binds to `127.0.0.1`. Every listener defaults to port 0,
 so the OS assigns ports and sessions from different checkouts can run side by side.
@@ -1421,14 +1484,18 @@ grant that permits port 0. Dev reports each address in three places:
   package directory's name outside a workspace, and runs to the end of the line. With `--json` the
   same facts arrive as one `address` record per service, with payload
   `{"service":SERVICE,"address":ADDRESS}`.
-- **Dev state.** `SERVER/.hirsel-dev/addresses.json` holds
+- **Dev state.** For App members,
+  `<workspace>/.hirsel-dev/apps/<sha256(App)[:16]>/members/<sha256(member)[:16]>/addresses.json`
+  (with each digest segment the lowercase hex of the first 16 bytes of the key's SHA-256) — and
+  for standalone (non-App) sessions, `SERVER/.hirsel-dev/addresses.json` — holds
   `{"place":NAME,"public":ADDRESS,"link":ADDRESS|null,"edges":{EDGE:ADDRESS},"session":ID,"pid":PID}` from the moment
   the listeners are bound. Dev removes it when the session ends. A file whose `session` does
   not match the live session's is left over from a session that did not end cleanly.
 - **Status.** The live session's `hirsel status SERVER --context dev` reply carries the same
   `addresses` object.
 
-**Edges.** A [dev edge](hcfg.md#dev-edges) is a further client-facing listener, bound like
+**Edges.** A dev edge (lowered from published HTTP sites in
+[`app.hirsel`](app.md#app-7-interfaces-and-sites)) is a further client-facing listener, bound like
 the others before any member starts. It sends each request to the backend of the member its
 longest matching route names, exactly as that member's own public listener would: the same
 hold while the member rebuilds or restarts, the same session replay for a Runner Place, and
@@ -1447,13 +1514,15 @@ ends its connection, so the browser's next request is routed again. Dev reports 
 - **Dev state and status.** The `addresses` object of every member an edge routes to
   carries `"edges":{NAME:ADDRESS}`. A member with no edge has `"edges":{}`.
 
-A `Peer(NAME)` argument supplies the named member's or edge's public socket address, and
-`Origin(NAME)` supplies `http://` followed by that address. A member may name itself.
+Typed endpoint bindings in [`app.hirsel`](app.md#app-4-invocation-capability-checks-and-input-binding)
+(`app.argument`, `app.program_input`, `app.optional`, `app.require`, `app.private_env`) deliver a
+selected member's or published site's bound address or origin to its consumers.
 Program arguments after `--` require one selected Place and follow its member arguments.
 Among them, an argument that is exactly `{listen}` becomes the Place's own public address
 and one that is exactly `{origin}` becomes `http://` followed by it, so
 `hirsel dev -- --origin {origin}` admits the page dev serves. A member runs in its
-package directory unless `workdir` names another directory relative to the workspace root.
+package directory unless [`app.workdir`](app.md#app-1-one-value-in-ordinary-hirsel) names
+another directory relative to the workspace root.
 Explicit `--link` and `--store` apply to a single selected Place.
 
 Each member has its own compiler and watcher. Dev builds a Place module for its pack host
@@ -1512,7 +1581,10 @@ nondefault allowance, an HTTP-binding change, a slot-schema change and a backend
 Dev never treats `Describe.digest` (the executable digest) or `Status.release` (the exported
 list's digest) as the identity.
 
-**The dev directory** is `.hirsel-dev/` in `SERVER`:
+**The dev directory** is `.hirsel-dev/` in `SERVER`. It and every directory dev makes under it,
+App homes included, are owner-only (`0700`). They hold Store data, the developer's class
+approval record and captured wire calls, and `hirsel dev trace` refuses a `.hirsel-dev` that
+another user can read:
 
 | Path | Content |
 |---|---|
@@ -1949,10 +2021,14 @@ The caller supplies the launcher's Bucket backing.
 
 ### Stack reconciliation
 
-A stack revision names an ordered set of root group operations and their dependency
-graph. Each root names the original canonical Begin or Register request and its
-SHA-256 intent digest. A class child still has its class identity and enters through
-its Hub's Places grant. A stack cannot list it as a root.
+A hosted [`app.hirsel`](app.md#app-8-hosted-release-and-durable-identity) release lowers to a
+stack revision named by the App key, with declared `app.host` and `app.job` members as roots
+and `app.readiness` edges as dependencies; the host's durable `Stack*` operator records remain
+inspectable and recoverable independently of `app.hirsel`
+([APP-9](app.md#app-9-single-authoring-surface)). A stack revision names an ordered set of root
+group operations and their dependency graph. Each root names the original canonical Begin or
+Register request and its SHA-256 intent digest. A class child still has its class identity and
+enters through its Hub's Places grant. A stack cannot list it as a root.
 
 On the Operator socket, `StackSave` compares the supplied predecessor revision with the
 catalog's current revision for the stack name. The catalog checks the child preconditions,
@@ -2618,7 +2694,7 @@ client can reconnect with the same D and read the recorded outcome. A terminal o
 one JSON object on stdout: the request, group, incarnation, phase and, when installed, the
 activation, assembly and report.
 
-The CLI submits with `hirsel deploy [DIR] [--source ROOT | --recipe R]`. Every deploy carries the group policy lowered from the manifest. For creation the host records the observed absence and name generation before the first decision. Approval reserves the name, incarnation and tenant quota in one catalog transaction. A definitive genesis failure releases the reservation. The name retains its last generation after removal.
+The CLI submits with `hirsel deploy [DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...]`. Every deploy carries the group policy lowered from the checked `app.hirsel` release, or from the manifest of a standalone package. For creation the host records the observed absence and name generation before the first decision. Approval reserves the name, incarnation and tenant quota in one catalog transaction. A definitive genesis failure releases the reservation. The name retains its last generation after removal.
 
 The operator reads `hirsel op get OP` and decides with `hirsel op decide OP [--decision FILE]`. Both require the pinned catalog identity. Each plan uses SHA-256 of the canonical value-codec encoding of `DeployPlan`, including its versioned domain, authority, original intent, subject, input and computed stage facts. A fresh attempt preserves the digest when those facts match. An approval covers only that stage. The host compares the exact Foreign/Exec display bytes again at admission and the client flushes them to stderr before Confirm. At prepare the host compares the observed entries, trigger inventory and OLD's validated migration. OLD verifies held identities and fates against its exported pending table before reserving the import.
 
@@ -2948,7 +3024,9 @@ The launcher still receives a whole `launcher.Tree`, which the host assembles.
   `hirsel.lock` root outside the group's set fails with the diagnostic of an absent root,
   so one group's library is neither linked nor detected by another. The bytes are shared
   in the one package store underneath, as blobs may be.
-- **Library release files.** For [`LibraryAssets`](hcfg.md), the operator binds the
+- **Library release files.** For `LibraryAssets` carried by a saved pre-cutover desired row
+  (fresh releases stage immutable files with [`app.place_assets`](app.md#app-1-one-value-in-ordinary-hirsel)),
+  the operator binds the
   declaring package's direct alias to its published name, major and pinned root.
   A selection must agree. For source input the captured lock must identify the
   member, its edge and that published root. Only the captured workspace can
@@ -3063,10 +3141,13 @@ flat. The child has no class declaration or manager grant of its own.
 
 #### The class line
 
-The Hub's Deploy declaration binds each `Places` parameter with a `Class` entry in
-`places`. Its `code` chooses the source of the child's recipe. `Code::Pinned(template)` names an
-attested recipe through a Template member. `Code::Published(template, templates)` names a
-Template member's package roots and sets the maximum number of templates the Hub can hold.
+An [`app.class`](app.md#app-1-one-value-in-ordinary-hirsel) declaration in `app.hirsel`
+([APP-8](app.md#app-8-hosted-release-and-durable-identity)) binds each `Places` parameter of a
+Hub manager Place. Its `code` chooses the source of the child's recipe.
+`app.pinned(template)` (`Code::Pinned(template)`) names an attested recipe through an
+`app.template` member. `app.published(template, publications)` (`Code::Published(template, templates)`)
+names an `app.template` member's package roots and sets the maximum number of templates the Hub
+can hold.
 Both forms take the valued grant ceiling from that member's `Program.grants`. Omitting
 those grants gives an empty ceiling. The child's own Store directory and seed are
 identity-bound inputs. Both code sources admit the same kinds of grants, subject to the
@@ -3591,13 +3672,20 @@ submission can change the Hub and the template under the same operator decision.
 
 The operator approves the class's ceiling and package roots. The Hub publishes
 templates from source and selects an admitted template for each child. A Template
-member referenced only by Published classes may omit its recipe. Every Pinned
-reference requires an attested recipe.
+member referenced only by Published classes may omit its recipe; every Pinned
+reference requires an attested recipe ([APP-8](app.md#app-8-hosted-release-and-durable-identity)).
 
 The Hub's requests use the same source checker, law gate and recipe admission as
 deploys. Publication cannot change the approved ceiling or choose an executor outside
 the class's room. A Hub request that needs an authority decision is refused. When the
 operator changes a class line, the deploy holds for approval before admitting code.
+
+In `hirsel dev` the developer is the operator. The session's Catalog installs each
+selected Hub's Published class lines, lowered as a release lowers them, only after the
+developer approves them: a line outside the recorded approval starts nothing until the
+developer approves exactly the reviewed lines ([APP-6](app.md#app-6-local-execution-and-tools)).
+Inside the approval, publication and child creation need no further answer, and a dev
+child's public origin is a loopback origin of its own birth.
 
 **The operations.** A Published class can stage files and package roots, publish templates and upgrade children:
 
@@ -4232,8 +4320,10 @@ read it from the same serving record. Fleet's claim protocol is specified in
      and answers `CollectFailed`, never `Collected`; the launcher writes the error to its
      standard error, and the host's next interval starts a fresh collection.
 
-  The same collection removes generations of immutable release files: each `deploy.assets` staging
-  ([hcfg](hcfg.md)) is an immutable generation `STATE/assets/generations/<digest>`, copied
+  The same collection removes generations of immutable release files: each staged release asset
+  set (`app.place_assets`, [APP-5](app.md#app-5-files-and-private-executables),
+  [hcfg](hcfg.md#deployment-declarations)) is an immutable generation
+  `STATE/assets/generations/<digest>`, copied
   from content-addressed blobs in `STATE/assets/blobs`. `Collect(roots)` names the generation each root release was staged with:
   the group's current release and, while a deploy is Preparing, ColdInstalling, Pending or
   Undecided, both OLD's and NEW's. The launcher keeps every generation that the roots name,
@@ -4820,7 +4910,9 @@ patterns, under the launcher, `hirsel run` and `hirsel test` alike: `HIRSEL_` na
 the toolchain's own (its child protocol and operator credentials), `LISTEN_` names are the
 activation's, and `LD_` and `DYLD_` names steer the dynamic loader before program code
 runs. So `Env=*` is every other name. The exceptions are the two names `hirsel test`
-hands the program, `HIRSEL_TEST_SIM_SEED` and `HIRSEL_TEST_PROPERTY_CORPUS` ([cli](cli.md)). `hirsel dev` runs the program in the developer's session and passes that session's
+hands the program, `HIRSEL_TEST_SIM_SEED` and `HIRSEL_TEST_PROPERTY_CORPUS` ([cli](cli.md)), and the four
+`hirsel dev` hands a development tool, `HIRSEL_DEV_READY`, `HIRSEL_DEV_SESSION`, `HIRSEL_DEV_GENERATION`
+and `HIRSEL_DEV_INPUT` ([app](app.md#app-6-local-execution-and-tools)). `hirsel dev` runs the program in the developer's session and passes that session's
 environment, as `hirsel run` does, less every `HIRSEL_` and `LISTEN_` name but
 `HIRSEL_NETWORK_SETTINGS`: those belong to whatever started the session (its launcher's
 descriptors, scratch, asset tree, tape and activation), and `hirsel dev` sets its child's
@@ -4840,7 +4932,7 @@ executable these services:
 | compiler worker | `HIRSEL_LAUNCH_COMPILER` (an absolute path) | a `Compiler` parameter |
 | places | `HIRSEL_PLACES` (the decimal number of an inherited descriptor, a connected Unix stream to the platform host) | `Places`, `places.Seed` or `places.Hub[A, R]` |
 | Store | `HIRSEL_STORE` (the decimal number of an inherited descriptor, the group's directory) | the first `Dir` grant of a deployed Place's install or seatless serving start ("Group directories") |
-| staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation the start names) | a read-only `Dir` grant over a `deploy.assets` root ([hcfg](hcfg.md)) |
+| staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation the start names) | a read-only `Dir` grant over a staged [`app.place_assets`](app.md#app-5-files-and-private-executables) root ([hcfg](hcfg.md#deployment-declarations)) |
 
 `hirsel run`, `hirsel dev`, `hirsel test`, `hirsel launcher run` and the serving launcher
 supply each service the executable's grants need. Install and prepare children resolve

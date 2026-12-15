@@ -32,7 +32,7 @@ mod eval_law;
 #[path = "dev_loopback_law.rs"]
 mod loopback_law;
 #[path = "place_starter.rs"]
-mod place_starter;
+pub(super) mod place_starter;
 #[path = "dev_receipt_law.rs"]
 mod receipt_law;
 #[path = "dev_zero_drop.rs"]
@@ -375,7 +375,22 @@ impl Dev {
     }
 
     fn children(&self) -> Vec<libc::pid_t> {
-        let mut children = hirsel_host_tools::child_pids(self.child.id() as libc::pid_t).unwrap();
+        // Linux reports children per task. The Catalog owns its own thread, so
+        // compare every child of this process across the edit, including its helpers.
+        let output = Command::new("ps")
+            .args(["-eo", "pid=,ppid="])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let mut children = Vec::new();
+        for row in String::from_utf8(output.stdout).unwrap().lines() {
+            let mut fields = row.split_whitespace();
+            let pid = fields.next().unwrap().parse::<libc::pid_t>().unwrap();
+            let parent = fields.next().unwrap().parse::<u32>().unwrap();
+            if parent == self.child.id() {
+                children.push(pid);
+            }
+        }
         children.sort_unstable();
         assert!(!children.is_empty());
         children

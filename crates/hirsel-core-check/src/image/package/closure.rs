@@ -51,11 +51,14 @@ const RECEIVED: &str = "received";
 
 /// Whether `package` has an image (PKG §10): a published package, or a
 /// toolchain library other than `core` and `std` read from its installed
-/// archive.
+/// archive. A driver has none: it is checked only bound to its client.
 pub fn has_image(package: &PackageManifest) -> bool {
     let Some(namespace) = &package.namespace else {
         return false;
     };
+    if namespace.open_alias.is_some() {
+        return false;
+    }
     namespace.root.is_some()
         || (package.toolchain
             && !["core", "std"].contains(&package.package.name.as_str())

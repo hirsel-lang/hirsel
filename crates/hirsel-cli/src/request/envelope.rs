@@ -2,7 +2,7 @@ use hirsel_cli_output::{
     ContractMode, Envelope, ExitClass, Failure, Refusal, RefusalCode, RetryPolicy,
 };
 
-pub(super) fn error_to_envelope(
+pub(crate) fn error_to_envelope(
     command: String,
     args: &[String],
     error: Box<dyn std::error::Error>,

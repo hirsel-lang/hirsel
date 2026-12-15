@@ -371,7 +371,7 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
             _ => "read",
         };
         let excludes: &[&[&str]] = if command.name == "deploy" {
-            &[&["DIR", "--recipe"], &["--source", "--recipe"]]
+            &[&["--source", "--recipe"]]
         } else if matches!(contract, ReadContract::Decision) {
             &[&["--decision", "--approve"]]
         } else if matches!(contract, ReadContract::Upgrade) {

@@ -73,6 +73,26 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     }
 }
 
+impl Cx<'_, '_, '_> {
+    /// The field plan of an emitted or put literal of decl `d`, its known operands
+    /// checked against their field bounds (LANG-22) as a constructor's are.
+    pub(super) fn literal_plan(
+        &mut self,
+        a: NodeId,
+        d: DeclId,
+        case: Option<u32>,
+        fields: &[crate::decls::FieldDecl],
+        labelled: bool,
+        args: &[NodeId],
+    ) -> Option<Vec<crate::constructor_fields::Supplied>> {
+        let plan = self.field_plan(a, fields, labelled, args)?;
+        if case.is_none() {
+            self.check_field_bounds(d, &plan);
+        }
+        Some(plan)
+    }
+}
+
 impl<'c, 'a> Cx<'c, 'a, '_> {
     pub(super) fn copy_in(
         &mut self,

@@ -110,7 +110,87 @@ pub struct PackageNamespace {
     pub program_exports: std::collections::BTreeMap<String, ProgramExport>,
     /// Excluded from canonical library content; published copies and dependencies never carry it.
     #[serde(skip)]
+    pub host_functions: Vec<(String, Vec<hirsel_core_ids::DefPath>)>,
+    #[serde(skip)]
+    pub driver: Option<DriverProgram>,
+    #[serde(skip)]
+    pub open_alias: Option<String>,
+    #[serde(skip)]
     pub stated_loops: bool,
+    /// The package header's checked field bounds (LANG-22), in canonical key order.
+    /// Signed library content: a published copy carries them.
+    #[serde(default)]
+    pub bounds: Vec<hirsel_core_layout::driver_abi::FieldBoundDecl>,
+}
+
+/// A selected program's driver as its check reads it: the entry choice, the
+/// driver's exports and the client functions its producer and protocol
+/// references may resolve to, each in resolution order.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DriverProgram {
+    /// The driver's manifest label, for diagnostics.
+    pub label: String,
+    pub entry: DriverProgramEntry,
+    /// Each Host export by key.
+    pub host: std::collections::BTreeMap<String, hirsel_core_ids::DefPath>,
+    /// Each Public export by key.
+    pub public: std::collections::BTreeMap<String, hirsel_core_ids::DefPath>,
+    /// Each protocol reference's candidate client functions, by key.
+    pub references: std::collections::BTreeMap<String, Vec<hirsel_core_ids::DefPath>>,
+    /// The content root of the package the protocol's provider alias resolved
+    /// to, when the driver declares a protocol.
+    pub provider_root: Option<[u8; 32]>,
+}
+
+/// A driver's one entry choice (DRV-3).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum DriverProgramEntry {
+    /// The driver's process entry is the program's entry.
+    Process,
+    /// The Host export `key` is the primary launch phase, paired with the
+    /// client producer that resolves first among `produce`, if any.
+    Hosted {
+        key: String,
+        produce: Option<Vec<hirsel_core_ids::DefPath>>,
+    },
+    /// Host and Public exports only.
+    ExportsOnly,
+}
+
+impl DriverProgram {
+    /// Whether the driver has a process entry a direct run may start.
+    pub fn runs_process(&self) -> bool {
+        self.entry == DriverProgramEntry::Process
+    }
+
+    /// Every function a linked release of this driver may name: each export
+    /// and every candidate of its producer and protocol references.
+    pub fn candidates(&self) -> std::collections::BTreeSet<&hirsel_core_ids::DefPath> {
+        let produce = match &self.entry {
+            DriverProgramEntry::Hosted {
+                produce: Some(paths),
+                ..
+            } => &paths[..],
+            _ => &[],
+        };
+        (self.host.values())
+            .chain(self.public.values())
+            .chain(self.references.values().flatten())
+            .chain(produce)
+            .collect()
+    }
+
+    /// The candidates the driver calls only inside its host process: every
+    /// producer and protocol reference candidate that is not itself a Host or
+    /// Public export. Their results never leave the process, so they are no
+    /// PACK-14 host outputs; each Host and Public export is one.
+    pub fn in_process(&self) -> std::collections::BTreeSet<&hirsel_core_ids::DefPath> {
+        let exported: std::collections::BTreeSet<_> =
+            self.host.values().chain(self.public.values()).collect();
+        let mut candidates = self.candidates();
+        candidates.retain(|path| !exported.contains(path));
+        candidates
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -567,6 +647,10 @@ impl NameIndex {
             self.packages[p.0 as usize].comptime = m.comptime;
             self.packages[p.0 as usize].stated_loops =
                 m.namespace.as_ref().is_some_and(|n| n.stated_loops);
+            match m.namespace.as_ref().filter(|n| !n.bounds.is_empty()) {
+                Some(n) => self.field_bounds.insert(p, n.bounds.clone()),
+                None => self.field_bounds.remove(&p),
+            };
             let mut deps = Vec::with_capacity(m.dependencies.len());
             for d in &m.dependencies {
                 let key = self

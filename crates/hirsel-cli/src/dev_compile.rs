@@ -85,6 +85,19 @@ pub(in crate::request) fn capture_diagnostic(
     }
 }
 
+pub(in crate::request) fn product_diagnostic(
+    selected: Option<&mut Option<Diagnostic>>,
+    product: &hirsel_core_driver::CheckProduct,
+) {
+    if let Some(first) = selected {
+        *first = first_diagnostic(
+            &product.machine_diagnostics().unwrap_or_default(),
+            &product.machine_incomplete().unwrap_or_default(),
+            &product.machine_resources().unwrap_or_default(),
+        );
+    }
+}
+
 fn first_diagnostic(
     diagnostics: &[hirsel_core_driver::Diagnostic],
     incomplete: &[hirsel_core_driver::Diagnostic],

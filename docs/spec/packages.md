@@ -269,7 +269,9 @@ helpers and attribute their reached operations to each public export that reache
 **The directory convention.** With no manifest, a directory is `local/app@1`,
 version `1.0.0`, with `core@1` and `std@1` and entry `main.main`. Each `.hirsel`
 file under it forms a module named by its relative path components. This package
-can neither join a workspace nor serve as a dependency.
+can neither join a workspace nor serve as a dependency. In a manifest-backed
+project, an unclaimed root `app.hirsel` is a composition unit excluded from
+member source identities ([APP-2](app.md#app-2-discovery-and-selection)).
 
 `--inputs FILE` supplies packages, files, logical names and dependency identities
 directly. Capture each file once, including those outside the input file's directory.
@@ -1578,6 +1580,7 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel prepare-closure ARCHIVE --output FILE --max-bytes N --max-packages N` | verifies and copies the archive for guest compilation (section 7) |
 | `hirsel publish [DIR] [--workspace]` | see [registry publication](registry.md#5-client-selection-and-transport) |
 | `hirsel inspect DIR\|ARCHIVE.hpkg\|DEPENDENCY` | prints the selected package's public interface by default |
+| `hirsel inspect DIR --driver [--json]` | prints the driver a program selects: its entry, exports and phases, each client reference with the declaration it resolved to, the producer, the protocol provider and the grants; a refused check prints what resolved as a partial result beside its diagnostics, and a package that selects no driver is refused |
 | `hirsel new DIR\|SCOPED_NAME` | writes the [new package](cli.md#creating-packages) manifest, sources, tests and first lock |
 | `hirsel add SOURCE` | binds one dependency in a manifest and updates the lock |
 | `hirsel update [ALIAS\|ID[@VERSION]]` | re-reads sources and selects one root per identity (below) |
@@ -2085,4 +2088,4 @@ give the input bytes and expected results. Each law links to its fixture owner.
 [package_command_laws]: ../../crates/hirsel-driver-tests/tests/command/packages.rs
 [test_run_namespace_native]: ../../crates/hirsel-cli/src/test_run_namespace_native.rs
 
-A deployable package declares `deploy: Some(Deploy(...))` beside its `program`. A stack member names an attested recipe and its package declaration. See [deployment declarations](hcfg.md#deployment-declarations).
+Multi-member development, packaging, sites, and hosted releases are authored in `app.hirsel` ([APP-1](app.md#app-1-one-value-in-ordinary-hirsel), [APP-8](app.md#app-8-hosted-release-and-durable-identity)). A single standalone Place requires no `app.hirsel`.

@@ -384,6 +384,7 @@ fn namespace(package: &PackageManifest) -> impl Serialize + '_ {
                 n.foreign,
                 n.stated_loops,
                 &n.test_aliases,
+                &n.bounds,
             )
         }),
         package.toolchain,

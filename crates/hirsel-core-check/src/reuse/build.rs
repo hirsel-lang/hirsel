@@ -214,6 +214,11 @@ impl Keys {
         // the type's closure covers the maker's presence and header: a file whose
         // syntax refusal skips the derive gives its codec types other closures.
         implicit.extend(makers.into_iter().map(|(maker, ty)| (ty, maker)));
+        // A bounded record's row reads the constants its header field bounds name
+        // (LANG-22): a constructor, emit or put of it checks known operands against
+        // their values, so editing such a constant changes every closure that
+        // reaches the record.
+        implicit.extend(bound_reads(index));
         for &(ty, dependency) in &implicit {
             if let Some(row) = headers.rows[ty.0 as usize].as_mut()
                 && let Err(at) = row.reads.binary_search(&dependency)
@@ -254,4 +259,44 @@ impl Keys {
         }
         headers
     }
+}
+
+/// Each (record, constant) pair of a package's field bounds with a constant
+/// endpoint, as definitions; a row that names nothing resolves nothing here and is
+/// refused by checking.
+fn bound_reads(index: &NameIndex) -> Vec<(DefinitionId, DefinitionId)> {
+    use hirsel_core_layout::driver_abi::{BoundEndpoint, FieldBoundDecl};
+    let at = |package: &PackageId, module: &str, name: &str| {
+        let path: Vec<String> = module.split('.').map(str::to_owned).collect();
+        let module = index.module_at(package, &path)?;
+        index.definition(module, index.symbols.find(name)?)
+    };
+    let mut out = Vec::new();
+    for (key, rows) in &index.field_bounds {
+        let row = &index.packages[key.0 as usize];
+        let package = PackageId {
+            name: index.symbols.text(row.name).into(),
+            version: index.symbols.text(row.version).into(),
+        };
+        for FieldBoundDecl::Unsigned {
+            module,
+            record,
+            min,
+            max,
+            ..
+        } in rows
+        {
+            let Some(record) = at(&package, module, record) else {
+                continue;
+            };
+            for end in [min, max] {
+                if let BoundEndpoint::Constant { module, name } = end
+                    && let Some(constant) = at(&package, module, name)
+                {
+                    out.push((record, constant));
+                }
+            }
+        }
+    }
+    out
 }

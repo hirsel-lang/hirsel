@@ -8,7 +8,7 @@ import re
 import tempfile
 from urllib.parse import urlsplit
 
-from deploy_e2e_golden_manifest import SECRET_NAME, render_stack_manifest
+from deploy_e2e_golden_manifest import SECRET_NAME, golden_deploy_args, stage_golden_app
 from deploy_e2e_golden_path import (
     SECRET_VALUE, approve_creation, build_recipe, free_address, http_json, merge_code_stores,
     product_env, run_cli, run_json, running_launcher, wait_ready, ws_granted,
@@ -43,11 +43,11 @@ def place_origin(hirsel, work):
         stores.append(store)
     code = work / "code"
     merge_code_stores(code, stores)
-    manifest = work / "stack.hcfg"
-    manifest.write_text(render_stack_manifest(
-        recipes["hub"], "1.0.0", recipes["sidecar"], "1.0.0", recipes["item"], "1.0.0",
-        recipes["sidecar"], item_origin="*.apps.golden.test",
-    ))
+    app_dir = work / "app"
+    stage_golden_app(app_dir, item_origin="*.apps.golden.test")
+    deploy_args = golden_deploy_args(
+        recipes["hub"], recipes["sidecar"], recipes["item"], recipes["sidecar"],
+    )
     addr = free_address()
     port = int(addr.rsplit(":", 1)[1])
     recovery, _ = run_cli(hirsel, env, "secret", "recovery-public", binary_stdin=os.urandom(32))
@@ -57,7 +57,7 @@ def place_origin(hirsel, work):
         try:
             run_cli(hirsel, env, "secret", "set", SECRET_NAME, binary_stdin=SECRET_VALUE)
             submitted = run_json(
-                hirsel, env, "deploy", manifest, "--code-store", code, "--approve", "held", "--wait", "--json",
+                hirsel, env, "deploy", app_dir, *deploy_args, "--code-store", code, "--approve", "held", "--wait", "--json",
                 "--set", f"deploy.listen.hub={addr}", "--set", f"deploy.listen.sidecar={free_address()}",
                 "--set", 'deploy.arguments.hub=["--banner","origin-law"]',
                 "--set", 'deploy.arguments.sidecar=["--tag","sidecar-stack"]', expected_code=75,

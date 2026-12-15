@@ -191,7 +191,6 @@ fn serve(
         f'    build: Some(Build(root_limit: Some(268435456))),\n'
         f'    place: Some(Place(n_place: Some(1048576))),\n'
         f'    program: Some(Program(grants: Some([Dir("."), Clock, Random, Tasks]))),\n'
-        f'    deploy: Some(Deploy(places: [])),\n'
         f')\n'
     )
     (directory / "main.hirsel").write_text(
@@ -539,60 +538,44 @@ def law_8c_code_prefix_record(hirsel, work):
         verify_code_closure(objects.objects, code_src, recipe_src)
         assert not objects.denied, objects.denied
 
-        stack_manifest = work / "cp-stack.hcfg"
-        stack_manifest.write_text(f"""pkg_v1.Stack(
-    members: [
-        ("cp_hub", StackMember(
-            role: Root,
-            recipe: Some("{recipe_hub}"),
-            trusted: Some(true),
-            package: Package(
-                name: "local/cp_hub",
-                version: "1.0.0",
-                min_hirsel: "0.6.0",
-                charge: ChargeV1,
-                sources: [("main.hirsel", "main")],
-                dependencies: [
-                    ("std", Toolchain(package: "std", major: 1, authority: [])),
-                    ("store", Toolchain(package: "store", major: 1, authority: [])),
-                    ("runner", Toolchain(package: "runner", major: 1, authority: [])),
-                ],
-                program: Some(Program(grants: Some([Dir("."), Clock, Random, Tasks]))),
-                deploy: Some(Deploy(
-                    places: [Class(
-                        param: "items",
-                        code: Pinned("cp_item"),
-                        children: 2,
-                        memory_bytes: Some(268435456),
-                        retire: Keep,
-                    )],
-                    trusted: Some(true),
-                )),
-            ),
-        )),
-        ("cp_item", StackMember(
-            role: Template,
-            recipe: Some("{recipe_item}"),
-            package: Package(
-                name: "local/cp_item",
-                version: "1.0.0",
-                min_hirsel: "0.6.0",
-                charge: ChargeV1,
-                sources: [("main.hirsel", "main")],
-                dependencies: [
-                    ("std", Toolchain(package: "std", major: 1, authority: [])),
-                    ("store", Toolchain(package: "store", major: 1, authority: [])),
-                    ("runner", Toolchain(package: "runner", major: 1, authority: [])),
-                ],
-                program: Some(Program(grants: Some([Dir("."), Clock, Random, Tasks]))),
-                deploy: Some(Deploy(places: [])),
-            ),
-        )),
-    ],
-)
-""")
-        stack_cmd = [str(hirsel), "deploy", str(stack_manifest), "--code-store", str(code_stack),
-                     "--context", str(pin), "--set", f"deploy.listen.cp_hub={hub_addr}",
+        cp_app = work / "cp-app"
+        cp_app.mkdir(parents=True, exist_ok=True)
+        (cp_app / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["cp_hub", "cp_item"])\n')
+        (cp_app / "app.hirsel").write_text(
+            'pub fn compose() -> app.App {\n'
+            '    let cp_hub = app.place("cp_hub", "cp_hub")\n'
+            '    let cp_item = app.template("cp_item", "cp_item")\n'
+            '\n'
+            '    app.new("cp-stack", [\n'
+            '        app.host(cp_hub),\n'
+            '        app.class(cp_hub, "items", app.pinned(cp_item), 2u64, 268435456u64, app.Keep, app.Packed, false),\n'
+            '    ])\n'
+            '}\n'
+        )
+        for member in ("cp_hub", "cp_item"):
+            member_dir = cp_app / member
+            member_dir.mkdir(exist_ok=True)
+            (member_dir / "hirsel.hcfg").write_text(
+                f'pkg_v1.Package(\n'
+                f'    name: "local/{member}",\n'
+                f'    version: "1.0.0",\n'
+                f'    min_hirsel: "0.6.0",\n'
+                f'    charge: ChargeV1,\n'
+                f'    sources: [("main.hirsel", "main")],\n'
+                f'    dependencies: [\n'
+                f'        ("std", Toolchain(package: "std", major: 1, authority: [])),\n'
+                f'        ("store", Toolchain(package: "store", major: 1, authority: [])),\n'
+                f'        ("runner", Toolchain(package: "runner", major: 1, authority: [])),\n'
+                f'    ],\n'
+                f'    program: Some(Program(grants: Some([Dir("."), Clock, Random, Tasks]))),\n'
+                f')\n'
+            )
+            (member_dir / "main.hirsel").write_text("pub fn main() {}\n")
+        stack_cmd = [str(hirsel), "deploy", str(cp_app),
+                     "--recipe", f"cp_hub={recipe_hub}", "--recipe", f"cp_item={recipe_item}",
+                     "--code-store", str(code_stack), "--context", str(pin),
+                     "--set", "deploy.trusted.cp_hub=true",
+                     "--set", f"deploy.listen.cp_hub={hub_addr}",
                      "--approve", "held", "--wait", "--json"]
         objects.deny_code_put = True
         denied_rev, denied_hub = _approve_stack_roots(hirsel, pin, env, stack_cmd, expect_failed=True)

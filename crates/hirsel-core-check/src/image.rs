@@ -773,7 +773,11 @@ fn source_package_image_uses_the_captured_text_and_name() {
             published_sources: None,
             foreign_inputs: BTreeMap::new(),
             program_exports: BTreeMap::new(),
+            host_functions: Vec::new(),
+            driver: None,
+            open_alias: None,
             stated_loops: false,
+            bounds: Vec::new(),
             test_aliases: Default::default(),
             aliases: BTreeMap::new(),
         })

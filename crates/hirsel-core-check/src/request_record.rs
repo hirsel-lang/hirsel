@@ -91,6 +91,16 @@ impl Request {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn check_in(cas: PathBuf) -> Self {
+        Self {
+            tuple: encode(&("check", (false, false, false), None::<Vec<u8>>)).unwrap(),
+            native: None,
+            workers: None,
+            cas,
+            remote: None,
+        }
+    }
     /// The content store the record lives in.
     pub fn cas(&self) -> &Path {
         &self.cas
@@ -521,6 +531,16 @@ impl Hit {
             end_line: site.end_line,
             end_column: site.end_column,
             line_text: site.line_text.clone(),
+        }
+    }
+    /// Whether the recorded value still holds under the current authority
+    /// rows. A refused check answers as it did when checked: rows its own
+    /// diagnostics leave unresolved do not turn it into an authority refusal.
+    pub(crate) fn admitted(&self, inputs: &CorpusManifest) -> io::Result<bool> {
+        use crate::reachability::authority;
+        match authority::enforce(&self.value.authority, inputs) {
+            Err(error) if authority::follows_refusal(self.value.check_accepted, &error) => Ok(true),
+            admitted => admitted,
         }
     }
     pub fn render(&self) -> Rendered<'_> {

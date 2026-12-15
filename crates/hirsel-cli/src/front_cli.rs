@@ -2,7 +2,7 @@ mod providers;
 
 use crate::launch_settings;
 use hirsel_cli_args::{FrontOption as Opt, Request};
-use hirsel_cli_launcher::operator_cli::config::{Declaration, resolve_manifest};
+use hirsel_cli_launcher::operator_cli::config::Declaration;
 use hirsel_config_schema::host_v1::{DnsEntry, DnsProviderSpec, Host};
 use hirsel_core_net::host_envelope::PrivateBytes;
 use std::collections::BTreeSet;
@@ -111,11 +111,15 @@ pub(crate) struct RecordOutcome {
     pub record_id: Option<String>,
 }
 
-pub(crate) fn run(request: Request<Opt>) -> Result<i32, Error> {
-    run_with_base_url(request, None)
+pub(crate) fn run(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    request: Request<Opt>,
+) -> Result<i32, Error> {
+    run_with_base_url(compiler, request, None)
 }
 
 pub(crate) fn run_with_base_url(
+    compiler: hirsel_core_ids::CompilerIdentity,
     request: Request<Opt>,
     api_base_override: Option<&str>,
 ) -> Result<i32, Error> {
@@ -158,13 +162,13 @@ pub(crate) fn run_with_base_url(
         }
         (false, None) => positional_names,
         (true, Some(manifest_arg)) => {
-            let manifest_path = resolve_manifest(manifest_arg)?;
-            let declaration = Declaration::read(&manifest_path, &[])?;
+            let declaration = Declaration::open(compiler, manifest_arg, &[], &Default::default())
+                .map_err(|f| f.to_string())?;
             let names = declaration.front_names();
             if names.is_empty() {
                 return Err(format!(
                     "manifest {} declares no DNS front names",
-                    manifest_path.display()
+                    manifest_arg.display()
                 )
                 .into());
             }

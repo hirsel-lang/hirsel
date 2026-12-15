@@ -413,14 +413,8 @@ pub enum LauncherOption {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StackBindOption {
-    MemberRecipe(String),
-    Output(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeployOption {
-    Recipe(String),
+    MemberRecipe(String),
     SourceDir(String),
     CodeStore(String),
     Setting(String),
@@ -504,6 +498,9 @@ pub enum McpOption {
 pub enum DevOption {
     DevPort(String),
     DevMember(String),
+    DevAttach(String),
+    DevDisconnected,
+    DevApproveClasses(String),
     SettingsFile(String),
     Setting(String),
     Json,
@@ -511,6 +508,8 @@ pub enum DevOption {
     Dir(String),
     DevRecord,
     NoReload,
+    DriverProvider(String),
+    DriverApproval(String),
     Fresh,
     Grant(String),
     Libraries(String),
@@ -737,6 +736,7 @@ pub enum CompilerOption {
     Image(String),
     Inputs(String),
     InspectCore,
+    InspectDriver,
     InspectFilter(String),
     InspectLibrary,
     InspectModule(String),
@@ -746,6 +746,7 @@ pub enum CompilerOption {
     Json,
     Laws,
     TestDoc,
+    ClosedExample(String),
     Libraries(String),
     LinkKit(String),
     ConsumerCompiler(String),
@@ -815,6 +816,7 @@ pub enum CompilerOption {
     Sysroot(String),
     Tape(String),
     Target(String),
+    DevMember(String),
     ExplainTests,
     TestSince(String),
     TestBackend(String),

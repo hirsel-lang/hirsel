@@ -201,12 +201,90 @@ impl Program<'_> {
             let want = match item.tree.node(n).kind {
                 NodeKind::Match => None,
                 NodeKind::If => Some(BOOL),
+                NodeKind::Call => {
+                    self.decide_bounded_operands(at, n);
+                    continue;
+                }
                 _ => continue,
             };
             let head = item.tree.children(n)[0];
             if item.tree.node(head).kind != NodeKind::ConditionLet {
                 self.decide_branch(at, head, want);
             }
+        }
+    }
+
+    /// LANG-22: each labelled operand of a bounded field of a record construction
+    /// `call`, as a constant expression on each target where it is one. The body's
+    /// constructor check reads these values; any other operand is dynamic.
+    fn decide_bounded_operands(&mut self, at: ItemRef, call: NodeId) {
+        if self.field_bounds.is_empty() {
+            return;
+        }
+        let item = self.item(at);
+        let [head, args @ ..] = item.tree.children(call) else {
+            return;
+        };
+        let Some(d) = self.constructed_record(at, *head) else {
+            return;
+        };
+        let DeclBody::Record(fields) = &self.decls[d.index()].body else {
+            return;
+        };
+        let bounded: Vec<(&str, TyId)> = self
+            .field_bounds
+            .of(d)
+            .map(|b| {
+                let f = &fields[b.field as usize];
+                (f.name.as_str(), f.ty)
+            })
+            .collect();
+        let operands: Vec<(NodeId, TyId)> = args
+            .iter()
+            .filter_map(|&arg| {
+                let node = item.tree.node(arg);
+                let label = match node.token {
+                    Some(t) if node.kind == NodeKind::LabelledArgument => {
+                        item.tree.token_text(item.text, t)
+                    }
+                    _ => return None,
+                };
+                let &(_, ty) = bounded.iter().find(|(name, _)| *name == label)?;
+                Some((item.tree.children(arg)[0], ty))
+            })
+            .collect();
+        for (operand, ty) in operands {
+            if let Some(values) = self.trial_constant(at, operand, Some(ty)) {
+                self.bounded_operands.insert((at, operand), values);
+            }
+        }
+    }
+
+    /// The record a construction head names: directly, or as the one visible record
+    /// of that name a contextual constructor can select.
+    fn constructed_record(&self, at: ItemRef, head: NodeId) -> Option<DeclId> {
+        let record = |id: hirsel_core_resolve::DefinitionId| match self.by_definition[id.0 as usize]
+        {
+            Some(Def::Type(d)) if matches!(self.decls[d.index()].body, DeclBody::Record(_)) => {
+                Some(d)
+            }
+            _ => None,
+        };
+        match *self.target(at, head)? {
+            hirsel_core_resolve::Target::Definition(id) => record(id),
+            hirsel_core_resolve::Target::ContextualConstructor { name, module } => {
+                let source = &self.modules[at.module as usize];
+                let tests = self.index.is_test_source(source.source);
+                let text = self.index.symbols.text(name);
+                let mut records = self
+                    .index
+                    .constructor_candidates(source.id, name, module, tests)
+                    .filter_map(record)
+                    .filter(|d| self.decls[d.index()].path.0.name == text);
+                let d = records.next()?;
+                records.next().is_none().then_some(d)
+            }
+            _ => None,
         }
     }
 

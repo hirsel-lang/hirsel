@@ -155,6 +155,29 @@ ignores `SIGPIPE`, so the write returns rather than ending the run. A recording 
 this rule replays its recorded `Other(32)`. A socket's or child pipe's `EPIPE` is not an
 `IoError`: those halves report `Reset` ([net](net.md), [exec](exec.md)).
 
+#### Host phases of a driver
+
+A driver release with a host protocol has no `main` to grant. Its typed inventory
+(`hirsel_core_layout::driver_abi::inventory`) carries one grant binding plan: CAP-4
+applied once to the primary Host export's own inputs followed by its producer's
+inputs, excluding the moved value. The installed provider selects one admitted Host
+export by private transport before any program code runs, and acquires only that
+export's slots, in slot order:
+
+| Selected export | Slots acquired |
+|---|---|
+| The primary (`Entry::Hosted`) | Every slot: the primary's inputs, then the producer's |
+| Another Host export with a grant projection | The primary slots its projection names, in the primary's order |
+| A Host export without a projection | None: no CAP-4 grant and no serving credential |
+
+A slot's type is either a primitive grant of this host or an input declared by the
+installed provider (CAP-2 provider inputs); any other type refuses admission. A
+`Singleton` or `HostOnly` provider input occupies at most one slot. When a slot's
+source is absent, for example a declared `Secret` that is not set, the start reports
+status 103 under PROG-3 before either call of the pair, and every input already
+acquired for it is released. An absent serving input never blocks an export that
+does not acquire it. Program code never selects a phase.
+
 ### CAP-5: Provider operations
 
 The **provider operations** are exactly the host primitives listed in [core](core.md). A

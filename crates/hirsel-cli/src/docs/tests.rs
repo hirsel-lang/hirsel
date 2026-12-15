@@ -165,6 +165,7 @@ fn write_synthetic_toolchain_hpkg(prefix: &Path, pkg_name: &str, source: &'stati
             },
         )]),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (head, encoded) = content.inventory().unwrap().encode().unwrap();
     let archive = PackageArchive::encode(
@@ -610,6 +611,7 @@ fn locked_dependency_overlay_is_read_only_labels_third_party_and_never_loads_pro
             },
         )]),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (present_root, present_encoded) = present_content.inventory().unwrap().encode().unwrap();
 
@@ -632,6 +634,7 @@ fn locked_dependency_overlay_is_read_only_labels_third_party_and_never_loads_pro
             },
         )]),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (absent_root, _) = absent_content.inventory().unwrap().encode().unwrap();
 

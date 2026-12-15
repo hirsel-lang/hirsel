@@ -139,7 +139,7 @@ impl Launcher<DevImages> {
         compiler: hirsel_core_ids::CompilerIdentity,
         state: &Path,
         program: PathBuf,
-        members: u64,
+        (members, headroom): (u64, super::approval::Headroom),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if members == 0 {
             return Err("a package dev session has at least one member".into());
@@ -165,12 +165,11 @@ impl Launcher<DevImages> {
             |path| bootstrap::Operator::new(cli::bind_control(path)?),
         )?;
         let journal = crate::operator_cli::installed("fleet_janitor")?;
-        // Each member serves one Place. A crash can leave a Place's pin in the journal until
-        // its next open: allow each a replacement slot while that pin is still present.
-        let slots = members
-            .checked_mul(2)
-            .ok_or("too many package dev members")?;
-        self.supervise_journal(journal, journal::Config::local(slots)?, state.to_owned());
+        self.supervise_journal(
+            journal,
+            journal::Config::local(headroom.journal_slots)?,
+            state.to_owned(),
+        );
         self.dev = Some(CatalogLink::default());
         self.supervise_catalog(
             program,
@@ -181,7 +180,7 @@ impl Launcher<DevImages> {
             bootstrap::CatalogSettings {
                 compiler,
                 bounds,
-                max_places: members,
+                max_places: headroom.max_places,
                 idle_ms: hirsel_config_schema::host_v1::DEFAULT_IDLE_MS,
                 fleet_listen: None,
                 fleet_region: None,

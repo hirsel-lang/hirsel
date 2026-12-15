@@ -52,6 +52,16 @@ fn dev_requests_match_the_catalog_codec() {
             ),
             "2b00000009000000000000000300000077656202000000abcd0200000000000000050000002d2d6170690100000003000000776562030000006170690200000064620300000073716c00000000010000000102000000060000000b000000000000000400000000000000",
         ),
+        (
+            Event::DevClasses(
+                5,
+                "h".into(),
+                vec![0xab, 0xcd],
+                vec![(2, published("a", 3))],
+                vec![published("a", 3)],
+            ),
+            "3e0000000500000000000000010000006802000000abcd01000000020000000100000061010000000000000002000000000000000000000003000000000000000000000000000000000000000000000000000000000000000000000000000000010000000100000061010000000000000002000000000000000000000003000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        ),
     ];
     for (event, bytes) in events {
         assert_eq!(hex::encode(&event.encode()), bytes, "{event:?}");
@@ -83,6 +93,12 @@ fn dev_requests_match_the_catalog_codec() {
         bad.replace_range(at * 2..at * 2 + 8, tag);
         assert!(Event::decode(&hex(&bad)).is_err(), "{at}");
     }
+}
+
+/// A Published class line with `children`, every other field empty, as the Catalog's
+/// codec writes it.
+fn published(param: &str, children: u64) -> crate::operator::ClassLine {
+    super::super::approval::laws::line(param, children, None)
 }
 
 fn link() -> CatalogLink {

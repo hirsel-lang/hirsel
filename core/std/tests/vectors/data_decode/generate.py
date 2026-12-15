@@ -23,7 +23,7 @@ print_schema(root / 'core/programs/runner/edge-policy-schema.hirsel')
 # The separate app has its own Grant declaration in the same test compilation unit.
 print(re.sub(r'\bGrant\b', 'SiteGrant', (schema / 'fixtures/orders_v1.hirsel').read_text()))
 for name, file in (('workspace', 'hirsel.hcfg'), ('package', 'app/hirsel.hcfg'),
-                   ('config', 'config.hcfg'), ('stack', 'stack.hcfg'), ('site', 'site.hcfg')):
+                   ('config', 'config.hcfg'), ('site', 'site.hcfg')):
     source = (schema / 'fixtures' / file).read_bytes().decode('ascii')
     if name == 'config':
         # Only the host's built-in descriptor defaults user_v1.Config.git_auth to [];

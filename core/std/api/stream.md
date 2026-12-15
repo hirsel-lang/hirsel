@@ -68,3 +68,7 @@ the owner allows up to `Config.write_ms` for the next item. Each write has its
 own `Config.write_ms` deadline. A timeout, read failure or fence can close
 this response before its advertised length is delivered. `content_length`
 returns the explicit length when one was set.
+
+## App publication
+
+`stream.publish(host, owner)` declares a hosted Place as the sole destination for an SNI hostname. The checked App plan rejects conflicting HTTP, TURN and stream claims. The host binds a separate loopback stream listener.

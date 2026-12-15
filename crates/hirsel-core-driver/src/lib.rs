@@ -41,6 +41,7 @@ hirsel_guard::install!();
 mod closure_laws;
 pub mod compute;
 mod dev_retained;
+pub mod driver_inventory;
 #[cfg(test)]
 mod edit_history_laws;
 pub mod link_batch;
@@ -82,6 +83,7 @@ use std::{io, path::Path, path::PathBuf, sync::Arc};
 pub mod prelude {
     pub use crate::compute::ComputeDriver;
     pub use crate::dev_retained::DevRetainedBuild;
+    pub use crate::driver_inventory::DriverLinkProduct;
     pub use crate::installation::profiles::ProfilesDriver;
     pub use crate::native::NativeProduct;
     pub(crate) use crate::native::NativeSteps;

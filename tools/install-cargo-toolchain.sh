@@ -158,12 +158,13 @@ import sys
 
 sys.path.insert(0, "tools/toolchain-dist")
 from hcfg import read
-from toolchain_programs import pack_into
+from toolchain_programs import closed_examples, pack_into
 
 prefix, work = map(Path, sys.argv[1:])
 sources = Path("core/programs").resolve()
 names = read(sources / "toolchain-packages.hcfg", "toolchain_v1.Packages", prefix / "hirsel")["packages"]
-pack_into(prefix, sources, prefix / "core-packages", work, names)
+pack_into(prefix, sources, prefix / "core-packages", work, names,
+          closed_examples(sources, names, prefix / "hirsel"))
 PY_PACKAGES
 if [[ "$target" == aarch64-apple-darwin ]]; then
     python3 -B tools/toolchain-dist/darwin_foreign.py \

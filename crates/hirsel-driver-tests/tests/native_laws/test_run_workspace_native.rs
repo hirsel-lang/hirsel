@@ -26,6 +26,7 @@ fn published_toolchain_edge_unifies_with_trusted_workspace_member() {
             },
         )]),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (root, encoded) = content.inventory().unwrap().encode().unwrap();
     let archive = PackageArchive::encode(

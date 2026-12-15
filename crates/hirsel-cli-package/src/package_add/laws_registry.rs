@@ -154,6 +154,7 @@ fn library_at(
         )]
         .into(),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (root, bytes) = content.inventory().unwrap().encode().unwrap();
     (id, version, root, bytes)

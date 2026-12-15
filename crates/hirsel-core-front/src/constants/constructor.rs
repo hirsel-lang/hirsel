@@ -164,6 +164,17 @@ impl ConstCx<'_, '_> {
                 self.p.refusals.push(problem);
                 return None;
             }
+            // LANG-22: a constant operand of a bounded field is known here.
+            if active
+                && case.is_none()
+                && let ConstData::Bits(bits) = value_at_field.data
+                && let Some(problem) = self
+                    .p
+                    .bound_refusal(d, i, bits, self.p.site(self.at, child))
+            {
+                self.p.refusals.push(problem);
+                return None;
+            }
             if hint.is_none() && !bind(&self.p.types, field.ty, value_at_field.ty, &mut type_args) {
                 return self.mismatch(arg, "constant payload has another type");
             }

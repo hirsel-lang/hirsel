@@ -226,7 +226,7 @@ fn foreign_place(libraries: &Path, dir: &Path, installed: &Path, runtime: &Path)
     let mut request = crate::CheckRequest::libraries(libraries, &dir.join("store")).unwrap();
     add_runner_host(&mut request, dir);
     request.inputs.packages.push(app_package);
-    let entry = app.entry;
+    let entry = app.entry.unwrap();
     request.entry = Some(entry.clone());
     request.manifest = app.manifest;
     let product = crate::Driver::new(hirsel_compiler_id::IDENTITY)

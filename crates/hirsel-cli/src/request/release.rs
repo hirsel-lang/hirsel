@@ -293,6 +293,7 @@ impl Report {
             fix: None,
             stopped,
             sizing: None,
+            driver_view: None,
             reachable: Some(ReachableOutput {
                 bodies: self.bodies,
                 declarations: self.declarations,
@@ -310,6 +311,38 @@ pub(super) fn built(native: &hirsel_core_driver::BuildProduct) {
     env.set_result(serde_json::json!({"accepted":true,"native":native}));
     env.set_outcome("Built", Effect::Committed);
     env.render(true);
+}
+
+/// Report a core or std product image, and the definition `--name` resolves
+/// to in it.
+pub(super) fn product_report(
+    command: &str,
+    (image, rebuilt, product_name): (
+        std::sync::Arc<hirsel_core_driver::CoreImage>,
+        bool,
+        Option<String>,
+    ),
+    json: bool,
+    meter: &mut Meter,
+    metrics: Option<PathBuf>,
+) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let name = product_name
+        .map(|written| -> Result<_, Box<dyn std::error::Error>> {
+            let name = crate::definition_path::resolve_product(&written, &image)?;
+            meter.finish("package name resolution");
+            let declaration = image.demand_declaration(&name)?;
+            meter.finish("package signature demand");
+            Ok(serde_json::json!({"path":name.to_string(),"found":true,"declaration":declaration}))
+        })
+        .transpose()?;
+    let product_doc = serde_json::json!({"image":image.identity.to_string(),"rebuilt":rebuilt,"name":name,"index_pages":image.checked_index_pages(),"index_rows":image.decoded_index_rows()});
+    super::output::emit_product(command, product_doc, rebuilt, json);
+    drop(image);
+    meter.finish("package handle teardown");
+    if let Some(path) = metrics {
+        meter.write_metrics(path)?;
+    }
+    Ok(Outcome::Exit(0))
 }
 
 pub(super) fn published(

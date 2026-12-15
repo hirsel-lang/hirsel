@@ -12,6 +12,79 @@ pub(super) fn disposal_name(disposal: Disposal) -> &'static str {
     }
 }
 
+/// Each front with its names, certificate challenges and forwarding. HTTP fronts carry their
+/// route policies in match order, so a path-scoped Private route and the fallback both show;
+/// TURN fronts carry their allocation lifetime. Header values stay out of the plan.
+pub(super) fn fronts_json(fronts: &[crate::operator::Front]) -> serde_json::Value {
+    use crate::operator::{Forward, FrontChallenge};
+    use hirsel_config_schema::pkg_v1::Exposure;
+    use serde_json::json;
+    fronts
+        .iter()
+        .map(|front| {
+            let names: Vec<_> = front
+                .names
+                .iter()
+                .map(|name| {
+                    let challenge = match name.challenge.as_ref() {
+                        Some(FrontChallenge::Http01) => "http-01",
+                        Some(FrontChallenge::TlsAlpn01) => "tls-alpn-01",
+                        Some(FrontChallenge::Dns01) => "dns-01",
+                        None if name.name.starts_with("*.") => "dns-01",
+                        None => "tls-alpn-01",
+                    };
+                    json!({
+                        "name": name.name,
+                        "wildcard": name.name.starts_with("*."),
+                        "challenge": challenge,
+                    })
+                })
+                .collect();
+            let mut out = json!({"names": names});
+            match &front.forward {
+                Forward::Http(policies) => {
+                    out["forward"] = json!("http");
+                    out["routes"] = policies
+                        .iter()
+                        .map(|p| {
+                            json!({
+                                "prefix": p.prefix,
+                                "exposure": match p.exposure {
+                                    Exposure::Public => "public",
+                                    Exposure::Private => "private",
+                                },
+                                "methods": p.methods,
+                                "allow_query": p.allow_query,
+                                "trusted_peer": p.trusted_peer.as_ref().map(|peer| json!({
+                                    "cidrs": peer.cidrs,
+                                    "header": peer.header,
+                                })),
+                                "rate": p.rate.as_ref().map(|rate| json!({
+                                    "requests": rate.requests.to_string(),
+                                    "window_ms": rate.window_ms.to_string(),
+                                    "burst": rate.burst.to_string(),
+                                    "clients_max": rate.clients_max.to_string(),
+                                })),
+                                "concurrent_max": p.concurrent_max.map(|v| v.to_string()),
+                                "body_max": p.body_max.map(|v| v.to_string()),
+                                "body_timeout_ms": p.body_timeout_ms.map(|v| v.to_string()),
+                                "headers": p.headers.iter().map(|h| &h.name).collect::<Vec<_>>(),
+                                "strip_cookie": p.strip_cookie,
+                            })
+                        })
+                        .collect();
+                }
+                Forward::Stream => out["forward"] = json!("stream"),
+                Forward::Turn(ttl) => {
+                    out["forward"] = json!("turn");
+                    out["ttl_seconds"] = json!(ttl);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 pub(super) fn class_json(
     class: &ClassLine,
     tenant: &str,

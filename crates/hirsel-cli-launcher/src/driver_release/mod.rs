@@ -59,6 +59,9 @@ fn admit_release(
 mod boundary;
 mod installed;
 mod linked;
+// Dispatch needs the loader to hold the admitted image and its grants until retirement.
+#[cfg(test)]
+mod pooled;
 pub use boundary::{
     Approval, DriverBoundary, DriverGuest, Invocation, LaunchRefusal, Launched, Session, Start,
     Supply, Target,
@@ -72,6 +75,10 @@ pub use linked::{ImageRefusal, ServedRoots, image_inventory};
 #[cfg(test)]
 mod boundary_laws;
 #[cfg(test)]
+mod compiled_laws;
+#[cfg(test)]
+mod dev_module_laws;
+#[cfg(test)]
 mod host_laws;
 #[cfg(test)]
 mod installed_laws;
@@ -79,6 +86,8 @@ mod installed_laws;
 mod lifetime_laws;
 #[cfg(test)]
 mod linked_laws;
+#[cfg(test)]
+mod pooled_laws;
 #[cfg(test)]
 mod tests {
     use super::*;

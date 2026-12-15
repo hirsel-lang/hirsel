@@ -24,14 +24,26 @@ fn operator_state() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (root, state, pin)
 }
 
+/// A standalone package, or with `recording` an `app.hirsel` release whose one Place keeps
+/// recordings for 30 days.
 fn deploy_manifest(law: &PackageLaw, grants: &str, recording: bool) -> PathBuf {
-    let keep = if recording {
-        ", keep: Some(Keep(recordings_days: Some(30)))"
-    } else {
-        ""
-    };
-    law.write("deploy/hirsel.hcfg",&format!(r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: [], program: Some(Program(grants: Some([{grants}]))), deploy: Some(Deploy(places: []{keep})))"#));
-    law.path("deploy")
+    let package = format!(
+        r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: [], program: Some(Program(grants: Some([{grants}]))))"#
+    );
+    if !recording {
+        law.write("deploy/hirsel.hcfg", &package);
+        return law.path("deploy");
+    }
+    law.write(
+        "recorded/hirsel.hcfg",
+        r#"pkg_v1.Workspace(members: ["app"])"#,
+    );
+    law.write("recorded/app/hirsel.hcfg", &package);
+    law.write(
+        "recorded/app.hirsel",
+        "pub fn compose() -> app.App {\n    let p = app.place(\"app\", \"app\")\n    app.new(\"release\", [app.host(p), app.retention(p, 2592000u64)])\n}\n",
+    );
+    law.path("recorded")
 }
 
 #[test]
@@ -263,16 +275,16 @@ fn exec_test_and_deploy_require_the_exact_profile_approval() {
 }
 
 #[test]
-fn invalid_stack_is_refused_before_a_host_request() {
+fn retired_stack_is_refused_before_a_host_request() {
     let law = PackageLaw::new();
     let (_root, state, pin) = operator_state();
     std::fs::remove_file(&pin).unwrap();
-    let member = include_str!("../../hirsel-config-schema/fixtures/stack.hcfg");
-    let invalid = member.replace(
-        "places: [],",
-        r#"places: [], readiness: Some([Healthy("missing")]),"#,
+    law.write(
+        "deploy/hirsel.hcfg",
+        r#"pkg_v1.Stack(members: [("orders", StackMember(role: Root, package: Package(
+    name: "local/orders", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
+    sources: [("main.hirsel", "main")], dependencies: [])))])"#,
     );
-    law.write("deploy/hirsel.hcfg", &invalid);
     let envelope = std::fs::read(state.join("admission")).unwrap();
     let directory = law.path("deploy");
     let args = [
@@ -287,15 +299,7 @@ fn invalid_stack_is_refused_before_a_host_request() {
     let (status, out, error) = hirsel_native_fixtures::process::tape_request(&args, law.dir.path());
     assert_eq!(status, Some(2), "{out}\n{error}");
     let result: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(result["error"]["field"], "manifest", "{result}");
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("unknown readiness reference"),
-        "{result}"
-    );
-    assert_eq!(result["outcome"]["effect"], "none");
+    assert_eq!(result["outcome"]["effect"], "none", "{result}");
     assert!(result["operation"].is_null());
     assert_eq!(std::fs::read(state.join("admission")).unwrap(), envelope);
     assert!(!state.join("catalog").exists());

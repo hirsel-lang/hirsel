@@ -43,7 +43,6 @@ LARGE_FILE_ALLOWLIST = {
     # Generated HCFG witnesses carry the checked deployment and edge-policy rule images.
     'crates/hirsel-config-schema/rules/pkg_v1.Lock.witness',
     'crates/hirsel-config-schema/rules/pkg_v1.Package.witness',
-    'crates/hirsel-config-schema/rules/pkg_v1.Stack.witness',
     'crates/hirsel-config-schema/rules/pkg_v1.Workspace.witness',
     'crates/hirsel-core-rt/src/units_ledger_law.trace',  # Runtime units ledger law trace fixture.
     'editors/tree-sitter-hirsel/data/src/parser.c',  # Generated tree-sitter data grammar parser.

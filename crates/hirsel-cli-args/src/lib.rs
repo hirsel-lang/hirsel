@@ -179,8 +179,8 @@ commands! {
             CoverageRuns, SeedBase, Emit;
         exits Finite [Interrupted];
     #[first_day]
-    "run", "run [package-dir] [options] [-- arguments...]", "Build and run a native executable.";
-        [Execute] Compiler(CompilerOption), Tail: NativeBuild, SettingsFile as Once, ShowSettings,
+    "run", "run [package-dir | app.hirsel] [--member KEY] [options] [-- arguments...]", "Build and run a native executable, or the selected App entry with its bound inputs.";
+        [Execute] Compiler(CompilerOption), Tail: NativeBuild, DevMember as Once, SettingsFile as Once, ShowSettings,
             Record, RebindDir as Repeatable, Emulator, Sysroot;
         exits Finite [] forwards;
     #[first_day]
@@ -190,6 +190,9 @@ commands! {
     #[first_day]
     "dev", "dev [DIR]"
         " [--member NAME]"
+        " [--attach CONSUMER/SLOT=ADDRESS]"
+        " [--disconnected]"
+        " [--approve-classes DIGEST]"
         " [--port PORT]"
         " [--link]"
         " [--no-reload]"
@@ -198,6 +201,8 @@ commands! {
         "Serve local Places, rebuild on edits and restore open subscriptions.";
         [DevStream] Dev(DevOption), Tail:
             DevMember as Repeatable,
+            DevAttach as Repeatable, DevDisconnected as Once,
+            DevApproveClasses as Once,
             DevPort as Once,
             Setting as Repeatable, SettingsFile as Once,
             HELP, SourceCore, SourceStd, Dir as Repeatable, Grant as Repeatable, Backend, Runtime, Libraries, Fresh,
@@ -206,11 +211,12 @@ commands! {
             DevRecord,
             NoReload,
             PlatformHost,
+            DriverProvider as Once, DriverApproval as Once,
             Json;
         exits Finite [Interrupted] forwards;
     #[first_day]
-    "deploy", "deploy [DIR|FILE] [--source ROOT | --recipe R] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]", "Submit a release to a pinned group, or propose its creation.";
-        [Deploy] Deploy(DeployOption), One: HELP, Recipe as Once, SourceDir as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
+    "deploy", "deploy [DIR|FILE] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]", "Submit a release to a pinned group, or propose its creation.";
+        [Deploy] Deploy(DeployOption), One: HELP, MemberRecipe as Repeatable, SourceDir as Once, CodeStore as Once, Setting as Repeatable, Plan as Once, PlanOut as Once, DeployApprove as Once, Offline as Once, Wait as Once, RequestId as Once, Context as Once, GroupName as Once, Json as Once;
         exits Finite [NeedsFlag];
     #[first_day]
     "publish", "publish [DIR] [--workspace] [--key PATH | --agent-key FINGERPRINT] [--json] [--dry-run]", "Check, sign and publish a library under an enrolled registry scope.";
@@ -219,10 +225,6 @@ commands! {
             Json as Once, RegistryDryRun as Once, RegistryYes as Once;
         exits Registry [];
 
-    "stack", "stack <bind>", "Prepare a stack manifest.";
-        Simple(NoOption), Namespace: HELP;
-    "stack bind", "stack bind FILE --recipe MEMBER=HASH... [-o FILE]", "Bind every declared stack recipe and print the formatted manifest.";
-        StackBind(StackBindOption), One: HELP, MemberRecipe as Repeatable, Output as Once;
     "version", "version [--json]", "Show the running Hirsel installation.";
         [Version] Version(VersionOption), None: HELP, Json as Once;
     "upgrade", "upgrade [--check | --dry-run] [--version <ver> | --channel <name>] [--json]", "Check or plan a toolchain upgrade.";
@@ -383,7 +385,7 @@ commands! {
         [RegistrySubmit] RegistryAdmin(RegistryAdminOption), Many: HELP, RegistryExpect as Repeatable, RegistryRetireUnexpected as Once, RegistryDryRun as Once, Json as Once, SignerKey as Once, SignerAgentKey as Once;
         exits Registry [];
     "pack", "pack [package-dir] -o FILE [options]", "Publish a library and its dependency closure to an archive.";
-        Compiler(CompilerOption), One: PackageStore, Locked, Offline, Frozen, Libraries, HELP, Output;
+        Compiler(CompilerOption), One: PackageStore, Locked, Offline, Frozen, Libraries, ClosedExample, HELP, Output;
     "prepare-closure", "prepare-closure ARCHIVE --output FILE --max-bytes N --max-packages N", "Verify an archive and prepare its libraries for guest compilation.";
         PrepareClosure(PrepareClosureOption), One: HELP, Output as Once, MaxBytes as Once, ClosureMaxPackages as Once;
     "compute", "compute <parity>", "Check freestanding compute exports.";
@@ -391,12 +393,14 @@ commands! {
     "compute parity", "compute parity [package-dir] [--export DEFINITION]... [--state DEFINITION] (--input HEX... | --inputs FILE)", "Compare encoded calls on native and Wasm32.";
         ComputeParity(ComputeParityOption), One: HELP, ComputeExport as Repeatable, ComputeInput as Repeatable, ComputeInputs as Once, ComputeState as Once;
     "build", "build [package-dir"
+        " | app.hirsel"
         " | --workspace [DIR]"
         " | --recipe HASH]"
+        " [--member KEY]..."
         " [--release [--remote HTTPS_URL]]"
         " [options]",
-        "Build native or freestanding Wasm output, or publish a release recipe.";
-        [Build] Compiler(CompilerOption), One: NativeBuild, ShowSettings, Recipe, CodeStore,
+        "Build native or freestanding Wasm output, the selected App members, or publish a release recipe.";
+        [Build] Compiler(CompilerOption), One: NativeBuild, DevMember as Repeatable, ShowSettings, Recipe, CodeStore,
             ReleaseManifest, Remote as Once, Workspace, ComputeState, NoDebugBundle;
         exits Finite [Interrupted];
     "manifest", "manifest <show>", "Read a release manifest.";
@@ -666,16 +670,20 @@ commands! {
     "tape verify", "tape verify TAPE [--json]", "Verify block, blob and cross-unit history consistency of a recording.";
         [TapeVerify] Tape(TapeOption), One: Json, HELP;
     "inspect", "inspect [package-dir"
+        " | app.hirsel"
         " | ARCHIVE.hpkg"
         " | DEPENDENCY"
         " | --core | --std]"
+        " [--member KEY]"
         " [--interface [--module MODULE] [--filter TEXT] [--json]"
+        " | --driver [--json]"
         " | --foreign-header MODULE"
         " | --foreign-abi MODULE"
         " | --dependents DEF [--transitive]"
         " | --unused [--library]]",
         "Inspect a package's declarations and dependencies. The default is --interface.";
         [InspectInterface] Compiler(CompilerOption), One:
+            DevMember as Once,
             PackageStore, Locked, Offline, Frozen,
             Interface, InspectModule, InspectFilter,
             ForeignHeader,
@@ -683,6 +691,7 @@ commands! {
             Dependents, Transitive,
             Unused, InspectLibrary,
             InspectStd, InspectCore,
+            InspectDriver,
             HELP, Json, SourceCore, Libraries, Store;
     "image", "image [library-root] [options]", "Publish checked core and std source libraries.";
         [ProductBuild] Compiler(CompilerOption), One: HELP, Json, Libraries, Store, Inputs, Metrics;

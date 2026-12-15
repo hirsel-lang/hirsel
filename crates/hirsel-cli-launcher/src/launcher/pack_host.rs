@@ -93,7 +93,9 @@ impl super::Image {
 }
 
 mod dev_module;
-pub use dev_module::{DevAdmission, DevModule};
+pub use dev_module::{
+    DevAdmission, DevDriverAdmission, DevDriverRefusal, DevModule, driver_release,
+};
 
 pub(super) const ORDER_FD: RawFd = 3;
 

@@ -11,13 +11,23 @@ import tempfile
 import hcfg
 
 
-def place(compiler, source, destination, libraries=None):
+def place(compiler, source, destination, libraries=None, closed_example=None, left_out=None):
+    """Stage `source` at `destination` as its installed manifest. A driver's
+    `closed_example` binds its Open client for the staging check only: it is
+    no binding of the staged manifest, and its source `left_out` of `source`
+    is no file of the staged package."""
     package = hcfg.read(source / 'hirsel.hcfg', 'pkg_v1.Package', compiler)
-    shutil.copytree(source, destination, dirs_exist_ok=True)
+    ignore = None
+    if left_out is not None:
+        ignore = lambda directory, names: [
+            name for name in names if (Path(directory) / name).resolve() == left_out.resolve()]
+    shutil.copytree(source, destination, dirs_exist_ok=True, ignore=ignore)
     manifest = destination / 'hirsel.hcfg'
     stage = [compiler, '--stage-toolchain-package', destination]
     if libraries is not None:
         stage.append(libraries)
+    if closed_example is not None:
+        stage += ['--closed-example', closed_example]
     edited = subprocess.check_output(stage)
     # A Buck action's staged source files can have read-only permissions.
     with tempfile.NamedTemporaryFile(dir=destination, delete=False) as output:
@@ -89,10 +99,21 @@ def helper_args(grants, values):
     return args
 
 
-def pack(compiler, sources, output, work, names, installed=()):
+def closed_examples(sources, names, compiler=None):
+    """Each driver's closed example client among `names`: a package with an Open
+    dependency keeps it at sources/<name>/fixtures/example_client, as
+    tools/buck2/distribution_gates.py builds it."""
+    return {name: sources / name / 'fixtures/example_client' for name in names
+            if any(dependency['case'] == 'Open' for _, dependency in hcfg.read(
+                sources / name / 'hirsel.hcfg', 'pkg_v1.Package', compiler)['dependencies'])}
+
+
+def pack(compiler, sources, output, work, names, installed=(), closed_examples=None):
     """Pack each package sources/<name>, in order, as output/<name>-<major>.hpkg.
     A package binds the toolchain packages packed before it and the archives
-    in `installed`, which must hold its whole toolchain dependency closure."""
+    in `installed`, which must hold its whole toolchain dependency closure.
+    `closed_examples` maps a driver's name to its author's closed example
+    client, which its stage and pack checks bind and nothing ships."""
     output.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work, prefix='prefix-') as directory:
@@ -101,11 +122,15 @@ def pack(compiler, sources, output, work, names, installed=()):
                        stdout=subprocess.DEVNULL, check=True)
         for archive in installed:
             shutil.copyfile(archive, prefix / 'core-packages' / archive.name)
-        pack_into(prefix, sources, output, work, names)
+        pack_into(prefix, sources, output, work, names, closed_examples)
 
 
-def pack_into(prefix, sources, output, work, names):
+def pack_into(prefix, sources, output, work, names, closed_examples=None):
     """Pack in dependency order with the compiler registered in prefix."""
+    closed_examples = closed_examples or {}
+    unknown = sorted(set(closed_examples) - set(names))
+    if unknown:
+        raise ValueError(f'closed examples for packages not packed here: {unknown}')
     compiler = prefix / 'hirsel'
     libraries = work / 'libraries'
     (libraries / 'programs').mkdir(parents=True)
@@ -114,9 +139,15 @@ def pack_into(prefix, sources, output, work, names):
     for name in names:
         staged = work / name
         (libraries / 'programs' / name).symlink_to(staged.resolve(), target_is_directory=True)
-        bound, major = place(compiler, sources / name, staged, libraries)
+        example, left_out = None, closed_examples.get(name)
+        if left_out is not None:
+            # Outside the staged package and any workspace, so nothing resolves it but the checks.
+            example = work / 'closed-examples' / name
+            shutil.copytree(left_out, example)
+        bound, major = place(compiler, sources / name, staged, libraries, example, left_out)
         archive = output / f"{bound}-{major}.hpkg"
         subprocess.run([compiler, 'pack', staged, '--libraries', libraries, '--package-store', work / 'packages',
+                        *(['--closed-example', example] if example else []),
                         '--output', archive], stdout=subprocess.DEVNULL, check=True)
         installed = prefix / 'core-packages' / archive.name
         if archive != installed:
@@ -209,10 +240,18 @@ def helper(product, root, source, work, name, output, target=None):
 if __name__ == '__main__':
     command, *args = sys.argv[1:]
     if command == 'pack':
-        # pack COMPILER SOURCES OUTPUT WORK NAME... [-- INSTALLED.hpkg...]
+        # pack COMPILER SOURCES OUTPUT WORK NAME... [--closed-example NAME=DIR]... [-- INSTALLED.hpkg...]
         rest = args[4:] + ['--'] * ('--' not in args)
         split = rest.index('--')
-        pack(*map(Path, args[:4]), rest[:split], [Path(archive) for archive in rest[split + 1:]])
+        names, examples = [], {}
+        positional = iter(rest[:split])
+        for arg in positional:
+            if arg == '--closed-example':
+                name, _, directory = next(positional).partition('=')
+                examples[name] = Path(directory)
+            else:
+                names.append(arg)
+        pack(*map(Path, args[:4]), names, [Path(archive) for archive in rest[split + 1:]], examples)
     elif command == 'helpers':
         helpers(*map(Path, args))
     elif command == 'helper':

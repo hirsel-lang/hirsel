@@ -83,10 +83,12 @@ impl CheckProduct {
             tripwires: Default::default(),
             pack_exports: BTreeMap::new(),
             replay_adapters: BTreeMap::new(),
+            launch_thunks: BTreeMap::new(),
             pack_schema: None,
             serving_selection: None,
             export_declarations: BTreeMap::new(),
             program_exports: None,
+            driver_launch: None,
             headers: Arc::default(),
             constant_values: Arc::default(),
             comptime_resource_stop: false,
@@ -307,9 +309,10 @@ impl Driver {
         meter: &mut Meter,
         record: Option<&request_record::Request>,
     ) -> io::Result<Checked> {
-        self.check_reusing(request, meter, record, CheckReuse::Ordinary)
+        self.check_reusing(request, meter, record, &[], CheckReuse::Ordinary)
     }
 
+    /// Check `request` for one dev build, reusing the session `build` holds.
     pub fn check_for_dev(
         &mut self,
         request: CheckRequest,
@@ -318,7 +321,35 @@ impl Driver {
         key: Option<&request_record::Request>,
         record: Option<&request_record::Request>,
     ) -> io::Result<Checked> {
-        let checked = self.check_reusing(request, meter, record, CheckReuse::Dev(build, key))?;
+        self.check_dev(request, meter, build, (key, record), &[])
+    }
+
+    /// Check a host-only driver for one dev build, reusing the session `build`
+    /// holds, and seal PACK-14/15 adapters for its release roots `exports`.
+    pub fn check_dev_exports(
+        &mut self,
+        request: CheckRequest,
+        meter: &mut Meter,
+        build: &mut DevBuild<'_>,
+        key: Option<&request_record::Request>,
+        exports: &[crate::ExportSelection],
+    ) -> io::Result<Checked> {
+        self.check_dev(request, meter, build, (key, None), exports)
+    }
+
+    fn check_dev(
+        &mut self,
+        request: CheckRequest,
+        meter: &mut Meter,
+        build: &mut DevBuild<'_>,
+        (key, record): (
+            Option<&request_record::Request>,
+            Option<&request_record::Request>,
+        ),
+        exports: &[crate::ExportSelection],
+    ) -> io::Result<Checked> {
+        let checked =
+            self.check_reusing(request, meter, record, exports, CheckReuse::Dev(build, key))?;
         if meter.trace_build
             && matches!(&checked, Checked::Product(product, _) if product.accepted())
         {
@@ -339,6 +370,7 @@ impl Driver {
         request: CheckRequest,
         meter: &mut Meter,
         record: Option<&request_record::Request>,
+        pack: &[crate::ExportSelection],
         reuse: CheckReuse<'_, '_>,
     ) -> io::Result<Checked> {
         if meter.enabled() {
@@ -348,7 +380,7 @@ impl Driver {
                     meter,
                     record,
                     AuthorityReport::None,
-                    &[],
+                    pack,
                     None,
                     reuse,
                 )
@@ -360,7 +392,7 @@ impl Driver {
                     meter,
                     record,
                     AuthorityReport::None,
-                    &[],
+                    pack,
                     None,
                     reuse,
                 )
@@ -514,10 +546,15 @@ pub(super) fn finish_authority(
     }
     result.authority_cards = cards;
     if let Err(error) = reachability::authority::enforce(&result.authority, resolution_inputs) {
-        if let Some(violations) = error
+        let violations = error
             .get_ref()
-            .and_then(|e| e.downcast_ref::<reachability::authority::AuthorityViolations>())
-        {
+            .and_then(|e| e.downcast_ref::<reachability::authority::AuthorityViolations>());
+        // A refused program reports its own diagnostics; a row whose reach they leave
+        // unresolved is a consequence of them, not a separate refusal.
+        if reachability::authority::follows_refusal(result.accepted(), &error) {
+            return Ok(result);
+        }
+        if let Some(violations) = violations {
             result.authority_violations = violations.0.clone();
         }
         if report_authority == AuthorityReport::None {

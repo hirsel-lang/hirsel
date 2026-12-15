@@ -87,12 +87,11 @@ impl Graph<'_> {
     fn children(&self, node: &Node, libraries: &Libraries) -> Vec<Node> {
         match node {
             Node::Member(id) => self.members[id]
-                .edges
-                .iter()
+                .resolution_edges()
                 .map(|(id, edge)| match edge {
                     Edge::Toolchain => self.bound(id.clone(), None),
                     Edge::Member => Node::Member(id.clone()),
-                    Edge::Published(root, _) => self.destination(id, *root),
+                    Edge::Published(root, _) => self.destination(id, root),
                 })
                 .collect(),
             Node::Published(_, root) => libraries
@@ -141,8 +140,7 @@ fn best_paths(graph: &Graph, libraries: &Libraries) -> Paths {
         .values()
         .flat_map(|member| {
             member
-                .edges
-                .iter()
+                .resolution_edges()
                 .filter_map(|(id, edge)| matches!(edge, Edge::Member).then_some(id))
         })
         .collect();
@@ -281,17 +279,15 @@ fn acquire(
         } else {
             &mut declared
         };
-        for (id, edge) in &member.edges {
+        for (id, edge) in member.resolution_edges() {
             if let Edge::Published(root, Some(source)) = edge
                 && !graph.members.contains_key(id)
                 && graph
                     .selections
                     .get(id)
-                    .is_none_or(|(selected, source)| selected == root && source.is_none())
+                    .is_none_or(|(selected, source)| *selected == root && source.is_none())
             {
-                declared
-                    .entry(*root)
-                    .or_insert_with(|| (id.clone(), source.clone()));
+                declared.entry(root).or_insert_with(|| (id.clone(), source));
             }
         }
     }
@@ -503,10 +499,9 @@ fn requirements(
     for (node, path) in paths {
         let bindings: BTreeMap<Id, Binding> = match node {
             Node::Member(id) => members[id]
-                .edges
-                .iter()
+                .resolution_edges()
                 .filter_map(|(id, edge)| match edge {
-                    Edge::Published(root, _) => Some((id.clone(), Binding::Exact(*root))),
+                    Edge::Published(root, _) => Some((id.clone(), Binding::Exact(root))),
                     _ => None,
                 })
                 .collect(),
@@ -818,7 +813,7 @@ impl Resolution {
         let manifest = workspace.directory.join(crate::package_dir::MANIFEST);
         let mut inputs = Vec::new();
         let direct: Vec<_> = (workspace.members.values())
-            .flat_map(|member| member.edges.iter())
+            .flat_map(|member| member.resolution_edges())
             .filter(|(_, edge)| matches!(edge, Edge::Toolchain))
             .map(|(id, _)| id.clone())
             .collect();
@@ -932,7 +927,7 @@ impl Resolution {
         let members = &self.workspace.members;
         let mut dependents: BTreeMap<&Id, Vec<&Id>> = BTreeMap::new();
         for (id, member) in members {
-            for dependency in member.edges.keys() {
+            for (dependency, _) in member.resolution_edges() {
                 dependents.entry(dependency).or_default().push(id);
             }
         }

@@ -176,6 +176,7 @@ impl WorkspaceCache {
                         directory_id: Some(plan.id),
                         toolchain: false,
                         supplied: false,
+                        closed_example: false,
                         manifest_path: plan.manifest.clone(),
                         package: plan.package.clone(),
                         edges: plan.edges.clone(),

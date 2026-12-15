@@ -28,8 +28,8 @@ mod policy;
 mod tests;
 
 pub use layout::{ASSETS, HELPERS, LAUNCHER, Layout, MANIFEST, POLICY};
-pub(crate) use native::image_request;
-pub use native::{Native, package_flags};
+pub use native::Native;
+pub(crate) use native::{image_request, package_flags};
 
 use hirsel_config_schema::{
     Config, Limits, exec_v1,

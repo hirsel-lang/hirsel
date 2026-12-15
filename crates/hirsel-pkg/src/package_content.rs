@@ -15,8 +15,10 @@ const FILE_LIMIT: usize = 65_536;
 pub const PACKAGE_LIMIT: usize = 4096;
 mod archive;
 mod assets;
+mod extension;
 pub use assets::{ASSET_BYTES, ASSET_OVERFLOW};
 pub(crate) use assets::{asset_count, asset_path};
+pub use extension::{ContentExtension, DriverContent, EXTENDED_CONTENT_VERSION};
 mod path_tree;
 mod stamp;
 mod wasm;
@@ -263,6 +265,8 @@ pub struct Content {
     pub assets: BTreeMap<String, Bytes>,
     pub files: BTreeMap<String, Source>,
     pub foreign: BTreeMap<Vec<String>, ForeignModule>,
+    /// Encoding 8 items; empty for encoding 7 content.
+    pub extension: ContentExtension,
 }
 
 pub struct ContentInventory<'a>(&'a Content);
@@ -301,7 +305,7 @@ impl Content {
         if version < CONTENT_VERSION {
             return Some(version);
         }
-        if version > CONTENT_VERSION {
+        if version > EXTENDED_CONTENT_VERSION {
             let minimum = Core::new(
                 input.number(u32::MAX as u64).ok()? as u32,
                 input.number(u32::MAX as u64).ok()? as u32,
@@ -317,7 +321,7 @@ impl Content {
     pub fn minimum_subject(bytes: &Bytes) -> Option<(Id, Version)> {
         let mut input = Reader::new(bytes, CONTENT_LIMIT).ok()?;
         let (encoding, _) = leading_items(&mut input).ok()?;
-        if encoding != CONTENT_VERSION {
+        if encoding > EXTENDED_CONTENT_VERSION {
             return None;
         }
         let name = input.text().ok()?;
@@ -351,12 +355,13 @@ impl Content {
     ) -> Result<Self, String> {
         let mut input = Reader::new(bytes, CONTENT_LIMIT)?;
         let (version, min_hirsel) = leading_items(&mut input)?;
+        let encoding = version;
         if !running.satisfies(min_hirsel) {
             return Err(format!(
                 "requires Hirsel {min_hirsel} or later; this is Hirsel {running}"
             ));
         }
-        if version != CONTENT_VERSION {
+        if version > EXTENDED_CONTENT_VERSION {
             return Err(format!("unknown version {version}"));
         }
         let name = input.text()?.to_owned();
@@ -574,6 +579,7 @@ impl Content {
             foreign.insert(module, ForeignModule { symbols, code });
         }
         let assets = assets::decode(&mut input, bytes, &mut paths, count, min_hirsel)?;
+        let extension = ContentExtension::decode(&mut input, encoding, &id, &bindings)?;
         input.end()?;
         Ok(Self {
             id,
@@ -584,6 +590,7 @@ impl Content {
             files,
             assets,
             foreign,
+            extension,
         })
     }
 }
@@ -592,7 +599,7 @@ impl ContentInventory<'_> {
     pub fn encode(self) -> Result<(Root, Vec<u8>), String> {
         let content = self.0;
         let mut out = Writer::new(CONTENT_LIMIT);
-        out.number(CONTENT_VERSION as usize);
+        out.number(content.extension.version() as usize);
         out.number(content.min_hirsel.major as usize);
         out.number(content.min_hirsel.minor as usize);
         out.number(content.min_hirsel.patch as usize);
@@ -686,6 +693,7 @@ impl ContentInventory<'_> {
             out.text(path);
             out.frame(bytes);
         }
+        content.extension.encode(&mut out);
         let encoded = out.finish()?;
         Ok((Root::of(&encoded), encoded))
     }

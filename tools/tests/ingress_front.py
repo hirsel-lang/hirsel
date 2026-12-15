@@ -693,13 +693,15 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
         web_port = free_loopback_port()
         web2_port = free_loopback_port()
         stream_port = free_loopback_port()
-        for name, port, routes in [
-            ('web', web_port, 'Http(["web.test"])'),
-            ('web2', web2_port, 'Http(["web2.test"])'),
-            ('stream', stream_port, 'Stream(["stream.test"])'),
+        for name, port, publication in [
+            ('web', web_port, 'http.publish(http.site("web.test", root))'),
+            ('web2', web2_port, 'http.publish(http.site("web2.test", root))'),
+            ('stream', 0, 'stream.publish("stream.test", root)'),
         ]:
             spec = work / f'manifest-{name}'
-            binding = deploy_fixture(spec, name, f'127.0.0.1:{port}', front=routes)
+            binding = deploy_fixture(spec, name, f'127.0.0.1:{port}', front=publication)
+            if name == 'stream':
+                binding.extend(['--set', f'deploy.stream_listen=127.0.0.1:{stream_port}'])
             submit_fixture([
                 str(hirsel), 'deploy', '--recipe', recipe, '--code-store', str(code),
                 '--context', str(pin), *binding, '--wait', '--json',

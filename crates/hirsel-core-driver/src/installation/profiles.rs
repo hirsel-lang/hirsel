@@ -88,16 +88,30 @@ impl Installed {
                 .collect::<io::Result<BTreeSet<_>>>()?
         };
         use hirsel_pkg::package_dir::PackageDir;
+        let admit = |libraries: Vec<crate::PackageManifest>| {
+            if let Some(driver) =
+                (libraries.iter()).find(|library| is_driver(library) && !packages.is_empty())
+            {
+                return Err(io::Error::other(format!(
+                    "{}@{} is a driver; it is prepared only bound to a client",
+                    driver.package.name, driver.package.version
+                )));
+            }
+            Ok(closed(libraries))
+        };
         PackageDir::merge_library_inputs(
             &mut request.inputs.packages,
-            PackageDir::toolchain_dependencies(&roots, installed_packages)?,
+            admit(PackageDir::toolchain_dependencies(
+                &roots,
+                installed_packages,
+            )?)?,
         )?;
         for path in archives {
             let archive = hirsel_pkg::package_content::PackageArchive::open(Path::new(path), false)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             PackageDir::merge_library_inputs(
                 &mut request.inputs.packages,
-                PackageDir::library_archive(&archive, installed_packages)?,
+                admit(PackageDir::library_archive(&archive, installed_packages)?)?,
             )?;
         }
         if sources.is_none() {
@@ -447,7 +461,7 @@ impl Installed {
         let packages = hirsel_pkg::package_dir::PackageDir::toolchain_dependencies(held, || {
             Ok(Some(hirsel_pkg::installed::InstalledPackages(self.cache())))
         })?;
-        self.package_image(compiler, scratch, packages, meter)
+        self.package_image(compiler, scratch, closed(packages), meter)
     }
 
     pub(super) fn package_image(
@@ -497,4 +511,19 @@ impl Installed {
             .image()
             .ok_or_else(|| io::Error::other("missing composed library image"))
     }
+}
+
+/// Whether `library` is a driver: its `Open` client is bound per selecting
+/// application (DRV-2), so it checks only beside a client and has no image.
+fn is_driver(library: &crate::PackageManifest) -> bool {
+    (library.namespace.as_ref()).is_some_and(|namespace| namespace.open_alias.is_some())
+}
+
+/// The toolchain libraries that check on their own: all but the drivers,
+/// which no closed library depends on.
+fn closed(libraries: Vec<crate::PackageManifest>) -> Vec<crate::PackageManifest> {
+    libraries
+        .into_iter()
+        .filter(|library| !is_driver(library))
+        .collect()
 }

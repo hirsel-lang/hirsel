@@ -34,6 +34,7 @@ impl Driver {
             request.clone(),
             meter,
             None,
+            &[],
             CheckReuse::Sdk(&mut selection),
         )?;
         drop(select);

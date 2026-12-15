@@ -1,79 +1,7 @@
 use super::*;
 const MEMBER: &[u8] = include_bytes!("../fixtures/app/hirsel.hcfg");
 const WORKSPACE: &[u8] = include_bytes!("../fixtures/hirsel.hcfg");
-const STACK: &[u8] = include_bytes!("../fixtures/stack.hcfg");
 const CONFIG: &[u8] = include_bytes!("../fixtures/config.hcfg");
-
-#[test]
-fn deployment_stack_recipe_requirement_follows_role_and_class_references() {
-    hirsel_core_eval::validate::install();
-    let hub_digest = "ab".repeat(32);
-    let child_digest = "cd".repeat(32);
-    let hub_recipe = format!(r#"recipe: Some("{hub_digest}"),"#);
-    let child_recipe = format!(r#"recipe: Some("{child_digest}"),"#);
-    let member = |name, role, recipe, classes| {
-        format!(
-            r#"("{name}", StackMember(role: {role}, {recipe} package: Package(
-                name: "local/{name}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
-                sources: [], dependencies: [], program: Some(Program(grants: Some([Clock]))),
-                deploy: Some(Deploy(places: [{classes}])),
-            )))"#
-        )
-    };
-    let implicit =
-        r#"Class(param: "child", code: Published("child", 2), children: 1, retire: Keep)"#;
-    let explicit =
-        r#"Class(param: "apps", code: Published("child", 2), children: 1, retire: Keep)"#;
-    let fixed = r#"Class(param: "fixed", code: Pinned("child"), children: 1, retire: Keep)"#;
-    let open_then_fixed = format!("{implicit}, {fixed}");
-    let fixed_then_open = format!("{fixed}, {explicit}");
-    let all_open = format!("{implicit}, {explicit}");
-    let bad_recipe = format!(r#"recipe: Some("{}"),"#, "z".repeat(64));
-    let missing = "stack member child requires an attested recipe";
-    for (role, classes, may_omit) in [
-        ("Template", implicit, true),
-        ("Template", explicit, true),
-        ("Template", &all_open, true),
-        ("Template", "", false),
-        ("Template", fixed, false),
-        ("Template", &open_then_fixed, false),
-        ("Template", &fixed_then_open, false),
-        ("Root", "", false),
-        ("Job", "", false),
-    ] {
-        let hub = member("hub", "Root", hub_recipe.as_str(), classes);
-        let absent = if may_omit { Ok(None) } else { Err(missing) };
-        for (recipe, expected) in [
-            ("", absent),
-            ("recipe: None,", absent),
-            (child_recipe.as_str(), Ok(Some(child_digest.as_str()))),
-            (bad_recipe.as_str(), Err("invalid attested member recipe")),
-        ] {
-            let child = member("child", role, recipe, "");
-            let stack = format!("pkg_v1.Stack(members: [{hub}, {child}])");
-            let lowered = deployment::lower(stack.as_bytes(), &Default::default());
-            match expected {
-                Ok(recipe) => {
-                    let plan = lowered.unwrap_or_else(|why| panic!("{role} {classes}: {why}"));
-                    assert!(plan.is_stack);
-                    assert_eq!(plan.rows["hub"]["recipe"], hub_digest);
-                    assert_eq!(plan.rows["child"]["recipe"], serde_json::json!(recipe));
-                }
-                Err(reason) => {
-                    let why = lowered.err().expect("stack must refuse this recipe");
-                    assert!(why.contains(reason), "{role} {classes}: {why}");
-                }
-            }
-        }
-    }
-
-    let child = member("child", "Template", child_recipe.as_str(), "");
-    let stack = format!("pkg_v1.Stack(members: [{child}])");
-    let why = deployment::lower(stack.as_bytes(), &Default::default())
-        .err()
-        .unwrap();
-    assert!(why.contains("stack needs a root Place"), "{why}");
-}
 
 #[test]
 fn proposal_roots_and_app_edits() {
@@ -93,17 +21,6 @@ fn proposal_roots_and_app_edits() {
     assert!(private.routes.is_empty());
     let retired = br#"user_v1.Config(contexts: [("lab", Host(state: "/srv/host", catalog_id: "00000000000000000000000000000001", principal: Uid(1001)))], default_context: Some("lab"), routes: [])"#;
     assert!(user_v1::Config::read(retired, limits).is_err());
-    let stack = pkg_v1::Stack::read(STACK, limits).unwrap();
-    let (name, member) = &stack.members[0];
-    assert_eq!(name, "orders");
-    assert_eq!(
-        member.package.deploy.as_ref().unwrap().memory_bytes,
-        Some(268435456)
-    );
-    assert_eq!(
-        member.package.program.as_ref().unwrap().grants.as_deref(),
-        Some([pkg_v1::Grant::Clock].as_slice())
-    );
     let s = Descriptor::lower(
         "orders_v1",
         include_str!("../fixtures/orders_v1.hirsel"),
@@ -278,466 +195,6 @@ fn launch_defaults_satisfy_their_bounds() {
 }
 
 #[test]
-fn deployment_roots_keep_grants_in_the_program() {
-    hirsel_core_eval::validate::install();
-    let package = |deploy: &str| {
-        format!(
-            r#"pkg_v1.Package(name:"local/app", version:"1.0.0", min_hirsel:"0.4.4", charge:ChargeV1, sources:[], dependencies:[], program:Some(Program(grants:Some([Clock]))), deploy:Some(Deploy({deploy})))"#
-        )
-    };
-    let read = |s: &str| pkg_v1::Package::read(s.as_bytes(), Limits::default());
-    read(&package(
-        "places:[], serve:Some([Http([\"app.example.org\"])]), memory_bytes:Some(268435456)",
-    ))
-    .unwrap();
-    for field in [
-        "places:[], grants:[Clock]",
-        "places:[Class(param:\"children\", code:Pinned(\"child\"), children:1, retire:Keep, grants:[Clock])]",
-    ] {
-        let refusal = read(&package(field)).unwrap_err();
-        assert_eq!(refusal.issues[0].message, "unknown field");
-    }
-}
-
-#[test]
-fn child_call_requires_a_manager_and_scoped_pool_counts_births() {
-    hirsel_core_eval::validate::install();
-    let source = r#"pkg_v1.Package(name:"local/hub",version:"1.0.0",min_hirsel:"0.4.4",charge:ChargeV1,sources:[],dependencies:[],program:Some(Program(grants:Some([ChildCall(parameter:"cancel",class:"runs",entry:"cancel")]))),deploy:Some(Deploy(places:[Class(param:"runs",code:Pinned("worker"),children:2,room:Some(ScopedPool(max_pools:2)),retire:Delete)])))"#;
-    let read = |text: &str| pkg_v1::Package::read(text.as_bytes(), Limits::default());
-    read(source).unwrap();
-    for (bad, why) in [
-        (
-            source.replace("max_pools:2", "max_pools:0"),
-            "ScopedPool max_pools",
-        ),
-        (
-            source.replace("max_pools:2", "max_pools:3"),
-            "ScopedPool max_pools",
-        ),
-        (
-            source.replace("class:\"runs\"", "class:\"other\""),
-            "unknown ChildCall manager class",
-        ),
-    ] {
-        let error = read(&bad).unwrap_err();
-        assert!(
-            error.issues.iter().any(|issue| issue.message.contains(why)),
-            "{error:?}"
-        );
-    }
-}
-
-#[test]
-fn same_owner_signaling_turn_and_private_shell_paths() {
-    hirsel_core_eval::validate::install();
-    let fixture = include_str!("../fixtures/front-stack.hcfg");
-    let plan = deployment::lower(fixture.as_bytes(), &Default::default()).unwrap();
-    let media = pkg_v1::Package::from_value(&plan.rows["media"]["package"]).unwrap();
-    let bindings = media.deploy.unwrap().serve.unwrap();
-    assert!(
-        matches!(bindings.as_slice(), [pkg_v1::Serve::Http(http), pkg_v1::Serve::Turn(turn, 14400)]
-        if http == &["media.example.org"] && turn == &["turn.example.org"])
-    );
-    let control = pkg_v1::Package::from_value(&plan.rows["control"]["package"]).unwrap();
-    let routes = control.deploy.unwrap().edge_policy.unwrap();
-    assert!(routes.iter().any(|r| r.hostname == "example.org"
-        && r.policy.prefix.as_deref() == Some("/internal")
-        && matches!(r.policy.exposure, pkg_v1::Exposure::Private)));
-    for (good, bad, reason) in [
-        ("turn.example.org", "media.example.org", "duplicate"),
-        (
-            "prefix: Some(\"/internal\")",
-            "prefix: Some(\"/\")",
-            "duplicate",
-        ),
-        (
-            "prefix: Some(\"/\")",
-            "prefix: Some(\"/internal/escape\")",
-            "shadow",
-        ),
-    ] {
-        let err = deployment::lower(fixture.replace(good, bad).as_bytes(), &Default::default())
-            .err()
-            .unwrap();
-        assert!(err.contains(reason), "{err}");
-    }
-}
-
-#[test]
-fn deployment_stack_checks_dependencies_and_routes() {
-    hirsel_core_eval::validate::install();
-    let root = schema("pkg_v1.Stack").expect("built-in stack root");
-    let place = |name: &str, host: &str, dependency: &str| {
-        format!(
-            r#"("{name}", StackMember(package:Package(name:"local/{name}", version:"1.0.0", min_hirsel:"0.4.4", charge:ChargeV1, sources:[("main.hirsel","main")], dependencies:[], program:Some(Program(grants:Some([Clock]))), deploy:Some(Deploy(places:[], serve:Some([Http(["{host}"])]), readiness:Some([{dependency}])))), role:Root, recipe:Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))"#
-        )
-    };
-    let stack = |host, dependency, peer| {
-        format!(
-            r#"pkg_v1.Stack(members:[{},{}])"#,
-            place("app", "app.example.org", dependency),
-            place("db", host, peer)
-        )
-    };
-    let check = |input: String| {
-        hirsel_data::decode(input.as_bytes(), &[root], Limits::default()).map(|_| ())
-    };
-    check(stack("db.example.org", "Healthy(\"db\")", "")).unwrap();
-    for (input, message) in [
-        (stack("app.example.org", "", ""), "hostname"),
-        (
-            stack("db.example.org", "Healthy(\"db\")", "Started(\"app\")"),
-            "cycle",
-        ),
-        (
-            stack("db.example.org", "Started(\"missing\")", ""),
-            "reference",
-        ),
-        (stack("db.example.org", "CompletedJob(\"db\")", ""), "job"),
-    ] {
-        let refusal = check(input).unwrap_err();
-        assert!(
-            refusal.issues.iter().any(|e| e.message.contains(message)),
-            "{refusal:?}"
-        );
-    }
-    let stack = include_str!("../fixtures/stack.hcfg");
-    check(stack.to_owned()).unwrap();
-    check(stack.replace(
-        "role: Root,",
-        r#"role: Root, tenant: Some("acme"), trusted: Some(true),"#,
-    ))
-    .unwrap();
-    for (bad_member, reason) in [
-        (
-            stack.replace("role: Root,", r#"role: Root, tenant: Some(""),"#),
-            "tenant",
-        ),
-        (
-            stack
-                .replace("role: Root,", r#"role: Root, tenant: Some("a"),"#)
-                .replace("places: [],", r#"places: [], tenant: Some("b"),"#),
-            "conflicting",
-        ),
-        (
-            stack
-                .replace("role: Root,", r#"role: Root, trusted: Some(true),"#)
-                .replace("places: [],", r#"places: [], trusted: Some(false),"#),
-            "conflicting",
-        ),
-    ] {
-        let refusal = check(bad_member).unwrap_err();
-        assert!(
-            refusal
-                .issues
-                .iter()
-                .any(|issue| issue.message.contains(reason)),
-            "{refusal:?}"
-        );
-    }
-    let pin = pkg_v1::ToolchainPin {
-        request: "stable".into(),
-        release: "0.4.4".into(),
-        record_sha256: "a".repeat(64),
-    };
-    let pinned = set_project_toolchain(stack.as_bytes(), &pin).unwrap();
-    let (workspace, found) = project_toolchain(&pinned, false).unwrap();
-    assert!(!workspace);
-    assert_eq!(found.unwrap().record_sha256, pin.record_sha256);
-    check(String::from_utf8(pinned).unwrap()).unwrap();
-    let route = |fields: &str| {
-        stack.replace("places: [],",&format!("places: [], edge_policy: Some([RoutePolicy(hostname: \"orders.example\", policy: EdgePolicy(exposure: Private, prefix: Some(\"/api\"), methods: [], allow_query: true, strip_cookie: false, {fields}))]),"))
-    };
-    check(route(
-        r#"headers:[EdgeField(name:"x-private",value:"1")], concurrent_max:Some(2)"#,
-    ))
-    .unwrap();
-    for (source, reason) in [
-        (
-            route(r#"headers:[EdgeField(name:"Content-Length",value:"1")]"#),
-            "header",
-        ),
-        (route("headers:[], concurrent_max:Some(0)"), "limits"),
-        (
-            route("headers:[]").replace("/api", "/api/../private"),
-            "path",
-        ),
-        (
-            stack.replace("places: [],", "places: [], edge_policy: Some([]),"),
-            "edge_policy",
-        ),
-        (
-            stack.replace(
-                r#"serve: Some([Http(["orders.example"])]),"#,
-                "serve: Some([]),",
-            ),
-            "serve",
-        ),
-        (
-            stack.replace(
-                r#"serve: Some([Http(["orders.example"])]),"#,
-                "serve: Some([Http([])]),",
-            ),
-            "hostname",
-        ),
-        (stack.replace("orders.example", "127.0.0.1"), "IP address"),
-        (stack.replace("orders.example", "bad_.example"), "hostname"),
-        (
-            stack.replace(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "unknown",
-            ),
-            "recipe",
-        ),
-        (
-            stack.replace(
-                "places: [],",
-                r#"places:[Class(param:"tenant", code:Pinned("tenant"), children:1, retire:Keep)],"#,
-            ),
-            "template",
-        ),
-        (
-            stack.replace(
-                "role: Root,",
-                r#"role:Root, secrets:Some([("unknown","db_password")]),"#,
-            ),
-            "secret",
-        ),
-    ] {
-        let refusal = check(source).unwrap_err();
-        assert!(
-            refusal
-                .issues
-                .iter()
-                .any(|issue| issue.message.contains(reason)),
-            "{refusal:?}"
-        );
-    }
-}
-
-#[test]
-fn deployment_desired_rows_exclude_the_host_environment() {
-    hirsel_core_eval::validate::install();
-    let bytes = br#"pkg_v1.Package(name:"local/app",version:"1.0.0",min_hirsel:"0.4.4",charge:ChargeV1,sources:[],dependencies:[],program:Some(Program(grants:Some([Clock]))),deploy:Some(Deploy(memory_bytes:Some(268435456),places:[])))"#;
-    let compile =
-        |manifest: &[u8]| crate::deployment::lower(manifest, &Default::default()).unwrap();
-    let first = compile(bytes);
-    let second = compile(
-        format!(
-            "// another checkout\n{}",
-            std::str::from_utf8(bytes).unwrap()
-        )
-        .as_bytes(),
-    );
-    assert_eq!(first.rows, second.rows);
-    assert_eq!(first.digest, second.digest);
-    const HOST_RECEIPT: &str = "HIRSEL_TEST_DEPLOY_RECEIPT";
-    if let Some(output) = std::env::var_os(HOST_RECEIPT) {
-        std::fs::write(
-            output,
-            serde_json::to_vec(&(first.rows, first.digest)).unwrap(),
-        )
-        .unwrap();
-        return;
-    }
-    let hosts = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("hirsel-deploy-law-{}", std::process::id()));
-    std::fs::create_dir(&hosts).unwrap();
-    // Two live sockets guarantee distinct allocated ports even if the kernel immediately reuses one.
-    let bindings = [
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-    ];
-    for (number, socket) in bindings.iter().enumerate() {
-        let home = hosts.join(number.to_string());
-        std::fs::create_dir(&home).unwrap();
-        let receipt = home.join("receipt");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::deployment_desired_rows_exclude_the_host_environment",
-            ])
-            .current_dir(&home)
-            .env("XDG_STATE_HOME", &home)
-            .env("HOME", &home)
-            .env("PORT", socket.local_addr().unwrap().port().to_string())
-            .env(HOST_RECEIPT, &receipt)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            std::fs::read(&receipt).unwrap(),
-            serde_json::to_vec(&(&first.rows, first.digest)).unwrap()
-        );
-    }
-    std::fs::remove_dir_all(hosts).unwrap();
-    let mut settings = crate::deployment::Settings::default();
-    settings.memory_bytes.insert("local/app".into(), 4294967296);
-    let larger = crate::deployment::lower(bytes, &settings).unwrap();
-    assert_ne!(first.digest, larger.digest);
-    assert_eq!(
-        larger.rows["local/app"]["package"]["deploy"]["fields"][0]["memory_bytes"]["fields"][0],
-        "4294967296"
-    );
-    settings.memory_bytes.insert("missing".into(), 1);
-    assert!(
-        matches!(crate::deployment::lower(bytes,&settings),Err(e) if e.contains("unknown Place"))
-    );
-    let mut settings = crate::deployment::Settings::default();
-    settings.target = Some("wasm32-unknown-unknown".into());
-    assert!(matches!(crate::deployment::lower(bytes,&settings),Err(e) if e.contains("target")));
-    let clock = std::str::from_utf8(bytes)
-        .unwrap()
-        .replace("[Clock]", "[Random]");
-    assert_ne!(first.digest, compile(clock.as_bytes()).digest);
-    assert_eq!(
-        first.rows["local/app"]["package"]["deploy"]["fields"][0]["memory_bytes"]["fields"][0],
-        "268435456"
-    );
-    assert_eq!(
-        first.rows["local/app"]["package"]["program"]["fields"][0]["grants"]["fields"][0][0]["case"],
-        "Clock"
-    );
-}
-
-#[test]
-fn deploy_assets_schema_and_lowering() {
-    hirsel_core_eval::validate::install();
-    let limits = Limits::default();
-    let pkg = |assets: &str| {
-        format!(
-            r#"pkg_v1.Package(
-    name: "local/web",
-    version: "1.0.0",
-    min_hirsel: "0.4.4",
-    charge: ChargeV1,
-    sources: [("main.hirsel", "main")],
-    dependencies: [],
-    program: Some(Program(grants: Some([Clock]))),
-    deploy: Some(Deploy(places: [], assets: {assets})),
-)"#
-        )
-    };
-    let ok_doc = pkg(
-        r#"Some([LocalAssets(from: ".work/web", to: "web"), LocalAssets(from: "public", to: "static/files")])"#,
-    );
-    let parsed = pkg_v1::Package::read(ok_doc.as_bytes(), limits).unwrap();
-    let assets = parsed.deploy.unwrap().assets.unwrap();
-    assert!(matches!(&assets[..], [
-        pkg_v1::Asset::LocalAssets { from, to },
-        pkg_v1::Asset::LocalAssets { to: second, .. },
-    ] if from == ".work/web" && to == "web" && second == "static/files"));
-
-    let library =
-        r#"LibraryAssets(dependency: "gfx", files: ["web/a.js", "web/b.wasm"], to: "static/gfx")"#;
-    let valid = pkg(&format!("Some([{library}])")).replace("Clock", r#"ReadOnlyDir("static/gfx")"#);
-    pkg_v1::Package::read(valid.as_bytes(), limits).unwrap();
-    let files = r#"["web/a.js", "web/b.wasm"]"#;
-    for invalid in [
-        valid.replace("ReadOnlyDir", "Dir"),
-        valid.replace(r#"ReadOnlyDir("static/gfx")"#, r#"ReadOnlyDir("static")"#),
-        valid.replace(files, "[]"),
-        valid.replace("web/b.wasm", "web/a.js"),
-        valid.replace("web/b.wasm", "../escape.js"),
-        valid.replace("static/gfx", ".static/gfx"),
-        valid.replace("web/b.wasm", &format!("{}x.js", "dir/".repeat(254))),
-    ] {
-        assert!(
-            pkg_v1::Package::read(invalid.as_bytes(), limits).is_err(),
-            "{invalid}"
-        );
-    }
-    for to in ["static", "Static/gfx", "STATIC/other", "static/GFX/sub"] {
-        let local = format!(r#"LocalAssets(from: "bundle", to: "{to}")"#);
-        for entries in [format!("{local}, {library}"), format!("{library}, {local}")] {
-            let bad = valid.replace(library, &entries);
-            assert!(
-                pkg_v1::Package::read(bad.as_bytes(), limits).is_err(),
-                "{bad}"
-            );
-        }
-    }
-
-    for bad in [
-        r#"Some([LocalAssets(from: "", to: "web")])"#,
-        r#"Some([LocalAssets(from: "web", to: "")])"#,
-        r#"Some([LocalAssets(from: "web", to: "/etc/web")])"#,
-        r#"Some([LocalAssets(from: "web", to: "../escape")])"#,
-        r#"Some([LocalAssets(from: "web", to: "a/../b")])"#,
-        r#"Some([LocalAssets(from: "web", to: "a/./b")])"#,
-        r#"Some([LocalAssets(from: "web", to: "a\\b")])"#,
-        r#"Some([LocalAssets(from: "web", to: "a/")])"#,
-        r#"Some([LocalAssets(from: "a", to: "web"), LocalAssets(from: "b", to: "web")])"#,
-        r#"Some([LocalAssets(from: "a", to: "web"), LocalAssets(from: "b", to: "web/sub")])"#,
-        r#"Some([LocalAssets(from: "a", to: "web/sub"), LocalAssets(from: "b", to: "web")])"#,
-    ] {
-        let doc = pkg(bad);
-        assert!(
-            pkg_v1::Package::read(doc.as_bytes(), limits).is_err(),
-            "expected schema refusal for {bad}"
-        );
-    }
-
-    let recipe = "1".repeat(64);
-    let stack = format!(
-        r#"pkg_v1.Stack(
-    members: [
-        ("hub", StackMember(
-            role: Root,
-            recipe: Some("{recipe}"),
-            assets: Some([LocalAssets(from: ".work/web", to: "web")]),
-            package: Package(
-                name: "local/hub",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [("main.hirsel", "main")],
-                dependencies: [],
-                program: Some(Program(grants: Some([Clock]))),
-                deploy: Some(Deploy(places: [])),
-            ),
-        )),
-    ],
-)"#
-    );
-    let lowered = crate::deployment::lower(stack.as_bytes(), &Default::default()).unwrap();
-    let lowered_assets = &lowered.rows["hub"]["package"]["deploy"]["fields"][0]["assets"];
-    assert_eq!(lowered_assets["case"], "Some");
-    let asset = &lowered_assets["fields"][0][0];
-    assert_eq!(asset["case"], "LocalAssets");
-    assert_eq!(asset["fields"]["from"], ".work/web");
-    assert_eq!(asset["fields"]["to"], "web");
-
-    for from in [".work/web", ".work/other"] {
-        let conflict = stack.replace(
-            "Deploy(places: [])",
-            &format!(
-                r#"Deploy(places: [], assets: Some([LocalAssets(from: "{from}", to: "web")]))"#
-            ),
-        );
-        let error = pkg_v1::Stack::read(conflict.as_bytes(), limits).unwrap_err();
-        assert!(
-            error
-                .render(None, conflict.as_bytes())
-                .contains("conflicting stack member and deploy assets")
-        );
-    }
-    let template = stack.replace("role: Root", "role: Template");
-    let error = pkg_v1::Stack::read(template.as_bytes(), limits).unwrap_err();
-    assert!(
-        error
-            .render(None, template.as_bytes())
-            .contains("Template cannot declare assets")
-    );
-}
-
-#[test]
 fn compute_wire_bytes_defaults_and_bounds() {
     hirsel_core_eval::validate::install();
     let limits = Limits::default();
@@ -801,5 +258,76 @@ fn host_cores_defaults_and_pure_park() {
             .cores
             .unwrap();
         assert_eq!((settings.dedicated, settings.spin_us), expected);
+    }
+}
+
+/// Bug: a registration saved before the author `deploy` field was retired keeps
+/// `package.deploy` (with its assets) in its desired rows. The operator must
+/// still recover the member package from those rows and read the saved assets.
+/// The row shape is the one the retired lowering wrote: an `Option` is
+/// `{case, fields: [..]}` and a variant's named fields are an object.
+#[test]
+fn saved_desired_rows_with_retired_deploy_still_decode() {
+    hirsel_core_eval::validate::install();
+    use serde_json::json;
+    let checked =
+        hirsel_data::decode(MEMBER, &[pkg_v1::Package::schema()], Limits::default()).unwrap();
+    let mut package = checked.value.clone();
+    let asset = json!({"case": "LocalAssets", "fields": {"from": ".work/web", "to": "web"}});
+    package["deploy"] = json!({"case": "Some", "fields": [{
+        "places": [],
+        "assets": {"case": "Some", "fields": [[asset.clone()]]},
+    }]});
+    let rows = json!({"orders/app": {"package": package}});
+    let canonical = serde_json::to_vec(&("hirsel.deploy.desired.v1", rows)).unwrap();
+    let recovered = deployment::member_package(&canonical, "app").unwrap();
+    assert_eq!(recovered.name, "local/app");
+    assert!(
+        matches!(&recovered.dependencies[0].1, pkg_v1::Dependency::Path { path, .. } if path == "../ffi_laws")
+    );
+    let saved = pkg_v1::SavedAssets::from_value(&json!({"assets": [asset]})).unwrap();
+    assert!(matches!(
+        saved.assets.as_slice(),
+        [pkg_v1::Asset::LocalAssets { from, to }] if from == ".work/web" && to == "web"
+    ));
+}
+
+#[test]
+fn a_driver_program_reads_its_entry_and_host_exports_under_the_package_rules() {
+    hirsel_core_eval::validate::install();
+    let read = |entry: &str| {
+        let text = format!(
+            r#"pkg_v1.Package(name:"local/proc", version:"1.0.0", min_hirsel:"0.4.4", charge:ChargeV1, sources:[], dependencies:[("client", Open)], program:Some(Program({entry}exports:Some([("serve", Export(role:Host, function:"serve")), ("process", Export(role:Public, module:Some("api"), function:"process"))]))))"#
+        );
+        pkg_v1::Package::read(text.as_bytes(), Limits::default())
+            .unwrap()
+            .program
+            .unwrap()
+    };
+    for (entry, expected) in [
+        ("", None),
+        ("entry:Some(Process), ", Some(pkg_v1::Entry::Process)),
+        (
+            "entry:Some(ExportsOnly), ",
+            Some(pkg_v1::Entry::ExportsOnly),
+        ),
+        (
+            r#"entry:Some(Hosted(key:"serve", produce:Some("client.configure"))), "#,
+            Some(pkg_v1::Entry::Hosted {
+                key: "serve".into(),
+                produce: Some("client.configure".into()),
+            }),
+        ),
+    ] {
+        let program = read(entry);
+        assert_eq!(program.entry, expected, "{entry}");
+        let exports = program.exports.unwrap();
+        assert!(
+            matches!(&exports[..], [(serve, s), (process, p)]
+                if serve == "serve" && s.role == pkg_v1::Role::Host
+                && process == "process" && p.role == pkg_v1::Role::Public
+                && p.module.as_deref() == Some("api")),
+            "{entry}"
+        );
     }
 }

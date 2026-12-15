@@ -151,15 +151,19 @@ fn read(
     Ok((recovery, destination))
 }
 
-pub fn run(req: Request<O>) -> i32 {
+pub fn run(compiler: hirsel_core_ids::CompilerIdentity, req: Request<O>) -> i32 {
     let json = req.options.contains(&O::Json);
     let mut env = Envelope::read("host adopt");
-    if let Err(e) = propose(req, &mut env) {
+    if let Err(e) = propose(compiler, req, &mut env) {
         env.fail(e)
     }
     env.render(json)
 }
-fn propose(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
+fn propose(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    req: Request<O>,
+    env: &mut Envelope,
+) -> Result<(), Failure> {
     let (mut spec, mut context, mut request, mut wait, mut assembly) =
         (None, None, None, None, None);
     let mut code_source = None;
@@ -228,7 +232,13 @@ fn propose(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
     let target = Target::resolve(context.as_deref())?;
     let authority = target.authority()?;
     let bounds = target.bounds(authority, wait.as_ref().map(Wait::observer))?;
-    let declaration = config::group(Path::new(&spec), None, &assignments)?;
+    let declaration = config::group(
+        compiler,
+        Path::new(&spec),
+        None,
+        &assignments,
+        &Default::default(),
+    )?;
     let reg = declaration.registration;
     match destination {
         Err(bucket) => {

@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-from deploy_e2e_golden_manifest import SECRET_NAME, render_stack_manifest
+from deploy_e2e_golden_manifest import SECRET_NAME, golden_deploy_args, stage_golden_app
 from deploy_e2e_golden_path import (
     SECRET_VALUE, approve_creation, build_recipe, decide, free_address, http_json, merge_code_stores,
     product_env, run_cli, run_json, running_launcher, until, wait_ready, ws_call, ws_query,
@@ -61,11 +61,11 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
         stores.append(partial)
     code_store = work / "code"
     merge_code_stores(code_store, stores)
-    manifest = work / "stack.hcfg"
-    manifest.write_text(render_stack_manifest(
-        recipes["hub"], "1.0.0", recipes["sidecar"], "1.0.0", recipes["item"], "1.0.0",
-        recipes["sidecar"], allow_fork=True,
-    ))
+    app_dir = work / "app"
+    stage_golden_app(app_dir, allow_fork=True)
+    deploy_args = golden_deploy_args(
+        recipes["hub"], recipes["sidecar"], recipes["item"], recipes["sidecar"],
+    )
     addr = free_address()
     http = f"http://{addr}"
     bucket = None
@@ -111,7 +111,7 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                 "--fork-capture-bytes", "134217728", "--fork-reseal-bytes", "134217728",
                 "--fork-job-capture-bytes", "134217728", "--fork-job-reseal-bytes", "134217728",
                 "--fork-workers", "1")
-        submitted = run_json(hirsel, env, "deploy", manifest, "--code-store", code_store, "--wait",
+        submitted = run_json(hirsel, env, "deploy", app_dir, *deploy_args, "--code-store", code_store, "--wait",
                 "--approve", "held", "--json",
                 "--set", f"deploy.listen.hub={addr}", "--set", f"deploy.listen.sidecar={free_address()}",
                 "--set", 'deploy.arguments.sidecar=["--tag","sidecar-stack"]', expected_code=75)

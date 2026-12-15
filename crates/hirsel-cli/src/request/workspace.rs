@@ -44,7 +44,7 @@ impl Turn {
     }
 }
 
-pub(super) fn route(
+pub(in crate::request) fn route(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: Request<Opt>,
     sdk_describe: bool,

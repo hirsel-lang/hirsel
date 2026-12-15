@@ -16,7 +16,10 @@ section of an `editor-vVERSION` release. In either editor, run **Extensions:
 Install from VSIX...** from the command palette and select the file.
 [GitHub Releases](https://github.com/hirsel-lang/hirsel/releases)
 
-Open a `.hirsel` or `.hcfg` file. The Hirsel status bar item shows the language
+Open a `.hirsel` (including `app.hirsel`) or `.hcfg` file. `hirsel lsp` checks
+`app.hirsel` as a pure composition unit without running project setup or
+launching processes; use `hirsel inspect app.hirsel --json` for the same checked
+plan on the command line. The Hirsel status bar item shows the language
 server state. Click it to open the Hirsel output channel. The extension searches
 PATH, `~/.local/bin`, then `~/.cargo/bin`. To select a specific executable, set
 `hirsel.executable` to its absolute path in your user settings.

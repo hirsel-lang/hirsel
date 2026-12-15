@@ -22,8 +22,9 @@ vim.api.nvim_create_autocmd("FileType", {
 vim.lsp.enable("hirsel")
 ```
 
-Neovim starts the Hirsel server for `.hirsel` and `.hcfg` buffers. It uses
-`hirsel.hcfg` as the project root marker and accepts the server's file watchers.
+Neovim starts the Hirsel server for `.hirsel` (including `app.hirsel`
+composition files) and `.hcfg` buffers. It uses `hirsel.hcfg` (or `app.hirsel`)
+as the project root marker and accepts the server's file watchers.
 Regenerate the runtime queries when the common queries change by copying
 `highlights.scm`, `injections.scm`, and `locals.scm` from
 `editors/tree-sitter-hirsel/queries/` to `queries/hirsel/`. Copy

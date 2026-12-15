@@ -11,25 +11,29 @@ hirsel test
 hirsel sdk ts . -o web/dist/sdk/main
 ```
 
-Replace the starter's `deploy` field in `hirsel.hcfg` with the following. Substitute the HTTPS hostname you configured for `notes.example.com`. The host admits `https://notes.example.com` as the browser Origin and stages `web/dist` under the Place's read-only `web` grant.
+Add an `app.hirsel` file in the `notes` directory. Substitute the HTTPS hostname you configured for `notes.example.com`. The host admits `https://notes.example.com` as the browser Origin and stages `web/dist` under the Place's read-only `web` grant. See [App composition](spec/app.md).
 
 ```text
-deploy: Some(Deploy(
-    serve: Some([Http(["notes.example.com"])]),
-    memory_bytes: Some(3221225472),
-    places: [],
-    assets: Some([LocalAssets(from: "web/dist", to: "web/dist")]),
-)),
+pub fn compose() -> app.App {
+    let notes = app.place("notes", ".")
+    let web = http.site("notes.example.com", notes)
+    app.new("notes", [
+        app.host(notes),
+        app.limits(notes, 3221225472),
+        app.place_assets(notes, "web/dist", "web/dist"),
+        http.publish(web),
+    ])
+}
 ```
 
 For this exercise, keep `.dev-issuer.jwk` on your workstation. The Place needs the public verifier in `auth.hirsel`, and `web/dist` contains the browser files. Give a production application its own credential binding and issuer.
 
 ## Review and apply the plan
 
-Set `HIRSEL_CONTEXT` to the name of the pinned host context or the absolute path to its context file. Run the offline check before submitting the plan. Then read the saved plan and verify the destination, release and grants before approving it.
+Set `HIRSEL_CONTEXT` to the name of the pinned host context or the absolute path to its context file. Inspect the App plan and run the offline check before submitting the plan. Then read the saved plan and verify the destination, release and grants before approving it.
 
 ```sh
-hirsel data check hirsel.hcfg --json
+hirsel inspect app.hirsel --json
 hirsel deploy . --plan --offline
 hirsel deploy . --context "$HIRSEL_CONTEXT" --plan --json > deploy-plan.json
 hirsel op inspect @deploy-plan.json

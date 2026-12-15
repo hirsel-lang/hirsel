@@ -1,0 +1,204 @@
+# App composition
+
+**An App describes how programs fit together.** A package contains code. A program has an entry and requested capabilities. A Place runs beside a Store. An App names the participants and describes their relationships in one pure value.
+
+`app.hirsel` is the single authoring form for multi-program development, packaging, local tools, sites, and hosted releases. A simple standalone CLI or Place requires no `app.hirsel`.
+
+## APP-1: One value in ordinary Hirsel
+
+An optional root `app.hirsel` defines one zero-argument, non-waiting, capability-free function `pub fn compose() -> app.App`. Its return value answers what to run, what to build, what to connect, and what to deploy.
+
+### Reference compositions
+
+A mixed application with a desktop editor, a CLI importer, a private indexer helper, and a hosted sync Place:
+
+```hirsel unbuilt
+pub fn compose() -> app.App {
+    let editor = app.program("editor", "desktop")
+    let importer = app.program("import", "tools/importer")
+    let sync = app.place("sync", "services/sync")
+    let api = http.site("sync.example", sync)
+
+    app.new("notes", [
+        app.entry(editor),
+        app.entry(importer),
+        app.default(editor),
+        app.host(sync),
+        http.publish(api),
+
+        app.assets(editor, "themes", "art/themes"),
+        app.bundle(editor, "index", "tools/indexer"),
+        app.optional(editor, "NOTES_SYNC", api),
+        app.require(importer, "NOTES_SYNC", api),
+    ])
+}
+```
+
+A local-only executable with packaged read-only assets uses the same model:
+
+```hirsel unbuilt
+pub fn compose() -> app.App {
+    let render = app.program("render", "cli")
+    app.new("render", [
+        app.entry(render),
+        app.assets(render, "fonts", "assets/fonts"),
+    ])
+}
+```
+
+### Pure composition libraries
+
+The composition libraries (`std.app`, `std.http_app`, and `std.turn`) are pure. Their constructors borrow arguments and return inert values. No constructor starts a process, acquires a credential, binds a port, or writes a file.
+
+All items in the list passed to `app.new` share one opaque declaration type `app.Decl`. Reference constructors return distinct opaque types (`app.ProgramRef`, `app.PlaceRef`, `app.TemplateRef`, `app.SiteRef`, `app.Endpoint`, `app.Code`, `turn.SiteRef`), preserving static checks without heterogeneous lists or mutable builders.
+
+| Library | Constructor | Result and validation |
+|---|---|---|
+| `std.app` | `app.program(key, package)`, `app.program_entry(key, package, function)`, `app.place(key, package)`, `app.template(key, package)` | Distinct opaque reference types carrying a stable key and workspace-relative package selector (with an optional entry function for `program_entry`). No registration effect; one package may back multiple named instances. |
+| `std.app` | `app.entry(program)`, `app.host(place)`, `app.local(place)`, `app.local_program(program)`, `app.job(place)` | Register a runnable entry, hosted Place root, local-only Place, local-only background program, or hosted release job. A duplicate key fails even for identical code. |
+| `std.app` | `app.default(program)` | At most one declaration, naming a registered `entry`. |
+| `std.app` | `app.assets(program, slot, directory)`, `app.place_assets(place, slot, directory)`, `app.bundle(program, profile, package)` | Bind a read-only asset directory slot or a private bundled executable package to its owner's Exec profile. One declaration per owner and destination; private paths never enter the member namespace. |
+| `std.app` | `app.optional(program, name, site)`, `app.require(program, name, site)` | Bind a published HTTP site to a consumer input name. Duplicate assignments to one destination fail even if one is optional. |
+| `std.app` | `app.endpoint(place, name, protocol)`, `app.program_endpoint(program, name, protocol)`, `app.fixed(endpoint, address)`, `app.expose(endpoint)` | Name, optionally pin a fixed address on, and export a typed service endpoint (`Protocol`: `Http \| Stream \| Datagram \| Runner \| Turn`). Private endpoints require no publication. |
+| `std.app` | `app.argument(place, name, endpoint)`, `app.program_input(program, name, endpoint, required)`, `app.private_env(place, name, endpoint, required)` | Deliver an exported endpoint to a Place argument, program input, or private Env binding. |
+| `std.app` | `app.sdk(place, language, output)`, `app.template_sdk(template, language, output)`, `app.template_sdk_from(template, source, language, output)`, `app.sdk_protocol(output)`, `app.workdir(place, directory)` | Declare workspace-relative SDK output directories (including template SDKs from an explicit source) and an explicit member working directory. Overlapping SDK outputs fail. |
+| `std.app` | `app.tool(program, input, tool)`, `app.route_tool(site, tool)` | Associate a separately built local development tool with a declared consumer input or published HTTP site route. |
+| `std.app` | `app.pinned(template)`, `app.published(template, publications)` | Select class code policy: a pinned attested template or a published template with a positive publication ceiling. |
+| `std.app` | `app.class(manager, name, code, children, memory, retire, room, fork)` | Bind a Hub manager Place's class parameter to a `Code` policy, child limit, memory allowance, retirement disposition (`Keep \| Delete`), room mode (`Process \| Packed`), and fork permission. |
+| `std.app` | `app.placement(place, location)`, `app.limits(place, memory_bytes)`, `app.retention(place, seconds)`, `app.policy(place, name, enabled)`, `app.readiness(place, other, predicate)` | Declare hosted placement, memory limits, retention, policy flags, and startup prerequisites (`Predicate`: `Started \| Healthy \| CompletedJob`). |
+| `std.app` | `app.group(decls)`, `app.new(key, decls)` | Group nested declarations or produce the final `app.App`. Nested groups flatten at construction with no name, scope, order, or identity effect. |
+| `std.http_app` | `http.site(host, owner)`, `http.site_path(host, path, owner)`, `http.publish(site)`, `http.private_path(host, path, owner)` | Construct a normalized HTTP site reference, publish its route claim, or mark a path prefix private (404 at the edge). |
+| `std.stream` | `stream.publish(host, owner)` | Reserve the entire normalized SNI hostname for a hosted stream listener. It cannot overlap an HTTP or TURN publication. |
+| `std.turn` | `turn.site(host, owner, ttl)`, `turn.publish(site)` | Construct and publish a normalized TURN SNI site reference with a positive credential TTL in seconds (`1..=4294967295`). |
+
+Names resolve globally across the flattened declaration list before relationships are validated, so declaration order has no scheduling effect. Order is preserved only where it carries meaning, such as argument order. Callers supply durable keys directly; deriving a key from a module path, local variable name, call order, helper nesting, or source span is forbidden. Source locations and helper call sites travel alongside normalized facts for diagnostics only and never enter persistent keys.
+
+## APP-2: Discovery and selection
+
+File selection and member selection are independent.
+
+- **Positional path.** A command accepts a directory or an explicit `.hirsel` file resolved once relative to the invocation directory. A manifest-backed directory defaults to its unclaimed root `app.hirsel`. An explicit missing file, two claims on one file, or a broken default is an error.
+- **Package artifacts.** After validating the directory's default App, `build DIR --emit KIND` builds the requested artifact of the package in that directory. An explicit composition file or `--member` selects an App bundle and refuses `--emit`.
+- **Ordinary sources and manifest-free packages.** An explicitly mapped source module stays ordinary. In a manifest-backed project, an unclaimed root `app.hirsel` is excluded from member source identities. The [manifest-free directory convention](packages.md#2-packages) continues to compile ordinary modules without a manifest. The toolchain never discovers executable hooks in dependencies or ancestor directories. Paths inside `app.hirsel` resolve relative to the owning workspace or standalone package root, and helper modules bind through the ordinary package resolver and lockfile.
+- **Explicit source files.** When given an explicit `.hirsel` file, the toolchain distinguishes a composition unit by its checked `compose` entry from an ordinary program. A composition file with a malformed `compose` entry diagnoses that entry without retrying as another project. The selected file path enters cache keys and receipts.
+
+| Command | Selection and effect for `notes` |
+|---|---|
+| `hirsel dev` | Select `editor`. Start one local `sync` instance unless attached or disconnected. Launch `editor`. Never run `import`. |
+| `hirsel dev --member sync` | Serve only `sync` and its required local dependencies. |
+| `hirsel run --member editor` | Start `editor` with supplied bindings; with no `NOTES_SYNC` binding it runs offline. |
+| `hirsel run --member import -- data.csv` | Refuse an absent `NOTES_SYNC` binding before invocation; otherwise pass `data.csv` as argument zero. |
+| `hirsel build --member editor` | Deliver `editor`, `themes`, `index`, and required client contracts for the selected target; exclude `sync`, its Store, and server credentials. |
+| `hirsel build` | Build all declared entries and hosted artifacts without launching them. |
+| `hirsel inspect app.hirsel --member editor --json` | Explain the selected key, delivered files, inclusion reasons, bindings, effective rights, missing inputs, and owned versus attached processes without launching any program. |
+| `hirsel deploy --plan --offline` | Check the hosted release using locally available evidence and report unresolved inputs explicitly without network access. |
+| `hirsel deploy` | Submit `sync` and its declared release inputs; no local entry, helper, or dev tool runs. |
+| `hirsel dev examples/demo.hirsel` | Use the explicit app file with the owning workspace resolver. |
+
+**Deterministic selection.**
+- `run` selects one `entry`: explicit `--member`, then declared `default`, then the sole `entry`. If multiple entries remain, the command lists them and stops.
+- `dev` uses the same rule when entries exist, and also starts each `app.local_program` that exports nothing, since no consumer can select it. With no entries, it serves all declared service members (`Host`, `Local` and `LocalProgram`). Explicit `dev` selection may name several services and at most one foreground entry, resolving their dependencies once.
+- `build` without `--member` builds all non-local members (`Entry`, `Host`, and `Job`).
+- `deploy` acts on the entire declared hosted set (`Host` and `Job`). A local-only App has no hosted release. Partial `--member` selection is refused on `deploy` so a partial flag can never drop durable groups.
+- `--member` always names an App key on App commands. Package workspace membership remains a set of directories; [`--workspace`](cli.md#workspace-commands) stays separate for bulk package checks, builds, and tests, and `--target` stays reserved for compilation.
+- Without `app.hirsel`, ordinary package commands keep their direct meaning: a single unambiguous runnable package or Place synthesizes the equivalent minimal App in memory. An ambiguous workspace requires `app.hirsel` or direct package selection.
+
+## APP-3: One checker, four independent decisions
+
+The compiler captures the selected `app.hirsel`, its resolved imports, toolchain identity, package manifests, lockfile selections, and relevant source roots once, then checks and evaluates `compose` as an isolated toolchain unit on the bounded pure evaluator with a typed result sink. Divergence, runtime failure, capability use, or a wrong return type fails with a source diagnostic.
+
+Global structural validity is checked even when a command selects one member. Host-dependent checks, native toolchains, and operator grant approvals are deferred to the selected work so a Linux backend release never needs a desktop GUI toolchain.
+
+### Selection and CheckedPlan
+
+The pure checker takes the evaluated `app.App` and a `Selection` (`command`: `Run | Dev | Build | Deploy | Inspect`, `members`, `attached`, `disconnected`, `offline`) and produces one `CheckedPlan` with four independent projections:
+
+1. **Ship.** Follows package, artifact, asset, and explicit `bundle` dependencies and stops at service interfaces. Shared libraries are included; conflicting destinations, circular executable pins, and unexpected files are refused. The delivered inventory is hashed per owner so editing a bundled helper changes its owner's bundle without altering an unrelated hosted release.
+2. **Connect.** Resolves endpoints against exports and consumer requirements (`External`, `Session`, `Absent`, `Contract`). Enforces unique bindings per destination, permitted rights, and protocol compatibility. Private endpoints stay private; possessing an address grants no network or data authority. Ordinary endpoint cycles are legal.
+3. **Own.** Separates process custody (`Foreground`, `Provider`, `DeveloperTool`, `Attached`). A `run` owns its foreground process and spawned tasks or `Proc` children. A `dev` session owns providers and tools it starts. An attached service belongs to its existing operator and is never stopped when a client exits. Explicit `Readiness` edges are checked separately for blocking cycles.
+4. **Release.** Selects hosted roots (`Hosted`), class templates (`Recipe` or `OptionalRecipe`), prerequisite jobs, policy (`Configuration`), and route claims (`Route`). Preserves approved child ceilings, immutable recipe pins, operator approvals, and partial recovery.
+
+**Invariant.** For identical captured inputs, settings, and `Selection`, `hirsel inspect` and every command executor consume the same `CheckedPlan`. No consumer may reinterpret `app.hirsel` or rediscover members independently.
+
+Capture fingerprints are kept separate from artifact digests, desired-state digests, and host decision digests: refactoring a helper in `app.hirsel` may invalidate evaluation while leaving the effective hosted release identical.
+
+### Machine inspection and plan output
+
+Within the [v2 CLI envelope](cli.md#machine-output):
+- `hirsel inspect [app.hirsel] [--member KEY] --json` runs read-only without project setup, package fetches, worker launches, secret resolution, or deployment mutation. It reports the App key, selected source and member keys, inclusion reasons per originating declaration, file owners and destinations, bindings and their source or absence, owned versus attached members, readiness predicates, hosted roles, requested and effective grants where known, unresolved checks, and diagnostics carrying stable categories, keys, slots, and source locations (showing both declarations on conflict). Secret bytes and private launch channel contents are always redacted.
+- `hirsel deploy [app.hirsel] --plan --json` emits the checked hosted release plan (with `--offline` performing no network access and reporting locally unavailable recipe digests as unresolved rather than verified).
+
+## APP-4: Invocation, capability checks, and input binding
+
+**Terminal, signals, and desktop.** App execution preserves [structured execution](cli.md#structured-execution): normal exit status, process-group signal delivery (foreground `SIGINT` and `SIGQUIT` reach the entry directly; `SIGHUP` and `SIGTERM` directed at the CLI forward to the entry; parent-death cleanup terminates orphans), terminal ownership, and GUI initial-thread placement. Developer logs never corrupt guest stdout or terminal interaction. `dev` watches and rebuilds foreground code without silently rerunning a side-effecting command or closing a window with unsaved edits, while preserving warm Place swaps, last-good releases, stable endpoints, Stores, and edit receipts.
+
+**Permissions.** Entry parameters are checked against `Program.grants` and actual recipe slots ([CAP-1](capabilities.md#cap-1-authority-is-explicit)). Entry types determine required capabilities; `Program.grants` declares requested rights; `app.hirsel` may satisfy or narrow them and never widens authority. Neither an endpoint binding nor a tool declaration grants extra authority. `Exec` and `Foreign` still require explicit approval. Local directory overrides follow the [directory rebinding rules](cli.md#rebinding-a-local-directory).
+
+**Endpoint delivery.** Each selected, permitted `Env` binding uses a reserved per-invocation binding that overrides or explicitly clears the variable so an absent optional link never inherits an unrelated shell value. Program `Args` remain intact. Because `Env` forces a dedicated process ([launch.md](launch.md)), packed members receive endpoints through service arguments (`app.argument`) or typed Hub and `ChildCall` inputs; an unsupported binding is diagnosed before launch. `Net` rules are checked independently at bind and runtime, and a dynamic loopback port never implicitly widens a `Net` grant. Runner clients retain Describe, SDK, and entry fingerprint checks.
+
+| Situation | Required behavior |
+|---|---|
+| Explicit attachment | Validate export, transport, destination, and rights. Use the attached endpoint without starting or stopping a provider. |
+| `dev` with an eligible in-app provider | Allocate one stable local endpoint for all consumers of that export (including optional links unless deliberately disconnected) before starting peers. |
+| `run` without an explicit value, or disconnected `dev` | Leave an optional input absent and clear its reserved name. Refuse an unbound required input before invoking the consumer. |
+| Explicit value is invalid or conflicts | Refuse even for an optional input; never substitute silently. |
+| Valid value but unreachable peer | Deliver the value; only an explicit readiness predicate delays startup on health. |
+
+Invocation-specific overrides use typed settings scoped to selected keys and inputs. Unknown keys, overrides of undeclared inputs, authority escalation, and ambiguous stream arrangements fail before spawning.
+
+## APP-5: Files and private executables
+
+Bundled private helpers (`app.bundle`) are built for the selected target first and bound by final post-transformation image digest to the owner's named `Exec` profile.
+
+Movable bundles extend [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) with install-root-relative images and working directories resolved against a fixed root supplied by the verified installation:
+- Reject absolute path substitutions, parent traversal (`..`), symlink escapes, digest drift, target mismatches, duplicate destinations, and missing files.
+- Resolve each `app.assets` and `app.place_assets` declaration against an existing read-only directory slot; mutable application data stays in granted or scoped directories and is never packaged as an asset.
+- A built program reads asset slot `<s>` at `assets/<s>` beneath its installation root, so a moved bundle started from any working directory reads its assets: the image binds the slot's `Dir` parameter to `InstalledDir("assets/<s>")` in place of the manifest's `ReadOnlyDir`, which names the slot's source beside the package. A slot bound to an `InstalledDir` of another path refuses the build. A hosted Place or job has no installation and keeps its `ReadOnlyDir`.
+- Retain explicit launch approval, native signing, platform restrictions (including refusal on platforms that forbid `Exec`), and [EXEC-6](exec.md#exec-6-stopping-and-cleanup) cleanup guarantees. Packaging a helper neither sandboxes it nor authorizes its launch.
+
+## APP-6: Local execution and tools
+
+`hirsel dev` generalizes the single-Place local Catalog across selected App members while keeping plain standalone servers supported. Local-only services and background helpers enter explicitly through `app.local` and `app.local_program`.
+
+- **Session planning and isolation.** The selected set is planned together, validating workdirs, SDK outputs, and conflicts before binding stable loopback listeners. Address cycles are legal; cycles of blocking `Readiness` predicates are refused. A listening socket alone does not satisfy `Healthy`. Services with no exported endpoint allocate no synthetic listener. Local discovery and state are scoped by workspace, App key, and member key so concurrent checkouts coexist.
+- **Edits and per-output SDK state.** A failed compile or schema migration leaves the last serving instance, Store, and matching client description active while independent members may advance. Each SDK output derives from the active Describe, publishes atomically, tracks its own successful identity, and surfaces failures until reconciled. If an edit from A to B writes one output and fails another, returning to A restores every output to A.
+- **Dynamic classes.** A selected Hub member's `app.class` bindings lower to the same class lines a release registers, and the session's Catalog runs their children. Only `Published` classes run in `dev`; a `Pinned` class, which needs an attested recipe, is refused by name. Source declarations grant nothing: before a session starts any member, each requested line is reviewed against the developer's recorded approval of that member's package roots, publication limit, grant ceiling, child and memory limits, staged asset bytes, room, fork, origin, retirement and network allowances. Lines inside the approval start without asking, and the Catalog keeps refusing any publication or child outside them. A line outside it starts nothing until the developer approves exactly the reviewed lines, at the terminal's verdict prompt or with `hirsel dev --approve-classes DIGEST`. A refused review leaves the record unchanged. Class lines are fixed when a session starts, so an edit that widens them takes effect only at the next start, after its own review. Running children are upgraded only by an explicit publication or ensure inside the approval. `--fresh` discards the approval with the session's Catalog. A standalone `hirsel dev` of one Place keeps its own harness and has no classes.
+- **Composition edits.** Edits to `app.hirsel` are rechecked before mutating a live session. Invalid edits keep the last good session, listeners, and Stores intact. When a change requires a foreground restart, `dev` reports that requirement without terminating the foreground process until the user restarts it. Normal foreground exit or session cancellation releases owned resources and preserves guest exit status without stopping attached providers.
+- **Generic local tools.** `app.tool` and `app.route_tool` attach a separately built, approved Hirsel tool to an existing declared input or frontend HTTP route under session ownership. The tool reports readiness over a private session channel scoped to the session, tool generation, and declared input or route; stale announcements are refused. Restarting a tool may change its upstream port without moving the public origin, removing the dead generation from service until the replacement is ready. Startup failures are bounded and surfaced. Tools cannot edit the App or publish new routes, and the release planner excludes them in favor of the declared production destination.
+
+## APP-7: Interfaces and sites
+
+HTTP policy, routes, TURN, and stream rules live in their transport libraries. A site owns one normalized host and its complete route set, validated with Front's matching, precedence, visibility, and reservation rules before emitting per-destination claims:
+
+- Multiple disjoint paths on one host (`http.site_path`) are supported. Conflicting ownership, duplicate paths, public descendants of `http.private_path`, and partial selections that would silently widen a fallback are refused.
+- **Same-name HTTP and TURN conflict rule.** A Place or App may serve HTTP and TURN on distinct SNI hostnames. Claiming the same normalized hostname for both an HTTP site (`http.publish`) and a TURN site (`turn.publish`) is refused as a conflicting publication.
+- Private non-HTTP peers (`app.endpoint` / `app.expose`) and network-free programs require no public site or listener. WebSocket upgrades and reconnect behavior are preserved without promising replay for arbitrary protocols. A host must explicitly support a background program's execution contract before admitting it and never fabricates Place durability for an arbitrary process.
+
+## APP-8: Hosted release and durable identity
+
+A hosted App release uses the App key as the custom revision name. Hosted `Host` and `Job` keys retain their exact host group names. Templates enter a release only through `app.class` bindings and jobs only through `app.job`. Each manager parameter and `ChildCall` is validated against its declared class before launch, including direct package launches.
+
+| Selected release input | Required evidence |
+|---|---|
+| Standalone source Place (no `app.hirsel`) | Direct source registration and package-name group identity; no recipe table required. |
+| Multi-member `Host` root or `Job` | Exact target-specific attested recipe from build output or `--recipe MEMBER=HASH`. |
+| Template with any `Pinned` class use | Attested recipe required, even when a `Published` use appears before or after it. |
+| Template positively referenced exclusively by `Published` classes | Runnable recipe may be omitted; verified package roots, grant ceilings, publication limits, and operator review remain enforced. Unused declarations cannot claim this exception. |
+
+**External recipe binding.** `hirsel deploy` accepts repeatable `--recipe MEMBER=HASH` (64 lowercase hexadecimal digits) for App releases while preserving single `--recipe HASH` for an ordinary standalone package. Missing required keys, unknown or duplicate keys, malformed hashes, target or package mismatches, and contradictory source/artifact selections are refused. Recipe identity is checked independently of the captured `app.hirsel` fingerprint; authors never edit source to bind build artifacts. Offline planning (`--plan --offline`) performs no network access and distinguishes an absent required binding from a supplied digest whose object is missing locally, reporting the latter as unresolved.
+
+**Reconciliation and durable records.** Host bounds, role restrictions, dependency predicates (`Started`, `Healthy`, `CompletedJob`), parallel limits, route ownership, retention, and spread checks remain enforced. `Started` and `Healthy` refer to the selected candidate. `CompletedJob` requires a matching durable successful job receipt; repeated identical receipts are idempotent and conflicting receipts fail. The host commits the complete revision and child identities before admitting any child, leaving live state untouched on stale predecessors or invalid members. Operator wire records (`StackSave`, `StackStatus`, `StackDecide`, `StackJobResult`) and per-child exchanges remain durable host records: resume operates against the saved revision and original checked inputs without re-evaluating changed `app.hirsel` code under prior approval.
+
+## APP-9: Single authoring surface
+
+`app.hirsel` is the sole public authoring surface for multi-member development, packaging, and hosted releases. No dual readers, converters, or compatibility flags exist.
+
+| Authoring concern | Current surface |
+|---|---|
+| Local multi-member development, sites, working directories, SDK outputs, and typed endpoints | `app.hirsel` member, site, `workdir`, `sdk`, and typed endpoint declarations (`app.endpoint`, `app.expose`, `app.argument`, `app.program_input`, `app.private_env`). |
+| Hosted roots, jobs, templates, and class bindings | `app.host`, `app.job`, `app.template`, and `app.class` declarations in `app.hirsel`. |
+| Hosted placement, memory limits, retention, class policy, staged assets, readiness, and public sites | App-owned declarations in `app.hirsel` (with minimal standalone defaults for a single Place). |
+| Release artifact binding | Direct build output consumption and repeatable `--recipe MEMBER=HASH` on `hirsel deploy`. |
+| Requested authority and operator settings | `Program.grants` in `hirsel.hcfg` for requested authority; operator settings for sealed secret names, tenancy, trusted publisher approval, and target selection. |
+
+**Identity and saved-record recovery.** Standalone Places keep their package-name group identity. Multi-member Apps use the App key as the revision name and exact member keys as host group names. Existing host group names are catalog-wide: accidental adoption is refused and omission never implies deletion. Durable host reconciliation and saved operator records (`StackSave`, `StackStatus`, `StackDecide`, `StackJobResult`) remain inspectable and recoverable independently of the authoring reader.

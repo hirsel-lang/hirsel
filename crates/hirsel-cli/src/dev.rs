@@ -98,11 +98,24 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
+#[path = "dev_classes.rs"]
+mod classes;
+#[cfg(test)]
+#[path = "dev_classes_tests.rs"]
+mod classes_tests;
+#[path = "dev_driver.rs"]
+mod driver;
+#[cfg(test)]
+#[path = "dev_driver_tests.rs"]
+mod driver_tests;
 #[path = "dev_options.rs"]
 mod options;
 use options::Options;
 #[path = "dev_packed.rs"]
 mod packed;
+#[cfg(test)]
+#[path = "dev_packed_tests.rs"]
+mod packed_tests;
 #[path = "dev_workspace.rs"]
 mod workspace;
 use packed::Stageable;
@@ -172,7 +185,9 @@ struct Supervisor<'a> {
     options: &'a Options,
     directory: &'a directory::Directory,
     listener: TcpListener,
-    packed: Option<Packed>,
+    /// The session's Catalog and launcher, which serve the member's packed Place.
+    catalog: Arc<packed::Catalog>,
+    /// The arguments that build the cycle's image as an executable.
     executable_args: Vec<String>,
     public: SocketAddr,
     current: session::Current,
@@ -295,17 +310,13 @@ impl<'a> Supervisor<'a> {
         }
         let pid = match &child {
             Some(child) => child.pid(),
-            None => self
-                .packed
-                .as_ref()
-                .map_or(0, |p| p.pid(&self.options.name)),
+            None => self.started(|packed, name| packed.pid(name)).unwrap_or(0),
         };
         let desk_endpoint = proof.as_ref().and_then(|_| match &child {
             Some(child) => Some(child.desk_endpoint()),
             None => self
-                .packed
-                .as_ref()
-                .and_then(|p| p.desk_endpoint(&self.options.name)),
+                .started(|packed, name| packed.desk_endpoint(name))
+                .flatten(),
         });
         self.active = Some(Serving {
             image,
@@ -443,9 +454,8 @@ impl<'a> Supervisor<'a> {
         self.control.served(None);
         if let Some(active) = self.active.take()
             && active.child.is_none()
-            && let Some(packed) = &mut self.packed
         {
-            packed.stop(&self.options.name)?;
+            self.started(|packed, name| packed.stop(name)).transpose()?;
         }
         Ok(())
     }
@@ -482,55 +492,6 @@ impl<'a> Supervisor<'a> {
         );
     }
 
-    fn reap(&mut self) -> Result<(), Error> {
-        let packed_end = match &mut self.packed {
-            Some(packed) => {
-                packed.turn()?;
-                packed.ended(&self.options.name)
-            }
-            None => None,
-        };
-        let ended = match self.active.as_mut() {
-            Some(Serving {
-                child: Some(child), ..
-            }) => child.exited()?,
-            Some(Serving { child: None, .. }) => packed_end,
-            None => None,
-        };
-        if let Some(status) = ended {
-            let active = self.active.take().expect("exited Place");
-            let (store, version) = active.store();
-            drop(active.child);
-            self.stop_place()?;
-            if self.ended(status)? && !stopped() {
-                match self.try_reopen(active.image, store, version)? {
-                    Ok(()) => {
-                        let pid = self.serving_pid();
-                        self.lifecycle("Restarted", serde_json::json!({"pid":pid}))?;
-                    }
-                    Err(error) => {
-                        self.lifecycle("RestartFailed", serde_json::json!({"reason":error}))?
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Reports a child's exit and returns whether dev restarts it. A startup
-    /// refusal (`NOT_STARTED`) answers the session's inputs, so the same image
-    /// would be refused again: dev waits for an input edit, whose cycle starts
-    /// the Place once more. Any other exit is a crash.
-    fn ended(&self, status: Status) -> Result<bool, Error> {
-        let reason = serde_json::json!({"reason": format!("{status:?}")});
-        if status == Status::Code(hirsel_rt_kernel::process::NOT_STARTED.into()) {
-            self.lifecycle("NotStarted", reason)?;
-            return Ok(false);
-        }
-        self.lifecycle("PlaceCrashed", reason)?;
-        Ok(true)
-    }
-
     fn serving_pid(&self) -> libc::pid_t {
         match self
             .active
@@ -538,10 +499,7 @@ impl<'a> Supervisor<'a> {
             .and_then(|active| active.child.as_ref())
         {
             Some(child) => child.pid(),
-            None => self
-                .packed
-                .as_ref()
-                .map_or(0, |p| p.pid(&self.options.name)),
+            None => self.started(|packed, name| packed.pid(name)).unwrap_or(0),
         }
     }
 
@@ -649,19 +607,22 @@ impl<'a> Supervisor<'a> {
             self.options.n_place,
             candidate.exec.clone(),
         )?;
-        self.ensure_place_launcher()?;
+        self.packed(|_| Ok(()))?;
+        self.classes(&image)?;
         self.stop_place()?;
         if stopped() {
             return Ok(());
         }
-        let arguments = self.service_arguments();
-        let reply = self.packed.as_mut().expect("launched Catalog").install(
-            &self.options.name,
-            image,
-            &arguments,
-            (store, activation, predecessor),
-            stopped,
-        );
+        let (name, arguments) = (self.options.name.clone(), self.service_arguments());
+        let reply = self.packed(move |packed| {
+            packed.install(
+                &name,
+                image,
+                &arguments,
+                (store, activation, predecessor),
+                stopped,
+            )
+        });
         if stopped() {
             return Ok(());
         }
@@ -719,7 +680,7 @@ impl<'a> Supervisor<'a> {
             {
                 self.broken(
                     "admission refused",
-                    "OLD and NEW exceed deploy.memory_bytes",
+                    "the old and new generations exceed the release memory",
                 );
                 return Ok(false);
             }
@@ -880,15 +841,31 @@ fn serve_place(
     edges: serde_json::Value,
 ) -> Result<i32, Error> {
     let discovery = sources(&options.server);
-    let directory = directory::Directory::open(
-        &options.server,
-        options.store.as_deref(),
-        options.fresh,
-        discovery
-            .as_ref()
-            .ok()
-            .map(|inputs| inputs.protected.as_slice()),
-    )?;
+    let protected = discovery
+        .as_ref()
+        .ok()
+        .map(|inputs| inputs.protected.as_slice());
+    let (directory, catalog) = match &options.app {
+        Some(app) => (
+            directory::Directory::open_in(
+                &app.root,
+                &options.server,
+                options.store.as_deref(),
+                options.fresh,
+                protected,
+            )?,
+            Arc::clone(&app.catalog),
+        ),
+        None => (
+            directory::Directory::open(
+                &options.server,
+                options.store.as_deref(),
+                options.fresh,
+                protected,
+            )?,
+            packed::Catalog::package(),
+        ),
+    };
     let locator = directory.load()?;
     public.set_nonblocking(true)?;
     let address = public.local_addr()?;
@@ -927,10 +904,11 @@ fn serve_place(
     recorded["session"] = control.session().into();
     recorded["pid"] = std::process::id().into();
     let state = directory.write_addresses(&recorded)?;
-    if let Some(digest) = &options.desired_digest {
-        eprintln!("hirsel dev desired plan {digest}");
-    }
-    let control_server = control::Server::start(&options.server, control.clone())?;
+    let project = options
+        .app
+        .as_ref()
+        .map_or(&options.server, |app| &app.control);
+    let control_server = control::Server::start(project, control.clone())?;
     let proxy_channel = (!options.no_reload).then(|| channel.clone());
     let proxy = proxy::Proxy::start(
         public,
@@ -940,7 +918,7 @@ fn serve_place(
         options: &options,
         directory: &directory,
         listener,
-        packed: None,
+        catalog,
         executable_args: Vec::new(),
         public: address,
         current,

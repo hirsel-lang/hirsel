@@ -128,12 +128,17 @@ fn packed_replacement_routes_only_the_accepted_open_and_published_activation() {
         },
         role: Role::Serving(5),
     };
+    let approval = approval::ClassApproval::default();
     let mut packed = Packed {
         launcher,
         members: BTreeMap::new(),
         ended: BTreeMap::new(),
         timing: timing(),
-        history: Some(history.clone()),
+        history: BTreeMap::from([("g".into(), history.clone())]),
+        children: Vec::new(),
+        state: dir.path().to_owned(),
+        started: (1, approval.headroom(1).unwrap()),
+        approval,
         _staged: None,
     };
     let send = |packed: &mut Packed, reply| {

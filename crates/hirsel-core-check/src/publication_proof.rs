@@ -95,7 +95,9 @@ impl Driver {
             crate::install_info::installed_packages,
             Some(&mut installed),
         )?;
-        let entry = app.entry.clone();
+        let entry = app.entry.clone().ok_or_else(|| {
+            io::Error::other("a host-only driver program has no process recipe to publish")
+        })?;
         let mut request = CheckRequest::from_app(app, None, store)?;
         request.capture_sources()?;
         request.inputs.normalise(request.manifest.as_deref());

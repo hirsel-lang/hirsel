@@ -93,7 +93,7 @@ pub(super) fn program_grants(
             ceiling.contains(&hirsel_core_driver::app::grant_text(grant))
         });
     }
-    let own = app.program.is_some().then(|| app.entry.clone());
+    let own = app.program.is_some().then(|| app.entry.clone()).flatten();
     app.program_grants(command, grants)?;
     Ok(own)
 }

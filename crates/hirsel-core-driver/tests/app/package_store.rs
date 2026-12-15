@@ -20,6 +20,7 @@ fn app_discovery_honors_custom_package_store() {
         major: 1,
     };
     let content = Content {
+        extension: Default::default(),
         assets: Default::default(),
         id: id.clone(),
         version: Version::parse("1.0.0").unwrap(),

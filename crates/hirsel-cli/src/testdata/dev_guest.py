@@ -30,8 +30,12 @@ def library(name, bindings, body):
 
 library("rules", "", "pub fn value() -> u64 { 1 }")
 library("guest", dependency("rules"), "pub fn tick(x: u64) -> u64 { x }")
-(root / "hirsel.hcfg").write_text('''pkg_v1.Workspace(members: ["hostplace", "guest", "rules"],
-    dev: Some([("hostplace", DevPlace(arguments: Some([Literal("--origin"), Literal("http://localhost")])))]))''')
+(root / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["hostplace", "guest", "rules"])')
+(root / "app.hirsel").write_text('''pub fn compose() -> app.App {
+    let hostplace = app.place("hostplace", "hostplace")
+    app.new("hostplace", [app.host(hostplace), app.limits(hostplace, 3221225472u64)])
+}
+''')
 
 
 def rewrite(path, edits, suffix=""):

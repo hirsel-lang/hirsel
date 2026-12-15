@@ -389,6 +389,7 @@ impl<'a> Program<'a> {
     ) -> Option<Self> {
         let mut p = Self::open(index, modules, resolutions, library);
         p.restore_tables(record, &mut [])?;
+        p.resolve_field_bounds();
         p.prepare_constant_branches(all_branches);
         test_functions::check(&mut p);
         Some(p)

@@ -179,7 +179,7 @@ fn restored_publication_keeps_its_member_and_refuses_private_hashes() {
             .unwrap()
             .aliases
             .insert("leaf".into(), dependency.package.clone());
-        let entry = package.entry;
+        let entry = package.entry.unwrap();
         let mut packages = vec![
             PackageProduct::bundled_manifest(&root.join("core/core")),
             PackageProduct::bundled_std_manifest(&root.join("core/std")),
@@ -699,7 +699,7 @@ pub fn decode(wire: Bytes) -> store.AdmittedPublication {
                 },
                 store: work.join("opaque-checker"),
                 library: LibraryInput::Sources,
-                entry: Some(app.entry),
+                entry: app.entry,
             },
             &mut Meter::new(false),
         )

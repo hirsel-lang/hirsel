@@ -391,7 +391,7 @@ pub fn decide(compiler: hirsel_core_ids::CompilerIdentity, mut req: Request<O>) 
         if let Some(plan) = &saved {
             req.positional = Some(plan.id.into());
         }
-        apply(req, saved.as_ref(), &mut env)
+        apply(compiler, req, saved.as_ref(), &mut env)
     })();
     if let Err(f) = result {
         env.fail(f);
@@ -399,6 +399,7 @@ pub fn decide(compiler: hirsel_core_ids::CompilerIdentity, mut req: Request<O>) 
     env.render(json)
 }
 fn apply(
+    compiler: hirsel_core_ids::CompilerIdentity,
     req: Request<O>,
     saved: Option<&SavedPlan<'_>>,
     env: &mut Envelope,
@@ -497,6 +498,7 @@ fn apply(
     {
         if let Some(receipt) = loc.read()? {
             let p = receipt.inputs.reopen(
+                compiler,
                 &target.bounds(authority, wait.as_ref().map(Wait::observer))?,
                 Some(&receipt.input_digest),
             )?;

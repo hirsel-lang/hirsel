@@ -31,6 +31,8 @@ pub struct Member {
     pub(crate) directory_id: Option<FileId>,
     pub(crate) toolchain: bool,
     pub(crate) supplied: bool,
+    /// Standalone closed example added for a driver check only (`directory` is absolute).
+    pub(crate) closed_example: bool,
     pub manifest_path: PathBuf,
     pub package: Package,
     pub edges: BTreeMap<Id, Edge>,
@@ -39,12 +41,6 @@ pub struct Member {
     pub content: Content,
     pub tests: BTreeMap<String, Source>,
     pub refusal_cases: Vec<RefusalCase>,
-}
-
-impl Member {
-    pub fn is_toolchain(&self) -> bool {
-        self.toolchain
-    }
 }
 
 #[derive(Clone)]
@@ -70,6 +66,12 @@ pub struct Workspace {
 
 mod edges;
 use edges::{EdgeInputs, is_removed_toolchain};
+#[cfg(test)]
+mod driver_packages_tests;
+mod open;
+#[cfg(test)]
+mod open_tests;
+pub use open::{OpenInput, OpenTarget, resolve_open_targets};
 
 struct Discovered {
     dir: File,
@@ -779,6 +781,7 @@ impl Workspace {
                 directory_id: Some(directory_id),
                 toolchain: false,
                 supplied: false,
+                closed_example: false,
                 manifest_path,
                 package,
                 edges,
@@ -878,6 +881,29 @@ impl Workspace {
 }
 
 impl Member {
+    pub fn is_toolchain(&self) -> bool {
+        self.toolchain
+    }
+
+    /// The dependency edges, then the selected driver: it joins the closure and the
+    /// lock but binds no alias here; its Open alias binds this package (DRV-2).
+    pub fn resolution_edges(&self) -> impl Iterator<Item = (&Id, Edge)> + '_ {
+        let driver = self.package.driver.as_ref().map(|selection| {
+            use crate::package_manifest::DriverTarget;
+            let edge = match &selection.target {
+                DriverTarget::Toolchain(_) => Edge::Toolchain,
+                DriverTarget::Member(..) => Edge::Member,
+                DriverTarget::Published(_, root, source) => Edge::Published(*root, source.clone()),
+            };
+            (selection.target.id(), edge)
+        });
+        (self.edges.iter())
+            .map(|(id, edge)| (id, edge.clone()))
+            .chain(driver)
+    }
+
+    /// Whether the library root supplied this toolchain package to resolution; it is not a
+    /// member of the workspace.
     pub fn supplied(&self) -> bool {
         self.supplied
     }

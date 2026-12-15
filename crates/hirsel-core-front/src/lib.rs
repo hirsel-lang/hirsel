@@ -15,6 +15,8 @@ pub use data_descriptor::DataDeclarations;
 mod decls;
 mod defaults;
 mod element;
+mod field_bounds;
+pub use field_bounds::{BoundEndpoint, FieldBound, FieldBoundDecl};
 mod fn_flags;
 pub(crate) use fn_flags::*;
 mod foreign;
@@ -147,6 +149,11 @@ pub struct Program<'a> {
     pub(crate) constant_ids: Rows<Option<u32>>,
     branch_base: Option<layer::BranchBase>,
     pub(crate) constant_branches: HashMap<(ItemRef, NodeId), [ConstValue; BuildTarget::ALL.len()]>,
+    /// Each operand of a bounded record field that is a constant expression, by its
+    /// item and node: its value on each target (LANG-22).
+    pub(crate) bounded_operands: HashMap<(ItemRef, NodeId), [ConstValue; BuildTarget::ALL.len()]>,
+    /// Each constant an `Inline` length may name, by definition, evaluated when a
+    /// header first names it (SEM-9); `None` while its evaluation is under way.
     pub(crate) length_constants:
         HashMap<DefinitionId, Option<Result<ConstValue, constants::LengthWhy>>>,
     by_path: hashbrown::HashTable<Def>,
@@ -175,6 +182,8 @@ pub struct Program<'a> {
     closed_type_facts: std::sync::OnceLock<Vec<body::ClosedTypeFacts>>,
     fn_flags: std::sync::OnceLock<Vec<std::sync::atomic::AtomicU32>>,
     foreign_headers: std::sync::OnceLock<foreign::CheckedHeaders>,
+    /// Header field bounds resolved against this program (LANG-22).
+    field_bounds: field_bounds::FieldBounds,
 }
 
 pub const PRELUDE: [&str; 15] = [
@@ -541,7 +550,7 @@ impl<'a> Program<'a> {
                     .collect()
             })
             .collect();
-        Self::declare_resolved(index, modules, resolutions)
+        Self::declare_cached_branches(index, modules, resolutions, None, None, true)
     }
 
     pub fn declare_resolved(
@@ -576,6 +585,8 @@ impl<'a> Program<'a> {
         Self::declare_cached_branches(index, modules, resolutions, library, cache, all_branches)
     }
 
+    /// Declare the program. The packages' header field bounds (LANG-22) come
+    /// from the index, so a caller's cache context covers them with the manifests.
     pub fn declare_cached_branches(
         index: &'a NameIndex,
         modules: &'a [ModuleInput],
@@ -597,6 +608,7 @@ impl<'a> Program<'a> {
                 let (_, data) = cache.data.as_ref().filter(|(key, _)| key == context)?;
                 let mut program = Self::open(index, modules, resolutions.clone(), library);
                 program.restore_data(data.clone())?;
+                program.resolve_field_bounds();
                 Some(program)
             });
         let (mut p, within_limits) = if let Some(program) = restored {
@@ -611,6 +623,7 @@ impl<'a> Program<'a> {
             let within_limits = !p.type_expansion_limits();
             if within_limits {
                 p.summarize_data();
+                p.resolve_field_bounds();
                 let pending = p.pending.len();
                 p.evaluate_constants();
                 p.pending.truncate(pending);
@@ -700,6 +713,7 @@ impl<'a> Program<'a> {
             },
             branch_base: None,
             constant_branches: HashMap::new(),
+            bounded_operands: HashMap::new(),
             length_constants: HashMap::new(),
             by_path: hashbrown::HashTable::new(),
             library_paths: library.map(|l| std::sync::Arc::new(l.paths.clone())),
@@ -744,6 +758,7 @@ impl<'a> Program<'a> {
             closed_type_facts: std::sync::OnceLock::new(),
             fn_flags: std::sync::OnceLock::new(),
             foreign_headers: std::sync::OnceLock::new(),
+            field_bounds: Default::default(),
         }
     }
 
@@ -822,6 +837,8 @@ fn def_path<'r>(decls: &'r Rows<TypeDecl>, fns: &'r Rows<FnDecl>, def: Def) -> &
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_field_bounds;
 #[cfg(test)]
 mod tests_keyword_names;
 #[cfg(test)]

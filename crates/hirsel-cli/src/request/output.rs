@@ -108,6 +108,10 @@ pub(super) struct Output<'a> {
     pub(super) stopped: Option<String>,
     #[serde(skip)]
     pub(super) sizing: Option<crate::sizing::Evidence>,
+    /// `inspect --driver` over a refused check: the partial inventory is the
+    /// result beside the check's diagnostics.
+    #[serde(skip)]
+    pub(super) driver_view: Option<serde_json::Value>,
     pub(super) reachable: Option<ReachableOutput<'a>>,
 }
 #[derive(Serialize)]
@@ -188,6 +192,7 @@ impl<'a> Output<'a> {
                     })
             }),
             sizing: None,
+            driver_view: None,
             reachable: reach.map(|r| ReachableOutput {
                 bodies: r.bodies,
                 declarations: r.declarations,
@@ -270,18 +275,26 @@ impl Output<'_> {
     }
 }
 
+/// Answer `inspect --foreign-header` or `--foreign-abi`, which read the
+/// request alone, before any check; whether `query` asked for one.
 pub(super) fn foreign_header(
-    inputs: hirsel_core_resolve::CorpusManifest,
-    module: &hirsel_core_ids::DefPath,
+    query: Option<(
+        &hirsel_core_ids::DefPath,
+        hirsel_core_driver::foreign_header::Print,
+    )>,
+    request: &hirsel_core_driver::CheckRequest,
     manifested: Option<hirsel_core_driver::foreign_header::Manifested>,
-    print: hirsel_core_driver::foreign_header::Print,
     paths: &hirsel_core_driver::diagnostics::DiagnosticPaths,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some((module, print)) = query else {
+        return Ok(false);
+    };
     let manifested = manifested.ok_or("inspect --foreign-header requires a foreign manifest")?;
+    let inputs = request.inputs.clone();
     let text =
         hirsel_core_driver::foreign_header::header(inputs, module, &manifested, print, paths)?;
     print!("{text}");
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn render_check_diagnostics(
@@ -532,6 +545,7 @@ pub(super) fn answer_hit(
         module_unsupported: None,
         fix: None,
         sizing: None,
+        driver_view: None,
         reachable,
     };
     super::finish(

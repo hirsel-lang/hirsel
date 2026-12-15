@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -137,6 +138,56 @@ class ToolchainPackages(unittest.TestCase):
             bindings = dict(json.loads(staged)['result']['value']['dependencies'])
             self.assertEqual(bindings, expected)
             self.assertEqual({path.name for path in output.iterdir()}, {'claim_rule-1.hpkg', 'store-1.hpkg', 'runner-1.hpkg'})
+
+    def test_driver_stages_against_its_closed_example_alone(self):
+        """Bug: a driver ships, or skips its body check, without its author's closed example:
+        staging binds no client (every `client.` name fails), checks no body, or leaks the
+        example into the staged package's bindings, files or archives.
+        Oracle: the driver's own source manifest, whose only client binding is Open."""
+        compiler = Path(os.environ['HIRSEL_PACK_COMPILER']).resolve()
+        programs = Path(os.environ['HIRSEL_PACK_PROGRAMS']).resolve()
+        inputs = Path(os.environ['HIRSEL_DRIVER_INPUTS']).resolve()
+        installed = [inputs / name for name in ('claim_rule-1.hpkg', 'store-1.hpkg', 'runner-1.hpkg')]
+        source = ROOT / 'core/programs/runner_driver'
+        expected = dict(hcfg.read(source / 'hirsel.hcfg', 'pkg_v1.Package', compiler)['dependencies'])
+        self.assertEqual(expected['client']['case'], 'Open')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def pack(name, example=True, edit=lambda body: body):
+                sources = root / name / 'sources'
+                sources.mkdir(parents=True)
+                for library in ('core', 'std'):
+                    (root / name / library).symlink_to(ROOT / 'core' / library, target_is_directory=True)
+                shutil.copytree(source, sources / 'runner_driver', copy_function=shutil.copyfile)
+                body = sources / 'runner_driver/runner-driver.hirsel'
+                body.write_text(edit(body.read_text()))
+                closed = ['--closed-example', f'runner_driver={sources}/runner_driver/fixtures/example_client']
+                return subprocess.run(
+                    [sys.executable, programs, 'pack', compiler, sources, root / name / 'out', root / name / 'work',
+                     'runner_driver', *(closed if example else []), '--', *installed],
+                    cwd=root, capture_output=True, text=True)
+
+            for name, refused, said in (
+                    ('missing', pack('missing', example=False), 'is a driver; pass --closed-example'),
+                    ('broken', pack('broken', edit=lambda body: body.replace(
+                        'client.register,', 'client.unregistered,', 1)), 'client.unregistered')):
+                self.assertNotEqual(refused.returncode, 0, name)
+                self.assertIn(said, refused.stdout + refused.stderr)
+                self.assertFalse((root / name / 'out/runner_driver-1.hpkg').exists())
+
+            packed = pack('packed')
+            self.assertEqual(packed.returncode, 0, packed.stdout + packed.stderr)
+            staged = root / 'packed/work/runner_driver'
+            bindings = dict(json.loads(subprocess.check_output(
+                [compiler, 'config', 'export', staged / 'hirsel.hcfg', '--json']))['result']['value']['dependencies'])
+            self.assertEqual(bindings.keys(), expected.keys())
+            self.assertEqual(bindings['client'], expected['client'])
+            self.assertFalse((staged / 'fixtures/example_client').exists())
+            example = hcfg.read(source / 'fixtures/example_client/hirsel.hcfg', 'pkg_v1.Package', compiler)['name']
+            for kept in (staged / 'hirsel.lock', staged / 'hirsel.hcfg'):
+                self.assertNotIn(example, kept.read_text(), kept.name)
+            self.assertEqual({path.name for path in (root / 'packed/out').iterdir()}, {'runner_driver-1.hpkg'})
 
 
 if __name__ == '__main__':

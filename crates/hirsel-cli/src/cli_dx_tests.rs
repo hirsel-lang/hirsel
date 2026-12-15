@@ -180,6 +180,29 @@ fn inspect_option_validation_handles_module_and_filter() {
             .unwrap()
             .contains("--filter requires --interface")
     );
+    assert!(
+        parse_inspect(&["inspect", ".", "--driver", "--json"])
+            .unwrap()
+            .driver()
+    );
+    for (args, reason) in [
+        (
+            &["inspect", ".", "--unused", "--json"][..],
+            "--json requires --interface or --driver",
+        ),
+        (&["inspect", ".", "--driver", "--interface"], "--driver"),
+        (
+            &["inspect", "--std", "--driver"],
+            "--driver requires a program package",
+        ),
+        (
+            &["inspect", ".", "--driver", "--module", "main"],
+            "--module requires --interface",
+        ),
+    ] {
+        let error = parse_inspect(args).err().unwrap();
+        assert!(error.contains(reason), "{args:?}: {error}");
+    }
 }
 
 #[test]
@@ -246,6 +269,7 @@ fn inspect_reads_a_local_toolchain_package_archive() {
             },
         )]),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (head, encoded) = content.inventory().unwrap().encode().unwrap();
     let archive = PackageArchive::encode(

@@ -99,7 +99,7 @@ fn code_identity_bytes_follow_prog9() {
             .iter()
             .find(|fd| fd.path.package_is("app", "1") && fd.path.0.name == name)
             .unwrap();
-        let direct = crate::identity::code_identity(&program.decls, &program.types, target, &[]);
+        let direct = program.function_code_identity(&target.path);
         if direct.as_deref() != Some(&want[..]) {
             let got = direct.map(|b| String::from_utf8_lossy(&b[1..]).into_owned());
             failures.push(format!("{header}:\n  want {expected}\n  got  {got:?}"));

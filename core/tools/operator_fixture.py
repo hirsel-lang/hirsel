@@ -67,15 +67,44 @@ def group_dir(state, name):
 
 
 def deploy_fixture(directory, name, address, recording=False, front=None, tenant=None):
+    """Declare the fixture's release and select host bindings needed for its observations.
+    The group's Store is its group directory, `group_dir(state, name)`, and a recorded
+    group's tapes are its `recordings/<ID hex>.tape`."""
+    directory = Path(directory)
     directory.mkdir(exist_ok=True, parents=True)
-    serve = f", serve: Some([{front}])" if front else ""
-    keep = ", keep: Some(Keep(recordings_days: Some(30)))" if recording else ""
-    owner = f", tenant: Some({json.dumps(tenant)})" if tenant else ""
-    (directory / "hirsel.hcfg").write_text(
+    package = (
         f'pkg_v1.Package(name: {json.dumps("local/" + name)}, version: "1.0.0", min_hirsel: "0.4.4", '
-        'charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()), '
-        f'deploy: Some(Deploy(places: []{serve}{keep}{owner})))\n')
+        'charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()))\n'
+    )
     bindings = ["--set", "deploy.trusted=true", "--set", f"deploy.listen={address}"]
+    if tenant:
+        bindings.extend(["--set", f"deploy.tenant={tenant}"])
+    if not recording and not front:
+        (directory / "hirsel.hcfg").write_text(package)
+        return [str(directory), *bindings]
+
+    member_dir = directory / name
+    member_dir.mkdir(exist_ok=True)
+    member_package = (
+        f'pkg_v1.Package(name: {json.dumps("local/" + name)}, version: "1.0.0", min_hirsel: "0.6.0", '
+        'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program()))\n'
+    )
+    (member_dir / "hirsel.hcfg").write_text(member_package)
+    (member_dir / "main.hirsel").write_text("pub fn main() {}\n")
+    (directory / "hirsel.hcfg").write_text(f'pkg_v1.Workspace(members: [{json.dumps(name)}])\n')
+    setup = [f'    let root = app.place({json.dumps(name)}, {json.dumps(name)})']
+    decls = ['        app.host(root),']
+    if recording:
+        decls.append('        app.retention(root, 2592000u64),')
+    if front:
+        decls.append(f'        {front},')
+    (directory / "app.hirsel").write_text(
+        'pub fn compose() -> app.App {\n'
+        + '\n'.join(setup)
+        + f'\n\n    app.new({json.dumps(name)}, [\n'
+        + '\n'.join(decls)
+        + '\n    ])\n}\n'
+    )
     return [str(directory), *bindings]
 
 
@@ -147,20 +176,46 @@ def check_deploy_plans(command):
     assert observed["result"]["phase"] == "failed", observed
 
 
+def render_stack_plan_app():
+    """Render the two-root `control` + `media` App composition for `check_stack_plan`."""
+    return (
+        'pub fn compose() -> app.App {\n'
+        '    let control = app.place("control", "control")\n'
+        '    let media = app.place("media", "media")\n'
+        '    let media_http = http.site("media.example.org", media)\n'
+        '    let media_turn = turn.site("turn.example.org", media, 14400u64)\n'
+        '\n'
+        '    app.new("control", [\n'
+        '        app.host(control),\n'
+        '        app.host(media),\n'
+        '        http.publish(media_http),\n'
+        '        turn.publish(media_turn),\n'
+        '        app.readiness(control, media, app.Healthy),\n'
+        '    ])\n'
+        '}\n'
+    )
+
+
 def check_stack_plan(compiler, pin, recipe, code_store, work):
     stack = work / "stack"
     stack.mkdir()
-    def member(name, readiness):
-        package = (f'Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.4.4", '
-                   'charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()), '
-                   f'deploy: Some(Deploy(places: []{readiness})))')
-        return f'("{name}", StackMember(role: Root, recipe: Some("{recipe}"), package: {package}))'
-    control = member("control", ', readiness: Some([Healthy("media")])')
-    media = member("media", ', serve: Some([Http(["media.example.org"]), Turn(["turn.example.org"], 14400)])')
-    (stack / "hirsel.hcfg").write_text(f'pkg_v1.Stack(members: [{control}, {media}])\n')
+    (stack / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["control", "media"])\n')
+    (stack / "app.hirsel").write_text(render_stack_plan_app())
+    for name in ("control", "media"):
+        member_dir = stack / name
+        member_dir.mkdir()
+        (member_dir / "hirsel.hcfg").write_text(
+            f'pkg_v1.Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.6.0", '
+            'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program()))\n'
+        )
+        (member_dir / "main.hirsel").write_text("pub fn main() {}\n")
     env = dict(os.environ, **scratch_xdg(work / "operator-cache", work / "operator-state"))
-    command = [compiler, "deploy", str(stack), "--context", str(pin), "--code-store", str(code_store),
-               "--set", "deploy.trusted=true", "--request-id", "ca" * 16, "--json", "--plan"]
+    command = [
+        compiler, "deploy", str(stack),
+        "--recipe", f"control={recipe}", "--recipe", f"media={recipe}",
+        "--context", str(pin), "--code-store", str(code_store),
+        "--set", "deploy.trusted=true", "--request-id", "ca" * 16, "--json", "--plan",
+    ]
     def plan():
         response = subprocess.run(command, env=env, capture_output=True, text=True)
         assert response.returncode == 0, (response.stdout, response.stderr)

@@ -6,7 +6,7 @@ use super::{
     wait::Wait,
 };
 use crate::launcher::session::{Attempt, Wire};
-use crate::operator::{Answer, Ask, DeployPlan, Forward, FrontChallenge, Needed, Pause, Phase};
+use crate::operator::{Answer, Ask, DeployPlan, Needed, Pause, Phase};
 use hirsel_core_driver::code_admission::{ObjectKind, read_stored_recipe};
 use hirsel_core_ids::{ContentHash, hex};
 use serde_json::{Value, json};
@@ -35,24 +35,7 @@ pub(super) fn plan_json(p: &DeployPlan, hash: &[u8]) -> Value {
         "package_roots":g.packages.iter().map(|v|hex::encode(v)).collect::<Vec<_>>(),
         "recording":g.record.as_ref().map(|r|json!({"retention_seconds":r.retention_s.to_string()})),
         "places":g.classes.iter().map(|class| super::preview::class_json(class, &g.tenant, &g.name, false)).collect::<Vec<_>>(),
-        "fronts":g.fronts.iter().map(|front| {
-            let names: Vec<_> = front.names.iter().map(|name| {
-                let challenge = match name.challenge.as_ref() {
-                    Some(FrontChallenge::Http01) => "http-01",
-                    Some(FrontChallenge::TlsAlpn01) => "tls-alpn-01",
-                    None if name.name.starts_with("*.") => "dns-01",
-                    None => "tls-alpn-01",
-                    Some(FrontChallenge::Dns01) => "dns-01",
-                };
-                json!({"name": name.name, "challenge": challenge})
-            }).collect();
-            let forward = match &front.forward {
-                Forward::Http(_) => "http",
-                Forward::Stream => "stream",
-                Forward::Turn(_) => "turn",
-            };
-            json!({"names": names, "forward": forward})
-        }).collect::<Vec<_>>(),
+        "fronts":super::preview::fronts_json(&g.fronts),
         "pitr_days":g.pitr_days,
         "assets": g.assets.as_ref().map(|a| json!({"roots": a.roots, "files": a.files.len()})),
     }));

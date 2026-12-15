@@ -346,6 +346,7 @@ fn library_content(name: &str, source: &str) -> Content {
             },
         )]),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     }
 }
 
@@ -443,4 +444,244 @@ fn local_library_archives_register_as_ordinary_inputs_and_refuse_conflicting_sup
             "{error}"
         );
     }
+}
+
+/// A driver selection is a dependency authority row on the selected driver
+/// in the selecting application's own check, so the reach check holds the
+/// driver's code to the selection's ceiling exactly as it holds a bound
+/// package to its row. Bug: the row is missing or wrong, or it leaks into a
+/// check that does not bind this client (the driver's own, or a sibling
+/// client's), where the driver's reach is another client's.
+#[test]
+fn a_driver_selection_is_an_authority_row_on_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(MANIFEST, r#"pkg_v1.Workspace(members: ["app", "proc"])"#);
+    write("app/main.hirsel", "pub fn configure() {}\n");
+    write("proc/main.hirsel", "pub fn serve() {}\n");
+    write(
+        &format!("proc/{MANIFEST}"),
+        r#"pkg_v1.Package(name: "local/proc", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1,
+            sources: [("main.hirsel", "main")], dependencies: [("client", Open)],
+            program: Some(Program(entry: Some(Hosted(key: "serve", produce: Some("client.configure"))),
+                exports: Some([("serve", Export(role: Host, function: "serve"))]))))"#,
+    );
+    let proc = Id {
+        name: "local/proc".into(),
+        major: 1,
+    };
+    let app = Id {
+        name: "local/app".into(),
+        major: 1,
+    };
+    for (authority, mask) in [
+        ("", 0),
+        (
+            "Net, Clock",
+            crate::package_manifest::capability_mask("Clock,Net").unwrap(),
+        ),
+    ] {
+        write(
+            &format!("app/{MANIFEST}"),
+            &format!(
+                r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1,
+                    sources: [("main.hirsel", "main")], dependencies: [],
+                    program: Some(Program(grants: Some([]), driver: Some(Path(package: "local/proc",
+                        major: 1, path: "../proc", authority: [{authority}])))))"#
+            ),
+        );
+        let workspace = crate::package_workspace::Workspace::discover(&dir.path().join("app"))
+            .unwrap()
+            .unwrap();
+        let resolved = ResolvedDirectory {
+            workspace: &workspace,
+            libraries: &BTreeMap::new(),
+            toolchain: &std::collections::BTreeSet::new(),
+            published: &BTreeMap::new(),
+        };
+        let client = resolved.package_dir(&app, false, || Ok(None)).unwrap();
+        let driver = (client.dependencies.iter())
+            .find(|package| package.package == proc.compiler_id())
+            .expect("the selected driver joins its client's closure");
+        let rows = &driver.namespace.as_ref().unwrap().authority;
+        assert_eq!(rows.len(), 1, "{authority}");
+        let (consumer, row, ceiling) = &rows[0];
+        assert_eq!(*consumer, app.compiler_id(), "{authority}");
+        assert!(row.ends_with(": program.driver"), "{row}");
+        assert_eq!(*ceiling, mask, "{authority}");
+        // The application itself, and the driver opened without a client,
+        // carry no row for the selection.
+        let own = |dir: &PackageDir| dir.package.namespace.as_ref().unwrap().authority.is_empty();
+        assert!(own(&client), "{authority}");
+        let alone = resolved.package_dir(&proc, false, || Ok(None)).unwrap();
+        assert!(own(&alone), "{authority}");
+    }
+}
+
+/// Encoding 8 carries a driver's Open alias, entry and exports and a
+/// provider's header declarations through packing, and a package with neither,
+/// including the application that selects a driver and names its own Public
+/// export, stays on encoding 7. Bug: packing drops the alias, the entry, the
+/// exports or the bounds (an installed driver binds no client, its producer and
+/// Host exports go unchecked, a published provider's bounds go unchecked),
+/// writes the Open alias as a closed binding, moves a plain client onto
+/// encoding 8 (its root changes and older toolchains refuse it), or reads a
+/// driver whose entry names no Host export.
+#[test]
+fn packed_content_keeps_the_open_alias_and_header_declarations() {
+    use crate::package_content::{CONTENT_VERSION, EXTENDED_CONTENT_VERSION};
+    use crate::package_manifest::{DriverEntry, DriverProtocol};
+    use hirsel_core_layout::driver_abi::inventory::Call;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join(MANIFEST),
+        r#"pkg_v1.Workspace(members: ["limits", "drv", "app"])"#,
+    )
+    .unwrap();
+    let package = |name: &str, source: &str, fields: &str| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join(MANIFEST),
+            format!(
+                r#"pkg_v1.Package(name: "fixture.test/{name}", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("main.hirsel", "main")], {fields})"#
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("main.hirsel"), source).unwrap();
+    };
+    package(
+        "limits",
+        "pub const MAX: u64 = 1024\npub type Budget { n: u64 }\n",
+        r#"dependencies: [], bounds: Some([Unsigned(module: "main", record: "Budget", field: "n", min: Literal(1), max: Constant(module: "main", name: "MAX"))])"#,
+    );
+    package(
+        "drv",
+        "pub fn main() {}\n",
+        r#"dependencies: [("limits", Path(package: "fixture.test/limits", major: 1, path: "../limits", authority: [])), ("client", Open)], program: Some(Program(entry: Some(Hosted(key: "serve", produce: Some("client.setup.configure"))), protocol: Some(Protocol(provider: "limits", version: 2, references: [("registration", "client.setup.register"), ("schema", "client.schema")])), exports: Some([("serve", Export(role: Host, function: "serve")), ("process", Export(role: Public, function: "process"))])))"#,
+    );
+    package(
+        "app",
+        "pub fn main() {}\n",
+        r#"dependencies: [], program: Some(Program(grants: Some([]), exports: Some([("process", Export(role: Public, function: "process"))]), driver: Some(Path(package: "fixture.test/drv", major: 1, path: "../drv", authority: []))))"#,
+    );
+    let workspace = crate::package_workspace::Workspace::discover(&root.join("app"))
+        .unwrap()
+        .unwrap();
+    let packed = |name: &str| {
+        let id = Id {
+            name: format!("fixture.test/{name}"),
+            major: 1,
+        };
+        let content = &workspace.members[&id].content;
+        let (root, bytes) = content.inventory().unwrap().encode().unwrap();
+        let encoding = bytes[0];
+        let decoded = Content::decode_as(&bytes.into(), false).unwrap();
+        // The decoded content is the canonical content it was packed from.
+        assert_eq!(decoded.inventory().unwrap().encode().unwrap().0, root);
+        (content.clone(), decoded, encoding)
+    };
+
+    let (drv_source, drv, encoding) = packed("drv");
+    assert_eq!(u64::from(encoding), EXTENDED_CONTENT_VERSION);
+    assert_eq!(drv.extension.open_alias(), Some("client"));
+    assert!(!drv.bindings.contains_key("client"));
+    assert!(drv.bindings.keys().eq(drv_source.bindings.keys()));
+    let driver = drv.extension.driver.as_ref().unwrap();
+    assert_eq!(
+        driver.entry,
+        DriverEntry::Hosted {
+            key: "serve".into(),
+            produce: Some(vec!["setup".into(), "configure".into()]),
+        }
+    );
+    let calls: Vec<_> = (driver.callables.iter())
+        .map(|(key, c)| (key.as_str(), c.call, c.path.to_string()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                "process",
+                Call::Public,
+                "fixture.test/drv@1/main/process".into()
+            ),
+            ("serve", Call::Host, "fixture.test/drv@1/main/serve".into()),
+        ]
+    );
+    assert_eq!(
+        driver.protocol,
+        Some(DriverProtocol {
+            provider: "limits".into(),
+            version: 2,
+            references: [
+                (
+                    "registration".into(),
+                    vec!["setup".into(), "register".into()]
+                ),
+                ("schema".into(), vec!["schema".into()]),
+            ]
+            .into(),
+        })
+    );
+    // Every protocol field is in the verified root.
+    let root_of = |content: &Content| content.inventory().unwrap().encode().unwrap().0;
+    let base = root_of(&drv_source);
+    let edits: [fn(&mut DriverProtocol); 3] = [
+        |p| p.version = 3,
+        |p| p.provider = "other".into(),
+        |p| *p.references.get_mut("schema").unwrap() = vec!["describe".into()],
+    ];
+    for edit in edits {
+        let mut edited = drv_source.clone();
+        edit((edited.extension.driver.as_mut().unwrap().protocol.as_mut()).unwrap());
+        assert_ne!(root_of(&edited), base);
+    }
+    // Content whose protocol has version 0 or names the client as its provider
+    // is refused when read.
+    for (edit, expected) in [
+        (
+            (|p| p.version = 0) as fn(&mut DriverProtocol),
+            "a protocol version is at least 1",
+        ),
+        (
+            |p| p.provider = "client".into(),
+            "is not a closed dependency alias",
+        ),
+    ] {
+        let mut forged = drv_source.clone();
+        edit((forged.extension.driver.as_mut().unwrap().protocol.as_mut()).unwrap());
+        let (_, bytes) = forged.inventory().unwrap().encode().unwrap();
+        let refused = Content::decode_as(&bytes.into(), false).err().unwrap();
+        assert!(refused.contains(expected), "{refused}");
+    }
+    // Content whose entry names a Public export is refused when read.
+    let mut forged = drv_source.clone();
+    let entry = &mut forged.extension.driver.as_mut().unwrap().entry;
+    *entry = DriverEntry::Hosted {
+        key: "process".into(),
+        produce: None,
+    };
+    let (_, bytes) = forged.inventory().unwrap().encode().unwrap();
+    let refused = Content::decode_as(&bytes.into(), false).err().unwrap();
+    assert!(
+        refused.contains(r#"Hosted("process") does not name a Host export"#),
+        "{refused}"
+    );
+
+    let (limits_source, limits, encoding) = packed("limits");
+    assert_eq!(u64::from(encoding), EXTENDED_CONTENT_VERSION);
+    assert!(!limits.extension.declarations.is_empty());
+    assert_eq!(limits.extension, limits_source.extension);
+
+    let (_, app, encoding) = packed("app");
+    assert_eq!(u64::from(encoding), CONTENT_VERSION);
+    assert!(app.extension.is_empty());
 }

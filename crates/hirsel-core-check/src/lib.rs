@@ -96,6 +96,7 @@ pub use body::{
 };
 pub mod body;
 pub mod body_pool;
+pub mod driver_inventory;
 pub mod grant_check;
 pub mod publication_proof;
 pub use grant_check::grant_insertion;
@@ -146,10 +147,14 @@ pub struct CheckProduct {
     /// Closed `pub fn` and entry PACK-14/15 exports captured during check.
     pub pack_exports: BTreeMap<ExportSelection, PackExportDecl>,
     pub replay_adapters: BTreeMap<DefPath, PackExportDecl>,
+    /// DRV-4 launch thunks by thunk path, each rooted at its own body.
+    pub launch_thunks: BTreeMap<DefPath, PackExportDecl>,
     pub serving_selection: Option<crate::program_exports::PlaceSelection>,
     pub pack_schema: Option<(hirsel_core_materialize::Child, Vec<u8>)>,
     pub export_declarations: BTreeMap<DefPath, hirsel_core_ir::normal::ExportDeclaration>,
     pub program_exports: Option<BTreeMap<String, ProgramExport>>,
+    /// What the check resolved for the selected program's driver (DRV-3, DRV-4).
+    pub driver_launch: Option<driver_inventory::CheckedLaunch>,
     pub headers: Arc<reuse::Headers>,
     /// Each computed constant's evaluation, by path and target (LANG-20).
     pub constant_values: Arc<comptime::Values>,
@@ -237,6 +242,8 @@ impl Driver {
         let produce = request.library.produces();
         let reachable_only = matches!(request.library, LibraryInput::ReachableImage(_));
         let program_exports = program_exports::declared(&request);
+        let host_functions = program_exports::host_functions(&request);
+        let driver_program = program_exports::driver_program(&request);
         let (manifest_grants, grants_key) = match &mut probe {
             Some((_, _, _, manifest)) => self.captured_manifest_grants(manifest.take())?,
             None => self.prepare_manifest_grants(request.manifest.as_deref())?,
@@ -249,6 +256,8 @@ impl Driver {
             reachable_only,
             &request.entry,
             &program_exports,
+            &host_functions,
+            &driver_program,
             grants_key,
         ))?;
         // Dev's Unchanged key reads each source's tokens and their positions.
@@ -276,12 +285,7 @@ impl Driver {
                     .collect()
             };
             match request_record::lookup(key, record, names)? {
-                Ok(hit)
-                    if reachability::authority::enforce(
-                        &hit.value.authority,
-                        &resolution_inputs,
-                    )? =>
-                {
+                Ok(hit) if hit.admitted(&resolution_inputs)? => {
                     if trace_work && dev.is_some() {
                         // The exact record bypassed both parsing and the dev parse cache.
                         meter::trace::parse_work(0, 0, 0);
@@ -875,6 +879,7 @@ impl Driver {
                 &mut result,
                 entry.as_ref(),
                 pack,
+                (driver_program.as_ref(), &host_functions),
                 test_sources.clone(),
                 dev.as_mut()
                     .map(|(build, _)| (publication.shape, &mut build.session.adapters)),

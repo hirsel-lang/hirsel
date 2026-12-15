@@ -82,6 +82,21 @@ impl Wait {
         Ok(Some(observer))
     }
 
+    /// Start the idle window again after local work. The window measures host silence,
+    /// so time spent checking inputs on this machine never uses it up.
+    pub fn restart(&self) -> Result<(), Failure> {
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            return Err(Failure::blocked(
+                hirsel_cli_output::RefusalCode::Interrupted,
+                "observer detached",
+            ));
+        }
+        if let Some(idle) = self.idle {
+            self.observer.set(Observer(Some(deadline(idle)?)));
+        }
+        Ok(())
+    }
+
     pub fn remaining(&self) -> Result<Duration, Failure> {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err(Failure::blocked(

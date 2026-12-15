@@ -38,6 +38,7 @@ fn content(name: &str, source: &str, bindings: BTreeMap<String, (Id, Binding)>) 
             },
         )]),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     }
 }
 
@@ -215,4 +216,72 @@ fn a_prepared_provider_name_without_toolchain_supply_grants_no_authority() {
             }
         }
     }
+}
+
+#[test]
+fn an_explicit_driver_archive_is_refused_like_a_named_driver_package() {
+    use hirsel_pkg::package_content::DriverContent;
+    use hirsel_pkg::package_manifest::DriverEntry;
+    let prefix = tempfile::tempdir().unwrap();
+    let mut registration = Registration::default();
+    (registration.runtimes).insert((Flavour::PLAIN, TARGET.to_owned()), "runtime.a".into());
+    registration.write(prefix.path()).unwrap();
+    std::fs::write(prefix.path().join("runtime.a"), b"").unwrap();
+    let libraries = tempfile::tempdir().unwrap();
+    let std_dir = libraries.path().join("std");
+    std::fs::create_dir_all(libraries.path().join("core")).unwrap();
+    std::fs::create_dir_all(&std_dir).unwrap();
+    std::fs::write(libraries.path().join("core/lib.hirsel"), CORE).unwrap();
+    std::fs::write(
+        std_dir.join("lib.hirsel"),
+        "pub fn ready() -> bool { true }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        std_dir.join("hirsel.hcfg"),
+        r#"pkg_v1.Package(name: "std", version: "1.0.0", charge: ChargeV1, sources: [("lib.hirsel", "lib")], dependencies: [])"#,
+    )
+    .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let prepare = |open: Option<&str>| {
+        let mut lib = content(
+            "fixture.test/lib",
+            "pub fn answer() -> u64 { 42 }\n",
+            BTreeMap::new(),
+        );
+        lib.extension.driver = open.map(|alias| DriverContent {
+            open_alias: alias.to_owned(),
+            entry: DriverEntry::Process,
+            protocol: None,
+            callables: BTreeMap::new(),
+        });
+        let path = scratch.path().join(format!("lib-{}.hpkg", open.is_some()));
+        archive(&path, lib, Vec::new());
+        Installed::prepare_libraries(
+            COMPILER,
+            prefix.path(),
+            TARGET,
+            Some(libraries.path()),
+            &[path.to_str().unwrap().to_owned()],
+        )
+    };
+    let inputs = prefix
+        .path()
+        .join(install_layout::PACKAGES)
+        .join("library-inputs");
+    let refused = prepare(Some("client")).unwrap_err().to_string();
+    assert_eq!(
+        refused,
+        "fixture.test/lib@1 is a driver; it is prepared only bound to a client"
+    );
+    assert!(
+        !inputs.exists(),
+        "a refused driver archive writes no library inputs"
+    );
+    let control = prepare(None).map_err(|error| error.to_string());
+    assert!(!control.is_err_and(|error| error.contains("is a driver")));
+    assert!(
+        inputs.is_dir(),
+        "the closed control archive reaches image production"
+    );
 }

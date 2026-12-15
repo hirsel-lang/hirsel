@@ -507,45 +507,21 @@ effects, and Installed reports committed even when the first start failed.
 returns that command's declaration, including its read contract, target,
 authority, completion, receipt and output properties. Both work offline.
 
-### Binding stack recipes
-
-`hirsel stack bind FILE --recipe MEMBER=HASH... [-o FILE]` reads a
-`pkg_v1.Stack` manifest. Repeat `--recipe` once for each Root, Job or Template
-with a declared `recipe: Some(...)`. Each hash must contain exactly 64 lowercase
-hexadecimal digits. The command lists missing bindings and refuses duplicate
-bindings, unknown members and bindings for templates with an omitted recipe
-or `recipe: None`.
-
-The command validates the input, replaces only the selected string literals
-and validates the result before writing. Every other byte, including comments
-and layout, is kept as written.
-It prints the manifest to stdout by default. Use `-o FILE` or `--output FILE`
-to replace a file atomically, including the input file.
-
-```sh
-hirsel stack bind stack.hcfg --recipe api="$API_HASH" --recipe jobs="$JOBS_HASH" -o bound.hcfg
-hirsel deploy bound.hcfg --plan --offline
-```
-
-Binding does not look up the recipes or contact a host. Deploy reads the bound
-manifest directly. Its single `--recipe R` must agree with any declared recipe
-it applies to.
-
 ### Submitting a release
 
-`hirsel deploy [DIR|FILE] [--source ROOT | --recipe R] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]`
-reads the deployment from `DIR/hirsel.hcfg` (the current directory by default) or a direct `*.hcfg` manifest file.
-Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE`) to lower and validate a declaration locally with no host context or network calls. An offline plan fails, as the host would refuse it, when a root with `pitr_days` declares `places` classes or `recordings_days`. It also fails when any root, with or without `pitr_days`, declares a spread over more than one region, because the host seats each Place on its one host; the host refuses that spread as `InvalidRetention` only for a root with `pitr_days`.
+`hirsel deploy [DIR|FILE] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--plan [--offline]] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--request-id D]`
+deploys the `app.hirsel` release in `DIR` (the current directory by default) or a direct `app.hirsel` file. A `DIR` without `app.hirsel`, a direct `*.hcfg` manifest file or `--source ROOT` deploys one standalone package.
+When `DIR` holds an `app.hirsel` composition, deploy checks it once for the deploy selection (every hosted member; it takes no `--group`) and plans from that checked plan. Each hosted root, job and Pinned template is a required recipe slot. `--recipe MEMBER=HASH` repeats over that one namespace; a bare `--recipe HASH` binds the only slot of a one-slot release. Deploy refuses a duplicate, unknown or ambiguous binding and a malformed hash. A bound slot is reported `unverified recipe KEY` and an unbound one `missing required recipe KEY` in `unresolved`; neither is verified until its object is checked. The operator's `--set` assignments form the reviewed inputs of `operator_decision_digest`; they leave `desired_state_digest` unchanged. Immediately before any effect deploy reopens the reviewed inputs and refuses with `APP-STALE` if the composition, a package, its lock or an asset changed. An offline result is the checked plan with `mode: "offline"`; `ship.artifact_digest` stays empty because an offline plan builds nothing. A live deploy checks each bound recipe object against the selected host's target, then refuses while any slot is still unresolved; it saves the release as a Stack revision named by the release key.
+Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE`) to lower and validate a declaration locally with no host context or network calls. An offline plan fails when a Place declares `app.placement` over more than one region, because the host seats each Place on its one host. A Pinned class template with no bound recipe does not fail the plan: its root lists it in `unbound_templates`, the root is reported in `unresolved` and the release in `app.unresolved`, and a live deploy refuses it.
 Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`, and `--approve held|all|@FILE` to approve held trigger decisions (`held`), every decision stage (`all`), or a saved plan/decision file (`@FILE`).
-The command uses the selected host context. A source deployment publishes that package. Supply `--source ROOT` to resolve the manifest and source packages relative to a larger tree. Stack members with a declared recipe keep their recipe when you supply `--source ROOT`.
-For an attested recipe, `--code-store DIR` selects its local object store. Without it, deploy looks in the user's compiler store for loose or packed recipes. An offline plan reports `recipe_resolved: true` when it reads and checks the recipe locally. If the default stores lack the recipe, the plan reports `recipe_resolved: false` and gives the hash and store paths in `recipe_unresolved`. Such a root's templates, grants and sizing were not checked, so the plan is not proof that the release is ready: `result.unchecked` lists every unchecked root (and is empty when every root was checked), and the outcome phase names them. The Program declares its grants.
-The operator admits an attested publisher with `--set deploy.trusted=true`, `--set deploy.trusted.MEMBER=true`, or `trusted: Some(true)` on a `Deploy`/`StackMember` declaration. The default author class admits source only.
-A Stack deploy uses a whole-host context. It saves the complete revision, then submits
+The command uses the selected host context. A source deployment publishes that package. Supply `--source ROOT` to resolve the manifest and source packages relative to a larger tree.
+For an attested recipe, `--code-store DIR` selects its local object store. Without it, deploy looks in the user's compiler store for loose or packed recipes. An offline plan reports `recipe_resolved: true` when it reads and checks the recipe locally. If the default stores lack the recipe, the plan reports `recipe_resolved: false` and gives the hash and store paths in `recipe_unresolved`, and a release plan lists that slot in `unresolved`: a supplied digest whose object is not local is never reported as verified. The offline result lists roots whose templates, grants and sizing remain unchecked in `result.unchecked`. The list is empty when every root was checked. The outcome phase names any unchecked roots. The offline result also carries each root's sealed `secrets` by name and policy. Each HTTP front lists its `routes` in match order with prefix, exposure, methods and limits, header names only; each name reports `wildcard`; a TURN front reports `ttl_seconds`. The Program declares its grants.
+The operator admits an attested publisher with `--set deploy.trusted=true` or `--set deploy.trusted.MEMBER=true`; a member setting overrides the global one. The default author class admits source only.
+A release deploy uses a whole-host context. It saves the complete revision, then submits
 the roots and jobs whose dependencies the catalog has satisfied. The reply includes
 each child operation ID and the names of any dependencies still blocking submission.
 Resume with the same arguments and `--request-id` after a dependency becomes ready.
-Use `deploy.stack.name` for a stable stack name. The default is its first root in
-member-name order. A replacement supplies the last revision digest as
+The revision is named by the release key. A replacement supplies the last revision digest as
 `deploy.stack.previous`. Decisions use the individual child operation IDs.
 The desired catalog digest in `desired_digest` covers the checked rows of the whole declaration.
 The host's `plan_digest` also binds the decision to its catalog, request and observed predecessor.
@@ -560,11 +536,12 @@ recipe and answers with the exact missing object keys. The CLI sends those objec
 then ends the input. For source it sends only the manifest blobs the host requests.
 The host checks the received bytes against their declared hashes before a release
 can reach confirmation. A mismatch or incomplete closure leaves the installed
-release in place and the request records an Invalid failure. When `deploy.assets`
-declares `[LocalAssets(from: "...", to: "...")]`, the CLI hashes those local trees
+release in place and the request records an Invalid failure. When a Place declares
+`app.place_assets(place, to, from)`, the CLI hashes that local tree
 (preserving dotfiles such as `.svelte-kit/`, decoupled from `source_bytes`, and
-refusing symlinks). For [`LibraryAssets`](hcfg.md) the CLI reads the explicitly
-selected files from verified content in the operator's package store offline.
+refusing symlinks). A registration saved before the app release keeps the
+`LibraryAssets` its desired row names; the CLI reads those selected files from
+verified content in the operator's package store offline.
 It includes the combined asset manifest in the registration and streams any
 blobs the host requests on demand. Before release admission the launcher
 builds them into an immutable, read-only generation on the host named by the
@@ -573,7 +550,7 @@ its read-only grants over `<to>` open there, so a failed staging leaves the serv
 assets untouched. An authorized Wire
 exchange uses the same frames, request ID and receipt as the Unix socket.
 An ordinary deployment can proceed as soon as policy clears its effects. A hold returns 75. An explicit plan returns 0 at the hold with effect `none`.
-If the target group is already active at the exact submitted recipe and desired release state (bindings, classes, approvals and desired row), the host answers `AlreadyAt { recipe, desired_digest }` immediately without opening an admission or creating a new operation; `hirsel deploy` (including `--wait`, `--json`, `--approve`, and unchanged members of a Stack deploy) exits `0` with outcome `AlreadyAt` and effect `none`. Submitting an already-recorded `--request-id` still replays that request's recorded outcome.
+If the target group is already active at the exact submitted recipe and desired release state (bindings, classes, approvals and desired row), the host answers `AlreadyAt { recipe, desired_digest }` immediately without opening an admission or creating a new operation; `hirsel deploy` (including `--wait`, `--json`, `--approve`, and unchanged members of a multi-member deploy) exits `0` with outcome `AlreadyAt` and effect `none`. Submitting an already-recorded `--request-id` still replays that request's recorded outcome.
 
 For `hirsel deploy --wait`, the observer defaults to a ten-minute idle deadline. Use `--wait=DURATION` to set the idle window. Matching progress replies renew the window. An idle deadline detaches the observer and leaves the operation on the host.
 
@@ -596,9 +573,9 @@ A new group requires a decision on its proposed name, listener, store and policy
 The first release shows its grants against empty authority. A hold returns 75.
 An explicit plan returns 0 at the hold with effect `none`.
 
-A Stack binds a Hub's `Places` parameters to template members. The template's Program supplies the child's grants.
+An App release binds a Hub's `Places` parameters to template members through `app.class`. The template's Program supplies the child's grants.
 The deploy preview includes these grants, the child bound, memory allowance and removal disposition.
-See the [deployment schema](hcfg.md#deployment-declarations) and [Place classes](launch.md#place-classes).
+See [App hosted releases](app.md#app-8-hosted-release-and-durable-identity) and [Place classes](launch.md#place-classes).
 
 The plan of a deploy that adds or changes a class shows its class line, with the child's whole grant set and its executor, and holds for a decision. The plan's text form prints the grant diff line by line, `+` for a line added and `-` for one dropped, so a class line shows the multi-line preview of [The class line](launch.md#the-class-line). A deploy that drops a class, and a retirement of a group that holds one, hold for a decision that states the class and its count of registered children.
 
@@ -614,11 +591,15 @@ A wait ends on install, failure, decision, ambiguity, deadline or local interrup
 
 ### Stack operator requests
 
-A stack client submits `StackSave` to the same pinned Operator socket as a single-group
-deploy. The server returns the desired revision digest. The client keeps each root's
-ordinary deploy receipt and original input. It can submit independent roots concurrently
-and use `StackStatus` to discover which roots are waiting, held, installed or failed.
-It resumes each root in its ordinary Begin or Register exchange.
+Host-side multi-member releases retain the durable operator wire records
+(`StackSave`, `StackStatus`, `StackDecide`, and `StackJobResult`) independently
+of `app.hirsel` authoring. The client submits `StackSave` to the same pinned
+Operator socket as a single-group deploy. The server returns the desired revision
+digest. The client keeps each root's ordinary deploy receipt and original input.
+It can submit independent roots concurrently and use `StackStatus` to discover
+which roots are waiting, held, installed or failed. It resumes each root in its
+ordinary Begin or Register exchange against the saved revision without
+re-evaluating changed `app.hirsel` source.
 
 Operators review a held root with `hirsel op get OP` and can still decide it with
 `hirsel op decide OP`. A stack client can send one `StackDecide` request containing
@@ -1748,7 +1729,8 @@ sessions. A failed compile leaves the last activated edit serving.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [DIR] [--member NAME] [--port PORT] [--store DIR] [--fresh] [--link] [--set place.n_place=BYTES] [--json] [-- ARGS...]` | Runs the package or the workspace's declared dev Places. Repeat `--member` to select members. JSON edit receipts name the Place and its attempted, active and superseded identities. |
+| `hirsel dev [DIR\|FILE] [--member NAME] [--port PORT] [--store DIR] [--fresh] [--link] [--approve-classes DIGEST] [--set place.n_place=BYTES] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. A selected Hub's class lines start only within the developer's approval ([APP-6](app.md#app-6-local-execution-and-tools)). A line outside it is announced before anything starts, as a `class-approval` event with `--json` (its `digest` and each pending `member`, `class` and widened `field`) or as `class-approval` lines on stderr, and is approved at the terminal's verdict prompt or by `--approve-classes` with that digest; any other answer refuses with `APP-APPROVAL`. Each class child's start and end is a `child` event with `--json` (`phase` `started` with the directory its Store is kept in, or `ended` with its status; `key` is its PlaceKey, the label of its `<PlaceKey>.localhost` origin) or a `class child` line on stderr. `--fresh` discards the approval. |
+| `hirsel inspect [DIR\|FILE] [--member NAME] --json` | Inspects the checked App plan (`Ship`, `Connect`, `Own`, `Release`), delivered files, inclusion reasons, bindings, effective rights, and unresolved checks without launching any program or running project setup ([APP-3](app.md#app-3-one-checker-four-independent-decisions)). |
 | `hirsel dev [DIR] --record` | Refuses the request before starting a session. Use `hirsel run --record PATH` for a local recording. [Where a tape comes from](../recording.md#where-a-tape-comes-from) |
 | `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` | Prints a signed local Place starter token. |
 | `hirsel dev link hold in\|out\|both [DIR] [--json]` | Holds relayed bytes travelling toward the client, toward the Place, or both. |
@@ -2951,12 +2933,12 @@ names using the DNS provider credentials already configured in `host.certs.dns`
 
 ```sh
 hirsel front add app.example.org --address 203.0.113.10,2001:db8::10 --ttl 60 --state DIR
-hirsel front add --manifest deploy/stack --address 203.0.113.10 --proxied --context prod --json
+hirsel front add --manifest deploy --address 203.0.113.10 --proxied --context prod --json
 ```
 
 Pass one or more positional front `NAME` arguments (including wildcards such as
-`*.example.org`) or `--manifest PATH` (a directory containing `hirsel.hcfg` or a direct
-`.hcfg` file) to reconcile every DNS front name declared in `deploy.serve`. `--address`
+`*.example.org`) or `--manifest PATH` (a directory containing `app.hirsel` or a direct
+`app.hirsel` file) to reconcile every DNS front name the App publishes. `--address`
 accepts a comma-separated IPv4 (`A`) and/or IPv6 (`AAAA`) address (at most one of each).
 Host settings are read from `--settings FILE`, otherwise `STATE/host.hcfg` (or
 `/etc/hirsel/host.hcfg` for the default host state). When `--provider NAME` is omitted,

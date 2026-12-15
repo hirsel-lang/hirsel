@@ -79,7 +79,7 @@ pub(super) fn run_plan<T: serde::de::DeserializeOwned>(facts: Vec<u8>) -> Result
 fn module_plan<'a>(
     product: &'a CheckProduct,
     exports: &[crate::ExportSelection],
-) -> Result<Vec<Selected<&'a PackExportDecl>>, NativeStop> {
+) -> Result<Vec<Selected<(&'a crate::ExportSelection, &'a PackExportDecl)>>, NativeStop> {
     use hirsel_core_ids::encoding;
     let mut facts = encoding::encode_fixed(&(0u8, exports.len()))?;
     for path in exports {
@@ -93,7 +93,7 @@ fn module_plan<'a>(
         .into_iter()
         .map(|(index, roots)| {
             let path = &exports[index];
-            let decl = product.pack_exports.get(path).ok_or_else(|| {
+            let decl = product.pack_exports.get_key_value(path).ok_or_else(|| {
                 NativeStop::Entry(format!("no closed PACK-14 export available for {path:?}"))
             })?;
             Ok((decl, roots))
@@ -307,6 +307,30 @@ pub trait NativeModuleProduct {
 
     /// Write the private closed component object of the row rooted at `root`.
     fn closed_component(&self, root: &DefPath, options: &NativeOptions) -> Result<(), NativeStop>;
+    /// [`Self::build_pack_module`], with the PROG-10 code address of each
+    /// selected root: the address whose `code.revision` its descriptor
+    /// carries.
+    fn link_pack_module(
+        &self,
+        exports: &[crate::ExportSelection],
+        options: &NativeOptions,
+        meter: &mut crate::Meter,
+    ) -> Result<(Vec<u8>, BTreeMap<crate::ExportSelection, ContentHash>), NativeStop>;
+
+    /// [`Self::link_pack_module`] before its image is encoded, so a caller
+    /// that names the module by a record of its own can set the header root.
+    fn link_pack_image(
+        &self,
+        exports: &[crate::ExportSelection],
+        options: &NativeOptions,
+        meter: &mut crate::Meter,
+    ) -> Result<
+        (
+            hirsel_mod::Image,
+            BTreeMap<crate::ExportSelection, ContentHash>,
+        ),
+        NativeStop,
+    >;
 }
 
 impl NativeModuleProduct for CheckProduct {
@@ -386,7 +410,34 @@ impl NativeModuleProduct for CheckProduct {
         options: &NativeOptions,
         meter: &mut crate::Meter,
     ) -> Result<Vec<u8>, NativeStop> {
+        self.link_pack_module(exports, options, meter)
+            .map(|(bytes, _)| bytes)
+    }
+
+    fn link_pack_module(
+        &self,
+        exports: &[crate::ExportSelection],
+        options: &NativeOptions,
+        meter: &mut crate::Meter,
+    ) -> Result<(Vec<u8>, BTreeMap<crate::ExportSelection, ContentHash>), NativeStop> {
+        let (image, roots) = self.link_pack_image(exports, options, meter)?;
+        Ok((encode_image(image, meter)?, roots))
+    }
+
+    fn link_pack_image(
+        &self,
+        exports: &[crate::ExportSelection],
+        options: &NativeOptions,
+        meter: &mut crate::Meter,
+    ) -> Result<
+        (
+            hirsel_mod::Image,
+            BTreeMap<crate::ExportSelection, ContentHash>,
+        ),
+        NativeStop,
+    > {
         let plan = module_plan(self, exports)?;
+        let mut root_addresses = BTreeMap::new();
         let target = Target::from_triple(&options.target)
             .ok_or_else(|| build_error(format_args!("no target {}", options.target)))?;
         target
@@ -400,9 +451,11 @@ impl NativeModuleProduct for CheckProduct {
         let mut roots = Vec::with_capacity(plan.len());
         let mut glue = super::glue::Transient::default();
         let mut binding = None;
-        for (decl, functions) in plan {
+        for ((selection, decl), functions) in plan {
             roots.push(link_root(decl, functions.len() == 2));
             let deps = activation::dependencies(self, decl, &functions, options, target)?;
+            // The selected root's address comes first; an activator's follows.
+            root_addresses.insert(selection.clone(), deps.addresses[0]);
             address_parts.extend(deps.addresses);
             all_revisions.extend(deps.revisions);
             all_items.extend(deps.items);
@@ -457,10 +510,17 @@ impl NativeModuleProduct for CheckProduct {
             crate::native_entry::encode_module_sources(&sources).map_err(build_error)?;
         let image =
             link::link(header, &inputs, &roots, site_bytes, binding).map_err(NativeStop::Module)?;
-        let bytes = image.encode();
-        hirsel_mod::Module::parse(&bytes)
-            .map_err(|e| build_error(format_args!("the linked image is {e:?}")))?;
-        meter.finish("module/encode");
-        Ok(bytes)
+        Ok((image, root_addresses))
     }
+}
+
+pub(crate) fn encode_image(
+    image: hirsel_mod::Image,
+    meter: &mut crate::Meter,
+) -> Result<Vec<u8>, NativeStop> {
+    let bytes = image.encode();
+    hirsel_mod::Module::parse(&bytes)
+        .map_err(|e| build_error(format_args!("the linked image is {e:?}")))?;
+    meter.finish("module/encode");
+    Ok(bytes)
 }

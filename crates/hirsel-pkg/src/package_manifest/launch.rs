@@ -2,7 +2,6 @@ use super::cfg;
 
 #[derive(Clone, Default)]
 pub struct ManifestLaunch {
-    pub deploy: Option<cfg::Deploy>,
     pub root_limit: Option<u64>,
     pub sizing: Option<hirsel_core_ids::DefPath>,
     pub n_place: Option<u64>,
@@ -13,7 +12,6 @@ pub struct ManifestLaunch {
 
 impl ManifestLaunch {
     pub(super) fn read(
-        deploy: Option<cfg::Deploy>,
         build: Option<cfg::Build>,
         place: Option<cfg::Place>,
         compute: Option<cfg::Compute>,
@@ -43,7 +41,6 @@ impl ManifestLaunch {
             ));
         }
         Ok(Self {
-            deploy,
             root_limit,
             sizing: None,
             n_place,

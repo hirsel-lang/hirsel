@@ -661,6 +661,7 @@ impl Graph<'_> {
                 bindings: BTreeMap::new(),
                 files,
                 foreign,
+                extension: draft.package.content_extension(),
             };
             let edges = edges_by_member.remove(&member_id).unwrap();
             let aliases = aliases_by_member.remove(&member_id).unwrap();

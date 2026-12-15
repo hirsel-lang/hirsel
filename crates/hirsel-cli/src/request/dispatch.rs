@@ -9,7 +9,7 @@ use publish_minimum::prove_registry_minimum;
 #[path = "compute.rs"]
 mod compute;
 #[path = "envelope.rs"]
-mod envelope;
+pub(crate) mod envelope;
 #[path = "internal.rs"]
 mod internal;
 #[path = "replay.rs"]
@@ -23,7 +23,7 @@ mod show_settings_tests;
 pub(super) mod watch;
 pub(crate) use watch::resident_scratch as watch_resident_scratch;
 #[path = "workspace.rs"]
-mod workspace;
+pub(in crate::request) mod workspace;
 use envelope::{error_to_envelope, structured_execution};
 use internal::compiler_worker;
 pub use internal::is_compiler_worker;
@@ -253,7 +253,9 @@ pub(super) fn run(
             let serve = crate::resident::Serve::read(request)?;
             conclude(Outcome::Exit(crate::resident::run(compiler, serve)?))
         }
-        Invocation::Adopt(request) => conclude(Outcome::Exit(operator_cli::adopt::run(request))),
+        Invocation::Adopt(request) => {
+            conclude(Outcome::Exit(operator_cli::adopt::run(compiler, request)))
+        }
         Invocation::Retire(request) => conclude(Outcome::Exit(operator_cli::retire::run(request))),
         Invocation::Login(request) => {
             hirsel_cli_launcher::operator_cli::context::login(request)?;
@@ -277,18 +279,18 @@ pub(super) fn run(
         Invocation::Host(request) => {
             match hirsel_cli_launcher::operator_cli::host(compiler, request)? {}
         }
-        Invocation::Front(request) => conclude(Outcome::Exit(crate::front_cli::run(request)?)),
-        Invocation::Secret(request) => conclude(Outcome::Exit(crate::secret_cli::run(request)?)),
+        Invocation::Front(request) => {
+            conclude(Outcome::Exit(crate::front_cli::run(compiler, request)?))
+        }
+        Invocation::Secret(request) => {
+            conclude(Outcome::Exit(crate::secret_cli::run(compiler, request)?))
+        }
         Invocation::Fleet(request) => conclude(launch::fleet_cli::controller(request)?),
         Invocation::FleetPlace(request) => {
             conclude(Outcome::Exit(operator_cli::place::run(request)))
         }
         Invocation::Observe(request) => {
             conclude(Outcome::Exit(operator_cli::observe::run(request)))
-        }
-        Invocation::StackBind(request) => {
-            operator_cli::stack_bind(request)?;
-            conclude(Outcome::Exit(0))
         }
         Invocation::Deploy(request) => {
             conclude(Outcome::Exit(operator_cli::deploy(compiler, request)))
@@ -552,6 +554,7 @@ pub(super) fn run(
         Invocation::Lsp(_) => conclude(Outcome::Exit(crate::lsp::run(compiler)?)),
         Invocation::Eval(request) => conclude(Outcome::Exit(crate::eval::run(compiler, request)?)),
         Invocation::Compiler(request) if remote_build::requested(&request) => {
+            crate::app_cli::refuse_remote(&request, &std::env::current_dir()?)?;
             run_compiler(compiler, request, None, sdk_describe)
         }
         Invocation::Compiler(mut request) if request.options.contains(&Opt::Watch) => {
@@ -567,6 +570,16 @@ pub(super) fn run(
         }
         Invocation::Compiler(request) if remote_test::requested(&request) => {
             conclude(Outcome::Exit(remote_test::client(compiler, request)?))
+        }
+        Invocation::Compiler(request) if crate::app_cli::applies(&request) => {
+            let mut ordinary = |request| {
+                super::launch::as_step(|| workspace::route(compiler, request, sdk_describe))
+            };
+            let mut checker = crate::app_cli::Checker::for_request(compiler, &request)?;
+            match crate::app_cli::route(request, &mut checker, &mut ordinary)? {
+                Ok(outcome) => conclude(outcome),
+                Err(request) => workspace::route(compiler, request, sdk_describe),
+            }
         }
         Invocation::Compiler(request) => workspace::route(compiler, request, sdk_describe),
     }

@@ -1,5 +1,7 @@
 use super::{
-    Approvals, CodeStore, Source, Upload, config,
+    Approvals, CodeStore, Source, Upload,
+    app_deploy::{Bindings, Live, Review},
+    config,
     context::Target,
     conversation::{Exchange, locate},
     decision::{self, DeployApprove},
@@ -12,16 +14,13 @@ use super::{
 };
 use crate::{
     launcher::session::Wire,
-    operator::{Answer, Ask, Forward, FrontChallenge, Input, Registration, StackCondition},
+    operator::{Answer, Ask, AssetManifest, Input, Registration},
 };
 use hirsel_cli_args::{DeployOption as O, Request};
 use hirsel_cli_launcher::toolchain::TemplatePreflight;
 use hirsel_core_ids::hex;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::{Path, PathBuf};
-
-mod offline;
-use offline::offline_plan;
 
 pub(super) struct Prepared {
     pub registration: Registration,
@@ -34,15 +33,33 @@ pub(super) struct Prepared {
 impl Inputs {
     pub(super) fn reopen(
         &self,
+        compiler: hirsel_core_ids::CompilerIdentity,
         bounds: &crate::operator::Bounds,
         saved_digest: Option<&str>,
     ) -> Result<Prepared, Failure> {
-        let declaration = config::group(&self.manifest, self.member.as_deref(), &self.settings)?;
+        let declaration = config::group(
+            compiler,
+            &self.manifest,
+            self.member.as_deref(),
+            &self.settings,
+            &self.recipes,
+        )?;
         let submission = self.resolve_submission(&declaration, bounds, saved_digest)?;
         self.prepare_registration(TemplateAudit::Decision, bounds, declaration, submission)
     }
 
-    fn recipe_for<'a>(
+    fn rollback_assets(&self) -> Result<Option<AssetManifest>, Failure> {
+        self.rollback_assets
+            .as_deref()
+            .map(|text| {
+                hex::decode(text)
+                    .and_then(|bytes| AssetManifest::decode(&bytes).ok())
+                    .ok_or_else(|| Failure::input("receipt", "invalid saved rollback assets"))
+            })
+            .transpose()
+    }
+
+    pub(super) fn recipe_for<'a>(
         &'a self,
         declaration: &'a config::GroupPlan,
     ) -> Result<Option<&'a str>, Failure> {
@@ -65,7 +82,7 @@ impl Inputs {
         Ok(recipe)
     }
 
-    fn attested_submission(
+    pub(super) fn attested_submission(
         &self,
         recipe: &str,
         lines: &[String],
@@ -109,7 +126,7 @@ impl Inputs {
         )))
     }
 
-    fn resolve_submission(
+    pub(super) fn resolve_submission(
         &self,
         declaration: &config::GroupPlan,
         bounds: &crate::operator::Bounds,
@@ -149,7 +166,7 @@ impl Inputs {
         )
     }
 
-    fn prepare_registration(
+    pub(super) fn prepare_registration(
         &self,
         audit: TemplateAudit<'_>,
         bounds: &crate::operator::Bounds,
@@ -211,12 +228,14 @@ impl Inputs {
             }
         }
         audit.check(&registration, upload.as_ref())?;
-        let assets = if declaration.assets.is_empty() || self.rollback.is_some() {
+        let assets = if self.rollback.is_some() {
+            registration.assets = self.rollback_assets()?;
+            None
+        } else if declaration.assets.is_empty() {
             None
         } else {
-            let base = self.manifest.parent().unwrap_or(Path::new("."));
             let bundle = super::assets::AssetBundle::capture(
-                base,
+                &declaration.base,
                 &declaration.assets,
                 &registration,
                 source.as_ref(),
@@ -266,15 +285,18 @@ fn submit(
     let mut plan_out: Option<PathBuf> = None;
     let mut approve: Option<DeployApprove> = None;
     let mut offline = false;
+    let mut recipe_args = Vec::new();
     let mut inputs = Inputs {
         package: None,
         rollback: None,
+        rollback_assets: None,
         source: None,
         manifest: PathBuf::new(),
         member: None,
         settings: Vec::new(),
         recipe: None,
         code: None,
+        recipes: Default::default(),
     };
     for o in req.options {
         let abs = |v: String| std::path::absolute(v).map_err(Failure::io);
@@ -295,7 +317,7 @@ fn submit(
             O::Context(v) => context = Some(v),
             O::GroupName(v) => name = Some(v),
             O::RequestId(v) => request = Some(v),
-            O::Recipe(v) => inputs.recipe = Some(v),
+            O::MemberRecipe(v) => recipe_args.push(v),
             O::CodeStore(v) => inputs.code = Some(abs(v)?),
             O::Setting(v) => inputs.settings.push(v),
             O::SourceDir(v) => inputs.source = Some(abs(v)?),
@@ -307,6 +329,7 @@ fn submit(
             "--approve cannot be combined with --plan",
         ));
     }
+    let bindings = Bindings::parse(&recipe_args)?;
     if let Some(rev) = revision {
         if !is_rollback {
             return Err(Failure::input(
@@ -338,7 +361,7 @@ fn submit(
                 "--revision restores the host's saved stack state and takes no --set",
             ));
         }
-        if inputs.recipe.is_some() || inputs.source.is_some() || inputs.code.is_some() {
+        if !bindings.is_absent() || inputs.source.is_some() || inputs.code.is_some() {
             return Err(Failure::input(
                 "revision",
                 "--revision resolves retained releases on the host and takes no --recipe, --source or --code-store",
@@ -418,13 +441,64 @@ fn submit(
             ));
         }
     }
-    if inputs.source.is_some() && inputs.recipe.is_some() {
+    if inputs.source.is_some() && !bindings.is_absent() {
         return Err(Failure::input(
             "input",
-            "choose DIR [--source ROOT] or --recipe R [--code-store DIR]",
+            "choose DIR [--source ROOT] or --recipe HASH|MEMBER=HASH [--code-store DIR]",
         ));
     }
     let package_dir = Path::new(inputs.package.as_deref().unwrap_or("."));
+    env.contract = if plan {
+        super::finite::ContractMode::Plan
+    } else if wait.is_some() {
+        super::finite::ContractMode::Wait
+    } else {
+        super::finite::ContractMode::Submit
+    };
+    if inputs.source.is_none() && rollback.is_none() {
+        let directory = std::path::absolute(package_dir).map_err(Failure::io)?;
+        let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;
+        if let Some(review) = Review::open(
+            compiler,
+            &store,
+            &directory,
+            offline,
+            &bindings,
+            &inputs.settings,
+        )? {
+            if name.is_some() {
+                return Err(Failure::input(
+                    "group",
+                    "deploy selects every hosted member of an app.hirsel release and takes no --group",
+                ));
+            }
+            inputs.manifest = directory;
+            let live = if offline {
+                None
+            } else {
+                let request =
+                    super::request_id(request).map_err(|e| Failure::input("request-id", e))?;
+                if context.as_deref() == Some("dev") {
+                    return Err(Failure::input(
+                        "context",
+                        "the dev session does not admit live deployments",
+                    ));
+                }
+                Some(Live {
+                    target: Target::resolve(context.as_deref())?,
+                    request,
+                    plan,
+                    approve: approve.as_ref(),
+                    wait: wait.as_ref(),
+                })
+            };
+            review.deliver(inputs, live, env)?;
+            if let Some(path) = &plan_out {
+                write_plan_out(path, env)?;
+            }
+            return Ok(());
+        }
+    }
     let direct_file;
     if let Some(root) = &inputs.source {
         if package_dir != Path::new(".")
@@ -473,22 +547,26 @@ fn submit(
             "deploy requires hirsel.hcfg in the selected directory. See https://github.com/hirsel-lang/hirsel/blob/main/docs/FIRST-DAY.md#deploy-a-place",
         ));
     }
-    env.contract = if plan {
-        super::finite::ContractMode::Plan
-    } else if wait.is_some() {
-        super::finite::ContractMode::Wait
-    } else {
-        super::finite::ContractMode::Submit
-    };
-    let declaration = config::Declaration::read(&inputs.manifest, &inputs.settings)?;
-    if inputs.source.is_some() && inputs.code.is_some() && !declaration.is_stack() {
+    let declaration = config::Declaration::standalone(&inputs.manifest, &inputs.settings)
+        .map_err(|why| Failure::input("manifest", why))?;
+    match bindings {
+        Bindings::Absent => (),
+        Bindings::Single(hash) => inputs.recipe = Some(hash),
+        Bindings::Keyed(_) => {
+            return Err(Failure::input(
+                "recipe",
+                "--recipe MEMBER=HASH binds the recipe slots of an app.hirsel release; a standalone package takes one --recipe HASH",
+            ));
+        }
+    }
+    if inputs.source.is_some() && inputs.code.is_some() {
         return Err(Failure::input(
             "code-store",
             "a code store requires an attested recipe",
         ));
     }
     if offline {
-        offline_plan(compiler, inputs, declaration, name.as_deref(), env)?;
+        super::offline::offline_plan(compiler, inputs, declaration, name.as_deref(), env)?;
         if let Some(path) = &plan_out {
             write_plan_out(path, env)?;
         }
@@ -502,29 +580,6 @@ fn submit(
         ));
     }
     let target = Target::resolve(context.as_deref())?;
-    if declaration.is_stack() && rollback.is_none() {
-        if name.is_some() {
-            return Err(Failure::input(
-                "group",
-                "a stack deployment requires a whole-host context and includes every root",
-            ));
-        }
-        super::stack::submit(
-            compiler,
-            inputs,
-            declaration,
-            &target,
-            &d,
-            plan,
-            approve.as_ref(),
-            wait.as_ref(),
-            env,
-        )?;
-        if let Some(path) = &plan_out {
-            write_plan_out(path, env)?;
-        }
-        return Ok(());
-    }
     inputs.member = super::observe::selection(name.as_deref())?.map(|(name, _)| name.to_owned());
     let authority = target.authority()?;
     let loc = Location::new(authority, &d)?;
@@ -545,13 +600,14 @@ fn submit(
         if let Some(row) = &prior {
             inputs.recipe = row.inputs.recipe.clone();
             inputs.code = row.inputs.code.clone();
+            inputs.rollback_assets = row.inputs.rollback_assets.clone();
         } else {
-            let (subject, root) = match target.query(
+            let (subject, root, assets) = match target.query(
                 authority,
                 &Ask::Historical(selected.into(), incarnation, activation),
                 wait.as_ref(),
             )? {
-                Answer::Historical(p, root) => (p, root),
+                Answer::Historical(p, root, assets) => (p, root, assets),
                 Answer::Error(crate::operator::Class::UnknownGroup, _) => {
                     return Err(Failure::negative(
                         super::finite::RefusalCode::UnknownGroup,
@@ -586,6 +642,7 @@ fn submit(
             })?;
             inputs.recipe = Some(record.recipe.to_string());
             inputs.code = Some(state.join("code"));
+            inputs.rollback_assets = assets.map(|m| hex::encode(&m.encode()));
             historical_subject = Some(subject);
         }
     }

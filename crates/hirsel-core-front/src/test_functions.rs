@@ -42,6 +42,22 @@ pub(crate) fn entry_grants(p: &Program<'_>, fd: &crate::FnDecl) -> &'static [&'s
     }
 }
 
+impl Program<'_> {
+    /// Whether `ty` is a grant input: a host-granted capability type or
+    /// `Args`, unwrapped (DRV-4 "Host operations"). A value that only holds
+    /// a capability, such as a provider's payload record, is not one.
+    pub fn is_grant_input(&self, ty: TyId) -> bool {
+        match self.types.kind(ty) {
+            TyKind::Adt(d, _) => {
+                let path = &self.decls[d.index()].path;
+                crate::decls::is_grant_type(path, &GRANTS)
+                    || crate::decls::is_core_prelude(path, &["Args"])
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(crate) fn check(p: &mut Program<'_>) {
     let library_has_tests = p.has_test_functions;
     let tests: HashSet<ItemRef> = (p.fns.base_len()..p.fns.len())

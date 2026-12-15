@@ -345,9 +345,10 @@ impl std::fmt::Display for UnsupportedEncoding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "uses unknown encoding {}; this Hirsel reads package encoding {}",
+            "uses unknown encoding {}; this Hirsel reads package encodings {} and {}",
             self.encoding,
-            crate::package_content::CONTENT_VERSION
+            crate::package_content::CONTENT_VERSION,
+            crate::package_content::EXTENDED_CONTENT_VERSION
         )
     }
 }

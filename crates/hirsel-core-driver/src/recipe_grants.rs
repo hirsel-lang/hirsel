@@ -470,14 +470,20 @@ pub fn net_rule(rule: &hirsel_core_net::GrantRule) -> String {
 }
 
 /// An executable build must grant every entry parameter. Bindings follow
-/// parameter order. `Args` is always present (CAP-4).
+/// parameter order. `Args` is always present (CAP-4), and the host installs a
+/// valueless `Places` (a class the Place manages) or `Seed` parameter at serve.
 pub(super) fn refuse_ungranted(
     bindings: &[GrantBinding],
     parameters: &[EntryParameter],
 ) -> Result<(), NativeStop> {
     let mut lines = bindings
         .iter()
-        .filter(|binding| binding.kind != GrantKind::Args && binding.values.is_empty())
+        .filter(|binding| {
+            !matches!(
+                binding.kind,
+                GrantKind::Args | GrantKind::Places | GrantKind::Seed
+            ) && binding.values.is_empty()
+        })
         .map(|binding| {
             format!(
                 "not granted: `{}`",
@@ -497,6 +503,8 @@ mod tests {
     use super::*;
     use crate::test_fixtures::admission::Fixture;
 
+    /// An executable's host-installed Places and Seed slots need no recipe value, at the
+    /// build's grant check as at serve; an unvalued Env still does.
     #[test]
     fn host_places_keep_their_serve_slots_without_recipe_values() {
         let mut fixture = Fixture::new("serve");
@@ -523,6 +531,15 @@ mod tests {
             ty: ty.into(),
             name: name.into(),
         });
+        let err = refuse_ungranted(&fixture.recipe.launch.grants, &parameters).unwrap_err();
+        let NativeStop::Entry(lines) = err else {
+            panic!("{err:?}")
+        };
+        let refused = lines
+            .lines()
+            .filter(|l| l.starts_with("not granted"))
+            .collect::<Vec<_>>();
+        assert_eq!(refused, ["not granted: `env`"]);
         let bindings = entry_bindings(&fixture.recipe, &parameters).unwrap();
         let named_slots: Vec<_> = bindings
             .iter()

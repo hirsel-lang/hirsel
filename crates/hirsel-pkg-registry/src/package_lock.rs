@@ -35,7 +35,7 @@ pub fn make_rows(resolution: &Resolution) -> Rows {
         .members
         .values()
         .flat_map(|member| {
-            member.edges.iter().filter_map(|(id, edge)| {
+            member.resolution_edges().filter_map(|(id, edge)| {
                 matches!(edge, crate::package_workspace::Edge::Published(_, _)).then_some(id)
             })
         })
@@ -70,7 +70,12 @@ pub fn make_rows(resolution: &Resolution) -> Rows {
                         .copied()
                         .filter(|_| exact.contains(id)),
                 },
-                edges: member.edges.keys().cloned().collect(),
+                // The selected driver is an edge of its client's row; the
+                // driver's own row carries only its closed edges.
+                edges: member
+                    .resolution_edges()
+                    .map(|(id, _)| id.clone())
+                    .collect(),
             },
         );
     }

@@ -4,9 +4,6 @@ use sha2::{Digest, Sha256};
 
 const JS: &[u8] = b"export const wasm = new URL('./cmd.wasm', import.meta.url);";
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
-const SELECT: &str =
-    r#"LibraryAssets(dependency: "gfx", files: ["web/loader.js", "web/cmd.wasm"], to: "static")"#;
-
 fn isolated_store() -> bool {
     const CHILD: &str = "HIRSEL_TEST_ASSET_STORE";
     if std::env::var_os(CHILD).is_some() {
@@ -50,6 +47,7 @@ fn libraries() -> (Root, Root) {
         .into(),
         foreign: Default::default(),
         assets: [("web/transitive.js".into(), b"transitive".to_vec().into())].into(),
+        extension: Default::default(),
     };
     let install = |c: &Content| {
         let (root, bytes) = c.inventory().unwrap().encode().unwrap();
@@ -68,12 +66,6 @@ fn libraries() -> (Root, Root) {
     ]
     .into();
     (install(&content), leaf)
-}
-
-fn published(root: Root) -> String {
-    format!(
-        r#"Published(package: "fixture.test/direct", major: 1, root: "{root}", locator: Store, authority: [])"#
-    )
 }
 
 #[test]
@@ -128,7 +120,6 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     if !isolated_store() {
         return;
     }
-    let (direct, leaf) = libraries();
     let authority: u128 = 0x55556666777788889999aaaabbbbcccc;
     let hi = (authority >> 64) as u64;
     let lo = authority as u64;
@@ -153,7 +144,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     let store = CodeStore::new(&code_dir);
     let recipe = Recipe {
         exports: vec![Export::serve(
-            Identity::plain(DefPath::from_full("hub@1/main/main").unwrap()),
+            Identity::plain(DefPath::from_full("front@1/main/main").unwrap()),
             ContentHash::default(),
             ContentHash::default(),
             Serve::Program,
@@ -182,7 +173,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             grants: vec![hirsel_core_ir::release_recipe::GrantBinding {
                 ordinal: 0,
                 kind: hirsel_core_ids::launch::GrantKind::Dir,
-                values: vec![hirsel_core_ids::launch::read_only_dir_slot("static").unwrap()],
+                values: vec![hirsel_core_ids::launch::read_only_dir_slot("web").unwrap()],
                 archive: None,
                 policy: None,
             }],
@@ -210,146 +201,21 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     .unwrap();
     fs::write(build_dir.join(".well-known/security.txt"), &security_txt).unwrap();
     fs::write(build_dir.join("app.bundle.js"), &big_bundle).unwrap();
-    let nested_page = b"<p>nested</p>\n".to_vec();
-    fs::create_dir_all(app_dir.join("pub/build")).unwrap();
-    fs::write(app_dir.join("pub/build/index.html"), &nested_page).unwrap();
 
-    let manifest = app_dir.join("hirsel.hcfg");
-    let binding = published(direct);
-    let doc = format!(
-        r#"pkg_v1.Package(
-    name: "local/cenote-hub",
-    version: "1.0.0",
-    min_hirsel: "0.4.4",
-    charge: ChargeV1,
-    sources: [],
-    dependencies: [("gfx", {binding})],
-    program: Some(Program(grants: Some([Clock, ReadOnlyDir("static")]))),
-    deploy: Some(Deploy(
-        trusted: Some(true),
-        assets: Some([LocalAssets(from: "web/build", to: "web"), LocalAssets(from: "pub/build", to: "pub/dist"), {SELECT}]),
-        places: [],
-    )),
-)"#
+    let members = [super::app_fixture::Member {
+        key: "front",
+        grants: r#"Clock, ReadOnlyDir("web")"#,
+        params: "web: Dir",
+    }];
+    super::app_fixture::workspace(
+        &app_dir,
+        &members,
+        &[
+            "app.host(front)".into(),
+            r#"app.place_assets(front, "web", "web/build")"#.into(),
+        ],
     );
-    let inputs = super::receipt::Inputs {
-        manifest: manifest.clone(),
-        code: Some(code_dir.clone()),
-        recipe: Some(recipe_hex.clone()),
-        ..Default::default()
-    };
-    let refuse = |bad: String, reason: &str| {
-        fs::write(&manifest, bad).unwrap();
-        let err = inputs
-            .reopen(&bounds, None)
-            .err()
-            .expect("unsafe asset declaration accepted");
-        assert!(
-            format!("{err:?}").contains(reason),
-            "{err:?} expected {reason}"
-        );
-    };
-    for bad in [
-        "Inherit",
-        r#"Path(package: "fixture.test/direct", major: 1, path: "gfx", authority: [])"#,
-    ] {
-        refuse(
-            doc.replace(&binding, bad),
-            "not a direct Published dependency",
-        );
-    }
-    refuse(
-        doc.replace(
-            &binding,
-            r#"Toolchain(package: "std", major: 1, authority: [])"#,
-        )
-        .replace(r#""gfx""#, r#""std""#),
-        "not a direct Published dependency",
-    );
-    refuse(
-        doc.replace(r#"dependency: "gfx""#, r#"dependency: "leaf""#),
-        "not a direct Published dependency",
-    );
-    for absent in ["web/transitive.js", "main.hirsel", "missing.js"] {
-        refuse(doc.replace("web/loader.js", absent), "does not ship asset");
-    }
-    refuse(
-        doc.replace(&direct.to_string(), &leaf.to_string()),
-        "is fixture.test/leaf@1",
-    );
-    refuse(
-        doc.replace("major: 1", "major: 2"),
-        "is fixture.test/direct@1",
-    );
-    refuse(
-        doc.replace(&direct.to_string(), &Root([8; 32]).to_string()),
-        "missing from package store",
-    );
-    refuse(
-        doc.replace(
-            "locator: Store",
-            &format!(
-                r#"locator: Git(url: "https://fixture.test/repo", rev: "{}")"#,
-                "a".repeat(40)
-            ),
-        ),
-        "missing locator proof",
-    );
-    refuse(
-        doc.replace(r#""static""#, r#""elsewhere""#),
-        "attested recipe requires ReadOnlyDir",
-    );
-    refuse(doc.replace("ReadOnlyDir", "Dir"), "explicit ReadOnlyDir");
-    refuse(doc.replace("pub/dist", "STATIC/sub"), "case-colliding");
-    let selection = format!(
-        r#"selections: Some([("fixture.test/direct@1", Selection(root: "{leaf}", locator: Store))]),"#
-    );
-    refuse(
-        doc.replace("sources: [],", &format!("sources: [], {selection}")),
-        "selected root differs",
-    );
-    let other = published(leaf);
-    refuse(
-        doc.replace(
-            &format!(r#"[("gfx", {binding})]"#),
-            &format!(r#"[("gfx", {binding}), ("other", {other})]"#),
-        ),
-        "conflicting bindings",
-    );
-
-    let package = |alias: &str| {
-        format!(
-            r#"Package(name: "local/{alias}", version: "1.0.0", min_hirsel: "0.6.0",
-      charge: ChargeV1, sources: [], dependencies: [("{alias}", {binding})],
-      program: Some(Program(grants: Some([ReadOnlyDir("static")]))), deploy: Some(Deploy(places: [])))"#
-        )
-    };
-    let stack = format!(
-        r#"pkg_v1.Stack(members: [
-        ("hub", StackMember(role: Root, recipe: Some("{recipe_hex}"), package: {}, assets: Some([{SELECT}]))),
-        ("job", StackMember(role: Job, recipe: Some("{recipe_hex}"), package: {}, assets: Some([{SELECT}])))])"#,
-        package("gfx"),
-        package("other")
-    );
-    fs::write(&manifest, &stack).unwrap();
-    let mut child = super::receipt::Inputs {
-        member: Some("hub".into()),
-        recipe: None,
-        ..inputs.clone()
-    };
-    let selected = child.reopen(&bounds, None).unwrap();
-    assert_eq!(selected.registration.packages, vec![direct.0]);
-    child.member = Some("job".into());
-    let err = child.reopen(&bounds, None).err().unwrap();
-    assert!(
-        format!("{err:?}").contains("not a direct Published dependency"),
-        "{err:?}"
-    );
-    fs::write(&manifest, stack.replace(r#"("other","#, r#"("gfx","#)).unwrap();
-    let job = child.reopen(&bounds, None).unwrap();
-    assert_eq!(job.registration.assets, selected.registration.assets);
-
-    fs::write(&manifest, &doc).unwrap();
+    let bound = [("front".to_owned(), recipe_hex.clone())];
 
     let sock_path = state.join("operator.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
@@ -376,25 +242,20 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     let evil_link = build_dir.join("escape.link");
     symlink("/etc/hosts", &evil_link).unwrap();
     {
-        let args = vec![
-            "deploy".into(),
-            manifest.to_string_lossy().into_owned(),
-            "--recipe".into(),
-            recipe_hex.clone(),
-            "--code-store".into(),
-            code_dir.to_string_lossy().into_owned(),
-            "--context".into(),
-            pin.to_string_lossy().into_owned(),
+        let args = [
+            app_dir.to_str().unwrap(),
+            "--code-store",
+            code_dir.to_str().unwrap(),
+            "--context",
+            pin.to_str().unwrap(),
         ];
-        let Action::Invoke(Invocation::Deploy(req)) = parse(args).unwrap() else {
-            panic!("expected Deploy invocation");
-        };
+        let req = super::app_fixture::deploy(&args, &bound);
         let mut env = Envelope::read("deploy");
         let err = submit::submit_for_test(req, &mut env)
             .expect_err("symlink inside deploy.assets source must be refused");
         assert!(
-            format!("{err:?}").contains("symbolic link"),
-            "expected symlink error, got: {err:?}"
+            format!("{err:?}").contains("unexpected file in asset tree front web"),
+            "expected the symlink refused, got: {err:?}"
         );
     }
     fs::remove_file(&evil_link).unwrap();
@@ -428,11 +289,11 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     let recipe_hash_bytes = recipe_hash.0.to_vec();
     let server = thread::spawn(move || {
         let (mut s, req) = accept_pinned(&listener);
-        assert_eq!(req, Ask::ObserveGroup("cenote-hub".into()));
+        assert_eq!(req, Ask::ObserveGroup("front".into()));
         write_ans(
             &mut s,
             Answer::Precondition(Precondition {
-                name: "cenote-hub".into(),
+                name: "front".into(),
                 generation: 0,
                 predecessor: None,
                 assembly: vec![],
@@ -443,9 +304,44 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         drop(s);
 
         let (mut s, req) = accept_pinned(&listener);
+        let Ask::StackSave(plan) = req else {
+            panic!("expected StackSave, got {req:?}");
+        };
+        let receipts = plan
+            .roots
+            .iter()
+            .map(|root| {
+                let Ask::Register(request, _, _, _, _, subject, _) =
+                    Ask::decode(&root.begin).unwrap()
+                else {
+                    panic!("expected a Register root for the absent group");
+                };
+                StackReceipt {
+                    name: subject.name,
+                    request,
+                    intent_digest: root.intent_digest.clone(),
+                    held_digest: None,
+                    approved_digest: None,
+                    phase: None,
+                    predecessor: None,
+                    candidate: None,
+                    selected: None,
+                    readiness: StackReadiness::StackReady,
+                    blocked: vec![],
+                    job: None,
+                    dispatch_failure: None,
+                }
+            })
+            .collect();
+        let revision = vec![0x55; 32];
+        write_ans(&mut s, Answer::StackSaved(revision.clone()));
+        let (mut s, req) = accept_pinned(&listener);
+        assert_eq!(req, Ask::StackStatus(revision.clone()));
+        write_ans(&mut s, Answer::StackStatus(revision, true, receipts));
+        let (mut s, req) = accept_pinned(&listener);
         let (op_id, registration) = match req {
-            Ask::Register(id, reg, ..) => (id, *reg),
-            other => panic!("expected Ask::Register, got {other:?}"),
+            Ask::Register(id, reg, Input::Attested(_), ..) => (id, reg),
+            other => panic!("expected an attested Register, got {other:?}"),
         };
         let manifest = registration
             .assets
@@ -453,28 +349,26 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             .expect("Registration.assets must be populated");
         let mut roots = manifest.roots.clone();
         roots.sort();
-        assert_eq!(roots, vec!["pub/dist", "static", "web"]);
+        assert_eq!(roots, vec!["web"]);
         let mut manifest_paths: Vec<&str> =
             manifest.files.iter().map(|f| f.path.as_str()).collect();
         manifest_paths.sort_unstable();
         assert_eq!(
             manifest_paths,
             vec![
-                "pub/dist/index.html",
-                "static/web/cmd.wasm",
-                "static/web/loader.js",
                 "web/.svelte-kit/immutable/entry.js",
                 "web/.well-known/security.txt",
                 "web/app.bundle.js",
             ]
         );
 
-        assert_eq!(registration.packages, vec![direct.0]);
-        for (path, body) in [("static/web/cmd.wasm", WASM), ("static/web/loader.js", JS)] {
-            let file = manifest.files.iter().find(|f| f.path == path).unwrap();
-            assert_eq!(file.digest, Sha256::digest(body).to_vec());
-            assert_eq!(file.len, body.len() as u64);
-        }
+        assert_eq!(registration.packages, Vec::<[u8; 32]>::new());
+        let bundle = manifest
+            .files
+            .iter()
+            .find(|f| f.path == "web/app.bundle.js")
+            .unwrap();
+        assert_eq!(bundle.len, 8192);
 
         let mut stager = AssetStager::new(&state_server);
         let attempt = Attempt { hi: 0, lo: 1 };
@@ -492,7 +386,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             panic!("expected single AssetsNeed, got {events:?}");
         };
         assert_eq!(*got_a, attempt);
-        assert_eq!(digests.len(), 6);
+        assert_eq!(digests.len(), 3);
 
         let needed: Vec<Needed> = digests
             .iter()
@@ -524,12 +418,12 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                         &mut s,
                         Answer::State(
                             op_id.clone(),
-                            Principal::Uid(0),
+                            Principal::Uid(operator_uid()),
                             Group {
                                 name: registration.name.clone(),
                                 incarnation: 1,
                             },
-                            Input::Publication(recipe_hash_bytes.clone()),
+                            Input::Attested(recipe_hash_bytes.clone()),
                             Phase::Installed(
                                 1,
                                 vec![0x99; 32],
@@ -551,24 +445,22 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         staged
     });
 
-    let args = vec![
-        "deploy".into(),
-        manifest.to_string_lossy().into_owned(),
-        "--recipe".into(),
-        recipe_hex,
-        "--code-store".into(),
-        code_dir.to_string_lossy().into_owned(),
-        "--context".into(),
-        pin.to_string_lossy().into_owned(),
-        "--json".into(),
+    let args = [
+        app_dir.to_str().unwrap(),
+        "--code-store",
+        code_dir.to_str().unwrap(),
+        "--context",
+        pin.to_str().unwrap(),
+        "--json",
+        "--wait",
+        "--set",
+        "deploy.trusted=true",
     ];
-    let Action::Invoke(Invocation::Deploy(req)) = parse(args).unwrap() else {
-        panic!("expected Deploy invocation");
-    };
+    let req = super::app_fixture::deploy(&args, &bound);
     let mut env = Envelope::read("deploy");
     submit::submit_for_test(req, &mut env).unwrap();
     assert_eq!(env.exit, 0, "expected exit 0, got: {:?}", env.error);
-    assert_eq!(env.outcome.kind, "Completed");
+    assert_eq!(env.outcome.kind, "StackSaved");
 
     let generation = server.join().unwrap();
     let workdir = root.join("work");
@@ -613,10 +505,6 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
             & 0o777
     };
 
-    let library = grant("static");
-    assert_eq!(read(&library, "web/loader.js"), JS);
-    assert_eq!(read(&library, "web/cmd.wasm"), WASM);
-    assert_eq!(mode(&library, "web/loader.js"), 0o444);
     let web = grant("web");
     assert_eq!(read(&web, ".svelte-kit/immutable/entry.js"), svelte_entry);
     assert_eq!(read(&web, ".well-known/security.txt"), security_txt);
@@ -624,8 +512,6 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     assert_eq!(mode(&web, ".svelte-kit/immutable/entry.js"), 0o444);
     assert_eq!(mode(&web, ".svelte-kit"), 0o555);
     assert_eq!(mode(&web, "."), 0o555);
-
-    assert_eq!(read(&grant("pub"), "dist/index.html"), nested_page);
 
     fs::create_dir_all(workdir.join("web/img")).unwrap();
     fs::write(workdir.join("web/img/stale.png"), b"stale").unwrap();
@@ -649,17 +535,6 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         Some(std::io::ErrorKind::InvalidInput),
         "a `..` grant skipped the staged tree"
     );
-    fs::create_dir_all(workdir.join("pub/uploads")).unwrap();
-    let sibling = hirsel_rt_host::os::directory_grant::open_read_only(
-        Some(work.as_fd()),
-        Some(tree.as_fd()),
-        Path::new("pub/uploads"),
-    );
-    assert_eq!(
-        sibling.err().map(|e| e.kind()),
-        Some(std::io::ErrorKind::NotFound),
-        "a sibling of a staged root opened in the workdir"
-    );
     fs::create_dir(workdir.join("data")).unwrap();
     grant("data");
 
@@ -668,101 +543,47 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     make_writable(&state);
 }
 
+/// A registration saved before the app cutover keeps its declaring package only inside the
+/// retired `deploy`-bearing desired row; library assets still resolve through that row.
 #[test]
-fn source_assets_bind_the_declaring_members_captured_lock_and_workspace() {
-    use super::receipt::Inputs;
-    use std::fs;
+fn saved_pre_cutover_desired_rows_still_resolve_library_assets() {
+    use crate::operator::Registration;
+    use hirsel_pkg::package_content::Root;
     if !isolated_store() {
         return;
     }
-    let temp = super::test_root::operator_test_root();
-    let dir = temp.path();
-    let (direct, leaf) = libraries();
-    let binding = published(direct);
-    let bounds = super::bounds::to_wire(
-        &hirsel_core_driver::code_admission::limits::control_limits(),
-        Default::default(),
-        dir,
-    )
-    .unwrap();
-    let app = dir.join("app");
-    fs::create_dir(&app).unwrap();
-    let inputs = Inputs {
-        manifest: app.join("hirsel.hcfg"),
-        source: Some(dir.to_owned()),
-        package: Some("app".into()),
-        ..Default::default()
+    let (direct, _) = libraries();
+    let desired = include_str!("saved_desired_v1.json")
+        .trim_end()
+        .replace(&Root([0x11; 32]).to_string(), &direct.to_string());
+    let registration = Registration {
+        stream_listen: String::new(),
+        name: "front".into(),
+        tenant: "front".into(),
+        listen: "127.0.0.1:0".into(),
+        trusted: true,
+        memory: None,
+        args: vec![],
+        packages: vec![],
+        record: None,
+        fronts: vec![],
+        classes: vec![],
+        assets: None,
+        pitr_days: None,
+        affinity: None,
+        net_allowances: None,
+        core_allowances: None,
+        desired: desired.into_bytes(),
     };
-    fs::write(app.join("main.hirsel"), "").unwrap();
-    let workspace =
-        format!(r#"pkg_v1.Workspace(members: ["app"], dependencies: Some([("gfx", {binding})]))"#);
-    let doc = format!(
-        r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0",
-        charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [("gfx", Inherit)],
-        program: Some(Program(grants: Some([ReadOnlyDir("static")]))),
-        deploy: Some(Deploy(places: [], assets: Some([{SELECT}]))))"#
-    );
-    let lock = format!(
-        r#"pkg_v1.Lock(packages: [
-        ("fixture.test/direct@1", LockRow(kind: Published(version: "1.0.0", root: "{direct}", source: Store), edges: ["fixture.test/leaf@1"])),
-        ("fixture.test/leaf@1", LockRow(kind: Published(version: "1.0.0", root: "{leaf}", source: Store), edges: [])),
-        ("local/app@1", LockRow(kind: Member(version: "1.0.0", dir: "app"), edges: ["fixture.test/direct@1"]))])"#
-    );
-    fs::write(&inputs.manifest, &doc).unwrap();
-    fs::write(dir.join("hirsel.hcfg"), &workspace).unwrap();
-    let refuse = |reason: &str| {
-        let error = inputs.reopen(&bounds, None).err().unwrap();
-        assert!(
-            format!("{error:?}").contains(reason),
-            "{error:?} expected {reason}"
-        );
-    };
-    refuse("captured hirsel.lock does not identify member");
-    let path = dir.join("hirsel.lock");
-    for invalid in [
-        lock.replace(&direct.to_string(), &Root([9; 32]).to_string()),
-        lock.replace(
-            r#"edges: ["fixture.test/direct@1"]"#,
-            r#"edges: ["fixture.test/leaf@1"]"#,
-        ),
-    ] {
-        fs::write(&path, invalid).unwrap();
-        refuse("captured hirsel.lock does not bind");
-    }
-    let git = format!(
-        r#"Git(url: "https://fixture.test/repo", rev: "{}")"#,
-        "a".repeat(40)
-    );
-    fs::write(
-        &path,
-        lock.replacen("source: Store", &format!("source: {git}"), 1),
-    )
-    .unwrap();
-    refuse("missing locked Git proof");
-    fs::write(&path, &lock).unwrap();
-    fs::write(
-        &inputs.manifest,
-        doc.replace(r#"dependency: "gfx""#, r#"dependency: "leaf""#),
-    )
-    .unwrap();
-    refuse("not a direct Published dependency");
-    fs::write(&inputs.manifest, &doc).unwrap();
-    let prepared = inputs.reopen(&bounds, None).unwrap();
-    let bundle = prepared.assets.unwrap();
-    assert_eq!(
-        bundle
-            .manifest
-            .files
-            .iter()
-            .map(|f| f.path.as_str())
-            .collect::<Vec<_>>(),
-        ["static/web/cmd.wasm", "static/web/loader.js"]
-    );
-    PackageStore::new(None)
-        .unwrap()
-        .install_entry(direct, b"damaged")
-        .unwrap();
-    refuse("damaged in package store");
+    let declared = [hirsel_config_schema::pkg_v1::Asset::LibraryAssets {
+        dependency: "gfx".into(),
+        files: vec!["web/loader.js".into(), "web/cmd.wasm".into()],
+        to: "static".into(),
+    }];
+    let temp = tempfile::tempdir().unwrap();
+    let bundle =
+        super::assets::AssetBundle::capture(temp.path(), &declared, &registration, None, None)
+            .unwrap();
     let mut output = Vec::new();
     bundle
         .stream_to(

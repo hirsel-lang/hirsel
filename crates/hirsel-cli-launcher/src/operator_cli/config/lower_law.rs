@@ -1,0 +1,253 @@
+//! Lowering a checked release onto host registrations: the desired state depends only on the
+//! release, and operator settings must name what the release declares.
+use super::{Declaration, open_release, settle};
+use std::{fs, path::Path, sync::OnceLock};
+
+fn write(root: &Path, file: &str, text: &str) {
+    let path = root.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// A hosted Place behind one public site with a memory limit, and a job that waits for nothing.
+fn project(memory: u64) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "hirsel.hcfg",
+        r#"pkg_v1.Workspace(members: ["api", "seed"])"#,
+    );
+    for (i, member) in ["api", "seed"].into_iter().enumerate() {
+        write(
+            root,
+            &format!("{member}/hirsel.hcfg"),
+            &format!(
+                r#"pkg_v1.Package(name: "local/p{i}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([Clock]))))"#
+            ),
+        );
+        write(
+            root,
+            &format!("{member}/main.hirsel"),
+            "pub fn main() -> Result[(), ()] { Ok(()) }",
+        );
+    }
+    write(
+        root,
+        "app.hirsel",
+        &format!(
+            r#"pub fn compose() -> app.App {{
+    let api = app.place("api", "api")
+    let seed = app.place("seed", "seed")
+    app.new("release", [app.host(api), app.job(seed), http.publish(http.site("api.example.test", api)), app.limits(api, {memory}u64)])
+}}
+"#
+        ),
+    );
+    dir
+}
+
+fn lower(root: &Path, settings: &[&str]) -> Result<Declaration, String> {
+    static STORE: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let store = STORE.get_or_init(|| tempfile::tempdir().unwrap());
+    let (evaluator, mut plan) =
+        open_release(hirsel_compiler_id::IDENTITY, store.path(), root, false)
+            .map_err(|d| d.to_string())?
+            .ok_or("no composition")?;
+    settle(&mut plan)?;
+    let capture = evaluator.revalidate(&plan).map_err(|d| d.to_string())?;
+    let settings = settings.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    Declaration::from_plan(&plan, &capture, &settings).map_err(|e| e.to_string())
+}
+
+/// Two checkouts of one release at different paths lower to the same desired bytes, so a host
+/// path never reaches what an approval reviewed; a declared limit does.
+#[test]
+fn desired_state_excludes_the_host_environment() {
+    let [one, two, larger] = [project(1 << 26), project(1 << 26), project(1 << 27)];
+    let [one, two, larger] = [&one, &two, &larger].map(|p| lower(p.path(), &[]).unwrap());
+    assert_eq!(one.desired, two.desired);
+    assert_eq!(one.desired_digest, two.desired_digest);
+    assert_ne!(one.desired_digest, larger.desired_digest);
+    assert_eq!(one.group("api").unwrap().registration.memory, Some(1 << 26));
+}
+
+/// A per-Place operator setting must name a Place of this release, and a target triple must be
+/// the selected host's.
+#[test]
+fn settings_name_declared_places_and_the_host_target() {
+    let p = project(1 << 26);
+    let tenant = lower(p.path(), &["deploy.tenant.api=one"]).unwrap();
+    assert_eq!(tenant.group("api").unwrap().registration.tenant, "one");
+    for (setting, why) in [
+        (
+            "deploy.tenant.other=one",
+            "deploy.tenant.other: unknown Place other",
+        ),
+        (
+            "deploy.memory_bytes.other=1",
+            "deploy.memory_bytes.other: unknown Place other",
+        ),
+        (
+            "deploy.target=other-unknown-none",
+            "other-unknown-none: target is incompatible with the selected host",
+        ),
+        (
+            "deploy.challenge.other.example.test=dns-01",
+            "certificate challenge names an undeclared listener",
+        ),
+    ] {
+        let err = lower(p.path(), &[setting]).err().unwrap();
+        assert!(err.contains(why), "{setting}: {err}");
+    }
+}
+
+/// A Hub with two Published classes, each its own template and ceiling, and optionally a Pinned
+/// one.
+fn classes_project(pinned: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "hirsel.hcfg",
+        r#"pkg_v1.Workspace(members: ["hub", "site", "room"])"#,
+    );
+    for (i, (member, grants)) in [
+        ("hub", "Clock"),
+        ("site", "Clock"),
+        ("room", "Clock, Dir(\".\")"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(
+            root,
+            &format!("{member}/hirsel.hcfg"),
+            &format!(
+                r#"pkg_v1.Package(name: "local/c{i}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([{grants}]))))"#
+            ),
+        );
+        write(
+            root,
+            &format!("{member}/main.hirsel"),
+            "pub fn main() -> Result[(), ()] { Ok(()) }",
+        );
+    }
+    let extra = if pinned {
+        r#", app.class(hub, "fixed", app.pinned(room), 1, 4096u64, app.Keep, app.Packed, false)"#
+    } else {
+        ""
+    };
+    write(
+        root,
+        "app.hirsel",
+        &format!(
+            r#"pub fn compose() -> app.App {{
+    let hub = app.place("hub", "hub")
+    let site = app.template("site", "site")
+    let room = app.template("room", "room")
+    app.new("classes", [app.host(hub), app.class(hub, "sites", app.published(site, 2), 2, 1048576u64, app.Keep, app.Packed, false), app.class(hub, "rooms", app.published(room, 4), 3, 2097152u64, app.Delete, app.Process, false){extra}])
+}}
+"#
+        ),
+    );
+    dir
+}
+
+fn dev_lines(root: &Path) -> Result<Vec<crate::operator::ClassLine>, String> {
+    use hirsel_core_driver::app::{Command, Discovery, Evaluator, Selection, discover};
+    let store = tempfile::tempdir().unwrap();
+    let Discovery::Composition(capture) = discover(root, Path::new(".")).unwrap() else {
+        panic!("no composition");
+    };
+    let mut evaluator = Evaluator::new(hirsel_compiler_id::IDENTITY, store.path()).unwrap();
+    let selection = Selection {
+        command: Command::Dev,
+        ..Default::default()
+    };
+    let plan = evaluator
+        .check(&capture, &selection)
+        .map_err(|d| d.to_string())?;
+    let capture = evaluator.revalidate(&plan).map_err(|d| d.to_string())?;
+    super::dev_class_lines(&plan, &capture, "hub").map_err(|e| e.to_string())
+}
+
+/// A dev session reviews and its Catalog installs exactly the lines a release of the same App
+/// registers, so an approval in dev covers what the hosted rules check; a Pinned class, which
+/// needs an attested recipe, and a Hub that delegates the Places parameter of a class it
+/// manages are refused by name, in dev and release alike.
+#[test]
+fn dev_class_lines_are_the_release_lines() {
+    let p = classes_project(false);
+    let mut dev = dev_lines(p.path()).unwrap();
+    let release = lower(p.path(), &[]).unwrap();
+    let mut hosted = release.group("hub").unwrap().registration.classes;
+    dev.sort_by(|a, b| a.param.cmp(&b.param));
+    hosted.sort_by(|a, b| a.param.cmp(&b.param));
+    assert_eq!(dev, hosted);
+    let [rooms, sites] = [&dev[0], &dev[1]];
+    assert_eq!(
+        (rooms.param.as_str(), sites.param.as_str()),
+        ("rooms", "sites")
+    );
+    assert!(matches!(sites.code, crate::operator::Code::Published(_, 2)));
+    assert!(matches!(rooms.code, crate::operator::Code::Published(_, 4)));
+    assert_eq!((sites.children, sites.memory), (2, Some(1048576)));
+    assert_eq!((rooms.children, rooms.memory), (3, Some(2097152)));
+    assert_eq!(sites.ceiling, rooms.ceiling);
+    assert_eq!(sites.ceiling.lines().collect::<Vec<_>>(), ["Clock"]);
+
+    let manifest = p.path().join("room/hirsel.hcfg");
+    let text = fs::read_to_string(&manifest).unwrap().replace(
+        r#"Dir(".")"#,
+        r#"ReadOnlyDir("assets"), Dir("store"), Dir("extra")"#,
+    );
+    fs::write(&manifest, text).unwrap();
+    let mut extra = dev_lines(p.path()).unwrap();
+    extra.sort_by(|a, b| a.param.cmp(&b.param));
+    let release = lower(p.path(), &[]).unwrap();
+    let mut hosted = release.group("hub").unwrap().registration.classes;
+    hosted.sort_by(|a, b| a.param.cmp(&b.param));
+    assert_eq!(extra, hosted);
+    assert_ne!(extra[0].ceiling, sites.ceiling);
+    assert_eq!(
+        extra[0].ceiling.lines().collect::<Vec<_>>(),
+        ["Clock", "ReadOnlyDir=assets", "Dir=extra"]
+    );
+    let store = tempfile::tempdir().unwrap();
+    let (_, review) = open_release(hirsel_compiler_id::IDENTITY, store.path(), p.path(), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(review.class_ceilings["site"], ["Clock"]);
+    assert_eq!(
+        review.class_ceilings["room"],
+        ["Clock", r#"ReadOnlyDir("assets")"#, r#"Dir("extra")"#]
+    );
+    assert_eq!(
+        review.requested_grants["room"],
+        [
+            "Clock",
+            r#"ReadOnlyDir("assets")"#,
+            r#"Dir("store")"#,
+            r#"Dir("extra")"#
+        ]
+    );
+    assert!(super::ceiling(vec![super::G::Dir(String::new())]).is_err());
+
+    let pinned = classes_project(true);
+    let err = dev_lines(pinned.path()).unwrap_err();
+    assert!(err.contains("Places `fixed`: a Pinned class"), "{err}");
+
+    let delegated = classes_project(false);
+    let manifest = delegated.path().join("hub/hirsel.hcfg");
+    let text = std::fs::read_to_string(&manifest).unwrap().replace(
+        "grants: Some([Clock])",
+        r#"grants: Some([Clock, Places(parameter: "sites", class: "sites")])"#,
+    );
+    std::fs::write(&manifest, text).unwrap();
+    let why = "Places `sites`: the Hub manages this class";
+    let err = dev_lines(delegated.path()).unwrap_err();
+    assert!(err.contains(why), "{err}");
+    let err = lower(delegated.path(), &[]).err().unwrap();
+    assert!(err.contains(why), "{err}");
+}

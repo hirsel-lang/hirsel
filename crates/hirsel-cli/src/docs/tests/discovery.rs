@@ -384,6 +384,7 @@ fn locked_project(dir: &Path) -> PathBuf {
         )]),
         bindings: BTreeMap::new(),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (root, encoded) = library.inventory().unwrap().encode().unwrap();
     store.cache.install_entry(root, &encoded).unwrap();

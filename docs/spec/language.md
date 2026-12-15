@@ -1246,3 +1246,29 @@ fn first(s: String) -> u8 { s[0] }          // refused: LANG-21, use string.as_b
 fn find(m: Map[u64, u64]) -> u64 { m[0] }   // refused: LANG-21, use map.get(m, 0)
 fn put(mut m: Map[u64, u64]) { m[0] = 1 }   // refused: LANG-21, use map.insert
 ```
+
+### LANG-22: Field bounds
+
+A package header may bound an unsigned integer field of one of its own records to an
+inclusive interval: a `bounds` row names the module, the record and the field, and gives
+each endpoint as a literal or as a typed constant of the same package with the field's type.
+Checking resolves each row once, before constant evaluation. A row that names no record or
+field of the package, a field that is not of an unsigned integer type, an endpoint that does
+not fit the field's type or is not such a constant, a minimum above the maximum, and a second
+row for one field are each refused, and a refused row bounds nothing.
+
+A construction of a bounded record, in a constant, a body, an emitted literal or a put
+literal ([MEM-4](memory.md#mem-4-sized-destinations)), tests each operand of a bounded field
+that is a constant expression on every target against the interval, and refuses one outside
+it at the operand. Any other operand, and every later update of the field, is the declaring
+library's to validate; no interval reaches the optimizer. An edit to a constant an endpoint
+names re-checks every construction of the record, in every package.
+
+```text
+bounds: Some([Unsigned(module: "main", record: "Limits", field: "count",
+    min: Literal(1), max: Constant(module: "main", name: "COUNT_MAX"))])
+```
+
+The fixture
+[`LANG-22-field-bounds.hirsel`](../../core/front/cases/rules/LANG-22-field-bounds.hirsel)
+declares this row and is refused where its comments say.

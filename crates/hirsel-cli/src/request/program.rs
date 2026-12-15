@@ -46,6 +46,8 @@ pub(super) fn run_guest(
 pub struct Launch {
     pub argv: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// APP-4: the invocation's reserved `Env` names, set or cleared after `env`.
+    pub reserved: hirsel_core_net::ReservedEnv,
     pub(crate) image: PathBuf,
     pub(crate) mode: Mode,
     pub(crate) keep: Option<hirsel_store::Scratch>,
@@ -53,7 +55,11 @@ pub struct Launch {
 }
 
 impl Launch {
-    fn command(argv: &[OsString], env: &[(OsString, OsString)]) -> Command {
+    pub(crate) fn command(
+        argv: &[OsString],
+        env: &[(OsString, OsString)],
+        reserved: &hirsel_core_net::ReservedEnv,
+    ) -> Command {
         #[expect(
             clippy::disallowed_methods,
             reason = "the request carries the run's whole environment, which envs sets"
@@ -62,6 +68,13 @@ impl Launch {
         command
             .args(&argv[1..])
             .envs(env.iter().map(|(name, value)| (name, value)));
+        for (name, value) in reserved.entries() {
+            use std::os::unix::ffi::OsStrExt;
+            match value {
+                Some(value) => command.env(name, std::ffi::OsStr::from_bytes(value)),
+                None => command.env_remove(name),
+            };
+        }
         command
     }
 
@@ -70,26 +83,39 @@ impl Launch {
             hirsel_cli_launcher::operator_cli::helper_output::capture(
                 name,
                 contract,
-                Self::command(&self.argv, &self.env),
+                Self::command(&self.argv, &self.env, &self.reserved),
                 &self.image,
             )
         } else {
-            Self::execute_mode(&self.argv, &self.env, &self.mode, &self.image)
+            Self::execute_mode(
+                &self.argv,
+                &self.env,
+                &self.reserved,
+                &self.mode,
+                &self.image,
+            )
         }
     }
 
     /// Run the program and return its exit status, or 128 plus the signal number.
     pub fn execute(argv: &[OsString], env: &[(OsString, OsString)]) -> Result<i32, Error> {
-        Self::execute_mode(argv, env, &Mode::Run, Path::new(&argv[0]))
+        Self::execute_mode(
+            argv,
+            env,
+            &hirsel_core_net::ReservedEnv::EMPTY,
+            &Mode::Run,
+            Path::new(&argv[0]),
+        )
     }
 
     pub(crate) fn execute_mode(
         argv: &[OsString],
         env: &[(OsString, OsString)],
+        reserved: &hirsel_core_net::ReservedEnv,
         mode: &Mode,
         image: &Path,
     ) -> Result<i32, Error> {
-        let mut command = Self::command(argv, env);
+        let mut command = Self::command(argv, env, reserved);
         let status = match mode {
             Mode::Run => hirsel_launch::execute(&mut command, image),
             Mode::Replay(export) => {

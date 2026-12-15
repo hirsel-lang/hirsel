@@ -13,6 +13,26 @@ pub(crate) fn code_identity(
     identity_recipe(decls, t, fd, args, None)?.render(&[])
 }
 
+impl crate::Program<'_> {
+    /// The PROG-9 identity bytes a descriptor carries for the concrete function
+    /// at `path`; `None` for an unknown or generic one.
+    pub fn function_code_identity(&self, path: &DefPath) -> Option<Vec<u8>> {
+        let fd = self.function(path)?;
+        if fd.generics.iter().any(|g| !g.region) {
+            return None;
+        }
+        code_identity(&self.decls, &self.types, fd, &[])
+    }
+
+    /// The PROG-9 text of the closed type `ty`: definition identities with
+    /// aliases expanded and positional region names; `None` for an open type.
+    pub fn closed_type_text(&self, ty: TyId) -> Option<String> {
+        closed_type_text(&self.decls, &self.types, ty)
+    }
+}
+
+/// The source spellings accompany the key's layout rows: a layout erases anchors
+/// and its name is spelled for PROG-10. The key records the selected dictionaries.
 pub(crate) fn instance_identity(
     decls: &crate::Rows<TypeDecl>,
     t: &impl TyRead,

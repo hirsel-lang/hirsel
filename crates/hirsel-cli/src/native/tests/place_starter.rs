@@ -34,7 +34,7 @@ fn checked_beside(command: &mut Command, dev: Option<&Dev>) {
     eprint!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
-fn installed(law: &PackageLaw) -> std::path::PathBuf {
+pub(in crate::native::tests) fn installed(law: &PackageLaw) -> std::path::PathBuf {
     let seed = install_path();
     let copy = match hirsel_core_driver::host::HOST_TARGET.os() {
         hirsel_core_layout::Os::Linux => {
@@ -150,8 +150,25 @@ fn generated_place_builds_a_checked_serving_factory() {
     };
     run(&["new", "app", "--place"]);
     assert!(!law.path("app/group.hcfg").exists());
-    let manifest = fs::read_to_string(law.path("app/hirsel.hcfg")).unwrap();
-    assert!(manifest.contains("deploy: Some(Deploy("));
+    let inspected = Command::new(&driver)
+        .args(["inspect", "app", "--json"])
+        .current_dir(law.dir.path())
+        .env("XDG_CACHE_HOME", law.path("cache"))
+        .output()
+        .unwrap();
+    assert!(
+        inspected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    let limit = envelope["result"]["release"]["configuration"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fact| fact["kind"] == "Limits")
+        .expect("starter memory limit");
+    assert_eq!(limit["amount"], 3221225472u64);
     run(&[
         "build",
         "app",

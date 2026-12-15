@@ -96,7 +96,6 @@ fn host_and_guest_structure_preserve_values_and_error_spans() {
         ("pkg_v1", "Package", package.as_str()),
         ("pkg_v1", "Workspace", package.as_str()),
         ("user_v1", "Config", user.as_str()),
-        ("pkg_v1", "Stack", package.as_str()),
         (
             "orders_v1",
             "Site",
@@ -115,11 +114,10 @@ fn host_and_guest_structure_preserve_values_and_error_spans() {
         schemas[0].hooked().is_some(),
         "Package declares a validation hook"
     );
-    let docs: [&[u8]; 5] = [
+    let docs: [&[u8]; 4] = [
         include_bytes!("../../hirsel-config-schema/fixtures/app/hirsel.hcfg"),
         include_bytes!("../../hirsel-config-schema/fixtures/hirsel.hcfg"),
         include_bytes!("../../hirsel-config-schema/fixtures/config.hcfg"),
-        include_bytes!("../../hirsel-config-schema/fixtures/stack.hcfg"),
         include_bytes!("../../hirsel-config-schema/fixtures/site.hcfg"),
     ];
     for (i, doc) in docs.into_iter().enumerate() {

@@ -537,7 +537,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             );
             return None;
         };
-        let plan = self.field_plan(a, fields, labelled, args)?;
+        let plan = self.literal_plan(a, d, case, fields, labelled, args)?;
         if let Some(s) = plan.iter().enumerate().find(|(i, s)| s.field != *i) {
             let (field, at) = (&fields[s.0].name, s.1.arg);
             let message = format!(
@@ -1101,7 +1101,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 );
                 return None;
             };
-            let plan = self.field_plan(a, fields, labelled, args)?;
+            let plan = self.literal_plan(a, d, case, fields, labelled, args)?;
             let ftys = self.compact_fields(ty, case)?;
             if let Some(c) = case {
                 pieces.push(Piece::Tag(Self::tag_scalar(self.variant_cases(ty)?), c));

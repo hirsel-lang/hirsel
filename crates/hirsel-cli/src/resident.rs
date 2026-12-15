@@ -161,6 +161,7 @@ enum Answer {
         mode: crate::tape_cli::outputs::Mode,
         argv: Vec<Vec<u8>>,
         env: Vec<(Vec<u8>, Vec<u8>)>,
+        reserved: Vec<(String, Option<Vec<u8>>)>,
     },
     StartupMismatch(String),
     Recycling,
@@ -290,9 +291,13 @@ fn try_submit(route: &Route, mode: Mode, args: &[String]) -> io::Result<Option<i
             Answer::Launch {
                 argv,
                 env,
+                reserved,
                 mode,
                 image,
             } => {
+                let reserved = hirsel_core_net::ReservedEnv::new(reserved).map_err(|refused| {
+                    io::Error::new(io::ErrorKind::InvalidData, refused.to_string())
+                })?;
                 let argv: Vec<OsString> = argv.into_iter().map(OsString::from_vec).collect();
                 let env: Vec<(OsString, OsString)> = env
                     .into_iter()
@@ -301,6 +306,7 @@ fn try_submit(route: &Route, mode: Mode, args: &[String]) -> io::Result<Option<i
                 let code = crate::request::Launch::execute_mode(
                     &argv,
                     &env,
+                    &reserved,
                     &mode,
                     std::path::Path::new(std::ffi::OsStr::from_bytes(&image)),
                 )
@@ -505,6 +511,11 @@ pub(crate) fn answer(outcome: &Outcome) {
                 .env
                 .iter()
                 .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+                .collect(),
+            reserved: launch
+                .reserved
+                .entries()
+                .map(|(n, v)| (n.to_owned(), v.map(<[u8]>::to_vec)))
                 .collect(),
         },
     };

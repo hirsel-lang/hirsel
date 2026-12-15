@@ -160,7 +160,7 @@ def std_schema_vector_expr() -> str:
     return " + " + starlark([
         *(f"{schema}/schemas/{module}.hirsel" for module in ("grants", "pkg_v1", "user_v1", "host_v1")),
         *(f"{schema}/fixtures/{file}" for file in ("orders_v1.hirsel", "hirsel.hcfg", "app/hirsel.hcfg",
-                                                   "config.hcfg", "stack.hcfg", "site.hcfg")),
+                                                   "config.hcfg", "site.hcfg")),
     ])
 
 

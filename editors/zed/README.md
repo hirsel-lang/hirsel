@@ -5,7 +5,8 @@ Install Hirsel and add the executable to PATH. For a checkout, run
 `editors/zed`. Zed builds the extension with the Rust toolchain and
 `wasm32-wasip2` target pinned in `rust-toolchain.toml`, and fetches and builds the
 source and configuration Tree-sitter grammars from the revisions in
-`extension.toml`. Zed opens `.hcfg` files as Hirsel Config and uses the Hirsel
+`extension.toml`. Zed opens `.hirsel` (including `app.hirsel` composition files) and `.hcfg`
+files as Hirsel Config and uses the Hirsel
 server for diagnostics, hover, completion, and formatting.
 
 To format Hirsel buffers when you save, add this to your Zed settings.

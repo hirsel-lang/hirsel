@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from urllib.parse import urlsplit
 
-from deploy_e2e_golden_manifest import SECRET_NAME, render_stack_manifest
+from deploy_e2e_golden_manifest import SECRET_NAME, golden_deploy_args, stage_golden_app
 from deploy_e2e_golden_path import (
     FIXTURE_ROOT, SECRET_VALUE, approve_creation, free_address, product_env, run_cli, run_json,
     running_launcher, wait_ready, ws_granted, ws_query,
@@ -140,17 +140,6 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
         *(arg for grant in [*GRANTS, "Stdin", "Stderr", f"Secret:api_key=sealed:{SECRET_NAME} mac"]
           for arg in ("--grant", grant)),
     )
-    placeholder = "00" * 32
-    stack = render_stack_manifest(
-        hub_recipe.strip(), "1.0.0", placeholder, "1.0.0", placeholder, "1.0.0", placeholder,
-    )
-    hub, _ = stack.split('        ("sidecar", StackMember(', 1)
-    item = stack.split('        ("item_worker", StackMember(', 1)[1]
-    hub = hub.replace('Pinned("item_worker")', 'Published("item_worker", 4)')
-    hub = hub.replace('Pinned("session_worker")', 'Published("item_worker", 4)')
-    item = item.replace(f'            recipe: Some("{placeholder}"),\n', '')
-    item = item.replace('                    Hub(parameter: "vendor", entry: "attest"),\n', '')
-    item = item.replace('                    Places(parameter: "sessions", class: "sessions"),\n', '')
     # The class policy approves each external dependency of the installed runner
     # and Store, as well as the fixture's approved library.
     lock = (work / "mixed-0/hirsel.lock").read_text()
@@ -167,10 +156,18 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
                          f'major: {major}, root: "{pin}", locator: Store, authority: [])),')
     assert any("fixture.test/approved" in row for row in approvals)
     assert any("hirsel.ai/aws_sigv4" in row for row in approvals)
-    dependencies = "\n                    ".join(approvals)
-    manifest = work / "stack.hcfg"
-    manifest.write_text(hub + '        ("item_worker", StackMember('
-                        + item.replace("dependencies: [", f"dependencies: [\n                    {dependencies}", 1))
+    app_dir = work / "app"
+    stage_golden_app(
+        app_dir,
+        include_sidecar=False,
+        published_items=True,
+        extra_item_dependencies=approvals,
+    )
+    deploy_args = golden_deploy_args(
+        hub_recipe.strip(),
+        include_sidecar=False,
+        published_items=True,
+    )
 
     addr = free_address()
     recovery, _ = run_cli(hirsel, env, "secret", "recovery-public", binary_stdin=os.urandom(32))
@@ -186,7 +183,8 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
         try:
             run_cli(hirsel, env, "secret", "set", SECRET_NAME, binary_stdin=SECRET_VALUE)
             issued = run_json(
-                hirsel, env, "deploy", manifest, "--code-store", hub_code, "--approve", "held", "--wait", "--json",
+                hirsel, env, "deploy", app_dir, *deploy_args, "--code-store", hub_code,
+                "--approve", "held", "--wait", "--json",
                 "--set", f"deploy.listen.hub={addr}", expected_code=75,
             )
             for deployment in issued["result"]["roots"]:

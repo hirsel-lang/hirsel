@@ -109,8 +109,9 @@ flags! {
     Unused ["--unused"] => "List unreachable definitions. An app starts at main and its tests. A library starts at its public items.";
     InspectLibrary ["--library"] => "Use library roots for --unused even if the package has a main function.";
     InspectStd ["--std"] => "Inspect the source standard library from --libraries or the bundled sources.";
+    InspectDriver ["--driver"] => "Show the driver the program selects: its entry, exports, resolved client references, phases, provider and grants.";
     InspectCore ["--core"] => "Inspect core declarations from --libraries or the bundled sources.";
-    MemberRecipe ["--recipe"] "MEMBER=HASH" => "Set one declared member recipe to a 64-digit lowercase hexadecimal hash. Repeat for every declared recipe.";
+    MemberRecipe ["--recipe"] "MEMBER=HASH" => "Bind one release recipe slot to a 64-digit lowercase hexadecimal hash. Repeat once per slot; a bare HASH binds the only slot of a one-slot release.";
     Recipe ["--recipe"] "HASH" => "Assemble an existing recipe in --code-store.";
     CodeStore ["--code-store"] "DIR" => "Select the immutable code store.";
     Control ["--control"] "SOCKET" => "Launcher control socket.";
@@ -330,9 +331,12 @@ flags! {
     Output ["-o", "--output"] "PATH" => "Write the command output to this path.";
     Entry ["--entry"] "DEFINITION" => "Select an entry as <package>@<major>/<module>/<definition>. Repeat for compute exports or marked tests.";
     Libraries ["--libraries"] "ROOT" => "Select a root containing core/ and std/.";
+    ClosedExample ["--closed-example"] "DIR" => "Check a driver bound to this closed example client package, which is never packed, locked or granted.";
     Fresh ["--fresh"] => "Start a new dev-owned store generation.";
     DevRecord ["--record"] => "Serve from the recording build and write one tape per serving start under .hirsel-dev/tapes.";
     NoReload ["--no-reload"] => "Disable browser live-reload script injection in dev.";
+    DriverProvider ["--driver-provider"] "FILE" => "Read the installed provider record a driver release is admitted against.";
+    DriverApproval ["--driver-approval"] "HEX" => "Admit only the driver release with this operator-approved release identity.";
     TokenSubject ["--subject"] "ID" => "Set the local token subject (default local).";
     TokenLifetime ["--lifetime"] "SECONDS" => "Set the local token lifetime, from 1 to 3600 seconds (default 600).";
     Store ["--store"] "DIRECTORY" => "Select the database for dry-run, or the request or product store.";
@@ -375,7 +379,10 @@ flags! {
     Image ["--image"] "DIRECTORY" => "Load a published library image.";
     Lib ["--lib"] => "Create lib.hirsel and a runnable main that exercises it.";
     DevPort ["--port"] "PORT" => "Bind the public listener for one Place on 127.0.0.1 (default port 0).";
-    DevMember ["--member"] "NAME" => "Run this workspace dev member. Repeat to select multiple Places.";
+    DevMember ["--member"] "KEY" => "Select this App member key. dev and build accept it repeated.";
+    DevAttach ["--attach"] "CONSUMER/SLOT=ADDRESS" => "Deliver a running service at ADDRESS (http://, tcp:// or udp:// HOST:PORT) to this declared App input instead of starting its provider. Repeat for more inputs.";
+    DevApproveClasses ["--approve-classes"] "DIGEST" => "Approve the App classes of the pending class review with this digest: their package roots, grant ceilings and limits.";
+    DevDisconnected ["--disconnected"] => "Start no local provider for App inputs: optional inputs stay unbound and a required one refuses.";
     Place ["--place"] => "Create a Runner Place with a local issuer, blobs, and a browser client.";
     Link ["--link"] => "Bind a loopback byte relay for hirsel dev on an OS-assigned port.";
     SourceDir ["--source"] "DIR" => "Deploy the source tree under DIR, sent by content: the host compiles it. The positional names the package within DIR. Default \".\".";

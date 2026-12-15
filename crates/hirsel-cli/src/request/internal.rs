@@ -115,14 +115,31 @@ pub(super) fn try_run(
         crate::docs::produce::run_cli(compiler, rest)?;
         return Ok(Some(Outcome::Exit(0)));
     }
-    if let [worker, directory, libraries @ ..] = args
+    if let [worker, directory, rest @ ..] = args
         && worker == "--stage-toolchain-package"
-        && libraries.len() <= 1
     {
+        // DIRECTORY [LIBRARIES] [--closed-example EXAMPLE]: the example binds a driver's
+        // Open client for the staging check only.
+        let (libraries, example) = match rest {
+            [flag, example, libraries @ ..] if flag == "--closed-example" => {
+                (libraries, Some(example))
+            }
+            [libraries @ .., flag, example] if flag == "--closed-example" => {
+                (libraries, Some(example))
+            }
+            libraries => (libraries, None),
+        };
+        if libraries.len() > 1 || libraries.iter().any(|l| l.starts_with("--")) {
+            return Err(
+                "usage: --stage-toolchain-package DIRECTORY [LIBRARIES] [--closed-example EXAMPLE]"
+                    .into(),
+            );
+        }
         hirsel_cli_package::package_add::edit::stage(
             compiler,
             Path::new(directory),
             libraries.first().map(Path::new),
+            example.map(Path::new),
         )?;
         return Ok(Some(Outcome::Exit(0)));
     }

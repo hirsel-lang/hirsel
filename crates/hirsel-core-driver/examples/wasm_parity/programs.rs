@@ -22,7 +22,7 @@ fn has_empty_authority(pkg: &pkg_v1::Package) -> bool {
             pkg_v1::Dependency::Toolchain { authority, .. }
             | pkg_v1::Dependency::Path { authority, .. }
             | pkg_v1::Dependency::Published { authority, .. } => authority.is_empty(),
-            pkg_v1::Dependency::Inherit => false,
+            pkg_v1::Dependency::Inherit | pkg_v1::Dependency::Open => false,
         })
         && pkg
             .tests

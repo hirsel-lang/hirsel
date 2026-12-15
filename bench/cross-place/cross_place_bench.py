@@ -116,43 +116,71 @@ def inputs(kit, locked):
     return {row: (digest((row, METHOD)), None) for row in ROWS}
 
 
-def stack(recipes, *, laws=False):
+def render_app():
     """The Hub caller and the callee Template its two classes pin: `near` births share the
     caller's tenant pool, `apart` births run in their own process."""
-    package = ('name: "local/cross_place", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
-               'sources: [("place.hirsel", "place"), ("probe.hirsel", "probe"), ("workload.hirsel", "workload"), ("link_laws.hirsel", "workload")], '
-               'dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), '
-               '("store", Toolchain(package: "store", major: 1, authority: [])), '
-               '("runner", Toolchain(package: "runner", major: 1, authority: []))]')
+    return (
+        'pub fn compose() -> app.App {\n'
+        '    let caller = app.place("caller", "caller")\n'
+        '    let callee = app.template("callee", "callee")\n'
+        '\n'
+        '    app.new("cross-place", [\n'
+        '        app.host(caller),\n'
+        '        app.class(caller, "near", app.pinned(callee), 1u64, 268435456u64, app.Keep, app.Packed, false),\n'
+        '        app.class(caller, "apart", app.pinned(callee), 1u64, 268435456u64, app.Keep, app.Process, false),\n'
+        '    ])\n'
+        '}\n'
+    )
+
+
+def stage_app(directory, *, laws=False):
+    """Stage the cross-place `app.hirsel` workspace and clean member package manifests."""
+    common = ('version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
+              'sources: [("main.hirsel", "main")], '
+              'dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), '
+              '("store", Toolchain(package: "store", major: 1, authority: [])), '
+              '("runner", Toolchain(package: "runner", major: 1, authority: []))]')
     grants = 'Dir("."), Clock, Random, Tasks'
     if laws:
         grants += ', Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)), Process, Stderr, Telemetry'
-    classes = ", ".join(
-        f'Class(param: "{param}", code: Pinned("callee"), children: 1, retire: Keep{room})'
-        for param, room in (("near", ""), ("apart", ", room: Some(Process)")))
-    return (f'pkg_v1.Stack(members: [\n'
-            f'("caller", StackMember(role: Root, recipe: Some("{recipes["caller"]}"), tenant: Some("{TENANT}"), '
-            f'trusted: Some(true), package: Package({package}, program: Some(Program()), '
-            f'deploy: Some(Deploy(places: [{classes}], tenant: Some("{TENANT}"), trusted: Some(true)))))),\n'
-            f'("callee", StackMember(role: Template, recipe: Some("{recipes["callee"]}"), '
-            f'package: Package({package}, program: Some(Program(grants: Some([{grants}]))), '
-            f'deploy: Some(Deploy(places: []))))),\n])\n')
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["caller", "callee"])\n')
+    (directory / "app.hirsel").write_text(render_app())
+    for member, pkg_name, program in (
+        ("caller", "local/cross_place_caller", "Program()"),
+        ("callee", "local/cross_place_callee", f"Program(grants: Some([{grants}]))"),
+    ):
+        member_dir = directory / member
+        member_dir.mkdir(exist_ok=True)
+        (member_dir / "hirsel.hcfg").write_text(
+            f'pkg_v1.Package(name: "{pkg_name}", {common}, program: Some({program}))\n'
+        )
+        (member_dir / "main.hirsel").write_text("pub fn main() {}\n")
+    return directory / "app.hirsel"
 
 
 def deploy(hirsel, state, work, env, recipes, code, *, laws=False):
-    """Deploy the Stack and wait for the caller to serve; returns its Wire port."""
+    """Deploy the App and wait for the caller to serve; returns its Wire port."""
     from operator_fixture import pin_host
     from tools.tests.fleet_deploy_delivery import address, until
 
     pin = work / "context.hcfg"
     pin_host(state, pin)
-    manifest = work / "stack.hcfg"
-    manifest.write_text(stack(recipes, laws=laws))
+    app_dir = work / "app"
+    stage_app(app_dir, laws=laws)
     addr = address()
-    command = [hirsel, "deploy", manifest, "--code-store", code, "--context", pin,
-               "--set", f"deploy.listen.caller={addr}", "--wait", "--json"]
+    command = [
+        hirsel, "deploy", app_dir,
+        "--recipe", f'caller={recipes["caller"]}',
+        "--recipe", f'callee={recipes["callee"]}',
+        "--code-store", code, "--context", pin,
+        "--set", f"deploy.tenant.caller={TENANT}",
+        "--set", "deploy.trusted.caller=true",
+        "--set", f"deploy.listen.caller={addr}",
+        "--wait", "--json",
+    ]
     done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
-    wire.require(done.returncode in (0, 75), f"the Stack deploy failed: {done.stdout} {done.stderr}")
+    wire.require(done.returncode in (0, 75), f"the App deploy failed: {done.stdout} {done.stderr}")
     # The caller's creation, then its first admission, wait on the operator's approval.
     for row in json.loads(done.stdout)["result"]["roots"]:
         while row["outcome"]["kind"] == "AwaitDecision":

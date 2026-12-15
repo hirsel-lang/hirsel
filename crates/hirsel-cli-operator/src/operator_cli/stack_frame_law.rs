@@ -1,5 +1,15 @@
-use super::offline_deploy;
+//! StackSave frame laws: an over-frame Stack is refused permanently, live and in the plan.
+
+use super::offline_release;
 use crate::operator_cli::finite::{Envelope, Failure};
+
+/// A local host state with a pinned context and a listening operator socket, for laws that
+/// play the host's side of the operator wire.
+/// A written release and the recipe each of its Places binds.
+struct Release {
+    dir: std::path::PathBuf,
+    bound: Vec<(String, String)>,
+}
 
 struct MockHost {
     _temp: tempfile::TempDir,
@@ -114,22 +124,23 @@ impl MockHost {
             .hash
     }
 
-    fn stack(&self, roots: &[(String, String)]) -> std::path::PathBuf {
+    /// Write a release whose hosted Places `(name, recipe)` each deploy an attested recipe.
+    fn stack(&self, roots: &[(String, String)]) -> Release {
+        use crate::operator_cli::app_fixture::{Member, workspace};
+        let dir = self.root.join("release");
         let members = roots
             .iter()
-            .map(|(name, recipe)| {
-                format!(
-                    r#"("{name}", StackMember(role: Root, recipe: Some("{recipe}"), trusted: Some(true),
-    package: Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.4.4",
-        charge: ChargeV1, sources: [], dependencies: [],
-        program: Some(Program(grants: Some([Clock]))), deploy: Some(Deploy(places: [])))))"#
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",\n");
-        let path = self.root.join("stack.hcfg");
-        std::fs::write(&path, format!("pkg_v1.Stack(members: [{members}])")).unwrap();
-        path
+            .map(|(name, _)| Member::plain(name))
+            .collect::<Vec<_>>();
+        let decls = roots
+            .iter()
+            .map(|(name, _)| format!("app.host({name})"))
+            .collect::<Vec<_>>();
+        workspace(&dir, &members, &decls);
+        Release {
+            dir,
+            bound: roots.to_vec(),
+        }
     }
 
     fn read_ask(socket: &mut std::os::unix::net::UnixStream) -> (crate::operator::Ask, usize) {
@@ -179,7 +190,7 @@ impl MockHost {
 
     fn deploy_and_wake(
         &self,
-        manifest: &std::path::Path,
+        manifest: &Release,
         extra: &[&str],
     ) -> (Envelope, Result<(), Failure>) {
         let result = self.deploy(manifest, extra);
@@ -204,26 +215,17 @@ impl MockHost {
         );
     }
 
-    fn deploy(
-        &self,
-        manifest: &std::path::Path,
-        extra: &[&str],
-    ) -> (Envelope, Result<(), Failure>) {
-        use hirsel_cli_args::{Action, Invocation, parse};
+    fn deploy(&self, release: &Release, extra: &[&str]) -> (Envelope, Result<(), Failure>) {
         let args = [
-            "deploy",
-            manifest.to_str().unwrap(),
+            release.dir.to_str().unwrap(),
             "--code-store",
             self.code.to_str().unwrap(),
             "--context",
             self.pin.to_str().unwrap(),
             "--json",
         ];
-        let Action::Invoke(Invocation::Deploy(req)) =
-            parse(args.iter().chain(extra).map(|arg| (*arg).to_owned())).unwrap()
-        else {
-            panic!("expected deploy");
-        };
+        let args = args.iter().chain(extra).copied().collect::<Vec<_>>();
+        let req = crate::operator_cli::app_fixture::deploy(&args, &release.bound);
         let mut env = Envelope::read("deploy");
         env.contract = crate::operator_cli::finite::ContractMode::Submit;
         let result = crate::operator_cli::submit::submit_for_test(req, &mut env);
@@ -243,22 +245,27 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     let mut bounds = bounds::to_wire(&limits, policy, &state).unwrap();
     let root = host.recipe("hub", 0);
     let pin = host.recipe("child", 4);
-    let manifest = host.root.join("stack.hcfg");
-    fs::write(&manifest, format!(r#"pkg_v1.Stack(members: [
-    ("hub", StackMember(role: Root, recipe: Some("{root}"), package: Package(
-        name: "local/hub", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-        sources: [], dependencies: [], program: Some(Program()),
-        deploy: Some(Deploy(places: [Class(param: "apps", code: Pinned("child"), children: 1, retire: Keep)])),
-    ))),
-    ("child", StackMember(role: Template, recipe: Some("{pin}"), package: Package(
-        name: "local/child", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-        sources: [], dependencies: [], program: Some(Program()), deploy: Some(Deploy(places: [])),
-    ))),
-])"#)).unwrap();
+    let release = host.root.join("release");
+    crate::operator_cli::app_fixture::workspace(
+        &release,
+        &[
+            crate::operator_cli::app_fixture::Member::plain("hub"),
+            crate::operator_cli::app_fixture::Member::plain("child"),
+        ],
+        &[
+            "app.host(hub)".into(),
+            r#"app.class(hub, "apps", app.pinned(app.template("worker", "child")), 1, 1024, app.Keep, app.Process, false)"#.into(),
+        ],
+    );
     let inputs = Inputs {
-        manifest,
+        manifest: release,
         member: Some("hub".into()),
         code: Some(host.code.clone()),
+        recipes: [
+            ("hub".to_owned(), root.to_string()),
+            ("worker".to_owned(), pin.to_string()),
+        ]
+        .into(),
         ..Default::default()
     };
     let store = CodeStore::new(&host.code);
@@ -266,18 +273,29 @@ fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     let size = fs::metadata(&template).unwrap().len();
     bounds.recipe_bytes = size;
     assert_eq!(
-        inputs.reopen(&bounds, None).unwrap().upload.unwrap().root,
+        inputs
+            .reopen(hirsel_compiler_id::IDENTITY, &bounds, None)
+            .unwrap()
+            .upload
+            .unwrap()
+            .root,
         root
     );
     bounds.recipe_bytes = size - 1;
-    let refused = inputs.reopen(&bounds, None).err().unwrap();
+    let refused = inputs
+        .reopen(hirsel_compiler_id::IDENTITY, &bounds, None)
+        .err()
+        .unwrap();
     assert_eq!(refused.field(), Some("template"));
     assert!(refused.to_string().contains("Places `apps`"));
 
     bounds.recipe_bytes = size;
     fs::remove_file(&template).unwrap();
     fs::copy(store.path(ObjectKind::Recipe, root), &template).unwrap();
-    let refused = inputs.reopen(&bounds, None).err().unwrap();
+    let refused = inputs
+        .reopen(hirsel_compiler_id::IDENTITY, &bounds, None)
+        .err()
+        .unwrap();
     assert_eq!(refused.field(), Some("template"));
 }
 
@@ -318,13 +336,18 @@ fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
         assert!(bytes > crate::operator::MAX_FRAME, "{detail}");
     };
 
-    let offline = offline_deploy(&[
-        manifest.to_str().unwrap(),
-        "--code-store",
-        host.code.to_str().unwrap(),
-        "--set",
-        &arguments,
-    ]);
+    let offline = offline_release(
+        &[
+            manifest.dir.to_str().unwrap(),
+            "--code-store",
+            host.code.to_str().unwrap(),
+            "--set",
+            &arguments,
+            "--set",
+            "deploy.trusted=true",
+        ],
+        &manifest.bound,
+    );
     let mut env = Envelope::read("deploy");
     env.set_outcome("Planned", crate::operator_cli::finite::Effect::None);
     refused(
@@ -336,7 +359,12 @@ fn dogfood_stack_save_over_frame_is_a_permanent_refusal() {
 
     std::thread::scope(|scope| {
         use crate::operator::{Answer, Ask, Precondition};
-        let client = scope.spawn(|| host.deploy_and_wake(&manifest, &["--set", &arguments]));
+        let client = scope.spawn(|| {
+            host.deploy_and_wake(
+                &manifest,
+                &["--set", &arguments, "--set", "deploy.trusted=true"],
+            )
+        });
         let mut ended = false;
         for name in &names {
             let Some((mut socket, ask, _)) = host.try_accept() else {
@@ -578,4 +606,40 @@ fn stack_save_refusal_reports_no_effect() {
             assert_eq!(error["retry"], serde_json::json!({"kind": "none"}));
         });
     }
+}
+
+/// A live release is refused with no host effect when a recipe slot has no binding, or when a
+/// reviewed package changes while the client reads the host's preconditions: the client sends
+/// no StackSave and no Begin.
+#[test]
+fn live_release_refuses_unresolved_and_stale_inputs_before_effects() {
+    let host = MockHost::new();
+    let recipe = host.recipe("app", 0).to_string();
+    let names = ["control", "integrations"].map(str::to_owned);
+    let mut manifest = host.stack(&names.each_ref().map(|name| (name.clone(), recipe.clone())));
+    let bound = std::mem::take(&mut manifest.bound);
+    let (_, result) = host.deploy_and_wake(&manifest, &[]);
+    let error = format!("{:?}", result.expect_err("an unbound slot refuses"));
+    assert!(error.contains("the release is unresolved"), "{error}");
+    assert!(
+        host.try_accept().is_none(),
+        "an unresolved release reached the host"
+    );
+
+    manifest.bound = bound;
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| host.deploy_and_wake(&manifest, &[]));
+        host.existing(&names[0]);
+        let member = manifest.dir.join("integrations/hirsel.hcfg");
+        let text = std::fs::read_to_string(&member).unwrap();
+        std::fs::write(&member, text.replace("[Clock]", "[Clock, Random]")).unwrap();
+        host.existing(&names[1]);
+        let (_, result) = client.join().unwrap();
+        let error = format!("{:?}", result.expect_err("a changed package refuses"));
+        assert!(error.contains("APP-STALE"), "{error}");
+        assert!(
+            host.try_accept().is_none(),
+            "the client sent more after a stale review"
+        );
+    });
 }

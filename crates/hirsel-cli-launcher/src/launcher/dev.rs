@@ -11,6 +11,8 @@ use crate::launch_settings::DevTiming;
 
 use super::store_open::StoreId;
 
+#[path = "dev_approval.rs"]
+mod approval;
 #[path = "dev_catalog.rs"]
 mod catalog;
 #[path = "dev_desk.rs"]
@@ -21,6 +23,7 @@ use desk::PackedDesk;
 pub mod history;
 #[path = "dev_images.rs"]
 mod images;
+pub use approval::{approve_dev_classes, dev_class_approval};
 pub use desk::{DeskEndpoint, DevEndpoint};
 use images::DevImages;
 
@@ -554,8 +557,15 @@ impl Image {
     pub fn needs_places(&self) -> bool {
         self.services.needs_places()
     }
+
+    /// The admitted slot of the image's `Places` parameter `param`.
+    pub fn places_slot(&self, param: &str) -> Option<u32> {
+        let places = self.services.places.as_ref()?;
+        let (slot, _) = places.params.iter().find(|(_, name)| name == param)?;
+        u32::try_from(*slot).ok()
+    }
 }
 
 #[path = "dev_packed.rs"]
 mod packed;
-pub use packed::{Packed, PackedStage, Packing};
+pub use packed::{ClassChild, Packed, PackedStage, Packing};

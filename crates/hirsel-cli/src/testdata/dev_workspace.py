@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,10 +20,7 @@ fn reply(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     Ok(Reply(std.http.response(200, b"plain before", false)?))
 }
 
-pub fn main(net: Net, clock: Clock, tasks: Tasks, errors: Stderr, argv: Args) -> Result[(), Exit] waits {
-    if args.get(argv, 0) != Some("gateway") || args.get(argv, 1) != Some("--origin") {
-        return Error(Exit(status: 2))
-    }
+pub fn main(net: Net, clock: Clock, tasks: Tasks, errors: Stderr) -> Result[(), Exit] waits {
     let (take listener, _) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0u16), 8u16))
     let mut listeners: List[Listener] = list.with_capacity(1)
     list.push(mut listeners, take listener)
@@ -40,62 +38,6 @@ pub fn main(token: Secret) -> Result[(), Exit] {
     Error(Exit(status: 1u8))
 }
 '''
-
-
-EDGE_MEMBER = r"""
-fn reply(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    origin: String) -> Result[std.http.Outcome, std.http.HandlerError] {
-    if let Some(_) = std.http.field(req, b"upgrade") {
-        let mut origins: List[String] = list.new()
-        let allowed: String = clone(origin)
-        list.push(mut origins, take allowed)
-        let policy = result.unwrap(std.http_origin.origin_policy(take origins, true))
-        return std.http.websocket_upgrade(req, policy, None, 4096, Encoded(list.new(), session))
-    }
-    let mut body: Bytes = list.new()
-    list.append(mut body, b"NAME ")
-    list.append(mut body, string.as_bytes(origin))
-    Ok(Reply(std.http.response(200, take body, false)?))
-}
-
-fn session(take handover: std.upgrade.Taken) waits {
-    let mut started: std.upgrade.Started[()] = result.unwrap(std.upgrade.start(take handover))
-    if !std.upgrade.established(mut started.socket) {
-        fail("edge member could not establish its session")
-    }
-    let frame = b"\x82\x01NAME"
-    let mut sent = 0u64
-    while sent < list.len(frame) {
-        let count = result.unwrap(std.upgrade.write(mut started.socket, list.slice(frame, sent,
-            list.len(frame)), Never))
-        if count == 0 {
-            fail("edge member could not write its frame")
-        }
-        sent += count
-    }
-}
-
-pub fn main(net: Net, clock: Clock, tasks: Tasks, errors: Stderr, argv: Args) -> Result[(), Exit] waits {
-    if args.get(argv, 0) != Some("--origin") {
-        return Error(Exit(status: 2))
-    }
-    let origin: String = clone(option.unwrap(args.get(argv, 1)))
-    let (take listener, _) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0u16), 8u16))
-    let mut listeners: List[Listener] = list.with_capacity(1)
-    list.push(mut listeners, take listener)
-    let mut routes: std.router.Builder[String] = std.router.builder()
-    result.unwrap(std.router.add(mut routes, "GET", "/", std.router.Route(handler: reply,
-        body_max: None, upgrade_bytes: Some(4096), stream_bytes: None, steps: None)))
-    result.unwrap(std.router.add(mut routes, "GET", "/{rest...}", std.router.Route(handler: reply,
-        body_max: None, upgrade_bytes: Some(4096), stream_bytes: None, steps: None)))
-    let mut cfg = std.http.defaults()
-    cfg.upgrades_max = 4
-    cfg.state_max = 64
-    result.unwrap(std.http.serve(Listeners(take listeners, None), clock, tasks, errors, take cfg, result.unwrap(
-        std.router.build(take routes)), take origin))
-    Ok(())
-}
-"""
 
 
 def output_lines(process):
@@ -124,69 +66,6 @@ def next_event(lines, deadline, events):
     event = json.loads(line)
     events.append(event)
     return event
-
-
-def edge(cli, host, root):
-    root.mkdir()
-    env = dict(os.environ, XDG_RUNTIME_DIR=str(root / "run"), XDG_CACHE_HOME=str(root / "cache"))
-    (root / "run").mkdir(mode=0o700)
-    for name in ("a", "b"):
-        (root / name).mkdir()
-        (root / name / "hirsel.hcfg").write_text(f'''pkg_v1.Package(
-            name: "local/edge_{name}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
-            sources: [("main.hirsel", "main")],
-            dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
-            build: Some(Build(root_limit: Some(1610612736))),
-            program: Some(Program(grants: Some([Clock, Tasks, Stderr,
-                Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
-            ]))),
-        )''')
-        (root / name / "main.hirsel").write_text(EDGE_MEMBER.replace("NAME", name))
-    origin = 'Literal("--origin"), Origin("web")'
-    (root / "hirsel.hcfg").write_text(f'''pkg_v1.Workspace(
-        members: ["a", "b"],
-        dev: Some([("a", DevPlace(arguments: Some([{origin}]))),
-                   ("b", DevPlace(arguments: Some([{origin}])))]),
-        dev_edges: Some([("web", [("/", "a"), ("/b", "b")])]),
-    )''')
-    child = subprocess.Popen([cli, "dev", ".", "--platform-host", host, "--json"], cwd=root, env=env,
-                             stdout=subprocess.PIPE, text=True)
-    try:
-        lines, events = output_lines(child), []
-        address, serving = None, set()
-        deadline = monotonic() + 300
-        while address is None or serving != {"a", "b"}:
-            event = next_event(lines, deadline, events)
-            state = event["payload"].get("state")
-            assert state not in ("Failed", "RestartFailed"), event
-            if (event["kind"] == "event" and event["payload"].get("event") == "address"
-                    and event["subject"].get("edge") == "web"):
-                address = event["payload"]["address"]
-            if state == "Serving":
-                serving.add(event["subject"]["place"])
-        for path, member in (("/", "a"), ("/b", "b"), ("/b/x", "b"), ("/bx", "a")):
-            with urlopen(f"http://{address}{path}", timeout=10) as page:
-                assert page.read() == f"{member} http://{address}".encode(), path
-        host, port = address.rsplit(":", 1)
-        with socket.create_connection((host, int(port)), timeout=10) as stream:
-            stream.sendall(("GET /b HTTP/1.1\r\nHost: " + address + "\r\nUpgrade: websocket\r\n"
-                            "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-                            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                            "Origin: http://" + address + "\r\n\r\n").encode())
-            reply = b""
-            while b"\r\n\r\n" not in reply or len(reply.split(b"\r\n\r\n", 1)[1]) < 3:
-                more = stream.recv(4096)
-                assert more, reply
-                reply += more
-            head, frame = reply.split(b"\r\n\r\n", 1)
-            assert head.startswith(b"HTTP/1.1 101 "), head
-            assert frame[:3] == b"\x82\x01b", frame
-        child.terminate()
-        assert child.wait(timeout=30) == 0
-    finally:
-        if child.poll() is None:
-            child.terminate()
-            child.wait(timeout=30)
 
 
 def child_groups(parent):
@@ -247,26 +126,38 @@ def exercise(cli, host, root):
     )''')
     refuser_source = refuser / "main.hirsel"
     refuser_source.write_text(REFUSED)
-    origin = 'Literal("--origin"), Literal("http://localhost")'
-    (root / "hirsel.hcfg").write_text(f'''pkg_v1.Workspace(
-        members: ["arena", "lobby", "studio", "gateway", "refuser"],
-        dev: Some([("arena", DevPlace(sdk: Some([Ts("sdk/arena")]), arguments: Some([{origin}]))),
-                   ("lobby", DevPlace(sdk: Some([Swift("sdk/Lobby")]), arguments: Some([{origin}]))),
-                   ("gateway", DevPlace(arguments: Some([Literal("gateway"), {origin}]))),
-                   ("refuser", DevPlace(arguments: Some([]))),
-                   ("studio", DevPlace(arguments: Some([Peer("lobby"), Literal("--origin"), Origin("studio")])))]),
-    )''')
-    missing = subprocess.run([cli, "dev", ".", "--member", "studio", "--json"],
-                             cwd=root, env=env, capture_output=True, text=True, timeout=30)
-    assert missing.returncode != 0 and 'not selected' in missing.stdout, missing
-
+    (root / "hirsel.hcfg").write_text(
+        'pkg_v1.Workspace(members: ["arena", "lobby", "studio", "gateway", "refuser"])')
+    (root / "app.hirsel").write_text('''pub fn compose() -> app.App {
+    let arena = app.place("arena", "arena")
+    let lobby = app.place("lobby", "lobby")
+    let studio = app.place("studio", "studio")
+    let gateway = app.place("gateway", "gateway")
+    let refuser = app.place("refuser", "refuser")
+    let notes = app.endpoint(lobby, "notes", app.Stream)
+    app.new("arcade", [
+        app.local(arena),
+        app.limits(arena, 3221225472u64),
+        app.sdk(arena, "ts", "sdk/arena"),
+        app.local(lobby),
+        app.limits(lobby, 3221225472u64),
+        app.sdk(lobby, "swift", "sdk/Lobby"),
+        app.expose(notes),
+        app.local(studio),
+        app.limits(studio, 3221225472u64),
+        app.argument(studio, "notes", notes),
+        app.local(gateway),
+        app.local(refuser),
+    ])
+}
+''')
     broadcast = subprocess.run([cli, "dev", ".", "--json", "--", "shared"],
-                               cwd=root, env=env, capture_output=True, text=True, timeout=30)
-    assert broadcast.returncode != 0 and "one selected dev Place" in broadcast.stdout, broadcast
+                               cwd=root, env=env, capture_output=True, text=True, timeout=300)
+    assert broadcast.returncode != 0 and "one selected App Place" in broadcast.stdout, broadcast
 
     ambiguous_port = subprocess.run([cli, "dev", ".", "--port", "0", "--json"],
                                     cwd=root, env=env, capture_output=True, text=True, timeout=30)
-    assert ambiguous_port.returncode != 0 and "--port requires one selected" in ambiguous_port.stdout
+    assert ambiguous_port.returncode != 0 and "--port requires one selected App Place" in ambiguous_port.stdout
 
     def start(options, directory=root):
         arguments = ["--", "--origin", "{origin}"] if directory != root else []
@@ -413,6 +304,7 @@ def exercise(cli, host, root):
         events.clear()
         twin = Path(tempfile.mkdtemp(dir=root.parent)) / "arena"
         shutil.copytree(root / "arena", twin, ignore=shutil.ignore_patterns(".hirsel-dev"))
+        subprocess.run([cli, "lock", "."], cwd=twin, env=env, check=True, timeout=300)
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             fixed_port = reservation.getsockname()[1]
@@ -422,10 +314,17 @@ def exercise(cli, host, root):
         assert events[0]["kind"] == "snapshot"
         first = child
         child, lines = start([], directory=twin)
-        twin_serving = until(lambda e: is_state(e, "arena", "Serving"))
+        # Outside the workspace the twin's own starter app.hirsel applies; its member key is "app".
+        twin_serving = until(lambda e: is_state(e, "app", "Serving"))
         assert twin_serving["listen"] != serving["listen"]
-        for session, place in ((root / "arena", serving), (twin, twin_serving)):
-            recorded = json.loads((session / ".hirsel-dev/addresses.json").read_text())
+        def member_home(workspace, app_key, member):
+            def keyed(key):
+                return hashlib.sha256(key.encode()).hexdigest()[:32]
+            return workspace / ".hirsel-dev/apps" / keyed(app_key) / "members" / keyed(member)
+
+        for home, place in ((member_home(root, "arcade", "arena"), serving),
+                            (member_home(twin, "app", "app"), twin_serving)):
+            recorded = json.loads((home / "addresses.json").read_text())
             assert recorded["public"] == place["listen"], recorded
             with urlopen("http://" + place["listen"] + "/", timeout=10) as page:
                 assert page.status == 200
@@ -443,5 +342,4 @@ def exercise(cli, host, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         cli, host = (str(Path(argument).resolve()) for argument in sys.argv[1:3])
-        edge(cli, host, Path(directory) / "edge")
         exercise(cli, host, Path(directory))

@@ -72,11 +72,17 @@ impl Supervisor<'_> {
                 "the serving Place has no persistent Store".into(),
             ));
         }
+        if self.catalog.places() != 1 {
+            return Err((
+                "Shared",
+                "a checkpoint needs a dev session with one Place".into(),
+            ));
+        }
         let image = self.active.as_ref().expect("serving Place").image.reference;
         self.stop_place().map_err(failed)?;
-        drop(self.packed.take());
+        self.catalog.close().map_err(failed)?;
         let image = self.retained(image).map_err(failed)?;
-        let fleet = self.directory.store.join("fleet");
+        let fleet = self.catalog.state(self.directory);
         if job.restore
             && let Some(history) = self.control.history()
         {

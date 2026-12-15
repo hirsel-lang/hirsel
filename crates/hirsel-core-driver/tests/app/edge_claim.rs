@@ -55,6 +55,22 @@ fn app_edge_claim_front_parity() {
         .unwrap_err();
     assert!(err.message.contains("conflicting destination"), "{err}");
 
+    let stream = distinct_turn.replace(
+        r#"turn.publish(turn.site("relay.example", relay, 3600))"#,
+        r#"stream.publish("Stream.Example", relay)"#,
+    );
+    p.plan(&stream, Command::Deploy).unwrap();
+    for conflict in [
+        stream.replace("Stream.Example", "app.example"),
+        distinct_turn.replace(
+            "app.host(web),",
+            r#"app.host(web), stream.publish("RELAY.example", web),"#,
+        ),
+    ] {
+        let err = p.plan(&conflict, Command::Deploy).unwrap_err();
+        assert!(err.message.contains("conflicting destination"), "{err}");
+    }
+
     let canonical_ok = r#"pub fn compose() -> app.App {
     let web = app.place("web", "services/sync")
     app.new("edge_canonical", [

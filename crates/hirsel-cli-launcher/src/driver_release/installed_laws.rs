@@ -11,15 +11,18 @@ use hirsel_rt_host::driver_host::{AdmitError, HostTypes, InstalledProvider, Laun
 const PACKED: u64 = 1;
 
 /// The operator's record for `inventory` under `installation`.
-fn approve(inventory: &DriverInventory, installation: &Installation) -> Approval {
+pub(super) fn approve(inventory: &DriverInventory, installation: &Installation) -> Approval {
     Approval(release_of(inventory, installation.evidence()).unwrap())
 }
 
-fn installed(provider: InstalledProvider) -> Installation {
+pub(super) fn installed(provider: InstalledProvider) -> Installation {
     Installation::new(provider, host())
 }
 
-fn authority(installation: Option<Installation>, approval: Option<Approval>) -> DriverAuthority {
+pub(super) fn authority(
+    installation: Option<Installation>,
+    approval: Option<Approval>,
+) -> DriverAuthority {
     DriverAuthority {
         installation,
         approval,
@@ -51,7 +54,7 @@ fn refused(error: AdmitError) -> DriverRefusal {
 /// A provider record rebuilt from what the release itself declares: its
 /// protocol's provider, its imports as operations that run anywhere and every
 /// Host export as a phase.
-fn from_release(inventory: &DriverInventory) -> InstalledProvider {
+pub(super) fn from_release(inventory: &DriverInventory) -> InstalledProvider {
     let genuine = provider();
     let protocol = inventory.protocol.as_ref().unwrap();
     let template = &genuine.operations[0];

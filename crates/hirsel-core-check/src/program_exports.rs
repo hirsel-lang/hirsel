@@ -13,7 +13,7 @@ pub struct PlaceSelection {
     pub schema: ExportSelection,
 }
 
-pub use hirsel_core_resolve::{ProgramExport, ProgramExportRole};
+pub use hirsel_core_resolve::{DriverProgram, ProgramExport, ProgramExportRole};
 
 pub use hirsel_code_admission::placement::adapter_identity;
 
@@ -26,6 +26,10 @@ pub struct PackExportDecl {
     pub adapter_symbol: String,
     pub entry_identity: ContentHash,
     pub descriptor_symbol: Option<String>,
+    /// The PROG-9 identity bytes the check gives the selected concrete
+    /// function (`Program::function_code_identity`); `None` for a generic
+    /// selection or a private entry.
+    pub code_identity: Option<Vec<u8>>,
     pub signature: ContentHash,
     /// The closed spelling of a callable export's type.
     pub spelling: Option<String>,
@@ -63,6 +67,7 @@ pub(crate) struct Adapters {
     replay: BTreeMap<DefPath, PackExportDecl>,
     schema: Option<(hirsel_core_materialize::Child, Vec<u8>)>,
     declarations: BTreeMap<DefPath, hirsel_core_ir::normal::ExportDeclaration>,
+    launch_thunks: BTreeMap<DefPath, PackExportDecl>,
 }
 
 fn bind_entries(
@@ -72,9 +77,10 @@ fn bind_entries(
     exports: Option<&BTreeMap<String, ProgramExport>>,
     pack: &[ExportSelection],
     selection: Option<&PlaceSelection>,
+    in_process: &BTreeSet<&DefPath>,
 ) -> io::Result<()> {
     for f in p.fns.base_len()..p.fns.len() {
-        bind(result, p, f, entry, exports, pack, None);
+        bind(result, p, f, entry, exports, pack, None, in_process);
     }
     if let Some(place) = selection {
         let invalid = || {
@@ -91,6 +97,7 @@ fn bind_entries(
                 exports,
                 &roots,
                 Some(&place.registration),
+                &BTreeSet::new(),
             );
         }
         let main = entry
@@ -173,6 +180,11 @@ fn placement(product: &CheckProduct, entry: &DefPath) -> io::Result<Option<Place
     }))
 }
 
+/// Bind each selection of `f` as a module root. A plain selection of a
+/// function the driver calls only inside its host process (one of
+/// `in_process`: a client producer or protocol reference that is no Host or
+/// Public export) is no host output; every other root keeps PACK-14.
+#[allow(clippy::too_many_arguments)]
 fn bind(
     result: &mut CheckProduct,
     p: &Program,
@@ -181,6 +193,7 @@ fn bind(
     program_exports: Option<&BTreeMap<String, ProgramExport>>,
     pack_exports: &[ExportSelection],
     registration: Option<&ExportSelection>,
+    in_process: &BTreeSet<&DefPath>,
 ) {
     let fd = &p.fns[f];
     if fd.body.is_none() || fd.is_test || fd.drop_of.is_some() || fd.clone_of.is_some() {
@@ -210,6 +223,9 @@ fn bind(
         .flatten();
         let emitted = match activation {
             Some((meta, activation)) => Some((meta, Some(activation))),
+            None if in_process.contains(&fd.path) && *selection == plain => em
+                .emit_in_process_root(p, f, &args)
+                .map(|meta| (meta, None)),
             None => em.emit_pack_export(p, f, &args).map(|meta| (meta, None)),
         };
         if let Some((meta, activation)) = emitted {
@@ -223,6 +239,10 @@ fn bind(
                     adapter_symbol: meta.adapter_symbol,
                     entry_identity: meta.entry_identity,
                     descriptor_symbol: meta.descriptor_symbol,
+                    code_identity: (selection.arguments.is_empty()
+                        && selection.dictionaries.is_empty())
+                    .then(|| p.function_code_identity(&fd.path))
+                    .flatten(),
                     signature: meta.signature,
                     spelling: meta.spelling,
                     waits: meta.waits,
@@ -235,19 +255,126 @@ fn bind(
     }
 }
 
+/// Bind the DRV-4 launch thunk of the hosted `primary` and its `producer` as
+/// a module root of its own, selected by its path. Its body is generated, so
+/// its instance resolves to the thunk itself.
+pub(crate) fn bind_launch_thunk(
+    result: &mut CheckProduct,
+    p: &Program,
+    primary: &DefPath,
+    producer: &DefPath,
+) -> Result<DefPath, String> {
+    let fail = || format!("{primary}: no launch thunk with the producer {producer}");
+    let f = p.function_id(primary).ok_or_else(fail)?;
+    let g = p.function_id(producer).ok_or_else(fail)?;
+    let mut em = Emitter::new();
+    let (meta, identity) = em.emit_launch_thunk(p, f, g).ok_or_else(fail)?;
+    em.seal();
+    let module = Arc::new(em.module);
+    let path = module.instances[module.functions[meta.root.index()].instance.index()]
+        .definition
+        .clone();
+    let decl = PackExportDecl {
+        path: path.clone(),
+        adapter: meta.adapter,
+        root: meta.root,
+        adapter_symbol: meta.adapter_symbol,
+        entry_identity: meta.entry_identity,
+        descriptor_symbol: meta.descriptor_symbol,
+        code_identity: Some(identity),
+        signature: meta.signature,
+        spelling: meta.spelling,
+        waits: meta.waits,
+        module,
+        normal: Arc::default(),
+        activation: None,
+    };
+    result.launch_thunks.insert(
+        path.clone(),
+        PackExportDecl {
+            adapter: decl.root,
+            ..decl.clone()
+        },
+    );
+    result
+        .pack_exports
+        .insert(ExportSelection::plain(path.clone()), decl);
+    Ok(path)
+}
+
+/// The selected program's declarations: those of the package that selects a
+/// driver, whose process entry, if any, is in the driver; otherwise those of
+/// the entry's package.
 pub(crate) fn declared(request: &crate::CheckRequest) -> Option<BTreeMap<String, ProgramExport>> {
-    request
-        .entry
-        .as_ref()
-        .and_then(|entry| {
-            request
-                .inputs
-                .packages
-                .iter()
-                .find(|package| package.package == entry.0.package)
+    let namespaces = || {
+        (request.inputs.packages.iter())
+            .filter_map(|package| Some((&package.package, package.namespace.as_ref()?)))
+    };
+    namespaces()
+        .find(|(_, namespace)| namespace.driver.is_some())
+        .or_else(|| {
+            let entry = request.entry.as_ref()?;
+            namespaces().find(|(package, _)| **package == entry.0.package)
         })
-        .and_then(|package| package.namespace.as_ref())
-        .map(|namespace| namespace.program_exports.clone())
+        .map(|(_, namespace)| namespace.program_exports.clone())
+}
+
+/// The driver the selected program runs under, if it selects one.
+pub(crate) fn driver_program(request: &crate::CheckRequest) -> Option<DriverProgram> {
+    request.driver().cloned()
+}
+
+/// The functions a driver's host calls in this program, with the paths each
+/// may resolve to (DRV-2).
+pub(crate) fn host_functions(request: &crate::CheckRequest) -> Vec<(String, Vec<DefPath>)> {
+    (request.inputs.packages.iter())
+        .filter_map(|package| package.namespace.as_ref())
+        .flat_map(|namespace| namespace.host_functions.iter().cloned())
+        .collect()
+}
+
+fn check_driver(
+    rows: &[(String, Vec<DefPath>)],
+    driver: Option<&DriverProgram>,
+    program: &Program<'_>,
+    product: &mut CheckProduct,
+) -> io::Result<()> {
+    if product.accepted() {
+        check_host_functions(rows, program)?;
+        if let Some(driver) = driver {
+            let launch = crate::driver_inventory::check_program(driver, program, product)
+                .map_err(io::Error::other)?;
+            product.driver_launch = Some(launch);
+        }
+    }
+    Ok(())
+}
+
+/// Each function a driver's host calls resolves to one public, non-generic
+/// function of the program: the first of its paths that names a function.
+pub(crate) fn check_host_functions(
+    rows: &[(String, Vec<DefPath>)],
+    program: &Program<'_>,
+) -> io::Result<()> {
+    for (label, paths) in rows {
+        let Some((path, function)) = paths
+            .iter()
+            .find_map(|path| Some((path, program.function(path)?)))
+        else {
+            let names = paths.iter().map(ToString::to_string).collect::<Vec<_>>();
+            return Err(io::Error::other(format!(
+                "{label}: no function {} in the program",
+                names.join(" or ")
+            )));
+        };
+        if !function.visibility.is_public() {
+            return Err(io::Error::other(format!("{label}: {path} is not pub")));
+        }
+        if function.generics.iter().any(|g| !g.region) {
+            return Err(io::Error::other(format!("{label}: {path} is generic")));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check(
@@ -256,6 +383,7 @@ pub(crate) fn check(
     product: &mut CheckProduct,
     entry: Option<&DefPath>,
     pack: &[ExportSelection],
+    (driver, host_functions): (Option<&DriverProgram>, &[(String, Vec<DefPath>)]),
     test_sources: impl Iterator<Item = SourceId>,
     retained: Option<(ContentHash, &mut Option<Adapters>)>,
 ) -> io::Result<()> {
@@ -266,6 +394,7 @@ pub(crate) fn check(
     }));
     product.fail_calls = Arc::new(fail_calls);
     product.tripwires = Arc::default();
+    let in_process = driver.map(DriverProgram::in_process).unwrap_or_default();
     let mut implemented = Vec::new();
     for f in program.fns.base_len()..program.fns.len() {
         if retained.is_some() {
@@ -288,21 +417,38 @@ pub(crate) fn check(
         Some((shape, slot)) => {
             let key = hirsel_core_ids::encoding::key(
                 "hirsel.dev-export-adapters.v1",
-                &(shape, entry, exports, pack, &selection, implemented),
+                &(
+                    shape,
+                    entry,
+                    exports,
+                    pack,
+                    &selection,
+                    &in_process,
+                    implemented,
+                ),
             )?;
             if let Some(hit) = slot.as_ref().filter(|hit| hit.key == key) {
                 product.pack_exports.clone_from(&hit.pack);
                 product.replay_adapters.clone_from(&hit.replay);
                 product.pack_schema.clone_from(&hit.schema);
                 product.export_declarations.clone_from(&hit.declarations);
+                product.launch_thunks.clone_from(&hit.launch_thunks);
                 product.serving_selection = selection;
-                return Ok(());
+                return check_driver(host_functions, driver, program, product);
             }
             Some((key, slot))
         }
         _ => None,
     };
-    bind_entries(product, program, entry, exports, pack, selection.as_ref())?;
+    bind_entries(
+        product,
+        program,
+        entry,
+        exports,
+        pack,
+        selection.as_ref(),
+        &in_process,
+    )?;
     product.serving_selection = selection;
     check_roles(exports, program, product, test_sources)?;
     if let Some((key, slot)) = retained {
@@ -312,9 +458,10 @@ pub(crate) fn check(
             replay: product.replay_adapters.clone(),
             schema: product.pack_schema.clone(),
             declarations: product.export_declarations.clone(),
+            launch_thunks: product.launch_thunks.clone(),
         });
     }
-    Ok(())
+    check_driver(host_functions, driver, program, product)
 }
 
 fn check_roles(
@@ -403,6 +550,7 @@ fn check_roles(
                         adapter_symbol: meta.adapter_symbol,
                         entry_identity: meta.entry_identity,
                         descriptor_symbol: None,
+                        code_identity: None,
                         signature: meta.signature,
                         spelling: None,
                         waits: true,
@@ -446,6 +594,13 @@ impl CheckProduct {
         &self,
         key: &hirsel_core_ir::Identity,
     ) -> Result<Option<&PackExportDecl>, crate::instances::InstanceStop> {
+        if key.definition.0.name.ends_with("$launch") {
+            return Ok(self.launch_thunks.get(&key.definition).filter(|decl| {
+                decl.module
+                    .identity(decl.module.functions[decl.adapter.index()].instance)
+                    == *key
+            }));
+        }
         if let Some(name) = key.definition.0.name.strip_suffix("$replay_entry") {
             let mut factory = key.definition.clone();
             factory.item_mut().name = name.to_owned();

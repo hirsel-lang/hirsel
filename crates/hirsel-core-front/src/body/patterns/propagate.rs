@@ -192,6 +192,62 @@ impl Cx<'_, '_, '_> {
         (success, value)
     }
 
+    /// `?` on the owned `Result` `value` of type `ty`, whose error type is the
+    /// enclosing function's: the error returns in the enclosing result, and the
+    /// owned success payload follows.
+    pub(in crate::body) fn propagate_value(
+        &mut self,
+        ty: TyId,
+        value: Option<ValueId>,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let (_, success, Some(error)) = self.result_parts(ty)? else {
+            return None;
+        };
+        let Ok(Rep::Place(id)) = self.rep(ty) else {
+            return None;
+        };
+        let subject = Subject {
+            anchors: 0,
+            ty,
+            value,
+            place: None,
+            address: None,
+            owned: true,
+            viewed: false,
+            writable: false,
+        };
+        self.consume(value, n);
+        let no = self.new_block(&[]);
+        let a = self.fields_of(AddressBase::Value(value?), id, n);
+        let tag = self.value(Ty::Scalar(Scalar::U32));
+        self.inst(
+            Inst::Case {
+                result: tag,
+                address: a,
+            },
+            n,
+        );
+        self.pattern_compare(
+            Some(tag),
+            Ty::Scalar(Scalar::U32),
+            1,
+            CompareOp::Eq,
+            Some(no),
+            n,
+        );
+        let error_value = self.pattern_at(subject, Some(1), 0, error, n).value;
+        let wrapped = self.wrap_case(self.fd.result, 1, error, error_value, n);
+        self.anchors.last = 0;
+        self.ret(wrapped, n);
+        self.start(no);
+        let payload = self.pattern_at(subject, Some(0), 0, success, n).value;
+        self.temp(success, payload);
+        payload
+    }
+
+    /// Bare callable paths map the payload. A nullary variant of the expected
+    /// error type, a value path, and any other expression supply the error itself.
     fn mapper_takes_payload(&mut self, n: NodeId, expected: TyId) -> bool {
         if self.kind(n) != NodeKind::Path {
             return false;

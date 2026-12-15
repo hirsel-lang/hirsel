@@ -221,6 +221,7 @@ pub fn stage(
     compiler: hirsel_core_ids::CompilerIdentity,
     directory: &std::path::Path,
     libraries: Option<&std::path::Path>,
+    closed_example: Option<&std::path::Path>,
 ) -> Result<(), Failure> {
     use hirsel_bundled::{HELPER_PACKAGES, TOOLCHAIN};
     use hirsel_pkg::package_content::toolchain_major;
@@ -238,6 +239,16 @@ pub fn stage(
     let manifest = Manifest::parse(&original.bytes, &path)?;
     let package = manifest.package.ok_or("expected a standalone package")?;
     let id = package.id;
+    // A driver's body names its Open client, so it checks only with the author's closed
+    // example bound to that alias (DRV-2); nothing else may stand in for it.
+    let driver = package.open_alias.is_some();
+    if driver && closed_example.is_none() {
+        return Err(format!(
+            "{}: {id} is a driver; pass --closed-example DIR, its author's closed example client",
+            directory.display()
+        )
+        .into());
+    }
     let directory_name = directory.file_name().and_then(|s| s.to_str());
     let key = (id.name.as_str(), id.major);
     let bindings = TOOLCHAIN
@@ -314,14 +325,19 @@ pub fn stage(
     {
         return Err("staged graph differs from the installed package inventory".into());
     }
-    if !ceilings.is_empty() {
+    if !ceilings.is_empty() || closed_example.is_some() {
         member.ceilings = ceilings;
+        // The example is a check-only member: the edited manifest below is all that is staged.
+        let selected = match closed_example {
+            Some(example) => workspace.add_closed_example(example, &id)?,
+            None => id.clone(),
+        };
         let store = PackageSources::with_transport(None, Transport::offline())?;
         let resolution = Resolution::resolve(workspace.with_library_root(libraries), store, true)?;
         let checked = crate::package_audit::check_with_libraries(
             compiler,
             &resolution,
-            Some(&id),
+            Some(&selected),
             libraries,
             false,
         )

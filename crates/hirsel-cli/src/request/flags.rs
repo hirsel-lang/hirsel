@@ -360,14 +360,17 @@ impl CompilerFlags {
                 | Opt::Frozen
                 | Opt::HostState(_)
                 | Opt::InspectCore
+                | Opt::InspectDriver
                 | Opt::InspectFilter(_)
                 | Opt::InspectLibrary
                 | Opt::InspectModule(_)
                 | Opt::InspectStd
                 | Opt::Interface
                 | Opt::Locked
+                | Opt::DevMember(_)
                 | Opt::Offline
                 | Opt::PackageStore(_)
+                | Opt::ClosedExample(_)
                 | Opt::ProfKernel
                 | Opt::ProfMem(_)
                 | Opt::ProfOut(_)

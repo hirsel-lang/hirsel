@@ -53,7 +53,7 @@ fn setup_deployed_exec_fixture() -> (Fixture, PathBuf, PathBuf, String) {
         manifest
             .replace(
                 "program: Some(",
-                "build: Some(Build(root_limit: Some(1610612736))),\n    deploy: Some(Deploy(places: [])),\n    program: Some(",
+                "build: Some(Build(root_limit: Some(1610612736))),\n    program: Some(",
             )
             .replacen(
                 entry,
@@ -68,11 +68,11 @@ fn setup_deployed_exec_fixture() -> (Fixture, PathBuf, PathBuf, String) {
     let source_path = fixture.law.path("runner/dev_place.hirsel");
     let source = fs::read_to_string(&source_path).unwrap();
     let updated = source.replacen(
-        "    trace_sink: Telemetry,\n) -> Result[(), Exit] waits {",
-        "    trace_sink: Telemetry,\n    _exec: Exec,\n) -> Result[(), Exit] waits {",
+        "    trace_sink: Telemetry,\n",
+        "    trace_sink: Telemetry,\n    _exec: Exec,\n",
         2,
     );
-    assert_ne!(updated, source);
+    assert_eq!(updated.matches("_exec: Exec,").count(), 2);
     fs::write(&source_path, updated).unwrap();
     (fixture, policy_path, image, sha256)
 }

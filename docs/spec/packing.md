@@ -1342,6 +1342,19 @@ No payload read, transmute, drop, partial consumption, codec invocation or slot 
 occurs on that path. Programs that choose a conversion use their own codec while the old
 type is still available.
 
+### Provider designations
+
+A provider input reaches guest code as a `HandleV1` word: a 32-bit slot index and a
+nonzero 32-bit generation in one execution generation's provider table. The word
+names no execution, so custody rests on two rules. The host delivers a word only into
+the execution generation that issued it, and every use checks the designation's exact
+provider input type and permitted operation before acting. Host supply and checked
+attenuation, which narrows the permitted operations under a fresh slot, are the only
+sources of a designation. Retiring a slot advances its generation before the index is
+reused, and retiring an execution generation retires every slot it issued, so a word
+from a retired slot or generation is refused as stale. A word with generation zero or
+an index never issued is refused as unknown.
+
 ## PACK-17: Runner installed image and Place instance
 
 An `InstalledImage` belongs to one admitted native realization. The installer resolves

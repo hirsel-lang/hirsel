@@ -476,6 +476,15 @@ pub enum Event {
     DevLaunch(u64, String, Vec<u8>, Vec<ServiceArg>, Mode),
     DevAccept(u64, Child, PlaceReady),
     DevEdit(u64, Child, HostCommand),
+    /// A dev Hub member's checked Published class lines, each with its admitted Places
+    /// parameter slot in image `assembly`, and the lines its developer approved.
+    DevClasses(
+        u64,
+        String,
+        Vec<u8>,
+        Vec<(u32, crate::operator::ClassLine)>,
+        Vec<crate::operator::ClassLine>,
+    ),
     InstalledHubBindings(Child, Vec<u8>),
     ForkPointRead(Attempt, u64, Vec<u8>),
     BucketForkFounded(Attempt, u64, u64, Vec<u8>),

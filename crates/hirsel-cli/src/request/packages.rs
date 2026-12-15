@@ -262,6 +262,32 @@ pub(super) fn run(
             .ok_or_else(|| format!("{} has no workspace manifest", dir.display()))?
             .with_library_root(libraries);
         let selected = workspace.selected()?.clone();
+        let example = invocation.options.iter().find_map(|option| match option {
+            Opt::ClosedExample(example) => Some(Path::new(example)),
+            _ => None,
+        });
+        // A driver checks only with its author's closed example bound to its Open alias
+        // (DRV-2), in a resolution of its own that the archive, lock and output never see.
+        let example = match (
+            workspace.members[&selected].package.open_alias.is_some(),
+            example,
+        ) {
+            (true, None) => {
+                return Err(format!(
+                    "pack: {selected} is a driver; pass --closed-example DIR, its author's closed example client"
+                )
+                .into());
+            }
+            (_, Some(example)) => {
+                let mut checked = Workspace::discover_pack(dir)?
+                    .ok_or_else(|| format!("{} has no workspace manifest", dir.display()))?
+                    .with_library_root(libraries);
+                let id = checked.add_closed_example(example, &selected)?;
+                let resolved = Resolution::resolve(checked, store.clone(), offline)?;
+                Some((resolved, id, example))
+            }
+            (false, None) => None,
+        };
         let mut resolution = Resolution::resolve_pack(workspace, store, offline, &selected)?;
         let lock = Lock::compare(&resolution, mode)?;
         let check = hirsel_cli_args::COMMANDS
@@ -270,16 +296,23 @@ pub(super) fn run(
             .unwrap();
         for member in resolution.pack_checks(&selected) {
             let manifest = &resolution.workspace.members[member].manifest_path;
+            let (resolved, checked_id, directory) = match &example {
+                Some((resolved, id, example)) if member == &selected => (resolved, id, *example),
+                _ => (&resolution, member, manifest.parent().unwrap()),
+            };
             let checked = (|| {
-                let app = resolution.package_dir(
-                    member,
+                let app = resolved.package_dir(
+                    checked_id,
                     false,
                     hirsel_core_driver::installation::installed_packages,
                 )?;
                 let invocation = Request {
                     command: check,
-                    options: invocation.options.clone(),
-                    positional: Some(manifest.parent().unwrap().to_str().unwrap().to_owned()),
+                    options: (invocation.options.iter())
+                        .filter(|option| !matches!(option, Opt::ClosedExample(_)))
+                        .cloned()
+                        .collect(),
+                    positional: Some(directory.to_str().unwrap().to_owned()),
                     arguments: Vec::new(),
                     typed: Vec::new(),
                 };
@@ -515,4 +548,283 @@ pub(super) fn images(
         meter.result.image_selection = Some("image used: package images".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use hirsel_driver_fixtures::package_entry;
+    use hirsel_native_fixtures::PackageLaw;
+    use hirsel_pkg::package_content::{EXTENDED_CONTENT_VERSION, PackageArchive};
+
+    const DRIVER_MANIFEST: &str = r#"pkg_v1.Package(
+    name: "acme.example/widget_driver",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "widget_driver")],
+    dependencies: [("client", Open)],
+    program: Some(Program(
+        entry: Some(ExportsOnly),
+        exports: Some([
+            ("invoke", Export(role: Host, module: Some("widget_driver"), function: "invoke")),
+        ]),
+    )),
+)
+"#;
+
+    const EXAMPLE_SENTINEL: &str = "widget_driver_example_sentinel_918273";
+
+    fn example_manifest(path: &str) -> String {
+        format!(
+            r#"pkg_v1.Package(
+    name: "acme.example/widget_driver_example",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "widget_driver_example")],
+    dependencies: [],
+    program: Some(Program(
+        grants: Some([]),
+        driver: Some(Path(
+            package: "acme.example/widget_driver",
+            major: 1,
+            path: "{path}",
+            authority: [],
+        )),
+    )),
+)
+"#
+        )
+    }
+
+    #[test]
+    fn pack_third_party_driver_with_path_closed_example_and_consume_from_store_offline() {
+        let law = PackageLaw::new();
+        law.write("driver/hirsel.hcfg", DRIVER_MANIFEST);
+        law.write(
+            "driver/main.hirsel",
+            "pub fn invoke(n: u64) -> u64 {\n    client.compute(n) + 1u64\n}\n",
+        );
+        law.write(
+            "driver/fixtures/example_client/hirsel.hcfg",
+            &example_manifest("../.."),
+        );
+        law.write(
+            "driver/fixtures/example_client/main.hirsel",
+            format!("// {EXAMPLE_SENTINEL}\npub fn compute(n: u64) -> u64 {{\n    n * 2u64\n}}\n"),
+        );
+
+        // Packing a driver without --closed-example is refused.
+        PackageLaw::refuse(
+            law.run(&["pack", "driver", "--output", "missing.hpkg"]),
+            "pack: acme.example/widget_driver@1 is a driver; pass --closed-example DIR, its author's closed example client",
+        );
+        assert!(!law.path("missing.hpkg").exists());
+        assert!(!law.path("driver/hirsel.lock").exists());
+
+        // If the driver body calls a missing symbol on `client`, packing refuses and writes nothing.
+        law.write(
+            "driver/main.hirsel",
+            "pub fn invoke(n: u64) -> u64 {\n    client.missing_symbol(n) + 1u64\n}\n",
+        );
+        let (status, stdout, stderr) = law.run(&[
+            "pack",
+            "driver",
+            "--closed-example",
+            "driver/fixtures/example_client",
+            "--output",
+            "broken.hpkg",
+        ]);
+        assert_eq!(status, Some(2), "{stdout}\n{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains("missing_symbol"), "{stderr}");
+        assert!(
+            stderr.ends_with(
+                "hirsel: pack: driver/hirsel.hcfg does not check; nothing was written\n"
+            ),
+            "{stderr}"
+        );
+        assert!(!law.path("broken.hpkg").exists());
+        assert!(!law.path("driver/hirsel.lock").exists());
+
+        // Restore valid driver body and pack with --closed-example using DriverTarget::Path.
+        law.write(
+            "driver/main.hirsel",
+            "pub fn invoke(n: u64) -> u64 {\n    client.compute(n) + 1u64\n}\n",
+        );
+        let packed = PackageLaw::pass(law.run(&[
+            "pack",
+            "driver",
+            "--closed-example",
+            "driver/fixtures/example_client",
+            "--output",
+            "widget_driver.hpkg",
+        ]));
+        let line = packed.lines().next().expect("pack prints head line");
+        assert!(
+            line.starts_with("acme.example/widget_driver@1 1.0.0 sha256:"),
+            "{packed}"
+        );
+        assert_eq!(packed.lines().count(), 1, "{packed}");
+        let root = line.split_whitespace().last().unwrap().to_owned();
+
+        // Stored canonical content uses v8 (0x08) encoding and leaks zero example bytes.
+        let stored_bytes = std::fs::read(law.path(&package_entry("packages", &root))).unwrap();
+        assert_eq!(stored_bytes[0], EXTENDED_CONTENT_VERSION as u8);
+        assert!(
+            !stored_bytes
+                .windows(EXAMPLE_SENTINEL.len())
+                .any(|w| w == EXAMPLE_SENTINEL.as_bytes()),
+            "closed example leaked into stored content"
+        );
+        assert!(
+            !stored_bytes
+                .windows(b"widget_driver_example".len())
+                .any(|w| w == b"widget_driver_example"),
+            "closed example identity leaked into stored content"
+        );
+
+        // Archive holds only the driver, zero example bytes, and zero example lock rows.
+        let archive_bytes = std::fs::read(law.path("widget_driver.hpkg")).unwrap();
+        assert!(
+            !archive_bytes
+                .windows(EXAMPLE_SENTINEL.len())
+                .any(|w| w == EXAMPLE_SENTINEL.as_bytes()),
+            "closed example leaked into archive"
+        );
+        let archive = PackageArchive::open(&law.path("widget_driver.hpkg"), false).unwrap();
+        assert_eq!(archive.entries.len(), 1);
+        let head = &archive.entries[&archive.head].content;
+        assert_eq!(head.id.to_string(), "acme.example/widget_driver@1");
+        assert_eq!(head.extension.open_alias(), Some("client"));
+        if law.path("driver/hirsel.lock").exists() {
+            let lock = std::fs::read_to_string(law.path("driver/hirsel.lock")).unwrap();
+            assert!(!lock.contains("widget_driver_example"), "{lock}");
+        }
+
+        // Remove source driver and archive so consumption strictly uses the package store offline.
+        std::fs::remove_dir_all(law.path("driver")).unwrap();
+        std::fs::remove_file(law.path("widget_driver.hpkg")).unwrap();
+
+        law.write(
+            "consumer/hirsel.hcfg",
+            format!(
+                r#"pkg_v1.Package(
+    name: "local/widget_consumer",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "widget_consumer")],
+    dependencies: [],
+    program: Some(Program(
+        grants: Some([]),
+        driver: Some(Published(
+            package: "acme.example/widget_driver",
+            major: 1,
+            root: "{root}",
+            locator: Store,
+            authority: [],
+        )),
+    )),
+)
+"#
+            ),
+        );
+        law.write(
+            "consumer/main.hirsel",
+            "pub fn compute(n: u64) -> u64 {\n    n + 10u64\n}\n",
+        );
+        PackageLaw::pass(law.run(&["check", "consumer", "--offline"]));
+        PackageLaw::pass(law.run(&["lock", "consumer", "--offline"]));
+        // `inspect --driver` reads the stored driver's export, sources gone.
+        let inspected =
+            PackageLaw::pass(law.run(&["inspect", "consumer", "--driver", "--json", "--offline"]));
+        let view = &serde_json::from_str::<serde_json::Value>(&inspected).unwrap()["result"];
+        assert_eq!(view["status"], "checked", "{view}");
+        assert_eq!(view["entry"]["kind"], "exports_only");
+        let invoke = &view["exports"][0];
+        assert_eq!(invoke["key"], "invoke");
+        assert_eq!(
+            invoke["function"]["signature"],
+            "pub fn invoke(n: u64) -> u64"
+        );
+
+        // Removing the required client symbol causes offline check against the stored v8 driver to fail.
+        law.write(
+            "consumer/main.hirsel",
+            "pub fn other(n: u64) -> u64 {\n    n + 10u64\n}\n",
+        );
+        let (status, stdout, stderr) = law.run(&["check", "consumer", "--offline"]);
+        assert_eq!(status, Some(1), "{stdout}\n{stderr}");
+        assert!(stderr.contains("compute"), "{stderr}");
+    }
+
+    #[test]
+    fn pack_closed_example_refuses_non_driver_and_wrong_path() {
+        let law = PackageLaw::new();
+
+        // Non-driver package given --closed-example is refused.
+        law.write(
+            "plain/hirsel.hcfg",
+            r#"pkg_v1.Package(
+    name: "acme.example/plain_lib",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "plain_lib")],
+    dependencies: [],
+)
+"#,
+        );
+        law.write("plain/main.hirsel", "pub fn answer() -> u64 { 42u64 }\n");
+        law.write("example_plain/hirsel.hcfg", &example_manifest("../plain"));
+        law.write(
+            "example_plain/main.hirsel",
+            "pub fn compute(n: u64) -> u64 { n }\n",
+        );
+        PackageLaw::refuse(
+            law.run(&[
+                "pack",
+                "plain",
+                "--closed-example",
+                "example_plain",
+                "--output",
+                "plain.hpkg",
+            ]),
+            "--closed-example example_plain: acme.example/plain_lib@1 declares no Open dependency and is not a driver",
+        );
+        assert!(!law.path("plain.hpkg").exists());
+
+        // Example whose Path(...) points to a different directory (even one with the same manifest) is refused.
+        law.write("driver/hirsel.hcfg", DRIVER_MANIFEST);
+        law.write(
+            "driver/main.hirsel",
+            "pub fn invoke(n: u64) -> u64 { client.compute(n) }\n",
+        );
+        law.write("other_driver/hirsel.hcfg", DRIVER_MANIFEST);
+        law.write(
+            "other_driver/main.hirsel",
+            "pub fn invoke(n: u64) -> u64 { client.compute(n) }\n",
+        );
+        law.write(
+            "example_wrong/hirsel.hcfg",
+            &example_manifest("../other_driver"),
+        );
+        law.write(
+            "example_wrong/main.hirsel",
+            "pub fn compute(n: u64) -> u64 { n }\n",
+        );
+        PackageLaw::refuse(
+            law.run(&[
+                "pack",
+                "driver",
+                "--closed-example",
+                "example_wrong",
+                "--output",
+                "wrong.hpkg",
+            ]),
+            "--closed-example example_wrong: acme.example/widget_driver_example@1: program.driver: ../other_driver does not point to acme.example/widget_driver@1",
+        );
+        assert!(!law.path("wrong.hpkg").exists());
+    }
 }

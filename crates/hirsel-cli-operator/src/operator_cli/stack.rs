@@ -44,19 +44,20 @@ pub(super) fn submit(
     compiler: hirsel_core_ids::CompilerIdentity,
     inputs: Inputs,
     declaration: Declaration,
+    stack_name: String,
     target: &Target,
     request: &[u8],
     plan: bool,
     approve: Option<&DeployApprove>,
     wait: Option<&Wait>,
     env: &mut Envelope,
+    before_effects: &dyn Fn() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let authority = target.authority()?;
     let bounds = target.bounds(authority, wait.map(Wait::observer))?;
     let mut children = Vec::new();
     let mut roots = Vec::new();
     let mut desired = None;
-    let mut first_root = None;
     let mut prepared_roots = Vec::new();
     let mut preflight = hirsel_cli_launcher::toolchain::TemplatePreflight::new(compiler);
     for name in declaration.members() {
@@ -64,9 +65,6 @@ pub(super) fn submit(
             .group(name)
             .map_err(|why| Failure::input("manifest", why))?;
         let job = group.job;
-        if !job && first_root.is_none() {
-            first_root = Some(name.to_owned());
-        }
         desired = Some(hex::encode(&group.desired_digest));
         let dependencies = group.dependencies.clone();
         let mut hasher = Sha256::new();
@@ -86,6 +84,7 @@ pub(super) fn submit(
         )?;
         prepared_roots.push((name, prior, inputs, prepared, loc, id, dependencies, job));
     }
+    let mut observed = Vec::new();
     for (name, prior, inputs, prepared, loc, id, dependencies, job) in prepared_roots {
         let subject = match prior {
             Some(r) => r.precondition()?,
@@ -101,6 +100,10 @@ pub(super) fn submit(
         {
             return Err(super::repair::untrusted_author());
         }
+        observed.push((name, subject, inputs, prepared, loc, id, dependencies, job));
+    }
+    before_effects()?;
+    for (name, subject, inputs, prepared, loc, id, dependencies, job) in observed {
         let ask = save_intent(
             &loc,
             &id,
@@ -122,10 +125,7 @@ pub(super) fn submit(
         ));
     }
     let revision = StackPlan {
-        name: declaration
-            .stack_name
-            .or(first_root)
-            .ok_or_else(|| Failure::input("manifest", "missing stack root"))?,
+        name: stack_name,
         previous: declaration.previous,
         parallel: roots.len() as u64,
         roots,

@@ -537,7 +537,7 @@ pub(super) fn finish(
             };
             env.set_outcome("Built", effect);
         }
-        env.set_result(result_val);
+        env.set_result(output.driver_view.clone().unwrap_or(result_val));
         let all_diags = collect_output_diagnostics(output, build);
         if let Some(resource) = output.resources.first() {
             let refusal = Refusal::new(
@@ -584,6 +584,7 @@ pub(super) fn finish(
         }
         env.render(true);
     } else {
+        crate::inspect::driver::print(output.driver_view.as_ref());
         render_diagnostics(
             sources,
             &output.diagnostics,
@@ -680,6 +681,7 @@ pub(super) fn finish(
                     image: path,
                     argv,
                     env,
+                    reserved: hirsel_core_net::ReservedEnv::EMPTY,
                     mode,
                     keep: run_output.take(),
                     json_helper: fleet_sim

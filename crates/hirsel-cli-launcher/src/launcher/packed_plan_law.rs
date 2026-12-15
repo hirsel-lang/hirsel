@@ -69,29 +69,55 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
     );
     let clean = template("pack7_clean", "    Ok(x + 1u64)\n");
     let clean_other = template("pack7_clean_other", "    Ok(x + 2u64)\n");
+    let release = work.join("release");
+    for key in ["hub", "tmpl"] {
+        fs::create_dir_all(release.join(key)).unwrap();
+        fs::write(
+            release.join(key).join("hirsel.hcfg"),
+            format!(
+                r#"pkg_v1.Package(name: "local/{key}", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([Clock, Random]))))"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            release.join(key).join("main.hirsel"),
+            "pub fn main() -> Result[(), ()] { Ok(()) }\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        release.join("hirsel.hcfg"),
+        r#"pkg_v1.Workspace(members: ["hub", "tmpl"])"#,
+    )
+    .unwrap();
+    fs::write(
+        release.join("app.hirsel"),
+        r#"pub fn compose() -> app.App {
+    let hub = app.place("hub", "hub")
+    let tmpl = app.template("tmpl", "tmpl")
+    app.new("release", [
+        app.host(hub),
+        app.class(hub, "apps", app.pinned(tmpl), 4u64, 268435456u64, app.Keep, app.Packed, false),
+    ])
+}
+"#,
+    )
+    .unwrap();
     let plan = |recipe: &str| {
-        let manifest = work.join("stack.hcfg");
-        fs::write(&manifest, format!(r#"pkg_v1.Stack(members: [
-    ("hub", StackMember(role: Root, recipe: Some("{clean}"), trusted: Some(true), package: Package(
-        name: "local/hub", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-        sources: [], dependencies: [], program: Some(Program(grants: Some([Clock, Random]))),
-        deploy: Some(Deploy(places: [Class(param: "apps", code: Pinned("tmpl"), children: 4, retire: Keep)])),
-    ))),
-    ("tmpl", StackMember(role: Template, recipe: Some("{recipe}"), package: Package(
-        name: "local/tmpl", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-        sources: [], dependencies: [], program: Some(Program(grants: Some([Clock, Random]))),
-        deploy: Some(Deploy(places: [])),
-    ))),
-])"#)).unwrap();
         command(work)
             .args([
                 "deploy",
                 "--plan",
                 "--offline",
                 "--json",
-                "stack.hcfg",
-                "--code-store",
+                "release",
+                "--recipe",
             ])
+            .arg(format!("hub={clean}"))
+            .arg("--recipe")
+            .arg(format!("tmpl={recipe}"))
+            .args(["--set", "deploy.trusted.hub=true", "--code-store"])
             .arg(&code)
             .output()
             .unwrap()

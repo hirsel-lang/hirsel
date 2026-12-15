@@ -13,6 +13,21 @@ pub enum Packing {
 mod stage;
 pub use stage::PackedStage;
 
+/// A start or end of a child the session's Catalog runs that serves no member: a class
+/// child, named by its PlaceKey.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClassChild {
+    /// The child started, keeping its Store in `store`.
+    Started {
+        child: Child,
+        store: Option<PathBuf>,
+    },
+    Ended {
+        child: Child,
+        status: Status,
+    },
+}
+
 /// Dev's packed serving (docs/spec/launch.md "Serving executor"): an in-process launcher
 /// whose dev Catalog holds one group per App member, named by its exact member key, each on
 /// its own persisted Place. One session's members share it. Each member's pack host serves
@@ -21,12 +36,18 @@ pub use stage::PackedStage;
 /// Runner and publishes it, with no process start, link or describe child.
 pub struct Packed {
     launcher: Launcher<DevImages>,
-    history: Option<history::History>,
+    history: BTreeMap<String, history::History>,
     members: BTreeMap<String, Serving>,
     /// Members whose serving child ended while no wait of theirs observed it, with its
-    /// status, until [`Packed::ended`] takes it.
+    /// status, until [`Packed::reap`] takes it.
     ended: BTreeMap<String, Status>,
+    /// Class children's starts and ends, until [`Packed::reap`] takes them.
+    children: Vec<ClassChild>,
     timing: DevTiming,
+    state: PathBuf,
+    approval: approval::ClassApproval,
+    /// The session's member count and the headroom its Catalog started with.
+    started: (u64, approval::Headroom),
     _staged: Option<tempfile::TempDir>,
 }
 
@@ -87,21 +108,62 @@ impl Packed {
             .supervisor
             .supervise_dev_pack_host(pack_host, state.clone());
         launcher.supervisor.dev_trace = Some(telemetry);
-        launcher.start_package_catalog(compiler, &state, program, members)?;
+        let approval = approval::ClassApproval::load(&state)?;
+        let headroom = approval.headroom(members)?;
+        launcher.start_package_catalog(compiler, &state, program, (members, headroom))?;
         Ok(Self {
             launcher,
-            history: None,
+            history: BTreeMap::new(),
             members: BTreeMap::new(),
             ended: BTreeMap::new(),
+            children: Vec::new(),
             timing,
+            state,
+            approval,
+            started: (members, headroom),
             _staged: staged,
         })
     }
 
-    pub fn set_history(&mut self, history: history::History) {
-        if self.timing.desk_timeline_bytes != 0 && self.history.is_none() {
-            self.history = Some(history);
+    pub fn set_history(&mut self, member: &str, history: history::History) {
+        if self.timing.desk_timeline_bytes != 0 {
+            self.history.entry(member.to_owned()).or_insert(history);
         }
+    }
+
+    /// Record the developer's explicit approval of `lines` as `member`'s class scope. Only
+    /// a developer's confirmation may call this. Returns whether the session must restart
+    /// before the Catalog admits the approved children's headroom.
+    pub fn approve_classes(
+        &mut self,
+        member: &str,
+        lines: Vec<crate::operator::ClassLine>,
+    ) -> io::Result<bool> {
+        let (members, started) = self.started;
+        let headroom = self.approval.approve(
+            &self.state,
+            member,
+            lines,
+            (members, crate::host::host_memory_capacity_bytes()),
+        )?;
+        Ok(headroom.max_places > started.max_places)
+    }
+
+    /// Hand `member`'s checked Published class lines for image `assembly`, each with its
+    /// admitted Places slot, to the Catalog beside the developer's approval. The Catalog
+    /// refuses lines beyond that approval before anything starts.
+    pub fn classes(
+        &mut self,
+        member: &str,
+        assembly: [u8; 32],
+        checked: &[(u32, crate::operator::ClassLine)],
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let approval = &self.approval;
+        let request = |id| approval.request(id, member, &assembly, checked);
+        self.launcher
+            .ask_package_catalog(member, request, self.timing, &stopped)?;
+        Ok(())
     }
 
     /// Register `member`, whose group serves on `listener` and whose Place runs in `workdir`
@@ -196,6 +258,12 @@ impl Packed {
                         desk.answer(ask, pin, reply);
                     }
                 }
+                Event::Launched(child, _) => {
+                    if !self.members.contains_key(&child.group.name) {
+                        let store = self.launcher.supervisor.store_of(&child);
+                        self.children.push(ClassChild::Started { child, store });
+                    }
+                }
                 Event::Ended(child, end) => {
                     if let Some(member) = self.member_of(&child) {
                         if let Some(mut old) =
@@ -205,6 +273,11 @@ impl Packed {
                             route.teardown();
                         }
                         self.ended.insert(member, end.status);
+                    } else if !self.members.contains_key(&child.group.name) {
+                        self.children.push(ClassChild::Ended {
+                            child: child.clone(),
+                            status: end.status,
+                        });
                     }
                     kept.push(Event::Ended(child, end));
                 }
@@ -232,10 +305,15 @@ impl Packed {
         Ok(())
     }
 
-    /// Take the status `member`'s serving child ended with, once no wait of its own
-    /// observed that end.
-    pub fn ended(&mut self, member: &str) -> Option<Status> {
-        self.ended.remove(member)
+    /// Turn once, then take the status `member`'s serving child ended with, once no wait of
+    /// its own observed that end, and the class children's starts and ends since the last
+    /// reap, in order.
+    pub fn reap(&mut self, member: &str) -> io::Result<(Option<Status>, Vec<ClassChild>)> {
+        self.turn()?;
+        Ok((
+            self.ended.remove(member),
+            std::mem::take(&mut self.children),
+        ))
     }
 
     /// `member`'s serving child's next answer, or why it gave none.
@@ -442,7 +520,7 @@ impl Packed {
             self.timing,
             stopped,
         )?;
-        if let Some(history) = &self.history
+        if let Some(history) = self.history.get(member)
             && let Some(mut route) = history.catalogued(member, ready, self.timing)
         {
             if let Some(command) = route.issue() {
@@ -620,7 +698,7 @@ impl Packed {
 
 impl Drop for Packed {
     fn drop(&mut self) {
-        if self.history.is_some() {
+        if !self.history.is_empty() {
             while let Some(member) = self
                 .members
                 .iter()

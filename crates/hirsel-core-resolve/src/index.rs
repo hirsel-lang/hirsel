@@ -1,5 +1,6 @@
 use hirsel_core_ids::published::{Map, Publisher, Table};
 use hirsel_core_ids::{DefPath, ItemPath, PackageId};
+use hirsel_core_layout::driver_abi::FieldBoundDecl;
 use hirsel_core_syntax::{Item, NodeId, NodeKind, Span, Symbol, Symbols};
 use std::sync::Arc;
 mod image;
@@ -326,6 +327,9 @@ pub struct NameIndex {
     test_aliases: std::collections::BTreeSet<(PackageKey, Symbol)>,
     #[serde(skip)]
     test_sources: std::collections::BTreeSet<SourceId>,
+    /// Each package's manifest field bounds (LANG-22); a package without any is absent.
+    #[serde(skip)]
+    pub field_bounds: std::collections::BTreeMap<PackageKey, Vec<FieldBoundDecl>>,
     bound_aliases: std::collections::BTreeMap<DefinitionId, Vec<Symbol>>,
     member_names: Table<Symbol>,
     variants: Vec<(Symbol, DefinitionId)>,
@@ -390,6 +394,7 @@ impl NameIndex {
             dependencies: Table::default(),
             test_aliases: Default::default(),
             test_sources: Default::default(),
+            field_bounds: Default::default(),
             bound_aliases: Default::default(),
             member_names: Table::default(),
             variants: vec![],

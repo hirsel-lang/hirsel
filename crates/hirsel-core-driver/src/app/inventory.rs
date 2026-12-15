@@ -49,6 +49,16 @@ pub fn grant_text(g: &Grant) -> String {
     }
 }
 
+/// The first writable Dir is bound to the Store identity. Select it before decoding
+/// merges directory variants into one list of slots.
+pub fn class_grants(grants: &[Grant]) -> impl Iterator<Item = &Grant> {
+    let store = grants.iter().position(|g| matches!(g, Grant::Dir(_)));
+    grants
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, grant)| (Some(i) != store).then_some(grant))
+}
+
 pub(super) struct Package {
     pub id: String,
     pub entries: BTreeMap<String, Vec<(String, String)>>,
@@ -62,22 +72,10 @@ impl Package {
         self.grants.iter().map(grant_text).collect()
     }
 
-    /// Exclude the identity-bound Store `Dir` slot from class ceilings while keeping
-    /// `requested()` intact for the package itself.
     pub fn class_ceiling(&self) -> Vec<String> {
-        let mut skipped_store_dir = false;
-        self.grants
-            .iter()
-            .filter(|g| {
-                if !skipped_store_dir && matches!(g, Grant::Dir(_)) {
-                    skipped_store_dir = true;
-                    return false;
-                }
-                true
-            })
-            .map(grant_text)
-            .collect()
+        class_grants(&self.grants).map(grant_text).collect()
     }
+
     pub fn check(&self, r: &Fact, function: &str) -> Result<(), String> {
         if matches!(
             r.kind,
@@ -268,7 +266,7 @@ impl Capture {
             .bytes;
         let manifest = cfg::Package::read(&bytes, Limits::default())
             .map_err(|e| e.render(Some(&path), &bytes))?;
-        if !manifest.sources.is_empty() || manifest.deploy.is_some() || manifest.foreign.is_some() {
+        if !manifest.sources.is_empty() || manifest.foreign.is_some() {
             return Err("expected a manifest-only template".into());
         }
         let grants = manifest

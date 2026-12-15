@@ -57,6 +57,7 @@ impl GuestCache {
             environment,
             &request.entry,
             crate::program_exports::declared(request),
+            crate::program_exports::host_functions(request),
             policy,
             selection,
             signature,

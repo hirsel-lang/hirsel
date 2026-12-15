@@ -5,15 +5,15 @@ fn deploy_ergonomics_cli_grammar() {
     for args in [
         vec![
             "deploy",
-            "deploy/stack.hcfg",
+            "deploy/release",
             "--plan",
             "--offline",
             "--plan-out",
             "plan.json",
         ],
-        vec!["deploy", "deploy/stack.hcfg", "--approve", "held"],
-        vec!["deploy", "deploy/stack.hcfg", "--approve", "all"],
-        vec!["deploy", "deploy/stack.hcfg", "--approve", "@plan.json"],
+        vec!["deploy", "deploy/release", "--approve", "held"],
+        vec!["deploy", "deploy/release", "--approve", "all"],
+        vec!["deploy", "deploy/release", "--approve", "@plan.json"],
     ] {
         assert!(accepts(&args), "{args:?}");
     }
@@ -23,126 +23,80 @@ fn deploy_ergonomics_cli_grammar() {
 mod dogfood;
 
 #[test]
-fn multi_root_stack_supports_member_tenant_trusted_and_scoped_settings() {
-    use super::{config, finite::Envelope, submit};
-    use hirsel_cli_args::{Action, Invocation, parse};
+fn release_places_take_member_tenant_trusted_and_scoped_settings() {
+    use super::{
+        app_fixture::{Member, workspace},
+        config,
+        finite::Envelope,
+        submit,
+    };
     use std::fs;
 
     let temp = crate::operator_cli::test_root::operator_test_root();
-    let root = temp.path();
-    let recipe_hub = "1".repeat(64);
-    let recipe_int = "2".repeat(64);
-    let manifest_path = root.join("cenote-stack.hcfg");
-    let manifest = format!(
-        r#"pkg_v1.Stack(
-    members: [
-        ("cenote-hub", StackMember(
-            role: Root,
-            recipe: Some("{recipe_hub}"),
-            tenant: Some("cenote"),
-            trusted: Some(true),
-            package: Package(
-                name: "local/cenote-hub",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [("main.hirsel", "main")],
-                dependencies: [],
-                program: Some(Program(grants: Some([Clock]))),
-                deploy: Some(Deploy(
-                    serve: Some([Http(["hub.cenote.test"])]),
-                    memory_bytes: Some(268435456),
-                    places: [],
-                    keep: Some(Keep(recordings_days: Some(7))),
-                )),
-            ),
-        )),
-        ("cenote-integrations", StackMember(
-            role: Root,
-            recipe: Some("{recipe_int}"),
-            package: Package(
-                name: "local/cenote-integrations",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [("main.hirsel", "main")],
-                dependencies: [],
-                program: Some(Program(grants: Some([Clock]))),
-                deploy: Some(Deploy(
-                    serve: Some([Http(["int.cenote.test"])]),
-                    memory_bytes: Some(134217728),
-                    places: [],
-                    tenant: Some("cenote"),
-                    trusted: Some(false),
-                )),
-            ),
-        )),
-    ],
-)"#
+    let root = temp.path().join("release");
+    workspace(
+        &root,
+        &[Member::plain("front"), Member::plain("worker")],
+        &[
+            "app.host(front)".into(),
+            "app.host(worker)".into(),
+            r#"http.publish(http.site("front.example.test", front))"#.into(),
+            r#"http.publish(http.site("worker.example.test", worker))"#.into(),
+            "app.limits(front, 268435456u64)".into(),
+            "app.retention(front, 604800u64)".into(),
+        ],
     );
-    fs::write(&manifest_path, &manifest).unwrap();
+    let bound = [("front", "1"), ("worker", "2")].map(|(k, d)| (k.to_owned(), d.repeat(64)));
+    let recipes = bound.iter().cloned().collect();
+    let read = |settings: &[&str]| {
+        let settings = settings.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        config::Declaration::open(hirsel_compiler_id::IDENTITY, &root, &settings, &recipes)
+    };
 
-    let settings = vec![
-        "deploy.listen.cenote-hub=127.0.0.1:8400".into(),
-        "deploy.listen.cenote-integrations=127.0.0.1:8401".into(),
-        r#"deploy.arguments.cenote-hub=["--auth-listen","0.0.0.0:3044"]"#.into(),
-        r#"deploy.arguments.cenote-integrations=["--worker"]"#.into(),
-        "deploy.trusted=true".into(),
-    ];
-    let decl = config::Declaration::read(&manifest_path, &settings).unwrap();
-
-    let hub = decl.group("cenote-hub").unwrap();
-    assert_eq!(hub.registration.name, "cenote-hub");
-    assert_eq!(hub.registration.tenant, "cenote");
-    assert!(hub.registration.trusted);
-    assert_eq!(hub.registration.listen, "127.0.0.1:8400");
+    let decl = read(&[
+        "deploy.listen.front=127.0.0.1:8400",
+        "deploy.listen.worker=127.0.0.1:8401",
+        r#"deploy.arguments.front=["--auth-listen","0.0.0.0:3044"]"#,
+        r#"deploy.arguments.worker=["--worker"]"#,
+        "deploy.tenant.front=example",
+        "deploy.tenant.worker=example",
+        "deploy.trusted=true",
+        "deploy.trusted.worker=false",
+    ])
+    .unwrap();
+    let front = decl.group("front").unwrap();
+    assert_eq!(front.registration.name, "front");
+    assert_eq!(front.registration.tenant, "example");
+    assert!(front.registration.trusted);
+    assert_eq!(front.registration.listen, "127.0.0.1:8400");
+    assert_eq!(front.registration.memory, Some(268435456));
     assert_eq!(
-        hub.registration.record.as_ref().map(|r| r.retention_s),
+        front.registration.record.as_ref().map(|r| r.retention_s),
         Some(7 * 86400)
     );
     assert!(
-        hub.registration
+        front
+            .registration
             .args
             .ends_with(&["--auth-listen".into(), "0.0.0.0:3044".into()])
     );
+    let worker = decl.group("worker").unwrap();
+    assert_eq!(worker.registration.tenant, "example");
+    assert!(!worker.registration.trusted);
+    assert_eq!(worker.registration.listen, "127.0.0.1:8401");
+    assert!(worker.registration.args.ends_with(&["--worker".into()]));
 
-    let integrations = decl.group("cenote-integrations").unwrap();
-    assert_eq!(integrations.registration.name, "cenote-integrations");
-    assert_eq!(integrations.registration.tenant, "cenote");
-    assert!(!integrations.registration.trusted);
-    assert_eq!(integrations.registration.listen, "127.0.0.1:8401");
-    assert!(
-        integrations
-            .registration
-            .args
-            .ends_with(&["--worker".into()])
-    );
-
-    let override_settings = vec!["deploy.trusted.cenote-integrations=true".into()];
-    let decl_override = config::Declaration::read(&manifest_path, &override_settings).unwrap();
-    assert!(
-        decl_override
-            .group("cenote-integrations")
-            .unwrap()
-            .registration
-            .trusted
-    );
-
-    assert!(
-        config::Declaration::read(
-            &manifest_path,
-            &["deploy.listen.ghost=127.0.0.1:9999".into()],
-        )
-        .is_err()
-    );
-    let bad = config::Declaration::read(&manifest_path, &["deploy.bogus=1".into()]).unwrap();
-    assert!(bad.group("cenote-hub").is_err());
+    assert!(read(&["deploy.listen.ghost=127.0.0.1:9999"]).is_err());
+    assert!(read(&["deploy.bogus=1"]).unwrap().group("front").is_err());
     for moved in [
-        "deploy.store=/srv/cenote/store",
-        "deploy.store.cenote-hub=/srv/cenote/hub-store",
+        "deploy.store=/srv/example/store",
+        "deploy.store.front=/srv/example/hub-store",
     ] {
-        let decl = config::Declaration::read(&manifest_path, &[moved.into()]).unwrap();
-        let refused = decl.group("cenote-hub").err().map(|e| e.to_string());
+        let refused = read(&[moved])
+            .unwrap()
+            .group("front")
+            .err()
+            .map(|e| e.to_string());
         let key = moved.split_once('=').unwrap().0;
         assert_eq!(
             refused.as_deref(),
@@ -151,26 +105,22 @@ fn multi_root_stack_supports_member_tenant_trusted_and_scoped_settings() {
         );
     }
 
-    let plan_out = root.join("out/plan.json");
-    let Action::Invoke(Invocation::Deploy(req)) = parse(
-        [
-            "deploy",
-            manifest_path.to_str().unwrap(),
+    let plan_out = temp.path().join("out/plan.json");
+    let req = super::app_fixture::deploy(
+        &[
+            root.to_str().unwrap(),
             "--plan",
             "--offline",
             "--plan-out",
             plan_out.to_str().unwrap(),
             "--set",
-            "deploy.listen.cenote-hub=127.0.0.1:8400",
+            "deploy.listen.front=127.0.0.1:8400",
             "--set",
-            "deploy.listen.cenote-integrations=127.0.0.1:8401",
+            "deploy.tenant.front=example",
             "--json",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap() else {
-        panic!("expected deploy invocation");
-    };
+        ],
+        &bound,
+    );
     let mut env = Envelope::read("deploy");
     env.contract = super::finite::ContractMode::Submit;
     submit::submit_for_test(req, &mut env).unwrap();
@@ -179,10 +129,8 @@ fn multi_root_stack_supports_member_tenant_trusted_and_scoped_settings() {
     assert_eq!(written["result"]["mode"], "offline");
     let roots = written["result"]["roots"].as_array().unwrap();
     assert_eq!(roots.len(), 2);
-    assert_eq!(roots[0]["create"]["tenant"], "cenote");
+    assert_eq!(roots[0]["create"]["tenant"], "example");
     assert_eq!(roots[0]["create"]["listen"], "127.0.0.1:8400");
-    assert_eq!(roots[1]["create"]["tenant"], "cenote");
-    assert_eq!(roots[1]["create"]["listen"], "127.0.0.1:8401");
 }
 
 #[test]
@@ -615,32 +563,34 @@ fn recovery_evidence_escapes_group_name_leaf() {
 
 #[test]
 fn separate_stream_listener_for_declared_fronts_only() {
-    use super::config::Declaration;
-    let temp = crate::operator_cli::test_root::operator_test_root();
-    let path = temp.path().join("stack.hcfg");
-    let member = |name: &str, fronts: &str| {
-        format!(
-            r#"("{name}", StackMember(
-        role: Root, recipe: Some("{}"),
-        package: Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.4.4",
-            charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()),
-            deploy: Some(Deploy(places: [], serve: Some([{fronts}]))),
-        ),
-    ))"#,
-            "a".repeat(64)
-        )
+    use super::{
+        app_fixture::{Member, workspace},
+        config::Declaration,
     };
-    let members = [
-        member("both", r#"Http(["site.test"]), Turn(["relay.test"], 60)"#),
-        member("plain", r#"Http(["web.test"])"#),
-        member("tcp", r#"Stream(["tcp.test"])"#),
-    ];
-    std::fs::write(
-        &path,
-        format!("pkg_v1.Stack(members: [{}])", members.join(",")),
-    )
-    .unwrap();
-    let default = Declaration::read(&path, &[]).unwrap();
+    let temp = crate::operator_cli::test_root::operator_test_root();
+    let root = temp.path().join("release");
+    let keys = ["both", "plain", "tcp"];
+    workspace(
+        &root,
+        &keys.map(Member::plain),
+        &[
+            "app.host(both)".into(),
+            "app.host(plain)".into(),
+            "app.host(tcp)".into(),
+            r#"http.publish(http.site("site.test", both))"#.into(),
+            r#"turn.publish(turn.site("relay.test", both, 60u64))"#.into(),
+            r#"http.publish(http.site("web.test", plain))"#.into(),
+            r#"stream.publish("tcp.test", tcp)"#.into(),
+        ],
+    );
+    let recipes = keys
+        .into_iter()
+        .map(|key| (key.to_owned(), "a".repeat(64)))
+        .collect();
+    let read = |settings: &[String]| {
+        Declaration::open(hirsel_compiler_id::IDENTITY, &root, settings, &recipes)
+    };
+    let default = read(&[]).unwrap();
     assert_eq!(
         default.group("both").unwrap().registration.stream_listen,
         "127.0.0.1:0"
@@ -650,7 +600,7 @@ fn separate_stream_listener_for_declared_fronts_only() {
         "deploy.stream_listen=[::1]:0".into(),
         "deploy.stream_listen.both=127.0.0.1:9000".into(),
     ];
-    let declaration = Declaration::read(&path, &settings).unwrap();
+    let declaration = read(&settings).unwrap();
     let both = declaration.group("both").unwrap().registration;
     assert_eq!(both.listen, "192.0.2.1:8080");
     assert_eq!(both.stream_listen, "127.0.0.1:9000");
@@ -666,7 +616,7 @@ fn separate_stream_listener_for_declared_fronts_only() {
             .stream_listen
             .is_empty()
     );
-    assert!(Declaration::read(&path, &["deploy.stream_listen.plain=127.0.0.1:0".into()]).is_err());
+    assert!(read(&["deploy.stream_listen.plain=127.0.0.1:0".into()]).is_err());
     for stream in [
         "0.0.0.0:0",
         "[::]:0",
@@ -678,12 +628,6 @@ fn separate_stream_listener_for_declared_fronts_only() {
             "deploy.listen=127.0.0.1:8080".into(),
             format!("deploy.stream_listen={stream}"),
         ];
-        assert!(
-            Declaration::read(&path, &settings)
-                .unwrap()
-                .group("both")
-                .is_err(),
-            "{stream}"
-        );
+        assert!(read(&settings).unwrap().group("both").is_err(), "{stream}");
     }
 }

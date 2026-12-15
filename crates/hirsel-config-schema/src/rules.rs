@@ -5,7 +5,14 @@
 pub const MODULES: &[(&str, &[&str], bool)] = &[
     (
         "pkg_v1",
-        &["Package", "Workspace", "Stack", "VectorTests", "Lock"],
+        &[
+            "Package",
+            "Workspace",
+            "VectorTests",
+            "Lock",
+            "EdgePolicy",
+            "SavedAssets",
+        ],
         true,
     ),
     ("registry", &["Settings"], false),

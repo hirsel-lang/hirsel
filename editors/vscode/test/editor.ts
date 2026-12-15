@@ -68,14 +68,14 @@ export async function run() {
   }
   assert.equal(methods.filter((method) => method === "textDocument/formatting").length, 2);
 
-  const watched = ["hirsel.hcfg", "hirsel.lock", "app.hcfg"].map((file) =>
+  const watched = ["hirsel.hcfg", "hirsel.lock", "app.hcfg", "app.hirsel"].map((file) =>
     vscode.Uri.joinPath(workspace.uri, file));
   for (const file of watched) await writeFile(file.fsPath, "# watched\n");
   await waitFor(async () => {
     const changes = (await wire()).filter(({ method }) => method === "workspace/didChangeWatchedFiles")
       .flatMap(({ changes }) => changes ?? []);
     return watched.every((file) => changes.some(({ uri }) => uri === file.toString()));
-  }, "notifications for all three watched files");
+  }, "notifications for all watched files");
 
   const reopened = async (count: number) =>
     (await wire()).filter(({ method }) => method === "textDocument/didOpen").length === count;

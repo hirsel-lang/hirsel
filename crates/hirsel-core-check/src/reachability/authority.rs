@@ -484,6 +484,16 @@ pub fn enforce(facts: &Facts, inputs: &CorpusManifest) -> io::Result<bool> {
     }
 }
 
+/// Whether `error` from [`enforce`] only follows a refused program's own
+/// diagnostics: every row it refuses has a reach they leave unresolved. Such a
+/// program is refused by its diagnostics, not by its authority rows.
+pub fn follows_refusal(accepted: bool, error: &io::Error) -> bool {
+    !accepted
+        && (error.get_ref())
+            .and_then(|e| e.downcast_ref::<AuthorityViolations>())
+            .is_some_and(|v| v.0.iter().all(|v| v.unresolved.is_some()))
+}
+
 fn check_row(
     found: &Result<BTreeMap<u8, String>, String>,
     id: &PackageId,

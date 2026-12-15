@@ -69,11 +69,13 @@ impl std::fmt::Display for Diagnostic {
         for s in &self.sites {
             write!(f, "{}:{}:{}: ", s.source.display(), s.line, s.column)?;
         }
-        write!(
-            f,
-            "{}: {} {} {}",
-            self.category, self.message, self.key, self.slot
-        )
+        write!(f, "{}: {}", self.category, self.message)?;
+        for part in [&self.key, &self.slot] {
+            if !part.is_empty() {
+                write!(f, " {part}")?;
+            }
+        }
+        Ok(())
     }
 }
 impl std::error::Error for Diagnostic {}
@@ -231,7 +233,7 @@ pub struct CheckedPlan {
 
 mod discovery;
 mod inventory;
-pub use inventory::grant_text;
+pub use inventory::{class_grants, grant_text};
 mod plan;
 pub use discovery::{Capture, Discovery, discover, discover_with_sources};
 mod eval;

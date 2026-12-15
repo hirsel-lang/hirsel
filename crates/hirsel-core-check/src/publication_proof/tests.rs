@@ -83,6 +83,7 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
                     bytes: source.into(),
                 },
             )]),
+            extension: Default::default(),
         };
         if name == "foreign" {
             use hirsel_pkg::package_content::{ArchiveRow, ForeignCode, ForeignModule};

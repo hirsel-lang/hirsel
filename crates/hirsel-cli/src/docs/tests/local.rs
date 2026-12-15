@@ -158,6 +158,7 @@ fn local_package_docs_answer_during_broken_edits() {
         major: 1,
     };
     let widget = Content {
+        extension: Default::default(),
         assets: Default::default(),
         comptime: Default::default(),
         id: widget_id.clone(),

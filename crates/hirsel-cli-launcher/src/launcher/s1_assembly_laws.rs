@@ -606,9 +606,7 @@ fn launcher_assembly(fault_runtime: Option<&Path>) {
         fs::create_dir(&app).unwrap();
         let state = super::private_dir(app.join("state")).unwrap();
         let (manifest, main) = if packed {
-            (manifest.replace("[Dir(\".\"), Clock, Random, Tasks]", r#"[Dir("."), Clock, Random, Tasks, ChildCall(parameter:"stop",class:"runs",entry:"cancel")]"#)
-                .replace("    program:", r#"    deploy: Some(Deploy(places:[Class(param:"runs",code:Pinned("worker"),children:2,retire:Delete)])),
-    program:"#),
+            (manifest.replace("[Dir(\".\"), Clock, Random, Tasks]", r#"[Dir("."), Clock, Random, Tasks, ChildCall(parameter:"stop",class:"runs",entry:"cancel")]"#),
             main.replace("    args: Args,\n) -> Result[(), Exit]", "    args: Args,\n    runs: places.Places,\n    stop: places.ChildCall[u16, u32],\n) -> Result[(), Exit]"))
         } else {
             (manifest.to_owned(), main.to_owned())

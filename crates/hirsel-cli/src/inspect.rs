@@ -1,3 +1,6 @@
+//! Package inspection over the check product and the native reach walk.
+pub(crate) mod driver;
+
 use hirsel_cli_args::{CompilerOption as Opt, Request};
 use hirsel_core_driver::CheckProduct;
 use hirsel_core_driver::diagnostics::interface::{Interface, interface};
@@ -9,6 +12,7 @@ use std::io;
 
 enum Query {
     Interface,
+    Driver,
     Foreign(DefPath, hirsel_core_driver::foreign_header::Print),
     Dependents(String),
     Unused,
@@ -21,6 +25,8 @@ pub(crate) struct Inspection {
     module: Option<String>,
     filter: Option<String>,
     pub(crate) source_library: Option<&'static str>,
+    /// The driver `--driver` reads, captured from the request (driver::select).
+    selection: std::cell::OnceCell<driver::Selection>,
 }
 
 impl Inspection {
@@ -36,6 +42,7 @@ impl Inspection {
             matches!(
                 option,
                 Interface
+                    | InspectDriver
                     | ForeignHeader(..)
                     | ForeignAbi(..)
                     | Dependents(..)
@@ -50,6 +57,7 @@ impl Inspection {
         }) {
             match option {
                 Interface => queries.push(Query::Interface),
+                InspectDriver => queries.push(Query::Driver),
                 ForeignHeader(ref value) | ForeignAbi(ref value) => {
                     let path = DefPath::from_full(value)
                         .ok_or_else(|| format!("invalid foreign module path {value:?}"))?;
@@ -86,11 +94,11 @@ impl Inspection {
         let query = match queries.len() {
             0 => Query::Interface,
             1 => queries.pop().unwrap(),
-            _ => return Err("inspect takes at most one of --interface, --foreign-header, --foreign-abi, --dependents or --unused".into()),
+            _ => return Err("inspect takes at most one of --interface, --driver, --foreign-header, --foreign-abi, --dependents or --unused".into()),
         };
         let json = invocation.options.iter().any(|id| *id == Json);
-        if json && !matches!(query, Query::Interface) {
-            return Err("inspect --json requires --interface".into());
+        if json && !matches!(query, Query::Interface | Query::Driver) {
+            return Err("inspect --json requires --interface or --driver".into());
         }
         if module.is_some() && !matches!(query, Query::Interface) {
             return Err("inspect --module requires --interface".into());
@@ -111,6 +119,13 @@ impl Inspection {
                 "inspect --{name} selects its sources through --libraries"
             ));
         }
+        if let Some(name) = source_library
+            && matches!(query, Query::Driver)
+        {
+            return Err(format!(
+                "inspect --driver requires a program package; --{name} selects a library"
+            ));
+        }
         if source_library.is_some() && matches!(query, Query::Foreign(..)) {
             return Err(
                 "inspect --foreign-header and --foreign-abi require a package with a foreign manifest".into(),
@@ -120,7 +135,7 @@ impl Inspection {
             && !matches!(query, Query::Foreign(..))
             && invocation.positional.is_none()
         {
-            if matches!(query, Query::Interface)
+            if matches!(query, Query::Interface | Query::Driver)
                 && std::path::Path::new(hirsel_pkg::package_dir::MANIFEST).is_file()
             {
                 invocation.positional = Some(".".into());
@@ -138,11 +153,21 @@ impl Inspection {
             module,
             filter,
             source_library,
+            selection: std::cell::OnceCell::new(),
         })
     }
 
     pub(crate) fn includes_tests(&self) -> bool {
-        !matches!(self.query, Query::Interface | Query::Foreign(..))
+        !matches!(
+            self.query,
+            Query::Interface | Query::Driver | Query::Foreign(..)
+        )
+    }
+
+    /// Whether this is `inspect --driver`, which reads the selected driver
+    /// instead of the package's declarations.
+    pub(crate) fn driver(&self) -> bool {
+        matches!(self.query, Query::Driver)
     }
 
     pub(crate) fn foreign_module(
@@ -161,6 +186,9 @@ impl Inspection {
         minimum: Option<hirsel_core_ids::hirsel_version::Core>,
         json: bool,
     ) -> io::Result<()> {
+        if let Some(selection) = self.selection.get() {
+            return driver::answer(selection, product, json);
+        }
         hirsel_core_ids::published::catch_io(|| {
             let package = entry.map_or_else(
                 || hirsel_core_driver::package(self.source_library.unwrap_or("std")),
@@ -185,7 +213,7 @@ impl Inspection {
                     graph.dependents(definition, self.transitive)
                 }
                 Query::Unused => graph.unused(entry, self.library),
-                Query::Interface | Query::Foreign(..) => unreachable!(),
+                Query::Interface | Query::Driver | Query::Foreign(..) => unreachable!(),
             };
             for path in paths {
                 println!("{path}");

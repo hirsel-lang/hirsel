@@ -395,57 +395,49 @@ fn secret_status_manifest_reconciliation() {
     run_ok(&["set", "edge.4", "--encrypted"], edge_blob.as_bytes());
     run_ok(&["set", "fleet_bucket"], FIRST);
 
-    let recipe = "b".repeat(64);
-    let manifest_text = format!(
-        r#"pkg_v1.Stack(
-    members: [
-        ("web", StackMember(
-            role: Root,
-            recipe: Some("{recipe}"),
-            package: Package(
-                name: "local/web",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [("main.hirsel", "main")],
-                dependencies: [],
-                program: Some(Program(grants: Some([
-                    Clock,
-                    Secret(parameter: "api", source: Sealed("api_token"), policy: "mac"),
-                    Secret(parameter: "signing", source: Sealed("signing_key"), policy: "kdf"),
-                    Secret(parameter: "env_only", source: Environment("IGNORED_ENV"), policy: "mac"),
-                ]))),
-                deploy: Some(Deploy(
-                    places: [],
-                )),
-            ),
-        )),
-        ("worker", StackMember(
-            role: Root,
-            recipe: Some("{recipe}"),
-            package: Package(
-                name: "local/worker",
-                version: "1.0.0",
-                min_hirsel: "0.4.4",
-                charge: ChargeV1,
-                sources: [("main.hirsel", "main")],
-                dependencies: [],
-                program: Some(Program(grants: Some([
-                    Secret(parameter: "api", source: Sealed("api_token"), policy: "mac"),
-                ]))),
-                deploy: Some(Deploy(
-                    places: [],
-                )),
-            ),
-        )),
-    ],
-)"#
-    );
     let stack_dir = root.join("deploy-dir");
-    fs::create_dir_all(&stack_dir).unwrap();
-    fs::write(stack_dir.join("hirsel.hcfg"), &manifest_text).unwrap();
-    let direct_manifest = root.join("deploy.hcfg");
-    fs::write(&direct_manifest, &manifest_text).unwrap();
+    let member = |key: &str, grants: &str| {
+        fs::create_dir_all(stack_dir.join(key)).unwrap();
+        fs::write(
+            stack_dir.join(key).join("hirsel.hcfg"),
+            format!(
+                r#"pkg_v1.Package(name: "local/{key}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], program: Some(Program(grants: Some([{grants}]))))"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            stack_dir.join(key).join("main.hirsel"),
+            "pub fn main() -> Result[(), ()] { Ok(()) }",
+        )
+        .unwrap();
+    };
+    member(
+        "web",
+        r#"Clock,
+            Secret(parameter: "api", source: Sealed("api_token"), policy: "mac"),
+            Secret(parameter: "signing", source: Sealed("signing_key"), policy: "kdf"),
+            Secret(parameter: "env_only", source: Environment("IGNORED_ENV"), policy: "mac")"#,
+    );
+    member(
+        "worker",
+        r#"Secret(parameter: "api", source: Sealed("api_token"), policy: "mac")"#,
+    );
+    fs::write(
+        stack_dir.join("hirsel.hcfg"),
+        r#"pkg_v1.Workspace(members: ["web", "worker"])"#,
+    )
+    .unwrap();
+    fs::write(
+        stack_dir.join("app.hirsel"),
+        r#"pub fn compose() -> app.App {
+    let web = app.place("web", "web")
+    let worker = app.place("worker", "worker")
+    app.new("release", [app.host(web), app.host(worker)])
+}
+"#,
+    )
+    .unwrap();
+    let direct_manifest = stack_dir.join("app.hirsel");
 
     run_ok(&["set", "api_token"], FIRST);
     let missing_out = invoke(
@@ -609,7 +601,6 @@ fn secret_status_manifest_reconciliation() {
     program: Some(Program(grants: Some([
         Secret(parameter: "api", source: Sealed("api_token"), policy: "mac"),
     ]))),
-    deploy: Some(Deploy(places: [])),
 )"#,
     )
     .unwrap();

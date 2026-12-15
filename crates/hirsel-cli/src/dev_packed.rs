@@ -1,17 +1,285 @@
+//! Serving a dev Place from dev's own pack host: its module, its open and its
+//! staged edits.
 use super::*;
-use crate::launcher::pack_host::{DevAdmission, DevModule};
+use crate::launcher::pack_host::{DevAdmission, DevDriverAdmission, DevModule, driver_release};
+use hirsel_core_driver::driver_inventory::{self, DriverReleaseRecipe, Entry};
+use std::sync::{Mutex, mpsc};
+use std::thread;
 
-pub(super) type Admission = Result<Box<DevAdmission>, String>;
+/// What dev's pack host made of an announced release root: a Place, or a
+/// driver release admitted under its installed provider and approval.
+pub(super) enum Admission {
+    Place(Result<Box<DevAdmission>, String>),
+    Driver(Result<Box<DevDriverAdmission>, String>),
+}
 
+/// Why an admitted driver release does not serve: dev's pack host serves
+/// Places only.
+const DRIVER_SERVING_HOLD: &str =
+    "dev serves no admitted driver release yet; only Places are served";
+
+/// How an admitted build serves.
+pub(super) enum Serving {
+    /// A Place from dev's pack host.
+    Packed(Box<DevAdmission>),
+    /// A driver release its installed provider and approval vouch for.
+    Driver(Box<DevDriverAdmission>),
+    /// A Place the pack host refused serves in a process of its own.
+    OwnProcess(String),
+    /// A host-only driver has no process entry, so a refused driver release
+    /// is refused, never rebuilt as an executable.
+    Refused(String),
+}
+
+impl Admission {
+    pub(super) fn check(
+        identity: hirsel_core_ids::CompilerIdentity,
+        code: PathBuf,
+        root: ContentHash,
+        frames: Option<&mut hirsel_core_driver::code_admission::DevFrames>,
+        inputs: &super::driver::DriverInputs,
+    ) -> Self {
+        if driver_release(&code, root).is_none() {
+            return Self::Place(DevAdmission::check(identity, code, root, frames).map(Box::new));
+        }
+        let admitted = DevDriverAdmission::check(&code, root, &inputs.authority());
+        Self::Driver(admitted.map(Box::new).map_err(super::driver::refusal))
+    }
+
+    pub(super) fn serving(self) -> Serving {
+        match self {
+            Self::Place(Ok(admitted)) => Serving::Packed(admitted),
+            Self::Place(Err(why)) => Serving::OwnProcess(why),
+            Self::Driver(Ok(admitted)) => Serving::Driver(admitted),
+            Self::Driver(Err(why)) => {
+                Serving::Refused(format!("the driver release was refused: {why}"))
+            }
+        }
+    }
+}
+
+/// A packed Place's or driver release's module, and what a Stage of it names.
 pub(super) struct Stageable {
     pub(super) digest: [u8; 32],
     pub(super) revision: Vec<u8>,
     pub(super) target: String,
     pub(super) schema: ContentHash,
+    /// The admitted image, until dev's launcher holds it.
     pub(super) host: Option<crate::launcher::Image>,
 }
 
+/// A packed image's release identity before its Place reported its Describe.
 pub(super) const UNREPORTED: [u8; 32] = [0; 32];
+
+/// A dev session's one Catalog and launcher, shared by every member that serves a packed
+/// Place: an App session's in its [`directory::AppHome`], with a Place for each selected
+/// Place member; a package session's in its Store, with its one Place. It starts when a
+/// member first needs it, and each member registers on its first use.
+///
+/// The launcher is single-threaded, so one thread owns it for the whole session: members
+/// send it work and wait for the answer, one at a time, and every serving child is forked
+/// from that same thread.
+pub(super) struct Catalog {
+    home: Option<Arc<directory::AppHome>>,
+    places: u64,
+    owner: Mutex<Option<Owner>>,
+}
+
+/// The thread that owns the started Catalog, and its queue.
+struct Owner {
+    jobs: mpsc::Sender<Job>,
+    thread: thread::JoinHandle<()>,
+}
+
+type Job = Box<dyn FnOnce(&mut Held) + Send>;
+
+/// An App member's share of its session: its own dev state root in the App's home, the
+/// session's Catalog, and the directory its control socket is keyed by.
+pub(super) struct AppMember {
+    pub(super) root: PathBuf,
+    pub(super) catalog: Arc<Catalog>,
+    pub(super) control: PathBuf,
+}
+
+impl AppMember {
+    /// The shares of an App session's selected Place members, each `(key, package)`, in
+    /// order: one Catalog in `home` with a Place for each, and each member's own state root.
+    /// A member is found by its package directory, as a package session is, unless another
+    /// member serves the same package: then by its own root.
+    pub(super) fn allocate(home: &Arc<directory::AppHome>, members: &[(&str, &Path)]) -> Vec<Self> {
+        let catalog = Catalog::app(Arc::clone(home), members.len() as u64);
+        members
+            .iter()
+            .map(|&(key, package)| {
+                let root = home.member(key);
+                let shared = members
+                    .iter()
+                    .filter(|(_, other)| *other == package)
+                    .count()
+                    > 1;
+                Self {
+                    control: if shared {
+                        root.clone()
+                    } else {
+                        package.to_owned()
+                    },
+                    root,
+                    catalog: Arc::clone(&catalog),
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Held {
+    packed: Option<Packed>,
+    registered: std::collections::BTreeSet<String>,
+}
+
+impl Catalog {
+    /// A package session's Catalog, kept in its one member's Store.
+    pub(super) fn package() -> Arc<Self> {
+        Arc::new(Self {
+            home: None,
+            places: 1,
+            owner: Mutex::default(),
+        })
+    }
+
+    /// An App session's Catalog in `home`, for `places` selected Place members.
+    pub(super) fn app(home: Arc<directory::AppHome>, places: u64) -> Arc<Self> {
+        Arc::new(Self {
+            home: Some(home),
+            places,
+            owner: Mutex::default(),
+        })
+    }
+
+    pub(super) fn places(&self) -> u64 {
+        self.places
+    }
+
+    /// The Catalog's state directory, for a member whose dev state is `directory`.
+    pub(super) fn state(&self, directory: &directory::Directory) -> PathBuf {
+        match &self.home {
+            Some(home) => home.catalog(),
+            None => directory.store.join("fleet"),
+        }
+    }
+
+    /// Run `job` on the owning thread, starting it when `start` asks; `None` when it is
+    /// not running or stopped before answering.
+    fn run<R: Send + 'static>(
+        &self,
+        start: bool,
+        job: impl FnOnce(&mut Held) -> R + Send + 'static,
+    ) -> io::Result<Option<R>> {
+        let jobs = {
+            let mut owner = self
+                .owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if owner.is_none() && start {
+                let (jobs, queue) = mpsc::channel::<Job>();
+                let thread = thread::Builder::new()
+                    .name("hirsel-dev-catalog".into())
+                    .spawn(move || {
+                        let mut held = Held::default();
+                        for job in queue {
+                            job(&mut held);
+                        }
+                    })?;
+                *owner = Some(Owner { jobs, thread });
+            }
+            match owner.as_ref() {
+                Some(owner) => owner.jobs.clone(),
+                None => return Ok(None),
+            }
+        };
+        let (reply, answer) = mpsc::sync_channel(1);
+        let job: Job = Box::new(move |held| {
+            let _ = reply.send(job(held));
+        });
+        if jobs.send(job).is_err() {
+            return Ok(None);
+        }
+        Ok(answer.recv().ok())
+    }
+
+    /// `job`'s answer from the Catalog, once some member started it.
+    pub(super) fn started<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Packed) -> R + Send + 'static,
+    ) -> Option<R> {
+        let answer = self.run(false, move |held| held.packed.as_mut().map(job));
+        answer.ok().flatten().flatten()
+    }
+
+    /// Stop the Catalog, its launcher and Fleet, when no other member shares it.
+    pub(super) fn close(&self) -> Result<(), Error> {
+        if self.places != 1 {
+            return Err("the session's other Places share its Catalog".into());
+        }
+        self.run(false, |held| *held = Held::default())?;
+        Ok(())
+    }
+}
+
+impl Drop for Catalog {
+    fn drop(&mut self) {
+        let owner = self
+            .owner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(Owner { jobs, thread }) = owner {
+            drop(jobs);
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Stageable {
+    /// A driver release's Stage facts: the module digest, the launch thunk's
+    /// revision (a pairless entry's primary export, or the inventory digest
+    /// of an exports-only driver), and its launch schema, which changes when
+    /// an identity, header, grant plan or the client's schema body changes.
+    pub(super) fn driver(
+        digest: [u8; 32],
+        recipe: &DriverReleaseRecipe,
+        target: String,
+        host: Option<crate::launcher::Image>,
+    ) -> Result<Self, String> {
+        let inventory = &recipe.inventory;
+        let pair = inventory.launch.as_ref().and_then(|l| l.pair.as_ref());
+        let revision = match (&inventory.entry, pair) {
+            (_, Some(pair)) => pair.launch.revision,
+            (Entry::Hosted { key, .. }, None) => {
+                (inventory.export(key))
+                    .ok_or("the hosted entry names no export")?
+                    .function
+                    .revision
+            }
+            (Entry::ExportsOnly, None) => {
+                (driver_inventory::inventory_digest(inventory))
+                    .map_err(|error| format!("{error:?}"))?
+                    .0
+                    .0
+            }
+            (Entry::Process, None) => return Err("a process driver is not staged".into()),
+        };
+        let schema =
+            driver_inventory::launch_schema(inventory).map_err(|error| format!("{error:?}"))?;
+        Ok(Self {
+            digest,
+            revision: revision.to_vec(),
+            target,
+            schema,
+            host,
+        })
+    }
+}
 
 impl Image {
     pub(super) fn read(
@@ -83,11 +351,11 @@ impl Image {
 impl Image {
     fn module(
         module: DevModule,
-        admission: DevAdmission,
+        admission: Box<DevAdmission>,
         number: u64,
         root_limit: u64,
     ) -> Result<Self, String> {
-        let (image, recipe, target) = module.bind(admission)?;
+        let (image, recipe, target) = module.bind(*admission)?;
         let packed = Stageable {
             digest: image.digest,
             revision: recipe.factory.revision.0.to_vec(),
@@ -108,6 +376,17 @@ impl Image {
         })
     }
 
+    /// Why a vouched driver release's module does not serve: its module
+    /// refused at binding, or held once admitted.
+    fn driver(module: DevModule, admission: DevDriverAdmission) -> String {
+        let why = match super::driver::bind(module, admission) {
+            Ok(_) => DRIVER_SERVING_HOLD.to_owned(),
+            Err(why) => why,
+        };
+        format!("the driver release was refused: {why}")
+    }
+
+    /// Take the Describe a packed Place reported: its release identity and digest.
     pub(super) fn reported(&mut self, describe: &[u8]) -> Result<(), Error> {
         let (describe, identity) = Describe::read_with_identity(describe)?;
         if self.reference.identity != UNREPORTED && self.reference.identity != identity {
@@ -120,21 +399,71 @@ impl Image {
 }
 
 impl<'a> Supervisor<'a> {
+    pub(super) fn reap(&mut self) -> Result<(), Error> {
+        let (packed_end, children) = self
+            .started(|packed, name| packed.reap(name))
+            .transpose()?
+            .unwrap_or_default();
+        control::announce_children(self.options.json, &children)?;
+        let ended = match self.active.as_mut() {
+            Some(super::Serving {
+                child: Some(child), ..
+            }) => child.exited()?,
+            Some(super::Serving { child: None, .. }) => packed_end,
+            None => None,
+        };
+        if let Some(status) = ended {
+            let active = self.active.take().expect("exited Place");
+            let (store, version) = active.store();
+            drop(active.child);
+            self.stop_place()?;
+            if self.ended(status)? && !stopped() {
+                match self.try_reopen(active.image, store, version)? {
+                    Ok(()) => {
+                        let pid = self.serving_pid();
+                        self.lifecycle("Restarted", serde_json::json!({"pid":pid}))?;
+                    }
+                    Err(error) => {
+                        self.lifecycle("RestartFailed", serde_json::json!({"reason":error}))?
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports a child's exit and returns whether dev restarts it. A startup
+    /// refusal (`NOT_STARTED`) answers the session's inputs, so the same image
+    /// would be refused again: dev waits for an input edit, whose cycle starts
+    /// the Place once more. Any other exit is a crash.
+    fn ended(&self, status: Status) -> Result<bool, Error> {
+        let reason = serde_json::json!({"reason": format!("{status:?}")});
+        if status == Status::Code(hirsel_rt_kernel::process::NOT_STARTED.into()) {
+            self.lifecycle("NotStarted", reason)?;
+            return Ok(false);
+        }
+        self.lifecycle("PlaceCrashed", reason)?;
+        Ok(true)
+    }
+
     pub(super) fn admit_module(&self, root: ContentHash) -> Admission {
         let mut frames = self.admission.borrow_mut();
-        DevAdmission::check(
+        Admission::check(
             self.options.compiler,
             self.directory.code(),
             root,
             (!self.options.no_reload).then_some(&mut *frames),
+            &self.options.driver,
         )
-        .map(Box::new)
     }
 
     fn reopen_module(&self, path: PathBuf, number: u64, root_limit: u64) -> Result<Image, Error> {
         let module = DevModule::open(path)?;
-        let admission = *self.admit_module(module.root())?;
-        Ok(Image::module(module, admission, number, root_limit)?)
+        match self.admit_module(module.root()).serving() {
+            Serving::Packed(admission) => Ok(Image::module(module, admission, number, root_limit)?),
+            Serving::Driver(admission) => Err(Image::driver(module, *admission).into()),
+            Serving::OwnProcess(why) | Serving::Refused(why) => Err(why.into()),
+        }
     }
 
     pub(super) fn load(&self, number: u64, root_limit: u64) -> Result<Image, Error> {
@@ -161,6 +490,7 @@ impl<'a> Supervisor<'a> {
         found.ok_or_else(|| "the Place module was not admitted".into())
     }
 
+    /// The invoker's `-- ARGS` as the Catalog's text service arguments, in order.
     pub(super) fn service_arguments(&self) -> Vec<crate::launcher::session::ServiceArg> {
         self.options
             .arguments
@@ -170,29 +500,87 @@ impl<'a> Supervisor<'a> {
             .collect()
     }
 
-    pub(super) fn ensure_place_launcher(&mut self) -> Result<(), Error> {
-        if self.packed.is_none() {
-            self.directory.verify_path()?;
-            let mut packed = Packed::start(
-                self.options.compiler,
-                &self.directory.store.join("fleet"),
-                1,
-                self.options.platform_host.as_deref(),
-                self.options.timing,
-                self.options.retired_code_bytes,
-                self.telemetry.clone(),
-            )?;
-            if let Some(history) = &self.history {
-                packed.set_history(history.clone());
+    /// `job`'s answer for this member from the session's Catalog, once some member started
+    /// it.
+    pub(super) fn started<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Packed, &str) -> R + Send + 'static,
+    ) -> Option<R> {
+        let name = self.options.name.clone();
+        self.catalog.started(move |packed| job(packed, &name))
+    }
+
+    /// `job`'s answer from the session's Catalog, started and with this member registered
+    /// under its name first.
+    pub(super) fn packed<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Packed) -> io::Result<R> + Send + 'static,
+    ) -> io::Result<R> {
+        self.directory
+            .verify_path()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let start = (
+            self.options.compiler,
+            self.catalog.state(self.directory),
+            self.catalog.places,
+            self.options.platform_host.clone(),
+            (self.options.timing, self.options.retired_code_bytes),
+            self.telemetry.clone(),
+        );
+        let name = self.options.name.clone();
+        let listener = self.listener.try_clone()?;
+        let (workdir, app_dir) = (
+            self.options.workdir.clone(),
+            self.directory.store.join("app"),
+        );
+        let history = self.history.clone();
+        let answer = self.catalog.run(true, move |held| {
+            if held.packed.is_none() {
+                let (compiler, state, places, program, (timing, retired), telemetry) = start;
+                let started = Packed::start(
+                    compiler,
+                    &state,
+                    places,
+                    program.as_deref(),
+                    timing,
+                    retired,
+                    telemetry,
+                );
+                held.packed = Some(started.map_err(|error| io::Error::other(error.to_string()))?);
             }
-            packed.register(
-                &self.options.name,
-                &self.listener,
-                (&self.options.workdir, &self.directory.store.join("app")),
-                stopped,
-            )?;
-            self.packed = Some(packed);
+            let packed = held.packed.as_mut().expect("started above");
+            if !held.registered.contains(&name) {
+                if let Some(history) = history {
+                    packed.set_history(&name, history);
+                }
+                packed.register(&name, &listener, (&workdir, &app_dir), stopped)?;
+                held.registered.insert(name);
+            }
+            job(packed)
+        })?;
+        answer.unwrap_or_else(|| Err(io::Error::other("the session's Catalog stopped")))
+    }
+
+    /// Hand this member's checked class lines to the Catalog, each with its Places slot in
+    /// `host`, before `host` opens, stages or installs.
+    pub(super) fn classes(&self, host: &crate::launcher::Image) -> Result<(), Error> {
+        if self.options.classes.is_empty() {
+            return Ok(());
         }
+        let checked = self
+            .options
+            .classes
+            .iter()
+            .map(|line| match host.places_slot(&line.param) {
+                Some(slot) => Ok((slot, line.clone())),
+                None => Err(format!(
+                    "Places `{}`: the Hub's image has no such Places parameter",
+                    line.param
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (name, assembly) = (self.options.name.clone(), host.assembly);
+        self.packed(move |packed| packed.classes(&name, assembly, &checked, stopped))?;
         Ok(())
     }
 
@@ -215,9 +603,9 @@ impl<'a> Supervisor<'a> {
         store: Option<StoreId>,
         version: Option<u64>,
     ) -> Result<Open, Error> {
-        self.directory.verify_path()?;
-        self.ensure_place_launcher()?;
+        self.packed(|_| Ok(()))?;
         let host = self.launch_image(image)?;
+        self.classes(&host)?;
         let expected = image.reference.identity;
         let n_place = self.options.n_place;
         let check = |version: Option<u64>, store: Option<StoreId>| {
@@ -229,26 +617,18 @@ impl<'a> Supervisor<'a> {
                 ready.check_registration(version, store, n_place, identity)
             }
         };
-        let arguments = &self.service_arguments();
-        let mut opened = self.packed.as_mut().expect("launched Catalog").open(
-            &self.options.name,
-            host,
-            arguments,
-            (store, version.unwrap_or(0)),
-            check(version, store),
-            stopped,
-        )?;
+        let arguments = self.service_arguments();
+        let open = |host, (store, version): (Option<StoreId>, u64), check| {
+            let (name, arguments) = (self.options.name.clone(), arguments.clone());
+            self.packed(move |packed| {
+                packed.open(&name, host, &arguments, (store, version), check, stopped)
+            })
+        };
+        let mut opened = open(host, (store, version.unwrap_or(0)), check(version, store))?;
         if matches!(opened, Packing::Refused(HostReply::Deposed(..))) && !stopped() {
             // A lost predecessor install may have advanced the Catalog's own claim.
             let host = self.launch_image(image)?;
-            opened = self.packed.as_mut().expect("launched Catalog").open(
-                &self.options.name,
-                host,
-                arguments,
-                (store, version.unwrap_or(0)),
-                check(version, store),
-                stopped,
-            )?;
+            opened = open(host, (store, version.unwrap_or(0)), check(version, store))?;
         }
         if version.is_none()
             && let Packing::Refused(HostReply::Current(current, read)) = &opened
@@ -258,14 +638,7 @@ impl<'a> Supervisor<'a> {
         {
             let (current, id) = (*current, found.id);
             let host = self.launch_image(image)?;
-            let reopened = self.packed.as_mut().expect("launched Catalog").open(
-                &self.options.name,
-                host,
-                arguments,
-                (Some(id), current),
-                check(Some(current), Some(id)),
-                stopped,
-            )?;
+            let reopened = open(host, (Some(id), current), check(Some(current), Some(id)))?;
             // Keep the first refusal if the probe cannot prove the binding it opened.
             if !matches!(reopened, Packing::Refused(_)) {
                 opened = reopened;
@@ -313,22 +686,23 @@ impl<'a> Supervisor<'a> {
             installed: None,
         };
         let host = self.host_image(&mut candidate)?;
+        self.classes(&host)?;
         self.locator.pending = Some(pending);
         self.directory.save(&self.locator)?;
         generation.preserve();
         self.current.lock().unwrap().switching(true);
-        let packed = self.packed.as_mut().expect("a packed Place serves");
-        let staged = packed.stage(
-            &self.options.name,
-            host,
-            facts,
-            (store, proof.version, old.identity),
-            |reason| {
-                self.control
-                    .failed(super::control::Cause::InstallRefused { reason })
-            },
-            stopped,
-        );
+        let control = self.control.clone();
+        let name = self.options.name.clone();
+        let staged = self.packed(move |packed| {
+            packed.stage(
+                &name,
+                host,
+                facts,
+                (store, proof.version, old.identity),
+                |reason| control.failed(super::control::Cause::InstallRefused { reason }),
+                stopped,
+            )
+        });
         let staged = staged.unwrap_or_else(|error| PackedStage::Unproved(error.to_string()));
         match staged {
             PackedStage::Staged(version, describe) => {
@@ -348,7 +722,9 @@ impl<'a> Supervisor<'a> {
                 if stopped() {
                     return Ok(());
                 }
-                if let Err(error) = packed.publish(&self.options.name, digest, stopped) {
+                let name = self.options.name.clone();
+                let published = self.packed(move |packed| packed.publish(&name, digest, stopped));
+                if let Err(error) = published {
                     return self.recover_stage(pending, error);
                 }
                 hirsel_meter::trace::mark("resident published");
@@ -429,13 +805,15 @@ impl<'a> Supervisor<'a> {
         if !executable {
             let admission = admission.ok_or("the compiler did not announce the module release")?;
             let module = DevModule::open(path.to_owned())?;
-            match admission {
-                Ok(admission) => {
-                    let mut image = Image::module(module, *admission, number, root_limit)?;
+            match admission.serving() {
+                Serving::Packed(admission) => {
+                    let mut image = Image::module(module, admission, number, root_limit)?;
                     image.reference.build = build;
                     return Ok(image);
                 }
-                Err(why) => {
+                Serving::Driver(admission) => return Err(Image::driver(module, *admission).into()),
+                Serving::Refused(why) => return Err(why.into()),
+                Serving::OwnProcess(why) => {
                     eprintln!("hirsel dev: the Place serves in its own process: {why}");
                     build = self.compile_executable(program_args)?;
                 }

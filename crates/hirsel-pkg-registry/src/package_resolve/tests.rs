@@ -88,6 +88,7 @@ fn minimum_covers_a_transitive_selected_floor_not_just_its_tested_root() {
                 },
             )]),
             foreign: BTreeMap::new(),
+            extension: Default::default(),
         };
         let (root, encoded) = content.inventory().unwrap().encode().unwrap();
         store.cache.install_entry(root, &encoded).unwrap();
@@ -169,6 +170,7 @@ fn published_toolchain_edge_reaches_the_source_workspace_member() {
             },
         )]),
         foreign: BTreeMap::new(),
+        extension: Default::default(),
     };
     let (root, encoded) = mcp.inventory().unwrap().encode().unwrap();
     let store = PackageSources::new(Some(dir.path().join("store"))).unwrap();
@@ -577,7 +579,7 @@ fn package_l57_minimum_decides_before_the_encoding_version() {
 
     let release = HirselVersion::from_release(Some("0.4.4")).unwrap();
     let future =
-        |minimum: &[u8]| bytes::Bytes::from([&[8][..], minimum, b"\xff\xff\xff garbage"].concat());
+        |minimum: &[u8]| bytes::Bytes::from([&[9][..], minimum, b"\xff\xff\xff garbage"].concat());
     assert_eq!(
         Content::decode_for(&future(b"\xe7\x07\x00\x00"), false, &release)
             .err()
@@ -588,7 +590,7 @@ fn package_l57_minimum_decides_before_the_encoding_version() {
         Content::decode_for(&future(b"\x00\x04\x04"), false, &release)
             .err()
             .unwrap(),
-        "unknown version 8"
+        "unknown version 9"
     );
     let version_6 = bytes::Bytes::from_static(
         b"\x06\x00\x05\x00\x11fixture.test/demo\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10\x00\x01\x0bdemo.hirsel\x01\x04demo\x00\x00",
@@ -796,4 +798,84 @@ fn package_l60_pack_refuses_a_minimum_below_the_encodings_first_reader() {
             "{manifest}: min_hirsel: this Hirsel writes package encoding 7, which Hirsel 0.6.0 first reads; declare at least \"0.6.0\""
         )
     );
+}
+
+/// A selected driver is part of its client's closure: the lock records it as an
+/// edge of the client's row and gives it a row of its own, whatever kind of
+/// target it is. Its Open alias binds the client only when the client is opened,
+/// so the driver's row never names a client. Bug: the driver is missing from
+/// the lock (a fresh checkout cannot rebuild the client's closure), or the
+/// client appears as the driver's edge (a cycle through every client).
+#[test]
+fn a_selected_driver_is_a_locked_edge_of_its_client_only() {
+    use super::*;
+    use crate::package_lock::make_rows;
+    use crate::package_sources::PackageSources;
+    use hirsel_pkg::package_lock::RowKind;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("hirsel.hcfg"),
+        r#"pkg_v1.Workspace(members: ["app", "drv", "hosted"])"#,
+    )
+    .unwrap();
+    let package = |name: &str, fields: &str| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("hirsel.hcfg"),
+            format!(
+                r#"pkg_v1.Package(name: "fixture.test/{name}", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], {fields})"#
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("main.hirsel"), "pub fn main() {}\n").unwrap();
+    };
+    package(
+        "drv",
+        r#"dependencies: [("client", Open)], program: Some(Program())"#,
+    );
+    package(
+        "app",
+        r#"dependencies: [], program: Some(Program(grants: Some([]), driver: Some(Path(package: "fixture.test/drv", major: 1, path: "../drv", authority: []))))"#,
+    );
+    package(
+        "hosted",
+        r#"dependencies: [], program: Some(Program(grants: Some([]), driver: Some(Toolchain(package: "runner_driver", major: 1, authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred, Places, Telemetry]))))"#,
+    );
+
+    let workspace = Workspace::discover(&root.join("app")).unwrap().unwrap();
+    let resolution = Resolution::resolve(
+        workspace,
+        PackageSources::new(Some(root.join("store"))).unwrap(),
+        false,
+    )
+    .unwrap();
+    let rows = make_rows(&resolution);
+    let id = |name: &str| Id {
+        name: name.into(),
+        major: 1,
+    };
+    let (app, drv, hosted) = (
+        id("fixture.test/app"),
+        id("fixture.test/drv"),
+        id("fixture.test/hosted"),
+    );
+    let runner_driver = id("runner_driver");
+
+    assert!(rows[&app].edges.contains(&drv), "{:?}", rows[&app]);
+    assert!(
+        rows[&hosted].edges.contains(&runner_driver),
+        "{:?}",
+        rows[&hosted]
+    );
+    assert!(matches!(rows[&drv].kind, RowKind::Member { .. }));
+    assert!(!rows[&drv].edges.contains(&app), "{:?}", rows[&drv]);
+    let installed = &rows[&runner_driver];
+    assert_eq!(installed.kind, RowKind::Toolchain);
+    assert!(installed.edges.contains(&id("runner")), "{installed:?}");
+    assert!(!installed.edges.contains(&hosted), "{installed:?}");
+    assert!(rows.contains_key(&id("runner")));
 }

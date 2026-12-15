@@ -80,6 +80,7 @@ These goals decide between designs. A rule that would break one of them is wrong
 | [CLI](cli.md) | |
 | [Profiling](profiling.md) | |
 | [Packages](packages.md) | |
+| [App](app.md) | APP-1 to APP-9 |
 | [HCFG](hcfg.md) | |
 | [Launch](launch.md) | |
 | [Operator settings](settings.md) | SET-1 to SET-5 (built for Place, Store and Host owners) |
@@ -153,7 +154,9 @@ The [Compute specification](compute.md) defines the `compute@1` worker, credit d
 The [TURN specification](turn.md) defines the sans-IO TURN client and relay, long-term credentials and the TCP fallback (built; `turn@1`).
 The [SFrame specification](sframe.md) defines the `sframe` package: RFC 9605 end-to-end media encryption with AES-128-GCM, the sender-key ratchet, a replay window, and a ranged framing that keeps codec headers clear and authenticated (built; `sframe@1`, v4; v5 TLS-8 schedule slice E1 planned).
 The [packages specification](packages.md) defines `hirsel.lock`, local workspaces,
-library roots and package archives. The [HCFG specification](hcfg.md) defines the
+library roots and package archives. The [App specification](app.md) defines single-file
+`app.hirsel` composition, discovery, checked plans, local tools, sites, and hosted releases
+(APP-1 to APP-9). The [HCFG specification](hcfg.md) defines the
 configuration language and `hirsel.hcfg` schemas.
 The [Unicode text specification](unicode.md) defines std's Unicode character classification,
 general category and case conversion in `char` and `string`, pinned to Unicode 18.0.0.
@@ -176,6 +179,7 @@ archives, the `Foreign[I]` capability, the call ABI and its handles. The [`sqlit
 | term | defined in |
 |---|---|
 | alias, scoped name, local name, package version | [packages §1](packages.md#1-canonical-library-content) |
+| App, CheckedPlan, Selection | [APP-1](app.md#app-1-one-value-in-ordinary-hirsel), [APP-3](app.md#app-3-one-checker-four-independent-decisions) |
 | anchor | [OWN-19](ownership.md#own-19-scoped-values) |
 | ascription | [LANG-5](syntax.md#lang-5-grammar), [LANG-11](language.md#lang-11-typing-is-local) |
 | as if, observables | [SEM-8](semantics.md#sem-8-determinism) |

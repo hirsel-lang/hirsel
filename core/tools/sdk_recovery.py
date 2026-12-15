@@ -14,6 +14,20 @@ from std_native import ROOT, source_manifest
 from store_tests import place_fixture
 
 
+def render_dev_reload_app():
+    """Render the `board` dev reload `app.hirsel` as an App with `app.local` and `app.sdk`."""
+    return (
+        'pub fn compose() -> app.App {\n'
+        '    let board = app.place("board", "board")\n'
+        '\n'
+        '    app.new("board", [\n'
+        '        app.local(board),\n'
+        '        app.sdk(board, "ts", "sdk/board"),\n'
+        '    ])\n'
+        '}\n'
+    )
+
+
 def dev_reload(compiler, node, tests, browser=None, platform_host=None):
     sys.path.insert(0, str(ROOT / 'tools/tests'))
     from wire_process import stop_process
@@ -22,15 +36,12 @@ def dev_reload(compiler, node, tests, browser=None, platform_host=None):
         work = Path(tmp)
         place = work / 'board'
         place.mkdir()
-        (work / 'hirsel.hcfg').write_text('''pkg_v1.Workspace(
-    members: ["board"],
-    dev: Some([("board", DevPlace(sdk: Some([Ts("sdk/board")])))]),
-)
-''')
+        (work / 'hirsel.hcfg').write_text('pkg_v1.Workspace(members: ["board"])\n')
+        (work / 'app.hirsel').write_text(render_dev_reload_app())
         (place / 'hirsel.hcfg').write_text('''pkg_v1.Package(
     name: "local/board",
     version: "1.0.0",
-    min_hirsel: "0.5.0",
+    min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main"), ("ingress_fixture.hirsel", "ingress_fixture")],
     dependencies: [
