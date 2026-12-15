@@ -291,6 +291,15 @@ fn trim_totals_follow_holes_refill_spare_rebinding_and_detachment() {
             ctx.existing_heap().unwrap().check_trim_bytes();
         }
     };
+    for count in [1, 2, 1] {
+        let blocks: Vec<_> = (0..count).map(|_| alloc(8)).collect();
+        let heap = ctx.existing_heap().unwrap();
+        assert_eq!(heap.spare_bytes.get(), 0);
+        for b in blocks {
+            free(b);
+        }
+        assert!((page_bytes()..=2 * page_bytes()).contains(&heap.spare_bytes.get()));
+    }
     let first = alloc(8);
     let heap = ctx.existing_heap().unwrap();
     // SAFETY: the first block pins this slab and the test holds exclusive custody.

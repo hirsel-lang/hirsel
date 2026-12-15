@@ -231,9 +231,13 @@ impl Spread {
         heap.listed_bytes.set(
             heap.listed_bytes.get() - usize::from(self.listed_pages) * native + listed * native,
         );
+        self.listed_pages = listed as u8;
+        self.account_spare(heap, native, spare);
+    }
+
+    fn account_spare(&mut self, heap: &Heap, native: usize, spare: usize) {
         heap.spare_bytes
             .set(heap.spare_bytes.get() - usize::from(self.spare_pages) * native + spare * native);
-        self.listed_pages = listed as u8;
         self.spare_pages = spare as u8;
     }
 }
@@ -248,13 +252,21 @@ pub(super) unsafe fn refresh(pages: &mut State, page: PagePointer) {
         let slots = &mut *header.slots.get();
         let spread = &mut *header.spread.get();
         let native = page_bytes();
-        let threshold = if spread.spread {
-            watch_for_spread(slots.bump, Page::class(page).stride, native)
-        } else {
-            1
-        };
         let empty = slots.live == 0;
-        let eligible = spread.spread && slots.live < threshold;
+        if empty && crate::unit::untied() {
+            header.heap.pending.set(true);
+        }
+        if !spread.spread {
+            debug_assert!(spread.listed.is_none() && spread.listed_pages == 0);
+            let extra = spread.touched as usize > native && slots.discarded == 0;
+            let spare = if empty { 1 + usize::from(extra) } else { 0 };
+            spread.account_spare(&header.heap, native, spare);
+            slots.watch = 1;
+            slots.take_watch = u16::from(empty);
+            return;
+        }
+        let threshold = watch_for_spread(slots.bump, Page::class(page).stride, native);
+        let eligible = slots.live < threshold;
         let non_header = (spread.touched as usize)
             .div_ceil(native)
             .saturating_sub(1 + slots.discarded.count_ones() as usize);
@@ -277,9 +289,6 @@ pub(super) unsafe fn refresh(pages: &mut State, page: PagePointer) {
             header.heap.pending.set(true);
         } else {
             remove_entry(pages, spread);
-        }
-        if empty && crate::unit::untied() {
-            header.heap.pending.set(true);
         }
     }
 }
