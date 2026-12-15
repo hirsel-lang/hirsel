@@ -1,0 +1,251 @@
+// Saving a draft while the disk refuses writes and syncs. The editor gets a
+// Dir served by the adapter in faulty_dir.hirsel. The test reads the simulated
+// disk underneath it directly, as a separate reader would.
+
+/// A simulated disk, the adapter in front of it and the switch that selects the
+/// adapter's refusal.
+type Rig {
+    observer: Dir,
+    disk: Task[std.sim.fs.Fs],
+    adapter: Task[Report],
+    fault: Latest[Fault],
+    editor: Editor,
+}
+
+fn rig(tasks: Tasks, clock: Clock) -> Rig {
+    let (
+        observer,
+        take disk,
+    ) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let fault = latest.new(arc.new(Off))
+    let (served, port) = provide.dir(bytes 65536)
+    let adapter = task.spawn(
+        tasks,
+        bytes 4194304,
+        Adapter(backing: observer, port: take port, fault: latest.handle(fault)),
+        serve_adapter,
+    )
+    Rig(
+        observer: observer,
+        disk: take disk,
+        adapter: take adapter,
+        fault: take fault,
+        editor: open(served),
+    )
+}
+
+/// Saves `text` with no fault selected. Each case starts from this durable draft.
+fn save_first(mut r: Rig, text: String) -> Result[(), String] waits {
+    edit(mut r.editor, string.into_bytes(clone(text)))
+    match save(mut r.editor) {
+        Durable => Ok(()),
+        _ => Error(string.from("the first save was not durable")),
+    }
+}
+
+/// Reads the draft from the disk itself, and requires no other file beside it.
+fn visible(d: Dir) -> Result[String, String] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    if !result.is_ok(std.dir.list(d, mut entries, None)) {
+        return Error(string.from("cannot list the disk"))
+    }
+    if list.len(entries) != 1 || entries[0].name != draft_name() {
+        return Error(string.from("the disk holds a file other than the draft"))
+    }
+    let mut text = string.new()
+    if !result.is_ok(std.file.read_string(d, mut text, draft_name())) {
+        return Error(string.from("cannot read the draft"))
+    }
+    Ok(take text)
+}
+
+fn expect(d: Dir, want: String, when: String) -> Result[(), String] waits {
+    let seen = visible(d)?
+    if seen != want {
+        return Error("\(when): readers see \"\(seen)\", not \"\(want)\"")
+    }
+    Ok(())
+}
+
+/// Joins the adapter, then the disk, and checks what the adapter delivered.
+fn finish(take r: Rig, faults: u64) -> Result[(std.sim.fs.Fs, Option[String]), String] waits {
+    let Rig(observer: _, disk: take disk, adapter: take adapter, fault: _, editor: _) = take r
+    let Ok(take report) = task.join(take adapter) else {
+        return Error(string.from("the adapter failed"))
+    }
+    let Report(faults: delivered, renamed: take renamed, problem: take problem) = take report
+    if let Some(p) = problem {
+        return Error(clone(p))
+    }
+    if delivered != faults {
+        return Error("the adapter delivered \(delivered) refusals, not \(faults)")
+    }
+    let Ok(take image) = task.join(take disk) else {
+        return Error(string.from("the disk failed"))
+    }
+    Ok((take image, take renamed))
+}
+
+/// A crash that keeps every operation and either drops (`keep` false) or keeps
+/// every name change no directory sync made durable. Nothing else draws here:
+/// these saves leave no pending durable write.
+fn cut(keep: bool) -> std.sim.world.Plan {
+    let mut words: List[u64] = list.new()
+    list.push(mut words, 0xffffffffffffffffu64)
+    list.push(
+        mut words,
+        if keep {
+            0x8000000000000000u64
+        } else {
+            0u64
+        },
+    )
+    let mut streams: List[List[u64]] = list.new()
+    list.push(mut streams, take words)
+    std.sim.world.plan_from(std.sim.world.Script(tail: None, streams: take streams), 0)
+}
+
+/// Crashes `image` and reads the draft from a fresh mount of what survived.
+fn after_crash(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+    keep: bool,
+) -> Result[(String, List[std.sim.fs.NameChange]), String] waits {
+    let mut crashed = take image
+    let mut plan = cut(keep)
+    std.sim.fs.crash(mut crashed, mut plan)
+    let changes = std.sim.fs.name_changes(crashed)
+    let (d, take disk) = std.sim.fs.mount(tasks, clock, take crashed, 65536, bytes 4194304)
+    let seen = visible(d)?
+    let _ = task.join(take disk)
+    Ok((take seen, take changes))
+}
+
+fn is_full(o: Saved) -> bool {
+    match o {
+        OldDraftKept(Other(NO_SPACE)) => true,
+        _ => false,
+    }
+}
+
+@test
+fn latest_edit_survives_a_disk_that_stays_full(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut r = rig(tasks, clock)
+    save_first(mut r, "draft A")?
+    latest.publish(r.fault, arc.new(DiskFull))
+    edit(mut r.editor, string.into_bytes(string.from("draft B")))
+    if !is_full(save(mut r.editor)) {
+        return Error(string.from("saving B on a full disk did not keep the old draft"))
+    }
+    expect(r.observer, "draft A", "after B failed")?
+    edit(mut r.editor, string.into_bytes(string.from("draft C")))
+    if !is_full(save(mut r.editor)) {
+        return Error(string.from("saving C on a full disk did not keep the old draft"))
+    }
+    expect(r.observer, "draft A", "after C failed")?
+    if can_close(r.editor) {
+        return Error(string.from("the editor would close with C unsaved"))
+    }
+    // Space is back. Save again without entering C again.
+    latest.publish(r.fault, arc.new(Off))
+    match save(mut r.editor) {
+        Durable => {},
+        _ => return Error(string.from("the retry after space returned was not durable")),
+    }
+    expect(r.observer, "draft C", "after the retry")?
+    if !can_close(r.editor) {
+        return Error(string.from("a durable save left the edit pending"))
+    }
+    let (image, _) = finish(take r, 2)?
+    let (seen, _) = after_crash(tasks, clock, take image, false)?
+    drop(take hand)
+    if seen != "draft C" {
+        return Error("after a crash the disk holds \"\(seen)\", not \"draft C\"")
+    }
+    Ok(())
+}
+
+@test
+fn failed_file_sync_keeps_the_old_draft(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut r = rig(tasks, clock)
+    save_first(mut r, "draft A")?
+    latest.publish(r.fault, arc.new(FileSyncFails))
+    edit(mut r.editor, string.into_bytes(string.from("draft B")))
+    if !is_full(save(mut r.editor)) {
+        return Error(string.from("a refused file sync did not keep the old draft"))
+    }
+    expect(r.observer, "draft A", "after the refused file sync")?
+    if can_close(r.editor) {
+        return Error(string.from("the editor would close with B unsaved"))
+    }
+    let (image, _) = finish(take r, 1)?
+    for keep in [false, true] {
+        let (seen, _) = after_crash(tasks, clock, clone(image), keep)?
+        if seen != "draft A" {
+            return Error("after a crash the disk holds \"\(seen)\", not \"draft A\"")
+        }
+    }
+    drop(take hand)
+    Ok(())
+}
+
+fn names(leaf: Option[Bytes], name: String) -> bool {
+    match leaf {
+        Some(
+            b,
+        ) => list.len(b) == string.byte_len(name) && list.starts_with(b, string.as_bytes(name)),
+        None => false,
+    }
+}
+
+/// The rename of `temp` over the draft among a crash's name changes.
+fn rename_of(changes: List[std.sim.fs.NameChange], temp: String) -> Option[std.sim.fs.NameChange] {
+    for c in changes {
+        if names(c.from, temp) && names(c.to, draft_name()) {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+@test
+fn failed_directory_sync_shows_the_new_draft_without_durability(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut r = rig(tasks, clock)
+    save_first(mut r, "draft A")?
+    latest.publish(r.fault, arc.new(DirSyncFails))
+    edit(mut r.editor, string.into_bytes(string.from("draft B")))
+    match save(mut r.editor) {
+        NewDraftVisible(Other(NO_SPACE)) => {},
+        _ => return Error(string.from(
+            "a refused directory sync was not reported as visible and unsynced",
+        )),
+    }
+    expect(r.observer, "draft B", "after the refused directory sync")?
+    if can_close(r.editor) {
+        return Error(string.from("the editor would close with B not durable"))
+    }
+    let (image, renamed) = finish(take r, 1)?
+    let Some(temp) = renamed else {
+        return Error(string.from("the adapter forwarded no rename"))
+    }
+    // The same image, crashed two ways.
+    let (dropped, lost) = after_crash(tasks, clock, clone(image), false)?
+    let (kept, held) = after_crash(tasks, clock, take image, true)?
+    drop(take hand)
+    if dropped != "draft A" || kept != "draft B" {
+        return Error("the two crashes left \"\(dropped)\" and \"\(kept)\", not A and B")
+    }
+    let (Some(a), Some(b)) = (rename_of(lost, temp), rename_of(held, temp)) else {
+        return Error(string.from("a crash did not reach the rename"))
+    }
+    if a.sequence != b.sequence || a.kept || !b.kept {
+        return Error(string.from("the two crashes did not decide the same rename both ways"))
+    }
+    Ok(())
+}

@@ -113,6 +113,29 @@ fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.si
 }
 ```
 
+### Example: saving while the disk is full
+
+The [`save_draft` package](https://github.com/hirsel-lang/hirsel/blob/main/core/programs/save_draft)
+tests an editor that saves with [`std.file.replace`](/docs/std/file/). The test gives the
+editor a `provide.dir` that forwards each call to a mounted `std.sim.fs` disk and refuses
+the step the test selects. It reads the disk underneath directly, as a separate reader
+would, and checks that:
+
+- while the disk stays full, saves of B and then C each write a real two-byte prefix,
+  return `NotReplaced(Other(28))` and leave readers seeing A;
+- the editor keeps C pending, and once space returns, one save writes C without the user
+  entering it again, and C survives a crash;
+- a refused file sync leaves A for readers and after a crash;
+- a refused directory sync returns `Unsynced`, readers see B at once, and crashing two
+  copies of the same image drops the rename in one and keeps it in the other.
+
+The disk never fills. The adapter scripts the refusals at known operations, so the test
+says nothing about quotas or real capacity. Run it from the package directory:
+
+```sh
+hirsel test --rerun
+```
+
 ### Reading a simulation failure
 
 For a closed deterministic run, the original seed, build and simulation settings are authoritative. Start with the JSON `repro` command on the build identified by `sim.build_digest_short`. The original trace is identified by `sim.original_trace_digest`.

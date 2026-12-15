@@ -161,8 +161,14 @@ passes through from the host primitive that failed:
   the new contents for readers, with durability unknown, as `Unsynced`.
 - A host crash before step 5 completes leaves `name` holding the old contents or the new
   ones, each complete, because the data was synced before the rename. It may also leave
-  one `.hirsel-tmp-` file. Nothing removes stale temp files automatically. A program that
-  cares lists `d` at startup and removes the names that start with `.hirsel-tmp-`.
+  one `.hirsel-tmp-` file. Nothing removes stale temp files automatically (Open, below).
+
+The [`save_draft` package](https://github.com/hirsel-lang/hirsel/blob/main/core/programs/save_draft)
+is a runnable example. Its editor keeps the latest edit until a save succeeds and tells
+`NotReplaced` (readers still see the old draft) apart from `Unsynced` (readers see the new
+one, which a crash may undo). Its tests serve the editor a `provide.dir` over a
+`std.sim.fs` disk that stays full across retries, then refuse a file sync and a directory
+sync, and crash one image both ways.
 
 - **Authority.** `d` alone, writable.
 - **Failures.** As above. A refused allocation raises `Capacity` before any host call, and
@@ -202,7 +208,7 @@ passes through from the host primitive that failed:
   `replace` reset it. If permission operations are ever added, `replace` would copy the
   old bits, as Goose does. That change is additive.
 - **Stale temporary files.** A crash between `mkstemp` and `rename` leaves a
-  `.hirsel-tmp-` file that nothing removes. Removing them at start is unsafe, because
-  another process may be mid-replace in the same directory. A program that cares lists
-  the directory and removes old ones itself. A `file.reclaim_temps(d, older_than)` would
-  be additive.
+  `.hirsel-tmp-` file that nothing removes. The prefix does not say which writer owns
+  the file: another process may be mid-replace in the same directory, and a removal can
+  itself fail. Only a program with exclusive access to the directory can remove a
+  leftover it knows it created.

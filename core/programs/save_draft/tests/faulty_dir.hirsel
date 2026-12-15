@@ -1,0 +1,247 @@
+// A test-only Dir that forwards one writer's std.file.replace calls to a
+// simulated disk and refuses the step the test selects. It serves exactly the
+// operations replace issues, for one open temporary file at a time.
+
+/// ENOSPC, the error a full disk reports.
+const NO_SPACE: u32 = 28
+
+/// The refusal the next save meets. The adapter reads it when the save
+/// creates its temporary file, and it stays on until the test turns it off.
+type Fault: send =
+    Off
+    // Writes the first two bytes, then reports the disk full.
+    | DiskFull
+    // Writes everything, then refuses the file sync.
+    | FileSyncFails
+    // Renames, then refuses the directory sync.
+    | DirSyncFails
+
+type Adapter: send {
+    backing: Dir,
+    port: core.Served[DirOp],
+    fault: Latest[Fault],
+}
+
+/// What the adapter saw, returned when it is joined.
+type Report: send {
+    // Refusals the adapter delivered.
+    faults: u64,
+    // The temporary name of the last rename it forwarded.
+    renamed: Option[String],
+    // The first unexpected request, path, id or backing error.
+    problem: Option[String],
+}
+
+fn note(mut problem: Option[String], take what: String) {
+    if !option.is_some(problem) {
+        problem = Some(take what)
+    }
+}
+
+fn answer(
+    mut s: core.Served[DirOp],
+    take call: Call[DirOp],
+    r: DirReply,
+    mut problem: Option[String],
+) {
+    if let Error(_) = provide.reply(mut s, take call, provide.dir_reply(r)) {
+        note(mut problem, string.from("a reply was withdrawn"))
+    }
+}
+
+fn field(call: Call[DirOp], at: u64, len: u64) -> String {
+    let mut raw: Bytes = list.with_capacity(len)
+    provide.payload(call, at, mut raw)
+    result.unwrap(string.from_utf8(take raw))
+}
+
+fn is_temp(temp: Option[String], name: String) -> bool {
+    match temp {
+        Some(t) => t == name,
+        None => false,
+    }
+}
+
+/// Forwards one reply from the backing disk, noting any error it returns:
+/// with no fault selected every step of a save should succeed.
+fn forwarded(r: Result[(), IoError], mut problem: Option[String]) -> DirReply {
+    match r {
+        Ok(()) => Done,
+        Error(e) => {
+            note(mut problem, string.from("the backing disk refused a step"))
+            Failed(e)
+        },
+    }
+}
+
+/// Writes the first two bytes of `data` to the temporary file and checks
+/// that they reached the backing disk.
+fn write_prefix(backing: Dir, mut f: HostFile, data: Bytes, temp: Option[String]) -> bool waits {
+    let head = list.slice(data, 0, 2)
+    if !result.is_ok(host.write(mut f, head)) {
+        return false
+    }
+    let Some(name) = temp else {
+        return false
+    }
+    let mut seen: Bytes = list.new()
+    if !result.is_ok(std.file.read(backing, mut seen, name)) {
+        return false
+    }
+    list.len(seen) == 2 && list.starts_with(seen, head)
+}
+
+fn serve_adapter(take a: Adapter) -> Report waits {
+    let Adapter(backing, port: take p, fault: switch) = take a
+    let mut s = take p
+    let mut faults = 0u64
+    let mut renamed: Option[String] = None
+    let mut problem: Option[String] = None
+    let mut mode: Fault = Off
+    let mut temp: Option[String] = None
+    // The save's one open temporary file, under the id the adapter issued.
+    let mut files: Map[u64, HostFile] = map.new()
+    let mut next_id = 1u64
+    while let Some(take call) = provide.next(mut s) forever {
+        match provide.dir_op(call) {
+            Mkstemp(dir, prefix, room) => {
+                if dir != 0 || map.len(files) != 0 {
+                    note(mut problem, string.from("Mkstemp outside one save"))
+                    answer(mut s, take call, Failed(Denied), mut problem)
+                    continue
+                }
+                mode = latest.read(switch)
+                let start = field(call, 1, prefix)
+                let mut name = string.with_capacity(prefix + room)
+                string.push(mut name, start)
+                let mut c = take call
+                match host.mkstemp(backing, mut name) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        {
+                            let full = string.as_bytes(name)
+                            let _ = provide.fill(
+                                mut s,
+                                mut c,
+                                list.slice(full, prefix, list.len(full)),
+                            )
+                        }
+                        temp = Some(take name)
+                        answer(mut s, take c, File(id), mut problem)
+                    },
+                    Error(e) => {
+                        note(mut problem, string.from("the backing disk refused Mkstemp"))
+                        answer(mut s, take c, Failed(e), mut problem)
+                    },
+                }
+            },
+            Write(file: id, len) => {
+                let Some(take f) = map.remove(mut files, id) else {
+                    note(mut problem, string.from("Write to an id the adapter did not issue"))
+                    answer(mut s, take call, Failed(Denied), mut problem)
+                    continue
+                }
+                let mut out = take f
+                let mut data: Bytes = list.with_capacity(len)
+                provide.payload(call, 1, mut data)
+                let reply: DirReply = match mode {
+                    DiskFull => {
+                        // The partial write is real: the prefix is on the backing disk.
+                        if !write_prefix(backing, mut out, data, temp) {
+                            note(
+                                mut problem,
+                                string.from("the prefix did not reach the backing disk"),
+                            )
+                        }
+                        faults += 1
+                        WriteFailed(WriteError(written: 2, error: Other(NO_SPACE)))
+                    },
+                    _ => match host.write(mut out, data) {
+                        Ok(()) => Done,
+                        Error(e) => {
+                            note(mut problem, string.from("the backing disk refused a write"))
+                            WriteFailed(e)
+                        },
+                    },
+                }
+                map.insert(mut files, id, take out)
+                answer(mut s, take call, reply, mut problem)
+            },
+            Sync(file: id) => {
+                let Some(take f) = map.remove(mut files, id) else {
+                    note(mut problem, string.from("Sync of an id the adapter did not issue"))
+                    answer(mut s, take call, Failed(Denied), mut problem)
+                    continue
+                }
+                let mut out = take f
+                let reply: DirReply = match mode {
+                    FileSyncFails => {
+                        faults += 1
+                        Failed(Other(NO_SPACE))
+                    },
+                    _ => forwarded(host.sync(mut out), mut problem),
+                }
+                map.insert(mut files, id, take out)
+                answer(mut s, take call, reply, mut problem)
+            },
+            Close(file: id) => {
+                let Some(take f) = map.remove(mut files, id) else {
+                    note(mut problem, string.from("Close of an id the adapter did not issue"))
+                    answer(mut s, take call, Failed(Denied), mut problem)
+                    continue
+                }
+                let reply = forwarded(host.close(take f), mut problem)
+                answer(mut s, take call, reply, mut problem)
+            },
+            Released(id) => {
+                // A failed write or sync drops the file. Released takes no reply.
+                if let Some(take f) = map.remove(mut files, id) {
+                    let _ = host.close(take f)
+                }
+            },
+            Rename(dir, from, to) => {
+                let source = field(call, 1, from)
+                let target = field(call, 2, to)
+                if dir != 0 || !is_temp(temp, source) || target != draft_name() {
+                    note(mut problem, string.from("Rename of names the save did not create"))
+                }
+                let reply = forwarded(host.rename(backing, source, target), mut problem)
+                renamed = Some(take source)
+                temp = None
+                answer(mut s, take call, reply, mut problem)
+            },
+            Remove(dir, path) => {
+                let name = field(call, 1, path)
+                if dir != 0 || !is_temp(temp, name) {
+                    note(mut problem, string.from("Remove of a name the save did not create"))
+                }
+                let reply = forwarded(host.remove(backing, name), mut problem)
+                temp = None
+                answer(mut s, take call, reply, mut problem)
+            },
+            SyncDir(dir) => {
+                if dir != 0 {
+                    note(
+                        mut problem,
+                        string.from("SyncDir of a directory the adapter did not issue"),
+                    )
+                }
+                let reply: DirReply = match mode {
+                    DirSyncFails => {
+                        faults += 1
+                        Failed(Other(NO_SPACE))
+                    },
+                    _ => forwarded(host.sync_dir(backing), mut problem),
+                }
+                answer(mut s, take call, reply, mut problem)
+            },
+            _ => {
+                note(mut problem, string.from("an operation replace does not issue"))
+                answer(mut s, take call, Failed(Denied), mut problem)
+            },
+        }
+    }
+    Report(faults: faults, renamed: take renamed, problem: take problem)
+}
