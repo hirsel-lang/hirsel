@@ -421,25 +421,41 @@ fn get(args: GetArgs) -> Result<i32, Error> {
         }
     }
 
+    let remote_status = args.remote.as_deref().map(remote::Remote::status);
+
     let Some((record, origin, stdout, stderr)) = found else {
+        let warning = remote_status
+            .as_ref()
+            .and_then(remote::RemoteStatus::warning);
         if args.json {
             let mut reply = Envelope::read("cache verdict get");
-            reply.result = Some(serde_json::json!({
+            let mut result = serde_json::json!({
                 "hit": false,
                 "key": args.raw_key.to_string(),
                 "verdict_key": args.verdict_key.to_string(),
                 "domain": args.domain.to_string(),
                 "epoch": args.epoch,
-            }));
+            });
+            if let Some(status) = &remote_status {
+                result["remote"] = serde_json::json!(status);
+            }
+            reply.result = Some(result);
+            let message = match warning {
+                Some(warning) => format!("no admitted verdict matched the request; {warning}"),
+                None => "no admitted verdict matched the request".into(),
+            };
             reply.fail_simple(
                 RefusalCode::VerdictMissing,
                 ExitClass::Negative,
                 DiagnosticKind::Refusal,
-                "no admitted verdict matched the request",
+                message,
                 RetryPolicy::None,
                 None,
             );
             return Ok(hirsel_cli_args::render::emit_json(&mut reply));
+        }
+        if let Some(warning) = warning {
+            eprintln!("hirsel: {warning}");
         }
         return Ok(1);
     };
@@ -448,7 +464,7 @@ fn get(args: GetArgs) -> Result<i32, Error> {
     write_optional(args.stderr_path.as_deref(), &stderr)?;
     if args.json {
         let mut reply = Envelope::read("cache verdict get");
-        reply.result = Some(serde_json::json!({
+        let mut result = serde_json::json!({
             "hit": true,
             "key": args.raw_key.to_string(),
             "verdict_key": args.verdict_key.to_string(),
@@ -461,7 +477,11 @@ fn get(args: GetArgs) -> Result<i32, Error> {
             "origin": origin,
             "basis": record.basis,
             "evidence": record.evidence,
-        }));
+        });
+        if let Some(status) = &remote_status {
+            result["remote"] = serde_json::json!(status);
+        }
+        reply.result = Some(result);
         return Ok(hirsel_cli_args::render::emit_json(&mut reply));
     } else {
         println!(

@@ -198,7 +198,7 @@ fn conclude_observed(
         let _ = hirsel_store::commit_all();
         Default::default()
     };
-    let finish_uploads = || {
+    let finish_uploads = |warn_remote: bool| {
         let drain = boundary
             .as_ref()
             .and(remote)
@@ -206,6 +206,10 @@ fn conclude_observed(
         let drained = remote.is_none_or(|remote| remote.finish_uploads());
         if !drained {
             eprintln!("hirsel: remote cache uploads did not drain");
+        }
+        if warn_remote && let Some(warning) = remote.and_then(|remote| remote.unavailable_warning())
+        {
+            eprintln!("hirsel: {warning}");
         }
         if let Some(boundary) = &boundary {
             let mode = if !drained {
@@ -224,7 +228,7 @@ fn conclude_observed(
     };
     if hirsel_core_ids::input_watch::active() {
         if !hirsel_core_driver::working_sets::serving() {
-            finish_uploads();
+            finish_uploads(!matches!(outcome, Outcome::Test(_)));
         }
         return Ok(outcome);
     }
@@ -243,19 +247,22 @@ fn conclude_observed(
             admit(code);
         }
         if !matches!(outcome, Outcome::Test(_)) {
+            if let Some(warning) = remote.and_then(|remote| remote.unavailable_warning()) {
+                eprintln!("hirsel: {warning}");
+            }
             crate::resident::answer(&outcome);
         }
         return Ok(outcome);
     }
     if dev::compiler::in_worker() || hirsel_guard::output::capturing() {
-        finish_uploads();
+        finish_uploads(!matches!(outcome, Outcome::Test(_)));
         return Ok(outcome);
     }
     match outcome {
         Outcome::TestList(_) => unreachable!("a workspace owns its member listings"),
         Outcome::Exit(code) => {
             admit(code);
-            finish_uploads();
+            finish_uploads(true);
             std::process::exit(code)
         }
         Outcome::Test(session) => {
@@ -270,11 +277,11 @@ fn conclude_observed(
                 Err(error) => report_request_error(error.as_ref()),
             };
             admit(code);
-            finish_uploads();
+            finish_uploads(false);
             std::process::exit(code)
         }
         Outcome::Launch(launch) => {
-            finish_uploads();
+            finish_uploads(true);
             let code = launch.run()?;
             drop(launch);
             std::process::exit(admit(code))

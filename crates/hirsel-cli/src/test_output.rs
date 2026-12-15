@@ -206,9 +206,18 @@ impl Reporter for Output {
         coverage: Option<&Report>,
         reach: Option<&(String, serde_json::Value)>,
         rebindings: Option<&hirsel_test_runner::test_run::DirRebindings>,
+        remote: Option<&hirsel_core_driver::remote::RemoteStatus>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if json {
-            let report = json_report(code == 0, summary, rows, coverage, reach, rebindings);
+            let report = json_report(
+                code == 0,
+                summary,
+                rows,
+                coverage,
+                reach,
+                rebindings,
+                remote,
+            );
             let mut env = Envelope::ok("test", ContractMode::Execute, Some(report));
             if code == 0 {
                 env.outcome = Outcome::new("Passed", Effect::None);
@@ -253,6 +262,9 @@ impl Reporter for Output {
             }
             write_terminal(summary, &mut hirsel_guard::output::stdout().lock(), rows)
                 .map_err(|error| format!("write test summary: {error}"))?;
+        }
+        if let Some(warning) = remote.and_then(hirsel_core_driver::remote::RemoteStatus::warning) {
+            eprintln!("hirsel: {warning}");
         }
         Ok(())
     }

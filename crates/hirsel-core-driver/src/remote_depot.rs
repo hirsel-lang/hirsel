@@ -23,68 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-pub(super) fn http_uri(url: &str) -> Result<ureq::http::Uri, String> {
-    let uri = url
-        .parse::<ureq::http::Uri>()
-        .map_err(|_| "invalid depot URL")?;
-    if !matches!(uri.scheme_str(), Some("http" | "https"))
-        || uri.host().is_none_or(str::is_empty)
-        || uri
-            .authority()
-            .is_some_and(|authority| authority.as_str().contains('@'))
-        || uri.query().is_some()
-    {
-        return Err("depot URL requires HTTP(S) or file:///absolute/path and cannot contain credentials or a query".into());
-    }
-    Ok(uri)
-}
-
-fn bearer(
-    auth: Option<&hirsel_config_schema::user_v1::DepotAuth>,
-) -> Result<Option<ureq::http::HeaderValue>, String> {
-    use hirsel_config_schema::user_v1::{Binding, DepotAuth};
-    let Some(DepotAuth::Bearer(source)) = auth else {
-        return Ok(None);
-    };
-    let token = match source {
-        Binding::Environment(name) => {
-            if name.is_empty() || name.contains(['=', '\0']) {
-                return Err("invalid depot token environment name".into());
-            }
-            std::env::var(name).map_err(|_| "depot token environment variable unavailable")?
-        }
-        Binding::Sealed(_) => {
-            return Err("sealed depot tokens are not supported; use env or file binding".into());
-        }
-        Binding::File(path) => {
-            fs::read_to_string(path).map_err(|_| "depot token file unavailable")?
-        }
-    };
-    let token = token
-        .strip_suffix("\r\n")
-        .or_else(|| token.strip_suffix('\n'))
-        .unwrap_or(&token);
-    let value = token.trim_end_matches('=');
-    if value.is_empty()
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-    {
-        return Err("invalid depot Bearer token".into());
-    }
-    let mut header = ureq::http::HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| "invalid depot Bearer token")?;
-    header.set_sensitive(true);
-    Ok(Some(header))
-}
-
 /// Two entries of one pack closer than this are fetched by one range.
 const GAP: u64 = 16 << 10;
-
-pub(super) fn directory(url: &str) -> Option<&Path> {
-    let path = Path::new(url.strip_prefix("file://")?);
-    (path.is_absolute() && path.file_name().is_some()).then_some(path)
-}
 
 pub(super) fn pack_path(root: &Root, name: [u8; 32]) -> String {
     format!("{}p/{}", root.prefix, ContentHash(name))
@@ -132,6 +72,11 @@ enum At {
     File(PathBuf),
 }
 
+#[path = "remote_status.rs"]
+mod status;
+pub use status::{RemoteFailureKind, RemoteStatus};
+pub(super) use status::{directory, http_uri};
+
 #[derive(Clone)]
 pub(super) struct Endpoint {
     url: String,
@@ -142,6 +87,7 @@ pub(super) struct Endpoint {
     slots: Arc<Slots>,
     writes: Arc<AtomicBool>,
     touched: Arc<Mutex<std::collections::HashSet<String>>>,
+    telemetry: Arc<Mutex<RemoteStatus>>,
 }
 
 pub(super) enum Got {
@@ -192,8 +138,8 @@ impl Endpoint {
             }
             At::Http(agent.expect("an online request has an HTTP client"))
         };
-        let read_auth = bearer(config.read_auth.as_ref())?;
-        let write_auth = bearer(config.write_auth.as_ref())?;
+        let read_auth = status::bearer(config.read_auth.as_ref())?;
+        let write_auth = status::bearer(config.write_auth.as_ref())?;
         Ok(Self {
             read_auth,
             write_auth,
@@ -207,7 +153,41 @@ impl Endpoint {
             }),
             touched: Default::default(),
             writes: Arc::new(AtomicBool::new(true)),
+            telemetry: Arc::default(),
         })
+    }
+
+    pub(super) fn status(&self) -> RemoteStatus {
+        self.telemetry.lock().unwrap().clone()
+    }
+
+    fn record_reached(&self) {
+        self.telemetry.lock().unwrap().record_reached();
+    }
+
+    fn record_failure(
+        &self,
+        kind: RemoteFailureKind,
+        http_status: Option<u16>,
+        count_request: bool,
+    ) {
+        self.telemetry
+            .lock()
+            .unwrap()
+            .record_failure(kind, http_status, count_request);
+    }
+
+    fn record_read_status<B>(
+        &self,
+        response: &Result<ureq::http::Response<B>, ureq::Error>,
+        ok_codes: &[u16],
+    ) -> u16 {
+        let status = self.status_code(response);
+        self.telemetry
+            .lock()
+            .unwrap()
+            .record_http_read(status, response, ok_codes);
+        status
     }
 
     pub(super) fn writable(&self) -> bool {
@@ -250,10 +230,13 @@ impl Endpoint {
     fn body_error(&self, error: ureq::Error) {
         if !matches!(error, ureq::Error::BodyExceedsLimit(_)) {
             self.trip();
+            let mut status = self.telemetry.lock().unwrap();
+            status.failures += 1;
+            status.failure_kind = Some(RemoteFailureKind::Transport);
         }
     }
 
-    fn status<B>(&self, response: &Result<ureq::http::Response<B>, ureq::Error>) -> u16 {
+    fn status_code<B>(&self, response: &Result<ureq::http::Response<B>, ureq::Error>) -> u16 {
         let status = response.as_ref().map_or(0, |r| r.status().as_u16());
         if status == 0 || status >= 500 {
             self.trip();
@@ -263,9 +246,17 @@ impl Endpoint {
 
     pub(super) fn get(&self, path: &str, limit: u64, etag: Option<&str>) -> Got {
         let got = match &self.at {
-            At::File(dir) => file_get(&dir.join(path), limit, etag),
+            At::File(dir) => {
+                let got = file_get(&dir.join(path), limit, etag);
+                match got {
+                    Got::Failed => self.record_failure(RemoteFailureKind::Transport, None, true),
+                    _ => self.record_reached(),
+                }
+                got
+            }
             At::Http(agent) => {
                 if self.down() {
+                    self.record_failure(RemoteFailureKind::CircuitOpen, None, false);
                     return Got::Failed;
                 }
                 let _slot = self.slots.take();
@@ -277,7 +268,7 @@ impl Endpoint {
                     request = request.header("If-None-Match", etag);
                 }
                 let mut response = request.call();
-                match self.status(&response) {
+                match self.record_read_status(&response, &[200, 304, 404]) {
                     200 => {
                         let response = response.as_mut().expect("a status");
                         let etag = (response.headers().get("etag"))
@@ -313,15 +304,35 @@ impl Endpoint {
         }
         let fetched = match &self.at {
             At::File(dir) => {
-                let file = open_file(&dir.join(path)).ok()?;
+                let file = match open_file(&dir.join(path)) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        self.record_reached();
+                        return None;
+                    }
+                    Err(_) => {
+                        self.record_failure(RemoteFailureKind::Transport, None, true);
+                        return None;
+                    }
+                };
                 if self.touched.lock().unwrap().insert(path.to_owned()) {
                     let _ = file.set_modified(std::time::SystemTime::now());
                 }
                 let mut bytes = vec![0; usize::try_from(len).ok()?];
-                file.read_exact_at(&mut bytes, start).ok().map(|()| bytes)
+                match file.read_exact_at(&mut bytes, start) {
+                    Ok(()) => {
+                        self.record_reached();
+                        Some(bytes)
+                    }
+                    Err(_) => {
+                        self.record_failure(RemoteFailureKind::Transport, None, true);
+                        None
+                    }
+                }
             }
             At::Http(agent) => {
                 if self.down() {
+                    self.record_failure(RemoteFailureKind::CircuitOpen, None, false);
                     return None;
                 }
                 let _slot = self.slots.take();
@@ -332,7 +343,7 @@ impl Endpoint {
                     )
                     .header("Range", format!("bytes={start}-{}", end - 1))
                     .call();
-                if self.status(&response) != 206 {
+                if self.record_read_status(&response, &[206, 404]) != 206 {
                     return None;
                 }
                 let response = response.as_mut().expect("a status");
@@ -376,7 +387,7 @@ impl Endpoint {
             Condition::Absent => request.header("If-None-Match", "*"),
             Condition::Matches(etag) => request.header("If-Match", etag),
         };
-        match self.status(&request.send(bytes)) {
+        match self.status_code(&request.send(bytes)) {
             200..300 => Wrote::Stored,
             412 => Wrote::Conflict,
             401 | 403 => {

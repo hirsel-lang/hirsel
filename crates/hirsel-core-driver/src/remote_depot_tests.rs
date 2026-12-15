@@ -111,3 +111,115 @@ fn verdict_domain_rejects_leading_zero_versions() {
         .is_err()
     );
 }
+
+#[test]
+fn remote_status_distinguishes_miss_from_unreachable_and_http_403() {
+    use crate::remote::RemoteFailureKind;
+    use crate::store::Store;
+    use hirsel_core_ids::ContentHash;
+    use std::io::{BufRead, BufReader, Write};
+
+    let spawn_status = |status_line: &'static str| -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut stream = reader.into_inner();
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        url
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = "22".repeat(32);
+    let open = |url: &str, transport: &Transport, name: &str| {
+        let config = hirsel_config_schema::user_config::decode(
+            format!(
+                r#"user_v1.Config(routes: [], cache: Some(Remote(
+                    url: {url:?}, trusted: [{trusted:?}], trusted_checkers: [], trusted_testers: [], verdict_epochs: [],
+                    settings: Some(RemoteSettings(
+                        connect_s: Some(1), read_s: Some(1), down_s: Some(1),
+                        record_bytes: Some(4096), blob_bytes: Some(4096), work_bytes: Some(65536))))))"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+        .cache
+        .unwrap();
+        Remote::new(
+            config,
+            transport,
+            Default::default(),
+            hirsel_compiler_id::IDENTITY,
+            &dir.path().join(name),
+        )
+        .unwrap()
+    };
+
+    let key = ContentHash::of_bytes(b"missing-key");
+    let store = Store::cas(&dir.path().join("store")).unwrap();
+
+    let ok_url = spawn_status("404 Not Found");
+    let ok_remote = open(&ok_url, &Transport::online(), "ok-cache").unwrap();
+    assert!(ok_remote.object(&store, key).unwrap().is_none());
+    let ok_status = ok_remote.status();
+    assert!(ok_status.reached && ok_status.failures == 0 && !ok_status.unavailable());
+    assert!(ok_remote.unavailable_warning().is_none());
+
+    let denied_url = spawn_status("403 Forbidden");
+    let denied_remote = open(&denied_url, &Transport::online(), "denied-cache").unwrap();
+    assert!(denied_remote.object(&store, key).unwrap().is_none());
+    let denied_status = denied_remote.status();
+    assert!(!denied_status.reached && denied_status.failures >= 1 && denied_status.unavailable());
+    assert_eq!(denied_status.last_http_status, Some(403));
+    assert_eq!(
+        denied_status.failure_kind,
+        Some(RemoteFailureKind::ProxyOrAuth)
+    );
+    let warning = denied_remote.unavailable_warning().unwrap();
+    assert!(warning.contains("HTTP 403"), "{warning}");
+    assert!(!warning.contains(&denied_url), "{warning}");
+
+    let error_url = spawn_status("503 Service Unavailable");
+    let error_remote = open(&error_url, &Transport::online(), "error-cache").unwrap();
+    assert!(error_remote.object(&store, key).unwrap().is_none());
+    let error_status = error_remote.status();
+    assert!(!error_status.reached && error_status.failures >= 1 && error_status.unavailable());
+    assert_eq!(error_status.last_http_status, Some(503));
+    assert_eq!(
+        error_status.failure_kind,
+        Some(RemoteFailureKind::HttpStatus)
+    );
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let dead_remote = open(&dead_url, &Transport::online(), "dead-cache").unwrap();
+    assert!(dead_remote.object(&store, key).unwrap().is_none());
+    let dead_status = dead_remote.status();
+    assert!(!dead_status.reached && dead_status.failures >= 1 && dead_status.unavailable());
+    assert_eq!(dead_status.failure_kind, Some(RemoteFailureKind::Transport));
+    let warning = dead_remote.unavailable_warning().unwrap();
+    assert!(warning.contains("transport error"), "{warning}");
+    assert!(!warning.contains(&dead_url), "{warning}");
+
+    assert!(open(&denied_url, &Transport::offline(), "offline-http").is_none());
+
+    let file_dir = dir.path().join("file-depot");
+    std::fs::create_dir_all(&file_dir).unwrap();
+    let file_url = format!("file://{}", file_dir.display());
+    let file_remote = open(&file_url, &Transport::offline(), "offline-file").unwrap();
+    assert!(file_remote.object(&store, key).unwrap().is_none());
+    assert!(file_remote.status().reached && !file_remote.status().unavailable());
+}

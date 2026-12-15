@@ -377,6 +377,7 @@ pub(super) fn load_parts(
     spool: &Spool,
     key: ContentHash,
     partition: bool,
+    remote: Option<&crate::remote::Remote>,
 ) -> io::Result<Option<(Parts, Vec<Held>)>> {
     let Some(record) = store.get(key)?.and_then(|bytes| decode::<Parts>(&bytes)) else {
         return Ok(None);
@@ -387,7 +388,12 @@ pub(super) fn load_parts(
     let mut held = Vec::with_capacity(record.parts.len());
     let mut stage_failure = None;
     for &key in &record.parts {
-        let Some((bare, object)) = crate::native_object::load(store, key)? else {
+        let local = crate::native_object::load(store, key)?;
+        let loaded = match (local, remote) {
+            (None, Some(remote)) => remote.object(store, key)?,
+            (local, _) => local,
+        };
+        let Some((bare, object)) = loaded else {
             return Ok(None);
         };
         match Held::stage(spool, key, bare, object, false) {

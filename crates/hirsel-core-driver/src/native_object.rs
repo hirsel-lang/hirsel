@@ -265,16 +265,11 @@ pub(crate) fn read_shared(store: &Store, key: ContentHash) -> io::Result<Option<
     }
 }
 
-/// Verify a stored object record and its blobs without retaining its object or
-/// debug bytes in memory, so streaming builds hold only `Bare` handles until link.
-pub(crate) fn read_stored(
+pub(crate) fn stored_payload(
     store: &Store,
-    key: ContentHash,
+    bytes: &[u8],
 ) -> io::Result<Option<(Bare, Option<Bare>, Definitions)>> {
-    let Some(bytes) = store.get(key)? else {
-        return Ok(None);
-    };
-    let Some(root) = decode::<Root>(&bytes).filter(|root| root.schema == SCHEMA) else {
+    let Some(root) = decode::<Root>(bytes).filter(|root| root.schema == SCHEMA) else {
         return Ok(None);
     };
     if let Some(rows) = root.debug
@@ -291,6 +286,18 @@ pub(crate) fn read_stored(
         }
     }
     Ok(Some((root.object, root.debug, root.definitions)))
+}
+
+/// Verify a stored object record and its blobs without retaining its object or
+/// debug bytes in memory, so streaming builds hold only `Bare` handles until link.
+pub(crate) fn read_stored(
+    store: &Store,
+    key: ContentHash,
+) -> io::Result<Option<(Bare, Option<Bare>, Definitions)>> {
+    match store.get(key)? {
+        Some(bytes) => stored_payload(store, &bytes),
+        None => Ok(None),
+    }
 }
 
 /// [`load`] with its object read and checked: a resident compiler remembers

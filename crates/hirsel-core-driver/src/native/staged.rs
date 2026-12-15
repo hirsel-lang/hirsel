@@ -27,6 +27,7 @@ struct EmittedRow {
     bare: Bare,
     debug: Option<Bare>,
     definitions: crate::reach::Definitions,
+    builder: Option<ContentHash>,
     compiled: bool,
 }
 
@@ -158,14 +159,15 @@ fn emit_missing_rows(
                 env,
                 &(instance, body_key, hash, imports),
             )?;
-            let outcome = if let Some((bare, debug, definitions)) =
-                crate::native_object::read_stored(target_store, object_key)?
+            let outcome = if let Some((builder, (bare, debug, definitions))) =
+                crate::remote::load_stored(target_store, options, object_key)?
             {
                 Ok(EmittedRow {
                     key: object_key,
                     bare,
                     debug,
                     definitions,
+                    builder,
                     compiled: false,
                 })
             } else {
@@ -185,8 +187,9 @@ fn emit_missing_rows(
                     reach,
                 ) {
                     Ok(object) => {
-                        let (bare, debug) = crate::native_object::publish_parts(
+                        let (bare, debug) = crate::remote::publish_parts(
                             target_store,
+                            options,
                             object_key,
                             &object,
                             glue.definitions.clone(),
@@ -202,6 +205,7 @@ fn emit_missing_rows(
                             bare,
                             debug,
                             definitions: glue.definitions,
+                            builder: None,
                             compiled: true,
                         })
                     }
@@ -440,6 +444,11 @@ impl StagedObjectBuild {
                                 });
                             }
                         };
+                        if let Some(builder) = emitted.builder
+                            && let Some(remote) = crate::remote::for_build(&self.options)
+                        {
+                            remote.rests_on_builder(builder);
+                        }
                         let target_store = if shared.library[row_idx] {
                             library_store.unwrap_or(&store)
                         } else {
@@ -901,8 +910,8 @@ pub(super) fn emit_v4_instances<'v>(
                 env,
                 &(instance, body_key, hash, imports.as_ref()),
             )?;
-            if let Some((bare, debug, definitions)) =
-                crate::native_object::read_stored(target_store, object_key)?
+            if let Some((_, (bare, debug, definitions))) =
+                crate::remote::load_stored(target_store, options, object_key)?
             {
                 out.push(
                     ObjectProduct::stored(instance.clone(), object_key, target_store, bare, debug)
@@ -928,8 +937,9 @@ pub(super) fn emit_v4_instances<'v>(
                     definition: instance.definition.clone(),
                     message,
                 })?;
-                let (bare, debug) = crate::native_object::publish_parts(
+                let (bare, debug) = crate::remote::publish_parts(
                     target_store,
+                    options,
                     object_key,
                     &object,
                     glue.definitions.clone(),

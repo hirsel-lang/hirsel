@@ -11,6 +11,7 @@ struct Finished {
     coverage: Option<crate::coverage::Report>,
     reach: Option<(String, serde_json::Value)>,
     rebindings: Option<crate::test_run::DirRebindings>,
+    remote: Option<hirsel_core_driver::remote::RemoteStatus>,
 }
 
 pub(super) fn stage_native_handoff(
@@ -117,6 +118,7 @@ impl TestSession {
                 finished.coverage.as_ref(),
                 finished.reach.as_ref(),
                 finished.rebindings.as_ref(),
+                finished.remote.as_ref(),
             ))
         })
     }
@@ -162,6 +164,7 @@ impl TestSession {
                 finished.coverage.as_ref(),
                 finished.reach.as_ref(),
                 finished.rebindings.as_ref(),
+                finished.remote.as_ref(),
             )
         })
         .map(|(code, ())| code)
@@ -210,6 +213,12 @@ impl TestSession {
         // Native builds and failed selections write after planning. Publish
         // their packs before the caller can report completion and exit.
         let _ = hirsel_store::commit_all();
+        let remote = units
+            .options
+            .remote
+            .as_deref()
+            .map(hirsel_core_driver::remote::Remote::status)
+            .filter(hirsel_core_driver::remote::RemoteStatus::unavailable);
         let code = if units.no_tests { 2 } else { i32::from(failed) };
         let report = report(
             units.reporter,
@@ -221,6 +230,7 @@ impl TestSession {
                 coverage,
                 reach,
                 rebindings: units.rebindings,
+                remote,
             },
         )?;
         meter.finish("test execution/output");
@@ -270,6 +280,7 @@ pub fn json_report(
     coverage: Option<&crate::coverage::Report>,
     reach: Option<&(String, serde_json::Value)>,
     rebindings: Option<&crate::test_run::DirRebindings>,
+    remote: Option<&hirsel_core_driver::remote::RemoteStatus>,
 ) -> serde_json::Value {
     let mut report = serde_json::json!({"passed": passed, "tests": rows, "summary": summary});
     if let Some(rebindings) = rebindings {
@@ -280,6 +291,9 @@ pub fn json_report(
     }
     if let Some((_, reach)) = reach {
         report["reach"] = reach.clone();
+    }
+    if let Some(remote) = remote {
+        report["remote"] = serde_json::json!(remote);
     }
     report
 }
@@ -298,6 +312,7 @@ pub trait Reporter: Sync {
     );
     fn stopped(&self, label: &str, error: &NativeStop, repro: &str);
     fn not_run(&self, label: &str);
+    #[expect(clippy::too_many_arguments, reason = "one per report section")]
     fn finish(
         &self,
         json: bool,
@@ -307,5 +322,6 @@ pub trait Reporter: Sync {
         coverage: Option<&crate::coverage::Report>,
         reach: Option<&(String, serde_json::Value)>,
         rebindings: Option<&crate::test_run::DirRebindings>,
+        remote: Option<&hirsel_core_driver::remote::RemoteStatus>,
     ) -> Result<(), Box<dyn std::error::Error>>;
 }

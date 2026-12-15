@@ -885,3 +885,6 @@ fn signed_test_verdicts_require_the_original_tester() {
         "2"
     ));
 }
+
+#[path = "remote_reuse.rs"]
+mod remote_reuse;

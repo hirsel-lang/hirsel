@@ -337,7 +337,7 @@ fn emit_release_image(
     let cached = if printed || worker.is_some() {
         None
     } else {
-        load_parts(store, spool, unit, false)?
+        load_parts(store, spool, unit, false, remote.as_deref())?
     };
     drop(phase);
     let _phase = crate::meter::trace::span("release generate program partitions");
@@ -380,7 +380,7 @@ fn emit_release_image(
                 let index = partition.index;
                 let key = partition_key(&partition)?;
                 if let Some(key) = key
-                    && let Some(hit) = load_parts(store, spool, key, true)?
+                    && let Some(hit) = load_parts(store, spool, key, true, remote.as_deref())?
                 {
                     if let Some(start) = start {
                         eprintln!(
@@ -594,7 +594,9 @@ pub(super) fn release_objects(
     };
     let cached = match selected {
         Some(unit) => {
-            load_parts(store, &spool, unit.parts, false)?.map(|(parts, held)| (unit, parts, held))
+            let remote = crate::remote::for_build(options);
+            load_parts(store, &spool, unit.parts, false, remote.as_deref())?
+                .map(|(parts, held)| (unit, parts, held))
         }
         None => None,
     };

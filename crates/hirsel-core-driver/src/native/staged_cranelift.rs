@@ -408,7 +408,8 @@ pub(in crate::native) fn emit_v4_cleanup(
         &crate::body::ir_hash(module, &mut Vec::new())?,
     )?;
     let identity = cleanup_identity(module);
-    if let Some((bare, debug, definitions)) = crate::native_object::read_stored(store, object_key)?
+    if let Some((_, (bare, debug, definitions))) =
+        crate::remote::load_stored(store, options, object_key)?
     {
         Ok(
             ObjectProduct::stored(identity, object_key, store, bare, debug)
@@ -432,8 +433,9 @@ pub(in crate::native) fn emit_v4_cleanup(
             definition: entry.clone(),
             message,
         })?;
-        let (bare, debug) = crate::native_object::publish_parts(
+        let (bare, debug) = crate::remote::publish_parts(
             store,
+            options,
             object_key,
             &object,
             glue.definitions.clone(),
