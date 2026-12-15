@@ -1,7 +1,9 @@
 //! An isolate's cause cell is a frame-like charge on the context's limit until a
 //! caught failure keeps it; only then does it become a record of its own.
 use super::{Capacity, Cell, Funding, Payer};
-pub const ISOLATE_CELL: u64 = 32;
+/// A FAIL-16 cause cell: an ordinary isolate and a prepared reserve charge the
+/// same logical cell.
+pub const ISOLATE_CELL: u64 = hirsel_core_layout::charge::CAUSE_CELL;
 
 impl Payer {
     /// Hand a reservation's record over to the scope it leads to, returning the

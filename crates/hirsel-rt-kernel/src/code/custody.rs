@@ -47,6 +47,8 @@ impl GuestOwners {
 
 impl References for Owners {
     fn acquire(&self, key: (Owner, usize)) {
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         *self
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -55,6 +57,8 @@ impl References for Owners {
     }
 
     fn transfer(&self, key: (Owner, usize)) {
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         let mut owners = self
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

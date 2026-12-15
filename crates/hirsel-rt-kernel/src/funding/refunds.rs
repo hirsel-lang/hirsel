@@ -736,6 +736,8 @@ impl Payer {
     #[cold]
     fn retired_refund(self, bytes: u64) {
         let d = self.domain();
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         let guard = d
             .retire
             .lock()

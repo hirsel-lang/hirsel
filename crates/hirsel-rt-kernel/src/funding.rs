@@ -877,6 +877,8 @@ impl Drop for Funding {
         {
             Self::unbind();
         }
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         let guard = d
             .retire
             .lock()

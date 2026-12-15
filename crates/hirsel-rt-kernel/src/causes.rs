@@ -379,6 +379,13 @@ pub struct Causes {
     tail: *mut Cell,
 }
 impl Causes {
+    pub const fn new() -> Self {
+        Self {
+            head: ptr::null_mut(),
+            tail: ptr::null_mut(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.head.is_null()
     }
@@ -646,9 +653,7 @@ fn take_cell(context: &mut Context) -> OwnedCell {
         unsafe { (*context.active_resource).cell.take().unwrap() }
     };
     let active = context.active_resource;
-    if let Some(reservation) = context
-        .scratch_ref_mut()
-        .and_then(|s| s.isolates.last_mut())
+    if let Some(reservation) = context.scratch_ref_mut().and_then(|s| s.top_isolate())
         && reservation.obligation == active
     {
         reservation.used = true;

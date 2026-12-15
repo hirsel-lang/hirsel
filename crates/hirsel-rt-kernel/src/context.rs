@@ -102,7 +102,10 @@ pub struct Context {
 /// Isolate reservations and the unpublished decode journal stay with their task.
 pub(crate) struct TaskScratch {
     teardown: fn(&mut Context, std::ptr::NonNull<TaskScratch>),
-    pub(crate) isolates: Vec<isolate::Reservation>,
+    /// The top open isolate frame, linked through `Reservation::below`.
+    pub(crate) isolates: *mut isolate::Reservation,
+    /// Recycled ordinary isolate frames, linked through `Reservation::below`.
+    pub(crate) free_isolates: *mut isolate::Reservation,
     pub(crate) spare_isolate_cell: Option<causes::ReservedStorage>,
     pub(crate) decode: Option<std::mem::ManuallyDrop<data_decode::Pending>>,
 }
@@ -111,7 +114,8 @@ impl TaskScratch {
     fn new() -> Self {
         Self {
             teardown: Self::teardown,
-            isolates: Vec::new(),
+            isolates: std::ptr::null_mut(),
+            free_isolates: std::ptr::null_mut(),
             spare_isolate_cell: None,
             decode: None,
         }
@@ -125,12 +129,35 @@ impl TaskScratch {
             let pending = std::mem::ManuallyDrop::into_inner(pending);
             (pending.reclaim)(pending, context);
         }
-        // A run stop passes open isolates: their cells go back to the current
-        // limit before the bound scopes unwind into their parents.
-        for _ in &scratch.isolates {
-            context.current.isolate_refund();
+        // A run stop passes open isolates: an ordinary frame's cell goes back to
+        // the current limit before the bound scopes unwind into their parents. A
+        // prepared frame's cell stays funded in its reserve.
+        while !scratch.isolates.is_null() {
+            // SAFETY: each linked frame is live in its box or reserve.
+            let frame = unsafe { &mut *scratch.isolates };
+            scratch.isolates = frame.below;
+            drop(std::mem::take(&mut frame.saved));
+            if let Some(storage) = frame.storage.take() {
+                context.current.isolate_refund();
+                drop(storage);
+                // SAFETY: an ordinary frame is a box leaked by `isolate_enter`.
+                drop(unsafe { Box::from_raw(frame) });
+            } else {
+                frame.below = std::ptr::null_mut();
+            }
+        }
+        while !scratch.free_isolates.is_null() {
+            // SAFETY: the free list holds only boxes leaked by `isolate_enter`.
+            let frame = unsafe { Box::from_raw(scratch.free_isolates) };
+            scratch.free_isolates = frame.below;
         }
         drop(scratch);
+    }
+
+    /// The innermost open isolate frame.
+    pub(crate) fn top_isolate(&mut self) -> Option<&mut isolate::Reservation> {
+        // SAFETY: a linked frame is live in its box or reserve.
+        unsafe { self.isolates.as_mut() }
     }
 }
 
@@ -206,7 +233,7 @@ impl Context {
     #[cfg(feature = "unit-check")]
     pub fn has_isolates(&self) -> bool {
         self.scratch
-            .is_some_and(|s| unsafe { !s.as_ref().isolates.is_empty() })
+            .is_some_and(|s| unsafe { !s.as_ref().isolates.is_null() })
     }
 
     pub fn map_keys(&self) -> MapKeys {

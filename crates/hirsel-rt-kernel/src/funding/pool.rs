@@ -51,6 +51,8 @@ impl DomainPool {
     }
 
     fn allocate(self: &Arc<Self>, domain: Domain) -> NonNull<Domain> {
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         let mut available = self
             .available
             .lock()
@@ -108,6 +110,8 @@ impl DomainPool {
             let index = domain.as_ptr().offset_from(base) as usize;
             domain.as_ptr().drop_in_place();
             let pool = Arc::clone(&(*page).pool);
+            #[cfg(feature = "unit-check")]
+            crate::lock_count::note();
             let mut available = pool
                 .available
                 .lock()

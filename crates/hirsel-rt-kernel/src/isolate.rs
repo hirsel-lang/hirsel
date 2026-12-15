@@ -1,17 +1,48 @@
 use crate::{
     Context,
-    causes::{self, Causes, Cell},
+    causes::{self, Causes, Cell, OwnedCell},
 };
-/// An open isolate. Its cell's 32 bytes are debited from the context's current
-/// limit (`Funding::isolate_reserve`) until the isolate returns or catches.
+/// An open isolate frame on its task's intrusive isolate stack. An ordinary
+/// isolate's frame is a recycled box holding its cell; a prepared step's frame
+/// lives in its [`crate::reserve::Reserve`], so entering never grows a stack.
 pub(crate) struct Reservation {
-    pub(crate) storage: causes::ReservedStorage,
+    pub(crate) below: *mut Reservation,
+    /// An ordinary isolate's reserved cell, debited from the context's current
+    /// limit (`Funding::isolate_reserve`) until it returns or catches. A
+    /// prepared frame has none: its reserve holds an already-funded cell.
+    pub(crate) storage: Option<causes::ReservedStorage>,
     pub(crate) saved: Causes,
     pub(crate) obligation: *mut causes::Resource,
     pub(crate) used: bool,
     /// The stack limit at entry, restored when the isolate returns or catches
     /// (FAIL-17: it takes back the cleanup margin a `Stack` refusal released).
     pub(crate) stack_limit: usize,
+}
+
+impl Reservation {
+    pub(crate) const fn vacant() -> Self {
+        Self {
+            below: std::ptr::null_mut(),
+            storage: None,
+            saved: Causes::new(),
+            obligation: std::ptr::null_mut(),
+            used: false,
+            stack_limit: 0,
+        }
+    }
+
+    /// Open this frame on top of `context`'s isolate stack, moving the live
+    /// chain aside.
+    pub(crate) fn open(&mut self, context: &mut Context, storage: Option<causes::ReservedStorage>) {
+        self.storage = storage;
+        self.saved = std::mem::take(&mut context.causes);
+        self.obligation = context.active_resource;
+        self.used = false;
+        self.stack_limit = context.stack_limit;
+        let scratch = context.scratch_mut();
+        self.below = scratch.isolates;
+        scratch.isolates = self;
+    }
 }
 
 #[repr(C)]
@@ -36,6 +67,73 @@ fn release_unused(context: &mut Context, storage: causes::ReservedStorage) {
         .get_or_insert(storage);
 }
 
+/// Unlink the top frame and restore the stack limit it saved.
+/// # Safety
+/// The context has an open isolate frame.
+pub(crate) unsafe fn close(context: &mut Context) -> &'static mut Reservation {
+    let scratch = context.scratch_mut();
+    // SAFETY: the producer pairs every close with an open frame, which stays
+    // live in its box or reserve until it is recycled or reopened.
+    let frame = unsafe { &mut *scratch.isolates };
+    scratch.isolates = frame.below;
+    crate::stack::restore(context, frame.stack_limit);
+    frame
+}
+
+/// The shared FAIL-16 settlement of a failed body. `install` supplies the
+/// replacement obligation cell when the body used the current one; otherwise
+/// `unused` settles the frame's own cell.
+pub(crate) fn settle(
+    context: &mut Context,
+    frame: &mut Reservation,
+    install: impl FnOnce(&mut Context, &mut Reservation) -> OwnedCell,
+    unused: impl FnOnce(&mut Context, &mut Reservation),
+) -> IsolateCatch {
+    let caught = std::mem::take(&mut context.causes);
+    let cancelled = caught.iter().next().is_some_and(|cause| {
+        cause.kind() == crate::cause::CANCELLED
+            || (cause.kind() == crate::cause::OUT_OF_TIME
+                && crate::steps::is_active(context, cause.message.len))
+    });
+    if cancelled {
+        unused(context, frame);
+        let mut restored = std::mem::take(&mut frame.saved);
+        restored.append_chain(caught);
+        context.causes = restored;
+        return IsolateCatch {
+            causes: std::ptr::null_mut(),
+            status: 1,
+        };
+    }
+
+    if caught.iter().any(|c| std::ptr::eq(c, context.root_refusal)) {
+        context.root_refusal = std::ptr::null();
+    }
+    if frame.used {
+        let cell = install(context, frame);
+        if context.active_resource.is_null() {
+            context.primary = Some(cell);
+        } else {
+            // SAFETY: an active resource is the live current finalizer's obligation.
+            unsafe { (*context.active_resource).cell = Some(cell) };
+        }
+    } else {
+        unused(context, frame);
+    }
+    context.causes = std::mem::take(&mut frame.saved);
+    IsolateCatch {
+        causes: caught.into_raw(),
+        status: 0,
+    }
+}
+
+/// Return an ordinary frame's box to its task's free list.
+fn recycle(context: &mut Context, frame: &mut Reservation) {
+    let scratch = context.scratch_mut();
+    frame.below = scratch.free_isolates;
+    scratch.free_isolates = frame;
+}
+
 /// Reserve the isolate's cause cell. Refusal is a value and leaves the context
 /// and cause chain unchanged.
 /// # Safety
@@ -51,21 +149,19 @@ pub unsafe extern "C" fn hirsel_core_isolate_enter(context: *mut Context) -> Iso
                 available: capacity.available,
             };
         }
-        let saved = std::mem::take(&mut context.causes);
-        let obligation = context.active_resource;
-        let stack_limit = context.stack_limit;
         let scratch = context.scratch_mut();
         let storage = scratch
             .spare_isolate_cell
             .take()
             .unwrap_or_else(causes::ReservedStorage::new_uninit);
-        scratch.isolates.push(Reservation {
-            storage,
-            saved,
-            obligation,
-            used: false,
-            stack_limit,
-        });
+        let frame = if scratch.free_isolates.is_null() {
+            Box::leak(Box::new(Reservation::vacant()))
+        } else {
+            let frame = &mut *scratch.free_isolates;
+            scratch.free_isolates = frame.below;
+            frame
+        };
+        frame.open(context, Some(storage));
         IsolateEnter {
             entered: true,
             available: 0,
@@ -83,18 +179,14 @@ pub unsafe extern "C" fn hirsel_core_isolate_leave(context: *mut Context) {
     // SAFETY: the producer closes the top reservation only on a normal body return.
     unsafe {
         let context = &mut *context;
-        #[expect(clippy::expect_used, reason = "enter installed the task's scratch")]
-        let mut scratch = context.scratch.expect("isolate leave without scratch");
-        // SAFETY: the task owns the scratch allocation separately from Context.
-        let scratch = scratch.as_mut();
-        #[expect(clippy::expect_used, reason = "the producer pairs it with enter")]
-        let reservation = scratch.isolates.pop().expect("isolate leave without enter");
-        crate::stack::restore(context, reservation.stack_limit);
-        context.current.isolate_refund();
-        scratch
-            .spare_isolate_cell
-            .get_or_insert(reservation.storage);
-        context.causes = reservation.saved;
+        let frame = close(context);
+        #[expect(clippy::expect_used, reason = "an ordinary frame holds its cell")]
+        release_unused(
+            context,
+            frame.storage.take().expect("ordinary isolate cell"),
+        );
+        context.causes = std::mem::take(&mut frame.saved);
+        recycle(context, frame);
     }
 }
 
@@ -108,51 +200,25 @@ pub unsafe extern "C" fn hirsel_core_isolate_catch(context: *mut Context) -> Iso
     // SAFETY: the handler is entered only after the body's cleanup completed.
     unsafe {
         let context = &mut *context;
-        #[expect(clippy::expect_used, reason = "the producer pairs it with enter")]
-        let reservation = context
-            .scratch_mut()
-            .isolates
-            .pop()
-            .expect("isolate catch without enter");
-        crate::stack::restore(context, reservation.stack_limit);
-        let caught = std::mem::take(&mut context.causes);
-        let cancelled = caught.iter().next().is_some_and(|cause| {
-            cause.kind() == crate::cause::CANCELLED
-                || (cause.kind() == crate::cause::OUT_OF_TIME
-                    && crate::steps::is_active(context, cause.message.len))
-        });
-        if cancelled {
-            release_unused(context, reservation.storage);
-            let mut restored = reservation.saved;
-            restored.append_chain(caught);
-            context.causes = restored;
-            return IsolateCatch {
-                causes: std::ptr::null_mut(),
-                status: 1,
-            };
-        }
-
-        if caught.iter().any(|c| std::ptr::eq(c, context.root_refusal)) {
-            context.root_refusal = std::ptr::null();
-        }
-        let used = reservation.used;
-        if used {
-            let cell = reservation
-                .storage
-                .write(Cell::reserved(context.current.isolate_keep()));
-            if context.active_resource.is_null() {
-                context.primary = Some(cell);
-            } else {
-                (*context.active_resource).cell = Some(cell);
-            }
-        } else {
-            release_unused(context, reservation.storage);
-        }
-        context.causes = reservation.saved;
-        IsolateCatch {
-            causes: caught.into_raw(),
-            status: 0,
-        }
+        let frame = close(context);
+        let caught = settle(
+            context,
+            frame,
+            |context, frame| {
+                #[expect(clippy::expect_used, reason = "an ordinary frame holds its cell")]
+                let storage = frame.storage.take().expect("ordinary isolate cell");
+                storage.write(Cell::reserved(context.current.isolate_keep()))
+            },
+            |context, frame| {
+                #[expect(clippy::expect_used, reason = "an ordinary frame holds its cell")]
+                release_unused(
+                    context,
+                    frame.storage.take().expect("ordinary isolate cell"),
+                );
+            },
+        );
+        recycle(context, frame);
+        caught
     }
 }
 

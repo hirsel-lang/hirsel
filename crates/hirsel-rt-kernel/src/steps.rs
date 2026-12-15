@@ -48,6 +48,8 @@ impl Account {
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -108,6 +110,30 @@ impl Bounds {
             Self::Empty => *self = Self::One(bound),
             Self::Nested(bounds) => bounds.push(bound),
             Self::One(_) => self.spill(bound),
+        }
+    }
+
+    /// Whether one more scope opens without allocating.
+    pub fn has_room(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Nested(bounds) => bounds.len() < bounds.capacity(),
+        }
+    }
+
+    /// Make [`Self::has_room`] hold until the scopes grow past their current depth.
+    pub fn make_room(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::One(_) => {
+                #[expect(clippy::expect_used, reason = "one inline scope is open")]
+                let first = self.pop().expect("one inline scope");
+                let mut bounds = Vec::with_capacity(2);
+                bounds.push(first);
+                *self = Self::Nested(bounds);
+            }
+            Self::Nested(bounds) => bounds.reserve(1),
         }
     }
 

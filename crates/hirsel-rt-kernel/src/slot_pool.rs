@@ -124,6 +124,8 @@ impl<T, D: Copy> SlotPool<T, D> {
     /// The caller may initialize T in place. Return the slot to this pool
     /// after moving or dropping T, including on abandonment before writing it.
     pub fn reserve(&'static self) -> NonNull<MaybeUninit<T>> {
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         let mut list = self
             .available
             .lock()
@@ -175,6 +177,8 @@ impl<T, D: Copy> SlotPool<T, D> {
         if out.is_empty() {
             return;
         }
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         let mut list = self
             .available
             .lock()
@@ -214,6 +218,8 @@ impl<T, D: Copy> SlotPool<T, D> {
         if slots.is_empty() {
             return;
         }
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         let mut list = self
             .available
             .lock()
@@ -241,6 +247,8 @@ impl<T, D: Copy> SlotPool<T, D> {
     #[inline(never)]
     pub unsafe fn release(&'static self, slot: NonNull<MaybeUninit<T>>) {
         let page = slot.as_ptr().map_addr(|n| n & !(PAGE - 1)).cast::<Page>();
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
         let mut list = self
             .available
             .lock()

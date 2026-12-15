@@ -48,6 +48,8 @@ pub mod isolate;
 pub mod latest;
 mod law_timing;
 pub mod limit;
+#[cfg(feature = "unit-check")]
+pub mod lock_count;
 mod mailbox;
 #[cfg(feature = "prof")]
 pub mod mem_prof;
@@ -73,6 +75,7 @@ pub mod readiness;
 #[cfg(feature = "record")]
 pub mod recording;
 pub mod region;
+pub mod reserve;
 pub mod retention;
 mod returns;
 pub mod run_stop;
