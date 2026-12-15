@@ -41,15 +41,29 @@ impl Function<'_, '_, '_> {
         if let Some(block) = self.null_stop.take() {
             self.b.switch_to_block(block);
             self.b.set_srcloc(ir::SourceLoc::default());
-            self.calls.c(
-                self.object,
-                &mut self.b,
-                hirsel_core_null_walk,
-                &[],
-                &[],
-                &[],
-            )?;
-            self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+            if self.calls.component {
+                // The component's null stop is a fault on the failure edge.
+                self.calls.c(
+                    self.object,
+                    &mut self.b,
+                    hirsel_core_null_walk,
+                    &[RAW_PTR],
+                    &[],
+                    &[self.context],
+                )?;
+                let propagation = self.propagation_block();
+                self.b.ins().jump(propagation, &[]);
+            } else {
+                self.calls.c(
+                    self.object,
+                    &mut self.b,
+                    hirsel_core_null_walk,
+                    &[],
+                    &[],
+                    &[],
+                )?;
+                self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+            }
         }
         if let Some(block) = self.propagation {
             self.b.switch_to_block(block);

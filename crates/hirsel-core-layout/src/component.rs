@@ -1,6 +1,6 @@
 //! The closed component's private per-call frame, its physical allocation
-//! rule and the static bound on its cleanup drain. Both backends lower a
-//! ClosedComponent against this one contract.
+//! rule, its stack budget and the static bound on its cleanup drain. Both
+//! backends lower a ClosedComponent against this one contract.
 //!
 //! The frame is the compiled code's context: the pinned register points at
 //! it, so the ordinary stack check reads the limit at `STACK_LIMIT`.
@@ -12,8 +12,11 @@
 //! +24   checked stack limit
 //! +32   committed validator steps
 //! +40   reserved, zero
-//! +48   drain slots, `SLOT_BYTES` each, `depth` of them
 //! ```
+//!
+//! A buffer release drains on its own stack: a worklist (the kernel's
+//! `WORKLIST_*` words, then the staged buffer's charge, payload and recipe)
+//! and `depth` suspended slots, so a release nested in a recipe has its own.
 
 use crate::abi_layout::CONTEXT_STACK_LIMIT;
 use crate::{Cleanup, FieldTy, Handle, RecipeRow, Repr, Row, TypeRef, cleanup_class};
@@ -26,18 +29,35 @@ pub const STATUS: u64 = 8;
 pub const RETURN: u64 = 16;
 pub const STACK_LIMIT: u64 = 24;
 pub const STEPS: u64 = 32;
-pub const SLOTS: u64 = 48;
+pub const FRAME_BYTES: u64 = 48;
+
+/// The checked limit sits this far below the entry's stack pointer.
+pub const STACK_BUDGET: u64 = 512 << 10;
+/// No native frame of the component may exceed this; the stack check runs
+/// once its frame is made, so two frames can pass the limit.
+pub const FRAME_CEILING: u64 = 64 << 10;
+/// The providers' and the C intrinsics' stack below the deepest frame.
+pub const HOST_CALLS: u64 = 64 << 10;
+/// The stack the host must have below its call into the entry.
+pub const STACK_ROOM: u64 = STACK_BUDGET + 2 * FRAME_CEILING + HOST_CALLS;
 
 const _: () = assert!(STACK_LIMIT == CONTEXT_STACK_LIMIT as u64);
 
-/// One suspended block of the drain.
+/// The staged buffer, past the kernel's worklist words.
+pub const WORKLIST_CHARGE: u64 = 56;
+pub const WORKLIST_PAYLOAD: u64 = 64;
+pub const WORKLIST_RECIPE: u64 = 72;
+pub const WORKLIST_BYTES: u64 = 80;
+
+const _: () = assert!(WORKLIST_CHARGE == crate::abi_layout::WORKLIST_SITE_OWNER as u64 + 8);
+
+/// One suspended buffer of the drain; it is freed with `ALIGN`.
 pub const SLOT_BASE: u64 = 0;
 pub const SLOT_PAYLOAD: u64 = 8;
 pub const SLOT_RECIPE: u64 = 16;
 pub const SLOT_CURSOR: u64 = 24;
 pub const SLOT_SIZE: u64 = 32;
-pub const SLOT_ALIGN: u64 = 40;
-pub const SLOT_BYTES: u64 = 48;
+pub const SLOT_BYTES: u64 = 40;
 
 /// The bytes a block occupies, and so the size its `alloc` and `free` both
 /// name: its native extent, then any uncharged spare words after it rounds to
@@ -49,11 +69,6 @@ pub fn extend(bytes: u64, spares: u64) -> Option<u64> {
     bytes
         .checked_next_multiple_of(8)?
         .checked_add(spares.checked_mul(8)?)
-}
-
-/// The frame for a drain `depth` blocks deep.
-pub fn frame_bytes(depth: u64) -> Option<u64> {
-    SLOTS.checked_add(depth.checked_mul(SLOT_BYTES)?)
 }
 
 /// Why a component's cleanup has no static drain bound.
@@ -182,7 +197,7 @@ mod tests {
 
     /// The drain suspends one slot per buffer of releasing elements on the
     /// deepest path, and refuses any owning cycle or counted edge; a wrong
-    /// bound overruns the frame's slots at run time.
+    /// bound overruns the drain's slots at run time.
     #[test]
     fn the_drain_depth_counts_suspended_buffers_and_refuses_cycles() {
         let bytes = FieldTy::FrozenBytes;

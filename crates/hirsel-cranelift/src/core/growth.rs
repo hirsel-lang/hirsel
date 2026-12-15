@@ -33,7 +33,7 @@ impl Function<'_, '_, '_> {
         self.b.append_block_param(done, types::I64);
         self.b.append_block_param(done, types::I64);
         let zero = self.b.ins().iconst(types::I64, 0);
-        let dispatch = stride != 0;
+        let dispatch = stride != 0 && !self.calls.component;
         if dispatch {
             let cap = self.load_word(at, 16);
             let native = self.b.create_block();

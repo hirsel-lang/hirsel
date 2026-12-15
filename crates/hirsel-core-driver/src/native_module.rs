@@ -272,9 +272,19 @@ pub trait NativeModuleProduct {
         options: &NativeOptions,
         meter: &mut crate::Meter,
     ) -> Result<Vec<u8>, NativeStop>;
+
+    /// Write the private closed component object of the row rooted at `root`.
+    fn closed_component(&self, root: &DefPath, options: &NativeOptions) -> Result<(), NativeStop>;
 }
 
 impl NativeModuleProduct for CheckProduct {
+    fn closed_component(&self, root: &DefPath, options: &NativeOptions) -> Result<(), NativeStop> {
+        let row = crate::native_entry::component::row(root)
+            .ok_or_else(|| NativeStop::Entry(format!("{root} roots no closed component")))?;
+        let bytes = crate::native_entry::component::emit(self, row, options)?;
+        std::fs::write(&options.output, bytes).map_err(NativeStop::Input)
+    }
+
     fn store_retain_objects(
         &self,
         entry: &DefPath,

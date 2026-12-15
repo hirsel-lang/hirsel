@@ -23,6 +23,8 @@ use batch::{Isas, REUSED, reused_isas};
 mod calls;
 mod cleanup_plan;
 mod closed;
+mod component;
+pub use component::{Component, emit_component};
 
 pub use c::source::CleanupObjects;
 
@@ -157,7 +159,8 @@ pub(super) struct Tables<'a> {
     unwind: &'a std::cell::RefCell<crate::unwind::Unwind>,
     site_symbols: std::cell::RefCell<std::collections::HashMap<ItemId, cranelift_module::DataId>>,
     site_constants: std::cell::RefCell<sites::Constants>,
-    runtimes: std::cell::RefCell<calls::Imports>,
+    runtimes: &'a std::cell::RefCell<calls::Imports>,
+    component: bool,
 }
 
 impl Tables<'_> {
@@ -246,6 +249,7 @@ fn define(
             size = frame(context).0;
         }
     }
+    component::FRAME_PEAK.with(|peak| peak.set(peak.get().map(|peak| peak.max(size))));
     if size > ceiling {
         let name = object
             .declarations()
@@ -671,6 +675,7 @@ fn emit(
         cache,
         observer,
         &mut scratch,
+        None,
     );
     if let Some(scratch) = scratch {
         REUSED.with_borrow_mut(|reused| reused.scratch = Some(scratch));
@@ -692,6 +697,7 @@ fn emit_with(
     cache: Option<&mut dyn CleanupObjects>,
     observer: &impl profile::Observer,
     scratch_slot: &mut Option<Compilation>,
+    component: Option<&Component>,
 ) -> Result<Object> {
     let _ice = hirsel_core_ids::ice::enter(hirsel_core_ids::ice::Phase::Cranelift, None);
     let setup = observer.enter("module_setup");
@@ -755,19 +761,22 @@ fn emit_with(
         } else {
             &signatures[f.signature.index()]
         };
+        // Every unit that carries a body defines it weak by its code
+        // identity; the linker keeps one. A closed component defines all it
+        // reaches, locally.
+        let linkage = match (component, f.body.is_some()) {
+            (Some(_), true) => Linkage::Local,
+            (Some(_), false) => {
+                return Err(error(format!(
+                    "the closed component reaches {name}, which has no body"
+                )));
+            }
+            (None, true) => Linkage::Preemptible,
+            (None, false) => Linkage::Import,
+        };
         functions.push(
             object
-                .declare_function(
-                    name,
-                    // Every unit that carries a body defines it weak by its code
-                    // identity; the linker keeps one.
-                    if f.body.is_some() {
-                        Linkage::Preemptible
-                    } else {
-                        Linkage::Import
-                    },
-                    &sig.clif,
-                )
+                .declare_function(name, linkage, &sig.clif)
                 .map_err(error)?,
         );
     }
@@ -829,7 +838,9 @@ fn emit_with(
     }
     let (descriptors, descriptor_images) = descriptors(&mut object, input, symbols, &functions)?;
     drop(static_setup);
-    let glue_linkage = if cache.is_some() {
+    let glue_linkage = if component.is_some() {
+        Linkage::Local
+    } else if cache.is_some() {
         Linkage::Import
     } else {
         Linkage::Preemptible
@@ -841,6 +852,7 @@ fn emit_with(
         frontend: FunctionBuilderContext::new(),
     });
     let unwind = std::cell::RefCell::new(crate::unwind::Unwind::from_cie(isas.cie.clone()));
+    let runtimes = std::cell::RefCell::new(calls::Imports::new(component.is_some()));
     macro_rules! tables {
         ($funcs:expr) => {
             Tables {
@@ -865,7 +877,8 @@ fn emit_with(
                 unwind: &unwind,
                 site_symbols: Default::default(),
                 site_constants: Default::default(),
-                runtimes: Default::default(),
+                runtimes: &runtimes,
+                component: component.is_some(),
             }
         };
     }
@@ -883,6 +896,7 @@ fn emit_with(
         observer,
         scratch,
         &mut unwind.borrow_mut(),
+        component.is_some(),
     )?;
     task_entries.define_units(&mut object, input, layouts, &functions, &glues)?;
     let tables = tables!(&functions);
@@ -925,6 +939,9 @@ fn emit_with(
             fragment.add(input, c::FuncId(index as u32), &record.sites);
         }
         drop(build);
+        if component.is_some() {
+            component::frame_only(&context.func, &symbols[index])?;
+        }
         tables.define(observer, &mut object, body, context)?;
         if debug_lines {
             debug_functions.push(debug::function(
@@ -942,10 +959,15 @@ fn emit_with(
         tables.define(observer, &mut object, functions[index], context)?;
     }
     task_entries.emit(&mut object, &tables, observer, scratch)?;
+    if let Some(component) = component {
+        component::define(&mut object, &tables, component, observer, scratch)?;
+    }
     let _write = observer.enter("object_write");
     let origin = tables.site_constants.borrow().define(&mut object, format)?;
     let mut product = object.finish();
-    glue_names.apply(&mut product);
+    if component.is_none() {
+        glue_names.apply(&mut product);
+    }
     if let Some(origin) = origin {
         tables
             .site_constants

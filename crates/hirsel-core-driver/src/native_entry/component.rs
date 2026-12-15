@@ -2,18 +2,24 @@
 //! guest runtime and linked into core-rt. Its object may define one global,
 //! the entry, and may import only the row's providers and the C memory
 //! intrinsics. Anything else is refused before the object reaches a link.
+use crate::native::{Backend, NativeOptions};
+use crate::{CheckProduct, NativeStop};
+use hirsel_core_ids::DefPath;
+use hirsel_core_ir::Identity;
 use hirsel_core_layout::{Arch, ObjectFormat, Target};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind};
 use std::collections::BTreeSet;
 
-pub(crate) struct Row {
+mod close;
+
+pub struct Row {
     pub abi: &'static str,
     pub root: &'static str,
     pub entry: &'static str,
     pub providers: &'static [&'static str],
 }
 
-pub(crate) const DATA_DECODE: Row = Row {
+pub const DATA_DECODE: Row = Row {
     abi: "data_decode/1",
     root: "hirsel.ai/guest_eval@1/component/component",
     entry: "hirsel_data_decode_component",
@@ -24,6 +30,14 @@ pub(crate) const DATA_DECODE: Row = Row {
         "hirsel_data_decode_block",
     ],
 };
+
+/// The closed component rows a build may emit.
+pub const ROWS: [&Row; 1] = [&DATA_DECODE];
+
+pub(crate) fn row(root: &DefPath) -> Option<&'static Row> {
+    ROWS.into_iter()
+        .find(|row| DefPath::from_full(row.root).as_ref() == Some(root))
+}
 
 const INTRINSICS: [&str; 3] = ["memcpy", "memmove", "memset"];
 
@@ -117,6 +131,53 @@ pub(crate) fn check(row: &Row, target: Target, bytes: &[u8]) -> Result<(), Vec<V
         }
     }
     if found.is_empty() { Ok(()) } else { Err(found) }
+}
+
+/// Join the row's root with everything it reaches and emit it as one closed
+/// object, refused unless [`check`] admits it.
+pub(crate) fn emit(
+    product: &CheckProduct,
+    row: &Row,
+    options: &NativeOptions,
+) -> Result<Vec<u8>, NativeStop> {
+    let definition = DefPath::from_full(row.root).expect("a component root is a definition");
+    let stop = |message: String| NativeStop::Emit {
+        definition: definition.clone(),
+        message,
+    };
+    if options.backend != Backend::Cranelift {
+        return Err(NativeStop::Entry(format!(
+            "{}: the closed component profile is Cranelift's",
+            row.abi
+        )));
+    }
+    let target = Target::from_triple(&options.target)
+        .ok_or_else(|| stop(format!("{} is not a native target", options.target)))?;
+    let root = Identity::plain(definition.clone());
+    let units = product
+        .units_for([root.clone()], options.instances(), target)
+        .map_err(NativeStop::Instances)?;
+    let (mut module, function) = units.joined(&root).map_err(|e| stop(e.to_string()))?;
+    drop(units);
+    hirsel_core_ir::wf::module(&module).map_err(|e| stop(format!("not well formed: {e}")))?;
+    close::close(&mut module);
+    let layouts = hirsel_core_layout::compute(&module.types).map_err(|e| stop(format!("{e:?}")))?;
+    let object = hirsel_cranelift::core::emit_component(
+        module,
+        &layouts,
+        &hirsel_cranelift::core::Options {
+            target: &options.target,
+            codegen: options.codegen,
+            debug_lines: false,
+        },
+        hirsel_cranelift::core::Component {
+            root: function,
+            entry: row.entry,
+        },
+    )
+    .map_err(|e| stop(e.to_string()))?;
+    check(row, target, &object).map_err(|found| stop(format!("{found:?}")))?;
+    Ok(object)
 }
 
 #[cfg(test)]

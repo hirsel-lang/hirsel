@@ -5,17 +5,27 @@ use hirsel_core_layout::OutputKind;
 use std::io::{self, BufRead};
 
 pub(super) const STORE_RETAIN_WORKER: &str = "--emit-store-retain-objects";
+pub(super) const CLOSED_COMPONENT_WORKER: &str = "--emit-closed-component";
+
+fn worker(name: &str) -> bool {
+    std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(name))
+}
 
 fn store_retain_worker() -> bool {
-    std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(STORE_RETAIN_WORKER))
+    worker(STORE_RETAIN_WORKER)
+}
+
+fn closed_component_worker() -> bool {
+    worker(CLOSED_COMPONENT_WORKER)
 }
 
 /// The product kind a target must admit for this request. The Store retain
-/// worker takes the module request path, but it emits objects for a linked
-/// host executable rather than a PACK-3 module, so its target admits it as
-/// an executable (PACK-5 leaves standalone executables unchanged).
+/// and closed component workers take the module request path, but they emit
+/// objects for a linked host executable rather than a PACK-3 module, so their
+/// target admits them as an executable (PACK-5 leaves standalone executables
+/// unchanged).
 pub(super) fn admitted_kind(output: OutputKind) -> OutputKind {
-    if store_retain_worker() {
+    if store_retain_worker() || closed_component_worker() {
         OutputKind::Executable
     } else {
         output
@@ -29,6 +39,12 @@ pub(super) fn exports(kind: OutputKind) -> io::Result<Vec<ExportSelection>> {
     if store_retain_worker() {
         return Ok(vec![ExportSelection::plain(
             hirsel_core_ids::DefPath::from_full("platform@1/store_tool/retain").unwrap(),
+        )]);
+    }
+    if closed_component_worker() {
+        let row = &hirsel_core_driver::native_entry::component::DATA_DECODE;
+        return Ok(vec![ExportSelection::plain(
+            hirsel_core_ids::DefPath::from_full(row.root).unwrap(),
         )]);
     }
     if !super::launch::module_worker() {
@@ -60,6 +76,8 @@ pub(super) fn build(
     } else {
         let built = if store_retain_worker() {
             product.store_retain_objects(&exports[0].definition, options)
+        } else if closed_component_worker() {
+            product.closed_component(&exports[0].definition, options)
         } else {
             product
                 .build_pack_module(exports, options, meter)

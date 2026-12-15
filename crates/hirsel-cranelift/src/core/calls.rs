@@ -14,10 +14,35 @@ pub(super) struct Imported {
 pub(super) struct Imports {
     functions: HashMap<&'static str, Imported>,
     raise: Option<cranelift_module::FuncId>,
+    /// A closed component declares each runtime name as a local service
+    /// (`component::define`) and imports only its providers and the C
+    /// memory intrinsics.
+    component: bool,
+}
+impl Imports {
+    pub fn new(component: bool) -> Self {
+        Self {
+            component,
+            ..Self::default()
+        }
+    }
+    /// The local services a closed component's code calls: runtime name,
+    /// declaration and the C signature its callers use.
+    pub fn services(&self) -> Vec<(&'static str, cranelift_module::FuncId, ir::Signature)> {
+        let mut services: Vec<_> = self
+            .functions
+            .iter()
+            .filter(|(name, _)| super::component::service(name))
+            .map(|(&name, imported)| (name, imported.function, imported.signature.clif.clone()))
+            .collect();
+        services.sort_by_key(|&(name, ..)| name);
+        services
+    }
 }
 
 pub(super) struct Calls<'a> {
     imports: &'a RefCell<Imports>,
+    pub component: bool,
     c_abi: CAbi,
     references: HashMap<cranelift_module::FuncId, FuncRef>,
     indirect: HashMap<usize, SigRef>,
@@ -44,7 +69,8 @@ impl<'a> Calls<'a> {
             .max()
             .unwrap_or(0);
         Self {
-            imports: &tables.runtimes,
+            imports: tables.runtimes,
+            component: tables.component,
             c_abi: tables.c_abi,
             references: HashMap::new(),
             indirect: HashMap::new(),
@@ -140,9 +166,16 @@ impl<'a> Calls<'a> {
                 signature.clif.params[index + usize::from(signature.indirect)] =
                     AbiParam::special(types::I64, ArgumentPurpose::StructArgument(bytes));
             }
-            let function = object
-                .declare_function(name, Linkage::Import, &signature.clif)
-                .map_err(error)?;
+            let function = if imports.component && super::component::service(name) {
+                object.declare_function(
+                    &format!("{}{name}", super::component::SERVICE),
+                    Linkage::Local,
+                    &signature.clif,
+                )
+            } else {
+                object.declare_function(name, Linkage::Import, &signature.clif)
+            }
+            .map_err(error)?;
             imports.functions.insert(
                 name,
                 Imported {
@@ -216,6 +249,18 @@ impl<'a> Calls<'a> {
         context: Value,
         cause: Value,
     ) -> Result<()> {
+        if self.component {
+            // The cause is the component's fault; it passes by address.
+            self.c(
+                object,
+                b,
+                hirsel_core_raise,
+                &[RAW_PTR, RAW_PTR],
+                &[],
+                &[context, cause],
+            )?;
+            return Ok(());
+        }
         let imports = self.imports;
         let mut imports = imports.borrow_mut();
         let function = if let Some(function) = imports.raise {
@@ -301,6 +346,7 @@ mod tests {
             let imports = RefCell::new(Imports::default());
             let mut calls = Calls {
                 imports: &imports,
+                component: false,
                 c_abi: Target::X86_64Linux.c_abi(),
                 references: HashMap::new(),
                 indirect: HashMap::new(),

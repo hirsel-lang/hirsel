@@ -165,6 +165,7 @@ impl Graph {
         observer: &impl profile::Observer,
         scratch: &mut Compilation,
         unwind: &mut crate::unwind::Unwind,
+        local: bool,
     ) -> Result<Names> {
         let mut cache = cache;
         let mut names = BTreeMap::new();
@@ -200,8 +201,10 @@ impl Graph {
         );
         let mut defined = BTreeSet::new();
         for (id, node) in &self.0 {
+            // Local nodes of one identity do not bind to one another: each
+            // is defined under its own placeholder.
             let key = keys[id];
-            if !defined.insert(key) {
+            if !defined.insert(key) && !local {
                 continue;
             }
             let Some(cache) = cache.as_deref_mut() else {

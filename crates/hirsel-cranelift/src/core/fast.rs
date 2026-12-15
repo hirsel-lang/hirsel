@@ -321,6 +321,28 @@ impl Function<'_, '_, '_> {
         charge: Value,
         overflow: Option<Value>,
     ) -> Result<[Value; 2]> {
+        if self.calls.component {
+            // No payer: the component's allocator service admits it.
+            let overflow = overflow.unwrap_or_else(|| self.b.ins().iconst(types::I8, 0));
+            let reserved = self.b.ins().iconst(types::I64, 0);
+            let align_value = self.b.ins().iconst(types::I64, align as i64);
+            let native = self.b.ins().iconst(types::I8, i64::from(native_kind));
+            let values = self.c_call(
+                hirsel_core_alloc,
+                &[P, P, U, U, U, B, K],
+                &[P, U, U],
+                &[
+                    self.context,
+                    reserved,
+                    size,
+                    align_value,
+                    charge,
+                    overflow,
+                    native,
+                ],
+            )?;
+            return Ok([values[0], values[2]]);
+        }
         let slow = self.cold_block();
         let fast = self.b.create_block();
         let done = self.b.create_block();

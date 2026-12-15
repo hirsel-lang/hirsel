@@ -16,7 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 
 mod adapter;
 mod code;
-mod component;
+pub mod component;
 mod data;
 mod embed;
 pub use embed::APPLE_MANIFEST_SECTION;

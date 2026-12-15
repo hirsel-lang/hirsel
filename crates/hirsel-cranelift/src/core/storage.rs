@@ -121,7 +121,7 @@ impl Function<'_, '_, '_> {
             Some(from) => (self.b.ins().iadd(at, from), self.b.ins().isub(bytes, from)),
             None => (at, bytes),
         };
-        if sparse {
+        if sparse && !self.calls.component {
             let pages = self.b.create_block();
             let short = self.b.create_block();
             let large = self.b.ins().icmp_imm(

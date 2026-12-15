@@ -81,6 +81,10 @@ impl Function<'_, '_, '_> {
             .c(self.object, &mut self.b, name, params, results, args)
     }
     pub(super) fn step_paid(&mut self, count: Value) -> usize {
+        // A closed component's work is the host's, not the guest's.
+        if self.calls.component {
+            return 0;
+        }
         let field = memory_layout::CONTEXT_STEPS as i32;
         let flags = MemFlagsData::trusted();
         let before = self.b.ins().load(types::I64, flags, self.context, field);
@@ -90,6 +94,10 @@ impl Function<'_, '_, '_> {
     }
 
     pub(super) fn step_room(&mut self, count: Value, output: &mut Value) -> usize {
+        if self.calls.component {
+            *output = self.b.ins().iconst(types::I8, 1);
+            return 1;
+        }
         let field = memory_layout::CONTEXT_STEPS as i32;
         let flags = MemFlagsData::trusted();
         let window = self.b.ins().load(types::I64, flags, self.context, field);
@@ -99,6 +107,9 @@ impl Function<'_, '_, '_> {
         1
     }
     fn step(&mut self, fail: Option<BlockId>) -> Result<()> {
+        if self.calls.component {
+            return Ok(());
+        }
         // Keep the counter in its existing Context word. A function-long SSA
         // window links every slow-path join; coalescing that chain retains
         // quadratic range-list storage in the backtracking allocator's arena.

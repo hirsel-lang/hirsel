@@ -592,10 +592,9 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
     if args.first().is_some_and(|arg| arg == "builtin-rules") {
         std::process::exit(super::builtin_rules::run(compiler, &args[1..]));
     }
-    if args
-        .first()
-        .is_some_and(|arg| arg == module::STORE_RETAIN_WORKER)
-    {
+    if args.first().is_some_and(|arg| {
+        arg == module::STORE_RETAIN_WORKER || arg == module::CLOSED_COMPONENT_WORKER
+    }) {
         args[0] = "build".into();
         let error = run(compiler, args)
             .err()

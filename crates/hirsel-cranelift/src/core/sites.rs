@@ -197,6 +197,9 @@ impl Function<'_, '_, '_> {
         self.b.set_srcloc(self.srcloc);
     }
     pub fn site(&mut self) -> Result<Value> {
+        if self.calls.component {
+            return Ok(self.b.ins().iconst(types::I64, 0));
+        }
         let Some(anchor) = self
             .anchor
             .filter(|a| !self.input.items[a.item.index()].package_is("core", "1"))

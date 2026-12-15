@@ -109,6 +109,7 @@ impl BatchEmitter {
             Some(cache),
             &(),
             &mut self.scratch,
+            None,
         )
     }
 }
