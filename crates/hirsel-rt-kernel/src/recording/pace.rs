@@ -30,7 +30,15 @@ impl Pace {
     pub const REPLAY: u64 = 1 << 7;
     const REACHED: u64 = 0x7f;
     /// What locking leaves of a pace: its generation, chooser and mode.
-    pub const CLOSE: u64 = !0 << Self::GENERATION | Self::FIFO | Self::REPLAY;
+    const CLOSE: u64 = !0 << Self::GENERATION | Self::FIFO | Self::REPLAY;
+
+    /// Fold the fast counters under the tape cell lock.
+    #[inline]
+    pub fn close(word: &AtomicU64) -> Self {
+        #[cfg(feature = "unit-check")]
+        crate::lock_count::note();
+        Self(word.fetch_and(Self::CLOSE, Ordering::Relaxed))
+    }
 
     /// No tape: nothing counts and nothing is due.
     pub fn idle(generation: u32) -> Self {

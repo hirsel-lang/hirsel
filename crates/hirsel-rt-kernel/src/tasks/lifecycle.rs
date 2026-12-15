@@ -49,6 +49,7 @@ unsafe fn spawn_in(
             warm_next: ptr::null_mut(),
             warm_previous: ptr::null_mut(),
             warm: false,
+            slice: None,
             #[cfg(feature = "record")]
             channel_tape: ChannelTape::None,
             state: State::Ready,

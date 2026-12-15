@@ -6,45 +6,78 @@ use crate::readiness::quiescence::Decision;
 /// Called on the active fiber, with no Rust references held to scheduler/task state.
 #[inline(never)]
 pub unsafe fn checkpoint() {
-    // SAFETY: this passes the same active fiber and pinned state.
-    unsafe {
-        checkpoint_inner(
-            #[cfg(feature = "prof")]
-            Reason::None,
-        )
+    let task = crate::tasks::current_task();
+    if !task.is_null() {
+        // SAFETY: saving exactly this fiber; idle and task stacks stay mapped.
+        unsafe {
+            (*(*task).run).ready(task);
+            switch_to_idle(task);
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum Slice {
+    Commit,
+    AfterPoll,
 }
 
 /// # Safety
 /// As for checkpoint, after installing a new step slice.
 pub(crate) unsafe fn step_checkpoint() {
-    #[cfg(feature = "sim-world")]
-    if crate::sim_hooks::is_active() {
+    let task = crate::tasks::current_task();
+    if task.is_null() {
+        #[cfg(feature = "sim-world")]
         crate::sim_hooks::on_step_slice();
+        return;
     }
-    // SAFETY: this passes the same active fiber and pinned state.
+    // SAFETY: only the dispatcher accesses this mounted task during a switch.
     unsafe {
-        checkpoint_inner(
-            #[cfg(feature = "prof")]
-            Reason::StepSlice,
-        )
+        (*task).slice = Some(Slice::Commit);
+        while (*task).slice.is_some() {
+            switch_to_idle(task);
+        }
     }
 }
 
-#[inline(always)]
-unsafe fn checkpoint_inner(#[cfg(feature = "prof")] reason: Reason) {
-    let task = crate::tasks::current_task();
-    // SAFETY: saving exactly this fiber; idle and task stacks stay mapped.
+/// Refund delivery and tape operations can allocate or lock. Keep them on
+/// the dispatcher while the outgoing task still owns its event coordinate.
+/// # Safety
+/// The task just switched out and is still bound, live and unqueued.
+pub(super) unsafe fn dispatch_slice(task: *mut Task, slice: Slice) {
+    // SAFETY: the dispatcher owns the task until it is queued again.
     unsafe {
-        if !task.is_null() {
-            let run = (*task).run;
-            (*run).ready_with_reason(
+        let run = (*task).run;
+        if matches!(slice, Slice::Commit) {
+            #[cfg(feature = "record")]
+            if tape_tasks::replay_needs_turn(task, ReplayBoundary::Commit) {
+                (*run).ready(task);
+                return;
+            }
+            record_event(
                 task,
-                #[cfg(feature = "prof")]
-                reason,
+                hirsel_core_layout::event::STEP_SLICE,
+                0,
+                crate::steps::SLICE,
             );
-            switch_to_idle(task);
+            if events::readiness_pending(task) {
+                (*task).slice = Some(Slice::AfterPoll);
+                (*run).ready(task);
+                return;
+            }
         }
+        #[cfg(feature = "record")]
+        if let Some(group) = (*task).running.group {
+            group.slice();
+        }
+        #[cfg(feature = "sim-world")]
+        crate::sim_hooks::on_step_slice();
+        (*task).slice = None;
+        (*run).ready_with_reason(
+            task,
+            #[cfg(feature = "prof")]
+            Reason::StepSlice,
+        );
     }
 }
 

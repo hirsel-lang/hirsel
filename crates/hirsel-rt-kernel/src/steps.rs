@@ -864,25 +864,23 @@ pub unsafe extern "C" fn hirsel_core_step_out(context: *mut Context, site: u64) 
     }
     // The window is spent (0) or a step outran it (< 0): end a full slice,
     // then draw for any unpaid step and the rest of the slice.
-    while ctx.steps <= 0 {
+    // The dispatcher accesses the same context to suspend and resume it.
+    while unsafe { (*context).steps } <= 0 {
+        // SAFETY: this iteration owns the window until the next switch.
+        let ctx = unsafe { &mut *context };
         if ctx.step_slice_tail == 0 {
             ctx.step_slice_tail = SLICE;
-            crate::tasks::before_commit();
-            crate::tasks::event(hirsel_core_layout::event::STEP_SLICE, 0, SLICE);
-            #[cfg(feature = "record")]
-            if let Some(group) = crate::tasks::provider_group() {
-                group.slice();
-            }
-            // SAFETY: the window is flushed at the switch; no borrow spans it.
+            // SAFETY: no context reference spans the switch.
             unsafe { crate::tasks::step_checkpoint() };
             continue;
         }
         if ctx.import_credit == Some(0) && ctx.steps == 0 {
             ctx.import_credit = Some(INTERVAL);
             // SAFETY: after any slice switch, before drawing more steps.
-            if !unsafe { contained_checkpoint(ctx, site) } {
+            if !unsafe { contained_checkpoint(context, site) } {
                 return 1;
             }
+            continue;
         }
         if draw(ctx) != 0 {
             continue;

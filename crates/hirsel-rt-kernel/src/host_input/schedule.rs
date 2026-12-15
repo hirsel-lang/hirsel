@@ -39,6 +39,8 @@ impl Scheduler {
     /// parked operation frames for the turn.
     #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub unsafe fn take_wakes(&mut self, net_timeout_ns: Option<u64>) {
+        #[cfg(feature = "unit-check")]
+        crate::tasks::WAKE_PASSES.set(crate::tasks::WAKE_PASSES.get() + 1);
         // SAFETY: this scheduler owns its tasks and their parked operation frames for the turn.
         unsafe {
             #[cfg(feature = "record")]

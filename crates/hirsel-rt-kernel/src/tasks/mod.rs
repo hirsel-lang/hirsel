@@ -59,11 +59,11 @@ pub(crate) use park::{
     ChannelDeadline, event_wake_waiters, park, park_channel, park_for, park_returning,
     returnable_waits, returned, step_checkpoint,
 };
+pub use park::{Slice, checkpoint, park_unit_alone, zero_block};
 #[cfg(feature = "sim-world")]
 pub(crate) use park::{callback_task_is_null, leave_task_tls_for_sim, resume_task_tls_for_sim};
 #[cfg(feature = "unit-check")]
 pub use park::{channel_deadline_registered, checkpoint_at};
-pub use park::{checkpoint, park_unit_alone, zero_block};
 use park::{enter_task_tls, leave_task_tls, mount, start, unmount};
 mod provider_op;
 #[cfg(feature = "unit-check")]
@@ -173,6 +173,7 @@ pub struct Task {
     #[cfg(feature = "record")]
     pub channel_tape: ChannelTape,
     pub state: State,
+    pub slice: Option<Slice>,
     pub stack: Option<Stack>,
     pub sp: *mut u8,
     pub body: Body,
@@ -223,6 +224,7 @@ impl Default for WaitTimer {
 use crate::readiness::arms::{CHANNEL_TOKEN_TAG, ReadyArm, WaitArms};
 #[cfg(feature = "unit-check")]
 thread_local! {
+    pub static WAKE_PASSES: Local<usize> = const { Local::new(0) };
     pub static ROUTE_WAKES: Local<usize> = const { Local::new(0) };
 }
 

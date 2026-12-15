@@ -262,6 +262,16 @@ pub unsafe fn event_in(context: *const Context, kind: u8, object: u64, value: u6
 /// not to belong to the poll family (such as `REFUND` and `ARC_SHARE`).
 #[inline(always)]
 pub(super) unsafe fn poll_event_nonpoll(task: *mut Task) {
+    // SAFETY: the task owns the event and no scheduler borrow spans a switch.
+    unsafe {
+        if readiness_pending(task) {
+            checkpoint();
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn readiness_pending(task: *mut Task) -> bool {
     // SAFETY: this synchronous poll only queues tokens, never invokes task callbacks.
     unsafe {
         let run = (*task).run;
@@ -281,10 +291,9 @@ pub(super) unsafe fn poll_event_nonpoll(task: *mut Task) {
                 (*run).poll_net_now();
             }
             // Readiness another thread already queued is taken at every event.
-            if (&(*run).readies).tokens_pending() {
-                checkpoint();
-            }
+            return (&(*run).readies).tokens_pending();
         }
+        false
     }
 }
 

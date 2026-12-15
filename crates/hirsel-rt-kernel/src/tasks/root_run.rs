@@ -412,6 +412,7 @@ unsafe fn dispatch_root<const VACATE: bool>(
         warm_next: ptr::null_mut(),
         warm_previous: ptr::null_mut(),
         warm: false,
+        slice: None,
         #[cfg(feature = "record")]
         channel_tape: continuation.channel_tape,
         state: continuation.state,
@@ -837,13 +838,18 @@ impl RunPtr {
                 abi::task_resume((*task).running.context);
                 let prev_idle = crate::worker_fault::set_idle_ptr(idle);
                 switch_to_task(task, idle);
+                crate::fiber::guard((0, 0, 0));
+                crate::worker_fault::set_idle_ptr(prev_idle);
+                if let Some(slice) = (*task).slice
+                    && !crate::run_stop::is_ended()
+                {
+                    park::dispatch_slice(task, slice);
+                }
                 if (*task).state != State::Ended {
                     crate::code::promote_worker_borrows(task);
                 }
                 #[cfg(feature = "prof")]
                 prof_dispatch(task, false);
-                crate::fiber::guard((0, 0, 0));
-                crate::worker_fault::set_idle_ptr(prev_idle);
                 crate::funding::Funding::unbind();
                 unsafe { crate::tasks::running::bind(previous.cast()) };
                 if crate::run_stop::is_ended() {

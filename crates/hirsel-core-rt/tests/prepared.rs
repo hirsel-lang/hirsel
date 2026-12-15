@@ -25,6 +25,8 @@ use hirsel_rt_kernel::{
 
 #[path = "prepared/funding.rs"]
 mod funding;
+#[path = "prepared/turn.rs"]
+mod turn;
 
 struct Counting;
 
@@ -34,6 +36,9 @@ thread_local! {
 }
 
 fn note(alloc: u64, free: u64) {
+    if lock_count::on_watched_stack() {
+        turn::note(alloc, free);
+    }
     let _ = CALLS.try_with(|c| {
         let (a, f) = c.get();
         c.set((a + alloc, f + free));

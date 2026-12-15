@@ -163,26 +163,34 @@ pub(crate) fn replay_boundary(boundary: ReplayBoundary<'_>) {
 
 #[cfg(feature = "record")]
 #[inline(always)]
-#[expect(clippy::unwrap_used, reason = "a replayed task has a group")]
 pub(crate) fn replay_boundary_for(task: *mut Task, boundary: ReplayBoundary<'_>) {
+    while replay_needs_turn(task, boundary) {
+        // SAFETY: caller holds the active task; no scheduler borrow is live.
+        unsafe { checkpoint() };
+    }
+}
+
+#[inline(always)]
+#[expect(clippy::unwrap_used, reason = "a replayed task has a group")]
+pub(super) fn replay_needs_turn(task: *mut Task, boundary: ReplayBoundary<'_>) -> bool {
     // SAFETY: called with the active task. No scheduler reference survives a switch.
     unsafe {
         if task.is_null() || !(*task).running.replay {
-            return;
+            return false;
         }
         let group = (*task).running.group.unwrap();
         if (*task).running.latest_pair {
             if !group.plain_fifo() {
                 replay_boundary_pair(group);
             }
-            return;
+            return false;
         }
         // Nothing due but a later dispatch's TURN: `turn` is the plain event
         // or that dispatch, which every arm below passes.
         if !group.due_before_turn() {
-            return;
+            return false;
         }
-        replay_boundary_slow(group, boundary);
+        replay_boundary_slow(group, boundary)
     }
 }
 
@@ -199,58 +207,49 @@ fn replay_boundary_pair(group: crate::recording::group::Group) {
 #[cfg(feature = "record")]
 #[cold]
 #[inline(never)]
-unsafe fn replay_boundary_slow(
+fn replay_boundary_slow(
     group: crate::recording::group::Group,
     boundary: ReplayBoundary<'_>,
-) {
+) -> bool {
     use crate::recording::group::Turn;
     let provider_entry = !matches!(boundary, ReplayBoundary::Commit);
-    loop {
-        match group.turn() {
-            Turn::Fifo | Turn::Event(_) | Turn::Deadlock | Turn::Take | Turn::Dispatch(_) => {
-                return;
-            }
-            Turn::Retired(id) if id == group.task => return,
-            Turn::Wait(id) if id == group.task && provider_entry => return,
-            Turn::Wait(id) if id == group.task => {
-                group.fail();
-                return;
-            }
-            Turn::Grant | Turn::Finish if group.task == 0 => {
-                if provider_entry {
-                    return;
-                }
-                group.fail();
-                return;
-            }
-            // A FIFO record takes an input only where its task leaves the
-            // processor by itself (poll_event), so this task runs on to that
-            // point; an event first passes the input's position and diverges.
-            Turn::Wake { .. }
-            | Turn::Wait(_)
-            | Turn::Cancel(_)
-            | Turn::Done(_)
-            | Turn::Observe(..)
-            | Turn::Retired(_)
-                if group.fifo() =>
-            {
-                return;
-            }
-            // Capture can only preempt for readiness at an event. Let an
-            // uncrossed port reach its silent park at the start of a turn.
-            Turn::Wake {
-                reason: hirsel_tape_format::WakeReason::Ready,
-                before_event: true,
-                ..
-            } if matches!(boundary, ReplayBoundary::PortNext(provider) if crate::cell::owns(provider)) =>
-            {
-                return;
-            }
-            _ => {
-                // SAFETY: caller holds the active task; no scheduler borrow is live.
-                unsafe { checkpoint() };
-            }
+    match group.turn() {
+        Turn::Fifo | Turn::Event(_) | Turn::Deadlock | Turn::Take | Turn::Dispatch(_) => false,
+        Turn::Retired(id) if id == group.task => false,
+        Turn::Wait(id) if id == group.task && provider_entry => false,
+        Turn::Wait(id) if id == group.task => {
+            group.fail();
+            false
         }
+        Turn::Grant | Turn::Finish if group.task == 0 => {
+            if !provider_entry {
+                group.fail();
+            }
+            false
+        }
+        // A FIFO record takes an input only where its task leaves the
+        // processor by itself (poll_event), so this task runs on to that
+        // point; an event first passes the input's position and diverges.
+        Turn::Wake { .. }
+        | Turn::Wait(_)
+        | Turn::Cancel(_)
+        | Turn::Done(_)
+        | Turn::Observe(..)
+        | Turn::Retired(_)
+            if group.fifo() =>
+        {
+            false
+        }
+        // Capture can only preempt for readiness at an event. Let an
+        // uncrossed port reach its silent park at the start of a turn.
+        Turn::Wake {
+            reason: hirsel_tape_format::WakeReason::Ready,
+            before_event: true,
+            ..
+        } if matches!(boundary, ReplayBoundary::PortNext(provider) if crate::cell::owns(provider)) => {
+            false
+        }
+        _ => true,
     }
 }
 

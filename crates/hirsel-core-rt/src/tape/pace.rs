@@ -141,7 +141,7 @@ impl Cell {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pace = Pace(self.pace.fetch_and(Pace::CLOSE, Ordering::Relaxed));
+        let pace = Pace::close(&self.pace);
         if let Some(live) = state.live.as_mut() {
             live.fold(pace);
         }
