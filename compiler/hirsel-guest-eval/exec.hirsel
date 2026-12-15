@@ -14,7 +14,9 @@
 // the `n - 1` instructions no closed operation stands for; every other
 // operation is one instruction and costs one step, except the terminators
 // `Jump`, `Branch`, `Return` and `Fail`, which their block already paid, and
-// `Issue(k)`, which charges finding `k`'s own price. `Same` compares two text
+// `Issue(k)`, which runs the std `data.issue` call at its site: finding `k`'s
+// own price, plus the growth of the hook's findings list when it is full.
+// `Same` compares two text
 // fields and first charges one unit per byte of both. A function's `frame` is
 // its activation price (`64 + 8 * values + 16 * addresses + slots`), which
 // covers its operands, so operands cost no bytes. Every function entry, jump
@@ -64,15 +66,29 @@ pub type Shape: send {
 
 /// The price of the call that files one finding, from the lowering of the
 /// std `data.path`/`data.issue` bodies at its site: `steps`, the bytes it holds
-/// at its `peak` and the bytes it leaves `held` until the hook returns when
-/// room is left; `cut` steps and `cut_peak` bytes when no room is left and the
-/// call stops the hook. `held <= peak`.
+/// at its `peak`, the bytes it holds when the findings list grows (`grown`)
+/// and the bytes it leaves `held` until the hook returns when room is left;
+/// `cut` steps and `cut_peak` bytes when no room is left and the call stops
+/// the hook. `held <= peak`.
 pub type Price: send + key {
     steps: u64,
     peak: u64,
+    grown: u64,
     held: u64,
     cut: u64,
     cut_peak: u64,
+}
+
+/// How a hook's findings list grows, from the lowering of `list.push` in the
+/// std `data.issue` body. The list starts empty with no storage; a filing that
+/// finds it full first grows it to 4 slots, or doubles it, for `first` steps
+/// from empty and `again` steps otherwise. Growing reserves the new storage,
+/// `slot` bytes per slot, beside the old and the filing's `grown` bytes, then
+/// frees the old. The storage is held until the hook returns.
+pub type Growth: send + key {
+    slot: u64,
+    first: u64,
+    again: u64,
 }
 
 /// What a hook reads: its record's field words, each field's text (`None`
@@ -137,6 +153,13 @@ pub type Run: send {
     issues: List[u32],
     held: u64,
     peak: u64,
+}
+
+/// What a hook's filings hold until it returns: their bytes, the findings
+/// list's storage included, and the list's slots.
+type Kept {
+    bytes: u64,
+    slots: u64,
 }
 
 type Frame {
@@ -293,22 +316,37 @@ pub fn run(
     let texts: List[Option[Bytes]] = list.new()
     let prices: List[Price] = list.new()
     let mut room: u64 = 0
-    start(p, entry, false, input, texts, prices, mut room, step_limit, byte_limit, cancel)
+    let growth = Growth(slot: 0, first: 0, again: 0)
+    start(p, entry, false, input, texts, prices, growth, mut room, step_limit, byte_limit, cancel)
 }
 
 /// Run hook `entry` of a program verified in `Hook` mode on its record, under
-/// the hook schedule; `Issue(k)` pays `prices[k]`.
+/// the hook schedule; `Issue(k)` pays `prices[k]` and grows the findings list
+/// by `growth`.
 pub fn hook(
     p: Program,
     entry: u32,
     h: Hooked,
     prices: List[Price],
+    growth: Growth,
     step_limit: u64,
     byte_limit: u64,
     cancel: scoped[view] fn(u64) -> bool,
 ) -> Run {
     let mut room = h.room
-    start(p, entry, true, h.words, h.texts, prices, mut room, step_limit, byte_limit, cancel)
+    start(
+        p,
+        entry,
+        true,
+        h.words,
+        h.texts,
+        prices,
+        growth,
+        mut room,
+        step_limit,
+        byte_limit,
+        cancel,
+    )
 }
 
 fn start(
@@ -318,6 +356,7 @@ fn start(
     input: List[i64],
     texts: List[Option[Bytes]],
     prices: List[Price],
+    growth: Growth,
     mut room: u64,
     step_limit: u64,
     byte_limit: u64,
@@ -328,7 +367,7 @@ fn start(
     let mut stack: List[i64] = list.new()
     let mut frames: List[Frame] = list.new()
     let mut issues: List[u32] = list.new()
-    let mut kept: u64 = 0
+    let mut kept = Kept(bytes: 0, slots: 0)
     let cx = Context(
         hooked: hooked,
         operand: if hooked {
@@ -344,6 +383,7 @@ fn start(
         input,
         texts,
         prices,
+        growth,
         mut room,
         mut kept,
         mut s,
@@ -354,7 +394,7 @@ fn start(
         cancel,
     )
     unwind(cx, mut b, mut frames, mut stack)
-    meter.release(mut b, kept)
+    meter.release(mut b, kept.bytes)
     Run(outcome: outcome, taken: s.spent, issues: take issues, held: b.used, peak: b.peak)
 }
 
@@ -446,8 +486,9 @@ fn execute(
     input: List[i64],
     texts: List[Option[Bytes]],
     prices: List[Price],
+    growth: Growth,
     mut room: u64,
-    mut kept: u64,
+    mut kept: Kept,
     mut s: meter.Steps,
     mut b: meter.Workspace,
     mut stack: List[i64],
@@ -647,17 +688,46 @@ fn execute(
                     meter.release(mut b, price.cut_peak)
                     return Full
                 }
-                if price.held > price.peak {
+                if price.held > price.grown || price.grown > price.peak {
                     return fault
                 }
-                if !meter.debit(mut s, price.steps) {
+                let full = list.len(issues) == kept.slots
+                let (steps, slots) = if !full {
+                    (Some(price.steps), kept.slots)
+                } else if kept.slots == 0 {
+                    (int.checked_add(price.steps, growth.first), 4)
+                } else {
+                    (int.checked_add(price.steps, growth.again), kept.slots * 2)
+                }
+                let Some(steps) = steps else {
+                    return OutOfTime
+                }
+                if !meter.debit(mut s, steps) {
                     return OutOfTime
                 }
                 if !meter.reserve(mut b, price.peak) {
                     return Capacity
                 }
-                meter.release(mut b, price.peak - price.held)
-                kept += price.held
+                meter.release(mut b, price.peak)
+                if full {
+                    let old = kept.slots * growth.slot
+                    let Some(storage) = int.checked_mul(slots, growth.slot) else {
+                        return Capacity
+                    }
+                    let Some(need) = int.checked_add(price.grown, storage) else {
+                        return Capacity
+                    }
+                    if !meter.reserve(mut b, need) {
+                        return Capacity
+                    }
+                    meter.release(mut b, price.grown + old)
+                    kept.bytes = kept.bytes - old + storage
+                    kept.slots = slots
+                }
+                if !meter.reserve(mut b, price.held) {
+                    return Capacity
+                }
+                kept.bytes += price.held
                 room -= 1
                 list.push(mut issues, code)
             },

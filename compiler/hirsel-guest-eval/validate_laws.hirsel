@@ -99,6 +99,7 @@ fn server() -> validate.Witness {
         ),
         rules: exec.Program(functions: list.new(), shapes: list.new(), revision: 1),
         findings: list.new(),
+        growth: still(),
         encoding: ENCODING,
     )
 }
@@ -351,7 +352,11 @@ fn finding(take code: String, field: Option[u32], price: exec.Price) -> validate
 }
 
 fn free() -> exec.Price {
-    exec.Price(steps: 0, peak: 0, held: 0, cut: 0, cut_peak: 0)
+    exec.Price(steps: 0, peak: 0, grown: 0, held: 0, cut: 0, cut_peak: 0)
+}
+
+fn still() -> exec.Growth {
+    exec.Growth(slot: 0, first: 0, again: 0)
 }
 
 /// `app.Pair(a: Inner, b: Inner)` with hook `hook` on Pair and hook 0 on Inner.
@@ -407,15 +412,16 @@ fn pair(hook: u32) -> validate.Witness {
             finding(
                 "inner.range",
                 Some(0),
-                exec.Price(steps: 5, peak: 64, held: 24, cut: 3, cut_peak: 32),
+                exec.Price(steps: 5, peak: 64, grown: 24, held: 24, cut: 3, cut_peak: 32),
             ),
             finding("f8", None, free()),
             finding(
                 "pair.whole",
                 None,
-                exec.Price(steps: 2, peak: 16, held: 8, cut: 1, cut_peak: 8),
+                exec.Price(steps: 2, peak: 16, grown: 8, held: 8, cut: 1, cut_peak: 8),
             ),
         ],
+        growth: still(),
         encoding: ENCODING,
     )
 }
@@ -534,6 +540,7 @@ fn sized(hook: u32) -> validate.Witness {
             revision: 2,
         ),
         findings: [finding("names.same", Some(1), free())],
+        growth: still(),
         encoding: ENCODING,
     )
 }
@@ -635,6 +642,11 @@ fn witness_check_refuses_broken_witnesses() -> Result[(), ()] {
     let Error(FindingPrice(7)) = validate.check(priced) else {
         fail("price")
     }
+    let mut grown = pair(2)
+    grown.findings[9].price.grown = 17
+    let Error(FindingPrice(9)) = validate.check(grown) else {
+        fail("grown")
+    }
     Ok(())
 }
 
@@ -671,5 +683,234 @@ fn stopped_validations_release_their_memory() -> Result[(), ()] {
         fail("isolate failed")
     }
     assert(fits)
+    Ok(())
+}
+
+/// `app.Deep(v: Nest)` with `Nest = List[Nest]`: lists nested to any depth.
+fn deep() -> validate.Witness {
+    validate.Witness(
+        schema: validate.Schema(
+            module: "app",
+            root: 0,
+            shapes: [U64, ListOf(1)],
+            records: [validate.Record(name: "Deep", fields: [field("v", 1)], hook: None)],
+        ),
+        rules: exec.Program(functions: list.new(), shapes: list.new(), revision: 1),
+        findings: list.new(),
+        growth: still(),
+        encoding: ENCODING,
+    )
+}
+
+/// `levels` lists, each the only item of the one around it.
+fn nested(levels: u64) -> String {
+    let mut s = string.from("app.Deep(v: ")
+    for _ in 0u64 .. levels {
+        string.push(mut s, "[")
+    }
+    for _ in 0u64 .. levels {
+        string.push(mut s, "]")
+    }
+    string.push(mut s, ")")
+    s
+}
+
+const LEVELS: u64 = 20000
+
+fn refuses_deep(times: u64, cut: u64) -> bool {
+    for _ in 0u64 .. times {
+        let (r, _) = admitted(deep(), roomy(), nested(LEVELS), cut)
+        if r.verdict != Refused {
+            return false
+        }
+    }
+    true
+}
+
+/// bug: Validation walks a document's nesting on the host stack, so a deep
+/// document inside its depth allowance overflows instead of validating; or
+/// the walk moves the depth boundary, reorders or drops admissions, works
+/// past a refusal deep inside, or keeps memory after one.
+/// oracle: depth counts open delimiters, the root's included: LEVELS + 1.
+/// Rows: node table 128 * (input + 1), Deep 1 * 128 + 1 * 48, then 96 for
+/// each one-item list, outermost first, and 0 for the empty innermost one.
+/// Refusing row 2 + LEVELS / 2 asks for nothing after it. A shallow document
+/// under a depth allowance of LOTS is valid. Twenty refused walks need no
+/// more memory than one.
+@test
+fn deep_documents_walk_in_workspace() -> Result[(), ()] {
+    let doc = nested(LEVELS)
+    let n = string.byte_len(doc)
+    assert(run(deep(), roomy(), nested(1)).verdict == Valid)
+    assert(run(deep(), with(Depth, LEVELS + 1), doc).verdict == Valid)
+    assert(run(deep(), with(Depth, LEVELS), doc).verdict == Limit(Depth))
+    assert(edge(deep(), Depth, LEVELS + 1, doc))
+    let (ok, rows) = admitted(deep(), roomy(), doc, LOTS)
+    assert(ok.verdict == Valid && list.len(rows) == LEVELS + 2)
+    assert(rows[0] == 128 * (n + 1) && rows[1] == 176 && rows[LEVELS + 1] == 0)
+    let mut k: u64 = 2
+    while k < LEVELS + 1 {
+        assert(rows[k] == 96)
+        k += 1
+    }
+    let cut = 2 + LEVELS / 2
+    let (refused, rows) = admitted(deep(), roomy(), doc, cut)
+    assert(refused.verdict == Refused && list.len(rows) == cut + 1)
+    let held = isolate(
+        fn() -> bool {
+            let once = bound bytes 16777216 {
+                refuses_deep(1, cut)
+            }
+            let many = bound bytes 16777216 {
+                refuses_deep(20, cut)
+            }
+            match (once, many) {
+                (Ok(a), Ok(b)) => a && b,
+                _ => false,
+            }
+        },
+    )
+    let Ok(Ok(fits)) = held else {
+        fail("isolate failed")
+    }
+    assert(fits)
+    Ok(())
+}
+
+/// `app.Port(n: U64)` whose hook, `if p.n > 100 { issue(..) }` with `k`
+/// identical std `data.issue(c, .., data.path(p, "n"), None)` calls, files
+/// finding `j` at call `j`. Lowered under price schedule 1: an entry block of
+/// 1 + 7 steps, a 1-step block holding the calls, then 1 to return; an
+/// activation of 848 bytes plus 696 per call after the first. Each call is
+/// the std body at its site as the reference evaluator runs it: 631 steps,
+/// a 3306-byte peak, 2529 bytes held when the findings list grows and 40
+/// (its code, message and selector copies) held after; with no room, 195
+/// steps and a 1785-byte peak. The findings list grows by 136-byte slots,
+/// for 61 steps from empty and 54 when it doubles.
+fn filing(k: u64) -> validate.Witness {
+    let mut ops: List[
+        exec.Op,
+    ] = [Block(5), Field(0), Const(101), Less, Branch(int.narrow(7 + k)), Block(1)]
+    let mut findings: List[validate.Finding] = list.new()
+    for j in 0u64 .. k {
+        list.push(mut ops, Issue(int.narrow(j)))
+        let mut code = string.from("port.range")
+        string.push_uint(mut code, j, 10, 0, '0')
+        list.push(
+            mut findings,
+            validate.Finding(
+                code: take code,
+                message: "Use at most 100",
+                field: Some(0),
+                price: exec.Price(
+                    steps: 631,
+                    peak: 3306,
+                    grown: 2529,
+                    held: 40,
+                    cut: 195,
+                    cut_peak: 1785,
+                ),
+            ),
+        )
+    }
+    list.append(
+        mut ops,
+        [Jump(int.narrow(9 + k)), Block(1), Jump(int.narrow(9 + k)), Block(1), Return],
+    )
+    validate.Witness(
+        schema: validate.Schema(
+            module: "app",
+            root: 0,
+            shapes: [U64],
+            records: [validate.Record(name: "Port", fields: [field("n", 0)], hook: Some(0))],
+        ),
+        rules: exec.Program(
+            functions: [
+                exec.Function(ops: take ops, frame: 848 + 696 * (k - 1), site: 4, slots: 0),
+            ],
+            shapes: list.new(),
+            revision: 3,
+        ),
+        findings: take findings,
+        growth: exec.Growth(slot: 136, first: 61, again: 54),
+        encoding: ENCODING,
+    )
+}
+
+const FILED: String = "app.Port(n: 101)"
+
+/// Whether `r` filed `k` issues, finding `j` as the `j`th, each at `n`'s value.
+fn filed_in_order(r: validate.Report, k: u64) -> bool {
+    if list.len(r.issues) != k {
+        return false
+    }
+    for j in 0u64 .. k {
+        if !issue(r, j, Rule(int.narrow(j)), find(FILED, "101", 0), None) {
+            return false
+        }
+    }
+    true
+}
+
+/// bug: A hook that files several issues is priced as if each filing cost
+/// the same, so the findings list's growth at the first and fifth filing is
+/// charged never, every time or at the wrong filing; or its storage is not
+/// reserved beside the old list as it grows, is kept past the hook, or the
+/// filings are reported out of order.
+/// oracle: the reference evaluator's settle steps and validation_bytes
+/// boundaries for k identical issues (Price Schedule 1):
+/// steps 710, 1341, 1972, 2603, 3288, 3919, 4550 and bytes 4162, 5442, 6178,
+/// 6914, 7961, 8930, 9666. One step or byte less stops in the last filing or
+/// the block after it, with every step before the return spent and nothing
+/// held; the exact allowance and one more file all k in order.
+@test
+fn multi_issue_filings_follow_the_std_body() -> Result[(), ()] {
+    let steps: List[u64] = [710, 1341, 1972, 2603, 3288, 3919, 4550]
+    let space: List[u64] = [4162, 5442, 6178, 6914, 7961, 8930, 9666]
+    for i in 0u64 .. 7 {
+        let k = i + 1
+        let w = filing(k)
+        let less = run(w, with(ValidationSteps, steps[i] - 1), FILED)
+        assert(less.verdict == Limit(ValidationSteps) && less.validator == steps[i] - 1)
+        assert(less.held == 0)
+        for n in [steps[i], steps[i] + 1] {
+            let r = run(w, with(ValidationSteps, n), FILED)
+            assert(r.verdict == Invalid && r.validator == steps[i] && !r.truncated)
+            assert(filed_in_order(r, k) && r.held == 0)
+        }
+        let short = run(w, with(ValidationBytes, space[i] - 1), FILED)
+        assert(short.verdict == Limit(ValidationBytes) && short.validator == steps[i] - 1)
+        assert(short.held == 0)
+        for n in [space[i], space[i] + 1] {
+            let r = run(w, with(ValidationBytes, n), FILED)
+            assert(r.verdict == Invalid && r.validator == steps[i] && filed_in_order(r, k))
+            assert(r.held == 0)
+        }
+    }
+    Ok(())
+}
+
+/// bug: The issue past the diagnostics room is priced as a filing, grows the
+/// findings list, files, or keeps its bytes; or a truncated hook does not
+/// report the issues it filed before the cut.
+/// oracle: the reference evaluator: one issue with no room
+/// stops at 212 steps with `Limit(Diagnostics)` and needs 2641 bytes; two or
+/// three issues with room for one take 904 steps, Invalid and truncated with
+/// the first issue filed.
+@test
+fn truncated_filings_follow_the_std_body() -> Result[(), ()] {
+    let mut none = with(Diagnostics, 0)
+    none.validation_bytes = 2641
+    let cut = run(filing(1), none, FILED)
+    assert(cut.verdict == Limit(Diagnostics) && cut.truncated && cut.validator == 212)
+    assert(list.len(cut.issues) == 0 && cut.held == 0)
+    none.validation_bytes = 2640
+    let short = run(filing(1), none, FILED)
+    assert(short.verdict == Limit(ValidationBytes) && short.held == 0)
+    for k in [2u64, 3u64] {
+        let one = run(filing(k), with(Diagnostics, 1), FILED)
+        assert(one.verdict == Invalid && one.truncated && one.validator == 904)
+        assert(filed_in_order(one, 1) && one.held == 0)
+    }
     Ok(())
 }

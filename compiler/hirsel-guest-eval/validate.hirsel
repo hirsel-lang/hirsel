@@ -96,12 +96,14 @@ pub type Finding: send {
 }
 
 /// What validation consumes from the compiled package: the schema, the rules
-/// program its hooks name, the findings its issues file, and the private
+/// program its hooks name, the findings its issues file, how their list
+/// grows, and the private
 /// encoding size that prices opening it.
 pub type Witness: send {
     schema: Schema,
     rules: exec.Program,
     findings: List[Finding],
+    growth: exec.Growth,
     encoding: u64,
 }
 
@@ -268,7 +270,7 @@ pub fn check(w: Witness) -> Result[(), Refusal] {
     let mut k: u64 = 0
     while k < list.len(w.findings) {
         let price = w.findings[k].price
-        if price.held > price.peak {
+        if price.held > price.grown || price.grown > price.peak {
             return Error(FindingPrice(int.narrow(k)))
         }
         k += 1
@@ -440,7 +442,7 @@ fn hooks(
         }
         pending[i].input.room = r.limits.diagnostics - list.len(r.issues)
         let p = view pending[i]
-        let run = exec.hook(w.rules, p.hook, p.input, prices, meter.left(v), cap, cancel)
+        let run = exec.hook(w.rules, p.hook, p.input, prices, w.growth, meter.left(v), cap, cancel)
         held += run.held
         let _ = meter.debit(mut v, run.taken)
         let mut k: u64 = 0
@@ -619,16 +621,116 @@ fn document(
         emit(mut r, Root, at, None, admit)?
         return Ok(false)
     }
+    let first = record(doc, s, mut r, root, s.root, at, admit)?
     Ok(
-        match record(doc, s, mut r, root, s.root, at, admit, cancel)? {
+        match walk(doc, s, mut r, take first, admit, cancel)? {
             Some(_) => true,
             None => false,
         },
     )
 }
 
-/// One value node of `shape`; `Some` carries its hook projection.
-fn value(
+/// What a walked value is: a list, a map, `Some(...)` or a record.
+type Step = Items | Pairs | Wrap | Fields
+
+/// A value being walked: its node, element shape or record index, the next
+/// child `k` of `count`, and what its children have shown so far. A record
+/// also keeps its name's span `at`, the field `field` awaiting its value and
+/// one row per field.
+type Walk {
+    step: Step,
+    id: source.hcfg.NodeId,
+    shape: u32,
+    k: u32,
+    count: u32,
+    size: u64,
+    valid: bool,
+    field: u64,
+    at: source.lex.Span,
+    span: source.lex.Span,
+    seen: List[Option[source.lex.Span]],
+    values: List[i64],
+    texts: List[Option[Bytes]],
+    sizes: List[u64],
+    spans: List[source.lex.Span],
+}
+
+type Entered = Leaf(Option[Seen]) | Into(Walk)
+
+type Next = Child(at: source.hcfg.NodeId, shape: u32) | Done(Option[Seen])
+
+fn walking(
+    doc: source.hcfg.Document,
+    step: Step,
+    id: source.hcfg.NodeId,
+    shape: u32,
+    valid: bool,
+) -> Walk {
+    let n = source.hcfg.node(doc, id)
+    Walk(
+        step: step,
+        id: id,
+        shape: shape,
+        k: 0,
+        count: n.count,
+        size: 8,
+        valid: valid,
+        field: 0,
+        at: n.span,
+        span: n.span,
+        seen: list.new(),
+        values: list.new(),
+        texts: list.new(),
+        sizes: list.new(),
+        spans: list.new(),
+    )
+}
+
+/// Walk a value tree on an explicit work list, so a document's depth costs
+/// workspace and never host stack. Checks, issues, admissions and polls run
+/// in the order of a depth-first walk.
+fn walk(
+    doc: source.hcfg.Document,
+    s: Schema,
+    mut r: State,
+    take first: Walk,
+    admit: scoped fn(u64) -> bool,
+    cancel: scoped[view] fn(u64) -> bool,
+) -> Result[Option[Seen], Stop] {
+    let mut frames: List[Walk] = list.new()
+    list.push(mut frames, take first)
+    let mut done: Option[Option[Seen]] = None
+    loop {
+        let Some(top) = list.pop(mut frames) else {
+            fail("validate: empty walk")
+        }
+        let mut w = top
+        let shown = replace(mut done, None)
+        match advance(doc, s, mut r, mut w, take shown, admit)? {
+            Child(at: at, shape: shape) => {
+                list.push(mut frames, take w)
+                match enter(doc, s, mut r, at, shape, admit, cancel)? {
+                    Leaf(x) => {
+                        done = Some(take x)
+                    },
+                    Into(inner) => {
+                        list.push(mut frames, take inner)
+                    },
+                }
+            },
+            Done(x) => {
+                if list.len(frames) == 0 {
+                    return Ok(take x)
+                }
+                done = Some(take x)
+            },
+        }
+    }
+}
+
+/// One value node of `shape`: a scalar or a mismatch is checked here, a
+/// list, map, option or record is returned to walk.
+fn enter(
     doc: source.hcfg.Document,
     s: Schema,
     mut r: State,
@@ -636,7 +738,7 @@ fn value(
     shape: u32,
     admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
-) -> Result[Option[Seen], Stop] {
+) -> Result[Entered, Stop] {
     poll(mut r, cancel)?
     let mut id = at
     while kind(doc, id) == source.hcfg.GROUP {
@@ -654,10 +756,10 @@ fn value(
                 let t = source.hcfg.token(doc, n.token)
                 let Ok(i) = source.number.integer(doc.source, t, source.number.U64, false) else {
                     emit(mut r, Scalar, n.span, None, admit)?
-                    return Ok(None)
+                    return Ok(Leaf(None))
                 }
                 spend(mut r.decoded, 8, DecodedBytes)?
-                return Ok(Some(word(project(i.magnitude), 8)))
+                return Ok(Leaf(Some(word(project(i.magnitude), 8))))
             }
         },
         Str => {
@@ -673,111 +775,70 @@ fn value(
                 }
                 let n = list.len(out)
                 r.decoded -= n
-                return Ok(Some(Seen(word: project(n), size: grown(8, n), text: Some(take out))))
+                return Ok(Leaf(Some(Seen(
+                    word: project(n),
+                    size: grown(8, n),
+                    text: Some(take out),
+                ))))
             }
         },
         Bool => {
             if literal == source.lex.BOOL {
                 spend(mut r.decoded, 1, DecodedBytes)?
-                return Ok(Some(word(
+                return Ok(Leaf(Some(word(
                     if spelled(doc, n, "true") {
                         1
                     } else {
                         0
                     },
                     1,
-                )))
+                ))))
             }
         },
         ListOf(e) => {
             if n.kind == source.hcfg.LIST {
-                return items(doc, s, mut r, id, e, admit, cancel)
+                let count: u64 = int.widen(n.count)
+                collection(r, count)?
+                pay(admit, price(count, 96))?
+                return Ok(Into(walking(doc, Items, id, e, true)))
             }
         },
         MapOf(e) => {
             if n.kind == source.hcfg.LIST {
-                return pairs(doc, s, mut r, id, e, admit, cancel)
+                return pairs(doc, mut r, id, e, admit)
             }
         },
         OptionOf(e) => {
             if n.kind == source.hcfg.NAME && spelled(doc, n, "None") {
-                return Ok(Some(word(0, 8)))
+                return Ok(Leaf(Some(word(0, 8))))
             }
             if n.kind == source.hcfg.CALL && n.count == 1 && spelled(doc, n, "Some") {
                 let inner = source.hcfg.child(doc, id, 0)
                 if kind(doc, inner) != source.hcfg.LABELLED {
-                    return Ok(
-                        match value(doc, s, mut r, inner, e, admit, cancel)? {
-                            Some(x) => Some(Seen(word: x.word, size: grown(8, x.size), text: None)),
-                            None => None,
-                        },
-                    )
+                    return Ok(Into(walking(doc, Wrap, inner, e, true)))
                 }
             }
         },
         Record(i) => {
             if n.kind == source.hcfg.CALL
                 && spelled(doc, n, s.records[int.widen::[u32, u64](i)].name) {
-                return record(
-                    doc,
-                    s,
-                    mut r,
-                    id,
-                    i,
-                    source.hcfg.token(doc, n.token).span,
-                    admit,
-                    cancel,
-                )
+                let at = source.hcfg.token(doc, n.token).span
+                return Ok(Into(record(doc, s, mut r, id, i, at, admit)?))
             }
         },
     }
     emit(mut r, Type, n.span, None, admit)?
-    Ok(None)
+    Ok(Leaf(None))
 }
 
-fn items(
-    doc: source.hcfg.Document,
-    s: Schema,
-    mut r: State,
-    id: source.hcfg.NodeId,
-    e: u32,
-    admit: scoped fn(u64) -> bool,
-    cancel: scoped[view] fn(u64) -> bool,
-) -> Result[Option[Seen], Stop] {
-    let count = source.hcfg.node(doc, id).count
-    let n: u64 = int.widen(count)
-    collection(r, n)?
-    pay(admit, price(n, 96))?
-    let mut valid = true
-    let mut size: u64 = 8
-    for k in 0u32 .. count {
-        match value(doc, s, mut r, source.hcfg.child(doc, id, k), e, admit, cancel)? {
-            Some(x) => {
-                size = grown(size, x.size)
-            },
-            None => {
-                valid = false
-            },
-        }
-    }
-    Ok(
-        if valid {
-            Some(word(project(n), size))
-        } else {
-            None
-        },
-    )
-}
-
+/// A map's admission, key check and duplicate issues, before its values.
 fn pairs(
     doc: source.hcfg.Document,
-    s: Schema,
     mut r: State,
     id: source.hcfg.NodeId,
     e: u32,
     admit: scoped fn(u64) -> bool,
-    cancel: scoped[view] fn(u64) -> bool,
-) -> Result[Option[Seen], Stop] {
+) -> Result[Entered, Stop] {
     let count = source.hcfg.node(doc, id).count
     let n: u64 = int.widen(count)
     collection(r, n)?
@@ -807,36 +868,18 @@ fn pairs(
                 None,
                 admit,
             )?
-            return Ok(None)
+            return Ok(Leaf(None))
         },
     }
-    let mut valid = list.len(repeats) == 0
+    let valid = list.len(repeats) == 0
     for d in repeats {
         emit(mut r, DuplicateKey, d.later, Some(d.first), admit)?
     }
-    let mut size: u64 = 8
-    for k in 0u32 .. count {
-        let pair = source.hcfg.child(doc, id, k)
-        match value(doc, s, mut r, source.hcfg.child(doc, pair, 1), e, admit, cancel)? {
-            Some(x) => {
-                let key = key_len(doc, source.hcfg.child(doc, pair, 0))
-                size = grown(grown(grown(size, 8), key), x.size)
-            },
-            None => {
-                valid = false
-            },
-        }
-    }
-    Ok(
-        if valid {
-            Some(word(project(n), size))
-        } else {
-            None
-        },
-    )
+    Ok(Into(walking(doc, Pairs, id, e, valid)))
 }
 
-/// A root or constructor call checked as record `index`; `at` is its name's span.
+/// A root or constructor call to check as record `index`, admitted; `at` is
+/// its name's span.
 fn record(
     doc: source.hcfg.Document,
     s: Schema,
@@ -845,8 +888,7 @@ fn record(
     index: u32,
     at: source.lex.Span,
     admit: scoped fn(u64) -> bool,
-    cancel: scoped[view] fn(u64) -> bool,
-) -> Result[Option[Seen], Stop] {
+) -> Result[Walk, Stop] {
     let rec = view s.records[int.widen::[u32, u64](index)]
     let node = source.hcfg.node(doc, id)
     let fields = list.len(rec.fields)
@@ -860,27 +902,124 @@ fn record(
         },
     )?
     pay(admit, option.unwrap_or(int.checked_add(price(fields, 128), price(kids, 48)), MAX))?
-    let mut seen: List[Option[source.lex.Span]] = list.new()
-    let mut values: List[i64] = list.new()
-    let mut texts: List[Option[Bytes]] = list.new()
-    let mut sizes: List[u64] = list.new()
-    let mut spans: List[source.lex.Span] = list.new()
+    let mut w = walking(doc, Fields, id, index, true)
+    w.at = at
     let mut f: u64 = 0
     while f < fields {
-        list.push(mut seen, None)
-        list.push(mut values, 0)
-        list.push(mut texts, None)
-        list.push(mut sizes, 0)
-        list.push(mut spans, node.span)
+        list.push(mut w.seen, None)
+        list.push(mut w.values, 0)
+        list.push(mut w.texts, None)
+        list.push(mut w.sizes, 0)
+        list.push(mut w.spans, node.span)
         f += 1
     }
-    let mut valid = true
-    for k in 0u32 .. node.count {
-        let arg_id = source.hcfg.child(doc, id, k)
+    Ok(w)
+}
+
+/// Fold the child value `shown` into `w`, then name its next child or its
+/// own result.
+fn advance(
+    doc: source.hcfg.Document,
+    s: Schema,
+    mut r: State,
+    mut w: Walk,
+    take shown: Option[Option[Seen]],
+    admit: scoped fn(u64) -> bool,
+) -> Result[Next, Stop] {
+    match w.step {
+        Wrap => Ok(
+            match shown {
+                None => Child(at: w.id, shape: w.shape),
+                Some(Some(x)) => Done(Some(Seen(word: x.word, size: grown(8, x.size), text: None))),
+                Some(None) => Done(None),
+            },
+        ),
+        Items => {
+            if let Some(x) = shown {
+                match x {
+                    Some(v) => {
+                        w.size = grown(w.size, v.size)
+                    },
+                    None => {
+                        w.valid = false
+                    },
+                }
+                w.k += 1
+            }
+            if w.k < w.count {
+                return Ok(Child(at: source.hcfg.child(doc, w.id, w.k), shape: w.shape))
+            }
+            Ok(Done(collected(w)))
+        },
+        Pairs => {
+            if let Some(x) = shown {
+                let pair = source.hcfg.child(doc, w.id, w.k)
+                match x {
+                    Some(v) => {
+                        let key = key_len(doc, source.hcfg.child(doc, pair, 0))
+                        w.size = grown(grown(grown(w.size, 8), key), v.size)
+                    },
+                    None => {
+                        w.valid = false
+                    },
+                }
+                w.k += 1
+            }
+            if w.k < w.count {
+                let pair = source.hcfg.child(doc, w.id, w.k)
+                return Ok(Child(at: source.hcfg.child(doc, pair, 1), shape: w.shape))
+            }
+            Ok(Done(collected(w)))
+        },
+        Fields => fields(doc, s, mut r, mut w, take shown, admit),
+    }
+}
+
+fn collected(w: Walk) -> Option[Seen] {
+    if w.valid {
+        Some(word(project(int.widen(w.count)), w.size))
+    } else {
+        None
+    }
+}
+
+/// A record's labelled arguments in order, each value walked as a child,
+/// then its omitted fields and its hook.
+fn fields(
+    doc: source.hcfg.Document,
+    s: Schema,
+    mut r: State,
+    mut w: Walk,
+    take shown: Option[Option[Seen]],
+    admit: scoped fn(u64) -> bool,
+) -> Result[Next, Stop] {
+    let rec = view s.records[int.widen::[u32, u64](w.shape)]
+    let fields = list.len(rec.fields)
+    match take shown {
+        Some(x) => {
+            let _ = list.pop(mut r.path)
+            let g = w.field
+            match take x {
+                Some(Seen(word: v, size: n, text: t)) => {
+                    w.values[g] = v
+                    w.sizes[g] = n
+                    w.texts[g] = t
+                },
+                None => {
+                    w.valid = false
+                },
+            }
+            w.k += 1
+        },
+        None => {},
+    }
+    while w.k < w.count {
+        let arg_id = source.hcfg.child(doc, w.id, w.k)
         let arg = source.hcfg.node(doc, arg_id)
         if arg.kind != source.hcfg.LABELLED {
             emit(mut r, Label, arg.span, None, admit)?
-            valid = false
+            w.valid = false
+            w.k += 1
             continue
         }
         let label = source.hcfg.token(doc, arg.token).span
@@ -908,55 +1047,46 @@ fn record(
         }
         let Some(g) = found else {
             emit(mut r, UnknownField, label, None, admit)?
-            valid = false
+            w.valid = false
+            w.k += 1
             continue
         }
-        match seen[g] {
+        match w.seen[g] {
             Some(first) => {
                 emit(mut r, DuplicateField, label, Some(first), admit)?
-                valid = false
+                w.valid = false
             },
             None => {
-                seen[g] = Some(label)
+                w.seen[g] = Some(label)
             },
         }
         let written = source.hcfg.child(doc, arg_id, 0)
-        spans[g] = source.hcfg.node(doc, written).span
+        w.spans[g] = source.hcfg.node(doc, written).span
         list.push(mut r.path, string.from(rec.fields[g].name))
-        let read = value(doc, s, mut r, written, rec.fields[g].shape, admit, cancel)
-        let _ = list.pop(mut r.path)
-        match read? {
-            Some(Seen(word: w, size: n, text: t)) => {
-                values[g] = w
-                sizes[g] = n
-                texts[g] = t
-            },
-            None => {
-                valid = false
-            },
-        }
+        w.field = g
+        return Ok(Child(at: written, shape: rec.fields[g].shape))
     }
     let mut g: u64 = 0
     while g < fields {
-        if seen[g] == None {
+        if w.seen[g] == None {
             let optional = match s.shapes[int.widen::[u32, u64](rec.fields[g].shape)] {
                 OptionOf(_) => true,
                 _ => false,
             }
             if optional {
-                sizes[g] = 8
+                w.sizes[g] = 8
             } else {
-                emit(mut r, MissingField, at, None, admit)?
-                valid = false
+                emit(mut r, MissingField, w.at, None, admit)?
+                w.valid = false
             }
         }
         g += 1
     }
-    if !valid {
-        return Ok(None)
+    if !w.valid {
+        return Ok(Done(None))
     }
     let mut size: u64 = 0
-    for n in sizes {
+    for n in w.sizes {
         size = grown(size, n)
     }
     if let Some(hook) = rec.hook {
@@ -964,14 +1094,18 @@ fn record(
             mut r.pending,
             Pending(
                 hook: hook,
-                record: index,
-                span: node.span,
-                input: exec.Hooked(words: take values, texts: take texts, room: 0),
+                record: w.shape,
+                span: w.span,
+                input: exec.Hooked(
+                    words: replace(mut w.values, list.new()),
+                    texts: replace(mut w.texts, list.new()),
+                    room: 0,
+                ),
                 image: size,
-                fields: take spans,
+                fields: replace(mut w.spans, list.new()),
                 path: clone(r.path),
             ),
         )
     }
-    Ok(Some(word(0, size)))
+    Ok(Done(Some(word(0, size))))
 }

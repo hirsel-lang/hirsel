@@ -90,6 +90,7 @@ pub fn run(
         witness.Ops(
             rules: exec.Program(functions: list.new(), shapes: list.new(), revision: 0),
             findings: list.new(),
+            growth: exec.Growth(slot: 0, first: 0, again: 0),
             sites: list.new(),
         )
     }
@@ -101,6 +102,7 @@ pub fn run(
         schema: take schema,
         rules: clone(decoded.rules),
         findings: clone(decoded.findings),
+        growth: decoded.growth,
         encoding: encoding,
     )
     if let Error(r) = validate.check(w) {
@@ -274,6 +276,53 @@ fn rows(p: plan.Plan, node: u32) -> List[plan.Field] {
     }
 }
 
+/// The child block of a sequence's items.
+type Items {
+    block: u32,
+    size: u64,
+    item: u32,
+}
+
+/// Open the child block of `n` items of sequence row `node`: `Ok(Some)` when
+/// there are items to fill, `Error` when an admission is refused.
+fn items(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: plan.Plan,
+    at: Place,
+    node: u32,
+    n: u64,
+) -> Result[Option[Items], ()] {
+    let Sequence(item: item, graph: graph) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a sequence")
+    }
+    let child = view p.nodes[int.widen::[u32, u64](item)]
+    if n == 0 || child.size == 0 {
+        return Ok(None)
+    }
+    let Some(physical) = int.checked_mul(n, child.size) else {
+        return Error(())
+    }
+    let Some(charge) = meter.seq(n, child.logical) else {
+        return Error(())
+    }
+    if !block(mut out, admit, Some(at), physical, child.align, charge, graph) {
+        return Error(())
+    }
+    Ok(Some(Items(block: last(out), size: child.size, item: item)))
+}
+
+/// A sequence's length words, after its items.
+fn close(mut out: Built, p: plan.Plan, at: Place, node: u32, n: u64) {
+    let Sequence(item: item, ..) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a sequence")
+    }
+    length(mut out, at, n)
+    if p.nodes[int.widen::[u32, u64](item)].size == 0 {
+        word(mut out, offset(at, 16), 8, 18446744073709551615)
+    }
+}
+
 /// A sequence of `n` items of row `node`: one child block, then the length
 /// words; `fill` writes item `i` at its place.
 fn sequence(
@@ -285,33 +334,22 @@ fn sequence(
     n: u64,
     fill: scoped fn(mut Built, Place, u32, u64) -> bool,
 ) -> bool {
-    let Sequence(item: item, graph: graph) = p.nodes[int.widen::[u32, u64](node)].body else {
-        fail("plan: not a sequence")
-    }
-    let child = view p.nodes[int.widen::[u32, u64](item)]
-    if n != 0 && child.size != 0 {
-        let Some(physical) = int.checked_mul(n, child.size) else {
+    match items(mut out, admit, p, at, node, n) {
+        Error(_) => {
             return false
-        }
-        let Some(charge) = meter.seq(n, child.logical) else {
-            return false
-        }
-        if !block(mut out, admit, Some(at), physical, child.align, charge, graph) {
-            return false
-        }
-        let b = last(out)
-        let mut i: u64 = 0
-        while i < n {
-            if !fill(mut out, Place(block: b, offset: i * child.size), item, i) {
-                return false
+        },
+        Ok(None) => {},
+        Ok(Some(s)) => {
+            let mut i: u64 = 0
+            while i < n {
+                if !fill(mut out, Place(block: s.block, offset: i * s.size), s.item, i) {
+                    return false
+                }
+                i += 1
             }
-            i += 1
-        }
+        },
     }
-    length(mut out, at, n)
-    if child.size == 0 {
-        word(mut out, offset(at, 16), 8, 18446744073709551615)
-    }
+    close(mut out, p, at, node, n)
     true
 }
 
@@ -339,7 +377,28 @@ fn labelled(
     None
 }
 
-/// Build the value of a valid document node at `at` as construction row `node`.
+/// A document node to build at `at` as construction row `node`.
+type Target {
+    id: source.hcfg.NodeId,
+    at: Place,
+    node: u32,
+}
+
+/// A sequence or record being built: its node, row and place, the next item
+/// or field to build, and a sequence's item block.
+type Fill {
+    id: source.hcfg.NodeId,
+    node: u32,
+    at: Place,
+    next: u64,
+    count: u64,
+    items: Option[Items],
+}
+
+/// Build the value of a valid document node at `at` as construction row
+/// `node`, on an explicit work list: a document's depth costs workspace and
+/// never host stack. Blocks are admitted and built depth first, parent
+/// before child.
 fn value(
     mut out: Built,
     admit: scoped fn(u64) -> bool,
@@ -349,11 +408,78 @@ fn value(
     at: Place,
     node: u32,
 ) -> bool {
-    let id = unwrap_groups(doc, at_node)
+    let mut fills: List[Fill] = list.new()
+    let mut next: Option[Target] = Some(Target(id: at_node, at: at, node: node))
+    loop {
+        if let Some(t) = replace(mut next, None) {
+            match build(mut out, admit, p, doc, t) {
+                Error(_) => {
+                    return false
+                },
+                Ok(Some(Inner(t))) => {
+                    next = Some(t)
+                },
+                Ok(Some(Open(f))) => {
+                    list.push(mut fills, f)
+                },
+                Ok(None) => {},
+            }
+            continue
+        }
+        let Some(top) = list.pop(mut fills) else {
+            return true
+        }
+        let mut f = top
+        match view p.nodes[int.widen::[u32, u64](f.node)].body {
+            Sequence(..) => {
+                if let Some(s) = f.items {
+                    if f.next < f.count {
+                        next = Some(Target(
+                            id: source.hcfg.child(doc, f.id, int.narrow(f.next)),
+                            at: Place(block: s.block, offset: f.next * s.size),
+                            node: s.item,
+                        ))
+                        f.next += 1
+                        list.push(mut fills, f)
+                        continue
+                    }
+                }
+                close(mut out, p, f.at, f.node, f.count)
+            },
+            Record(fs) => {
+                while f.next < list.len(fs) {
+                    let field = view fs[f.next]
+                    f.next += 1
+                    let place = offset(f.at, field.offset)
+                    if let Some(v) = labelled(doc, f.id, field.name) {
+                        next = Some(Target(id: v, at: place, node: field.node))
+                        list.push(mut fills, f)
+                        break
+                    }
+                    let _ = case(mut out, p, place, field.node, "None")
+                }
+            },
+            _ => fail("plan: not a sequence or record"),
+        }
+    }
+}
+
+type Part = Inner(Target) | Open(Fill)
+
+/// Build one node: a scalar or text in place, `Inner` for an option's
+/// payload, `Open` for a sequence or record whose parts come next.
+fn build(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: plan.Plan,
+    doc: source.hcfg.Document,
+    t: Target,
+) -> Result[Option[Part], ()] {
+    let id = unwrap_groups(doc, t.id)
     let n = source.hcfg.node(doc, id)
-    let row = view p.nodes[int.widen::[u32, u64](node)]
+    let row = view p.nodes[int.widen::[u32, u64](t.node)]
     match row.body {
-        Unit => true,
+        Unit => Ok(None),
         Number(scalar) => {
             let w: u64 = match scalar {
                 Bool => if source.lex.spelled(doc.source, n.span, "true") {
@@ -362,17 +488,17 @@ fn value(
                     0
                 },
                 _ => {
-                    let t = source.hcfg.token(doc, n.token)
+                    let k = source.hcfg.token(doc, n.token)
                     let Ok(
                         i,
-                    ) = source.number.integer(doc.source, t, source.number.U64, false) else {
+                    ) = source.number.integer(doc.source, k, source.number.U64, false) else {
                         fail("validated integer")
                     }
                     i.magnitude
                 },
             }
-            word(mut out, at, row.size, w)
-            true
+            word(mut out, t.at, row.size, w)
+            Ok(None)
         },
         Text => {
             let mut s: Bytes = list.new()
@@ -384,52 +510,30 @@ fn value(
             ) {
                 fail("validated string")
             }
-            text(mut out, admit, at, s)
-        },
-        Sequence(
-            ..,
-        ) => sequence(
-            mut out,
-            admit,
-            p,
-            at,
-            node,
-            int.widen(n.count),
-            scoped fn(mut o: Built, place: Place, item: u32, i: u64) -> bool {
-                value(mut o, admit, p, doc, source.hcfg.child(doc, id, int.narrow(i)), place, item)
-            },
-        ),
-        Record(fs) => {
-            for f in fs {
-                let place = offset(at, f.offset)
-                let ok = match labelled(doc, id, f.name) {
-                    Some(v) => value(mut out, admit, p, doc, v, place, f.node),
-                    None => {
-                        let _ = case(mut out, p, place, f.node, "None")
-                        true
-                    },
-                }
-                if !ok {
-                    return false
-                }
+            if !text(mut out, admit, t.at, s) {
+                return Error(())
             }
-            true
+            Ok(None)
         },
+        Sequence(..) => {
+            let count: u64 = int.widen(n.count)
+            let s = items(mut out, admit, p, t.at, t.node, count)?
+            Ok(Some(Open(Fill(id: id, node: t.node, at: t.at, next: 0, count: count, items: s))))
+        },
+        Record(
+            _,
+        ) => Ok(Some(Open(Fill(id: id, node: t.node, at: t.at, next: 0, count: 0, items: None)))),
         Sum(..) => {
             if n.kind == source.hcfg.NAME {
-                let _ = case(mut out, p, at, node, "None")
-                true
+                let _ = case(mut out, p, t.at, t.node, "None")
+                Ok(None)
             } else {
-                let f = case(mut out, p, at, node, "Some")
-                value(
-                    mut out,
-                    admit,
-                    p,
-                    doc,
-                    source.hcfg.child(doc, id, 0),
-                    offset(at, f.offset),
-                    f.node,
-                )
+                let f = case(mut out, p, t.at, t.node, "Some")
+                Ok(Some(Inner(Target(
+                    id: source.hcfg.child(doc, id, 0),
+                    at: offset(t.at, f.offset),
+                    node: f.node,
+                ))))
             }
         },
     }

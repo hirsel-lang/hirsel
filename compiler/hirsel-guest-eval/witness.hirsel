@@ -5,14 +5,15 @@
 // Envelope, little-endian, 64-byte header:
 //   "HDW\x01" | version u32 = 1 | component digest [32] | slot size u64 |
 //   slot align u64 | plan length u64 | plan | operations
-// Operations section v2 (absent, zero bytes, when the plan has no hooks; the
+// Operations section v3 (absent, zero bytes, when the plan has no hooks; the
 // digest is then all zeros and no component code runs a hook):
-//   version u32 = 2 | revision u64 | functions u32, each
+//   version u32 = 3 | revision u64 | functions u32, each
 //     frame u64 | site u32 | slots u32 | ops u32, each tag u8 then its operands
 //     (Const i64, Jump/Branch/Call/Issue/Fail/Field u32, Alloc/Block u64,
 //     Same u32 u32)
 //   | findings u32, each code text | message text | field 0 or 1 then u32
-//     | steps u64 | peak u64 | held u64 | cut u64 | cut peak u64
+//     | steps u64 | peak u64 | grown u64 | held u64 | cut u64 | cut peak u64
+//   | growth: slot u64 | first u64 | again u64
 //   | hooks u32, each function u32 | source text | span start u32 | end u32
 // A text is its length u32 then its UTF-8 bytes. Every count is bounded by
 // the section's remaining bytes before anything is allocated for it.
@@ -27,12 +28,15 @@ pub const VERSION: u32 = 1
 
 pub const HEADER: u64 = 64
 
-pub const OPS_VERSION: u32 = 2
+pub const OPS_VERSION: u32 = 3
 
-/// The hook schedule's operation table: one row per operation, tag, name,
-/// steps. Then its workspace prices. Hook code uses tags 0 to 20.
+/// The component's identity: its ABI, `data_decode/1` (the exported entry,
+/// the four providers it imports, their record layouts on a 64-bit target and
+/// the status meanings), then the hook schedule's operation table, one row
+/// per operation (tag, name, steps), then its workspace prices. Hook code
+/// uses tags 0 to 20.
 pub const TABLE: String =
-    "hirsel.ai/guest_eval data.decode operations v2\n0 Const 1\n1 Arg 1\n2 Input 1\n3 InputLen 1\n4 Add 1\n5 Sub 1\n6 Mul 1\n7 Less 1\n8 Equal 1\n9 Dup 1\n10 Pop 1\n11 Jump 0\n12 Branch 0\n13 Call 1\n14 Return 0\n15 Alloc 1\n16 Issue finding steps, or cut steps with no room\n17 Fail 0\n18 Block n\n19 Field 1\n20 Same 1 + bytes of both texts\noperand 0\nframe activation price\nalloc round8\nissue peak then held, or cut peak with no room\nactivations 64\ntransfer 1 step and 1 byte per canonical image byte\n"
+    "hirsel.ai/guest_eval data.decode component\nabi data_decode/1\nentry void hirsel_data_decode_component(const NativeCall *call, NativeReturn *ret)\nimport u8 hirsel_data_decode_admit(void *state, u64 n, Capacity *out)\nimport u8 hirsel_data_decode_alloc(void *state, u64 n, u64 align, u8 **out)\nimport void hirsel_data_decode_free(void *state, u8 *p, u64 n, u64 align)\nimport u8 hirsel_data_decode_block(void *state, const NativeBlock *block)\nrecord Bytes 16 align 8: data ptr 0, len u64 8\nrecord NativeCall 168 align 8: state ptr 0, plan Bytes 8, ops Bytes 24, input Bytes 40, limits u64[9] 56, key u64[4] 128, execute u8 160\nrecord NativeBlock 56 align 8: bytes Bytes 0, align u64 16, charge u64 24, graph u8 32, parent u64 40, offset u64 48\nrecord Capacity 16 align 8: requested u64 0, available u64 8\nrecord NativeReturn 32 align 8: status u8 0, validator_steps u64 8, capacity Capacity 16\nroot parent 18446744073709551615\nprovider 0 OK, 1 REFUSED; the first refusal poisons the call\nstatus 0 SUCCESS, 1 HOST_MEMORY, 2 CAPACITY, 3 WITNESS, 4 FAULT, any other FAULT\noperations v3\n0 Const 1\n1 Arg 1\n2 Input 1\n3 InputLen 1\n4 Add 1\n5 Sub 1\n6 Mul 1\n7 Less 1\n8 Equal 1\n9 Dup 1\n10 Pop 1\n11 Jump 0\n12 Branch 0\n13 Call 1\n14 Return 0\n15 Alloc 1\n16 Issue finding steps plus first or again when the findings list is full, or cut steps with no room\n17 Fail 0\n18 Block n\n19 Field 1\n20 Same 1 + bytes of both texts\noperand 0\nframe activation price\nalloc round8\nissue peak, then grown plus the grown findings storage beside the old when the list is full, then held; or cut peak with no room\nfindings 0 slots, then 4, then doubled; storage held until the hook returns\nactivations 64\ntransfer 1 step and 1 byte per canonical image byte\n"
 
 /// The component digest the envelope binds: SHA-256 of `TABLE`.
 pub fn digest() -> Bytes {
@@ -66,6 +70,7 @@ pub type Site: send {
 pub type Ops: send {
     rules: exec.Program,
     findings: List[validate.Finding],
+    growth: exec.Growth,
     sites: List[Site],
 }
 
@@ -153,10 +158,14 @@ pub fn encode(o: Ops) -> Bytes {
         }
         list.put_word_le(mut out, found.price.steps)
         list.put_word_le(mut out, found.price.peak)
+        list.put_word_le(mut out, found.price.grown)
         list.put_word_le(mut out, found.price.held)
         list.put_word_le(mut out, found.price.cut)
         list.put_word_le(mut out, found.price.cut_peak)
     }
+    list.put_word_le(mut out, o.growth.slot)
+    list.put_word_le(mut out, o.growth.first)
+    list.put_word_le(mut out, o.growth.again)
     list.put_word_le(mut out, int.narrow::[u64, u32](list.len(o.sites)))
     for s in o.sites {
         list.put_word_le(mut out, s.function)
@@ -293,7 +302,7 @@ pub fn decode(section: Bytes) -> Result[Ops, Refusal] {
         )
         i += 1
     }
-    let nfind = count(mut c, 49)?
+    let nfind = count(mut c, 57)?
     let mut findings: List[validate.Finding] = list.new()
     let mut j: u64 = 0
     while j < nfind {
@@ -309,6 +318,7 @@ pub fn decode(section: Bytes) -> Result[Ops, Refusal] {
         let price = exec.Price(
             steps: u64_at(mut c)?,
             peak: u64_at(mut c)?,
+            grown: u64_at(mut c)?,
             held: u64_at(mut c)?,
             cut: u64_at(mut c)?,
             cut_peak: u64_at(mut c)?,
@@ -319,6 +329,7 @@ pub fn decode(section: Bytes) -> Result[Ops, Refusal] {
         )
         j += 1
     }
+    let growth = exec.Growth(slot: u64_at(mut c)?, first: u64_at(mut c)?, again: u64_at(mut c)?)
     let ns = count(mut c, 16)?
     let mut sites: List[Site] = list.new()
     let mut s: u64 = 0
@@ -336,6 +347,7 @@ pub fn decode(section: Bytes) -> Result[Ops, Refusal] {
     Ok(Ops(
         rules: exec.Program(functions: take functions, shapes: list.new(), revision: revision),
         findings: take findings,
+        growth: growth,
         sites: take sites,
     ))
 }
