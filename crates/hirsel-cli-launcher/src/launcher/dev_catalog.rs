@@ -26,6 +26,7 @@ struct Member {
 pub(in crate::launcher) struct CatalogLink {
     members: BTreeMap<String, Member>,
     observed: Vec<Event>,
+    running: BTreeSet<Child>,
     pub(in crate::launcher) reply: Option<(u64, DevReply)>,
     request: u64,
 }
@@ -55,12 +56,18 @@ impl CatalogLink {
     }
 
     pub(in crate::launcher) fn observe(&mut self, event: &Event) {
-        if matches!(
-            event,
-            Event::Placed(..) | Event::Refused(..) | Event::Ended(..)
-        ) {
-            self.observed.push(event.clone());
+        match event {
+            // A repeated Start for a live child also answers Started.
+            Event::Launched(child, session::Phase::Started)
+                if !self.members.contains_key(&child.group.name)
+                    && self.running.insert(child.clone()) => {}
+            Event::Ended(child, _) => {
+                self.running.remove(child);
+            }
+            Event::Placed(..) | Event::Refused(..) => {}
+            _ => return,
         }
+        self.observed.push(event.clone());
     }
 
     /// Record `member`'s Place from an answer. A member's Place is fixed when it registers,

@@ -87,12 +87,7 @@ fn dev_requests_match_the_catalog_codec() {
 
 fn link() -> CatalogLink {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut link = CatalogLink {
-        members: Default::default(),
-        observed: Vec::new(),
-        reply: None,
-        request: 0,
-    };
+    let mut link = CatalogLink::default();
     for member in ["web", "worker"] {
         link.members.insert(
             member.into(),
@@ -138,4 +133,50 @@ fn a_member_keeps_the_place_its_catalog_reports() {
         (link.place("web"), link.place("worker")),
         (Some(1), Some(2))
     );
+}
+
+#[test]
+fn dev_observes_started_and_ended_children_in_order_across_incarnations() {
+    use session::{End, Phase};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut launcher =
+        Launcher::new(dir.path(), Lifecycle::Leader, || Ok(DevImages::default())).unwrap();
+    launcher.dev = Some(link());
+    let first = web_child();
+    let mut member = first.clone();
+    member.group.name = "web".into();
+    let mut next = first.clone();
+    next.group.incarnation += 1;
+    let end = End {
+        status: Status::Code(7),
+        report: None,
+        readable: false,
+        oom_kills: None,
+        ordered_stop: false,
+    };
+    let started = Event::Launched(first.clone(), Phase::Started);
+    let ended = Event::Ended(first.clone(), end.clone());
+    let restarted = Event::Launched(next.clone(), Phase::Started);
+    launcher.apply_notices(vec![
+        ChildNotice::Event(Event::Launched(member, Phase::Started)),
+        ChildNotice::Event(Event::Launched(first.clone(), Phase::Pending)),
+        ChildNotice::Event(started.clone()),
+    ]);
+    assert_eq!(
+        launcher.dev.as_mut().unwrap().take_events(),
+        [started.clone()]
+    );
+    launcher.emit(started);
+    launcher.apply_notices(vec![
+        ChildNotice::Event(ended.clone()),
+        ChildNotice::Event(Event::Launched(first, Phase::Exited(end))),
+        ChildNotice::Event(restarted.clone()),
+    ]);
+    let catalog = launcher.dev.as_mut().unwrap();
+    assert_eq!(catalog.take_events(), [ended, restarted]);
+    assert!(catalog.take_events().is_empty());
+    let wake = Event::Launched(web_child(), Phase::Started);
+    launcher.emit(wake.clone());
+    assert_eq!(launcher.dev.as_mut().unwrap().take_events(), [wake]);
 }

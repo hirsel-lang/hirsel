@@ -12,6 +12,7 @@ mod contained_ledger;
 pub mod contained_witness;
 mod continuation;
 pub mod cross;
+pub mod driver_abi;
 pub mod event;
 pub mod flow;
 mod foreign;

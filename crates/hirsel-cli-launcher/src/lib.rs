@@ -13,6 +13,7 @@ pub use packed_writer::run_packed_writer;
 pub mod describe;
 pub mod dev_client;
 pub mod dev_telemetry;
+pub mod driver_release;
 pub mod fd_message;
 pub mod fleet_dev;
 pub mod host;
