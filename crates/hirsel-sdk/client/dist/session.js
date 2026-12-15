@@ -25,7 +25,7 @@ import { canReconnect, credential } from './state.js';
 /**
  * @import {KernelEvent, KernelState, SessionAction, Transition} from './kernel.js'
  */
-import { pendingIntents, setSentPhase, step } from './kernel.js';
+import { pendingIntents, setPreparingPhase, setSentPhase, step } from './kernel.js';
 /**
  * @import {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js'
  */
@@ -386,10 +386,12 @@ export class Session {
             admitMemoryLocked: (records, slots, count) => this.admitMemoryLocked(records, slots, count),
             admitMemoryOneLocked: record => this.admitMemoryOneLocked(record),
             noteSent: this.plainReduce ? (intent, position, row) => setSentPhase(this.kernel, intent, position, row) : undefined,
+            notePreparing: this.plainReduce ? (intent, row) => setPreparingPhase(this.kernel, intent, row) : undefined,
             reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
             recordOrdered: (call, intent, outcome, version, position) => this.publications.recordOrdered(call, intent, outcome, version, position),
             withdrawn: () => this.intentsChanged(),
             enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
+            idle: () => this.workIdle(),
             pump: () => this.schedulePump(), issue: () => this.scheduleIssue(), expired: item => this.expire(item),
             timeout: call => this.drop(call, {}),
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
@@ -1143,6 +1145,17 @@ export class Session {
         this.schedulePump();
     }
     issueQueued = false;
+    // Nothing but a pending issue is queued: it only sends what is durable, so a write made now
+    // keeps the order a queued write would have had.
+    /**
+     * @returns {boolean}
+     */
+    workIdle() {
+        if (this.workRunning)
+            return false;
+        const queued = this.workTail - this.workHead;
+        return queued === 0 || (queued === 1 && this.workFns[this.workHead] === this.runIssue);
+    }
     runIssue = () => {
         this.issueQueued = false;
         if (this.phase.tag !== 'Ready' || !this.window || this.queues.deadlines.dueClock(this.clock))

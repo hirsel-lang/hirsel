@@ -434,7 +434,7 @@ export class Client extends Session implements EventTransport {
     if (deadlineMs !== undefined && (!Number.isSafeInteger(deadlineMs) || deadlineMs < 0 || deadlineMs > 4294967295))
       return refused<R>(intent, new ClientError('InvalidDeadline'));
     const entry = binding ? this.wants[binding.slot] : want;
-    const queueBytes = stored ? this.queues.tokenBytes(key) : emptyBytes;
+    const queue = stored ? this.queues.queueFor(key) : undefined, queueBytes = queue ? queue.bytes : emptyBytes;
     let admitted: import('./protocol/step.js').PendingIntent;
     if (this.plainReduce) {
       const direct = admitCallDirect(this.kernel, intent, entry, !binding, args, queueBytes);
@@ -451,7 +451,7 @@ export class Client extends Session implements EventTransport {
     const answer = call.answer;
     this.inbox.seal();
     if (stored) {
-      (answer as {stored?: Promise<void>}).stored = this.queues.submit(call, key, admitted.order, deadlineMs, signal);
+      (answer as {stored?: Promise<void>}).stored = this.queues.submit(call, queue!, key, admitted.order, deadlineMs, signal);
       this.intentsChanged();
       return answer;
     }

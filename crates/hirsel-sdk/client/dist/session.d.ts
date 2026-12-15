@@ -162,6 +162,7 @@ export declare abstract class Session {
     protected schedulePump(): void;
     protected scheduleIssue(): void;
     private issueQueued;
+    private workIdle;
     private readonly runIssue;
     protected drop(_call: QueuedCall, _why: {
         error?: unknown;

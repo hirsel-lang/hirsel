@@ -54,6 +54,7 @@ interface Host {
   admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined;
   admitMemoryOneLocked(record: Stored): MemorySlot | undefined;
   noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void;
+  notePreparing?(intent: bigint, row?: PendingIntent): void;
   reduce(event: KernelEvent): Transition;
   record(delivery: {fate: Fate; call?: Waiter}): void;
   recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint, position?: bigint): void;
@@ -61,6 +62,8 @@ interface Host {
   withdrawn(): void;
   enqueue(fn: () => void | Promise<void>): Promise<void>;
   enqueueVoid(fn: () => void | Promise<void>): void;
+  // No host operation that a submission write must follow is queued or running.
+  idle(): boolean;
   // The own deadline of a dispatched, unsettled intent passed.
   expired(item: Item): Promise<void>;
   timeout(call: QueuedCall): Promise<void>;
@@ -70,6 +73,7 @@ interface Host {
 }
 
 const silent = () => {};
+const storedNow = Promise.resolve();
 const unknown: {tag: 'LocallyUnknown'} = {tag: 'LocallyUnknown'};
 const refusal = (value: string): RetainedOutcome => ({tag: 'LocalRefusal', value});
 
@@ -151,24 +155,26 @@ export class Queues {
     queue.width = width;
   }
 
-  // The token of the queue the host names `key`, minted at its first intent.
-  tokenBytes(key: string): Uint8Array {
+  // The queue the host names `key`, minted at its first intent, with its token bytes.
+  queueFor(key: string): Queue & {bytes: Uint8Array} {
+    let queue: Queue | undefined;
     if (key === '') {
-      let queue = this.defaultQueue;
+      queue = this.defaultQueue;
       if (!queue) {
         queue = {token: randomGeneration(), items: new Fifo<Item>(), records: 0, width: 0, ownKey: ''};
         this.defaultQueue = queue;
         this.own.set('', queue);
         this.addHeld(queue);
       }
-      return queue.bytes ??= intentBytes(queue.token);
+    } else {
+      queue = this.own.get(key);
+      if (!queue) {
+        this.own.set(key, queue = {token: randomGeneration(), items: new Fifo<Item>(), records: 0, width: 0, ownKey: key});
+        this.addHeld(queue);
+      }
     }
-    let queue = this.own.get(key);
-    if (!queue) {
-      this.own.set(key, queue = {token: randomGeneration(), items: new Fifo<Item>(), records: 0, width: 0, ownKey: key});
-      this.addHeld(queue);
-    }
-    return queue.bytes ??= intentBytes(queue.token);
+    queue.bytes ??= intentBytes(queue.token);
+    return queue as Queue & {bytes: Uint8Array};
   }
 
   private readonly drainStore = (): void | Promise<void> => {
@@ -211,8 +217,7 @@ export class Queues {
   }
 
   // Stores an intent the kernel accepted. `stored` settles when its record is durable.
-  submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void> {
-    const queue = key === '' ? this.defaultQueue! : this.own.get(key)!;
+  submit(call: QueuedCall, queue: Queue, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void> {
     const at = this.isDefaultClock ? Date.now() : Math.max(0, Math.floor(this.host.clock.now()));
     const record: Stored = deadlineMs === undefined
       ? {queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want, args: call.args, at}
@@ -233,6 +238,25 @@ export class Queues {
     if (this.submitQueue === queue) {
       this.submitItems!.push(item);
       return this.submitReceipt!;
+    }
+    // With no host operation queued ahead of it (a queued write is one), an intent the memory ledger
+    // admits now is durable at once, in the order a queued write would have given it.
+    if (queue.lease && this.host.idle()) {
+      let slot: MemorySlot | undefined;
+      try {
+        slot = this.host.admitMemoryOneLocked(record);
+      } catch (error) {
+        return this.host.enqueue(() => this.failStore([item], error));
+      }
+      if (slot !== undefined) {
+        item.memorySlot = slot;
+        item.durable = true;
+        this.tally(queue);
+        this.schedule(item);
+        const head = queue.items.first;
+        if (head && this.waiting(head)) this.host.issue();
+        return storedNow;
+      }
     }
     const items = this.spareItems ?? [];
     this.spareItems = undefined;
@@ -434,24 +458,33 @@ export class Queues {
       arguments: record.args, phase};
   }
   dispatchedOne(item: Item): void {
-    const noteSent = this.host.noteSent, {record} = item;
-    if (noteSent && record.position !== undefined) {
-      noteSent(record.intent, record.position, item.call.pendingRow);
+    const {noteSent, notePreparing} = this.host, {record} = item;
+    if (noteSent && notePreparing && (record.position !== undefined || record.sent)) {
+      if (record.position !== undefined) noteSent(record.intent, record.position, item.call.pendingRow);
+      else notePreparing(record.intent, item.call.pendingRow);
       this.schedule(item);
       return;
     }
     this.dispatched([item], 1);
   }
   dispatched(items: readonly Item[], count = items.length): void {
-    const noteSent = this.host.noteSent;
+    const {noteSent, notePreparing} = this.host;
+    if (noteSent && notePreparing) {
+      for (let i = 0; i < count; i++) {
+        const item = items[i], {record} = item;
+        if (record.position !== undefined) noteSent(record.intent, record.position, item.call.pendingRow);
+        else if (record.sent) notePreparing(record.intent, item.call.pendingRow);
+        this.schedule(item);
+      }
+      return;
+    }
     const updates: Array<{intent: bigint; phase: IntentPhase}> = [];
     for (let i = 0; i < count; i++) {
-      const item = items[i], {record} = item;
+      const {record} = items[i];
       if (record.position === undefined) { if (record.sent) updates.push({intent: record.intent, phase: {tag: 'Preparing'}}); }
-      else if (noteSent) noteSent(record.intent, record.position, item.call.pendingRow);
       else updates.push({intent: record.intent, phase: {tag: 'Sent', value: record.position}});
     }
-    if (updates.length !== 0 || !noteSent) this.host.reduce({tag: 'IntentPhases', updates});
+    this.host.reduce({tag: 'IntentPhases', updates});
     for (let i = 0; i < count; i++) this.schedule(items[i]);
   }
   // Attaches a recovered lane to the intent its position is bound to.

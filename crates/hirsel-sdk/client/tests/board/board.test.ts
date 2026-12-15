@@ -708,6 +708,8 @@ test('[hirsel.17] CX05: a send-once command whose reply is lost is reported Loca
   a.dropReplies(true);
   quiet(a.api.sendOnce({id: 1n, to: 'ops'}));
   await settled(a);
+  // On the wire without a position: the client reports it sent, so it can never be resubmitted as unsent.
+  assert.deepEqual(a.outbox().map(e => e.state), ['sent']);
   a = await a.restart();
   a.phase('after_restart');
   a.connect();

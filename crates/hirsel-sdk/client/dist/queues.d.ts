@@ -56,6 +56,7 @@ interface Host {
     admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined;
     admitMemoryOneLocked(record: Stored): MemorySlot | undefined;
     noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void;
+    notePreparing?(intent: bigint, row?: PendingIntent): void;
     reduce(event: KernelEvent): Transition;
     record(delivery: {
         fate: Fate;
@@ -65,6 +66,7 @@ interface Host {
     withdrawn(): void;
     enqueue(fn: () => void | Promise<void>): Promise<void>;
     enqueueVoid(fn: () => void | Promise<void>): void;
+    idle(): boolean;
     expired(item: Item): Promise<void>;
     timeout(call: QueuedCall): Promise<void>;
     pump(): void;
@@ -102,13 +104,15 @@ export declare class Queues {
     owned(): readonly Queue[];
     get width(): number;
     private tally;
-    tokenBytes(key: string): Uint8Array;
+    queueFor(key: string): Queue & {
+        bytes: Uint8Array;
+    };
     private readonly drainStore;
     private addIntent;
     private getIntent;
     private deleteIntent;
     private allIntents;
-    submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
+    submit(call: QueuedCall, queue: Queue, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
     sealSubmissions(): void;
     private finishStore;
     private failStore;

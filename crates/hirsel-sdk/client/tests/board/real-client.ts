@@ -765,7 +765,7 @@ export class RealInstallation implements LimitedInstallation {
       if (p.phase.tag === 'Retained' && p.phase.value.tag !== 'LocallyUnknown') continue;
       const id = intentKey(p.intent);
       out.push({intent: this.label(id), ...this.stored(p),
-        state: p.phase.tag === 'Sent' ? 'sent' : p.phase.tag === 'Retained' ? 'uncertain' : 'stored'});
+        state: p.phase.tag === 'Sent' || p.phase.tag === 'Preparing' ? 'sent' : p.phase.tag === 'Retained' ? 'uncertain' : 'stored'});
     }
     for (const [id, e] of this.durable.uncertain) if (!out.some(o => o.intent === this.label(id))) out.push(e);
     return out;

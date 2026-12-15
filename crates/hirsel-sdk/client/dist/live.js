@@ -718,7 +718,7 @@ export class Client extends Session {
              */
             (refused))(intent, new ClientError('InvalidDeadline'));
         const entry = binding ? this.wants[binding.slot] : want;
-        const queueBytes = stored ? this.queues.tokenBytes(key) : emptyBytes;
+        const queue = stored ? this.queues.queueFor(key) : undefined, queueBytes = queue ? queue.bytes : emptyBytes;
         /**
          * @type {import('./protocol/step.js').PendingIntent}
          */
@@ -753,7 +753,10 @@ export class Client extends Session {
             ((/**
              * @type {{stored?: Promise<void>}}
              */
-            (answer))).stored = this.queues.submit(call, key, admitted.order, deadlineMs, signal);
+            (answer))).stored = this.queues.submit(call, (/**
+             * @type {import("./queues.js").Queue & { bytes: Uint8Array; }}
+             */
+            (queue)), key, admitted.order, deadlineMs, signal);
             this.intentsChanged();
             return answer;
         }

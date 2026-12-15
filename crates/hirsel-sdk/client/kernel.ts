@@ -17,6 +17,7 @@ export type {Budget, Capability, Completion, DriverRequest, EndReason, Open, Pen
 const none = {tag: 'None'} as const;
 const some = <T>(value: T): Option<T> => ({tag: 'Some', value});
 const queuedPhase: IntentPhase = {tag: 'Queued'};
+const preparingPhase: IntentPhase = {tag: 'Preparing'};
 const deferredIntent = new Uint8Array(0);
 const maxU64 = 0xffffffffffffffffn;
 const add = (a: Budget, b: Budget) => ({bytes: a.bytes + b.bytes, work: a.work + b.work});
@@ -459,6 +460,12 @@ export function admitCallDirect(state: KernelState, key: bigint, entry: Want, co
     arguments: new Uint8Array(args), order, phase: queuedPhase};
   state.pending.add(key, row);
   return row;
+}
+
+// The IntentPhases update of a send-once intent on the wire, without the reduction.
+export function setPreparingPhase(state: KernelState, intent: bigint, row?: PendingIntent): void {
+  const target = row ?? state.pending.get(intent);
+  if (target) target.phase = preparingPhase;
 }
 
 export function setSentPhase(state: KernelState, intent: bigint, position: bigint, row?: PendingIntent): void {

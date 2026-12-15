@@ -33,6 +33,10 @@ const some = (/**
  * @type {IntentPhase}
  */
 const queuedPhase = { tag: 'Queued' };
+/**
+ * @type {IntentPhase}
+ */
+const preparingPhase = { tag: 'Preparing' };
 const deferredIntent = new Uint8Array(0);
 const maxU64 = 0xffffffffffffffffn;
 const add = (/**
@@ -682,6 +686,18 @@ export function admitCallDirect(state, key, entry, copyEntry, args, queue) {
         arguments: new Uint8Array(args), order, phase: queuedPhase };
     state.pending.add(key, row);
     return row;
+}
+// The IntentPhases update of a send-once intent on the wire, without the reduction.
+/**
+ * @param {KernelState} state
+ * @param {bigint} intent
+ * @param {PendingIntent} [row]
+ * @returns {void}
+ */
+export function setPreparingPhase(state, intent, row) {
+    const target = row ?? state.pending.get(intent);
+    if (target)
+        target.phase = preparingPhase;
 }
 /**
  * @param {KernelState} state

@@ -98,9 +98,10 @@ class QueueItem {
  * @typedef {{ readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }} Adopted
  */
 /**
- * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined; admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined; admitMemoryOneLocked(record: Stored): MemorySlot | undefined; noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint, position?: bigint): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; issue(): void; leaseLost(): Promise<void> }} Host
+ * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined; admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined; admitMemoryOneLocked(record: Stored): MemorySlot | undefined; noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void; notePreparing?(intent: bigint, row?: PendingIntent): void; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint, position?: bigint): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; idle(): boolean; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; issue(): void; leaseLost(): Promise<void> }} Host
  */
 const silent = () => { };
+const storedNow = Promise.resolve();
 /**
  * @type {{tag: 'LocallyUnknown'}}
  */
@@ -277,14 +278,18 @@ export class Queues {
             this.active += width - queue.width;
         queue.width = width;
     }
-    // The token of the queue the host names `key`, minted at its first intent.
+    // The queue the host names `key`, minted at its first intent, with its token bytes.
     /**
      * @param {string} key
-     * @returns {Uint8Array}
+     * @returns {Queue & {bytes: Uint8Array}}
      */
-    tokenBytes(key) {
+    queueFor(key) {
+        /**
+         * @type {Queue | undefined}
+         */
+        let queue;
         if (key === '') {
-            let queue = this.defaultQueue;
+            queue = this.defaultQueue;
             if (!queue) {
                 queue = { token: randomGeneration(), items: (/**
                      * @type {Fifo<Item>}
@@ -294,17 +299,22 @@ export class Queues {
                 this.own.set('', queue);
                 this.addHeld(queue);
             }
-            return queue.bytes ??= intentBytes(queue.token);
         }
-        let queue = this.own.get(key);
-        if (!queue) {
-            this.own.set(key, queue = { token: randomGeneration(), items: (/**
-                 * @type {Fifo<Item>}
-                 */
-                (new Fifo())), records: 0, width: 0, ownKey: key });
-            this.addHeld(queue);
+        else {
+            queue = this.own.get(key);
+            if (!queue) {
+                this.own.set(key, queue = { token: randomGeneration(), items: (/**
+                     * @type {Fifo<Item>}
+                     */
+                    (new Fifo())), records: 0, width: 0, ownKey: key });
+                this.addHeld(queue);
+            }
         }
-        return queue.bytes ??= intentBytes(queue.token);
+        queue.bytes ??= intentBytes(queue.token);
+        return (/**
+         * @type {Queue & {bytes: Uint8Array}}
+         */
+        (queue));
     }
     drainStore = (/**
      * @returns {void | Promise<void>}
@@ -379,20 +389,14 @@ export class Queues {
     // Stores an intent the kernel accepted. `stored` settles when its record is durable.
     /**
      * @param {QueuedCall} call
+     * @param {Queue} queue
      * @param {string} key
      * @param {bigint} order
      * @param {number | undefined} deadlineMs
      * @param {AbortSignal | undefined} signal
      * @returns {Promise<void>}
      */
-    submit(call, key, order, deadlineMs, signal) {
-        const queue = key === '' ? (/**
-         * @type {Queue}
-         */
-        (this.defaultQueue)) : (/**
-         * @type {Queue}
-         */
-        (this.own.get(key)));
+    submit(call, queue, key, order, deadlineMs, signal) {
         const at = this.isDefaultClock ? Date.now() : Math.max(0, Math.floor(this.host.clock.now()));
         /**
          * @type {Stored}
@@ -422,6 +426,30 @@ export class Queues {
              * @type {Promise<void>}
              */
             (this.submitReceipt));
+        }
+        // With no host operation queued ahead of it (a queued write is one), an intent the memory ledger
+        // admits now is durable at once, in the order a queued write would have given it.
+        if (queue.lease && this.host.idle()) {
+            /**
+             * @type {MemorySlot | undefined}
+             */
+            let slot;
+            try {
+                slot = this.host.admitMemoryOneLocked(record);
+            }
+            catch (error) {
+                return this.host.enqueue(() => this.failStore([item], error));
+            }
+            if (slot !== undefined) {
+                item.memorySlot = slot;
+                item.durable = true;
+                this.tally(queue);
+                this.schedule(item);
+                const head = queue.items.first;
+                if (head && this.waiting(head))
+                    this.host.issue();
+                return storedNow;
+            }
         }
         const items = this.spareItems ?? [];
         this.spareItems = undefined;
@@ -748,9 +776,12 @@ export class Queues {
      * @returns {void}
      */
     dispatchedOne(item) {
-        const noteSent = this.host.noteSent, { record } = item;
-        if (noteSent && record.position !== undefined) {
-            noteSent(record.intent, record.position, item.call.pendingRow);
+        const { noteSent, notePreparing } = this.host, { record } = item;
+        if (noteSent && notePreparing && (record.position !== undefined || record.sent)) {
+            if (record.position !== undefined)
+                noteSent(record.intent, record.position, item.call.pendingRow);
+            else
+                notePreparing(record.intent, item.call.pendingRow);
             this.schedule(item);
             return;
         }
@@ -761,24 +792,32 @@ export class Queues {
      * @returns {void}
      */
     dispatched(items, count = items.length) {
-        const noteSent = this.host.noteSent;
+        const { noteSent, notePreparing } = this.host;
+        if (noteSent && notePreparing) {
+            for (let i = 0; i < count; i++) {
+                const item = items[i], { record } = item;
+                if (record.position !== undefined)
+                    noteSent(record.intent, record.position, item.call.pendingRow);
+                else if (record.sent)
+                    notePreparing(record.intent, item.call.pendingRow);
+                this.schedule(item);
+            }
+            return;
+        }
         /**
          * @type {Array<{intent: bigint; phase: IntentPhase}>}
          */
         const updates = [];
         for (let i = 0; i < count; i++) {
-            const item = items[i], { record } = item;
+            const { record } = items[i];
             if (record.position === undefined) {
                 if (record.sent)
                     updates.push({ intent: record.intent, phase: { tag: 'Preparing' } });
             }
-            else if (noteSent)
-                noteSent(record.intent, record.position, item.call.pendingRow);
             else
                 updates.push({ intent: record.intent, phase: { tag: 'Sent', value: record.position } });
         }
-        if (updates.length !== 0 || !noteSent)
-            this.host.reduce({ tag: 'IntentPhases', updates });
+        this.host.reduce({ tag: 'IntentPhases', updates });
         for (let i = 0; i < count; i++)
             this.schedule(items[i]);
     }

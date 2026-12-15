@@ -9,7 +9,7 @@ import type {Basis, KeptImages, PinResult} from './kept.js';
 import {eventCallback} from './event.js';
 import {PublicationDriver} from './publication-driver.js';
 import {canReconnect, credential, type Event, type Phase} from './state.js';
-import {pendingIntents, setSentPhase, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
+import {pendingIntents, setPreparingPhase, setSentPhase, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
 import type {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js';
 import type {Codec} from './protocol/codec.js';
 import {RecoveryDriver} from './recovery-driver.js';
@@ -166,10 +166,12 @@ export abstract class Session {
       admitMemoryLocked: (records, slots, count) => this.admitMemoryLocked(records, slots, count),
       admitMemoryOneLocked: record => this.admitMemoryOneLocked(record),
       noteSent: this.plainReduce ? (intent, position, row) => setSentPhase(this.kernel, intent, position, row) : undefined,
+      notePreparing: this.plainReduce ? (intent, row) => setPreparingPhase(this.kernel, intent, row) : undefined,
       reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
       recordOrdered: (call, intent, outcome, version, position) => this.publications.recordOrdered(call, intent, outcome, version, position),
       withdrawn: () => this.intentsChanged(),
       enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
+      idle: () => this.workIdle(),
       pump: () => this.schedulePump(), issue: () => this.scheduleIssue(), expired: item => this.expire(item),
       timeout: call => this.drop(call, {}),
       leaseLost: () => this.apply({tag: 'LeaseLost', value: this.kernel.lease ?? 0n})});
@@ -590,6 +592,13 @@ export abstract class Session {
     this.schedulePump();
   }
   private issueQueued = false;
+  // Nothing but a pending issue is queued: it only sends what is durable, so a write made now
+  // keeps the order a queued write would have had.
+  private workIdle(): boolean {
+    if (this.workRunning) return false;
+    const queued = this.workTail - this.workHead;
+    return queued === 0 || (queued === 1 && this.workFns[this.workHead] === this.runIssue);
+  }
   private readonly runIssue = () => {
     this.issueQueued = false;
     if (this.phase.tag !== 'Ready' || !this.window || this.queues.deadlines.dueClock(this.clock)) return;

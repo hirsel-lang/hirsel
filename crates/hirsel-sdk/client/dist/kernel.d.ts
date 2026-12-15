@@ -141,6 +141,7 @@ export declare function pendingIntents(state: KernelState, includeArguments: boo
     phase: IntentPhase;
 })[];
 export declare function admitCallDirect(state: KernelState, key: bigint, entry: Want, copyEntry: boolean, args: Uint8Array, queue: Uint8Array): PendingIntent | 'Malformed' | 'Capacity';
+export declare function setPreparingPhase(state: KernelState, intent: bigint, row?: PendingIntent): void;
 export declare function setSentPhase(state: KernelState, intent: bigint, position: bigint, row?: PendingIntent): void;
 export declare function publishBatchDirect(state: KernelState, frame: Frame | undefined, deliveries: readonly {
     readonly fate: {
