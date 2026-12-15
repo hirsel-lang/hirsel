@@ -285,17 +285,7 @@ pub type Ctx {
     // plainness waits until every type is known not to contain itself.
     declaring: bool,
     inline_at: List[(u32, u32)],
-    // The type parameters in scope and the types they are bound to.
-    env_names: List[u32],
-    env_types: List[u32],
-    generic: Instances,
-    // While types are declared, the type arguments whose bounds wait: the token, the type
-    // and the index of the parameter in `Module.generics`.
-    bound_at: List[(u32, u32, u32)],
-    // The functions, records and sums the source declares; the instances follow them.
-    own_functions: u64,
-    own_records: u64,
-    own_sums: u64
+    generic: Generic
 }
 
 pub fn low(r: source.syntax.Range) -> u64 {
@@ -774,115 +764,11 @@ pub fn expr(
     want: u32,
 ) -> Result[u32, Refusal] {
     let got = match source.syntax.expr(m, e) {
-        Literal(token: t) => {
-            let k = source.syntax.token(m, t)
-            if k.kind == source.lex.BYTE {
-                fold(mut c, e, byte_bits(m, t)?)
-                types.U8
-            } else if k.kind == source.lex.CHAR {
-                fold(mut c, e, char_bits(m, t)?)
-                types.CHAR
-            } else if k.kind == source.lex.BYTES {
-                no_alloc(m, c, t)?
-                intern(mut c, types.ListOf(types.U8))
-            } else if k.kind == source.lex.STRING || k.kind == source.lex.RAW_LINE {
-                static_text(m, mut c, e, t)?
-                types.STRING
-            } else if k.kind == source.lex.BOOL {
-                fold(
-                    mut c,
-                    e,
-                    if spelled(m, t, "true") {
-                        1
-                    } else {
-                        0
-                    },
-                )
-                types.BOOL
-            } else if k.kind == source.lex.FLOAT {
-                let (ty, bits) = float_bits(m, c, t, want)?
-                fold(mut c, e, bits)
-                ty
-            } else {
-                literal(m, mut c, e, t, want, false)?
-            }
-        }
+        Literal(token: t) => literal_value(m, mut c, e, t, want)?,
         Unit(..) => types.UNIT,
         Name(token: t) => name(m, mut c, e, t, want)?,
         Closure(..) => closure(m, mut c, e, want)?,
-        Unary(op: op, operand: x, token: t) => {
-            if op == source.syntax.NEG {
-                match source.syntax.expr(m, x) {
-                    Literal(token: lt) => {
-                        if source.syntax.token(m, lt).kind == source.lex.INTEGER {
-                            let ty = literal(m, mut c, e, lt, want, true)?
-                            if !types.is_signed(ty) {
-                                return Error(refuse(m, t, "negation of an unsigned number"))
-                            }
-                            let _ = set(mut c, x, ty)
-                            return Ok(set(mut c, e, ty))
-                        }
-                    }
-                    _ => {}
-                }
-                let ty = expr(
-                    m,
-                    mut c,
-                    x,
-                    if types.is_integer(want) || types.is_float(want) {
-                        want
-                    } else {
-                        types.NO_TYPE
-                    },
-                )?
-                if ty == types.NEVER {
-                    types.NEVER
-                } else if types.is_float(ty) {
-                    if is_constant(c, x) {
-                        fold(mut c, e, float_negate(float_width(ty), bits_of(c, x)))
-                    }
-                    ty
-                } else {
-                    if !types.is_signed(ty) {
-                        return Error(refuse(m, t, "negation needs a signed operand"))
-                    }
-                    if is_constant(c, x) {
-                        let Some(v) = evaluate(source.syntax.SUB, ty, 0, bits_of(c, x)) else {
-                            return Error(refuse(m, t, "constant overflows \(text(m, c, ty))"))
-                        }
-                        fold(mut c, e, v)
-                    }
-                    ty
-                }
-            } else if op == source.syntax.NOT {
-                let ty = expr(m, mut c, x, types.BOOL)?
-                expect(m, c, x, ty, types.BOOL)?
-                if is_constant(c, x) {
-                    fold(mut c, e, 1 - bits_of(c, x))
-                }
-                ty
-            } else if op == source.syntax.INVERT {
-                let ty = expr(
-                    m,
-                    mut c,
-                    x,
-                    if types.is_integer(want) {
-                        want
-                    } else {
-                        types.NO_TYPE
-                    },
-                )?
-                if !types.is_integer(ty) {
-                    return Error(refuse(m, t, "`~` needs an integer operand"))
-                }
-                if is_constant(c, x) {
-                    fold(mut c, e, bits_of(c, x) ^ invert_mask(ty))
-                }
-                ty
-            } else {
-                return Error(refuse(m, t, "operator outside the subset"))
-            }
-        }
+        Unary(op: op, operand: x, token: t) => return unary(m, mut c, e, op, x, t, want),
         Binary(op: op, left: l, right: r, token: t) => binary(m, mut c, e, op, l, r, t, want)?,
         Call(callee: f, args: args, token: t) => call(m, mut c, e, f, args, t, want)?,
         Field(base: b, name: n) => field(m, mut c, e, b, n, want)?,
@@ -1196,43 +1082,185 @@ pub fn expr(
         }
         Repeat(value: x, count: k, token: t) => repeat(m, mut c, x, k, t, want)?,
         SizeOf(ty: ty, token: t) => size_of(m, mut c, e, ty, t)?,
-        TryMap(value: v, param: p, mapper: f, token: t) => {
-            let vt = expr(m, mut c, v, types.NO_TYPE)?
-            let Some((ok, err)) = types.result_parts(c.tys, vt) else {
-                return Error(refuse(m, t, "`?=>` needs a Result, found \(text(m, c, vt))"))
-            }
-            let Some((_, ferr)) = types.result_parts(c.tys, c.result) else {
-                return Error(refuse(m, t, "`?=>` needs a function that returns a Result"))
-            }
-            if p == source.syntax.NO_TOKEN {
-                match mapped_variant(m, c, f, err, ferr) {
-                    Some(tag) => {
-                        if opaque_from(m, c, ferr) {
-                            return Error(refuse(m, token_of(m, f), OPAQUE))
-                        }
-                        c.kind[int.widen(f.index)] = MAPPED_VARIANT
-                        c.target[int.widen(f.index)] = tag
-                        let _ = set(mut c, f, ferr)
-                        expect(m, c, e, ok, want)?
-                        return Ok(set(mut c, e, ok))
-                    }
-                    None => {}
-                }
-            }
-            let mark = list.len(c.scope.names)
-            if p != source.syntax.NO_TOKEN && !spelled(m, p, "_") {
-                let local = bind(mut c, p, err, false)
-                c.target[int.widen(e.index)] = local
-            }
-            let mt = expr(m, mut c, f, ferr)?
-            expect(m, c, f, mt, ferr)?
-            list.truncate(mut c.scope.names, mark)
-            list.truncate(mut c.scope.locals, mark)
-            ok
-        }
+        TryMap(
+            value: v,
+            param: p,
+            mapper: f,
+            token: t,
+        ) => return try_map(m, mut c, e, v, p, f, t, want),
     }
     expect(m, c, e, got, want)?
     Ok(set(mut c, e, got))
+}
+
+fn literal_value(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    t: u32,
+    want: u32,
+) -> Result[u32, Refusal] {
+    let k = source.syntax.token(m, t)
+    let ty = if k.kind == source.lex.BYTE {
+        fold(mut c, e, byte_bits(m, t)?)
+        types.U8
+    } else if k.kind == source.lex.CHAR {
+        fold(mut c, e, char_bits(m, t)?)
+        types.CHAR
+    } else if k.kind == source.lex.BYTES {
+        no_alloc(m, c, t)?
+        intern(mut c, types.ListOf(types.U8))
+    } else if k.kind == source.lex.STRING || k.kind == source.lex.RAW_LINE {
+        static_text(m, mut c, e, t)?
+        types.STRING
+    } else if k.kind == source.lex.BOOL {
+        fold(
+            mut c,
+            e,
+            if spelled(m, t, "true") {
+                1
+            } else {
+                0
+            },
+        )
+        types.BOOL
+    } else if k.kind == source.lex.FLOAT {
+        let (ty, bits) = float_bits(m, c, t, want)?
+        fold(mut c, e, bits)
+        ty
+    } else {
+        literal(m, mut c, e, t, want, false)?
+    }
+    Ok(ty)
+}
+
+fn unary(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    op: u8,
+    x: source.syntax.ExprId,
+    t: u32,
+    want: u32,
+) -> Result[u32, Refusal] {
+    let got = if op == source.syntax.NEG {
+        match source.syntax.expr(m, x) {
+            Literal(token: lt) => {
+                if source.syntax.token(m, lt).kind == source.lex.INTEGER {
+                    let ty = literal(m, mut c, e, lt, want, true)?
+                    if !types.is_signed(ty) {
+                        return Error(refuse(m, t, "negation of an unsigned number"))
+                    }
+                    let _ = set(mut c, x, ty)
+                    return Ok(set(mut c, e, ty))
+                }
+            }
+            _ => {}
+        }
+        let ty = expr(
+            m,
+            mut c,
+            x,
+            if types.is_integer(want) || types.is_float(want) {
+                want
+            } else {
+                types.NO_TYPE
+            },
+        )?
+        if ty == types.NEVER {
+            types.NEVER
+        } else if types.is_float(ty) {
+            if is_constant(c, x) {
+                fold(mut c, e, float_negate(float_width(ty), bits_of(c, x)))
+            }
+            ty
+        } else {
+            if !types.is_signed(ty) {
+                return Error(refuse(m, t, "negation needs a signed operand"))
+            }
+            if is_constant(c, x) {
+                let Some(v) = evaluate(source.syntax.SUB, ty, 0, bits_of(c, x)) else {
+                    return Error(refuse(m, t, "constant overflows \(text(m, c, ty))"))
+                }
+                fold(mut c, e, v)
+            }
+            ty
+        }
+    } else if op == source.syntax.NOT {
+        let ty = expr(m, mut c, x, types.BOOL)?
+        expect(m, c, x, ty, types.BOOL)?
+        if is_constant(c, x) {
+            fold(mut c, e, 1 - bits_of(c, x))
+        }
+        ty
+    } else if op == source.syntax.INVERT {
+        let ty = expr(
+            m,
+            mut c,
+            x,
+            if types.is_integer(want) {
+                want
+            } else {
+                types.NO_TYPE
+            },
+        )?
+        if !types.is_integer(ty) {
+            return Error(refuse(m, t, "`~` needs an integer operand"))
+        }
+        if is_constant(c, x) {
+            fold(mut c, e, bits_of(c, x) ^ invert_mask(ty))
+        }
+        ty
+    } else {
+        return Error(refuse(m, t, "operator outside the subset"))
+    }
+    expect(m, c, e, got, want)?
+    Ok(set(mut c, e, got))
+}
+
+fn try_map(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    v: source.syntax.ExprId,
+    p: u32,
+    f: source.syntax.ExprId,
+    t: u32,
+    want: u32,
+) -> Result[u32, Refusal] {
+    let vt = expr(m, mut c, v, types.NO_TYPE)?
+    let Some((ok, err)) = types.result_parts(c.tys, vt) else {
+        return Error(refuse(m, t, "`?=>` needs a Result, found \(text(m, c, vt))"))
+    }
+    let Some((_, ferr)) = types.result_parts(c.tys, c.result) else {
+        return Error(refuse(m, t, "`?=>` needs a function that returns a Result"))
+    }
+    if p == source.syntax.NO_TOKEN {
+        match mapped_variant(m, c, f, err, ferr) {
+            Some(tag) => {
+                if opaque_from(m, c, ferr) {
+                    return Error(refuse(m, token_of(m, f), OPAQUE))
+                }
+                c.kind[int.widen(f.index)] = MAPPED_VARIANT
+                c.target[int.widen(f.index)] = tag
+                let _ = set(mut c, f, ferr)
+                expect(m, c, e, ok, want)?
+                return Ok(set(mut c, e, ok))
+            }
+            None => {}
+        }
+    }
+    let mark = list.len(c.scope.names)
+    if p != source.syntax.NO_TOKEN && !spelled(m, p, "_") {
+        let local = bind(mut c, p, err, false)
+        c.target[int.widen(e.index)] = local
+    }
+    let mt = expr(m, mut c, f, ferr)?
+    expect(m, c, f, mt, ferr)?
+    list.truncate(mut c.scope.names, mark)
+    list.truncate(mut c.scope.locals, mark)
+    expect(m, c, e, ok, want)?
+    Ok(set(mut c, e, ok))
 }
 
 // The tag of the variant of `to` a mapper path names when that variant's one payload has
