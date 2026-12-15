@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {within} from './client_recovery.mjs';
 
 export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,batch,queueReply,settle,returned,entries,streamKey,Memory}) {
   const raw={decode:b=>b.slice()};
@@ -65,6 +66,16 @@ export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,ba
     const previous=projection.get(sub,0,bytes(1));
     if (previous) projection.put(sub,0,bytes(1),row(0,1,previous.value.value[0]+1));
   };
+  // Restoring an image hashes its key asynchronously. Wait for the replacement
+  // publication before checking how the sent intent projects over it.
+  async function restoredView(client,query,entry) {
+    const committed=client.subscribe(query,bytes(1));
+    const restored=Promise.withResolvers();
+    const view=signals(client,{previews:{[entry]:(_,projection)=>bump(committed)(projection)},onError:error=>{throw error;}})
+      .track(committed,(_,change)=>{if(change.replaced)restored.resolve();});
+    await within(restored.promise,'restored query image');
+    return view;
+  }
   const advanceOf=reply=>[[reply.handle,some(reply.position)]];
 
   return {
@@ -162,17 +173,14 @@ export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,ba
       };};
       const first=seeded(await setup(new Memory(),{...options,prepare:decided}));await ready(first);
       first.client.subscribe(query,bytes(1));await settle();
-      first.server.emit(first.server.sockets[0],batch(1n,[complete(0,[row(0,1,10)])]));await settle();
+      const initial=new Promise(resolve=>{first.storage.onImage=resolve;});
+      first.server.emit(first.server.sockets[0],batch(1n,[complete(0,[row(0,1,10)])]));await initial;
       void first.client.call(want,bytes(0),x=>x).catch(()=>{});await settle();
       const written=new Promise(resolve=>{first.storage.onImage=resolve;});
       first.server.emit(first.server.sockets[0],batch(2n,[complete(0,[row(0,1,11)])]));
       await written;await first.client.close();await settle();
       const h=seeded(await setup(first.storage,options));await ready(h);
-      let view;
-      const committed=h.client.subscribe(query,bytes(1));
-      view=signals(h.client,{previews:{'main/board':(_,projection)=>bump(committed)(projection)},onError:error=>{throw error;}})
-        .track(committed,()=>{});
-      await settle();
+      const view=await restoredView(h.client,query,'main/board');
       assert.equal(view.current(),false);
       assert.equal(at(view),11,'a sent intent is withheld over a restored image, which may hold it already');
       h.server.emit(h.server.sockets.at(-1),batch(1n,[complete(0,[row(0,1,11)])]));await settle();
@@ -204,10 +212,7 @@ export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,ba
       await first.client.close();await settle();
       const h=await setup(first.storage,{...options,prepare:server=>{server.welcome=false;}});
       assert.deepEqual(h.client.pending('arguments').map(intent=>intent.phase.tag),['Sent']);
-      const committed=h.client.subscribe(query,bytes(1));
-      const view=signals(h.client,{previews:{'main/board':(_,projection)=>bump(committed)(projection)},onError:error=>{throw error;}})
-        .track(committed,()=>{});
-      await settle();
+      const view=await restoredView(h.client,query,'main/board');
       assert.equal(at(view),10,'a sent intent restored offline is withheld until an image proves its queue');
     },
     async 'L-4j_restored_once_sent'() {
@@ -223,17 +228,12 @@ export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,ba
       void first.client.call(once,bytes(0),x=>x).catch(()=>{});await settle();
       assert.equal(sent,1);
       await first.client.close();await settle();
-      const track=h=>{
-        const committed=h.client.subscribe(query,bytes(1));
-        return signals(h.client,{previews:{'main/once':(_,projection)=>bump(committed)(projection)},onError:error=>{throw error;}})
-          .track(committed,()=>{});
-      };
       const offline=await setup(first.storage,{...options,prepare:server=>{server.welcome=false;}});
-      const parked=track(offline);await settle();
+      const parked=await restoredView(offline.client,query,'main/once');
       assert.equal(at(parked),10,'a sent Once restored offline is withheld until an image proves its queue');
       await offline.client.close();await settle();
       const h=await setup(first.storage,{...options,prepare:server=>{server.onClaim=()=>{};}});await ready(h);
-      const view=track(h);await settle();
+      const view=await restoredView(h.client,query,'main/once');
       h.server.emit(h.server.sockets.at(-1),batch(2n,[complete(0,[row(0,1,11)])]));await settle();
       assert.equal(at(view),11,'a Complete before the queue is ready may hold the sent Once already');
     },

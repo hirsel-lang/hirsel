@@ -940,6 +940,9 @@ export class RealInstallation implements LimitedInstallation {
         if (marked() !== seen) quiet = 0;
       }
     }
+    // Image keys use an asynchronous digest. Finish the published snapshot writes
+    // before the board can retire a page or count the images it kept.
+    await this.client['snapshots']['chain'];
   }
 
   private call(name: CommandName, args: unknown) {

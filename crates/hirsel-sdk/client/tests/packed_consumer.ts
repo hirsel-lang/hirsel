@@ -535,7 +535,9 @@ const live = ({sub, seat, ...fields}: Partial<RoomUpdate> & {sub: number; seat?:
 };
 const deliver = async (frame: Frame) => {
   sockets.at(-1)!.onmessage?.({data: Frame.encode(frame)});
-  await new Promise(resolve => setTimeout(resolve, 0));
+  // Subscribe can still be releasing its storage lease when the reply arrives.
+  // Wait behind the frame's inbox drain before reading the room.
+  await roomClient['enqueue'](() => {});
 };
 const pacing = {'host.sdk.room_check_ms': 7, 'host.sdk.pending_byte_threshold': 19};
 for (const settings of [
