@@ -135,13 +135,12 @@ impl CarryRevision {
     }
 }
 
-pub(super) fn find_in_packs(
-    packs: &[Listed],
+pub(super) fn find_in_packs<'a>(
+    mut iter: impl Iterator<Item = (usize, &'a Listed)>,
     name: Name,
     origin: [u8; 32],
     active: Option<u64>,
 ) -> Option<Found> {
-    let mut iter = packs.iter().enumerate();
     let (first_idx, first_rev, first_gen, first_bytes) = iter.find_map(|(idx, listed)| {
         let (revision, bytes) = listed.get_revised(name, origin)?;
         Some((idx, revision, listed.generation, bytes))
@@ -549,6 +548,7 @@ impl Packs {
         )]
         fs::rename(&staged, path)?;
         self.packs.clear();
+        self.index = Default::default();
         self.refused.clear();
         self.sizes.clear();
         self.listed = false;

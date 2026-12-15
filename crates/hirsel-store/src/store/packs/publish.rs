@@ -20,10 +20,10 @@ impl Packs {
         let (allocated, pack) = self.write(active, &stamp, entries, true)?;
         if let Some(pack) = pack {
             self.epoch += 1;
+            self.index = Default::default();
             self.packs.insert(
                 0,
                 Listed {
-                    records: None,
                     generation: active,
                     stamp,
                     added_epoch: self.epoch,

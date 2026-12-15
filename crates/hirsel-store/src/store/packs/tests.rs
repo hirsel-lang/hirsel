@@ -942,7 +942,13 @@ fn derived_misses_share_a_listing_and_keep_exact_origins_and_revisions() {
         assert!(reader.get_derived(key(n), origin, true).unwrap().is_none());
     }
     assert_eq!(reader.listings, 1);
-    assert!(reader.packs.iter().all(|listed| listed.records.is_some()));
+    assert!(
+        reader
+            .index
+            .candidates((RECORD, key(200)), reader.packs.len())
+            .count()
+            < 8
+    );
     for n in 0..80 {
         let got = reader.get_derived(key(n), origin, true).unwrap().unwrap();
         assert_eq!(&*got, &[n as u8]);

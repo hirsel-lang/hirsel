@@ -12,6 +12,9 @@ impl Packs {
             at += 1;
             at <= visible || listed.pack.read_elsewhere()
         });
+        if self.packs.len() != at {
+            self.index = Default::default();
+        }
         self.drop_clean_pack_cache();
     }
 

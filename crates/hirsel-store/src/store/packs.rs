@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod index;
 mod product;
 mod publish;
 pub(super) mod repro;
@@ -15,7 +16,7 @@ pub mod settle;
 mod sizes;
 #[cfg(test)]
 use revision::REV;
-use revision::{CheckedCarry, QueuedWrite, find_in_packs};
+use revision::{CheckedCarry, QueuedWrite};
 use sizes::tier;
 
 pub const CAPACITY: u64 = 10 << 30;
@@ -35,46 +36,12 @@ struct Listed {
     stamp: String,
     added_epoch: u64,
     pack: Pack,
-    records: Option<Box<[u64]>>,
 }
 
 impl Listed {
     fn get_revised(&self, name: Name, origin: [u8; 32]) -> Option<(Option<u64>, hpack::Bytes)> {
-        if name.0 == super::kind::RECORD
-            && let Some(words) = &self.records
-        {
-            let (index, bits) = Self::record_bits(&name.1, words.len());
-            if words[index] & bits != bits {
-                return None;
-            }
-        }
         self.pack
             .entry_revised(self.pack.find(name.0, &name.1, |id| *id == origin)?)
-    }
-
-    // A blocked Bloom filter over immutable index rows. A positive always
-    // goes through the full name, origin, revision and integrity checks.
-    fn record_bits(name: &[u8; 32], words: usize) -> (usize, u64) {
-        let block = u32::from_le_bytes(name[..4].try_into().unwrap()) as usize & (words - 1);
-        let bits = (1 << (name[4] & 63)) | (1 << (name[5] & 63)) | (1 << (name[6] & 63));
-        (block, bits)
-    }
-
-    fn index_records(&mut self, budget: &mut usize) {
-        let count = self.pack.rows().div_ceil(8).next_power_of_two().min(1024);
-        if count > *budget {
-            return;
-        }
-        let mut words = vec![0u64; count];
-        for i in 0..self.pack.rows() {
-            let row = self.pack.row(i);
-            if row.kind == super::kind::RECORD {
-                let (index, bits) = Self::record_bits(&row.name, count);
-                words[index] |= bits;
-            }
-        }
-        self.records = Some(words.into_boxed_slice());
-        *budget -= count;
     }
 
     fn has_entry(&self, name: Name, origin: [u8; 32]) -> bool {
@@ -111,7 +78,7 @@ pub struct Packs {
     key: Key,
     capacity: Option<u64>,
     listed: bool,
-    derived_misses: usize,
+    index: index::Index,
     #[cfg(any(test, feature = "test-internals"))]
     listings: usize,
     epoch: u64,
@@ -146,7 +113,7 @@ impl Packs {
             key,
             capacity,
             listed: false,
-            derived_misses: 0,
+            index: index::Index::default(),
             #[cfg(any(test, feature = "test-internals"))]
             listings: 0,
             epoch: 0,
@@ -230,13 +197,16 @@ impl Packs {
         {
             self.listings += 1;
         }
+        let index = std::mem::take(&mut self.index);
+        let mut same_order = true;
         let mut previous: FxHashMap<_, _> = self
             .packs
             .drain(..)
-            .map(|listed| {
+            .enumerate()
+            .map(|(position, listed)| {
                 (
                     (listed.generation, listed.stamp),
-                    (listed.pack, listed.added_epoch, listed.records),
+                    (listed.pack, listed.added_epoch, position),
                 )
             })
             .collect();
@@ -266,16 +236,18 @@ impl Packs {
             for stamp in self.stamps(generation)?.into_iter().rev() {
                 let name = (generation, stamp);
                 let pack = match previous.remove(&name) {
-                    Some(pack) => Some(pack),
+                    Some((pack, added_epoch, position)) => {
+                        same_order &= position == self.packs.len();
+                        Some((pack, added_epoch))
+                    }
                     None if refused.contains(&name) => None,
                     None => self.open(generation, &name.1)?.map(|pack| {
                         opened_any = true;
-                        (pack, next_epoch, None)
+                        (pack, next_epoch)
                     }),
                 };
                 match pack {
-                    Some((pack, added_epoch, records)) => self.packs.push(Listed {
-                        records,
+                    Some((pack, added_epoch)) => self.packs.push(Listed {
                         generation,
                         stamp: name.1,
                         added_epoch,
@@ -296,15 +268,18 @@ impl Packs {
         self.visible = visible;
         let mut unlinked: Vec<_> = previous.into_iter().collect();
         unlinked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        self.packs.extend(unlinked.into_iter().map(
-            |((generation, stamp), (pack, added_epoch, records))| Listed {
-                records,
+        for ((generation, stamp), (pack, added_epoch, position)) in unlinked {
+            same_order &= position == self.packs.len();
+            self.packs.push(Listed {
                 generation,
                 stamp,
                 added_epoch,
                 pack,
-            },
-        ));
+            });
+        }
+        if !opened_any && same_order {
+            self.index = index;
+        }
         self.listed = true;
         Ok(visible)
     }
@@ -344,7 +319,7 @@ impl Packs {
         if !self.listed {
             self.list()?;
         }
-        let Some(found) = find_in_packs(&self.packs, name, origin, self.active) else {
+        let Some(found) = self.find_in_packs(name, origin, self.packs.len()) else {
             return Ok(None);
         };
         if forward && self.capacity.is_some() && Some(found.generation) != self.active {
@@ -370,11 +345,11 @@ impl Packs {
         if !self.listed {
             self.list()?;
         }
-        let Some(found) = find_in_packs(&self.packs, primary, origin, self.active) else {
+        let Some(found) = self.find_in_packs(primary, origin, self.packs.len()) else {
             return Ok(None);
         };
         if self.capacity.is_some() && Some(found.generation) != self.active {
-            if let Some(comp) = find_in_packs(&self.packs, companion, origin, self.active) {
+            if let Some(comp) = self.find_in_packs(companion, origin, self.packs.len()) {
                 let prim_key = (primary, origin);
                 let comp_key = (companion, origin);
                 let prim_checked = self.checked_carry(&found);
@@ -431,20 +406,7 @@ impl Packs {
         origin: [u8; 32],
         forward: bool,
     ) -> io::Result<Option<Entry>> {
-        let entry = self.get_listed((super::kind::RECORD, key), origin, forward)?;
-        // Pay for scanning the indexes only on a large, miss-heavy walk.
-        // At most 32 MiB per open store, 8 KiB per pack. Newly published
-        // packs without a filter simply use the ordinary search.
-        if entry.is_none() && self.packs.len() >= 64 && self.derived_misses < 32 {
-            self.derived_misses += 1;
-            if self.derived_misses == 32 {
-                let mut budget = (32 << 20) / size_of::<u64>();
-                for listed in &mut self.packs {
-                    listed.index_records(&mut budget);
-                }
-            }
-        }
-        Ok(entry)
+        self.get_listed((super::kind::RECORD, key), origin, forward)
     }
 
     fn get_listed(
@@ -496,17 +458,17 @@ impl Packs {
             self.list()?;
         }
         if self
-            .packs
-            .iter()
-            .any(|listed| listed.has_entry(name, origin))
+            .index
+            .candidates(name, self.packs.len())
+            .any(|i| self.packs[i].has_entry(name, origin))
         {
             return Ok(true);
         }
         self.list()?;
         Ok(self
-            .packs
-            .iter()
-            .any(|listed| listed.has_entry(name, origin)))
+            .index
+            .candidates(name, self.packs.len())
+            .any(|i| self.packs[i].has_entry(name, origin)))
     }
 
     pub(crate) fn get_current(
@@ -524,7 +486,7 @@ impl Packs {
             return Ok(Some(Entry::Pending(bytes.clone())));
         }
         let count = self.list_packs(true)?;
-        let Some(found) = find_in_packs(&self.packs[..count], name, origin, self.active) else {
+        let Some(found) = self.find_in_packs(name, origin, count) else {
             return Ok(None);
         };
         if forward && self.capacity.is_some() && Some(found.generation) != self.active {
