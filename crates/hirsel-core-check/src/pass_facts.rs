@@ -19,6 +19,37 @@ pub struct PassFacts {
 }
 
 impl PassFacts {
+    // Site bytes are item-relative. Unlike the entry's path and child indices,
+    // they survive renumbering when a different instance changes.
+    pub(crate) fn read_reach<'a>(
+        record: &bytes::Bytes,
+        input: &'a [u8],
+    ) -> std::io::Result<(Self, &'a [u8])> {
+        let (sites, rest) = CompactSites::read_reach(record, input)?;
+        let ((view_reads, law_sites, outside), rest) =
+            hirsel_core_ids::encoding::read_compact_prefix(rest)?;
+        Ok((
+            Self {
+                sites: Arc::new(sites),
+                view_reads,
+                law_sites,
+                outside,
+            },
+            rest,
+        ))
+    }
+
+    pub(crate) fn write_reach(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let Self {
+            sites,
+            view_reads,
+            law_sites,
+            outside,
+        } = self;
+        sites.write_reach(out)?;
+        hirsel_core_ids::encoding::write_compact_vec(out, &(view_reads, law_sites, outside))
+    }
+
     pub fn of(module: &Module) -> Self {
         let (outside, law_sites) = Self::scan(module);
         Self {

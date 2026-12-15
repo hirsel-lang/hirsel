@@ -105,3 +105,50 @@ fn reachable_census_retains_a_named_function_without_a_native_body() {
     assert!(error.contains("core@1/core:1:"), "{error}");
     assert!(error.contains("only a declaration is available"), "{error}");
 }
+
+#[test]
+fn body_edit_reuses_reached_sites_and_binds_them_to_current_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = crate::test_fixtures::native_options(
+        hirsel_compiler_id::IDENTITY,
+        crate::native::Backend::Cranelift,
+        dir.path(),
+    );
+    options.standalone = true;
+    let entry = DefPath::from_full("app@1/main/main").unwrap();
+    let base = "fn leaf() -> u8 { 6u8 }\nfn add() -> u8 { leaf() + 1u8 }\npub fn main() -> Result[(), Exit] { Error(Exit(status: add())) }\n";
+    let edited = base.replace("6u8", "\n  18u8\n");
+    for (source, expected) in [(base, 7), (edited.as_str(), 19)] {
+        let request = crate::test_fixtures::source_request(
+            hirsel_driver_fixtures::native_source_inputs(source, dir.path()),
+            dir.path(),
+        );
+        let product = Driver::new(hirsel_compiler_id::IDENTITY)
+            .check(request, &mut Meter::new(false))
+            .unwrap();
+        let mut reached = product.reachable_objects(&entry, &options).unwrap();
+        let fresh = product.reachable(&entry, Limit::fixed(256)).unwrap();
+        assert_eq!(
+            crate::test_inputs::retained_test_closure(&product, &reached).unwrap(),
+            crate::test_inputs::retained_test_closure(&product, &fresh).unwrap()
+        );
+        meter::trace::begin();
+        let built = product
+            .build_objects(&entry, &mut reached, &options)
+            .unwrap();
+        let reused = meter::trace::work("reach site records reused");
+        if source == base {
+            assert_eq!(reused, 0);
+        } else {
+            assert_eq!(names(&product), ["leaf"]);
+            assert_eq!(built.compiled, 1);
+            assert_eq!(built.reach.instance_path, 1);
+            assert!(reused >= 2);
+            assert_eq!(reused, built.reach.expanded);
+        }
+        let status = std::process::Command::new(&built.executable)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(expected));
+    }
+}

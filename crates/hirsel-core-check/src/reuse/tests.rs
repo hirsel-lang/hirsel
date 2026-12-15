@@ -369,3 +369,68 @@ fn shared_namespace_and_policy_changes_reach_each_consumer() {
 }
 
 mod cycles;
+
+#[test]
+fn recorded_edits_preserve_unaffected_callers_and_reject_damage() {
+    use crate::checked::Checked;
+    use crate::request_record::{Answer, Request, Value, publish};
+    let dir = tempfile::tempdir().unwrap();
+    let mut record = Request::new("check", (false, false, false), None).unwrap();
+    record.cas = dir.path().join("store");
+    let source =
+        "const STEP: u64 = 2\npub fn value() -> u64 { STEP + 1u64 }\nfn second() -> u64 { STEP }\n";
+    let outer = "pub fn call() -> u64 { client.value() }\nfn unrelated() -> u64 { 5u64 }\n";
+    let check = |text: &str| {
+        Driver::new(hirsel_compiler_id::IDENTITY)
+            .check_recorded(
+                pair(dir.path(), "sample", text, outer),
+                &mut Meter::new(false),
+                Some(&record),
+            )
+            .unwrap()
+    };
+    let miss = |text: &str| {
+        let Checked::Product(product, Some(key)) = check(text) else {
+            panic!("a new or damaged input must miss")
+        };
+        assert!(product.accepted(), "{:?}", product.diagnostics);
+        let value = Value::of(Answer {
+            product: &product,
+            diagnostics: &[],
+            incomplete: &[],
+            resources: &[],
+            reach: None,
+            native: None,
+        })
+        .unwrap();
+        publish(record.cas(), record.remote(), key, value).unwrap();
+        (product, key)
+    };
+    let (base, key) = miss(source);
+    let initial = run(&base, 3);
+    let (body, _) = miss(&source.replace("1u64", "3u64"));
+    assert_eq!(checked(&body), ["value"]);
+    assert_ne!(run(&body, 5), initial);
+    let (constant, _) = miss(&source.replace("= 2", "= 6"));
+    assert_eq!(checked(&constant), ["second", "value"]);
+    assert_ne!(run(&constant, 7), initial);
+    for name in ["call", "unrelated"] {
+        let path = DefPath::from_full(&format!("outer@1/outer/{name}")).unwrap();
+        let original = &base.definitions[&path];
+        for edit in [&body, &constant] {
+            assert_eq!(edit.definitions[&path].key, original.key);
+            assert_eq!(edit.definitions[&path].record, original.record);
+        }
+    }
+    store::WRITES.take();
+    let Checked::Hit(hit) = check(source) else {
+        panic!("an exact revert must hit")
+    };
+    assert!(store::WRITES.take().is_empty());
+    assert_eq!(hit.render().root, base.root);
+    let store = Store::cas(record.cas()).unwrap();
+    assert!(store.damage(store::kind::RECORD, key, |bytes| bytes.clear()));
+    let (repaired, _) = miss(source);
+    assert_eq!(repaired.root, base.root);
+    assert_eq!(run(&repaired, 3), initial);
+}

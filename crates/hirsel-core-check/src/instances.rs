@@ -269,7 +269,8 @@ pub struct Adapter {
     slots: Vec<Identity>,
 }
 
-type GroupRows<'a> = BTreeMap<&'a Identity, (ContentHash, &'a [Identity], &'a CodeSignatures)>;
+type GroupRows<'a> =
+    rustc_hash::FxHashMap<&'a Identity, (ContentHash, &'a [Identity], &'a CodeSignatures)>;
 
 pub struct Fields {
     pub own: Option<ContentHash>,
@@ -759,7 +760,8 @@ impl InstanceSet {
         prior: Option<&'a crate::reach::Reach>,
         foreign: &BTreeMap<Identity, ContentHash>,
     ) -> Option<GroupRows<'a>> {
-        let mut rows = BTreeMap::new();
+        let mut rows = GroupRows::default();
+        rows.reserve(instances.len());
         let mut generated = BTreeMap::new();
         for identity in instances {
             let (body, slots, signatures, adapters): (

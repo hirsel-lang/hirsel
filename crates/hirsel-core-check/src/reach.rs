@@ -116,17 +116,20 @@ pub struct EntryLink {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredEntry<S, H, U, Slots, Signatures, Adapters> {
+struct StoredIdentity<S, H> {
     definition: u32,
     dictionaries: S,
     closure_hashes: H,
     own: Option<ContentHash>,
     body: ContentHash,
-    pass: Arc<crate::pass_facts::PassFacts>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredEntry<U, Slots, Signatures, Adapters, D> {
     location: Location,
     object: Bare,
     debug: Option<Bare>,
-    definitions: Definitions,
+    definitions: D,
     children: U,
     slots: Slots,
     signatures: Signatures,
@@ -236,7 +239,7 @@ impl Head {
 /// fixed sections hold, so an element that fails to decode is a writer's
 /// fault, never damage.
 pub struct Reach {
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
     sections: [(usize, usize); SECTIONS],
     pub head: Head,
     rows: usize,
@@ -252,7 +255,7 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 }
 fn encode_element(value: &(impl Serialize + ?Sized)) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(64);
-    encoding::write_compact(&mut bytes, value).expect("a reach element encodes");
+    encoding::write_compact_vec(&mut bytes, value).expect("a reach element encodes");
     bytes
 }
 fn decode_element<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {
@@ -289,7 +292,7 @@ impl Reach {
             closures: vec![],
             link: OnceLock::new(),
             nodes: 0,
-            bytes,
+            bytes: bytes.into(),
         };
         let paths = reach.vector_len(Section::Paths)?;
         let rows = reach.vector_len(Section::Rows)?;
@@ -444,15 +447,16 @@ impl Reach {
     }
     pub fn entry(&self, i: usize) -> &Entry {
         self.instances[i].get_or_init(|| {
-            let e: StoredEntry<
-                Vec<String>,
-                Vec<ContentHash>,
-                Vec<u32>,
-                Vec<Identity>,
-                CodeSignatures,
-                Vec<Adapter>,
-            > = decode_element(self.element(Section::Instances, i));
-            let in_range = (e.definition as usize) < self.paths.len()
+            let bytes = self.element(Section::Instances, i);
+            let (id, rest) = encoding::read_compact_prefix::<
+                StoredIdentity<Vec<String>, Vec<ContentHash>>,
+            >(bytes)
+            .expect("a checked reach identity decodes");
+            let (pass, rest) = crate::pass_facts::PassFacts::read_reach(&self.bytes, rest)
+                .expect("checked reach pass facts decode");
+            let e: StoredEntry<Vec<u32>, Vec<Identity>, CodeSignatures, Vec<Adapter>, Definitions> =
+                decode_element(rest);
+            let in_range = (id.definition as usize) < self.paths.len()
                 && e.children
                     .iter()
                     .chain(&e.described)
@@ -464,17 +468,17 @@ impl Reach {
             assert!(in_range, "a checked reach record's indices are in range");
             Entry {
                 identity: Identity {
-                    definition: self.path(e.definition as usize).clone(),
-                    dictionaries: e.dictionaries,
-                    closures: e.closure_hashes,
+                    definition: self.path(id.definition as usize).clone(),
+                    dictionaries: id.dictionaries,
+                    closures: id.closure_hashes,
                 },
-                own: e.own,
-                body: e.body,
-                pass: e.pass,
+                own: id.own,
+                body: id.body,
+                pass: Arc::new(pass),
                 location: e.location,
                 object: e.object,
                 debug: e.debug,
-                definitions: e.definitions.clone(),
+                definitions: e.definitions,
                 children: e.children,
                 slots: e.slots,
                 signatures: e.signatures,
@@ -711,10 +715,12 @@ impl Draft {
     pub fn walked(rows: rustc_hash::FxHashMap<DefPath, Row>, graph: &Graph) -> Self {
         let mut rows: Vec<_> = rows.into_iter().collect();
         rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let index = |path: &DefPath| -> u32 {
-            rows.binary_search_by(|(p, _)| p.cmp(path))
-                .expect("the walk records every node it reaches") as u32
-        };
+        let indices: rustc_hash::FxHashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (path, _))| (path, i as u32))
+            .collect();
+        let index = |path: &DefPath| indices[path];
         let graph = graph
             .iter()
             .map(|((path, body), (edges, unavailable))| Node {

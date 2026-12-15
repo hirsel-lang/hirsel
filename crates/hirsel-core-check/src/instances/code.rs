@@ -80,6 +80,7 @@ pub struct CompactSites {
 #[derive(Clone)]
 enum SitesStorage {
     Plain(RetainedSites),
+    Reach(bytes::Bytes),
     Frame { bytes: Box<[u8]>, len: usize },
 }
 
@@ -102,6 +103,31 @@ impl CompactSites {
         Self { items, storage }
     }
 
+    pub(crate) fn read_reach<'a>(
+        record: &bytes::Bytes,
+        input: &'a [u8],
+    ) -> std::io::Result<(Self, &'a [u8])> {
+        let (sites, rest) = hirsel_core_ids::encoding::read_compact_prefix::<RetainedSites>(input)?;
+        let bytes = record.slice_ref(&input[..input.len() - rest.len()]);
+        Ok((
+            Self {
+                items: sites.items().into(),
+                storage: SitesStorage::Reach(bytes),
+            },
+            rest,
+        ))
+    }
+
+    pub(crate) fn write_reach(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        if let SitesStorage::Reach(bytes) = &self.storage {
+            crate::meter::trace::count("reach site records reused", 1);
+            out.extend_from_slice(bytes);
+            Ok(())
+        } else {
+            hirsel_core_ids::encoding::write_compact_vec(out, self)
+        }
+    }
+
     pub(crate) fn items(&self) -> &[DefPath] {
         &self.items
     }
@@ -109,6 +135,9 @@ impl CompactSites {
     fn decode(&self) -> Cow<'_, RetainedSites> {
         match &self.storage {
             SitesStorage::Plain(sites) => Cow::Borrowed(sites),
+            SitesStorage::Reach(bytes) => Cow::Owned(
+                hirsel_core_ids::encoding::read_compact(bytes).expect("validated reach sites"),
+            ),
             SitesStorage::Frame { bytes, len } => {
                 let raw =
                     hirsel_zstd::decode_bounded(bytes, *len).expect("local retained sites frame");

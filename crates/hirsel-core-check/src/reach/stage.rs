@@ -133,6 +133,7 @@ pub fn stage_record<'a>(
     let mut inst_blob_len = 0u32;
     {
         let mut w = io::BufWriter::new(std::fs::File::create(&inst_path)?);
+        let mut encoded = Vec::new();
         for e in instances {
             let Ok(definition) = index(&e.identity.definition) else {
                 return Ok(None);
@@ -145,25 +146,34 @@ pub fn stage_record<'a>(
             else {
                 return Ok(None);
             };
-            let encoded = encode_element(&StoredEntry {
-                definition,
-                dictionaries: &e.identity.dictionaries,
-                closure_hashes: &e.identity.closures,
-                own: e.own,
-                body: e.body,
-                pass: Arc::clone(&e.pass),
-                location: e.location,
-                object: e.object,
-                debug: e.debug,
-                definitions: e.definitions.clone(),
-                children: &e.children,
-                slots: &e.slots,
-                signatures: &e.signatures,
-                adapters: &e.adapters,
-                described: &e.described,
-                items: &items,
-                closures: &e.closures,
-            });
+            encoded.clear();
+            encoding::write_compact_vec(
+                &mut encoded,
+                &StoredIdentity {
+                    definition,
+                    dictionaries: &e.identity.dictionaries,
+                    closure_hashes: &e.identity.closures,
+                    own: e.own,
+                    body: e.body,
+                },
+            )?;
+            e.pass.write_reach(&mut encoded)?;
+            encoding::write_compact_vec(
+                &mut encoded,
+                &StoredEntry {
+                    location: e.location,
+                    object: e.object,
+                    debug: e.debug,
+                    definitions: &e.definitions,
+                    children: &e.children,
+                    slots: &e.slots,
+                    signatures: &e.signatures,
+                    adapters: &e.adapters,
+                    described: &e.described,
+                    items: &items,
+                    closures: &e.closures,
+                },
+            )?;
             let Ok(len) = u32::try_from(encoded.len()) else {
                 return Ok(None);
             };
