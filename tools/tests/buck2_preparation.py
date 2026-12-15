@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Check the inventory action boundary using independent, initially empty checkouts."""
+
+import json
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'buck2'))
+import apple_records
+import generated
+import remote_prepare as remote
+
+
+RUST = 'crates/app/src/lib.rs'
+BODY = 'hirsel_guard::install!();\n#[path = "a.rs"]\nmod a;\ninclude_str!("x");\n/// ```\nfn one() {}\n'
+FILES = {
+    RUST: BODY,
+    'Cargo.toml': '[workspace]',
+    'Cargo.lock': 'version = 4',
+    'crates/app/Cargo.toml': '[package]',
+    'rust-toolchain.toml': '[toolchain]',
+    '.cargo/config.toml': '[build]',
+    'tools/buck2/toolchain-lock.json': '{}',
+    'tools/buck2/action-sizes.json': '{}',
+    'tools/buck2/generated.py': '# scanner',
+    'tools/toolchain-dist/product.hcfg': 'runtime',
+    apple_records.RUST: 'raw Rust',
+    apple_records.STARLARK: 'raw Starlark',
+    'third-party/fixups/foo/build.rs': 'raw fixup',
+}
+
+
+class Preparation(unittest.TestCase):
+    def directory(self):
+        return Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def checkout(self, body=BODY):
+        root = self.directory()
+        for name, text in (FILES | {RUST: body}).items():
+            generated.write(root / name, text)
+        return root
+
+    def request(self, root, extra=()):
+        sources = {name: root / name for name in (*FILES, *extra) if remote.reads_contents(name)}
+        observations = remote.project_sources(sources)
+        archive = self.directory() / 'source.tar'
+        remote.archive(archive, sources)
+        return archive, observations
+
+    def worker(self, archive, raw=False):
+        root = self.directory()
+        with tarfile.open(archive) as inputs:
+            inputs.extractall(root, filter='data')
+        for part, files in generated.PARTS.items():
+            reads = generated.Reads(root)
+            if part == 'first-party':
+                reads.source(root / RUST)
+                if raw:
+                    reads.bytes(root / RUST)
+                reads.glob((root / RUST).parent, '*.rs')
+                reads.is_file(root / 'build.rs')
+                reads.bytes(root / apple_records.RUST)
+                reads.bytes(root / apple_records.STARLARK)
+            reads.bytes(root / 'Cargo.toml')
+            for name in files:
+                generated.write(root / name, name)
+            generated.record(root, part, reads)
+        return root
+
+    def test_fresh_checkouts_reuse_one_action_and_bind_their_own_digests(self):
+        first = self.checkout()
+        archive, observations = self.request(first)
+        output = self.worker(archive)
+        remote.install_sync(first, output, observations)
+        for body in (BODY, BODY.replace('fn one', 'fn two')):
+            with self.subTest(body=body):
+                second = self.checkout(body)
+                self.assertFalse(generated.current(second))
+                other, observations = self.request(second)
+                self.assertEqual(archive.read_bytes(), other.read_bytes())
+                remote.install_sync(second, output, observations)
+                self.assertTrue(generated.current(second))
+                reads = generated.load(second)['first-party']['reads']
+                self.assertEqual(reads['files'][RUST], generated.digest(body.encode()))
+                self.assertEqual(reads['sources'][RUST], generated.scan(body).signature())
+                self.assertEqual((second / RUST).read_text(), body)
+
+    def test_archive_changes_with_raw_inputs_inventory_and_names(self):
+        root = self.checkout()
+        original = self.request(root)[0].read_bytes()
+        for name, text in FILES.items():
+            if name != RUST:
+                with self.subTest(name=name):
+                    (root / name).write_text(text + ' changed')
+                    self.assertNotEqual(original, self.request(root)[0].read_bytes())
+                    (root / name).write_text(text)
+        for old in ('install!', 'a.rs', 'x', '```'):
+            with self.subTest(old=old):
+                (root / RUST).write_text(BODY.replace(old, 'changed'))
+                self.assertNotEqual(original, self.request(root)[0].read_bytes())
+        (root / RUST).write_text(BODY)
+        new = 'crates/app/src/new.rs'
+        (root / new).touch()
+        self.assertNotEqual(original, self.request(root, [new])[0].read_bytes())
+
+    def test_ambiguous_or_undecodable_sources_stay_raw(self):
+        for data in (b'include_str!(concat!("prefix", $file))', b'\xff'):
+            self.assertIsNone(remote.inventory_source(data))
+
+    def test_raw_read_or_mismatched_observation_is_rejected_before_publication(self):
+        root = self.checkout()
+        archive, observations = self.request(root)
+        for change in ('raw', 'source', 'digest', 'corrupt', 'truncated'):
+            with self.subTest(change=change):
+                output = self.worker(archive, raw=change == 'raw')
+                parts = generated.load(output)
+                reads = parts['first-party']['reads']
+                if change == 'source':
+                    reads['sources'][RUST] = generated.scan('').signature()
+                    generated.save(output, parts)
+                elif change == 'digest':
+                    reads['files'][RUST] = observations[RUST][2]
+                    generated.save(output, parts)
+                elif change == 'corrupt':
+                    stamp = json.loads((output / generated.STAMP).read_text())
+                    stamp['parts']['first-party']['reads']['probes'].clear()
+                    (output / generated.STAMP).write_text(json.dumps(stamp))
+                elif change == 'truncated':
+                    (output / generated.STAMP).write_text('{')
+                with self.assertRaises(ValueError):
+                    remote.install_sync(root, output, observations)
+                self.assertFalse((root / generated.STAMP).exists())
+
+    def test_changes_during_preparation_are_checked_again(self):
+        for name in (RUST, 'Cargo.toml', 'build.rs', 'crates/app/src/extra.rs', 'BUCK'):
+            with self.subTest(name=name):
+                root = self.checkout()
+                archive, observations = self.request(root)
+                output = self.worker(archive)
+                ((output if name == 'BUCK' else root) / name).write_text('drift')
+                with self.assertRaises(ValueError):
+                    remote.install_sync(root, output, observations)
+                self.assertFalse((root / generated.STAMP).exists())
+
+    def test_identity_tracks_execution_toolchain_exporter_and_manifests(self):
+        root = self.checkout()
+        here = root / 'tools/buck2'
+        files = ['.buckconfig', '.buckconfig.local', 'cargo', 'rustc', 'exporter.rs',
+                 'tools/buck2/preparation/action.py', 'tools/buck2/pool_execution.bzl']
+        for name in files:
+            generated.write(root / name, 'original')
+        with patch.multiple(remote, ROOT=root, HERE=here, RUST=here), \
+             patch.object(remote, 'rust_files', return_value={'bin/rustc': root / 'rustc'}), \
+             patch.object(remote, 'exporter_sources', return_value={'exporter.rs': root / 'exporter.rs'}), \
+             patch.object(remote.project_config, 'inputs', return_value={'--auto/one': '01'}) as inputs:
+            env = {'CARGO': str(root / 'cargo')}
+            identity = remote.projection_identity(env, False)
+            self.assertNotEqual(identity, remote.projection_identity(env, True))
+            for name in files:
+                with self.subTest(name=name):
+                    (root / name).write_text('kiln_executor_runtime=changed')
+                    self.assertNotEqual(identity, remote.projection_identity(env, False))
+                    (root / name).write_text('original')
+            inputs.return_value = {'--auto/two': '02'}
+            self.assertNotEqual(identity, remote.projection_identity(env, False))
+
+    def test_cold_request_starts_without_outputs_or_stamps_and_keeps_checks(self):
+        root = self.checkout()
+        here = root / 'tools/buck2'
+        generated.write(here / 'bin/reindeer', 'tool')
+        generated.write(here / 'cargo-deny', 'tool')
+        generated.write(root / generated.STAMP, 'stale')
+        generated.write(root / 'BUCK', 'stale')
+        scratch = self.directory()
+        with patch.multiple(remote, ROOT=root, HERE=here), \
+             patch('check_file_lengths.git_paths', return_value=list(FILES)), \
+             patch.object(remote, 'registry_files', return_value={}), \
+             patch('supply_chain.install', return_value=here / 'cargo-deny'):
+            remote.write_sync(scratch, {}, 'package = []', ['--if-stale', '--check'])
+        request = json.loads((scratch / 'sync/request.json').read_text())
+        self.assertEqual(request['arguments'], ['--check'])
+        with tarfile.open(scratch / 'sync/source.tar') as archive:
+            self.assertEqual(set(archive.getnames()), set(FILES))
+
+
+if __name__ == '__main__':
+    unittest.main()

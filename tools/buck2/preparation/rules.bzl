@@ -1,11 +1,11 @@
 load("//tools/buck2:pool_execution.bzl", "PRIORITY", "pool_properties")
 
-# Measured on Kiln (scheduler usage trace, 2026-12-01): generating the build
-# inputs peaks at 373 MiB on 1.3 cores and running the exporter at 17 MiB. The
-# exporter's Cargo build, which runs only when its sources change, peaks at
-# 530 MiB on 2.4 cores.
-REQUEST = (2, 786432)
-COMPILE_REQUEST = (4, 1048576)
+# Kiln scheduler trace, 2026-12-15. Sustained cores for sync (10 misses),
+# exporter build (8) and projections (8) were 1.33, 2.35 and 0.19.
+# Kiln allows bursts to twice the request. Retain the measured memory budgets.
+SYNC_REQUEST = (2, 786432)
+COMPILE_REQUEST = (2, 1048576)
+PROJECT_REQUEST = (1, 786432)
 
 def _platform(label, constraints, request):
     return ExecutionPlatformInfo(
@@ -23,18 +23,21 @@ def _platform(label, constraints, request):
 
 def _executor(ctx):
     compile = ctx.attrs.compile[ConstraintValueInfo]
+    project = ctx.attrs.project[ConstraintValueInfo]
 
     # The first platform is what an action without a request resolves to.
     return [
         DefaultInfo(),
         ExecutionPlatformRegistrationInfo(platforms = [
-            _platform(ctx.label.raw_target(), {}, REQUEST),
+            _platform(ctx.label.raw_target(), {}, SYNC_REQUEST),
             _platform(compile.label.raw_target(), {compile.setting.label: compile}, COMPILE_REQUEST),
+            _platform(project.label.raw_target(), {project.setting.label: project}, PROJECT_REQUEST),
         ]),
     ]
 
 preparation_executor = rule(impl = _executor, attrs = {
     "compile": attrs.dep(providers = [ConstraintValueInfo]),
+    "project": attrs.dep(providers = [ConstraintValueInfo]),
 })
 
 def _action(ctx, mode, output, *inputs):
@@ -107,6 +110,7 @@ def preparation(request):
         exporter = ":exporter",
         request = request + "/projections.json",
         script = "action.py",
+        exec_compatible_with = [":project"],
     )
     if native.glob([request + "/sync/request.json"]):
         build_inputs(

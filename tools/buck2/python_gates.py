@@ -23,6 +23,8 @@ def python_gates(out, reads, root):
         "bootstrap.py", "bootstrap_config_exporter.py", "merging.py", "project_config.py", "remote_prepare.py",
         "pins.json",
     )] + product + ["tools/native-toolchain/llvm_lock.py", "tools/check_boundaries.py", "tools/check_file_lengths.py"]
+    out.append("\n" + call("hirsel_script_test", name="test-buck2-preparation", script="tools/tests/buck2_preparation.py",
+                            data=sync_test_sources, needs_llvm=False))
     out.append("\n" + call("hirsel_script_test", name="test-native-scratch-tools", script="tools/tests/buck2_sync.py",
                             args=["AtomicScratch", "ProductionFeatures", "CargoUnits", "ExecutorConfiguration", "ProjectionStamp", "AppleTargetRecords",
                                   "CompilerSourceLists"],

@@ -192,7 +192,15 @@ def load(root: Path) -> dict:
         stamp = json.loads((root / STAMP).read_text())
     except (OSError, ValueError):
         return {}
-    return stamp.get('parts', {}) if isinstance(stamp, dict) else {}
+    parts = stamp.get('parts') if isinstance(stamp, dict) else None
+    if not isinstance(parts, dict) or stamp.get('sha256') != checksum(parts):
+        return {}
+    return parts
+
+
+def checksum(parts: dict) -> str:
+    """Detect damaged observations, including a dropped file or probe."""
+    return digest(json.dumps(parts, sort_keys=True).encode())
 
 
 def write(path: Path, content: bytes | str) -> None:
@@ -219,13 +227,22 @@ def record(root: Path, part: str, reads: Reads) -> None:
 
 
 def save(root: Path, parts: dict) -> None:
-    write(root / STAMP, json.dumps({'parts': parts}, indent=1, sort_keys=True) + '\n')
+    stamp = {'parts': parts, 'sha256': checksum(parts)}
+    write(root / STAMP, json.dumps(stamp, indent=1, sort_keys=True) + '\n')
 
 
 def stale(root: Path, *, refresh: bool = False) -> list[str]:
     """The parts whose outputs are missing, edited, or generated from inputs
     that read differently now."""
     parts = load(root)
+    found, changed = validate(root, parts)
+    if refresh and changed:
+        save(root, parts)
+    return found
+
+
+def validate(root: Path, parts: dict) -> tuple[list[str], bool]:
+    """Recheck a candidate stamp in memory, refreshing only validated parts."""
     found = []
     changed = False
     for part in PARTS:
@@ -235,12 +252,10 @@ def stale(root: Path, *, refresh: bool = False) -> list[str]:
         if not (entry and all(current_outputs.values()) and entry.get('outputs') == current_outputs
                 and unchanged(root, entry['reads'], updates)):
             found.append(part)
-        elif refresh and updates:
+        elif updates:
             entry['reads']['files'].update(updates)
             changed = True
-    if changed:
-        save(root, parts)
-    return found
+    return found, changed
 
 
 def current(root: Path) -> bool:

@@ -5,9 +5,8 @@
                   packages that closure names.
     projections   the exporter runs over the manifests project_config.inputs
                   collects.
-    build inputs  sync.py runs over the files whose contents it reads
-                  (reads_contents); every other file is sent as a name, which
-                  is all sync.py may ask of it.
+    build inputs  sync.py sees raw inputs, Rust inventory observations and
+                  the names of files it can only probe.
 
 A commit that changes none of an action's inputs takes its result from the
 action cache. preparation/action.py refuses a run in which sync.py read a file
@@ -73,6 +72,49 @@ def reads_contents(name):
             or name.startswith(('.cargo/', 'third-party/'))
             or name.startswith('tools/') and path.suffix in ('.py', '.json', '.lock', '.bzl')
             or '/' not in name and fnmatch(name, 'NOTICES*.md'))
+
+
+def inventory_source(data):
+    """A small source with exactly the same inventory facts, or None for raw bytes.
+
+    Only the inventory scans these files. Cargo discovers targets by name.
+    Keep the worker's ordinary scanner as the authority, including when that
+    scanner changes. Macro literals can overlap other matches, so keep those
+    files intact, as well as inputs whose decoding depends on the caller.
+    """
+    try:
+        facts = generated.scan(generated.decode(data))
+    except UnicodeDecodeError:
+        return None
+    if facts.prefixes:
+        return None
+    lines = [f'include!("{name}");' for name in facts.includes]
+    lines.extend(f'#[path = "{name}"]' for name in facts.modules)
+    if facts.guard:
+        lines.append('install!();')
+    if facts.doctests:
+        lines.append('/// ```')
+    source = '\n'.join(lines)
+    if generated.scan(source) != facts:
+        return None
+    return source.encode(), facts.signature()
+
+
+def project_sources(sources):
+    """Narrow only the sync archive. Never project the exporter or a raw input."""
+    import apple_records
+
+    observations = {}
+    for name, path in sources.items():
+        if not name.startswith('crates/') or not name.endswith('.rs') or name == apple_records.RUST:
+            continue
+        data = path.read_bytes()
+        projected = inventory_source(data)
+        if projected is not None:
+            source, signature = projected
+            sources[name] = source
+            observations[name] = generated.digest(source), signature, generated.digest(data)
+    return observations
 
 
 def sync_sources():
@@ -196,6 +238,7 @@ def write_sync(scratch, env, lock, arguments):
     if not (HERE / 'bin/reindeer').is_file():
         raise ValueError('Reindeer is missing. Run `python3 tools/buck2/prepare.py`.')
     sources, names = sync_sources()
+    observations = project_sources(sources)
     archive(scratch / 'sync/source.tar', sources)
     archive(scratch / 'sync/registry.tar', registry_files(
         env, [package for package in tomllib.loads(lock)['package'] if 'source' in package]))
@@ -208,6 +251,41 @@ def write_sync(scratch, env, lock, arguments):
     (scratch / 'sync/request.json').write_text(json.dumps(
         {'arguments': [argument for argument in arguments if argument != '--if-stale'], 'names': names},
         sort_keys=True))
+    return observations
+
+
+def install_sync(root, output, observations):
+    """Bind the RE result to the actual checkout before publishing its stamp."""
+    import apple_records
+
+    parts = generated.load(output)
+    if parts.keys() != generated.PARTS.keys():
+        raise ValueError('missing or corrupt RE inventory stamp')
+    for part, entry in parts.items():
+        reads = entry['reads']
+        if not reads['sources'].keys() <= reads['files'].keys():
+            raise ValueError(f'RE inventory contains an unbound source observation: {part}')
+        for name in reads['files'].keys() & observations.keys():
+            sent, signature, original = observations[name]
+            # A raw read (even in addition to a scan) has no source signature.
+            if reads['files'][name] != sent or reads['sources'].get(name) != signature:
+                raise ValueError(f'RE inventory read unexpected Rust contents: {name}')
+            reads['files'][name] = original
+    expected = {name: checksum for entry in parts.values() for name, checksum in entry['outputs'].items()}
+    for name in (apple_records.RUST, apple_records.STARLARK):
+        expected[name] = parts['first-party']['reads']['files'][name]
+    files = {name: (output / name).read_bytes()
+             for name in (*generated.BUILD_INPUTS, apple_records.RUST, apple_records.STARLARK)}
+    if {name: generated.digest(data) for name, data in files.items()} != expected:
+        raise ValueError('corrupt RE inventory outputs')
+    for name, data in files.items():
+        generated.write(root / name, data)
+    # Re-read local bytes even on a cache hit. Changes since archiving still
+    # have to pass the ordinary source, raw, glob, probe and output checks.
+    stale, _ = generated.validate(root, parts)
+    if stale:
+        raise ValueError('build inputs changed during RE generation. Run `python3 tools/buck2/prepare.py`.')
+    generated.save(root, parts)
 
 
 def run(executable, env, *, destination=None, sync=None):
@@ -226,7 +304,7 @@ def run(executable, env, *, destination=None, sync=None):
         write_exporter(scratch, env, lock)
         (scratch / 'projections.json').write_text(json.dumps(project_config.inputs(ROOT), sort_keys=True))
         if sync is not None:
-            write_sync(scratch, env, lock, sync)
+            observations = write_sync(scratch, env, lock, sync)
         target = PROJECTIONS if sync is None else BUILD_INPUTS
         outputs = json.loads(subprocess.check_output([
             executable, 'build', '--remote-only', '--show-json-output',
@@ -237,13 +315,7 @@ def run(executable, env, *, destination=None, sync=None):
         if destination is not None:
             generated.write(destination, (ROOT / outputs['root' + PROJECTIONS]).read_bytes())
         if sync is not None:
-            import apple_records
-
-            output = ROOT / outputs['root' + BUILD_INPUTS]
-            for name in (*generated.BUILD_INPUTS, apple_records.RUST, apple_records.STARLARK, generated.STAMP):
-                generated.write(ROOT / name, (output / name).read_bytes())
-            if generated.stale(ROOT):
-                raise ValueError('build inputs changed during RE generation. Run `python3 tools/buck2/prepare.py`.')
+            install_sync(ROOT, ROOT / outputs['root' + BUILD_INPUTS], observations)
     finally:
         shutil.rmtree(scratch)
 

@@ -51,12 +51,18 @@ and configures execution. On RE, preparation is three actions, each keyed on
 what it reads (`remote_prepare.py`): the config exporter built from its crate
 closure, the projections that exporter writes for the config manifests, and
 the build files `sync.py` generates from the Cargo manifests, Rust sources and
-tool pins. A commit that changes none of an action's inputs, such as an edit
-to a `.hirsel` file, takes its result from the action cache. They use the
+tool pins. For inventory scans under `crates/`, the sync archive uses a
+short source only when it scans identically to the original. File names,
+the raw Apple record, macro-literal sources and undecodable files stay exact.
+The exporter still builds from the full bytes of its crate closure. A fresh
+checkout can therefore reuse sync after a function edit. Before saving a
+local stamp, preparation checks the returned source digests and observations,
+then rechecks the checkout and all generated outputs. The actions use the
 pinned Rust toolchain and locked crate archives. If the Cargo registry is
-missing those inputs, run `cargo fetch --locked` once. The exporter and the
-build files request 2 CPUs and 768 MiB; the exporter's Cargo build requests 4
-CPUs and 1 GiB. Preparation writes the projections before installing LLVM. The wrapper directs you to preparation when the LLVM
+missing those inputs, run `cargo fetch --locked` once. Building the exporter
+requests 2 CPUs and 1 GiB, with bursts to 4 CPUs on Kiln. Running it requests
+1 CPU and 768 MiB. Generating build files requests 2 CPUs and 768 MiB.
+Preparation writes the projections before installing LLVM. The wrapper directs you to preparation when the LLVM
 receipt or a required file is missing or stale.
 
 A pool's endpoint and credentials never enter the repository. `prepare.py`
