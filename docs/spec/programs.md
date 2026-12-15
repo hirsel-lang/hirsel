@@ -673,9 +673,9 @@ constant numbered at its first reference, in number order.
 
 Every enumeration is written with a tag from a fixed, append-only table, and every count and
 index as unsigned LEB128. The body starts with the seven ASCII bytes `HIRBODY`, a zero byte
-and its normal-form version as a 16-bit little-endian number. Version 8 bodies hold
+and its normal-form version as a 16-bit little-endian number. Version 14 bodies hold
 retained code ([PROG-6](#prog-6-one-meaning)), constant slots, typed unwrap operands, the
-signature each callable row states and the pointee each pointer states. A reader accepts version 8 only.
+signature each callable row states and the pointee each pointer states. A reader accepts version 14 only.
 Each value has exactly one encoding: a reader refuses a LEB128 number with a redundant byte,
 an unknown tag, a list out of its required order or with a repeat, or bytes left over at the
 end. Decoding and re-encoding a body gives the same bytes. Its
@@ -721,7 +721,10 @@ program, and is refused before anything is assembled from it.
 **Builtins.** A core function the compiler implements has no checked IR. Its address is
 `H("hirsel.code-builtin.v1", e ‖ n)`, where `e` is its identity encoding and `n` its semantics
 number, a 32-bit little-endian number that starts at 1 and rises whenever the compiler changes
-what the builtin does. Every reachable use of such a function is a slot bound `Builtin(n)`:
+what the builtin does. `map.strong` and `map.hash` of a composite key lower to a call of the key
+type's generated hash instance; a change to that instance's body alone leaves their numbers and
+operations as they are, because the instance's own address, bound in the caller's group, carries
+the change. Every reachable use of such a function is a slot bound `Builtin(n)`:
 a call the compiler lowers inline, as for `float.widen`, a function value of it, and a
 descriptor of it alike. The lowered operations stay in the body as well. An engine implements
 each builtin at the numbers it lists and refuses a program that binds any other; it never runs

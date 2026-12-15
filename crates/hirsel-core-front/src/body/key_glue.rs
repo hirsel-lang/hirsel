@@ -1590,9 +1590,7 @@ impl Derive<'_> {
                 self.runtime(c, RtOp::MapHashAddBytes, &[state, data, len]);
             }
             FieldTy::Seq(item) => self.fold_sequence(c, item, p, true, None, state)?,
-            FieldTy::Array(item, len) => {
-                self.fold_sequence(c, item, p, false, Some(*len), state)?
-            }
+            FieldTy::Array(item, len) => self.fold_array(c, item, p, *len, state)?,
             FieldTy::Box(t) | FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t) => {
                 let nty = node_ptr(self.module, field.clone());
                 let node = c.read_at(p, nty);
@@ -1644,8 +1642,7 @@ impl Derive<'_> {
                 self.runtime(c, RtOp::MapHashAddBytes, &[state, bytes, len]);
             }
             FieldTy::Array(item, count) => {
-                let len = c.constant(*count);
-                at = self.fold_packed_sequence(c, item, blob, at, width, len, state)?;
+                at = self.fold_packed_array(c, item, blob, at, width, *count, state)?;
             }
             FieldTy::FixedSpan(item) | FieldTy::SeqSpan(item) | FieldTy::IndexedSpan(item) => {
                 let len = Self::packed_count(c, blob, at, width);

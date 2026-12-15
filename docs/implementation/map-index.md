@@ -120,6 +120,15 @@ k_s, of the same structural stream that `map.hash` reads for the key (SEM-5). `m
 is unchanged. It is the SipHash-1-3 of that stream under the run key, and it does not place
 keys.
 
+A run of n bytes enters the structural stream as the word n, then each full 8-byte group as a
+little-endian word, then, when n mod 8 ≠ 0, the last n mod 8 bytes as one little-endian word
+with zero bytes above them. A `u8` sequence (`String`, `Bytes`, `List[u8]`) and a fixed byte
+array `Inline[u8, n]` both enter this way, so a fixed byte array gives the same words as
+`Bytes` holding the same bytes, at any offset in its key. The compiler emits these words as
+inline `MapHashAddWord` operations for n ≤ 64 and as one `MapHashAddBytes` above that; both
+give the same stream. A fixed array of any other item type enters as the word n followed by
+each item's words.
+
 **Derived keys.** The run's Map key K is 128 bits the launcher draws from host entropy at
 entry, in every run, a replay included. It is not an input at the replay point
 ([CAP-8](../spec/capabilities.md#cap-8-the-replay-point)), no recording holds it, and a replay
@@ -160,9 +169,19 @@ Known answers, with K = `00 01 … 0f`:
 | strong bytes of `a` | `9b4f3fea3a32bb74` |
 | strong bytes of `abcdefghi` | `687d6af59de6e421` |
 | strong bytes of `abcdefghijklmnopq` | `4427af8d97cca0dd` |
+| strong word of `Inline[u8, 0]` | `e8b70260e432308d` |
+| strong word of `Inline[u8, 1]` holding `00` | `937595d24088f37c` |
+| strong word of `Inline[u8, 7]` holding `00 01 … 06` | `33db8904357bce14` |
+| strong word of `Inline[u8, 8]` holding `00 01 … 07` | `9d02b8f93aec0d1a` |
+| strong word of `Inline[u8, 9]` holding `00 01 … 08` | `1beca06a1d13d126` |
+| strong word of `Inline[u8, 64]` holding `00 01 … 3f` | `d7e95c2ea7996c75` |
+| strong word of `Inline[u8, 65]` holding `00 01 … 40` | `12e2b3a0d8a40163` |
+| strong word of `(0xffu8, x)`, x the `Inline[u8, 9]` above | `31f04f711ae746fd` |
 
 The byte class's 8- and 16-byte answers are its boundaries: r = 8 has no w1, and n = 16 takes no
-chunk.
+chunk. Each `Inline[u8, n]` answer is also the strong word of `Bytes` holding the same bytes: the
+empty array gives the stream of the word 0 alone, and n = 64 and n = 65 lie on either side of the
+inline fold. The tuple's stream is the word `0xff`, then the array's words.
 
 **Probing.** From the home group g0, a probe visits the groups g(i+1) = (g(i) + i + 1) & (G − 1).
 Because G is a power of two, these are a permutation of the groups in G visits. The group number

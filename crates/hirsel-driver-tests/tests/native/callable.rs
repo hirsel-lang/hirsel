@@ -41,7 +41,8 @@ fn generic_relay_llvm() {
     generic_relay(Backend::Llvm);
 }
 
-fn map_churn(backend: Backend) {
+/// Builds and runs `source`'s `main` against a copy of core whose `map` module ends with `extra`.
+fn run_with_map(backend: Backend, extra: &str, source: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
     let core = dir.path().join("core");
@@ -53,16 +54,11 @@ fn map_churn(backend: Backend) {
         }
     }
     let map = core.join("map.hirsel");
-    let mut source = std::fs::read_to_string(&map).unwrap();
-    source.push_str(include_str!(
-        "../../../../core/front/fixtures/map-test-capacity.hirsel"
-    ));
+    let mut map_source = std::fs::read_to_string(&map).unwrap();
+    map_source.push_str(extra);
     std::fs::remove_file(&map).unwrap();
-    std::fs::write(map, source).unwrap();
-    let mut request = source_request(
-        include_str!("../../../../core/front/fixtures/map-churn.hirsel"),
-        dir.path(),
-    );
+    std::fs::write(map, map_source).unwrap();
+    let mut request = source_request(source, dir.path());
     request.inputs.packages[1] = PackageManifest::directory(&core, package("core"), true).unwrap();
     let product = Driver::new(hirsel_compiler_id::IDENTITY)
         .check(request, &mut Meter::new(false))
@@ -72,6 +68,14 @@ fn map_churn(backend: Backend) {
         .build(&entry, &native_options(backend, dir.path()))
         .unwrap();
     run_clean(&built.executable, 0);
+}
+
+fn map_churn(backend: Backend) {
+    run_with_map(
+        backend,
+        include_str!("../../../../core/front/fixtures/map-test-capacity.hirsel"),
+        include_str!("../../../../core/front/fixtures/map-churn.hirsel"),
+    );
     ordered_case(
         backend,
         include_str!("../../../../core/front/cases/body/map-churn-owners.hirsel"),
@@ -86,6 +90,25 @@ fn map_churn_cranelift() {
 #[ignore = "explicit native integration target"]
 fn map_churn_llvm() {
     map_churn(Backend::Llvm);
+}
+/// A fixed byte array hashes as its bytes do as `Bytes`, through the inline word folds up to 64
+/// bytes and the byte-hash call above, at offset 0 and at odd offsets inside records.
+fn fixed_byte_array_folds(backend: Backend) {
+    run_with_map(
+        backend,
+        include_str!("../../../../core/front/fixtures/map-test-strong.hirsel"),
+        include_str!("../../../../core/front/fixtures/map-strong-byte-arrays.hirsel"),
+    );
+}
+#[test]
+#[ignore = "explicit native integration target"]
+fn fixed_byte_array_folds_cranelift() {
+    fixed_byte_array_folds(Backend::Cranelift);
+}
+#[test]
+#[ignore = "explicit native integration target"]
+fn fixed_byte_array_folds_llvm() {
+    fixed_byte_array_folds(Backend::Llvm);
 }
 fn bytes_callable(backend: Backend) {
     ordered_case(

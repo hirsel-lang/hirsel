@@ -3,8 +3,8 @@ use crate::core_dir;
 use hirsel_core_eval as eval;
 use hirsel_core_front::Program;
 
-#[test]
-fn churn_capacity_and_order() {
+/// A copy of core whose `map` module ends with `extra`.
+fn core_with_map(extra: &str) -> tempfile::TempDir {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     for file in std::fs::read_dir(core_dir()).unwrap() {
@@ -15,11 +15,18 @@ fn churn_capacity_and_order() {
     }
     let map = dir.join("map.hirsel");
     let mut source = std::fs::read_to_string(&map).unwrap();
-    source.push_str(include_str!(
-        "../../../core/front/fixtures/map-test-capacity.hirsel"
-    ));
+    source.push_str(extra);
     std::fs::remove_file(&map).unwrap();
     std::fs::write(map, source).unwrap();
+    scratch
+}
+
+#[test]
+fn churn_capacity_and_order() {
+    let scratch = core_with_map(include_str!(
+        "../../../core/front/fixtures/map-test-capacity.hirsel"
+    ));
+    let dir = scratch.path();
     let (index, inputs) = inputs_with_core(
         include_str!("../../../core/front/fixtures/map-churn.hirsel"),
         dir,
@@ -177,5 +184,79 @@ fn probe(k: u64, right: u64) -> bool {
     for (k, right, expected) in [(1, 3, 1), (1, 4, 0), (0, 3, 0)] {
         let report = eval::run(&module, functions["probe"], &[k, right], 1 << 20);
         assert_eq!(report.outcome, eval::Outcome::Returned(vec![expected]));
+    }
+}
+
+/// `Inline[u8, N]` keys hash the words `map_hash::State::bytes` gives their N bytes: the
+/// length, each full little-endian word, then the zero-padded tail. That holds for the inline
+/// word folds up to 64 bytes and the byte-hash call above, at offset 0 and at odd offsets.
+#[test]
+fn fixed_byte_arrays_fold_the_bytes_stream() {
+    use hirsel_core_layout::map_hash::State;
+
+    const SIZES: [u64; 24] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 56, 63, 64, 65, 72, 100, 256, 257,
+    ];
+    const OFFSET: [u64; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 33, 64, 65];
+    let core = core_with_map(include_str!(
+        "../../../core/front/fixtures/map-test-strong.hirsel"
+    ));
+    let (program, functions) = crate::SourceProgram::lower_with_core(
+        include_str!("../../../core/front/fixtures/map-strong-byte-arrays.hirsel"),
+        None,
+        core.path(),
+    );
+    let run = |key: [u8; 16], name: &str, args: &[u64]| {
+        let (report, _) = eval::run_map_observed(&program, functions[name], args, 1 << 24, key);
+        match report.outcome {
+            eval::Outcome::Returned(words) => words[0],
+            other => panic!("{name}{args:?}: {other:?}"),
+        }
+    };
+
+    // The known answers in docs/implementation/map-index.md: run key 00 01 … 0f, bytes 00 01 ….
+    let spec_key = std::array::from_fn(|i| i as u8);
+    for (name, want) in [
+        ("h0", 0xe8b70260e432308d),
+        ("h1", 0x937595d24088f37c),
+        ("h7", 0x33db8904357bce14),
+        ("h8", 0x9d02b8f93aec0d1a),
+        ("h9", 0x1beca06a1d13d126),
+        ("h64", 0xd7e95c2ea7996c75),
+        ("h65", 0x12e2b3a0d8a40163),
+    ] {
+        assert_eq!(run(spec_key, name, &[0, 1]), want, "{name}");
+    }
+    assert_eq!(run(spec_key, "tagged9", &[0xff, 0, 1]), 0x31f04f711ae746fd);
+
+    let key = [0x5a; 16];
+    let strong = hirsel_core_layout::map_index::derive(&key).2;
+    let bytes =
+        |n: u64, seed: u64, step: u64| (0..n).map(|i| (i * step + seed) as u8).collect::<Vec<_>>();
+    for (seed, step) in [(1, 37), (200, 37), (0, 1)] {
+        for n in SIZES {
+            let want = hirsel_core_layout::map_hash::bytes(&strong, &bytes(n, seed, step));
+            assert_eq!(run(key, &format!("h{n}"), &[seed, step]), want, "N={n}");
+        }
+        for n in OFFSET {
+            let lead = if n % 2 == 0 { n + 1 } else { n + 2 };
+            let mut s = State::new(&strong);
+            s.bytes(&bytes(lead, seed + 1, step));
+            s.bytes(&bytes(n, seed, step));
+            assert_eq!(
+                run(key, &format!("o{n}"), &[seed, step]),
+                s.finish(),
+                "at {lead}, N={n}"
+            );
+        }
+        let mut s = State::new(&strong);
+        s.word(seed);
+        s.bytes(&bytes(9, seed, step));
+        assert_eq!(
+            run(key, "tagged9", &[seed, seed, step]),
+            s.finish(),
+            "tuple"
+        );
+        assert_eq!(run(key, "mismatches", &[seed, step]), 0);
     }
 }
