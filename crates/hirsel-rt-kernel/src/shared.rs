@@ -699,3 +699,7 @@ mod intern_tests {
         assert!(ids.iter().all(|a| *a == id.addr()));
     }
 }
+
+#[cfg(test)]
+#[path = "shared_tests.rs"]
+mod shared_tests;
