@@ -3,6 +3,7 @@ use hirsel_core_ir::{Counted, HostOp, RtOp};
 use hirsel_core_layout::flow::Op as FlowOp;
 mod argon2;
 mod binding;
+mod carrier_view;
 mod cell;
 mod charge;
 mod code;
@@ -178,7 +179,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.stop(kernel, vals, n)
             }
             Kernel::StringShorten => self.string_shorten(vals, n),
-            Kernel::CarrierView => self.runtime_carrier_view(vals[0]?, result, n),
+            Kernel::CarrierView => self.carrier_view(vals[0]?, result, n),
             Kernel::CarrierMove => {
                 self.consume(vals[0], n);
                 self.temp(result, vals[0]);
@@ -1128,23 +1129,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
 }
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
-    fn runtime_carrier_view(&mut self, value: ValueId, result: TyId, n: NodeId) -> Option<ValueId> {
-        let id = match self.rep(result) {
-            Ok(Rep::Place(id)) => id,
-            Ok(_) => {
-                self.gap(n, "a carrier view needs its value place");
-                return None;
-            }
-            Err(what) => {
-                self.gap(n, what);
-                return None;
-            }
-        };
-        let to = self.new_slot(PlaceTy::Declared(id), n);
-        self.install_view(to, self.bare(result), value, n)?;
-        Some(self.pointer(to, n))
-    }
-
     fn runtime_args_get(
         &mut self,
         vals: &[Option<ValueId>],
