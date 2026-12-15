@@ -139,9 +139,11 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
   perform zero heap allocations (`noalloc`), report `HintsOverflow(observed)` rather than
   ranking a truncated prefix, enforce
   `min(out_spare, member.credit, max_take_bytes, class_remaining)` before issuing
-  `host.shared_take_selected` so excess bytes and credit stay intact on the socket, and
-  refuse stale decisions with `StaleDecision` after deferral, reclassification, rank or
-  credit changes, or consumption.
+  `host.shared_take_selected` via pre-allocated power-of-two scratch tiers with delta-only
+  length adjustment (O(1) with zero prefix writes on warm same-cap and dry calls, strictly
+  O(cap) worst-case prefix adjustment) so excess bytes and credit stay intact on the
+  socket, and refuse stale decisions with `StaleDecision` after deferral,
+  reclassification, rank or credit changes, or consumption.
 - **Pre-issue refusals.** Non-credit/unbounded, served, and simulated transports as well as
   recorded runs and zero-room buffers are refused before issuing host discovery or reads.
   Native credit-controlled TLS members surface incomplete-record `TimedOut` as

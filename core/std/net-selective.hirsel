@@ -140,14 +140,20 @@ pub opaque type SelectScheduler {
     pending_max_bytes: u64
 }
 
+type SelectiveScratchPool {
+    tiers: List[Bytes],
+    reserved_bytes: u64,
+    prefix_bytes_filled: u64
+}
+
 /// Live selective `SharedReceive` paired with its monotonic-key
 /// `SelectScheduler`, caller-owned discovery hint scratch buffer, and
-/// pre-allocated byte-cap staging buffer.
+/// pre-allocated power-of-two tiered byte-cap staging buffers.
 pub opaque type SelectiveSet {
     shared: SharedReceive,
     sched: SelectScheduler,
     hints: List[u64],
-    step_scratch: Bytes
+    scratch: SelectiveScratchPool
 }
 
 /// Separate-class-sets FIFO control over `SharedReceive`.
@@ -167,7 +173,7 @@ pub opaque type ClassSetControl {
     host_key_logical: Map[u64, u64],
     logical_to_host: Map[u64, u64],
     rounds_completed: u64,
-    step_scratch: Bytes
+    scratch: SelectiveScratchPool
 }
 
 /// Return the monotonic host key carried by `ticket`.
@@ -231,6 +237,56 @@ fn selective_scratch_target(classes: List[ServiceClass]) -> u64 noalloc {
         }
     }
     selective_min_u64(max_cap, SELECTIVE_SCRATCH_MAX_BYTES)
+}
+
+fn selective_scratch_tier_index(cap: u64, tier_count: u64) -> u64 noalloc {
+    if cap <= 1 || tier_count <= 1 {
+        return 0u64
+    }
+    let needed: u64 = 64u64 - (int.widen(int.leading_zeros(cap - 1)) : u64)
+    let last = tier_count - 1
+    if needed >= last {
+        last
+    } else {
+        needed
+    }
+}
+
+fn new_selective_scratch_pool(classes: List[ServiceClass]) -> SelectiveScratchPool {
+    let target = selective_scratch_target(classes)
+    let top_tier: u64 = if target <= 1 {
+        0u64
+    } else {
+        64u64 - (int.widen(int.leading_zeros(target - 1)) : u64)
+    }
+    let tier_count = top_tier + 1
+    let mut tiers: List[Bytes] = list.with_capacity(tier_count)
+    let mut reserved_bytes: u64 = 0
+    for i in 0u64 .. tier_count {
+        let tier_cap = selective_min_u64(1u64 << i, target)
+        let buf: Bytes = list.with_capacity(tier_cap)
+        reserved_bytes += list.capacity(buf)
+        list.push(mut tiers, take buf)
+    }
+    SelectiveScratchPool(tiers: take tiers, reserved_bytes, prefix_bytes_filled: 0)
+}
+
+fn prepare_scratch_tier(mut pool: SelectiveScratchPool, tier_idx: u64, cap: u64) -> u64 noalloc {
+    let tier_cap = list.capacity(pool.tiers[tier_idx])
+    let prefix = if cap < tier_cap {
+        tier_cap - cap
+    } else {
+        0u64
+    }
+    let cur_len = list.len(pool.tiers[tier_idx])
+    if cur_len > prefix {
+        list.truncate(mut pool.tiers[tier_idx], prefix)
+    } else if cur_len < prefix {
+        let delta = prefix - cur_len
+        let _ = list.fill_within(mut pool.tiers[tier_idx], delta, 0u8)
+        pool.prefix_bytes_filled += delta
+    }
+    prefix
 }
 
 /// Construct a new selective-receive service-class scheduler.
@@ -820,12 +876,12 @@ pub fn new_selective_set(
         initial_capacity
     }
     let hints: List[u64] = list.with_capacity(hint_cap)
-    let step_scratch: Bytes = list.with_capacity(selective_scratch_target(classes))
+    let scratch = new_selective_scratch_pool(classes)
     Ok(SelectiveSet(
         shared: take shared,
         sched: take sched,
         hints: take hints,
-        step_scratch: take step_scratch,
+        scratch: take scratch,
     ))
 }
 
@@ -953,6 +1009,16 @@ pub fn selective_class_remaining(
     select_class_remaining(set.sched, class_id)
 }
 
+/// Total pre-allocated byte capacity across `set`'s tiered byte-cap scratch buffers.
+pub fn selective_scratch_reserved_bytes(set: SelectiveSet) -> u64 noalloc {
+    set.scratch.reserved_bytes
+}
+
+/// Cumulative prefix padding bytes written across `set`'s tiered scratch buffers.
+pub fn selective_scratch_prefix_bytes_filled(set: SelectiveSet) -> u64 noalloc {
+    set.scratch.prefix_bytes_filled
+}
+
 /// Service one previously selected `ticket` into `out` with zero allocations.
 ///
 /// Enforces `min(out_spare, member.credit, max_take_bytes, class_remaining)`
@@ -971,28 +1037,20 @@ pub fn selective_take(
     let taken = if out_spare <= cap {
         host.shared_take_selected(mut set.shared, hk, mut out)
     } else {
-        let scratch_cap = list.capacity(set.step_scratch)
-        let prefix = if cap < scratch_cap {
-            scratch_cap - cap
-        } else {
-            0u64
-        }
-        list.clear(mut set.step_scratch)
-        if prefix != 0 {
-            let _ = list.fill_within(mut set.step_scratch, prefix, 0u8)
-        }
-        let res = host.shared_take_selected(mut set.shared, hk, mut set.step_scratch)
+        let tier_idx = selective_scratch_tier_index(cap, list.len(set.scratch.tiers))
+        let prefix = prepare_scratch_tier(mut set.scratch, tier_idx, cap)
+        let res = host.shared_take_selected(mut set.shared, hk, mut set.scratch.tiers[tier_idx])
         if let Ok(n) = res {
             if n != 0 {
                 let _ = list.fill_within(mut out, n, 0u8)
                 list.copy_from_slice(
                     mut out,
                     old_len,
-                    list.slice(set.step_scratch, prefix, prefix + n),
+                    list.slice(set.scratch.tiers[tier_idx], prefix, prefix + n),
                 )
+                list.truncate(mut set.scratch.tiers[tier_idx], prefix)
             }
         }
-        list.clear(mut set.step_scratch)
         res
     }
     match taken {
@@ -1098,7 +1156,7 @@ pub fn new_class_set_control(
         }
         list.push(mut sets, take sr)
     }
-    let step_scratch: Bytes = list.with_capacity(selective_scratch_target(classes))
+    let scratch = new_selective_scratch_pool(classes)
     Ok(ClassSetControl(
         set_id: unique.new(),
         sets: take sets,
@@ -1111,8 +1169,18 @@ pub fn new_class_set_control(
         host_key_logical: map.new(),
         logical_to_host: map.new(),
         rounds_completed: 0,
-        step_scratch: take step_scratch,
+        scratch: take scratch,
     ))
+}
+
+/// Total pre-allocated byte capacity across `ctl`'s tiered byte-cap scratch buffers.
+pub fn class_set_scratch_reserved_bytes(ctl: ClassSetControl) -> u64 noalloc {
+    ctl.scratch.reserved_bytes
+}
+
+/// Cumulative prefix padding bytes written across `ctl`'s tiered scratch buffers.
+pub fn class_set_scratch_prefix_bytes_filled(ctl: ClassSetControl) -> u64 noalloc {
+    ctl.scratch.prefix_bytes_filled
 }
 
 /// Add a credit-controlled read half to the `SharedReceive` for `class_id`,
@@ -1209,28 +1277,20 @@ fn try_take_from_class_set(
     let taken = if spare <= cap {
         host.shared_take(mut ctl.sets[c_idx], mut out)
     } else {
-        let scratch_cap = list.capacity(ctl.step_scratch)
-        let prefix = if cap < scratch_cap {
-            scratch_cap - cap
-        } else {
-            0u64
-        }
-        list.clear(mut ctl.step_scratch)
-        if prefix != 0 {
-            let _ = list.fill_within(mut ctl.step_scratch, prefix, 0u8)
-        }
-        let res = host.shared_take(mut ctl.sets[c_idx], mut ctl.step_scratch)
+        let tier_idx = selective_scratch_tier_index(cap, list.len(ctl.scratch.tiers))
+        let prefix = prepare_scratch_tier(mut ctl.scratch, tier_idx, cap)
+        let res = host.shared_take(mut ctl.sets[c_idx], mut ctl.scratch.tiers[tier_idx])
         if let Ok((_, n)) = res {
             if n != 0 {
                 let _ = list.fill_within(mut out, n, 0u8)
                 list.copy_from_slice(
                     mut out,
                     old_len,
-                    list.slice(ctl.step_scratch, prefix, prefix + n),
+                    list.slice(ctl.scratch.tiers[tier_idx], prefix, prefix + n),
                 )
+                list.truncate(mut ctl.scratch.tiers[tier_idx], prefix)
             }
         }
-        list.clear(mut ctl.step_scratch)
         res
     }
     match taken {
