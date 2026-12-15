@@ -1,6 +1,15 @@
+pub type StageDecline: codec + send =
+    StageDenied
+    | StageStale
+    | StageBusy
+    | StageExpired
+    | StageStartupKeyedRecovery
+
 pub type GenerationRefusal: send =
     GenerationBusy
     | GenerationExpired
+    | GenerationDenied
+    | GenerationStartupKeyedRecovery
     | GenerationUncertain
     | GenerationRefused(OpenError)
 
@@ -194,6 +203,77 @@ fn restamp_triggers[G: send, H: shareable + inert + send](
     head.trigger_drive = Some(take drive)
 }
 
+fn generation_ready[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    next: Registry[G, H],
+    handle: u64,
+    expected: (u64, u64),
+    activation: u64,
+    predecessor: Bytes,
+    fates: places.Fates,
+    binding: Bytes,
+    control: HeadDrain,
+    deadline: u64,
+) -> Result[(), GenerationRefusal] waits {
+    generation_grants(next, handle)?
+    let Some(keys) = keyed_template_count(next.t) else {
+        return Error(GenerationRefused(Place(Bounds)))
+    }
+    let Some(funded) = keyed_template_count(head.r.t) else {
+        return Error(GenerationRefused(Place(Bounds)))
+    }
+    let restart = keys != 0 && (option.is_none(head.recovery) || keys > funded)
+    if restart {
+        let (
+            take current,
+            take expiry,
+        ) = resident_preflight(
+            mut head.db,
+            next,
+            expected,
+            activation,
+            predecessor,
+            control.fields.witness,
+        )
+            ?=> GenerationRefused
+        let mut stage = store.stage_current_layout(mut head.db)
+            ?=> |take e| GenerationRefused(Store(take e))
+        stage_registered(
+            head.db,
+            mut stage,
+            InstallFrom(clone(fates)),
+            next,
+            head.h,
+            Some(take current),
+            binding,
+            expiry,
+            false,
+        )
+            ?=> GenerationRefused
+    }
+    if host.mono_ns(control.clock) >= deadline {
+        return Error(GenerationExpired)
+    }
+    if option.is_some(drain_window(latest.read(control.window))) {
+        return Error(GenerationBusy)
+    }
+    if restart {
+        generation_grants(next, handle)?
+        return Error(GenerationStartupKeyedRecovery)
+    }
+    Ok(())
+}
+
+fn generation_in_flight[G: send, H: shareable + inert + send](head: Head[G, H]) -> bool {
+    if list.len(head.ports.hub_flights) != 0 {
+        return true
+    }
+    match view head.trigger_drive {
+        Some(drive) => map.len(drive.active) != 0,
+        None => false,
+    }
+}
+
 fn switch_generation[G: send, H: shareable + inert + send, A: send](
     mut head: Head[G, H],
     mut state: HeadLoop,
@@ -202,7 +282,14 @@ fn switch_generation[G: send, H: shareable + inert + send, A: send](
     mut staged: Option[Box[StagedGeneration[G, H]]],
 ) -> Result[(), store.Error] waits {
     let now = host.mono_ns(control.clock)
-    if option.is_none(state.pause) {
+    let deadline = match view staged {
+        Some(candidate) => candidate.deadline,
+        None => return Ok(()),
+    }
+    if option.is_none(state.pause)
+        || now >= deadline
+        || state.closed
+        || option.is_some(drain_window(latest.read(control.window))) {
         let ended = option.unwrap(replace(mut staged, None))
         let why = if now >= ended.deadline {
             GenerationExpired
@@ -210,10 +297,15 @@ fn switch_generation[G: send, H: shareable + inert + send, A: send](
             GenerationBusy
         }
         refuse_generation(take ended, take why)
+        if option.is_some(state.pause) {
+            resume_generation_writes(mut head, mut state, control)
+        }
         return Ok(())
     }
-    if list.len(head.parked) != 0u64 || !store.cutover_settled(mut head.db)? {
-        host.sleep_until(control.clock, int.saturating_add(now, 1000000u64))
+    if generation_in_flight(head)
+        || list.len(head.parked) != 0u64
+        || !store.cutover_settled(mut head.db)? {
+        host.sleep_until(control.clock, order.min(deadline, int.saturating_add(now, 1000000u64)))
         return Ok(())
     }
     if unreleased(head) {
@@ -269,6 +361,24 @@ fn switch_generation[G: send, H: shareable + inert + send, A: send](
         },
         None => None,
     }
+    let ready = generation_ready(
+        mut head,
+        next,
+        handle,
+        expected,
+        activation,
+        predecessor,
+        fates,
+        record.binding,
+        control,
+        deadline,
+    )
+    if let Error(take why) = take ready {
+        // try_send-drop-ok: requester-owned reply
+        let _ = channel.try_send(answer, Error(take why))
+        resume_generation_writes(mut head, mut state, control)
+        return Ok(())
+    }
     let installed = install_resident(
         mut head.db,
         next,
@@ -293,12 +403,17 @@ fn switch_generation[G: send, H: shareable + inert + send, A: send](
             let _ = channel.try_send(answer, Ok(version))
             // The host's dispatch finds this generation only after it published the
             // checkout and routes. No Registry moves and no write resumes before that.
-            let Ok(take applied) = channel.receive(published) else {
+            let Ok(
+                take applied,
+            ) = channel.receive_until(published, At(control.clock, deadline)) else {
                 return Error(Lost)
             }
             // The activation commits outside a write group. Release its snapshot before
             // Regenerate so changed queries and new subscribers see the same durable cut.
             upkeep_release(mut head)?
+            if let Error(_) = generation_grants(next, handle) {
+                return Error(Lost)
+            }
             head.r = take next
             head.r.activation = handle
             if let Some(mut history) = head.desk.history {
@@ -339,6 +454,7 @@ fn switch_generation[G: send, H: shareable + inert + send, A: send](
                     retire_generation(take kept)
                 },
             }
+            transfer_parked_claims(mut head)?
             resume_generation_writes(mut head, mut state, control)
             Ok(())
         },
@@ -438,9 +554,12 @@ fn candidate_reply(
 ) -> HostReply waits {
     match channel.receive(verdict) {
         Ok(Ok(installed)) => PlaceStaged(installed, take description),
+        Ok(Error(GenerationDenied)) => PlaceStageDeclined(StageDenied),
+        Ok(Error(GenerationStartupKeyedRecovery)) => PlaceStageDeclined(StageStartupKeyedRecovery),
+        Ok(Error(GenerationRefused(NotCurrent(_)))) => PlaceStageDeclined(StageStale),
         Ok(Error(GenerationRefused(why))) => PlaceInstallRefused(install_refusal(why)),
-        Ok(Error(GenerationBusy)) => PlaceRefused("StageBusy"),
-        Ok(Error(GenerationExpired)) => PlaceRefused("StageExpired"),
+        Ok(Error(GenerationBusy)) => PlaceStageDeclined(StageBusy),
+        Ok(Error(GenerationExpired)) => PlaceStageDeclined(StageExpired),
         _ => PlaceUncertain,
     }
 }
@@ -507,7 +626,7 @@ fn submit_candidate[G: send, H: shareable + inert + send](
         SessionSwitch[G],
         Option[(Sender[Registry[G, H]], Registry[G, H])],
     ) = match take serving_pool {
-        None => return Error(PlaceRefused("StageBusy")),
+        None => return Error(PlaceStageDeclined(StageBusy)),
         Some(RemotePool(UnitPool(prepare: take prepare, grants: take grants), take stage)) => {
             let publish = prepare_unit_sessions(prepare, place, next_generation, launch)?
             (UnitSessions(take publish, take stage), Some((take grants, take serving)))
@@ -558,10 +677,10 @@ fn submit_candidate[G: send, H: shareable + inert + send](
         published: take published,
     )
     if let Error(_) = channel.try_send(staged, box.new(take candidate)) {
-        return Error(PlaceRefused("StageBusy"))
+        return Error(PlaceStageDeclined(StageBusy))
     }
     if let Error(_) = channel.send(head, StageGeneration) {
-        return Error(PlaceRefused("StageBusy"))
+        return Error(PlaceStageDeclined(StageBusy))
     }
     Ok((take verdict, take description))
 }
@@ -642,12 +761,12 @@ fn prepare_unit_sessions[G: send, H: shareable + inert + send](
         reply: take reply,
     )
     if let Error(_) = conn.send(prepare, take request) {
-        return Error(PlaceRefused("StageBusy"))
+        return Error(PlaceStageDeclined(StageBusy))
     }
     match conn.receive(ready) {
         Ok(Some(take publish)) => Ok(take publish),
         Ok(None) => Error(PlaceInstallRefused(InstallPlace)),
-        Error(_) => Error(PlaceRefused("StageBusy")),
+        Error(_) => Error(PlaceStageDeclined(StageBusy)),
     }
 }
 
