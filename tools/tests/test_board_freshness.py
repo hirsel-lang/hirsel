@@ -640,19 +640,21 @@ class PerfBoardPageTest(unittest.TestCase):
             stage = feed.store.base / "nightly"
             stage.mkdir()
             (stage / "latest.json").write_text(json.dumps({
-                "head": "a" * 40, "outcome": "complete", "measured": 11,
-                "admitted": 12, "admitted_week_ago": 13, "families": {},
+                "night": "2026-12-08", "head": "a" * 40, "outcome": "complete", "reason": None, "measured": 11,
+                "admitted": 12, "admitted_week_ago": 13, "suspects": [], "coverage": {},
             }))
             publish(feed.store, feed.catalog, path)
-            self.assertIn("11/12 admitted rows measured · admitted a week ago 13", path.read_text())
+            self.assertIn("11/12 admitted rows measured · no suspect in 11 measured rows · admitted a week ago 13",
+                          path.read_text())
             self.assertEqual(path.read_text().count("Correctness ·"), 1)
             self.assertEqual(path.read_text().count("Nightly ·"), 1)
             (stage / "latest.json").write_text(json.dumps({
-                "head": "b" * 40, "outcome": "deferred-capacity", "measured": 0,
-                "admitted": 0, "admitted_week_ago": None, "families": {},
+                "night": "2026-12-09", "head": "b" * 40, "outcome": "deferred-capacity", "reason": None,
+                "measured": 0, "admitted": 0, "admitted_week_ago": None, "suspects": [], "coverage": {},
             }))
             publish(feed.store, feed.catalog, path)
-            line = "Nightly · deferred-capacity at bbbbbbbbbbbb · 0 rows admitted · admitted a week ago unavailable"
+            line = ("Nightly · deferred-capacity at bbbbbbbbbbbb · 0 rows admitted · no comparison, so no regression"
+                    " verdict · admitted a week ago unavailable")
             self.assertIn(line, path.read_text().splitlines())
 
     def test_submit_publishes_only_dirty_updates_and_never_blocks_on_renderer_lock(self):

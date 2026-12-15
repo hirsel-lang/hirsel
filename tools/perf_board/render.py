@@ -1,11 +1,15 @@
 """Publish the controller's correctness and nightly performance status."""
 
 from contextlib import suppress
+from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 
 from perf_board import output, wire
-from perf_board.nightly import CORE_STD, CROSS_PLACE_ARMS, CROSS_PLACE_ROWS, OUTCOMES, row_metrics
+from perf_board.nightly import (COUNT, COVERAGE, CORE_STD, CROSS_PLACE_ARMS, CROSS_PLACE_ROWS, FAILED, OUTCOMES,
+                                row_metrics)
+from perf_board.vopr_status import stale_since
 
 CORE_STD_CASES = Path(__file__).resolve().parents[2] / "bench/core-std/cases.json"
 
@@ -14,7 +18,19 @@ SEVERITY = ("failed", "timed-out", "startup-failed", "refused", "unavailable",
             "deferred", "zero-seeds", "partial", "running", "pending", "ok")
 
 
-def correctness(catalog, checks):
+# Each evidence list shows at most this many entries; the night record keeps all of them.
+SHOWN = 10
+
+
+def _safe(text, limit=240):
+    """One line of untrusted text for the page; a cut is marked."""
+    line = " ".join(str(text).split())
+    if len(line) > limit:
+        line = line[:limit] + "… (cut; full text in the record)"
+    return line.translate(str.maketrans({"<": "&lt;", ">": "&gt;", "|": "\\|", "`": "\\`"}))
+
+
+def correctness(catalog, checks, now=None):
     declared = {(suite, subject)
                 for suite, spec in catalog.suites.items()
                 for shard in spec["shards"].values() if shard["kind"] == "check"
@@ -33,6 +49,13 @@ def correctness(catalog, checks):
         expected = [record["expected"] for record in present]
         total = f"/{sum(expected)}" if len(present) == len(selected) and None not in expected else ""
         unit = "seeds" if suite == "vopr" else "checked"
+        since = stale_since(present, now or datetime.now(timezone.utc)) if suite == "vopr" else None
+        if since:
+            # The owner stopped delivering receipts: the last one is history, not tonight's verdict.
+            newest = max(present, key=lambda record: record["finished_at"] or record["started_at"] or "")
+            fields.append(f"{label} stale, no receipt since {since} (last {status}, {checked}{total} {unit}"
+                          f" at {newest['commit'][:8]})")
+            continue
         fields.append(f"{label} {status}, {checked}{total} {unit}")
 
     other = {key[0] for key in declared if key[0] not in ("laws", "vopr")}
@@ -45,9 +68,7 @@ def correctness(catalog, checks):
     if failures:
         newest = max(failures, key=lambda record: (record["finished_at"] or record["started_at"] or "",
                                                    record["job"], record["subject"]))
-        detail = " ".join(newest["first_error"].split())[:240]
-        safe = detail.translate(str.maketrans({"<": "&lt;", ">": "&gt;", "|": "\\|", "`": "\\`"}))
-        fields.append(f"{newest['job']}/{newest['subject']} at {newest['commit'][:8]} · {safe}")
+        fields.append(f"{newest['job']}/{newest['subject']} at {newest['commit'][:8]} · {_safe(newest['first_error'])}")
     return "Correctness · " + " · ".join(fields)
 
 
@@ -62,17 +83,69 @@ def nightly(state):
     previous = report["admitted_week_ago"]
     previous = "unavailable" if previous is None else wire.count(previous, "previously admitted rows")
     commit = wire.digest(report["head"], "nightly head", (40,))
-    wire.require(report["outcome"] in OUTCOMES, "invalid nightly outcome")
+    outcome = report["outcome"]
+    wire.require(outcome in OUTCOMES, "invalid nightly outcome")
     wire.require(measured <= admitted, "nightly measured count exceeds admission")
-    fields = [f"{report['outcome']} at {commit[:12]}",
+    suspects = report["suspects"]
+    fields = [f"{outcome} at {commit[:12]}" + (" (failed run)" if outcome in FAILED else ""),
               f"{measured}/{admitted} admitted rows measured" if admitted else "0 rows admitted"]
-    if frames := report["families"].get("frames"):
-        paired = wire.count(frames["paired"], "paired Frames rows")
-        rows = wire.count(frames["rows"], "Frames rows")
-        over = wire.count(report["frames_over"]["head"], "head frames over budget")
-        fields.append(f"Frames {paired}/{rows} paired, {over} over budget")
-    return (f"Nightly · {' · '.join(fields)} · admitted a week ago {previous}\n\n"
-            + cross_place(report.get("cross_place", {})) + "\n\n" + core_std(report.get("core_std", {})))
+    if not measured:
+        # Nothing compared is not the same as nothing regressed.
+        fields.append("no comparison, so no regression verdict")
+    elif suspects:
+        fields.append(f"{len(suspects)} suspect{'s' if len(suspects) != 1 else ''}")
+    else:
+        fields.append(f"no suspect in {measured} measured row{'s' if measured != 1 else ''}")
+    if outcome != "complete" and report["reason"]:
+        fields.append(_safe(report["reason"]))
+    if over := report.get("frames_over"):
+        fields.append(f"Frames {wire.count(over['head'], 'head frames over budget')} over budget")
+    sections = [f"Nightly · {' · '.join(fields)} · admitted a week ago {previous}", coverage(report.get("coverage"))]
+    record = f"nightly/nights/{report['night']}.json"
+    for title, items, describe in (
+            ("Suspects: over the bound in all five pairs, ranked", suspects, _suspect),
+            ("Partial agreement, diagnostic only (not a gate)", report.get("partial", []), _suspect),
+            ("Cumulative drift over comparable nights, diagnostic only (not a gate)", report.get("drift", []),
+             _drift)):
+        if items:
+            lines = [f"{title}:", *(f"- {describe(item)}" for item in items[:SHOWN])]
+            if len(items) > SHOWN:
+                lines.append(f"- {len(items) - SHOWN} more not shown; all {len(items)} are in `{record}`")
+            sections.append("\n".join(lines))
+    return "\n\n".join(sections + [cross_place(report.get("cross_place", {})), core_std(report.get("core_std", {}))])
+
+
+def coverage(families):
+    """Rows by family: admitted, and how each admitted row ended, plus produced rows without admission."""
+    if families is None:
+        return "Coverage by family not recorded for this night."
+    lines = ["| Family | " + " | ".join(field.capitalize() for field in COVERAGE) + " |",
+             "| --- |" + " ---: |" * len(COVERAGE)]
+    for name, entry in sorted(families.items()):
+        wire.object_fields(entry, set(COVERAGE))
+        cells = ["unknown" if entry[field] is None else str(wire.count(entry[field], f"{field} rows"))
+                 for field in COVERAGE]
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    if not families:
+        lines.append("| none | " + " | ".join("0" for _ in COVERAGE) + " |")
+    return "\n".join(lines)
+
+
+def _change(kind, value):
+    return f"+{value:g}" if kind == COUNT else f"{100 * math.expm1(value):+.2f}%"
+
+
+def _suspect(item):
+    noise = "" if item["kind"] == COUNT else f", A/A spread {100 * item['spread']:.2f}%"
+    return (f"`{item['metric']}` {_change(item['kind'], item['reading'])} median, {item['support']}/{item['pairs']}"
+            f" pairs over the bound {_change(item['kind'], item['bound'])}{noise}")
+
+
+def _drift(item):
+    return (f"`{item['metric']}` {_change(item['kind'], item['reading'])} over {item['nights']} comparable nights"
+            f" since {item['since']} ({item['rising']} rising), above the larger"
+            f" of the bound {_change(item['kind'], item['bound'])} and the {item['nights']}-night A/A noise"
+            f" {_change(item['kind'], item['noise'])}")
 
 
 def cross_place(results):

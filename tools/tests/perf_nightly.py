@@ -212,11 +212,11 @@ def sample(contract, metrics=None, outcome="ok"):
 RATIO = {"wall": 1.0, "cycles": 1000, "peak_rss": 4096, "instructions": 1000}
 
 
-def receipt(index, base_samples, head_samples, environment=E1, boot=BOOT):
-    """A sealed A/B receipt of window `index` of NIGHT, 10 minutes after the previous window."""
-    start = datetime(2026, 12, 8, 20, tzinfo=timezone.utc) + timedelta(minutes=10 * index)
+def receipt(index, base_samples, head_samples, environment=E1, boot=BOOT, night=NIGHT, base=BASE, head=HEAD):
+    """A sealed A/B receipt of window `index` of `night`, 10 minutes after the previous window."""
+    start = datetime.fromisoformat(f"{night}T20:00:00+00:00") + timedelta(minutes=10 * index)
     stamp = lambda moment: moment.isoformat().replace("+00:00", "Z")  # noqa: E731
-    return {"schema": nightly.PAIR_SCHEMA, "lease": str(uuid4()), "base": BASE, "head": HEAD, "mode": "ab",
+    return {"schema": nightly.PAIR_SCHEMA, "lease": str(uuid4()), "base": base, "head": head, "mode": "ab",
             "host": HOST, "boot": boot, "environment": environment, "started_at": stamp(start),
             "restored_at": stamp(start + timedelta(minutes=4)),
             "order": ["base", "head"] if index % 2 == 0 else ["head", "base"], "released": True,
@@ -254,6 +254,11 @@ class Night:
 
 
 ROW, OTHER, COUNTED = "awfy/Richards", "awfy/Towers", "frames/240hz/over_budget"
+
+
+def suspected(record, field="suspects"):
+    """{metric: median reading} of a record's ranked evidence list."""
+    return {item["metric"]: item["reading"] for item in record[field]}
 C1, C2 = "c1" * 32, "c2" * 32
 
 
@@ -294,10 +299,12 @@ class CrossPlaceTest(unittest.TestCase):
             night.window(index, samples, samples)
         record = night.record()
         self.assertEqual((record["admitted"], record["measured"]), (4, 4))
-        self.assertEqual(record["families"]["cross-place"], {"rows": 2, "paired": 2})
+        self.assertEqual(record["coverage"]["cross-place"], {"admitted": 2, "measured": 2, "stale": 0, "failed": 0,
+                                                             "retired": 0, "uncovered": 0})
         self.assertEqual(record["cross_place"], {read: metrics[read], write: metrics[write]})
         page = render.nightly(night.state)
-        self.assertIn("Frames 1/1 paired, 0 over budget", page)
+        self.assertIn("Frames 0 over budget", page)
+        self.assertIn("4/4 admitted rows measured · no suspect in 4 measured rows", page)
         self.assertIn("| Cross-Place read-only call | 2.0 / 3.0 µs | 4.0 / 6.0 µs | 6.0 / 9.0 µs |", page)
         self.assertIn("| Cross-Place recovered write | 8.0 / 11.0 µs | 16.0 / 22.0 µs | 24.0 / 33.0 µs |", page)
 
@@ -354,7 +361,7 @@ class LedgerRulesTest(unittest.TestCase):
                 record = night.record()
                 reading = record["readings"][ROW]["instructions"]
                 self.assertEqual(reading > 0, instructions > RATIO["instructions"])
-                self.assertEqual(record["suspects"], {f"{ROW}/instructions": reading} if instructions == 1021 else {})
+                self.assertEqual(suspected(record), {f"{ROW}/instructions": reading} if instructions == 1021 else {})
 
     def test_r4_a_new_environment_makes_every_row_stale_without_a_strike(self):
         night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03),
@@ -384,7 +391,7 @@ class LedgerRulesTest(unittest.TestCase):
                     night.window(index, {COUNTED: sample(C1, {"over": 0, "missed_arrivals": 0})}, {COUNTED: sample(C1, {"over": over, "missed_arrivals": 0})})
                 record = night.record()
                 self.assertEqual(record["readings"], {COUNTED: {"over": reading, "missed_arrivals": 0}})
-                self.assertEqual(record["suspects"], {f"{COUNTED}/over": reading} if suspect else {})
+                self.assertEqual(suspected(record), {f"{COUNTED}/over": reading} if suspect else {})
                 self.assertEqual(record["frames_over"], {"base": 0, "head": sum(heads)})
 
     def test_r11_a_row_absent_from_every_receipt_is_retired_without_a_strike(self):
@@ -399,6 +406,9 @@ class LedgerRulesTest(unittest.TestCase):
         self.assertEqual(list(night.admitted()), [OTHER])
 
 
+RECOVERED = "cross-place/recovered-write"
+WRITE_ARM = {"p50_ns": 8000, "p99_ns": 11000, "caller_started_p50_ns": 2000, "callee_wire_p50_ns": 3000,
+             "caller_fold_p50_ns": 3000, "transport_p50_ns": 2000, "durable_path_p50_ns": 6000}
 IDLE = {"worker_id": "kiln-i9-box-x", "pid": 7, "draining": False, "running_actions": 0, "load1": 0.2}
 
 

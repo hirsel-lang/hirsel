@@ -206,6 +206,7 @@ def python_gates(out, reads, root):
            "bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
            "tools/perf_board/controller.py", "tools/perf_board/nightly.py", "tools/perf_board/output.py",
            "tools/perf_board/render.py", "tools/perf_board/planner.py", "tools/perf_board/wire.py",
+           "tools/perf_board/vopr_status.py", "tools/perf_board/README.md", "tools/perf-nightly",
            tools_lib_map["tools/lib/__init__.py"], tools_lib_map["tools/lib/atomic.py"],
            "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_board_guest.py",
            "tools/perf_core_lease.py", "tools/perf-i9-lease"])
@@ -251,6 +252,8 @@ def python_gates(out, reads, root):
                                                              "tools/perf_core_lease.py", "core/tools/bench_cpus.py"]),
         ("test-sim-campaign", "tools/test_sim_campaign.py", ["tools/sim-campaign"]),
         ("test-perf-nightly", "tools/tests/perf_nightly.py", nightly_inputs),
+        ("test-perf-nightly-verdicts", "tools/tests/perf_nightly_verdicts.py",
+         nightly_inputs + ["tools/tests/perf_nightly.py"]),
         ("test-perf-metric-contract", "tools/tests/perf_metric_contract.py",
          nightly_inputs + ["tools/tests/perf_nightly.py"]),
         ("test-decoder-core-projections", "tools/tests/decoder_core_projections.py",
@@ -304,7 +307,7 @@ def python_gates(out, reads, root):
          + ["crates/hirsel-core-driver/src/test_eval.rs"]),
     ]
     for target, script, inputs in python_units:
-        files_env = perf_test_git if target == "test-perf-nightly" else exporter if product[0] in inputs else {}
+        files_env = perf_test_git if target in ("test-perf-nightly", "test-perf-nightly-verdicts") else exporter if product[0] in inputs else {}
         out.append("\n" + call("hirsel_script_test", name=target, script=script, data=inputs, files_env=files_env))
     out.append("\n" + call("hirsel_script_test", name="test-pinned-workspace",
                            script="tools/tests/test_pinned_workspace.py", needs_llvm=False, files_env=exporter,

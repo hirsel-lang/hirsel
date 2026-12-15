@@ -16,11 +16,21 @@ from perf_board import output, wire
 PAIR_SCHEMA = "hirsel.perf-i9-pair/2"
 RATIO, COUNT, INSTRUCTIONS = "ratio", "count", "instructions"
 INSTRUCTION_PERCENT = 2
-OUTCOMES = ("complete", "rebased", "unchanged", "producer-failed", "invalid-input", "stale-admission",
-            "deferred-capacity", "timeout", "infrastructure")
+# A measured night compares pairs. A no-work night legitimately compares nothing: HEAD is BASE, HEAD becomes the
+# new BASE, no admitted row fits this environment, or the box had no capacity before the last start. A failed
+# night had work it could not compare: the scheduler sees it as a failed run.
+MEASURED = ("complete",)
+NO_WORK = ("rebased", "unchanged", "stale-admission", "deferred-capacity")
+FAILED = ("producer-failed", "invalid-input", "timeout", "infrastructure")
+OUTCOMES = MEASURED + NO_WORK + FAILED
 # The nights whose head becomes the next night's base.
 ANCHORS = ("complete", "rebased")
 PAIR_COUNT = 5
+# Diagnostic only, never a gate: a metric over its bound in this many of the five pairs.
+PARTIAL_SUPPORT = PAIR_COUNT - 1
+# Diagnostic only: the longest run of comparable nights whose readings are summed for drift.
+DRIFT_NIGHTS = 14
+COVERAGE = ("admitted", "measured", "stale", "failed", "retired", "uncovered")
 QUALIFY_COUNT = 3
 LEASE_SECONDS = 20 * 60
 
@@ -57,20 +67,29 @@ def row_metrics(row):
     return {"wall": RATIO, "cycles": RATIO, "peak_rss": RATIO, "instructions": INSTRUCTIONS}
 
 
+def gate_bound(kind, name, rules):
+    """A metric's bound in reading units: a log ratio, or a count difference."""
+    if kind == RATIO:
+        return math.log1p(max(rules["bound"], 2 * rules["spreads"][name]))
+    return math.log1p(INSTRUCTION_PERCENT / 100) if kind == INSTRUCTIONS else 0
+
+
+# Each comparator returns every pair's reading, whether that pair is over the bound, and the bound.
 def compare_ratio(trials, name, rules):
     values = [math.log(b[name]) - math.log(a[name]) for a, b in trials]
-    bound = math.log1p(max(rules["bound"], 2 * rules["spreads"][name]))
-    return values, all(value > bound for value in values)
+    bound = gate_bound(RATIO, name, rules)
+    return values, [value > bound for value in values], bound
 
 
 def compare_count(trials, name, rules):
     values = [b[name] - a[name] for a, b in trials]
-    return values, all(value > 0 for value in values)
+    return values, [value > 0 for value in values], gate_bound(COUNT, name, rules)
 
 
 def compare_instructions(trials, name, rules):
     values = [math.log(b[name]) - math.log(a[name]) for a, b in trials]
-    return values, all(100 * b[name] > (100 + INSTRUCTION_PERCENT) * a[name] for a, b in trials)
+    over = [100 * b[name] > (100 + INSTRUCTION_PERCENT) * a[name] for a, b in trials]
+    return values, over, gate_bound(INSTRUCTIONS, name, rules)
 
 
 COMPARATORS = {RATIO: compare_ratio, COUNT: compare_count, INSTRUCTIONS: compare_instructions}
@@ -294,15 +313,40 @@ def eligibility(root, previous):
     return eligible, failures
 
 
+def family(row):
+    return row.split("/", 1)[0]
+
+
+def _coverage(eligible, measurement=None):
+    """Rows by family: admitted at the start of the night, and on a complete night how each one ended,
+    plus the produced rows no admission covers. A night that measured nothing knows nothing uncovered."""
+    coverage = {}
+    for row in eligible:
+        entry = coverage.setdefault(family(row), dict.fromkeys(COVERAGE, 0))
+        entry["admitted"] += 1
+    if measurement is None:
+        for entry in coverage.values():
+            entry["uncovered"] = None
+        return coverage
+    for field in ("measured", "stale", "failed", "retired", "uncovered"):
+        for row in measurement[field]:
+            coverage.setdefault(family(row), dict.fromkeys(COVERAGE, 0))[field] += 1
+    return coverage
+
+
 def _measure(pairs, eligible, failed, policy):
-    """Classify every eligible row of a complete night; updates `failed` and `policy` in place."""
+    """Classify every eligible row of a complete night; updates `failed` and `policy` in place.
+
+    A suspect is over its bound in all five pairs. A metric over its bound in four of them is partial agreement:
+    diagnostic evidence beside the suspects, never one of them."""
     environment = pairs[0]["environment"]
     samples = {}
     for pair in pairs:
         for arm in ("base", "head"):
             for row, sample in pair["arms"][arm]["samples"].items():
                 samples.setdefault(row, []).append(sample)
-    readings, suspects, evicted, stale, retired = {}, {}, [], [], []
+    readings, compared, suspects, partial = {}, {}, [], []
+    evicted, stale, retired, struck = [], [], [], []
     for row, rules in eligible.items():
         if row not in samples:
             # The workload left the kit inventory: no arm of any window ran it.
@@ -316,6 +360,7 @@ def _measure(pairs, eligible, failed, policy):
             continue
         trials = paired_samples(pairs, row, rules["contract"])
         if trials is None:
+            struck.append(row)
             streak = failed.get(row, {}).get("count", 0) + 1
             failed[row] = {"count": streak, "generation": rules["generation"], "latest_at": pairs[-1]["restored_at"]}
             if streak == 3:
@@ -323,24 +368,69 @@ def _measure(pairs, eligible, failed, policy):
             continue
         failed.pop(row, None)
         readings[row] = {}
+        compared[row] = {"contract": rules["contract"], "generation": rules["generation"]}
         for name, kind in row_metrics(row).items():
-            values, suspect = COMPARATORS[kind](trials, name, rules)
+            values, over, bound = COMPARATORS[kind](trials, name, rules)
             readings[row][name] = median(values)
-            if suspect:
-                suspects[f"{row}/{name}"] = (kind, readings[row][name])
-    # A frame over budget in every window outranks a ratio drift of any size.
-    ranked = sorted(suspects.items(), key=lambda item: (item[1][0] != COUNT, -item[1][1], item[0]))[:3]
-    return readings, {name: value for name, (_, value) in ranked}, evicted, stale, retired
+            evidence = {"metric": f"{row}/{name}", "kind": kind, "reading": readings[row][name],
+                        "support": sum(over), "pairs": len(over), "bound": bound, "spread": rules["spreads"][name]}
+            if all(over):
+                suspects.append(evidence)
+            elif sum(over) >= PARTIAL_SUPPORT:
+                partial.append(evidence)
+    # A frame over budget in every window outranks a ratio drift of any size. Every suspect is kept.
+    rank = lambda item: (item["kind"] != COUNT, -item["reading"], item["metric"])  # noqa: E731
+    return {"readings": readings, "compared": compared, "suspects": sorted(suspects, key=rank),
+            "partial": sorted(partial, key=rank), "evicted": evicted, "stale": stale, "retired": retired,
+            "failed": struck, "measured": list(readings),
+            "uncovered": sorted(row for row in samples if row not in eligible)}
 
 
-def _families(pairs):
-    first = pairs[0]["arms"]["base"]["samples"]
-    families = {}
-    for row, sample in first.items():
-        family = families.setdefault(row.split("/", 1)[0], {"rows": 0, "paired": 0})
-        family["rows"] += 1
-        family["paired"] += paired_samples(pairs, row, sample["contract"]) is not None
-    return families
+def _comparable_run(history, tonight):
+    """Tonight and the nights before it that compare like it: each complete, on the calendar day before the
+    next, with its head as the next night's base, on the same host and environment. A rebase, an incomplete
+    night, a missing day or a host change ends the run."""
+    run = [tonight]
+    for path in reversed(history[-(DRIFT_NIGHTS - 1):]):
+        prior, newer = read_json(path, {}), run[-1]
+        day = date.fromisoformat(newer["night"]) - timedelta(days=1)
+        if (prior.get("outcome") != "complete" or prior.get("night") != day.isoformat()
+                or prior.get("head") != newer["base"]
+                or (prior.get("host"), prior.get("environment")) != (newer["host"], newer["environment"])):
+            break
+        run.append(prior)
+    return run
+
+
+def _drift(history, tonight, eligible, flagged):
+    """Cumulative deterioration of each measured ratio or instruction metric over the comparable run in which
+    the row kept its contract and admission and was measured every night. Diagnostic only, never a gate.
+
+    Night readings are log ratios, so they add. The threshold is the larger of the metric's gate bound and the
+    A/A noise of that many independent nights, sqrt(n) times one night's control spread."""
+    run = _comparable_run(history, tonight)
+    drift = []
+    for row, identity in tonight["compared"].items():
+        nights = []
+        for record in run:
+            if record.get("compared", {}).get(row) != identity:
+                break
+            nights.append(record)
+        if len(nights) < 2:
+            continue
+        rules = eligible[row]
+        for name, kind in row_metrics(row).items():
+            if kind == COUNT or f"{row}/{name}" in flagged:
+                continue
+            values = [record["readings"][row][name] for record in nights]
+            bound = gate_bound(kind, name, rules)
+            noise = math.sqrt(len(values)) * math.log1p(2 * rules["spreads"][name])
+            if sum(values) > max(bound, noise):
+                drift.append({"metric": f"{row}/{name}", "kind": kind, "reading": sum(values),
+                              "nights": len(values), "rising": sum(value > 0 for value in values),
+                              "since": nights[-1]["night"], "base": nights[-1]["base"], "bound": bound,
+                              "noise": noise, "spread": rules["spreads"][name]})
+    return sorted(drift, key=lambda item: (-item["reading"], item["metric"]))
 
 
 def _frames_over(pairs):
@@ -402,23 +492,28 @@ def summarize(state, night, base, head, outcome, files, *, reason=None, waits=()
                      "a night's base is the head of the last complete or rebased night")
         eligible, failed = eligibility(root, previous)
         policy = read_json(root / "admission.json", {})
-        readings, suspects, evicted, stale, retired = {}, {}, [], [], []
-        if outcome == "complete":
-            readings, suspects, evicted, stale, retired = _measure(pairs, eligible, failed, policy)
+        measurement = _measure(pairs, eligible, failed, policy) if outcome == "complete" else None
+        found = measurement or {"readings": {}, "compared": {}, "suspects": [], "partial": [], "evicted": [],
+                                "stale": [], "retired": []}
+        readings = found["readings"]
         week = archive / f"{(day - timedelta(days=7)).isoformat()}.json"
         old = read_json(week, {})
         result = {"night": night, "base": base, "head": head, "outcome": outcome, "reason": reason, "pairs": evidence,
-                  "admitted": len(eligible) - len(evicted) - len(stale) - len(retired), "measured": len(readings),
-                  "admitted_week_ago": old.get("admitted"), "failures": failed, "evicted": evicted, "stale": stale,
-                  "retired": retired, "readings": readings, "suspects": suspects,
-                  "families": _families(pairs) if outcome == "complete" else {},
+                  "admitted": len(eligible) - len(found["evicted"]) - len(found["stale"]) - len(found["retired"]),
+                  "measured": len(readings), "admitted_week_ago": old.get("admitted"), "failures": failed,
+                  "evicted": found["evicted"], "stale": found["stale"], "retired": found["retired"],
+                  "readings": readings, "compared": found["compared"], "suspects": found["suspects"],
+                  "partial": found["partial"], "drift": [], "coverage": _coverage(eligible, measurement),
                   "waits": list(waits), "kits": kits}
         if outcome == "complete":
+            result |= {"host": pairs[0]["host"], "environment": pairs[0]["environment"]}
+            flagged = {item["metric"] for item in found["suspects"] + found["partial"]}
+            result["drift"] = _drift(history, result, eligible, flagged)
             result["frames_over"] = _frames_over(pairs)
             result["cross_place"] = _cross_place(pairs, readings)
             result["core_std"] = _core_std(pairs, readings)
         retain_pairs(root, pairs)
-        if retired:
+        if found["retired"]:
             atomic_write_json(root / "admission.json", policy)
         atomic_write_json(destination, result)
         atomic_write_json(root / "latest.json", result)

@@ -151,7 +151,10 @@ package and freezes the prior fully green ancestor for that slot. A
 toolchain through the shared law admission. The separate VOPR owner keeps
 its seed and receipt ledgers.
 `tools/perf-check-vopr --state STATE --evidence-prefix PREFIX RECEIPTS`
-imports full-scope receipts with exact executed seed counts.
+imports full-scope receipts with exact executed seed counts. The page
+marks VOPR stale, with the date and commit of the newest receipt, when that
+receipt is more than 26 hours old: the owner stopped delivering receipts
+here, and its last verdict is history.
 
 The controller publishes `PERF.md` from the active correctness catalog and the
 latest nightly receipt. Historical comparisons and alerts remain readable in
@@ -214,8 +217,8 @@ controller at 18:30 UTC. One run plans, measures and records one night.
 the last `complete` or `rebased` night and HEAD is `origin/main`. A night
 whose HEAD equals BASE records `unchanged` and builds nothing.
 
-The planner builds the `board-awfy`, `board-langarena` and `board-frames`
-kits at release, remote-only, from a worktree of the controller checkout. It
+The planner builds the `board-awfy`, `board-langarena`, `board-frames`,
+`board-cross-place` and `board-core-std` kits at release, remote-only, from a worktree of the controller checkout. It
 pins each kit's source commit, Kiln action, original execution, manifest and
 tree digest, then stores the kit read-only under `STATE/nightly/kits/`. A
 HEAD whose kits fail the A/A self-check records `invalid-input`. A stored
@@ -251,6 +254,27 @@ deadline count uses the latter, and a missed arrival means the client
 started at least a full frame period after its scheduled arrival.
 Compute rows flag retired-instruction growth above 2% in all five pairs.
 Their A/A instruction spread must be at most 1%.
+
+A suspect is a metric over its bound in all five pairs; the night record
+keeps every suspect, ranked with count rows first, and the page shows the
+first ten with the number left out. Two diagnostics sit beside the suspects
+and never gate. Partial agreement is a metric over its bound in four of
+the five pairs. Drift sums a metric's nightly readings over the trailing
+run of comparable nights, at most 14: each night complete, one calendar day
+after the previous, based on the previous night's head, on the same host
+and environment, with the row measured under the same contract and
+admission. A rebase, an incomplete or missing night, a missed row or a
+requalification starts a new run. Drift is reported when the sum exceeds
+the larger of the gate bound and sqrt(n) times one night's A/A spread.
+Each entry carries its support, bound and A/A spread.
+
+The record counts rows by family: admitted at the start of the night, and,
+on a complete night, measured, stale, failed, retired, and produced without
+admission (uncovered). A night that measured nothing says it has no
+regression verdict. `run` exits 0 for a complete night and for a night with
+no work (`unchanged`, `rebased`, `stale-admission`, `deferred-capacity`, or
+a night another run recorded) and 1 for `producer-failed`, `invalid-input`,
+`timeout` or `infrastructure`, so the timer unit fails.
 
 A row joins the nightly set only
 through three A/A windows: `tools/perf-nightly qualify STATE --rows PREFIX`

@@ -1,0 +1,283 @@
+"""Nightly verdict, drift, exit-status and display tests.
+
+Fixtures are built by hand with the helpers in perf_nightly; expected verdicts follow from the gate rules.
+"""
+
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+from uuid import uuid4
+
+from perf_nightly import (
+    BASE, C1, COUNTED, E1, HEAD, HOST, KITS, NIGHT, RATIO, RECOVERED, RESERVATION, ROOT, ROW, WRITE_ARM,
+    Kiln, Night, ShutBox, receipt, sample, suspected, without_release)
+from perf_board import nightly, planner, render, vopr_status
+import perf_pair
+
+
+class NightlyProbeTest(unittest.TestCase):
+    """The comparator probes, recorded by summarize and shown on the page. A suspect needs all five pairs over
+    the bound; four of five is partial agreement, which is diagnostic evidence and never a suspect."""
+
+    def night(self, row, base, heads, spreads=0):
+        night = Night(self, {row: (C1, E1, dict.fromkeys(base, spreads), 0.03)})
+        for index, head in enumerate(heads):
+            night.window(index, {row: sample(C1, base)}, {row: sample(C1, base | head)})
+        return night, night.record()
+
+    def test_identical_controls_of_every_family_are_clean(self):
+        rows = {ROW: RATIO, COUNTED: {"over": 0, "missed_arrivals": 0},
+                "cross-place/read-only": {f"{arm}_{name}": 2000 for arm in nightly.CROSS_PLACE_ARMS
+                                          for name in ("p50_ns", "p99_ns")},
+                "core-std/zstd-decode": {"wall": 1.0, "hirsel_ns": 2_000_000, "sota_ns": 2_000_000}}
+        night = Night(self, {row: (C1, E1, dict.fromkeys(metrics, 0), 0.03) for row, metrics in rows.items()})
+        samples = {row: sample(C1, metrics) for row, metrics in rows.items()}
+        for index in range(nightly.PAIR_COUNT):
+            night.window(index, samples, samples)
+        record = night.record()
+        self.assertEqual((record["measured"], record["suspects"], record["partial"], record["drift"]),
+                         (4, [], [], []))
+        self.assertIn("4/4 admitted rows measured · no suspect in 4 measured rows", render.nightly(night.state))
+
+    def test_one_outlier_is_neither_a_suspect_nor_partial_agreement(self):
+        _, record = self.night(ROW, RATIO, [{"wall": 1.6}] + [{}] * 4)
+        self.assertEqual((record["suspects"], record["partial"]), ([], []))
+
+    def test_four_of_five_at_sixty_percent_is_partial_agreement_and_five_of_five_a_suspect(self):
+        for support in (4, 5):
+            with self.subTest(support=support):
+                night, record = self.night(ROW, RATIO, [{"wall": 1.6}] * support + [{}] * (5 - support))
+                evidence = {f"{ROW}/wall": math.log(1.6)}
+                self.assertEqual(suspected(record), evidence if support == 5 else {})
+                self.assertEqual(suspected(record, "partial"), evidence if support == 4 else {})
+                entry = (record["suspects"] + record["partial"])[0]
+                self.assertEqual((entry["support"], entry["pairs"], entry["bound"], entry["spread"]),
+                                 (support, 5, math.log1p(0.03), 0))
+                page = render.nightly(night.state)
+                line = f"- `{ROW}/wall` +60.00% median, {support}/5 pairs over the bound +3.00%, A/A spread 0.00%"
+                title = "Suspects: over" if support == 5 else "Partial agreement, diagnostic only (not a gate):"
+                self.assertIn(f"{title}", page.split(line)[0].rsplit("\n\n", 1)[-1])
+                self.assertIn("1 suspect" if support == 5 else "no suspect in 1 measured row", page)
+
+    def test_count_rows_have_partial_agreement_too(self):
+        _, record = self.night(COUNTED, {"over": 0, "missed_arrivals": 0}, [{"over": 2}] * 4 + [{}])
+        self.assertEqual((suspected(record), suspected(record, "partial")), ({}, {f"{COUNTED}/over": 2}))
+
+    def test_every_simultaneous_suspect_is_kept_and_the_page_marks_its_cut(self):
+        base = {f"{arm}_{name}": value for arm in nightly.CROSS_PLACE_ARMS for name, value in WRITE_ARM.items()}
+        night, record = self.night(RECOVERED, base, [{name: value * 6 // 5 for name, value in base.items()}] * 5)
+        self.assertEqual({item["metric"] for item in record["suspects"]}, {f"{RECOVERED}/{name}" for name in base})
+        readings = [item["reading"] for item in record["suspects"]]
+        self.assertEqual(readings, sorted(readings, reverse=True))
+        stored = json.loads((night.root / "latest.json").read_text())
+        self.assertEqual(len(stored["suspects"]), 21)
+        page = render.nightly(night.state)
+        listed = page.split("Suspects: over the bound in all five pairs, ranked:\n")[1].split("\n\n")[0].splitlines()
+        self.assertEqual(len(listed), render.SHOWN + 1)
+        self.assertEqual(listed[-1], f"- 11 more not shown; all 21 are in `nightly/nights/{NIGHT}.json`")
+        self.assertIn("· 21 suspects ·", page)
+
+
+class DriftTest(unittest.TestCase):
+    """Nights recorded one after another. The base advances every night, so a slow drift never fails one
+    night; it shows only as a sum over comparable nights, which any break in comparability restarts."""
+
+    def setUp(self):
+        self.ledger = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0), 0.03)})
+        self.anchor, self.made = BASE, 0
+
+    def admit(self, **changes):
+        admission = self.ledger.admitted()
+        admission[ROW] |= changes
+        (self.ledger.root / "admission.json").write_text(json.dumps(admission))
+
+    def night(self, day, ratio=1.0, outcome="complete"):
+        night = f"2026-12-{day:02d}"
+        self.made += 1
+        head = f"{self.made:040x}"
+        files = []
+        if outcome == "complete":
+            directory = self.ledger.state / night
+            directory.mkdir()
+            base, after = {ROW: sample(C1, RATIO | {"instructions": 100_000})}, {
+                ROW: sample(C1, RATIO | {"instructions": round(100_000 * ratio)})}
+            for index in range(nightly.PAIR_COUNT):
+                path = directory / f"pair-{index}.json"
+                path.write_text(json.dumps(receipt(index, base, after, night=night, base=self.anchor, head=head)))
+                files.append(path)
+        record = nightly.summarize(self.ledger.state, night, self.anchor, head, outcome, files)
+        if outcome in nightly.ANCHORS:
+            self.anchor = head
+        return record
+
+    def drifted(self, record):
+        return {item["metric"]: (item["nights"], item["rising"], item["since"]) for item in record["drift"]}
+
+    def test_one_percent_each_night_drifts_from_the_second_night_and_recovers(self):
+        first = self.night(8, 1.01)
+        self.assertEqual((first["suspects"], first["drift"]), ([], []))
+        second = self.night(9, 1.01)
+        self.assertEqual(second["suspects"], [])
+        self.assertEqual(self.drifted(second), {f"{ROW}/instructions": (2, 2, "2026-12-08")})
+        self.assertAlmostEqual(second["drift"][0]["reading"], 2 * math.log(1.01))
+        page = render.nightly(self.ledger.state)
+        self.assertIn(f"- `{ROW}/instructions` +2.01% over 2 comparable nights since 2026-12-08 (2 rising), above"
+                      " the larger of the bound +2.00% and the 2-night A/A noise +0.00%", page)
+        self.assertIn("no suspect in 1 measured row", page)
+        recovered = self.night(10, 0.98)
+        self.assertEqual((recovered["suspects"], recovered["drift"]), ([], []))
+
+    def test_an_exact_two_percent_sum_is_not_drift(self):
+        self.night(8, 1.01)
+        self.assertEqual(self.night(9, 1.0099)["drift"], [])
+
+    def test_a_break_in_comparability_restarts_the_sum(self):
+        for name, between in (("rebase", lambda: self.night(9, outcome="rebased")),
+                              ("failed night", lambda: self.night(9, outcome="producer-failed")),
+                              ("missing day", lambda: None),
+                              ("requalified row", lambda: self.admit(generation="2026-12-08T23:00:00Z"))):
+            with self.subTest(name=name):
+                self.setUp()
+                self.night(8, 1.01)
+                between()
+                self.assertEqual(self.night(10, 1.01)["drift"], [])
+                self.assertEqual(self.drifted(self.night(11, 1.01)),
+                                 {f"{ROW}/instructions": (2, 2, "2026-12-10")})
+
+    def test_a_noisy_row_needs_more_nights_to_drift(self):
+        # One night's A/A instruction spread of 1% gives n nights a noise of sqrt(n) * log(1.02).
+        self.admit(spreads=dict.fromkeys(RATIO, 0) | {"instructions": 0.01})
+        drift = [bool(self.night(day, 1.01)["drift"]) for day in range(8, 13)]
+        self.assertEqual(drift, [False, False, False, True, True])
+
+
+class NightlyCommandTest(unittest.TestCase):
+    """`tools/perf-nightly run` as the timer starts it: a controller copy whose origin is local, a box whose ssh
+    succeeds silently, and a nightly checkout that has no build tools, so the producer fails for real."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bin_directory = self.root / "bin"
+        bin_directory.mkdir()
+        (bin_directory / "ssh").write_text("#!/bin/sh\nexit 0\n")
+        (bin_directory / "ssh").chmod(0o755)
+        path, pinned = [str(bin_directory)], {}
+        if git := os.environ.get("HIRSEL_PERF_TEST_GIT"):
+            path.append(str(Path(git).resolve() / "bin"))
+            # The pinned git was built for /usr/lib/git-core; clone and fetch need its own upload-pack.
+            pinned = {"GIT_EXEC_PATH": str(Path(git).resolve() / "libexec/git-core")}
+        self.env = os.environ | pinned | {"PATH": os.pathsep.join([*path, os.environ.get("PATH", os.defpath)]),
+                                          "HIRSEL_I9_HOST": HOST}
+        remote = self.root / "upstream"
+        self.git(self.root, "init", "-q", "--template=", "-b", "main", remote)
+        for name in ("perf-nightly", "perf_board/planner.py", "perf_board/nightly.py", "perf_board/controller.py",
+                     "perf_board/output.py", "perf_board/wire.py", "lib/__init__.py", "lib/atomic.py"):
+            target = remote / "tools" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "tools" / name, target)
+        self.git(remote, "add", ".")
+        tree = self.git(remote, "write-tree")
+        actor = "Fixture <fixture@example.invalid> 1700000000 +0000"
+        self.head = self.git(remote, "hash-object", "-t", "commit", "-w", "--stdin",
+                             input=f"tree {tree}\nauthor {actor}\ncommitter {actor}\n\nNightly fixture\n")
+        self.git(remote, "update-ref", "HEAD", self.head)
+        self.controller = self.root / "controller"
+        self.git(self.root, "clone", "-q", "--template=", remote, self.controller)
+
+    def git(self, root, *args, **kwargs):
+        result = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, env=self.env, **kwargs)
+        self.assertEqual(result.returncode, 0, f"git {args[0]}: {result.stderr}")
+        return result.stdout.strip()
+
+    def state(self, anchor, admission):
+        state = self.root / f"state-{uuid4()}"
+        (state / "nightly/nights").mkdir(parents=True)
+        (state / "nightly/nights/2026-12-07.json").write_text(json.dumps(
+            {"night": "2026-12-07", "base": "a" * 40, "head": anchor, "outcome": "complete", "failures": {}}))
+        (state / "nightly/admission.json").write_text(json.dumps({
+            row: {"contract": C1, "environment": E1, "spreads": dict.fromkeys(RATIO, 0), "bound": 0.03,
+                  "controls": ["6" * 64] * 3, "generation": "2026-12-01T20:00:00Z"} for row in admission}))
+        return state
+
+    def run_night(self, state):
+        return subprocess.run([sys.executable, self.controller / "tools/perf-nightly", "run", state],
+                              capture_output=True, text=True, env=self.env, timeout=120)
+
+    def test_a_failed_producer_exits_nonzero_and_records_zero_measured_rows(self):
+        state = self.state(BASE, [ROW])
+        result = self.run_night(state)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        latest = json.loads((state / "nightly/latest.json").read_text())
+        self.assertEqual(json.loads(result.stdout), latest)
+        self.assertEqual((latest["outcome"], latest["head"], latest["admitted"], latest["measured"]),
+                         ("producer-failed", self.head, 1, 0))
+        self.assertIn("tools/buck2/project_config.py failed", latest["reason"])
+        self.assertEqual(latest["coverage"], {"awfy": {"admitted": 1, "measured": 0, "stale": 0, "failed": 0,
+                                                       "retired": 0, "uncovered": None}})
+        self.assertIn(f"Nightly · producer-failed at {self.head[:12]} (failed run) · 0/1 admitted rows measured"
+                      " · no comparison, so no regression verdict", render.nightly(state))
+        again = self.run_night(state)
+        self.assertEqual((again.returncode, json.loads((state / "nightly/latest.json").read_text())), (0, latest))
+        self.assertIn("is recorded or another run holds the runner lock", again.stdout)
+
+    def test_nights_without_work_exit_zero(self):
+        for name, state, outcome in (("unchanged", self.state(self.head, [ROW]), "unchanged"),
+                                     ("nothing admitted", self.state(BASE, []), "stale-admission")):
+            with self.subTest(name=name):
+                result = self.run_night(state)
+                self.assertEqual((result.returncode, json.loads(result.stdout)["outcome"]), (0, outcome),
+                                 result.stderr)
+
+    def test_an_invalid_head_exits_nonzero(self):
+        night = Night(self, {ROW: (C1, E1, dict.fromkeys(RATIO, 0.01), 0.03)})
+        (night.state / "deployment.json").write_text(json.dumps({"placements": {"kiln-language": {
+            "reservation": RESERVATION}}}))
+        loader = SourceFileLoader("perf_nightly_command", str(ROOT / "tools/perf-nightly"))
+        command = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(command)
+        kiln = Kiln(self, HEAD, alter=without_release)
+        with (mock.patch.object(command, "Kiln", lambda state, scratch: kiln),
+              mock.patch.object(command, "Box", ShutBox),
+              mock.patch.object(sys, "argv", ["perf-nightly", "run", str(night.state)]),
+              redirect_stdout(io.StringIO()) as printed):
+            self.assertEqual(command.main(), 1)
+        self.assertEqual(json.loads(printed.getvalue())["outcome"], "invalid-input")
+
+
+class KitAgreementTest(unittest.TestCase):
+    def test_planner_producer_fixture_and_readme_name_the_same_five_kits(self):
+        self.assertEqual(planner.KITS, perf_pair.KITS)
+        self.assertEqual(tuple(KITS), planner.KITS)
+        section = (ROOT / "tools/perf_board/README.md").read_text().split("## Nightly i9 pairs", 1)[1]
+        self.assertEqual(sorted(re.findall(r"`board-([a-z-]+)`", section)), sorted(planner.KITS))
+
+
+class VoprStatusTest(unittest.TestCase):
+    def test_a_receipt_older_than_one_night_is_shown_as_stale_history(self):
+        catalog = SimpleNamespace(suites={"vopr": {"shards": {"nightly": {"kind": "check", "subjects": ["nightly"]}}}})
+        receipt = {"scope": "full", "night": "2026-12-07T011505Z-Gu88hL", "finished_utc": "2026-12-07T02:15:00Z",
+                   "seeds_executed": 0, "phase": "build", "status": 1, "full_sweep": False, "commit": "e" * 40}
+        record = vopr_status.status_record(receipt, "vopr/nightly") | {"job": "vopr"}
+        finished = datetime(2026, 12, 7, 2, 15, tzinfo=timezone.utc)
+        current = render.correctness(catalog, [record], finished + vopr_status.STALE_AFTER)
+        self.assertIn("VOPR startup-failed, 0 seeds ·", current)
+        stale = render.correctness(catalog, [record], finished + vopr_status.STALE_AFTER + timedelta(seconds=1))
+        self.assertIn("VOPR stale, no receipt since 2026-12-07 (last startup-failed, 0 seeds at eeeeeeee) ·", stale)
+
+
+if __name__ == "__main__":
+    unittest.main()

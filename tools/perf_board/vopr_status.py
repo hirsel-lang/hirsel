@@ -1,12 +1,26 @@
 """Project completed receipts from the independent VOPR nightly owner."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from perf_board import wire
-from perf_board.store import Store
+
+
+# The owner writes one receipt a night. A newest receipt older than this is not the latest night's: the owner
+# stopped delivering here (its timer moved or was disabled), and its status is history.
+STALE_AFTER = timedelta(hours=26)
+
+
+def stale_since(records, now):
+    """The UTC date of the newest VOPR receipt when it is older than STALE_AFTER, else None."""
+    moments = [record["finished_at"] or record["started_at"] for record in records]
+    moments = [datetime.fromisoformat(wire.utc(moment).replace("Z", "+00:00")) for moment in moments if moment]
+    if not moments:
+        return None
+    newest = max(moments)
+    return newest.date().isoformat() if now - newest > STALE_AFTER else None
 
 
 def status_record(receipt, evidence_prefix):
@@ -62,6 +76,8 @@ def main():
     parser.add_argument("--evidence-prefix", required=True)
     parser.add_argument("receipts", type=Path)
     args = parser.parse_args()
+    # The page renderer reads the staleness rule alone; only an import opens the Store.
+    from perf_board.store import Store
     with args.receipts.open("rb") as receipts:
         # The owner appends one newline-terminated receipt under flock. A reader
         # may catch an in-flight append and can pick it up on the next import.

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from perf_nightly import C1, E1, HEAD, Night, RATIO, ROW, nightly, perf_pair, produce, sample
+from perf_nightly import C1, E1, HEAD, Night, RATIO, ROW, nightly, perf_pair, produce, sample, suspected
 from perf_language import catalog
 from perf_pair import core_std_bench, pair_frames
 
@@ -192,7 +192,7 @@ class FramesTimingTest(unittest.TestCase):
         night = Night(self, {row: (C1, E1, {"over": 0, "missed_arrivals": 0}, 0)})
         for index in range(nightly.PAIR_COUNT):
             night.window(index, {row: sample(C1, base["over_budget"])}, {row: sample(C1, delayed["over_budget"])})
-        self.assertEqual(night.record()["suspects"], {f"{row}/over": 1})
+        self.assertEqual(suspected(night.record()), {f"{row}/over": 1})
 
     def test_every_frames_row_has_produced_and_compared_metrics(self):
         with tempfile.TemporaryDirectory() as output:
