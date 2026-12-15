@@ -1184,24 +1184,26 @@ fn outstanding_remove(mut port: QueueSendPort, id: u64) -> Option[OutstandingSen
     Some(take removed)
 }
 
-fn position_find(
+type PositionProbe = VacantPosition(u64) | HeldPosition(u64)
+
+fn position_probe(
     slots: List[Option[PositionSlot]],
     position: u64,
     local: bool,
-) -> Option[u64] noalloc {
+) -> PositionProbe noalloc {
     let cap = list.len(slots)
     let mask = cap - 1u64
     let mut idx = position_home(position, local, mask)
     for _ in 0u64 .. cap {
         let Some(entry) = view slots[idx] else {
-            return None
+            return VacantPosition(idx)
         }
         if entry.position == position && entry.local == local {
-            return Some(idx)
+            return HeldPosition(idx)
         }
         idx = (idx + 1u64) & mask
     }
-    None
+    fail("runner: queue position ring full")
 }
 
 fn position_put_raw(mut slots: List[Option[PositionSlot]], take item: PositionSlot) {
@@ -1218,13 +1220,26 @@ fn position_put_raw(mut slots: List[Option[PositionSlot]], take item: PositionSl
     fail("runner: queue position ring full")
 }
 
-fn position_insert(mut ring: OwnerRing, position: u64, local: bool, digest: store.RequestDigest) {
-    if let Some(idx) = position_find(ring.slots, position, local) {
-        if let Some(mut held) = ring.slots[idx] {
-            held.count += 1u64
-        }
-        return
+fn position_insert(
+    mut ring: OwnerRing,
+    probe: PositionProbe,
+    position: u64,
+    local: bool,
+    digest: store.RequestDigest,
+) {
+    let vacant = match probe {
+        HeldPosition(idx) => {
+            match ring.slots[idx] {
+                Some(mut held) => {
+                    held.count += 1u64
+                },
+                None => fail("runner: missing live position slot"),
+            }
+            return
+        },
+        VacantPosition(idx) => idx,
     }
+    let item = PositionSlot(position, local, digest, count: 1u64)
     let cap = list.len(ring.slots)
     if (ring.active + 1u64) * 2u64 > cap {
         let mut grown = empty_position_ring(cap * 2u64)
@@ -1234,14 +1249,18 @@ fn position_insert(mut ring: OwnerRing, position: u64, local: bool, digest: stor
                 position_put_raw(mut grown, take existing)
             }
         }
+        position_put_raw(mut grown, take item)
         ring.slots = take grown
+    } else {
+        ring.slots[vacant] = Some(take item)
     }
-    position_put_raw(mut ring.slots, PositionSlot(position, local, digest, count: 1u64))
     ring.active += 1u64
 }
 
 fn position_release(mut ring: OwnerRing, position: u64, local: bool) {
-    let found = option.unwrap(position_find(ring.slots, position, local))
+    let HeldPosition(found) = position_probe(ring.slots, position, local) else {
+        fail("runner: missing live position slot")
+    }
     let retired = match ring.slots[found] {
         Some(mut held) => {
             held.count -= 1u64
@@ -1274,41 +1293,42 @@ fn position_release(mut ring: OwnerRing, position: u64, local: bool) {
     }
 }
 
-fn owner_ring_find(port: QueueSendPort, authority: store.QueueOwner) -> Option[u64] {
-    let target_epoch = store.queue_owner_epoch(authority)
-    for i in 0u64 .. list.len(port.owners) {
-        if store.queue_owner_epoch(port.owners[i].owner) == target_epoch
-            && port.owners[i].owner == authority {
-            return Some(i)
-        }
-    }
-    None
-}
-
-fn owner_ring_conflict_at(
-    ring: OwnerRing,
+fn owner_ring_probe(
+    port: QueueSendPort,
+    authority: store.QueueOwner,
     local: bool,
     position: u64,
     digest: store.RequestDigest,
-) -> bool noalloc {
-    if let Some(idx) = position_find(ring.slots, position, local) {
-        if let Some(held) = view ring.slots[idx] {
-            return held.digest != digest || local
+) -> Result[Option[(u64, PositionProbe)], u16] {
+    let target_epoch = store.queue_owner_epoch(authority)
+    for i in 0u64 .. list.len(port.owners) {
+        let ring = view port.owners[i]
+        if store.queue_owner_epoch(ring.owner) == target_epoch && ring.owner == authority {
+            let probe = position_probe(ring.slots, position, local)
+            if let HeldPosition(idx) = probe {
+                let Some(held) = view ring.slots[idx] else {
+                    fail("runner: missing live position slot")
+                }
+                if held.digest != digest || local {
+                    return Error(1008u16)
+                }
+            }
+            return Ok(Some((i, probe)))
         }
     }
-    false
+    Ok(None)
 }
 
 fn owner_ring_acquire_at(
     mut port: QueueSendPort,
-    found: Option[u64],
+    found: Option[(u64, PositionProbe)],
     authority: store.QueueOwner,
     local: bool,
     position: u64,
     digest: store.RequestDigest,
 ) -> u64 {
-    if let Some(idx) = found {
-        position_insert(mut port.owners[idx], position, local, digest)
+    if let Some((idx, probe)) = found {
+        position_insert(mut port.owners[idx], probe, position, local, digest)
         return port.owners[idx].tag
     }
     // Only the sole ring can be retained inactive for reuse.
@@ -1323,7 +1343,8 @@ fn owner_ring_acquire_at(
         slots: empty_position_ring(QUEUE_RING_INITIAL),
         active: 0u64,
     )
-    position_insert(mut ring, position, local, digest)
+    let home = position_home(position, local, QUEUE_RING_INITIAL - 1u64)
+    position_insert(mut ring, VacantPosition(home), position, local, digest)
     list.push(mut port.owners, take ring)
     tag
 }
@@ -1404,12 +1425,7 @@ fn queue_port_register_verified(
     if queue_port_contains(port, id) {
         return Error(1008u16)
     }
-    let found = owner_ring_find(port, authority)
-    if let Some(idx) = found {
-        if owner_ring_conflict_at(port.owners[idx], local, position, digest) {
-            return Error(1008u16)
-        }
-    }
+    let found = owner_ring_probe(port, authority, local, position, digest)?
     let owner_tag = owner_ring_acquire_at(mut port, found, authority, local, position, digest)
     outstanding_insert(
         mut port,
@@ -1455,12 +1471,7 @@ fn queue_send(
     if int.widen(parts.owner.reply_max) < maximum {
         return Error(1013u16)
     }
-    let found = owner_ring_find(port, authority)
-    if let Some(idx) = found {
-        if owner_ring_conflict_at(port.owners[idx], local, position, digest) {
-            return Error(1008u16)
-        }
-    }
+    let found = owner_ring_probe(port, authority, local, position, digest)?
     let seed = owner_seed(lease) ?=> |_| 1013u16
     let route = queue_origin(clone(authority), local, position, take parts, take to)
     let at = host.mono_ns(clock)
