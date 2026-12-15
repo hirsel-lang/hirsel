@@ -2,7 +2,7 @@ use super::*;
 use crate::prelude::*;
 use std::collections::BTreeMap;
 
-pub(super) fn runner_launch_fixture(
+pub(crate) fn runner_launch_fixture(
     directory: &Path,
     runner_override: Option<&Path>,
 ) -> Arc<CheckProduct> {
@@ -60,7 +60,7 @@ fn runner_request(directory: &Path, runner_override: Option<&Path>) -> CheckRequ
     request
 }
 
-pub(super) fn run_runner_launch(
+pub(crate) fn run_runner_launch(
     product: &CheckProduct,
     name: &str,
     n_place: u64,

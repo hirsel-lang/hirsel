@@ -300,3 +300,58 @@ pub(super) fn dependencies(
         binding,
     })
 }
+
+#[test]
+fn hosted_serving_entry_and_staging_share_one_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let product = crate::tests::runner_launch_fixture(dir.path(), None);
+    let entry = DefPath::from_full("runner@1/runner_launch/hosted").unwrap();
+    let reached = product
+        .reachable(
+            &entry,
+            crate::InstanceLimit::fixed(crate::DEFAULT_INSTANCE_LIMIT),
+        )
+        .unwrap();
+    let ids = reached.require().unwrap();
+    for name in ["installed_activation", "stage_installed"] {
+        let path = DefPath::from_full(&format!("runner@1/runner/{name}")).unwrap();
+        assert!(ids.iter().any(|id| id.definition == path), "missing {path}");
+    }
+    let supplied = |package: &_| product.index.supplied_by_toolchain(package);
+    let direct = binding(ids, &reached.materialized, supplied).unwrap();
+    let mut merged = link::Binding::default();
+    for id in ids {
+        let mut unit = link::Binding::default();
+        collect_bindings(
+            &reached.transient_instance_ir(id).unwrap(),
+            supplied,
+            &mut unit,
+        )
+        .unwrap();
+        merge_bindings(&mut merged, &unit).unwrap();
+    }
+    let handoff = direct.handoff.expect("hosted serving needs a handoff");
+    assert_eq!(merged.handoff, Some(handoff));
+}
+
+#[test]
+fn conflicting_handoff_identity_or_types_are_refused() {
+    let [id, input, output, other] = [1, 2, 3, 4].map(|byte| ContentHash([byte; 32]));
+    let original = (id, input, output);
+    let unit = |handoff| link::Binding {
+        handoff: Some(handoff),
+        ..Default::default()
+    };
+    merge_bindings(&mut unit(original), &unit(original)).unwrap();
+    for conflict in [
+        (other, input, output),
+        (id, other, output),
+        (id, input, other),
+    ] {
+        assert!(matches!(
+            merge_bindings(&mut unit(original), &unit(conflict)),
+            Err(NativeStop::Link(message))
+                if message == "module: serving factory references conflicting handoffs"
+        ));
+    }
+}

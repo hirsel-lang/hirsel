@@ -17,7 +17,7 @@ mod encoding_laws;
 mod reachable_build_laws;
 #[path = "runner_launch_fixture.rs"]
 mod runner_launch_fixture;
-use runner_launch_fixture::{run_runner_launch, runner_launch_fixture};
+pub(crate) use runner_launch_fixture::{run_runner_launch, runner_launch_fixture};
 
 pub(crate) use hirsel_core_check::test_requests::{add_core_signature, library_request, request};
 
