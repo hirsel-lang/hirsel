@@ -87,12 +87,10 @@ pub struct Extent {
 }
 
 impl Extent {
-    pub fn start_allocation(&self, stride: usize) -> bool {
-        let born = self.born.get();
+    pub fn start_allocation(&self, stride: usize) {
         if !self.grown.get() {
             self.born.set(stride);
         }
-        born != 0
     }
     pub fn mark_grown(&self) {
         self.grown.set(true);

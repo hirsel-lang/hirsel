@@ -851,7 +851,7 @@ impl Heap {
             if !slab {
                 let payload = (*page.as_ref().slots.get()).first;
                 let backing = page.as_ref().backing.dedicated();
-                let _ = backing.start_allocation(class.stride);
+                backing.start_allocation(class.stride);
                 let before = backing.backed(payload);
                 let after = backing.use_extent(payload, class.stride);
                 heap.cache()
