@@ -545,6 +545,32 @@ fn resident_opt_out_spawns_no_daemon_and_check_routes_through_resident() {
 
 #[test]
 fn resident_server_keeps_the_served_set_over_its_memory_cap() {
+    served_link_routes(
+        &["--set", "host.compiler.resident.budget=1"],
+        &[
+            ("one", "bad", "first_full", Some("no_predecessor")),
+            ("two", "red", "patch", None),
+            ("six", "longer", "fallback", Some("unplaceable_edit")),
+            ("ten", "yellow", "patch", None),
+        ],
+    );
+}
+
+/// Past the pressure share a request reads no executable onto the heap to
+/// keep for the next one: each later edit links in full, as the first did,
+/// and gives the one-shot image.
+#[test]
+fn resident_server_past_its_pressure_keeps_no_link() {
+    served_link_routes(
+        &["--set", "host.compiler.resident.pressure=1"],
+        &[
+            ("one", "bad", "first_full", Some("no_predecessor")),
+            ("two", "red", "first_full", Some("no_predecessor")),
+        ],
+    );
+}
+
+fn served_link_routes(serve: &[&str], edits: &[(&str, &str, &str, Option<&str>)]) {
     let law = PackageLaw::new();
     law.manifest("app", "local/app", "1.0.0", "sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Stdout]))),");
     let source = |left: &str, right: &str| {
@@ -634,18 +660,8 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {{
         (report, work, program, ran.stdout, stderr)
     };
 
-    let mut server = start_resident_serving(
-        &runtime,
-        directory,
-        &["--set", "host.compiler.resident.budget=1"],
-        shared,
-    );
-    for (left, right, route, decline) in [
-        ("one", "bad", "first_full", Some("no_predecessor")),
-        ("two", "red", "patch", None),
-        ("six", "longer", "fallback", Some("unplaceable_edit")),
-        ("ten", "yellow", "patch", None),
-    ] {
+    let mut server = start_resident_serving(&runtime, directory, serve, shared);
+    for &(left, right, route, decline) in edits {
         source(left, right);
         let (report, work, image, ran, stderr) = build(&runtime, "resident-store", true);
         let edit = format!("{left}/{right}");

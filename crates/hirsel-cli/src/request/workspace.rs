@@ -224,14 +224,14 @@ fn run_manifest(
     struct MemoryGuard;
     impl Drop for MemoryGuard {
         fn drop(&mut self) {
-            hirsel_core_driver::working_sets::serve_under(u64::MAX);
+            hirsel_core_driver::working_sets::serve_under(u64::MAX, u64::MAX);
             hirsel_core_driver::working_sets::sets().forget();
             hirsel_core_driver::working_sets::settle_packs();
             hirsel_core_driver::working_sets::release_unused_pages();
         }
     }
     let _memory_guard = MemoryGuard;
-    hirsel_core_driver::working_sets::serve_under(pressure);
+    hirsel_core_driver::working_sets::serve_under(pressure, remembered_links);
     let turn = Turn::default();
     let report = super::test_command::WorkspaceReport::default();
     let results = hirsel_core_driver::working_sets::share_workspace(|| {

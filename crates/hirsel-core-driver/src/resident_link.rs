@@ -115,9 +115,10 @@ pub(crate) fn patch(
 
 /// The full link of `inputs` with the bundle `bundle` (`native::link`).
 /// With a resident compiler's frame and slots, the link and what it
-/// collected are remembered, and the result is its image. When what it
-/// collected is not known, nothing is remembered and the next link is lld's
-/// too.
+/// collected are remembered when the server keeps them
+/// ([`crate::working_sets::keeps_link`]), and the result is its image.
+/// Otherwise nothing is remembered, the caller maps the output as a one-shot
+/// link does, and the next link is lld's too.
 pub(crate) fn full(
     recipe: &crate::tool_inputs::LinkRecipe,
     inputs: &[PathBuf],
@@ -141,13 +142,27 @@ pub(crate) fn full(
         return Ok(None);
     };
     let collection = direct_link_collecting(recipe, inputs, bundle, output, options)?;
-    let image = Arc::new(std::fs::read(output)?);
     let resident = RESIDENT.previous_or_default();
     let mut resident = resident.lock().unwrap();
-    match collection {
-        Some(collection) => resident.remember(frame, &objects, &image, collection)?,
-        None => *resident = Incremental::default(),
+    *resident = Incremental::default();
+    let Some(collection) = collection else {
+        return Ok(None);
+    };
+    let image = std::fs::metadata(output)?.len();
+    let objects_bytes: u128 = objects
+        .iter()
+        .map(|slot| match slot {
+            Slot::Bytes(bytes) => bytes.len() as u128,
+            Slot::Keyed(_, bytes) => bytes.len() as u128,
+        })
+        .sum();
+    let kept = u128::from(image) + objects_bytes + collection.bytes();
+    let kept = u64::try_from(kept).unwrap_or(u64::MAX);
+    if !crate::working_sets::keeps_link(image, kept) {
+        return Ok(None);
     }
+    let image = Arc::new(std::fs::read(output)?);
+    resident.remember(frame, &objects, &image, collection)?;
     Ok(Some(image))
 }
 

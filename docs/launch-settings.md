@@ -592,7 +592,7 @@ Sets the resident byte threshold between requests. Eviction spares the current w
 
 Accepts a `u64` in bytes from 0 through 18446744073709551615. Defaults to half the inherited memory limit.
 
-Sets the resident byte threshold during a request. Only other working sets can be evicted. An explicit threshold must fit the inherited limit.
+Sets the resident byte threshold during a request. Only other working sets can be evicted. Past it, a request's link is not retained for incremental linking. An explicit threshold must fit the inherited limit.
 
 <a id="host-compiler-resident-remembered-links"></a>
 
@@ -600,7 +600,7 @@ Sets the resident byte threshold during a request. Only other working sets can b
 
 Accepts a `u64` in bytes from 0 through 18446744073709551615. Defaults to 268435456 bytes or the inherited memory limit, whichever is smaller.
 
-Bounds the total executable and object bytes retained for incremental linking between requests. An explicit allowance must fit the inherited limit.
+Bounds the total executable and object bytes retained for incremental linking between requests. A link larger than the allowance is not retained. An explicit allowance must fit the inherited limit.
 
 <a id="host-registry-min-age-s"></a>
 

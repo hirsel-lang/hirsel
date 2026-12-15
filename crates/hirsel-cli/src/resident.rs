@@ -647,7 +647,7 @@ fn serve_requests(
     hirsel_guard::output::refuse_closed_streams();
     let own = Own::save()?;
     let mut held = std::collections::VecDeque::new();
-    memo::serve_under(budget.pressure);
+    memo::serve_under(budget.pressure, budget.remembered_links);
     loop {
         let (mut stream, bytes, fds) = match held.pop_front() {
             Some(budget::Held {

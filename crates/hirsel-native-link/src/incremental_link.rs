@@ -53,7 +53,7 @@ impl Collection {
     fn rooted(&self, name: &[u8]) -> bool {
         self.roots.contains(name) || name.starts_with(b"__start_") || name.starts_with(b"__stop_")
     }
-    fn bytes(&self) -> u128 {
+    pub fn bytes(&self) -> u128 {
         let names = self.removed.values().flat_map(|names| names.keys());
         names
             .chain(&self.roots)

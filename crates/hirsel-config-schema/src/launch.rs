@@ -544,13 +544,13 @@ pub const RESIDENT_BUDGET: Number = Number {
 pub const RESIDENT_PRESSURE: Number = Number {
     key: "host.compiler.resident.pressure",
     omitted: "Defaults to half the inherited memory limit.",
-    effect: "Sets the resident byte threshold during a request. Only other working sets can be evicted. An explicit threshold must fit the inherited limit.",
+    effect: "Sets the resident byte threshold during a request. Only other working sets can be evicted. Past it, a request's link is not retained for incremental linking. An explicit threshold must fit the inherited limit.",
     ..RESIDENT_BUDGET
 };
 pub const RESIDENT_LINKS: Number = Number {
     key: "host.compiler.resident.remembered_links",
     omitted: "Defaults to 268435456 bytes or the inherited memory limit, whichever is smaller.",
-    effect: "Bounds the total executable and object bytes retained for incremental linking between requests. An explicit allowance must fit the inherited limit.",
+    effect: "Bounds the total executable and object bytes retained for incremental linking between requests. A link larger than the allowance is not retained. An explicit allowance must fit the inherited limit.",
     ..RESIDENT_BUDGET
 };
 pub const MIN_AGE: Number = Number {

@@ -214,10 +214,23 @@ pub struct Budget {
 }
 
 static PRESSURE: AtomicU64 = AtomicU64::new(u64::MAX);
+static LINKS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Serve requests under `pressure` ([`Budget::pressure`]).
-pub fn serve_under(pressure: u64) {
+/// Serve requests under `pressure` ([`Budget::pressure`]), remembering at
+/// most `remembered_links` ([`Budget::remembered_links`]) of link state.
+pub fn serve_under(pressure: u64, remembered_links: u64) {
     PRESSURE.store(pressure, Ordering::Relaxed);
+    LINKS.store(remembered_links, Ordering::Relaxed);
+}
+
+/// Whether a request may keep `kept` bytes of link state for the next
+/// request, `new` of them allocated now. Kept state is optional: past the
+/// links' allowance it would be dropped after the request, and past the
+/// pressure share it would take memory the request itself may need.
+pub fn keeps_link(new: u64, kept: u64) -> bool {
+    kept <= LINKS.load(Ordering::Relaxed)
+        && hirsel_host_tools::resident_bytes().saturating_add(new)
+            <= PRESSURE.load(Ordering::Relaxed)
 }
 
 fn relieve() {

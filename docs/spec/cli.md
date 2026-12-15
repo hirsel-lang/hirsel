@@ -1667,11 +1667,13 @@ after each request it evicts least recently used working sets until its
 resident memory fits [`host.compiler.resident.budget`](../launch-settings.md#host-compiler-resident-budget),
 sparing the working set being served or just served. During a request,
 [`host.compiler.resident.pressure`](../launch-settings.md#host-compiler-resident-pressure)
-triggers eviction of the other sets. Both thresholds bind at server startup
+triggers eviction of the other sets, and past it a request's link is not
+retained for incremental linking. Both thresholds bind at server startup
 and must fit the inherited limit. An exact memo entry shared by several sets
 stays cached while any retained set owns it. After a request, the server
 drops least recently used links until the saved object and image bytes fit
-[`host.compiler.resident.remembered_links`](../launch-settings.md#host-compiler-resident-remembered-links).
+[`host.compiler.resident.remembered_links`](../launch-settings.md#host-compiler-resident-remembered-links);
+a link larger than that allowance is never saved.
 An evicted link rebuilds from its inputs. The server returns free allocator
 pages after [`host.compiler.resident.collect_after`](../launch-settings.md#host-compiler-resident-collect-after)
 without a request. It exits after [`host.compiler.resident.idle_exit`](../launch-settings.md#host-compiler-resident-idle-exit)
