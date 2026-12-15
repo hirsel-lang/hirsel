@@ -1,10 +1,11 @@
-// Physical layout of compiled members of one target into one code image. Each member's
-// code section takes a whole number of fixed-size cells, members are placed in the given
-// order with no gaps, and every reference is patched from the placed addresses. `repair` rewrites
-// only the cell windows a revision changed and produces the bytes a clean `link` would.
+// Physical layout of compiled members of one target into one image. Each member's sections
+// keep their offsets in its bytes inside a window of a whole number of fixed-size cells,
+// members are placed in the given order with no gaps, and every reference is patched from
+// the placed addresses. `repair` rewrites only the cell windows a revision changed and
+// produces the bytes a clean `link` would.
 
 pub type Plan: key {
-    // The cell size in bytes, a power of two at least as large as every code alignment.
+    // The cell size in bytes, a power of two at least as large as every section alignment.
     cell: u64,
     // The byte that pads each member's cells after its code.
     fill: u8
@@ -65,12 +66,22 @@ fn place(plan: Plan, members: List[member.Member]) -> Result[(List[u64], List[u6
         if m.header.target != members[0].header.target {
             return Error(Target(index: i))
         }
-        let c = code_of(m, i)?
-        let s = m.sections[c]
-        if plan.cell % s.align != 0 {
-            return Error(Alignment(index: i))
+        let _ = code_of(m, i)?
+        let mut span = 0u64
+        for k in 0u64 .. list.len(m.sections) {
+            let s = m.sections[k]
+            if plan.cell % s.align != 0 {
+                return Error(Alignment(index: i))
+            }
+            let stop = s.start + s.len + s.zero
+            if stop > span {
+                span = stop
+            }
         }
-        let mut n = (s.len + plan.cell - 1) / plan.cell
+        if span > LIMIT {
+            return Error(Full)
+        }
+        let mut n = (span + plan.cell - 1) / plan.cell
         if n == 0 {
             n = 1
         }
@@ -84,11 +95,21 @@ fn place(plan: Plan, members: List[member.Member]) -> Result[(List[u64], List[u6
     Ok((starts, cells))
 }
 
-// The image address of the code definition of `target`.
+// Whether a reference of kind `k` transfers control, so its target must be code.
+fn branches(k: member.RefKind) -> bool {
+    match k {
+        member.Page21 => false,
+        member.Low12Add => false,
+        member.Low12Load => false,
+        _ => true,
+    }
+}
+
+// The image address of the definition of reference `r`'s target.
 fn resolve(
     members: List[member.Member],
     starts: List[u64],
-    target: member.Symbol,
+    x: member.Reference,
     i: u64,
     r: u64,
 ) -> Result[u64, LinkFault] {
@@ -97,14 +118,15 @@ fn resolve(
         let m = view members[p]
         for d in 0u64 .. list.len(m.defs) {
             let def = m.defs[d]
-            if def.symbol == target {
+            if def.symbol == x.target {
                 if found != None {
                     return Error(Ambiguous(index: i, reference: r))
                 }
-                if def.role != member.Code || m.sections[def.section].role != member.Code {
+                let sec = m.sections[def.section]
+                if branches(x.kind) && (def.role != member.Code || sec.role != member.Code) {
                     return Error(NotCode(index: i, reference: r))
                 }
-                found = Some(starts[p] + def.offset)
+                found = Some(starts[p] + sec.start + def.offset)
             }
         }
     }
@@ -160,22 +182,24 @@ fn patches(
 ) -> Result[List[u32], LinkFault] {
     let m = view members[i]
     let mut out: List[u32] = list.new()
-    let code = member.section_bytes(m, code_of(m, i)?)
     for r in 0u64 .. list.len(m.refs) {
         let x = m.refs[r]
-        let s = resolve(members, starts, x.target, i, r)?
+        let s = resolve(members, starts, x, i, r)?
+        let base = starts[i] + m.sections[x.section].start
         if m.header.target == member.Aarch64Linux {
-            list.push(mut out, patch_word(code, x, starts[i] + x.insn, s, i, r)?)
+            let code = member.section_bytes(m, x.section)
+            list.push(mut out, patch_word(code, x, base + x.insn, s, i, r)?)
             continue
         }
-        let at = match x.pc {
-            member.FieldStart => x.field,
-            member.InstructionStart => x.insn,
-        }
+        let at = base
+            + match x.pc {
+                member.FieldStart => x.field,
+                member.InstructionStart => x.insn,
+            }
         let Some(target): Option[i64] = int.try_narrow(s) else {
             return Error(Range(index: i, reference: r))
         }
-        let Some(pc): Option[i64] = int.try_narrow(starts[i] + at) else {
+        let Some(pc): Option[i64] = int.try_narrow(at) else {
             return Error(Range(index: i, reference: r))
         }
         let v = target + x.addend - pc
@@ -187,8 +211,8 @@ fn patches(
     Ok(out)
 }
 
-// Write member `i`'s whole cell window: its code, the fill byte after it, and its
-// patched reference fields.
+// Write member `i`'s whole cell window: each section's bytes and zero fill at its offset,
+// the fill byte everywhere else, and its patched reference fields.
 fn write(
     mut image: List[u8],
     plan: Plan,
@@ -198,23 +222,27 @@ fn write(
     i: u64,
 ) -> Result[(), LinkFault] {
     let m = view members[i]
-    let c = code_of(m, i)?
-    let code = member.section_bytes(m, c)
     let start = starts[i]
     let width = cells[i] * plan.cell
     for k in 0u64 .. width {
-        image[start + k] = if k < list.len(code) {
-            code[k]
-        } else {
-            plan.fill
+        image[start + k] = plan.fill
+    }
+    for k in 0u64 .. list.len(m.sections) {
+        let sec = m.sections[k]
+        for j in 0u64 .. sec.len {
+            image[start + sec.start + j] = m.bytes[sec.start + j]
+        }
+        for j in sec.len .. sec.len + sec.zero {
+            image[start + sec.start + j] = 0
         }
     }
     let values = patches(members, starts, i)?
     for r in 0u64 .. list.len(values) {
         let x = m.refs[r]
         let v = values[r]
+        let at = start + m.sections[x.section].start + x.field
         for k in 0u64 .. x.width {
-            image[start + x.field + k] = int.truncate(v >> int.narrow(k * 8))
+            image[at + k] = int.truncate(v >> int.narrow(k * 8))
         }
     }
     Ok(())
@@ -253,8 +281,25 @@ fn same_members(prev: Link, plan: Plan, members: List[member.Member]) -> bool {
     true
 }
 
-// Whether member `i` lays out the same bytes as in `prev`: same window, same code and
-// every reference resolving to the same address.
+fn same_sections(a: member.Member, b: member.Member) -> bool {
+    if list.len(a.sections) != list.len(b.sections) {
+        return false
+    }
+    for k in 0u64 .. list.len(a.sections) {
+        let x = a.sections[k]
+        let y = b.sections[k]
+        if x.role != y.role || x.align != y.align || x.start != y.start || x.len != y.len {
+            return false
+        }
+        if x.zero != y.zero {
+            return false
+        }
+    }
+    true
+}
+
+// Whether member `i` lays out the same bytes as in `prev`: same window, same sections and
+// bytes, and every reference resolving to the same address.
 fn unchanged(
     prev: Link,
     members: List[member.Member],
@@ -267,15 +312,12 @@ fn unchanged(
     }
     let old = view prev.members[i]
     let new = view members[i]
-    let oc = code_of(old, i)?
-    let nc = code_of(new, i)?
-    if member.section_bytes(old, oc) != member.section_bytes(new, nc) || old.refs != new.refs {
+    if old.bytes != new.bytes || old.refs != new.refs || !same_sections(old, new) {
         return Ok(false)
     }
     for r in 0u64 .. list.len(new.refs) {
-        let t = new.refs[r].target
-        let was = resolve(prev.members, prev.starts, t, i, r)?
-        let now = resolve(members, starts, t, i, r)?
+        let was = resolve(prev.members, prev.starts, new.refs[r], i, r)?
+        let now = resolve(members, starts, new.refs[r], i, r)?
         if was != now {
             return Ok(false)
         }

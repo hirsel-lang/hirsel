@@ -8,7 +8,13 @@ const SENTINEL: u64 = 0xFFFFFFF0
 
 const STACK_TOP: u64 = 0x80000000
 
-const STACK_WORDS: u64 = 8192
+const STACK_WORDS: u64 = 16384
+
+// A few doublewords outside the image and the stack, read-only to the code, where a law
+// places closure records.
+const HEAP: u64 = 0x40000000
+
+const PAGE: u64 = 4096
 
 const ENTRY_FP: u64 = 0x5EED0029
 
@@ -22,7 +28,8 @@ const MAX: u64 = 0x7FFFFFFFFFFFFFFF
 
 const ALL: u64 = 0xFFFFFFFFFFFFFFFF
 
-// Executor state: x0..x30, sp, pc, the condition flags and the stack's doublewords.
+// Executor state: x0..x30, sp, pc, the condition flags, the stack's doublewords, the
+// lowest stack address stored to, and the read-only image (at address 0) and heap.
 type Cpu {
     x: List[u64],
     sp: u64,
@@ -31,12 +38,15 @@ type Cpu {
     z: bool,
     c: bool,
     v: bool,
-    mem: List[u64]
+    mem: List[u64],
+    low: u64,
+    image: List[u8],
+    heap: List[u64]
 }
 
 type Ran: key = Returned(List[u64]) | Trapped(pc: u64)
 
-fn cpu(entry: u64, args: List[u64], budget: u64) -> Cpu {
+fn cpu(image: List[u8], heap: List[u64], entry: u64, args: List[u64], budget: u64) -> Cpu {
     let mut x: List[u64] = list.new()
     for r in 0u64 .. 31 {
         list.push(mut x, 0xBAD00000 + r)
@@ -50,7 +60,19 @@ fn cpu(entry: u64, args: List[u64], budget: u64) -> Cpu {
     x[30] = SENTINEL
     let mut mem: List[u64] = list.new()
     list.fill(mut mem, STACK_WORDS, 0xA5A5A5A5A5A5A5A5)
-    Cpu(x: x, sp: STACK_TOP, pc: entry, n: false, z: false, c: false, v: false, mem: mem)
+    Cpu(
+        x: x,
+        sp: STACK_TOP,
+        pc: entry,
+        n: false,
+        z: false,
+        c: false,
+        v: false,
+        mem: mem,
+        low: STACK_TOP,
+        image: clone(image),
+        heap: clone(heap),
+    )
 }
 
 fn xr(c: Cpu, r: u64) -> u64 {
@@ -75,9 +97,18 @@ fn put(mut c: Cpu, r: u64, v: u64) {
     }
 }
 
+// sp may fall at most a page below the lowest stack word stored, so a guard page below
+// the stack always faults before the frame reaches past it.
+fn set_sp(mut c: Cpu, v: u64) {
+    if v < c.low && c.low - v > PAGE {
+        fail("sp fell \(c.low - v) bytes below the lowest stored word")
+    }
+    c.sp = v
+}
+
 fn put_sp(mut c: Cpu, r: u64, v: u64) {
     if r == 31 {
-        c.sp = v
+        set_sp(mut c, v)
     } else {
         c.x[r] = v
     }
@@ -100,6 +131,23 @@ fn index_of(addr: u64, size: u64) -> u64 {
 }
 
 fn load_at(c: Cpu, addr: u64, size: u64) -> u64 {
+    if addr < list.len(c.image) {
+        if addr % size != 0 || list.len(c.image) - addr < size {
+            fail("image read at \(addr)")
+        }
+        let mut v = 0u64
+        for i in 0u64 .. size {
+            let b: u64 = int.widen(c.image[addr + i])
+            v = v | (b << (i * 8))
+        }
+        return v
+    }
+    if addr >= HEAP && addr < HEAP + list.len(c.heap) * 8 {
+        if size != 8 || addr % 8 != 0 {
+            fail("heap read at \(addr)")
+        }
+        return c.heap[(addr - HEAP) / 8]
+    }
     let w = c.mem[index_of(addr, size)]
     if size == 8 {
         return w
@@ -109,6 +157,9 @@ fn load_at(c: Cpu, addr: u64, size: u64) -> u64 {
 
 fn store_at(mut c: Cpu, addr: u64, size: u64, v: u64) {
     let k = index_of(addr, size)
+    if addr < c.low {
+        c.low = addr
+    }
     if size == 8 {
         c.mem[k] = v
         return
@@ -262,6 +313,16 @@ fn exec(mut c: Cpu, w: u32) {
         }
     } else if w & 0xFFFFFC1F == 0xD65F0000 {
         c.pc = xr(c, rn)
+    } else if w & 0xFFFFFC1F == 0xD63F0000 {
+        if c.sp % 16 != 0 {
+            fail("call with a misaligned sp \(c.sp)")
+        }
+        c.pc = xr(c, rn)
+        c.x[30] = pc + 4
+    } else if w & 0x9F000000 == 0x90000000 {
+        let pages = sext((field(w, 5, 19) << 2) | field(w, 29, 2), 21)
+        let base: i64 = int.narrow(pc & ~0xFFFu64)
+        put(mut c, rd, int.narrow(base + pages * 4096))
     } else if (w >> 23) & 0x3F == 0x22 {
         sixty_four(w)
         let imm = field(w, 10, 12) << (field(w, 22, 1) * 12)
@@ -472,7 +533,11 @@ fn exec(mut c: Cpu, w: u32) {
 // the sentinel or reaches a permanently undefined word. A return must restore sp, the
 // frame pointer and the platform register.
 fn execute(image: List[u8], entry: u64, args: List[u64], budget: u64) -> Ran {
-    let mut c = cpu(entry, args, budget)
+    execute_with(image, [], entry, args, budget)
+}
+
+fn execute_with(image: List[u8], heap: List[u64], entry: u64, args: List[u64], budget: u64) -> Ran {
+    let mut c = cpu(image, heap, entry, args, budget)
     for _ in 0u64 .. FUEL {
         if c.pc == SENTINEL {
             if c.sp != STACK_TOP {
@@ -486,10 +551,10 @@ fn execute(image: List[u8], entry: u64, args: List[u64], budget: u64) -> Ran {
             }
             return Returned(clone(c.x))
         }
-        if c.pc % 4 != 0 || c.pc + 4 > list.len(image) {
+        if c.pc % 4 != 0 || c.pc + 4 > list.len(c.image) {
             fail("fetch at \(c.pc)")
         }
-        let w = word_at(image, c.pc / 4)
+        let w = word_at(c.image, c.pc / 4)
         if w >> 16 == 0 {
             return Trapped(pc: c.pc)
         }
@@ -498,11 +563,19 @@ fn execute(image: List[u8], entry: u64, args: List[u64], budget: u64) -> Ran {
     fail("ran out of fuel")
 }
 
+fn arm_plan_of(b: ir.Body) -> direct_aarch64.Plan {
+    match direct_aarch64.select(b) {
+        Ok(take p) => p,
+        Error(_) => fail("selection refused"),
+    }
+}
+
+// A body selected, checked and encoded as function `id`.
 fn arm_member(text: String, id: u32) -> member.Member {
     let b = load(text)
-    let p = match direct_aarch64.select(b) {
-        Ok(take p) => p,
-        Error(_) => fail("selection refused f\(id)"),
+    let p = arm_plan_of(b)
+    if direct_check.arm_plan(b, p) != Ok(()) {
+        fail("plan check refused f\(id)")
     }
     match direct_aarch64.encode(p, id, 0) {
         Ok(take m) => m,
@@ -703,6 +776,12 @@ fn direct_aarch64_comparisons_and_switches_pick_by_signedness() -> Result[(), ()
     compared("ge u8", 255, 0, 1)
     compared("eq", 7, 7, 1)
     compared("ne", 7, 7, 0)
+    compared("min", minus(1), 1, minus(1))
+    compared("min u64", ALL, 1, 1)
+    compared("max", minus(1), 1, 1)
+    compared("max u64", ALL, 1, ALL)
+    compared("min i32", minus(5), 3, minus(5))
+    compared("max u8", 200, 7, 200)
     let text =
         "graph v1\nvalues 4\nb0(v0):\n  switch v0 [1 -> b1, 5000 -> b2] else b3\nb1:\n  v1 = const 11\n  return v1\nb2:\n  v2 = const 22\n  return v2\nb3:\n  v3 = const 18446744073709551615\n  return v3\n"
     gave(text, [1u64], 11, 0)
@@ -798,6 +877,10 @@ fn framed(frame: u64) -> member.Member {
     direct_aarch64.epilogue(mut ops)
     let p = direct_aarch64.Plan(
         blocks: [direct_aarch64.Block(kind: machine.Entry, ops: ops)],
+        body: [],
+        params: [],
+        homes: [],
+        pool: [],
         frame: frame,
         status: 0,
     )
@@ -811,7 +894,7 @@ fn framed(frame: u64) -> member.Member {
 fn direct_aarch64_frames_keep_sp_aligned_and_a_frame_record() -> Result[(), ()] {
     // The frame record is the caller's x29 then the return address, at the new x29, 16
     // bytes below the entry sp; the frame lies below it and sp stays 16-byte aligned.
-    let frames: List[u64] = [0u64, 16, 4080, 4096, 4112, 32752]
+    let frames: List[u64] = [0u64, 16, 4080, 4096, 4112, 32752, 32768, 40960, 65552]
     for i in 0u64 .. list.len(frames) {
         let f = frames[i]
         let mut members: List[member.Member] = list.new()
@@ -955,5 +1038,278 @@ fn direct_aarch64_page_and_low_references_address_their_target() -> Result[(), (
     assert(checked_with(skewed[2], skewed) == Error(direct_check.Addend(reference: 2)))
     let refused = link_fault(layout.Plan(cell: 4096, fill: 0), skewed)
     assert(refused == Some(layout.Misaligned(index: 2, reference: 2)))
+    Ok(())
+}
+
+// f1 for the calls through a register: its second argument less its first, which a
+// closure's code receives as the environment.
+fn less() -> String {
+    #|graph v1
+    #|values 3
+    #|b0(v0, v1):
+    #|  v2 = sub v1, v0 fail b1
+    #|  return v2
+    #|b1:
+    #|  propagate
+    #|
+}
+
+fn indirect() -> String {
+    #|graph v1
+    #|values 4
+    #|b0(v0, v1, v2):
+    #|  v3 = call v0 (v1, v2) fail b1
+    #|  return v3
+    #|b1:
+    #|  propagate
+    #|
+}
+
+fn closure() -> String {
+    #|graph v1
+    #|values 3
+    #|addr a0 = v0 field 0
+    #|b0(v0, v1):
+    #|  address a0
+    #|  v2 = call closure.a0 (v1) fail b1
+    #|  return v2
+    #|b1:
+    #|  propagate
+    #|
+}
+
+fn through(text: String) -> layout.Link {
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_member(text, 0))
+    list.push(mut members, arm_member(less(), 1))
+    list.push(mut members, arm_drop(0))
+    assert(relocations_hold(members))
+    clean(members)
+}
+
+@test
+fn direct_aarch64_indirect_and_closure_calls_pass_arguments_in_order() -> Result[(), ()] {
+    let l = through(indirect())
+    let f1 = l.starts[1]
+    let x = returned(execute(l.image, l.starts[0], [f1, 5, 12], 10))
+    assert(x[0] == 7 && x[1] == 0)
+    // 1 - MIN overflows in f1 and the failure propagates through f0.
+    let y = returned(execute(l.image, l.starts[0], [f1, MIN, 1], 10))
+    assert(y[1] == OVER)
+    // The record at HEAP holds f1's address, then the environment 5; the argument is 12.
+    let c = through(closure())
+    let z = returned(execute_with(c.image, [c.starts[1], 5], c.starts[0], [HEAP, 12], 10))
+    assert(z[0] == 7 && z[1] == 0)
+    let w = returned(execute_with(c.image, [c.starts[1], 1], c.starts[0], [HEAP, MIN], 10))
+    assert(w[1] == OVER)
+    Ok(())
+}
+
+// Slot 5000 makes the frame over 40 KiB; v0, live across the step, has its home in the
+// capture words at the frame's far end from sp.
+fn far() -> String {
+    #|graph v1
+    #|values 4
+    #|addr a0 = s5000
+    #|b0(v0, v1):
+    #|  address a0
+    #|  store a0, v1
+    #|  step fail b1
+    #|  v2 = read a0
+    #|  v3 = add v2, v0 fail b1
+    #|  return v3
+    #|b1:
+    #|  propagate
+    #|
+}
+
+@test
+fn direct_aarch64_large_frames_probe_each_page_and_reach_far_slots() -> Result[(), ()] {
+    assert(arm_plan_of(load(far())).frame > 32768)
+    gave(far(), [5u64, 37], 42, 0)
+    let x = returned(run_body(far(), [5u64, 37], 0, 0))
+    assert(x[1] == 2)
+    Ok(())
+}
+
+// Two constants that each take four moves, returned as both results.
+fn pooled() -> String {
+    #|graph v1
+    #|values 2
+    #|b0:
+    #|  v0 = const 1311768467463790320
+    #|  v1 = const 1147797409030816545
+    #|  return v0, v1
+    #|
+}
+
+@test
+fn direct_aarch64_pooled_constants_load_through_the_data_section() -> Result[(), ()] {
+    // The drop comes first, so f0 and its pool lie past the image's first cell.
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_drop(0))
+    list.push(mut members, arm_member(pooled(), 0))
+    assert(relocations_hold(members))
+    let l = clean(members)
+    assert(l.starts[1] != 0)
+    let x = returned(execute(l.image, l.starts[1], [], 0))
+    assert(x[0] == 0x123456789ABCDEF0 && x[1] == 0 && x[2] == 0x0FEDCBA987654321)
+    Ok(())
+}
+
+fn arm_without(ops: List[direct_aarch64.Op], at: u64) -> List[direct_aarch64.Op] {
+    let mut out: List[direct_aarch64.Op] = list.new()
+    for j in 0u64 .. list.len(ops) {
+        if j != at {
+            list.push(mut out, ops[j])
+        }
+    }
+    out
+}
+
+fn arm_block(p: direct_aarch64.Plan, kind: machine.Kind) -> u64 {
+    for i in 0u64 .. list.len(p.blocks) {
+        if p.blocks[i].kind == kind {
+            return i
+        }
+    }
+    fail("no block of the kind")
+}
+
+const FAR_BASE: u64 = 0
+
+const EXPECT_X0: u64 = 1
+
+const STATUS_BRANCH: u64 = 2
+
+const STORE: u64 = 3
+
+fn sought(op: direct_aarch64.Op, kind: u64) -> bool {
+    match op {
+        direct_aarch64.Do(aarch64.ArithImm(rd: rd, rn: rn, ..)) => {
+            kind == FAR_BASE && rd == aarch64.FAR && rn == aarch64.SP
+        }
+        direct_aarch64.Expect(loc: at, name: name) => {
+            kind == EXPECT_X0 && at == machine.Reg(0) && name == 1
+        }
+        direct_aarch64.Goto(toward: t, ..) => kind == STATUS_BRANCH && t != aarch64.Jump,
+        direct_aarch64.Do(aarch64.Scaled(access: a, ..)) => kind == STORE && a == aarch64.Store,
+        _ => false,
+    }
+}
+
+// The first op of `kind` at or after `from` in block `i`.
+fn first_op(p: direct_aarch64.Plan, i: u64, from: u64, kind: u64) -> u64 {
+    for j in from .. list.len(p.blocks[i].ops) {
+        if sought(p.blocks[i].ops[j], kind) {
+            return j
+        }
+    }
+    fail("no op of kind \(kind) in block \(i)")
+}
+
+@test
+fn direct_aarch64_plan_check_refuses_broken_frames_moves_and_statuses() -> Result[(), ()] {
+    // A frame whose second page is opened without touching the first: ops 0 and 1 make
+    // the frame record, op 2 opens a page, op 3 probes it, and op 4 opens the next.
+    let big = load(far())
+    let p = arm_plan_of(big)
+    assert(direct_check.arm_plan(big, p) == Ok(()))
+    assert(
+        p.blocks[0].ops[3]
+            == direct_aarch64
+                .Do(aarch64.Scaled(
+                access: aarch64.Store,
+                size: aarch64.Double,
+                rt: aarch64.ZR,
+                rn: aarch64.SP,
+                offset: 0,
+            )),
+    )
+    let mut unprobed = clone(p)
+    unprobed.blocks[0].ops = arm_without(p.blocks[0].ops, 3)
+    assert(direct_check.arm_plan(big, unprobed) == Error(direct_check.Shape(block: 0, op: 3)))
+    // A far access whose base was never formed.
+    let at = first_op(p, 0, 0, FAR_BASE)
+    let mut baseless = clone(p)
+    baseless.blocks[0].ops = arm_without(p.blocks[0].ops, at)
+    assert(direct_check.arm_plan(big, baseless) == Error(direct_check.Shape(block: 0, op: at)))
+    // A far base a page off stores the parameter to another slot, so v0's home never
+    // receives it on entry.
+    let mut skewed = clone(p)
+    let direct_aarch64.Do(
+        aarch64.ArithImm(op: o, width: wd, rd: rd, rn: rn, imm: imm),
+    ) = p.blocks[0].ops[at] else {
+        fail("no far base")
+    }
+    skewed.blocks[0].ops[
+        at
+    ] = direct_aarch64.Do(aarch64.ArithImm(op: o, width: wd, rd: rd, rn: rn, imm: imm - PAGE))
+    assert(
+        direct_check.arm_plan(big, skewed)
+            == Error(direct_check.EdgeArgument(edge: ALL, param: 0, have: ALL)),
+    )
+    // An indirect call whose first argument move is lost: x0 holds no name in the body,
+    // since entering it keeps each parameter only in its home, where the call expects v1.
+    let ind = load(indirect())
+    let q = arm_plan_of(ind)
+    assert(direct_check.arm_plan(ind, q) == Ok(()))
+    let body = arm_block(q, machine.Body(block: 0))
+    let e = first_op(q, body, 0, EXPECT_X0)
+    let mut lost = clone(q)
+    let mut move = e
+    for j in 0u64 .. e {
+        match q.blocks[body].ops[j] {
+            direct_aarch64.Do(aarch64.LogicReg(rd: d, ..)) => {
+                if d == 0 {
+                    move = j
+                }
+            }
+            _ => {}
+        }
+    }
+    assert(move < e)
+    lost.blocks[body].ops = arm_without(q.blocks[body].ops, move)
+    assert(
+        direct_check.arm_plan(ind, lost)
+            == Error(direct_check.Contents(block: body, op: e - 1, want: 1, have: ALL)),
+    )
+    // The call's status never tested.
+    let mut unchecked = clone(q)
+    let branch = first_op(q, body, e, STATUS_BRANCH)
+    unchecked.blocks[body].ops = arm_without(q.blocks[body].ops, branch)
+    assert(direct_check.arm_plan(ind, unchecked) == Error(direct_check.FailEdge(inst: 0)))
+    // A failed drop after a raise storing its own status over the stored cause.
+    let kept = load(
+        #|graph v1
+        #|values 0
+        #|addr a0 = s0
+        #|b0:
+        #|  address a0
+        #|  raise bounds cleanup b1
+        #|b1:
+        #|  drop a0 fail b2
+        #|  propagate
+        #|b2:
+        #|  propagate
+        #|
+        ,
+    )
+    let r = arm_plan_of(kept)
+    assert(direct_check.arm_plan(kept, r) == Ok(()))
+    let stub = arm_block(r, machine.Fail(inst: 1))
+    let st = first_op(r, stub, 0, STORE)
+    let mut overwritten = clone(r)
+    let direct_aarch64.Do(
+        aarch64.Scaled(access: a, size: sz, rn: base, offset: off, ..),
+    ) = r.blocks[stub].ops[st] else {
+        fail("no status store")
+    }
+    overwritten.blocks[stub].ops[
+        st
+    ] = direct_aarch64.Do(aarch64.Scaled(access: a, size: sz, rt: 1, rn: base, offset: off))
+    assert(
+        direct_check.arm_plan(kept, overwritten) == Error(direct_check.Status(block: stub, op: st)),
+    )
     Ok(())
 }

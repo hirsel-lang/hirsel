@@ -5,7 +5,8 @@
 // it never reads the selector's homes. Every use must find its name, every edge must
 // deliver its arguments to the target's parameter homes, every failure transfer and
 // propagation must carry a stored status that a failed drop never replaces, and each
-// instruction's reads and results must be the body's, in body order.
+// instruction's reads and results must be the body's, in body order. `arm_plan` checks an
+// AArch64 plan the same way, from its physical instructions.
 //
 // `references` decodes the encoded bytes with its own decoder for the member's target and
 // checks every branch, call and relocation against the decoded instruction boundaries.
@@ -1014,6 +1015,11 @@ fn is_add_low(w: u32) -> bool {
     w & 0xFFC00000 == 0x91000000
 }
 
+// `blr xn`.
+fn is_blr(w: u32) -> bool {
+    w & 0xFFFFFC1F == 0xD63F0000
+}
+
 // A general-register load or store with an unsigned scaled offset.
 fn is_access_low(w: u32) -> bool {
     w & 0x3F000000 == 0x39000000
@@ -1089,7 +1095,7 @@ fn arm_references(m: member.Member, peers: List[member.Member]) -> Result[(), Re
     }
     for i in 0u64 .. list.len(e.calls) {
         let at = e.calls[i]
-        if at % 4 != 0 || !is_bl(words[at / 4]) {
+        if at % 4 != 0 || !(is_bl(words[at / 4]) || is_blr(words[at / 4])) {
             return Error(Metadata(at: at))
         }
     }
@@ -1110,6 +1116,9 @@ fn arm_references(m: member.Member, peers: List[member.Member]) -> Result[(), Re
         let at = i * 4
         if is_bl(w) && !referenced(m, at, member.Call26) {
             return Error(Unreferenced(insn: at))
+        }
+        if is_blr(w) && !has(e.calls, at) {
+            return Error(Metadata(at: at))
         }
         if is_adrp(w) && !referenced(m, at, member.Page21) {
             return Error(Unreferenced(insn: at))
@@ -1184,4 +1193,822 @@ fn arm_reference(
         }
     }
     Ok(())
+}
+
+// The AArch64 plan check: the dataflow of `plan`, over x0..x30 and the frame's slots, read
+// from the physical instructions. The entry block must open the frame exactly, touching
+// each whole page as sp passes it; sp, the frame pointer, the link register, x18 and the
+// budget change only in the frame's opening and closing forms and the step charge; x8 is
+// the only far-slot base and must hold a known sp offset where it is one; every frame
+// access lies inside the frame; and every store to the status word holds zero, an
+// immediate code or a callee's status, joined status words staying either.
+const ARM_REGS: u64 = 32
+
+// Zero or a stored status, where paths storing each join.
+const MAYBE: u64 = 18446744073709551610
+
+// A nonzero immediate.
+const CONST: u64 = 18446744073709551609
+
+type Arm {
+    locs: u64,
+    frame: u64,
+    status: u64,
+    states: List[u64],
+    changed: bool
+}
+
+// What one block's instructions establish locally: the sp offset x8 holds, the register
+// the flags last compared with zero, the register holding a status kept by a failed drop,
+// and how far the frame's closing form has run.
+type Facts {
+    far: u64,
+    test: u64,
+    kept: u64,
+    closing: u64
+}
+
+fn status_like(t: u64) -> bool {
+    t == ZERO || t == STATUS || t == MAYBE
+}
+
+fn arm_index(c: Arm, at: machine.Loc) -> Option[u64] {
+    match at {
+        machine.Reg(r) => {
+            let i: u64 = int.widen(r)
+            if i < 31 {
+                Some(i)
+            } else {
+                None
+            }
+        }
+        machine.Slot(off) => {
+            if off % 8 != 0 {
+                return None
+            }
+            let i = ARM_REGS + off / 8
+            if i < c.locs {
+                Some(i)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn arm_get(c: Arm, s: List[u64], at: machine.Loc, block: u64, op: u64) -> Result[u64, CheckFault] {
+    match arm_index(c, at) {
+        Some(i) => Ok(s[i]),
+        None => Error(Shape(block: block, op: op)),
+    }
+}
+
+fn arm_set(
+    c: Arm,
+    mut s: List[u64],
+    at: machine.Loc,
+    tag: u64,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    match arm_index(c, at) {
+        Some(i) => {
+            s[i] = tag
+            Ok(())
+        }
+        None => Error(Shape(block: block, op: op)),
+    }
+}
+
+fn arm_join(mut c: Arm, to: u64, s: List[u64]) {
+    let base = to * c.locs
+    for i in 0u64 .. c.locs {
+        let old = c.states[base + i]
+        let new = if old == TOP {
+            s[i]
+        } else if old == s[i] {
+            old
+        } else if status_like(old) && status_like(s[i]) {
+            MAYBE
+        } else {
+            UNKNOWN
+        }
+        if new != old {
+            c.states[base + i] = new
+            c.changed = true
+        }
+    }
+}
+
+fn arm_status_ok(c: Arm, s: List[u64]) -> bool {
+    s[ARM_REGS + c.status / 8] == STATUS
+}
+
+// Control leaving machine block `from` for `to` with state `s`.
+fn arm_transfer(
+    b: ir.Body,
+    p: direct_aarch64.Plan,
+    mut c: Arm,
+    from: u64,
+    to: u64,
+    g: Group,
+    s: List[u64],
+    op: u64,
+) -> Result[(), CheckFault] {
+    if to >= list.len(p.blocks) {
+        return Error(Shape(block: from, op: op))
+    }
+    let mut out = clone(s)
+    let src = p.blocks[from].kind
+    match p.blocks[to].kind {
+        machine.Body(block: t) => {
+            let params = p.params[t]
+            let mut args: List[u64] = list.new()
+            match src {
+                machine.Entry => {
+                    if t != 0 {
+                        return Error(Shape(block: from, op: op))
+                    }
+                    for i in 0u64 .. int.widen(params.len) {
+                        list.push(mut args, ir.value_name(ir.param(b, 0, i)))
+                    }
+                }
+                machine.Edge(edge: e) => {
+                    let edge = b.edges[e]
+                    if int.widen(edge.target.id) != t {
+                        return Error(Shape(block: from, op: op))
+                    }
+                    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+                        list.push(mut args, ir.value_name(b.pool[i]))
+                    }
+                }
+                machine.Fail(inst: k) => {
+                    if ir.fail_of(b, b.insts[k]) != Some(ir.BlockId(id: int.narrow(t))) {
+                        return Error(FailEdge(inst: k))
+                    }
+                    if !arm_status_ok(c, s) {
+                        return Error(Status(block: from, op: op))
+                    }
+                }
+                machine.Body(block: f) => {
+                    match b.blocks[f].term {
+                        ir.Raise(cleanup: Some(x), ..) => {
+                            if int.widen(x.id) != t {
+                                return Error(Shape(block: from, op: op))
+                            }
+                            if !arm_status_ok(c, s) {
+                                return Error(Status(block: from, op: op))
+                            }
+                        }
+                        _ => {
+                            let mut ok = false
+                            let es = term_edges(b, f)
+                            for i in 0u64 .. list.len(es) {
+                                let edge = b.edges[es[i]]
+                                ok = ok || (int.widen(edge.target.id) == t && edge.args.len == 0)
+                            }
+                            if !ok {
+                                return Error(Shape(block: from, op: op))
+                            }
+                        }
+                    }
+                }
+                _ => return Error(Shape(block: from, op: op)),
+            }
+            if list.len(args) != int.widen(params.len) && list.len(args) != 0 {
+                return Error(Shape(block: from, op: op))
+            }
+            if params.len > 0 && list.len(args) == 0 {
+                return Error(Shape(block: from, op: op))
+            }
+            for i in 0u64 .. list.len(args) {
+                let home = p.homes[int.widen(params.start) + i]
+                let have = arm_get(c, s, home, from, op)?
+                if have != args[i] {
+                    return Error(EdgeArgument(
+                        edge: match src {
+                            machine.Edge(edge: e) => e,
+                            _ => UNKNOWN,
+                        },
+                        param: ir.value_name(ir.param(b, t, i)),
+                        have: have,
+                    ))
+                }
+            }
+            for i in 0u64 .. int.widen(params.len) {
+                kill(mut out, ir.value_name(ir.param(b, t, i)))
+            }
+            for i in 0u64 .. int.widen(params.len) {
+                let home = p.homes[int.widen(params.start) + i]
+                arm_set(c, mut out, home, ir.value_name(ir.param(b, t, i)), from, op)?
+            }
+        }
+        machine.Edge(edge: e) => {
+            let machine.Body(block: f) = src else {
+                return Error(Shape(block: from, op: op))
+            }
+            if !has(term_edges(b, f), e) || !g.term {
+                return Error(Shape(block: from, op: op))
+            }
+        }
+        machine.Fail(inst: k) => {
+            let machine.Body(..) = src else {
+                return Error(Shape(block: from, op: op))
+            }
+            if !g.open || g.inst != k {
+                return Error(FailEdge(inst: k))
+            }
+        }
+        machine.Exit => {
+            match src {
+                machine.Fail(inst: k) => {
+                    if ir.fail_of(b, b.insts[k]) != None {
+                        return Error(FailEdge(inst: k))
+                    }
+                }
+                _ => {}
+            }
+            if !arm_status_ok(c, s) {
+                return Error(Status(block: from, op: op))
+            }
+        }
+        machine.Entry => return Error(Shape(block: from, op: op)),
+    }
+    arm_join(mut c, to, out)
+    Ok(())
+}
+
+// Whether a write to register `r` is one a body may make: never sp, the frame pointer,
+// the link register, x18 or the budget.
+fn writable(r: u8) -> bool {
+    r != 18 && r != direct_aarch64.BUDGET && r != aarch64.FP && r != aarch64.LR && r != 31
+}
+
+// Write `tag` to register `r`, forgetting the local facts about it.
+fn arm_write(
+    mut s: List[u64],
+    mut f: Facts,
+    r: u8,
+    tag: u64,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    if !writable(r) {
+        return Error(Shape(block: block, op: op))
+    }
+    let i: u64 = int.widen(r)
+    if i == int.widen(aarch64.FAR) {
+        f.far = UNKNOWN
+    }
+    if f.test == i {
+        f.test = UNKNOWN
+    }
+    if f.kept == i {
+        f.kept = UNKNOWN
+    }
+    s[i] = tag
+    Ok(())
+}
+
+fn arm_reg(s: List[u64], r: u8) -> u64 {
+    if r == 31 {
+        ZERO
+    } else {
+        s[int.widen(r)]
+    }
+}
+
+// The frame slot a doubleword access at `rn + offset` reaches, or None when `rn` is not a
+// frame base.
+fn frame_word(
+    c: Arm,
+    f: Facts,
+    rn: u8,
+    offset: u64,
+    block: u64,
+    op: u64,
+) -> Result[Option[machine.Loc], CheckFault] {
+    let base = if rn == aarch64.SP {
+        0u64
+    } else if rn == aarch64.FAR {
+        if f.far == UNKNOWN {
+            return Error(Shape(block: block, op: op))
+        }
+        f.far
+    } else if writable(rn) {
+        return Ok(None)
+    } else {
+        return Error(Shape(block: block, op: op))
+    }
+    let Some(o) = int.checked_add(base, offset) else {
+        return Error(Shape(block: block, op: op))
+    }
+    if o % 8 != 0 || o + 8 > c.frame {
+        return Error(Shape(block: block, op: op))
+    }
+    Ok(Some(machine.Slot(c.frame - 8 - o)))
+}
+
+fn arm_call(mut s: List[u64], mut f: Facts) {
+    for r in 0u64 .. 31 {
+        if r != 18 && r != int.widen(direct_aarch64.BUDGET) && r != int.widen(aarch64.FP) {
+            s[r] = UNKNOWN
+        }
+    }
+    s[0] = RESULT
+    s[2] = RESULT
+    s[1] = STATUS
+    f.far = UNKNOWN
+    f.test = UNKNOWN
+    f.kept = UNKNOWN
+}
+
+fn arm_access(
+    c: Arm,
+    mut s: List[u64],
+    mut f: Facts,
+    insn: aarch64.Insn,
+    drop_stub: bool,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    let aarch64.Scaled(access: a, size: size, rt: rt, rn: rn, offset: offset) = insn else {
+        return Error(Shape(block: block, op: op))
+    }
+    let Some(at) = frame_word(c, f, rn, offset, block, op)? else {
+        if a != aarch64.Store {
+            arm_write(mut s, mut f, rt, RESULT, block, op)?
+        }
+        return Ok(())
+    }
+    if size != aarch64.Double {
+        return Error(Shape(block: block, op: op))
+    }
+    if a != aarch64.Store {
+        let tag = arm_get(c, s, at, block, op)?
+        return arm_write(mut s, mut f, rt, tag, block, op)
+    }
+    let mut tag = arm_reg(s, rt)
+    if at == machine.Slot(c.status) {
+        if !status_like(tag) && tag != CONST {
+            return Error(Status(block: block, op: op))
+        }
+        if drop_stub && (f.kept == UNKNOWN || f.kept != int.widen(rt)) {
+            return Error(Status(block: block, op: op))
+        }
+        if tag == CONST {
+            tag = STATUS
+        }
+    }
+    arm_set(c, mut s, at, tag, block, op)
+}
+
+// The effect of one instruction outside the frame's opening and closing forms.
+fn arm_insn(
+    c: Arm,
+    mut s: List[u64],
+    mut f: Facts,
+    insn: aarch64.Insn,
+    drop_stub: bool,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    match insn {
+        aarch64.ArithImm(op: o, rd: rd, rn: rn, imm: imm, ..) => {
+            let flags = o == aarch64.Adds || o == aarch64.Subs
+            if !flags {
+                if rd == aarch64.SP {
+                    return Error(Shape(block: block, op: op))
+                }
+                let far = rd == aarch64.FAR && o == aarch64.Add && rn == aarch64.SP
+                arm_write(mut s, mut f, rd, RESULT, block, op)?
+                if far {
+                    f.far = imm
+                }
+                return Ok(())
+            }
+            f.test = if o == aarch64.Subs && imm == 0 && rd == aarch64.ZR {
+                int.widen(rn)
+            } else {
+                UNKNOWN
+            }
+            if rd == direct_aarch64.BUDGET {
+                if o != aarch64.Subs || rn != direct_aarch64.BUDGET || imm != 1 {
+                    return Error(Shape(block: block, op: op))
+                }
+                return Ok(())
+            }
+            if rd != aarch64.ZR {
+                arm_write(mut s, mut f, rd, RESULT, block, op)?
+            }
+        }
+        aarch64.ArithReg(op: o, rd: rd, ..) => {
+            if o == aarch64.Adds || o == aarch64.Subs {
+                f.test = UNKNOWN
+            }
+            if rd != aarch64.ZR {
+                arm_write(mut s, mut f, rd, RESULT, block, op)?
+            }
+        }
+        aarch64.LogicImm(op: o, rd: rd, rn: rn, ..) => {
+            if o == aarch64.Ands {
+                f.test = UNKNOWN
+                if rd == aarch64.ZR {
+                    return Ok(())
+                }
+            }
+            let tag = if o == aarch64.Orr && rn == aarch64.ZR {
+                CONST
+            } else {
+                RESULT
+            }
+            arm_write(mut s, mut f, rd, tag, block, op)?
+        }
+        aarch64.LogicReg(op: o, invert: inv, rd: rd, rn: rn, rm: rm, amount: amount, ..) => {
+            if o == aarch64.Ands {
+                f.test = UNKNOWN
+            }
+            if rd == aarch64.ZR {
+                return Ok(())
+            }
+            let tag = if o == aarch64.Orr && !inv && rn == aarch64.ZR && amount == 0 {
+                arm_reg(s, rm)
+            } else {
+                RESULT
+            }
+            arm_write(mut s, mut f, rd, tag, block, op)?
+        }
+        aarch64.Bitfield(rd: rd, ..) => arm_write(mut s, mut f, rd, RESULT, block, op)?,
+        aarch64.ShiftReg(rd: rd, ..) => arm_write(mut s, mut f, rd, RESULT, block, op)?,
+        aarch64.MulAdd(rd: rd, ..) => arm_write(mut s, mut f, rd, RESULT, block, op)?,
+        aarch64.MulHigh(rd: rd, ..) => arm_write(mut s, mut f, rd, RESULT, block, op)?,
+        aarch64.Divide(rd: rd, ..) => arm_write(mut s, mut f, rd, RESULT, block, op)?,
+        aarch64.MoveWide(op: o, rd: rd, imm: imm, ..) => {
+            let tag = match o {
+                aarch64.Movz => if imm == 0 {
+                    ZERO
+                } else {
+                    CONST
+                },
+                aarch64.Movn => CONST,
+                aarch64.Movk => if arm_reg(s, rd) != ZERO {
+                    RESULT
+                } else if imm == 0 {
+                    ZERO
+                } else {
+                    CONST
+                },
+            }
+            arm_write(mut s, mut f, rd, tag, block, op)?
+        }
+        // A failed drop keeps a stored status: `cmp t, #0; csel d, x1, t, eq` with x1 the
+        // callee's status and t the status word.
+        aarch64.Select(op: o, cond: cond, rd: rd, rn: rn, rm: rm, ..) => {
+            let kept = o == aarch64.Csel
+                && cond == aarch64.Eq
+                && f.test == int.widen(rm)
+                && arm_reg(s, rn) == STATUS
+                && status_like(arm_reg(s, rm))
+            if kept {
+                arm_write(mut s, mut f, rd, STATUS, block, op)?
+                f.kept = int.widen(rd)
+            } else {
+                arm_write(mut s, mut f, rd, RESULT, block, op)?
+            }
+        }
+        aarch64.Scaled(..) => arm_access(c, mut s, mut f, insn, drop_stub, block, op)?,
+        aarch64.CallReg(..) => arm_call(mut s, mut f),
+        aarch64.Nop => {}
+        _ => return Error(Shape(block: block, op: op)),
+    }
+    Ok(())
+}
+
+// The bytes `sub sp, sp, #by` allocates, or 0 for any other operation.
+fn falls(op: direct_aarch64.Op) -> u64 {
+    let direct_aarch64.Do(aarch64.ArithImm(op: o, width: w, rd: rd, rn: rn, imm: by)) = op else {
+        return 0
+    }
+    if o != aarch64.Sub || w != aarch64.X64 || rd != aarch64.SP || rn != aarch64.SP {
+        return 0
+    }
+    by
+}
+
+// The touch of a new page as sp falls: `str xzr, [sp]`.
+fn probe() -> aarch64.Insn {
+    aarch64.Scaled(
+        access: aarch64.Store,
+        size: aarch64.Double,
+        rt: aarch64.ZR,
+        rn: aarch64.SP,
+        offset: 0,
+    )
+}
+
+// Run machine block `i` from its entry state, joining into its successors.
+fn arm_run(b: ir.Body, p: direct_aarch64.Plan, mut c: Arm, i: u64) -> Result[(), CheckFault] {
+    let mut s: List[u64] = clone(list.slice(c.states, i * c.locs, i * c.locs + c.locs))
+    let blk = view p.blocks[i]
+    let body = match blk.kind {
+        machine.Body(block: t) => Some(t),
+        _ => None,
+    }
+    let mut g = Group(
+        inst: 0,
+        open: false,
+        next: match body {
+            Some(t) => int.widen(b.blocks[t].insts.start),
+            None => 0,
+        },
+        term: false,
+        failed: false,
+        expects: list.new(),
+        defines: list.new(),
+    )
+    let drop_stub = match blk.kind {
+        machine.Fail(inst: k) => match b.insts[k] {
+            ir.Drop(..) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    let mut f = Facts(far: UNKNOWN, test: UNKNOWN, kept: UNKNOWN, closing: 0)
+    // The opening form: 0 before the pair store, 1 before the frame pointer, 2 while sp
+    // falls, 3 once the frame is open.
+    let mut stage: u64 = if i == 0 {
+        0
+    } else {
+        3
+    }
+    let mut opened = 0u64
+    let mut unprobed = 0u64
+    let mut fell = false
+    let n = list.len(blk.ops)
+    for j in 0u64 .. n {
+        let last = j + 1 == n
+        let op = blk.ops[j]
+        if stage == 0 {
+            let open = direct_aarch64
+                .Do(aarch64.Pair(
+                load: false,
+                width: aarch64.X64,
+                index: aarch64.Pre,
+                rt: aarch64.FP,
+                rt2: aarch64.LR,
+                rn: aarch64.SP,
+                offset: -16,
+            ))
+            if op != open {
+                return Error(Shape(block: i, op: j))
+            }
+            stage = 1
+            continue
+        }
+        if stage == 1 {
+            let fp = aarch64.ArithImm(
+                op: aarch64.Add,
+                width: aarch64.X64,
+                rd: aarch64.FP,
+                rn: aarch64.SP,
+                imm: 0,
+            )
+            if op != direct_aarch64.Do(fp) {
+                return Error(Shape(block: i, op: j))
+            }
+            stage = 2
+            continue
+        }
+        if stage == 2 {
+            let by = falls(op)
+            if by != 0 {
+                opened += by
+                unprobed += by
+                if unprobed > direct_aarch64.PAGE || opened > c.frame {
+                    return Error(Shape(block: i, op: j))
+                }
+                fell = true
+                continue
+            }
+            // A probe of the frame's last page is also an ordinary store to its lowest word.
+            if fell && op == direct_aarch64.Do(probe()) {
+                unprobed = 0
+                fell = false
+                if opened != c.frame {
+                    continue
+                }
+            } else if opened != c.frame || unprobed >= direct_aarch64.PAGE {
+                return Error(Shape(block: i, op: j))
+            }
+            stage = 3
+        }
+        if f.closing == 1 {
+            let restore = aarch64.Pair(
+                load: true,
+                width: aarch64.X64,
+                index: aarch64.Post,
+                rt: aarch64.FP,
+                rt2: aarch64.LR,
+                rn: aarch64.SP,
+                offset: 16,
+            )
+            if op != direct_aarch64.Do(restore) {
+                return Error(Shape(block: i, op: j))
+            }
+            f.closing = 2
+            continue
+        }
+        if f.closing == 2 && op != direct_aarch64.Do(aarch64.Return(rn: aarch64.LR)) {
+            return Error(Shape(block: i, op: j))
+        }
+        let close_sp = aarch64.ArithImm(
+            op: aarch64.Add,
+            width: aarch64.X64,
+            rd: aarch64.SP,
+            rn: aarch64.FP,
+            imm: 0,
+        )
+        if op == direct_aarch64.Do(close_sp) {
+            f.closing = 1
+            continue
+        }
+        match op {
+            direct_aarch64.Do(aarch64.Return(rn: r)) => {
+                if !last || r != aarch64.LR || f.closing != 2 {
+                    return Error(Shape(block: i, op: j))
+                }
+                let want = match blk.kind {
+                    machine.Exit => STATUS,
+                    _ => ZERO,
+                }
+                if s[1] != want {
+                    return Error(Status(block: i, op: j))
+                }
+                match body {
+                    Some(t) => match b.blocks[t].term {
+                        ir.Return(..) => {}
+                        _ => return Error(Shape(block: i, op: j)),
+                    },
+                    None => {}
+                }
+            }
+            direct_aarch64.Do(aarch64.Undefined(..)) => {
+                if !last {
+                    return Error(Shape(block: i, op: j))
+                }
+            }
+            direct_aarch64.Do(insn) => arm_insn(c, mut s, mut f, insn, drop_stub, i, j)?,
+            direct_aarch64.Goto(toward: t, to: to) => {
+                match t {
+                    aarch64.Jump => {
+                        if !last {
+                            return Error(Shape(block: i, op: j))
+                        }
+                    }
+                    aarch64.Link => return Error(Shape(block: i, op: j)),
+                    _ => {
+                        if to < list.len(p.blocks) {
+                            match p.blocks[to].kind {
+                                machine.Fail(..) => {
+                                    g.failed = true
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                arm_transfer(b, p, mut c, i, to, g, s, j)?
+            }
+            direct_aarch64.Call(_) => arm_call(mut s, mut f),
+            direct_aarch64.Pool(rd: rd, index: k) => {
+                if k >= list.len(p.pool) {
+                    return Error(Shape(block: i, op: j))
+                }
+                arm_write(mut s, mut f, rd, RESULT, i, j)?
+            }
+            direct_aarch64.Origin(inst: k) => {
+                let Some(t) = body else {
+                    return Error(Shape(block: i, op: j))
+                }
+                close(b, t, mut g)?
+                if g.term || k != g.next || k >= ir.end(b.blocks[t].insts) {
+                    return Error(Operands(inst: k))
+                }
+                g.inst = k
+                g.next = k + 1
+                g.open = true
+            }
+            direct_aarch64.Term => {
+                let Some(t) = body else {
+                    return Error(Shape(block: i, op: j))
+                }
+                close(b, t, mut g)?
+                if g.next != ir.end(b.blocks[t].insts) {
+                    return Error(Operands(inst: g.next))
+                }
+                g.term = true
+                g.open = true
+            }
+            direct_aarch64.Expect(loc: at, name: name) => {
+                let have = arm_get(c, s, at, i, j)?
+                if have != name {
+                    return Error(Contents(block: i, op: j, want: name, have: have))
+                }
+                list.push(mut g.expects, name)
+            }
+            direct_aarch64.Define(loc: at, name: name) => {
+                let have = arm_get(c, s, at, i, j)?
+                if have != RESULT && have != ZERO && have != CONST {
+                    return Error(Result(block: i, op: j))
+                }
+                kill(mut s, name)
+                arm_set(c, mut s, at, name, i, j)?
+                list.push(mut g.defines, name)
+            }
+        }
+        if last {
+            match op {
+                direct_aarch64.Goto(toward: aarch64.Jump, ..) => {}
+                direct_aarch64.Do(aarch64.Return(..)) => {}
+                direct_aarch64.Do(aarch64.Undefined(..)) => {}
+                _ => return Error(Shape(block: i, op: j)),
+            }
+        }
+    }
+    if n == 0 || stage != 3 {
+        return Error(Shape(block: i, op: n))
+    }
+    match body {
+        Some(t) => {
+            if !g.term {
+                return Error(Shape(block: i, op: n))
+            }
+            close(b, t, mut g)?
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+// Check a body's AArch64 machine plan.
+pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
+    let nb = list.len(p.blocks)
+    if nb == 0 || p.blocks[0].kind != machine.Entry || p.frame % 16 != 0 || p.status % 8 != 0 {
+        return Error(Shape(block: 0, op: 0))
+    }
+    if list.len(p.body) != list.len(b.blocks) || list.len(p.params) != list.len(b.blocks) {
+        return Error(Shape(block: 0, op: 0))
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let mb = p.body[t]
+        if mb >= nb || p.blocks[mb].kind != machine.Body(block: t) {
+            return Error(Shape(block: mb, op: 0))
+        }
+        if p.params[t].len != b.blocks[t].params.len || ir.end(p.params[t]) > list.len(p.homes) {
+            return Error(Shape(block: mb, op: 0))
+        }
+    }
+    if p.status + 8 > p.frame {
+        return Error(Shape(block: 0, op: 0))
+    }
+    let locs = ARM_REGS + p.frame / 8
+    let Some(cells) = int.checked_mul(nb, locs) else {
+        return Error(Shape(block: 0, op: 0))
+    }
+    let mut c = Arm(
+        locs: locs,
+        frame: p.frame,
+        status: p.status,
+        states: list.new(),
+        changed: false,
+    )
+    list.fill(mut c.states, cells, TOP)
+    for i in 0u64 .. locs {
+        c.states[i] = UNKNOWN
+    }
+    let entry = b.blocks[0].params
+    if int.widen(entry.len) > direct_aarch64.ARGS {
+        return Error(Shape(block: 0, op: 0))
+    }
+    for i in 0u64 .. int.widen(entry.len) {
+        c.states[int.widen(direct_aarch64.arg_reg(i))] = ir.value_name(ir.param(b, 0, i))
+    }
+    // Each changing pass lowers some entry word, which can fall at most three times.
+    let limit = cells * 3 + 2
+    let mut passes = 0u64
+    loop {
+        c.changed = false
+        for i in 0u64 .. nb {
+            if c.states[i * locs] != TOP {
+                arm_run(b, p, mut c, i)?
+            }
+        }
+        if !c.changed {
+            return Ok(())
+        }
+        passes += 1
+        if passes > limit {
+            return Error(NoFixpoint)
+        }
+    }
 }
