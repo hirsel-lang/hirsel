@@ -83,6 +83,9 @@ fn enter() -> Option<u64> {
     }
     let start_ns = now();
     phase(worker, "worker_startup", worker.start_ns, start_ns);
+    if let Err(error) = law_report::begin(&worker.output, "body", start_ns, &[]) {
+        eprintln!("hirsel: write law worker report: {error}");
+    }
     Some(start_ns)
 }
 
@@ -93,7 +96,7 @@ fn finish(start_ns: u64) {
 }
 
 fn phase(worker: &Worker, phase: &'static str, start_ns: u64, end_ns: u64) {
-    if let Err(error) = law_report::phase(&worker.output, phase, start_ns, end_ns, None) {
+    if let Err(error) = law_report::phase(&worker.output, phase, start_ns, end_ns, &[]) {
         eprintln!("hirsel: write law worker report: {error}");
     }
 }

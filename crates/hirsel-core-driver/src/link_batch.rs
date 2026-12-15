@@ -207,6 +207,7 @@ pub fn share_batch_links<T>(run: impl FnOnce() -> T) -> T {
 /// clean pack page cache (keeping unlinked packs mapped for in-flight links),
 /// and return free allocator pages before linking spawns the external link editor.
 pub fn settle_for_link() {
+    let _timing = crate::meter::law_report::span("settle");
     hirsel_cranelift::core::BatchEmitter::clear_thread_scratch();
     crate::code_store::release_resident_packs();
     crate::store::packs::settle::release_resident_packs();

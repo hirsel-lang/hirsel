@@ -185,11 +185,7 @@ fn law_report_keeps_completed_phases_when_the_package_is_killed() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(45);
     let started = loop {
-        let reached_second = read()
-            .iter()
-            .filter(|row| row["phase"] == "worker_startup")
-            .count()
-            == 2;
+        let reached_second = read().iter().filter(|row| row["begin"] == "body").count() == 2;
         if reached_second || Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
             break reached_second;
         }
@@ -219,6 +215,29 @@ fn law_report_keeps_completed_phases_when_the_package_is_killed() {
         .unwrap();
     assert!(body["end_ns"].as_u64().unwrap() <= second["start_ns"].as_u64().unwrap());
     assert!(rows.iter().any(|row| row["phase"] == "compile_check"));
+    let open = rows
+        .iter()
+        .filter(|begin| {
+            begin.get("begin").is_some()
+                && !rows.iter().any(|end| {
+                    end["phase"] == begin["begin"]
+                        && end["start_ns"] == begin["start_ns"]
+                        && end["pid"] == begin["pid"]
+                })
+        })
+        .collect::<Vec<_>>();
+    let stuck = open
+        .iter()
+        .filter(|row| row["begin"] == "body")
+        .collect::<Vec<_>>();
+    let [stuck] = stuck.as_slice() else {
+        panic!("the killed body must name itself: {open:?}");
+    };
+    assert_eq!(stuck["start_ns"], second["end_ns"]);
+    assert!(
+        open.iter().any(|row| row["begin"] == "worker_process"),
+        "the compiler must name the phase it waited in: {open:?}"
+    );
 }
 
 #[test]

@@ -56,6 +56,7 @@ pub fn link_all(
 ) -> Vec<Result<(), NativeStop>> {
     let trace = hirsel_meter::trace::enabled();
     let rss_mb = || hirsel_host_tools::resident_bytes() / (1024 * 1024);
+    let timing = hirsel_meter::law_report::active();
     let run = || {
         if matches!(options.backend, Backend::Llvm) {
             let t0 = std::time::Instant::now();
@@ -115,6 +116,7 @@ pub fn link_all(
             let rss_emit = rss_mb();
             let t2 = std::time::Instant::now();
             let results = hirsel_guard::in_order_on(link_pool(), staged, |item| {
+                let _timing = hirsel_meter::law_report::enter(timing.clone());
                 let result = item.and_then(Staged::link);
                 hirsel_core_driver::working_sets::release_unused_pages();
                 Ok::<_, std::io::Error>(result)
@@ -173,6 +175,7 @@ pub fn link_all(
             hirsel_core_driver::link_batch::settle_for_link();
             let t1 = std::time::Instant::now();
             let results = hirsel_guard::in_order_on(link_pool(), staged, |item| {
+                let _timing = hirsel_meter::law_report::enter(timing.clone());
                 let result = item.and_then(Staged::link);
                 hirsel_core_driver::working_sets::release_unused_pages();
                 Ok::<_, std::io::Error>(result)

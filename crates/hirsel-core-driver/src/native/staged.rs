@@ -220,6 +220,11 @@ fn emit_missing_rows(
     })?;
     let mut emitted = Vec::with_capacity(missing.len());
     for batch in batches {
+        for (row, outcome) in &batch {
+            if let Ok(object) = outcome {
+                crate::meter::law_report::object(shared.library[*row as usize], object.compiled);
+            }
+        }
         emitted.extend(batch);
     }
     Ok(emitted)
@@ -243,6 +248,7 @@ impl StagedObjects {
         if builds.is_empty() {
             return Ok(());
         }
+        let _timing = crate::meter::law_report::span("pre_emit");
         self.finish_staging();
         struct Group<'a> {
             build: &'a StagedObjectBuild,
@@ -353,6 +359,7 @@ impl StagedObjectBuild {
                 "an optimised LLVM build is assembled from its recipe over the release std".into(),
             ));
         }
+        let _timing = crate::meter::law_report::span_of("assemble", &self.entry);
         let store = Store::cas(&self.options.cas)?;
         let mut compiled_any = false;
         let (objects, instances, sources, revisions, cleanup) =
@@ -377,6 +384,7 @@ impl StagedObjectBuild {
                 let cache_key =
                     emit_cache_key(&env, &self.options, &self.inputs, self.reach.as_ref())?;
                 let newly_emitted = {
+                    let _timing = crate::meter::law_report::span("emit");
                     let shared = self
                         .shared
                         .0
@@ -596,6 +604,7 @@ impl StagedProduct for CheckProduct {
         options: &NativeOptions,
         shared: &StagedObjects,
     ) -> Result<StagedObjectBuild, NativeStop> {
+        let _timing = crate::meter::law_report::span_of("test_staging", entry);
         if options.llvm_release() {
             return Err(NativeStop::Entry(
                 "an optimised LLVM build is assembled from its recipe over the release std".into(),

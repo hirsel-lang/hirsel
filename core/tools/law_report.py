@@ -4,7 +4,8 @@ import json
 
 
 TIMING_ORDER = (
-    "pass_cache", "codegen", "link", "compile_check", "refusal_cases", "discovery",
+    "pass_cache", "codegen", "link", "emit", "pre_emit", "settle", "test_staging", "assemble",
+    "compile_check", "refusal_cases", "discovery",
     "test_planning", "request_setup", "test_preparation", "body", "worker_startup",
     "worker_preparation", "worker_cleanup", "worker_process", "reporting", "scheduler",
 )
@@ -22,6 +23,8 @@ def read_test_report(path):
             row = json.loads(line)
             if row.get("phase") in TIMING_ORDER:
                 phases.append(row)
+            elif row.get("begin") in TIMING_ORDER:
+                continue
             elif row.get("v") == 2 and isinstance(row.get("result"), dict) and "tests" in row["result"]:
                 report = row["result"]
             elif "tests" in row:

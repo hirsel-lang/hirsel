@@ -144,6 +144,7 @@ pub(super) fn link_objects(
     } else if let Some(prefix) = &slab {
         let _phase = crate::meter::trace::span("executable link");
         let _timing = crate::meter::law_report::span("link");
+        let _cache_timing = crate::meter::cache::timer(crate::meter::cache::CacheCount::LinkNs);
         let compiled = objects.iter().filter(|o| o.compiled).count();
         let ids = (sources_digest, address, build);
         let ((sources, sources_key), revisions) = (sources()?, revisions()?);

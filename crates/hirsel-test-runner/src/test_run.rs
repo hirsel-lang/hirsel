@@ -740,7 +740,7 @@ impl<'product> TestProduct<'product> {
         recorded: Option<Option<&Path>>,
         planning: bool,
     ) -> Result<CheckedLaunch<'product>, NativeStop> {
-        let _timing = hirsel_meter::law_report::span("compile_check");
+        let _timing = hirsel_meter::law_report::span_of("compile_check", test);
         let decl = self
             .0
             .test_entry(test)

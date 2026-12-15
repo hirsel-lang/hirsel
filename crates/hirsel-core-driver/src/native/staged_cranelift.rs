@@ -101,6 +101,7 @@ impl StagedCraneliftProduct for CheckProduct {
         options: &NativeOptions,
         shared: &StagedObjects,
     ) -> Result<StagedObjectBuild, NativeStop> {
+        let _timing = crate::meter::law_report::span_of("test_staging", entry);
         if options.output_kind != OutputKind::Executable {
             return Err(NativeStop::Entry(
                 "staged object builds require an executable output".into(),
@@ -357,6 +358,7 @@ impl StagedCraneliftSteps for CheckProduct {
                 let next = u32::try_from(pool.preemitted.len())
                     .expect("fewer than 2^32 pre-emitted objects");
                 *pool.preemitted_rows.entry(dedup_key).or_insert_with(|| {
+                    crate::meter::law_report::object(library, object.compiled);
                     pool.preemitted.push(PreemittedRow {
                         instance: object.instance,
                         key: object.key,
