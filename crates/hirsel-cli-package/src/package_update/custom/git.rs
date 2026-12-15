@@ -49,6 +49,45 @@ pub(super) fn expected(dir: &Path, reference: Option<&str>) -> Result<Value> {
     Ok(info)
 }
 
+fn mode(permissions: u32) -> &'static str {
+    if permissions & 0o100 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+pub(super) fn record_modes(origin: &mut Value, base: &Tree) {
+    origin["git_base_modes"] = json!(
+        base.0
+            .iter()
+            .map(|(key, file)| (key, file.mode))
+            .collect::<BTreeMap<_, _>>()
+    );
+}
+
+// Git restores permissions through the checkout's umask. Recover the exact
+// recorded root while still verifying every byte, path and executable bit.
+pub(super) fn matches_base(dir: &Path, origin: &Value, base: &Tree) -> bool {
+    if !dir.join(".git").exists() || !origin["git_base_modes"].is_object() {
+        return false;
+    }
+    let mut original = base.clone();
+    for (key, file) in &mut original.0 {
+        let Some(bits) = origin["git_base_modes"][key]
+            .as_u64()
+            .filter(|n| *n <= 0o777)
+        else {
+            return false;
+        };
+        if mode(file.mode) != mode(bits as u32) {
+            return false;
+        }
+        file.mode = bits as u32;
+    }
+    origin["root"] == original.root()
+}
+
 fn write_tree(dir: &Path, tree: &Tree) -> Result<String> {
     let mut body = Vec::new();
     let mut subdirs = BTreeSet::new();
@@ -59,11 +98,7 @@ fn write_tree(dir: &Path, tree: &Tree) -> Result<String> {
                 write!(body, "040000 tree {id}\t{sub}\0")?;
             }
         } else {
-            let mode = if blob.mode & 0o111 != 0 {
-                "100755"
-            } else {
-                "100644"
-            };
+            let mode = mode(blob.mode);
             let id = git(dir, &["hash-object", "-w", "--stdin"], &blob.bytes)?;
             write!(body, "{mode} blob {id}\t{key}\0")?;
         }
@@ -81,6 +116,19 @@ pub(super) fn publish(
     let head = field("head")?;
     let reference = field("reference")?;
     let old = field("expected")?;
+    let base = tree.sub("base");
+    let source = tree.sub("source");
+    for key in base.changed(&source) {
+        if let (Some(a), Some(b)) = (base.0.get(&key), source.0.get(&key))
+            && a.mode != b.mode
+            && mode(a.mode) == mode(b.mode)
+        {
+            return Err(format!(
+                "Git cannot preserve the permission change to {key:?}. Use --output DIR."
+            )
+            .into());
+        }
+    }
     let root = write_tree(dir, tree)?;
     let commit = git(
         dir,

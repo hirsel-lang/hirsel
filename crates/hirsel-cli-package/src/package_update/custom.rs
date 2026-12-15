@@ -202,14 +202,32 @@ fn preview(report: &Value) {
             "Compare {}. Only the displayed result was observed.",
             report["example"]
         );
+        if report["example"]["policy"] == "choose" {
+            println!(
+                "Which answer should this version give? Accept the displayed draft or try another with --draft DIR."
+            );
+        } else {
+            println!(
+                "Some answers are unavailable. Inspect the failed observations before choosing."
+            );
+        }
         println!("To keep an answer, add this exact case to a consumer test and try again.");
     }
     if report["search_unfinished"] == true {
         println!("Search unfinished.");
     }
     for key in [
+        "compiler",
+        "workspace",
+        "local",
+        "policy",
+        "checks_ran",
+        "budget",
+        "commands",
+        "git",
         "revision_files",
         "observations",
+        "trial",
         "local_changes",
         "supplier_changes",
         "proposed_diff",
@@ -332,7 +350,7 @@ fn execute(compiler: CompilerIdentity, opts: &Options) -> Result<Value> {
     let state = Tree::read(root, limit)?;
     let base = state.sub("base");
     let origin: Value = serde_json::from_slice(state.bytes(ORIGIN)?)?;
-    if origin["root"] != base.root() {
+    if origin["root"] != base.root() && !git::matches_base(root, &origin, &base) {
         return Err("Supplier comparison incomplete. Restore the exact recorded base before retiring edits.".into());
     }
     if origin["generated"] != generated(&state) {

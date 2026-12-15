@@ -67,7 +67,11 @@ class SourceUpdates(unittest.TestCase):
         return doc["result"] if exit_code == 0 else doc["error"]["message"]
 
     def update(self, cwd, *args, **kwargs):
-        return self.run_cli(cwd, "update", *args, "--offline", **kwargs)
+        result = self.run_cli(cwd, "update", *args, "--offline", **kwargs)
+        if isinstance(result, dict) and "state" in result:
+            self.assertEqual(result["schema"], "source-review-v1")
+            self.assertIn(result["state"], ("plan", "editable", "checked", "unchecked", "accepted", "discarded"))
+        return result
 
     def start(self):
         return self.update(self.root, "--customize", self.before, "--checks", self.consumer, "-o", self.owner)
@@ -76,7 +80,9 @@ class SourceUpdates(unittest.TestCase):
         directory = self.root / label
         report = self.update(owner or self.owner, "--incoming", incoming or self.after,
                              "--try", "-o", directory, *extra)
-        self.assertEqual(report["schema"], "source-review-v1")
+        rows = report["trials"]
+        passed = sum(row["passed"] for row in rows)
+        print(f"{label}  {passed}/{len(rows)} trial rows passed  {report['state']}")
         self.assertEqual(self.update(self.root, "--review", directory), report)
         return report
 
@@ -164,6 +170,13 @@ class SourceUpdates(unittest.TestCase):
         self.assertIsNone(local["example"])
         self.assertEqual(local["observations"][0]["policy"], "preserve_local")
         self.assertEqual(local["observations"][0]["proposed"], "4")
+        package(self.owner / "source", value=1)
+        package(self.after, version="1.1.0", value=3)
+        supplier = self.trial("take-supplier")
+        self.assert_checked(supplier)
+        self.assertIsNone(supplier["example"])
+        self.assertEqual(supplier["observations"][0]["policy"], "take_supplier")
+        self.assertEqual(supplier["observations"][0]["proposed"], "5")
         write(self.owner / "consumer/cases.json", '["subject.unknown(2u64)"]')
         unavailable = self.trial("unknown", "--budget", "1,4,30,1048576")
         self.assertEqual(unavailable["example"]["policy"], "unknown")
@@ -239,6 +252,7 @@ class SourceUpdates(unittest.TestCase):
         self.accept(report, "-o", target, "--approve-removals")
         self.assertEqual(snapshot(self.owner), original)
         self.assertEqual((target / "source/logo.bin").read_text(), "keep branding")
+        self.assertEqual((target / "source/support.txt").read_text(), "keep wording")
         self.assertEqual((target / "source/bonus.hirsel").read_bytes(), (self.after / "bonus.hirsel").read_bytes())
         self.assertEqual(self.update(target, "--plan")["supplier"]["root"], report["incoming"]["root"])
         for release, directory in [(source, "dealer1"), (target / "source", "dealer2")]:
@@ -276,6 +290,13 @@ class SourceUpdates(unittest.TestCase):
         self.assertEqual(example["input"], "subject.display(2u64)")
         self.assertEqual([example[k] for k in ("previous", "local", "incoming", "carry")], ["3", "4", "5", "4"])
         self.assertEqual(example["policy"], "choose")
+        human = subprocess.check_output([HIRSEL, "update", "--review", self.root / "choice"],
+                                        env=self.env, cwd=self.owner, text=True)
+        for expected in [example["input"], choice["digest"], "Which answer", choice["candidate"]]:
+            self.assertIn(expected, human)
+        self.accept(choice, "-o", self.root / "chosen")
+        self.assertEqual((self.root / "chosen/consumer/laws.hirsel").read_bytes(),
+                         (self.owner / "consumer/laws.hirsel").read_bytes())
         write(self.owner / "consumer/laws.hirsel", (self.owner / "consumer/laws.hirsel").read_text()
               + "@test\nfn retained() -> Result[(), ()] { assert(subject.display(2u64) == 4u64); Ok(()) }\n")
         self.assertIn("stale", self.accept(choice, "-o", self.root / "stale", exit_code=2))
@@ -293,6 +314,8 @@ class SourceUpdates(unittest.TestCase):
         subprocess.run([HIRSEL, "pack", self.after, "-o", independent, "--offline"],
                        cwd=self.root, env=self.env, check=True)
         self.assertEqual(independent.read_bytes(), (target / "stock.hpkg").read_bytes())
+        for excluded in [b"laws.hirsel", b"proposal.json", b".hirsel-origin.json", b"cases.json"]:
+            self.assertNotIn(excluded, independent.read_bytes())
         self.assertEqual(self.update(target, "--plan")["local_changes"], [])
         self.run_cli(target, "test", "consumer", "--backend", "eval", "--frozen", "--rerun",
                      "--no-cache-write", "--package-store", target / "packages")
@@ -322,7 +345,13 @@ class SourceUpdates(unittest.TestCase):
         self.accept(repaired, "-o", occupied, exit_code=2)
         self.assertEqual((occupied / "keep").read_text(), "owner")
         self.accept(repaired, "-o", self.root / "retry")
-        self.update(self.root, "--review", self.root / "repaired", "--discard", repaired["digest"])
+        marker = self.root / "repaired/owner.txt"
+        write(marker, "keep")
+        self.update(self.root, "--review", self.root / "repaired", "--discard", repaired["digest"], exit_code=2)
+        self.assertEqual(marker.read_text(), "keep")
+        marker.unlink()
+        discarded = self.update(self.root, "--review", self.root / "repaired", "--discard", repaired["digest"])
+        self.assertEqual(discarded["state"], "discarded")
         self.assertFalse((self.root / "repaired").exists())
         self.assertTrue((self.root / "partial/source/extra").exists())
 

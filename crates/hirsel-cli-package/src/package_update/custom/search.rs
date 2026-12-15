@@ -320,12 +320,11 @@ pub(super) fn accept(
     {
         return Err("The checked result is stale, unstable or failed. Review a new trial.".into());
     }
-    record(
-        &mut output,
-        i.incoming,
-        report["incoming"].clone(),
-        &trial["graph"],
-    )?;
+    let mut origin = report["incoming"].clone();
+    if opts.git.is_some() {
+        git::record_modes(&mut origin, i.incoming);
+    }
+    record(&mut output, i.incoming, origin, &trial["graph"])?;
     let verify = || {
         i.fresh(budget.bytes)?;
         if Tree::read(dir, budget.bytes)? != tree {

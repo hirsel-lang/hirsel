@@ -2784,7 +2784,9 @@ For a Git repository rooted at the owner directory, use
 `--git-ref refs/hirsel/next` on both trial and acceptance, omitting `-o` on
 acceptance. This creates a separate commit and compares the recorded HEAD and
 proposal ref before advancing the ref. It leaves the index and open files
-alone. Keep the owner repository private. Distribute only the intended
+alone. Git records executable bits and applies the checkout's permissions.
+Use directory output for other file permission changes. Keep the owner
+repository private. Distribute only the intended
 package, never the whole owner directory.
 
 Optional `consumer/cases.json` is a JSON array of concrete pure expressions,
