@@ -45,7 +45,7 @@ class DarwinSymbols(unittest.TestCase):
             cf = libs['CoreFoundation']
             write(cf, json.dumps({'tapi_tbd_version': 5, 'main_library': {'target_info': [{'target': 'arm64-macos'}], 'install_names': [{'name': cf}], 'exported_symbols': [{'data': {'global': ['_NSRunLoopCommonModes']}}]}}))
             system = registry['darwin_runtime_only']['libSystem']['install_name']
-            write(system, stub(system, 'exports:\n  - targets: [arm64-macos]\n    symbols: [_realpath, _umask]\n'))
+            write(system, stub(system, 'exports:\n  - targets: [arm64-macos]\n    symbols: [_realpath, _realpath$DARWIN_EXTSN, _umask]\n'))
             settings = sdk / 'SDKSettings.json'
             settings.write_text('{"Version": "26.1"}')
             with self.assertRaisesRegex(ValueError, 'expected macOS 26.0'):
@@ -93,6 +93,9 @@ class DarwinSymbols(unittest.TestCase):
             write(system, stub(system, 'exports:\n  - targets: [arm64-macos]\n    symbols: [_realpath$DARWIN_EXTSN, _umask]\n'))
             with self.assertRaisesRegex(ValueError, '_realpath: missing exact'):
                 run()
+            write(system, stub(system, 'exports:\n  - targets: [arm64-macos]\n    symbols: [_realpath, _umask]\n'))
+            with self.assertRaisesRegex(ValueError, r'_realpath\$DARWIN_EXTSN: missing exact'):
+                run()
             write(foundation, stub(foundation, ''))
             with self.assertRaisesRegex(ValueError, 'NSMutableData.*owner'):
                 run()
@@ -104,9 +107,9 @@ class DarwinSymbols(unittest.TestCase):
         sdk = generator.SDK(path.parent)
         sdk.loaded.update(generator.documents(path))
         names, forwarded = sdk.exports('/usr/lib/libSystem.B.dylib', libsystem=True)
-        self.assertTrue({'_realpath', '_umask'} <= (names.keys() | forwarded.keys()))
+        self.assertTrue({'_realpath', '_realpath$DARWIN_EXTSN', '_umask'} <= (names.keys() | forwarded.keys()))
         curated = json.loads((generator.TOOLCHAIN / 'darwin/libSystem.symbols').read_text())['symbols']
-        self.assertTrue({'_realpath', '_umask'} <= curated.keys())
+        self.assertTrue({'_realpath', '_realpath$DARWIN_EXTSN', '_umask'} <= curated.keys())
         self.assertFalse({'_sprintf', '_strcpy', '_strcat', '_strtok', '_strtok_r', '_fseeko', '_ftello', '_vfprintf'} & curated.keys())
 
 

@@ -156,7 +156,7 @@ def extract(sdk, registry, floor):
     for lib, symbol in [('AudioToolbox', '_AudioUnitRender'), ('CoreFoundation', '_NSRunLoopCommonModes')]:
         if [owner for owner, row in output.items() if symbol in row['symbols']] != [lib]:
             raise ValueError(f'{symbol}: expected sole owner {lib}')
-    for required in ('_realpath', '_umask'):
+    for required in ('_realpath', '_realpath$DARWIN_EXTSN', '_umask'):
         if required not in base:
             raise ValueError(f'{required}: missing exact libSystem export at {floor}')
     return output
@@ -169,7 +169,7 @@ def verify_arm64_libsystem(sdk, floor):
         subprocess.run(['xcrun', 'clang', '-target', f'arm64-apple-macos{floor}', '-isysroot', str(sdk),
                         '-dynamiclib', '-nostdlib', '-x', 'assembler', '-', '-lSystem',
                         '-o', str(Path(tmp) / 'probe.dylib')], check=True, text=True,
-                       input='.section __DATA,__data\n.globl _probe\n_probe:\n.quad _realpath\n.quad _umask\n')
+                       input='.section __DATA,__data\n.globl _probe\n_probe:\n.quad _realpath\n.quad _realpath$DARWIN_EXTSN\n.quad _umask\n')
 
 
 def main():
