@@ -545,7 +545,9 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   the body does not run and the result is `Error(OutOfTime(steps: n, site: bound_site))`. Otherwise a new
   bound of `n` is current for the body. On every exit edge the unused part returns to the
   bound current at entry, so an inner scope's steps count against every enclosing bound.
-  Nothing can name a bound.
+  Nothing can name a bound. Entering a bound never fails for storage: a scope's bound
+  record is part of the frame that opens it, so a bound its parent can fund opens at any
+  nesting depth, and the only refusal is the one above.
 - **Clamped entry.** `bound steps <= n` opens a bound with the smaller of `n` and the current
   bound's available steps, or with `n` if no bound is current. The enclosing account reserves
   that amount on entry and gets the unused part back on exit. Exhaustion reports the amount

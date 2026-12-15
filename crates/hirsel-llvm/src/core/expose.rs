@@ -689,7 +689,7 @@ pub(super) fn module<'m>(
         .iter()
         .map(|f| {
             f.body.as_ref().map_or(0, |b| {
-                hirsel_core_ir::frame_slot_bytes(b, &module.types, recipes)
+                hirsel_core_ir::native_frame_bytes(b, &module.types, recipes)
             })
         })
         .collect();

@@ -5,7 +5,8 @@ pub const POLICY: &str = "charge-v1";
 pub const TASK_RECORD: u64 = 256;
 pub const CAUSE_CELL: u64 = 32;
 /// What a prepared step's reserve admits on each refill (PACK-14): the cause cell a caught
-/// failure carries away. Its isolate record and step-bound slot are reserve storage.
+/// failure carries away. Its isolate record is reserve storage; the step's own bound
+/// record lives in the caller's frame ([`crate::steps::BOUND_SLOT_BYTES`]).
 pub const PREPARED_RESERVE: u64 = CAUSE_CELL;
 pub const CHANNEL_BASE: u64 = 64;
 pub const CONNECTION_BASE: u64 = 64;

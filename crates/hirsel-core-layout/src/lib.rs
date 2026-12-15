@@ -25,6 +25,7 @@ mod shape;
 pub mod show;
 pub mod source_positions;
 pub mod stack;
+pub mod steps;
 pub mod storage;
 mod target;
 pub mod writer;

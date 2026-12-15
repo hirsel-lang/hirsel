@@ -8,6 +8,8 @@ pub(in crate::core) enum Local {
     Slot(usize),
     FrameCharge(usize),
     FrameActive(usize),
+    /// The frame slot of the step scope that row `usize` opens.
+    Bound(usize),
     Param(usize),
     ParamField(usize, usize),
     Named(&'static str),
@@ -32,6 +34,7 @@ impl Local {
             Self::Slot(i) => write!(out, "s{i}"),
             Self::FrameCharge(i) => write!(out, "frame_charge{i}"),
             Self::FrameActive(i) => write!(out, "frame_active{i}"),
+            Self::Bound(i) => write!(out, "bound{i}"),
             Self::Param(i) => write!(out, "p{i}"),
             Self::ParamField(i, j) => write!(out, "p{i}_{j}"),
             Self::Named(name) => out.write_str(name),

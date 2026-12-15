@@ -89,11 +89,12 @@ impl Function<'_, '_, '_> {
             RtOp::StepRoom => self.step_room(args[0], &mut outputs[0]),
             RtOp::StepPaid => self.step_paid(args[0]),
             RtOp::StepEnter => {
+                let bound = self.bound_slot(self.contain.row);
                 outputs[0] = self.c_call(
                     hirsel_core_step_enter_at,
-                    &[P, U, U],
+                    &[P, P, U, U],
                     &[B],
-                    &[self.context, args[0], site],
+                    &[self.context, bound, args[0], site],
                 )?[0];
                 outputs[1] = site;
                 2
@@ -104,11 +105,12 @@ impl Function<'_, '_, '_> {
                 1
             }
             RtOp::StepEnterClamped => {
+                let bound = self.bound_slot(self.contain.row);
                 outputs[0] = self.c_call(
                     hirsel_core_step_enter_clamped,
-                    &[P, U],
+                    &[P, P, U],
                     &[U],
-                    &[self.context, args[0]],
+                    &[self.context, bound, args[0]],
                 )?[0];
                 1
             }

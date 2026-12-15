@@ -197,6 +197,15 @@ impl FunctionEmitter<'_> {
             self.sink.alloca(active, &Type::I8, 1);
             self.store(&Type::I8, &int(0), &Value::Local(active), 1);
         }
+        // Each lexical step scope's bound record, which the runtime links on
+        // the task until the scope's leave or catch row.
+        for row in hirsel_core_ir::bound_rows(self.body) {
+            self.sink.alloca(
+                Local::Bound(row),
+                &Type::bytes(hirsel_core_layout::steps::BOUND_SLOT_BYTES),
+                hirsel_core_layout::steps::BOUND_SLOT_ALIGN as u32,
+            );
+        }
     }
 
     pub(super) fn frame(&mut self, inst: &Inst) {

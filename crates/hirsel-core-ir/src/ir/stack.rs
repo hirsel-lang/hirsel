@@ -19,6 +19,30 @@ pub fn frame_slot_bytes(body: &Body, types: &[Row], recipes: &[RecipeRow]) -> u6
     })
 }
 
+/// Rows that open a lexical step scope on a native engine. Each passes one
+/// [`hirsel_core_layout::steps::BOUND_SLOT_BYTES`] slot of its own frame to the
+/// runtime, which keeps the scope's bound record there until the scope closes.
+pub fn bound_rows(body: &Body) -> impl Iterator<Item = usize> + '_ {
+    body.insts.iter().enumerate().filter_map(|(row, inst)| {
+        let Inst::Call { call } = *inst else {
+            return None;
+        };
+        matches!(
+            body.calls.get(call.index())?.callee,
+            Callee::Runtime(RtOp::StepEnter | RtOp::StepEnterClamped)
+        )
+        .then_some(row)
+    })
+}
+
+/// A native frame's fixed storage: its slots plus one bound slot per row that
+/// opens a lexical step scope.
+pub fn native_frame_bytes(body: &Body, types: &[Row], recipes: &[RecipeRow]) -> u64 {
+    let bounds = bound_rows(body).count() as u64;
+    frame_slot_bytes(body, types, recipes)
+        .saturating_add(bounds.saturating_mul(hirsel_core_layout::steps::BOUND_SLOT_BYTES))
+}
+
 const STACK_LEAF_FRAMES: u8 = 4;
 
 pub fn specialize_stack_leaves<'a>(
@@ -74,7 +98,7 @@ pub fn specialize_stack_leaves<'a>(
             let Some((bytes, frames)) = below else {
                 continue;
             };
-            let bytes = bytes.saturating_add(frame_slot_bytes(body, &module.types, recipes));
+            let bytes = bytes.saturating_add(native_frame_bytes(body, &module.types, recipes));
             if bytes > STACK_LEAF_SLOT_BYTES || frames >= STACK_LEAF_FRAMES {
                 continue;
             }

@@ -113,7 +113,7 @@ impl Analyses {
                     .insts
                     .iter()
                     .any(|i| matches!(i, Inst::StackCheck { .. }))
-                    && hirsel_core_ir::frame_slot_bytes(body, &module.types, recipes)
+                    && hirsel_core_ir::native_frame_bytes(body, &module.types, recipes)
                         > hirsel_core_ir::STACK_LEAF_SLOT_BYTES
                 {
                     return Some(Inline::Never);

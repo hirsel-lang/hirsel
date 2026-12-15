@@ -293,7 +293,12 @@ impl FunctionEmitter<'_> {
                 let mut values = self.native_call(
                     hirsel_core_step_enter_at,
                     &[B],
-                    &[ptr(CONTEXT), u(&args[0]), u(&at)],
+                    &[
+                        ptr(CONTEXT),
+                        ptr(Local::Bound(self.row)),
+                        u(&args[0]),
+                        u(&at),
+                    ],
                 );
                 values.push(at);
                 values
@@ -304,7 +309,7 @@ impl FunctionEmitter<'_> {
             RtOp::StepEnterClamped => self.native_call(
                 hirsel_core_step_enter_clamped,
                 &[U],
-                &[ptr(CONTEXT), u(&args[0])],
+                &[ptr(CONTEXT), ptr(Local::Bound(self.row)), u(&args[0])],
             ),
             RtOp::DataDecode { .. } => self.native_call(
                 hirsel_core_data_decode,

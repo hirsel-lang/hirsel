@@ -13,6 +13,8 @@ pub(super) struct State {
     pub row: usize,
     entered: HashMap<usize, (Value, Value)>,
     leave_credit: Option<StackSlot>,
+    /// Each lexical step scope's bound record, by the row that opens it.
+    bounds: HashMap<usize, StackSlot>,
 }
 
 impl State {
@@ -23,6 +25,7 @@ impl State {
             row: 0,
             entered: HashMap::new(),
             leave_credit: None,
+            bounds: HashMap::new(),
         }
     }
 }
@@ -38,6 +41,19 @@ impl Function<'_, '_, '_> {
         let zero = self.b.ins().iconst(types::I64, 0);
         self.b.ins().stack_store(types::I64, zero, slot, 0);
         self.contain.leave_credit = Some(slot);
+    }
+    /// The frame slot where the runtime keeps the bound record of the step
+    /// scope that `row` opens. It is frame storage, so it stays valid until the
+    /// scope's leave or catch row, on every path.
+    pub fn bound_slot(&mut self, row: usize) -> Value {
+        let slot = *self.contain.bounds.entry(row).or_insert_with(|| {
+            self.b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                hirsel_core_layout::steps::BOUND_SLOT_BYTES as u32,
+                hirsel_core_layout::steps::BOUND_SLOT_ALIGN.trailing_zeros() as u8,
+            ))
+        });
+        self.b.ins().stack_addr(types::I64, slot, 0)
     }
     pub fn entered_by_first(&self) -> Option<(Value, Value)> {
         let first = self.contain.plan.entered.get(&self.contain.row)?;
@@ -62,12 +78,14 @@ impl Function<'_, '_, '_> {
         self.anchor = self.body.inst_anchors.get(step_row).copied().flatten();
         let site = self.site();
         self.anchor = anchor;
+        let site = site?;
+        let bound = self.bound_slot(step_row);
         let order = self.b.ins().iconst(types::I64, order);
         let values = self.c_call(
             hirsel_core_contain_enter,
-            &[P, U, U, U, U],
+            &[P, P, U, U, U, U],
             &[U, U],
-            &[self.context, order, bytes, steps, site?],
+            &[self.context, bound, order, bytes, steps, site],
         )?;
         let made = (values[0], values[1]);
         self.contain.entered.insert(self.contain.row, made);

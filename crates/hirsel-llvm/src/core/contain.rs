@@ -74,6 +74,7 @@ impl FunctionEmitter<'_> {
             &[Ty::Scalar(Scalar::U64), Ty::Scalar(Scalar::U64)],
             &[
                 ptr(CONTEXT),
+                ptr(Local::Bound(step_row)),
                 word(int(order)),
                 word(bytes.clone()),
                 word(steps.clone()),

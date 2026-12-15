@@ -1025,12 +1025,25 @@ every step of some loops and regions, and then takes those steps without a check
 such a loop or region it starts no fused group at a byte bound's row, so each step is taken
 from the step bound the test read.
 
-**Runtime rows.** `hirsel_core_contain_enter(context, order, bytes, steps, site)` returns
+**Runtime rows.** `hirsel_core_contain_enter(context, bound, order, bytes, steps, site)` returns
 the number of enters made (0, 1 or 2) and the byte bound's `available` result; `order` 0 is
 bytes then steps and 1 is steps then bytes. `hirsel_core_contain_leave(context, layers)`
 leaves the scopes that `layers` names, innermost first, four bits each from the low end: 1
 a byte bound, 2 a step bound, 3 an isolate. Both rows are in class `Metered` of the import
 table (PACK-2).
+
+**Step bound storage.** A native engine gives every row that opens a lexical step bound
+(`hirsel_core_step_enter_at(context, bound, steps, site) -> bool`,
+`hirsel_core_step_enter_clamped(context, bound, maximum) -> u64`, and the fused
+`hirsel_core_contain_enter` above) one slot of its own frame, `bound`, of
+`hirsel_core_layout::steps::BOUND_SLOT_BYTES` (48) bytes aligned to `BOUND_SLOT_ALIGN` (8).
+The runtime keeps the bound's record there, linked on the task's context, until the scope's
+`hirsel_core_step_leave(context)` or `hirsel_core_step_catch(context)` unlinks it; those rows
+close the innermost bound and take no slot. The slot is frame storage, reserved before the
+frame runs and covered by its stack check, so opening a step bound allocates nothing at any
+depth, and it carries no logical charge ([MEM-24](budgets.md#mem-24-logical-charges)). A
+run stop settles every record still linked before the task's stack is released. The
+evaluator keeps its bounds in its own task state and has no slot.
 
 ## PACK-13: Executions and run stops
 
@@ -1195,6 +1208,9 @@ returns `Spent` without calling the entry or changing `memory` until
 Refill on an unspent reserve admits nothing and returns `Ok(())`. `code.replace(mut p, take next)`
 installs another entry of the same type between steps and returns the previous one; it
 changes neither the reserve nor the step limit. Dropping the owner refunds an unspent reserve.
+A step bound the entry opens, directly or through a callee, at any depth, opens as any other
+does: it needs no storage beyond its frame (PACK-12), and it is refused with `OutOfTime` only
+when the bound current at its entry cannot fund it ([MEM-30](budgets.md#mem-30-step-bounds)).
 
 **Selecting a generation.** `code.slot[F](loader)` creates an empty version-0 slot.
 `code.activate(slot, expected, c)` requires write authority to that slot and a handle

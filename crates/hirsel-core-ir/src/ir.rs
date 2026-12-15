@@ -20,7 +20,10 @@ mod host_op;
 mod intern;
 mod pointee;
 mod stack;
-pub use stack::{STACK_LEAF_SLOT_BYTES, frame_slot_bytes, specialize_stack_leaves};
+pub use stack::{
+    STACK_LEAF_SLOT_BYTES, bound_rows, frame_slot_bytes, native_frame_bytes,
+    specialize_stack_leaves,
+};
 pub(crate) mod runtime_types;
 mod simd;
 pub use crate::step_contexts::StepFree;
