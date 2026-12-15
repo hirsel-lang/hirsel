@@ -4,6 +4,7 @@ hirsel_guard::install!();
 pub mod abi_layout;
 mod apple_records;
 pub mod charge;
+pub mod component;
 pub mod compute_rt;
 #[cfg(test)]
 mod contained_ledger;

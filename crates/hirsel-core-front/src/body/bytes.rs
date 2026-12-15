@@ -108,7 +108,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let Some(size) = (if borrowed {
                 self.konst(u64t, 0, n)
             } else {
-                Some(charge)
+                Some(length)
             }) else {
                 return (ty, None);
             };
