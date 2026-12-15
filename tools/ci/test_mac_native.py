@@ -1,6 +1,8 @@
 """Drive the Mac unittest runner with libtest-shaped subprocess output."""
 
 from contextlib import contextmanager, redirect_stdout
+import ctypes
+import errno
 from io import StringIO
 import json
 import os
@@ -67,6 +69,8 @@ else:
     else:
         assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case", "native_case", "check_case", "link_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
     assert os.environ["HIRSEL_JOBS"] == "1"
+    assert os.path.isdir(os.environ["HIRSEL_FLEET_TEST_CONTROL"])
+    assert os.path.isdir(os.environ["HIRSEL_FLEET_TEST_JANITOR"])
     assert os.path.isfile(os.environ["HIRSEL_CORE_RT_SCRIPTED_ARCHIVE"])
     assert os.path.isfile(os.environ["HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE"])
     if case == os.environ.get("CLI_SUMMARY_CASE"):
@@ -106,12 +110,14 @@ class NativeDriverTest(unittest.TestCase):
         for archive in mac_native.DRIVER_RUNTIMES.values():
             (self.inputs / f"{archive}.a").touch()
         self.output = self.enterContext(redirect_stdout(StringIO()))
-        self.enterContext(patch.object(mac_native, "seed_dev_cache"))
-        self.enterContext(patch.object(mac_native, "place_test_install", side_effect=self.install))
+        self.seed_dev_cache = self.enterContext(patch.object(mac_native, "seed_dev_cache"))
+        self.place_test_install = self.enterContext(
+            patch.object(mac_native, "place_test_install", side_effect=self.install)
+        )
         self.enterContext(patch.object(mac_native.shutil, "which", return_value=sys.executable))
 
     @staticmethod
-    def install(_compiler, _inputs, install, _env, _pack_host):
+    def install(_compiler, _inputs, install, _env, _pack_host, **_kwargs):
         (install / "libexec/hirsel").mkdir(parents=True)
 
     def test_runs_all_default_cases_with_explicit_exclusions(self):
@@ -188,6 +194,97 @@ class NativeDriverTest(unittest.TestCase):
                   patch.object(mac_native, "driver_inventory", side_effect=[all_cases, ignored])):
                 with self.assertRaisesRegex(SystemExit, "Unexpected Mac driver inventory"):
                     mac_native.driver_cases(self.harness, {})
+
+    def test_fault_only_shard_skips_normal_dev_cache_and_install(self):
+        self.assertFalse(mac_native.run_driver(self.binaries, self.inputs))
+        self.assertEqual(self.seed_dev_cache.call_count, 1)
+        self.assertEqual(self.seed_dev_cache.call_args.kwargs, {"dedicated": True})
+        self.assertEqual(self.place_test_install.call_count, 1)
+        self.assertEqual(self.place_test_install.call_args.args[0], self.binaries / "fault-compiler")
+        self.assertEqual(self.place_test_install.call_args.kwargs, {"label": "fault-install"})
+
+    def test_reuses_staged_place_and_fault_installs(self):
+        (self.binaries / "place-install").mkdir()
+        (self.binaries / "fault-install").mkdir()
+        self.assertFalse(mac_native.run_driver(self.binaries, self.inputs))
+        self.place_test_install.assert_not_called()
+
+    def test_logs_darwin_jit_probe_result_before_running_cases(self):
+        probe = {
+            "write_protect_supported": 0,
+            "mmap_prot_none": "errno=13(Permission denied)",
+            "mmap_rwx": "errno=13(Permission denied)",
+            "mprotect": "skipped",
+            "ready": False,
+        }
+        with patch.object(mac_native, "probe_darwin_jit", return_value=probe):
+            self.assertFalse(mac_native.run_driver(self.binaries, self.inputs))
+        self.assertIn(
+            "Darwin JIT probe (unsupported): pthread_jit_write_protect_supported_np=0 "
+            "mmap_prot_none=errno=13(Permission denied) mmap_rwx=errno=13(Permission denied) mprotect=skipped\n",
+            self.output.getvalue(),
+        )
+
+    def test_run_timed_reports_elapsed_on_success_and_failure(self):
+        with patch.object(mac_native.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            mac_native.run_timed("ok-step", ["true"], check=True)
+        with patch.object(mac_native.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["false"])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                mac_native.run_timed("fail-step", ["false"], check=True)
+        out = self.output.getvalue()
+        self.assertRegex(out, r"\[mac-driver\] ok-step: \d+\.\d+s\n")
+        self.assertRegex(out, r"\[mac-driver\] fail-step: \d+\.\d+s\n")
+
+    def test_probe_darwin_jit_distinguishes_capability_and_reservation_outcomes(self):
+        map_failed = ctypes.c_void_p(-1).value
+        base = 0x10000000
+
+        class FakeLibC:
+            def __init__(self, supported, prot_none_rc, rwx_rc, mprotect_rc):
+                self.supported = supported
+                self.prot_none_rc = prot_none_rc
+                self.rwx_rc = rwx_rc
+                self.mprotect_rc = mprotect_rc
+                self.unmapped = []
+
+            def pthread_jit_write_protect_supported_np(self):
+                return self.supported
+
+            def mmap(self, _addr, _length, prot, _flags, _fd, _offset):
+                rc = self.prot_none_rc if prot == mac_native.DARWIN_PROT_NONE else self.rwx_rc
+                if rc != 0:
+                    ctypes.set_errno(rc)
+                    return map_failed
+                return base
+
+            def mprotect(self, _addr, _length, _prot):
+                if self.mprotect_rc != 0:
+                    ctypes.set_errno(self.mprotect_rc)
+                    return -1
+                return 0
+
+            def munmap(self, addr, length):
+                self.unmapped.append((addr, length))
+                return 0
+
+        cases = (
+            ("prot_none_ok", FakeLibC(1, 0, 0, 0), True, "ok", "skipped", "ok", 1),
+            ("rwx_fallback_ok", FakeLibC(1, errno.EINVAL, 0, 0), True, f"errno={errno.EINVAL}({os.strerror(errno.EINVAL)})", "ok", "ok", 1),
+            ("no_write_protect_window", FakeLibC(0, 0, 0, 0), False, "ok", "skipped", "ok", 1),
+            ("map_jit_denied", FakeLibC(1, errno.EACCES, errno.EACCES, 0), False, f"errno={errno.EACCES}({os.strerror(errno.EACCES)})", f"errno={errno.EACCES}({os.strerror(errno.EACCES)})", "skipped", 0),
+            ("mprotect_denied", FakeLibC(1, 0, 0, errno.EACCES), False, "ok", "skipped", f"errno={errno.EACCES}({os.strerror(errno.EACCES)})", 1),
+        )
+        for name, libc, ready, prot_none, rwx, mprotect, unmaps in cases:
+            with self.subTest(case=name):
+                result = mac_native.probe_darwin_jit(libc=libc, page_size=16384)
+                self.assertEqual(result, {
+                    "write_protect_supported": libc.supported,
+                    "mmap_prot_none": prot_none,
+                    "mmap_rwx": rwx,
+                    "mprotect": mprotect,
+                    "ready": ready,
+                })
+                self.assertEqual(len(libc.unmapped), unmaps)
 
 
 class DriverBuildTest(unittest.TestCase):
@@ -277,6 +374,8 @@ class DriverBuildTest(unittest.TestCase):
                 links.append(command[-1])
             elif command[2] == "helper":
                 helpers.append((command[-2], command[-1].name))
+                command[-1].mkdir(exist_ok=True)
+                (command[-1] / command[-1].name).write_text(f"helper {command[-2]}")
             else:
                 self.fail(command)
 
@@ -284,27 +383,45 @@ class DriverBuildTest(unittest.TestCase):
             (self.root / name).write_text("assembly host file")
         staged = []
 
-        def install(compiler, *_args):
+        def install(compiler, _inputs, destination, _env, _pack_host, **_kwargs):
             # The compiler outside its Cargo profile resolves the engine and its tools beside it.
-            staged.append({name: (compiler.parent / name).read_text() for name in llvm})
+            staged.append((destination.name, {name: (compiler.parent / name).read_text() for name in llvm}))
+            (destination / "libexec/hirsel").mkdir(parents=True)
 
         argv = ["mac_native", "build-driver", str(self.bundle), str(inputs), "--parts", str(self.parts)]
         with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", assemble),
-              patch.object(mac_native, "place_test_install", side_effect=install) as install):
+              patch.object(mac_native, "place_test_install", side_effect=install) as install,
+              redirect_stdout(StringIO())):
             self.assertEqual(mac_native.main(), 0)
-        self.assertEqual(staged, [{name: f"pinned {name}" for name in llvm}])
+        self.assertEqual(staged, [
+            ("place-install", {name: f"pinned {name}" for name in llvm}),
+            ("fault-install", {name: f"pinned {name}" for name in llvm}),
+        ])
         self.assertEqual(links, [self.bundle / "store-retain"])
-        self.assertEqual(install.call_args.args[0], self.bundle / "compiler")
-        self.assertEqual(install.call_args.args[-1], self.bundle / "pack_host")
+        self.assertEqual(install.call_args_list[0].args[0], self.bundle / "compiler")
+        self.assertEqual(install.call_args_list[0].args[-1], self.bundle / "pack_host")
+        self.assertEqual(install.call_args_list[1].args[0], self.bundle / "fault-compiler")
+        self.assertEqual(install.call_args_list[1].args[3]["HIRSEL_CORE_RT_ARCHIVE"], str(self.bundle / "fault-runtime.a"))
+        self.assertEqual(install.call_args_list[1].args[-1], self.bundle / "pack_host")
         self.assertCountEqual(helpers, [("platform_main", "platform-host"), ("supervisor", "supervisor"),
                                         ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
                                         ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")])
         files = {name: f"{part} {target}" for part, outputs in expected.items() for name, target in outputs.items()
                  if name != "libhirsel_store_retain.a"}
         files.update({name: f"pinned {name}" for name in llvm})
+        for name, folder in (("platform_main", "platform-host"), ("supervisor", "supervisor"),
+                             ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
+                             ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")):
+            files[f"{folder}/{folder}"] = f"helper {name}"
+        for prefix in ("place-install", "fault-install"):
+            for helper in mac_native.INSTALL_HELPERS:
+                files[f"{prefix}/libexec/hirsel/{helper}"] = f"helper {helper}"
         self.assertEqual({str(p.relative_to(self.bundle)): p.read_text()
                           for p in self.bundle.rglob("*") if p.is_file()}, files)
         for name in files:
+            if name.startswith(("platform-host/", "supervisor/", "store_desk/", "local_bucket/",
+                                "fleet_control/", "fleet_janitor/", "place-install/", "fault-install/")):
+                continue
             self.assertEqual(os.access(self.bundle / name, os.X_OK),
                              name not in ("fault-runtime.a", "scripted_record", "lib/libLLVM.23.1.dylib"))
 

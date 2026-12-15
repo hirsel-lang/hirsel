@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
+import ctypes
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 RUNTIME_TESTS = ("--lib", (
     "host::tls::tests::platform::system_trust_laws",
@@ -115,6 +117,89 @@ DRIVER_RUNTIMES = {
     "HIRSEL_CORE_RT_PROF_ARCHIVE": "hirsel-core-rt-prof-archives",
     "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "hirsel-core-rt-prof-record-archives",
 }
+INSTALL_HELPERS = ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor")
+DARWIN_MAP_PRIVATE = 0x0002
+DARWIN_MAP_ANON = 0x1000
+DARWIN_MAP_JIT = 0x0800
+DARWIN_PROT_NONE = 0x00
+DARWIN_PROT_READ = 0x01
+DARWIN_PROT_WRITE = 0x02
+DARWIN_PROT_EXEC = 0x04
+DARWIN_JIT_WINDOW = 64 * 1024
+
+
+def run_timed(label, command, **kwargs):
+    started = time.monotonic()
+    try:
+        return subprocess.run(command, **kwargs)
+    finally:
+        elapsed = time.monotonic() - started
+        print(f"[mac-driver] {label}: {elapsed:.1f}s", flush=True)
+
+
+def probe_darwin_jit(libc=None, page_size=None):
+    """Probe the runner's Darwin JIT write window and MAP_JIT reservation."""
+    if libc is None:
+        if sys.platform != "darwin":
+            return None
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.pthread_jit_write_protect_supported_np.argtypes = []
+        libc.pthread_jit_write_protect_supported_np.restype = ctypes.c_int
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64]
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.mprotect.restype = ctypes.c_int
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libc.munmap.restype = ctypes.c_int
+    page = os.sysconf("SC_PAGESIZE") if page_size is None else page_size
+    band = max(page, DARWIN_JIT_WINDOW)
+    map_failed = ctypes.c_void_p(-1).value
+    flags = DARWIN_MAP_PRIVATE | DARWIN_MAP_ANON | DARWIN_MAP_JIT
+    rwx = DARWIN_PROT_READ | DARWIN_PROT_WRITE | DARWIN_PROT_EXEC
+    supported = int(libc.pthread_jit_write_protect_supported_np())
+    ctypes.set_errno(0)
+    at = libc.mmap(None, 2 * band, DARWIN_PROT_NONE, flags, -1, 0)
+    if at != map_failed:
+        mmap_prot_none = "ok"
+        mmap_rwx = "skipped"
+        ctypes.set_errno(0)
+        rc = libc.mprotect(at, band, rwx)
+        err = 0 if rc == 0 else ctypes.get_errno()
+        mprotect = "ok" if rc == 0 else f"errno={err}({os.strerror(err)})"
+        libc.munmap(at, 2 * band)
+        reserved = rc == 0
+    else:
+        err = ctypes.get_errno()
+        mmap_prot_none = f"errno={err}({os.strerror(err)})"
+        ctypes.set_errno(0)
+        at = libc.mmap(None, 2 * band, rwx, flags, -1, 0)
+        if at == map_failed:
+            err2 = ctypes.get_errno()
+            mmap_rwx = f"errno={err2}({os.strerror(err2)})"
+            mprotect = "skipped"
+            reserved = False
+        else:
+            mmap_rwx = "ok"
+            ctypes.set_errno(0)
+            rc = libc.mprotect(at + band, band, DARWIN_PROT_NONE)
+            err2 = 0 if rc == 0 else ctypes.get_errno()
+            mprotect = "ok" if rc == 0 else f"errno={err2}({os.strerror(err2)})"
+            libc.munmap(at, 2 * band)
+            reserved = rc == 0
+    return {
+        "write_protect_supported": supported,
+        "mmap_prot_none": mmap_prot_none,
+        "mmap_rwx": mmap_rwx,
+        "mprotect": mprotect,
+        "ready": bool(supported and reserved),
+    }
+
+
+def install_helpers(source, install):
+    libexec = install / "libexec/hirsel"
+    libexec.mkdir(parents=True, exist_ok=True)
+    for helper in INSTALL_HELPERS:
+        shutil.copy2(source / helper / helper, libexec / helper)
 
 
 @contextmanager
@@ -393,7 +478,8 @@ def build_driver(destination, inputs, parts):
     linker = kit / "ld.lld"
     linker.unlink()
     linker.symlink_to(llvm / "bin/ld.lld")
-    subprocess.run(
+    run_timed(
+        "store-retain link",
         ["python3", ROOT / "tools/toolchain-dist/store_retain.py", "link",
          compiler, ROOT / "tools/toolchain-dist/product.hcfg", ROOT / "core",
          archive, kit, llvm / "bin/llvm-ar",
@@ -402,28 +488,39 @@ def build_driver(destination, inputs, parts):
     )
     with tempfile.TemporaryDirectory(prefix="hirsel-ci-platform-host-") as scratch:
         work = Path(scratch)
-        install = work / "install"
+        install = destination / "place-install"
         runtime = inputs / f"{DRIVER_RUNTIMES['HIRSEL_CORE_RT_ARCHIVE']}.a"
         helper_env = dict(env, HIRSEL_JOBS="1", HIRSEL_CORE_RT_ARCHIVE=str(runtime),
                           HIRSEL_LINK_KIT=str(kit))
-        place_test_install(compiler, inputs, install, helper_env, pack_host)
+        place_test_install(compiler, inputs, install, helper_env, pack_host, label="place-install")
         for name, folder in (("platform_main", "platform-host"), ("supervisor", "supervisor"),
                              ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
                              ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")):
-            subprocess.run(
+            run_timed(
+                f"helper {folder}",
                 ["python3", ROOT / "tools/toolchain-dist/toolchain_programs.py", "helper",
                  ROOT / "tools/toolchain-dist/product.hcfg", install,
                  ROOT / "core/programs/platform", work / folder, name, destination / folder],
                 check=True, env=helper_env,
             )
+        install_helpers(destination, install)
+        fault_install = destination / "fault-install"
+        fault_env = dict(helper_env, HIRSEL_CORE_RT_ARCHIVE=str(destination / "fault-runtime.a"))
+        place_test_install(destination / "fault-compiler", inputs, fault_install, fault_env,
+                           pack_host, label="fault-install")
+        install_helpers(destination, fault_install)
 
 
 def seed_dev_cache(compiler, cache, env, *, dedicated=False):
     testdata = ROOT / "crates/hirsel-cli/src/testdata"
+    prefix = "fault-dev-cache" if dedicated else "dev-cache"
     with tempfile.TemporaryDirectory(prefix="hirsel-ci-dev-") as directory:
         work = Path(directory)
-        subprocess.run(["/bin/sh", testdata / "dev_fixture.sh", ROOT / "core", testdata, work],
-                       check=True)
+        run_timed(
+            f"{prefix}: dev_fixture.sh",
+            ["/bin/sh", testdata / "dev_fixture.sh", ROOT / "core", testdata, work],
+            check=True,
+        )
         dev = work / "runner/.hirsel-dev"
         (dev / "stores/1/app").mkdir(parents=True)
         source = (testdata / "dev_place.hirsel").read_text()
@@ -434,7 +531,8 @@ def seed_dev_cache(compiler, cache, env, *, dedicated=False):
             (work / "runner/dev_place.hirsel").write_text(source.replace(
                 "DEV_FIXTURE_RELEASE: u64 = 0u64", f"DEV_FIXTURE_RELEASE: u64 = {release}u64",
             ))
-            subprocess.run(
+            run_timed(
+                f"{prefix}: release {release} ({backend})",
                 [compiler, "build", work / "runner", "--store", dev / "compiler",
                  "--dir", dev / "stores/1/app", "--backend", backend, "--source-core", "--source-std",
                  "--runtime", env["HIRSEL_CORE_RT_ARCHIVE"], "--libraries", work / "libraries",
@@ -448,9 +546,10 @@ def seed_dev_cache(compiler, cache, env, *, dedicated=False):
         shutil.move(dev / "compiler", Path(cache) / "compiler")
 
 
-def place_test_install(compiler, inputs, install, env, pack_host):
+def place_test_install(compiler, inputs, install, env, pack_host, *, label="place-install"):
     # The installation //:place-test-install makes on Linux, from this compiler.
-    subprocess.run(
+    run_timed(
+        f"{label}: std-product",
         [compiler, "std-product", "--install", install, "--runtime", env["HIRSEL_CORE_RT_ARCHIVE"],
          "--link-kit", env["HIRSEL_LINK_KIT"]],
         check=True, env=env, stdout=subprocess.DEVNULL,
@@ -460,7 +559,11 @@ def place_test_install(compiler, inputs, install, env, pack_host):
     helpers = install / "libexec/hirsel"
     helpers.mkdir(parents=True, exist_ok=True)
     shutil.copy2(pack_host, helpers / "pack_host")
-    subprocess.run([compiler, "toolchain-images", install], check=True, env=env, stdout=subprocess.DEVNULL)
+    run_timed(
+        f"{label}: toolchain-images",
+        [compiler, "toolchain-images", install],
+        check=True, env=env, stdout=subprocess.DEVNULL,
+    )
 
 
 def driver_inventory(harness, env, *flags, cwd=DRIVER_DIR):
@@ -531,9 +634,21 @@ def run_driver(source, inputs, shard=0, shards=1):
                HIRSEL_PLACE_TEST_NODE=node,
                HIRSEL_TEST_SUPERVISOR=str((source / "supervisor").resolve(strict=True)),
                HIRSEL_PLACE_TEST_HOST=str((source / "platform-host").resolve(strict=True)),
+               HIRSEL_FLEET_TEST_CONTROL=str((source / "fleet_control").resolve(strict=True)),
+               HIRSEL_FLEET_TEST_JANITOR=str((source / "fleet_janitor").resolve(strict=True)),
                HIRSEL_PLACE_TEST_PACKAGES=str((inputs / "place-packages").resolve(strict=True)))
     for variable, name in DRIVER_RUNTIMES.items():
         env[variable] = str((inputs / f"{name}.a").resolve(strict=True))
+    if jit := probe_darwin_jit():
+        status = "ok" if jit["ready"] else "unsupported"
+        print(
+            f"Darwin JIT probe ({status}): "
+            f"pthread_jit_write_protect_supported_np={jit['write_protect_supported']} "
+            f"mmap_prot_none={jit['mmap_prot_none']} "
+            f"mmap_rwx={jit['mmap_rwx']} "
+            f"mprotect={jit['mprotect']}",
+            flush=True,
+        )
     checks = ROOT / "crates/hirsel-check-tests"
     harnesses = {
         "harness": DRIVER_DIR,
@@ -568,36 +683,48 @@ def run_driver(source, inputs, shard=0, shards=1):
         raise SystemExit(f"Empty shard {shard} of {shards} for {len(all_cases)} driver cases")
     with tempfile.TemporaryDirectory(prefix="hirsel-ci-dev-cache-") as cache:
         env["HIRSEL_DEV_TEST_CACHE"] = cache
+        fault_cli = source / "fault-cli"
         package_dev = any(
-            case.startswith("native::tests::dev_laws::")
+            executable != fault_cli
+            and case.startswith("native::tests::dev_laws::")
             and case.rsplit("::", 1)[-1].startswith("package_dev_")
-            for case, _, _ in cases
+            for case, executable, _ in cases
+        )
+        has_fault_dev = any(
+            executable == fault_cli and case in FAULT_DEV_CASES
+            for case, executable, _ in cases
         )
         if package_dev:
             seed_dev_cache(source / "compiler", cache, env)
-        install = Path(cache) / "place-install"
-        env["HIRSEL_PLACE_TEST_INSTALL"] = str(install)
-        uses_place_install = any(case.startswith((PLACE_STARTER, "native::tests::dev_laws::zero_drop::", "launcher::spawn::tests::"))
-                                 or case in (
-                                     "launcher::laws::assembly_with_a_place_module_is_served_by_the_pack_host",
-                                     "fleet_dev::laws::installed_local_bucket_reopens_named_snapshot",
-                                 ) for case, _, _ in cases)
-        if package_dev or uses_place_install:
-            place_test_install(source / "compiler", inputs, install, env, source / "pack_host")
-            libexec = install / "libexec/hirsel"
-            for helper in ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor"):
-                shutil.copy2(source / helper / helper, libexec / helper)
-        if any(case in FAULT_DEV_CASES for case, _, _ in cases):
+        staged_install = source / "place-install"
+        if staged_install.is_dir():
+            env["HIRSEL_PLACE_TEST_INSTALL"] = str(staged_install)
+        else:
+            install = Path(cache) / "place-install"
+            env["HIRSEL_PLACE_TEST_INSTALL"] = str(install)
+            uses_place_install = any(case.startswith((PLACE_STARTER, "native::tests::dev_laws::zero_drop::", "launcher::spawn::tests::"))
+                                     or case in (
+                                         "launcher::laws::assembly_with_a_place_module_is_served_by_the_pack_host",
+                                         "fleet_dev::laws::installed_local_bucket_reopens_named_snapshot",
+                                     ) for case, _, _ in cases)
+            if package_dev or uses_place_install:
+                place_test_install(source / "compiler", inputs, install, env, source / "pack_host")
+                install_helpers(source, install)
+        if has_fault_dev:
             fault_runtime = str((source / "fault-runtime.a").resolve(strict=True))
             fault_cache = Path(cache) / "fault-cache"
             fault_cache.mkdir()
-            fault_install = Path(cache) / "fault-install"
             law_compiler = source / "fault-compiler"
             law_env = dict(env, HIRSEL_CORE_RT_ARCHIVE=fault_runtime)
             seed_dev_cache(law_compiler, fault_cache, law_env, dedicated=True)
-            place_test_install(law_compiler, inputs, fault_install, law_env, source / "pack_host")
-            for helper in ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor"):
-                shutil.copy2(install / "libexec/hirsel" / helper, fault_install / "libexec/hirsel" / helper)
+            staged_fault_install = source / "fault-install"
+            if staged_fault_install.is_dir():
+                fault_install = staged_fault_install
+            else:
+                fault_install = Path(cache) / "fault-install"
+                place_test_install(law_compiler, inputs, fault_install, law_env, source / "pack_host",
+                                   label="fault-install")
+                install_helpers(source, fault_install)
             env.update(HIRSEL_DEV_FAULT_CACHE=str(fault_cache), HIRSEL_PLACE_FAULT_INSTALL=str(fault_install),
                        HIRSEL_DEV_FAULT_RUNTIME=fault_runtime)
         failures = 0
