@@ -170,3 +170,201 @@ fn handover_refuses_inherited_and_tx_stamped_descriptors_intact() {
     assert!(sockets.handover(key, true).is_ok());
     sockets.release(key);
 }
+
+#[cfg(test)]
+#[test]
+fn handover_eligibility_boundary_law() {
+    use crate::{SharedDetached, TcpSocketState};
+    use hirsel_core_net::tcp_options::*;
+
+    let mut sockets = Sockets::default();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let key = sockets.insert(stream.into()).unwrap();
+    let fd = sockets.fd(key);
+
+    let assert_refused = |sockets: &mut Sockets, target: u64, label: &str| {
+        let err = sockets
+            .handover(target, true)
+            .expect_err(&format!("{label} must be refused"));
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{label}");
+        assert_eq!(sockets.fd(key), fd, "{label} must keep descriptor intact");
+    };
+
+    // Missing TcpSocketState is ineligible.
+    assert_refused(&mut sockets, key, "missing tcp state");
+
+    // Plain TCP with owners == 1 is eligible.
+    sockets.set_tcp_state(key, TcpSocketState::new(TcpOptions::default(), None));
+    let (handed_fd, opts, abandoned) = sockets.handover(key, false).unwrap();
+    assert_eq!(handed_fd.as_raw_fd(), fd);
+    assert_eq!(opts, TcpOptions::default());
+    assert!(!abandoned);
+
+    // owners != 1 and split-half keys (key & 3 != 0) are refused until rejoined.
+    let (r, w) = sockets.split(key);
+    assert_refused(&mut sockets, key, "split owners != 1 (whole key)");
+    assert_refused(&mut sockets, r, "split read half");
+    assert_refused(&mut sockets, w, "split write half");
+
+    let detach_reader = |sockets: &mut Sockets, r: u64| {
+        if !sockets.shared_detach_reader_begin(r) {
+            while !sockets.shared_detach_reader_ready(r) {
+                let poller = sockets.poller().unwrap();
+                if let Some(events) = poller.poll(Some(1_000_000)).unwrap() {
+                    sockets.dispatch_polled(events, |_| {});
+                }
+            }
+        }
+        assert_eq!(
+            sockets.shared_detach_reader_finish(r, &mut Vec::new()).0,
+            SharedDetached::Live
+        );
+    };
+
+    // shared.is_some() and lent.is_some() are refused via SharedReceive membership.
+    let set = sockets.shared_open();
+    sockets.shared_add(set, r, 1).unwrap();
+    assert_refused(&mut sockets, key, "shared reader");
+    sockets.shared_lend(set, w, 1).unwrap();
+    assert_refused(&mut sockets, key, "shared reader + lent writer");
+    detach_reader(&mut sockets, r);
+    assert_refused(&mut sockets, key, "lent writer alone");
+    assert!(sockets.shared_detach_writer(w));
+    assert_refused(&mut sockets, key, "detached but still split");
+    sockets.rejoin(key);
+    assert!(sockets.handover(key, false).is_ok());
+
+    // Isolate shared.is_some() and lent.is_some() with owners == 1 so neither depends on owners.
+    let (r2, w2) = sockets.split(key);
+    sockets.shared_add(set, r2, 2).unwrap();
+    sockets.record_mut(key).owners = 1;
+    assert_refused(&mut sockets, key, "isolated shared.is_some()");
+    sockets.record_mut(key).owners = 6;
+    detach_reader(&mut sockets, r2);
+    sockets.shared_lend(set, w2, 2).unwrap();
+    sockets.record_mut(key).owners = 1;
+    assert_refused(&mut sockets, key, "isolated lent.is_some()");
+    sockets.record_mut(key).owners = 6;
+    assert!(sockets.shared_detach_writer(w2));
+    sockets.rejoin(key);
+    assert!(sockets.handover(key, false).is_ok());
+
+    // Active read or write waiter is refused.
+    sockets.record_mut(key).waiters[0] = Some(11);
+    assert_refused(&mut sockets, key, "read waiter");
+    sockets.record_mut(key).waiters[0] = None;
+    sockets.record_mut(key).waiters[1] = Some(12);
+    assert_refused(&mut sockets, key, "write waiter");
+    sockets.record_mut(key).waiters[1] = None;
+    assert!(sockets.handover(key, false).is_ok());
+
+    // reset is refused.
+    sockets.mark_reset(key);
+    assert_refused(&mut sockets, key, "reset");
+    sockets.record_mut(key).reset = false;
+    assert!(sockets.handover(key, false).is_ok());
+
+    // inherited is refused.
+    sockets.record_mut(key).tcp.as_mut().unwrap().inherited = true;
+    assert_refused(&mut sockets, key, "inherited");
+    sockets.record_mut(key).tcp.as_mut().unwrap().inherited = false;
+    assert!(sockets.handover(key, false).is_ok());
+
+    // pending_error is refused until drained.
+    sockets.record_mut(key).tcp.as_mut().unwrap().pending_error = Some(libc::ECONNRESET);
+    assert_refused(&mut sockets, key, "pending_error");
+    assert_eq!(sockets.take_pending_error(key), Some(libc::ECONNRESET));
+    assert!(sockets.handover(key, false).is_ok());
+
+    // tx_opt_id_armed is refused even without TX mask in options.
+    sockets.mark_tx_opt_id_armed(key);
+    assert_refused(&mut sockets, key, "tx_opt_id_armed");
+    sockets
+        .record_mut(key)
+        .tcp
+        .as_mut()
+        .unwrap()
+        .tx_opt_id_armed = false;
+    assert!(sockets.handover(key, false).is_ok());
+
+    // Every TX timestamp mask bit is refused; RX-only is eligible.
+    for (label, mask) in [
+        (
+            "tx_sched",
+            TimestampMask {
+                tx_sched: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "tx_sw",
+            TimestampMask {
+                tx_sw: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "tx_hw",
+            TimestampMask {
+                tx_hw: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "tx_ack",
+            TimestampMask {
+                tx_ack: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "rx + tx_ack",
+            TimestampMask {
+                rx: true,
+                tx_ack: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        sockets.set_tcp_state(
+            key,
+            TcpSocketState::new(
+                TcpOptions {
+                    stamps: Some(TimestampConfig {
+                        domain: TimestampDomain::Software,
+                        mask,
+                    }),
+                    ..Default::default()
+                },
+                None,
+            ),
+        );
+        assert_refused(&mut sockets, key, label);
+    }
+
+    let rx_only = TimestampConfig {
+        domain: TimestampDomain::Software,
+        mask: TimestampMask {
+            rx: true,
+            ..Default::default()
+        },
+    };
+    sockets.set_tcp_state(
+        key,
+        TcpSocketState::new(
+            TcpOptions {
+                stamps: Some(rx_only),
+                ..Default::default()
+            },
+            None,
+        ),
+    );
+    let (_, handed_opts, _) = sockets.handover(key, true).unwrap();
+    assert_eq!(handed_opts.stamps, Some(rx_only));
+    assert_eq!(sockets.fd(key), fd);
+
+    sockets.release(key);
+}

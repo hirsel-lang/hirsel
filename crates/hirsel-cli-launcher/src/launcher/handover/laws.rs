@@ -896,3 +896,6 @@ fn session_handover_tags_are_exact() {
         assert_eq!(Event::decode(&event.encode()).unwrap(), event);
     }
 }
+
+#[path = "eligibility_laws.rs"]
+mod eligibility_laws;

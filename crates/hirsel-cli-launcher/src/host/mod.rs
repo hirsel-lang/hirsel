@@ -302,3 +302,29 @@ pub(crate) fn enable_software_rx_stamps(socket: &std::net::TcpStream) {
     #[cfg(target_os = "macos")]
     panic!("RX timestamping unsupported on {socket:?}");
 }
+
+#[cfg(test)]
+pub(crate) fn set_software_timestamping_flags(socket: &std::net::TcpStream, flags: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: Linux SO_TIMESTAMPING flag setup on this owned TCP stream.
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_TIMESTAMPING,
+                    (&raw const flags).cast(),
+                    size_of::<u32>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = flags;
+        panic!("SO_TIMESTAMPING unsupported on {socket:?}");
+    }
+}
