@@ -1,3 +1,4 @@
+use super::super::pack_host::front::{Action, Owner};
 use super::super::pack_host::{Notice, Order, Start, Unstaged, WorkspaceSettings};
 use super::super::ready::{READ, WRITE};
 use super::super::secret_rights::SecretDelivery;
@@ -119,6 +120,8 @@ pub(in crate::launcher) struct PackHost {
     unreaped: bool,
     pub(super) starting: FxHashMap<Child, PreparedChild>,
     pub(super) serving: FxHashSet<Child>,
+    front_owners: std::collections::BTreeSet<Owner>,
+    replaced: FxHashSet<Child>,
     pub(super) tailing: Vec<(u64, Child)>,
     launches: FxHashMap<Child, Launch>,
     relays: VecDeque<Relay>,
@@ -248,6 +251,8 @@ impl PackHost {
             unreaped: false,
             starting: FxHashMap::default(),
             serving: FxHashSet::default(),
+            front_owners: Default::default(),
+            replaced: Default::default(),
             tailing: Vec::new(),
             launches: FxHashMap::default(),
             relays: VecDeque::new(),
@@ -717,6 +722,50 @@ impl ChildSupervisor {
         None
     }
 
+    pub(super) fn front_release_matches(
+        &self,
+        child: &Child,
+        expected: &crate::launcher::session::Selection,
+    ) -> bool {
+        self.packs().filter(|pack| pack.holds(child)).all(|pack| {
+            !pack.replaced.contains(child)
+                && !pack
+                    .relays
+                    .iter()
+                    .any(|r| &r.child == child && matches!(r.command, HostCommand::Published))
+                && pack.launches.get(child).is_some_and(|launch| {
+                    launch.assembly == expected.assembly && launch.generation == expected.generation
+                })
+        })
+    }
+
+    pub(super) fn front_order(
+        &mut self,
+        owner: &Owner,
+        action: Action,
+        rights: Vec<OwnedFd>,
+    ) -> io::Result<()> {
+        let hold = matches!(action, Action::Hold);
+        let release = matches!(action, Action::Release);
+        let pack = if hold {
+            self.pack_for_child(&owner.child())
+        } else {
+            self.named_packs
+                .values_mut()
+                .find(|pack| pack.front_owners.contains(owner))
+        }
+        .ok_or(io::ErrorKind::NotConnected)?;
+        let running = pack.running.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        running.order(&Order::Front(owner.clone(), action), rights)?;
+        if hold {
+            pack.front_owners.insert(owner.clone());
+        }
+        if release {
+            pack.front_owners.remove(owner);
+        }
+        Ok(())
+    }
+
     pub(super) fn signal_packed(&mut self, child: &Child, signal: i32) -> bool {
         let Some(pack) = self.pack_for_child(child) else {
             return false;
@@ -763,11 +812,9 @@ impl ChildSupervisor {
     ) -> io::Result<()> {
         for room in self.named_packs.keys().cloned().collect::<Vec<_>>() {
             self.turn_room(&room, events, notices)?;
-            if self
-                .named_packs
-                .get(&room)
-                .is_some_and(|pack| pack.starting.is_empty() && pack.serving.is_empty())
-                && let Some(mut pack) = self.named_packs.remove(&room)
+            if self.named_packs.get(&room).is_some_and(|pack| {
+                pack.starting.is_empty() && pack.serving.is_empty() && pack.front_owners.is_empty()
+            }) && let Some(mut pack) = self.named_packs.remove(&room)
             {
                 pack.reap();
                 pack.release(&mut self.pack_slots);
@@ -805,6 +852,7 @@ impl ChildSupervisor {
         }
         let lost = running.orders.closed || running.exit.fired(events);
         if lost {
+            pack.front_owners.clear();
             pack.reap();
             pack.release(&mut self.pack_slots);
             super::tail::stop_pack_tails(&mut pack.tailing, None, notices);
@@ -845,6 +893,7 @@ impl ChildSupervisor {
                     }
                 }
                 Notice::Ended(child, status) => {
+                    pack.replaced.remove(&child);
                     pack.relays.retain(|relay| relay.child != child);
                     pack.answering.remove(&child);
                     pack.launches.remove(&child);
@@ -862,6 +911,9 @@ impl ChildSupervisor {
                     let staging = matches!(relay.command, HostCommand::Stage { .. });
                     if staging {
                         pack.answering.insert(child.clone());
+                    } else {
+                        pack.replaced.insert(child.clone());
+                        self.fronts.invalidate_pending(&child);
                     }
                     if !self.send_command(&child, &relay.command) {
                         self.answer_packed(&child, false);

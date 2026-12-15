@@ -3958,6 +3958,52 @@ Clients in the kernel backlog stay on the same listener. The old generation
 finishes its admitted exchanges and closes each connection at the exchange
 boundary. Withdrawal also releases a listener whose Place has yet to publish routes.
 
+**Ending a Front grant on one host.** A hard end uses the supervising
+launcher’s exchange inventory. A route is one birth key, group incarnation
+and publication number. Catalog supplies a fresh, increasing owner number
+for each opening under that publication. The launcher reserves the origin
+before a wake or attachment and refuses an exhausted inventory. Until
+classification the grant instance is zero. Until the final decision the
+serving generation in the receipt is zero, even when the opening already
+names an intended generation. A wake fixes the grant instance. The launcher
+checks the wake again when a queued start reaches dispatch. Attachment
+requires the selected holder, its accepted Store and the exact activation,
+assembly and asset generation. A recorded execution cannot use this path.
+A change of holder invalidates outstanding decisions for the old generation.
+An in-place packed publication invalidates pending decisions and the old
+start selection cannot authorize a new attachment.
+
+The trusted host submits input, dispatches it and releases output through
+the same serialized launcher that selects the holder and accepts an end.
+Each attached exchange has a private input stream. Only its sending end
+can be duplicated to the pack host. The origin controls one logical output
+leg and must be able to cancel its outstanding work and discard its buffered
+output independently. Both sides use nonblocking operations. No lock spans
+network I/O. A transport without an independent abort or an owner outside
+this inventory cannot serve under this guarantee.
+
+An end names a nonzero operation number and a strictly increasing list of
+nonzero grant instances. An empty list ends the publication. Before asking
+owners to close, the launcher disables dispatch and release for every
+unclassified opening and every selected grant, including draining generations,
+and durably records the selection and exact owners owed. Retrying an operation
+reuses that list of owners. Changing its selection is refused. A fresh grant
+or publication cannot be included by replay. Unrelated admitted exchanges
+keep their existing streams. Work already dispatched may finish and bytes
+already accepted by the operating system may arrive later.
+
+Each physical receipt identifies the operation, birth, incarnation,
+publication, grant instance, generation, owner and side (origin or holder).
+The pack host closes only the named exchange stream and answers over a private
+return channel. It never signals a Place, stops a pool or shuts down a shared
+carrier for this purpose. The origin answers only after abort. The launcher
+retains issued receipts for redelivery until reconciled. Catalog can record
+one stopped owner after every side for that owner has acknowledged. Completion
+also requires the durable policy commit. Withdrawal, a process exit, an empty
+inventory after restart, local expiry and an application reply provide no such
+evidence. Missing receipts stay pending across restart. Missing or corrupt
+durable state refuses the query.
+
 **Serving executor.** The launcher resolves the admitted recipe named by the selected
 assembly. The driver's [serving-executor rule](../../crates/hirsel-core-driver/src/place_image.rs)
 applies the [grant isolation rules](../../core/core/launch_grant.hirsel) to the

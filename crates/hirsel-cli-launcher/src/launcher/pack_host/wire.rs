@@ -17,6 +17,11 @@ fn text(path: &std::path::Path) -> &[u8] {
 impl Wire for Order {
     fn put(&self, w: &mut Writer) {
         match self {
+            Self::Front(owner, action) => {
+                w.u32(8);
+                owner.put(w);
+                action.put(w);
+            }
             Self::Start(start) => {
                 w.u32(1);
                 start.launch.put(w);
@@ -115,6 +120,7 @@ impl Wire for Order {
             5 => Self::Publish(Child::get(r)?),
             6 => Self::Abandon(Child::get(r)?),
             7 => Self::Tail(r.u64()?, Child::get(r)?, r.bytes()?, r.u64()?),
+            8 => Self::Front(front::Owner::get(r)?, front::Action::get(r)?),
             _ => return Err(malformed("pack host order")),
         })
     }

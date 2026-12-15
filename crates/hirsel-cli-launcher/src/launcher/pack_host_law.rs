@@ -895,3 +895,6 @@ fn packed_child_stderr_reaches_the_launcher_log_on_failure() {
 }
 
 include!("packed_seat_law.rs");
+
+#[path = "pack_host/front_process_law.rs"]
+mod front_process;

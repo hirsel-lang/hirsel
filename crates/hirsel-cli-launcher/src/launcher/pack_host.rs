@@ -1,4 +1,7 @@
 mod admitted;
+pub mod front;
+#[cfg(test)]
+mod front_law;
 pub use admitted::dev_pack_service_refusal;
 use admitted::same_grants;
 mod describe;
@@ -124,6 +127,7 @@ pub(super) struct Stage {
 }
 
 pub(super) enum Order {
+    Front(front::Owner, front::Action),
     Start(Box<Start>),
     Stop(Child),
     Kill(Child),
@@ -610,6 +614,7 @@ impl Host<'_> {
         mut orders: UnixStream,
         room: &super::session::PoolId,
     ) -> io::Result<()> {
+        let mut legs = front::Legs::default();
         let mut reap_rx = self.board.lock().unwrap().take_reap_rx();
         let (mut dirty_reap, mut last_collect) = (false, std::time::Instant::now());
         loop {
@@ -649,6 +654,10 @@ impl Host<'_> {
             };
             dirty_reap |= self.reap_places(runtime);
             match Order::decode(&bytes)? {
+                Order::Front(owner, action) => {
+                    let serving = self.places.contains_key(&owner.child());
+                    legs.apply(owner, action, rights, serving);
+                }
                 Order::Start(start) => {
                     let child = start.launch.child();
                     if !matches!(&start.launch.mode, Mode::Serving(_, serve) if serve.room.pool().as_ref() == Some(room))

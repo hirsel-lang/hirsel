@@ -7,6 +7,11 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+mod inventory;
+#[cfg(test)]
+mod laws;
+mod service;
+
 pub(super) enum FrontEnd {
     Absent,
     Held(UnixStream),
@@ -23,6 +28,8 @@ struct Accepting {
 
 #[derive(Default)]
 pub(super) struct Fronts {
+    service: service::Service,
+    pub(super) recorded: rustc_hash::FxHashSet<Child>,
     ingress: Option<Ingress>,
     accepting: FxHashMap<Group, Accepting>,
     readers: FxHashMap<u64, Child>,
@@ -105,6 +112,7 @@ impl ChildSupervisor {
 
     pub(super) fn deselect_serving(&mut self, child: &Child) {
         if self.control.change_front(Input::SuspendFront(child)) {
+            self.invalidate_selection(&child.group, None);
             self.withdraw_front(&child.group);
         }
     }
@@ -115,6 +123,7 @@ impl ChildSupervisor {
             .is_some_and(|listener| !listener.retiring)
             && self.control.change_front(Input::SelectFront(child, cut))
         {
+            self.invalidate_selection(&child.group, Some(cut));
             self.attach_selected(&child.group, cut);
         }
     }
@@ -406,6 +415,7 @@ impl ChildSupervisor {
             for ticket in tickets {
                 self.place_linked(ticket, &[5], out);
             }
+            self.fronts.ingress_lost();
             self.fronts.accepting.clear();
             self.fronts.readers.clear();
             if !std::mem::take(&mut self.fronts.refused).is_empty() {
@@ -522,5 +532,13 @@ impl ChildSupervisor {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ChildSupervisor {
+    pub(in crate::launcher) fn accept_for_law(&mut self, child: Child, transfer: u64) {
+        self.fronts
+            .set_accepting(child.group.clone(), transfer, child, false);
     }
 }

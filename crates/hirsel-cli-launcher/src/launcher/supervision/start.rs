@@ -360,6 +360,21 @@ impl ChildSupervisor {
         pending_signal: Option<i32>,
         notices: &mut Vec<ChildNotice>,
     ) -> Option<StartResult> {
+        let child = launch.child();
+        if !self
+            .fronts
+            .dispatch_allowed(&child, launch.recording.is_some())
+        {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Front wake withdrawn",
+            )));
+        }
+        if launch.recording.is_some() {
+            self.fronts.recorded.insert(child.clone());
+        } else {
+            self.fronts.recorded.remove(&child);
+        }
         let mut scratch = self.scratch_of(&launch.group);
         if let Mode::Reader(generation, _) = launch.mode {
             scratch.push(format!("reader-{generation}"));
@@ -804,6 +819,8 @@ impl ChildSupervisor {
         self.log_certs_exit(child, &end);
         self.control.record(control::Change::Ended(child, &end));
         self.dec_active(child)?;
+        self.fronts.recorded.remove(child);
+        self.fronts.invalidate_owner(child);
         self.front_ended(child);
         notices.push(ChildNotice::Exited(child.clone()));
         notices.push(ChildNotice::ClaimReleased(child.clone()));
