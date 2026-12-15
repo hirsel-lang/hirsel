@@ -1,0 +1,179 @@
+// Lowering of the number operators, integer and float, and of the `float` operations
+// (SEM-2). Float work goes to runtime operations that leave a NaN result canonical. A
+// float is one word: an `f32` its 32 bits zero-extended, an `f64` its 64.
+
+fn float_runtime(mut l: Lower, ty: u32, op: String, take args: List[ir.ValueId]) -> ir.ValueId {
+    let name = if ty == types.F32 {
+        "f32_\(op)"
+    } else {
+        "f64_\(op)"
+    }
+    one(runtime(mut l, name, take args, 1, false))
+}
+
+fn sign_mask(ty: u32) -> u64 {
+    1u64 << (check.float_width(ty) - 1)
+}
+
+fn negate(mut l: Lower, ty: u32, x: ir.ValueId) -> ir.ValueId {
+    if types.is_float(ty) {
+        let mask = constant(mut l, sign_mask(ty))
+        let flipped = binary_op(mut l, ir.BitXor, types.U64, x, mask)
+        return float_runtime(mut l, ty, "canonical", [flipped])
+    }
+    let zero = constant(mut l, 0)
+    binary_op(mut l, ir.Sub, ty, zero, x)
+}
+
+// `x op y` for a binary operator below `==`; on floats only `+ - * /` reach here.
+fn arithmetic(mut l: Lower, op: u8, ty: u32, x: ir.ValueId, y: ir.ValueId) -> ir.ValueId {
+    if !types.is_float(ty) {
+        return binary_op(mut l, binary_inst(op), ty, x, y)
+    }
+    let name = if op == source.syntax.ADD {
+        "add"
+    } else if op == source.syntax.SUB {
+        "sub"
+    } else if op == source.syntax.MUL {
+        "mul"
+    } else {
+        "div"
+    }
+    float_runtime(mut l, ty, name, [x, y])
+}
+
+// `x op y` for a comparison; on floats only the quiet `< <= > >=` reach here.
+fn relation(mut l: Lower, op: u8, ty: u32, x: ir.ValueId, y: ir.ValueId) -> ir.ValueId {
+    if !types.is_float(ty) {
+        return compare(mut l, compare_inst(op), ty, x, y)
+    }
+    if op == source.syntax.LT {
+        float_runtime(mut l, ty, "lt", [x, y])
+    } else if op == source.syntax.LE {
+        float_runtime(mut l, ty, "le", [x, y])
+    } else if op == source.syntax.GT {
+        float_runtime(mut l, ty, "lt", [y, x])
+    } else {
+        float_runtime(mut l, ty, "le", [y, x])
+    }
+}
+
+fn binary_inst(op: u8) -> ir.BinaryOp {
+    if op == source.syntax.ADD {
+        ir.Add
+    } else if op == source.syntax.SUB {
+        ir.Sub
+    } else if op == source.syntax.MUL {
+        ir.Mul
+    } else if op == source.syntax.DIV {
+        ir.Div
+    } else if op == source.syntax.REM {
+        ir.Rem
+    } else if op == source.syntax.SHL {
+        ir.Shl
+    } else if op == source.syntax.SHR {
+        ir.Shr
+    } else if op == source.syntax.BIT_AND {
+        ir.BitAnd
+    } else if op == source.syntax.BIT_OR {
+        ir.BitOr
+    } else {
+        ir.BitXor
+    }
+}
+
+fn compare_inst(op: u8) -> ir.CompareOp {
+    if op == source.syntax.EQ {
+        ir.Eq
+    } else if op == source.syntax.NE {
+        ir.Ne
+    } else if op == source.syntax.LT {
+        ir.Lt
+    } else if op == source.syntax.LE {
+        ir.Le
+    } else if op == source.syntax.GT {
+        ir.Gt
+    } else {
+        ir.Ge
+    }
+}
+
+// The `float` operation at index `code` of `check.float_ops` over `values`, whose first
+// is of type `ty`.
+fn float_call(mut l: Lower, code: u32, ty: u32, values: List[ir.ValueId]) -> List[ir.ValueId] {
+    let x = values[0]
+    if code == 1 {
+        let mask = constant(mut l, sign_mask(ty) - 1)
+        return [binary_op(mut l, ir.BitAnd, types.U64, x, mask)]
+    }
+    if code == 7 {
+        return [float_runtime(mut l, ty, "eq", [x, values[1]])]
+    }
+    if code >= 8 && code <= 11 {
+        let op = if code == 8 {
+            source.syntax.LT
+        } else if code == 9 {
+            source.syntax.LE
+        } else if code == 10 {
+            source.syntax.GT
+        } else {
+            source.syntax.GE
+        }
+        return [relation(mut l, op, ty, x, values[1])]
+    }
+    if code == 14 || code == 15 {
+        return [x]
+    }
+    if code == 16 {
+        return [float_runtime(mut l, types.F32, "canonical", [x])]
+    }
+    if code == 17 {
+        return [float_runtime(mut l, types.F64, "canonical", [x])]
+    }
+    let names = check.float_ops()
+    [float_runtime(mut l, ty, clone(names[int.widen(code)]), [x])]
+}
+
+// The bits of the `f64` `2^k`, negated when `neg`.
+fn power_of_two(k: u64, neg: bool) -> u64 {
+    let bits = (1023 + k) << 52
+    if neg {
+        bits | (1u64 << 63)
+    } else {
+        bits
+    }
+}
+
+// `float.to_int(x)` as `Result[to, FloatError]`: `x` truncated toward zero, `NaN` for a
+// NaN and `OutOfRange` when the truncation is not a value of `to`. The runtime operation
+// takes the exclusive `f64` bounds and returns the integer or the error's tag, then
+// whether it failed.
+fn float_to_int(mut l: Lower, to: u32, ty: u32, x: ir.ValueId) -> List[ir.ValueId] {
+    let w = types.width(to)
+    let (lo, hi) = if types.is_signed(to) {
+        (power_of_two(w - 1, true), power_of_two(w - 1, false))
+    } else {
+        (0u64, power_of_two(w, false))
+    }
+    let low = constant(mut l, lo)
+    let high = constant(mut l, hi)
+    let name = if ty == types.F32 {
+        "f32_to_int"
+    } else {
+        "f64_to_int"
+    }
+    let out = runtime(mut l, name, [x, low, high], 2, false)
+    if list.len(out) < 2 {
+        return out
+    }
+    [out[1], out[0]]
+}
+
+// `float.from_int(x)` for `x` of integer type `from`, rounded to nearest with ties to even.
+fn float_from_int(mut l: Lower, from: u32, ty: u32, x: ir.ValueId) -> ir.ValueId {
+    if from == types.U64 {
+        float_runtime(mut l, ty, "from_u64", [x])
+    } else {
+        float_runtime(mut l, ty, "from_i64", [x])
+    }
+}
