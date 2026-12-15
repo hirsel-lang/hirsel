@@ -474,7 +474,7 @@ impl Function<'_, '_, '_> {
                 0
             }
             RtOp::MapHashAddWord => {
-                self.c_call(hirsel_core_map_hash_add_word, &[P, U], &[], &args[..2])?;
+                self.map_hash_add_word(args[0], args[1]);
                 0
             }
             RtOp::MapHashAddBytes => {

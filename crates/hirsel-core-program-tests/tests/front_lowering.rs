@@ -905,3 +905,21 @@ mod posted_register;
 
 #[path = "support/helper_proofs.rs"]
 mod helper_proofs;
+
+#[test]
+fn fixed_byte_keys_compare_without_unmetered_loops() {
+    for n in [0, 1, 2, 3, 7, 8, 9, 31, 32, 33, 64, 256] {
+        for op in ["==", "<"] {
+            let source = format!(
+                "fn f(a: Inline[u8, {n}], b: Inline[u8, {n}]) -> bool {{\n    a {op} b\n}}\n"
+            );
+            let (program, _) = SourceProgram::lower(&source, None);
+            let budget = hirsel_core_ir::decode::DecodeBudget::listed(1 << 24);
+            if let Err(error) =
+                hirsel_core_ir::wf::metering_strict_with_budget(&program, &budget.debit())
+            {
+                panic!("Inline[u8, {n}] {op}: {error:?}");
+            }
+        }
+    }
+}

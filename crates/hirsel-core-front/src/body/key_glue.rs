@@ -1,4 +1,5 @@
 use super::*;
+mod byte_words;
 mod packed_array;
 mod runtime;
 use hirsel_core_ir::RtOp;
@@ -1330,9 +1331,7 @@ impl Derive<'_> {
             FieldTy::Seq(item) => {
                 self.order_sequence(c, item, [a, b], true, None, different)?;
             }
-            FieldTy::Array(item, len) => {
-                self.order_sequence(c, item, [a, b], false, Some(*len), different)?;
-            }
+            FieldTy::Array(item, len) => self.order_array(c, item, [a, b], *len, different)?,
             FieldTy::Box(t) | FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t) => {
                 let nty = node_ptr(self.module, field.clone());
                 let nx = c.read_at(a, nty);

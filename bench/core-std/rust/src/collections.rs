@@ -176,3 +176,141 @@ pub fn codec(iters: u64, g: &mut Gate) -> Outcome {
         ..Default::default()
     }
 }
+
+const KEY_OPS: u64 = 4096;
+
+fn key32(x: u64, scattered: bool) -> [u8; 32] {
+    let mut k = [0xa5u8; 32];
+    if scattered {
+        k[0..8].copy_from_slice(&mix64(x ^ 0x51).to_le_bytes());
+        k[8..16].copy_from_slice(&mix64(x ^ 0x52).to_le_bytes());
+        k[16..24].copy_from_slice(&mix64(x ^ 0x53).to_le_bytes());
+    }
+    k[24..32].copy_from_slice(&x.to_le_bytes());
+    k
+}
+
+fn key32_list(n: u64, offset: u64, scattered: bool, seq: bool) -> Vec<[u8; 32]> {
+    (0..KEY_OPS)
+        .map(|j| {
+            let x = if seq { j % n } else { mix64(j) % n };
+            key32(x + offset, scattered)
+        })
+        .collect()
+}
+
+pub fn key32_eq(iters: u64, g: &mut Gate) -> Outcome {
+    let ks = key32_list(KEY_OPS, 0, false, true);
+    let same = key32_list(KEY_OPS, 0, false, true);
+    let mut h = FOLD_INIT;
+    let t = g.start();
+    for _ in 0..iters {
+        let mut equal = 0u64;
+        for j in 0..KEY_OPS as usize {
+            equal += u64::from(ks[j] == same[j]) + u64::from(ks[j] == same[j ^ 1]);
+        }
+        fold(&mut h, equal);
+    }
+    g.stop(t);
+    Outcome {
+        bytes: iters * 2 * KEY_OPS,
+        checksum: h,
+        ..Default::default()
+    }
+}
+
+pub fn key32_build(iters: u64, g: &mut Gate) -> Outcome {
+    let mut h = FOLD_INIT;
+    let t = g.start();
+    for i in 0..iters {
+        let mut acc = 0u64;
+        for j in 0..KEY_OPS {
+            let k = key32(i * KEY_OPS + j, true);
+            acc += u64::from(k[(j & 31) as usize]);
+        }
+        fold(&mut h, acc);
+    }
+    g.stop(t);
+    Outcome {
+        bytes: iters * KEY_OPS,
+        checksum: h,
+        ..Default::default()
+    }
+}
+
+fn key32_lookups(iters: u64, g: &mut Gate, n: u64, qs: &[[u8; 32]], scattered: bool) -> Outcome {
+    let mut m = HashMap::new();
+    for i in 0..n {
+        m.insert(key32(i, scattered), i + 1);
+    }
+    let mut h = FOLD_INIT;
+    let t = g.start();
+    for _ in 0..iters {
+        let mut sum = 0u64;
+        for q in qs {
+            if let Some(v) = m.get(q) {
+                sum += v;
+            }
+        }
+        fold(&mut h, sum);
+    }
+    g.stop(t);
+    Outcome {
+        bytes: iters * KEY_OPS,
+        checksum: h,
+        ..Default::default()
+    }
+}
+
+pub fn key32_fold(iters: u64, g: &mut Gate) -> Outcome {
+    key32_lookups(iters, g, 1, &key32_list(KEY_OPS, 1, false, true), false)
+}
+
+fn key32_hit(iters: u64, g: &mut Gate, n: u64, scattered: bool, seq: bool) -> Outcome {
+    key32_lookups(iters, g, n, &key32_list(n, 0, scattered, seq), scattered)
+}
+
+pub fn key32_hit_64(iters: u64, g: &mut Gate) -> Outcome {
+    key32_hit(iters, g, 64, false, false)
+}
+
+pub fn key32_hit_64k(iters: u64, g: &mut Gate) -> Outcome {
+    key32_hit(iters, g, 65536, false, false)
+}
+
+pub fn key32_hit_64k_seq(iters: u64, g: &mut Gate) -> Outcome {
+    key32_hit(iters, g, 65536, false, true)
+}
+
+pub fn key32_hit_64k_rand(iters: u64, g: &mut Gate) -> Outcome {
+    key32_hit(iters, g, 65536, true, false)
+}
+
+pub fn key32_miss(iters: u64, g: &mut Gate) -> Outcome {
+    key32_lookups(iters, g, 65536, &key32_list(65536, 65536, false, false), false)
+}
+
+pub fn key32_repeat(iters: u64, g: &mut Gate) -> Outcome {
+    key32_lookups(iters, g, 65536, &key32_list(1, 7, false, true), false)
+}
+
+pub fn key32_singleton(iters: u64, g: &mut Gate) -> Outcome {
+    let qs = key32_list(KEY_OPS, 0, false, false);
+    let mut h = FOLD_INIT;
+    let t = g.start();
+    for _ in 0..iters {
+        let mut sum = 0u64;
+        for (j, q) in qs.iter().enumerate() {
+            let mut m = HashMap::new();
+            m.insert(*q, j as u64 + 1);
+            sum += m.get(q).copied().unwrap_or(0);
+        }
+        fold(&mut h, sum);
+    }
+    g.stop(t);
+    Outcome {
+        bytes: iters * KEY_OPS,
+        checksum: h,
+        ..Default::default()
+    }
+}

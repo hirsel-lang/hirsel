@@ -71,6 +71,34 @@ impl Function<'_, '_, '_> {
         self.map_fold(t, mix)
     }
 
+    pub(super) fn map_hash_add_word(&mut self, state: Value, word: Value) {
+        let flags = MemFlagsData::new();
+        let mut lanes = [0, 8, 16, 24].map(|at| self.b.ins().load(types::I64, flags, state, at));
+        let len = self.b.ins().load(types::I64, flags, state, 32);
+        lanes[3] = self.b.ins().bxor(lanes[3], word);
+        let [v0, v1, v2, v3] = &mut lanes;
+        *v0 = self.b.ins().iadd(*v0, *v1);
+        *v1 = self.b.ins().rotl_imm(*v1, 13);
+        *v1 = self.b.ins().bxor(*v1, *v0);
+        *v0 = self.b.ins().rotl_imm(*v0, 32);
+        *v2 = self.b.ins().iadd(*v2, *v3);
+        *v3 = self.b.ins().rotl_imm(*v3, 16);
+        *v3 = self.b.ins().bxor(*v3, *v2);
+        *v0 = self.b.ins().iadd(*v0, *v3);
+        *v3 = self.b.ins().rotl_imm(*v3, 21);
+        *v3 = self.b.ins().bxor(*v3, *v0);
+        *v2 = self.b.ins().iadd(*v2, *v1);
+        *v1 = self.b.ins().rotl_imm(*v1, 17);
+        *v1 = self.b.ins().bxor(*v1, *v2);
+        *v2 = self.b.ins().rotl_imm(*v2, 32);
+        lanes[0] = self.b.ins().bxor(lanes[0], word);
+        let len = self.b.ins().iadd_imm_s(len, 8);
+        for (i, lane) in lanes.into_iter().enumerate() {
+            self.b.ins().store(flags, lane, state, 8 * i as i32);
+        }
+        self.b.ins().store(flags, len, state, 32);
+    }
+
     fn map_place_tail(&mut self, p: Value, n: Value) -> Value {
         let mut word = self.b.ins().iconst(types::I64, 0);
         let mut consumed = word;

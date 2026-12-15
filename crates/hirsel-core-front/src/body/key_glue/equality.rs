@@ -142,9 +142,7 @@ impl Derive<'_> {
                 c.require(on, no);
                 self.equal_sequence(c, op, item, a, b, true, None, no)?;
             }
-            FieldTy::Array(item, len) => {
-                self.equal_sequence(c, op, item, a, b, false, Some(*len), no)?;
-            }
+            FieldTy::Array(item, len) => self.equal_array(c, op, item, a, b, *len, no)?,
             FieldTy::Box(t) | FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t) => {
                 let nty = node_ptr(self.module, field.clone());
                 let nx = c.read_at(a, nty);
@@ -177,7 +175,7 @@ impl Derive<'_> {
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
-    fn equal_sequence(
+    pub(super) fn equal_sequence(
         &mut self,
         c: &mut Code,
         op: KeyOp,

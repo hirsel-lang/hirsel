@@ -138,6 +138,16 @@ const CASES: &[(&str, Case)] = &[
     ("set", collections::set),
     ("omap", collections::omap),
     ("codec", collections::codec),
+    ("key32-eq", collections::key32_eq),
+    ("key32-build", collections::key32_build),
+    ("key32-fold", collections::key32_fold),
+    ("key32-hit-64", collections::key32_hit_64),
+    ("key32-hit-64k", collections::key32_hit_64k),
+    ("key32-hit-64k-seq", collections::key32_hit_64k_seq),
+    ("key32-hit-64k-rand", collections::key32_hit_64k_rand),
+    ("key32-miss-64k", collections::key32_miss),
+    ("key32-repeat", collections::key32_repeat),
+    ("key32-singleton", collections::key32_singleton),
 ];
 
 fn main() {
