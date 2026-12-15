@@ -315,6 +315,13 @@ def distribution_gates(out, call, Raw, reads, slots):
     retain_sources = Raw(f'glob({retain_patterns!r}, exclude = ["core/std/tests/**"])')
     out.append("\n" + call("hirsel_store_retain", name="store-retain", hirsel="//:hirsel-cli-bin-hirsel",
                             receiver="//:hirsel-store-retain", sources=retain_sources, visibility=["PUBLIC"]))
+    component_patterns = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"] + [
+        f"compiler/{package}/{file}" for package in ("hirsel-guest-eval", "hirsel-source")
+        for file in ("*.hirsel", "hirsel.hcfg")
+    ]
+    component_sources = Raw(f'glob({component_patterns!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])')
+    out.append("\n" + call("hirsel_data_decode_component", name="hirsel-data-decode-component",
+                            hirsel="//:hirsel-cli-bin-hirsel", sources=component_sources, visibility=["PUBLIC"]))
     out.append("\n" + call("genrule", name="darwin-sysroot-headers",
                             srcs=["tools/native-toolchain/darwin/prepare-inputs.py",
                                   "tools/native-toolchain/darwin/zig-headers.lock.json"],
