@@ -189,6 +189,21 @@ impl Stack {
 
     #[cfg_attr(hirsel_runtime_size, optimize(size))]
     fn try_new_with_reserve(reserve: usize) -> Result<Self, Stop> {
+        let stack = Self::try_map(reserve)?;
+        let top = stack.top();
+        // SAFETY: `try_map` made the top `commit` bytes writable; the guard is one page.
+        unsafe {
+            low_word(top).write(top - commit_for_page(stack.guard_bytes()));
+            (*retired_word(top)).store(0, Relaxed);
+        }
+        Ok(stack)
+    }
+
+    /// A guard page under `reserve` bytes whose top `commit` bytes are writable
+    /// and untouched, so they stay demand-zero until first written. Only a
+    /// growable fiber needs [`Self::try_new_with_reserve`]'s header words.
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
+    fn try_map(reserve: usize) -> Result<Self, Stop> {
         let page_bytes = try_page()?;
         let commit = commit_for_page(page_bytes);
         let len = page_bytes + reserve;
@@ -205,7 +220,6 @@ impl Stack {
             if raw == libc::MAP_FAILED {
                 return Err(Stop::from_static(b"HostMemory"));
             }
-            let top = raw.addr() + len;
             if libc::mprotect(
                 raw.cast::<u8>().add(len - commit).cast(),
                 commit,
@@ -215,8 +229,6 @@ impl Stack {
                 libc::munmap(raw, len);
                 return Err(Stop::from_static(b"HostMemory"));
             }
-            low_word(top).write(top - commit);
-            (*retired_word(top)).store(0, Relaxed);
             Ok(Self {
                 base: NonNull::new_unchecked(raw.cast()),
                 len,

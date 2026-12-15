@@ -223,7 +223,9 @@ impl Alternate {
     #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub fn install() -> Result<Self, Stop> {
         let commit = commit_for_page(try_page()?);
-        let stack = Stack::try_new_with_reserve(commit)?;
+        // No fiber runs here, so the stack needs no header words, and its pages
+        // stay demand-zero until a signal is delivered.
+        let stack = Stack::try_map(commit)?;
         // SAFETY: install owned usable pages as the current thread's signal stack.
         unsafe {
             let mut previous: libc::stack_t = std::mem::zeroed();

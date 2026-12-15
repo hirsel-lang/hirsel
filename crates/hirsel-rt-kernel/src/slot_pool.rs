@@ -1,10 +1,9 @@
 //! Stable native handles. A page stays in its pool after its last live slot
-//! ends. Pages share aligned backing allocations so the allocator needs
-//! alignment padding only once per batch.
+//! ends. Pages share aligned anonymous mappings, trimmed to their alignment,
+//! so a fresh page is demand-zero and dirties only what its slots touch.
 //! Each optional payload is reserved beside the hot array, so reserving
 //! a handle leaves the payload's pages untouched until it is written.
 use std::{
-    alloc::{Layout, alloc, handle_alloc_error},
     marker::PhantomData,
     mem::MaybeUninit,
     ptr::{self, NonNull},
@@ -13,8 +12,6 @@ use std::{
 
 const PAGE: usize = 64 * 1024;
 const END: u16 = u16::MAX;
-#[repr(align(65536))]
-struct Extent([MaybeUninit<u8>; PAGE]);
 // Grow a busy pool by at most one MiB of contiguous slots per allocation.
 const MAX_BATCH: usize = (1 << 20) / PAGE;
 
@@ -37,15 +34,11 @@ unsafe impl Send for Available {}
 impl Available {
     unsafe fn refill(&mut self) {
         let pages = loop {
-            #[expect(clippy::unwrap_used, reason = "the batch is a small constant")]
-            let layout = Layout::array::<Extent>(self.batch).unwrap();
-            // SAFETY: this process-lived pool exclusively owns the allocation.
-            let pages = unsafe { alloc(layout) };
-            if !pages.is_null() {
+            if let Some(pages) = map_pages(self.batch) {
                 break pages;
             }
             if self.batch == 1 {
-                handle_alloc_error(layout);
+                crate::run_stop::stop_static(b"HostMemory");
             }
             self.batch /= 2;
         };
@@ -92,6 +85,38 @@ impl Available {
                 (*next).previous = previous;
             }
         }
+    }
+}
+
+/// `count` fresh `PAGE`-aligned pages for the life of the process, mapped
+/// directly so the alignment costs no allocator padding or header pages.
+fn map_pages(count: usize) -> Option<*mut u8> {
+    let len = count.checked_mul(PAGE)?;
+    let padded = len.checked_add(PAGE)?;
+    // SAFETY: a fresh private anonymous mapping; only its aligned `len`
+    // bytes are kept, and the unaligned head and tail are returned.
+    unsafe {
+        let raw = libc::mmap(
+            ptr::null_mut(),
+            padded,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if raw == libc::MAP_FAILED {
+            return None;
+        }
+        let raw = raw.cast::<u8>();
+        let head = raw.addr().next_multiple_of(PAGE) - raw.addr();
+        let tail = PAGE - head;
+        if head != 0 {
+            libc::munmap(raw.cast(), head);
+        }
+        if tail != 0 {
+            libc::munmap(raw.add(head + len).cast(), tail);
+        }
+        Some(raw.add(head))
     }
 }
 

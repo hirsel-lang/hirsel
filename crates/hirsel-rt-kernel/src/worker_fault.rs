@@ -94,51 +94,70 @@ impl WorkerFaultSlot {
 }
 
 /// Slots come in chunks allocated as threads arrive and never freed, so the
-/// signal handler walks published chunks without locks or allocation.
+/// signal handler walks published chunks without locks or allocation. Chunks
+/// double from `FIRST` slots up to `CHUNK`, then stay at `CHUNK`, so a
+/// one-thread process touches one small chunk instead of a full one.
+const FIRST: usize = 4;
 const CHUNK: usize = 256;
-const MAX_CHUNKS: usize = 4096;
-type Chunk = [WorkerFaultSlot; CHUNK];
-static CHUNKS: [AtomicPtr<Chunk>; MAX_CHUNKS] =
+/// Chunks of 4, 4, 8, .., 128 slots hold the indices below `CHUNK`.
+const GEOMETRIC: usize = (CHUNK / FIRST).trailing_zeros() as usize + 1;
+const MAX_SLOTS: usize = 4096 * CHUNK;
+const MAX_CHUNKS: usize = GEOMETRIC + (MAX_SLOTS - CHUNK) / CHUNK;
+static CHUNKS: [AtomicPtr<WorkerFaultSlot>; MAX_CHUNKS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_CHUNKS];
 static ACTIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
 /// One past the highest slot ever claimed; every chunk below it is published.
 static HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
 
+/// The chunk holding slot `index`, the slot's offset in it and the chunk's length.
+#[inline(always)]
+const fn locate(index: usize) -> (usize, usize, usize) {
+    if index < FIRST {
+        (0, index, FIRST)
+    } else if index < CHUNK {
+        // `index / FIRST` lies in `[1 << (k - 1), 1 << k)` for chunk `k`.
+        let chunk = (usize::BITS - (index / FIRST).leading_zeros()) as usize;
+        let base = FIRST << (chunk - 1);
+        (chunk, index - base, base)
+    } else {
+        let rest = index - CHUNK;
+        (GEOMETRIC + rest / CHUNK, rest % CHUNK, CHUNK)
+    }
+}
+
 /// The slot at `index`, whose chunk is published.
 #[inline(always)]
 fn slot(index: usize) -> &'static WorkerFaultSlot {
-    let chunk = CHUNKS[index / CHUNK].load(Ordering::Acquire);
+    let (chunk, offset, _) = locate(index);
+    let chunk = CHUNKS[chunk].load(Ordering::Acquire);
     debug_assert!(!chunk.is_null());
-    // SAFETY: published chunks are leaked, so they live for the process.
-    unsafe { &(*chunk)[index % CHUNK] }
+    // SAFETY: published chunks are leaked, so they live for the process, and
+    // `offset` is below the length `locate` gave the chunk when it was built.
+    unsafe { &*chunk.add(offset) }
 }
 
-/// The chunk holding `index`, published by this call if no thread has yet.
-#[expect(clippy::unreachable, reason = "the iterator yields CHUNK slots")]
-fn chunk(index: usize) -> &'static Chunk {
-    let Some(cell) = CHUNKS.get(index / CHUNK) else {
+/// The slot at `index`, publishing its chunk if no thread has yet.
+fn slot_or_publish(index: usize) -> &'static WorkerFaultSlot {
+    let (chunk, offset, len) = locate(index);
+    let Some(cell) = CHUNKS.get(chunk) else {
         crate::run_stop::stop_static(b"HostMemory");
     };
     let current = cell.load(Ordering::Acquire);
     if !current.is_null() {
         // SAFETY: as `slot`.
-        return unsafe { &*current };
+        return unsafe { &*current.add(offset) };
     }
     // Built in place on the heap: this may run on a small fiber stack.
-    let fresh: Box<Chunk> = (0..CHUNK)
-        .map(|_| WorkerFaultSlot::empty())
-        .collect::<Box<[_]>>()
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("CHUNK slots"));
-    let fresh = Box::into_raw(fresh);
+    let fresh: Box<[WorkerFaultSlot]> = (0..len).map(|_| WorkerFaultSlot::empty()).collect();
+    let fresh = Box::into_raw(fresh).cast::<WorkerFaultSlot>();
     match cell.compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
         // SAFETY: as `slot`.
-        Ok(_) => unsafe { &*fresh },
+        Ok(_) => unsafe { &*fresh.add(offset) },
         Err(won) => {
-            // SAFETY: `fresh` was never published.
-            drop(unsafe { Box::from_raw(fresh) });
+            // SAFETY: `fresh` was never published and holds `len` slots.
+            drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(fresh, len)) });
             // SAFETY: as `slot`.
-            unsafe { &*won }
+            unsafe { &*won.add(offset) }
         }
     }
 }
@@ -222,7 +241,7 @@ fn acquire_slot() -> usize {
     // Past the high water the chunk is published before the slot is claimed,
     // and the high water rises only after, so a scan never meets a null chunk.
     for i in 0.. {
-        let slot = &chunk(i)[i % CHUNK];
+        let slot = slot_or_publish(i);
         if slot
             .tid
             .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
@@ -446,6 +465,31 @@ mod tests {
     use super::*;
     use crate::Joined;
     use std::sync::{Arc, Barrier};
+
+    /// Consecutive slots fill each chunk in order before the next, the
+    /// geometric chunks hold exactly the first `CHUNK` slots, and the table
+    /// still holds the same number of slots as fixed `CHUNK`-slot chunks.
+    #[test]
+    fn slot_indices_tile_the_chunk_table() {
+        let mut expected = (0, 0);
+        let mut len = FIRST;
+        for index in 0..MAX_SLOTS {
+            let (chunk, offset, chunk_len) = locate(index);
+            assert_eq!((chunk, offset), expected, "slot {index}");
+            if offset == 0 {
+                len = chunk_len;
+            }
+            assert_eq!(chunk_len, len, "slot {index} changed its chunk's length");
+            expected = if offset + 1 == len {
+                (chunk + 1, 0)
+            } else {
+                (chunk, offset + 1)
+            };
+        }
+        assert_eq!(locate(CHUNK - 1).0 + 1, GEOMETRIC);
+        assert_eq!(expected, (MAX_CHUNKS, 0));
+        assert_eq!(MAX_SLOTS, 4096 * 256);
+    }
 
     /// More live threads than the old fixed table held each get their own
     /// slot, and the signal-safe lookup finds that slot on each thread.
