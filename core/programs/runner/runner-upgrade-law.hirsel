@@ -288,6 +288,13 @@ fn completion_law_next(out: Receiver[FrontOut], label: String) -> Result[FrontOu
     }
 }
 
+type IdleLawRelay: send {
+    control: core.Reader[ServeLifecycle],
+    requests: core.Client[ServeToHead],
+    updates: core.Client[CrossPubIn],
+    life: core.Client[ServeLifeEvent],
+}
+
 fn completion_law_serve(
     take job: (
         PlaceFront,
@@ -303,6 +310,7 @@ fn completion_law_serve(
         Latest[PlaceOrder],
         Latest[Option[DrainWindow]],
         Latest[Status],
+        Option[IdleLawRelay],
     ),
 ) waits {
     let (
@@ -319,6 +327,7 @@ fn completion_law_serve(
         take orders,
         take window,
         take status,
+        take relay,
     ) = take job
     let (_, fronts): (Sender[Box[PlaceFront]], Receiver[Box[PlaceFront]]) = channel.new(1u64)
     let transport = ServeTransport(
@@ -355,7 +364,40 @@ fn completion_law_serve(
             },
         )
     }
-    let _ = serve_sockets(
+    let (_watermark, released) = result.unwrap(new_watermark_register(1u64))
+    let (_rounds, rounds) = new_pub_round_register()
+    let (consumed, _taken): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let cross = match take relay {
+        Some(
+            IdleLawRelay(
+                control: take control,
+                requests: take requests,
+                updates: take updates,
+                life: take life,
+            ),
+        ) => Some(new_serve_cross_state(
+            take released,
+            take control,
+            take rounds,
+            result.unwrap(status_image(latest.read(status))),
+            None,
+            false,
+            false,
+            (0u64, 0u64),
+            None,
+            take consumed,
+            take requests,
+            take updates,
+            take life,
+        )),
+        None => None,
+    }
+    let idle = if option.is_some(cross) {
+        Some(30u64)
+    } else {
+        None
+    }
+    let _ = serve_rows_cross(
         take transport,
         Some(ServeDrain(
             events: take events,
@@ -365,7 +407,7 @@ fn completion_law_serve(
             fronts: take fronts,
             window: take window,
             status: take status,
-            idle: None,
+            idle,
             first_write: None,
             report: None,
             wake_phase: None,
@@ -379,7 +421,168 @@ fn completion_law_serve(
         },
         None,
         None,
+        arc.new(launch_deployment()),
+        fn(mut _row: WireRow[bool]) -> () {},
+        fn(mut _row: WireRow[bool], take _stored: ()) {},
+        fn(take _asked: FrontStep) -> bool {
+            false
+        },
+        false,
+        take cross,
     )
+}
+
+fn fill_idle_relay(life: core.Client[ServeLifeEvent]) {
+    for _ in 0 .. 32u64 {
+        result.unwrap(conn.try_send(life, LifeFrontTaken))
+    }
+    assert(result.is_err(conn.try_send(life, LifeFrontTaken)))
+}
+
+fn drain_idle_relay(mut ticks: ClockHand, reports: Inbox[ServeLifeEvent]) waits {
+    let _ = clock.idle(mut ticks)
+    for _ in 0 .. 32u64 {
+        let Ok(LifeFrontTaken) = conn.try_receive(reports) else {
+            fail("lost earlier report")
+        }
+    }
+    let _ = clock.idle(mut ticks)
+}
+
+@test
+fn serve_idle_survives_full_lifecycle_queue(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take timer) = provide.clock(0u64, 0u64)
+    let mut ticks = take timer
+    let keepalive = task.spawn(
+        tasks,
+        bytes 4096u64,
+        (time, 60000000000u64),
+        completion_law_keepalive,
+    )
+    let mut config = wire_defaults(65536u64, std.http_origin.native_origin())
+    config.socket.max_frame = 65536u64
+    config.n_pool = 4194304u64
+    let (take guest, take link) = local_front_link()
+    let (take read, take write) = split_front_link(take guest)
+    let mut input = take read
+    let mut output = take write
+    let (
+        take place,
+        take _handles,
+    ) = result
+        .unwrap(start_front_sessions(
+        take link,
+        tasks,
+        1u64,
+        2u64,
+        result.unwrap(wire_front_funding(2u64, 65536u64, false)),
+    ))
+    let (
+        to,
+        inbox,
+    ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(serve_inbox_capacity(1u64))
+    let (events, _local): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(1u64)
+    let (head, _head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (pub_to, _rounds) = publisher_channel(4u64, WithEvents)
+    let (control, lifecycle) = new_lifecycle_register()
+    let ServePorts(
+        head: take requests,
+        publisher: take updates,
+        life: take life,
+        life_inbox: take reports,
+        head_inbox: take _requests,
+        publisher_inbox: take _updates,
+        ..,
+    ) = result.unwrap(open_serve_ports(config))
+    let orders = place_order()
+    let no_drain: Option[DrainWindow] = None
+    let server = task.spawn(
+        tasks,
+        bytes 20971520u64,
+        (
+            take place,
+            take config,
+            tasks,
+            time,
+            1u64,
+            take pub_to,
+            take inbox,
+            channel.sender(to),
+            take events,
+            take head,
+            latest.handle(orders),
+            latest.new(arc.new(no_drain)),
+            result.unwrap(status_root()),
+            Some(IdleLawRelay(
+                control: take lifecycle,
+                requests: take requests,
+                updates: take updates,
+                life: conn.client(life),
+            )),
+        ),
+        completion_law_serve,
+    )
+    let Ok(LifePrepared(_)) = conn.receive(reports) else {
+        return Error("missing prepared")
+    }
+    raise_order(orders, true, false, false, false)
+    publish_serve_lifecycle(control, latest.read(orders), None, Ready)
+    result.unwrap(channel.send(to, ServeWake))
+    let Routes(_) = opening_law_next(mut input) else {
+        return Error("missing routes")
+    }
+    let Ok(LifeIdle(true)) = conn.receive(reports) else {
+        return Error("not initially idle")
+    }
+    opening_law_send(
+        mut output,
+        Open(
+            session: 1u64,
+            peer: host_front_peer(std.net.localhost(3031u16)),
+            method: b"GET",
+            uri: b"/hirsel",
+            route_key: Some(0u64),
+            accepted_ns: 0u64,
+            trace: None,
+            caller: None,
+            credential: list.new(),
+        ),
+    )
+    let Credit(1u64, _) = opening_law_next(mut input) else {
+        return Error("opening stalled")
+    }
+    let Ok(LifeIdle(false)) = conn.receive(reports) else {
+        return Error("missing busy transition")
+    }
+    fill_idle_relay(life)
+    result.unwrap(channel.send(to, CheckServeIdle))
+    drain_idle_relay(mut ticks, reports)
+    let Ok(LifeIdleChecked(Error(Session))) = conn.try_receive(reports) else {
+        return Error("open session did not vote busy")
+    }
+    fill_idle_relay(life)
+    opening_law_send(mut output, Closed(1u64, Lost))
+    drain_idle_relay(mut ticks, reports)
+    let Ok(LifeIdle(true)) = conn.try_receive(reports) else {
+        return Error("lost final idle transition after close")
+    }
+    result.unwrap(channel.send(to, CheckServeIdle))
+    let parked = match opening_law_next(mut input) {
+        ReleaseExchange(1u64) => opening_law_next(mut input),
+        take other => take other,
+    }
+    let ParkAccept(1u64) = parked else {
+        return Error("missing park")
+    }
+    fill_idle_relay(life)
+    opening_law_send(mut output, AcceptParked(1u64, 0u64, 0u64))
+    drain_idle_relay(mut ticks, reports)
+    let Ok(LifeIdleChecked(Ok(()))) = conn.try_receive(reports) else {
+        return Error("missing idle confirmation")
+    }
+    let _ = task.cancel_join(take server)
+    let _ = task.cancel_join(take keepalive)
+    Ok(())
 }
 
 @test
@@ -445,6 +648,7 @@ fn exchange_completions_release_seats_and_refusals_under_full_inbox(
             latest.handle(orders),
             take drain,
             take status,
+            None,
         ),
         completion_law_serve,
     )
