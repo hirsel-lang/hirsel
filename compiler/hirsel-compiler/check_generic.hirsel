@@ -13,6 +13,9 @@ pub const GENERIC_SUM: u8 = 2
 // The most instances one program uses.
 const MOST_INSTANCES: u64 = 4096
 
+// The most changes of one template's type arguments along one chain of requests.
+const RECURSIVE_CHANGES: u64 = 12
+
 // The bounds the subset decides, and the bounds it does not.
 const BOUNDS: String = " plain key codec send shareable inert ordered integer float "
 
@@ -20,14 +23,15 @@ const UNDECIDED_BOUNDS: String = " noalloc_drop packed streamable cross "
 
 /// A generic function or type used at the type arguments `Instances.args[start ..
 /// start + len]`: its copy `index`, or NONE until the copy is made. `at` is a token of
-/// the first use.
+/// the first use and `parent` the instance whose copy made it, or NONE.
 pub type Instance: plain {
     kind: u8,
     template: u32,
     start: u32,
     len: u32,
     index: u32,
-    at: u32
+    at: u32,
+    parent: u32
 }
 
 pub type Instances {
@@ -38,9 +42,11 @@ pub type Instances {
 /// The instances, the type parameters in scope and the types they are bound to, and the
 /// type arguments whose bounds wait while types are declared: the token, the type and the
 /// index of the parameter in `Module.generics`. The functions, records and sums the
-/// source declares come first; the instances follow them.
+/// source declares come first; the instances follow them. `current` is the instance being
+/// checked, or NONE.
 pub type Generic {
     instances: Instances,
+    current: u32,
     names: List[u32],
     types: List[u32],
     bound_at: List[(u32, u32, u32)],
@@ -93,6 +99,7 @@ fn instance_of(mut c: Ctx, kind: u8, template: u32, args: List[u32], at: u32) ->
             len: int.narrow(list.len(args)),
             index: NONE,
             at: at,
+            parent: c.generic.current,
         ),
     )
     None
@@ -133,6 +140,13 @@ fn instantiate(mut m: source.syntax.Module, mut g: Instances) -> Result[(), Refu
         if x.index != NONE {
             continue
         }
+        if recursive(g, i) {
+            return Error(refuse(
+                m,
+                x.at,
+                "recursive instantiation exceeds the limit of \(RECURSIVE_CHANGES) changes of type arguments on one call path",
+            ))
+        }
         let t: u64 = int.widen(x.template)
         let k = if x.kind == GENERIC_FUNCTION {
             source.syntax.copy_function(mut m, t)
@@ -150,19 +164,70 @@ fn instantiate(mut m: source.syntax.Module, mut g: Instances) -> Result[(), Refu
             len: x.len,
             index: k,
             at: x.at,
+            parent: x.parent,
         )
     }
     Ok(())
 }
 
+// Whether the chain of requests that reached instance `i` changes the type arguments of
+// its template more than RECURSIVE_CHANGES times. Reusing or permuting the arguments of
+// the request before is no change.
+fn recursive(g: Instances, i: u64) -> bool {
+    let key = g.rows[i]
+    let mut child = key
+    let mut changes = 0u64
+    let mut at = key.parent
+    while at != NONE {
+        let p = g.rows[int.widen(at)]
+        if p.kind == key.kind && p.template == key.template {
+            let mut changed = false
+            let (from, to): (u64, u64) = (int.widen(child.start), int.widen(child.start + child.len))
+            let (low_p, high_p): (u64, u64) = (int.widen(p.start), int.widen(p.start + p.len))
+            for k in from .. to {
+                let mut kept = false
+                for j in low_p .. high_p {
+                    if g.args[j] == g.args[k] {
+                        kept = true
+                    }
+                }
+                if !kept {
+                    changed = true
+                }
+            }
+            if changed {
+                changes += 1
+                if changes > RECURSIVE_CHANGES {
+                    return true
+                }
+            }
+            child = p
+        }
+        at = p.parent
+    }
+    false
+}
+
 // Bring the type parameters of item `index` of `kind` into scope, bound to its type
 // arguments when it is an instance.
 fn enter_item(m: source.syntax.Module, mut c: Ctx, kind: u8, index: u32) {
+    leave_items(mut c)
+    for i in 0u64 .. list.len(c.generic.instances.rows) {
+        let x = c.generic.instances.rows[i]
+        if x.kind == kind && x.index == index {
+            c.generic.current = int.narrow(i)
+            let args = args_of(c, x)
+            bind_generics(m, mut c, generics_of(m, kind, x.template), args)
+            return
+        }
+    }
+}
+
+// Bring no item's type parameters into scope.
+fn leave_items(mut c: Ctx) {
     list.clear(mut c.generic.names)
     list.clear(mut c.generic.types)
-    if let Some((t, args)) = instanced(c, kind, index) {
-        bind_generics(m, mut c, generics_of(m, kind, t), args)
-    }
+    c.generic.current = NONE
 }
 
 fn bind_generics(m: source.syntax.Module, mut c: Ctx, g: source.syntax.Range, args: List[u32]) {
@@ -731,4 +796,289 @@ fn generic_record(
     c.kind[at] = RECORD
     c.target[at] = k
     Ok(intern(mut c, types.RecordOf(k)))
+}
+
+// The deepest generic alias expansion the recursion graph follows.
+const MOST_ALIAS_DEPTH: u64 = 32
+
+// An edge of the recursion graph: a type parameter of a declared generic type, an index of
+// `Module.generics`, feeds parameter `to` of a type one of its fields names, growing when it
+// sits inside a type constructor. `at` is the field's type.
+type Feed: plain {
+    from: u32,
+    to: u32,
+    grows: bool,
+    at: u32
+}
+
+// Type parameter names in scope while the graph is read, each standing for the declared
+// parameters `uses[starts[i] .. ends[i]]` mentions, with whether each sits inside a type
+// constructor.
+type Standing {
+    names: List[u32],
+    starts: List[u64],
+    ends: List[u64],
+    uses: List[(u32, bool)]
+}
+
+// Refuse a declared generic type whose recursive references need infinitely many instances:
+// a cycle of the recursion graph that feeds a parameter back inside a type constructor. The
+// refusal is at the first field or variant payload on that cycle.
+fn finite_instances(m: source.syntax.Module, records: u64, sums: u64) -> Result[(), Refusal] {
+    let mut out: List[Feed] = list.new()
+    for i in 0u64 .. records {
+        let r = m.records[i]
+        if r.generics.len > 0 {
+            let s = own_scope(m, r.generics)
+            for f in low(r.fields) .. high(r.fields) {
+                let ty = m.fields[f].ty
+                feeds(m, r.unit, s, ty, type_token(m, ty), 0, mut out)
+            }
+        }
+    }
+    for i in 0u64 .. sums {
+        let x = m.sums[i]
+        if x.generics.len > 0 {
+            let s = own_scope(m, x.generics)
+            for v in low(x.variants) .. high(x.variants) {
+                let vf = m.variants[v].fields
+                for f in low(vf) .. high(vf) {
+                    let ty = m.fields[f].ty
+                    feeds(m, x.unit, s, ty, type_token(m, ty), 0, mut out)
+                }
+            }
+        }
+    }
+    for i in 0u64 .. list.len(out) {
+        let g = out[i]
+        if !g.grows || !reaches(out, g.to, g.from) {
+            continue
+        }
+        for k in 0u64 .. list.len(out) {
+            let e = out[k]
+            if reaches(out, g.from, e.from) && reaches(out, e.from, g.from)
+                && reaches(out, e.to, e.from) {
+                return Error(refuse(m, e.at, "recursive type instances grow without bound"))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reaches(out: List[Feed], from: u32, to: u32) -> bool {
+    let mut seen: List[u32] = [from]
+    let mut next = 0u64
+    while next < list.len(seen) {
+        let v = seen[next]
+        next += 1
+        if v == to {
+            return true
+        }
+        for i in 0u64 .. list.len(out) {
+            if out[i].from == v {
+                let mut fresh = true
+                for k in 0u64 .. list.len(seen) {
+                    if seen[k] == out[i].to {
+                        fresh = false
+                    }
+                }
+                if fresh {
+                    list.push(mut seen, out[i].to)
+                }
+            }
+        }
+    }
+    false
+}
+
+// The parameters `g` of a declaration, each standing for itself.
+fn own_scope(m: source.syntax.Module, g: source.syntax.Range) -> Standing {
+    let mut s = Standing(names: list.new(), starts: list.new(), ends: list.new(), uses: list.new())
+    for k in low(g) .. high(g) {
+        list.push(mut s.names, m.generics[k].name)
+        list.push(mut s.starts, list.len(s.uses))
+        list.push(mut s.uses, (int.narrow(k), false))
+        list.push(mut s.ends, list.len(s.uses))
+    }
+    s
+}
+
+// The scope of generic alias `a`'s body, its parameters standing for the declared
+// parameters its arguments `args`, written in `unit` under `s`, mention.
+fn alias_scope(
+    m: source.syntax.Module,
+    unit: u32,
+    s: Standing,
+    a: u32,
+    args: source.syntax.Range,
+    depth: u64,
+) -> Standing {
+    let g = m.aliases[int.widen(a)].generics
+    let mut inner = Standing(names: list.new(), starts: list.new(), ends: list.new(), uses: list.new())
+    for k in 0u64 .. int.widen(g.len) {
+        list.push(mut inner.names, m.generics[low(g) + k].name)
+        list.push(mut inner.starts, list.len(inner.uses))
+        mentions(m, unit, s, m.type_args[low(args) + k], false, depth, mut inner.uses)
+        list.push(mut inner.ends, list.len(inner.uses))
+    }
+    inner
+}
+
+// The unit, name token and arguments of a named type written in `unit`.
+fn named_in(
+    m: source.syntax.Module,
+    unit: u32,
+    id: source.syntax.TypeId,
+) -> Option[(u32, u32, source.syntax.Range)] {
+    match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) => Some((unit, n, a)),
+        Qualified(module: q, name: n, args: a) => {
+            let path = if n == q + 2 {
+                (q, q)
+            } else if n == q + 4 {
+                (q, q + 2)
+            } else {
+                return None
+            }
+            match unit_named(m, unit, path) {
+                Some(u) => Some((u, n, a)),
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// A generic alias named `n` in unit `u` that takes `count` arguments.
+fn generic_alias(m: source.syntax.Module, u: u32, n: u32, count: u32) -> Option[u32] {
+    match alias_in(m, u, n) {
+        Some(a) => if count > 0 && m.aliases[int.widen(a)].generics.len == count {
+            Some(a)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+// Add to `out` the declared parameters type `id`, written in `unit` under `s`, mentions.
+fn mentions(
+    m: source.syntax.Module,
+    unit: u32,
+    s: Standing,
+    id: source.syntax.TypeId,
+    nested: bool,
+    depth: u64,
+    mut out: List[(u32, bool)],
+) {
+    if depth > MOST_ALIAS_DEPTH {
+        return
+    }
+    match source.syntax.type_expr_of(m, id) {
+        UnitType(..) => {}
+        TupleType(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                mentions(m, unit, s, m.type_args[i], true, depth, mut out)
+            }
+        }
+        FnType(params: r, result: res, ..) => {
+            for i in low(r) .. high(r) {
+                mentions(m, unit, s, m.params[i].ty, true, depth, mut out)
+            }
+            if let Some(t) = res {
+                mentions(m, unit, s, t, true, depth, mut out)
+            }
+        }
+        _ => {
+            let Some((u, n, a)) = named_in(m, unit, id) else {
+                return
+            }
+            if a.len == 0 && u == unit {
+                for i in 0u64 .. list.len(s.names) {
+                    if same_name(m, s.names[i], n) {
+                        for k in s.starts[i] .. s.ends[i] {
+                            let (p, grows) = s.uses[k]
+                            list.push(mut out, (p, grows || nested))
+                        }
+                        return
+                    }
+                }
+            }
+            if let Some(al) = generic_alias(m, u, n, a.len) {
+                let inner = alias_scope(m, unit, s, al, a, depth)
+                let def = m.aliases[int.widen(al)]
+                mentions(m, def.unit, inner, def.ty, nested, depth + 1, mut out)
+                return
+            }
+            for i in low(a) .. high(a) {
+                mentions(m, unit, s, m.type_args[i], true, depth, mut out)
+            }
+        }
+    }
+}
+
+// Add to `out` the edges type `id` of a field, written in `unit` under `s`, makes.
+fn feeds(
+    m: source.syntax.Module,
+    unit: u32,
+    s: Standing,
+    id: source.syntax.TypeId,
+    at: u32,
+    depth: u64,
+    mut out: List[Feed],
+) {
+    if depth > MOST_ALIAS_DEPTH {
+        return
+    }
+    match source.syntax.type_expr_of(m, id) {
+        UnitType(..) => {}
+        TupleType(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                feeds(m, unit, s, m.type_args[i], at, depth, mut out)
+            }
+        }
+        FnType(params: r, result: res, ..) => {
+            for i in low(r) .. high(r) {
+                feeds(m, unit, s, m.params[i].ty, at, depth, mut out)
+            }
+            if let Some(t) = res {
+                feeds(m, unit, s, t, at, depth, mut out)
+            }
+        }
+        _ => {
+            let Some((u, n, a)) = named_in(m, unit, id) else {
+                return
+            }
+            for i in low(a) .. high(a) {
+                feeds(m, unit, s, m.type_args[i], at, depth, mut out)
+            }
+            if a.len == 0 {
+                return
+            }
+            if let Some(al) = generic_alias(m, u, n, a.len) {
+                let inner = alias_scope(m, unit, s, al, a, depth)
+                let def = m.aliases[int.widen(al)]
+                feeds(m, def.unit, inner, def.ty, at, depth + 1, mut out)
+                return
+            }
+            let g = match record_in(m, u, n) {
+                Some(r) => m.records[int.widen(r)].generics,
+                None => match sum_in(m, u, n) {
+                    Some(x) => m.sums[int.widen(x)].generics,
+                    None => return,
+                },
+            }
+            if g.len != a.len {
+                return
+            }
+            for j in 0u64 .. int.widen(a.len) {
+                let mut uses: List[(u32, bool)] = list.new()
+                mentions(m, unit, s, m.type_args[low(a) + j], false, depth, mut uses)
+                for k in 0u64 .. list.len(uses) {
+                    let (p, grows) = uses[k]
+                    list.push(mut out, Feed(from: p, to: int.narrow(low(g) + j), grows: grows, at: at))
+                }
+            }
+        }
+    }
 }
