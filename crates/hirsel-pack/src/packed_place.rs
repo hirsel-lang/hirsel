@@ -9,7 +9,7 @@ use hirsel_core_ids::module_build::ExportSelection;
 use hirsel_mod::{BindingCandidate, RegistrationKind, ServingRecipe};
 use hirsel_rt_host::entry::ExecutionGrants;
 use hirsel_rt_host::runner_bindings::{
-    RegistrationLease, ServingFactory, StageRefusal, StagedRegistration,
+    RegistrationLease, ServingFactory, StageRefusal, StagedRegistration, candidate::Scope,
 };
 use hirsel_rt_kernel::run_stop::{ContainedWorker, DormantExecution, Execution};
 use std::sync::{Arc, Mutex, Weak};
@@ -235,7 +235,7 @@ struct FactoryLaunch {
 enum Registration<'a> {
     Dormant,
     Serving(ExecutionGrants),
-    Replacement(&'a Arc<Execution>),
+    Replacement(&'a Arc<Execution>, Option<Arc<Scope>>),
 }
 
 impl PackedSlot {
@@ -306,7 +306,36 @@ impl PackedSlot {
             image,
             root_limit,
             n_place,
-            Registration::Replacement(&head.execution),
+            Registration::Replacement(&head.execution, None),
+        )
+    }
+
+    pub fn stage_candidate(
+        &self,
+        worker: &mut ContainedWorker,
+        head: &HeadCheckout,
+        image: &PackedImage,
+        root_limit: u64,
+        n_place: u64,
+        scope: Arc<Scope>,
+    ) -> Result<StagedPlace, PackedError> {
+        if !self.slot.owns(&head.checkout)
+            || !image.bindings.handoff().is_some_and(|transfer| {
+                scope.matches(
+                    hirsel_core_ids::ContentHash(image.identity.digest),
+                    transfer.output,
+                )
+            })
+        {
+            return Err(PackedError::Entry(Refusal::Mismatch("candidate scope")));
+        }
+        self.register(
+            worker,
+            head.checkout.version(),
+            image,
+            root_limit,
+            n_place,
+            Registration::Replacement(&head.execution, Some(scope)),
         )
     }
 
@@ -324,11 +353,15 @@ impl PackedSlot {
             .stage(expected, &image.bindings)
             .map_err(PackedError::Slot)?;
         let execution = match &registration {
-            Registration::Replacement(execution) => Arc::clone(execution),
+            Registration::Replacement(execution, _) => Arc::clone(execution),
             _ => Arc::new(
                 Execution::in_pool(image.pool)
                     .ok_or(PackedError::Slot(hirsel_code::Stop::WrongPool))?,
             ),
+        };
+        let candidate = match &registration {
+            Registration::Replacement(_, scope) => scope.clone(),
+            _ => None,
         };
         let dormant = matches!(registration, Registration::Dormant);
         let serving = match registration {
@@ -390,6 +423,7 @@ impl PackedSlot {
                     && let Some(transfer) = image.bindings.handoff()
                 {
                     let directory = ServingDirectory {
+                        candidate: candidate.clone(),
                         routes: routes.clone(),
                         captures: captures.clone(),
                         table: activation.storage.table() as usize,
@@ -400,9 +434,19 @@ impl PackedSlot {
                     match unsafe {
                         StagedRegistration::stage(&activation.execution, Arc::new(directory))
                     } {
-                        Ok(staged) => lease = Some(staged),
+                        Ok(staged) => {
+                            if let Some(scope) = candidate
+                                && !staged.0.record.bind(scope)
+                            {
+                                return Err(PackedError::Admission(
+                                    std::io::ErrorKind::PermissionDenied,
+                                ));
+                            }
+                            lease = Some(staged);
+                        }
                         // A head called only by its host has no Runner dispatch to protect.
-                        Err(StageRefusal::Refused(std::io::ErrorKind::NotFound)) => {}
+                        Err(StageRefusal::Refused(std::io::ErrorKind::NotFound))
+                            if candidate.is_none() => {}
                         Err(refusal) => {
                             activation.close(worker)?;
                             return Err(match refusal {
@@ -440,6 +484,14 @@ pub struct StagedPlace {
 }
 
 impl StagedPlace {
+    pub fn registration_handle(&self) -> Option<u64> {
+        self.lease.as_ref().map(|lease| lease.0.record.id)
+    }
+
+    pub fn digest(&self) -> hirsel_core_ids::ContentHash {
+        self.routes.image.image().digest()
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.routes.entries
     }
@@ -494,7 +546,22 @@ enum Instance {
     },
 }
 
+impl HeadCheckout {
+    pub fn registration_handle(&self) -> Option<u64> {
+        hirsel_rt_host::runner_bindings::leases::current_handle(&self.execution)
+    }
+
+    pub fn bind_current(&self, scope: Arc<Scope>) -> bool {
+        hirsel_rt_host::runner_bindings::leases::bind_current(&self.execution, scope)
+    }
+
+    pub fn version(&self) -> u64 {
+        self.checkout.version()
+    }
+}
+
 struct ServingDirectory {
+    candidate: Option<Arc<Scope>>,
     routes: Arc<Routes>,
     captures: Box<[Capture]>,
     table: usize,
@@ -512,6 +579,11 @@ impl hirsel_rt_host::runner_bindings::Installed for ServingDirectory {
         out: *mut std::ffi::c_void,
         handle: u64,
     ) -> u8 {
+        if let Some(candidate) = &self.candidate {
+            // SAFETY: stage_candidate matched the closed output and image before
+            // registration. The registration pins this table for the one take.
+            return unsafe { candidate.take(ctx, out, self.table as *mut u8, handle) };
+        }
         type Handoff = unsafe extern "C" fn(
             *mut hirsel_rt_kernel::Context,
             *mut std::ffi::c_void,
@@ -790,6 +862,7 @@ impl PackedPlace {
                 if let Some(transfer) = self.routes.image.handoff() {
                     let (activation, captures) = self.instance.wake(runtime, &self.routes)?;
                     let directory = ServingDirectory {
+                        candidate: None,
                         routes: self.routes.clone(),
                         captures: std::mem::take(captures),
                         table: activation.storage.table() as usize,

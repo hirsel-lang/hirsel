@@ -1,0 +1,178 @@
+type DevCandidateScope[H: shareable + inert + send] {
+    handle: u64,
+    handles: H,
+    bytes_max: u64,
+    steps: u64,
+}
+
+type DevCandidateIssuer[G: send] {
+    valid: Latest[bool],
+    revoked: Arc[bool],
+    running: Option[PlaceGrants[G]],
+}
+
+type DevCandidateRefusal =
+    CandidateUnproved
+    | CandidateStale
+    | CandidateCapacity(Capacity)
+    | CandidateSteps
+    | CandidateList
+
+fn dev_candidate_bytes[G: send, H: shareable + inert + send, S: send](
+    grants: Option[Grants[G, H, S]],
+) -> Result[u64, Capacity] {
+    let flag = option.unwrap(charge.counted(bytes[bool]))
+    let cells = option.unwrap(charge.latest()) + 2u64 * flag
+    let Some(Grants(call: Some(_), ..)) = view grants else {
+        return Ok(cells)
+    }
+    let entries = option.unwrap(charge.counted(bytes[triggers.Entries]))
+    let workers = option.unwrap(charge.seq(bytes[Task[()]], 1u64))
+    add_place_bytes(place_grant_bytes(grants)?, cells + entries + workers)
+}
+
+fn dev_candidate_check[G: send, H: shareable + inert + send, S: send, A: send](
+    activation: ServingActivation[G, H],
+    cfg: PlaceConfig[G, H, S, A],
+    scope: DevCandidateScope[H],
+) -> Result[(), DevCandidateRefusal] {
+    if scope.handle == 0
+        || scope.handle != activation.handle
+        || activation.registries.handle != activation.handle
+        || cfg.place != activation.place
+        || cfg.n_place != activation.n_place
+        || option.is_some(activation.registries.head.hub_authority)
+        || option.is_some(activation.registries.head.hub_mint) {
+        return Error(CandidateStale)
+    }
+    if option.is_some(cfg.wire)
+        || option.is_some(cfg.triggers)
+        || option.is_some(cfg.http)
+        || option.is_some(cfg.members) {
+        return Error(CandidateUnproved)
+    }
+    if let Some(g) = view cfg.grants {
+        if option.is_some(g.attempt) || option.is_some(g.bind) || option.is_some(g.claim) {
+            return Error(CandidateUnproved)
+        }
+    }
+    // A refused list check may copy the offending path for the open diagnostic.
+    let checked = bound bytes scope.bytes_max {
+        isolate(
+            scoped fn() -> Result[bool, OutOfTime] {
+                bound steps scope.steps {
+                    let made = serving_shape(activation)
+                    option.is_none(check_keyed_grants(made, cfg.grants))
+                        && option
+                            .is_none(check_grant_lists(made, cfg.grants, cfg.triggers, cfg.wire))
+                }
+            },
+        )
+    }
+    match take checked {
+        Ok(Ok(Ok(Ok(true)))) => Ok(()),
+        Ok(Ok(Ok(Ok(false)))) => Error(CandidateList),
+        Ok(Ok(Ok(Error(_)))) => Error(CandidateSteps),
+        Error(c) | Ok(Error(c)) => Error(CandidateCapacity(c)),
+        Ok(Ok(Error(_))) => Error(CandidateUnproved),
+    }
+}
+
+fn serve_dev_candidate[S: shareable + send, H: shareable + inert + send, G: send](
+    take input: (MintWorker[S, H, (), G], Latest[bool]),
+) waits {
+    let (take worker, take valid) = take input
+    while let Ok(take request) = channel.receive(worker.inbox) {
+        let MintRequest(reply: take reply, ..) = take request
+        let live: bool = latest.read(valid)
+        if !live {
+            return
+        }
+        let made = mint_once(worker.mint, worker.handles, ())
+        let current: bool = latest.read(valid)
+        if !current {
+            return
+        }
+        // try_send-drop-ok: a single reply to a caller that may have left
+        let _ = channel.try_send(reply, take made)
+    }
+}
+
+// Only a private, already authorized fresh-open input may enter here. A missing
+// scope never means removal. The seed bound excludes user cleanup on refusal.
+fn dev_candidate_grants[G: send, H: shareable + inert + send, S: shareable + send, A: send](
+    mut activation: ServingActivation[G, H],
+    mut cfg: PlaceConfig[G, H, S, A],
+    take authorized: Option[DevCandidateScope[H]],
+) -> Result[DevCandidateIssuer[G], DevCandidateRefusal] {
+    let Some(take scope) = take authorized else {
+        return Error(CandidateUnproved)
+    }
+    dev_candidate_check(activation, cfg, scope)?
+    let needed = dev_candidate_bytes(cfg.grants) ?=> CandidateCapacity
+    if needed > scope.bytes_max {
+        return Error(CandidateCapacity(Capacity(requested: needed, available: scope.bytes_max)))
+    }
+    // Spawn outside the step scope. A child would inherit its finite balance.
+    let DevCandidateScope(handles: take handles, ..) = take scope
+    let reserved = bound bytes needed {
+        let valid = latest.new(arc.new(true))
+        let revoked = arc.new(false)
+        let running: Option[PlaceGrants[G]] = match replace(mut cfg.grants, None) {
+            Some(Grants(call: Some(CallMint(mint: take m, entries: take entries)), ..)) => {
+                let (
+                    to,
+                    inbox,
+                ): (Sender[MintRequest[(), G]], Receiver[MintRequest[(), G]]) = channel.new(1u64)
+                let calls = CallGrant(to: take to, entries: arc.new(take entries))
+                let mut workers: List[Task[()]] = list.with_capacity(1u64)
+                let allowance = m.mint_bytes
+                let worker = MintWorker(mint: take m, handles: take handles, inbox: take inbox)
+                let run: fn(
+                    take (MintWorker[S, H, (), G], Latest[bool]),
+                ) -> () waits = serve_dev_candidate
+                let started = task.try_spawn(
+                    cfg.tasks,
+                    bytes allowance,
+                    (take worker, latest.handle(valid)),
+                    run,
+                )
+                    ?=> |(c, _)| CandidateCapacity(c)
+                list.push(mut workers, take started)
+                Some(PlaceGrants(
+                    attempts: None,
+                    calls: Some(take calls),
+                    claims: None,
+                    binds: None,
+                    probes: None,
+                    workers: take workers,
+                ))
+            },
+            _ => None,
+        }
+        DevCandidateIssuer(valid: take valid, revoked: take revoked, running: take running)
+    }
+    let issuer = (take reserved) ?=> CandidateCapacity
+    let calls = match issuer.running {
+        Some(running) => grant_calls_of(running),
+        None => None,
+    }
+    let handle = activation.handle
+    stage_hub_authority(
+        mut activation.registries.head,
+        handle,
+        take calls,
+        latest.handle(issuer.valid),
+    )
+    Ok(take issuer)
+}
+
+fn revoke_dev_candidate[G: send](issuer: DevCandidateIssuer[G]) {
+    latest.publish(issuer.valid, arc.share(issuer.revoked))
+}
+
+fn join_dev_candidate[G: send](take issuer: DevCandidateIssuer[G]) waits {
+    revoke_dev_candidate(issuer)
+    let DevCandidateIssuer(running: take running, ..) = take issuer
+    stop_grants(take running)
+}

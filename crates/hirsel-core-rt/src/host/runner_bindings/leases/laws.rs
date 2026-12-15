@@ -36,7 +36,7 @@ impl Installed for Table {
 }
 
 fn serves(execution: &Execution, id: u64, table: &Arc<dyn Installed>) -> bool {
-    dispatch(execution, id).is_some_and(|found| std::ptr::addr_eq(found, Arc::as_ptr(table)))
+    dispatch(execution, id, false).is_some_and(|found| std::ptr::addr_eq(found, Arc::as_ptr(table)))
 }
 
 /// A contained serving Execution and the peer ends of its front and control sockets.
@@ -90,7 +90,7 @@ fn staged_generation_dispatches_only_after_publication() {
     let candidate = stage(&new).unwrap();
     assert_eq!(refusal(&new), ErrorKind::WouldBlock);
     assert_eq!(take_next(true), 0);
-    assert!(dispatch(&execution, candidate.0.record.id).is_none());
+    assert!(dispatch(&execution, candidate.0.record.id, false).is_none());
     drop(candidate);
     assert!(
         serves(&execution, 1, &old),
@@ -102,7 +102,7 @@ fn staged_generation_dispatches_only_after_publication() {
     assert_eq!(take_next(true), 0);
     let cut: io::Result<((), _)> = refused.publish(|| Err(ErrorKind::Other.into()));
     assert!(cut.is_err());
-    assert!(serves(&execution, 1, &old) && dispatch(&execution, id).is_none());
+    assert!(serves(&execution, 1, &old) && dispatch(&execution, id, false).is_none());
 
     let cut: io::Result<((), _)> = stage(&new).unwrap().publish(|| Ok(()));
     assert!(cut.is_err(), "published a candidate Runner never checked");
@@ -127,7 +127,7 @@ fn staged_generation_dispatches_only_after_publication() {
         0
     );
     assert!(
-        dispatch(&unrelated, id).is_none(),
+        dispatch(&unrelated, id, false).is_none(),
         "redeemed another generation"
     );
     assert!(serves(&unrelated, 1, &theirs) && !serves(&unrelated, 1, &old));
@@ -143,7 +143,7 @@ fn staged_generation_dispatches_only_after_publication() {
     assert!(!current.retired(), "retired the serving generation");
     retire(&execution, 1);
     assert!(cold.retired());
-    assert!(dispatch(&execution, 1).is_none() && serves(&execution, id, &new));
+    assert!(dispatch(&execution, 1, false).is_none() && serves(&execution, id, &new));
     drop(cold);
     assert!(serves(&execution, id, &new));
     drop(stage(&old).unwrap());
@@ -169,4 +169,126 @@ fn cold_and_staged_handoffs_cannot_redeem_each_other_or_repeat() {
     assert_eq!(attempt(false), 1);
     assert_eq!(attempt(true), 0);
     assert_eq!(attempt(true), 1);
+}
+
+#[test]
+fn scoped_take_uses_resident_context_and_fences_only_granted_dispatch() {
+    use hirsel_rt_host::runner_bindings::candidate::{Owner, Scope, Supplier};
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    struct Adapter(Arc<AtomicU64>);
+    // SAFETY: this fixture transfers just the registration handle into a u64.
+    unsafe impl Supplier for Adapter {
+        unsafe fn take(
+            &self,
+            ctx: *mut Context,
+            out: *mut c_void,
+            table: *mut u8,
+            handle: u64,
+        ) -> u8 {
+            assert_eq!(ctx.cast::<u8>(), table);
+            assert_eq!(self.0.swap(handle, SeqCst), 0);
+            unsafe { out.cast::<u64>().write(handle) };
+            0
+        }
+        fn pause(&self, _: std::time::Instant) -> bool {
+            true
+        }
+        fn resume(&self) {}
+        fn revoke(&self) {
+            self.0.store(u64::MAX, SeqCst);
+        }
+        fn join(&self) {
+            assert_eq!(self.0.load(SeqCst), u64::MAX);
+        }
+    }
+
+    struct Directory(Arc<Scope>, usize);
+    impl Installed for Directory {
+        fn handoff(&self) -> (usize, ContentHash) {
+            (99, ContentHash([7; 32]))
+        }
+        unsafe fn take(&self, ctx: *mut Context, out: *mut c_void, handle: u64) -> u8 {
+            unsafe { self.0.take(ctx, out, self.1 as *mut u8, handle) }
+        }
+        unsafe fn invoke(
+            &self,
+            _: &Execution,
+            _: *mut Context,
+            _: *mut c_void,
+            _: u64,
+            _: RunnerOperands,
+        ) -> u8 {
+            unreachable!()
+        }
+    }
+
+    let (execution, _peers) = serving();
+    let mut ctx = hirsel_rt_kernel::context::new(1 << 20);
+    hirsel_rt_kernel::causes::task_start(&mut ctx).unwrap();
+    let old: Arc<dyn Installed> = Arc::new(Table(7));
+    let _cold = unsafe { RegistrationLease::install(&execution, old.clone()) }.unwrap();
+    assert_eq!(
+        unsafe { take(&execution, &mut ctx, null_mut(), old.handoff(), false) },
+        0
+    );
+    let observed = Arc::new(AtomicU64::new(0));
+    let digest = ContentHash([9; 32]);
+    let owner = Owner::new(Box::new(Adapter(observed.clone())), digest, old.handoff().1);
+    let scope = owner.scope().clone();
+    assert!(scope.matches(digest, old.handoff().1));
+    assert!(!scope.matches(ContentHash([8; 32]), old.handoff().1));
+    assert!(!scope.matches(digest, ContentHash([8; 32])));
+    let directory = Directory(scope.clone(), std::ptr::from_mut(&mut ctx).addr());
+    let stage = unsafe { StagedRegistration::stage(&execution, Arc::new(directory)) }.unwrap();
+    let id = stage.0.record.id;
+    assert!(stage.0.record.bind(scope.clone()));
+    assert!(owner.bind(id));
+    assert!(!owner.bind(id + 1));
+    let mut out = 0u64;
+    let refused = |witness| {
+        let mut task = hirsel_rt_kernel::context::new(1 << 20);
+        hirsel_rt_kernel::causes::task_start(&mut task).unwrap();
+        let mut untouched = 0u64;
+        let status = unsafe {
+            take(
+                &execution,
+                &mut task,
+                (&raw mut untouched).cast(),
+                witness,
+                true,
+            )
+        };
+        assert_eq!(status, 1);
+        assert_eq!(untouched, 0);
+    };
+    refused((0, ContentHash([5; 32])));
+    assert_eq!(observed.load(SeqCst), 0);
+    assert_eq!(
+        unsafe {
+            take(
+                &execution,
+                &mut ctx,
+                (&raw mut out).cast(),
+                old.handoff(),
+                true,
+            )
+        },
+        0
+    );
+    refused(old.handoff());
+    assert_eq!(out, id);
+    assert_eq!(observed.load(SeqCst), id);
+    assert!(dispatch(&execution, id, true).is_none());
+    let ((), _active) = stage.publish(|| io::Result::Ok(())).unwrap();
+    assert!(dispatch(&execution, id, true).is_none());
+    assert!(owner.publish());
+    assert!(dispatch(&execution, id, true).is_some());
+    assert!(!scope.permits(id - 1));
+    scope.revoke();
+    owner.resume();
+    assert!(!owner.publish());
+    assert!(dispatch(&execution, id, true).is_none());
+    assert!(dispatch(&execution, id, false).is_some());
+    assert!(serves(&execution, 1, &old));
 }

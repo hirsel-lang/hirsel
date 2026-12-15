@@ -1,4 +1,5 @@
 mod admitted;
+mod candidate;
 pub mod front;
 #[cfg(test)]
 mod front_law;
@@ -98,6 +99,7 @@ pub(super) const ORDER_FD: RawFd = 3;
 
 #[derive(Clone)]
 pub(super) struct Start {
+    pub(super) dev: bool,
     pub(super) launch: Launch,
     pub(super) code: PathBuf,
     pub(super) root: hirsel_core_ir::release_recipe::ObjectRef,
@@ -115,6 +117,7 @@ pub(super) struct Start {
 }
 
 pub(super) struct Stage {
+    pub(super) dev_pause_ms: Option<u64>,
     pub(super) generation: [u8; 32],
     pub(super) child: Child,
     pub(super) code: PathBuf,
@@ -138,6 +141,7 @@ pub(super) enum Order {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Unstaged {
+    Busy,
     Generation,
     LaunchResources,
     Draining(u64),
@@ -159,6 +163,7 @@ pub(super) enum Notice {
 enum Phase {
     Starting(Option<Status>),
     Serving {
+        control: Option<candidate::Control>,
         stop: PlaceStop,
         drain: Option<StopRequest>,
         workspace: Option<Arc<Hold>>,
@@ -167,6 +172,7 @@ enum Phase {
 
 fn stop_place(board: &mut Board, child: &Child, kill: bool) {
     let Some(Phase::Serving {
+        control,
         stop,
         drain,
         workspace,
@@ -174,6 +180,9 @@ fn stop_place(board: &mut Board, child: &Child, kill: bool) {
     else {
         return;
     };
+    if let Some(control) = control {
+        control.revoke();
+    }
     if let Some(hold) = workspace {
         hold.close();
     }
@@ -226,9 +235,16 @@ fn program_arguments(launch: &Launch, activation: u64) -> Vec<Vec<u8>> {
         .collect()
 }
 
+struct Replacement {
+    lease: Option<candidate::Lease>,
+    place: StagedPlace,
+    plan: LaunchPlan,
+}
+
 struct Held {
     generation: [u8; 32],
-    staged: Option<StagedPlace>,
+    staged: Option<Replacement>,
+    dev: Option<candidate::Resident>,
     root: ServedGeneration,
     published: Vec<PackedPlace>,
     head: HeadCheckout,
@@ -284,6 +300,7 @@ pub(super) fn admit_packed(
 
 #[derive(Default)]
 struct AdmittedCache {
+    dev: Option<Box<candidate::Open>>,
     releases: admitted::AdmittedCache,
     prepared: PreparedRoutes,
 }
@@ -483,6 +500,16 @@ impl Host<'_> {
                 }
             })
         };
+        let dev = start.dev.then(|| {
+            candidate::Resident::open(
+                &child,
+                ContentHash(start.digest),
+                &plan,
+                head.registration_handle(),
+                self.admitted.dev.as_deref(),
+                |scope| head.bind_current(scope),
+            )
+        });
         let mut board = self.board.lock().unwrap();
         let early = match board.places.remove(&child) {
             Some(Phase::Starting(early)) => early,
@@ -496,6 +523,7 @@ impl Host<'_> {
                 board.places.insert(
                     child.clone(),
                     Phase::Serving {
+                        control: dev.as_ref().map(|resident| resident.control.clone()),
                         stop,
                         drain,
                         workspace: hold,
@@ -506,6 +534,7 @@ impl Host<'_> {
                 let held = Held {
                     generation: start.launch.generation,
                     staged: None,
+                    dev,
                     root,
                     published: Vec::new(),
                     head,
@@ -537,25 +566,69 @@ impl Host<'_> {
             .map_err(failed)?;
         let held = self.places.get_mut(&stage.child).expect("checked above");
         admitted::check_launch(held.generation, stage.generation, &held.plan, &plan)?;
-        Self::abandon(runtime, held).map_err(failed)?;
-        let staged = held
-            .slot
-            .stage_replacement(runtime, &held.head, &image, plan.root_limit, stage.n_place)
-            .map_err(|error| match error {
-                PackedError::Draining(handle) => Unstaged::Draining(handle),
-                PackedError::Slot(hirsel_code::Stop::Capacity) => Unstaged::Failed(format!(
-                    "stage: Capacity ({})",
-                    crate::launch_settings::MODULE_RETIRED.key,
-                )),
-                error => Unstaged::Failed(format!("stage: {error:?}")),
-            })?;
-        held.staged = Some(staged);
+        let refusal = |error| match error {
+            PackedError::Draining(handle) => Unstaged::Draining(handle),
+            PackedError::Slot(hirsel_code::Stop::Capacity) => Unstaged::Failed(format!(
+                "stage: Capacity ({})",
+                crate::launch_settings::MODULE_RETIRED.key,
+            )),
+            error => Unstaged::Failed(format!("stage: {error:?}")),
+        };
+        let (place, lease) = match (&held.dev, stage.dev_pause_ms) {
+            (None, None) => {
+                Self::abandon(runtime, held).map_err(failed)?;
+                let place = held
+                    .slot
+                    .stage_replacement(runtime, &held.head, &image, plan.root_limit, stage.n_place)
+                    .map_err(refusal)?;
+                (place, None)
+            }
+            (Some(dev), Some(ms)) => {
+                if held.staged.is_some() {
+                    return Err(Unstaged::Busy);
+                }
+                let deadline = std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_millis(ms))
+                    .ok_or(Unstaged::Busy)?;
+                let admission = dev.authorize(
+                    &stage.child,
+                    held.head.version(),
+                    ContentHash(stage.digest),
+                    &plan,
+                )?;
+                let place = held
+                    .slot
+                    .stage_candidate(
+                        runtime,
+                        &held.head,
+                        &image,
+                        plan.root_limit,
+                        stage.n_place,
+                        admission.owner.scope().clone(),
+                    )
+                    .map_err(refusal)?;
+                let handle = place
+                    .registration_handle()
+                    .ok_or(Unstaged::LaunchResources)?;
+                let lease = dev.stage(admission, handle, deadline)?;
+                (place, Some(lease))
+            }
+            _ => return Err(Unstaged::LaunchResources),
+        };
+        held.staged = Some(Replacement { lease, place, plan });
         Ok(())
     }
 
     fn abandon(runtime: &mut ContainedWorker, held: &mut Held) -> Result<(), Error> {
         if let Some(candidate) = held.staged.take() {
+            if let Some(lease) = candidate.lease {
+                held.dev
+                    .as_ref()
+                    .expect("development candidate")
+                    .abandon(lease);
+            }
             candidate
+                .place
                 .abandon(runtime)
                 .map_err(|error| format!("abandon: {error:?}"))?;
         }
@@ -567,13 +640,33 @@ impl Host<'_> {
             .places
             .get_mut(child)
             .ok_or("the pack host does not serve this Place")?;
-        let staged = held.staged.take().ok_or("no replacement is staged")?;
-        let place = staged
-            .publish(runtime)
-            .map_err(|error| format!("publish: {error:?}"))?;
-        held.head = place.head_checkout();
-        held.published.push(place);
-        Ok(())
+        let Replacement { lease, place, plan } =
+            held.staged.take().ok_or("no replacement is staged")?;
+        let predecessor = held.head.version();
+        let digest = place.digest();
+        let handle = place.registration_handle();
+        let development = lease.is_some();
+        let publish = || -> Result<(), Error> {
+            let place = place
+                .publish(runtime)
+                .map_err(|error| format!("publish: {error:?}"))?;
+            held.head = place.head_checkout();
+            held.published.push(place);
+            if development {
+                held.plan = plan;
+            }
+            Ok(())
+        };
+        if let Some(lease) = lease {
+            let dev = held.dev.as_mut().expect("development candidate");
+            if let Err(error) = dev.publish(lease, child, predecessor, digest, handle, publish) {
+                self.stop(child, true);
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            publish()
+        }
     }
 
     fn stop(&self, child: &Child, kill: bool) {

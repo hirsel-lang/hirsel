@@ -25,6 +25,7 @@ impl ChildSupervisor {
                 HostCommand::Stage {
                     activation,
                     generation,
+                    max_pause_ms,
                     ..
                 },
                 Some(image),
@@ -47,6 +48,7 @@ impl ChildSupervisor {
                     );
                 }
                 let order = Order::Stage(Box::new(Stage {
+                    dev_pause_ms: pack.config.dev.then_some(*max_pause_ms),
                     generation: *generation,
                     child: child.clone(),
                     code: packed.code.clone(),

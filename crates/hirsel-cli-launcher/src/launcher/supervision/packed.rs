@@ -476,6 +476,7 @@ impl PackHost {
         let child = launch.child();
         let kept = launch.clone();
         let order = Order::Start(Box::new(Start {
+            dev: self.config.dev,
             launch,
             code: packed.code.clone(),
             root: packed.root,
@@ -933,7 +934,7 @@ impl ChildSupervisor {
                         (Unstaged::LaunchResources, None) => HostReply::Refused(
                             "the replacement requires incompatible launch resources".into(),
                         ),
-                        (Unstaged::Draining(_), None) => {
+                        (Unstaged::Busy, _) | (Unstaged::Draining(_), None) => {
                             HostReply::StageDeclined(StageDecline::Busy)
                         }
                         (Unstaged::Draining(handle), Some(_)) => HostReply::Refused(format!(

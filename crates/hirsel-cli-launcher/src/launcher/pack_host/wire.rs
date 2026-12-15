@@ -23,7 +23,7 @@ impl Wire for Order {
                 action.put(w);
             }
             Self::Start(start) => {
-                w.u32(1);
+                w.u32(if start.dev { 9 } else { 1 });
                 start.launch.put(w);
                 w.bytes(text(&start.code));
                 w.bytes(&start.root.hash.0);
@@ -49,7 +49,12 @@ impl Wire for Order {
                 child.put(w);
             }
             Self::Stage(stage) => {
-                w.u32(4);
+                if let Some(pause) = stage.dev_pause_ms {
+                    w.u32(10);
+                    w.u64(pause);
+                } else {
+                    w.u32(4);
+                }
                 stage.child.put(w);
                 w.bytes(text(&stage.code));
                 w.bytes(&stage.root.hash.0);
@@ -79,7 +84,8 @@ impl Wire for Order {
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         Ok(match r.u32()? {
-            1 => Self::Start(Box::new(Start {
+            tag @ (1 | 9) => Self::Start(Box::new(Start {
+                dev: tag == 9,
                 launch: Launch::get(r)?,
                 code: path(r)?,
                 root: hirsel_core_ir::release_recipe::ObjectRef {
@@ -104,7 +110,8 @@ impl Wire for Order {
             })),
             2 => Self::Stop(Child::get(r)?),
             3 => Self::Kill(Child::get(r)?),
-            4 => Self::Stage(Box::new(Stage {
+            tag @ (4 | 10) => Self::Stage(Box::new(Stage {
+                dev_pause_ms: (tag == 10).then(|| r.u64()).transpose()?,
                 child: Child::get(r)?,
                 code: path(r)?,
                 root: hirsel_core_ir::release_recipe::ObjectRef {
@@ -172,6 +179,7 @@ impl Wire for Notice {
                 match why {
                     Unstaged::LaunchResources => w.u32(0),
                     Unstaged::Generation => w.u32(3),
+                    Unstaged::Busy => w.u32(4),
                     Unstaged::Failed(why) => {
                         w.u32(1);
                         w.bytes(why.as_bytes());
@@ -204,6 +212,7 @@ impl Wire for Notice {
                 let why = match r.u32()? {
                     0 => Unstaged::LaunchResources,
                     3 => Unstaged::Generation,
+                    4 => Unstaged::Busy,
                     1 => Unstaged::Failed(r.string()?),
                     2 => Unstaged::Draining(r.u64()?),
                     _ => return Err(malformed("pack host unstaged reason")),

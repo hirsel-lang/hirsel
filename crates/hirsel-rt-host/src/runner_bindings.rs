@@ -9,6 +9,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 pub mod adopted;
+pub mod candidate;
 pub mod leases;
 mod own;
 pub use adopted::{Adapters, RowCall};
@@ -544,7 +545,11 @@ unsafe fn invoke(
             None => unsafe { no_entry(context) },
         };
     }
-    let Some(installed) = leases::dispatch(execution, handle) else {
+    let Some(installed) = leases::dispatch(
+        execution,
+        handle,
+        matches!(operands, RunnerOperands::Granted { .. }),
+    ) else {
         return unsafe { no_entry(context) };
     };
     unsafe { (&*installed).invoke(execution, context, out, slot, operands) }

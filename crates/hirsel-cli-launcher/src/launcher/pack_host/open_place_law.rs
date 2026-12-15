@@ -384,6 +384,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
     );
     serve.idle = 60_000;
     let start = Start {
+        dev: false,
         launch: Launch {
             group: child.group.clone(),
             assembly: digest.to_vec(),

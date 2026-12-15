@@ -343,6 +343,7 @@ fn switch(install: &Path, work: &Path) {
     let decoded_limit =
         hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
     let start = Start {
+        dev: false,
         launch: Launch {
             group: child.group.clone(),
             assembly: first.digest.to_vec(),
@@ -428,6 +429,7 @@ fn switch(install: &Path, work: &Path) {
             let mut predecessor = ready.read[20..52].to_vec();
             let stage = |child: &Child, release: &Release| {
                 Order::Stage(Box::new(Stage {
+                    dev_pause_ms: None,
                     generation: [0; 32],
                     child: child.clone(),
                     code: release.code.clone(),

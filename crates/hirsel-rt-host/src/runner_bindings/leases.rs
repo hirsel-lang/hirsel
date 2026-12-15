@@ -1,6 +1,7 @@
 //! Registration owners stay on the host across contained stops. Each entry
 //! belongs to the resident Execution and borrows a generation's installed table.
 use super::adopted::Slot;
+use super::candidate::Scope;
 use super::{ContentHash, Context, Execution, Installed, c_void, installed, no_entry, runner};
 use crate::entry::ServingExecution as _;
 use std::io::{self, ErrorKind};
@@ -15,6 +16,7 @@ pub struct Registration {
     pub id: u64,
     installed: Arc<dyn Installed>,
     take_state: AtomicU8,
+    authority: std::sync::OnceLock<Arc<Scope>>,
     /// Runner retired this generation: no task of it can call its rows again.
     retired: AtomicBool,
 }
@@ -78,6 +80,7 @@ impl Registrations {
             id,
             installed,
             take_state: AtomicU8::new(AVAILABLE),
+            authority: Default::default(),
             retired: AtomicBool::new(false),
         }))
     }
@@ -269,7 +272,28 @@ impl StagedRegistration {
     }
 }
 
+pub fn current_handle(execution: &Execution) -> Option<u64> {
+    let records = installed(execution)?.generations.records();
+    Some(records.current.as_ref()?.upgrade()?.id)
+}
+
+pub fn bind_current(execution: &Execution, scope: Arc<Scope>) -> bool {
+    let Some(runner) = installed(execution) else {
+        return false;
+    };
+    let records = runner.generations.records();
+    records
+        .current
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .is_some_and(|registration| scope.permits(registration.id) && registration.bind(scope))
+}
+
 impl Registration {
+    pub fn bind(&self, scope: Arc<Scope>) -> bool {
+        self.id & super::adopted::ADOPTED == 0 && self.authority.set(scope).is_ok()
+    }
+
     unsafe fn take(&self, context: *mut Context, out: *mut c_void) -> u8 {
         if self
             .take_state
@@ -373,9 +397,18 @@ pub fn retire(execution: &Execution, id: u64) {
 /// keeps it until every Unit of that generation retires, which pins the result
 /// for the call. This takes no lock and writes no shared line.
 #[inline]
-pub fn dispatch(execution: &Execution, id: u64) -> Option<*const dyn Installed> {
+pub fn dispatch(execution: &Execution, id: u64, granted: bool) -> Option<*const dyn Installed> {
     let generations = &installed(execution)?.generations;
     let record = generations.serving.iter().find_map(|slot| slot.find(id))?;
     // SAFETY: the pin above.
-    Some(Arc::as_ptr(unsafe { &(*record).installed }))
+    let record = unsafe { &*record };
+    if granted
+        && record
+            .authority
+            .get()
+            .is_some_and(|scope| !scope.permits(id))
+    {
+        return None;
+    }
+    Some(Arc::as_ptr(&record.installed))
 }
