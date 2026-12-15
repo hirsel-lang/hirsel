@@ -35,11 +35,14 @@ are not TLS under a name the secret covers. A 4xx or 5xx answer is `Http(status)
 It keeps response read-ahead the same way. It returns `Connected` and a client encoder.
 
 An owner receiving HTTP fragments can call `upgrade_head` with the complete
-head to validate the offer, origin and forwarded source. It returns the selected
-revision flag, source IP and 101 response, or an HTTP status. `refusal_head`
+head to validate the offer and origin. It returns the selected revision flag
+and 101 response, or an HTTP status. It refuses a [granted policy](http_origin.md)
+with 403 because it cannot verify a grant. `refusal_head`
 returns the corresponding response bytes as a string.
 
 `Config.origin` applies to socket upgrades, including `server_with_http`.
+All three server entry points reject `granted_origin()` with `Configuration`
+before reading the request.
 An origin refusal sends 403 before 101 and returns `Http(403)` without an
 `Upgraded` socket. Native-only listeners can pass `http_origin.native_origin()`.
 A `Revision` upgrade passes the same origin and source checks, then writes the 101

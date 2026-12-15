@@ -184,6 +184,8 @@ The connection parses and routes one request at a time. A worker runs the select
 Build `OriginPolicy` with `origin_policy(take origins, require_origin)`.
 `InvalidOrigin(index)` reports a malformed allowlist entry. `native_origin()`
 permits a missing Origin and refuses every supplied Origin.
+`websocket_upgrade` rejects [`granted_origin()`](http_origin.md) with
+`Configuration` because the handler cannot verify a grant.
 
 When sizing a server with `supervisor_bytes`, `upgrade_retained` is the maximum
 previously funded connection or handler storage that one contextual session

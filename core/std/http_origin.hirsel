@@ -1,8 +1,12 @@
 /// The browser admission policy for WebSocket and WebTransport upgrades.
 pub opaque type OriginPolicy: shareable + send {
     origins: Option[Arc[List[String]]],
-    require_origin: bool,
+    mode: Mode,
 }
+
+type Mode: key + send = Listed(bool) | Native | Granted
+
+pub type OriginPolicyParts: codec + key + send = Listed(List[String], bool) | Native | Granted
 
 pub type OriginError: key = InvalidOrigin(u64)
 
@@ -55,28 +59,100 @@ pub fn origin_policy(
     } else {
         Some(arc.new(take origins))
     }
-    Ok(OriginPolicy(origins: take allowed, require_origin))
+    Ok(OriginPolicy(origins: take allowed, mode: Listed(require_origin)))
 }
 
 /// An empty allowlist that admits clients that omit Origin.
 pub fn native_origin() -> OriginPolicy noalloc {
-    OriginPolicy(origins: None, require_origin: false)
+    OriginPolicy(origins: None, mode: Native)
 }
 
-/// Extracts a plain cross-Unit copy of the allowlist and `require_origin` flag.
-pub fn origin_policy_parts(policy: OriginPolicy) -> (List[String], bool) {
-    let origins: List[String] = match view policy.origins {
-        Some(allowed) => clone(allowed),
-        None => list.new(),
+/// Requires an exact match against a verified grant before switching protocols.
+pub fn granted_origin() -> OriginPolicy noalloc {
+    OriginPolicy(origins: None, mode: Granted)
+}
+
+pub fn is_granted(policy: OriginPolicy) -> bool noalloc {
+    policy.mode == Granted
+}
+
+pub fn origin_policy_parts(policy: OriginPolicy) -> OriginPolicyParts {
+    match policy.mode {
+        Native => Native,
+        Granted => Granted,
+        Listed(required) => {
+            let origins: List[String] = match view policy.origins {
+                Some(allowed) => clone(allowed),
+                None => list.new(),
+            }
+            Listed(take origins, required)
+        },
     }
-    (take origins, policy.require_origin)
 }
 
-/// Checks the value of a single Origin field. Valid entries contain ASCII letters
-/// only in the scheme and host, so folding the comparison leaves the port exact.
+pub fn origin_policy_from_parts(
+    take parts: OriginPolicyParts,
+) -> Result[OriginPolicy, OriginError] {
+    match take parts {
+        Native => Ok(native_origin()),
+        Granted => Ok(granted_origin()),
+        Listed(take origins, required) => origin_policy(take origins, required),
+    }
+}
+
+fn canonical_https(value: Bytes) -> bool noalloc {
+    let n = list.len(value)
+    if n > 8 + 253 + 6 || !list.starts_with(value, string.as_bytes("https://")) {
+        return false
+    }
+    let end = option.unwrap_or(list.find_byte(value, 8, n, b':'), n)
+    if end > 8 + 253 {
+        return false
+    }
+    let mut start = 8u64
+    let mut numeric = true
+    for i in 8 .. end {
+        let b = value[i]
+        if b == b'.' {
+            if i == start || value[i - 1] == b'-' {
+                return false
+            }
+            start = i + 1
+            numeric = true
+        } else {
+            if i - start >= 63 || i == start && b == b'-' {
+                return false
+            }
+            if !int.is_ascii_digit(b) {
+                if !(b >= b'a' && b <= b'z' || b == b'-') {
+                    return false
+                }
+                numeric = false
+            }
+        }
+    }
+    if numeric || value[end - 1] == b'-' {
+        return false
+    }
+    if end == n {
+        return true
+    }
+    if end + 1 == n || value[end + 1] == b'0' {
+        return false
+    }
+    let Ok(port) = int.parse_decimal_span(value, end + 1, n, 65535) else {
+        return false
+    }
+    port != 443
+}
+
+/// For Granted, checks syntax only. The caller must still verify the grant and compare bytes.
 pub fn origin_allowed(policy: OriginPolicy, origin: Option[View[Bytes]]) -> bool noalloc {
     let Some(value) = origin else {
-        return !policy.require_origin
+        return policy.mode == Native || policy.mode == Listed(false)
+    }
+    if is_granted(policy) {
+        return canonical_https(value)
     }
     let Some(allowed) = view policy.origins else {
         return false
@@ -89,12 +165,11 @@ pub fn origin_allowed(policy: OriginPolicy, origin: Option[View[Bytes]]) -> bool
     false
 }
 
-/// Extracts a single Origin from a parsed HTTP/1 head. Repeated fields refuse.
-pkg fn upgrade_origin_allowed(
-    policy: OriginPolicy,
+fn single_origin(
     input: Bytes,
     head: View[http1.Head],
-) -> bool noalloc {
+    strict: bool,
+) -> Result[Option[http1.Span], ()] noalloc {
     let mut origin: Option[http1.Span] = None
     for i in 0 .. head.count {
         let field = head.fields[i]
@@ -103,14 +178,50 @@ pkg fn upgrade_origin_allowed(
             string.as_bytes("origin"),
         ) {
             if origin != None {
-                return false
+                return Error(())
+            }
+            // The parser strips OWS. Allow only the usual optional space after the colon.
+            if strict {
+                let at = field.name.end + 1
+                let end = field.value.end
+                if field.value.start != at && !(field.value.start == at + 1 && input[at] == b' ')
+                    || input[end] != 13 && input[end] != 10 {
+                    return Error(())
+                }
             }
             origin = Some(field.value)
         }
     }
-    if let Some(span) = origin {
-        origin_allowed(policy, Some(list.slice(input, span.start, span.end)))
+    Ok(origin)
+}
+
+/// Borrows the exact canonical HTTPS Origin from a complete request, without normalization.
+pub fn canonical_origin(
+    input: Bytes,
+    head: View[http1.Head],
+) -> Option[View[Bytes]] in input noalloc {
+    let Ok(Some(span)) = single_origin(input, head, true) else {
+        return None
+    }
+    let value = list.slice(input, span.start, span.end)
+    if canonical_https(value) {
+        Some(value)
     } else {
-        origin_allowed(policy, None)
+        None
+    }
+}
+
+pkg fn upgrade_origin_allowed(
+    policy: OriginPolicy,
+    input: Bytes,
+    head: View[http1.Head],
+) -> bool noalloc {
+    if is_granted(policy) {
+        return false
+    }
+    match single_origin(input, head, false) {
+        Error(()) => false,
+        Ok(None) => origin_allowed(policy, None),
+        Ok(Some(span)) => origin_allowed(policy, Some(list.slice(input, span.start, span.end))),
     }
 }
