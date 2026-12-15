@@ -164,6 +164,7 @@ impl EditReceipt {
             UpdateOption::Locked => args.push("--locked".into()),
             UpdateOption::Offline => args.push("--offline".into()),
             UpdateOption::Frozen => args.push("--frozen".into()),
+            _ => {} // Source proposals have a separate, local acceptance path.
         }));
     }
 

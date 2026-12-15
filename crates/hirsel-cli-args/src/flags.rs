@@ -62,6 +62,16 @@ flags! {
     AddAs ["--as"] "ALIAS" => "Bind the dependency under this alias.";
     AddAllow ["--allow"] "KIND,..." => "Consent to these authority kinds and write them as the binding's ceiling; required when the package reaches any kind.";
     AddWorkspace ["--workspace"] => "Declare the binding in the workspace root's dependencies.";
+    Customize ["--customize"] "DIR" => "Copy a complete supplier release into a new editable workspace.";
+    Checks ["--checks"] "DIR" => "Use this private consumer package and its tests.";
+    Incoming ["--incoming"] "DIR" => "Compare this complete release with the recorded supplier.";
+    Trial ["--try"] => "Run the private checks on isolated copies and write a proposal.";
+    Draft ["--draft"] "DIR" => "Recheck this edited source tree against the same consumer.";
+    Accept ["--accept"] "DIGEST" => "Accept exactly the checked proposal with this digest.";
+    Retire ["--approve-removals"] => "Approve all removals in the accepted digest.";
+    ProposalRef ["--git-ref"] "REF" => "Advance this local proposal ref if the reviewed Git inputs still match.";
+    TrialBudget ["--budget"] "N,WORK,SECONDS,BYTES" => "Bound candidates, child commands, elapsed seconds and captured bytes.";
+    Repair ["--repair"] => "Try checked source fixes on a draft.";
     PackagePlan ["--plan"] => "Resolve the change without writing the manifest or lock.";
     AuditSince ["--since"] "REV" => "Report the authority the workspace's own packages gained or lost since this Git revision.";
     AuditRelease ["--release"] => "Audit production sources and bindings with the production lock.";

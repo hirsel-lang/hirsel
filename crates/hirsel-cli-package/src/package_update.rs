@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+mod custom;
 mod graph_delta;
 pub(crate) mod intent;
 pub(crate) mod plan;
@@ -363,6 +364,9 @@ pub fn run(
     compiler: hirsel_core_ids::CompilerIdentity,
     request: Request<UpdateOption>,
 ) -> Result<i32, Failure> {
+    if custom::requested(&request) {
+        return Ok(custom::run(compiler, request));
+    }
     let plan = request.options.contains(&UpdateOption::PackagePlan);
     let mut receipt = EditReceipt::new(
         "update",
@@ -381,6 +385,9 @@ pub(crate) fn execute(
     cwd: &Path,
     receipt: &mut EditReceipt,
 ) -> Result<(), Failure> {
+    if custom::owner(cwd).is_some() {
+        return Err("This workspace retains private checks. Use `hirsel update --incoming DIR --plan` before trying a release.".into());
+    }
     receipt.update_intent(cwd, &request);
     let plan_only = request.options.contains(&UpdateOption::PackagePlan);
     let mut settings = hirsel_config_schema::launch::Assignments::default();
@@ -396,6 +403,7 @@ pub(crate) fn execute(
             UpdateOption::Offline => offline = true,
             UpdateOption::PackagePlan | UpdateOption::Json => {}
             UpdateOption::PackageStore(store) => path = Some(PathBuf::from(store)),
+            _ => return Err("Source proposals require direct review.".into()),
         }
     }
     let target = Target::parse(request.positional.as_deref())?;

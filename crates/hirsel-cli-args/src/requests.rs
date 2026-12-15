@@ -160,6 +160,17 @@ pub enum AddOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateOption {
+    Customize(String),
+    Checks(String),
+    Incoming(String),
+    Trial,
+    Draft(String),
+    Accept(String),
+    Retire,
+    ProposalRef(String),
+    TrialBudget(String),
+    Repair,
+    Output(String),
     Setting(String),
     PackagePlan,
     Frozen,

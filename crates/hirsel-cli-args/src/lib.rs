@@ -332,7 +332,7 @@ commands! {
         Vendor(VendorOption), One: HELP, VendorArchive as Once, PackageStore as Once;
         exits Finite [Rejected, Missing];
     "update", "update [ALIAS|ID[@VERSION]] [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Refresh dependency bindings and select compatible roots.";
-        [PackageEdit] Update(UpdateOption), One: Setting as Repeatable, PackagePlan, PackageStore, Locked, Offline, Frozen, Libraries, HELP, Json;
+        [PackageEdit] Update(UpdateOption), One: Customize as Once, Checks as Once, Incoming as Once, Trial as Once, Draft as Once, Accept as Once, Retire as Once, ProposalRef as Once, TrialBudget as Once, Repair as Once, Output as Once, Setting as Repeatable, PackagePlan, PackageStore, Locked, Offline, Frozen, Libraries, HELP, Json;
     "remove", "remove ALIAS [--plan] [--offline] [--package-store DIR] [--libraries ROOT] [--json]", "Drop a dependency binding and the lock rows only it reached.";
         [PackageEdit] Remove(RemoveOption), One: Setting as Repeatable, PackagePlan, PackageStore, Offline, Libraries, HELP, Json;
     "audit", "audit [DIR] [--since REV] [--release] [--locked] [--offline] [--frozen] [--package-store DIR] [--libraries ROOT] [--json]", "Report the authority reached by dependencies, or what the workspace's own packages gained since a revision.";

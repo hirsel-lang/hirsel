@@ -1,0 +1,151 @@
+//! A release is a complete directory. Only the consumer controls the observer,
+//! the acceptance digest and the destination. A draft can contribute source.
+use super::{Failure, MANIFEST, Manifest, Request, UpdateOption, plan::digest};
+use crate::package_add::edit;
+use hirsel_cli_output::{ContractMode, Effect, Envelope};
+use hirsel_core_ids::CompilerIdentity;
+use hirsel_pkg::package_manifest::Package;
+use serde_json::{Value,json};
+use std::collections::{BTreeMap,BTreeSet};
+use std::fs;
+use std::path::{Path,PathBuf};
+mod tree;
+use tree::Tree;
+type Result<T> = std::result::Result<T,Failure>;
+const ORIGIN: &str = ".hirsel-origin.json";
+
+pub(super) fn owner(cwd:&Path)->Option<&Path>{
+    cwd.ancestors().find(|p|p.join(ORIGIN).exists())
+}
+
+pub(super) fn requested(request:&Request<UpdateOption>)->bool {
+    use UpdateOption::*;
+    request.options.iter().any(|o| !matches!(o,Setting(_)|PackagePlan|Frozen|Json|Locked|Offline|PackageStore(_)|Libraries(_)))
+        || (request.options.contains(&PackagePlan) && std::env::current_dir().is_ok_and(|p|owner(&p).is_some()))
+}
+
+#[derive(Default)]
+struct Options {
+    customize: Option<PathBuf>,
+    checks: Option<PathBuf>,
+    incoming: Option<PathBuf>,
+    output: Option<PathBuf>,
+    draft: Option<PathBuf>,
+    accept: Option<String>,
+    git: Option<String>,
+    retire: bool,
+    repair: bool,
+    plan: bool,
+    trial: bool,
+    budget: Option<String>,
+}
+
+impl Options {
+    fn parse(req: Request<UpdateOption>)->Result<Self>{
+        use UpdateOption::*;
+        let mut opts=Self::default();
+        if req.positional.is_some() {return Err("Use a complete release directory with --incoming.".into());}
+        for option in req.options {
+            match option {
+                Customize(v)=>opts.customize=Some(v.into()),
+                Checks(v)=>opts.checks=Some(v.into()),
+                Incoming(v)=>opts.incoming=Some(v.into()),
+                Output(v)=>opts.output=Some(v.into()),
+                Draft(v)=>opts.draft=Some(v.into()),
+                Accept(v)=>opts.accept=Some(v),
+                ProposalRef(v)=>opts.git=Some(v),
+                TrialBudget(v)=>opts.budget=Some(v),
+                Trial=>opts.trial=true,
+                PackagePlan=>opts.plan=true,
+                Retire=>opts.retire=true,
+                Repair=>opts.repair=true,
+                Json|Offline=>(),
+                _=>return Err("Source review requires local inputs with default settings.".into()),
+            }
+        }
+        let actions=[opts.customize.is_some(),opts.plan,opts.trial,opts.accept.is_some()];
+        if actions.iter().filter(|v|**v).count()!=1 || opts.checks.is_some()!=actions[0] ||
+            (actions[0] && opts.incoming.is_some()) || (opts.retire && !actions[3]) ||
+            ((actions[0] || opts.plan) && (opts.draft.is_some() || opts.repair || opts.git.is_some())) ||
+            (opts.plan && opts.output.is_some()) || (opts.repair && !opts.trial) {
+            return Err("Choose --customize DIR --checks DIR, --plan, --try or --accept DIGEST.".into());
+        }
+        Ok(opts)
+    }
+    fn output(&self)->Result<&Path>{self.output.as_deref().ok_or("Choose a new directory with --output DIR.".into())}
+}
+
+pub(super) fn run(compiler:CompilerIdentity,req:Request<UpdateOption>)->i32 {
+    let machine=req.options.contains(&UpdateOption::Json);
+    let mut envelope=Envelope::read("update");
+    let plan=req.options.contains(&UpdateOption::PackagePlan);
+    envelope.contract=if plan {ContractMode::Plan} else {ContractMode::Submit};
+    match Options::parse(req).and_then(|opts|execute(compiler,&opts)) {
+        Err(err)=>envelope.fail(hirsel_cli_output::Failure::input("source review",err)),
+        Ok(report)=>{
+            if !machine {println!("{}",serde_json::to_string_pretty(&report).expect("report serializes"));}
+            envelope.set_outcome(if plan {"Planned"} else {"Prepared"}, if plan {Effect::None} else {Effect::Committed});
+            envelope.set_result(report);
+        }
+    }
+    envelope.render(machine)
+}
+
+fn package(tree:&Tree)->Result<Package>{
+    let manifest=Manifest::parse(tree.bytes(MANIFEST)?,Path::new(MANIFEST))?;
+    if manifest.workspace.is_some(){return Err("Choose a complete single package.".into());}
+    manifest.package.ok_or("Missing package.".into())
+}
+
+fn release(tree:&Tree,path:&Path)->Result<Value>{
+    let p=package(tree)?;
+    let missing:Vec<_>=p.sources.keys().chain(p.test_sources.keys()).chain(&p.assets).filter(|k|!tree.0.contains_key(*k)).collect();
+    Ok(json!({"path":path.canonicalize()?,"root":tree.root(),"id":p.id.to_string(),"version":p.version.to_string(),
+        "manifest":std::str::from_utf8(tree.bytes(MANIFEST)?)?,"missing":missing,"supplier_tests":p.test_sources.keys().collect::<Vec<_>>()}))
+}
+
+fn workspace(mut state:Tree,source:&Tree,consumer:&Tree)->Result<Tree>{
+    let p=package(source)?;
+    let mut observer=consumer.clone();
+    observer.put(MANIFEST,edit::binding(consumer.bytes(MANIFEST)?,"subject",&p.id,&edit::Form::Member("../source"),Some(0))?);
+    state.put(MANIFEST,"pkg_v1.Workspace(members: [\"consumer\", \"source\"])\n");
+    state.replace("source",source);
+    state.replace("consumer",&observer);
+    Ok(state)
+}
+
+fn execute(compiler:CompilerIdentity,opts:&Options)->Result<Value>{
+    let limit=64*1024*1024;
+    if let Some(path)=&opts.customize {
+        let checks=opts.checks.as_deref().ok_or("Supply --checks DIR.")?;
+        let source=Tree::read(path,limit)?;
+        let consumer=Tree::read(checks,limit)?;
+        let origin=release(&source,path)?;
+        let mut state=workspace(Tree::default(),&source,&consumer)?;
+        state.replace("base",&source);
+        state.put(ORIGIN,serde_json::to_vec_pretty(&origin)?);
+        state.publish(opts.output()?,&[path,checks])?;
+        return Ok(json!({"state":"editable","supplier":origin,"consumer":consumer.root(),"output":opts.output,"checks_ran":false}));
+    }
+    let cwd=std::env::current_dir()?;
+    let root=owner(&cwd).ok_or("No recorded supplier. Select the exact base with --customize DIR --checks DIR and copy your edits into source/.")?;
+    let state=Tree::read(root,limit)?;
+    let base=state.sub("base");
+    let origin:Value=serde_json::from_slice(state.bytes(ORIGIN)?)?;
+    if origin["root"]!=base.root() {return Err("Supplier comparison incomplete. Restore the exact recorded base before retiring edits.".into());}
+    let local=state.sub("source");
+    let consumer=state.sub("consumer");
+    let mut report=json!({"state":"plan","checks_ran":false,"compiler":compiler.0.to_string(),
+        "workspace":state.root(),"supplier":origin,"local":local.root(),"local_changes":base.diff(&local),
+        "consumer":release(&consumer,&root.join("consumer"))?,"next":"Choose --incoming DIR --try --output DIR."});
+    if let Some(path)=&opts.incoming {
+        let incoming=Tree::read(path,limit)?;
+        report["incoming"]=release(&incoming,path)?;
+        report["supplier_changes"]=json!(base.diff(&incoming));
+        if package(&incoming)?.id!=package(&base)?.id { return Err("The incoming identity or major changed. Select a new supplier explicitly with --customize.".into()); }
+    } else {
+        report["missing"]=json!(["complete incoming release"]);
+    }
+    if opts.plan{return Ok(report);}
+    Err("Trials require a complete incoming release.".into())
+}
