@@ -445,6 +445,103 @@ pub(super) fn store_result(
     store_record(b, signature.record.unwrap(), address, values);
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Context {
+    Pinned,
+    Argument(Value),
+    Saved(Value),
+}
+
+impl Context {
+    pub(super) fn get(self, b: &mut FunctionBuilder<'_>) -> Value {
+        match self {
+            Self::Argument(ctx) => ctx,
+            Self::Pinned | Self::Saved(_) => b.ins().get_pinned_reg(types::I64),
+        }
+    }
+}
+
+pub(super) fn scalar_leaf(body: &Body) -> bool {
+    // A scalar leaf has no implicit context users (local calls or
+    // cleanup glue). Its checks can use the argument directly.
+    body.insts.iter().all(|inst| {
+        matches!(
+            inst,
+            Inst::Const { .. }
+                | Inst::ReadStatic { .. }
+                | Inst::Unary { .. }
+                | Inst::Binary { .. }
+                | Inst::Compare { .. }
+                | Inst::Convert { .. }
+                | Inst::IntArith { .. }
+                | Inst::MulAdd { .. }
+                | Inst::ScalarUnary { .. }
+                | Inst::Step { .. }
+                | Inst::BuiltinUse { .. }
+        )
+    })
+}
+
+pub(super) fn private_entries(
+    input: &c::Module,
+    symbols: &[String],
+    layouts: &[hirsel_core_layout::RecipeRow],
+    call_layouts: &CallLayouts,
+    object: &mut ObjectModule,
+    c_abi: CAbi,
+    allow_direct: bool,
+) -> Result<Vec<Option<(Signature, cranelift_module::FuncId)>>> {
+    let result_cases = c::result_cases::ResultCases::new(input, layouts);
+    // Local calls and recursion already have a pinned context.
+    let mut needs_private = vec![!allow_direct; input.functions.len()];
+    if allow_direct {
+        for body in input.functions.iter().filter_map(|f| f.body.as_ref()) {
+            for call in &body.calls {
+                if let Callee::Direct(id) = call.callee {
+                    needs_private[id.index()] = true;
+                }
+            }
+        }
+    }
+    input
+        .functions
+        .iter()
+        .zip(symbols)
+        .enumerate()
+        .map(|(i, (f, name))| {
+            let Some(body) = &f.body else {
+                return Ok(None);
+            };
+            // Saving the incoming register across a large body extends its
+            // live range through every branch, including cold exits.
+            if !f.pack_export && !needs_private[i] && body.insts.len() <= 512 && cfg::acyclic(body)
+            {
+                return Ok(None);
+            }
+            let sig = &input.signatures[f.signature.index()];
+            let ok = result_cases
+                .only_ok(c::FuncId(i as u32))
+                .then(|| call_layouts.ok_result(sig))
+                .flatten();
+            let signature = if f.pack_export {
+                Signature::pack_export(sig, object, c_abi)
+            } else {
+                Signature::body(sig, object, call_layouts, c_abi, ok)
+            }
+            .with_pinned_context(c_abi);
+            let suffix = if signature.ok.is_some() {
+                "ok-only"
+            } else {
+                "body"
+            };
+            let id = object
+                .declare_function(&format!("{name}.{suffix}"), Linkage::Local, &signature.clif)
+                .map_err(error)?;
+            Ok(Some((signature, id)))
+        })
+        .collect()
+}
+
 pub(super) fn install_context(b: &mut FunctionBuilder<'_>, context: Value) -> Value {
     let saved = b.ins().get_pinned_reg(types::I64);
     b.ins().set_pinned_reg(context);

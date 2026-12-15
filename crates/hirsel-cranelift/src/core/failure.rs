@@ -89,8 +89,7 @@ impl Function<'_, '_, '_> {
                 results.push(zero);
             }
             results.push(self.b.ins().iconst(types::I8, 1));
-            self.signature
-                .return_(&mut self.b, &results, self.result_storage);
+            self.return_with_context(&results);
             self.calls.results = results;
         }
         Ok(())

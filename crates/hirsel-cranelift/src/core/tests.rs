@@ -2,12 +2,14 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 fn fixture_body(object: &ObjectModule, function: cranelift_module::FuncId) -> bool {
-    object
-        .declarations()
-        .get_function_decl(function)
-        .name
-        .as_deref()
-        .is_some_and(|name| name.ends_with(".body"))
+    let declarations = object.declarations();
+    let decl = declarations.get_function_decl(function);
+    decl.name.as_deref().is_some_and(|name| {
+        name.ends_with(".body")
+            || (decl.linkage == Linkage::Preemptible
+                && declarations.get_name(&format!("{name}.body")).is_none()
+                && declarations.get_name(&format!("{name}.ok-only")).is_none())
+    })
 }
 
 #[derive(Default)]
@@ -721,6 +723,40 @@ fn body_clif(source: &str, codegen: hirsel_core_ids::CodegenProfile) -> String {
 }
 
 #[test]
+fn scalar_entry_checks_use_the_context_argument() {
+    let source = r#"core v1
+sig g0 = (u64, u64) -> (u64)
+inst n0 = test@0/scalar/checked [] []
+fn f0 = n0 g0 {
+b0(v0: u64, v1: u64):
+  step
+  v2: u64 = add v0, v1
+  return v2
+}
+"#;
+    let speed = body_clif(source, hirsel_core_ids::CodegenProfile::Speed);
+    assert!(speed.contains("uadd_overflow"), "{speed}");
+    assert!(!speed.contains("pinned_reg"), "{speed}");
+    let dev = body_clif(source, hirsel_core_ids::CodegenProfile::Dev);
+    assert!(dev.contains("get_pinned_reg"), "{dev}");
+}
+
+#[test]
+fn large_acyclic_bodies_keep_the_context_wrapper() {
+    for (steps, wrapped) in [(512, false), (513, true)] {
+        let source = format!(
+            "core v1\nsig g0 = (u64) -> (u64)\n\
+             inst n0 = test@0/steps/entry [] []\nfn f0 = n0 g0 {{\n\
+             b0(v0: u64):\n{}  return v0\n}}\n",
+            "  step\n".repeat(steps)
+        );
+        let clif = body_clif(&source, hirsel_core_ids::CodegenProfile::Speed);
+        assert!(clif.contains("return"), "{clif}");
+        assert_eq!(clif.contains("get_pinned_reg"), wrapped, "{clif}");
+    }
+}
+
+#[test]
 fn promoted_scalar_slots_and_step_free_loops_emit_clean_clif() {
     let source = "core v1\n\
         sig g0 = (u64) -> (u64)\n\
@@ -751,6 +787,10 @@ fn promoted_scalar_slots_and_step_free_loops_emit_clean_clif() {
           return v8\n\
         }\n";
     let speed = body_clif(source, hirsel_core_ids::CodegenProfile::Speed);
+    assert!(
+        !speed.contains("set_pinned_reg"),
+        "loop context must be saved and restored in the wrapper:\n{speed}"
+    );
     assert!(
         !speed.contains("ss0"),
         "scalar slot must be promoted:\n{speed}"

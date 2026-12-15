@@ -2,6 +2,7 @@
 const NATIVE: hirsel_core_layout::Target = hirsel_core_layout::Target::Aarch64Linux;
 hirsel_guard::install!();
 include!("support/native.rs");
+include!("support/context.rs");
 include!("support/poison.rs");
 #[path = "support/providers.rs"]
 mod providers;
@@ -121,9 +122,4 @@ fn consuming_growth_host_memory_refusal_is_a_reported_run_stop() {
 #[test]
 fn unaligned_fixed_copies_preserve_every_byte_and_both_canaries() {
     check_unaligned_copies();
-}
-
-#[test]
-fn inherited_failure_sites_through_core_and_generated_calls() {
-    check_failure_inheritance();
 }

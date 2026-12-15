@@ -1,6 +1,7 @@
 include!("support/native_host_target.rs");
 hirsel_guard::install!();
 include!("support/native.rs");
+include!("support/context.rs");
 include!("support/poison.rs");
 #[path = "support/providers.rs"]
 mod providers;
@@ -1408,9 +1409,4 @@ fn consuming_growth_keeps_the_carrier_and_original_payer_on_refusal() {
             optimize,
         );
     }
-}
-
-#[test]
-fn inherited_failure_sites_through_core_and_generated_calls() {
-    check_failure_inheritance();
 }

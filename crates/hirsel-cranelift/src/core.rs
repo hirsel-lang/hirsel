@@ -783,38 +783,15 @@ fn emit_with(
                 .map_err(error)?,
         );
     }
-    let result_cases = c::result_cases::ResultCases::new(input, layouts);
-    let private = input
-        .functions
-        .iter()
-        .zip(symbols)
-        .enumerate()
-        .map(|(i, (f, name))| {
-            if f.body.is_none() {
-                return Ok(None);
-            }
-            let sig = &input.signatures[f.signature.index()];
-            let ok = result_cases
-                .only_ok(c::FuncId(i as u32))
-                .then(|| call_layouts.ok_result(sig))
-                .flatten();
-            let signature = if f.pack_export {
-                abi::Signature::pack_export(sig, &object, c_abi)
-            } else {
-                abi::Signature::body(sig, &object, &call_layouts, c_abi, ok)
-            }
-            .with_pinned_context(c_abi);
-            let suffix = if signature.ok.is_some() {
-                "ok-only"
-            } else {
-                "body"
-            };
-            let id = object
-                .declare_function(&format!("{name}.{suffix}"), Linkage::Local, &signature.clif)
-                .map_err(error)?;
-            Ok(Some((signature, id)))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let private = abi::private_entries(
+        input,
+        symbols,
+        layouts,
+        &call_layouts,
+        &mut object,
+        c_abi,
+        fallback.is_none() && component.is_none(),
+    )?;
     drop(declarations);
     let static_setup = observer.enter("static_setup");
     let mut statics = Vec::new();
@@ -920,8 +897,7 @@ fn emit_with(
         };
         let (sig, body) = private[index]
             .as_ref()
-            .expect("defined function has a private entry");
-        let body = *body;
+            .map_or((public, functions[index]), |(sig, id)| (sig, *id));
         let context = &mut scratch.codegen;
         let builder_context = &mut scratch.frontend;
         object.clear_context(context);
@@ -955,6 +931,9 @@ fn emit_with(
                 body,
                 context.compiled_code().unwrap(),
             ));
+        }
+        if private[index].is_none() {
+            continue;
         }
         object.clear_context(context);
         context.func.signature = public.clif.clone();

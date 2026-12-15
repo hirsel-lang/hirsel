@@ -59,16 +59,41 @@ pub(super) fn cold_blocks(body: &Body) -> Vec<bool> {
 // dominating definitions available before their uses; loop parameters already
 // have their Cranelift values before any instruction is lowered.
 pub(super) fn order(body: &Body) -> Vec<usize> {
-    let mut seen = vec![false; body.blocks.len()];
-    let mut pending = vec![(0usize, false)];
     let mut result = Vec::with_capacity(body.blocks.len());
+    walk(body, |block| result.push(block));
+    result.reverse();
+    result
+}
+
+// A context saved in the body stays live across every loop iteration.
+// Keep the save in the caller's wrapper when there is a cycle.
+pub(super) fn acyclic(body: &Body) -> bool {
+    walk(body, |_| {})
+}
+
+fn walk(body: &Body, mut finish: impl FnMut(usize)) -> bool {
+    #[derive(Clone, Copy)]
+    enum State {
+        New,
+        Active,
+        Done,
+    }
+    let mut seen = vec![State::New; body.blocks.len()];
+    let mut acyclic = true;
+    let mut pending = vec![(0usize, false)];
     while let Some((b, exit)) = pending.pop() {
         if exit {
-            result.push(b);
+            seen[b] = State::Done;
+            finish(b);
             continue;
         }
-        if std::mem::replace(&mut seen[b], true) {
-            continue;
+        match seen[b] {
+            State::New => seen[b] = State::Active,
+            State::Active => {
+                acyclic = false;
+                continue;
+            }
+            State::Done => continue,
         }
         pending.push((b, true));
         let mut target = |block: BlockId| pending.push((block.index(), false));
@@ -99,6 +124,5 @@ pub(super) fn order(body: &Body) -> Vec<usize> {
             }
         }
     }
-    result.reverse();
-    result
+    acyclic
 }

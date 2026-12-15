@@ -879,22 +879,13 @@ b0(v0: u64):
         }),
     ];
     for optimize in [false, true] {
-        execute(
-            &module,
-            &[
-                (FuncId(0), vec![u64::MAX]),
-                (FuncId(0), vec![u64::MAX - 1]),
-                (FuncId(1), vec![u64::MAX]),
-                (FuncId(1), vec![5]),
-            ],
-            optimize,
-        );
         let runs = [
             (FuncId(0), vec![u64::MAX]),
             (FuncId(0), vec![u64::MAX - 1]),
             (FuncId(1), vec![u64::MAX]),
             (FuncId(1), vec![5]),
         ];
+        execute(&module, &runs, optimize);
         let cases: Vec<_> = runs
             .iter()
             .map(|(function, args)| NativeCase {
@@ -999,7 +990,13 @@ b0(v0: u64):
             let name = module
                 .identity(hirsel_core_ir::InstanceId(index as u32))
                 .symbol();
-            let function = file.symbol_by_name(&format!("{name}.body")).unwrap();
+            // Neither definition has a local caller. Optimized entries own
+            // their debug rows directly, without a second body symbol.
+            let body = format!("{name}.body");
+            assert_eq!(file.symbol_by_name(&body).is_none(), optimize);
+            let function = file
+                .symbol_by_name(if optimize { &name } else { &body })
+                .unwrap();
             let section = &debug.sections[sequence.range.section as usize];
             let alias = file.symbol_by_name(&section.symbol).unwrap();
             assert_eq!(alias.section_index(), function.section_index());

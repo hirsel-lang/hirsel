@@ -62,7 +62,8 @@ pub(super) struct Function<'a, 'b, 'c> {
     pub site_constants: &'c std::cell::RefCell<sites::Constants>,
     pub debug: bool,
     pub signature: &'c abi::Signature,
-    pub result_storage: Option<Value>,
+    result_storage: Option<Value>,
+    context: abi::Context,
     record_dest: Option<Value>,
     pub constants: &'c [Option<u64>],
     pub put_lanes_scratch: Option<ir::StackSlot>,
@@ -302,7 +303,17 @@ pub(super) fn emit(
         b.ins().stack_store(types::I64, inactive, obligation, 8);
         frame_obligations.insert(address, obligation);
     }
-    let params = b.block_params(entry).to_vec();
+    let mut params = b.block_params(entry).to_vec();
+    let context = if tables.private[id.index()].is_none() {
+        let ctx = params.remove(tables.c_abi.context_argument(signature.indirect).operand);
+        if abi::scalar_leaf(body) {
+            abi::Context::Argument(ctx)
+        } else {
+            abi::Context::Saved(abi::install_context(&mut b, ctx))
+        }
+    } else {
+        abi::Context::Pinned
+    };
     let result_storage = signature.indirect.then(|| params[0]);
     let caller_site = if signature.pack_export {
         b.ins().iconst(types::I64, 0)
@@ -312,7 +323,7 @@ pub(super) fn emit(
     let track_owner = input.track_pack_owners
         && c::source::inherits_site(&input.instances[function.instance.index()]);
     let caller_site_owner = if track_owner {
-        let context = b.ins().get_pinned_reg(types::I64);
+        let context = context.get(&mut b);
         sites::caller_site_owner(&mut b, true, context)
     } else {
         b.ins().iconst(types::I64, 0)
@@ -411,6 +422,7 @@ pub(super) fn emit(
         hash_state: None,
         regions: Default::default(),
         step_free: false,
+        context,
         frame_obligations,
         functions,
         statics,
@@ -475,15 +487,7 @@ pub(super) fn emit(
         let entry_high = f.high.clone();
         bind_non_entry_params(&f.b, &f.blocks, &mut f.values, &mut f.high);
         f.step_free = true;
-        f.emit_blocks(
-            &order,
-            &fills,
-            &repeat_fills,
-            &returns,
-            result_storage,
-            signature,
-            true,
-        )?;
+        f.emit_blocks(&order, &fills, &repeat_fills, &returns, true)?;
         f.emit_pending_raises()?;
         f.raise_lookup.clear();
         f.values = entry_values;
@@ -491,26 +495,10 @@ pub(super) fn emit(
         f.blocks = checked_blocks;
         bind_non_entry_params(&f.b, &f.blocks, &mut f.values, &mut f.high);
         f.step_free = false;
-        f.emit_blocks(
-            &order,
-            &fills,
-            &repeat_fills,
-            &returns,
-            result_storage,
-            signature,
-            true,
-        )?;
+        f.emit_blocks(&order, &fills, &repeat_fills, &returns, true)?;
         f.emit_failure_blocks()?;
     } else {
-        f.emit_blocks(
-            &order,
-            &fills,
-            &repeat_fills,
-            &returns,
-            result_storage,
-            signature,
-            false,
-        )?;
+        f.emit_blocks(&order, &fills, &repeat_fills, &returns, false)?;
         f.emit_failure_blocks()?;
     }
     f.b.seal_all_blocks();
@@ -561,8 +549,6 @@ impl Function<'_, '_, '_> {
         fills: &[Option<c::fills::Fill>],
         repeat_fills: &[Option<super::storage::RepeatFill>],
         returns: &c::extent::ReturnSlots,
-        result_storage: Option<Value>,
-        signature: &abi::Signature,
         switch_entry: bool,
     ) -> Result<()> {
         let body = self.body;
@@ -655,7 +641,7 @@ impl Function<'_, '_, '_> {
                     for &v in range.get(&body.pools.values).unwrap() {
                         self.push_abi_parts(v, &mut results, true);
                     }
-                    if let Some(record) = signature.record {
+                    if let Some(record) = self.signature.record {
                         if body.parked_returns.contains(&BlockId(i as u32)) {
                             results.extend(record.fields().iter().map(|&(_, t)| self.bits(t, 0)));
                         } else {
@@ -668,7 +654,7 @@ impl Function<'_, '_, '_> {
                         }
                     }
                     results.push(self.b.ins().iconst(types::I8, 0));
-                    signature.return_(&mut self.b, &results, result_storage);
+                    self.return_with_context(&results);
                     self.calls.results = results;
                 }
                 Terminator::Jump(e) => {
@@ -747,8 +733,16 @@ impl Function<'_, '_, '_> {
         Ok(())
     }
 
+    pub(super) fn return_with_context(&mut self, results: &[Value]) {
+        if let abi::Context::Saved(saved) = self.context {
+            self.b.ins().set_pinned_reg(saved);
+        }
+        self.signature
+            .return_(&mut self.b, results, self.result_storage);
+    }
+
     pub fn ctx(&mut self) -> Value {
-        self.b.ins().get_pinned_reg(types::I64)
+        self.context.get(&mut self.b)
     }
 
     pub fn get(&self, v: ValueId) -> Value {
