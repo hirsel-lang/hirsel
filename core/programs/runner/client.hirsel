@@ -95,6 +95,14 @@ pub opaque type Pending: codec + send {
 
 pub const STARTED_MAX: u64 = 64u64
 
+type FlightPhase: key = Queued | OnWire | LostAfterSend
+
+type FlightAddress =
+    Local(u64)
+    | NextPosition
+    | Learned(store.StreamId, u64)
+    | Pinned(store.StreamId, u64)
+
 type Flight {
     validate: Validator,
     tag: u64,
@@ -102,16 +110,12 @@ type Flight {
     key: Bytes,
     slot: Option[u32],
     kind: runner.Kind,
-    local: bool,
+    address: FlightAddress,
     arg: Bytes,
     ms: u64,
     until: u64,
     caller: store.Caller,
-    fixed: bool,
-    at: Option[(store.StreamId, u64)],
-    local_id: u64,
-    on_wire: bool,
-    sent: bool,
+    phase: FlightPhase,
 }
 
 type Landed {
@@ -251,6 +255,10 @@ fn callee[F, A, R](
     recovery_callee(f, kind, Recovered, args, reply)
 }
 
+fn uses_local_id(kind: runner.Kind, recovery: Option[runner.Recovery]) -> bool {
+    kind == Transact && (recovery == Some(Unrecovered) || recovery == Some(Participating))
+}
+
 fn recovery_callee[F, A, R](
     f: StaticFn[F],
     kind: runner.Kind,
@@ -267,11 +275,7 @@ fn recovery_callee[F, A, R](
         Ok(take k) => take k,
         Error(_) => fail("client: entry schema has no fingerprint")
     }
-    let local = match recovery {
-        Recovered => false,
-        _ => kind == Transact,
-    }
-    Callee(key: take key, kind: kind, local: local, args: args, reply: reply)
+    Callee(key: take key, kind, local: uses_local_id(kind, Some(recovery)), args, reply)
 }
 
 pub fn compute_entry[A: codec, R: codec](
@@ -728,12 +732,14 @@ fn disconnect(mut c: Client, visit: EventVisitor) waits {
     for lane in 0u64 .. list.len(c.lanes) {
         if let Some(take flight) = replace(mut c.lanes[lane].head, None) {
             let mut f = take flight
-            if f.sent && (f.local || f.kind == Granted) {
-                land(mut c, take f, Error(LocallyUnknown))
-            } else {
-                f.on_wire = false
-                c.lanes[lane].head = Some(take f)
+            if f.phase == OnWire {
+                if connection_local(f.address) || f.kind == Granted {
+                    land(mut c, take f, Error(LocallyUnknown))
+                    continue
+                }
+                f.phase = LostAfterSend
             }
+            c.lanes[lane].head = Some(take f)
         }
     }
     c.last_close_code = wire_client.shut_code(conn)
@@ -1079,7 +1085,11 @@ fn enqueue[A, R](
 ) {
     let ms: u64 = int.widen(deadline_ms)
     let until = std.clock.deadline_after_ms(host.mono_ns(c.clock), ms)
-    let fixed = at != None
+    let address: FlightAddress = match at {
+        Some((stream, p)) => Pinned(stream, p),
+        None if e.local => Local(0u64),
+        None => NextPosition,
+    }
     deque.push_back(
         mut c.lanes[lane].queue,
         Flight(
@@ -1089,37 +1099,22 @@ fn enqueue[A, R](
             key: clone(e.key),
             slot,
             kind: e.kind,
-            local: e.local,
+            address,
             arg: take arg,
             ms,
             until,
             caller: take caller,
-            fixed,
-            at,
-            local_id: 0u64,
-            on_wire: false,
-            sent: false,
+            phase: Queued,
         ),
     )
 }
 
 fn land(mut c: Client, take f: Flight, take result: Result[Landed, CallError]) {
-    let Flight(tag, held, key: take key, caller: take caller, fixed, at, arg: take arg, ..) = take f
-    let settled: Result[Landed, CallError] = match take result {
-        Error(_) if fixed => {
-            let (stream, p) = option.unwrap(at)
-            Error(Unsettled(Pending(
-                caller: take caller,
-                stream,
-                p,
-                key: clone(key),
-                arg: take arg,
-                policy: list.new(),
-            )))
-        },
-        take other => take other,
-    }
-    let done = Finished(tag, key: take key, result: take settled)
+    let Flight(tag, held, key: take key, ..) = take f
+    finish(mut c, held, Finished(tag, key: take key, result: take result))
+}
+
+fn finish(mut c: Client, held: bool, take done: Finished) {
     if held {
         c.held = Some(take done)
     } else {
@@ -1127,29 +1122,34 @@ fn land(mut c: Client, take f: Flight, take result: Result[Landed, CallError]) {
     }
 }
 
-// The error of a sent call whose outcome is not known. A different request must never reuse
-// an unresolved durable position, so the client's next call starts a fresh stream. An
-// anonymous Caller's rows end with its session, so nothing is left to ask.
-fn unresolved(mut c: Client, lane: u64, f: Flight) -> CallError {
-    if f.fixed {
-        return LocallyUnknown
+// A refused retry cannot disprove the first delivery. Pinned settlements already
+// carry that uncertainty, even when the new attempt never left the queue.
+fn reject(mut c: Client, lane: u64, take f: Flight, take why: CallError) {
+    let owed: Option[(store.StreamId, u64)] = match f.address {
+        Pinned(stream, p) => Some((stream, p)),
+        _ if f.phase == Queued => {
+            land(mut c, take f, Error(take why))
+            return
+        },
+        _ => {
+            let stream = c.lanes[lane].stream
+            c.lanes[lane].stream = wire_client.mint_stream(c.destination.random, stream.t)
+            c.lanes[lane].next_p = 0u64
+            match f.address {
+                Learned(on, p) if f.kind == Transact && f.caller.issuer != 1u8 => Some((on, p)),
+                _ => None,
+            }
+        },
     }
-    let stream = c.lanes[lane].stream
-    c.lanes[lane].stream = wire_client.mint_stream(c.destination.random, stream.t)
-    c.lanes[lane].next_p = 0u64
-    if f.kind == Transact && !f.local && f.caller.issuer != 1u8 {
-        if let Some((stream, p)) = f.at {
-            return Unsettled(Pending(
-                caller: clone(f.caller),
-                stream,
-                p,
-                key: clone(f.key),
-                arg: clone(f.arg),
-                policy: list.new(),
-            ))
-        }
+    let Flight(tag, held, key: take key, caller: take caller, arg: take arg, ..) = take f
+    let error: CallError = match owed {
+        Some((on, p)) => {
+            let pending = pending_call(take caller, on, p, clone(key), take arg, list.new())
+            Unsettled(take pending)
+        },
+        None => LocallyUnknown,
     }
-    LocallyUnknown
+    finish(mut c, held, Finished(tag, key: take key, result: Error(take error)))
 }
 
 fn await_held(mut c: Client, lane: u64, visit: EventVisitor) -> Finished waits {
@@ -1177,12 +1177,7 @@ fn await_held(mut c: Client, lane: u64, visit: EventVisitor) -> Finished waits {
                 },
                 Error(take why) => {
                     if let Some(take f) = replace(mut c.lanes[lane].head, None) {
-                        if f.sent {
-                            let cut = unresolved(mut c, lane, f)
-                            land(mut c, take f, Error(take cut))
-                        } else {
-                            land(mut c, take f, Error(take why))
-                        }
+                        reject(mut c, lane, take f, take why)
                     }
                 },
             }

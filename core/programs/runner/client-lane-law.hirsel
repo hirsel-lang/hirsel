@@ -46,12 +46,14 @@ type LanePeer: send {
     lanes: u64,
 }
 
-fn lane_peer(take job: LanePeer) waits {
-    let mut peer = take job
+fn lane_connection(
+    mut listener: Listener,
+    clock: Clock,
+) -> (std.wsock.Reader, std.wsock.Writer, std.wsock.Outbound) waits {
     let config = std.wsock.defaults(std.http_origin.native_origin())
     let pool = result.unwrap(std.wsock.pending(config))
     let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
-    let (take socket, remote) = result.unwrap(host.accept(mut peer.listener, Never))
+    let (take socket, remote) = result.unwrap(host.accept(mut listener, Never))
     let std.wsock.Upgraded(
         reader: take reader,
         writer: take writer,
@@ -63,22 +65,20 @@ fn lane_peer(take job: LanePeer) waits {
         take pending,
         remote.ip,
         config,
-        peer.clock,
-        host.mono_ns(peer.clock),
+        clock,
+        host.mono_ns(clock),
     ))
     let mut r = take reader
     let mut w = take writer
     let mut out = result.unwrap(std.wsock.outbound(Server, config, None))
-    let Hello(
-        ..,
-    ) = result.unwrap(wire_client.receive(mut r, mut w, mut out, peer.clock, Never)) else {
+    let Hello(..) = result.unwrap(wire_client.receive(mut r, mut w, mut out, clock, Never)) else {
         fail("expected one Hello")
     }
     std.wsock.hello_accepted(take opening)
     event_client_send(
         mut w,
         mut out,
-        peer.clock,
+        clock,
         Welcome(
             store.Caller(issuer: 2u8, subject: b"lanes"),
             1u64,
@@ -95,7 +95,16 @@ fn lane_peer(take job: LanePeer) waits {
             runner.QueueLimits(item_bytes: 4096u32, positions: 64u32, retained_bytes: 16777216u64),
         ),
     )
-    event_client_send(mut w, mut out, peer.clock, Placed(Ready(0u32)))
+    event_client_send(mut w, mut out, clock, Placed(Ready(0u32)))
+    (take r, take w, take out)
+}
+
+fn lane_peer(take job: LanePeer) waits {
+    let mut peer = take job
+    let (take reader, take writer, take output) = lane_connection(mut peer.listener, peer.clock)
+    let mut r = take reader
+    let mut w = take writer
+    let mut out = take output
     let mut streams: Map[u64, store.StreamId] = map.new()
     let mut distinct: std.set.Set[store.StreamId] = std.set.new()
     for wave in 0u64 .. 2u64 {
@@ -257,6 +266,156 @@ fn started_wire_lanes(
         result.unwrap(task.join(take peer))
     }
     Ok(())
+}
+
+fn grant_lane_call(
+    mut r: std.wsock.Reader,
+    mut w: std.wsock.Writer,
+    mut out: std.wsock.Outbound,
+    clock: Clock,
+    size: u64,
+) -> runner.CallStart waits {
+    loop {
+        match result.unwrap(event_client_receive(mut r, mut w, mut out, clock, Never)) {
+            Window(epoch, want, calls, spent, _) if want.calls > 0u32 => {
+                assert(want.calls == 1u32 && want.byte_count == size)
+                let grant = runner.CallCredit(
+                    calls: calls + 1u64,
+                    byte_count: spent + size,
+                    share_calls: 1u32,
+                    share_bytes: size,
+                )
+                event_client_send(mut w, mut out, clock, Credit(epoch, grant))
+            },
+            Window(..) => (),
+            Call(take items, _) => {
+                assert(list.len(items) == 1u64)
+                let mut sent = take items
+                return option.unwrap(list.pop(mut sent))
+            },
+            _ => fail("unexpected client frame"),
+        }
+    }
+}
+
+fn retry_refusal_peer(take job: (Listener, Clock)) waits {
+    let (take socket, clock) = take job
+    let mut listener = take socket
+    let mut first: Option[(store.StreamId, u64)] = None
+    for attempt in 0u64 .. 2u64 {
+        let (take reader, take writer, take output) = lane_connection(mut listener, clock)
+        let mut r = take reader
+        let mut w = take writer
+        let mut out = take output
+        let Window(
+            epoch,
+            want,
+            _,
+            _,
+            _,
+        ) = result.unwrap(event_client_receive(mut r, mut w, mut out, clock, Never)) else {
+            fail("expected initial demand")
+        }
+        let size = runner.CALL_ITEM_HEADER_BYTES + 1u64
+        assert(want.calls == 1u32 && int.widen(want.head_bytes) == size)
+        event_client_send(mut w, mut out, clock, WindowRefused(epoch, want.head_bytes, 1u32))
+        let StreamStart(_, item) = grant_lane_call(mut r, mut w, mut out, clock, size) else {
+            fail("expected a stream call")
+        }
+        assert(item.arg == b"\x07" && item.p == 0u64)
+        if attempt == 0u64 {
+            first = Some((item.stream, item.p))
+            continue
+        }
+        assert(first == Some((item.stream, item.p)))
+        let done = runner.Done(stream: item.stream, p: item.p, outcome: Returned(b"\x09"))
+        event_client_send(mut w, mut out, clock, reply_batch([take done], list.new()))
+    }
+}
+
+@test
+fn refused_retry_preserves_settlement(clock: Clock, random: Random, tasks: Tasks, net: Net) waits {
+    let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0u16), 2u16))
+    let peer = task.spawn(tasks, bytes 1048576u64, (take listener, clock), retry_refusal_peer)
+    let entry: Callee[u8, u8] = remote_callee(b"retry", 1u64, 2u64, Transact, Some(Recovered))
+    let mut c = result
+        .unwrap(lane_client(tasks, net, clock, random, address, [entry_key(entry)], 1u32))
+    let original = resume_at(c)
+    let Error(WindowRefused(size, 1u32)) = call(mut c, entry, 6u8, 5000u32) else {
+        fail("unsent refusal was lost")
+    }
+    assert(int.widen(size) == runner.CALL_ITEM_HEADER_BYTES + 1u64)
+    assert(resume_at(c).stream == original.stream && resume_at(c).next == 0u64)
+    let Error(Unsettled(take pending)) = call(mut c, entry, 7u8, 5000u32) else {
+        fail("a refused retry hid possible delivery")
+    }
+    let fresh = resume_at(c)
+    assert(fresh.stream != original.stream && fresh.next == 0u64)
+    let Error(Unsettled(take pinned)) = settle(mut c, entry, take pending, 0u32) else {
+        fail("expired settlement lost the pending call")
+    }
+    let Ok(Replied(answer: Returned(9u8), ..)) = settle(mut c, entry, take pinned, 5000u32) else {
+        fail("settlement did not recover the original reply")
+    }
+    assert(resume_at(c).stream == fresh.stream && resume_at(c).next == 0u64)
+    close(take c)
+    result.unwrap(task.join(take peer))
+}
+
+fn cancellable_calls(take job: (Tasks, Net, Clock, Random, Addr)) waits {
+    let (tasks, net, clock, random, address) = take job
+    let entry: Callee[u8, u8] = remote_callee(b"local", 1u64, 2u64, Transact, Some(Participating))
+    let mut c = result
+        .unwrap(lane_client(tasks, net, clock, random, address, [entry_key(entry)], 1u32))
+    let Error(LocallyUnknown) = call(mut c, entry, 1u8, 5000u32) else {
+        fail("abandoned local call lost its uncertainty")
+    }
+    result.unwrap(start(mut c, 0u64, entry, 2u8, 5000u32, 2u64))
+    let _ = call(mut c, entry, 3u8, 5000u32)
+    fail("queued call returned before cancellation")
+}
+
+@test
+fn cancel_with_local_call_in_flight(clock: Clock, random: Random, tasks: Tasks, net: Net) waits {
+    let (take socket, address) = result.unwrap(host.listen(net, std.net.localhost(0u16), 1u16))
+    let mut listener = take socket
+    let caller = task.spawn(
+        tasks,
+        bytes 8388608u64,
+        (tasks, net, clock, random, address),
+        cancellable_calls,
+    )
+    let (take reader, take writer, take output) = lane_connection(mut listener, clock)
+    let mut r = take reader
+    let mut w = take writer
+    let mut out = take output
+    for id in 1u64 .. 3u64 {
+        let LocalStart(
+            _,
+            item,
+        ) = grant_lane_call(
+            mut r,
+            mut w,
+            mut out,
+            clock,
+            runner.LOCAL_ITEM_HEADER_BYTES + 1u64,
+        ) else {
+            fail("expected local call")
+        }
+        assert(item.id == id && list.len(item.arg) == 1u64 && int.widen(item.arg[0u64]) == id)
+        if id == 1u64 {
+            let done = runner.LocalDone(id, outcome: Abandoned)
+            event_client_send(mut w, mut out, clock, reply_batch(list.new(), [take done]))
+        }
+    }
+    let Error(Cancelled(_)) = task.cancel_join(take caller) else {
+        fail("client did not cancel")
+    }
+    match event_client_receive(mut r, mut w, mut out, clock, tls_until(clock, 5000u64)) {
+        Error(Eof) => (),
+        Error(Network(Reset)) => (),
+        _ => fail("cancellation did not close the carrier before the queued call"),
+    }
 }
 
 type NonKeyScore: codec + shareable + send {

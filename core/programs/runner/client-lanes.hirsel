@@ -1,5 +1,21 @@
+fn connection_local(address: FlightAddress) -> bool {
+    match address {
+        Local(_) => true,
+        _ => false,
+    }
+}
+
+fn stream_position(address: FlightAddress) -> Option[(store.StreamId, u64)] {
+    match address {
+        Learned(on, p) => Some((on, p)),
+        Pinned(on, p) => Some((on, p)),
+        NextPosition => None,
+        Local(_) => None,
+    }
+}
+
 fn item_bytes(f: Flight, frame_max: u64) -> u64 {
-    let metadata = if f.local {
+    let metadata = if connection_local(f.address) {
         runner.LOCAL_ITEM_HEADER_BYTES
     } else {
         runner.CALL_ITEM_HEADER_BYTES
@@ -28,14 +44,11 @@ fn expire(mut c: Client, visit: EventVisitor) waits {
             let Some(take f) = replace(mut c.lanes[lane].head, None) else {
                 break
             }
-            if f.sent {
+            if f.phase != Queued {
                 disconnect(mut c, visit)
-                let cut = unresolved(mut c, lane, f)
-                land(mut c, take f, Error(take cut))
-            } else {
-                let ms = f.ms
-                land(mut c, take f, Error(Deadline(ms)))
             }
+            let ms = f.ms
+            reject(mut c, lane, take f, Deadline(ms))
         }
     }
 }
@@ -47,14 +60,12 @@ fn end_disconnected(mut c: Client, changed: bool) {
             let Some(take f) = replace(mut c.lanes[lane].head, None) else {
                 break
             }
-            let why = if f.sent {
-                unresolved(mut c, lane, f)
-            } else if changed {
+            let why: CallError = if changed {
                 CallerChanged
             } else {
                 Closed
             }
-            land(mut c, take f, Error(take why))
+            reject(mut c, lane, take f, take why)
         }
     }
 }
@@ -65,7 +76,7 @@ fn ready_head(mut c: Client, lane: u64, now: u64) -> bool {
         let Some(take f) = replace(mut c.lanes[lane].head, None) else {
             return false
         }
-        if f.on_wire || (f.sent && now >= f.until) {
+        if f.phase == OnWire || (f.phase == LostAfterSend && now >= f.until) {
             c.lanes[lane].head = Some(take f)
             return false
         }
@@ -85,12 +96,10 @@ fn ready_head(mut c: Client, lane: u64, now: u64) -> bool {
             c.lanes[lane].head = Some(take f)
             return true
         }
-        let settled = if f.sent {
-            Error(unresolved(mut c, lane, f))
-        } else {
-            take result
+        match take result {
+            Error(take why) => reject(mut c, lane, take f, take why),
+            Ok(take refused) => land(mut c, take f, Ok(take refused)),
         }
-        land(mut c, take f, take settled)
     }
 }
 
@@ -168,18 +177,17 @@ fn advance(mut c: Client) -> bool waits {
 fn send_calls(mut c: Client, chosen: List[u64], now: u64, charge: runner.WindowWant) -> bool waits {
     let mut items: List[runner.CallStart] = list.new()
     for lane in chosen {
-        let stream_at = (c.lanes[lane].stream, c.lanes[lane].next_p)
         let mut f = option.unwrap(replace(mut c.lanes[lane].head, None))
         let slot = option.unwrap(f.slot)
         let deadline_ms: u32 = int.narrow((f.until - now + 999999u64) / 1000000u64)
-        if f.local {
+        if connection_local(f.address) {
             c.next_local += 1u64
-            f.local_id = c.next_local
+            f.address = Local(c.next_local)
             list.push(
                 mut items,
                 runner
                     .inline_local(runner.LocalItem(
-                    id: f.local_id,
+                    id: c.next_local,
                     slot,
                     deadline_ms,
                     arg: clone(f.arg),
@@ -187,8 +195,15 @@ fn send_calls(mut c: Client, chosen: List[u64], now: u64, charge: runner.WindowW
                 )),
             )
         } else {
-            let (stream, p) = option.unwrap_or(f.at, stream_at)
-            f.at = Some((stream, p))
+            let (stream, p) = match stream_position(f.address) {
+                Some(at) => at,
+                None => {
+                    let stream = c.lanes[lane].stream
+                    let p = c.lanes[lane].next_p
+                    f.address = Learned(stream, p)
+                    (stream, p)
+                },
+            }
             list.push(
                 mut items,
                 runner
@@ -214,8 +229,7 @@ fn send_calls(mut c: Client, chosen: List[u64], now: u64, charge: runner.WindowW
     c.window.spent_bytes += charge.byte_count
     for lane in chosen {
         if let Some(mut f) = c.lanes[lane].head {
-            f.on_wire = true
-            f.sent = true
+            f.phase = OnWire
         }
     }
     true
@@ -237,16 +251,14 @@ fn reply_lane(
         let Some(f) = view lanes[lane].head else {
             continue
         }
-        if !f.on_wire {
+        if f.phase != OnWire {
             continue
         }
-        let want: ReplyTarget = if f.local {
-            ConnectionLocal(f.local_id, f.validate)
-        } else {
-            match f.at {
-                Some((on, p)) => Stored(on, p, f.kind, f.validate),
-                None => NoReply,
-            }
+        let want: ReplyTarget = match f.address {
+            Local(id) => ConnectionLocal(id, f.validate),
+            Learned(on, p) => Stored(on, p, f.kind, f.validate),
+            Pinned(on, p) => Stored(on, p, f.kind, f.validate),
+            NextPosition => NoReply,
         }
         if match_reply(want, id, outcome)? {
             return Ok(Some(lane))
@@ -260,12 +272,12 @@ fn accept_replies(mut c: Client, take replies: List[ReplyRow]) {
     for take row in take replies {
         let ReplyRow(lane, outcome: take answer) = take row
         let f = option.unwrap(replace(mut c.lanes[lane].head, None))
-        if f.local {
+        if connection_local(f.address) {
             if let Abandoned = answer {
                 land(mut c, take f, Error(LocallyUnknown))
                 continue
             }
-        } else if let Some((on, p)) = f.at {
+        } else if let Some((on, p)) = stream_position(f.address) {
             if on == c.lanes[lane].stream
                 && p == c.lanes[lane].next_p
                 && wire_client.consumed(f.kind, answer) {
@@ -283,17 +295,13 @@ fn refuse_demand(mut c: Client, size: u32, limit: u32) {
         let matches = match c.lanes[lane].head {
             Some(
                 f,
-            ) => !f.on_wire && item_bytes(f, int.widen(c.window.frame_max)) == int.widen(size),
+            ) => f.phase != OnWire
+                && item_bytes(f, int.widen(c.window.frame_max)) == int.widen(size),
             None => false,
         }
         if matches {
             let flight = option.unwrap(replace(mut c.lanes[lane].head, None))
-            let why = if flight.sent {
-                unresolved(mut c, lane, flight)
-            } else {
-                WindowRefused(size, limit)
-            }
-            land(mut c, take flight, Error(take why))
+            reject(mut c, lane, take flight, WindowRefused(size, limit))
             return
         }
     }
@@ -362,16 +370,15 @@ fn absorb(
             let mut local = false
             for lane in 0u64 .. list.len(c.lanes) {
                 if let Some(f) = c.lanes[lane].head {
-                    if !f.sent {
+                    if f.phase == Queued {
                         continue
                     }
                 } else {
                     continue
                 }
                 let f = option.unwrap(replace(mut c.lanes[lane].head, None))
-                local = local || f.local
-                let cut = unresolved(mut c, lane, f)
-                land(mut c, take f, Error(take cut))
+                local = local || connection_local(f.address)
+                reject(mut c, lane, take f, LocallyUnknown)
                 in_flight = true
             }
             if local {
