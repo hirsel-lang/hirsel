@@ -21,8 +21,12 @@
 //   key's decoded length, an issue's admission;
 // - comparison bytes: `1 + min(label, name)` per field name tried; map keys
 //   pay the reader's `1 + shorter` per key comparison;
-// - a hook transfer debits one validation step per input value, then needs
-//   its `seq(n, 8)` bytes inside `validation_bytes`.
+// - a hook transfer debits one validation step per byte of the hooked
+//   record's canonical image (8 per integer, 1 per bool, 8 plus its length per
+//   string, 8 plus its items per list, 8 plus `8 + key + value` per map entry,
+//   8 plus its payload per option, its fields per record), then needs that
+//   many bytes inside `validation_bytes`; the hook then runs under the hook
+//   schedule (see `exec`).
 // Cancellation is polled once before the read and before every value.
 
 /// The nine logical limits of one validation.
@@ -82,11 +86,13 @@ pub type Schema: send {
 
 /// What a hook's `Issue(k)` files: entry `k` of the witness's finding table.
 /// `field` names a field of the hooked record as the primary origin and the
-/// last path step; `None` names the record itself.
+/// last path step; `None` names the record itself. `price` is what filing it
+/// costs the hook.
 pub type Finding: send {
     code: String,
     message: String,
     field: Option[u32],
+    price: exec.Price,
 }
 
 /// What validation consumes from the compiled package: the schema, the rules
@@ -107,6 +113,7 @@ pub type Refusal: send + key =
     | HookIndex(u32)
     | Rules(exec.Malformed)
     | FindingIndex(function: u32, op: u32)
+    | FindingPrice(u32)
 
 /// `Syntax` carries the reader's refusal code (`source.lex`).
 pub type Code: send + key =
@@ -163,15 +170,25 @@ pub type Checked {
 
 type Stop = Full | Over(LimitKind) | Halt | Denied
 
-/// A hooked occurrence: its projection, its record's span and each field's
-/// value span (the record's for an omitted field), and its schema path.
+/// A hooked occurrence: its projection and canonical image size, its
+/// record's span and each field's value span (the record's for an omitted
+/// field), and its schema path.
 type Pending {
     hook: u32,
     record: u32,
     span: source.lex.Span,
-    input: List[i64],
+    input: exec.Hooked,
+    image: u64,
     fields: List[source.lex.Span],
     path: List[String],
+}
+
+/// A checked value: its hook projection word, its canonical image size and,
+/// for a string, its decoded bytes.
+type Seen {
+    word: i64,
+    size: u64,
+    text: Option[Bytes],
 }
 
 type State {
@@ -247,6 +264,14 @@ pub fn check(w: Witness) -> Result[(), Refusal] {
             i += 1
         }
         g += 1
+    }
+    let mut k: u64 = 0
+    while k < list.len(w.findings) {
+        let price = w.findings[k].price
+        if price.held > price.peak {
+            return Error(FindingPrice(int.narrow(k)))
+        }
+        k += 1
     }
     Ok(())
 }
@@ -400,22 +425,22 @@ fn hooks(
     cancel: scoped[view] fn(u64) -> bool,
 ) -> (Verdict, bool) {
     let room = r.limits.validation_bytes
-    let pending = replace(mut r.pending, list.new())
+    let mut prices: List[exec.Price] = list.new()
+    for found in w.findings {
+        list.push(mut prices, found.price)
+    }
+    let mut pending = replace(mut r.pending, list.new())
     let mut i: u64 = 0
     while i < list.len(pending) {
-        let p = view pending[i]
-        let n = list.len(p.input)
-        if !meter.debit(mut v, n) {
+        if !meter.debit(mut v, pending[i].image) {
             return (Limit(ValidationSteps), false)
         }
-        let cap = match meter.seq(n, 8) {
-            Some(c) => int.checked_sub(room, c),
-            None => None,
-        }
-        let Some(cap) = cap else {
+        let Some(cap) = int.checked_sub(room, pending[i].image) else {
             return (Limit(ValidationBytes), false)
         }
-        let run = exec.run(w.rules, p.hook, p.input, meter.left(v), cap, cancel)
+        pending[i].input.room = r.limits.diagnostics - list.len(r.issues)
+        let p = view pending[i]
+        let run = exec.hook(w.rules, p.hook, p.input, prices, meter.left(v), cap, cancel)
         held += run.held
         let _ = meter.debit(mut v, run.taken)
         let mut k: u64 = 0
@@ -450,6 +475,9 @@ fn hooks(
             },
             Cancelled => {
                 return (Cancelled, false)
+            },
+            Full => {
+                return stopped(r, Full)
             },
             Activations | Failed(_) | Fault(_) => {
                 return (ValidatorFault(p.hook), false)
@@ -527,6 +555,32 @@ fn price(count: u64, each: u64) -> u64 noalloc {
     option.unwrap_or(int.checked_mul(count, each), MAX)
 }
 
+/// A value with no text.
+fn word(w: i64, size: u64) -> Seen {
+    Seen(word: w, size: size, text: None)
+}
+
+/// A canonical image size grown by `n`, saturating.
+fn grown(size: u64, n: u64) -> u64 noalloc {
+    option.unwrap_or(int.checked_add(size, n), MAX)
+}
+
+/// The decoded length of a map key the reader already admitted.
+fn key_len(doc: source.hcfg.Document, at: source.hcfg.NodeId) -> u64 {
+    let mut id = at
+    while kind(doc, id) == source.hcfg.GROUP {
+        id = source.hcfg.child(doc, id, 0)
+    }
+    let mut out: Bytes = list.new()
+    let _ = source.lex.decode(
+        doc.source,
+        source.hcfg.token(doc, source.hcfg.node(doc, id).token),
+        mut out,
+        MAX,
+    )
+    list.len(out)
+}
+
 fn project(v: u64) -> i64 noalloc {
     match int.try_narrow::[u64, i64](v) {
         Some(x) => x,
@@ -565,7 +619,12 @@ fn document(
         emit(mut r, Root, at, None, admit)?
         return Ok(false)
     }
-    Ok(record(doc, s, mut r, root, s.root, at, admit, cancel)? != None)
+    Ok(
+        match record(doc, s, mut r, root, s.root, at, admit, cancel)? {
+            Some(_) => true,
+            None => false,
+        },
+    )
 }
 
 /// One value node of `shape`; `Some` carries its hook projection.
@@ -577,7 +636,7 @@ fn value(
     shape: u32,
     admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
-) -> Result[Option[i64], Stop] {
+) -> Result[Option[Seen], Stop] {
     poll(mut r, cancel)?
     let mut id = at
     while kind(doc, id) == source.hcfg.GROUP {
@@ -598,7 +657,7 @@ fn value(
                     return Ok(None)
                 }
                 spend(mut r.decoded, 8, DecodedBytes)?
-                return Ok(Some(project(i.magnitude)))
+                return Ok(Some(word(project(i.magnitude), 8)))
             }
         },
         Str => {
@@ -612,20 +671,22 @@ fn value(
                 ) {
                     return Error(Over(DecodedBytes))
                 }
-                r.decoded -= list.len(out)
-                return Ok(Some(project(list.len(out))))
+                let n = list.len(out)
+                r.decoded -= n
+                return Ok(Some(Seen(word: project(n), size: grown(8, n), text: Some(take out))))
             }
         },
         Bool => {
             if literal == source.lex.BOOL {
                 spend(mut r.decoded, 1, DecodedBytes)?
-                return Ok(Some(
+                return Ok(Some(word(
                     if spelled(doc, n, "true") {
                         1
                     } else {
                         0
                     },
-                ))
+                    1,
+                )))
             }
         },
         ListOf(e) => {
@@ -640,12 +701,17 @@ fn value(
         },
         OptionOf(e) => {
             if n.kind == source.hcfg.NAME && spelled(doc, n, "None") {
-                return Ok(Some(0))
+                return Ok(Some(word(0, 8)))
             }
             if n.kind == source.hcfg.CALL && n.count == 1 && spelled(doc, n, "Some") {
                 let inner = source.hcfg.child(doc, id, 0)
                 if kind(doc, inner) != source.hcfg.LABELLED {
-                    return value(doc, s, mut r, inner, e, admit, cancel)
+                    return Ok(
+                        match value(doc, s, mut r, inner, e, admit, cancel)? {
+                            Some(x) => Some(Seen(word: x.word, size: grown(8, x.size), text: None)),
+                            None => None,
+                        },
+                    )
                 }
             }
         },
@@ -677,20 +743,26 @@ fn items(
     e: u32,
     admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
-) -> Result[Option[i64], Stop] {
+) -> Result[Option[Seen], Stop] {
     let count = source.hcfg.node(doc, id).count
     let n: u64 = int.widen(count)
     collection(r, n)?
     pay(admit, price(n, 96))?
     let mut valid = true
+    let mut size: u64 = 8
     for k in 0u32 .. count {
-        if value(doc, s, mut r, source.hcfg.child(doc, id, k), e, admit, cancel)? == None {
-            valid = false
+        match value(doc, s, mut r, source.hcfg.child(doc, id, k), e, admit, cancel)? {
+            Some(x) => {
+                size = grown(size, x.size)
+            },
+            None => {
+                valid = false
+            },
         }
     }
     Ok(
         if valid {
-            Some(project(n))
+            Some(word(project(n), size))
         } else {
             None
         },
@@ -705,7 +777,7 @@ fn pairs(
     e: u32,
     admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
-) -> Result[Option[i64], Stop] {
+) -> Result[Option[Seen], Stop] {
     let count = source.hcfg.node(doc, id).count
     let n: u64 = int.widen(count)
     collection(r, n)?
@@ -742,15 +814,22 @@ fn pairs(
     for d in repeats {
         emit(mut r, DuplicateKey, d.later, Some(d.first), admit)?
     }
+    let mut size: u64 = 8
     for k in 0u32 .. count {
         let pair = source.hcfg.child(doc, id, k)
-        if value(doc, s, mut r, source.hcfg.child(doc, pair, 1), e, admit, cancel)? == None {
-            valid = false
+        match value(doc, s, mut r, source.hcfg.child(doc, pair, 1), e, admit, cancel)? {
+            Some(x) => {
+                let key = key_len(doc, source.hcfg.child(doc, pair, 0))
+                size = grown(grown(grown(size, 8), key), x.size)
+            },
+            None => {
+                valid = false
+            },
         }
     }
     Ok(
         if valid {
-            Some(project(n))
+            Some(word(project(n), size))
         } else {
             None
         },
@@ -767,7 +846,7 @@ fn record(
     at: source.lex.Span,
     admit: scoped fn(u64) -> bool,
     cancel: scoped[view] fn(u64) -> bool,
-) -> Result[Option[i64], Stop] {
+) -> Result[Option[Seen], Stop] {
     let rec = view s.records[int.widen::[u32, u64](index)]
     let node = source.hcfg.node(doc, id)
     let fields = list.len(rec.fields)
@@ -783,11 +862,15 @@ fn record(
     pay(admit, option.unwrap_or(int.checked_add(price(fields, 128), price(kids, 48)), MAX))?
     let mut seen: List[Option[source.lex.Span]] = list.new()
     let mut values: List[i64] = list.new()
+    let mut texts: List[Option[Bytes]] = list.new()
+    let mut sizes: List[u64] = list.new()
     let mut spans: List[source.lex.Span] = list.new()
     let mut f: u64 = 0
     while f < fields {
         list.push(mut seen, None)
         list.push(mut values, 0)
+        list.push(mut texts, None)
+        list.push(mut sizes, 0)
         list.push(mut spans, node.span)
         f += 1
     }
@@ -843,8 +926,10 @@ fn record(
         let read = value(doc, s, mut r, written, rec.fields[g].shape, admit, cancel)
         let _ = list.pop(mut r.path)
         match read? {
-            Some(v) => {
-                values[g] = v
+            Some(Seen(word: w, size: n, text: t)) => {
+                values[g] = w
+                sizes[g] = n
+                texts[g] = t
             },
             None => {
                 valid = false
@@ -858,7 +943,9 @@ fn record(
                 OptionOf(_) => true,
                 _ => false,
             }
-            if !optional {
+            if optional {
+                sizes[g] = 8
+            } else {
                 emit(mut r, MissingField, at, None, admit)?
                 valid = false
             }
@@ -868,6 +955,10 @@ fn record(
     if !valid {
         return Ok(None)
     }
+    let mut size: u64 = 0
+    for n in sizes {
+        size = grown(size, n)
+    }
     if let Some(hook) = rec.hook {
         list.push(
             mut r.pending,
@@ -875,11 +966,12 @@ fn record(
                 hook: hook,
                 record: index,
                 span: node.span,
-                input: take values,
+                input: exec.Hooked(words: take values, texts: take texts, room: 0),
+                image: size,
                 fields: take spans,
                 path: clone(r.path),
             ),
         )
     }
-    Ok(Some(0))
+    Ok(Some(word(0, size)))
 }

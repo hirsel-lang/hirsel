@@ -5,12 +5,14 @@
 // Envelope, little-endian, 64-byte header:
 //   "HDW\x01" | version u32 = 1 | component digest [32] | slot size u64 |
 //   slot align u64 | plan length u64 | plan | operations
-// Operations section v1 (absent, zero bytes, when the plan has no hooks; the
+// Operations section v2 (absent, zero bytes, when the plan has no hooks; the
 // digest is then all zeros and no component code runs a hook):
-//   version u32 = 1 | revision u64 | functions u32, each
-//     frame u64 | site u32 | slots u32 | ops u32, each tag u8 then its operand
-//     (Const i64, Jump/Branch/Call/Issue/Fail u32, Alloc u64)
+//   version u32 = 2 | revision u64 | functions u32, each
+//     frame u64 | site u32 | slots u32 | ops u32, each tag u8 then its operands
+//     (Const i64, Jump/Branch/Call/Issue/Fail/Field u32, Alloc/Block u64,
+//     Same u32 u32)
 //   | findings u32, each code text | message text | field 0 or 1 then u32
+//     | steps u64 | peak u64 | held u64 | cut u64 | cut peak u64
 //   | hooks u32, each function u32 | source text | span start u32 | end u32
 // A text is its length u32 then its UTF-8 bytes. Every count is bounded by
 // the section's remaining bytes before anything is allocated for it.
@@ -25,12 +27,12 @@ pub const VERSION: u32 = 1
 
 pub const HEADER: u64 = 64
 
-pub const OPS_VERSION: u32 = 1
+pub const OPS_VERSION: u32 = 2
 
-/// The operation table: one row per operation, tag, name, steps. Then the
-/// schedule's workspace prices. Hook code uses tags 0 to 17.
+/// The hook schedule's operation table: one row per operation, tag, name,
+/// steps. Then its workspace prices. Hook code uses tags 0 to 20.
 pub const TABLE: String =
-    "hirsel.ai/guest_eval data.decode operations v1\n0 Const 1\n1 Arg 1\n2 Input 1\n3 InputLen 1\n4 Add 1\n5 Sub 1\n6 Mul 1\n7 Less 1\n8 Equal 1\n9 Dup 1\n10 Pop 1\n11 Jump 1\n12 Branch 1\n13 Call 1\n14 Return 1\n15 Alloc 1\n16 Issue 1\n17 Fail 1\noperand 8\nalloc round8\nactivations 64\ntransfer 1 step 8 bytes per value\n"
+    "hirsel.ai/guest_eval data.decode operations v2\n0 Const 1\n1 Arg 1\n2 Input 1\n3 InputLen 1\n4 Add 1\n5 Sub 1\n6 Mul 1\n7 Less 1\n8 Equal 1\n9 Dup 1\n10 Pop 1\n11 Jump 0\n12 Branch 0\n13 Call 1\n14 Return 0\n15 Alloc 1\n16 Issue finding steps, or cut steps with no room\n17 Fail 0\n18 Block n\n19 Field 1\n20 Same 1 + bytes of both texts\noperand 0\nframe activation price\nalloc round8\nissue peak then held, or cut peak with no room\nactivations 64\ntransfer 1 step and 1 byte per canonical image byte\n"
 
 /// The component digest the envelope binds: SHA-256 of `TABLE`.
 pub fn digest() -> Bytes {
@@ -100,11 +102,14 @@ fn tag(op: exec.Op) -> u8 {
         Alloc(_) => 15,
         Issue(_) => 16,
         Fail(_) => 17,
-        Div => 18,
-        Unwrap => 19,
-        Make(_) => 20,
-        Store(_) => 21,
-        Take(_) => 22,
+        Block(_) => 18,
+        Field(_) => 19,
+        Same(..) => 20,
+        Div => 21,
+        Unwrap => 22,
+        Make(_) => 23,
+        Store(_) => 24,
+        Take(_) => 25,
     }
 }
 
@@ -123,8 +128,14 @@ pub fn encode(o: Ops) -> Bytes {
             list.push(mut out, tag(op))
             match op {
                 Const(v) => list.put_word_le(mut out, v),
-                Jump(i) | Branch(i) | Call(i) | Issue(i) | Fail(i) => list.put_word_le(mut out, i),
-                Alloc(n) => list.put_word_le(mut out, n),
+                Jump(i) | Branch(i) | Call(i) | Issue(i) | Fail(i) | Field(i) => {
+                    list.put_word_le(mut out, i)
+                },
+                Alloc(n) | Block(n) => list.put_word_le(mut out, n),
+                Same(left: l, right: r) => {
+                    list.put_word_le(mut out, l)
+                    list.put_word_le(mut out, r)
+                },
                 _ => {},
             }
         }
@@ -140,6 +151,11 @@ pub fn encode(o: Ops) -> Bytes {
             },
             None => list.push(mut out, 0u8),
         }
+        list.put_word_le(mut out, found.price.steps)
+        list.put_word_le(mut out, found.price.peak)
+        list.put_word_le(mut out, found.price.held)
+        list.put_word_le(mut out, found.price.cut)
+        list.put_word_le(mut out, found.price.cut_peak)
     }
     list.put_word_le(mut out, int.narrow::[u64, u32](list.len(o.sites)))
     for s in o.sites {
@@ -235,6 +251,12 @@ fn op_at(mut c: Cursor) -> Result[exec.Op, Refusal] {
         15 => Alloc(u64_at(mut c)?),
         16 => Issue(u32_at(mut c)?),
         17 => Fail(u32_at(mut c)?),
+        18 => Block(u64_at(mut c)?),
+        19 => Field(u32_at(mut c)?),
+        20 => {
+            let l = u32_at(mut c)?
+            Same(left: l, right: u32_at(mut c)?)
+        },
         _ => {
             return Error(Ops(at))
         },
@@ -271,7 +293,7 @@ pub fn decode(section: Bytes) -> Result[Ops, Refusal] {
         )
         i += 1
     }
-    let nfind = count(mut c, 9)?
+    let nfind = count(mut c, 49)?
     let mut findings: List[validate.Finding] = list.new()
     let mut j: u64 = 0
     while j < nfind {
@@ -284,7 +306,17 @@ pub fn decode(section: Bytes) -> Result[Ops, Refusal] {
                 return Error(Ops(c.at - 1))
             },
         }
-        list.push(mut findings, validate.Finding(code: code, message: message, field: field))
+        let price = exec.Price(
+            steps: u64_at(mut c)?,
+            peak: u64_at(mut c)?,
+            held: u64_at(mut c)?,
+            cut: u64_at(mut c)?,
+            cut_peak: u64_at(mut c)?,
+        )
+        list.push(
+            mut findings,
+            validate.Finding(code: code, message: message, field: field, price: price),
+        )
         j += 1
     }
     let ns = count(mut c, 16)?
