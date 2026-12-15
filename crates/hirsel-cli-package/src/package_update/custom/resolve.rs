@@ -16,8 +16,31 @@ pub(super) fn prepare(
     let consumer = state.sub("consumer");
     let checks = package(&consumer)?;
     let subject = package(source)?;
+    if source.0.contains_key(ORIGIN) || consumer.0.contains_key(ORIGIN) {
+        return Err("Select only the supplier package and a separate consumer.".into());
+    }
+    for path in subject
+        .sources
+        .keys()
+        .chain(subject.test_sources.keys())
+        .chain(&subject.assets)
+    {
+        source.bytes(path)?;
+    }
     if checks.id == subject.id || !checks.foreign.is_empty() || !subject.foreign.is_empty() {
         return Err("Use a distinct consumer and pure packages without foreign modules.".into());
+    }
+    for p in [&subject, &checks] {
+        if p.tests.as_ref().is_some_and(|t| {
+            !t.grants.is_empty() || t.runs.iter().any(|(_, run)| run.grant_change.is_some())
+        }) {
+            return Err("Source review requires tests without additional grants.".into());
+        }
+    }
+    if !checks.dependencies.contains_key("subject")
+        || checks.test_dependencies.contains_key("subject")
+    {
+        return Err("The consumer must keep its subject dependency.".into());
     }
     for (alias, dep) in checks.dependencies.iter().chain(&checks.test_dependencies) {
         if alias == "subject" {
@@ -84,7 +107,8 @@ pub(super) fn prepare(
     }
     let dir = scratch.join("work");
     next.write(&dir)?;
-    let discover = || Workspace::discover(&dir)?.ok_or_else(|| Failure::from("Missing workspace."));
+    let discover =
+        || Workspace::discover_for(&dir, false)?.ok_or_else(|| Failure::from("Missing workspace."));
     let prod = Resolution::resolve(discover()?, store.clone(), true)?;
     let production = encode_named(&make_rows(&prod), NAME);
     next.put(NAME, production.clone());

@@ -116,7 +116,7 @@ pub(super) fn trial(
         }
     }
     let before = Tree::read(&dir, budget.bytes)?;
-    let check = budget.run(root, &["check", ".", "--frozen", "--json"])?;
+    let check = budget.run(root, &["check", ".", "--frozen"])?;
     let tests = if check["success"] == true {
         budget.run(
             root,
@@ -165,7 +165,7 @@ pub(super) fn trial(
             &Tree::read(&root.join("packages"), budget.bytes)?,
         );
     }
-    let passed = verified(&tests);
+    let passed = verified(&tests) && observations.iter().all(|v| !v.is_null());
     Ok((
         output,
         json!({"graph":graph,"passed":passed,"check":check,"tests":tests,"observations":observations}),

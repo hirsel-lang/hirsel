@@ -123,7 +123,15 @@ pub(super) fn run(compiler: CompilerIdentity, req: Request<UpdateOption>) -> i32
     let machine = req.options.contains(&UpdateOption::Json);
     let mut envelope = Envelope::read("update");
     let plan = req.options.contains(&UpdateOption::PackagePlan);
-    envelope.contract = if plan {
+    let read = req
+        .options
+        .iter()
+        .any(|o| matches!(o, UpdateOption::ReviewSource(_)))
+        && !req
+            .options
+            .iter()
+            .any(|o| matches!(o, UpdateOption::DiscardSource(_)));
+    envelope.contract = if plan || read {
         ContractMode::Plan
     } else {
         ContractMode::Submit
@@ -132,14 +140,17 @@ pub(super) fn run(compiler: CompilerIdentity, req: Request<UpdateOption>) -> i32
         Err(err) => envelope.fail(hirsel_cli_output::Failure::input("source review", err)),
         Ok(report) => {
             if !machine {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).expect("report serializes")
-                );
+                preview(&report);
             }
             envelope.set_outcome(
-                if plan { "Planned" } else { "Prepared" },
-                if plan {
+                match report["state"].as_str() {
+                    Some("accepted") => "Accepted",
+                    Some("discarded") => "Discarded",
+                    _ if plan => "Planned",
+                    _ if read => "Reviewed",
+                    _ => "Prepared",
+                },
+                if plan || read {
                     Effect::None
                 } else {
                     Effect::Committed
@@ -149,6 +160,68 @@ pub(super) fn run(compiler: CompilerIdentity, req: Request<UpdateOption>) -> i32
         }
     }
     envelope.render(machine)
+}
+
+fn preview(report: &Value) {
+    println!(
+        "Source review   {}",
+        report["state"].as_str().unwrap_or("unknown")
+    );
+    for key in ["supplier", "incoming", "consumer"] {
+        let row = &report[key];
+        if row.is_object() {
+            println!("{key}   {} {}   {}", row["id"], row["version"], row["root"]);
+        }
+    }
+    if let Some(trials) = report["trials"].as_array() {
+        for trial in trials {
+            let verdict = if trial["passed"] == true {
+                "passed"
+            } else {
+                "failed or incomplete"
+            };
+            println!("{}   {verdict}   {}", trial["roles"], trial["source"]);
+            if trial["passed"] != true {
+                println!("{}", trial);
+            }
+        }
+    }
+    for row in report["changes"].as_array().into_iter().flatten() {
+        println!(
+            "{}   {}   coverage unproven",
+            row["path"], row["disposition"]
+        );
+    }
+    if !report["example"].is_null() {
+        println!(
+            "Compare {}. Only the displayed result was observed.",
+            report["example"]
+        );
+        println!("To keep an answer, add this exact case to a consumer test and try again.");
+    }
+    if report["search_unfinished"] == true {
+        println!("Search unfinished.");
+    }
+    for key in [
+        "local_changes",
+        "supplier_changes",
+        "proposed_diff",
+        "unresolved",
+        "removals",
+        "graphs",
+        "graph",
+        "missing",
+        "location",
+        "candidate",
+        "digest",
+        "commit",
+        "output",
+        "next",
+    ] {
+        if !report[key].is_null() {
+            println!("{key}   {}", report[key]);
+        }
+    }
 }
 
 fn package(tree: &Tree) -> Result<Package> {
@@ -218,7 +291,7 @@ fn execute(compiler: CompilerIdentity, opts: &Options) -> Result<Value> {
         );
     }
     let cwd = std::env::current_dir()?;
-    let root=owner(&cwd).ok_or("No recorded supplier. Select the exact base with --customize DIR --checks DIR and copy your edits into source/.")?;
+    let root=owner(&cwd).ok_or("Supplier comparison incomplete. No recorded supplier. Select the exact base with --customize DIR --checks DIR and copy your edits into source/.")?;
     let state = Tree::read(root, limit)?;
     let base = state.sub("base");
     let origin: Value = serde_json::from_slice(state.bytes(ORIGIN)?)?;
@@ -252,7 +325,14 @@ fn execute(compiler: CompilerIdentity, opts: &Options) -> Result<Value> {
             return Err("The incoming identity or major changed. Select a new supplier explicitly with --customize.".into());
         }
         if opts.plan {
-            for (name, tree, stock) in [("local", &local, false), ("incoming", &incoming, true)] {
+            for (name, tree, stock) in [
+                (
+                    "local",
+                    &local,
+                    state.0.contains_key("stock.hpkg") && local == base,
+                ),
+                ("incoming", &incoming, true),
+            ] {
                 let scratch = tempfile::tempdir()?;
                 report["graphs"][name] = resolve::prepare(&state, tree, stock, scratch.path())?.1;
             }
