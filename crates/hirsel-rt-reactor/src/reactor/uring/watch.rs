@@ -2,7 +2,7 @@ use super::{COMPLETION_READY, INTEREST, Uring, WAKE};
 use crate::ready::{Event, Ready};
 use io_uring::{cqueue, opcode, squeue, types};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     io,
     os::fd::{AsRawFd, OwnedFd},
     sync::{Arc, MutexGuard},
@@ -25,11 +25,49 @@ enum Work {
     Replace(u64, u64),
 }
 
+/// Retired poll ids for one tag. A socket removal almost always retires a
+/// single poll id, so the common case avoids a per-tag heap allocation.
+enum RetiredIds {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl RetiredIds {
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids.as_slice(),
+        }
+    }
+
+    fn insert(&mut self, id: u64) {
+        match self {
+            Self::One(existing) if *existing == id => {}
+            Self::One(existing) => *self = Self::Many(vec![*existing, id]),
+            Self::Many(ids) => {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        match self {
+            Self::One(existing) => *existing == id,
+            Self::Many(ids) => {
+                ids.retain(|&existing| existing != id);
+                ids.is_empty()
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::reactor) struct Watches {
     live: HashMap<u64, Watch>,
     ids: HashMap<u64, u64>,
-    retired: HashMap<u64, HashSet<u64>>,
+    retired: HashMap<u64, RetiredIds>,
     work: VecDeque<Work>,
     rechecks: VecDeque<u64>,
     wake: bool,
@@ -42,6 +80,10 @@ pub(in crate::reactor) struct Watches {
 impl Watches {
     pub(in crate::reactor) fn get(&self, tag: &u64) -> Option<&Watch> {
         self.live.get(tag)
+    }
+
+    pub(super) fn is_live_empty(&self) -> bool {
+        self.live.is_empty()
     }
 
     fn id(&mut self, tag: u64) -> io::Result<u64> {
@@ -58,19 +100,88 @@ impl Watches {
         self.live.get(&tag).is_some_and(|watch| watch.id == id)
     }
 
-    fn forget(&mut self, id: u64) {
+    /// Whether `id` is no longer a live watch: either already forgotten or
+    /// retired. Returns `(stale, final_completion)` so the caller knows whether
+    /// to call `forget(id)` after consuming the CQE.
+    pub(super) fn stale_completion(&self, id: u64, flags: u32) -> (bool, bool) {
+        match self.ids.get(&id) {
+            None => (true, false),
+            Some(&tag) if !self.is_current(tag, id) => (true, !cqueue::more(flags)),
+            Some(_) => (false, false),
+        }
+    }
+
+    pub(super) fn forget(&mut self, id: u64) {
         if let Some(tag) = self.ids.remove(&id)
             && let Some(retired) = self.retired.get_mut(&tag)
+            && retired.remove(id)
         {
-            retired.remove(&id);
-            if retired.is_empty() {
-                self.retired.remove(&tag);
-            }
+            self.retired.remove(&tag);
         }
     }
 
     fn retire(&mut self, tag: u64, id: u64) {
-        self.retired.entry(tag).or_default().insert(id);
+        match self.retired.get_mut(&tag) {
+            Some(retired) => retired.insert(id),
+            None => {
+                self.retired.insert(tag, RetiredIds::One(id));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::reactor) fn retained_state(
+        &self,
+    ) -> (usize, usize, usize, usize, usize, usize, usize) {
+        (
+            self.live.len(),
+            self.ids.len(),
+            self.retired.len(),
+            self.work.len(),
+            self.live.capacity(),
+            self.ids.capacity(),
+            self.retired.capacity(),
+        )
+    }
+
+    pub(super) fn maybe_shrink(&mut self) -> bool {
+        const SHRINK_FLOOR: usize = 64;
+        let mut shrank_empty = false;
+        if self.live.capacity() > SHRINK_FLOOR && self.live.len() <= self.live.capacity() / 4 {
+            if self.live.is_empty() {
+                self.live.shrink_to_fit();
+                shrank_empty = true;
+            } else {
+                self.live.shrink_to(self.live.len().max(16));
+            }
+        }
+        if self.ids.capacity() > SHRINK_FLOOR && self.ids.len() <= self.ids.capacity() / 4 {
+            if self.ids.is_empty() {
+                self.ids.shrink_to_fit();
+                shrank_empty = true;
+            } else {
+                self.ids.shrink_to(self.ids.len().max(16));
+            }
+        }
+        if self.retired.capacity() > SHRINK_FLOOR
+            && self.retired.len() <= self.retired.capacity() / 4
+        {
+            if self.retired.is_empty() {
+                self.retired.shrink_to_fit();
+                shrank_empty = true;
+            } else {
+                self.retired.shrink_to(self.retired.len().max(16));
+            }
+        }
+        if self.work.is_empty() && self.work.capacity() > SHRINK_FLOOR {
+            self.work.shrink_to_fit();
+            shrank_empty = true;
+        }
+        if self.rechecks.is_empty() && self.rechecks.capacity() > SHRINK_FLOOR {
+            self.rechecks.shrink_to_fit();
+            shrank_empty = true;
+        }
+        shrank_empty
     }
 
     pub(super) fn removed(&mut self, id: u64, result: i32) -> io::Result<()> {
@@ -150,8 +261,12 @@ impl Watches {
         self.last_dropped = dropped;
         self.wake = true;
         self.work.clear();
-        self.work
-            .extend(self.retired.values().flatten().copied().map(Work::Remove));
+        self.work.extend(
+            self.retired
+                .values()
+                .flat_map(|retired| retired.as_slice().iter().copied())
+                .map(Work::Remove),
+        );
         self.work.extend(
             self.live
                 .iter()
@@ -244,7 +359,7 @@ impl Uring {
         let Some(retired) = watches.retired.get(&tag) else {
             return false;
         };
-        for &id in retired {
+        for &id in retired.as_slice() {
             self.push(Self::poll_remove(id), None);
         }
         true

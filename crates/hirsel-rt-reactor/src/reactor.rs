@@ -663,6 +663,7 @@ mod socket_addr;
 pub struct Sockets {
     slots: Vec<Slot>,
     free: Vec<u32>,
+    base_generation: u32,
     poller: Option<Arc<Poller>>,
     registrations: Option<&'static dispatch::Registrations>,
     live: usize,
@@ -799,7 +800,7 @@ impl Sockets {
                 return None;
             }
             self.slots.push(Slot {
-                generation: 1,
+                generation: self.base_generation.max(1),
                 record: None,
             });
             index as u32
@@ -821,6 +822,7 @@ impl Sockets {
             slot.generation += 1;
             self.free.push(index as u32);
         }
+        self.maybe_shrink_slots();
         record
     }
 

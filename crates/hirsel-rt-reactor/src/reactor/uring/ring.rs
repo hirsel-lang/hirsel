@@ -431,6 +431,19 @@ impl Ring {
             .wrapping_sub(Self::load(self.cq_head, Ordering::Relaxed)) as usize
     }
 
+    /// Inspect the oldest posted completion without consuming it.
+    ///
+    /// # Safety
+    /// Only the owner inspects completions.
+    pub(in crate::reactor) unsafe fn peek(&self) -> Option<cqueue::Entry> {
+        let head = Self::load(self.cq_head, Ordering::Relaxed);
+        if head == Self::load(self.cq_tail, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: the kernel published this CQE before its tail store.
+        Some(unsafe { self.cqes.add((head & self.cq_mask) as usize).read() })
+    }
+
     /// Take the oldest posted completion.
     ///
     /// # Safety

@@ -20,6 +20,49 @@ static REGISTRATIONS: Registrations = Registrations {
 };
 
 impl Sockets {
+    pub(super) fn maybe_shrink_slots(&mut self) {
+        const SHRINK_FLOOR: usize = 64;
+        if self.slots.capacity() <= SHRINK_FLOOR || self.live > self.slots.capacity() / 4 {
+            return;
+        }
+        let new_len = if self.live == 0 {
+            0
+        } else {
+            self.slots
+                .iter()
+                .rposition(|slot| slot.record.is_some())
+                .map_or(0, |index| index + 1)
+        };
+        if new_len > self.slots.capacity() / 4 {
+            return;
+        }
+        let max_gen = self.slots[new_len..]
+            .iter()
+            .map(|slot| slot.generation)
+            .max()
+            .unwrap_or(0)
+            .max(self.base_generation);
+        if max_gen >= u32::from(u16::MAX) {
+            return;
+        }
+        self.base_generation = max_gen + 1;
+        self.slots.truncate(new_len);
+        if new_len == 0 {
+            self.slots.shrink_to_fit();
+            self.free.clear();
+            self.free.shrink_to_fit();
+            #[cfg(target_env = "gnu")]
+            // SAFETY: returns freed heap pages to the OS after a large socket burst drains.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        } else {
+            self.slots.shrink_to(new_len.max(16));
+            self.free.retain(|&index| (index as usize) < new_len);
+            self.free.shrink_to(self.free.len().max(16));
+        }
+    }
+
     pub(super) fn register(&mut self, key: u64) -> io::Result<()> {
         let index = ((key >> 2) as u32) as usize;
         if self.slots[index].record.as_ref().unwrap().registered {

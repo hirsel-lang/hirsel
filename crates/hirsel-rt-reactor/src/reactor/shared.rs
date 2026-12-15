@@ -289,17 +289,19 @@ impl Sockets {
     }
 
     pub fn shared_close(&mut self, set: u32) {
-        for index in 0..self.slots.len() {
-            let slot = &self.slots[index];
+        for index in (0..self.slots.len()).rev() {
+            let Some(slot) = self.slots.get(index) else {
+                continue;
+            };
             let key = (u64::from(slot.generation) << 34) | ((index as u64) << 2) | 1;
             let member = slot.record.as_ref().and_then(|r| r.shared.as_ref());
             if member.is_some_and(|member| member.set == set) {
                 self.shared_remove(key);
             }
-            let writer = self.slots[index]
-                .record
-                .as_ref()
-                .and_then(|r| r.lent.as_ref());
+            let Some(slot) = self.slots.get(index) else {
+                continue;
+            };
+            let writer = slot.record.as_ref().and_then(|r| r.lent.as_ref());
             if writer.is_some_and(|writer| writer.set == set) {
                 self.shared_unlend(key ^ 3);
             }

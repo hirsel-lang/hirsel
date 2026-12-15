@@ -59,6 +59,7 @@ FILE_RING_TEST_CASES = {
         "a_selected_take_reads_only_its_member_on_each_backend",
         "hints_are_complete_distinct_and_nonconsuming_on_each_backend",
         "hints_refuse_a_set_whose_ring_receive_runs_ahead",
+        "post_scope_reclamation_and_reuse_at_256_idle_members_on_each_backend",
     ]],
     "hirsel-core-rt-unittest": [
         "host::host::linux::file_tests::file_issuer_writes_and_reaps",

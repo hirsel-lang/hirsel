@@ -107,6 +107,9 @@ impl Submissions {
     fn consumed(&mut self, remaining: usize) {
         self.entries.drain(..self.published - remaining);
         self.published = remaining;
+        if self.entries.is_empty() && self.entries.capacity() > 64 {
+            self.entries.shrink_to_fit();
+        }
     }
 }
 
@@ -306,6 +309,15 @@ impl Uring {
             .len()
     }
 
+    #[cfg(test)]
+    pub(super) fn submissions_capacity(&self) -> usize {
+        self.sq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .capacity()
+    }
+
     pub(super) fn due(&self) -> bool {
         queue_due(&self.ring, &self.sq)
             || self.watches().due()
@@ -388,11 +400,90 @@ impl Uring {
             &mut completed_files,
         )?;
         let _ = watches.submit_recovery(self)?;
+        let shrank_empty = watches.maybe_shrink();
         drop(watches);
+        #[cfg(target_env = "gnu")]
+        if shrank_empty {
+            // SAFETY: returns freed heap pages to the OS after a large watch burst drains.
+            unsafe { libc::malloc_trim(0) };
+        }
         completed_files.finish();
         self.files.maybe_unregister(&self.ring)?;
         self.trim();
         Ok(n)
+    }
+
+    /// Reap completed poll-removal CQEs from the head of the CQ ring without
+    /// consuming any live readiness, wake, file or multishot-receive CQE, then
+    /// shrink watch tables if they have drained past the floor.
+    pub(super) fn reap_removals(&self) {
+        const MAX_PASSES: usize = 32;
+        for _ in 0..MAX_PASSES {
+            let live_empty = self.watches().is_live_empty();
+            let before_sq = self
+                .sq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len();
+            if self.ring.taskrun() || self.ring.overflowed() || (live_empty && before_sq > 0) {
+                self.enter(Some(0));
+            }
+            let mut watches = self.watches();
+            let mut reaped = 0usize;
+            loop {
+                // SAFETY: the caller holds the owner's turn, the sole CQ reader.
+                let Some(cqe) = (unsafe { self.ring.peek() }) else {
+                    break;
+                };
+                let data = cqe.user_data();
+                match data {
+                    REMOVED => {
+                        // SAFETY: peeked above.
+                        unsafe { self.ring.next() };
+                        reaped += 1;
+                    }
+                    data if data & REMOVE != 0 && (data & !REMOVE) & recv::RECV == 0 => {
+                        // SAFETY: peeked above.
+                        unsafe { self.ring.next() };
+                        let _ = watches.removed(data & !REMOVE, cqe.result());
+                        reaped += 1;
+                    }
+                    data if data != WAKE && data & FILE == 0 && data & recv::RECV == 0 => {
+                        let (stale, final_completion) = watches.stale_completion(data, cqe.flags());
+                        if !stale {
+                            break;
+                        }
+                        // SAFETY: peeked above.
+                        unsafe { self.ring.next() };
+                        if final_completion {
+                            watches.forget(data);
+                        }
+                        reaped += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let _ = watches.submit_recovery(self);
+            let after_sq = self
+                .sq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len();
+            let more = watches.is_live_empty()
+                && (after_sq > 0 || self.ring.taskrun() || self.ring.overflowed() || watches.due());
+            if !more || (after_sq == before_sq && reaped == 0) {
+                let shrank_empty = watches.maybe_shrink();
+                drop(watches);
+                #[cfg(target_env = "gnu")]
+                if shrank_empty {
+                    // SAFETY: returns freed heap pages to the OS after a large watch burst drains.
+                    unsafe { libc::malloc_trim(0) };
+                }
+                break;
+            }
+        }
     }
 
     pub(super) fn file_issuer(&self) -> FileIssuer<'_> {
@@ -537,7 +628,12 @@ impl Poller {
             unsafe { libc::shutdown(fd, libc::SHUT_RD) };
         }
         if ring.remove(tag) {
-            self.submit_or_wake(owner);
+            if owner && let Some(_turn) = self.try_turn() {
+                ring.enter(Some(0));
+                ring.reap_removals();
+            } else {
+                self.wake();
+            }
         }
         Ok(())
     }

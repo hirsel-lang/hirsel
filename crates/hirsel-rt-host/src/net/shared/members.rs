@@ -26,6 +26,13 @@ impl Members {
     pub(super) fn remove(&mut self, name: &u64) -> Option<Member> {
         let member = self.by_name.remove(name)?;
         self.unselectable -= usize::from(!member.selectable);
+        if self.by_name.capacity() > 64 && self.by_name.len() <= self.by_name.capacity() / 4 {
+            if self.by_name.is_empty() {
+                self.by_name.shrink_to_fit();
+            } else {
+                self.by_name.shrink_to(self.by_name.len().max(16));
+            }
+        }
         Some(member)
     }
 

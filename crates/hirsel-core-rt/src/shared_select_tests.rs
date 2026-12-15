@@ -408,3 +408,67 @@ fn selective_receive_io_sweep_law() {
         assert_eq!(words[3], u64::from(ordinal != 0));
     }
 }
+
+unsafe extern "C" fn selective_reclaim_256_root(
+    context: *mut Context,
+    _: *mut u8,
+    _: *mut u8,
+) -> u8 {
+    const IDLE: usize = 256;
+    // SAFETY: running inside a scheduled task with pinned `Files` and `OsProcess`.
+    unsafe {
+        let n = hirsel_core_entry_grant((*context).run, GrantKind::Net as u8, 0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            for round in 0..2u8 {
+                let mut peers: Vec<TcpStream> =
+                    (0..=IDLE).map(|_| listener.accept().unwrap().0).collect();
+                peers[0].write_all(&pattern(32, round + 1)).unwrap();
+                done_rx.recv().unwrap();
+                drop(peers);
+            }
+        });
+
+        for round in 0..2u8 {
+            let chan = hirsel_core_channel_new(context, 4, scalar_u64_layout(), 5);
+            let sr = hirsel_core_host_shared_receive(context, chan.sender, 99, 6).value;
+            let mut writes = Vec::with_capacity(IDLE + 1);
+            for i in 0..=IDLE {
+                let conn =
+                    hirsel_core_host_connect(context, n, 0, 0, 0x7f000001, port, 0, 0, 0, i as u64);
+                assert_eq!(conn.error, IoError::OK);
+                let split = hirsel_core_net_split(context, conn.value, 7);
+                writes.push(split.written);
+                let added = hirsel_core_host_shared_add_credit(
+                    context,
+                    sr,
+                    split.value,
+                    (i as u64) + 1,
+                    1 << 20,
+                    8,
+                );
+                assert_eq!(added.error, IoError::OK);
+            }
+            let got = take_key_exact(context, sr, chan.receiver, 1, 32);
+            assert_eq!(got, pattern(32, round + 1));
+
+            hirsel_core_socket_drop(context, sr);
+            for w in writes {
+                hirsel_core_socket_drop(context, w);
+            }
+            hirsel_core_sender_drop(chan.sender);
+            hirsel_core_receiver_drop(context, chan.receiver);
+            assert_eq!(hirsel_rt_host::net::shared_retained_entries(), 0);
+            done_tx.send(()).unwrap();
+        }
+        server.join().unwrap();
+        0
+    }
+}
+
+#[test]
+fn selective_receive_post_scope_reclamation_and_reuse_law() {
+    run_in_task(selective_reclaim_256_root, ptr::null_mut());
+}

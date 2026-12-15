@@ -20,6 +20,7 @@ struct Node {
 
 pub(super) struct ReadyList {
     nodes: Vec<Node>,
+    registered: usize,
     free: u32,
     head: u32,
     tail: u32,
@@ -32,6 +33,7 @@ impl Default for ReadyList {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
+            registered: 0,
             free: NIL,
             head: NIL,
             tail: NIL,
@@ -71,7 +73,7 @@ impl ReadyList {
             user,
             linked: false,
         };
-        if self.free == NIL {
+        let id = if self.free == NIL {
             let id = u32::try_from(self.nodes.len()).expect("shared receive members exhausted");
             assert_ne!(id, NIL, "shared receive members exhausted");
             self.nodes.push(node);
@@ -83,12 +85,21 @@ impl ReadyList {
             *slot = node;
             self.free = next_free;
             id
-        }
+        };
+        self.registered += 1;
+        id
     }
 
     /// Unlink `id` if queued and release it for a later registration.
     pub(super) fn release(&mut self, id: u32) {
         self.unlink(id);
+        self.registered -= 1;
+        if self.registered == 0 && self.nodes.capacity() > 64 {
+            self.nodes.clear();
+            self.nodes.shrink_to_fit();
+            self.free = NIL;
+            return;
+        }
         let free = self.free;
         self.node_mut(id).next = free;
         self.free = id;
@@ -324,5 +335,25 @@ mod tests {
         let mut actual = vec![0u64; expected.len()];
         assert_eq!(list.names(&mut actual), expected.len());
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn ready_list_reclaims_node_storage_after_draining_256_members() {
+        const COUNT: usize = 257;
+        let mut list = ReadyList::default();
+        for round in 0..2u64 {
+            let mut ids = Vec::with_capacity(COUNT);
+            for i in 0..COUNT {
+                let id = list.register((round << 16) | i as u64, i as u64 + 1);
+                list.push_back(id);
+                ids.push(id);
+            }
+            assert!(list.nodes.capacity() >= COUNT);
+            for id in ids {
+                list.release(id);
+            }
+            assert!(list.is_empty());
+            assert_eq!(list.nodes.capacity(), 0);
+        }
     }
 }

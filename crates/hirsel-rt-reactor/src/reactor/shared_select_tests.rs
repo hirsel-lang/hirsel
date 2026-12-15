@@ -214,3 +214,109 @@ fn hints_refuse_a_set_whose_ring_receive_runs_ahead() {
     sockets.shared_remove(read);
     assert_eq!(sockets.shared_hints(set, &mut [0; 4]), Some(0));
 }
+
+fn post_scope_reclamation_and_reuse_at_256_idle_members(
+    sockets: &mut Sockets,
+    _: Backend,
+) -> Trace {
+    const IDLE: usize = 256;
+    let mut trace = Trace::default();
+    let mut stale_key = 0u64;
+
+    for round in 0..2u8 {
+        let set = sockets.shared_open();
+        let mut writes = Vec::with_capacity(IDLE + 1);
+        let mut peers = Vec::with_capacity(IDLE + 1);
+        let mut hot_read = 0u64;
+        for i in 0..=IDLE {
+            let (socket, peer) = pair();
+            let key = sockets.insert(socket.into()).unwrap();
+            let (read, write) = sockets.split(key);
+            sockets
+                .shared_add_bounded(set, read, (i as u64) + 1, false)
+                .unwrap();
+            if i == 0 {
+                hot_read = read;
+            }
+            writes.push(write);
+            peers.push(peer);
+        }
+        assert!(sockets.slots.capacity() >= IDLE + 1);
+        settle(sockets, set);
+
+        if round == 1 {
+            // A stale key from the previous reclaimed scope must never alias a new slot.
+            let mut probe = [0u8; 16];
+            assert_eq!(
+                sockets.shared_take_selected(stale_key, &mut probe, |_| usize::MAX),
+                SharedTaken::Empty
+            );
+        }
+        stale_key = hot_read;
+
+        let msg = pattern(32, round + 1);
+        peers[0].write_all(&msg).unwrap();
+        await_hints(sockets, set, &[1]);
+
+        let mut names = [0u64; 4];
+        let mut buf = [0u8; 64];
+        hirsel_guard::section(true);
+        let total = sockets.shared_hints(set, &mut names);
+        let piece = sockets.shared_take_selected(hot_read, &mut buf, |_| usize::MAX);
+        hirsel_guard::section(false);
+        assert_eq!(total, Some(1));
+        assert_eq!(names[0], 1);
+        assert_eq!(piece, SharedTaken::Bytes { key: 1, len: 32 });
+        assert_eq!(&buf[..32], msg.as_slice());
+        trace.take(piece, &buf);
+
+        // Post-scope teardown: close the set and release every write half.
+        sockets.shared_close(set);
+        for write in writes {
+            sockets.release(write);
+        }
+        drop(peers);
+
+        assert!(sockets.is_empty());
+        assert_eq!(sockets.slots.capacity(), 0);
+        assert_eq!(sockets.free.capacity(), 0);
+        #[cfg(target_os = "linux")]
+        if let Some(poller) = sockets.poller.as_ref()
+            && let super::Backend::Uring(ring) = &poller.backend
+        {
+            let (live, ids, retired, work, live_cap, ids_cap, retired_cap) =
+                ring.watches().retained_state();
+            // SAFETY: test owns the private ring.
+            let head = unsafe { ring.ring.peek() }.map(|c| (c.user_data(), c.result(), c.flags()));
+            assert_eq!(
+                (live, ids, retired),
+                (0, 0, 0),
+                "round {round}: watches retained live={live} ids={ids} retired={retired} work={work} retried={} cq={} sq={} ring_sq={} ovf={} taskrun={} head={head:?}",
+                ring.watches().retried,
+                ring.ring.cq_len(),
+                ring.pending_submissions(),
+                ring.ring.sq_len(),
+                ring.ring.overflowed(),
+                ring.ring.taskrun(),
+            );
+            assert!(
+                live_cap <= 64 && ids_cap <= 64 && retired_cap <= 64,
+                "round {round}: watch capacities not shrunk: live={live_cap} ids={ids_cap} retired={retired_cap}"
+            );
+            assert!(
+                ring.submissions_capacity() <= 64,
+                "round {round}: submission queue not shrunk: {}",
+                ring.submissions_capacity()
+            );
+        }
+    }
+    trace
+}
+
+#[test]
+fn post_scope_reclamation_and_reuse_at_256_idle_members_on_each_backend() {
+    on_each_backend(
+        ReactorPlan::DEFAULT,
+        post_scope_reclamation_and_reuse_at_256_idle_members,
+    );
+}
