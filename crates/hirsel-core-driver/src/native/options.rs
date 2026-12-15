@@ -619,6 +619,7 @@ pub(super) fn emit_cranelift_batch(
     reach: Option<&std::sync::Arc<hirsel_core_ir::law::Tripwires>>,
 ) -> Result<hirsel_core_ir::source::NativeObject, String> {
     let _timing = crate::meter::law_report::span("codegen");
+    let _cache_timing = crate::meter::cache::timer(crate::meter::cache::CacheCount::CodegenNs);
     let (shared, recipes) = prepare_bound(module, &mut symbols, imported, options, reach)?;
     emitter
         .emit_instance(
@@ -743,6 +744,7 @@ pub(super) fn emit_bound(
     reach: Option<&std::sync::Arc<hirsel_core_ir::law::Tripwires>>,
 ) -> Result<hirsel_core_ir::source::NativeObject, String> {
     let _timing = crate::meter::law_report::span("codegen");
+    let _cache_timing = crate::meter::cache::timer(crate::meter::cache::CacheCount::CodegenNs);
     let (shared, recipes) =
         prepare_bound(module.into_owned(), &mut symbols, imported, options, reach)?;
     let module = &shared;

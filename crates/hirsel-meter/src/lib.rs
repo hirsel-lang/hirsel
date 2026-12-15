@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
+pub mod cache;
 pub mod law_report;
 pub mod trace;
 #[derive(Clone, Debug, Default, Serialize)]
@@ -30,6 +31,7 @@ pub struct Measurements {
     pub observer_tares: [[u64; 2]; 3],
     pub observer_residual_instructions: u64,
     pub counters: Counters,
+    pub cache: cache::CacheStats,
     pub layer_class: Option<LayerClass>,
     pub layer_fallback: Option<LayerFallback>,
 }
@@ -327,6 +329,8 @@ pub struct Meter {
     last_overhead: u64,
     clock: Instant,
     counted: [u64; COUNTS],
+    active_cache: bool,
+    cache_start: [u64; cache::COUNTS],
     pub trace_build: bool,
     pub result: Measurements,
 }
@@ -393,6 +397,14 @@ impl Meter {
             std::mem::replace(active, image.as_ref().map_or_else(Weak::new, Rc::downgrade))
         });
         let previous_observer = hirsel_core_ids::published::observe_with(None);
+        if count {
+            cache::enter();
+        }
+        let cache_start = if count {
+            cache::snapshot()
+        } else {
+            [0; cache::COUNTS]
+        };
         let mut meter = Self {
             previous_observer,
             image,
@@ -403,6 +415,8 @@ impl Meter {
             last_overhead: 0,
             clock: Instant::now(),
             counted: counted(),
+            active_cache: count,
+            cache_start,
             trace_build: false,
             result,
         };
@@ -501,7 +515,11 @@ impl Meter {
                 ));
             }
         }
-        std::fs::write(path, serde_json::to_vec_pretty(&self.result)?)
+        let mut result = self.result.clone();
+        if self.active_cache {
+            result.cache = cache::CacheStats::since(&self.cache_start);
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(&result)?)
     }
     pub fn enabled(&self) -> bool {
         self.counter.is_some()
@@ -605,6 +623,9 @@ impl Meter {
         self.last = value;
         self.clock = now;
         self.result.counters = Counters::since(&self.counted);
+        if self.active_cache {
+            self.result.cache = cache::CacheStats::since(&self.cache_start);
+        }
         if let Some(image) = &self.image {
             self.result.image_access = image.result.borrow().clone();
             if let Some(error) = &self.result.image_access.counter_refusal {
@@ -617,6 +638,9 @@ impl Meter {
 
 impl Drop for Meter {
     fn drop(&mut self) {
+        if self.active_cache {
+            cache::leave();
+        }
         hirsel_core_ids::published::observe_with(self.previous_observer.take());
         IMAGE_METER.with_borrow_mut(|active| *active = self.previous_image.clone());
     }

@@ -570,10 +570,14 @@ fn link_only_accepts_run_bounds_and_refuses_run_modes() {
         "2",
         "--test-timeout",
         "30",
+        "--metrics",
+        "metrics.json",
     ];
     assert!(requested(&bounded).unwrap());
     let laws = requested(&["test", ".", "--link-only", "--laws"]).unwrap_err();
     assert!(laws.to_string().contains("Laws"), "{laws}");
+    let test_cache = requested(&["test", ".", "--link-only", "--test-cache", "cache"]).unwrap_err();
+    assert!(test_cache.to_string().contains("TestCache"), "{test_cache}");
 }
 
 #[test]

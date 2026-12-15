@@ -942,3 +942,59 @@ fn trim_on_write_resyncs_drifted_bytes_and_skips_early_pack_rotation() {
         "explicit gc must still rotate packs"
     );
 }
+
+#[test]
+fn opt_in_cache_diagnostics_skip_when_inactive_and_emit_numeric_only_stats() {
+    use crate::meter::{
+        Meter,
+        cache::{CacheCount, active, record, timer},
+    };
+    use hirsel_core_ids::ContentHash;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("private-secret-path");
+    let store = Store::cas(&root).unwrap();
+    let payload = b"cached record payload";
+    let key = store.put(payload).unwrap();
+    store.commit().unwrap();
+
+    // Inactive meter must not activate cache diagnostics or timers.
+    assert!(!active());
+    assert!(timer(CacheCount::CodegenNs).is_none());
+    let inactive = Meter::new(false);
+    assert!(!active());
+    assert_eq!(store.get(key).unwrap().as_deref(), Some(payload.as_slice()));
+    drop(inactive);
+
+    let mut meter = Meter::new(true);
+    assert!(active());
+    assert_eq!(store.get(key).unwrap().as_deref(), Some(payload.as_slice()));
+    let missing = ContentHash::of_bytes(b"absent-key");
+    assert_eq!(store.get(missing).unwrap(), None);
+    let written = b"newly written payload";
+    let _ = store.put(written).unwrap();
+    record(CacheCount::CheckingNs, 120);
+    record(CacheCount::CodegenNs, 230);
+    record(CacheCount::LinkNs, 150);
+    record(CacheCount::ExecuteNs, 400);
+    meter.finish("store");
+
+    let stats = meter.result.cache;
+    assert_eq!(stats.local_hits.store_reads, 1);
+    assert_eq!(stats.misses.store_reads, 1);
+    assert_eq!(stats.bytes.local_read, payload.len() as u64);
+    assert_eq!(stats.bytes.local_written, written.len() as u64);
+    assert_eq!(stats.timings_ns.checking, 120);
+    assert_eq!(stats.timings_ns.codegen, 230);
+    assert_eq!(stats.timings_ns.link, 150);
+    assert_eq!(stats.timings_ns.execute, 400);
+    assert_eq!(stats.timings_ns.rebuild, 500);
+
+    let metrics_file = dir.path().join("metrics.json");
+    meter.write_metrics(&metrics_file).unwrap();
+    let text = std::fs::read_to_string(&metrics_file).unwrap();
+    assert!(text.contains("\"cache\""));
+    assert!(!text.contains("private-secret-path"));
+    drop(meter);
+    assert!(!active());
+}

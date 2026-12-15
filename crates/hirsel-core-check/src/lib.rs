@@ -286,11 +286,36 @@ impl Driver {
                         // The exact record bypassed both parsing and the dev parse cache.
                         meter::trace::parse_work(0, 0, 0);
                     }
+                    meter::cache::record(meter::cache::CacheCount::RequestLocalHit, 1);
                     meter.finish("request record/hit");
                     return Ok(Checked::Hit(hit));
                 }
-                Ok(_) => meter.finish("request record/miss: package authority"),
-                Err(miss) => meter.finish(miss.stage()),
+                Ok(_) => {
+                    meter::cache::record(meter::cache::CacheCount::RequestMiss, 1);
+                    meter::cache::record(meter::cache::CacheCount::MissRequestAuthority, 1);
+                    meter.finish("request record/miss: package authority");
+                }
+                Err(miss) => {
+                    meter::cache::record(meter::cache::CacheCount::RequestMiss, 1);
+                    meter::cache::record(
+                        match miss {
+                            request_record::Miss::Absent => {
+                                meter::cache::CacheCount::MissRequestAbsent
+                            }
+                            request_record::Miss::Limits => {
+                                meter::cache::CacheCount::MissRequestLimits
+                            }
+                            request_record::Miss::Executable => {
+                                meter::cache::CacheCount::MissRequestExecutable
+                            }
+                            request_record::Miss::Withdrawn => {
+                                meter::cache::CacheCount::MissRequestWithdrawn
+                            }
+                        },
+                        1,
+                    );
+                    meter.finish(miss.stage());
+                }
             }
         }
         if dev.is_some() && working_sets::retaining() {
@@ -643,6 +668,7 @@ impl Driver {
                     budget: Some(RefusalBudget::fixed(r.budget.clone())),
                 }));
             meter.finish("declarations/layout");
+            let check_timer = meter::cache::timer(meter::cache::CacheCount::CheckingNs);
             let declarations_accepted = result.accepted();
             if layer.wanted() && declarations_accepted && !reachable_only {
                 layer_record = match dev.as_ref().and_then(|(b, _)| b.session.declared.as_ref()) {
@@ -811,7 +837,10 @@ impl Driver {
                     fresh.push((fd.path.clone(), key_hash));
                 }
             }
+            drop(check_timer);
             meter.finish("check/lower");
+            meter::cache::record(meter::cache::CacheCount::BodyLocalHit, body_hits as u64);
+            meter::cache::record(meter::cache::CacheCount::BodyMiss, body_checks as u64);
             meter::trace::body_work(trace_work, body_hits, body_checks, retained_bodies);
             if MEASURE {
                 meter.finish_front();

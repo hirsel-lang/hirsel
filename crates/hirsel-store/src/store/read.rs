@@ -38,8 +38,15 @@ impl Store {
                 }
             })?;
         }
-        if entry.is_some() {
+        if let Some(found) = &entry {
             crate::meter::count(crate::meter::Count::FilesOpened, 1);
+            crate::meter::cache::record(crate::meter::cache::CacheCount::StoreLocalHit, 1);
+            crate::meter::cache::record(
+                crate::meter::cache::CacheCount::LocalBytesRead,
+                found.len() as u64,
+            );
+        } else {
+            crate::meter::cache::record(crate::meter::cache::CacheCount::StoreLocalMiss, 1);
         }
         Ok(entry)
     }
@@ -77,6 +84,15 @@ impl Store {
             })?,
             (None, None) => return self.get_bounded(key, payload_limit),
         };
+        if let Some(found) = &entry {
+            crate::meter::cache::record(crate::meter::cache::CacheCount::StoreLocalHit, 1);
+            crate::meter::cache::record(
+                crate::meter::cache::CacheCount::LocalBytesRead,
+                found.len() as u64,
+            );
+        } else {
+            crate::meter::cache::record(crate::meter::cache::CacheCount::StoreLocalMiss, 1);
+        }
         Ok(entry
             .filter(|bytes| bytes.as_ref().len() as u64 <= payload_limit)
             .map(|bytes| bytes.as_ref().to_vec()))

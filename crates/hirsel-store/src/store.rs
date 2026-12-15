@@ -559,6 +559,7 @@ impl Store {
                 "signed package is read-only",
             )
         })?;
+        let written_bytes = bytes.len() as u64;
         own.with(|packs| {
             if mutable {
                 packs.put_mutable((of, key.0), self.origin, bytes)
@@ -566,6 +567,10 @@ impl Store {
                 packs.put((of, key.0), self.origin, bytes)
             }
         })?;
+        crate::meter::cache::record(
+            crate::meter::cache::CacheCount::LocalBytesWritten,
+            written_bytes,
+        );
         match of {
             kind::SELECTION => wrote("selection"),
             kind::IR | kind::BLOB => {}
@@ -593,7 +598,17 @@ impl Store {
                 "signed package is read-only",
             )
         })?;
-        own.with(|packs| packs.put_file((of, key.0), self.origin, path))
+        let written_bytes = if crate::meter::cache::active() {
+            fs::metadata(path).map_or(0, |meta| meta.len())
+        } else {
+            0
+        };
+        own.with(|packs| packs.put_file((of, key.0), self.origin, path))?;
+        crate::meter::cache::record(
+            crate::meter::cache::CacheCount::LocalBytesWritten,
+            written_bytes,
+        );
+        Ok(())
     }
     pub fn has_nonlocal_origin(&self) -> bool {
         self.origin != hpack::LOCAL
@@ -752,6 +767,7 @@ impl Store {
                         "signed package is read-only",
                     )
                 })?;
+                let written_bytes = (ir.len() + head.len()) as u64;
                 own.with(|packs| {
                     packs.put_pair(
                         self.origin,
@@ -759,6 +775,10 @@ impl Store {
                         ((kind::HEAD, hash.0), head, true),
                     )
                 })?;
+                crate::meter::cache::record(
+                    crate::meter::cache::CacheCount::LocalBytesWritten,
+                    written_bytes,
+                );
                 wrote("record");
                 Ok(())
             }

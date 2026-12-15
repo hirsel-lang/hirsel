@@ -750,6 +750,7 @@ impl Remote {
             Kind::Object | Kind::Instance | Kind::Partition => &self.trusted,
         };
         let mut found = None;
+        let mut from_remote = false;
         for builder in listed {
             if let Some(payload) = store.clone().origin(builder.id).get(key)?
                 && let Some(names) = blob_names(self, kind, &payload)
@@ -764,14 +765,30 @@ impl Remote {
             for builder in listed {
                 if let Some(payload) = depot.record(self, store, kind, builder, key)? {
                     found = Some((*builder, payload));
+                    from_remote = true;
                     break;
                 }
             }
         }
-        if let Some((builder, _)) = &found
-            && matches!(kind, Kind::Instance | Kind::Object | Kind::Partition)
-        {
-            self.used.lock().unwrap().builders.insert(builder.id);
+        if let Some((builder, _)) = &found {
+            let counter = match (kind, from_remote) {
+                (Kind::Object | Kind::Instance | Kind::Partition, false) => {
+                    crate::meter::cache::CacheCount::NativeObjectLocalHit
+                }
+                (Kind::Object | Kind::Instance | Kind::Partition, true) => {
+                    crate::meter::cache::CacheCount::NativeObjectRemoteHit
+                }
+                (Kind::Image, false) => crate::meter::cache::CacheCount::PackageImageLocalHit,
+                (Kind::Image, true) => crate::meter::cache::CacheCount::PackageImageRemoteHit,
+                (Kind::TestVerdict, false) => crate::meter::cache::CacheCount::TestVerdictLocalHit,
+                (Kind::TestVerdict, true) => crate::meter::cache::CacheCount::TestVerdictRemoteHit,
+            };
+            crate::meter::cache::record(counter, 1);
+            if matches!(kind, Kind::Instance | Kind::Object | Kind::Partition) {
+                self.used.lock().unwrap().builders.insert(builder.id);
+            }
+        } else if !listed.is_empty() {
+            crate::meter::cache::record(crate::meter::cache::CacheCount::RemoteMiss, 1);
         }
         Ok(found)
     }
@@ -779,6 +796,7 @@ impl Remote {
     pub(crate) fn std_side(&self, cache: &Store, key: ContentHash) -> io::Result<Option<Store>> {
         let side = |builder: &Builder| cache.clone().origin(builder.id).side(key);
         let mut found = None;
+        let mut from_remote = false;
         for builder in &self.trusted {
             if side(builder).get(key)?.is_some() {
                 found = Some(builder);
@@ -790,9 +808,22 @@ impl Remote {
             for builder in &self.trusted {
                 if depot.side(self, &side(builder), builder, key)? {
                     found = Some(builder);
+                    from_remote = true;
                     break;
                 }
             }
+        }
+        if found.is_some() {
+            crate::meter::cache::record(
+                if from_remote {
+                    crate::meter::cache::CacheCount::NativeObjectRemoteHit
+                } else {
+                    crate::meter::cache::CacheCount::NativeObjectLocalHit
+                },
+                1,
+            );
+        } else if !self.trusted.is_empty() {
+            crate::meter::cache::record(crate::meter::cache::CacheCount::RemoteMiss, 1);
         }
         Ok(found.map(|builder| {
             self.used.lock().unwrap().builders.insert(builder.id);
@@ -827,25 +858,32 @@ pub(crate) fn load_instance(
     key: ContentHash,
 ) -> io::Result<Option<std::sync::Arc<Instance>>> {
     if let Some(record) = crate::link_batch::get_instance(key) {
+        crate::meter::cache::record(crate::meter::cache::CacheCount::NativeObjectLocalHit, 1);
         return Ok(Some(record));
     }
     let store = records.store(location);
     if let Some(record) = native_object::load_instance(store, key)? {
+        crate::meter::cache::record(crate::meter::cache::CacheCount::NativeObjectLocalHit, 1);
         let record = std::sync::Arc::new(record);
         crate::link_batch::insert_instance(key, std::sync::Arc::clone(&record));
         return Ok(Some(record));
     }
     let Some(remote) = &records.remote else {
+        crate::meter::cache::record(crate::meter::cache::CacheCount::NativeObjectMiss, 1);
         return Ok(None);
     };
-    Ok(remote
+    let loaded = remote
         .instance_record(store, key)?
         .and_then(|payload| native_object::instance(&payload))
         .map(|record| {
             let record = std::sync::Arc::new(record);
             crate::link_batch::insert_instance(key, std::sync::Arc::clone(&record));
             record
-        }))
+        });
+    if loaded.is_none() {
+        crate::meter::cache::record(crate::meter::cache::CacheCount::NativeObjectMiss, 1);
+    }
+    Ok(loaded)
 }
 
 /// Publish an emitted instance ([`native_object::publish_instance`]) and

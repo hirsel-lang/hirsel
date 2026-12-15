@@ -93,9 +93,19 @@ impl<G: serde::Serialize> hirsel_llvm_lazy::Held for SharedParts<'_, G> {
             self.parts.push(key);
             let local = crate::native_object::load(self.shared, key)?;
             let loaded = match (local, self.remote) {
+                (Some(local), _) => {
+                    crate::meter::cache::record(
+                        crate::meter::cache::CacheCount::NativeObjectLocalHit,
+                        1,
+                    );
+                    Some(local)
+                }
                 (None, Some(remote)) => remote.object(self.shared, key)?,
-                (local, _) => local,
+                (None, None) => None,
             };
+            if loaded.is_none() {
+                crate::meter::cache::record(crate::meter::cache::CacheCount::NativeObjectMiss, 1);
+            }
             Ok(loaded.map(|loaded| (key, loaded)))
         });
         match loaded {

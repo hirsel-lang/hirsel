@@ -262,8 +262,8 @@ impl Request<'_> {
                 .filter_map(|(test, _)| seen.insert(test.clone()).then_some(test))
                 .collect();
             return Ok(Outcome::Exit(crate::link_only::link_only(
-                product, &options, &runs, &tests, json,
-            )));
+                product, &options, &runs, &tests, json, meter, metrics,
+            )?));
         }
         let corpus = corpus_path
             .as_deref()

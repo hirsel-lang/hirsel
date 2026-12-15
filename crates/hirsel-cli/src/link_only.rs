@@ -1,9 +1,9 @@
 use hirsel_cli_args::{CompilerOption as Opt, Request};
-use hirsel_core_driver::{CheckProduct, native::NativeOptions};
+use hirsel_core_driver::{CheckProduct, Meter, native::NativeOptions};
 use hirsel_core_ids::DefPath;
 use hirsel_pkg::package_dir::TestRuns;
 use hirsel_test_runner::test_run::link_only::link_all;
-use std::{io, sync::Arc};
+use std::{io, path::PathBuf, sync::Arc};
 pub(crate) fn requested(invocation: &Request<Opt>) -> io::Result<bool> {
     if !invocation.options.iter().any(|id| *id == Opt::LinkOnly) {
         return Ok(false);
@@ -45,7 +45,6 @@ pub(crate) fn requested(invocation: &Request<Opt>) -> io::Result<bool> {
             Opt::Emulator(_) => "Emulator",
             Opt::Sysroot(_) => "Sysroot",
             Opt::LogicalChargeReport(_) => "LogicalChargeReport",
-            Opt::Metrics(_) => "Metrics",
             _ => continue,
         };
         return Err(io::Error::new(
@@ -63,7 +62,9 @@ pub(crate) fn link_only(
     runs: &TestRuns,
     tests: &[DefPath],
     json: bool,
-) -> i32 {
+    mut meter: Meter,
+    metrics: Option<PathBuf>,
+) -> io::Result<i32> {
     let linked = link_all(product, options, runs, tests);
     let mut rows = Vec::new();
     let mut failed = tests.is_empty();
@@ -129,5 +130,9 @@ pub(crate) fn link_only(
     } else if tests.is_empty() {
         eprintln!("no tests found");
     }
-    exit
+    meter.finish("link only");
+    if let Some(path) = metrics {
+        meter.write_metrics(path)?;
+    }
+    Ok(exit)
 }

@@ -262,40 +262,48 @@ impl Endpoint {
     }
 
     pub(super) fn get(&self, path: &str, limit: u64, etag: Option<&str>) -> Got {
-        let agent = match &self.at {
-            At::File(dir) => return file_get(&dir.join(path), limit, etag),
-            At::Http(agent) => agent,
-        };
-        if self.down() {
-            return Got::Failed;
-        }
-        let _slot = self.slots.take();
-        let mut request = self.request(
-            agent.get(format!("{}/{path}", self.url)),
-            self.read_auth.as_ref(),
-        );
-        if let Some(etag) = etag {
-            request = request.header("If-None-Match", etag);
-        }
-        let mut response = request.call();
-        match self.status(&response) {
-            200 => {
-                let response = response.as_mut().expect("a status");
-                let etag = (response.headers().get("etag"))
-                    .and_then(|tag| tag.to_str().ok())
-                    .map(str::to_owned);
-                match response.body_mut().with_config().limit(limit).read_to_vec() {
-                    Ok(bytes) => Got::Body(bytes, etag),
-                    Err(error) => {
-                        self.body_error(error);
-                        Got::Failed
+        let got = match &self.at {
+            At::File(dir) => file_get(&dir.join(path), limit, etag),
+            At::Http(agent) => {
+                if self.down() {
+                    return Got::Failed;
+                }
+                let _slot = self.slots.take();
+                let mut request = self.request(
+                    agent.get(format!("{}/{path}", self.url)),
+                    self.read_auth.as_ref(),
+                );
+                if let Some(etag) = etag {
+                    request = request.header("If-None-Match", etag);
+                }
+                let mut response = request.call();
+                match self.status(&response) {
+                    200 => {
+                        let response = response.as_mut().expect("a status");
+                        let etag = (response.headers().get("etag"))
+                            .and_then(|tag| tag.to_str().ok())
+                            .map(str::to_owned);
+                        match response.body_mut().with_config().limit(limit).read_to_vec() {
+                            Ok(bytes) => Got::Body(bytes, etag),
+                            Err(error) => {
+                                self.body_error(error);
+                                Got::Failed
+                            }
+                        }
                     }
+                    304 => Got::Unchanged,
+                    404 => Got::Missing,
+                    _ => Got::Failed,
                 }
             }
-            304 => Got::Unchanged,
-            404 => Got::Missing,
-            _ => Got::Failed,
+        };
+        if let Got::Body(bytes, _) = &got {
+            crate::meter::cache::record(
+                crate::meter::cache::CacheCount::RemoteBytesFetched,
+                bytes.len() as u64,
+            );
         }
+        got
     }
 
     pub(super) fn range(&self, path: &str, start: u64, end: u64) -> Option<Vec<u8>> {
@@ -303,39 +311,47 @@ impl Endpoint {
         if len == 0 {
             return Some(Vec::new());
         }
-        let agent = match &self.at {
+        let fetched = match &self.at {
             At::File(dir) => {
                 let file = open_file(&dir.join(path)).ok()?;
                 if self.touched.lock().unwrap().insert(path.to_owned()) {
                     let _ = file.set_modified(std::time::SystemTime::now());
                 }
                 let mut bytes = vec![0; usize::try_from(len).ok()?];
-                return file.read_exact_at(&mut bytes, start).ok().map(|()| bytes);
+                file.read_exact_at(&mut bytes, start).ok().map(|()| bytes)
             }
-            At::Http(agent) => agent,
+            At::Http(agent) => {
+                if self.down() {
+                    return None;
+                }
+                let _slot = self.slots.take();
+                let mut response = self
+                    .request(
+                        agent.get(format!("{}/{path}", self.url)),
+                        self.read_auth.as_ref(),
+                    )
+                    .header("Range", format!("bytes={start}-{}", end - 1))
+                    .call();
+                if self.status(&response) != 206 {
+                    return None;
+                }
+                let response = response.as_mut().expect("a status");
+                match response.body_mut().with_config().limit(len).read_to_vec() {
+                    Ok(bytes) => (bytes.len() as u64 == len).then_some(bytes),
+                    Err(error) => {
+                        self.body_error(error);
+                        None
+                    }
+                }
+            }
         };
-        if self.down() {
-            return None;
+        if let Some(bytes) = &fetched {
+            crate::meter::cache::record(
+                crate::meter::cache::CacheCount::RemoteBytesFetched,
+                bytes.len() as u64,
+            );
         }
-        let _slot = self.slots.take();
-        let mut response = self
-            .request(
-                agent.get(format!("{}/{path}", self.url)),
-                self.read_auth.as_ref(),
-            )
-            .header("Range", format!("bytes={start}-{}", end - 1))
-            .call();
-        if self.status(&response) != 206 {
-            return None;
-        }
-        let response = response.as_mut().expect("a status");
-        match response.body_mut().with_config().limit(len).read_to_vec() {
-            Ok(bytes) => (bytes.len() as u64 == len).then_some(bytes),
-            Err(error) => {
-                self.body_error(error);
-                None
-            }
-        }
+        fetched
     }
 
     pub(super) fn put(&self, path: &str, bytes: &[u8], condition: Condition<'_>) -> Wrote {

@@ -28,8 +28,14 @@ impl Store {
             entry = found;
         }
         let Some(entry) = entry else {
+            crate::meter::cache::record(crate::meter::cache::CacheCount::StoreLocalMiss, 1);
             return Ok(None);
         };
+        crate::meter::cache::record(crate::meter::cache::CacheCount::StoreLocalHit, 1);
+        crate::meter::cache::record(
+            crate::meter::cache::CacheCount::LocalBytesRead,
+            entry.len() as u64,
+        );
         if let Some(image) = &image {
             image.opened();
             image.bytes(entry.as_ref().len());

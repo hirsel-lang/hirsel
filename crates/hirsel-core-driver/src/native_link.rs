@@ -242,6 +242,7 @@ fn link_editor(
     (optimize, debug_lines, linked_sites): (bool, bool, bool),
     report_collected: bool,
 ) -> Result<Vec<u8>, NativeStop> {
+    let _cache_timing = crate::meter::cache::timer(crate::meter::cache::CacheCount::LinkNs);
     // The editor runs under an empty environment, in an empty directory of
     // its own: a script's relative name finds nothing there
     // (crate::link_closure). It writes a fixed relative name there, since

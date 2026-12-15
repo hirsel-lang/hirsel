@@ -312,6 +312,10 @@ impl LaunchSpec {
             process.worker(&mut command);
         }
         let (output, timed_out, wall_time) = execute(&mut command, self.timeout, budget)?;
+        hirsel_meter::cache::record(
+            hirsel_meter::cache::CacheCount::ExecuteNs,
+            wall_time.as_nanos().min(u64::MAX as u128) as u64,
+        );
         #[cfg(hirsel_fault_laws)]
         if let Some(receipt) = fixture {
             drop(command);
