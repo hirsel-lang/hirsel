@@ -207,6 +207,177 @@ fn check_migrated_catalog(h: Host) -> Result[(), ()] waits {
     Ok(())
 }
 
+fn command_catalog(d: Dir, files: CatalogFiles) -> Dir waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "command-catalog-")
+    let at = result.unwrap(host.mkdtemp(d, mut name))
+    for (path, body) in files {
+        result.unwrap(std.file.write(at, path, body))
+    }
+    at
+}
+
+fn check_command_rows(h: Host) waits {
+    let reader = result.unwrap(store.reader(h.db))
+    let snap = store.snapshot(h.db)
+    let Some(row) = result.unwrap(store.get(reader, snap, h.t.dev_members, "dev")) else {
+        fail("member missing after migration")
+    }
+    let Some(launch) = view row.launch else {
+        fail("missing launch")
+    }
+    let Some(edit) = view row.staged else {
+        fail("missing staged edit")
+    }
+    expect(
+        row.place == 1
+            && launch.group.name == "dev"
+            && launch.group.incarnation == 2
+            && launch.assembly == image()
+            && edit.revision == b"revision"
+            && edit.digest == image_two()
+            && edit.target == "target"
+            && edit.store_hi == 1
+            && edit.store_lo == 2
+            && edit.activation == 3
+            && edit.predecessor == b"prior"
+            && edit.pause_ms == 500
+            && edit.generation == [4u8; 32],
+        "launch or staged edit changed",
+    )
+    let dev = option.unwrap(result.unwrap(store.get(reader, snap, h.t.groups, "dev")))
+    expect(dev.store_id == Some((1u64, 2u64)) && dev.readers == None, "member authority changed")
+    let mut routed = result
+        .unwrap(store.find(reader, snap, h.t.routed_groups, Unbounded, Unbounded))
+    let mut web = false
+    while let Some((name, g)) = result.unwrap(store.next(reader, mut routed)) {
+        if name == "web" {
+            expect(!web && g.readers == Some(Regions(["east"])), "indexed reader policy changed")
+            web = true
+        }
+    }
+    expect(web, "lost routed group")
+    let deploy = option.unwrap(result.unwrap(store.get(reader, snap, h.t.deploys, "web")))
+    let Pending(cut) = view deploy.outcome else {
+        fail("lost pending cut")
+    }
+    expect(
+        cut.attempt.lo == 3
+            && cut.activation == 3
+            && cut.candidate == 2
+            && cut.digest32 == [9u8; 32]
+            && deploy.fetch_ns == Some(12u64)
+            && deploy.assemble_ns == Some(34u64)
+            && option.is_none(deploy.work),
+        "pending deploy or its measurements changed",
+    )
+    let request = option.unwrap(result.unwrap(store.get(reader, snap, h.t.requests, image())))
+    let Done(InstalledPhase(version, assembly, report)) = view request.status else {
+        fail("lost installed phase")
+    }
+    expect(
+        version == 2
+            && assembly == image()
+            && report.fetch_ns == Some(56u64)
+            && report.assemble_ns == Some(78u64)
+            && option.is_none(report.work)
+            && launcher.grants_empty(request.approved),
+        "installed report or grants changed",
+    )
+}
+
+fn reopen_command_catalog(d: Dir, c: Clock, rnd: Random, tasks: Tasks, populated: bool) waits {
+    let images = command_catalog_files()
+    let at = if populated {
+        command_catalog(d, images.1)
+    } else {
+        command_catalog(d, images.0)
+    }
+    let mut schema: Bytes = list.new()
+    for pass in 0 .. 2u64 {
+        let db = result.unwrap(store.open(tasks, at, c, rnd, old_dev_opening()))
+        let id = store.identity_words(db)
+        let (take h, _) = must(open(take db, rnd, bucket_settings()), "open command Catalog")
+        expect(store.identity_words(h.db) == id, "migration replaced the Catalog Store")
+        if populated {
+            check_command_rows(h)
+        } else {
+            expect(map.len(h.dev_members) == 0, "empty Catalog acquired a member")
+        }
+        let current = plan_bytes(result.unwrap(store.catalog_snapshot(h.db, 0)))
+        if pass == 0 {
+            schema = take current
+        } else {
+            expect(schema == current, "second open changed schemas, table identities or row counts")
+        }
+        let _ = result.unwrap(store.close(close(take h)))
+    }
+}
+
+@test
+fn catalog_keeps_staged_and_idle_members_from_the_history_command_schema(
+    d: Dir,
+    c: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let images = command_catalog_files()
+    let at = command_catalog(d, images.3)
+    let db = result.unwrap(store.open(tasks, at, c, rnd, old_dev_opening()))
+    let (take h, _) = must(open(take db, rnd, bucket_settings()), "open member Catalog")
+    let reader = result.unwrap(store.reader(h.db))
+    let snap = store.snapshot(h.db)
+    let a = option.unwrap(result.unwrap(store.get(reader, snap, h.t.dev_members, MEMBER_A)))
+    let b = option.unwrap(result.unwrap(store.get(reader, snap, h.t.dev_members, MEMBER_B)))
+    let expected = must(dev_stage(stage_over(1, 2)), "expected staged edit")
+    expect(
+        a.place == 1
+            && option.is_some(a.launch)
+            && plan_bytes(a.staged) == plan_bytes(Some(expected))
+            && b.place == 2
+            && option.is_none(b.launch)
+            && option.is_none(b.staged),
+        "the staged and idle members lost their independent intents",
+    )
+    let _ = result.unwrap(store.close(close(take h)))
+    Ok(())
+}
+
+@test
+fn catalog_refuses_a_non_edit_without_partial_migration(
+    d: Dir,
+    c: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let images = command_catalog_files()
+    let at = command_catalog(d, images.2)
+    let db = result.unwrap(store.open(tasks, at, c, rnd, old_dev_opening()))
+    // Directory writer open rotates past the fixture's fifth journal before
+    // Platform receives the Db. Include the new segment and END in the byte
+    // comparison as well as every original file.
+    let mut before = clone(images.2)
+    for path in ["j-6", "j-6.end"] {
+        let mut raw: Bytes = list.new()
+        result.unwrap(std.file.read(at, mut raw, path))
+        list.push(mut before, (string.from(path), take raw))
+    }
+    match open(take db, rnd, bucket_settings()) {
+        Error(Store(Decode(Schema(_)))) => (),
+        Error(e) => fail("unexpected refusal: \(refused_text(e))"),
+        Ok(_) => fail("a timeline command was accepted as an edit"),
+    }
+    let mut entries: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(at, mut entries, None))
+    expect(list.len(entries) == list.len(before), "refusal changed Catalog files")
+    for (path, original) in before {
+        let mut raw: Bytes = list.new()
+        result.unwrap(std.file.read(at, mut raw, path))
+        expect(raw == original, "refusal changed \(path)")
+    }
+    Ok(())
+}
+
 @test
 fn platform_open_migrate_preserves_populated_rows_and_indexes(
     d: Dir,
@@ -214,6 +385,7 @@ fn platform_open_migrate_preserves_populated_rows_and_indexes(
     rnd: Random,
     tasks: Tasks,
 ) -> Result[(), ()] waits {
+    reopen_command_catalog(d, c, rnd, tasks, false)
     let mut dir_name = string.with_capacity(64u64)
     string.push(mut dir_name, "platform-migrate-")
     let at = result.unwrap(host.mkdtemp(d, mut dir_name))

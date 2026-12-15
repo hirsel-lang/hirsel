@@ -71,13 +71,102 @@ fn declared[K, V](
 // keeps its Place, group and Store; the old table is dropped in the same schema commit.
 type OldDevLaunchRow: codec + send was platform.DevLaunchRow {
     launch: launcher.Launch,
-    staged: Option[runner.HostCommand]
+    staged: Option[runner.CatalogCommand]
+}
+
+// The two command schemas disagree at a single tag. Each reader accepts
+// only its own schema, and both evolve directly to the same member row.
+type OldDevMember: codec + send was platform.DevMemberRow {
+    place: u64,
+    launch: Option[launcher.Launch],
+    staged: Option[runner.CatalogCommand],
+}
+
+type CommandMember: codec + send was platform.DevMemberRow {
+    place: u64,
+    launch: Option[launcher.Launch],
+    staged: Option[runner.HostCommand],
+}
+
+fn old_stage(take command: Option[runner.CatalogCommand]) -> Option[DevStage] {
+    let Some(
+        CatalogStage(
+            take revision,
+            take digest,
+            take target,
+            store_hi,
+            store_lo,
+            activation,
+            take predecessor,
+            pause_ms,
+            generation,
+        ),
+    ) = take command else {
+        return None
+    }
+    Some(DevStage(
+        revision: take revision,
+        digest: take digest,
+        target: take target,
+        store_hi,
+        store_lo,
+        activation,
+        predecessor: take predecessor,
+        pause_ms,
+        generation,
+    ))
+}
+
+fn checked_member(
+    mut look: store.Lookup,
+    groups: store.Table[String, GroupRow],
+    take row: DevMemberRow,
+) -> Result[DevMemberRow, Refused] {
+    if let Some(stage) = view row.staged {
+        let Some(launch) = view row.launch else {
+            return Error(Denied("a staged edit has no launch"))
+        }
+        let Some(g) = st(store.look_table(mut look, groups, launch.group.name))? else {
+            return Error(Unknown)
+        }
+        if g.incarnation != launch.group.incarnation
+            || g.store_id != Some((stage.store_hi, stage.store_lo)) {
+            return Error(Denied("a staged edit names another group or Store"))
+        }
+    }
+    Ok(take row)
+}
+
+fn member_from_old_command(
+    mut look: store.Lookup,
+    groups: store.Table[String, GroupRow],
+    take old: OldDevMember,
+) -> Result[DevMemberRow, Refused] {
+    let OldDevMember(place, launch: take launch, staged: take staged) = take old
+    checked_member(
+        mut look,
+        groups,
+        DevMemberRow(place, launch: take launch, staged: old_stage(take staged)),
+    )
+}
+
+fn member_from_command(
+    mut look: store.Lookup,
+    groups: store.Table[String, GroupRow],
+    take old: CommandMember,
+) -> Result[DevMemberRow, Refused] {
+    let CommandMember(place, launch: take launch, staged: take command) = take old
+    let staged = match take command {
+        Some(take edit) => Some(dev_stage(take edit)?),
+        None => None,
+    }
+    checked_member(mut look, groups, DevMemberRow(place, launch: take launch, staged: take staged))
 }
 
 fn dev_member_of_launch(
     mut out: store.Seed,
-    mut _look: store.Lookup,
-    members: store.Target[String, DevMemberRow],
+    mut look: store.Lookup,
+    env: (store.Target[String, DevMemberRow], store.Table[String, GroupRow]),
     key: String,
     take old: OldDevLaunchRow,
 ) -> Result[(), Refused] {
@@ -85,12 +174,9 @@ fn dev_member_of_launch(
     let Some((place, _)) = launch.place else {
         return Error(Denied("an old package dev launch has no signed Place"))
     }
-    st(store.emit(
-        mut out,
-        members,
-        key,
-        DevMemberRow(place, launch: Some(take launch), staged: take staged),
-    ))
+    let member = DevMemberRow(place, launch: Some(take launch), staged: old_stage(take staged))
+    let checked = checked_member(mut look, env.1, take member)?
+    st(store.emit(mut out, env.0, key, take checked))
 }
 
 fn class_name_issued(mut _look: store.Lookup, _env: (), take _held: u8) -> Result[u64, ()] {
@@ -268,23 +354,6 @@ pub fn declare_tables(
     } else {
         None
     }
-    let dev_launches: store.FormerTable[
-        String,
-        OldDevLaunchRow,
-    ] = store.former_table(mut d, "platform.dev_launches", std.codec.key_string(), std.codec.of())?
-    let members: store.Target[
-        String,
-        DevMemberRow,
-    ] = store.seed_target(mut d, "platform.dev_members", std.codec.key_string(), std.codec.of())?
-    store.seed_from_former(
-        mut d,
-        "platform.dev_members_from_launches",
-        dev_launches,
-        [store.owns(members)],
-        store.read_list(0u64, list.new()),
-        members,
-        dev_member_of_launch,
-    )?
     if store.version(before) != 0 && store.has_table(before, "platform.class_children")? {
         store.former(mut d, "platform.class_children")?
     }
@@ -309,6 +378,13 @@ pub fn declare_tables(
         (),
         deploy_row_by_phase,
     )?
+    store.evolve(
+        mut d,
+        "platform.requests",
+        store.read_list(0, list.new()),
+        (),
+        request_without_work,
+    )?
     let name_generations = declared(
         mut d,
         "platform.name_generations",
@@ -331,6 +407,52 @@ pub fn declare_tables(
         std.codec.key_u8(),
     )?
     let groups = store.finish(mut d, take group_table)?
+    // A migration may read an existing group, never a table being created
+    // by this declaration. A fresh Catalog has neither source.
+    if store.version(before) != 0 && store.has_table(before, "platform.dev_launches")? {
+        let dev_launches: store.FormerTable[
+            String,
+            OldDevLaunchRow,
+        ] = store.former_table(
+            mut d,
+            "platform.dev_launches",
+            std.codec.key_string(),
+            std.codec.of(),
+        )?
+        let members: store.Target[
+            String,
+            DevMemberRow,
+        ] = store.seed_target(
+            mut d,
+            "platform.dev_members",
+            std.codec.key_string(),
+            std.codec.of(),
+        )?
+        store.seed_from_former(
+            mut d,
+            "platform.dev_members_from_launches",
+            dev_launches,
+            [store.owns(members)],
+            store.read_list(1, [store.reads_table(groups)]),
+            (members, store.copy_env(groups)),
+            dev_member_of_launch,
+        )?
+    } else if store.version(before) != 0 && store.has_table(before, "platform.dev_members")? {
+        store.evolve(
+            mut d,
+            "platform.dev_members",
+            store.read_list(1, [store.reads_table(groups)]),
+            store.copy_env(groups),
+            member_from_old_command,
+        )?
+        store.evolve(
+            mut d,
+            "platform.dev_members",
+            store.read_list(1, [store.reads_table(groups)]),
+            store.copy_env(groups),
+            member_from_command,
+        )?
+    }
     Ok(Tables(
         name_generations: take name_generations,
         groups: take groups,

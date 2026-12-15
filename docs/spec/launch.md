@@ -1597,6 +1597,16 @@ Rules:
    When staging a packed replacement, the launcher selects the checkout of the head
    that owns the Store. Staging leaves OLD callable. The staged registration alone
    supplies no proof of a Store activation.
+
+   The Catalog stores a pending edit with the member's launch and Place. It keeps
+   the revision, digest, target, Store ID, activation, predecessor, pause budget
+   and generation. Publishing or refusing the edit clears it. On open, the
+   Catalog converts older command-bearing rows in the same schema commit as
+   the other tables. Only a staged edit for the launched group's incarnation
+   and Store can migrate. An unrelated command refuses the migration, even
+   after earlier rows converted. No history access is granted by migration.
+   Deployments and completed requests written before assembly work was
+   measured keep their timings and report no work measurement.
 6. **Swap.** Record OLD's and the candidate's immutable paths in `gen/` and `state.json` before
    the cut. For a compatible packed edit, Stage reserves retirement headroom and the
    serving Runner commits the activation on its current Store writer. Dev then orders
