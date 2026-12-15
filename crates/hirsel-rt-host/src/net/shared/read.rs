@@ -391,6 +391,10 @@ pub unsafe extern "C" fn hirsel_core_host_shared_hints(
         if let Some(refused) = selective(set) {
             return refused;
         }
+        #[cfg(any(feature = "charge-observation", feature = "unit-check"))]
+        if hirsel_rt_kernel::io_sweep::synchronous(SHARED_HINTS, _site) {
+            return crate::os_net::error(libc::EIO);
+        }
         let out = std::slice::from_raw_parts_mut(list.data.cast::<u64>().add(list.len), spare);
         let Some(total) = (*set.files).sockets.shared_hints(set.reactor, out) else {
             return crate::net::tcp_options::other_code(
@@ -434,6 +438,10 @@ pub unsafe extern "C" fn hirsel_core_host_shared_take_selected(
         let Some(member) = set.members.get(&name) else {
             return crate::os_net::error(libc::ENOENT);
         };
+        #[cfg(any(feature = "charge-observation", feature = "unit-check"))]
+        if hirsel_rt_kernel::io_sweep::synchronous(SHARED_TAKE_SELECTED, _site) {
+            return crate::os_net::error(libc::EIO);
+        }
         if member.done.is_some() {
             return crate::os_net::signal(6);
         }

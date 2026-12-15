@@ -288,3 +288,123 @@ unsafe extern "C" fn selective_root(context: *mut Context, _: *mut u8, _: *mut u
 fn selective_receive_host_law() {
     run_in_task(selective_root, ptr::null_mut());
 }
+
+static SWEEP_ORDINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn selective_io_sweep_root(context: *mut Context, _: *mut u8, _: *mut u8) -> u8 {
+    // SAFETY: running inside a scheduled task with pinned `Files` and `OsProcess`.
+    unsafe {
+        let ordinal = SWEEP_ORDINAL.load(std::sync::atomic::Ordering::Relaxed);
+        let n = hirsel_core_entry_grant((*context).run, GrantKind::Net as u8, 0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (written, delivered) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut peer = listener.accept().unwrap().0;
+            peer.write_all(b"ping").unwrap();
+            written.send(()).unwrap();
+            peer
+        });
+
+        let chan = hirsel_core_channel_new(context, 4, scalar_u64_layout(), 5);
+        let sr = hirsel_core_host_shared_receive(context, chan.sender, 99, 6).value;
+        let conn = hirsel_core_host_connect(context, n, 0, 0, 0x7f000001, port, 0, 0, 0, 1);
+        assert_eq!(conn.error, IoError::OK);
+        let split = hirsel_core_net_split(context, conn.value, 7);
+        hirsel_core_socket_drop(context, split.written);
+        delivered.recv().unwrap();
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            hirsel_core_host_shared_add_credit(context, sr, split.value, 10, 1 << 20, 8).error,
+            IoError::OK
+        );
+
+        let sweep_ordinal = ordinal;
+        // Pre-issue refusals never enter the I/O sweep.
+        assert_eq!(ready(context, sr, 0).0, NO_SPACE);
+        assert_eq!(take_key(context, sr, 10, 0), (NO_SPACE, vec![]));
+        assert_eq!(take_key(context, sr, 99, 8), (NOT_FOUND, vec![]));
+
+        let io_err = IoError {
+            tag: 8,
+            code: libc::EIO as u32,
+        };
+        let mut keys = [0u64; 4];
+        let mut list = Buffer {
+            data: keys.as_mut_ptr().cast(),
+            len: 0,
+            capacity: keys.len(),
+        };
+        let hints = hirsel_core_host_shared_hints(context, sr, &mut list, 101);
+        if sweep_ordinal == 2 {
+            assert_eq!(hints.error, io_err);
+            assert_eq!(list.len, 0);
+        } else {
+            assert_eq!(hints.error, IoError::OK);
+            assert_eq!(list.len, 1);
+            assert_eq!(keys[0], 10);
+        }
+
+        let mut bytes = [0u8; 8];
+        let mut buf = Buffer {
+            data: bytes.as_mut_ptr(),
+            len: 0,
+            capacity: bytes.len(),
+        };
+        let took = hirsel_core_host_shared_take_selected(context, sr, 10, &mut buf, 202);
+        if sweep_ordinal == 3 {
+            assert_eq!(took.error, io_err);
+            assert_eq!(buf.len, 0);
+        } else {
+            assert_eq!(took.error, IoError::OK);
+            assert_eq!(&bytes[..buf.len], b"ping");
+        }
+
+        hirsel_core_socket_drop(context, sr);
+        hirsel_core_sender_drop(chan.sender);
+        hirsel_core_receiver_drop(context, chan.receiver);
+        drop(server.join().unwrap());
+        0
+    }
+}
+
+#[test]
+fn selective_receive_io_sweep_law() {
+    const TEST: &str = "shared_select_tests::selective_receive_io_sweep_law";
+    use hirsel_core_ids::{
+        host_op::{CONNECT, SHARED_HINTS, SHARED_TAKE_SELECTED},
+        launch::{TEST_IO_ORDINAL_ENV as ORDINAL, TEST_IO_REPORT_ENV as REPORT},
+    };
+    if let Some(ordinal) = std::env::var_os(ORDINAL) {
+        let ordinal: usize = ordinal.to_str().unwrap().parse().unwrap();
+        SWEEP_ORDINAL.store(ordinal, std::sync::atomic::Ordering::Relaxed);
+        let sweep = hirsel_rt_kernel::io_sweep::Run::start().unwrap();
+        run_in_task(selective_io_sweep_root, ptr::null_mut());
+        sweep.finish(0, 0).unwrap();
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    for ordinal in [2usize, 3, 0] {
+        let report = scratch.path().join(ordinal.to_string());
+        let mut child = hirsel_test_platform::process::command();
+        child.env(ORDINAL, ordinal.to_string()).env(REPORT, &report);
+        hirsel_test_platform::process::run_exactly(child, TEST);
+        let bytes = std::fs::read(report).unwrap();
+        let words: Vec<_> = bytes
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        let all = [
+            [u64::from(CONNECT), 1],
+            [u64::from(SHARED_HINTS), 101],
+            [u64::from(SHARED_TAKE_SELECTED), 202],
+        ];
+        let expected: Vec<_> = all[..if ordinal == 0 { 3 } else { ordinal }]
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(&words[4..], expected);
+        assert_eq!(words[3], u64::from(ordinal != 0));
+    }
+}
