@@ -65,10 +65,13 @@ exec sleep 30"#;
         Event::Inventory(vec![], vec![], vec![])
     );
     let first_session = launcher.session.inventoried().unwrap();
-    let bind = Request::Bind(group(), "127.0.0.1:0".into());
+    let bind = Request::Bind(group(), "127.0.0.1:0".into(), String::new());
     let bound = exchange(&mut launcher, &mut host, bind);
     let address = launcher.listener_addr(&group()).unwrap();
-    assert_eq!(bound, Event::Bound(group(), address.to_string()));
+    assert_eq!(
+        bound,
+        Event::Bound(group(), address.to_string(), String::new())
+    );
     let start = launch(0, Mode::Serving(1, serve(1, None)));
     assert_eq!(
         exchanges(&mut launcher, &mut host, start, 2),
@@ -125,12 +128,12 @@ exec sleep 30"#;
     drop(launcher);
     let mut successor = Launcher::new(&state, Leader, || Ok(images(&work, &[SINGLE]))).unwrap();
     successor.handle(Request::Hello);
-    successor.handle(Request::Bind(group(), address.to_string()));
+    successor.handle(Request::Bind(group(), address.to_string(), String::new()));
     assert_eq!(
         successor.take_events(),
         [
             Event::Inventory(vec![], vec![], vec![]),
-            Event::Bound(group(), address.to_string())
+            Event::Bound(group(), address.to_string(), String::new())
         ]
     );
 }

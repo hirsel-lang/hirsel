@@ -274,7 +274,7 @@ pub struct ForkPointRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Hello,
-    Bind(Group, String),
+    Bind(Group, String, String),
     Close(Group),
     Start(Launch),
     StartClaim(Launch),
@@ -391,7 +391,7 @@ pub enum Event {
     HandoverClaimRetained(Child, u64, HandoverRefusal),
     HandoverClaimLost(Child, u64),
     Arrived(Group),
-    Bound(Group, String),
+    Bound(Group, String, String),
     BindFailed(Group, String),
     Closed(Group),
     Retired(Group),
@@ -661,10 +661,11 @@ macro_rules! session_wire {
 
 session_wire!(Request, "request tag", w, r;
     0 => Hello => Self::Hello,
-    1 => Bind(g, address) {
+    1 => Bind(g, address, stream) {
         g.put(w);
         w.bytes(address.as_bytes());
-    } => Self::Bind(Group::get(r)?, r.string()?),
+        w.bytes(stream.as_bytes());
+    } => Self::Bind(Group::get(r)?, r.string()?, r.string()?),
     2 => Close(g) { g.put(w); } => Self::Close(Group::get(r)?),
     50 => StartClaim(launch) { launch.put(w); } => Self::StartClaim(Launch::get(r)?),
     51 => WarmOverlap(old,new,id) { old.put(w);new.put(w);w.u64(*id); } => Self::WarmOverlap(Child::get(r)?,Child::get(r)?,r.u64()?),

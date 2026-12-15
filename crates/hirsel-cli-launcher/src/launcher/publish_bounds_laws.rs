@@ -52,8 +52,8 @@ fn run_source_admit(
     let mut rig = Rig { dir, launcher };
     rig.launcher.admit_with(admission).unwrap();
     assert_eq!(
-        rig.ask(Request::Bind(group(), String::new())),
-        [Event::Bound(group(), String::new())]
+        rig.ask(Request::Bind(group(), String::new(), String::new())),
+        [Event::Bound(group(), String::new(), String::new())]
     );
     rig.ask(Request::Admit(
         group(),
@@ -475,8 +475,10 @@ fn bound_launcher(
     session
         .set_read_timeout(Some(Duration::from_secs(240)))
         .unwrap();
-    let Event::Bound(owner, address) = ask(&mut session, Request::Bind(group(), String::new()))
-    else {
+    let Event::Bound(owner, address, _) = ask(
+        &mut session,
+        Request::Bind(group(), String::new(), String::new()),
+    ) else {
         panic!("group was not bound");
     };
     assert_eq!(owner, group());
@@ -780,8 +782,8 @@ fn addressless_bind_opens_no_listener_and_listener_arrival_preserves_inflight_ad
     });
     let mut addressless = open_rig(fail_build);
     assert_eq!(
-        addressless.ask(Request::Bind(group(), String::new())),
-        [Event::Bound(group(), String::new())]
+        addressless.ask(Request::Bind(group(), String::new(), String::new())),
+        [Event::Bound(group(), String::new(), String::new())]
     );
     assert!(
         addressless.launcher.listener_addr(&group()).is_none(),

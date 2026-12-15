@@ -41,7 +41,7 @@ fn cgroup_lifecycle() {
         let work = PathBuf::from(work);
         let mut first = launcher(&work.join("state"), &work);
         assert!(first.has_cgroup_root(), "scope did not delegate cgroup v2");
-        first.handle(Request::Bind(group(), "127.0.0.1:0".into()));
+        first.handle(Request::Bind(group(), "127.0.0.1:0".into(), String::new()));
         first.handle(launch(0, Mode::Serving(1, serve(1, None))));
         assert_eq!(
             first.wait_start_reply(&serving(1)),

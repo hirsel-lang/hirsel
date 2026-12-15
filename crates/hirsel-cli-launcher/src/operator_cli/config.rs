@@ -256,6 +256,7 @@ fn group_name(id: &str, is_stack: bool) -> &str {
 #[derive(Default)]
 struct MemberSettings {
     listen: Option<String>,
+    stream_listen: Option<String>,
     arguments: Option<String>,
     trusted: Option<bool>,
 }
@@ -343,6 +344,9 @@ impl Declaration {
             .transpose()?
             .unwrap_or(false);
         let desired = deployment::lower(&bytes, &portable)?;
+        let mut member_settings: std::collections::BTreeMap<String, MemberSettings> =
+            std::collections::BTreeMap::new();
+        let stream_default = settings.take("deploy.stream_listen");
         for (member, row) in &desired.rows {
             if row["target"]
                 .as_str()
@@ -376,6 +380,16 @@ impl Declaration {
                     "{member}: class resources belong in the parent's class declaration"
                 )
                 .into());
+            }
+            if deploy
+                .serve
+                .iter()
+                .flatten()
+                .any(|f| matches!(f, h::Serve::Stream(_) | h::Serve::Turn(..)))
+            {
+                let name = group_name(member, desired.is_stack).to_owned();
+                let address = stream_default.as_deref().unwrap_or("127.0.0.1:0");
+                member_settings.entry(name).or_default().stream_listen = Some(address.into());
             }
             hirsel_pkg::package_dir::grants::decode(grants)
                 .map_err(|why| format!("{member}: {why}"))?;
@@ -439,13 +453,19 @@ impl Declaration {
             .filter(|(_, row)| row["role"] != "Template")
             .map(|(id, _)| group_name(id, desired.is_stack).to_owned())
             .collect();
-        let mut member_settings: std::collections::BTreeMap<String, MemberSettings> =
-            std::collections::BTreeMap::new();
+        if member_settings.is_empty() && stream_default.is_some() {
+            return Err("deploy.stream_listen requires a Stream or Turn front".into());
+        }
         let remaining_keys: Vec<String> = settings.keys().map(str::to_owned).collect();
         for key in remaining_keys {
-            let scoped = ["deploy.listen.", "deploy.arguments.", "deploy.trusted."]
-                .into_iter()
-                .find_map(|prefix| key.strip_prefix(prefix).map(|member| (prefix, member)));
+            let scoped = [
+                "deploy.listen.",
+                "deploy.stream_listen.",
+                "deploy.arguments.",
+                "deploy.trusted.",
+            ]
+            .into_iter()
+            .find_map(|prefix| key.strip_prefix(prefix).map(|member| (prefix, member)));
             let Some((prefix, member)) = scoped else {
                 continue;
             };
@@ -456,6 +476,12 @@ impl Declaration {
             let entry = member_settings.entry(member.to_owned()).or_default();
             match prefix {
                 "deploy.listen." => entry.listen = Some(value),
+                "deploy.stream_listen." if entry.stream_listen.is_some() => {
+                    entry.stream_listen = Some(value)
+                }
+                "deploy.stream_listen." => {
+                    return Err(format!("{key} requires a Stream or Turn front").into());
+                }
                 "deploy.arguments." => entry.arguments = Some(value),
                 "deploy.trusted." => entry.trusted = Some(value.parse::<bool>()?),
                 _ => unreachable!(),
@@ -679,6 +705,20 @@ impl Declaration {
             .or(global_listen)
             .unwrap_or_else(|| "127.0.0.1:0".into())
             .parse::<std::net::SocketAddr>()?;
+        let stream_listen = if let Some(raw) = member.and_then(|m| m.stream_listen.as_deref()) {
+            let stream = raw.parse::<std::net::SocketAddr>()?;
+            if !stream.ip().is_loopback()
+                || matches!(stream, std::net::SocketAddr::V6(v6) if v6.scope_id() != 0)
+            {
+                return Err("deploy.stream_listen requires a literal loopback address".into());
+            }
+            if stream == listen && stream.port() != 0 {
+                return Err("deploy.stream_listen must be separate from deploy.listen".into());
+            }
+            stream.to_string()
+        } else {
+            String::new()
+        };
         let front_name = |name: String| FrontName {
             challenge: self.challenges.get(&name).cloned(),
             name,
@@ -721,15 +761,10 @@ impl Declaration {
                     names: names.into_iter().map(&front_name).collect(),
                     forward: Forward::Stream,
                 }),
-                h::Serve::Turn(names, max) => {
-                    if !listen.ip().is_loopback() {
-                        return Err("TURN requires a loopback listener for PROXY v2".into());
-                    }
-                    fronts.push(Front {
-                        names: names.into_iter().map(&front_name).collect(),
-                        forward: Forward::Turn(max),
-                    });
-                }
+                h::Serve::Turn(names, max) => fronts.push(Front {
+                    names: names.into_iter().map(&front_name).collect(),
+                    forward: Forward::Turn(max),
+                }),
             }
         }
         if !fronts.is_empty() && listen.ip().is_unspecified() {
@@ -802,6 +837,7 @@ impl Declaration {
                 name: name.into(),
                 tenant,
                 listen: listen.to_string(),
+                stream_listen,
                 trusted,
                 memory: deploy.memory_bytes,
                 args,

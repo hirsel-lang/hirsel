@@ -5,6 +5,7 @@ fn registration_json(g: &Registration, spread: Option<&[String]>) -> Value {
         "name": g.name,
         "tenant": g.tenant,
         "listen": g.listen,
+        "stream_listen": g.stream_listen,
         "trusted": g.trusted,
         "memory_bytes": g.memory.map(|v| v.to_string()),
         "args": g.args,

@@ -147,6 +147,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         name: name.into(),
         tenant: "cenote".into(),
         listen: listen.into(),
+        stream_listen: String::new(),
         trusted: true,
         memory: None,
         args: vec![],

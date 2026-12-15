@@ -91,13 +91,17 @@ impl<I: Images> Launcher<I> {
         self.session.emit(event);
     }
 
-    pub(in crate::launcher) fn bind_group(&mut self, group: Group, address: &str) {
+    pub(in crate::launcher) fn bind_group(&mut self, group: Group, address: &str, stream: &str) {
         let event = if let Some(dev) = &self.dev
             && dev.members.contains_key(&group.name)
         {
-            dev.bind(&mut self.supervisor, &self.poll, group)
+            if stream.is_empty() {
+                dev.bind(&mut self.supervisor, &self.poll, group)
+            } else {
+                Event::BindFailed(group, "dev member already owns its listener".into())
+            }
         } else {
-            self.supervisor.bind(&self.poll, group, address)
+            self.supervisor.bind(&self.poll, group, address, stream)
         };
         self.emit(event);
     }

@@ -411,7 +411,7 @@ session_wire!(Event, "event tag", w, r;
         end.put(w);
     } => Self::Ended(Child::get(r)?, End::get(r)?),
     4 => Arrived(g) { g.put(w); } => Self::Arrived(Group::get(r)?),
-    5 => Bound(g, address) { g.put(w); w.bytes(address.as_bytes()); } => Self::Bound(Group::get(r)?, r.string()?),
+    5 => Bound(g, address, stream) { g.put(w); w.bytes(address.as_bytes()); w.bytes(stream.as_bytes()); } => Self::Bound(Group::get(r)?, r.string()?, r.string()?),
     6 => BindFailed(g, why) {
         g.put(w);
         w.bytes(why.as_bytes());

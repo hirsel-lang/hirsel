@@ -50,9 +50,13 @@ fn fork_dispatch_unsupported_before_any_offer() {
         group: source.clone(),
         role: Role::Serving(1),
     };
-    let bound = launcher.ask_request(Request::Bind(source.clone(), "127.0.0.1:0".into()));
+    let bound = launcher.ask_request(Request::Bind(
+        source.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     assert!(
-        matches!(bound.as_slice(), [Event::Bound(g, _)] if g == &source),
+        matches!(bound.as_slice(), [Event::Bound(g, _, _)] if g == &source),
         "{case}: source bind failed: {bound:?}"
     );
     let started = launcher.ask_request(Request::Start(Launch {

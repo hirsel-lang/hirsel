@@ -35,11 +35,14 @@ fn check_front_binding(dev: bool, key: Option<&str>, expected: &str) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         rig.launcher.bind_listener(group(), listener, key);
-        assert_eq!(rig.launcher.take_events(), [Event::Bound(group(), address)]);
+        assert_eq!(
+            rig.launcher.take_events(),
+            [Event::Bound(group(), address, String::new())]
+        );
     } else {
         assert_eq!(
-            rig.ask(Request::Bind(group(), String::new())),
-            [Event::Bound(group(), String::new())]
+            rig.ask(Request::Bind(group(), String::new(), String::new())),
+            [Event::Bound(group(), String::new(), String::new())]
         );
     }
     let mut opened = Vec::new();

@@ -2,6 +2,7 @@ pub type Route: send {
     group: String,
     incarnation: u64,
     listen: String,
+    stream_listen: String,
     fronts: List[operator.Front]
 }
 
@@ -29,14 +30,22 @@ fn routes_at(h: Host, snap: store.Snapshot) -> Result[List[Route], Refused] wait
             }
         }
         let contact = map.get(h.listeners, name)
-        let endpoint = match contact {
-            Some((inc, address)) if inc == row.incarnation => string.from(address),
-            _ => string.from(row.listen),
+        let (endpoint, stream_listen) = match contact {
+            Some((inc, address, stream)) if inc == row.incarnation => {
+                (string.from(address), string.from(stream))
+            },
+            _ => (string.from(row.listen), string.new()),
         }
         let GroupRow(fronts: take fronts, incarnation, ..) = take row
         list.push(
             mut routes,
-            Route(group: take name, incarnation, listen: take endpoint, fronts: take fronts),
+            Route(
+                group: take name,
+                incarnation,
+                listen: take endpoint,
+                stream_listen: take stream_listen,
+                fronts: take fronts,
+            ),
         )
     }
     Ok(take routes)
@@ -55,15 +64,8 @@ fn front_route_error(take e: runner.EdgeRouteError) -> FrontError {
 
 fn check_front(
     mut claims: runner.EdgeRouteClaims,
-    listen: String,
     row: runner.EdgeFeedRow,
 ) -> Result[(), FrontError] {
-    let Ok(addr) = std.net.parse_addr(listen) else {
-        return Error(InvalidListener(string.from(listen)))
-    }
-    if !std.edge_claim.bind_address(addr) {
-        return Error(InvalidListener(string.from(listen)))
-    }
     runner.claim_edge_route(mut claims, row) ?=> |e| front_route_error(take e)
     runner.check_edge_forward(row.forward) ?=> |e| front_route_error(take e)
     Ok(())
@@ -86,7 +88,7 @@ fn place_front_origin(h: Host, hub: String, group: GroupRow) -> String {
         }
     }
     let listen = match map.get(h.listeners, hub) {
-        Some((inc, address)) if inc == group.incarnation => string.from(address),
+        Some((inc, address, _)) if inc == group.incarnation => string.from(address),
         _ => string.from(group.listen),
     }
     listener_origin(listen)
@@ -143,14 +145,17 @@ fn resolve_fronts(fronts: List[operator.Front]) -> List[operator.Front] {
 fn edge_feed_row(
     group: String,
     incarnation: u64,
-    listen: String,
+    stream_listen: String,
     front: operator.Front,
     idle_ms: u64,
 ) -> runner.EdgeFeedRow {
     let forward: runner.EdgeFeedForward = match front.forward {
         Http(routes) => EdgeFeedHttp(string.from(group), clone(routes)),
-        Stream => EdgeFeedStream(string.from(listen), int.saturating_mul(idle_ms, 1000000u64)),
-        Turn(lifetime_s) => EdgeFeedTurn(string.from(listen), lifetime_s),
+        Stream => EdgeFeedStream(
+            string.from(stream_listen),
+            int.saturating_mul(idle_ms, 1000000u64),
+        ),
+        Turn(lifetime_s) => EdgeFeedTurn(string.from(stream_listen), lifetime_s),
     }
     let mut names: List[runner.EdgeFeedName] = list.with_capacity(list.len(front.names))
     for named in front.names {
@@ -169,13 +174,55 @@ fn edge_feed_row(
     )
 }
 
+fn stream_front(front: operator.Front) -> bool noalloc {
+    match front.forward {
+        Http(_) => false,
+        Stream | Turn(_) => true,
+    }
+}
+
+fn check_front_listeners(
+    listen: String,
+    stream_listen: String,
+    fronts: List[operator.Front],
+) -> Result[(), FrontError] {
+    if list.len(fronts) != 0 && (listen != "" || stream_listen == "") {
+        let Ok(http) = std.net.parse_addr(listen) else {
+            return Error(InvalidListener(string.from(listen)))
+        }
+        if !std.edge_claim.bind_address(http) {
+            return Error(InvalidListener(string.from(listen)))
+        }
+    }
+    if !list.any(fronts, stream_front) {
+        if stream_listen == "" {
+            return Ok(())
+        }
+        return Error(InvalidListener(string.from(stream_listen)))
+    }
+    let Ok(stream) = std.net.parse_addr(stream_listen) else {
+        return Error(InvalidListener(string.from(stream_listen)))
+    }
+    if !std.edge_claim.turn_bind_allowed(stream, 1u32) {
+        return Error(InvalidListener(string.from(stream_listen)))
+    }
+    if let Ok(http) = std.net.parse_addr(listen) {
+        if http.port != 0u16 && http == stream {
+            return Error(InvalidListener(string.from(stream_listen)))
+        }
+    }
+    Ok(())
+}
+
 fn check_front_registration(
     tx: store.Tx,
     t: Tables,
     group: String,
     listen: String,
+    stream_listen: String,
     fronts: List[operator.Front],
 ) -> Result[(), Refused] {
+    check_front_listeners(listen, stream_listen, fronts) ?=> |e| FrontConfig(take e)
     if list.len(fronts) == 0u64 {
         return Ok(())
     }
@@ -188,7 +235,7 @@ fn check_front_registration(
     let mut rows = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
     while let Some((other_name, g)) = st(store.next_in(tx, mut rows))? {
         for other in g.fronts {
-            let row = edge_feed_row(other_name, g.incarnation, g.listen, other, idle_ms)
+            let row = edge_feed_row(other_name, g.incarnation, g.stream_listen, other, idle_ms)
             runner.claim_edge_route(mut claims, row) ?=> |e| FrontConfig(front_route_error(take e))
             if option.is_none(g.retiring) && option.is_none(g.class) && other_name != group {
                 list.push(mut edge_rows, take row)
@@ -196,8 +243,8 @@ fn check_front_registration(
         }
     }
     for f in fronts {
-        let proposed = edge_feed_row(group, 0u64, listen, f, idle_ms)
-        check_front(mut claims, listen, proposed) ?=> |e| FrontConfig(take e)
+        let proposed = edge_feed_row(group, 0u64, stream_listen, f, idle_ms)
+        check_front(mut claims, proposed) ?=> |e| FrontConfig(take e)
         list.push(mut edge_rows, take proposed)
     }
     let Some(
@@ -289,9 +336,19 @@ fn edge_routes_bytes(h: Host) -> Option[Bytes] waits {
     let mut rows: List[runner.EdgeFeedRow] = list.new()
     for route in routes {
         for f in route.fronts {
+            // Only a live, incarnation-matched Bound authorizes a relay target.
+            if stream_front(f) && route.stream_listen == "" {
+                continue
+            }
             list.push(
                 mut rows,
-                edge_feed_row(route.group, route.incarnation, route.listen, f, h.policy.idle_ms),
+                edge_feed_row(
+                    route.group,
+                    route.incarnation,
+                    route.stream_listen,
+                    f,
+                    h.policy.idle_ms,
+                ),
             )
         }
     }
@@ -501,31 +558,86 @@ fn arrived(mut h: Host, g: launcher.Group, now: Now, mut out: List[launcher.Requ
     }
 }
 
+fn bound_endpoint(request: String, actual: String) -> bool {
+    if request == "" {
+        return actual == ""
+    }
+    let Ok(wanted) = std.net.parse_addr(request) else {
+        return false
+    }
+    let Ok(bound) = std.net.parse_addr(actual) else {
+        return false
+    }
+    bound.ip == wanted.ip
+        && bound.port != 0u16
+        && (wanted.port == 0u16 || wanted.port == bound.port)
+}
+
+fn listener_failed(
+    mut h: Host,
+    g: launcher.Group,
+    why: String,
+    mut out: List[launcher.Request],
+) waits {
+    closed_listener(mut h, g)
+    bind_failed(mut h, g, why)
+    bind_answered(mut h, g, true, mut out)
+}
+
 fn bound_listener(
     mut h: Host,
     g: launcher.Group,
     address: String,
+    stream: String,
     mut out: List[launcher.Request],
 ) waits {
-    let mut changed = false
-    if let Ok(Some(row)) = group_row(h, g.name) {
-        if row.incarnation == g.incarnation {
-            changed = match map.get(h.listeners, g.name) {
-                Some((inc, prior)) if inc == g.incarnation => prior != address,
-                _ => h.loopback_origins || row.listen != address,
-            }
-            map.insert(mut h.listeners, string.from(g.name), (g.incarnation, string.from(address)))
-        }
+    let Ok(Some(row)) = group_row(h, g.name) else {
+        bind_answered(mut h, g, false, mut out)
+        return
     }
+    if row.incarnation != g.incarnation {
+        return
+    }
+    if let Error(_) = check_front_listeners(address, stream, row.fronts) {
+        listener_failed(mut h, g, "invalid stream listener", mut out)
+        return
+    }
+    if stream != ""
+        && (!bound_endpoint(row.listen, address) || !bound_endpoint(row.stream_listen, stream)) {
+        listener_failed(mut h, g, "listener differs from the binding", mut out)
+        return
+    }
+    let changed = match map.get(h.listeners, g.name) {
+        Some(
+            (inc, prior, prior_stream),
+        ) if inc == g.incarnation => prior != address || prior_stream != stream,
+        _ => h.loopback_origins || row.listen != address || stream != "",
+    }
+    map.insert(
+        mut h.listeners,
+        string.from(g.name),
+        (g.incarnation, string.from(address), string.from(stream)),
+    )
     if changed {
         h.routes_dirty = true
     }
-    bind_answered(mut h, g.name, changed, mut out)
+    bind_answered(mut h, g, changed, mut out)
 }
 
-fn bind_answered(mut h: Host, group: String, changed: bool, mut out: List[launcher.Request]) waits {
+fn bind_answered(
+    mut h: Host,
+    group: launcher.Group,
+    changed: bool,
+    mut out: List[launcher.Request],
+) waits {
     let held = map.len(h.binding) != 0u64
-    let _ = map.remove(mut h.binding, group)
+    let current_bind = match map.get(h.binding, group.name) {
+        Some(incarnation) => incarnation == group.incarnation,
+        None => false,
+    }
+    if current_bind {
+        let _ = map.remove(mut h.binding, group.name)
+    }
     if held && map.len(h.binding) == 0u64 {
         sync_edge_routes(mut h, true, mut out)
     } else if changed {
@@ -535,7 +647,7 @@ fn bind_answered(mut h: Host, group: String, changed: bool, mut out: List[launch
 
 fn closed_listener(mut h: Host, g: launcher.Group) {
     let matches_incarnation = match map.get(h.listeners, g.name) {
-        Some((incarnation, _)) => incarnation == g.incarnation,
+        Some((incarnation, _, _)) => incarnation == g.incarnation,
         None => false,
     }
     if matches_incarnation {
@@ -545,5 +657,5 @@ fn closed_listener(mut h: Host, g: launcher.Group) {
 }
 
 fn bind_request(name: String, g: GroupRow) -> launcher.Request {
-    Bind(group_of(name, g.incarnation), string.from(g.listen))
+    Bind(group_of(name, g.incarnation), string.from(g.listen), string.from(g.stream_listen))
 }

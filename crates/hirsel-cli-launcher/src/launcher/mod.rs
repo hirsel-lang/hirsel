@@ -511,7 +511,7 @@ impl<I: Images> Launcher<I> {
     pub fn handle(&mut self, request: Request) {
         match request {
             Request::Hello => self.hello(),
-            Request::Bind(group, address) => self.bind_group(group, &address),
+            Request::Bind(group, address, stream) => self.bind_group(group, &address, &stream),
             Request::Close(group) => {
                 let ev = self.supervisor.close(group);
                 self.emit(ev);

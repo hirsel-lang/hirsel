@@ -359,6 +359,7 @@ pub(super) fn spawn_child(
     scratch: &Path,
     launch: &Launch,
     image: &Image,
+    stream_listener: Option<OwnedFd>,
     pack_host: Option<&Path>,
     sinks: Option<&super::telemetry::Sinks>,
     bucket: Option<&super::seat::Credentials>,
@@ -487,7 +488,7 @@ pub(super) fn spawn_child(
         command.arg(format!("--hirsel-caller={}", launch.group.name));
     }
     move_envelope(&mut command, launch.mode.move_envelope());
-    layout::launch_files(&mut command, &mut slots, launch)?;
+    layout::launch_files(&mut command, &mut slots, launch, stream_listener)?;
     if !matches!(
         launch.mode,
         Mode::Describe(_) | Mode::Preview(..) | Mode::Reader(..)

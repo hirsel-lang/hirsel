@@ -1,6 +1,6 @@
 use super::control_session::ChildReport;
 use super::places::read_child_outputs;
-use super::ready::{CHANGE, NONE, READ, Readiness, ReadyEvent, Watch};
+use super::ready::{CHANGE, READ, Readiness, ReadyEvent, Watch};
 use super::secret_rights::SecretDelivery;
 use super::session::{
     Child, ChildState, End, Event, Group, HostCommand, HostReply, Launch, Mode, Refusal, Role,
@@ -348,11 +348,8 @@ impl ChildSupervisor {
 
     fn sync_listener_watch(&mut self, group: &Group) -> io::Result<()> {
         let serving = self.group_serving_count(group) > 0;
-        if let Some(listener) = self.listener_mut(group)
-            && let Some(socket) = &mut listener.socket
-        {
-            let cold = !listener.reported && !listener.retiring && !serving;
-            socket.watch.set(if cold { READ } else { NONE })?;
+        if let Some(listener) = self.listener_mut(group) {
+            listener.arm_if_cold(serving)?;
         }
         Ok(())
     }
@@ -399,7 +396,7 @@ impl ChildSupervisor {
             && let Some(listener) = self.listeners.remove(group.name.as_str())
         {
             self.control.dispatch(0, control::Input::ClearFront(&group));
-            if let Some(socket) = &listener.socket {
+            for socket in listener.sockets() {
                 self.tokens.remove(&socket.watch.token());
             }
             drop(listener);
@@ -411,9 +408,7 @@ impl ChildSupervisor {
         self.broker.discard(group);
         if let Some(listener) = self.listener_mut(group) {
             listener.retiring = true;
-            if let Some(socket) = &mut listener.socket {
-                socket.disarm();
-            }
+            listener.disarm();
         }
         self.withdraw_and_stop(group);
         self.check_retired(group, notices);
@@ -696,7 +691,7 @@ impl ChildSupervisor {
         let children = self.control.inventory()?;
         let mut cold = Vec::new();
         for (name, listener) in &mut self.listeners {
-            if listener.socket.is_none() {
+            if listener.retiring || listener.sockets().next().is_none() {
                 continue;
             }
             let group = Group {
@@ -706,9 +701,7 @@ impl ChildSupervisor {
             let serving = self.group_serving.get(&group).copied().unwrap_or(0) > 0;
             if !serving && listener.readable() {
                 listener.reported = true;
-                if let Some(socket) = &mut listener.socket {
-                    socket.disarm();
-                }
+                listener.disarm();
                 cold.push(group);
             }
         }
@@ -815,9 +808,7 @@ impl ChildSupervisor {
             let arrived = self.listener_mut(&group).is_some_and(|listener| {
                 if !listener.reported && !listener.retiring && !serving && listener.readable() {
                     listener.reported = true;
-                    if let Some(socket) = &mut listener.socket {
-                        socket.disarm();
-                    }
+                    listener.disarm();
                     true
                 } else {
                     false

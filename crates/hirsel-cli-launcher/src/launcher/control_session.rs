@@ -379,9 +379,9 @@ impl ControlSession {
             return;
         }
         match request {
-            Some(Request::Bind(group, address)) => {
+            Some(Request::Bind(group, address, stream)) => {
                 *next = false;
-                self.emit(supervisor.bind(poll, group, &address));
+                self.emit(supervisor.bind(poll, group, &address, &stream));
                 self.flush_output();
             }
             Some(request) => {

@@ -612,3 +612,78 @@ fn recovery_evidence_escapes_group_name_leaf() {
         "groups/=41cme=2f=4frders=2e1/"
     );
 }
+
+#[test]
+fn separate_stream_listener_for_declared_fronts_only() {
+    use super::config::Declaration;
+    let temp = crate::operator_cli::test_root::operator_test_root();
+    let path = temp.path().join("stack.hcfg");
+    let member = |name: &str, fronts: &str| {
+        format!(
+            r#"("{name}", StackMember(
+        role: Root, recipe: Some("{}"),
+        package: Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.4.4",
+            charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()),
+            deploy: Some(Deploy(places: [], serve: Some([{fronts}]))),
+        ),
+    ))"#,
+            "a".repeat(64)
+        )
+    };
+    let members = [
+        member("both", r#"Http(["site.test"]), Turn(["relay.test"], 60)"#),
+        member("plain", r#"Http(["web.test"])"#),
+        member("tcp", r#"Stream(["tcp.test"])"#),
+    ];
+    std::fs::write(
+        &path,
+        format!("pkg_v1.Stack(members: [{}])", members.join(",")),
+    )
+    .unwrap();
+    let default = Declaration::read(&path, &[]).unwrap();
+    assert_eq!(
+        default.group("both").unwrap().registration.stream_listen,
+        "127.0.0.1:0"
+    );
+    let settings = [
+        "deploy.listen.both=192.0.2.1:8080".into(),
+        "deploy.stream_listen=[::1]:0".into(),
+        "deploy.stream_listen.both=127.0.0.1:9000".into(),
+    ];
+    let declaration = Declaration::read(&path, &settings).unwrap();
+    let both = declaration.group("both").unwrap().registration;
+    assert_eq!(both.listen, "192.0.2.1:8080");
+    assert_eq!(both.stream_listen, "127.0.0.1:9000");
+    assert_eq!(
+        declaration.group("tcp").unwrap().registration.stream_listen,
+        "[::1]:0"
+    );
+    assert!(
+        declaration
+            .group("plain")
+            .unwrap()
+            .registration
+            .stream_listen
+            .is_empty()
+    );
+    assert!(Declaration::read(&path, &["deploy.stream_listen.plain=127.0.0.1:0".into()]).is_err());
+    for stream in [
+        "0.0.0.0:0",
+        "[::]:0",
+        "localhost:0",
+        "192.0.2.1:90",
+        "127.0.0.1:8080",
+    ] {
+        let settings = [
+            "deploy.listen=127.0.0.1:8080".into(),
+            format!("deploy.stream_listen={stream}"),
+        ];
+        assert!(
+            Declaration::read(&path, &settings)
+                .unwrap()
+                .group("both")
+                .is_err(),
+            "{stream}"
+        );
+    }
+}

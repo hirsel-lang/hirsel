@@ -219,7 +219,7 @@ impl ChildSupervisor {
         };
         let binding = &self.listeners[group.name.as_str()];
         match ingress.attach(
-            binding.socket.as_ref().map(|socket| &socket.listener),
+            binding.http.as_ref().map(|socket| &socket.listener),
             stream,
             cut,
             *sockets_max,

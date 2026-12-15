@@ -193,10 +193,13 @@ impl<I: Images> Rig<I> {
     }
 
     pub(super) fn bind(&mut self) -> std::net::SocketAddr {
-        let bind = Request::Bind(group(), "127.0.0.1:0".into());
+        let bind = Request::Bind(group(), "127.0.0.1:0".into(), String::new());
         let events = self.ask(bind);
         let address = self.launcher.listener_addr(&group()).unwrap();
-        assert_eq!(events, [Event::Bound(group(), address.to_string())]);
+        assert_eq!(
+            events,
+            [Event::Bound(group(), address.to_string(), String::new())]
+        );
         address
     }
 

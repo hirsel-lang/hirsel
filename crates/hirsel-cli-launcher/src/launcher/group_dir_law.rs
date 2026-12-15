@@ -127,9 +127,13 @@ fn group_requests_touch_only_their_own_directory() {
             role,
         };
         let leaf = groups.join(spelled);
-        let bind = rig.ask(Request::Bind(group.clone(), "127.0.0.1:0".into()));
+        let bind = rig.ask(Request::Bind(
+            group.clone(),
+            "127.0.0.1:0".into(),
+            String::new(),
+        ));
         assert!(
-            matches!(bind.as_slice(), [Event::Bound(g, _)] if *g == group),
+            matches!(bind.as_slice(), [Event::Bound(g, _, _)] if *g == group),
             "{name:?}: {bind:?}"
         );
         for state in [Leaf::Absent, Leaf::Dir, Leaf::Link] {
@@ -390,8 +394,12 @@ fn place_directories_refuse_links_reap_older_and_drop_safely() {
         incarnation: 1,
     };
     for g in [&g1, &g2] {
-        let ev = rig.ask(Request::Bind(g.clone(), "127.0.0.1:0".into()));
-        assert!(matches!(ev.as_slice(), [Event::Bound(bound, _)] if bound == g));
+        let ev = rig.ask(Request::Bind(
+            g.clone(),
+            "127.0.0.1:0".into(),
+            String::new(),
+        ));
+        assert!(matches!(ev.as_slice(), [Event::Bound(bound, _, _)] if bound == g));
     }
 
     let start_seated = |g: &Group, generation: u64, place: u64, inc: u64| {
@@ -748,7 +756,11 @@ fn exited_holder_without_a_capture_receipt_releases_its_export() {
         group: source.clone(),
         role: Role::Serving(1),
     };
-    rig.ask(Request::Bind(source.clone(), "127.0.0.1:0".into()));
+    rig.ask(Request::Bind(
+        source.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     let Request::Start(mut start) = launch(0, Mode::Serving(1, serve(1, None))) else {
         unreachable!()
     };
@@ -811,7 +823,11 @@ exec cat <&4 > /dev/null"#,
         group: source.clone(),
         role: Role::Serving(1),
     };
-    let _ = rig.ask(Request::Bind(source.clone(), "127.0.0.1:0".into()));
+    let _ = rig.ask(Request::Bind(
+        source.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     let Request::Start(mut start) = launch(0, Mode::Serving(1, serve(1, None))) else {
         unreachable!()
     };

@@ -580,10 +580,13 @@ For `hirsel deploy --wait`, the observer defaults to a ten-minute idle deadline.
 The host binds a loopback listener on an available port. The launcher derives
 `STATE/groups/LEAF` from the group's name and keeps local runtime files and recordings there
 ([launch.md "Group directories"](launch.md#group-directories)). A Fleet Place opens its Store
-through its seated bucket and journal. Operator settings `deploy.listen` and
+through its seated bucket and journal. Operator settings `deploy.listen`, `deploy.stream_listen` and
 `deploy.arguments` select these local bindings globally or per member
 (`deploy.<field>.MEMBER`). No setting chooses a group's directory, moves its local store out
 of it or sends its tapes elsewhere.
+For members serving `Stream` or `Turn`, `deploy.stream_listen` selects a separate loopback
+TCP listener (default `127.0.0.1:0`). The serving Place needs its own `Net(Listen)` grant
+covering the bound endpoint. HTTP continues to use `deploy.listen`.
 Use `--set deploy.memory_bytes.MEMBER=BYTES` to set the release allowance for a stack member or a
 standalone package's full name. Dev uses the same setting and checked declaration. `deploy.target` selects an explicit
 target triple. `deploy.arguments` takes a JSON array of additional host-local arguments.

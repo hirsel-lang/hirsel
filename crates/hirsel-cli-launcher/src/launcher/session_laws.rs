@@ -81,8 +81,8 @@ fn session_vectors() {
         (Request::ReadHubBindings(serving()), "2800000001000000670300000000000000010000000700000000000000".into()),
         (Request::Hello, "00000000".to_owned()),
         (
-            Request::Bind(group(), "127.0.0.1:9".into()),
-            "01000000010000006703000000000000000b0000003132372e302e302e313a39".into(),
+            Request::Bind(group(), "127.0.0.1:9".into(), "[::1]:0".into()),
+            "01000000010000006703000000000000000b0000003132372e302e302e313a39070000005b3a3a315d3a30".into(),
         ),
         (
             Request::Close(group()),
@@ -567,8 +567,8 @@ fn session_vectors() {
             "0400000001000000670300000000000000",
         ),
         (
-            Event::Bound(group(), "ip".into()),
-            "0500000001000000670300000000000000020000006970",
+            Event::Bound(group(), "ip".into(), "[::1]:9".into()),
+            "0500000001000000670300000000000000020000006970070000005b3a3a315d3a39",
         ),
         (
             Event::BindFailed(group(), "in use".into()),

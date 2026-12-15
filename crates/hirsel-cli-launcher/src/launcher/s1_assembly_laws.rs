@@ -496,8 +496,13 @@ fn check_registered_archive_substitution(
     let (mut session, _launcher) =
         start_launcher(Command::new(prefix.join("hirsel")).current_dir(app), &state);
     let group = super::laws::group();
-    let bound = exchange(&mut session, Request::Bind(group.clone(), String::new()));
-    assert!(matches!(bound, Event::Bound(owner, address) if owner == group && address.is_empty()));
+    let bound = exchange(
+        &mut session,
+        Request::Bind(group.clone(), String::new(), String::new()),
+    );
+    assert!(
+        matches!(bound, Event::Bound(owner, address, _) if owner == group && address.is_empty())
+    );
     let store_entries = || {
         let mut entries = std::collections::BTreeMap::new();
         let mut directories = vec![state.clone()];
@@ -673,9 +678,12 @@ fn launcher_assembly(fault_runtime: Option<&Path>) {
 
         let (mut session, _launcher) = start_launcher(&mut command(), &state);
         let group = super::laws::group();
-        let bound = exchange(&mut session, Request::Bind(group.clone(), String::new()));
+        let bound = exchange(
+            &mut session,
+            Request::Bind(group.clone(), String::new(), String::new()),
+        );
         assert!(
-            matches!(bound, Event::Bound(owner, address) if owner == group && address.is_empty())
+            matches!(bound, Event::Bound(owner, address, _) if owner == group && address.is_empty())
         );
 
         let scoped_attempt = super::laws::attempt(3);

@@ -255,6 +255,8 @@ fn stock_ingress_funds_a_thousand_class_fronts() {
 }
 
 include!("front_route_law.rs");
+#[path = "front_stream_law.rs"]
+mod front_stream;
 
 const UNIT: &str = r#"#!/usr/bin/env python3
 import mmap, os, socket, struct
@@ -628,8 +630,8 @@ fn edge_udp_reaches_ingress_under_same_rights_rule_as_tcp() {
     let mut rig = rig(&["cat opened >&4\ncat <&7 > front\nexec sleep 60"]);
     let work = rig.work();
     assert_eq!(
-        rig.ask(Request::Bind(group(), String::new())),
-        [Event::Bound(group(), String::new())]
+        rig.ask(Request::Bind(group(), String::new(), String::new())),
+        [Event::Bound(group(), String::new(), String::new())]
     );
     let mut opened = Vec::new();
     let ready = PlaceReady {
@@ -806,9 +808,13 @@ open("rights_received", "x").close()
             certs: settings.certs,
         }));
         let mut launcher = Launcher::new(&state, Leader, || Ok(images)).unwrap();
-        let bound = launcher.ask_request(Request::Bind(group(), "127.0.0.1:0".into()));
+        let bound =
+            launcher.ask_request(Request::Bind(group(), "127.0.0.1:0".into(), String::new()));
         let address = launcher.listener_addr(&group()).unwrap();
-        assert_eq!(bound, [Event::Bound(group(), address.to_string())]);
+        assert_eq!(
+            bound,
+            [Event::Bound(group(), address.to_string(), String::new())]
+        );
         let mut events = launcher.ask_request(launch(0, Mode::Serving(1, serve(0, None))));
         loop {
             for event in events {
@@ -907,9 +913,13 @@ fn launcher_refuses_certs_start_on_missing_dns_credential() {
             certs: settings.certs,
         }));
         let mut launcher = Launcher::new(&state, Leader, || Ok(images)).unwrap();
-        let bound = launcher.ask_request(Request::Bind(group(), "127.0.0.1:0".into()));
+        let bound =
+            launcher.ask_request(Request::Bind(group(), "127.0.0.1:0".into(), String::new()));
         let address = launcher.listener_addr(&group()).unwrap();
-        assert_eq!(bound, [Event::Bound(group(), address.to_string())]);
+        assert_eq!(
+            bound,
+            [Event::Bound(group(), address.to_string(), String::new())]
+        );
         let events = launcher.ask_request(launch(0, Mode::Serving(1, serve(0, None))));
         let refused = events.iter().find_map(|event| match event {
             Event::Refused(child, Refusal::Spawn(why)) if *child == serving(1) => Some(why.clone()),

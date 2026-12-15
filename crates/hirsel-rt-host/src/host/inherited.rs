@@ -21,7 +21,9 @@ pub(crate) fn hub_places_pair() -> io::Result<(UnixStream, UnixStream)> {
 }
 
 #[cfg(target_os = "ios")]
-pub(crate) unsafe fn receive_listener() -> io::Result<Option<OwnedFd>> {
+pub(crate) unsafe fn receive_listener(
+    _: &[hirsel_core_net::RuleView],
+) -> io::Result<Option<OwnedFd>> {
     Ok(None)
 }
 

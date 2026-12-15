@@ -300,8 +300,8 @@ fn collection_allows_only_the_adjacent_bind_and_joins_before_session_replacement
     };
     let mut peer = connect();
     launcher.turn(Duration::ZERO).unwrap();
-    let bind = Request::Bind(group(), String::new());
-    let bound = Event::Bound(group(), String::new());
+    let bind = Request::Bind(group(), String::new(), String::new());
+    let bound = Event::Bound(group(), String::new(), String::new());
     write_requests(&mut peer, &[bind.clone(), Request::CollectBegin]);
     launcher.turn(Duration::ZERO).unwrap();
     assert_eq!(read_event(&mut peer), bound);
@@ -345,7 +345,14 @@ fn collection_allows_only_the_adjacent_bind_and_joins_before_session_replacement
                 incarnation: 2,
                 ..group()
             };
-            write_requests(&mut peer, &[Request::Bind(conflict.clone(), String::new())]);
+            write_requests(
+                &mut peer,
+                &[Request::Bind(
+                    conflict.clone(),
+                    String::new(),
+                    String::new(),
+                )],
+            );
             wrote.send(()).unwrap();
             assert!(matches!(read_event(&mut peer), Event::BindFailed(g, _) if g == conflict));
             assert!(path.exists());
@@ -452,14 +459,17 @@ fn a_bind_during_the_sweep_is_answered_before_the_asset_sweep_ends() {
         let peer = &mut peer;
         let answers = scope.spawn(move || {
             begun.recv_timeout(Duration::from_secs(2)).unwrap();
-            write_requests(peer, &[Request::Bind(group(), String::new())]);
+            write_requests(
+                peer,
+                &[Request::Bind(group(), String::new(), String::new())],
+            );
             wrote.send(()).unwrap();
             read_event(peer)
         });
         rig.launcher.turn(Duration::ZERO).unwrap();
         assert_eq!(
             answers.join().unwrap(),
-            Event::Bound(group(), String::new()),
+            Event::Bound(group(), String::new(), String::new()),
             "the Bind waited for the whole asset sweep"
         );
     });

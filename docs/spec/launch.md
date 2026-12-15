@@ -4293,7 +4293,7 @@ Any other image leaves the challenge unanswered and receives no right.
 
 One transfer is one datagram: version 1, kind 1, the receiver number and a 64-bit
 transfer number, with these rights in this order: a duplicate of the group's
-listening TCP socket, absent for a group with no listener, and the Front end of one serving
+HTTP listening TCP socket, absent for a group with no HTTP listener, and the Front end of one serving
 child's connected Unix stream. A group with no listener needs a key in its `Attach`.
 The launcher never reuses a transfer number on a receiver. The runtime gives Runner a
 listener only for a transfer newer than every earlier one, and the Place stream only
@@ -4687,7 +4687,7 @@ host start. Every default is policy.
 | describe | `place` | none | none | its answer on stdout |
 | preview | `place` | none | none | its answer on stdout |
 | prepare | `place`, `migrate`, `handles` | the export directory | none | none |
-| serving | the place | the group's store | none for HTTP/SSE | its private lifecycle endpoint (4) |
+| serving | the place | the group's store | declared Stream or Turn listener (19) only, none for HTTP/SSE | its private lifecycle endpoint (4) and Front stream (7) |
 | Store control | the installed Runner helper | the group's existing Store, Directory or seated | none | its lifecycle stream (0 and 1), Store (8) and scratch (9); on a streamed seat its journal data (10), control (11) and object link (14) |
 
 A Store-control start names the StoreId, activation, release binding, allowance and,
@@ -5007,7 +5007,7 @@ Why the ingress terminates, and neither each group nor a separate product does:
 
 - **One process per host already sees every connection.** The address is shared by many
   groups, so something must read SNI before any group sees the connection. The ingress
-  holds every group's listener and the Front end of every Place stream, so it is that
+  holds every group's HTTP listener and the Front end of every Place stream, so it is that
   reader without a second product to install, configure and keep in step with the catalog.
 - **No group holds a serving key.** Terminating in each group would put server
   certificates, private keys and renewal in every group's process. Only the ingress
@@ -5039,6 +5039,24 @@ accepts on it through `proxy.accept` (below), configured with the trusted front 
 Those prefixes come from the same place configuration as HTTP's `ingress` field (HTTP-1
 `Config.ingress`, "configured proxies"). For a hosted place they are the loopback
 addresses, where the ingress dials from.
+
+For a hosted group, `Bind(group, listen, stream_listen)` requests both listeners in one
+operation. The two strings name the HTTP listener and the dedicated Stream or Turn
+listener respectively. An empty string omits that listener. The stream address must be a
+literal loopback address. Port zero requests allocation. `Bound(group, listen, stream_listen)`
+returns the actual addresses. A failed bind leaves no partial binding. An identical request
+for the same incarnation returns the held addresses. Only the HTTP socket enters the
+ingress attachment. Only the bound stream address of the matching incarnation may enter
+a Stream or Turn route. An arrival on either socket wakes the same group once.
+
+The launcher keeps both backlogs across a drained restart. Only one dedicated serving
+process may hold the stream listener at a time. It receives a duplicate on descriptor 19,
+designated by `HIRSEL_STREAM_LISTENER=PPID:19`. Startup verifies the parent, serving
+channels, TCP listener, loopback address and the image's existing Net Listen grant.
+The first TCP `host.listen` adopts the socket under the caller's Listen grant, checked
+against the actual address. Runner reserves this call for the declared stream listener,
+accepts only after selection and Store acceptance, and stops accepting before draining
+open exchanges. A refusal fails the start. The launcher supplies no additional Net rules.
 
 For a hosted group, the catalog's `groups` row has `fronts: List[Front]`, with
 `Front { names: List[FrontName], forward: Http(List[EdgePolicy]) | Stream | Turn(u32) }`. These are the SNI names the ingress

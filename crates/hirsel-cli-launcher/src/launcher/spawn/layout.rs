@@ -31,7 +31,7 @@ layout!(Application {
     Rights = 3, Control = resolver::SLOT, Telemetry = TELEMETRY_SINK_FD,
     Image = 6, Front = FRONT_SESSION_FD, Places = FIRST_INHERITED_FD,
     EdgeRights = FIRST_INHERITED_FD + 1, JournalData = 10, JournalControl = 11, Assets = 12, Store = 13,
-    Handover = HANDOVER_FD,
+    Handover = HANDOVER_FD, StreamListener = STREAM_LISTENER_FD,
     JournalObject = 14, Retention = RETENTION_FD, HubBindings = HUB_BINDINGS_FD,
     #[cfg(hirsel_fault_laws)] FaultInstaller = hirsel_test_platform::fault::INSTALL_FD,
 });
@@ -134,8 +134,10 @@ pub(super) fn launch_files(
     command: &mut Command,
     slots: &mut Vec<(OwnedFd, Application)>,
     launch: &crate::launcher::session::Launch,
+    stream_listener: Option<OwnedFd>,
 ) -> io::Result<()> {
     let mode = &launch.mode;
+    command.env_remove(STREAM_LISTENER_ENV);
     designate_file(
         command,
         slots,
@@ -144,6 +146,13 @@ pub(super) fn launch_files(
         hirsel_core_ids::launch::RETENTION_ENV,
     )?;
     if let crate::launcher::session::Mode::Serving(_, serve) = mode {
+        if let Some(listener) = stream_listener {
+            slots.push((listener, Application::StreamListener));
+            command.env(
+                STREAM_LISTENER_ENV,
+                format!("{}:{STREAM_LISTENER_FD}", std::process::id()),
+            );
+        }
         designate_file(
             command,
             slots,

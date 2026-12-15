@@ -57,8 +57,12 @@ while True:
     for (generation, room) in [(101, "first"), (102, "second"), (103, "first")] {
         let mut child = serving(generation);
         child.group.name = format!("room-{generation}");
-        let events = rig.ask(Request::Bind(child.group.clone(), "127.0.0.1:0".into()));
-        assert!(matches!(events.as_slice(), [Event::Bound(group, _)] if group == &child.group));
+        let events = rig.ask(Request::Bind(
+            child.group.clone(),
+            "127.0.0.1:0".into(),
+            String::new(),
+        ));
+        assert!(matches!(events.as_slice(), [Event::Bound(group, _, _)] if group == &child.group));
         fs::write(work.join(format!("child-{generation}")), child.encode()).unwrap();
         let mut serving = serve(0, None);
         serving.room = if generation == 103 {
@@ -133,8 +137,12 @@ while True:
     let mut start = |rig: &mut Rig<Modules>, generation: u64, room: &str| {
         let mut child = serving(generation);
         child.group.name = format!("slot-{generation}");
-        let events = rig.ask(Request::Bind(child.group.clone(), "127.0.0.1:0".into()));
-        assert!(matches!(events.as_slice(), [Event::Bound(group, _)] if group == &child.group));
+        let events = rig.ask(Request::Bind(
+            child.group.clone(),
+            "127.0.0.1:0".into(),
+            String::new(),
+        ));
+        assert!(matches!(events.as_slice(), [Event::Bound(group, _, _)] if group == &child.group));
         fs::write(work.join(format!("child-{generation}")), child.encode()).unwrap();
         let mut serving = serve(0, None);
         serving.room = crate::launcher::session::ServingRoom::OwnerPool(room.into());
@@ -251,7 +259,11 @@ orders.recv(4)
     for (generation, pool) in [(1, Some("first")), (2, Some("last")), (3, None)] {
         let mut target = serving(generation);
         target.group.name = format!("worker-{generation}");
-        rig.ask(Request::Bind(target.group.clone(), "127.0.0.1:0".into()));
+        rig.ask(Request::Bind(
+            target.group.clone(),
+            "127.0.0.1:0".into(),
+            String::new(),
+        ));
         let mut fields = serve(0, None);
         let image = if let Some(room) = pool {
             fs::write(work.join(format!("{room}.child")), target.encode()).unwrap();

@@ -29,6 +29,9 @@ fn refuse_front_registrations(mut r: Rig, name: String) waits {
         let mut other = registration("other")
         other.listen = "127.0.0.1:8443"
         other.fronts = [front_with(name, forward)]
+        if stream_front(other.fronts[0]) {
+            other.stream_listen = "127.0.0.1:8444"
+        }
         let d = request_id(r.conns + 1u64)
         let conn = register_as(mut r, d, take other)
         let Some(FailedPhase(ConflictClass, why, _)) = phase_on(r, conn) else {
@@ -51,12 +54,15 @@ fn front_catalog_routes_sni(c: Clock, rnd: Random) -> Result[(), ()] waits {
     let mut r = rig(c, rnd, 4u64)
     let mut stream = registration("audio")
     stream.listen = "127.0.0.1:6443"
+    stream.stream_listen = "127.0.0.1:6444"
     stream.fronts = [front_with("Audio.Example", Stream)]
     let d = request_id(1u64)
     let _ = register_as(mut r, d, take stream)
     expect(bind_then_admit(r, "audio"), "H1: a valid stream registration never bound its listener")
     let duplicate = group_with_front("other", "127.0.0.1:7443", front_with("audio.example", Stream))
-    let Error(FrontConfig(NameTaken(used))) = add_group(mut r.h, duplicate) else {
+    let Error(
+        FrontConfig(NameTaken(used)),
+    ) = add_group_with_stream(mut r.h, duplicate, "127.0.0.1:7444") else {
         fail("H1: two stream groups claimed the same SNI")
     }
     expect(used == "audio.example", "H1: the conflict named another SNI")
@@ -91,7 +97,10 @@ fn front_catalog_routes_sni(c: Clock, rnd: Random) -> Result[(), ()] waits {
         "H1: wrong catalog groups in the routing table",
     )
     let turn = group_with_front("turn", "127.0.0.1:5349", front_with("Turn.Example", Turn(3600u32)))
-    let turn_requests = must(add_group(mut reopened.h, turn), "H1: valid TURN group refused")
+    let turn_requests = must(
+        add_group_with_stream(mut reopened.h, turn, "127.0.0.1:5352"),
+        "H1: valid TURN group refused",
+    )
     pump(mut reopened, take turn_requests)
     refuse_front_registrations(mut reopened, "turn.example")
     Ok(())
@@ -106,17 +115,36 @@ fn media_fronts_share_a_catalog_owner(c: Clock, rnd: Random) -> Result[(), ()] w
         front_with("media.example.org", Http(runner.edge_default_routes())),
     )
     list.push(mut media.fronts, front_with("turn.example.org", Turn(14400u32)))
-    let reqs = must(add_group(mut r.h, media), "media registration refused")
+    list.push(mut media.fronts, front_with("stream.example.org", Stream))
+    for bad in ["", "invalid", "127.0.0.1:5349", "192.0.2.1:5350"] {
+        let Error(
+            FrontConfig(InvalidListener(_)),
+        ) = add_group_with_stream(mut r.h, media, bad) else {
+            fail("missing, malformed, shared or non-loopback stream listener accepted")
+        }
+    }
+    let reqs = must(
+        add_group_with_stream(mut r.h, media, "127.0.0.1:5350"),
+        "media registration refused",
+    )
+    let Bind(take group, http, stream) = clone(reqs[0]) else {
+        fail("missing listener pair")
+    }
+    expect(http == media.listen && stream == "127.0.0.1:5350", "wrong binding pair")
+    let pending = option.unwrap(runner.decode_edge_routes(option.unwrap(edge_routes_bytes(r.h))))
+    expect(list.len(pending) == 1, "an unconfirmed stream listener was published")
     pump(mut r, take reqs)
     let routes = must(routing_table(r.h), "unreadable media registration")
     expect(
         list.len(routes) == 1u64
             && routes[0].group == "media"
-            && list.len(routes[0].fronts) == 2u64,
+            && routes[0].listen == media.listen
+            && routes[0].stream_listen == "127.0.0.1:5350"
+            && list.len(routes[0].fronts) == 3u64,
         "media has more than one live owner",
     )
     let table = option.unwrap(runner.decode_edge_routes(option.unwrap(edge_routes_bytes(r.h))))
-    expect(list.len(table) == 2u64, "the owner did not publish both fronts")
+    expect(list.len(table) == 3u64, "the owner did not publish all fronts")
     let EdgeHttp(key, _) = table[0].forward else {
         fail("missing HTTP binding")
     }
@@ -125,17 +153,49 @@ fn media_fronts_share_a_catalog_owner(c: Clock, rnd: Random) -> Result[(), ()] w
         fail("missing TURN binding")
     }
     expect(
-        addr == std.net.localhost(5349u16)
+        addr == std.net.localhost(5350u16)
             && duration == 14400000000000u64
             && table[1].names[0] == "turn.example.org",
         "wrong TURN listener or lifetime",
     )
+    let EdgeStream(other, idle) = table[2].forward else {
+        fail("missing stream binding")
+    }
+    expect(other == addr && idle == r.h.policy.idle_ms * 1000000, "wrong stream address or timeout")
+    let stored = option.unwrap(must(group_row(r.h, "media"), "group"))
+    let Process = group_room("media", stored) else {
+        fail("a stream listener entered a pool")
+    }
+    let invalidations: List[
+        launcher.Event,
+    ] = [
+        Bound(clone(group), string.from(media.listen), ""),
+        Bound(clone(group), string.from(media.listen), string.from(media.listen)),
+        Bound(clone(group), string.from(media.listen), "127.0.0.1:5351"),
+        BindFailed(clone(group), "unavailable"),
+        Closed(clone(group)),
+    ]
+    for event in invalidations {
+        let mark = list.len(r.asked)
+        feed(mut r, [clone(event)])
+        let published = edge_routes_in(r.asked, mark)
+        expect(list.len(published) == 1, "the withdrawal was not sent to ingress")
+        let withdrawn = option.unwrap(runner.decode_edge_routes(published[0]))
+        expect(list.len(withdrawn) == 1, "an invalidated stream target survived")
+        let EdgeHttp(remaining, _) = withdrawn[0].forward else {
+            fail("the HTTP binding was lost")
+        }
+        expect(remaining == key, "wrong remaining owner")
+        feed(mut r, [Bound(clone(group), string.from(media.listen), "127.0.0.1:5350")])
+    }
     let external = group_with_front(
         "outside",
-        "192.0.2.1:5349",
+        "127.0.0.1:5356",
         front_with("other.example.org", Turn(14400u32)),
     )
-    let Error(FrontConfig(InvalidListener(_))) = add_group(mut r.h, external) else {
+    let Error(
+        FrontConfig(InvalidListener(_)),
+    ) = add_group_with_stream(mut r.h, external, "192.0.2.1:5349") else {
         fail("TURN accepted a non-loopback PROXY handoff")
     }
     let expired = group_with_front(
@@ -143,7 +203,9 @@ fn media_fronts_share_a_catalog_owner(c: Clock, rnd: Random) -> Result[(), ()] w
         "127.0.0.1:5350",
         front_with("relay.example.org", Turn(0u32)),
     )
-    let Error(FrontConfig(InvalidListener(_))) = add_group(mut r.h, expired) else {
+    let Error(
+        FrontConfig(InvalidListener(_)),
+    ) = add_group_with_stream(mut r.h, expired, "127.0.0.1:5353") else {
         fail("TURN accepted a zero allocation lifetime")
     }
     let mut api_policy = runner.edge_default_policy()
@@ -154,10 +216,72 @@ fn media_fronts_share_a_catalog_owner(c: Clock, rnd: Random) -> Result[(), ()] w
         front_with("mixed.example.org", Http([take api_policy])),
     )
     list.push(mut mixed.fronts, front_with("Mixed.Example.org", Turn(14400u32)))
-    let Error(FrontConfig(NameTaken(shared))) = add_group(mut r.h, mixed) else {
+    let Error(
+        FrontConfig(NameTaken(shared)),
+    ) = add_group_with_stream(mut r.h, mixed, "127.0.0.1:5354") else {
         fail("one owner served HTTP and TURN under the same name")
     }
     expect(shared == "mixed.example.org", "the HTTP and TURN conflict named another host")
+    Ok(())
+}
+
+@test
+fn stream_owner_waits_for_selection_and_drains(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4)
+    let mut spec = group_with_front(
+        "g",
+        "",
+        front_with("web.test", Http(runner.edge_default_routes())),
+    )
+    list.push(mut spec.fronts, front_with("relay.test", Turn(3600)))
+    let requests = must(
+        add_group_with_stream(mut r.h, spec, "127.0.0.1:5349"),
+        "front registration",
+    )
+    pump(mut r, take requests)
+    op_wake(mut r, "g")
+    let launches = serving_launches(r, "g")
+    let ServingMode(gen, serving) = view launches[0].mode else {
+        fail("missing serving launch")
+    }
+    let RequiredRoom(Process) = view serving.room else {
+        fail("a stream owner needs a dedicated process")
+    }
+    let old = last(r, "g")
+    let mark = list.len(r.asked)
+    answer_opened(mut r, "g", 1)
+    let mut selected = false
+    let mut accepted = false
+    for i in mark .. list.len(r.asked) {
+        match r.asked[i] {
+            SelectServing(child, cut) if child == old && cut == gen => {
+                selected = true
+            },
+            Command(child, HostStoreAccepted) if child == old => {
+                expect(selected, "listener released before selection")
+                accepted = true
+            },
+            _ => (),
+        }
+    }
+    expect(accepted && selected_for_serving(r, old), "serving generation never accepted")
+    let go = handover_prepare(mut r, old, release_two())
+    let mut dedicated = false
+    for request in r.asked {
+        if let Admit(group, _, _, approvals, _) = request {
+            if group.name == "g" {
+                let Some(Process) = view approvals.room else {
+                    fail("a stream owner was admitted for shared assembly")
+                }
+                dedicated = true
+            }
+        }
+    }
+    expect(dedicated, "missing stream owner admission")
+    expect(
+        list.len(go) == 1 && command_kind(go[0]) == 2,
+        "listener handed to overlapping generations",
+    )
     Ok(())
 }
 
@@ -299,7 +423,7 @@ fn front_edge_routes_relay(c: Clock, rnd: Random) -> Result[(), ()] waits {
         front_with("stream.example", Stream),
     )
     let stream_reqs = must(
-        add_group(mut r.h, ok_stream),
+        add_group_with_stream(mut r.h, ok_stream, "127.0.0.1:8084"),
         "A8a: Stream front on a non-Place-key group name was refused",
     )
     pump(mut r, take stream_reqs)
@@ -327,7 +451,10 @@ fn front_edge_routes_relay(c: Clock, rnd: Random) -> Result[(), ()] waits {
     let reqs1 = must(add_group(mut r.h, web), "A8a: valid Http group refused")
     pump(mut r, take reqs1)
     let turn = group_with_front("turn", "127.0.0.1:5349", front_with("turn.example", Turn(3600u32)))
-    let reqs2 = must(add_group(mut r.h, turn), "A8a: valid Turn group refused")
+    let reqs2 = must(
+        add_group_with_stream(mut r.h, turn, "127.0.0.1:5352"),
+        "A8a: valid Turn group refused",
+    )
     pump(mut r, take reqs2)
     let after_both = edge_routes_in(r.asked, mark2)
     expect(list.len(after_both) == 2u64, "A8a: Http and Turn adds did not each send EdgeRoutes")
@@ -384,7 +511,7 @@ fn front_edge_routes_relay(c: Clock, rnd: Random) -> Result[(), ()] waits {
 }
 
 fn resolved_bind(e: launcher.Event, ports: Map[String, u16], failing: String) -> launcher.Event {
-    let Bound(g, _) = e else {
+    let Bound(g, http, _) = e else {
         return clone(e)
     }
     if g.name == failing {
@@ -395,7 +522,7 @@ fn resolved_bind(e: launcher.Event, ports: Map[String, u16], failing: String) ->
     }
     let mut address = string.from("127.0.0.1:")
     string.push(mut address, "\((int.widen(port): u64))")
-    Bound(clone(g), take address)
+    Bound(clone(g), string.from(http), take address)
 }
 
 fn pump_resolving(
@@ -429,8 +556,11 @@ fn restart_binds_send_routes_once(c: Clock, rnd: Random) -> Result[(), ()] waits
         string.push(mut name, "\(10u64 + i)")
         let mut sni = string.from(name)
         string.push(mut sni, ".example")
-        let spec = group_with_front(name, "127.0.0.1:0", front_with(sni, Stream))
-        let reqs = must(add_group(mut r.h, spec), "A8a: a :0 Stream group was refused")
+        let spec = group_with_front(name, "", front_with(sni, Stream))
+        let reqs = must(
+            add_group_with_stream(mut r.h, spec, "127.0.0.1:0"),
+            "A8a: a :0 Stream group was refused",
+        )
         pump(mut r, take reqs)
         map.insert(mut ports, take name, int.narrow(20000u64 + i))
     }
@@ -1593,7 +1723,7 @@ fn isolated_dev_class_uses_the_bound_port(c: Clock, rnd: Random) -> Result[(), (
     let class = ClassId(hub: "dev", param: "repos")
     must(class_approve(mut r.h, class, approved_line(line)), "approve dev class")
     let owner = option.unwrap(must(group_row(r.h, "dev"), "dev group"))
-    feed(mut r, [Bound(group_of("dev", owner.incarnation), "127.0.0.1:18443")])
+    feed(mut r, [Bound(group_of("dev", owner.incarnation), "127.0.0.1:18443", "")])
     let classes = must(hub_class_bounds(r.h, "dev"), "dev class bound")
     expect(
         list.len(classes) == 1u64

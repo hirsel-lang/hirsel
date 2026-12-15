@@ -60,7 +60,7 @@ fn open_launcher_from_hcfg(host_hcfg: Option<&str>) -> (tempfile::TempDir, Launc
     .unwrap();
     let mut launcher = Launcher::new(&state, Lifecycle::Leader, || Ok(stores)).unwrap();
     launcher.admit_with(admission).unwrap();
-    launcher.handle(Request::Bind(group(), "127.0.0.1:0".into()));
+    launcher.handle(Request::Bind(group(), "127.0.0.1:0".into(), String::new()));
     let bound = launcher.take_events();
     assert!(
         matches!(bound.as_slice(), [Event::Bound(..)]),

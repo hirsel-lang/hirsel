@@ -60,8 +60,12 @@ fn certs_child_keeps_its_store_across_ingress_restarts() {
         group: group.clone(),
         role: Role::Serving(5),
     };
-    let bound = rig.ask(Request::Bind(group.clone(), "127.0.0.1:0".into()));
-    let [Event::Bound(owner, address)] = bound.as_slice() else {
+    let bound = rig.ask(Request::Bind(
+        group.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
+    let [Event::Bound(owner, address, _)] = bound.as_slice() else {
         panic!("group listener was not bound: {bound:?}");
     };
     assert_eq!(owner, &group);

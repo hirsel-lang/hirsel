@@ -296,13 +296,33 @@ impl OsProcess {
             }
             let launch = Box::new(launch);
             // Receive before the first dup/open can reuse a missing activation fd.
+            let rows = if ops.net_rules_len == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(ops.net_rules, ops.net_rules_len)
+            };
             let net_ops = ops.socket_activation.as_ref();
+            let stream = std::env::var_os(hirsel_core_ids::launch::STREAM_LISTENER_ENV).is_some();
+            if stream
+                && (!wake
+                    || installing
+                    || dry_run
+                    || dev_store
+                    || preparing
+                    || describe_mode
+                    || ops.place_ops.is_null()
+                    || options.generation.is_none()
+                    || net_ops.is_none()
+                    || ops.grant_mask & GrantKind::Net.bit() == 0)
+            {
+                return Err(io::Error::from_raw_os_error(libc::EACCES).into());
+            }
             let (listener, operator) = if let Some(activation) = net_ops
                 && !installing
                 && !dry_run
             {
                 let received = if ops.grant_mask & GrantKind::Net.bit() != 0 {
-                    ((activation.receive)()?, (activation.operator)()?)
+                    ((activation.receive)(rows)?, (activation.operator)()?)
                 } else {
                     (None, None)
                 };
@@ -356,14 +376,12 @@ impl OsProcess {
                 control: host_control,
                 front: host_front,
             } = receive_launch(preparing)?;
+            if stream && (host_control.is_none() || host_front.is_none() || listener.is_none()) {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+            }
             if host_control.is_some() && (describe_mode || dry_run || installing) {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
-            let rows = if ops.net_rules_len == 0 {
-                &[][..]
-            } else {
-                std::slice::from_raw_parts(ops.net_rules, ops.net_rules_len)
-            };
             let unix = !describe_mode
                 && !installing
                 && isolated_store.is_none()

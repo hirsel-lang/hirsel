@@ -9,7 +9,7 @@ use crate::launcher::{
     session::{HostCommand, HostReply, InstallKind, Launch, Phase},
 };
 use hirsel_core_ids::ContentHash;
-use std::{io, path::PathBuf};
+use std::{io, os::fd::AsFd, path::PathBuf};
 
 type StartResult = io::Result<(spawn::StartOutcome, PreparedChild)>;
 
@@ -150,6 +150,13 @@ impl ChildSupervisor {
         let refusal = match self.listener(&launch.group) {
             None => Some(Refusal::UnknownGroup),
             Some(listener) if listener.retiring => Some(Refusal::Retiring),
+            Some(listener)
+                if listener.stream.is_some()
+                    && matches!(launch.mode, Mode::Serving(..))
+                    && self.group_serving_count(&launch.group) != 0 =>
+            {
+                Some(Refusal::Held)
+            }
             Some(_) if launch.assembly.len() != 32 => Some(Refusal::Mismatch),
             Some(_)
                 if launch.recording.as_ref().is_some_and(|r| {
@@ -359,6 +366,34 @@ impl ChildSupervisor {
         }
         Some(match program {
             ChildProgram::Application(image, claimant) => {
+                let stream = if matches!(launch.mode, Mode::Serving(..)) {
+                    let Some(binding) = self.listener(&launch.group).filter(|b| !b.retiring) else {
+                        return Some(Err(io::Error::other("serving binding is no longer live")));
+                    };
+                    if binding.stream.is_some()
+                        && (self.group_serving_count(&launch.group) != 1
+                            || !image.place
+                            || image.edge.is_some()
+                            || image.place().is_some()
+                            || image.recording
+                            || pending_signal.is_some())
+                    {
+                        return Some(Err(io::Error::other(
+                            "stream listener requires an exclusive live dedicated Place",
+                        )));
+                    }
+                    match binding
+                        .stream
+                        .as_ref()
+                        .map(|s| s.listener.as_fd().try_clone_to_owned())
+                        .transpose()
+                    {
+                        Ok(stream) => stream,
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else {
+                    None
+                };
                 Self::apply_launched_recipe(&mut launch, &image);
                 let assets = match &launch.mode {
                     Mode::Describe(_) | Mode::Preview(..) | Mode::Prepare(..) => None,
@@ -419,6 +454,7 @@ impl ChildSupervisor {
                     &scratch,
                     &launch,
                     &image,
+                    stream,
                     self.pack_config.as_ref().map(|pack| pack.program()),
                     self.sinks.as_ref(),
                     self.bucket.as_ref(),

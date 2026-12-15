@@ -19,7 +19,42 @@ static LISTENER_RECEIVED: AtomicBool = AtomicBool::new(false);
 /// Matching activation metadata must designate a descriptor this process
 /// inherited at exec and has not otherwise taken into ownership. Receive
 /// before any other thread can access the process environment.
-pub(crate) unsafe fn receive_listener() -> io::Result<Option<OwnedFd>> {
+pub(crate) unsafe fn receive_listener(
+    rows: &[hirsel_core_net::RuleView],
+) -> io::Result<Option<OwnedFd>> {
+    use hirsel_core_ids::launch::{STREAM_LISTENER_ENV, STREAM_LISTENER_FD};
+    if let Some(value) = env::var_os(STREAM_LISTENER_ENV) {
+        // SAFETY: getppid has no arguments.
+        let parent = unsafe { libc::getppid() };
+        if value != format!("{parent}:{STREAM_LISTENER_FD}").as_str()
+            || env::var_os("LISTEN_PID").is_some()
+            || env::var_os("LISTEN_FDS").is_some()
+            || LISTENER_RECEIVED.swap(true, Ordering::AcqRel)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let listener = TcpListener::from(crate::entry::take_inherited(STREAM_LISTENER_FD)?);
+        let addr = inherited_address(&listener).map_err(io::Error::from_raw_os_error)?;
+        if !listener.local_addr()?.ip().is_loopback()
+            || !rows
+                .iter()
+                .filter_map(|row| row.address.decode())
+                .any(|rule| {
+                    rule.permits(
+                        hirsel_core_net::AddressDirection::Listen,
+                        addr.family,
+                        addr.hi,
+                        addr.lo,
+                        addr.port,
+                    )
+                })
+        {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+        // SAFETY: startup owns the environment until worker creation.
+        unsafe { env::remove_var(STREAM_LISTENER_ENV) };
+        return Ok(Some(listener.into()));
+    }
     let Some(pid) = env::var_os("LISTEN_PID") else {
         return Ok(None);
     };

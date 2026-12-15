@@ -196,7 +196,11 @@ fn recording_image_requires_capture_to_serve() {
     })
     .unwrap();
     let group = grp("capture-required");
-    launcher.handle(Request::Bind(group.clone(), "127.0.0.1:0".into()));
+    launcher.handle(Request::Bind(
+        group.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     launcher.take_events();
     launcher.handle(start_req(
         group.clone(),
@@ -296,8 +300,16 @@ fn slow_exec_does_not_block_unrelated_start() {
     .unwrap();
     let g_slow = grp("slow");
     let g_fast = grp("fast");
-    launcher.handle(Request::Bind(g_slow.clone(), "127.0.0.1:0".into()));
-    launcher.handle(Request::Bind(g_fast.clone(), "127.0.0.1:0".into()));
+    launcher.handle(Request::Bind(
+        g_slow.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
+    launcher.handle(Request::Bind(
+        g_fast.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     launcher.take_events();
 
     let slow_child = serving_child(g_slow.clone(), 1);
@@ -348,7 +360,11 @@ fn exec_failure_releases_store_claim_and_rearms_listener() {
     })
     .unwrap();
     let g = grp("g");
-    launcher.handle(Request::Bind(g.clone(), "127.0.0.1:0".into()));
+    launcher.handle(Request::Bind(
+        g.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     let addr = launcher.listener_addr(&g).unwrap();
     launcher.take_events();
 
@@ -428,8 +444,8 @@ fn exec_failure_with_unresolved_cleanup_keeps_custody_and_serves_other_groups() 
     let other = grp("other");
     for name in [&group, &other] {
         assert_eq!(
-            launcher.ask_request(Request::Bind(name.clone(), String::new())),
-            [Event::Bound(name.clone(), String::new())]
+            launcher.ask_request(Request::Bind(name.clone(), String::new(), String::new())),
+            [Event::Bound(name.clone(), String::new(), String::new())]
         );
     }
 
@@ -496,8 +512,8 @@ fn unanswering_supervisor_ends_by_sigkill_at_the_drain_deadline() {
     .unwrap();
     let group = grp("stuck");
     assert_eq!(
-        launcher.ask_request(Request::Bind(group.clone(), String::new())),
-        [Event::Bound(group.clone(), String::new())]
+        launcher.ask_request(Request::Bind(group.clone(), String::new(), String::new())),
+        [Event::Bound(group.clone(), String::new(), String::new())]
     );
     let child = serving_child(group.clone(), 1);
     launcher.handle(start_req(group, 0, Mode::Serving(1, serve(1, None))));
@@ -549,7 +565,11 @@ fn duplicate_start_and_hello_while_pending_never_double_started() {
     })
     .unwrap();
     let g = grp("g");
-    launcher.handle(Request::Bind(g.clone(), "127.0.0.1:0".into()));
+    launcher.handle(Request::Bind(
+        g.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     launcher.take_events();
 
     let req = start_req(g.clone(), 0, Mode::Serving(1, serve(1, None)));
@@ -633,7 +653,7 @@ fn bounded_concurrent_starts_drain_overflow_queue() {
     let total = 64 + 16;
     for i in 0..total {
         let g = grp(&format!("g-{i}"));
-        launcher.handle(Request::Bind(g, "127.0.0.1:0".into()));
+        launcher.handle(Request::Bind(g, "127.0.0.1:0".into(), String::new()));
     }
     launcher.take_events();
 
@@ -752,7 +772,11 @@ fn pending_kill_cannot_confirm_an_image_that_never_executed() {
     })
     .unwrap();
     let group = grp("pending-kill");
-    launcher.handle(Request::Bind(group.clone(), "127.0.0.1:0".into()));
+    launcher.handle(Request::Bind(
+        group.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     launcher.take_events();
     let child = serving_child(group.clone(), 1);
     launcher.handle(start_req(
@@ -903,7 +927,11 @@ fn launch_resolves_launched_recipe_and_refuses_missing_recipe() {
     })
     .unwrap();
     let group = grp("recipe-law");
-    launcher.handle(Request::Bind(group.clone(), "127.0.0.1:0".into()));
+    launcher.handle(Request::Bind(
+        group.clone(),
+        "127.0.0.1:0".into(),
+        String::new(),
+    ));
     launcher.take_events();
     let no_r_child = serving_child(group.clone(), 1);
     let refused = launcher.ask_request(start_req(
