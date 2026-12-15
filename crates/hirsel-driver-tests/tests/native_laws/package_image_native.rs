@@ -449,12 +449,16 @@ fn installed_compiler(law: &PackageLaw) -> std::path::PathBuf {
     copy_installed_compiler(law.path("install"))
 }
 
-fn copy_installed_compiler(install: std::path::PathBuf) -> std::path::PathBuf {
-    let seed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+fn installed_prefix() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(std::env::var_os("HIRSEL_PLACE_TEST_INSTALL").expect("test installation"))
         .canonicalize()
-        .unwrap();
+        .unwrap()
+}
+
+fn copy_installed_compiler(install: std::path::PathBuf) -> std::path::PathBuf {
+    let seed = installed_prefix();
     let copied = std::process::Command::new("/bin/sh")
         .args([
             "-c",

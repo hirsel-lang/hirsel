@@ -26,15 +26,9 @@ pub use describe::{
 };
 #[path = "place_image/build_identity.rs"]
 mod build_identity;
-#[path = "place_image/installed.rs"]
-mod installed;
-use installed::{installed_std_library, packed_libraries};
-#[path = "place_image/called.rs"]
-mod called;
 #[path = "place_image/roots.rs"]
 mod roots;
 pub use build_identity::packed_build_key;
-use called::called_units;
 #[path = "place_image/product.rs"]
 mod product;
 #[path = "place_image/writer.rs"]
@@ -577,8 +571,7 @@ fn assemble_place_closure(
         units.retain(|identity, _| {
             identity == entry || entered.contains(identity) || !std.roots.contains(identity)
         });
-        let called = called_units(&units, std::iter::once(entry).chain(&entered));
-        units.retain(|identity, _| called.contains(identity));
+        called::retain_called(&mut units, std::iter::once(entry).chain(&entered));
         #[cfg(any(test, feature = "native-test-fixtures"))]
         crate::native::std_release::residual_roots(&units, &entered);
         crate::working_sets::release_unused_pages();

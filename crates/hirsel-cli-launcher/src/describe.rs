@@ -166,6 +166,21 @@ pub(crate) fn preview_child(
     preview_child_at(executable, n_place, timeout, old, None, &[])
 }
 
+/// No previous exports and an empty Store catalog at the current Describe layout.
+pub fn empty_preview_input() -> Vec<u8> {
+    const STORE_FORMAT: u64 = 25;
+    let mut snapshot = STORE_FORMAT.to_le_bytes().to_vec();
+    snapshot.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
+    snapshot.extend(1u32.to_le_bytes());
+    snapshot.push(0);
+    snapshot.extend(0u32.to_le_bytes());
+    let mut input = 4u32.to_le_bytes().to_vec();
+    input.extend(0u32.to_le_bytes());
+    input.extend((snapshot.len() as u32).to_le_bytes());
+    input.extend(snapshot);
+    input
+}
+
 pub fn preview_child_at(
     executable: &Path,
     n_place: u64,

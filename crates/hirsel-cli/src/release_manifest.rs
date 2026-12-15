@@ -20,6 +20,19 @@ fn hash(value: Vec<u8>) -> Result<ContentHash, Error> {
     ))
 }
 
+fn preview_payload(response: &[u8]) -> Result<&[u8], Error> {
+    match response {
+        [0, payload @ ..] => Ok(payload),
+        [1, payload @ ..] => {
+            let mut reader = Reader::new(payload);
+            let reason = reader.name()?;
+            reader.done()?;
+            Err(format!("release preview refused: {reason}").into())
+        }
+        _ => Err("invalid release preview tag".into()),
+    }
+}
+
 pub(crate) fn write(
     path: &Path,
     executable: &Path,
@@ -31,7 +44,7 @@ pub(crate) fn write(
         executable,
         recipe.launch.n_place,
         timeout,
-        &0u32.to_le_bytes(),
+        &crate::describe::empty_preview_input(),
         None,
         &hirsel_core_driver::exec_launch::arguments(recipe).collect::<Vec<_>>(),
     ) {
@@ -41,7 +54,8 @@ pub(crate) fn write(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut wire = Reader::new(&response);
+    let response = preview_payload(&response)?;
+    let mut wire = Reader::new(response);
     Describe::read_from(&mut wire)?;
     hash(wire.bytes()?)?;
     let release_end = wire.position();
@@ -162,6 +176,19 @@ fn render(bytes: &[u8]) -> Result<String, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_preview_requires_a_tag_and_propagates_catalog_refusals() {
+        for invalid in [&[][..], &[2], &[1], &[1, 0, 0, 0, 0, 0]] {
+            assert!(super::preview_payload(invalid).is_err());
+        }
+        let mut refusal = vec![1];
+        super::bytes(&mut refusal, b"catalog mismatch").unwrap();
+        assert_eq!(
+            super::preview_payload(&refusal).unwrap_err().to_string(),
+            "release preview refused: catalog mismatch"
+        );
+    }
+
     #[test]
     fn executable_is_named_not_truncated() {
         for (magic, format) in [

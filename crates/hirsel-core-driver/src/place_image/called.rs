@@ -1,14 +1,14 @@
-//! The units a Place's program lowers.
+//! The units a release program lowers.
 use super::*;
 
 /// The units `roots` reach through the callees each unit declares. A callee
 /// outside `units` is defined elsewhere, so the walk stops there: a std
 /// side's part holds the whole closure of the member it defines, and a
 /// unit only such a member calls is no unit of the program's.
-pub(super) fn called_units<'a>(
-    units: &BTreeMap<Identity, Unit>,
+pub(super) fn retain_called<'a>(
+    units: &mut BTreeMap<Identity, Unit>,
     roots: impl Iterator<Item = &'a Identity>,
-) -> BTreeSet<Identity> {
+) {
     let mut called = BTreeSet::new();
     let mut work: Vec<Identity> = roots.cloned().collect();
     while let Some(identity) = work.pop() {
@@ -26,5 +26,10 @@ pub(super) fn called_units<'a>(
                 .filter(|callee| !called.contains(callee)),
         );
     }
-    called
+    let before = units.len();
+    units.retain(|identity, _| called.contains(identity));
+    crate::meter::trace::count(
+        "release units behind library calls",
+        (before - units.len()) as u64,
+    );
 }

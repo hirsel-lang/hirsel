@@ -5,7 +5,7 @@
 //! over the parts that define it or link against those. A Place's class
 //! helpers are private copies, so the originals they project keep their
 //! recorded code. A part survives when no walk reaches it; a lent module,
-//! only when they reach none of its members.
+//! only when they reach none of its members and the program uses an export.
 use super::*;
 use std::collections::VecDeque;
 
@@ -152,8 +152,10 @@ pub(super) fn select(record: &StdRecord, program: &Program<'_>) -> io::Result<Se
     let roots: Vec<bool> = (record.roots.iter())
         .map(|root| kept(member(record, &root.identity)))
         .collect();
+    // Linked parts can call other installed parts. Only the program's own
+    // closure needs bitcode for inlining.
     let selected: BTreeSet<String> = (record.roots.iter().zip(&roots))
-        .filter(|(_, kept)| **kept)
+        .filter(|(root, kept)| **kept && present[member(record, &root.identity)])
         .map(|(root, _)| root.identity.symbol())
         .collect();
     Ok(Selection {
@@ -398,13 +400,26 @@ mod laws {
         .unwrap()
     }
 
-    const ADMITTED: [(&str, &str); 5] = [
+    const ADMITTED: [(&str, &str); 6] = [
         ("cb_a", "cb_a"),
         ("cb_b", "cb_b"),
         ("client_a", "client_a"),
         ("client_b", "client_b"),
         ("ctl", "ctl"),
+        ("other", "other"),
     ];
+
+    #[test]
+    fn only_a_reached_export_brings_its_bitcode_into_the_program() {
+        let record = record();
+        let subset = run(&record, &ADMITTED[..5], "b", &[]);
+        let all = run(&record, &ADMITTED, "b", &[]);
+        assert_eq!(subset.roots, all.roots);
+        assert_eq!(subset.parts, all.parts);
+        assert_eq!(subset.lent, [true, true, false]);
+        assert_eq!(all.lent, [true, true, true]);
+        assert_ne!(subset.key(&record), all.key(&record));
+    }
 
     fn path(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| id(n).definition.to_string()).collect()

@@ -101,6 +101,7 @@ GATE_TEST_CASES = {
 # Only the listed laws need an installed compiler. Keep the full Place
 # installation for the installed std ownership check.
 DRIVER_IMAGE_CASES = [
+    "native::tests::executable_recipe_links_prepared_dependencies_and_launches",
     "native::tests::package_l55_check_library_checks_the_head_over_its_dependencies_images",
     "native::tests::package_l57_an_installed_toolchain_reads_its_shipped_images",
     "native::tests::package_l58_non_test_requests_compose_shipped_package_images",

@@ -135,19 +135,48 @@ impl ReleasePlacementProduct for CheckProduct {
 }
 
 impl Publication {
+    pub(super) fn entered(&self, options: &NativeOptions) -> Vec<Identity> {
+        let mut entered = Vec::new();
+        if let Some(placement) = self.placement(options) {
+            entered.push(placement.activation.identity.clone());
+            entered.push(placement.factory.identity.clone());
+        }
+        if options.store_teardown {
+            let verifier = Identity::plain(
+                DefPath::from_full(hirsel_core_ir::law::STORE_VERIFY_TEARDOWN).unwrap(),
+            );
+            if self.addresses.contains_key(&verifier) {
+                entered.push(verifier);
+            }
+        }
+        // FFI-16: a contained module's guest enters each import target
+        // through its table, which no body calls.
+        let targets = (self.recipe.foreign_modules.iter()).filter_map(|leaf| leaf.imports());
+        entered.extend(
+            targets
+                .flat_map(|table| &table.rows)
+                .map(|row| row.target.identity.clone()),
+        );
+        entered
+    }
+
+    fn placement(&self, options: &NativeOptions) -> Option<&Placement> {
+        let serve = self.recipe.serve().expect("a checked recipe has main");
+        let Role::Serve(wire::Serve::Place(placement)) = &serve.role else {
+            return None;
+        };
+        (options.output_kind == hirsel_core_layout::OutputKind::Executable).then_some(placement)
+    }
+
     /// PACK-17: a Place executable's entry activates its registration and
     /// enters its factory, so both are entered from outside the image.
     pub(super) fn place_entry(
         &self,
         options: &NativeOptions,
-    ) -> Result<(Option<crate::native_entry::Activation>, Vec<Identity>), NativeStop> {
-        let serve = self.recipe.serve().expect("a checked recipe has main");
-        let Role::Serve(wire::Serve::Place(placement)) = &serve.role else {
-            return Ok((None, vec![]));
+    ) -> Result<Option<crate::native_entry::Activation>, NativeStop> {
+        let Some(placement) = self.placement(options) else {
+            return Ok(None);
         };
-        if options.output_kind != hirsel_core_layout::OutputKind::Executable {
-            return Ok((None, vec![]));
-        }
         let (activation, factory) = (&placement.activation.identity, &placement.factory.identity);
         let module = match (self.units.get(activation), self.memos.get(activation)) {
             (Some(unit), _) => unit.unbound(),
@@ -194,6 +223,6 @@ impl Publication {
             FuncId(0),
             handoffs.iter().map(|handoff| handoff.as_ref()),
         )?;
-        Ok((Some(entry), vec![activation.clone(), factory.clone()]))
+        Ok(Some(entry))
     }
 }

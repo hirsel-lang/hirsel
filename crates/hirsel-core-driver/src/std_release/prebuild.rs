@@ -19,7 +19,7 @@ impl PrebuiltStd {
         let llvm = crate::tool_inputs::release_std_llvm(consumer_llvm)?;
         use hirsel_core_ids::CodegenProfile::{Size, Speed};
         let variants: &[_] = if self.units.dependencies.is_some() {
-            &[(Speed, true)]
+            &[(Speed, true), (Speed, false)]
         } else {
             &[(Speed, false), (Size, false), (Speed, true)]
         };

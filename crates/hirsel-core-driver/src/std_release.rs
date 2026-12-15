@@ -334,6 +334,10 @@ fn part_final_name(part: &Part, module: &StdModule, shared: &BTreeSet<String>) -
 pub(crate) use stored::build_side;
 
 impl StdSide {
+    pub(super) fn uses_prepared_libraries(&self) -> bool {
+        self.parts.iter().any(|parts| parts.packed_library)
+    }
+
     fn empty(key: ContentHash) -> Self {
         Self {
             key,
@@ -527,9 +531,9 @@ fn prebuilt_side(
     Ok(Some(side(vec![(store, key, record, chosen)], key, 0)?))
 }
 
-/// The packed records `libraries` hold for this build, each bound to its
+/// The records `libraries` hold for this generator, each bound to its
 /// registered prepared library, cut to the parts whose consumed members
-/// agree with `units`. A Place lowers every other member it reaches itself.
+/// agree with `units`. The program lowers every other member it reaches.
 pub(super) fn packed_library_side(
     units: &BTreeMap<Identity, Unit>,
     libraries: &[(std::path::PathBuf, ContentHash)],

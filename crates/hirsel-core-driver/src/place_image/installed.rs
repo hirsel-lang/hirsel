@@ -1,4 +1,4 @@
-//! The installed compiler's std store and packed library directories a Place
+//! The installed compiler's std store and prepared library directories a release
 //! link reads, when this compiler runs from an installation.
 use super::*;
 

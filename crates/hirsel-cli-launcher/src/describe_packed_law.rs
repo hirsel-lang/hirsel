@@ -317,18 +317,10 @@ fn describe_held_release(
 }
 
 fn empty_preview_catalog() -> fs::File {
-    let mut snapshot = 25u64.to_le_bytes().to_vec();
-    snapshot.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
-    snapshot.extend(1u32.to_le_bytes());
-    snapshot.push(0);
-    snapshot.extend(0u32.to_le_bytes());
     let mut input = tempfile::tempfile().unwrap();
-    input.write_all(&4u32.to_le_bytes()).unwrap();
-    input.write_all(&0u32.to_le_bytes()).unwrap();
     input
-        .write_all(&(snapshot.len() as u32).to_le_bytes())
+        .write_all(&crate::describe::empty_preview_input())
         .unwrap();
-    input.write_all(&snapshot).unwrap();
     input.rewind().unwrap();
     input
 }

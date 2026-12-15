@@ -430,18 +430,31 @@ impl Publication {
         if !options.llvm_release() {
             return Ok(None);
         }
-        std_side(
-            &self.units,
-            &self
-                .recipe
-                .serve()
-                .expect("a checked recipe has main")
-                .identity,
-            library,
-            &options,
-            &self.recipe.sources,
-        )
-        .map(Some)
+        let entry = &self
+            .recipe
+            .serve()
+            .expect("a checked recipe has main")
+            .identity;
+        if options.output_kind == OutputKind::Executable
+            && library.is_some()
+            && !self.recipe.prepared.is_empty()
+        {
+            let libraries = packed_libraries(&options.target, &self.recipe.prepared);
+            let mut entered = self.entered(&options);
+            entered.push(entry.clone());
+            entered.sort();
+            entered.dedup();
+            if let Some(side) = crate::native::std_release::packed_library_side(
+                &self.units,
+                &libraries,
+                &self.recipe.sources,
+                &options,
+                &entered,
+            )? {
+                return Ok(Some(side));
+            }
+        }
+        std_side(&self.units, entry, library, &options, &self.recipe.sources).map(Some)
     }
 
     /// Assemble the program; an optimised LLVM build over `std`, the
@@ -463,12 +476,6 @@ impl Publication {
         let manifest = (options.output_kind == OutputKind::StaticLibrary)
             .then(|| self.describe())
             .transpose()?;
-        let entry_identity = self
-            .recipe
-            .serve()
-            .expect("a checked recipe has main")
-            .identity
-            .clone();
         let (options, decl) = self.launch(options)?;
         let is_place = self.reaches_place();
         let DedicatedSetup {
@@ -489,10 +496,6 @@ impl Publication {
             options,
             std.as_ref(),
         )?;
-        if let Some(std) = &std {
-            self.units
-                .retain(|identity, _| identity == &entry_identity || !std.roots.contains(identity));
-        }
         let entry = &self
             .recipe
             .serve()
@@ -566,6 +569,16 @@ impl Publication {
             }
             assembly.early_miss = Some(slot_key);
         }
+        let activation = self.place_entry(&options)?;
+        let entered = self.entered(&options);
+        if let Some(std) = &std {
+            self.units.retain(|identity, _| {
+                identity == entry || entered.contains(identity) || !std.roots.contains(identity)
+            });
+            if std.uses_prepared_libraries() {
+                called::retain_called(&mut self.units, std::iter::once(entry).chain(&entered));
+            }
+        }
         let sources_digest = source_bindings(
             std.as_ref(),
             (self.recipe.bodies.iter()).flat_map(|b| [&b.body.hash.0[..], &b.annex.hash.0[..]]),
@@ -590,23 +603,6 @@ impl Publication {
         let (abi, cleanup) = bound_entry_abi(&decl, &entry.definition, root.module(), FuncId(0))
             .map_err(NativeStop::Entry)?;
         let root_body = root.code.body.hash;
-        let (activation, mut entered) = self.place_entry(&options)?;
-        if options.store_teardown {
-            let verifier = Identity::plain(
-                DefPath::from_full(hirsel_core_ir::law::STORE_VERIFY_TEARDOWN).unwrap(),
-            );
-            if self.addresses.contains_key(&verifier) {
-                entered.push(verifier);
-            }
-        }
-        // FFI-16: a contained module's guest enters each import target
-        // through its table, which no body calls.
-        let targets = (self.recipe.foreign_modules.iter()).filter_map(|leaf| leaf.imports());
-        entered.extend(
-            targets
-                .flat_map(|table| &table.rows)
-                .map(|row| row.target.identity.clone()),
-        );
         let layered = match &options.platform {
             Some(pack) => pack.dev_store(store.clone()),
             None => library.map_or_else(|| store.clone(), |root| store.clone().over(root)),

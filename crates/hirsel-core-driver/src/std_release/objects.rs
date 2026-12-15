@@ -162,7 +162,7 @@ impl StdSide {
             installed_reads,
         );
         crate::meter::trace::count("installed std object bytes", installed_bytes);
-        if self.parts.iter().any(|parts| parts.packed_library) {
+        if self.uses_prepared_libraries() {
             crate::meter::trace::count("installed packed library object reads", installed_reads);
         }
         Ok(products)

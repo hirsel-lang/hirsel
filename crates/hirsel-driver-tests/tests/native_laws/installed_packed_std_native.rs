@@ -345,3 +345,136 @@ fn packed_std_site(table: &[u8], site: u64) -> (&str, usize) {
     let (line, _) = point_position(points, (site - word(row, 32)) as usize).unwrap();
     (path, line)
 }
+
+#[test]
+fn executable_recipe_links_prepared_dependencies_and_launches() {
+    use crate::code_store::{CodeStore, ObjectKind};
+    use hirsel_core_ir::{decode::DecodeBudget, release_recipe::Recipe};
+
+    let law = PackageLaw::new();
+    let cli = installed_prefix().join("hirsel");
+    law.write(
+        "app/hirsel.hcfg",
+        include_str!("installed_packed_std/hirsel.hcfg"),
+    );
+    let source = include_str!("installed_packed_std/main.hirsel");
+    // A standalone executable has no host-installed Seed.
+    law.write(
+        "app/main.hirsel",
+        source
+            .replace(", seed: places.Seed", "")
+            .replace("_seed: places.Seed,", ""),
+    );
+    let run = |args: &[&str]| {
+        Command::new(&cli)
+            .current_dir(law.dir.path())
+            .env("HIRSEL_CACHE_DIR", law.path("cache"))
+            .env("HIRSEL_NO_RESIDENT", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let emitted = run(&[
+        "build",
+        "app",
+        "--release",
+        "--set",
+        "build.root_limit=67108864",
+        "--emit",
+        "recipe",
+        "--code-store",
+        "code",
+    ]);
+    assert!(emitted.status.success(), "{emitted:?}");
+    let root = std::str::from_utf8(&emitted.stdout).unwrap().trim();
+    let hash = super::recipe_build::parse_root(root).unwrap();
+    std::fs::remove_dir_all(law.path("app")).unwrap();
+    let store = CodeStore::new(law.path("code"));
+    let bytes = std::fs::read(store.path(ObjectKind::Recipe, hash)).unwrap();
+    let recipe = Recipe::decode(&bytes, &DecodeBudget::fixture().debit()).unwrap();
+    assert!(!recipe.prepared.is_empty());
+    let refused = run(&[
+        "build",
+        "--recipe",
+        root,
+        "--code-store",
+        "code",
+        "--grant",
+        "Random",
+        "--manifest",
+        "release.manifest",
+        "-o",
+        "program",
+    ]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("--recipe supplies source, target, limits and grants"),
+        "{refused:?}"
+    );
+    assert!(!law.path("release.manifest").exists() && !law.path("program").exists());
+
+    let built = run(&[
+        "build",
+        "--recipe",
+        root,
+        "--code-store",
+        "code",
+        "--manifest",
+        "release.manifest",
+        "-o",
+        "program",
+        "--store",
+        "cold",
+        "--json",
+    ]);
+    assert!(built.status.success(), "{built:?}");
+    let result: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+    let native = &result["result"]["native"];
+    assert_eq!(native["recipe"], serde_json::json!(hash));
+    assert_eq!(native["reach"]["std_lowered"], 0);
+    let compiled = native["compiled"].as_u64().unwrap() as usize;
+    assert!(compiled > 0 && compiled < recipe.bodies.len(), "{native}");
+    assert_eq!(native["assembly"]["recipe"], serde_json::json!(hash));
+    assert_eq!(native["linked"], true);
+    let shown = run(&["manifest", "show", "release.manifest"]);
+    assert!(shown.status.success(), "{shown:?}");
+    let manifest = std::str::from_utf8(&shown.stdout).unwrap();
+    assert_eq!(
+        manifest.lines().next(),
+        Some(format!("recipe {root}").as_str())
+    );
+    assert!(manifest.lines().any(|line| line == "root_limit 67108864"));
+    assert_eq!(
+        manifest
+            .lines()
+            .filter(|l| l.starts_with("grant "))
+            .collect::<Vec<_>>(),
+        ["grant Clock"]
+    );
+    assert!(
+        manifest
+            .lines()
+            .any(|line| line.starts_with("entry ") && line.contains("/answer(")),
+        "{manifest}"
+    );
+    let described = Command::new(law.path("program"))
+        .args(["--hirsel-n-place=16777216", "--hirsel-describe"])
+        .current_dir(law.dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        described.status.success() && !described.stdout.is_empty(),
+        "{described:?}"
+    );
+    assert!(
+        std::fs::read(law.path("release.manifest"))
+            .unwrap()
+            .starts_with(&described.stdout)
+    );
+    let launched = Command::new(law.path("program"))
+        .current_dir(law.dir.path())
+        .output()
+        .unwrap();
+    assert!(launched.status.success(), "{launched:?}");
+}

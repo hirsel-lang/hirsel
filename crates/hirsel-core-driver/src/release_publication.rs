@@ -40,6 +40,11 @@ pub(super) use binding::{bind_annexes, source_rows, std_sources};
 mod unit;
 pub(super) use unit::{StagedStdUnit, prepare_std_unit};
 use unit::{file_digests, instance_builtins, memo_key, prepare_unit};
+#[path = "place_image/installed.rs"]
+mod installed;
+use installed::{installed_std_library, packed_libraries};
+#[path = "place_image/called.rs"]
+mod called;
 #[path = "place_image.rs"]
 pub(crate) mod place_image;
 #[path = "place_members.rs"]
