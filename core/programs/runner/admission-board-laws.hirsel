@@ -1002,3 +1002,859 @@ fn test_piece_transfer_aborts(tasks: Tasks, clock: Clock, random: Random) -> Res
         Error(())
     }
 }
+
+type PieceLawHandles: shareable + inert + send {
+    blobs: store.Table[u64, Bytes],
+    small: store.Table[u64, u64],
+}
+
+fn piece_law_blobs_table(h: PieceLawHandles) -> store.Table[u64, Bytes] {
+    clone(h.blobs)
+}
+
+fn piece_law_small_table(h: PieceLawHandles) -> store.Table[u64, u64] {
+    clone(h.small)
+}
+
+fn piece_law_blob_slots() -> Result[Slots[PieceLawHandles], RegisterError] {
+    table_slot("blobs", piece_law_blobs_table)
+}
+
+fn piece_law_small_slots() -> Result[Slots[PieceLawHandles], RegisterError] {
+    table_slot("small", piece_law_small_table)
+}
+
+fn piece_blob_query(
+    _tx: store.Tx,
+    h: PieceLawHandles,
+    take key_id: u32,
+) -> Result[Answer[()], Capacity] {
+    let k: u64 = int.widen(key_id)
+    table_answer("blobs", h.blobs, Included(k), Included(k))
+}
+
+fn piece_small_query(
+    _tx: store.Tx,
+    h: PieceLawHandles,
+    take _arg: u32,
+) -> Result[Answer[()], Capacity] {
+    table_answer("small", h.small, Included(1u64), Included(1u64))
+}
+
+fn piece_law_place(mut r: Registry[(), PieceLawHandles]) -> Result[(), RegisterError] {
+    query(mut r, piece_blob_query, piece_law_blob_slots()?, 524288u64, DEFAULT_STEPS)?
+    query(mut r, piece_small_query, piece_law_small_slots()?, 65536u64, DEFAULT_STEPS)
+}
+
+fn install_piece_law_data(mut db: store.Db) -> Result[PieceLawHandles, store.Error] waits {
+    let mut declaration = store.declare(db, Migrate)?
+    let blobs = store.declare_table_with(
+        mut declaration,
+        "blobs",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let small = store.declare_table_with(
+        mut declaration,
+        "small",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let handles = PieceLawHandles(
+        blobs: store.finish(mut declaration, take blobs)?,
+        small: store.finish(mut declaration, take small)?,
+    )
+    let ticket = store.seal(mut db, take declaration)?
+    store.durable(mut db, ticket)?
+    Ok(take handles)
+}
+
+fn piece_set_blob(mut db: store.Db, t: store.Table[u64, Bytes], k: u64, take v: Bytes) waits {
+    let done = store.run(
+        mut db,
+        None,
+        (store.copy_env(k), store.copy_env(t), store.copy_env(take v)),
+        fn(mut tx, call_env) -> Result[(), store.Error] {
+            store.put(mut tx, call_env.1, call_env.0, clone(call_env.2))
+        },
+    )
+    match take done {
+        Ok(Committed(_)) => (),
+        _ => fail("piece-law: fixture put"),
+    }
+}
+
+fn piece_query_key(
+    f: StaticFn[fn(store.Tx, PieceLawHandles, take u32) -> Result[Answer[()], Capacity]],
+    take slots: Slots[PieceLawHandles],
+) -> Bytes {
+    let ca: std.codec.Codec[u32] = std.codec.of()
+    let result_schema = result.unwrap(query_result_schema(std.codec.of_unit(), take slots))
+    let (
+        take k,
+        _,
+    ) = result.unwrap(described_result(code.identity(f), None, Query, None, ca, take result_schema))
+    take k
+}
+
+fn piece_filled(width: u64, mark: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(width)
+    list.fill(mut out, width, mark)
+    take out
+}
+
+fn piece_u32_arg(n: u32) -> Bytes {
+    let mut out: Bytes = list.new()
+    std.codec.put_u32(mut out, n)
+    take out
+}
+
+fn piece_sub_input(
+    take key: Bytes,
+    take arg: Bytes,
+    frame_limit: u64,
+    record_limit: u64,
+    issuer: u8,
+) -> SubscriptionInput {
+    let lease = SubscriptionLease(
+        debit: arc.new(64u64),
+        ledger: 1048576u64,
+        frame_limit: frame_limit,
+        record_limit: record_limit,
+        json_keys: false,
+    )
+    SubscriptionInput(
+        required: None,
+        grants: None,
+        room: Some(take lease),
+        key: arc.new(take key),
+        arg: take arg,
+        caller: arc.new(store.Caller(issuer: issuer, subject: b"piece-law")),
+    )
+}
+
+fn piece_all_slots_unique(mut slots: List[Arc[()]]) -> bool {
+    if list.len(slots) != SESSION_OUTPUT_C {
+        return false
+    }
+    for i in 0 .. list.len(slots) {
+        let mut free = false
+        if let Some(()) = arc.with_unique(mut slots[i], scoped fn(mut _slot: ()) {}) {
+            free = true
+        }
+        if !free {
+            return false
+        }
+    }
+    true
+}
+
+fn piece_wire_session(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    head: Sender[HeadInput],
+    who: u64,
+    record_limit: u64,
+    take to_owner: Sender[WireEvent],
+    take to_pub: PublisherPost,
+    take taken_root: Latest[Taken],
+) -> WireSession[()] {
+    let mut config = wire_defaults(1048576u64, std.http_origin.native_origin())
+    config.socket.max_frame = PIECE_FRAME
+    let service: Service[
+        WireSession[()],
+    ] = wire_service_seed(r, no_wire(), head, c, tasks, take config, string.new())
+    let Service(context: take initial, ..) = take service
+    let mut owner = take initial
+    owner.me = Some(wire_port(take to_owner))
+    owner.publisher = Some(take to_pub)
+    wire_law_open(mut owner, law_caller(who))
+    owner.seat.joined = Some(who)
+    owner.seat.record_limit = record_limit
+    owner.seat.taken = Some(take taken_root)
+    take owner
+}
+
+fn piece_encoded_blob(width: u64, mark: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(width + 4u64)
+    result.unwrap(std.codec.encode(std.codec.of_bytes(), mut out, piece_filled(width, mark)))
+    take out
+}
+
+// Over-limit repair refusal (DS03): when a grown view's repair Complete exceeds a session's
+// negotiated receive limit, only that subscription ends with Refused(Budget(Room(..))). No
+// partial Batch or Piece is emitted, no publisher slot or retained view image leaks, and
+// subsequent smaller deliveries on the same session and sibling sessions succeed cleanly.
+pub fn law_over_limit_repair_refusal(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let h = result.unwrap(install_piece_law_data(mut db))
+    piece_set_blob(mut db, h.blobs, 1u64, piece_filled(64u64, 1u8))
+    piece_set_blob(mut db, h.blobs, 2u64, piece_filled(64u64, 2u8))
+    set(mut db, h.small, 1u64, 10u64)
+    let mut registered = result.unwrap(placed(piece_law_place, 1048576u64))
+    result.unwrap(bind_query_slots(mut registered, h))
+    let mut b = Board(
+        r: take registered,
+        h: arc.new(clone(h)),
+        read_handle: result.unwrap(store.reader(db)),
+        reads: publisher_reads(),
+        base: RowsAt(store.snapshot(db)),
+        newest: None,
+        subs: subscriptions(),
+    )
+    let blob_key = piece_query_key(piece_blob_query, result.unwrap(piece_law_blob_slots()))
+    let small_key = piece_query_key(piece_small_query, result.unwrap(piece_law_small_slots()))
+    let tight_limit = PIECE_FRAME
+    let roomy_limit = 4u64 * PIECE_FRAME
+
+    let (head_a, req_a): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (to_a, inbox_a): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(16u64)
+    let (pub_a, _from_pub_a): (PublisherPost, PublisherInbox) = publisher_channel(8u64, RowsOnly)
+    let taken_a = latest.new(arc.new(Taken(n: 0u64)))
+    let taken_a_handle = latest.handle(taken_a)
+    let (tok_a, prog_a): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let mut owner_a = piece_wire_session(
+        tasks,
+        c,
+        r,
+        head_a,
+        1u64,
+        tight_limit,
+        channel.sender(to_a),
+        take pub_a,
+        take taken_a,
+    )
+    let mut work_a = wire_work()
+    list.push(mut owner_a.seat.subs, (1u32, 1u64))
+    list.push(mut owner_a.seat.pub_subs, 1u32)
+    list.push(mut owner_a.seat.subs, (2u32, 1u64))
+    list.push(mut owner_a.seat.pub_subs, 2u32)
+
+    let (head_b, req_b): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (to_b, inbox_b): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(16u64)
+    let (pub_b, _from_pub_b): (PublisherPost, PublisherInbox) = publisher_channel(8u64, RowsOnly)
+    let taken_b = latest.new(arc.new(Taken(n: 0u64)))
+    let taken_b_handle = latest.handle(taken_b)
+    let (tok_b, prog_b): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let mut owner_b = piece_wire_session(
+        tasks,
+        c,
+        r,
+        head_b,
+        2u64,
+        roomy_limit,
+        channel.sender(to_b),
+        take pub_b,
+        take taken_b,
+    )
+    let mut work_b = wire_work()
+    list.push(mut owner_b.seat.subs, (1u32, 1u64))
+    list.push(mut owner_b.seat.pub_subs, 1u32)
+    list.push(mut owner_b.seat.subs, (2u32, 1u64))
+    list.push(mut owner_b.seat.pub_subs, 2u32)
+
+    let mut joined: List[Joiner] = list.new()
+    list.push(
+        mut joined,
+        Joiner(
+            grants: None,
+            who: 1u64,
+            slots: result.unwrap(reserve_publication_slots()),
+            to: wire_port(take to_a),
+            pending: None,
+            identity: None,
+            fence: None,
+            due: false,
+            progressed: false,
+            cross_held: 0u8,
+            taken: Some(take taken_a_handle),
+            handed: 0u64,
+            http_credit: None,
+            plan: None,
+            signals: join_signals(None, None, Some(DrainInbox(take prog_a))),
+        ),
+    )
+    list.push(
+        mut joined,
+        Joiner(
+            grants: None,
+            who: 2u64,
+            slots: result.unwrap(reserve_publication_slots()),
+            to: wire_port(take to_b),
+            pending: None,
+            identity: None,
+            fence: None,
+            due: false,
+            progressed: false,
+            cross_held: 0u8,
+            taken: Some(take taken_b_handle),
+            handed: 0u64,
+            http_credit: None,
+            plan: None,
+            signals: join_signals(None, None, Some(DrainInbox(take prog_b))),
+        ),
+    )
+
+    // Initial small subscriptions succeed for both sessions.
+    let mut init_owes = owes_new()
+    let mut k = owe(mut init_owes, 1u64, published_version(b.base))
+    merge_owe(
+        mut init_owes.rows[k],
+        at_base_generation(
+            mut b,
+            1u64,
+            1u32,
+            1u64,
+            piece_sub_input(clone(blob_key), piece_u32_arg(1u32), PIECE_FRAME, tight_limit, 1u8),
+        ),
+    )
+    merge_owe(
+        mut init_owes.rows[k],
+        at_base_generation(
+            mut b,
+            1u64,
+            2u32,
+            1u64,
+            piece_sub_input(clone(small_key), no_arg(), PIECE_FRAME, tight_limit, 1u8),
+        ),
+    )
+    k = owe(mut init_owes, 2u64, published_version(b.base))
+    merge_owe(
+        mut init_owes.rows[k],
+        at_base_generation(
+            mut b,
+            2u64,
+            1u32,
+            1u64,
+            piece_sub_input(clone(blob_key), piece_u32_arg(2u32), PIECE_FRAME, roomy_limit, 2u8),
+        ),
+    )
+    merge_owe(
+        mut init_owes.rows[k],
+        at_base_generation(
+            mut b,
+            2u64,
+            2u32,
+            1u64,
+            piece_sub_input(clone(small_key), no_arg(), PIECE_FRAME, roomy_limit, 2u8),
+        ),
+    )
+    let routes_a1 = match sub_at(b.subs, 1u64, 1u32) {
+        Some(entry) => entry.routes,
+        None => return Error("missing initial sub 1 on session A"),
+    }
+    let mut waiting: List[Replies] = list.new()
+    settle(mut b.subs, mut joined, mut waiting, owe_rows(take init_owes), published_version(b.base))
+    if !owner_takes(mut owner_a, mut work_a, inbox_a)
+        || !owner_takes(mut owner_b, mut work_b, inbox_b) {
+        return Error("initial settle did not deliver to both sessions")
+    }
+    while option.is_some(piece_poll(mut owner_a, mut work_a)) {}
+    while option.is_some(piece_poll(mut owner_b, mut work_b)) {}
+
+    // Mark sub 1 due on both sessions before growing blobs[1] and blobs[2] past tight_limit.
+    if !mark_due(mut b.subs, 1u64, 1u32) || !mark_due(mut b.subs, 2u64, 1u32) {
+        return Error("could not mark sub 1 due")
+    }
+    joined[0u64].due = true
+    joined[1u64].due = true
+    let grown_width = 2u64 * PIECE_FRAME
+    piece_set_blob(mut db, h.blobs, 1u64, piece_filled(grown_width, 0x41u8))
+    piece_set_blob(mut db, h.blobs, 2u64, piece_filled(grown_width, 0x42u8))
+    b.newest = Some(store.snapshot(db))
+    let mut fenced = Fenced(sessions: map.new())
+    let round_owes = round(mut b, mut fenced)
+    settle(
+        mut b.subs,
+        mut joined,
+        mut waiting,
+        owe_rows(take round_owes),
+        published_version(b.base),
+    )
+    while owner_takes(mut owner_a, mut work_a, inbox_a) {}
+    while owner_takes(mut owner_b, mut work_b, inbox_b) {}
+    while option.is_some(piece_poll(mut owner_a, mut work_a)) {}
+    while option.is_some(piece_poll(mut owner_b, mut work_b)) {}
+
+    // Trigger repair for both sessions.
+    let _ = channel.try_send(tok_a, ())
+    let _ = channel.try_send(tok_b, ())
+    let mut repair_owes = owes_new()
+    repair(mut b, mut joined, mut repair_owes)
+    settle(
+        mut b.subs,
+        mut joined,
+        mut waiting,
+        owe_rows(take repair_owes),
+        published_version(b.base),
+    )
+
+    // Session A: over-limit repair must be refused cleanly with zero partial visibility.
+    if !owner_takes(mut owner_a, mut work_a, inbox_a) {
+        return Error("session A received no refusal update")
+    }
+    let mut a_refused = false
+    let mut a_partial = false
+    let mut a_frames = 0u64
+    while let Some(take frame) = piece_poll(mut owner_a, mut work_a) {
+        a_frames += 1u64
+        match take frame {
+            Ended(1u32, Refused(Budget(Room(..)))) => {
+                a_refused = true
+            },
+            _ => {
+                a_partial = true
+            },
+        }
+    }
+    if !a_refused || a_partial || a_frames != 1u64 || owner_a.seat.reset_seen {
+        return Error("session A did not refuse over-limit repair cleanly alone")
+    }
+    let a_view_released = match sub_at(b.subs, 1u64, 1u32) {
+        Some(entry) => !entry.live
+            && !entry.due
+            && match seat_value(b.subs.indexed, routes_a1) {
+                Some(sv) => sv.live == 0u64 && option.is_none(sv.image),
+                None => true,
+            },
+        None => false,
+    }
+    if !a_view_released {
+        return Error("session A retained view image was not released on refusal")
+    }
+    let _ = remove_sub(mut b.subs, 1u64, 1u32)
+    let a_view_gone = option.is_none(sub_at(b.subs, 1u64, 1u32))
+        && option.is_none(seat_value(b.subs.indexed, routes_a1))
+    if !a_view_gone {
+        return Error("session A view entry remained indexed after remove_sub")
+    }
+    if !piece_all_slots_unique(mut joined[0u64].slots) {
+        return Error("session A leaked a publisher slot")
+    }
+
+    // Sibling Session B: roomy limit receives its 2*PIECE_FRAME repair Complete as ordered Pieces.
+    if !owner_takes(mut owner_b, mut work_b, inbox_b) {
+        return Error("sibling session B received no repair update")
+    }
+    let mut open_b: Option[PieceTransfer] = None
+    let mut b_pieces = 0u64
+    let mut b_assembled: Option[Frame] = None
+    while let Some(take frame) = piece_poll(mut owner_b, mut work_b) {
+        if piece_frame_bytes(frame) > PIECE_FRAME {
+            return Error("sibling session B emitted a Piece over frame_max")
+        }
+        match take frame {
+            Piece(transfer, total, offset, take data) => {
+                b_pieces += 1u64
+                match take_piece(mut open_b, transfer, total, offset, data, roomy_limit) {
+                    Ok(Waiting) => (),
+                    Ok(Assembled(take f)) => {
+                        b_assembled = Some(take f)
+                    },
+                    Error(_) => return Error("sibling session B Piece failed reassembly"),
+                }
+            },
+            _ => return Error("sibling session B emitted non-Piece frame during large repair"),
+        }
+    }
+    let b_repaired = b_pieces >= 2u64
+        && option.is_none(open_b)
+        && match b_assembled {
+            Some(
+                Batch(_, _, _, groups, ..),
+            ) => piece_value(groups) == Some(piece_encoded_blob(grown_width, 0x42u8)),
+            _ => false,
+        }
+    if !b_repaired || owner_b.seat.reset_seen {
+        return Error("sibling session B did not reassemble the exact grown repair Complete")
+    }
+    if !piece_all_slots_unique(mut joined[1u64].slots) {
+        return Error("sibling session B leaked a publisher slot")
+    }
+
+    // Subsequent smaller deliveries on BOTH Session A (sub 2) and Sibling Session B (sub 2) succeed.
+    set(mut db, h.small, 1u64, 99u64)
+    b.newest = Some(store.snapshot(db))
+    let mut fenced2 = Fenced(sessions: map.new())
+    let small_owes = round(mut b, mut fenced2)
+    settle(
+        mut b.subs,
+        mut joined,
+        mut waiting,
+        owe_rows(take small_owes),
+        published_version(b.base),
+    )
+    if !owner_takes(mut owner_a, mut work_a, inbox_a)
+        || !owner_takes(mut owner_b, mut work_b, inbox_b) {
+        return Error("subsequent small round did not deliver to both sessions")
+    }
+    let mut expected_small: Bytes = list.new()
+    std.codec.put_u64(mut expected_small, 99u64)
+    let a_small_ok = match piece_poll(mut owner_a, mut work_a) {
+        Some(Batch(_, _, _, take groups, ..)) => {
+            let rows = publication_rows(take groups)
+            list.len(rows) == 1u64
+                && rows[0u64].sub == 2u32
+                && rows[0u64].value == Some(clone(expected_small))
+        },
+        _ => false,
+    }
+    let b_small_ok = match piece_poll(mut owner_b, mut work_b) {
+        Some(Batch(_, _, _, take groups, ..)) => {
+            let rows = publication_rows(take groups)
+            list.len(rows) == 1u64
+                && rows[0u64].sub == 2u32
+                && rows[0u64].value == Some(take expected_small)
+        },
+        _ => false,
+    }
+    let _ = take req_a
+    let _ = take req_b
+    if !a_small_ok || !b_small_ok {
+        return Error("subsequent small delivery failed on session A or sibling session B")
+    }
+    Ok(())
+}
+
+@test
+fn test_over_limit_repair_refusal(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    law_over_limit_repair_refusal(tasks, clock, random)
+}
+
+fn piece_transfer_offset(work: WireWork) -> Option[u64] {
+    match work.state.writes.transfer {
+        Some(t) => Some(t.at),
+        None => None,
+    }
+}
+
+// Mid-piece held-bounce (DS08): when transport backpressure pauses delivery mid-Piece,
+// subsequent pieces stay strictly ordered, no partial record surfaces before the final piece,
+// publisher held-bounce waits for the in-flight Piece transfer to finish before issuing the
+// follow-up repair, and disconnecting mid-Piece releases all held publisher and view state.
+pub fn law_mid_piece_held_bounce(tasks: Tasks, c: Clock, r: Random) -> Result[(), String] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let h = result.unwrap(install_piece_law_data(mut db))
+    let initial_width = 3u64 * PIECE_FRAME
+    piece_set_blob(mut db, h.blobs, 1u64, piece_filled(initial_width, 0x11u8))
+    let mut registered = result.unwrap(placed(piece_law_place, 1048576u64))
+    result.unwrap(bind_query_slots(mut registered, h))
+    let mut b = Board(
+        r: take registered,
+        h: arc.new(clone(h)),
+        read_handle: result.unwrap(store.reader(db)),
+        reads: publisher_reads(),
+        base: RowsAt(store.snapshot(db)),
+        newest: None,
+        subs: subscriptions(),
+    )
+    let blob_key = piece_query_key(piece_blob_query, result.unwrap(piece_law_blob_slots()))
+    let roomy_limit = 4u64 * PIECE_FRAME
+
+    let (head, req): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (to_owner, inbox): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(32u64)
+    let (to_pub, from_pub): (PublisherPost, PublisherInbox) = publisher_channel(16u64, RowsOnly)
+    let taken_root = latest.new(arc.new(Taken(n: 0u64)))
+    let taken_handle = latest.handle(taken_root)
+    let (tok, prog): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (close_tx, close_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let mut owner = piece_wire_session(
+        tasks,
+        c,
+        r,
+        head,
+        7u64,
+        roomy_limit,
+        channel.sender(to_owner),
+        take to_pub,
+        take taken_root,
+    )
+    let mut work = wire_work()
+    list.push(mut owner.seat.subs, (1u32, 1u64))
+    list.push(mut owner.seat.pub_subs, 1u32)
+
+    let mut joined: List[Joiner] = list.new()
+    list.push(
+        mut joined,
+        Joiner(
+            grants: None,
+            who: 7u64,
+            slots: result.unwrap(reserve_publication_slots()),
+            to: wire_port(take to_owner),
+            pending: None,
+            identity: None,
+            fence: None,
+            due: false,
+            progressed: false,
+            cross_held: 0u8,
+            taken: Some(take taken_handle),
+            handed: 0u64,
+            http_credit: None,
+            plan: None,
+            signals: join_signals(None, Some(take close_rx), Some(DrainInbox(take prog))),
+        ),
+    )
+
+    // Stage initial 3*PIECE_FRAME Complete.
+    let mut init_owes = owes_new()
+    let k = owe(mut init_owes, 7u64, published_version(b.base))
+    merge_owe(
+        mut init_owes.rows[k],
+        at_base_generation(
+            mut b,
+            7u64,
+            1u32,
+            1u64,
+            piece_sub_input(clone(blob_key), piece_u32_arg(1u32), PIECE_FRAME, roomy_limit, 1u8),
+        ),
+    )
+    let mut waiting: List[Replies] = list.new()
+    settle(mut b.subs, mut joined, mut waiting, owe_rows(take init_owes), published_version(b.base))
+    if !owner_takes(mut owner, mut work, inbox) || joined[0u64].handed != 1u64 {
+        return Error("initial large Complete was not handed to session")
+    }
+
+    // Emit Piece 0 and hold transport busy (no WSent yet).
+    let Some(
+        Piece(first_transfer, first_total, first_offset, take first_data),
+    ) = result.unwrap(wire_step(mut owner, mut work, WPoll(true))) else {
+        return Error("expected Piece 0 on first WPoll(true)")
+    }
+    if first_offset != 0u32 {
+        return Error("Piece 0 did not start at offset 0")
+    }
+    let mut open: Option[PieceTransfer] = None
+    let Ok(
+        Waiting,
+    ) = take_piece(
+        mut open,
+        first_transfer,
+        first_total,
+        first_offset,
+        first_data,
+        roomy_limit,
+    ) else {
+        return Error("Piece 0 did not enter Waiting state")
+    }
+    let held_at = piece_transfer_offset(work)
+    let busy_quiet = option.is_none(result.unwrap(wire_step(mut owner, mut work, WPoll(false))))
+        && piece_transfer_offset(work) == held_at
+        && work.state.writes.sending_complete
+        && !caught_up(joined[0u64])
+    if !busy_quiet {
+        return Error("WPoll(false) advanced transfer or cleared sending_complete while busy")
+    }
+
+    // While Piece 0 is held in transport, fill all publisher slots and trigger a held-bounce.
+    for i in 0 .. SESSION_OUTPUT_C {
+        piece_set_blob(mut db, h.blobs, 1u64, piece_filled(64u64, int.narrow(0x20u64 + i)))
+        b.newest = Some(store.snapshot(db))
+        let mut fenced = Fenced(sessions: map.new())
+        let owes = round(mut b, mut fenced)
+        settle(mut b.subs, mut joined, mut waiting, owe_rows(take owes), published_version(b.base))
+    }
+    // Trigger held-bounce on the (SESSION_OUTPUT_C + 1)-th round, then grow the view while due.
+    piece_set_blob(mut db, h.blobs, 1u64, piece_filled(64u64, 0x44u8))
+    b.newest = Some(store.snapshot(db))
+    let mut fenced_over = Fenced(sessions: map.new())
+    let over_owes = round(mut b, mut fenced_over)
+    settle(mut b.subs, mut joined, mut waiting, owe_rows(take over_owes), published_version(b.base))
+    if !joined[0u64].due || due_subs(b.subs, 7u64) != [1u32] {
+        return Error("held-bounce did not mark sub 1 due")
+    }
+    let bounced_width = 2u64 * PIECE_FRAME
+    piece_set_blob(mut db, h.blobs, 1u64, piece_filled(bounced_width, 0x55u8))
+    b.newest = Some(store.snapshot(db))
+    let mut fenced_grow = Fenced(sessions: map.new())
+    let _ = round(mut b, mut fenced_grow)
+
+    // Even with a progress token, repair must wait until the in-flight Piece transfer finishes.
+    let _ = channel.try_send(tok, ())
+    let mut blocked_owes = owes_new()
+    repair(mut b, mut joined, mut blocked_owes)
+    if list.len(blocked_owes.rows) != 0u64 || !joined[0u64].due {
+        return Error("repair fired while initial Piece transfer was still in flight")
+    }
+
+    // Clear Piece 0: transfer must remain open and caught_up must still be false.
+    let _ = result.unwrap(wire_step(mut owner, mut work, WSent))
+    if option.is_none(work.state.writes.transfer)
+        || !work.state.writes.sending_complete
+        || caught_up(joined[0u64]) {
+        return Error("WSent on Piece 0 prematurely cleared transfer or caught_up")
+    }
+
+    // Drain remaining pieces with interleaved busy polls; verify strict order and late visibility.
+    let mut expected_offset: u64 = list.len(first_data)
+    let mut pieces_seen = 1u64
+    let mut assembled: Option[Frame] = None
+    while option.is_some(work.state.writes.transfer) {
+        let Some(take frame) = result.unwrap(wire_step(mut owner, mut work, WPoll(true))) else {
+            return Error("expected next Piece while transfer was open")
+        }
+        if piece_frame_bytes(frame) > PIECE_FRAME || option.is_some(assembled) {
+            return Error("Piece exceeded frame_max or arrived after assembly")
+        }
+        let at_now = piece_transfer_offset(work)
+        if option.is_some(result.unwrap(wire_step(mut owner, mut work, WPoll(false))))
+            || piece_transfer_offset(work) != at_now {
+            return Error("WPoll(false) advanced mid-sequence Piece")
+        }
+        match take frame {
+            Piece(transfer, total, offset, take data) => {
+                if transfer != first_transfer
+                    || total != first_total
+                    || int.widen(offset) != expected_offset {
+                    return Error("Piece arrived out of order or with wrong transfer/total")
+                }
+                expected_offset += list.len(data)
+                pieces_seen += 1u64
+                match take_piece(mut open, transfer, total, offset, data, roomy_limit) {
+                    Ok(Waiting) => {
+                        let _ = result.unwrap(wire_step(mut owner, mut work, WSent))
+                        if option.is_none(work.state.writes.transfer)
+                            || !work.state.writes.sending_complete
+                            || caught_up(joined[0u64]) {
+                            return Error("mid-sequence WSent cleared transfer or caught_up early")
+                        }
+                    },
+                    Ok(Assembled(take f)) => {
+                        assembled = Some(take f)
+                        let _ = result.unwrap(wire_step(mut owner, mut work, WSent))
+                    },
+                    Error(_) => return Error("take_piece rejected ordered Piece"),
+                }
+            },
+            _ => return Error("non-Piece frame interleaved during open Piece transfer"),
+        }
+    }
+    let first_ok = pieces_seen >= 3u64
+        && option.is_none(open)
+        && option.is_none(work.state.writes.transfer)
+        && !work.state.writes.sending_complete
+        && caught_up(joined[0u64])
+        && match channel.try_receive(plain_messages(from_pub)) {
+            Ok(Command(Drained)) => true,
+            _ => false,
+        }
+        && match assembled {
+            Some(
+                Batch(_, _, _, groups, ..),
+            ) => piece_value(groups) == Some(piece_encoded_blob(initial_width, 0x11u8)),
+            _ => false,
+        }
+    if !first_ok {
+        return Error("first Piece transfer did not finish cleanly or wake publisher")
+    }
+
+    // Drain the held-bounced queued deltas so publisher slots become free, then resume repair.
+    while owner_takes(mut owner, mut work, inbox) {}
+    while option.is_some(piece_poll(mut owner, mut work)) {}
+    if !piece_all_slots_unique(mut joined[0u64].slots) {
+        return Error("publisher slots were not freed after draining queued deltas")
+    }
+    let _ = channel.try_send(tok, ())
+    let mut resume_owes = owes_new()
+    repair(mut b, mut joined, mut resume_owes)
+    settle(
+        mut b.subs,
+        mut joined,
+        mut waiting,
+        owe_rows(take resume_owes),
+        published_version(b.base),
+    )
+    if joined[0u64].due || !owner_takes(mut owner, mut work, inbox) {
+        return Error("held-bounce repair did not resume after transport drained")
+    }
+    let mut open2: Option[PieceTransfer] = None
+    let mut assembled2: Option[Frame] = None
+    while let Some(take frame) = piece_poll(mut owner, mut work) {
+        match take frame {
+            Piece(transfer, total, offset, take data) => {
+                match take_piece(mut open2, transfer, total, offset, data, roomy_limit) {
+                    Ok(Waiting) => (),
+                    Ok(Assembled(take f)) => {
+                        assembled2 = Some(take f)
+                    },
+                    Error(_) => return Error("resumed repair Piece failed reassembly"),
+                }
+            },
+            _ => return Error("resumed repair emitted non-Piece frame"),
+        }
+    }
+    let resumed_ok = option.is_none(open2)
+        && option.is_none(work.state.writes.transfer)
+        && match assembled2 {
+            Some(
+                Batch(_, _, _, groups, ..),
+            ) => piece_value(groups) == Some(piece_encoded_blob(bounced_width, 0x55u8)),
+            _ => false,
+        }
+    if !resumed_ok {
+        return Error("resumed repair Complete did not match expected grown image")
+    }
+
+    // Session disconnect mid-Piece: stage another multi-Piece repair, emit only Piece 0,
+    // then disconnect and verify all publisher and retained view state clears cleanly.
+    if !mark_due(mut b.subs, 7u64, 1u32) {
+        return Error("could not mark sub 1 due for disconnect check")
+    }
+    joined[0u64].due = true
+    piece_set_blob(mut db, h.blobs, 1u64, piece_filled(initial_width, 0x77u8))
+    b.newest = Some(store.snapshot(db))
+    let mut fenced_disc = Fenced(sessions: map.new())
+    let _ = round(mut b, mut fenced_disc)
+    let _ = channel.try_send(tok, ())
+    let mut disc_owes = owes_new()
+    repair(mut b, mut joined, mut disc_owes)
+    settle(mut b.subs, mut joined, mut waiting, owe_rows(take disc_owes), published_version(b.base))
+    if !owner_takes(mut owner, mut work, inbox) {
+        return Error("disconnect check repair did not reach session")
+    }
+    let Some(Piece(..)) = result.unwrap(wire_step(mut owner, mut work, WPoll(true))) else {
+        return Error("disconnect check did not emit Piece 0")
+    }
+    if option.is_none(work.state.writes.transfer) {
+        return Error("disconnect check lost open transfer before disconnect")
+    }
+    let _ = channel.try_send(close_tx, ())
+    drop(take owner)
+    drop(take work)
+    drop(take inbox)
+    settle(mut b.subs, mut joined, mut waiting, list.new(), published_version(b.base))
+    let _ = take req
+    if list.len(joined) != 0u64
+        || list.len(b.subs.by_session.rows) != 0u64
+        || list.len(b.subs.indexed.rows) != 0u64 {
+        return Error("disconnect mid-Piece leaked joiner, subscription, or retained view")
+    }
+    Ok(())
+}
+
+@test
+fn test_mid_piece_held_bounce(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    law_mid_piece_held_bounce(tasks, clock, random)
+}
