@@ -966,6 +966,7 @@ fn refused(requested: u64, available: u64) -> Outcome {
 
 #[cfg(test)]
 pub(crate) fn dummy_cell_provider() -> Provider {
+    cells::install_hooks();
     Provider {
         state: ptr::null_mut(),
         wait,

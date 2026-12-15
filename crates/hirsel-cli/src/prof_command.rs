@@ -194,7 +194,7 @@ impl Run {
         stdio: Option<&[File; 2]>,
     ) -> Result<ExitStatus> {
         let raw = (self.tasks || self.mem.is_some())
-            .then(tempfile::NamedTempFile::new)
+            .then(|| raw_observation_file(&self.sampling.out))
             .transpose()?;
         let mut sources = source_roots(&self.source_root, Some(self.source_root.clone()));
         sources.foreign = Some(self.source_root.clone().into_os_string());
@@ -460,9 +460,23 @@ pub(crate) fn export(invocation: Request<ProfileExportOption>) -> Result<()> {
     })
 }
 
+fn raw_observation_dir(out: &Path) -> &Path {
+    out.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn raw_observation_file(out: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(raw_observation_dir(out))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use hirsel_cli_args::{Action, Invocation, ProfileQueryOption, parse};
+
+    use super::{raw_observation_dir, raw_observation_file};
 
     #[test]
     fn prof_v7_query_subcommands_parse_limit_and_json() {
@@ -488,5 +502,38 @@ mod tests {
                     .contains(&ProfileQueryOption::ProfRows("42".to_owned()))
             );
         }
+    }
+
+    #[test]
+    fn raw_observation_dir_uses_output_parent_instead_of_system_temp() {
+        assert_eq!(
+            raw_observation_dir(Path::new("profile.hprof")),
+            Path::new(".")
+        );
+        assert_eq!(
+            raw_observation_dir(Path::new("captures/profile.hprof")),
+            Path::new("captures")
+        );
+        assert_eq!(
+            raw_observation_dir(Path::new("/var/data/captures/profile.hprof")),
+            Path::new("/var/data/captures")
+        );
+    }
+
+    #[test]
+    fn raw_observation_file_stages_in_output_dir_and_cleans_up_on_drop() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let output_dir = root.path().join("captures");
+        std::fs::create_dir(&output_dir).expect("create output dir");
+        let output_path = output_dir.join("profile.hprof");
+
+        let raw = raw_observation_file(&output_path).expect("stage raw observation file");
+        let staged_path = raw.path().to_path_buf();
+        assert_eq!(staged_path.parent(), Some(output_dir.as_path()));
+        assert_ne!(staged_path.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(staged_path.exists());
+
+        drop(raw);
+        assert!(!staged_path.exists());
     }
 }

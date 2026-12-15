@@ -62,7 +62,14 @@ pub fn run(
     // that asked for no task observations still needs one.
     let scratch = match launch.observation {
         Some(_) => None,
-        None => Some(tempfile::NamedTempFile::new()?),
+        None => {
+            let directory = options
+                .out
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Some(tempfile::NamedTempFile::new_in(directory)?)
+        }
     };
     let observation = launch.observation.unwrap_or_else(|| ObservationOptions {
         path: scratch.as_ref().unwrap().path(),

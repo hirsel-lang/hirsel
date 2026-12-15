@@ -757,7 +757,7 @@ pub(super) unsafe fn provide_port(
     outcome
 }
 
-fn install_hooks() {
+pub(super) fn install_hooks() {
     // SAFETY: the cell owner installs these callbacks before publishing the first slot.
     unsafe {
         hirsel_rt_kernel::cell::install(hirsel_rt_kernel::cell::SchedulerHooks {
