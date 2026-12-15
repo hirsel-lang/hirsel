@@ -15,14 +15,78 @@ impl Payer {
     #[inline(never)]
     fn finish_reserved(self, charge: u64) {
         let d = self.domain();
-        let (bound_domain, unit_key, _) = crate::worker_tls::settle_snapshot();
+        let (bound_domain, unit_key, task) = crate::worker_tls::settle_snapshot();
         let local = bound_domain == self.slot().domain.as_ptr().cast()
             || d.owner == crate::unit::funding_owner_from_key(crate::unit::UnitKey(unit_key));
         if local && d.handles.get() != 0 {
-            self.finish_reserved_local(charge);
+            let running = if task.is_null() {
+                0
+            } else {
+                // SAFETY: the worker pins the current task through this lookup.
+                unsafe { (*task.cast::<crate::tasks::running::RunningTask>()).id }
+            };
+            if !self.finish_private_leaf(charge, running) {
+                self.finish_reserved_local(charge);
+            }
         } else {
             self.remote_finish_reserved(charge);
         }
+    }
+
+    /// A private rank-zero leaf loses a union with its live parent, then
+    /// immediately loses its only pin. Fold those operations together only
+    /// when this task can credit the parent now. A local Unit alone is not
+    /// enough: another task's refund must wait for its next event.
+    #[inline]
+    fn finish_private_leaf(self, charge: u64, running: u64) -> bool {
+        // SAFETY: the cell pins its private slot and the lexical edge pins
+        // the parent. Both are expanded and this Unit owns their routing.
+        unsafe {
+            let state = self.slot().state_expanded();
+            let leaf = &*state.links.get();
+            let Some(parent) = leaf.live.parent else {
+                return false;
+            };
+            let record = &mut *self.local();
+            let target = parent.slot().state_expanded();
+            let root = &*target.links.get();
+            if record.outstanding != charge
+                || record.available != 0
+                || leaf.parent.is_some()
+                || leaf.rank != 0
+                || leaf.refs != 1
+                || leaf.live.owner != running
+                || root.parent.is_some()
+                || root.live.owner != running
+                || root.refs <= 1
+                || state.has_cells.get()
+                || (*state.children.get()).is_some()
+                // Even with an empty loser, unite follows the winner's queue.
+                || !(*state.queue.get()).is_empty()
+                || !(*target.queue.get()).is_empty()
+            {
+                return false;
+            }
+
+            // As in merge, a tie raises the parent's rank. Retaining the
+            // winner and releasing the new union edge cancel, leaving only
+            // the lexical pin to release. Another pin keeps the parent live.
+            record.available = charge;
+            record.outstanding = 0;
+            let available = (*parent.local()).available;
+            #[cfg(feature = "prof")]
+            parent.observe(available);
+            (*target.links.get()).rank = root.rank.max(1);
+            (*parent.local()).available = available.wrapping_add(charge);
+            #[cfg(feature = "prof")]
+            parent
+                .domain()
+                .operations
+                .forward(parent.local().addr(), parent.local().addr());
+            (*target.links.get()).refs -= 1;
+            Funding::recycle_scope(self, leaf.live.inbox);
+        }
+        true
     }
 
     pub(super) fn finish_reserved_local(self, charge: u64) {

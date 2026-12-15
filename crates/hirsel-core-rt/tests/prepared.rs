@@ -22,6 +22,9 @@ use hirsel_rt_kernel::{
     steps,
 };
 
+#[path = "prepared/funding.rs"]
+mod funding;
+
 struct Counting;
 
 thread_local! {

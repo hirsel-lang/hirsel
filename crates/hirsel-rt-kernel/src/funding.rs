@@ -706,7 +706,8 @@ impl Funding {
     )]
     fn exit_empty(&mut self, payer: Payer, live: Live, unused: u64) {
         let parent = live.parent.expect("nested scope without a parent");
-        self.recycle_scope(payer, live.inbox, parent);
+        Self::recycle_scope(payer, live.inbox);
+        self.payer.set(parent);
         // SAFETY: the parent edge's existing pin became this context's pin.
         if unsafe { (*parent.links_expanded()).parent.is_some() } {
             self.normalize_merged();
@@ -765,8 +766,8 @@ impl Funding {
         true
     }
     #[inline(always)]
-    fn recycle_scope(&mut self, old: Payer, inbox: NonNull<Inbox>, parent: Payer) {
-        // SAFETY: the sole context pin and full room prove this record has no
+    fn recycle_scope(old: Payer, inbox: NonNull<Inbox>) {
+        // SAFETY: the sole pin and full room prove this record has no
         // survivors, and this nested scope belongs to an expanded domain.
         unsafe {
             let state = old.slot().state_expanded();
@@ -789,7 +790,6 @@ impl Funding {
             state.has_cells.set(false);
             r.next_free = f.free;
             f.free = Some(old.0);
-            self.payer.set(parent);
         }
     }
     #[cold]
