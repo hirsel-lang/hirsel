@@ -24,6 +24,7 @@ mod grants_law;
 mod laws;
 pub mod observe;
 pub mod operators;
+pub mod place;
 pub mod preview;
 mod pump;
 pub mod quota;

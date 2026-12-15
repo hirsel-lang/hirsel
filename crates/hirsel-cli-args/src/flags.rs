@@ -285,6 +285,7 @@ flags! {
     FleetFounder ["--founder"] => "Initialize founder identity on first start and enable founder enrollment.";
     FleetListen ["--listen"] "IP:PORT" => "UDP address of the controller's Fleet links.";
     FleetPlace ["--place"] "P" => "Fleet Place number.";
+    FleetNode ["--node"] "N" => "Restrict placement to this roster node; repeat to allow several.";
     FleetStoreShareBytes ["--store-share-bytes"] "N" => "Fund the local bucket Store with N bytes.";
     FleetHandlerBytes ["--handler-bytes"] "N" => "Fund each local bucket HTTP handler with N bytes.";
     FleetMaxConnections ["--max-connections"] "N" => "Limit the local bucket to N concurrent connections.";

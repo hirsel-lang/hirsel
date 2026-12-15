@@ -179,6 +179,7 @@ pub enum Invocation {
     OperatorRevoke(Request<OperatorKeysOption>),
     HostQuota(Request<QuotaOption>),
     Fleet(Request<FleetOption>),
+    FleetPlace(Request<FleetPlaceOption>),
     Front(Request<FrontOption>),
     Secret(Request<SecretOption>),
     Launcher(Request<LauncherOption>),

@@ -564,8 +564,12 @@ and pins the StoreId before opening operator sockets. Every later controller ope
 that StoreId and disables creation.
 For `hirsel up --fleet-listen`, set the four public `HIRSEL_FLEET_BUCKET_*` coordinate
 variables in the system manager's environment with `systemctl set-environment` before
-starting the units. The generated controller and host units pass those variables through.
-After the StoreId is pinned, the units can start with the saved coordinates alone.
+the first start. The generated controller and host units pass those variables through.
+Only the founding start needs them: it writes the coordinates to `STATE/store` before any
+bucket request, and every later start, including after a reboot that clears the manager
+environment, reads them from there. A start whose variables name other coordinates is
+refused and leaves `STATE/store` as it was. `STATE/store` holds public coordinates only;
+`fleet_bucket` and `fleet_control_write` stay in the sealed vault.
 
 Provision a restricted standby outside the Catalog with the same controller TLS identity,
 Fleet signing key, routable listen address and public `STATE/store` descriptor. Initialize
@@ -786,7 +790,8 @@ can request local founder placement, which also verifies its Catalog attestation
   and a host process share no state directory, no operator command runs beside the host,
   and a deploy starts a registered group that had idled out.
 - **Operator placement.** The controlling host accepts `PlacementAsk` on its
-  operator ingress. The separate Fleet link listener denies this request. The host
+  operator ingress, which `hirsel fleet place` sends. A root group the catalog
+  admitted reports `awaiting_store` until an operator Placement assigns its Place. The separate Fleet link listener denies this request. The host
   forwards it to `placement.sock` below its private state directory.
   The controller commits a verdict for the 16-byte request ID. Repeating the same
   command returns that verdict, including a refusal. Reusing the ID with different

@@ -278,6 +278,9 @@ pub(super) fn run(
         Invocation::Front(request) => conclude(Outcome::Exit(crate::front_cli::run(request)?)),
         Invocation::Secret(request) => conclude(Outcome::Exit(crate::secret_cli::run(request)?)),
         Invocation::Fleet(request) => conclude(launch::fleet_cli::controller(request)?),
+        Invocation::FleetPlace(request) => {
+            conclude(Outcome::Exit(operator_cli::place::run(request)))
+        }
         Invocation::Observe(request) => {
             conclude(Outcome::Exit(operator_cli::observe::run(request)))
         }

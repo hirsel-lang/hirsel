@@ -1850,6 +1850,18 @@ answering or DURATION passed.
 envelope with the last removal record it received under `result`. With `--wait`,
 it writes the envelope when the wait ends. A wait that times out exits 75.
 
+`hirsel fleet place --group NAME --place P [--node N]... [--request-id HEX] [--context NAME|/FILE] [--json]`
+sends an [operator Placement](fleet.md#flt-4-scoped-takeover-barrier-membership-routing-and-drain) for root
+group NAME to the controlling catalog of the selected context. The catalog stamps the
+group's room, affinity, horizon scope and allowances. `--node` restricts the eligible nodes;
+without it the controller chooses. Each run uses a fresh request ID unless `--request-id`
+names one. `PlacementAccepted` exits 0 with the node and incarnation under `result`, and
+`next` names `hirsel status --group NAME --ready`. A refusal exits nonzero with the
+controller's reason; it is the committed verdict for that ID, so a retry after it uses a
+new ID. A `busy` answer, a lost connection or an unrecognised reply carries no verdict and
+leaves the effect `possible`: `next` is the same command with `--request-id`, and only that
+resend is safe.
+
 `hirsel fleet restore-source --place P --state DIR [--json]` prints Place P as a restore
 source ([FLT-6](fleet.md#flt-6-code-trust-revocation-clearance-transport-and-bucket-boundaries)):
 the Place's prefix `PREFIX/place/P/`, the code prefix `PREFIX/code/`, and the IAM policy to

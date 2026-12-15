@@ -315,6 +315,16 @@ pub enum FleetOption {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FleetPlaceOption {
+    GroupName(String),
+    FleetPlace(String),
+    FleetNode(String),
+    RequestId(String),
+    Context(String),
+    Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginOption {
     Invitation(String),
     LocalOperator,
