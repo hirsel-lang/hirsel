@@ -20,9 +20,7 @@ interface Operation {
 }
 type IntentKey = bigint | string;
 declare class PendingTable {
-    private readonly slots;
     private readonly rows;
-    private readonly keys;
     private hasSingle;
     private singleKey?;
     private singleRow?;

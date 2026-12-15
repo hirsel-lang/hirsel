@@ -93,6 +93,34 @@ export class KeyTable {
         const at = this.find(key, hashKey(key));
         if (at < 0)
             return false;
+        this.removeAt(at);
+        return true;
+    }
+    /**
+     * @param {TableKey} key
+     * @param {(value: V) => boolean} [keep]
+     * @returns {V | undefined}
+     */
+    take(key, keep) {
+        if (this.count === 0)
+            return;
+        const at = this.find(key, hashKey(key));
+        if (at < 0)
+            return;
+        const value = (/**
+         * @type {NonNullable<V>}
+         */
+        (this.items[this.index[at] - 1]));
+        if (keep?.(value))
+            return;
+        this.removeAt(at);
+        return value;
+    }
+    /**
+     * @param {number} at
+     * @returns {void}
+     */
+    removeAt(at) {
         const entry = this.index[at] - 1;
         this.keys[entry] = this.items[entry] = undefined;
         this.count--;
@@ -106,7 +134,6 @@ export class KeyTable {
             }
         }
         index[hole] = 0;
-        return true;
     }
     /**
      * @returns {void}
@@ -115,6 +142,24 @@ export class KeyTable {
         this.keys.length = this.items.length = this.hashes.length = this.count = 0;
         this.index = new Int32Array(16);
         this.shift = 26;
+    }
+    /**
+     * @returns {Array<readonly [TableKey, V]>}
+     */
+    snapshotEntries() {
+        /**
+         * @type {Array<readonly [TableKey, V]>}
+         */
+        const out = [];
+        for (let i = 0; i < this.keys.length; i++) {
+            const key = this.keys[i];
+            if (key !== undefined)
+                out.push([key, (/**
+                     * @type {NonNullable<V>}
+                     */
+                    (this.items[i]))]);
+        }
+        return out;
     }
     /**
      * @returns {Generator<V>}

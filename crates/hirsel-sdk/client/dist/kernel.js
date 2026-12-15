@@ -77,21 +77,15 @@ function encodeIntentId(intent) {
 /**
  * @typedef {bigint | string} IntentKey
  */
-// Protocol identities can be restored in any order. Keep live rows dense when a
-// middle intent settles and keep the external identity independent of its slot.
+const retained = (/**
+ * @param {PendingIntent} row
+ */
+(row) => row.phase.tag === 'Retained');
 class PendingTable {
-    slots = (/**
-     * @type {KeyTable<number>}
+    rows = (/**
+     * @type {KeyTable<PendingIntent>}
      */
     (new KeyTable()));
-    /**
-     * @type {PendingIntent[]}
-     */
-    rows = [];
-    /**
-     * @type {IntentKey[]}
-     */
-    keys = [];
     hasSingle = false;
     /**
      * @type {(IntentKey) | undefined}
@@ -104,7 +98,7 @@ class PendingTable {
     /**
      * @returns {number}
      */
-    get size() { return this.hasSingle ? 1 : this.rows.length; }
+    get size() { return this.hasSingle ? 1 : this.rows.size; }
     /**
      * @returns {Array<readonly [IntentKey, PendingIntent]>}
      */
@@ -117,13 +111,7 @@ class PendingTable {
                      * @type {PendingIntent}
                      */
                     (this.singleRow))]];
-        /**
-         * @type {Array<readonly [IntentKey, PendingIntent]>}
-         */
-        const out = [];
-        for (let i = 0; i < this.rows.length; i++)
-            out.push([this.keys[i], this.rows[i]]);
-        return out;
+        return this.rows.snapshotEntries();
     }
     /**
      * @param {IntentKey} key
@@ -132,7 +120,7 @@ class PendingTable {
     has(key) {
         if (this.hasSingle)
             return this.singleKey === key;
-        return this.rows.length !== 0 && this.slots.has(key);
+        return this.rows.has(key);
     }
     /**
      * @param {IntentKey} key
@@ -141,8 +129,7 @@ class PendingTable {
     get(key) {
         if (this.hasSingle)
             return this.singleKey === key ? this.singleRow : undefined;
-        const slot = this.slots.get(key);
-        return slot === undefined ? undefined : this.rows[slot];
+        return this.rows.get(key);
     }
     /**
      * @param {IntentKey} key
@@ -150,7 +137,7 @@ class PendingTable {
      * @returns {void}
      */
     add(key, row) {
-        if (!this.hasSingle && this.rows.length === 0) {
+        if (!this.hasSingle && this.rows.size === 0) {
             this.hasSingle = true;
             this.singleKey = key;
             this.singleRow = row;
@@ -158,24 +145,17 @@ class PendingTable {
         }
         if (this.hasSingle) {
             this.hasSingle = false;
-            this.slots.set((/**
+            this.rows.set((/**
              * @type {IntentKey}
              */
-            (this.singleKey)), 0);
-            this.rows.push((/**
+            (this.singleKey)), (/**
              * @type {PendingIntent}
              */
             (this.singleRow)));
-            this.keys.push((/**
-             * @type {IntentKey}
-             */
-            (this.singleKey)));
             this.singleKey = undefined;
             this.singleRow = undefined;
         }
-        this.slots.set(key, this.rows.length);
-        this.rows.push(row);
-        this.keys.push(key);
+        this.rows.set(key, row);
     }
     /**
      * @param {IntentKey} key
@@ -194,24 +174,7 @@ class PendingTable {
             this.singleRow = undefined;
             return row;
         }
-        const slot = this.slots.get(key);
-        if (slot === undefined)
-            return;
-        const row = this.rows[slot], last = (/**
-         * @type {PendingIntent}
-         */
-        (this.rows.pop()));
-        const lastKey = (/**
-         * @type {IntentKey}
-         */
-        (this.keys.pop()));
-        this.slots.delete(key);
-        if (slot < this.rows.length) {
-            this.rows[slot] = last;
-            this.keys[slot] = lastKey;
-            this.slots.set(lastKey, slot);
-        }
-        return row;
+        return this.rows.take(key);
     }
     /**
      * @param {IntentKey} key
@@ -233,37 +196,16 @@ class PendingTable {
             this.singleRow = undefined;
             return row;
         }
-        const slot = this.slots.get(key);
-        if (slot === undefined)
-            return;
-        const row = this.rows[slot];
-        if (row.phase.tag === 'Retained')
-            return;
-        const last = (/**
-         * @type {PendingIntent}
-         */
-        (this.rows.pop()));
-        const lastKey = (/**
-         * @type {IntentKey}
-         */
-        (this.keys.pop()));
-        this.slots.delete(key);
-        if (slot < this.rows.length) {
-            this.rows[slot] = last;
-            this.keys[slot] = lastKey;
-            this.slots.set(lastKey, slot);
-        }
-        return row;
+        return this.rows.take(key, retained);
     }
     /**
      * @returns {void}
      */
     clear() {
-        this.rows.length = this.keys.length = 0;
         this.hasSingle = false;
         this.singleKey = undefined;
         this.singleRow = undefined;
-        this.slots.clear();
+        this.rows.clear();
     }
 }
 /**

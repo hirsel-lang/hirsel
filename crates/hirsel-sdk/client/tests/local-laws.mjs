@@ -513,6 +513,7 @@ test('a key table answers as a Map while it swings between empty and a working s
   const check = phase => {
     assert.equal(table.size, oracle.size, phase);
     assert.deepEqual([...table.values()], [...oracle.values()], phase);
+    assert.deepEqual(table.snapshotEntries(), [...oracle], phase);
     for (const key of gone.slice(-64)) assert.equal(table.has(key), oracle.has(key), `${phase}: ${key}`);
   };
   const peaks = [...Array(64).fill(40), 1, 5000, 3, 9000, 0, ...Array(8).fill(40), 64];
@@ -526,11 +527,33 @@ test('a key table answers as a Map while it swings between empty and a working s
     const keep = peak > 100 ? 2 : peak >> 2;
     while (oracle.size > keep) {
       const keys = [...oracle.keys()], key = keys[rand(Math.min(keys.length, 48))];
-      assert.equal(table.delete(key), oracle.delete(key));
+      if (oracle.size % 2 === 0) {
+        const value = oracle.get(key);
+        assert.equal(table.take(key, row => row === value), undefined);
+        assert.equal(table.get(key), value);
+        assert.equal(table.take(key, row => row !== value), value);
+        assert.equal(table.take(key), undefined);
+        oracle.delete(key);
+      } else assert.equal(table.delete(key), oracle.delete(key));
       assert.equal(table.delete(key), false);
       gone.push(key);
     }
     check(`drained from ${peak}`);
     for (const key of oracle.keys()) assert.equal(table.get(key), oracle.get(key));
   }
+});
+
+test('taking a key leaves colliding and retained rows in submission order', () => {
+  const table = new KeyTable();
+  const keys = [0n, 1n << 64n, 2n << 64n, 3n << 64n];
+  keys.forEach((key, index) => table.set(key, index));
+  const snapshot = table.snapshotEntries();
+  assert.equal(table.take(keys[1]), 1);
+  assert.equal(table.take(keys[2], value => value === 2), undefined);
+  assert.equal(table.take(keys[3]), 3);
+  assert.equal(table.take(keys[0]), 0);
+  assert.deepEqual(table.snapshotEntries(), [[keys[2], 2]]);
+  assert.deepEqual(snapshot, keys.map((key, index) => [key, index]));
+  assert.equal(table.take(keys[2]), 2);
+  assert.equal(table.size, 0);
 });

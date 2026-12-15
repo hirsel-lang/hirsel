@@ -45,36 +45,30 @@ interface Operation {
 }
 type IntentKey = bigint | string;
 
-// Protocol identities can be restored in any order. Keep live rows dense when a
-// middle intent settles and keep the external identity independent of its slot.
+const retained = (row: PendingIntent) => row.phase.tag === 'Retained';
 class PendingTable {
-  private readonly slots = new KeyTable<number>();
-  private readonly rows: PendingIntent[] = [];
-  private readonly keys: IntentKey[] = [];
+  private readonly rows = new KeyTable<PendingIntent>();
   private hasSingle = false;
   private singleKey?: IntentKey;
   private singleRow?: PendingIntent;
 
-  get size(): number { return this.hasSingle ? 1 : this.rows.length; }
+  get size(): number { return this.hasSingle ? 1 : this.rows.size; }
   snapshotEntries(): Array<readonly [IntentKey, PendingIntent]> {
     if (this.hasSingle) return [[this.singleKey!, this.singleRow!]];
-    const out: Array<readonly [IntentKey, PendingIntent]> = [];
-    for (let i = 0; i < this.rows.length; i++) out.push([this.keys[i], this.rows[i]]);
-    return out;
+    return this.rows.snapshotEntries();
   }
 
   has(key: IntentKey): boolean {
     if (this.hasSingle) return this.singleKey === key;
-    return this.rows.length !== 0 && this.slots.has(key);
+    return this.rows.has(key);
   }
 
   get(key: IntentKey): PendingIntent | undefined {
     if (this.hasSingle) return this.singleKey === key ? this.singleRow : undefined;
-    const slot = this.slots.get(key);
-    return slot === undefined ? undefined : this.rows[slot];
+    return this.rows.get(key);
   }
   add(key: IntentKey, row: PendingIntent): void {
-    if (!this.hasSingle && this.rows.length === 0) {
+    if (!this.hasSingle && this.rows.size === 0) {
       this.hasSingle = true;
       this.singleKey = key;
       this.singleRow = row;
@@ -82,15 +76,11 @@ class PendingTable {
     }
     if (this.hasSingle) {
       this.hasSingle = false;
-      this.slots.set(this.singleKey!, 0);
-      this.rows.push(this.singleRow!);
-      this.keys.push(this.singleKey!);
+      this.rows.set(this.singleKey!, this.singleRow!);
       this.singleKey = undefined;
       this.singleRow = undefined;
     }
-    this.slots.set(key, this.rows.length);
-    this.rows.push(row);
-    this.keys.push(key);
+    this.rows.set(key, row);
   }
   remove(key: IntentKey): PendingIntent | undefined {
     if (this.hasSingle) {
@@ -101,17 +91,7 @@ class PendingTable {
       this.singleRow = undefined;
       return row;
     }
-    const slot = this.slots.get(key);
-    if (slot === undefined) return;
-    const row = this.rows[slot], last = this.rows.pop()!;
-    const lastKey = this.keys.pop()!;
-    this.slots.delete(key);
-    if (slot < this.rows.length) {
-      this.rows[slot] = last;
-      this.keys[slot] = lastKey;
-      this.slots.set(lastKey, slot);
-    }
-    return row;
+    return this.rows.take(key);
   }
   removeIfNotRetained(key: IntentKey): PendingIntent | undefined {
     if (this.hasSingle) {
@@ -122,26 +102,13 @@ class PendingTable {
       this.singleRow = undefined;
       return row;
     }
-    const slot = this.slots.get(key);
-    if (slot === undefined) return;
-    const row = this.rows[slot];
-    if (row.phase.tag === 'Retained') return;
-    const last = this.rows.pop()!;
-    const lastKey = this.keys.pop()!;
-    this.slots.delete(key);
-    if (slot < this.rows.length) {
-      this.rows[slot] = last;
-      this.keys[slot] = lastKey;
-      this.slots.set(lastKey, slot);
-    }
-    return row;
+    return this.rows.take(key, retained);
   }
   clear(): void {
-    this.rows.length = this.keys.length = 0;
     this.hasSingle = false;
     this.singleKey = undefined;
     this.singleRow = undefined;
-    this.slots.clear();
+    this.rows.clear();
   }
 }
 export interface KernelState {

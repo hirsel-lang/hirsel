@@ -12,7 +12,10 @@ export declare class KeyTable<V> {
     get(key: TableKey): V | undefined;
     set(key: TableKey, value: V): void;
     delete(key: TableKey): boolean;
+    take(key: TableKey, keep?: (value: V) => boolean): V | undefined;
+    private removeAt;
     clear(): void;
+    snapshotEntries(): Array<readonly [TableKey, V]>;
     values(): Generator<V>;
     private find;
     private place;

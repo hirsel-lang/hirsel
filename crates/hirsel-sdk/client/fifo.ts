@@ -40,6 +40,19 @@ export class KeyTable<V> {
     if (this.count === 0) return false;
     const at = this.find(key, hashKey(key));
     if (at < 0) return false;
+    this.removeAt(at);
+    return true;
+  }
+  take(key: TableKey, keep?: (value: V) => boolean): V | undefined {
+    if (this.count === 0) return;
+    const at = this.find(key, hashKey(key));
+    if (at < 0) return;
+    const value = this.items[this.index[at] - 1]!;
+    if (keep?.(value)) return;
+    this.removeAt(at);
+    return value;
+  }
+  private removeAt(at: number): void {
     const entry = this.index[at] - 1;
     this.keys[entry] = this.items[entry] = undefined;
     this.count--;
@@ -50,12 +63,19 @@ export class KeyTable<V> {
       if (((next - home) & mask) >= ((next - hole) & mask)) { index[hole] = index[next]; hole = next; }
     }
     index[hole] = 0;
-    return true;
   }
   clear(): void {
     this.keys.length = this.items.length = this.hashes.length = this.count = 0;
     this.index = new Int32Array(16);
     this.shift = 26;
+  }
+  snapshotEntries(): Array<readonly [TableKey, V]> {
+    const out: Array<readonly [TableKey, V]> = [];
+    for (let i = 0; i < this.keys.length; i++) {
+      const key = this.keys[i];
+      if (key !== undefined) out.push([key, this.items[i]!]);
+    }
+    return out;
   }
   *values(): Generator<V> {
     for (let i = 0; i < this.keys.length; i++) if (this.keys[i] !== undefined) yield this.items[i]!;
