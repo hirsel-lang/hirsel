@@ -1,0 +1,171 @@
+// Lifts any interruption of traffic from `from` to `to`.
+fn lift(mut n: Network, from: Ip, to: Ip) {
+    let mut kept: List[Link] = list.with_capacity(list.len(n.partitions))
+    for link in n.partitions {
+        if (link.from != from) || (link.to != to) {
+            list.push(mut kept, clone(link))
+        }
+    }
+    n.partitions = take kept
+}
+
+fn connection_direction(state: State, from: Addr, to: Addr) -> Option[u64] noalloc {
+    let mut found: Option[u64] = None
+    for (id, pipe) in state.pipes {
+        if pipe.info.addr != from {
+            continue
+        }
+        let Some(peer) = endpoint(state, pipe.info.peer) else {
+            continue
+        }
+        if peer.addr == to {
+            if found != None {
+                return None
+            }
+            found = Some(id)
+        }
+    }
+    found
+}
+
+type Change =
+    Lift(Ip, Ip)
+    | Interrupt(Ip, Ip, Partition)
+    | ConnectAs(Ip)
+    | BlackHole(Addr, Addr)
+    | Abort(Addr, Addr)
+
+fn send(n: Net, change: Change) -> Result[(), NetError] waits {
+    let words = match change {
+        Lift(from, to) => sim.control.link_words(0, from, to),
+        Interrupt(from, to, Stall) => sim.control.link_words(1, from, to),
+        Interrupt(from, to, Break) => sim.control.link_words(2, from, to),
+        ConnectAs(source) => sim.control.link_words(3, source, source),
+        BlackHole(from, to) => connection_words(4, from, to),
+        Abort(from, to) => connection_words(5, from, to),
+    }
+    sim.control.send_change(n, LINK_PATH, words)
+}
+
+fn connection_words(kind: u64, from: Addr, to: Addr) -> List[u64] {
+    let mut words = sim.control.link_words(kind, from.ip, to.ip)
+    list.push(mut words, int.widen(from.port))
+    list.push(mut words, int.widen(to.port))
+    words
+}
+
+fn decode(words: List[u64]) -> Option[Change] noalloc {
+    let Some((from, to)) = sim.control.link_ips(words) else {
+        return None
+    }
+    match (words[0], list.len(words)) {
+        (0, 7) => Some(Lift(from, to)),
+        (1, 7) => Some(Interrupt(from, to, Stall)),
+        (2, 7) => Some(Interrupt(from, to, Break)),
+        (3, 7) => Some(ConnectAs(from)),
+        (4, 9) | (5, 9) => {
+            if words[7] > 65535 || words[8] > 65535 {
+                return None
+            }
+            let from = Addr(ip: from, port: int.truncate(words[7]))
+            let to = Addr(ip: to, port: int.truncate(words[8]))
+            if words[0] == 4 {
+                Some(BlackHole(from, to))
+            } else {
+                Some(Abort(from, to))
+            }
+        },
+        _ => None,
+    }
+}
+
+fn apply(mut n: Network, mut state: State, change: Change) -> bool {
+    match change {
+        Lift(from, to) => lift(mut n, from, to),
+        Interrupt(from, to, action) => {
+            lift(mut n, from, to)
+            list.push(mut n.partitions, Link(from, to, action))
+        },
+        ConnectAs(source) => {
+            n.source_ip = Some(source)
+        },
+        BlackHole(from, to) => return close_direction(mut state, from, to, false),
+        Abort(from, to) => return close_direction(mut state, from, to, true),
+    }
+    true
+}
+
+fn close_direction(mut state: State, from: Addr, to: Addr, aborting: bool) -> bool {
+    let Some(id) = connection_direction(state, from, to) else {
+        return false
+    }
+    let _ = map.update(
+        mut state.pipes,
+        id,
+        scoped fn(mut p: Pipe) {
+            if aborting {
+                p.info.reset = true
+            } else if !p.info.write_closed {
+                p.info.black_holed = true
+            }
+        },
+    )
+    true
+}
+
+/// Accepts and drops new sends and the graceful FIN from `from` to `to` on
+/// one simulated TCP connection. Both addresses include their socket ports.
+pub fn black_hole(n: Net, from: Addr, to: Addr) -> Result[(), NetError] waits {
+    send(n, BlackHole(from, to))
+}
+
+/// Resets both directions of the simulated TCP connection between these sockets.
+pub fn abort(n: Net, from: Addr, to: Addr) -> Result[(), NetError] waits {
+    send(n, Abort(from, to))
+}
+
+/// Interrupts traffic sent from `from` to `to` on the network serving `n`,
+/// from now on; the reverse direction is unchanged. Calls that stall wait
+/// until the direction is restored.
+pub fn cut(n: Net, from: Ip, to: Ip, action: Partition) -> Result[(), NetError] waits {
+    send(n, Interrupt(from, to, action))
+}
+
+/// Lifts every interruption of traffic sent from `from` to `to` on the
+/// network serving `n`, and retries the calls it stalled.
+pub fn restore(n: Net, from: Ip, to: Ip) -> Result[(), NetError] waits {
+    send(n, Lift(from, to))
+}
+
+/// Makes the connections opened from now on, on the network serving `n`,
+/// come from `source`.
+pub fn connect_as(n: Net, source: Ip) -> Result[(), NetError] waits {
+    send(n, ConnectAs(source))
+}
+
+type Restore: send {
+    n: Net,
+    clock: Clock,
+    a: Ip,
+    b: Ip,
+    at: u64
+}
+
+fn restore_both(take r: Restore) -> Result[(), NetError] waits {
+    host.sleep_until(r.clock, r.at)
+    restore(r.n, r.a, r.b)?
+    restore(r.n, r.b, r.a)
+}
+
+/// Starts a task that restores both directions between `a` and `b` when
+/// `clock` reaches `at`.
+pub fn restore_at(
+    tasks: Tasks,
+    clock: Clock,
+    n: Net,
+    a: Ip,
+    b: Ip,
+    at: u64,
+) -> Task[Result[(), NetError]] {
+    task.spawn(tasks, bytes 4096, Restore(n, clock, a, b, at), restore_both)
+}
