@@ -7,26 +7,12 @@
 // result row and hooks.
 //
 // Opening checks every index, offset and width against the rows it names, so
-// construction never writes outside a block. A shape this component does not
-// construct yet is refused here, before any document is read.
+// construction never writes outside a block.
 
 /// Where the carrier stopped making sense, as a byte offset.
 pub type Malformed: send + key = Malformed(u64)
 
-/// A well-formed plan naming a shape this component does not construct.
-pub type Unsupported: send + key =
-    SumNominal(u32)
-    | Positional(u32)
-    | FieldDefault(u32)
-    | ScalarShape(String)
-    | UnitShape
-    | TupleShape
-    | MapShape
-
-pub type Refusal: send + key = Carrier(Malformed) | Shape(Unsupported) | Layout(u32)
-
-/// A numeric scalar the plan writes as one little-endian word of its row's size.
-pub type Scalar: send + key = Bool | Char | U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64 | F32 | F64
+pub type Refusal: send + key = Carrier(Malformed) | Layout(u32)
 
 /// A niche-encoded tag: case `c != dataful` is `start + (c - first)`.
 pub type Niche: send + key {
@@ -53,11 +39,25 @@ pub type Case: send {
     fields: List[Field],
 }
 
+/// A map's entries are rows of `item` at `stride`, each holding its hash
+/// word at `meta`, its key text at `key` and its value at `value`, followed by
+/// the map's index.
+pub type Entries: send + key {
+    item: u32,
+    stride: u64,
+    align: u64,
+    meta: u64,
+    key: u64,
+    value: u64,
+}
+
+/// `Number` writes one little-endian word of its row's size.
 pub type Body: send =
     Unit
-    | Number(Scalar)
+    | Number(validate.Scalar)
     | Text
     | Sequence(item: u32, graph: bool)
+    | Map(Entries)
     | Record(List[Field])
     | Sum(tag: Option[Tag], cases: List[Case])
 
@@ -156,10 +156,12 @@ fn text(mut r: Reader) -> Result[String, Refusal] {
     }
 }
 
-fn scalar(take name: String) -> Result[Option[Scalar], Refusal] {
+fn scalar(r: Reader, name: String) -> Result[validate.Scalar, Refusal] {
     let known: List[
-        (String, Scalar),
+        (String, validate.Scalar),
     ] = [
+        ("String", Str),
+        ("Bytes", Octets),
         ("bool", Bool),
         ("char", Char),
         ("u8", U8),
@@ -175,93 +177,365 @@ fn scalar(take name: String) -> Result[Option[Scalar], Refusal] {
     ]
     for (spelled, s) in known {
         if spelled == name {
-            return Ok(Some(s))
+            return Ok(s)
         }
     }
-    if name == "String" || name == "Bytes" {
-        return Ok(None)
-    }
-    Error(Shape(ScalarShape(name)))
+    Error(bad(r))
 }
 
-/// One descriptor shape, interned into `shapes` innermost first; its index.
-/// Nested lists and options are read on a work list, never by recursion.
-fn shape(mut r: Reader, mut shapes: List[validate.Shape]) -> Result[u32, Refusal] {
-    let mut wrappers: List[u64] = list.new()
-    let mut tag = word(mut r)?
-    while tag == 2 || tag == 4 {
-        list.push(mut wrappers, tag)
-        tag = word(mut r)?
-    }
-    let leaf: validate.Shape = match tag {
-        0 => {
-            let name = text(mut r)?
-            if name == "u64" {
-                U64
-            } else if name == "String" {
-                Str
-            } else if name == "bool" {
-                Bool
-            } else {
-                return Error(Shape(ScalarShape(name)))
+/// A tuple whose member shapes are still being read.
+type Open = Wrap(u64) | Members(count: u64, shapes: List[u32])
+
+fn intern(mut shapes: List[validate.Shape], take s: validate.Shape) -> u32 {
+    list.push(mut shapes, s)
+    int.narrow(list.len(shapes) - 1)
+}
+
+/// One descriptor shape, interned into `shapes` innermost first (a tuple's
+/// members into `tuples`); its index. Nesting is read on a work list, never
+/// by recursion.
+fn shape(
+    mut r: Reader,
+    mut shapes: List[validate.Shape],
+    mut tuples: List[List[u32]],
+) -> Result[u32, Refusal] {
+    let mut open: List[Open] = list.new()
+    loop {
+        let leaf: validate.Shape = match word(mut r)? {
+            0 => {
+                let name = text(mut r)?
+                Leaf(scalar(r, name)?)
+            },
+            1 => Unit,
+            2 => {
+                list.push(mut open, Wrap(2))
+                continue
+            },
+            3 => {
+                list.push(mut open, Wrap(3))
+                continue
+            },
+            4 => {
+                list.push(mut open, Wrap(4))
+                continue
+            },
+            5 => {
+                let n = word(mut r)?
+                if n != 0 {
+                    list.push(mut open, Members(count: n, shapes: list.new()))
+                    continue
+                }
+                list.push(mut tuples, list.new())
+                TupleOf(int.narrow(list.len(tuples) - 1))
+            },
+            6 => Named(small(mut r)?),
+            _ => {
+                return Error(bad(r))
+            },
+        }
+        let mut done = intern(mut shapes, leaf)
+        loop {
+            let Some(top) = list.pop(mut open) else {
+                return Ok(done)
             }
-        },
-        1 => {
-            return Error(Shape(UnitShape))
-        },
+            match take top {
+                Wrap(w) => {
+                    let wrapped: validate.Shape = if w == 2 {
+                        ListOf(done)
+                    } else if w == 3 {
+                        MapOf(done)
+                    } else {
+                        OptionOf(done)
+                    }
+                    done = intern(mut shapes, wrapped)
+                },
+                Members(count: count, shapes: members) => {
+                    let mut members = take members
+                    list.push(mut members, done)
+                    if list.len(members) < count {
+                        list.push(mut open, Members(count: count, shapes: take members))
+                        break
+                    }
+                    list.push(mut tuples, take members)
+                    done = intern(mut shapes, TupleOf(int.narrow(list.len(tuples) - 1)))
+                },
+            }
+        }
+    }
+}
+
+/// A declared default as the carrier writes it: a flag, a small number, a
+/// string, or an array (`octets` when every item is a number below 256).
+type Literal = Flag(bool) | Small(u64) | Spelled(String) | Array(count: u64, octets: Option[Bytes])
+
+/// One default value; a nested array is skipped on a work list.
+fn literal(mut r: Reader) -> Result[Literal, Refusal] {
+    let top: Literal = match word(mut r)? {
+        0 => Flag(flag(mut r)?),
+        1 => Small(word(mut r)?),
+        2 => Spelled(text(mut r)?),
         3 => {
-            return Error(Shape(MapShape))
+            let count = word(mut r)?
+            let mut octets: Bytes = list.new()
+            let mut numeric = true
+            let mut left: List[u64] = [count]
+            while let Some(n) = list.pop(mut left) {
+                if n == 0 {
+                    continue
+                }
+                list.push(mut left, n - 1)
+                let outer = list.len(left) == 1
+                match word(mut r)? {
+                    0 => {
+                        let _ = flag(mut r)?
+                        numeric = false
+                    },
+                    1 => {
+                        let w = word(mut r)?
+                        if outer && w < 256 {
+                            list.push(mut octets, int.narrow(w))
+                        } else {
+                            numeric = false
+                        }
+                    },
+                    2 => {
+                        let _ = text(mut r)?
+                        numeric = false
+                    },
+                    3 => {
+                        list.push(mut left, word(mut r)?)
+                        numeric = false
+                    },
+                    _ => {
+                        return Error(bad(r))
+                    },
+                }
+            }
+            Array(
+                count: count,
+                octets: if numeric {
+                    Some(take octets)
+                } else {
+                    None
+                },
+            )
         },
-        5 => {
-            return Error(Shape(TupleShape))
-        },
-        6 => Record(small(mut r)?),
         _ => {
             return Error(bad(r))
         },
     }
-    list.push(mut shapes, leaf)
-    while let Some(w) = list.pop(mut wrappers) {
-        let inner: u32 = int.narrow(list.len(shapes) - 1)
-        list.push(
-            mut shapes,
-            if w == 2 {
-                ListOf(inner)
-            } else {
-                OptionOf(inner)
-            },
-        )
-    }
-    Ok(int.narrow(list.len(shapes) - 1))
+    Ok(top)
 }
 
-/// The descriptor's nominals as validation records; hooked ones in order.
+/// A decimal integer string, its sign and magnitude.
+fn decimal(s: String) -> Option[(bool, u64)] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let negative = n != 0 && b[0] == b'-'
+    let mut i: u64 = if negative {
+        1
+    } else {
+        0
+    }
+    if i == n {
+        return None
+    }
+    let mut v: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c < b'0' || c > b'9' {
+            return None
+        }
+        v = int.checked_add(int.checked_mul(v, 10u64)?, int.widen::[u8, u64](c - b'0'))?
+        i += 1
+    }
+    Some((negative, v))
+}
+
+/// The scalar value of the first character of `s`.
+fn first_char(s: String) -> Option[u64] {
+    let b = string.as_bytes(s)
+    if list.len(b) == 0 {
+        return None
+    }
+    let lead: u64 = int.widen(b[0])
+    let (n, top) = if lead < 128 {
+        (1u64, lead)
+    } else if lead < 224 {
+        (2u64, lead & 31)
+    } else if lead < 240 {
+        (3u64, lead & 15)
+    } else {
+        (4u64, lead & 7)
+    }
+    let mut v = top
+    let mut i: u64 = 1
+    while i < n {
+        v = (v << 6) | (int.widen::[u8, u64](b[i]) & 63)
+        i += 1
+    }
+    Some(v)
+}
+
+/// The default an omitted field of `shape` takes, after `hirsel_data`: a
+/// scalar's, or an empty list's; an option's and any other's is ignored. A
+/// scalar default the carrier spells wrongly is malformed.
+fn default(
+    r: Reader,
+    shape: validate.Shape,
+    take lit: Literal,
+) -> Result[Option[validate.Default], Refusal] {
+    let d: validate.Default = match (shape, lit) {
+        (ListOf(_), Array(count: 0, ..)) => Empty,
+        (Leaf(Bool), Flag(f)) => Bits(
+            if f {
+                1
+            } else {
+                0
+            },
+        ),
+        (Leaf(U8), Small(w))
+            | (Leaf(U16), Small(w))
+            | (Leaf(U32), Small(w))
+            | (Leaf(I8), Small(w))
+            | (Leaf(I16), Small(w))
+            | (Leaf(I32), Small(w)) => Bits(w),
+        (Leaf(U64), Spelled(s)) => {
+            let Some((false, v)) = decimal(s) else {
+                return Error(bad(r))
+            }
+            Bits(v)
+        },
+        (Leaf(I64), Spelled(s)) => {
+            let Some((negative, v)) = decimal(s) else {
+                return Error(bad(r))
+            }
+            let limit: u64 = if negative {
+                9223372036854775808
+            } else {
+                9223372036854775807
+            }
+            if v > limit {
+                return Error(bad(r))
+            }
+            Bits(
+                if negative {
+                    int.wrapping_neg(v)
+                } else {
+                    v
+                },
+            )
+        },
+        (Leaf(F32), Spelled(s)) => {
+            let Ok(x) = float.parse32(s) else {
+                return Error(bad(r))
+            }
+            Bits(int.widen(float.to_bits32(x)))
+        },
+        (Leaf(F64), Spelled(s)) => {
+            let Ok(x) = float.parse64(s) else {
+                return Error(bad(r))
+            }
+            Bits(float.to_bits64(x))
+        },
+        (Leaf(Char), Spelled(s)) => {
+            let Some(c) = first_char(s) else {
+                return Error(bad(r))
+            }
+            Bits(c)
+        },
+        (Leaf(Str), Spelled(s)) => Chars(clone(string.as_bytes(s))),
+        (Leaf(Octets), Array(octets: Some(b), ..)) => Raw(b),
+        (Leaf(_), _) => {
+            return Error(bad(r))
+        },
+        _ => {
+            return Ok(None)
+        },
+    }
+    Ok(Some(d))
+}
+
+/// Labelled fields, each with its declared default.
+fn labelled(
+    mut r: Reader,
+    mut shapes: List[validate.Shape],
+    mut tuples: List[List[u32]],
+) -> Result[List[validate.Field], Refusal] {
+    let n = word(mut r)?
+    let mut fields: List[validate.Field] = list.new()
+    let mut f: u64 = 0
+    while f < n {
+        let name = text(mut r)?
+        let s = shape(mut r, mut shapes, mut tuples)?
+        let declared = if flag(mut r)? {
+            let lit = literal(mut r)?
+            default(r, shapes[int.widen::[u32, u64](s)], take lit)?
+        } else {
+            None
+        }
+        list.push(mut fields, validate.Field(name: name, shape: s, default: declared))
+        f += 1
+    }
+    Ok(fields)
+}
+
+/// The descriptor's nominals in order, hooked ones numbered in order.
 fn descriptor(
     mut r: Reader,
     mut shapes: List[validate.Shape],
-) -> Result[List[validate.Record], Refusal] {
+    mut tuples: List[List[u32]],
+) -> Result[List[validate.Nominal], Refusal] {
     let count = word(mut r)?
-    let mut records: List[validate.Record] = list.new()
+    if count == 0 {
+        return Error(bad(r))
+    }
+    let mut nominals: List[validate.Nominal] = list.new()
     let mut hooks: u32 = 0
     let mut i: u64 = 0
     while i < count {
-        let nominal: u32 = int.narrow(i)
         let _module = text(mut r)?
         let name = text(mut r)?
-        if word(mut r)? != 0 {
-            return Error(Shape(SumNominal(nominal)))
-        }
-        let n = word(mut r)?
-        let mut fields: List[validate.Field] = list.new()
-        let mut f: u64 = 0
-        while f < n {
-            let field = text(mut r)?
-            let s = shape(mut r, mut shapes)?
-            if flag(mut r)? {
-                return Error(Shape(FieldDefault(nominal)))
-            }
-            list.push(mut fields, validate.Field(name: field, shape: s))
-            f += 1
+        let body: validate.Body = match word(mut r)? {
+            0 => Product(labelled(mut r, mut shapes, mut tuples)?),
+            1 => {
+                let n = word(mut r)?
+                let mut cases: List[validate.Case] = list.new()
+                let mut c: u64 = 0
+                while c < n {
+                    let case_name = text(mut r)?
+                    let case = match word(mut r)? {
+                        0 => validate.Case(
+                            name: case_name,
+                            labelled: true,
+                            fields: labelled(mut r, mut shapes, mut tuples)?,
+                        ),
+                        1 => {
+                            let m = word(mut r)?
+                            let mut fields: List[validate.Field] = list.new()
+                            let mut k: u64 = 0
+                            while k < m {
+                                let s = shape(mut r, mut shapes, mut tuples)?
+                                list.push(
+                                    mut fields,
+                                    validate.Field(name: "", shape: s, default: None),
+                                )
+                                k += 1
+                            }
+                            validate.Case(name: case_name, labelled: false, fields: take fields)
+                        },
+                        _ => {
+                            return Error(bad(r))
+                        },
+                    }
+                    list.push(mut cases, take case)
+                    c += 1
+                }
+                Sum(take cases)
+            },
+            _ => {
+                return Error(bad(r))
+            },
         }
         let hook = if flag(mut r)? {
             let _function = text(mut r)?
@@ -270,13 +544,10 @@ fn descriptor(
         } else {
             None
         }
-        list.push(mut records, validate.Record(name: name, fields: take fields, hook: hook))
+        list.push(mut nominals, validate.Nominal(name: name, body: body, hook: hook))
         i += 1
     }
-    if count == 0 {
-        return Error(bad(r))
-    }
-    Ok(records)
+    Ok(nominals)
 }
 
 fn fields(mut r: Reader) -> Result[List[Field], Refusal] {
@@ -297,12 +568,12 @@ fn body(mut r: Reader) -> Result[Body, Refusal] {
     let b: Body = match word(mut r)? {
         0 => Unit,
         1 => {
-            match scalar(text(mut r)?)? {
-                Some(s) => Number(s),
-                None => {
-                    return Error(bad(r))
-                },
+            let name = text(mut r)?
+            let s = scalar(r, name)?
+            if s == Str || s == Octets {
+                return Error(bad(r))
             }
+            Number(s)
         },
         2 => Text,
         3 => {
@@ -310,7 +581,19 @@ fn body(mut r: Reader) -> Result[Body, Refusal] {
             Sequence(item: item, graph: flag(mut r)?)
         },
         4 => {
-            return Error(Shape(MapShape))
+            let item = small(mut r)?
+            let stride = word(mut r)?
+            let align = word(mut r)?
+            let meta = word(mut r)?
+            let key = word(mut r)?
+            Map(Entries(
+                item: item,
+                stride: stride,
+                align: align,
+                meta: meta,
+                key: key,
+                value: word(mut r)?,
+            ))
         },
         5 => Record(fields(mut r)?),
         6 => {
@@ -359,7 +642,9 @@ pub fn open(carrier: Bytes) -> Result[Plan, Refusal] {
     let _digest = text(mut r)?
     let module = text(mut r)?
     let mut shapes: List[validate.Shape] = list.new()
-    let records = descriptor(mut r, mut shapes)?
+    let mut tuples: List[List[u32]] = list.new()
+    let nominals = descriptor(mut r, mut shapes, mut tuples)?
+    let root = intern(mut shapes, Named(0))
     let n = word(mut r)?
     let mut nodes: List[Node] = list.new()
     let mut i: u64 = 0
@@ -386,9 +671,10 @@ pub fn open(carrier: Bytes) -> Result[Plan, Refusal] {
     let plan = Plan(
         schema: validate.Schema(
             module: module,
-            root: 0,
+            root: root,
             shapes: take shapes,
-            records: take records,
+            tuples: take tuples,
+            nominals: take nominals,
         ),
         nodes: take nodes,
         result: result,
@@ -418,6 +704,13 @@ fn place_fields(nodes: List[Node], size: u64, fs: List[Field]) -> bool {
     true
 }
 
+fn fits(size: u64, offset: u64, width: u64) -> bool noalloc {
+    match int.checked_add(offset, width) {
+        Some(end) => end <= size,
+        None => false,
+    }
+}
+
 fn power_of_two(n: u64) -> bool noalloc {
     n != 0 && n & (n - 1) == 0
 }
@@ -436,6 +729,13 @@ fn layout(p: Plan) -> Result[(), Refusal] {
                 Number(_) => n.size == 1 || n.size == 2 || n.size == 4 || n.size == 8,
                 Text => n.size >= 24,
                 Sequence(item: item, ..) => n.size >= 24 && int.widen::[u32, u64](item) < count,
+                Map(
+                    e,
+                ) => n.size >= 24
+                    && power_of_two(e.align)
+                    && within(p.nodes, e.stride, e.value, e.item)
+                    && fits(e.stride, e.meta, 8)
+                    && fits(e.stride, e.key, 24),
                 Record(fs) => place_fields(p.nodes, n.size, fs),
                 Sum(tag, cases) => {
                     let mut fits = true
