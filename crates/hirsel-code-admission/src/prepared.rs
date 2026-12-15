@@ -12,15 +12,13 @@ use std::{
 };
 
 mod record;
-pub use record::{
-    Bound, Constant, Debits, Edge, Entry, GroupRow, Member, MemberRow, Supplier, encode,
-};
+pub use record::{Bound, Constant, Debits, Edge, GroupRow, Member, MemberRow, Supplier, encode};
 
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 pub fn digest(compiler: ContentHash, target: &str, bytes: &[u8]) -> ContentHash {
     ContentHash::of_parts(
-        "hirsel.prepared-library.v7",
+        "hirsel.prepared-library.v8",
         [compiler.0.as_slice(), target.as_bytes(), bytes],
     )
 }
@@ -123,7 +121,7 @@ impl PreparedIndex {
             let member = hirsel_core_ids::encoding::encode_fixed(&layout.members[at])
                 .expect("member row encodes");
             let key = ContentHash::of_parts(
-                "hirsel.prepared-member.v6",
+                "hirsel.prepared-member.v8",
                 [
                     body.0.as_slice(),
                     &layout.annexes[row.annex as usize].0,
@@ -156,7 +154,7 @@ impl<'a> PreparedEvidence<'a> {
         self.0
             .iter()
             .find_map(|library| library.member(pair))
-            .filter(|member| !member.entry.params)
+            .filter(|member| !member.has_entry_params)
     }
 
     pub(crate) fn projected(

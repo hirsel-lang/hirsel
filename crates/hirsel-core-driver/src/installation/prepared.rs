@@ -101,20 +101,13 @@ impl PreparedLibrary {
         let identity = decoded.identity(FuncId(0), &budget)?;
         let contract = contracts::Contract::read(&mut decoded, hash, &budget, &bound)?;
         let verified_annex = normal::Annex::decode(&annex, &decoded.module, &budget)?;
-        let abi = normal::MemberAbi {
-            identity: identity.clone(),
-            signature: contract.signature,
-            slots: contract.slots.clone(),
-            pack_export: decoded.module.functions[0].pack_export,
-            has_pack_exports: decoded
-                .module
-                .functions
-                .iter()
-                .any(|f| f.pack_export && f.body.is_some()),
-            function_count: decoded.module.functions.len(),
-            has_error_desc: verified_annex.2.is_some(),
-            export_decl: verified_annex.3.clone(),
-        };
+        let abi = normal::MemberAbi::from_decoded(
+            &decoded,
+            &verified_annex,
+            identity.clone(),
+            contract.signature,
+            contract.slots.clone(),
+        );
         let used = (limits.used_members(), limits.used_slots());
         let member = member::record(
             &mut decoded,
@@ -357,3 +350,71 @@ pub(crate) static PREPARED_COVERAGE: crate::working_sets::Memo<
 > = crate::working_sets::Memo::for_dev()
     .capped(PREPARED_COVERAGE_CAP)
     .shed(crate::working_sets::Shed::HEAVY_BUILD);
+
+#[test]
+fn rebuilding_a_stale_library_keeps_entry_parameters_on_the_body_path() {
+    use super::prepared_laws::{UNBOUND, app_supply, verify};
+    use crate::test_fixtures::admission::{Fixture, TARGET};
+    use hirsel_code_admission::prepared::{PreparedEvidence, encode};
+    use hirsel_compiler_id::IDENTITY as COMPILER;
+
+    let prefix = tempfile::tempdir().unwrap();
+    let root = prefix.path();
+    let image = ContentHash::of_bytes(b"checked image");
+    // With no member rows the layout is also valid under the old format.
+    let mut stale = encode(image, COMPILER.0, TARGET, &[], vec![], vec![]).unwrap();
+    stale[..4].copy_from_slice(&7u32.to_le_bytes());
+    let old = ContentHash::of_parts(
+        "hirsel.prepared-library.v7",
+        [COMPILER.0.0.as_slice(), TARGET.as_bytes(), stale.as_slice()],
+    );
+    std::fs::create_dir_all(hirsel_pkg::installed::prepared_directory(root)).unwrap();
+    let read = |key| {
+        let budget = crate::code_admission::limits::local_budget();
+        PreparedIndex::read(
+            &path(root, key),
+            COMPILER.0,
+            TARGET,
+            key,
+            image,
+            &budget.debit(),
+        )
+    };
+    std::fs::write(path(root, old), &stale).unwrap();
+    assert!(matches!(
+        read(old),
+        Err(AdmissionError::Binding("prepared library digest"))
+    ));
+    let resealed = digest(COMPILER.0, TARGET, &stale);
+    std::fs::write(path(root, resealed), stale).unwrap();
+    assert!(matches!(
+        read(resealed),
+        Err(AdmissionError::Unsupported("prepared library version"))
+    ));
+
+    let mut fixture = Fixture::leaf();
+    let entry = fixture.recipe.bodies[0];
+    let helper = fixture.body("helper", "()", "", "return");
+    let mut library = PreparedLibrary::new(COMPILER.0, image, TARGET, vec![app_supply(false)]);
+    for pair in [entry, helper] {
+        verify(&mut library, &fixture, &pair, UNBOUND);
+    }
+    let libraries = [read(library.publish(root).unwrap()).unwrap()];
+    assert!(libraries[0].covers_pair(&entry));
+    let evidence = PreparedEvidence(&libraries);
+    let budget = crate::code_admission::limits::local_budget();
+    assert!(
+        evidence
+            .installed(&entry, &budget.debit())
+            .unwrap()
+            .is_none()
+    );
+    let installed = evidence
+        .installed(&helper, &budget.debit())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        installed.abi.identity,
+        crate::test_fixtures::admission::identity("helper")
+    );
+}

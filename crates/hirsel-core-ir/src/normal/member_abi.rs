@@ -49,6 +49,27 @@ pub struct MemberAbi {
 }
 
 impl MemberAbi {
+    /// Summarize the decoded root and its annex for both installation and live admission.
+    pub fn from_decoded(
+        decoded: &DecodedBody,
+        annex: &Annex,
+        identity: Identity,
+        signature: ContentHash,
+        slots: Vec<SlotContract>,
+    ) -> Self {
+        let functions = &decoded.module.functions;
+        Self {
+            identity,
+            signature,
+            slots,
+            pack_export: functions[0].pack_export,
+            has_pack_exports: functions.iter().any(|f| f.pack_export && f.body.is_some()),
+            function_count: functions.len(),
+            has_error_desc: annex.2.is_some(),
+            export_decl: annex.3.clone(),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let empty = Module::default();
         let mut order = ModuleOrder::new(&empty);

@@ -1,6 +1,6 @@
 //! Read the install record of one verified canonical body.
 use crate::code_admission::{AdmissionError, ObjectKind, SlotContract, engine};
-use hirsel_code_admission::prepared::{Constant, Debits, Edge, Entry, Member};
+use hirsel_code_admission::prepared::{Constant, Debits, Edge, Member};
 use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_ir::decode::{DecodeBudget, DecodeLimits, NESTING};
 use hirsel_core_ir::normal::{Annex, DecodedBody, MemberAbi};
@@ -128,12 +128,7 @@ pub(super) fn record(
     let held = probe.debit();
     drop(MemberAbi::decode(&encoded, &held)?);
     Ok(Member {
-        entry: Entry {
-            params: annex.1.is_some(),
-            pack_export: abi.pack_export,
-            has_pack_exports: abi.has_pack_exports,
-            error_desc: annex.2.is_some(),
-        },
+        has_entry_params: annex.1.is_some(),
         descriptors: descriptors.into_iter().collect(),
         layout: ContentHash::of_parts(
             "hirsel.prepared-layout.v6",

@@ -18,14 +18,6 @@ pub enum Edge {
     Local(ContentHash),
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq, Default)]
-pub struct Entry {
-    pub params: bool,
-    pub pack_export: bool,
-    pub has_pack_exports: bool,
-    pub error_desc: bool,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct Constant {
     pub path: DefPath,
@@ -45,7 +37,7 @@ pub enum Bound {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct Member {
-    pub entry: Entry,
+    pub has_entry_params: bool,
     pub descriptors: Vec<Edge>,
     pub layout: ContentHash,
     pub drops: Vec<Edge>,

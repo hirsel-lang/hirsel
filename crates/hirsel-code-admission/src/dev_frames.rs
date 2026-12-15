@@ -489,15 +489,13 @@ impl<'a> Frames<'a> {
                 Some(pair.body.hash),
             )
         })?;
-        let slots: Arc<[SlotContract]> = SlotContract::read_all(&mut decoded, budget)
-            .map_err(|e| {
-                AdmissionError::from(e).with_limit_context(
-                    Some(root),
-                    Some(ObjectKind::Body),
-                    Some(pair.body.hash),
-                )
-            })?
-            .into();
+        let slots = SlotContract::read_all(&mut decoded, budget).map_err(|e| {
+            AdmissionError::from(e).with_limit_context(
+                Some(root),
+                Some(ObjectKind::Body),
+                Some(pair.body.hash),
+            )
+        })?;
         if !decoded.constant_slots.is_empty() {
             budget
                 .allocation::<hirsel_core_ids::DefPath>(decoded.constant_slots.len())
@@ -510,13 +508,6 @@ impl<'a> Frames<'a> {
                 })?;
         }
         let constant_slots = decoded.constant_slots.clone();
-        let pack_export = decoded.module.functions[0].pack_export;
-        let has_pack_exports = decoded
-            .module
-            .functions
-            .iter()
-            .any(|f| f.pack_export && f.body.is_some());
-        let function_count = decoded.module.functions.len();
         let annex = Annex::decode(&annex_bytes, &decoded.module, &body_scratch).map_err(|e| {
             AdmissionError::from(e).with_limit_context(
                 Some(root),
@@ -527,8 +518,17 @@ impl<'a> Frames<'a> {
         drop((bytes, annex_bytes, wire_scratch));
 
         let has_entry_params = annex.1.is_some();
-        let has_error_desc = annex.2.is_some();
-        let export_decl = annex.3.clone();
+        let normal::MemberAbi {
+            identity,
+            signature,
+            slots,
+            pack_export,
+            has_pack_exports,
+            function_count,
+            has_error_desc,
+            export_decl,
+        } = normal::MemberAbi::from_decoded(&decoded, &annex, identity, signature, slots);
+        let slots: Arc<[SlotContract]> = slots.into();
 
         let mut engine_row = [0u8; engine::ROW];
         let collect_row = self.previous.is_some();
