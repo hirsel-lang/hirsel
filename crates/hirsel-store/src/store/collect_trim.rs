@@ -1,4 +1,4 @@
-use super::{Owned, Usage, beside, gc_locked, identity, image_capacity, owned};
+use super::{Owned, Usage, beside, identity, image_capacity, owned, trim_locked};
 use super::{RECEIVED, temporary};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -145,7 +145,7 @@ pub fn record_bytes(root: &Path, added: u64) -> io::Result<()> {
     let Some(_gc) = try_lock_gc(root)? else {
         return Ok(());
     };
-    let _ = gc_locked(root, low_mark(cap), image_capacity()?)?;
+    trim_locked(root, cap, low_mark(cap), image_capacity()?)?;
     Ok(())
 }
 

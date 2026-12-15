@@ -19,11 +19,13 @@ impl Packs {
         let stamp = stamp(SystemTime::now())?;
         let (allocated, pack) = self.write(active, &stamp, entries, true)?;
         if let Some(pack) = pack {
+            self.epoch += 1;
             self.packs.insert(
                 0,
                 Listed {
                     generation: active,
                     stamp,
+                    added_epoch: self.epoch,
                     pack,
                 },
             );

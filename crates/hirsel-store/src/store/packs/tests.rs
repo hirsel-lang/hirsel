@@ -797,3 +797,126 @@ fn product_commit_fences_staging_dir_and_sweeps_abandoned_staging() {
         "no staging dirs should remain after clean concurrent product commits"
     );
 }
+
+#[test]
+fn release_resident_skips_untouched_packs_and_avoids_relisting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("packs");
+    let key = Key::of(&[23; 32]);
+    let entry_a = sample(0, 1, 256);
+    let entry_b = sample(0, 2, 256);
+    let mut writer = Packs::new(root.clone(), key.clone(), CAPACITY);
+    put(&mut writer, &entry_a);
+    writer.commit().unwrap();
+
+    let mut reader = Packs::new(root.clone(), key.clone(), CAPACITY);
+    assert_eq!(read(&mut reader, entry_a.0), Some(entry_a.1.clone()));
+    assert!(reader.packs.iter().all(|listed| listed.pack.is_resident()));
+    assert!(
+        reader
+            .packs
+            .iter()
+            .all(|listed| listed.pack.release_resident())
+    );
+    assert!(
+        reader
+            .packs
+            .iter()
+            .all(|listed| !listed.pack.release_resident()),
+        "untouched packs must not issue repeated madvise releases"
+    );
+
+    put(&mut reader, &entry_b);
+    reader.commit().unwrap();
+    assert!(!reader.listed);
+    let before_count = reader.packs.len();
+
+    let mut peer = Packs::new(root, key, CAPACITY);
+    put(&mut peer, &sample(1, 3, 256));
+    peer.commit().unwrap();
+
+    reader.release_resident();
+    assert!(
+        !reader.listed && reader.packs.len() == before_count,
+        "release_resident must not re-list and map new packs from disk"
+    );
+}
+
+#[test]
+fn mutable_carry_revalidation_skips_already_scanned_packs_and_catches_new_supersession() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("packs");
+    let key = Key::of(&[29; 32]);
+    let process = || Packs::new(root.clone(), key.clone(), CAPACITY);
+
+    let carry_ok = (4u8, [0x11; 32]);
+    let carry_stale = (4u8, [0x22; 32]);
+    let carry_retired = (4u8, [0x33; 32]);
+
+    let mut seed = process();
+    seed.put_mutable(carry_ok, hpack::LOCAL, Arc::from(&b"v1-ok"[..]))
+        .unwrap();
+    seed.put_mutable(carry_stale, hpack::LOCAL, Arc::from(&b"v1-stale"[..]))
+        .unwrap();
+    seed.put_mutable(carry_retired, hpack::LOCAL, Arc::from(&b"v1-retired"[..]))
+        .unwrap();
+    seed.commit().unwrap();
+    for i in 1..12u8 {
+        let mut p = process();
+        p.put_mutable((4u8, [0x40 + i; 32]), hpack::LOCAL, Arc::from([i; 64]))
+            .unwrap();
+        p.commit().unwrap();
+    }
+    seed.flip(0).unwrap();
+    for i in 1..12u8 {
+        let mut p = process();
+        p.put_mutable((4u8, [0x80 + i; 32]), hpack::LOCAL, Arc::from([i; 64]))
+            .unwrap();
+        p.commit().unwrap();
+    }
+
+    let mut reader = process();
+    assert_eq!(read(&mut reader, carry_ok).as_deref(), Some(&b"v1-ok"[..]));
+    reader.commit().unwrap();
+    assert_eq!(
+        reader.revalidated_packs, 0,
+        "already-scanned packs must not be re-probed when no new packs appeared"
+    );
+    assert_eq!(
+        read(&mut process(), carry_ok).as_deref(),
+        Some(&b"v1-ok"[..])
+    );
+
+    let mut reader2 = process();
+    assert_eq!(
+        read(&mut reader2, carry_stale).as_deref(),
+        Some(&b"v1-stale"[..])
+    );
+    let mut updater = process();
+    updater
+        .put_mutable(carry_stale, hpack::LOCAL, Arc::from(&b"v2-stale"[..]))
+        .unwrap();
+    updater.commit().unwrap();
+    reader2.commit().unwrap();
+    assert_eq!(
+        reader2.revalidated_packs, 1,
+        "only the single newly published pack should be probed"
+    );
+    assert_eq!(
+        read(&mut process(), carry_stale).as_deref(),
+        Some(&b"v2-stale"[..])
+    );
+
+    let mut reader3 = process();
+    assert_eq!(
+        read(&mut reader3, carry_retired).as_deref(),
+        Some(&b"v1-retired"[..])
+    );
+    seed.flip(1).unwrap();
+    reader3.commit().unwrap();
+    assert_eq!(
+        read(&mut process(), carry_retired),
+        None,
+        "generation flip must retire carried key from removed generation"
+    );
+}

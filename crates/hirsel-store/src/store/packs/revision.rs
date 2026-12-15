@@ -2,7 +2,7 @@ use super::super::hpack::{self, Pack, Put};
 #[cfg(any(test, feature = "native-test-fixtures"))]
 use super::TMP;
 use super::{Entry, Keyed, Listed, MERGE, Name, Packs, present, put, stamp, tier};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,6 +10,22 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 pub(super) const REV: &str = "rev";
+
+#[derive(Clone)]
+pub(super) struct CheckedCarry {
+    pub(super) generation: u64,
+    pub(super) stamp: String,
+    pub(super) active: u64,
+    pub(super) epoch: u64,
+}
+
+pub(super) struct Found {
+    pub(super) revision: Option<u64>,
+    pub(super) generation: u64,
+    pub(super) pack_index: usize,
+    pub(super) bytes: hpack::Bytes,
+    pub(super) seen_in_active: bool,
+}
 
 pub(super) enum QueuedWrite {
     New {
@@ -22,6 +38,7 @@ pub(super) enum QueuedWrite {
         key: Keyed,
         bytes: hpack::Bytes,
         revision: Option<u64>,
+        checked: Option<CheckedCarry>,
     },
 }
 
@@ -72,6 +89,7 @@ impl QueuedWrite {
                 key,
                 bytes,
                 revision,
+                ..
             } => put(key, Entry::Packed(bytes), revision),
         }
     }
@@ -91,11 +109,11 @@ impl PackRef<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
 struct CarryRevision {
     expected: u64,
     found: bool,
     invalid: bool,
+    checked: Option<CheckedCarry>,
 }
 
 impl CarryRevision {
@@ -107,34 +125,61 @@ impl CarryRevision {
             self.found |= revision == self.expected;
         }
     }
+
+    fn needs_pack(&self, pack_epoch: Option<u64>) -> bool {
+        !self.invalid
+            && match (pack_epoch, &self.checked) {
+                (Some(added), Some(checked)) => added > checked.epoch,
+                _ => true,
+            }
+    }
 }
 
 pub(super) fn find_in_packs(
     packs: &[Listed],
     name: Name,
     origin: [u8; 32],
-) -> Option<(Option<u64>, u64, hpack::Bytes)> {
-    let mut iter = packs.iter();
-    let first = iter.find_map(|listed| {
+    active: Option<u64>,
+) -> Option<Found> {
+    let mut iter = packs.iter().enumerate();
+    let (first_idx, first_rev, first_gen, first_bytes) = iter.find_map(|(idx, listed)| {
         let (revision, bytes) = listed.get_revised(name, origin)?;
-        Some((revision, listed.generation, bytes))
+        Some((idx, revision, listed.generation, bytes))
     })?;
-    let (Some(mut best_rev), mut best_gen, mut best_bytes) = first else {
-        return Some(first);
+    let mut seen_in_active = Some(first_gen) == active;
+    let Some(mut best_rev) = first_rev else {
+        return Some(Found {
+            revision: None,
+            generation: first_gen,
+            pack_index: first_idx,
+            bytes: first_bytes,
+            seen_in_active,
+        });
     };
-    for listed in iter {
+    let mut best_gen = first_gen;
+    let mut best_idx = first_idx;
+    let mut best_bytes = first_bytes;
+    for (idx, listed) in iter {
         if !listed.pack.has_revised() {
             continue;
         }
-        if let Some((Some(rev), bytes)) = listed.get_revised(name, origin)
-            && rev > best_rev
-        {
-            best_rev = rev;
-            best_gen = listed.generation;
-            best_bytes = bytes;
+        if let Some((Some(rev), bytes)) = listed.get_revised(name, origin) {
+            seen_in_active |= Some(listed.generation) == active;
+            if rev > best_rev {
+                best_rev = rev;
+                best_gen = listed.generation;
+                best_idx = idx;
+                best_bytes = bytes;
+            }
         }
     }
-    Some((Some(best_rev), best_gen, best_bytes))
+    Some(Found {
+        revision: Some(best_rev),
+        generation: best_gen,
+        pack_index: best_idx,
+        bytes: best_bytes,
+        seen_in_active,
+    })
 }
 
 impl Packs {
@@ -210,65 +255,117 @@ impl Packs {
     }
 
     pub(super) fn revalidate_mutable_carries(
-        &self,
+        &mut self,
         items: &mut Vec<QueuedWrite>,
     ) -> io::Result<()> {
+        let generations = self.generations()?;
+        let visible: Vec<u64> = generations.iter().rev().take(2).copied().collect();
+        let active_gen = visible.first().copied();
+        let prev_gen = visible.get(1).copied();
         let mut carries: FxHashMap<_, _> = items
             .iter()
             .filter_map(|item| match item {
                 QueuedWrite::Carry {
                     key,
                     revision: Some(expected),
+                    checked,
                     ..
-                } => Some((
-                    *key,
-                    CarryRevision {
-                        expected: *expected,
-                        found: false,
-                        invalid: false,
-                    },
-                )),
+                } => {
+                    let valid_checked = checked
+                        .as_ref()
+                        .filter(|c| active_gen == Some(c.active) && prev_gen == Some(c.generation));
+                    Some((
+                        *key,
+                        CarryRevision {
+                            expected: *expected,
+                            found: false,
+                            invalid: false,
+                            checked: valid_checked.cloned(),
+                        },
+                    ))
+                }
                 _ => None,
             })
             .collect();
-        let generations = self.generations()?;
         let existing: FxHashMap<_, _> = self
             .packs
             .iter()
-            .map(|listed| ((listed.generation, listed.stamp.as_str()), &listed.pack))
+            .map(|listed| {
+                (
+                    (listed.generation, listed.stamp.as_str()),
+                    (&listed.pack, listed.added_epoch),
+                )
+            })
             .collect();
-        for (index, &generation) in generations.iter().rev().take(2).enumerate() {
+        #[cfg(test)]
+        let mut probed = 0usize;
+        for (index, &generation) in visible.iter().enumerate() {
             let active = index == 0;
             let Some(directory) = present(File::open(self.generation(generation)))? else {
                 continue;
             };
             directory.lock_shared()?;
+            let stamps = self.stamps(generation)?;
+            if !active && carries.values().any(|c| c.checked.is_some()) {
+                let on_disk: FxHashSet<&str> = stamps.iter().map(String::as_str).collect();
+                for carry in carries.values_mut() {
+                    if let Some(checked) = &carry.checked
+                        && checked.generation == generation
+                        && on_disk.contains(checked.stamp.as_str())
+                    {
+                        carry.found = true;
+                    }
+                }
+            }
+            let min_checked_epoch = if carries.values().any(|c| !c.invalid && c.checked.is_none()) {
+                None
+            } else {
+                carries
+                    .values()
+                    .filter(|c| !c.invalid)
+                    .filter_map(|c| c.checked.as_ref().map(|checked| checked.epoch))
+                    .min()
+            };
             let mut packs = Vec::new();
-            for stamp in self.stamps(generation)?.into_iter().rev() {
-                let pack = match existing.get(&(generation, stamp.as_str())) {
-                    Some(pack) => Some(PackRef::Borrowed(pack)),
-                    None => self.open(generation, &stamp)?.map(PackRef::Owned),
+            for stamp in stamps.into_iter().rev() {
+                let entry = match existing.get(&(generation, stamp.as_str())) {
+                    Some(&(pack, added_epoch)) => {
+                        if !pack.has_revised()
+                            || min_checked_epoch.is_some_and(|min| added_epoch <= min)
+                        {
+                            continue;
+                        }
+                        Some((PackRef::Borrowed(pack), Some(added_epoch)))
+                    }
+                    None => self
+                        .open(generation, &stamp)?
+                        .filter(|pack| pack.has_revised())
+                        .map(|pack| (PackRef::Owned(pack), None)),
                 };
-                if let Some(pack) = pack
-                    && pack.as_ref().has_revised()
-                {
-                    packs.push(pack);
+                if let Some(entry) = entry {
+                    packs.push(entry);
                 }
             }
             drop(directory);
-            for pack in packs {
+            for (pack, pack_epoch) in packs {
+                #[cfg(test)]
+                {
+                    probed += 1;
+                }
                 let pack = pack.as_ref();
                 // Scan small indexes once for a batch. Probe larger packs
                 // so a sparse carry never needs to scan the entire index.
                 if pack.rows() <= carries.len() {
                     for (at, row, origin) in pack.revised_rows() {
-                        if let Some(carry) = carries.get_mut(&((row.kind, row.name), origin)) {
+                        if let Some(carry) = carries.get_mut(&((row.kind, row.name), origin))
+                            && carry.needs_pack(pack_epoch)
+                        {
                             carry.observe(pack, at, active);
                         }
                     }
                 } else {
                     for (&(name, origin), carry) in &mut carries {
-                        if !carry.invalid
+                        if carry.needs_pack(pack_epoch)
                             && let Some(at) = pack.find(name.0, &name.1, |id| *id == origin)
                         {
                             carry.observe(pack, at, active);
@@ -277,6 +374,13 @@ impl Packs {
                 }
             }
             carries.retain(|_, carry| !carry.invalid);
+            if carries.is_empty() {
+                break;
+            }
+        }
+        #[cfg(test)]
+        {
+            self.revalidated_packs += probed;
         }
 
         items.retain(|item| match item {

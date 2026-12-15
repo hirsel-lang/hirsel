@@ -17,9 +17,6 @@ impl Packs {
 
     /// Drops resident pages while keeping unlinked packs mapped for in-flight readers.
     pub fn release_resident(&mut self) {
-        if !self.listed {
-            let _ = self.list();
-        }
         for listed in &self.packs {
             listed.pack.release_resident();
         }

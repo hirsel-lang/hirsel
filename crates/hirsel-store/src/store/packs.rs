@@ -15,7 +15,7 @@ pub mod settle;
 mod sizes;
 #[cfg(test)]
 use revision::REV;
-use revision::{QueuedWrite, find_in_packs};
+use revision::{CheckedCarry, QueuedWrite, find_in_packs};
 use sizes::tier;
 
 pub const CAPACITY: u64 = 10 << 30;
@@ -33,6 +33,7 @@ type Keyed = (Name, [u8; 32]);
 struct Listed {
     generation: u64,
     stamp: String,
+    added_epoch: u64,
     pack: Pack,
 }
 
@@ -68,6 +69,7 @@ impl Pending {
 struct Forwarded {
     bytes: hpack::Bytes,
     revision: Option<u64>,
+    checked: Option<CheckedCarry>,
 }
 
 pub struct Packs {
@@ -75,6 +77,7 @@ pub struct Packs {
     key: Key,
     capacity: Option<u64>,
     listed: bool,
+    epoch: u64,
     active: Option<u64>,
     packs: Vec<Listed>,
     visible: usize,
@@ -87,6 +90,8 @@ pub struct Packs {
     pairs: FxHashMap<Keyed, Keyed>,
     sizes: FxHashMap<(u64, String), sizes::Size>,
     written: Vec<(PathBuf, std::time::Instant)>,
+    #[cfg(test)]
+    revalidated_packs: usize,
 }
 
 impl Packs {
@@ -104,6 +109,7 @@ impl Packs {
             key,
             capacity,
             listed: false,
+            epoch: 0,
             active: None,
             packs: Vec::new(),
             visible: 0,
@@ -116,6 +122,8 @@ impl Packs {
             pairs: FxHashMap::default(),
             sizes: FxHashMap::default(),
             written: Vec::new(),
+            #[cfg(test)]
+            revalidated_packs: 0,
         }
     }
 
@@ -178,11 +186,18 @@ impl Packs {
 
     fn list_packs(&mut self, current: bool) -> io::Result<usize> {
         self.listed = false;
-        let mut previous: FxHashMap<(u64, String), Pack> = self
+        let mut previous: FxHashMap<(u64, String), (Pack, u64)> = self
             .packs
             .drain(..)
-            .map(|listed| ((listed.generation, listed.stamp), listed.pack))
+            .map(|listed| {
+                (
+                    (listed.generation, listed.stamp),
+                    (listed.pack, listed.added_epoch),
+                )
+            })
             .collect();
+        let next_epoch = self.epoch + 1;
+        let mut opened_any = false;
         let refused = std::mem::take(&mut self.refused);
         let generations = self.generations()?;
         self.active = generations.last().copied();
@@ -209,17 +224,24 @@ impl Packs {
                 let pack = match previous.remove(&name) {
                     Some(pack) => Some(pack),
                     None if refused.contains(&name) => None,
-                    None => self.open(generation, &name.1)?,
+                    None => self.open(generation, &name.1)?.map(|pack| {
+                        opened_any = true;
+                        (pack, next_epoch)
+                    }),
                 };
                 match pack {
-                    Some(pack) => self.packs.push(Listed {
+                    Some((pack, added_epoch)) => self.packs.push(Listed {
                         generation,
                         stamp: name.1,
+                        added_epoch,
                         pack,
                     }),
                     None => _ = self.refused.insert(name),
                 }
             }
+        }
+        if opened_any {
+            self.epoch = next_epoch;
         }
         // A pack another process's flip or merge unlinked stays mapped and
         // readable while this directory is open here, after every listed
@@ -229,15 +251,14 @@ impl Packs {
         self.visible = visible;
         let mut unlinked: Vec<_> = previous.into_iter().collect();
         unlinked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        self.packs.extend(
-            unlinked
-                .into_iter()
-                .map(|((generation, stamp), pack)| Listed {
-                    generation,
-                    stamp,
-                    pack,
-                }),
-        );
+        self.packs.extend(unlinked.into_iter().map(
+            |((generation, stamp), (pack, added_epoch))| Listed {
+                generation,
+                stamp,
+                added_epoch,
+                pack,
+            },
+        ));
         self.listed = true;
         Ok(visible)
     }
@@ -255,6 +276,19 @@ impl Packs {
         }
     }
 
+    fn checked_carry(&self, found: &revision::Found) -> Option<CheckedCarry> {
+        if found.revision.is_none() || found.seen_in_active {
+            return None;
+        }
+        let active = self.active?;
+        Some(CheckedCarry {
+            generation: found.generation,
+            stamp: self.packs[found.pack_index].stamp.clone(),
+            active,
+            epoch: self.epoch,
+        })
+    }
+
     fn lookup(
         &mut self,
         name: Name,
@@ -264,19 +298,21 @@ impl Packs {
         if !self.listed {
             self.list()?;
         }
-        let Some((revision, generation, bytes)) = find_in_packs(&self.packs, name, origin) else {
+        let Some(found) = find_in_packs(&self.packs, name, origin, self.active) else {
             return Ok(None);
         };
-        if forward && self.capacity.is_some() && Some(generation) != self.active {
+        if forward && self.capacity.is_some() && Some(found.generation) != self.active {
+            let checked = self.checked_carry(&found);
             self.forward.insert(
                 (name, origin),
                 Forwarded {
-                    bytes: bytes.clone(),
-                    revision,
+                    bytes: found.bytes.clone(),
+                    revision: found.revision,
+                    checked,
                 },
             );
         }
-        Ok(Some(bytes))
+        Ok(Some(found.bytes))
     }
 
     fn lookup_paired(
@@ -288,36 +324,37 @@ impl Packs {
         if !self.listed {
             self.list()?;
         }
-        let Some((revision, generation, bytes)) = find_in_packs(&self.packs, primary, origin)
-        else {
+        let Some(found) = find_in_packs(&self.packs, primary, origin, self.active) else {
             return Ok(None);
         };
-        if self.capacity.is_some() && Some(generation) != self.active {
-            if let Some((comp_rev, comp_gen, comp_bytes)) =
-                find_in_packs(&self.packs, companion, origin)
-            {
+        if self.capacity.is_some() && Some(found.generation) != self.active {
+            if let Some(comp) = find_in_packs(&self.packs, companion, origin, self.active) {
                 let prim_key = (primary, origin);
                 let comp_key = (companion, origin);
+                let prim_checked = self.checked_carry(&found);
                 self.forward.insert(
                     prim_key,
                     Forwarded {
-                        bytes: bytes.clone(),
-                        revision,
+                        bytes: found.bytes.clone(),
+                        revision: found.revision,
+                        checked: prim_checked,
                     },
                 );
-                if Some(comp_gen) != self.active {
+                if Some(comp.generation) != self.active {
+                    let comp_checked = self.checked_carry(&comp);
                     self.forward.insert(
                         comp_key,
                         Forwarded {
-                            bytes: comp_bytes,
-                            revision: comp_rev,
+                            bytes: comp.bytes,
+                            revision: comp.revision,
+                            checked: comp_checked,
                         },
                     );
                     self.pairs.insert(prim_key, comp_key);
                 }
             }
         }
-        Ok(Some(bytes))
+        Ok(Some(found.bytes))
     }
 
     pub fn get(&mut self, name: Name, origin: [u8; 32]) -> io::Result<Option<Entry>> {
@@ -405,20 +442,21 @@ impl Packs {
             return Ok(Some(Entry::Pending(bytes.clone())));
         }
         let count = self.list_packs(true)?;
-        let Some((revision, generation, bytes)) = find_in_packs(&self.packs[..count], name, origin)
-        else {
+        let Some(found) = find_in_packs(&self.packs[..count], name, origin, self.active) else {
             return Ok(None);
         };
-        if forward && self.capacity.is_some() && Some(generation) != self.active {
+        if forward && self.capacity.is_some() && Some(found.generation) != self.active {
+            let checked = self.checked_carry(&found);
             self.forward.insert(
                 key,
                 Forwarded {
-                    bytes: bytes.clone(),
-                    revision,
+                    bytes: found.bytes.clone(),
+                    revision: found.revision,
+                    checked,
                 },
             );
         }
-        Ok(Some(Entry::Packed(bytes)))
+        Ok(Some(Entry::Packed(found.bytes)))
     }
 
     pub(crate) fn names(&mut self, kind: u8, origin: [u8; 32]) -> io::Result<Vec<[u8; 32]>> {
@@ -622,6 +660,7 @@ impl Packs {
                     key,
                     bytes: entry.bytes.clone(),
                     revision: entry.revision,
+                    checked: entry.checked.clone(),
                 });
             }
         }

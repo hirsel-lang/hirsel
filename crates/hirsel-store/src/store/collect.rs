@@ -172,6 +172,38 @@ fn gc_locked(root: &Path, capacity: u64, images: u64) -> io::Result<Collected> {
     })
 }
 
+fn trim_locked(root: &Path, cap: u64, target: u64, images: u64) -> io::Result<()> {
+    let _open = hold(root)?;
+    if !matches!(owned(root)?, Owned::Claimed(_)) {
+        return Ok(());
+    }
+    let _ = shed(root)?;
+    let _ = sweep_slab(root)?;
+    let actual = allocated(root)?;
+    if actual <= cap {
+        trim::set_size(root, actual)?;
+        return Ok(());
+    }
+    let out = |path: &Path| evict(root, path);
+    let _ = lru(entries(root, Kind::Image)?, images, out)?;
+    let mut evictable = Vec::new();
+    for kind in Kind::ALL {
+        evictable.extend(entries(root, kind)?);
+    }
+    let held: u64 = evictable.iter().map(|(_, _, bytes)| bytes).sum();
+    let total = allocated(root)?;
+    let rest = total.saturating_sub(held);
+    let evicted = lru(evictable, target.saturating_sub(rest), out)?;
+    let mut after = total.saturating_sub(evicted);
+    let pack_cap = pack_capacity(target);
+    if allocated(&root.join(super::PACKS))? > pack_cap || after > target {
+        let rotated = rotate(root, pack_cap)?;
+        after = after.saturating_sub(rotated);
+    }
+    trim::set_size(root, after)?;
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Collected {
     pub freed: u64,

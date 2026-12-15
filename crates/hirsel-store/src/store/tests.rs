@@ -848,3 +848,97 @@ fn gc_sweeps_only_stale_unheld_test_locks_and_expires_a_dispute_with_its_record(
     assert_eq!(record(4).as_deref(), Some(&[][..]));
     assert_eq!(record(5).as_deref(), Some(&b"contradicted pass"[..]));
 }
+
+#[test]
+fn trim_on_write_resyncs_drifted_bytes_and_skips_early_pack_rotation() {
+    use super::collect;
+    use std::fs;
+    const CAP: u64 = 640 << 10;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let store = capped(&root, CAP);
+
+    // Fill g0 past pack_capacity/2 (160 KiB) so it flips naturally to g1.
+    let hot_g0 = store.put(&vec![0x11; 64 << 10]).unwrap();
+    store.commit().unwrap();
+    for n in 0..3u8 {
+        store.put(&vec![0x20 + n; 48 << 10]).unwrap();
+        store.commit().unwrap();
+    }
+    let hot_g1 = store.put(&vec![0x33; 24 << 10]).unwrap();
+    store.commit().unwrap();
+    let gens_before: Vec<u64> = collect::stats(&root)
+        .unwrap()
+        .generations
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(gens_before, vec![0, 1]);
+    assert!(collect::stats(&root).unwrap().allocated_bytes < CAP);
+
+    // Case A: monotonic `bytes` counter drifts past CAP while actual disk usage is below CAP.
+    fs::write(root.join("bytes"), (CAP + (4 << 10)).to_le_bytes()).unwrap();
+    store.put(&vec![0x44; 8 << 10]).unwrap();
+    store.commit().unwrap();
+    let stats_a = collect::stats(&root).unwrap();
+    let gens_a: Vec<u64> = stats_a.generations.keys().copied().collect();
+    assert_eq!(
+        gens_a,
+        vec![0, 1],
+        "drifted bytes counter must resync without prematurely rotating packs"
+    );
+    let recorded_a = u64::from_le_bytes(fs::read(root.join("bytes")).unwrap().try_into().unwrap());
+    assert!(
+        recorded_a <= CAP,
+        "bytes counter must resync to actual allocated size ({recorded_a} > {CAP})"
+    );
+    assert!(Store::cas(&root).unwrap().get(hot_g0).unwrap().is_some());
+    assert!(Store::cas(&root).unwrap().get(hot_g1).unwrap().is_some());
+
+    // Case B: LRU-evictable products push actual store usage past CAP while packs stay under budget.
+    for n in 1u8..=10 {
+        let product = root.join("products").join(gc_key(n));
+        gc_entry(&product, 56 << 10, 100 * u64::from(n));
+        collect::commit_entry(&product).unwrap();
+    }
+    let stats_b = collect::stats(&root).unwrap();
+    assert!(
+        stats_b.allocated_bytes <= CAP,
+        "store must stay within cap ({} > {CAP})",
+        stats_b.allocated_bytes
+    );
+    let gens_b: Vec<u64> = stats_b.generations.keys().copied().collect();
+    assert_eq!(
+        gens_b,
+        vec![0, 1],
+        "evicting LRU products must suffice without early pack rotation when packs are under budget"
+    );
+    assert!(
+        Store::cas(&root).unwrap().get(hot_g0).unwrap().is_some(),
+        "g0 entry must survive when packs did not need rotation"
+    );
+
+    // Case C: explicit gc still rotates pack generations synchronously per spec.
+    drop(store);
+    let gens_before_gc: Vec<u64> = collect::stats(&root)
+        .unwrap()
+        .generations
+        .keys()
+        .copied()
+        .collect();
+    let expected_after_gc: Vec<u64> = {
+        let active = *gens_before_gc.last().unwrap();
+        vec![active, active + 1]
+    };
+    collect::gc(&root, CAP, u64::MAX).unwrap();
+    let gens_c: Vec<u64> = collect::stats(&root)
+        .unwrap()
+        .generations
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(
+        gens_c, expected_after_gc,
+        "explicit gc must still rotate packs"
+    );
+}

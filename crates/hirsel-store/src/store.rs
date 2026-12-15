@@ -216,6 +216,7 @@ struct Shared {
     root: PathBuf,
     trust: Trust,
     packs: std::sync::Mutex<Option<packs::Packs>>,
+    last_swept: std::sync::Mutex<Option<std::time::Instant>>,
     // A scratch check's records may outlive the image producer through a
     // retained check product or body. Keep the directory until the last handle.
     scratch: Option<tempfile::TempDir>,
@@ -237,6 +238,7 @@ impl Shared {
             root: at.0.clone(),
             trust,
             packs: Default::default(),
+            last_swept: std::sync::Mutex::new(None),
             scratch,
         });
         open.insert(at, Arc::downgrade(&shared));
@@ -347,8 +349,23 @@ impl Store {
         collect::step()?;
         if trust == Trust::Cache {
             collect::claim(&store)?;
+            const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+            let should_sweep = store.own.as_ref().is_none_or(|shared| {
+                shared
+                    .last_swept
+                    .lock()
+                    .unwrap()
+                    .is_none_or(|at| at.elapsed() >= SWEEP_INTERVAL)
+            });
+            if should_sweep {
+                store.sweep()?;
+                if let Some(shared) = &store.own {
+                    *shared.last_swept.lock().unwrap() = Some(std::time::Instant::now());
+                }
+            }
+        } else {
+            store.sweep()?;
         }
-        store.sweep()?;
         Ok(store)
     }
 

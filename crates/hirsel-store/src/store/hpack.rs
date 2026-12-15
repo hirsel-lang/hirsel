@@ -53,6 +53,7 @@ pub fn xxh3(bytes: &[u8]) -> u64 {
 struct Map {
     at: *const u8,
     len: usize,
+    resident: AtomicBool,
     payload_window: Mutex<std::ops::Range<usize>>,
 }
 
@@ -80,6 +81,7 @@ impl Map {
         Ok(Self {
             at: at.cast(),
             len,
+            resident: AtomicBool::new(false),
             payload_window: Mutex::new(0..0),
         })
     }
@@ -116,6 +118,9 @@ impl Map {
     }
 
     fn bytes(&self) -> &[u8] {
+        if !self.resident.load(Ordering::Relaxed) {
+            self.resident.store(true, Ordering::Relaxed);
+        }
         // SAFETY: `at..at + len` is the live mapping.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
@@ -300,10 +305,22 @@ pub fn valid_index_range(start: u64, len: u64) -> bool {
 }
 
 impl Pack {
-    pub(crate) fn release_resident(&self) {
-        if let Held::Mapped(map) = self.map.as_ref() {
+    pub(crate) fn release_resident(&self) -> bool {
+        if let Held::Mapped(map) = self.map.as_ref()
+            && map.resident.swap(false, Ordering::AcqRel)
+        {
             *map.payload_window.lock().unwrap() = 0..0;
             map.discard(0, map.len);
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_resident(&self) -> bool {
+        match self.map.as_ref() {
+            Held::Mapped(map) => map.resident.load(Ordering::Acquire),
+            Held::Owned(_) => false,
         }
     }
 
