@@ -1,20 +1,20 @@
 use super::Upload;
 use crate::operator::{ClassRoom, Code, Registration};
+use hirsel_cli_launcher::toolchain::TemplatePreflight;
 use hirsel_cli_output::Failure;
 use hirsel_core_ids::ContentHash;
 
-pub(super) enum TemplateAudit {
-    Deploy(hirsel_core_ids::CompilerIdentity),
+pub(super) enum TemplateAudit<'a> {
+    Deploy(&'a mut TemplatePreflight),
     Decision,
 }
 
-impl TemplateAudit {
+impl TemplateAudit<'_> {
     pub(super) fn check(
-        self,
+        mut self,
         registration: &Registration,
         upload: Option<&Upload>,
     ) -> Result<(), Failure> {
-        let mut audited = std::collections::HashMap::new();
         for class in &registration.classes {
             let Code::Pinned(recipe) = class.code else {
                 continue;
@@ -34,21 +34,16 @@ impl TemplateAudit {
             let pooled = class.process_reason().is_none()
                 && !matches!(class.room, Some(ClassRoom::Process))
                 && registration.record.is_none();
-            if let Self::Deploy(compiler) = self
+            if let Self::Deploy(preflight) = &mut self
                 && pooled
             {
-                audited
-                    .entry(recipe)
-                    .or_insert_with(|| {
-                        hirsel_cli_launcher::toolchain::template_pack7(
-                            compiler,
-                            &proof.store,
-                            ContentHash(recipe),
-                            &template.launch,
-                            &proof.limits,
-                        )
-                    })
-                    .clone()
+                preflight
+                    .pack7(
+                        &proof.store,
+                        ContentHash(recipe),
+                        &template.launch,
+                        &proof.limits,
+                    )
                     .map_err(refused)?;
             }
         }

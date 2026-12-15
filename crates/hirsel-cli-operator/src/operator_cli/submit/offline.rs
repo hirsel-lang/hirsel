@@ -41,7 +41,7 @@ fn registration_json(g: &Registration, spread: Option<&[String]>) -> Value {
 }
 
 fn offline_resolve_member(
-    compiler: hirsel_core_ids::CompilerIdentity,
+    preflight: &mut TemplatePreflight,
     inputs: &Inputs,
     bounds: &crate::operator::Bounds,
     group: config::GroupPlan,
@@ -58,12 +58,14 @@ fn offline_resolve_member(
             .file_name()
             .is_some_and(|name| name == "hirsel.hcfg");
     if !resolve_locally {
+        plan["recipe_unresolved"] =
+            json!("the member declares no recipe; pass --source ROOT to check its package");
         return Ok((group.registration, None));
     }
     match inputs.resolve_submission(&group, bounds, None) {
         Ok(submission) => {
             let prepared = inputs.prepare_registration(
-                TemplateAudit::Deploy(compiler),
+                TemplateAudit::Deploy(preflight),
                 bounds,
                 group,
                 submission,
@@ -89,6 +91,22 @@ fn offline_resolve_member(
         }
         Err(error) => Err(error),
     }
+}
+
+fn mark_unchecked(env: &mut Envelope, unchecked: &[String], stack: bool) {
+    env.result_mut()["unchecked"] = json!(unchecked);
+    if unchecked.is_empty() {
+        return;
+    }
+    let frame = if stack {
+        ", sizing and the stack frame"
+    } else {
+        " and sizing"
+    };
+    env.outcome.phase = Some(format!(
+        "unchecked {}: no local input, so templates, grants{frame} were not checked (see recipe_unresolved)",
+        unchecked.join(", ")
+    ));
 }
 
 /// A live precondition with every optional field present at its widest, so an offline
@@ -132,6 +150,8 @@ pub(super) fn offline_plan(
         "target": bounds.target,
     }));
     env.set_outcome("Planned", super::super::finite::Effect::None);
+    let mut preflight = TemplatePreflight::new(compiler);
+    let mut unchecked = Vec::new();
     if declaration.is_stack() {
         if selected.is_some() {
             return Err(Failure::input(
@@ -178,7 +198,7 @@ pub(super) fn offline_plan(
                 "dependencies": dependencies,
             });
             let (registration, input) = offline_resolve_member(
-                compiler,
+                &mut preflight,
                 &member_inputs,
                 &bounds,
                 group,
@@ -188,6 +208,9 @@ pub(super) fn offline_plan(
             super::super::pitr::offline_retention_refusal(member, &registration)?;
             root["create"] = registration_json(&registration, spread.as_deref());
             roots.push(root);
+            if input.is_none() {
+                unchecked.push(member.to_owned());
+            }
             stack_roots = match (stack_roots, input) {
                 (Some(mut stack_roots), Some((input, approvals))) => {
                     let ask = intent(
@@ -226,6 +249,7 @@ pub(super) fn offline_plan(
             "desired_digest": desired,
             "roots": roots,
         }));
+        mark_unchecked(env, &unchecked, true);
         return Ok(());
     }
     inputs.member = super::super::observe::selection(selected)?.map(|(name, _)| name.to_owned());
@@ -244,8 +268,8 @@ pub(super) fn offline_plan(
         "mode": "offline",
         "desired_digest": desired,
     });
-    let (registration, _) = offline_resolve_member(
-        compiler,
+    let (registration, input) = offline_resolve_member(
+        &mut preflight,
         &inputs,
         &bounds,
         group,
@@ -255,5 +279,9 @@ pub(super) fn offline_plan(
     super::super::pitr::offline_retention_refusal(single, &registration)?;
     result["create"] = registration_json(&registration, spread.as_deref());
     env.set_result(result);
+    if input.is_none() {
+        unchecked.push(single.to_owned());
+    }
+    mark_unchecked(env, &unchecked, false);
     Ok(())
 }

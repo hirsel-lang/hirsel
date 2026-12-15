@@ -30,8 +30,6 @@ pub(crate) fn requested(invocation: &Request<Opt>) -> io::Result<bool> {
             Opt::SeedBase(_) => "SeedBase",
             Opt::PropertyCorpus(_) => "PropertyCorpus",
             Opt::Replay => "Replay",
-            Opt::TestJobs(_) => "TestJobs",
-            Opt::TestTimeout(_) => "TestTimeout",
             Opt::ExplainTests | Opt::TestSince(_) => "ExplainTests",
             Opt::TestCache(_) => "TestCache",
             Opt::NoCacheWrite => "NoCacheWrite",

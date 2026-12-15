@@ -551,3 +551,27 @@ fn command_schemas_keep_documented_flag_ownership_and_defaults() {
         ]
     );
 }
+
+#[test]
+fn link_only_accepts_run_bounds_and_refuses_run_modes() {
+    let requested = |args: &[&str]| {
+        let Action::Invoke(hirsel_cli_args::Invocation::Compiler(inv)) =
+            parse(args.iter().map(|s| (*s).to_owned())).unwrap()
+        else {
+            panic!("expected Invoke");
+        };
+        crate::link_only::requested(&inv)
+    };
+    let bounded = [
+        "test",
+        ".",
+        "--link-only",
+        "-j",
+        "2",
+        "--test-timeout",
+        "30",
+    ];
+    assert!(requested(&bounded).unwrap());
+    let laws = requested(&["test", ".", "--link-only", "--laws"]).unwrap_err();
+    assert!(laws.to_string().contains("Laws"), "{laws}");
+}

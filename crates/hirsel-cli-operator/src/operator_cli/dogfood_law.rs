@@ -146,6 +146,8 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
         env.result_ref()
     );
     assert_eq!(env.result_ref()["roots"][0]["recipe"], loose);
+    assert_eq!(env.result_ref()["unchecked"], serde_json::json!([]));
+    assert_eq!(env.outcome.phase, None);
 
     let identity = hirsel_compiler_id::IDENTITY;
     let options = NativeOptions::development(
@@ -192,6 +194,10 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
         detail.contains(&absent) && detail.contains("--code-store DIR"),
         "{detail}"
     );
+    assert_eq!(env.outcome.kind, "Planned");
+    assert_eq!(env.result_ref()["unchecked"], serde_json::json!(["app"]));
+    let phase = env.outcome.phase.as_deref().unwrap_or_default();
+    assert!(phase.contains("unchecked app"), "{phase}");
 }
 
 #[test]

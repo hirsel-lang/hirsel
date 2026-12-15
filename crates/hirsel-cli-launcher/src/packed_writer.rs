@@ -169,20 +169,37 @@ pub(crate) fn build(
     }
 }
 
+/// One compiler for a run of preflights. The installation's resident compiler
+/// serves them when it listens. Otherwise one private compiler process serves
+/// every request, so its admitted objects, verdicts and compiled units carry
+/// from one template to the next.
+#[derive(Default)]
+pub(crate) struct Session {
+    private: Option<Writer>,
+}
+
+impl Session {
+    fn stream(&mut self, installed: &Installed) -> io::Result<UnixStream> {
+        if let Some(writer) = &self.private {
+            return writer.connect();
+        }
+        if let Some(stream) = host::connect(installed)? {
+            return Ok(stream);
+        }
+        self.private
+            .insert(Writer::start(installed, None)?)
+            .connect()
+    }
+}
+
 pub(crate) fn preflight(
+    session: &mut Session,
     installed: &Installed,
     store: &CodeStore,
     root: ContentHash,
     limits: &AdmissionLimits,
 ) -> Result<Option<Product>, NativeStop> {
-    let writer;
-    let stream = match host::connect(installed)? {
-        Some(stream) => stream,
-        None => {
-            writer = Writer::start(installed, None)?;
-            writer.connect()?
-        }
-    };
+    let stream = session.stream(installed)?;
     let timeout = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
     let until = Instant::now() + limits.timeout.map_or(timeout, |d| d.min(timeout));
     build(

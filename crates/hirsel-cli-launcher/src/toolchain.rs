@@ -139,7 +139,23 @@ pub fn diagnostic(error: &(dyn Error + 'static)) -> String {
             ),
         };
     }
-    error.to_string()
+    missing_temp_dir(error, &std::env::temp_dir()).unwrap_or_else(|| error.to_string())
+}
+
+/// A temporary file under a vanished `TMPDIR` fails with a bare `ENOENT` that
+/// names no path, so the diagnostic names the missing directory.
+fn missing_temp_dir(error: &(dyn Error + 'static), temp: &Path) -> Option<String> {
+    let os = match error.downcast_ref::<NativeStop>() {
+        Some(NativeStop::Input(input)) => input,
+        _ => error.downcast_ref::<io::Error>()?,
+    };
+    if os.raw_os_error() != Some(libc::ENOENT) || temp.try_exists().unwrap_or(true) {
+        return None;
+    }
+    Some(format!(
+        "{error}: the temporary directory {} does not exist; create it or set TMPDIR to an existing directory",
+        temp.display()
+    ))
 }
 
 pub fn require_installation(
@@ -196,8 +212,52 @@ pub fn assembly_options(
     Ok((installed, native))
 }
 
-pub fn template_pack7(
+/// The PACK-7 preflight of every pooled template one deployment plan proposes.
+/// A plan audits each distinct recipe once, and every audit shares one compiler,
+/// so templates built on the same libraries compile those units once.
+pub struct TemplatePreflight {
     identity: hirsel_core_ids::CompilerIdentity,
+    session: crate::packed_writer::Session,
+    verdicts: std::collections::HashMap<hirsel_core_ids::ContentHash, Result<bool, String>>,
+}
+
+impl TemplatePreflight {
+    pub fn new(identity: hirsel_core_ids::CompilerIdentity) -> Self {
+        Self {
+            identity,
+            session: Default::default(),
+            verdicts: Default::default(),
+        }
+    }
+
+    /// `Err` carries the host's PACK-7 refusal. `Ok(false)` means this host
+    /// could not build the template, so only the serving host checks it.
+    pub fn pack7(
+        &mut self,
+        store: &hirsel_core_driver::code_store::CodeStore,
+        recipe: hirsel_core_ids::ContentHash,
+        launch: &hirsel_core_ir::release_recipe::Launch,
+        limits: &hirsel_core_driver::code_admission::AdmissionLimits,
+    ) -> Result<bool, String> {
+        if let Some(verdict) = self.verdicts.get(&recipe) {
+            return verdict.clone();
+        }
+        let verdict = template_pack7(
+            self.identity,
+            &mut self.session,
+            store,
+            recipe,
+            launch,
+            limits,
+        );
+        self.verdicts.insert(recipe, verdict.clone());
+        verdict
+    }
+}
+
+fn template_pack7(
+    identity: hirsel_core_ids::CompilerIdentity,
+    session: &mut crate::packed_writer::Session,
     store: &hirsel_core_driver::code_store::CodeStore,
     recipe: hirsel_core_ids::ContentHash,
     launch: &hirsel_core_ir::release_recipe::Launch,
@@ -222,7 +282,7 @@ pub fn template_pack7(
     {
         return Ok(false);
     }
-    match crate::packed_writer::preflight(&installed, store, recipe, limits) {
+    match crate::packed_writer::preflight(session, &installed, store, recipe, limits) {
         Err(stop @ NativeStop::Pack7 { .. }) => Err(stop.to_string()),
         Err(_) | Ok(None) => Ok(false),
         Ok(Some(product)) => {
@@ -421,5 +481,23 @@ pub fn runtime(
         Ok(runtime.to_owned())
     } else {
         installed_input(runtime.to_owned(), &format!("{archive} for {target}"))
+    }
+}
+
+#[cfg(test)]
+mod temp_dir_laws {
+    #[test]
+    fn a_bare_enoent_under_a_vanished_temp_dir_names_the_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let gone = scratch.path().join("vanished");
+        let enoent = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let text = super::missing_temp_dir(&enoent, &gone).unwrap();
+        assert!(
+            text.contains(&gone.display().to_string()) && text.contains("TMPDIR"),
+            "{text}"
+        );
+        assert!(super::missing_temp_dir(&enoent, scratch.path()).is_none());
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(super::missing_temp_dir(&denied, &gone).is_none());
     }
 }

@@ -6,7 +6,6 @@ use hirsel_config_schema::{
     pkg_v1::Stack,
     read_bounded,
 };
-use hirsel_core_syntax::{ParseMode, format_generated};
 use std::{collections::BTreeMap, fs::File, path::Path};
 
 pub fn stack_bind(request: Request<StackBindOption>) -> Result<(), Error> {
@@ -86,14 +85,13 @@ pub fn stack_bind(request: Request<StackBindOption>) -> Result<(), Error> {
         return Err(format!("missing recipe bindings for {}", missing.join(", ")).into());
     }
     text.push_str(&syntax.source[cursor..]);
-    let formatted = format_generated("stack.hcfg", &text, ParseMode::Data)?;
-    Stack::read(formatted.as_bytes(), Limits::default())
-        .map_err(|report| report.render(output, formatted.as_bytes()))?;
+    Stack::read(text.as_bytes(), Limits::default())
+        .map_err(|report| report.render(output, text.as_bytes()))?;
     if let Some(path) = output {
-        hirsel_pkg::fs::atomic_write(path, formatted.as_bytes())
+        hirsel_pkg::fs::atomic_write(path, text.as_bytes())
             .map_err(|e| format!("{}: {e}", path.display()))?;
     } else {
-        print!("{formatted}");
+        print!("{text}");
     }
     Ok(())
 }

@@ -77,13 +77,7 @@ fn binds_declared_slots_for_fmt_and_offline_deploy() {
         args.extend(["--recipe", binding]);
     }
     let bound = hirsel(root, &args, 0);
-    let expected = manifest([&api, &jobs, &a, &b, &worker]);
-    fs::write(root.join("expected.hcfg"), expected).unwrap();
-    hirsel(root, &["fmt", "expected.hcfg"], 0);
-    assert_eq!(
-        bound,
-        fs::read_to_string(root.join("expected.hcfg")).unwrap()
-    );
+    assert_eq!(bound, manifest([&api, &jobs, &a, &b, &worker]));
     args.extend(["--output", "bound.hcfg"]);
     assert!(hirsel(root, &args, 0).is_empty());
     assert_eq!(fs::read_to_string(root.join("bound.hcfg")).unwrap(), bound);
@@ -91,7 +85,6 @@ fn binds_declared_slots_for_fmt_and_offline_deploy() {
         fs::read_to_string(root.join("stack.hcfg")).unwrap(),
         original
     );
-    hirsel(root, &["fmt", "--check", "bound.hcfg"], 0);
     let plan = hirsel(
         root,
         &["deploy", "bound.hcfg", "--plan", "--offline", "--json"],

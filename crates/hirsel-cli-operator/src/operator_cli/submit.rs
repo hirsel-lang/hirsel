@@ -15,6 +15,7 @@ use crate::{
     operator::{Answer, Ask, Forward, FrontChallenge, Input, Registration, StackCondition},
 };
 use hirsel_cli_args::{DeployOption as O, Request};
+use hirsel_cli_launcher::toolchain::TemplatePreflight;
 use hirsel_core_ids::hex;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -134,14 +135,14 @@ impl Inputs {
 
     pub(super) fn prepare(
         &self,
-        compiler: hirsel_core_ids::CompilerIdentity,
+        preflight: &mut TemplatePreflight,
         bounds: &crate::operator::Bounds,
         saved_digest: Option<&str>,
         declaration: config::GroupPlan,
     ) -> Result<Prepared, Failure> {
         let submission = self.resolve_submission(&declaration, bounds, saved_digest)?;
         self.prepare_registration(
-            TemplateAudit::Deploy(compiler),
+            TemplateAudit::Deploy(preflight),
             bounds,
             declaration,
             submission,
@@ -150,7 +151,7 @@ impl Inputs {
 
     fn prepare_registration(
         &self,
-        audit: TemplateAudit,
+        audit: TemplateAudit<'_>,
         bounds: &crate::operator::Bounds,
         declaration: config::GroupPlan,
         (input, upload, source, approvals): Submission,
@@ -599,7 +600,7 @@ fn submit(
         .group(single)
         .map_err(|why| Failure::input("manifest", why))?;
     let prepared = inputs.prepare(
-        compiler,
+        &mut TemplatePreflight::new(compiler),
         &bounds,
         prior.as_ref().map(|r| r.input_digest.as_str()),
         group,

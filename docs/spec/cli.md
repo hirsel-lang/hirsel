@@ -516,8 +516,9 @@ hexadecimal digits. The command lists missing bindings and refuses duplicate
 bindings, unknown members and bindings for templates with an omitted recipe
 or `recipe: None`.
 
-The command validates the input, replaces the selected string literals,
-formats the manifest with `hirsel fmt` and validates the result before writing.
+The command validates the input, replaces only the selected string literals
+and validates the result before writing. Every other byte, including comments
+and layout, is kept as written.
 It prints the manifest to stdout by default. Use `-o FILE` or `--output FILE`
 to replace a file atomically, including the input file.
 
@@ -537,7 +538,7 @@ reads the deployment from `DIR/hirsel.hcfg` (the current directory by default) o
 Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE`) to lower and validate a declaration locally with no host context or network calls. An offline plan fails, as the host would refuse it, when a root with `pitr_days` declares `places` classes or `recordings_days`. It also fails when any root, with or without `pitr_days`, declares a spread over more than one region, because the host seats each Place on its one host; the host refuses that spread as `InvalidRetention` only for a root with `pitr_days`.
 Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`, and `--approve held|all|@FILE` to approve held trigger decisions (`held`), every decision stage (`all`), or a saved plan/decision file (`@FILE`).
 The command uses the selected host context. A source deployment publishes that package. Supply `--source ROOT` to resolve the manifest and source packages relative to a larger tree. Stack members with a declared recipe keep their recipe when you supply `--source ROOT`.
-For an attested recipe, `--code-store DIR` selects its local object store. Without it, deploy looks in the user's compiler store for loose or packed recipes. An offline plan reports `recipe_resolved: true` when it reads and checks the recipe locally. If the default stores lack the recipe, the plan reports `recipe_resolved: false` and gives the hash and store paths in `recipe_unresolved`. The Program declares its grants.
+For an attested recipe, `--code-store DIR` selects its local object store. Without it, deploy looks in the user's compiler store for loose or packed recipes. An offline plan reports `recipe_resolved: true` when it reads and checks the recipe locally. If the default stores lack the recipe, the plan reports `recipe_resolved: false` and gives the hash and store paths in `recipe_unresolved`. Such a root's templates, grants and sizing were not checked, so the plan is not proof that the release is ready: `result.unchecked` lists every unchecked root (and is empty when every root was checked), and the outcome phase names them. The Program declares its grants.
 The operator admits an attested publisher with `--set deploy.trusted=true`, `--set deploy.trusted.MEMBER=true`, or `trusted: Some(true)` on a `Deploy`/`StackMember` declaration. The default author class admits source only.
 A Stack deploy uses a whole-host context. It saves the complete revision, then submits
 the roots and jobs whose dependencies the catalog has satisfied. The reply includes

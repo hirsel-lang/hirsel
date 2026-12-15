@@ -58,6 +58,7 @@ pub(super) fn submit(
     let mut desired = None;
     let mut first_root = None;
     let mut prepared_roots = Vec::new();
+    let mut preflight = hirsel_cli_launcher::toolchain::TemplatePreflight::new(compiler);
     for name in declaration.members() {
         let group = declaration
             .group(name)
@@ -78,7 +79,7 @@ pub(super) fn submit(
         let mut inputs = inputs.clone();
         inputs.member = Some(name.into());
         let prepared = inputs.prepare(
-            compiler,
+            &mut preflight,
             &bounds,
             prior.as_ref().map(|r| r.input_digest.as_str()),
             group,
