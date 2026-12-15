@@ -497,6 +497,8 @@ impl HostOp {
             | HostOp::SharedCredit
             | HostOp::SharedAddWriter => (vec![v(u64_); 3], outcome),
             HostOp::SharedTake => (vec![v(u64_), v(bytes)], outcome),
+            HostOp::SharedHints => (vec![v(u64_), v(plain_list)], outcome),
+            HostOp::SharedTakeSelected => (vec![v(u64_), v(u64_), v(bytes)], outcome),
             HostOp::HandoverExchange => (
                 vec![v(u64_), v(u8_), v(u64_), v(bytes), v(u8_), v(u64_), v(u64_)],
                 outcome,

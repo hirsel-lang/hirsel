@@ -97,6 +97,8 @@ impl HostOp {
                     | HostOp::SharedAdd
                     | HostOp::SharedRemove
                     | HostOp::SharedTake
+                    | HostOp::SharedHints
+                    | HostOp::SharedTakeSelected
                     | HostOp::SharedTakeStamped
                     | HostOp::SharedAddWriter
                     | HostOp::SharedRemoveWriter

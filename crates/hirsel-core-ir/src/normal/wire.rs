@@ -705,15 +705,16 @@ macro_rules! wire_field {
 }
 
 pub(super) trait Tagged {
-    fn tag(&self) -> u8;
-    fn defines_tag(tag: u8) -> bool;
+    type Tag;
+    fn tag(&self) -> Self::Tag;
+    fn defines_tag(tag: Self::Tag) -> bool;
 }
 
 macro_rules! tags {
     (@ignore $field:ident) => { _ };
-    ($ty:ty { $($tag:literal => $name:ident $( ( $($part:ident $(@ $part_kind:ident)?),+ ) )? $( { $($field:ident $(@ $field_kind:ident)?),+ } )?),* $(,)? }) => {
+    (@family $width:ty, $space:literal, $ty:ty { $($tag:literal => $name:ident $( ( $($part:ident $(@ $part_kind:ident)?),+ ) )? $( { $($field:ident $(@ $field_kind:ident)?),+ } )?),* $(,)? }) => {
         const _: () = {
-            let mut used = [false; 256];
+            let mut used = [false; $space];
             $(
                 assert!(!used[$tag], concat!("duplicate ", stringify!($ty), " tag ", stringify!($tag)));
                 used[$tag] = true;
@@ -721,13 +722,15 @@ macro_rules! tags {
         };
 
         impl Tagged for $ty {
-            fn tag(&self) -> u8 {
+            type Tag = $width;
+
+            fn tag(&self) -> $width {
                 match self {
                     $(Self::$name $(( $(tags!(@ignore $part)),+ ))? $({ $($field: _),+ })? => $tag),*
                 }
             }
 
-            fn defines_tag(tag: u8) -> bool {
+            fn defines_tag(tag: $width) -> bool {
                 matches!(tag, $($tag)|*)
             }
         }
@@ -739,7 +742,7 @@ macro_rules! tags {
                         if out.closure {
                             ($tag as u32).write(out);
                         } else {
-                            ($tag as u8).write(out);
+                            ($tag as $width).write(out);
                         }
                         $($(wire_field!(write out, $part $(@ $part_kind)?);)+)?
                         $($(wire_field!(write out, $field $(@ $field_kind)?);)+)?
@@ -748,13 +751,15 @@ macro_rules! tags {
             }
 
             fn read(input: &mut Read<'_, '_>) -> DecodeResult<Self> {
-                match u8::read(input)? {
+                match <$width>::read(input)? {
                     $($tag => Ok(Self::$name $(( $(wire_field!(read input, $part $(@ $part_kind)?)?),+ ))? $({ $($field: wire_field!(read input, $field $(@ $field_kind)?)?),+ })?)),*,
                     _ => Err(invalid(concat!("unknown ", stringify!($ty), " tag"))),
                 }
             }
         }
     };
+    (wide $ty:ty { $($body:tt)* }) => { tags!(@family u16, 512, $ty { $($body)* }); };
+    ($ty:ty { $($body:tt)* }) => { tags!(@family u8, 256, $ty { $($body)* }); };
 }
 
 impl Wire for DefPath {

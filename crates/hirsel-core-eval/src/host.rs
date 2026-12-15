@@ -158,6 +158,8 @@ impl Machine<'_> {
                 | HostOp::SharedRemove
                 | HostOp::SharedDetachReader
                 | HostOp::SharedTake
+                | HostOp::SharedTakeSelected
+                | HostOp::SharedHints
                 | HostOp::SharedAddWriter
                 | HostOp::SharedRemoveWriter
                 | HostOp::SharedDetachWriter
@@ -461,6 +463,8 @@ impl Machine<'_> {
             | HostOp::SharedRemove
             | HostOp::SharedTake
             | HostOp::SharedTakeStamped
+            | HostOp::SharedHints
+            | HostOp::SharedTakeSelected
             | HostOp::SharedAddWriter
             | HostOp::SharedRemoveWriter
             | HostOp::SharedDetachWriter

@@ -64,43 +64,39 @@ pub fn visit(
     Ok(())
 }
 
-// Five one-byte tag families and the authority and returnability requirements.
-// Pad the directory row to preserve alignment of the following u32 group table.
-pub const ROW: usize = 164;
+// Five tag families, Host with 512 tags and the others with 256, then the authority and
+// returnability requirements. Pad the directory row to preserve alignment of the following
+// u32 group table.
+pub const ROW: usize = 196;
 
 impl Requirement {
     pub fn code(self) -> u16 {
         use EngineTag::*;
         match self {
-            Self::Tag(tag) => {
-                let (family, n) = match tag {
-                    Instruction(n) => (0, n),
-                    Runtime(n) => (1, n),
-                    Host(n) => (2, n),
-                    Flow(n) => (3, n),
-                    Terminator(n) => (4, n),
-                };
-                family * 256 + u16::from(n)
-            }
-            Self::CurrentByteGrant => 1280,
-            Self::StartupGetter => 1281,
-            Self::NoReturnableSymbol => 1282,
-            Self::InstalledBinding => 1283,
+            Self::Tag(Instruction(n)) => u16::from(n),
+            Self::Tag(Runtime(n)) => 256 + u16::from(n),
+            Self::Tag(Host(n)) => 512 + n,
+            Self::Tag(Flow(n)) => 1024 + u16::from(n),
+            Self::Tag(Terminator(n)) => 1280 + u16::from(n),
+            Self::CurrentByteGrant => 1536,
+            Self::StartupGetter => 1537,
+            Self::NoReturnableSymbol => 1538,
+            Self::InstalledBinding => 1539,
         }
     }
     pub(super) fn from_code(code: u16) -> Result<Self, AdmissionError> {
         use EngineTag::*;
         let n = code as u8;
-        Ok(match code / 256 {
-            0 => Self::Tag(Instruction(n)),
-            1 => Self::Tag(Runtime(n)),
-            2 => Self::Tag(Host(n)),
-            3 => Self::Tag(Flow(n)),
-            4 => Self::Tag(Terminator(n)),
-            5 if n == 0 => Self::CurrentByteGrant,
-            5 if n == 1 => Self::StartupGetter,
-            5 if n == 2 => Self::NoReturnableSymbol,
-            5 if n == 3 => Self::InstalledBinding,
+        Ok(match code {
+            0..256 => Self::Tag(Instruction(n)),
+            256..512 => Self::Tag(Runtime(n)),
+            512..1024 => Self::Tag(Host(code - 512)),
+            1024..1280 => Self::Tag(Flow(n)),
+            1280..1536 => Self::Tag(Terminator(n)),
+            1536 => Self::CurrentByteGrant,
+            1537 => Self::StartupGetter,
+            1538 => Self::NoReturnableSymbol,
+            1539 => Self::InstalledBinding,
             _ => return Err(AdmissionError::Binding("prepared engine requirement")),
         })
     }

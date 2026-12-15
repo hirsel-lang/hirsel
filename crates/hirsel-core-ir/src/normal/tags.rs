@@ -639,7 +639,7 @@ tags!(Wait {
     3 => ConnReceive { item },
 });
 
-tags!(HostOp {
+tags!(wide HostOp {
     0 => Open,
     1 => Read,
     2 => Write,
@@ -896,6 +896,8 @@ tags!(HostOp {
     253 => HubCall,
     254 => ChildCall,
     255 => SecretAgreeWith,
+    256 => SharedHints,
+    257 => SharedTakeSelected,
 });
 
 tags!(RaiseCause {

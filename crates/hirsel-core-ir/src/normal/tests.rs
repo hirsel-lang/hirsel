@@ -335,7 +335,7 @@ fn f0 = n0 g0 {
     );
     let encoded = encode(&module, FuncId(0));
     let body = hex(concat!(
-        "484952424f4459000d00",
+        "484952424f4459000e00",
         "000100010000090000000000",
         "010c61707040312f6d61696e2f66000000",
         "01000000010100010000",
@@ -346,7 +346,7 @@ fn f0 = n0 g0 {
     let hash = encoded.hash();
     assert_eq!(
         hash.0.as_slice(),
-        hex("cb456a898d76f842f2f321a9b94bdaa6cf2bc16f5c77ea6b393c9650ebe5ae25")
+        hex("058667f1c688474644d5e9679e008a20c52666d0ab75ada84167895ddcf197ce")
     );
     let identity = module.identity(module.functions[0].instance);
     let addresses = crate::address::code_groups(
@@ -361,7 +361,7 @@ fn f0 = n0 g0 {
         |group, _| {
             assert_eq!(
                 group.0.as_slice(),
-                hex("cef2fc03e7e529425bbb9de3586ea8417b8b7fbd1d4c01fb3953bdb5872aeab0"),
+                hex("4016e974c3c7b2d7084b37fedfb6ac6f76b58f505db3feb012b3cda36217e81b"),
             )
         },
     )
@@ -369,11 +369,11 @@ fn f0 = n0 g0 {
     let address = addresses[&identity];
     assert_eq!(
         address.0.as_slice(),
-        hex("fc235e2a78dcd26c5b1824e36ae3af64c929fa12a8642a9f05d1fc319a09cf35")
+        hex("75de573eda6e88c217c206405088305dc5faf26d0c200a93a7686e7c5bf2674c")
     );
     assert_eq!(
         crate::code_revision(address).0.as_slice(),
-        hex("21fb293969124dd083c6798ac62f9bf6cf54e3a2dbff16ff35fa052e9a3c7f2f")
+        hex("c87e5e961e00913d425be959d26476d31bf311aee62595381ba5ac40e01e55e2")
     );
     let widen = Identity::plain(DefPath::core("float.widen"));
     assert_eq!(

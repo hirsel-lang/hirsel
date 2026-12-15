@@ -216,6 +216,8 @@ host_ops! {
     HANDOVER_INSPECT = 250,
     HANDOVER_ADOPT = 251,
     HANDOVER_META = 252,
+    SHARED_HINTS = 253,
+    SHARED_TAKE_SELECTED = 254,
 }
 
 // Appended OpenMode ordinals; existing cases and tapes keep their numbers.

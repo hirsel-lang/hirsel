@@ -197,6 +197,8 @@ impl HostOp {
             Self::HandoverMeta => native_import::hirsel_core_host_handover_meta,
             Self::SharedDetachReader => native_import::hirsel_core_host_shared_detach_reader,
             Self::SharedTake => native_import::hirsel_core_host_shared_take,
+            Self::SharedHints => native_import::hirsel_core_host_shared_hints,
+            Self::SharedTakeSelected => native_import::hirsel_core_host_shared_take_selected,
             Self::SharedTakeStamped => native_import::hirsel_core_host_shared_take_stamped,
             Self::SharedAddWriter => native_import::hirsel_core_host_shared_add_writer,
             Self::SharedRemoveWriter => native_import::hirsel_core_host_shared_remove_writer,

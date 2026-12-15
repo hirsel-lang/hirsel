@@ -16,11 +16,11 @@ pub use record::{
     Bound, Constant, Debits, Edge, Entry, GroupRow, Member, MemberRow, Supplier, encode,
 };
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 pub fn digest(compiler: ContentHash, target: &str, bytes: &[u8]) -> ContentHash {
     ContentHash::of_parts(
-        "hirsel.prepared-library.v6",
+        "hirsel.prepared-library.v7",
         [compiler.0.as_slice(), target.as_bytes(), bytes],
     )
 }

@@ -398,7 +398,7 @@ fn every_admitted_tag_lowers_in_both_engines() {
             include_str!("operation_tags_writers.core"),
         ),
     ];
-    let mut exercised = [const { BTreeSet::new() }; 5];
+    let mut exercised = [const { BTreeSet::<u16>::new() }; 5];
     let modules = [("runtime operation probes", runtime_probes())]
         .into_iter()
         .chain(samples.into_iter().map(|(name, source)| {
@@ -428,17 +428,25 @@ fn every_admitted_tag_lowers_in_both_engines() {
             .iter()
             .filter_map(|function| function.body.as_ref())
         {
-            exercised[0].extend(body.insts.iter().map(normal::instruction_tag));
-            exercised[4].extend(body.terminators.iter().map(normal::terminator_tag));
+            exercised[0].extend(
+                body.insts
+                    .iter()
+                    .map(|i| u16::from(normal::instruction_tag(i))),
+            );
+            exercised[4].extend(
+                body.terminators
+                    .iter()
+                    .map(|t| u16::from(normal::terminator_tag(t))),
+            );
             for call in &body.calls {
                 if let Callee::Runtime(op) = call.callee {
-                    exercised[1].insert(normal::runtime_tag(&op));
+                    exercised[1].insert(u16::from(normal::runtime_tag(&op)));
                     match op {
                         RtOp::Host(op) | RtOp::Returnable(Wait::Host(op)) => {
                             exercised[2].insert(normal::host_tag(&op));
                         }
                         RtOp::Flow(op) => {
-                            exercised[3].insert(normal::flow_tag(&op));
+                            exercised[3].insert(u16::from(normal::flow_tag(&op)));
                         }
                         _ => {}
                     }
@@ -447,16 +455,20 @@ fn every_admitted_tag_lowers_in_both_engines() {
         }
     }
 
-    let families = [
-        EngineTag::Instruction,
-        EngineTag::Runtime,
-        EngineTag::Host,
-        EngineTag::Flow,
-        EngineTag::Terminator,
+    let narrow =
+        |family: fn(u8) -> EngineTag| move |number: u16| u8::try_from(number).ok().map(family);
+    let families: [&dyn Fn(u16) -> Option<EngineTag>; 5] = [
+        &narrow(EngineTag::Instruction),
+        &narrow(EngineTag::Runtime),
+        &|number| (number < 512).then_some(EngineTag::Host(number)),
+        &narrow(EngineTag::Flow),
+        &narrow(EngineTag::Terminator),
     ];
     for (family, exercised) in families.into_iter().zip(exercised) {
-        for number in 0..=u8::MAX {
-            let tag = family(number);
+        for number in 0..512 {
+            let Some(tag) = family(number) else {
+                continue;
+            };
             for backend in [Backend::Cranelift, Backend::Llvm] {
                 assert_eq!(
                     NativeSemantics.supports_tag(backend, tag),

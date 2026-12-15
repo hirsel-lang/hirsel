@@ -212,6 +212,8 @@ impl HostOp {
             HostOp::HandoverMeta => "host_handover_meta",
             HostOp::SharedDetachReader => "host_shared_detach_reader",
             HostOp::SharedTake => "host_shared_take",
+            HostOp::SharedHints => "host_shared_hints",
+            HostOp::SharedTakeSelected => "host_shared_take_selected",
             HostOp::SharedAddWriter => "host_shared_add_writer",
             HostOp::SharedRemoveWriter => "host_shared_remove_writer",
             HostOp::SharedDetachWriter => "host_shared_detach_writer",

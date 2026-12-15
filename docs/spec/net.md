@@ -2022,6 +2022,8 @@ pub fn shared_remove(mut s: SharedReceive, key: u64) -> Result[(), NetError]
 pub fn shared_detach_reader(mut s: SharedReceive, key: u64, mut residual: Bytes) -> Result[ReadHalf, NetError] waits
 pub fn shared_take(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64), NetError]
 pub fn shared_take_stamped(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64, Option[RxStamp]), NetError]
+pub fn shared_hints(mut s: SharedReceive, mut keys: List[u64]) -> Result[(u64, bool), NetError] noalloc
+pub fn shared_take_selected(mut s: SharedReceive, key: u64, mut buf: Bytes) -> Result[u64, NetError] noalloc
 pub fn shared_add_writer(mut s: SharedReceive, take w: WriteHalf, key: u64) -> Result[(), NetError]
 pub fn shared_remove_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError]
 pub fn shared_detach_writer(mut s: SharedReceive, key: u64) -> Result[WriteHalf, NetError]
@@ -2066,6 +2068,18 @@ come in stream order; across sockets they come in the order they became availabl
 socket that always has bytes does not keep the others from being taken. With nothing to
 take the result is `Error(TimedOut)`, and with no spare room in `buf` it is `Error(NoSpace)`
 before anything is read.
+
+`shared_hints` appends to `keys` the names of the read members a `shared_take` would visit
+next, in that order, without reading, spending credit or consuming an end, and returns
+`(n, more)`: `n` names appended and `more` true when more were ready than `keys` had room for.
+A name may be ready with nothing to read. `shared_take_selected` takes one piece from the
+member `key` alone, like `shared_take`, and returns `n`: `n > 0` bytes or `0` at its end,
+`Error(TimedOut)` when it has nothing now and `Error(Other(ENOENT))` for a name the set does
+not hold. Every other member keeps its place. With no spare room in `keys` or `buf` either
+returns `Error(NoSpace)` before anything is observed. Neither rearms the note: park only after
+`shared_take` returned `Error(TimedOut)`. Both return `Error(Other(OPTION_UNSUPPORTED))` for a
+set holding a member not added with `shared_add_credit` or a served member, on every engine,
+and `Error(Other(RECORDING_UNSUPPORTED))` in a recorded run.
 
 `shared_remove` closes the read half named `key` and forgets the name; bytes received on
 it and not yet taken are dropped. It returns `Ok(())` for a socket that was live or ended

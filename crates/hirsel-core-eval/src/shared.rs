@@ -542,6 +542,29 @@ impl Machine<'_> {
                 }
             }
             HostOp::SharedTake => self.shared_take(Self::shared_id(a[0]), a[1]).0,
+            HostOp::SharedHints | HostOp::SharedTakeSelected => {
+                let carrier = if op == HostOp::SharedHints {
+                    a[1]
+                } else {
+                    a[2]
+                };
+                if self.load(carrier + 16, 8) == self.load(carrier + 8, 8) {
+                    return err_signal(ERR_NO_SPACE);
+                }
+                // Served members have no selective path on any engine: refuse before issue.
+                let live = &self.host.world.shared.live;
+                if live
+                    .get(&Self::shared_id(a[0]))
+                    .is_some_and(|set| !set.members.is_empty())
+                {
+                    return err_errno(u64::from(OPTION_UNSUPPORTED));
+                }
+                if op == HostOp::SharedHints {
+                    vec![0, 0, 0, 0]
+                } else {
+                    err_errno(ENOENT)
+                }
+            }
             HostOp::SharedTakeStamped => {
                 self.store_rx_stamp(a[2], None);
                 let (row, stamp) = self.shared_take(Self::shared_id(a[0]), a[1]);

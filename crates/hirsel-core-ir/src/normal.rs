@@ -27,7 +27,7 @@ pub(crate) fn closure_hash(
     ContentHash::of_parts(crate::static_data::SCALAR_CLOSURE_DOMAIN, [&out.bytes[..]])
 }
 
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 pub const BODY_HASH_DOMAIN: &str = "hirsel.code-body.v13";
 pub const ANNEX_HASH_DOMAIN: &str = "hirsel.code-annex.v13";
 const ANNEX_MAGIC: &[u8] = b"HIRANNEX\0\x0d\x00";
@@ -65,7 +65,7 @@ const BODY_MAGIC: &[u8] = &{
 pub enum EngineTag {
     Instruction(u8),
     Runtime(u8),
-    Host(u8),
+    Host(u16),
     Flow(u8),
     Terminator(u8),
 }
@@ -94,7 +94,7 @@ pub fn runtime_tag(operation: &RtOp) -> u8 {
     operation.tag()
 }
 
-pub fn host_tag(operation: &HostOp) -> u8 {
+pub fn host_tag(operation: &HostOp) -> u16 {
     operation.tag()
 }
 

@@ -14,6 +14,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             | HostOp::SharedRemove
             | HostOp::SharedDetachReader
             | HostOp::SharedTake
+            | HostOp::SharedHints
+            | HostOp::SharedTakeSelected
             | HostOp::SharedAddWriter
             | HostOp::SharedRemoveWriter
             | HostOp::SharedDetachWriter
@@ -56,10 +58,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             | HostOp::SharedRemoveWriter
             | HostOp::SharedDetachWriter
             | HostOp::SharedTake
+            | HostOp::SharedHints
             | HostOp::SharedForget => {
                 vec![self.runtime_key(vals[0]?, n), vals[1]?]
             }
-            HostOp::SharedDetachReader => {
+            HostOp::SharedDetachReader | HostOp::SharedTakeSelected => {
                 vec![self.runtime_key(vals[0]?, n), vals[1]?, vals[2]?]
             }
             HostOp::SharedSend | HostOp::SharedCommit => {
@@ -105,6 +108,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         cx.runtime_store(payload, &[Step::Field(0)], u, value, n);
                         cx.runtime_store(payload, &[Step::Field(1)], u, written, n);
                     }
+                    HostOp::SharedHints => {
+                        cx.runtime_store(payload, &[Step::Field(0)], u, value, n);
+                        if let Some(overflow) = cx.runtime_nonzero(u, written, n) {
+                            let flag = Ty::Scalar(Scalar::Bool);
+                            cx.runtime_store(payload, &[Step::Field(1)], flag, overflow, n);
+                        }
+                    }
+                    HostOp::SharedTakeSelected => cx.runtime_store(payload, &[], u, written, n),
                     _ => {}
                 }
             },

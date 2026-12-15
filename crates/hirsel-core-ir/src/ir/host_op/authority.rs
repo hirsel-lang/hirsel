@@ -101,6 +101,8 @@ impl HostOp {
             | Self::SharedRemove
             | Self::SharedDetachReader
             | Self::SharedTake
+            | Self::SharedHints
+            | Self::SharedTakeSelected
             | Self::SharedTakeStamped
             | Self::SharedAddWriter
             | Self::SharedRemoveWriter

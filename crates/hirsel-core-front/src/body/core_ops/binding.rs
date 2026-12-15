@@ -429,6 +429,8 @@ operations! {
     ("host", "shared_remove", Lane::Runtime(Kernel::Net(HostOp::SharedRemove)), "B", "metal-shared-receive-3815", false),
     ("host", "shared_detach_reader", Lane::Runtime(Kernel::Net(HostOp::SharedDetachReader)), "B", "r7-handover-s0", false),
     ("host", "shared_take", Lane::Runtime(Kernel::Net(HostOp::SharedTake)), "B", "metal-shared-receive-3815", false),
+    ("host", "shared_hints", Lane::Runtime(Kernel::Net(HostOp::SharedHints)), "B", "net20-selective-receive", false),
+    ("host", "shared_take_selected", Lane::Runtime(Kernel::Net(HostOp::SharedTakeSelected)), "B", "net20-selective-receive", false),
     ("host", "shared_take_stamped", Lane::Runtime(Kernel::Net(HostOp::SharedTakeStamped)), "B", "p3-net1-s0", false),
     ("host", "shared_add_writer", Lane::Runtime(Kernel::Net(HostOp::SharedAddWriter)), "B", "front-send-runtime-9144", false),
     ("host", "shared_remove_writer", Lane::Runtime(Kernel::Net(HostOp::SharedRemoveWriter)), "B", "front-send-runtime-9144", false),
