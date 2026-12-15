@@ -776,3 +776,315 @@ fn head_relieves_journal_before_high_water(
     }
     Ok(())
 }
+
+// Light / unpipelined concurrency: concurrent clients send single-call
+// RunRequests messages. Relief paces cuts to at most one quantum per
+// committing turn, gates only when starting a cut at Pin (never on in-flight
+// cut stages), leaves ready arrivals coalesced into one group during in-flight
+// stages, and still finishes every cut below H_w with zero inline backpressure.
+@test
+fn head_relief_paces_single_call_turns_without_gating_in_flight(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let checkpoint = 65536u64
+    let high = checkpoint
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(1048576u64)
+    options.settings.checkpoint_bytes = Some(checkpoint)
+    let (dir, server) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(67u64))
+    let db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let mut rig = gt_rig(take db, None, tasks, clock, Migrate, trace_sink)
+    rig.head.wakes = true
+    let lease = result.unwrap(head_lease(copy_wire_head(rig.owner.head)))
+    let base = gt_version(rig)
+    let mut calls = 0u64
+    let mut peak = 0u64
+    let mut published = 0u64
+    let mut split_rounds = 0u64
+    let mut extra_releases = 0u64
+    let mut last = store.accounts(rig.head.db).journal
+    let streams = 8u32
+    let rounds = 150u64
+    for round in 0 .. rounds {
+        let mut want: Bytes = list.new()
+        let (to_head, from_head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(16u64)
+        for s in 0 .. streams {
+            let value = 2000u32 * s + int.narrow(round)
+            let mut items: List[HeadIn] = list.new()
+            list.push(
+                mut items,
+                group_request(rig, lease, GroupCall(stream: s, p: round, value: value)),
+            )
+            calls += 1u64
+            group_expected(s, round, w3c_ok(base + calls), mut want)
+            if let Error(
+                _,
+            ) = channel.try_send(
+                to_head,
+                RunRequests(Requests(to: Some(copy_port(wire_me(rig.owner))), items: take items)),
+            ) {
+                return Error("light relief: the inbox is full")
+            }
+        }
+        let _ = take to_head
+        let mut no_triggers: Option[triggers.Tables] = None
+        let mut failed_cleanup: Option[(SessionId, CloseCause)] = None
+        let _ = result
+            .unwrap(serve_head(
+            mut rig.head,
+            take from_head,
+            place_order(),
+            None,
+            mut no_triggers,
+            mut failed_cleanup,
+        ))
+        let mut rows: List[Bytes] = list.new()
+        let groups = ra_groups(rig, mut rows)
+        if list.len(rows) != int.widen(streams) {
+            return Error(
+                "light relief: round \(round) returned \(list.len(rows)) rows, expected \(streams)",
+            )
+        }
+        if groups > 1u64 {
+            split_rounds += 1u64
+            extra_releases += groups - 1u64
+        }
+        let mut got: Bytes = list.new()
+        for row in rows {
+            list.append(mut got, row)
+        }
+        if got != want {
+            return Error("light relief: round \(round) replies differ")
+        }
+        let u = store.accounts(rig.head.db).journal
+        peak = order.max(peak, u)
+        if u < last {
+            published += 1u64
+        }
+        last = u
+    }
+    let pressed = store.accounts(rig.head.db).backpressure_quanta
+    let limits = tend_limits(rig.head)
+    let backlog = match store.tend(mut rig.head.db, limits) {
+        Ok(debt) => debt.removals,
+        Error(_) => 999999u64,
+    }
+    let seen = "calls=\(calls) peak_u=\(peak) high=\(high) published=\(published) inline_quanta=\(pressed) relief_quanta=\(rig.head.upkeep.relieved) relief_turns=\(rig.head.upkeep.relief_turns) relief_gates=\(rig.head.upkeep.relief_gates) relief_max_quanta=\(rig.head.upkeep.relief_max_quanta) split_rounds=\(split_rounds) extra_releases=\(extra_releases) removal_backlog=\(backlog)"
+    if pressed != 0u64
+        || peak >= high
+        || published < 2u64
+        || backlog != 0u64
+        || rig.head.upkeep.relief_max_quanta != 1u64
+        || rig.head.upkeep.relief_turns < 2u64 * published
+        || rig.head.upkeep.relief_gates > published + 1u64
+        || extra_releases > published + 1u64 {
+        return Error("light relief: \(seen)")
+    }
+    let _ = take lease
+    drop(take rig)
+    let (take image, _) = fate_crash_unmount(take dir, take server)
+    let mut cut = take image
+    let mut plan = std.sim.world.plan(71u64)
+    std.sim.fs.crash(mut cut, mut plan)
+    let (again, again_server) = fate_crash_mount(tasks, clock, take cut, std.sim.world.plan(73u64))
+    options.settings.create = Some(false)
+    let reopened = result.unwrap(store.open(tasks, again, clock, random, options))
+    let kept = store.version(store.snapshot(reopened))
+    drop(take reopened)
+    let _ = fate_crash_unmount(take again, take again_server)
+    if kept != base + calls {
+        return Error("light relief: reopen kept \(kept), acknowledged \(base + calls)")
+    }
+    Ok(())
+}
+
+fn sb_rows(rig: W3cRig, names: Map[Bytes, u32], mut got: Bytes) {
+    while let Ok(Command(take message)) = channel.try_receive(plain_messages(rig.releases)) {
+        if let Released(Release(owed: take owed, ..)) = take message {
+            for row in owed.outcomes {
+                match row {
+                    DeliveryRow(stream: named, p: p, outcome: outcome, ..) => {
+                        let Some(n) = map.get(names, named) else {
+                            fail("sparse-to-burst: unknown stream in release")
+                        }
+                        std.codec.put_u32(mut got, n)
+                        std.codec.put_u64(mut got, p)
+                        match outcome {
+                            Immediate(value) => {
+                                let codec: std.codec.Codec[Outcome] = std.codec.of()
+                                result.unwrap(std.codec.encode(codec, mut got, value))
+                            },
+                            EncodedOutcome(raw) => list.append(mut got, raw),
+                        }
+                    },
+                    LocalDelivery(_, _, _) => fail("sparse-to-burst: expected a call row"),
+                }
+            }
+        }
+    }
+}
+
+// Sparse-to-burst transition: single-call turns run continuously into a
+// sustained 16-call burst without going idle between phases, covering both
+// transitions: (1) entering the relief zone and pacing an in-flight cut in
+// sparse mode before an abrupt burst, and (2) approaching just below the relief
+// zone in sparse mode before an abrupt burst. Every call within a wave uses a
+// distinct stream so no stream collides on head.busy while the wave runs
+// continuously. Light pacing must not shift a stall into the first busy burst
+// commit: zero inline backpressure cut quanta, gating only at Pin, burst
+// scaling > 1 quantum when needed, and full crash/reopen durability.
+@test
+fn head_relief_sparse_to_burst_avoids_backpressure(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let checkpoint = 65536u64
+    let high = checkpoint
+    let burst_width = 16u64
+    let max_streams = 640u32
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(8388608u64)
+    options.settings.checkpoint_bytes = Some(checkpoint)
+    options.settings.streams_max = Some(1024u64)
+    options.settings.streams_per_caller_max = Some(1024u64)
+    let (dir, server) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(79u64))
+    let db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let mut rig = gt_rig(take db, None, tasks, clock, Migrate, trace_sink)
+    let (to_pub, releases): (PublisherPost, PublisherInbox) = publisher_channel(1024u64, RowsOnly)
+    rig.head.out = take to_pub
+    rig.releases = take releases
+    rig.head.wakes = true
+    let lease = result.unwrap(head_lease(copy_wire_head(rig.owner.head)))
+    let base = gt_version(rig)
+    let caller = group_caller(rig)
+    let mut names: Map[Bytes, u32] = map.new()
+    let mut next_p: List[u64] = list.new()
+    for s in 0 .. max_streams {
+        map.insert(mut names, wire_stream(caller, w3c_stream(rig, s)), s)
+        list.push(mut next_p, 0u64)
+    }
+    let mut calls = 0u64
+    let sparse_waves: List[u64] = [210u64, 185u64]
+    let burst_waves: List[u64] = [20u64, 24u64]
+    for wave_idx in 0 .. list.len(sparse_waves) {
+        let sparse_count = sparse_waves[wave_idx]
+        let burst_rounds = burst_waves[wave_idx]
+        let mut want: Bytes = list.new()
+        let (to_head, from_head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(512u64)
+        let mut stream_cursor = 0u32
+        // Phase 1: sparse single-call turns queued back-to-back without going idle.
+        for r in 0 .. sparse_count {
+            let s = stream_cursor
+            stream_cursor += 1u32
+            let si: u64 = int.widen(s)
+            let p = next_p[si]
+            next_p[si] = p + 1u64
+            let mut items: List[HeadIn] = list.new()
+            list.push(
+                mut items,
+                group_request(
+                    rig,
+                    lease,
+                    GroupCall(
+                        stream: s,
+                        p: p,
+                        value: 3000u32 + int.narrow(wave_idx) * 1000u32 + int.narrow(r),
+                    ),
+                ),
+            )
+            calls += 1u64
+            group_expected(s, p, w3c_ok(base + calls), mut want)
+            if let Error(
+                _,
+            ) = channel.try_send(
+                to_head,
+                RunRequests(Requests(to: Some(copy_port(wire_me(rig.owner))), items: take items)),
+            ) {
+                return Error("sparse-to-burst: sparse inbox full")
+            }
+        }
+        // Phase 2: abrupt sustained burst (16 calls per turn) immediately following.
+        for burst in 0 .. burst_rounds {
+            let mut items: List[HeadIn] = list.new()
+            for j in 0 .. burst_width {
+                let s = stream_cursor
+                stream_cursor += 1u32
+                let si: u64 = int.widen(s)
+                let p = next_p[si]
+                next_p[si] = p + 1u64
+                let value = 4000u32
+                    + int.narrow(wave_idx) * 2000u32
+                    + int.narrow(burst) * 32u32
+                    + int.narrow(j)
+                list.push(
+                    mut items,
+                    group_request(rig, lease, GroupCall(stream: s, p: p, value: value)),
+                )
+                calls += 1u64
+                group_expected(s, p, w3c_ok(base + calls), mut want)
+            }
+            if let Error(
+                _,
+            ) = channel.try_send(
+                to_head,
+                RunRequests(Requests(to: Some(copy_port(wire_me(rig.owner))), items: take items)),
+            ) {
+                return Error("sparse-to-burst: burst inbox full")
+            }
+        }
+        let _ = take to_head
+        let mut no_triggers: Option[triggers.Tables] = None
+        let mut failed_cleanup: Option[(SessionId, CloseCause)] = None
+        let _ = result
+            .unwrap(serve_head(
+            mut rig.head,
+            take from_head,
+            place_order(),
+            None,
+            mut no_triggers,
+            mut failed_cleanup,
+        ))
+        let mut got: Bytes = list.new()
+        sb_rows(rig, names, mut got)
+        if got != want {
+            return Error(
+                "sparse-to-burst: wave \(wave_idx) replies differ (got=\(list.len(got)) want=\(list.len(want)))",
+            )
+        }
+    }
+    let pressed = store.accounts(rig.head.db).backpressure_quanta
+    let limits = tend_limits(rig.head)
+    let backlog = match store.tend(mut rig.head.db, limits) {
+        Ok(debt) => debt.removals,
+        Error(_) => 999999u64,
+    }
+    let seen = "calls=\(calls) high=\(high) inline_quanta=\(pressed) relief_quanta=\(rig.head.upkeep.relieved) relief_turns=\(rig.head.upkeep.relief_turns) relief_gates=\(rig.head.upkeep.relief_gates) max_quanta=\(rig.head.upkeep.relief_max_quanta) removal_backlog=\(backlog)"
+    if pressed != 0u64
+        || backlog != 0u64
+        || rig.head.upkeep.relieved < 32u64
+        || rig.head.upkeep.relief_gates > 8u64
+        || rig.head.upkeep.relief_max_quanta < 2u64 {
+        return Error("sparse-to-burst: \(seen)")
+    }
+    let _ = take lease
+    drop(take rig)
+    let (take image, _) = fate_crash_unmount(take dir, take server)
+    let mut cut = take image
+    let mut plan = std.sim.world.plan(83u64)
+    std.sim.fs.crash(mut cut, mut plan)
+    let (again, again_server) = fate_crash_mount(tasks, clock, take cut, std.sim.world.plan(89u64))
+    options.settings.create = Some(false)
+    let reopened = result.unwrap(store.open(tasks, again, clock, random, options))
+    let kept = store.version(store.snapshot(reopened))
+    drop(take reopened)
+    let _ = fate_crash_unmount(take again, take again_server)
+    if kept != base + calls {
+        return Error("sparse-to-burst: reopen kept \(kept), acknowledged \(base + calls)")
+    }
+    Ok(())
+}

@@ -23,7 +23,10 @@ type Upkeep {
     projected: u64,
     // The main-branch version at the last relief check, and the relief quanta run.
     relieved_at: u64,
-    relieved: u64
+    relieved: u64,
+    relief_turns: u64,
+    relief_gates: u64,
+    relief_max_quanta: u64
 }
 
 fn upkeep(take policy: operator.UpkeepPolicy) -> Upkeep {
@@ -52,6 +55,9 @@ fn upkeep(take policy: operator.UpkeepPolicy) -> Upkeep {
         projected: 0u64,
         relieved_at: 0u64,
         relieved: 0u64,
+        relief_turns: 0u64,
+        relief_gates: 0u64,
+        relief_max_quanta: 0u64,
     )
 }
 
@@ -193,9 +199,11 @@ fn interleave_projector[G: send, H: shareable + inert + send](
             < hd.upkeep.policy.project_commits {
         return Ok(false)
     }
-    // Only a quantum that runs needs earlier writes released first. An idle one
-    // still restarts the commit count, and the open group keeps growing.
-    if unreleased(hd) && store.tend_owed(mut hd.db) {
+    // Only a quantum that drains the journal (starting a cut at Pin) or reads
+    // committed state for a projector needs earlier writes released first.
+    // In-flight cut stages, file removals, and idle quanta leave any open group
+    // growing without forcing a sync.
+    if unreleased(hd) && store.tend_needs_gate(mut hd.db) {
         gate(mut hd)?
         if hd.cut {
             return Ok(true)
@@ -206,9 +214,10 @@ fn interleave_projector[G: send, H: shareable + inert + send](
 
 // TEND-6 relief: within a quarter of H_w of it, each turn that committed runs
 // the cut quanta Store paces for it, ahead of the commit count and under an
-// export lease too. As for a projector quantum, the head first closes any open
-// group and releases earlier writes once durable: a pin drains the journal
-// through the last frame sent, and must not overtake a group still in flight.
+// export lease too. Only starting a cut (`Pin`) drains the journal and needs
+// any open group closed and released once durable first; in-flight cut stages
+// read the pinned image only and leave ready arrivals coalescing in the open
+// group.
 fn relieve_turn[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
@@ -222,29 +231,37 @@ fn relieve_turn[G: send, H: shareable + inert + send](
         return Ok(false)
     }
     hd.upkeep.settled_at = None
-    if unreleased(hd) {
-        gate(mut hd)?
-        if hd.cut {
-            return Ok(true)
-        }
-    }
+    hd.upkeep.relief_turns += 1u64
     let limits = tend_limits(hd)
+    let mut ran = 0u64
     for _ in 0 .. owed {
         if !store.relief_owed(hd.db) {
             break
         }
+        if unreleased(hd) && store.relief_needs_gate(hd.db) {
+            hd.upkeep.relief_gates += 1u64
+            gate(mut hd)?
+            if hd.cut {
+                break
+            }
+        }
         hd.upkeep.relieved += 1u64
+        ran += 1u64
         let tended = store.tend(mut hd.db, limits)
         match take tended {
             Ok(take debt) => {
                 if let Cut(Install) = debt.did {
-                    upkeep_release(mut hd)?
+                    if option.is_none(hd.last) {
+                        upkeep_release(mut hd)?
+                    }
+                    break
                 }
             },
             Error(Store(Poisoned(e))) => return Error(Poisoned(e)),
             Error(_) => break,
         }
     }
+    hd.upkeep.relief_max_quanta = order.max(hd.upkeep.relief_max_quanta, ran)
     Ok(true)
 }
 
@@ -280,7 +297,7 @@ fn tend_quantum[G: send, H: shareable + inert + send](
         Error(Store(Poisoned(e))) => return Error(Poisoned(e)),
         Error(_) => {
             hd.upkeep.settled_at = None
-            if after != before {
+            if after != before && option.is_none(hd.last) {
                 upkeep_release(mut hd)?
             }
             return Ok(true)
@@ -301,7 +318,7 @@ fn tend_quantum[G: send, H: shareable + inert + send](
         Cut(Install) => true,
         _ => false,
     }
-    if installed || after != before {
+    if (installed || after != before) && option.is_none(hd.last) {
         upkeep_release(mut hd)?
     }
     Ok(true)

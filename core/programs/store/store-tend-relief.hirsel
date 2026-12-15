@@ -12,6 +12,57 @@ fn journal_high_water(db: Db) -> u64 {
     )
 }
 
+// C-5 and §13.7: a cut is due while none is in flight and `since` passed
+// `checkpoint_bytes`, or open left a replay overlay, or a projector requested
+// its publishing pin, or a projector pin release is queued and no release cut
+// was refused since (TEND-9). Due is a level.
+fn cut_due(db: Db) -> bool {
+    if let Some(_) = db.tend.flight {
+        return false
+    }
+    if let Some(_) = db.tend.pin_request {
+        return true
+    }
+    if !db.tend.releases_refused && has_pending_pin_release(db) {
+        return true
+    }
+    if !is_disk(db) {
+        return false
+    }
+    queue_accounting(disk_state(db)).since_cut > disk_state(db).options.checkpoint_bytes
+        || object_cut_due(db)
+}
+
+fn cut_owed(db: Db) -> bool {
+    match db.tend.flight {
+        Some(_) => true,
+        None => cut_due(db),
+    }
+}
+
+// Only tend may start early. An uncovered prefix from a refused pin must
+// wait for a full checkpoint interval before another automatic attempt.
+fn tend_cut_ready(db: Db) -> bool {
+    if cut_owed(db) {
+        return true
+    }
+    if !directory_journal(db) || db.accounting.tiered != 0 {
+        return false
+    }
+    let queue = queue_accounting(disk_state(db))
+    let high = journal_high_water(db)
+    // A single draft and placement with two emits takes 16 turns including Pin.
+    // Leave one more gap for a turn that crosses the threshold, including any
+    // unnoted growth since the last tend entry so a sudden burst widens the lead
+    // at once.
+    let gap = order.max(
+        db.tend.largest_gap,
+        int.saturating_sub(queue.since_cut, db.tend.last_tend_bytes),
+    )
+    let lead = order.min(high / 4, int.saturating_mul(gap, 17))
+    queue.since_cut == queue.uncovered && queue.since_cut > high - lead
+}
+
 // TEND-6 relief: U is within the largest lead, a quarter of H_w, of H_w with
 // a cut in flight, due or ready to pin early. An early pin falls inside it, and
 // U only grows until that cut publishes.
@@ -23,26 +74,90 @@ fn relief_due(db: Db) -> bool {
     queue_accounting(disk_state(db)).uncovered > high - high / 4 && tend_cut_ready(db)
 }
 
+fn note_relief_progress(mut db: Db) {
+    if !is_disk(db) {
+        return ()
+    }
+    let uncovered = queue_accounting(disk_state(db)).uncovered
+    db.tend.relief_mark = uncovered
+    db.tend.relief_seen = uncovered
+}
+
+// Conservative count of cut quanta left from the current cut stage to Install.
+fn cut_quanta_remaining(db: Db) -> u64 {
+    match view db.tend.flight {
+        None => if directory_journal(db) && db.accounting.tiered == 0 {
+            16
+        } else {
+            1
+        },
+        Some(flight) => match view flight.work {
+            WorkParticipants => 15,
+            WorkStaging(..) => 14,
+            WorkPlanning(..) => 13,
+            WorkAccount(..) => 12,
+            WorkLineage(..) => 11,
+            WorkClosure(..) => 10,
+            WorkFrames(..) => 9,
+            WorkLayout(..) => 8,
+            WorkLists(..) => 6,
+            WorkEmit(..) => 5,
+            WorkRetire(..) => 3,
+            WorkPublish(..) => 2,
+            WorkInstall(..) => 1,
+        },
+    }
+}
+
 /// Whether the journal is within a quarter of H_w of it with a cut in flight,
 /// due or ready to pin early (TEND-6). The next `tend` serves that cut.
 pub fn relief_owed(db: Db) -> bool {
     relief_due(db)
 }
 
+/// Whether the next relief `tend` quantum drains the journal and therefore
+/// requires any open Head group to be closed and durable first (TEND-6). Only
+/// starting a cut (`Pin`, or a one-quantum cut) drains the journal; stages of a
+/// cut already in flight read the pinned image only.
+pub fn relief_needs_gate(db: Db) -> bool {
+    option.is_none(db.tend.flight)
+}
+
 /// The cut quanta the owner owes after a committing turn (TEND-6): none unless
-/// relief is owed, else enough that a small cut's 16 quanta would run within
-/// half of the room left below H_w at the journal growth since the last tend
-/// entry. It keeps the bookkeeping `tend` does first.
+/// relief is owed. When starting a cut (`Pin`), returns at least 1 quantum and
+/// scales up immediately if a burst left narrow room below H_w. While a cut is
+/// in flight, paces remaining stages across the room left below H_w from
+/// uncovered journal growth accumulated since the last cut quantum, so light
+/// turns space single quanta apart while heavy bursts run proportionally more
+/// quanta and still finish before H_w. Does not shrink `largest_gap`.
 pub fn relief_quanta(mut db: Db) -> u64 {
-    let gap = note_tend_gap(mut db)
+    if !is_disk(db) {
+        return 0
+    }
+    let uncovered = queue_accounting(disk_state(db)).uncovered
+    if uncovered < db.tend.relief_mark {
+        db.tend.relief_mark = uncovered
+    }
+    if uncovered < db.tend.relief_seen {
+        db.tend.relief_seen = uncovered
+    }
+    let turn_gap = int.saturating_sub(uncovered, db.tend.relief_seen)
+    db.tend.relief_seen = uncovered
     if !relief_due(db) {
         return 0
     }
-    let room = int.saturating_sub(
-        journal_high_water(db),
-        queue_accounting(disk_state(db)).uncovered,
-    )
-    int.saturating_mul(gap, 32) / order.max(room, 1) + 1
+    let room = int.saturating_sub(journal_high_water(db), uncovered)
+    let remaining = cut_quanta_remaining(db)
+    if room == 0 {
+        return remaining
+    }
+    let pace = int.saturating_mul(remaining, 3)
+    if option.is_none(db.tend.flight) {
+        let earned = int.saturating_mul(turn_gap, pace) / room
+        return order.max(1, earned)
+    }
+    let since_quantum = int.saturating_sub(uncovered, db.tend.relief_mark)
+    int.saturating_mul(since_quantum, pace) / room
 }
 
 // A commit that hands over a frame and leaves U ≥ H_w with a cut due or in
@@ -182,4 +297,18 @@ fn note_tend_gap(mut db: Db) -> u64 {
 pub fn tend_owed(mut db: Db) -> bool {
     let _ = note_tend_gap(mut db)
     option.is_some(tend_class(db)) || follower_watched(db)
+}
+
+/// Whether the next `tend` quantum requires earlier Head writes to be closed
+/// and durable first (R4, TEND-5/6). Starting a new cut (`Pin`) and running a
+/// projector quantum need the gate; in-flight cut stages and file removals do
+/// not touch the open journal group. Keeps the bookkeeping `tend` does first.
+pub fn tend_needs_gate(mut db: Db) -> bool {
+    let _ = note_tend_gap(mut db)
+    match tend_class(db) {
+        Some(0u8) => option.is_none(db.tend.flight),
+        Some(1u8) => false,
+        Some(_) => true,
+        None => follower_watched(db),
+    }
 }

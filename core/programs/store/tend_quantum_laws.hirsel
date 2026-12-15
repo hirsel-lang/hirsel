@@ -749,3 +749,187 @@ fn disk_test_tend_cut_commits_preserve_directory_allocation(
     }
     close(take db)
 }
+
+// TEND-6 relief pacing & gating law:
+// 1. Peeking `relief_quanta` on light turns below the relief zone does not
+//    collapse `largest_gap`, so the early-pin lead stays wide.
+// 2. Starting a cut (`Pin`) needs the gate (`relief_needs_gate == true`,
+//    `tend_needs_gate == true`) and paces to 1 quantum on a light turn.
+// 3. In-flight stages do not need the gate (`relief_needs_gate == false`,
+//    `tend_needs_gate == false`) and accumulate uncovered bytes so light turns
+//    emit 0 or 1 quantum instead of firing every turn.
+// 4. An abrupt burst scales up `relief_quanta` immediately so the cut still
+//    finishes below H_w with zero backpressure quanta.
+// 5. Hard backpressure fallback still triggers and relieves when commits cross
+//    H_w without calling `tend`.
+@test
+fn disk_test_relief_quanta_paces_and_gates_only_at_pin(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let path = disk_test_directory(d)
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.checkpoint_bytes = 65536
+    let mut db = open_funded(tasks, path, c, r, options)?
+    let high = journal_high_water(db)
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let limits = Limits(rows: 64, byte_limit: 262144, postings: 4096)
+    let mut next_key = 0u64
+    // 1. Build a real gap via one tend entry, then commit single-row turns while
+    //    peeking `relief_quanta` each turn until entering the relief zone.
+    for _ in 0u64 .. 32 {
+        if !typed_put(mut db, t, next_key, splitmix64(next_key)) {
+            fail("TEND-6 relief law: initial commit failed")
+        }
+        next_key += 1
+    }
+    let _ = tend_needs_gate(mut db)
+    let gap_before = db.tend.largest_gap
+    if gap_before == 0 {
+        fail("TEND-6 relief law: expected non-zero largest_gap after initial batch")
+    }
+    while !relief_owed(db) limit 2048 {
+        if !typed_put(mut db, t, next_key, splitmix64(next_key)) {
+            fail("TEND-6 relief law: light commit failed")
+        }
+        next_key += 1
+        let q = relief_quanta(mut db)
+        if q != 0 {
+            if !relief_owed(db) {
+                fail("TEND-6 relief law: relief_quanta returned non-zero outside relief zone")
+            }
+            if q > 1 {
+                fail("TEND-6 relief law: light Pin turn requested \(q) quanta")
+            }
+            break
+        }
+    }
+    if db.tend.largest_gap < gap_before {
+        fail("TEND-6 relief law: relief_quanta shrank largest_gap")
+    }
+    if !relief_owed(db) || !relief_needs_gate(db) || !tend_needs_gate(mut db) {
+        fail("TEND-6 relief law: expected Pin to be owed and require the gate")
+    }
+    let pin_debt = match tend(mut db, limits) {
+        Ok(debt) => debt,
+        Error(take problem) => return Error(projector_refusal(take problem)),
+    }
+    match pin_debt.did {
+        Cut(Pin) => (),
+        _ => fail("TEND-6 relief law: expected Cut(Pin) on first relief quantum"),
+    }
+    if relief_needs_gate(db) || tend_needs_gate(mut db) {
+        fail("TEND-6 relief law: in-flight cut stage must not require the gate")
+    }
+    // 2. Light turns while in flight: must see skipped (0) turns and never > 1 quantum.
+    let mut skipped = 0u64
+    let mut stepped = 0u64
+    for _ in 0u64 .. 64 {
+        if !relief_owed(db) || option.is_none(db.tend.flight) {
+            break
+        }
+        if !typed_put(mut db, t, next_key, splitmix64(next_key)) {
+            fail("TEND-6 relief law: in-flight light commit failed")
+        }
+        next_key += 1
+        let q = relief_quanta(mut db)
+        if q == 0 {
+            skipped += 1
+        } else if q > 1 {
+            fail("TEND-6 relief law: light in-flight turn requested \(q) quanta")
+        } else {
+            if relief_needs_gate(db) {
+                fail("TEND-6 relief law: in-flight stage requested gate")
+            }
+            let _ = match tend(mut db, limits) {
+                Ok(debt) => debt,
+                Error(take problem) => return Error(projector_refusal(take problem)),
+            }
+            stepped += 1
+        }
+    }
+    if skipped == 0 || stepped == 0 {
+        fail(
+            "TEND-6 relief law: expected both skipped (\(skipped)) and paced (\(stepped)) light turns",
+        )
+    }
+    // 3. Abrupt burst while still in flight: scales up quanta and finishes before H_w.
+    if option.is_some(db.tend.flight) {
+        let burst_end = next_key + 128
+        let committed = run(
+            mut db,
+            None,
+            (copy_env(t), next_key, burst_end),
+            fn(mut tx: Tx, env: (Table[u64, u64], u64, u64)) -> Result[(), Error] {
+                for k in env.1 .. env.2 {
+                    put(mut tx, env.0, k, splitmix64(k))?
+                }
+                Ok(())
+            },
+        )?
+        if let Committed(_) = committed {} else {
+            fail("TEND-6 relief law: burst commit failed")
+        }
+        next_key = burst_end
+        let burst_q = relief_quanta(mut db)
+        if burst_q < 2 {
+            fail("TEND-6 relief law: burst turn only earned \(burst_q) quanta")
+        }
+        for _ in 0 .. burst_q {
+            if !relief_owed(db) {
+                break
+            }
+            let debt = match tend(mut db, limits) {
+                Ok(debt) => debt,
+                Error(take problem) => return Error(projector_refusal(take problem)),
+            }
+            if let Cut(Install) = debt.did {
+                break
+            }
+        }
+        while option.is_some(db.tend.flight) limit 32 {
+            let _ = match tend(mut db, limits) {
+                Ok(debt) => debt,
+                Error(take problem) => return Error(projector_refusal(take problem)),
+            }
+        }
+    }
+    if accounts(db).backpressure_quanta != 0 {
+        fail("TEND-6 relief law: relief path triggered inline backpressure")
+    }
+    // 4. Hard backpressure fallback: committing past H_w without calling tend
+    //    must still trigger inline backpressure and bring U back below H_w.
+    let mut crossed = false
+    for _ in 0u64 .. 256 {
+        let end = next_key + 128
+        let committed = run(
+            mut db,
+            None,
+            (copy_env(t), next_key, end),
+            fn(mut tx: Tx, env: (Table[u64, u64], u64, u64)) -> Result[(), Error] {
+                for k in env.1 .. env.2 {
+                    put(mut tx, env.0, k, splitmix64(k))?
+                }
+                Ok(())
+            },
+        )?
+        if let Committed(_) = committed {} else {
+            fail("TEND-6 relief law: backpressure commit failed")
+        }
+        next_key = end
+        if accounts(db).backpressure_quanta != 0 {
+            crossed = true
+            break
+        }
+    }
+    if !crossed {
+        fail("TEND-6 relief law: untended commits never triggered backpressure fallback")
+    }
+    if accounts(db).journal >= high {
+        fail("TEND-6 relief law: backpressure left U at or above H_w")
+    }
+    close(take db)
+}
