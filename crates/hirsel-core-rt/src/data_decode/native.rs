@@ -21,10 +21,16 @@
 //! `alloc` and `block` is refused, and the product is that refusal whatever
 //! status the component returns, so a component that drops a refusal cannot
 //! commit past it. A `free` the call's ledger does not match is a component
-//! fault, never undefined behaviour.
+//! fault, never undefined behaviour. Every host allocation the providers make
+//! is fallible: an exhausted host allocator is [`HOST_MEMORY`], never an abort.
+//!
+//! The entry runs on the task's own stack. Before entering it the host proves
+//! [`STACK_ROOM`] of writable, guarded stack below its call, or refuses the
+//! decode with the run stop `Stack` without entering it.
 use super::boundary::{Admit, Call, Component, Failure, Product, Refused, Workspace};
 use super::witness::Digest;
 use hirsel_data::image::{BlockImage, Image};
+use hirsel_rt_kernel::{stack_guard::StackKind, worker_fault};
 use std::alloc::Layout;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -118,6 +124,30 @@ pub struct NativeReturn {
     pub validator_steps: u64,
     /// The refusal a [`CAPACITY`] status reports.
     pub capacity: Capacity,
+}
+
+/// The stack the entry needs below the host's call into it: its checked
+/// budget, two frames past the check and the providers' own calls.
+pub const STACK_ROOM: usize = hirsel_core_layout::component::STACK_ROOM as usize;
+
+/// Prove `bytes` of writable stack below this frame on a guarded stack. An
+/// unguarded stack (no worker slot, no current task) has no bound to check,
+/// so it is refused too: [`worker_fault::room`] alone would pass it.
+pub(super) fn preflight(bytes: usize) -> Result<(), Failure> {
+    let guarded = worker_fault::current_slot().is_some_and(|slot| {
+        let (_, guard_end, _, kind) = slot.bounds();
+        kind != StackKind::None && guard_end != 0
+    });
+    if !guarded {
+        return Err(Failure::Refused(Refused::Stack));
+    }
+    worker_fault::room(bytes).map_err(|stop| {
+        Failure::Refused(if stop.name() == "HostMemory" {
+            Refused::HostMemory
+        } else {
+            Refused::Stack
+        })
+    })
 }
 
 /// The component's exported entry.
@@ -241,6 +271,12 @@ pub unsafe extern "C" fn hirsel_data_decode_alloc(
         s.workspace.release(size);
         return s.refuse(Failure::Refused(Refused::HostMemory));
     };
+    if s.held.try_reserve(1).is_err() {
+        // SAFETY: `p` was just allocated at `layout` and never handed out.
+        unsafe { std::alloc::dealloc(p, layout) };
+        s.workspace.release(size);
+        return s.refuse(Failure::Refused(Refused::HostMemory));
+    }
     s.held.insert(p as usize, layout);
     // SAFETY: as this provider's contract.
     unsafe { out.write(p) };
@@ -293,12 +329,17 @@ pub unsafe extern "C" fn hirsel_data_decode_block(s: *mut c_void, b: *const Nati
     if s.copies.reserve(b.bytes.len).is_err() {
         return s.refuse(Failure::Refused(Refused::HostMemory));
     }
-    let bytes = if b.bytes.len == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: `len` initialized bytes at `data`, per the ABI.
-        unsafe { std::slice::from_raw_parts(b.bytes.data, b.bytes.len as usize) }.to_vec()
-    };
+    let mut bytes = Vec::new();
+    let len = usize::try_from(b.bytes.len).unwrap_or(usize::MAX);
+    if bytes.try_reserve_exact(len).is_err() || s.blocks.try_reserve(1).is_err() {
+        s.copies.release(b.bytes.len);
+        return s.refuse(Failure::Refused(Refused::HostMemory));
+    }
+    if len != 0 {
+        // SAFETY: `len` initialized bytes at `data`, per the ABI; `bytes` has
+        // room for them.
+        bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(b.bytes.data, len) });
+    }
     let index = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
     s.blocks.push(BlockImage {
         bytes,
@@ -317,6 +358,12 @@ impl Component for Native {
     }
 
     fn run(&mut self, call: Call<'_>, admit: &mut Admit<'_>) -> Product {
+        if let Err(failure) = preflight(STACK_ROOM) {
+            return Product {
+                validator_steps: 0,
+                result: Err(failure),
+            };
+        }
         let l = call.limits;
         let mut s = State {
             admit,
@@ -366,5 +413,65 @@ impl Component for Native {
             validator_steps: ret.validator_steps,
             result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unguarded_stack_is_refused_before_entry_whatever_room_it_has() {
+        // A plain test thread has no worker slot and no task: room() alone
+        // passes it, so only the guard check stands between it and the entry.
+        assert_eq!(worker_fault::room(STACK_ROOM).map_err(|_| ()), Ok(()));
+        assert_eq!(preflight(0), Err(Failure::Refused(Refused::Stack)));
+        assert_eq!(preflight(STACK_ROOM), Err(Failure::Refused(Refused::Stack)));
+    }
+
+    #[test]
+    fn a_copy_the_host_cannot_hold_is_refused_as_host_memory_without_aborting() {
+        let mut admit = |_: u64| Ok(());
+        let mut workspace = Workspace::new(u64::MAX);
+        let mut s = State {
+            admit: &mut admit,
+            workspace: &mut workspace,
+            copies: Workspace::new(u64::MAX),
+            blocks: Vec::new(),
+            held: HashMap::new(),
+            poisoned: None,
+        };
+        let state: *mut c_void = (&raw mut s).cast();
+        // Within both allowances, but past `isize::MAX`: no host allocation
+        // can hold it, and an infallible copy would abort on capacity
+        // overflow. It is never read, so `data` may dangle.
+        let huge = 1u64 << 63;
+        let b = NativeBlock {
+            bytes: Bytes {
+                data: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: huge,
+            },
+            align: 8,
+            charge: huge,
+            graph: 0,
+            parent: ROOT,
+            offset: 0,
+        };
+        // SAFETY: `state` is the live call state; `b` is a live block.
+        assert_eq!(unsafe { hirsel_data_decode_block(state, &b) }, REFUSED);
+        assert_eq!(s.poisoned, Some(Failure::Refused(Refused::HostMemory)));
+        assert!(s.blocks.is_empty());
+        // The refused copy's allowance came back whole.
+        assert_eq!(s.copies.reserve(u64::MAX).map_err(|_| ()), Ok(()));
+        // The workspace path refuses the same way and keeps its ledger empty.
+        s.poisoned = None;
+        let mut p = std::ptr::null_mut();
+        // SAFETY: as above; `p` is writable.
+        assert_eq!(
+            unsafe { hirsel_data_decode_alloc(state, huge, 8, &mut p) },
+            REFUSED
+        );
+        assert_eq!(s.poisoned, Some(Failure::Refused(Refused::HostMemory)));
+        assert!(s.held.is_empty());
     }
 }

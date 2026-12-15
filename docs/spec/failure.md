@@ -255,7 +255,7 @@ ends its runtime generation, and the stop's name is reported to the embedder:
 
 | stop | name |
 |---|---|
-| engine code exhausts a task stack's engine reserve (FAIL-17) | `Stack` |
+| engine code exhausts a task stack's engine reserve (FAIL-17), or a data decode cannot prove the guarded stack its linked component needs before entering it | `Stack` |
 | every task waits on another task (a join, a channel send or receive, an abandon, or an operation on a virtual provider whose call its server has not answered), no timer is pending and no provider operation or issued foreign `waits` call ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)) is outstanding | `Deadlock` |
 | a counted value's holders would pass `2^64 − 1` | `CountOverflow` |
 | a channel's senders would pass `2^64 − 1` | `ChannelSenders` |

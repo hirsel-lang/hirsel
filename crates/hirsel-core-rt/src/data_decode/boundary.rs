@@ -85,7 +85,12 @@ pub struct Call<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     HostMemory,
-    Capacity { requested: u64, available: u64 },
+    /// The host could not prove the component's stack before entering it.
+    Stack,
+    Capacity {
+        requested: u64,
+        available: u64,
+    },
 }
 
 /// Why a component returned no plan.

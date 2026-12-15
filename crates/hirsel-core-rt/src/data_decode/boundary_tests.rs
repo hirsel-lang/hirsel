@@ -663,6 +663,14 @@ mod native_abi {
         static STATUS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     }
 
+    #[test]
+    fn a_task_stack_proves_the_component_room_and_refuses_more_than_it_has() {
+        use crate::data_decode::native::{STACK_ROOM, preflight};
+        let (room, past) = in_task(|_| (preflight(STACK_ROOM), preflight(64 << 20)));
+        assert_eq!(room, Ok(()));
+        assert_eq!(past, Err(Failure::Refused(Refused::Stack)));
+    }
+
     fn ending(status: u8, bytes: u64, steps: u64) -> Seen {
         STATUS.with(|s| s.set(status));
         native(ends, bytes, steps)

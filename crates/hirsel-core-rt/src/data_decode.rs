@@ -174,6 +174,7 @@ fn faulted() -> ! {
 fn refusal(cx: &mut Context, refused: Refused, site: u64) -> u8 {
     match refused {
         Refused::HostMemory => hirsel_rt_kernel::run_stop::stop_static(b"HostMemory"),
+        Refused::Stack => hirsel_rt_kernel::run_stop::stop_static(b"Stack"),
         Refused::Capacity {
             requested,
             available,
