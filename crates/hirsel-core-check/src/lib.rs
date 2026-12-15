@@ -1,8 +1,8 @@
 //! Check explicit source and signature snapshots into checked products, with no code generation engine.
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
-#[macro_use]
-mod prints;
+#[macro_use(eprintln)]
+extern crate hirsel_guard;
 pub mod checked;
 pub use checked::Driver;
 pub use hirsel_core_ids::module_build::ExportSelection;

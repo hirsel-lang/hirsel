@@ -1,8 +1,8 @@
 //! Compile explicit source and signature snapshots into published products.
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
-#[macro_use]
-mod prints;
+#[macro_use(eprint, eprintln, println)]
+extern crate hirsel_guard;
 pub mod app;
 #[cfg(test)]
 mod carried_law;

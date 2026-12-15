@@ -151,3 +151,30 @@ pub fn write(error: bool, text: std::fmt::Arguments<'_>) {
     };
     stream.write_fmt(text).expect("a Vec takes every write");
 }
+
+// Crates that import these with `#[macro_use(...)] extern crate hirsel_guard;` route
+// those prints through `write` in place of `std`'s macros.
+#[macro_export]
+macro_rules! eprint {
+    ($($arg:tt)*) => {
+        $crate::output::write(true, format_args!($($arg)*))
+    };
+}
+#[macro_export]
+macro_rules! eprintln {
+    () => {
+        $crate::output::write(true, format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::output::write(true, format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+#[macro_export]
+macro_rules! println {
+    () => {
+        $crate::output::write(false, format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::output::write(false, format_args!("{}\n", format_args!($($arg)*)))
+    };
+}

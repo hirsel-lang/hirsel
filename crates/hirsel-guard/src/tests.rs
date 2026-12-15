@@ -1,4 +1,5 @@
 use super::*;
+use std::println;
 use std::process::{Command, Output};
 
 const CHILD: &str = "HIRSEL_GUARD_TEST_CHILD";
