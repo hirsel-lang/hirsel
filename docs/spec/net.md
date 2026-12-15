@@ -2077,7 +2077,9 @@ member `key` alone, like `shared_take`, and returns `n`: `n > 0` bytes or `0` at
 `Error(TimedOut)` when it has nothing now and `Error(Other(ENOENT))` for a name the set does
 not hold. Every other member keeps its place. With no spare room in `keys` or `buf` either
 returns `Error(NoSpace)` before anything is observed. Neither rearms the note: park only after
-`shared_take` returned `Error(TimedOut)`. Both return `Error(Other(OPTION_UNSUPPORTED))` for a
+`shared_take` returned `Error(TimedOut)`, or after `shared_writable` returned `Error(TimedOut)`
+(under the note rule below) followed by a complete `shared_hints` check that sees no ready
+members. Both return `Error(Other(OPTION_UNSUPPORTED))` for a
 set holding a member not added with `shared_add_credit` or a served member, on every engine,
 and `Error(Other(RECORDING_UNSUPPORTED))` in a recorded run.
 

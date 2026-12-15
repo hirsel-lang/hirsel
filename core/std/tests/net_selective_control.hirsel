@@ -788,3 +788,608 @@ fn class_set_control_loopback_priority_and_monotonic_keys(
     let _ = take listener
     true
 }
+
+// Stale selection decisions are refused with StaleDecision after deferral,
+// reclassification, rank or credit updates, wrong-ticket use, or consumption.
+// expect: run selective_stale_decision_refused_after_deferral_reclassification_and_take() = true
+fn selective_stale_decision_refused_after_deferral_reclassification_and_take() -> bool {
+    let mut classes: List[net.ServiceClass] = list.with_capacity(2)
+    list.push(mut classes, net.ServiceClass(round_budget_bytes: 5, max_take_bytes: 3))
+    list.push(mut classes, net.ServiceClass(round_budget_bytes: 16, max_take_bytes: 8))
+    let mut sched = result.unwrap(net.new_select_scheduler(LiveRun, classes, 4))
+    let a = result.unwrap(net.select_admit_member(mut sched, 1, CreditNativePlain, 0, 10, 64))
+    let b = result.unwrap(net.select_admit_member(mut sched, 2, CreditNativePlain, 1, 10, 64))
+    let hints = hints_2(net.selective_ticket_host_key(a), net.selective_ticket_host_key(b))
+
+    // Before any selection, select_decision_cap refuses with StaleDecision.
+    match net.select_decision_cap(sched, a, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+
+    match result.unwrap(net.select_next(mut sched, hints, false)) {
+        SelectMember(t, _, cls, cap) => {
+            if t != a || cls != 0 || cap != 3 {
+                return false
+            }
+        },
+        _ => return false,
+    }
+    if result.unwrap(net.select_decision_cap(sched, a, 64)) != 3
+        || result.unwrap(net.select_decision_cap(sched, a, 2)) != 2 {
+        return false
+    }
+    match net.select_decision_cap(sched, b, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+
+    // Deferral invalidates pending decision even if immediately cleared.
+    result.unwrap(net.select_set_deferred(mut sched, a, true))
+    match net.select_decision_cap(sched, a, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+    result.unwrap(net.select_set_deferred(mut sched, a, false))
+    match net.select_decision_cap(sched, a, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+
+    // Reclassification of the chosen member or a peer invalidates the decision.
+    let _ = result.unwrap(net.select_next(mut sched, hints, false))
+    result.unwrap(net.select_set_class(mut sched, a, 1))
+    match net.select_decision_cap(sched, a, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+    result.unwrap(net.select_set_class(mut sched, a, 0))
+    let _ = result.unwrap(net.select_next(mut sched, hints, false))
+    result.unwrap(net.select_set_class(mut sched, b, 0))
+    match net.select_decision_cap(sched, a, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+    result.unwrap(net.select_set_class(mut sched, b, 1))
+
+    // Rank update, credit update, and consumption each invalidate the decision.
+    let _ = result.unwrap(net.select_next(mut sched, hints, false))
+    result.unwrap(net.select_set_rank(mut sched, a, 1))
+    match net.select_decision_cap(sched, a, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+    let _ = result.unwrap(net.select_next(mut sched, hints, false))
+    result.unwrap(net.select_set_credit(mut sched, a, 64))
+    match net.select_decision_cap(sched, a, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+    let _ = result.unwrap(net.select_next(mut sched, hints, false))
+    let _ = result.unwrap(net.select_on_take_bytes(mut sched, a, 3))
+    match net.select_decision_cap(sched, a, 64) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+    // Second take in the same round is capped to the 2 remaining round bytes.
+    match result.unwrap(net.select_next(mut sched, hints, false)) {
+        SelectMember(t, _, 0, cap) => t == a && cap == 2,
+        _ => false,
+    }
+}
+
+// Live loopback law proving exact byte-cap enforcement before host issue:
+// - Ready high-class socket with 32 bytes, credit 64, output spare 64,
+//   max_take = 3, round = 5 with a lower class ready:
+//   take 1 == 3 bytes, take 2 == 2 bytes, turn 3 serves lower class,
+// - Stale decisions after deferral and reclassification refuse with
+//   StaleDecision and read 0 bytes,
+// - All 27 residual bytes arrive in exact stream order and host-side residual
+//   credit is proven to be exact 59 bytes.
+// test-native-only: host-capability: exercises native selective byte caps over loopback sockets.
+// test-net: Connect 127.0.0.0/8 1-65535
+// test-net: Listen 127.0.0.0/8 1-65535
+// expect: run selective_set_loopback_exact_byte_caps_and_stale_decisions(network) = true
+fn selective_set_loopback_exact_byte_caps_and_stale_decisions(
+    n: Net,
+    _clock: Clock,
+    _tasks: Tasks,
+) -> bool waits {
+    let (listening, addr) = result.unwrap(host.listen(n, net.localhost(0), 16))
+    let mut listener = take listening
+    let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(8)
+
+    let mut classes: List[net.ServiceClass] = list.with_capacity(2)
+    list.push(mut classes, net.ServiceClass(round_budget_bytes: 5, max_take_bytes: 3))
+    list.push(mut classes, net.ServiceClass(round_budget_bytes: 16, max_take_bytes: 8))
+    let mut set = result.unwrap(net.new_selective_set(notes, 77, LiveRun, classes, 4))
+
+    let (r_lo, w_lo_init) = loopback_pair(n, mut listener, addr)
+    let (r_hi, w_hi_init) = loopback_pair(n, mut listener, addr)
+    let mut w_lo = take w_lo_init
+    let mut w_hi = take w_hi_init
+
+    // Send before add so both sockets have bytes queued in the kernel and enter
+    // the ready list deterministically ahead of the first step. Sending 7 bytes
+    // (< class 1 max_take 8) drains t_lo in one short read with no dry follow-up.
+    loopback_send(mut w_lo, b"LOWCLAS")
+    loopback_send(mut w_hi, b"0123456789abcdefghijklmnopqrstuv")
+
+    let t_lo = result.unwrap(net.selective_add(mut set, take r_lo, 10, CreditNativePlain, 1, 0, 64))
+    let t_hi = result.unwrap(net.selective_add(mut set, take r_hi, 20, CreditNativePlain, 0, 0, 64))
+
+    // Output buffer has 64 bytes of spare room (> max_take 3 and > round 5).
+    let mut out: Bytes = list.with_capacity(64)
+    let mut writers: List[(u64, u64)] = list.with_capacity(4)
+
+    // Take 1: capped to max_take == 3 despite 32 ready bytes, 64 credit, 64 out spare.
+    match result.unwrap(net.selective_step(mut set, mut out)) {
+        Some(SelectiveBytes(t, 0, n1)) => {
+            if t != t_hi || n1 != 3 || out != b"012" {
+                return false
+            }
+        },
+        _ => return false,
+    }
+    if result.unwrap(net.selective_member_info(set, t_hi)).credit != 61
+        || result.unwrap(net.selective_class_remaining(set, 0)) != 2 {
+        return false
+    }
+
+    // Take 2: capped to class_remaining == 2 despite max_take 3 and 64 out spare.
+    list.clear(mut out)
+    match result.unwrap(net.selective_step(mut set, mut out)) {
+        Some(SelectiveBytes(t, 0, n2)) => {
+            if t != t_hi || n2 != 2 || out != b"34" {
+                return false
+            }
+        },
+        _ => return false,
+    }
+    if result.unwrap(net.selective_member_info(set, t_hi)).credit != 59
+        || result.unwrap(net.selective_class_remaining(set, 0)) != 0 {
+        return false
+    }
+
+    // Turn 3: high class spent its 5-byte round budget -> lower class gets a turn.
+    list.clear(mut out)
+    match result.unwrap(net.selective_step(mut set, mut out)) {
+        Some(SelectiveBytes(t, 1, n3)) => {
+            if t != t_lo || n3 != 7 || out != b"LOWCLAS" {
+                return false
+            }
+        },
+        _ => return false,
+    }
+
+    // Stale decision after deferral: refuses with StaleDecision and reads 0 bytes.
+    match result.unwrap(net.selective_discover_and_select(mut set)) {
+        SelectMember(t, _, 0, cap) => {
+            if t != t_hi || cap != 3 {
+                return false
+            }
+        },
+        _ => return false,
+    }
+    result.unwrap(net.selective_set_deferred(mut set, t_hi, true))
+    list.clear(mut out)
+    match net.selective_take(mut set, t_hi, mut out) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+    if list.len(out) != 0 || result.unwrap(net.selective_member_info(set, t_hi)).credit != 59 {
+        return false
+    }
+    // Clearing deferral without re-selecting still refuses the old decision.
+    result.unwrap(net.selective_set_deferred(mut set, t_hi, false))
+    match net.selective_take(mut set, t_hi, mut out) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+
+    // Stale decision after reclassification: refuses with StaleDecision and reads 0 bytes.
+    match result.unwrap(net.selective_discover_and_select(mut set)) {
+        SelectMember(t, _, 0, cap) => {
+            if t != t_hi || cap != 3 {
+                return false
+            }
+        },
+        _ => return false,
+    }
+    result.unwrap(net.selective_set_class(mut set, t_hi, 1))
+    list.clear(mut out)
+    match net.selective_take(mut set, t_hi, mut out) {
+        Error(StaleDecision) => {},
+        _ => return false,
+    }
+    if list.len(out) != 0 || result.unwrap(net.selective_member_info(set, t_hi)).credit != 59 {
+        return false
+    }
+    result.unwrap(net.selective_set_class(mut set, t_hi, 0))
+
+    // Drain the exact 27 residual bytes of the original 32-byte burst.
+    let mut residual: Bytes = list.with_capacity(32)
+    while list.len(residual) < 27 {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveBytes(t, 0, count)) => {
+                if t != t_hi || count == 0 || count > 3 {
+                    return false
+                }
+                list.append(mut residual, out)
+            },
+            Some(SelectiveWouldBlock(_, _)) => {},
+            Some(_) => return false,
+            None => {
+                list.clear(mut writers)
+                match result.unwrap(net.selective_prepare_park(mut set, mut writers)) {
+                    ReadyToPark => {
+                        let _ = result.unwrap(channel.receive(noted))
+                        net.selective_on_note(mut set)
+                    },
+                    WorkAvailable => {},
+                    _ => return false,
+                }
+            },
+        }
+    }
+    if residual != b"56789abcdefghijklmnopqrstuv"
+        || result.unwrap(net.selective_member_info(set, t_hi)).credit != 32 {
+        return false
+    }
+
+    // Prove host-side residual credit matches exact 59 (32 remaining now):
+    // send 36 more bytes; host must deliver exactly 32 and pause at 0 credit,
+    // leaving the trailing 4 bytes intact until credit is granted.
+    loopback_send(mut w_hi, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345TAIL")
+    let mut credit_burst: Bytes = list.with_capacity(40)
+    while list.len(credit_burst) < 32 {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveBytes(t, 0, count)) => {
+                if t != t_hi || count == 0 || count > 3 {
+                    return false
+                }
+                list.append(mut credit_burst, out)
+            },
+            Some(SelectiveWouldBlock(_, _)) => {},
+            Some(_) => return false,
+            None => {
+                list.clear(mut writers)
+                match result.unwrap(net.selective_prepare_park(mut set, mut writers)) {
+                    ReadyToPark => {
+                        let _ = result.unwrap(channel.receive(noted))
+                        net.selective_on_note(mut set)
+                    },
+                    WorkAvailable => {},
+                    _ => return false,
+                }
+            },
+        }
+    }
+    if credit_burst != b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+        || result.unwrap(net.selective_member_info(set, t_hi)).credit != 0 {
+        return false
+    }
+    // At 0 host credit, t_hi must not be discoverable despite 4 unread bytes.
+    match result.unwrap(net.selective_discover_and_select(mut set)) {
+        EmptyDiscovery => {},
+        SelectMember(t, _, _, _) => {
+            if t == t_hi {
+                return false
+            }
+        },
+        HintsOverflow(_) => return false,
+    }
+
+    // Grant 4 bytes of credit and verify the exact trailing 4 bytes arrive.
+    result.unwrap(net.selective_credit(mut set, t_hi, 4))
+    let mut tail: Bytes = list.with_capacity(8)
+    while list.len(tail) < 4 {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveBytes(t, 0, count)) => {
+                if t != t_hi || count == 0 || count > 3 {
+                    return false
+                }
+                list.append(mut tail, out)
+            },
+            Some(SelectiveWouldBlock(_, _)) => {},
+            Some(_) => return false,
+            None => {
+                list.clear(mut writers)
+                match result.unwrap(net.selective_prepare_park(mut set, mut writers)) {
+                    ReadyToPark => {
+                        let _ = result.unwrap(channel.receive(noted))
+                        net.selective_on_note(mut set)
+                    },
+                    WorkAvailable => {},
+                    _ => return false,
+                }
+            },
+        }
+    }
+
+    let ok_credit = result.unwrap(net.selective_member_info(set, t_hi)).credit == 0
+    let _ = take w_lo
+    let _ = take w_hi
+    let _ = take set
+    let _ = take listener
+    tail == b"TAIL" && ok_credit
+}
+
+type SelectiveWindowPeer: send {
+    w: WriteHalf,
+    clock: Clock,
+    go: Receiver[u64],
+    ack: Sender[u64]
+}
+
+fn selective_window_peer(take input: SelectiveWindowPeer) -> bool waits {
+    let SelectiveWindowPeer(w: w_init, clock, go, ack) = take input
+    let mut w = take w_init
+
+    let _ = result.unwrap(channel.receive(go))
+    loopback_send(mut w, b"INIT")
+    result.unwrap(channel.send(ack, 1))
+
+    let _ = result.unwrap(channel.receive(go))
+    loopback_send(mut w, b"RACE_IN_WINDOW")
+    host.sleep_until(clock, host.mono_ns(clock) + 2000000u64)
+    result.unwrap(channel.send(ack, 2))
+
+    let _ = result.unwrap(channel.receive(go))
+    host.sleep_until(clock, host.mono_ns(clock) + 5000000u64)
+    loopback_send(mut w, b"POST_PARK_WAKE")
+    let _ = take w
+    result.unwrap(channel.send(ack, 3))
+    true
+}
+
+// Live loopback law proving the nonconsuming shared_writable -> TimedOut rearm
+// plus post-rearm complete shared_hints recheck across the unarmed window with
+// both pending deferred bytes (credit 0) and racing/post-park arrivals:
+// - zero lost wake on in-window racing arrival (caught as WorkAvailable),
+// - zero lost wake on post-park arrival + EOF (note wakes ReadyToPark),
+// - zero consumption of pending deferred bytes.
+// test-native-only: host-capability: exercises park rearm window over loopback sockets.
+// test-net: Connect 127.0.0.0/8 1-65535
+// test-net: Listen 127.0.0.0/8 1-65535
+// expect: run selective_set_loopback_park_rearm_window_with_deferred_and_race(network) = true
+fn selective_set_loopback_park_rearm_window_with_deferred_and_race(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> bool waits {
+    let (listening, addr) = result.unwrap(host.listen(n, net.localhost(0), 16))
+    let mut listener = take listening
+    let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(8)
+
+    let mut classes: List[net.ServiceClass] = list.with_capacity(2)
+    list.push(mut classes, net.ServiceClass(round_budget_bytes: 16, max_take_bytes: 8))
+    list.push(mut classes, net.ServiceClass(round_budget_bytes: 16, max_take_bytes: 8))
+    let mut set = result.unwrap(net.new_selective_set(notes, 99, LiveRun, classes, 4))
+
+    let (r_def, w_def_init) = loopback_pair(n, mut listener, addr)
+    let (r_act, w_act_init) = loopback_pair(n, mut listener, addr)
+    let mut w_def = take w_def_init
+
+    let t_def = result
+        .unwrap(net.selective_add(mut set, take r_def, 1, CreditNativePlain, 0, 0, 64))
+    let t_act = result
+        .unwrap(net.selective_add(mut set, take r_act, 2, CreditNativePlain, 1, 0, 64))
+
+    let (go_tx, go_rx): (Sender[u64], Receiver[u64]) = channel.new(4)
+    let (ack_tx, ack_rx): (Sender[u64], Receiver[u64]) = channel.new(4)
+    let peer = task.spawn(
+        tasks,
+        bytes 65536,
+        SelectiveWindowPeer(w: take w_act_init, clock: c, go: take go_rx, ack: take ack_tx),
+        selective_window_peer,
+    )
+
+    let mut out: Bytes = list.with_capacity(32)
+    let mut writers: List[(u64, u64)] = list.with_capacity(4)
+
+    // Drain initial registration hints so the set starts clean and armed.
+    loop {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveWouldBlock(_, _)) => {},
+            Some(_) => return false,
+            None => break,
+        }
+    }
+    list.clear(mut writers)
+    match result.unwrap(net.selective_prepare_park(mut set, mut writers)) {
+        ReadyToPark => {},
+        _ => return false,
+    }
+
+    // Phase A: receive one real note so host set.armed flips to false, then
+    // service INIT via selective_step alone (never rearming).
+    result.unwrap(channel.send(go_tx, 1))
+    if result.unwrap(channel.receive(noted)) != 99 {
+        return false
+    }
+    net.selective_on_note(mut set)
+    if result.unwrap(channel.receive(ack_rx)) != 1 {
+        return false
+    }
+    let mut init_buf: Bytes = list.with_capacity(8)
+    while list.len(init_buf) < 4 {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveBytes(t, 1, _)) => {
+                if t != t_act {
+                    return false
+                }
+                list.append(mut init_buf, out)
+            },
+            Some(SelectiveWouldBlock(_, _)) => {},
+            _ => return false,
+        }
+    }
+    if init_buf != b"INIT" {
+        return false
+    }
+    loop {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveWouldBlock(_, _)) => {},
+            Some(_) => return false,
+            None => break,
+        }
+    }
+
+    // Phase B: defer and pause t_def (credit 0), then send pending deferred
+    // bytes that must stay untouched across rearm, race, park, and wake.
+    result.unwrap(net.selective_set_deferred(mut set, t_def, true))
+    result.unwrap(net.selective_credit(mut set, t_def, 0))
+    loopback_send(mut w_def, b"DEFERRED_BYTES!")
+
+    // Phase C1: racing arrival lands while host set.armed == false.
+    result.unwrap(channel.send(go_tx, 2))
+    if result.unwrap(channel.receive(ack_rx)) != 2 {
+        return false
+    }
+    // Confirm the set was genuinely unarmed (no note was published).
+    match channel.try_receive(noted) {
+        Error(Empty) => {},
+        _ => return false,
+    }
+    // Nonconsuming shared_writable -> TimedOut rearms + post-rearm shared_hints
+    // catches the racing arrival as WorkAvailable without touching t_def.
+    list.clear(mut writers)
+    match result.unwrap(net.selective_prepare_park(mut set, mut writers)) {
+        WorkAvailable => {},
+        _ => return false,
+    }
+    let mut race_buf: Bytes = list.with_capacity(16)
+    while list.len(race_buf) < 14 {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveBytes(t, 1, _)) => {
+                if t != t_act {
+                    return false
+                }
+                list.append(mut race_buf, out)
+            },
+            Some(SelectiveWouldBlock(_, _)) => {},
+            _ => return false,
+        }
+    }
+    if race_buf != b"RACE_IN_WINDOW" {
+        return false
+    }
+    loop {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveWouldBlock(_, _)) => {},
+            Some(_) => return false,
+            None => break,
+        }
+    }
+    if let Ok(_) = channel.try_receive(noted) {
+        net.selective_on_note(mut set)
+    }
+
+    // Phase C2: rearm to ReadyToPark while t_def still holds unread bytes, park
+    // on noted, and wake cleanly on POST_PARK_WAKE + EOF.
+    list.clear(mut writers)
+    match result.unwrap(net.selective_prepare_park(mut set, mut writers)) {
+        ReadyToPark => {},
+        _ => return false,
+    }
+    result.unwrap(channel.send(go_tx, 3))
+    let wake_deadline = At(c, host.mono_ns(c) + 5000000000u64)
+    match channel.receive_until(noted, wake_deadline) {
+        Ok(99) => {},
+        _ => return false,
+    }
+    net.selective_on_note(mut set)
+
+    let mut post_buf: Bytes = list.with_capacity(16)
+    let mut saw_end = false
+    while !saw_end {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveBytes(t, 1, _)) => {
+                if t != t_act {
+                    return false
+                }
+                list.append(mut post_buf, out)
+            },
+            Some(SelectiveEnded(t, 1)) => {
+                if t != t_act {
+                    return false
+                }
+                saw_end = true
+            },
+            Some(SelectiveWouldBlock(_, _)) => {},
+            Some(_) => return false,
+            None => {
+                list.clear(mut writers)
+                match result.unwrap(net.selective_prepare_park(mut set, mut writers)) {
+                    ReadyToPark => {
+                        let dl = At(c, host.mono_ns(c) + 5000000000u64)
+                        match channel.receive_until(noted, dl) {
+                            Ok(99) => {},
+                            _ => return false,
+                        }
+                        net.selective_on_note(mut set)
+                    },
+                    WorkAvailable => {},
+                    _ => return false,
+                }
+            },
+        }
+    }
+    if post_buf != b"POST_PARK_WAKE"
+        || result.unwrap(channel.receive(ack_rx)) != 3
+        || !result.unwrap(task.join(take peer)) {
+        return false
+    }
+
+    // Phase D: resume t_def and confirm 100% of pending deferred bytes remained intact.
+    if result.unwrap(net.selective_member_info(set, t_def)).credit != 0 {
+        return false
+    }
+    result.unwrap(net.selective_set_deferred(mut set, t_def, false))
+    result.unwrap(net.selective_credit(mut set, t_def, 64))
+    let mut deferred_buf: Bytes = list.with_capacity(24)
+    while list.len(deferred_buf) < 15 {
+        list.clear(mut out)
+        match result.unwrap(net.selective_step(mut set, mut out)) {
+            Some(SelectiveBytes(t, 0, _)) => {
+                if t != t_def {
+                    return false
+                }
+                list.append(mut deferred_buf, out)
+            },
+            Some(SelectiveWouldBlock(_, _)) => {},
+            Some(_) => return false,
+            None => {
+                list.clear(mut writers)
+                match result.unwrap(net.selective_prepare_park(mut set, mut writers)) {
+                    ReadyToPark => {
+                        let dl = At(c, host.mono_ns(c) + 5000000000u64)
+                        match channel.receive_until(noted, dl) {
+                            Ok(99) => {},
+                            _ => return false,
+                        }
+                        net.selective_on_note(mut set)
+                    },
+                    WorkAvailable => {},
+                    _ => return false,
+                }
+            },
+        }
+    }
+
+    let ok_credit = result.unwrap(net.selective_member_info(set, t_def)).credit == 49
+    let _ = take w_def
+    let _ = take set
+    let _ = take listener
+    deferred_buf == b"DEFERRED_BYTES!" && ok_credit
+}
