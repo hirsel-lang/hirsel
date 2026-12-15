@@ -21,9 +21,41 @@ pub fn homes(b: ir.Body) -> Result[direct.Homes, direct.SelectError] {
 
 type Sel {
     homes: direct.Homes,
+    // The bits of each value a constant defines, by name.
+    consts: List[Option[u64]],
     edge_mb: List[u64],
     fail_mb: List[u64],
     exit: u64
+}
+
+fn constants(b: ir.Body) -> List[Option[u64]] {
+    let mut out: List[Option[u64]] = list.new()
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Const(result: r, bits: bits) => {
+                let name = ir.value_name(r)
+                while list.len(out) <= name {
+                    list.push(mut out, None)
+                }
+                out[name] = Some(bits)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn constant_of(s: Sel, name: u64) -> Option[u64] {
+    if name < list.len(s.consts) {
+        s.consts[name]
+    } else {
+        None
+    }
+}
+
+// Whether instruction `k` has a failure stub: float operations never fail.
+fn stubbed(b: ir.Body, k: u64) -> bool {
+    direct.has_stub(b, k) && float_op(b, k) == None
 }
 
 fn emit(mut ops: List[Op], i: aarch64.Insn) {
@@ -139,15 +171,7 @@ fn value(mut ops: List[Op], mut pool: List[u64], rd: u8, bits: u64) -> Result[()
         }
         return Ok(())
     }
-    let mut at = list.len(pool)
-    for i in 0u64 .. list.len(pool) {
-        if pool[i] == bits {
-            at = i
-        }
-    }
-    if at == list.len(pool) {
-        list.push(mut pool, bits)
-    }
+    let at = pooled(mut pool, bits)
     list.push(mut ops, Pool(rd: rd, index: at))
     Ok(())
 }
@@ -450,6 +474,236 @@ fn logic(
     Ok(())
 }
 
+fn float_width(p: aarch64.Prec) -> aarch64.Width {
+    match p {
+        aarch64.F32 => aarch64.W32,
+        aarch64.F64 => aarch64.X64,
+    }
+}
+
+// Pool word `bits`, once.
+fn pooled(mut pool: List[u64], bits: u64) -> u64 {
+    for i in 0u64 .. list.len(pool) {
+        if pool[i] == bits {
+            return i
+        }
+    }
+    list.push(mut pool, bits)
+    list.len(pool) - 1
+}
+
+// Float operand `name` of precision `p` into `ft`: a constant as an immediate, from the
+// zero register or from the constant pool, anything else from its home through `t`.
+fn float_operand(
+    mut ops: List[Op],
+    mut pool: List[u64],
+    s: Sel,
+    name: u64,
+    p: aarch64.Prec,
+    ft: u8,
+    t: u8,
+) {
+    let w = float_width(p)
+    match constant_of(s, name) {
+        Some(bits) => match aarch64.float_imm(p, bits) {
+            Some(imm8) => emit(mut ops, aarch64.FMoveImm(prec: p, rd: ft, imm8: imm8)),
+            None => if bits == 0 {
+                emit(
+                    mut ops,
+                    aarch64.FInt(
+                        op: aarch64.FmovFromGen,
+                        width: w,
+                        prec: p,
+                        rd: ft,
+                        rn: aarch64.ZR,
+                    ),
+                )
+            } else {
+                let at = pooled(mut pool, bits)
+                list.push(mut ops, PoolFloat(ft: ft, prec: p, index: at, name: name))
+            },
+        },
+        None => {
+            load(mut ops, s, t, name)
+            emit(mut ops, aarch64.FInt(op: aarch64.FmovFromGen, width: w, prec: p, rd: ft, rn: t))
+        }
+    }
+    list.push(mut ops, ExpectFloat(ft: ft, name: name))
+}
+
+// The canonical NaN in v0 in place of any NaN, through x16 and v1.
+fn canonical(mut ops: List[Op], p: aarch64.Prec) {
+    let w = float_width(p)
+    let (imm, shift): (u64, u64) = match p {
+        aarch64.F32 => (0x7FC0, 16),
+        aarch64.F64 => (0x7FF8, 48),
+    }
+    emit(
+        mut ops,
+        aarch64.MoveWide(op: aarch64.Movz, width: w, rd: aarch64.IP0, imm: imm, shift: shift),
+    )
+    emit(mut ops, aarch64.FInt(op: aarch64.FmovFromGen, width: w, prec: p, rd: 1, rn: aarch64.IP0))
+    emit(mut ops, aarch64.FCompare(prec: p, rn: 0, rm: 0))
+    emit(mut ops, aarch64.FSelect(prec: p, cond: aarch64.Vs, rd: 0, rn: 1, rm: 0))
+}
+
+// v0 as a result of precision `p`, through t0.
+fn float_result(mut ops: List[Op], s: Sel, name: u64, p: aarch64.Prec) {
+    let w = float_width(p)
+    emit(mut ops, aarch64.FInt(op: aarch64.FmovToGen, width: w, prec: p, rd: T0, rn: 0))
+    result_to(mut ops, s, name, T0)
+}
+
+// `to_int` of v0 between the exclusive bounds in v1 and v2: t0 the integer truncated
+// toward zero, or the `FloatError` tag, 0 for NaN and 1 when out of range; t1 whether it
+// failed. Below zero the signed conversion holds the integer, from zero the unsigned one.
+fn to_int(mut ops: List[Op]) {
+    let d = aarch64.F64
+    emit(mut ops, aarch64.FUnary(op: aarch64.Frintz, prec: d, rd: 0, rn: 0))
+    emit(mut ops, aarch64.FInt(op: aarch64.Fcvtzs, width: aarch64.X64, prec: d, rd: T0, rn: 0))
+    emit(mut ops, aarch64.FInt(op: aarch64.Fcvtzu, width: aarch64.X64, prec: d, rd: T1, rn: 0))
+    emit(mut ops, aarch64.FCompareZero(prec: d, rn: 0))
+    emit(
+        mut ops,
+        aarch64.Select(
+            op: aarch64.Csel,
+            width: aarch64.X64,
+            cond: aarch64.Mi,
+            rd: T0,
+            rn: T0,
+            rm: T1,
+        ),
+    )
+    emit(mut ops, aarch64.FCompare(prec: d, rn: 0, rm: 1))
+    emit(mut ops, cset(T1, aarch64.Mi))
+    emit(mut ops, aarch64.FCompare(prec: d, rn: 0, rm: 2))
+    emit(mut ops, cset(T2, aarch64.Ge))
+    emit(
+        mut ops,
+        aarch64.LogicReg(
+            op: aarch64.Orr,
+            invert: false,
+            width: aarch64.X64,
+            rd: T1,
+            rn: T1,
+            rm: T2,
+            shift: aarch64.Lsl,
+            amount: 0,
+        ),
+    )
+    emit(mut ops, aarch64.FCompare(prec: d, rn: 0, rm: 0))
+    emit(
+        mut ops,
+        aarch64.Select(
+            op: aarch64.Csinc,
+            width: aarch64.X64,
+            cond: aarch64.Vc,
+            rd: T1,
+            rn: T1,
+            rm: aarch64.ZR,
+        ),
+    )
+    emit(mut ops, cset(T2, aarch64.Vc))
+    emit(mut ops, cmp_imm(T1, 0))
+    emit(
+        mut ops,
+        aarch64.Select(
+            op: aarch64.Csel,
+            width: aarch64.X64,
+            cond: aarch64.Ne,
+            rd: T0,
+            rn: T2,
+            rm: T0,
+        ),
+    )
+}
+
+// Float operation `f` of call `row` in place.
+fn float_call(
+    b: ir.Body,
+    s: Sel,
+    k: u64,
+    f: Float,
+    row: ir.CallRow,
+    mut ops: List[Op],
+    mut pool: List[u64],
+) -> Result[(), SelectFault] {
+    let (nargs, nresults) = float_arity(f.kind)
+    if int.widen(row.args.len) != nargs || int.widen(row.results.len) != nresults {
+        return Error(Refused(direct.Unsupported(inst: k)))
+    }
+    let mut args: List[u64] = list.new()
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        match b.args[i] {
+            ir.ByValue(v) => list.push(mut args, ir.value_name(v)),
+            ir.ByAddress(_) => return Error(Refused(direct.Unsupported(inst: k))),
+        }
+    }
+    let r = ir.value_name(b.pool[int.widen(row.results.start)])
+    let p = f.prec
+    let temps: List[u8] = [T0, T1, T2]
+    match f.kind {
+        FromInt(signed: signed) => {
+            load_expect(mut ops, s, T0, args[0])
+            let op = if signed {
+                aarch64.Scvtf
+            } else {
+                aarch64.Ucvtf
+            }
+            emit(mut ops, aarch64.FInt(op: op, width: aarch64.X64, prec: p, rd: 0, rn: T0))
+            float_result(mut ops, s, r, p)
+            return Ok(())
+        }
+        ToInt => {
+            float_operand(mut ops, mut pool, s, args[0], p, 0, T0)
+            float_operand(mut ops, mut pool, s, args[1], aarch64.F64, 1, T1)
+            float_operand(mut ops, mut pool, s, args[2], aarch64.F64, 2, T2)
+            if p == aarch64.F32 {
+                emit(mut ops, aarch64.FConvert(to: aarch64.F64, rd: 0, rn: 0))
+            }
+            to_int(mut ops)
+            result_to(mut ops, s, r, T0)
+            let failed = ir.value_name(b.pool[int.widen(row.results.start) + 1])
+            result_to(mut ops, s, failed, T1)
+            return Ok(())
+        }
+        _ => {}
+    }
+    for i in 0u64 .. list.len(args) {
+        let ft: u8 = int.narrow(i)
+        float_operand(mut ops, mut pool, s, args[i], p, ft, temps[i])
+    }
+    let compared = match f.kind {
+        Equal => Some(aarch64.Eq),
+        Less => Some(aarch64.Mi),
+        LessEqual => Some(aarch64.Ls),
+        _ => None,
+    }
+    if let Some(c) = compared {
+        emit(mut ops, aarch64.FCompare(prec: p, rn: 0, rm: 1))
+        emit(mut ops, cset(T0, c))
+        result_to(mut ops, s, r, T0)
+        return Ok(())
+    }
+    let mut out = p
+    match f.kind {
+        Arith(op) => emit(mut ops, aarch64.FArith(op: op, prec: p, rd: 0, rn: 0, rm: 1)),
+        Unary(op) => emit(mut ops, aarch64.FUnary(op: op, prec: p, rd: 0, rn: 0)),
+        Widen => {
+            out = aarch64.F64
+            emit(mut ops, aarch64.FConvert(to: out, rd: 0, rn: 0))
+        }
+        Narrow => {
+            out = aarch64.F32
+            emit(mut ops, aarch64.FConvert(to: out, rd: 0, rn: 0))
+        }
+        _ => {}
+    }
+    canonical(mut ops, out)
+    float_result(mut ops, s, r, out)
+    Ok(())
+}
+
 // The lesser or the greater of t0 and t1 into t0.
 fn pick(
     mut ops: List[Op],
@@ -633,6 +887,9 @@ fn inst_ops(
         // takes before the arguments. An indirect callee is a code address.
         ir.Call(call: c) => {
             let row = b.calls[int.widen(c.id)]
+            if let Some(f) = float_op(b, k) {
+                return float_call(b, s, k, f, row, mut ops, mut pool)
+            }
             let first: u64 = match row.callee {
                 ir.Closure(_) => 1,
                 _ => 0,
@@ -821,6 +1078,7 @@ pub fn select(b: ir.Body) -> Result[Plan, SelectFault] {
     if h.frame > FRAME_LIMIT {
         return Error(Frame(size: h.frame))
     }
+    let consts = constants(b)
     let n = list.len(b.blocks)
     let mut next = 1 + n
     let mut edge_mb: List[u64] = list.new()
@@ -834,14 +1092,20 @@ pub fn select(b: ir.Body) -> Result[Plan, SelectFault] {
     }
     let mut fail_mb: List[u64] = list.new()
     for k in 0u64 .. list.len(b.insts) {
-        if direct.has_stub(b, k) {
+        if stubbed(b, k) {
             list.push(mut fail_mb, next)
             next += 1
         } else {
             list.push(mut fail_mb, 0)
         }
     }
-    let s = Sel(homes: take h, edge_mb: take edge_mb, fail_mb: take fail_mb, exit: next)
+    let s = Sel(
+        homes: take h,
+        consts: take consts,
+        edge_mb: take edge_mb,
+        fail_mb: take fail_mb,
+        exit: next,
+    )
     let frame = s.homes.frame
     let mut blocks: List[Block] = list.new()
     let mut pool: List[u64] = list.new()
@@ -899,7 +1163,7 @@ pub fn select(b: ir.Body) -> Result[Plan, SelectFault] {
         list.push(mut blocks, Block(kind: machine.Edge(edge: e), ops: take ops))
     }
     for k in 0u64 .. list.len(b.insts) {
-        if !direct.has_stub(b, k) {
+        if !stubbed(b, k) {
             continue
         }
         let mut ops: List[Op] = list.new()

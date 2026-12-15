@@ -40,6 +40,20 @@ pub type Access: key = Store | Load | LoadSigned(Width)
 
 pub type Index: key = Offset | Pre | Post
 
+// The precision of a scalar float register: `s` for `F32`, `d` for `F64`.
+pub type Prec: key = F32 | F64
+
+pub type FArithOp: key = Fadd | Fsub | Fmul | Fdiv
+
+// One-source float operations; the `frint` forms round to an integral value toward the
+// nearest with ties to even (`n`), plus infinity (`p`), minus infinity (`m`), zero (`z`)
+// or the nearest with ties away from zero (`a`).
+pub type FUnaryOp: key = Fmov | Fabs | Fneg | Fsqrt | Frintn | Frintp | Frintm | Frintz | Frinta
+
+// Moves and conversions between a general and a float register. The general register is
+// the source of `scvtf`, `ucvtf` and `fmov` from it, and the destination of the others.
+pub type FIntOp: key = Scvtf | Ucvtf | Fcvtzs | Fcvtzu | FmovToGen | FmovFromGen
+
 pub type Insn: key =
     ArithImm(op: ArithOp, width: Width, rd: u8, rn: u8, imm: u64)
     | ArithReg(op: ArithOp, width: Width, rd: u8, rn: u8, rm: u8, shift: Shift, amount: u64)
@@ -79,6 +93,18 @@ pub type Insn: key =
     | Breakpoint(imm: u64)
     | Undefined(imm: u64)
     | Nop
+    | FArith(op: FArithOp, prec: Prec, rd: u8, rn: u8, rm: u8)
+    | FUnary(op: FUnaryOp, prec: Prec, rd: u8, rn: u8)
+    // `rd` in precision `to` from `rn` in the other.
+    | FConvert(to: Prec, rd: u8, rn: u8)
+    | FCompare(prec: Prec, rn: u8, rm: u8)
+    | FCompareZero(prec: Prec, rn: u8)
+    | FSelect(prec: Prec, cond: Cond, rd: u8, rn: u8, rm: u8)
+    // The 8-bit immediate `imm8` expanded to a float of the precision.
+    | FMoveImm(prec: Prec, rd: u8, imm8: u64)
+    | FInt(op: FIntOp, width: Width, prec: Prec, rd: u8, rn: u8)
+    // `[rn + offset]`, with an unsigned offset in bytes that is a multiple of the size.
+    | FScaled(load: bool, prec: Prec, rt: u8, rn: u8, offset: u64)
 
 pub type Fault: key = Register(u8) | Range | Misaligned | Bitmask | Form | Unbound | Full
 
@@ -201,6 +227,42 @@ fn access_bits(a: Access, s: Size) -> Result[u32, Fault] {
         (LoadSigned(W32), Half) => Ok(3),
         (LoadSigned(W32), _) => Error(Form),
     }
+}
+
+fn ftype(p: Prec) -> u32 {
+    match p {
+        F32 => 0,
+        F64 => 0x400000,
+    }
+}
+
+// The float an 8-bit immediate `abcdefgh` stands for: sign `a`, an exponent of `NOT(b)`,
+// `b` repeated and `cd`, and the fraction's top four bits `efgh`.
+fn expand(p: Prec, imm8: u64) -> u64 {
+    let a = imm8 >> 7
+    let b = (imm8 >> 6) & 1
+    let cd = (imm8 >> 4) & 3
+    let efgh = imm8 & 15
+    match p {
+        F32 => {
+            let exp = ((b ^ 1) << 7) | ((b * 31) << 2) | cd
+            (a << 31) | (exp << 23) | (efgh << 19)
+        }
+        F64 => {
+            let exp = ((b ^ 1) << 10) | ((b * 255) << 2) | cd
+            (a << 63) | (exp << 52) | (efgh << 48)
+        }
+    }
+}
+
+// The 8-bit immediate of an `fmov` leaving `bits` in a float register, if one does.
+pub fn float_imm(p: Prec, bits: u64) -> Option[u64] {
+    for imm8 in 0u64 .. 256 {
+        if expand(p, imm8) == bits {
+            return Some(imm8)
+        }
+    }
+    None
 }
 
 fn shifted(w: Width, shift: Shift, amount: u64) -> Result[u32, Fault] {
@@ -464,6 +526,71 @@ pub fn encode(i: Insn) -> Result[u32, Fault] {
         Breakpoint(imm: imm) => Ok(0xD4200000 | (unsigned_field(imm, 16)? << 5)),
         Undefined(imm: imm) => unsigned_field(imm, 16),
         Nop => Ok(0xD503201F),
+        FArith(op: op, prec: p, rd: rd, rn: rn, rm: rm) => {
+            let opc: u32 = match op {
+                Fmul => 0,
+                Fdiv => 1,
+                Fadd => 2,
+                Fsub => 3,
+            }
+            Ok(0x1E200800 | ftype(p) | (opc << 12) | three(rd, rn, rm)?)
+        }
+        FUnary(op: op, prec: p, rd: rd, rn: rn) => {
+            let opc: u32 = match op {
+                Fmov => 0,
+                Fabs => 1,
+                Fneg => 2,
+                Fsqrt => 3,
+                Frintn => 8,
+                Frintp => 9,
+                Frintm => 10,
+                Frintz => 11,
+                Frinta => 12,
+            }
+            Ok(0x1E204000 | ftype(p) | (opc << 15) | (reg(rn)? << 5) | reg(rd)?)
+        }
+        FConvert(to: to, rd: rd, rn: rn) => {
+            let bits: u32 = match to {
+                F64 => 0x28000,
+                F32 => 0x420000,
+            }
+            Ok(0x1E204000 | bits | (reg(rn)? << 5) | reg(rd)?)
+        }
+        FCompare(prec: p, rn: rn, rm: rm) => {
+            Ok(0x1E202000 | ftype(p) | (reg(rm)? << 16) | (reg(rn)? << 5))
+        }
+        FCompareZero(prec: p, rn: rn) => Ok(0x1E202008 | ftype(p) | (reg(rn)? << 5)),
+        FSelect(prec: p, cond: c, rd: rd, rn: rn, rm: rm) => {
+            Ok(0x1E200C00 | ftype(p) | (cond_bits(c) << 12) | three(rd, rn, rm)?)
+        }
+        FMoveImm(prec: p, rd: rd, imm8: imm8) => {
+            Ok(0x1E201000 | ftype(p) | (unsigned_field(imm8, 8)? << 13) | reg(rd)?)
+        }
+        FInt(op: op, width: w, prec: p, rd: rd, rn: rn) => {
+            let (bits, moves): (u32, bool) = match op {
+                Scvtf => (0x20000, false),
+                Ucvtf => (0x30000, false),
+                Fcvtzs => (0x180000, false),
+                Fcvtzu => (0x190000, false),
+                FmovToGen => (0x60000, true),
+                FmovFromGen => (0x70000, true),
+            }
+            if moves && (w == X64) != (p == F64) {
+                return Error(Form)
+            }
+            Ok(sf(w) | 0x1E200000 | ftype(p) | bits | (reg(rn)? << 5) | reg(rd)?)
+        }
+        FScaled(load: l, prec: p, rt: rt, rn: rn, offset: off) => {
+            let (size, scale): (u32, u64) = match p {
+                F32 => (0x80000000, 4),
+                F64 => (0xC0000000, 8),
+            }
+            if off % scale != 0 {
+                return Error(Misaligned)
+            }
+            let imm12 = unsigned_field(off / scale, 12)?
+            Ok(size | 0x3D000000 | flag(l, 0x400000) | (imm12 << 10) | (reg(rn)? << 5) | reg(rt)?)
+        }
     }
 }
 
@@ -784,7 +911,8 @@ pub fn finish(a: Asm) -> Result[List[u8], Placed] {
 
 // The field a layout patches once addresses are known: a branch's 26-, 19- or 14-bit word
 // offset, the page offset of an `adrp`, or the low 12 bits of an address in an `add`
-// immediate or, scaled by the access size, in a load or store.
+// immediate or, scaled by the access size, in a general or a single or double float load
+// or store.
 pub type Fix: key = Branch26 | Branch19 | Branch14 | Page21 | Low12
 
 fn delta(pc: u64, to: u64) -> Result[i64, Fault] {
@@ -834,7 +962,9 @@ pub fn patch(fix: Fix, word: u32, pc: u64, to: u64) -> Result[u32, Fault] {
             if word & 0xFFC00000 == 0x91000000 {
                 return Ok((word & 0xFFC003FF) | (lo << 10))
             }
-            if word & 0x3F000000 != 0x39000000 {
+            let general = word & 0x3F000000 == 0x39000000
+            let vector = word & 0x3F800000 == 0x3D000000 && word >> 30 >= 2
+            if !general && !vector {
                 return Error(Form)
             }
             let scale = word >> 30

@@ -28,10 +28,12 @@ const MAX: u64 = 0x7FFFFFFFFFFFFFFF
 
 const ALL: u64 = 0xFFFFFFFFFFFFFFFF
 
-// Executor state: x0..x30, sp, pc, the condition flags, the stack's doublewords, the
-// lowest stack address stored to, and the read-only image (at address 0) and heap.
+// Executor state: x0..x30, the low doubleword of v0..v31, sp, pc, the condition flags,
+// the stack's doublewords, the lowest stack address stored to, and the read-only image
+// (at address 0) and heap.
 type Cpu {
     x: List[u64],
+    vr: List[u64],
     sp: u64,
     pc: u64,
     n: bool,
@@ -46,10 +48,21 @@ type Cpu {
 
 type Ran: key = Returned(List[u64]) | Trapped(pc: u64)
 
-fn cpu(image: List[u8], heap: List[u64], entry: u64, args: List[u64], budget: u64) -> Cpu {
+fn cpu(
+    image: List[u8],
+    heap: List[u64],
+    entry: u64,
+    args: List[u64],
+    budget: u64,
+    words: u64,
+) -> Cpu {
     let mut x: List[u64] = list.new()
+    let mut vr: List[u64] = list.new()
     for r in 0u64 .. 31 {
         list.push(mut x, 0xBAD00000 + r)
+    }
+    for r in 0u64 .. 32 {
+        list.push(mut vr, 0x7FF0BAD000000001 + r)
     }
     for i in 0u64 .. list.len(args) {
         x[i] = args[i]
@@ -59,9 +72,10 @@ fn cpu(image: List[u8], heap: List[u64], entry: u64, args: List[u64], budget: u6
     x[29] = ENTRY_FP
     x[30] = SENTINEL
     let mut mem: List[u64] = list.new()
-    list.fill(mut mem, STACK_WORDS, 0xA5A5A5A5A5A5A5A5)
+    list.fill(mut mem, words, 0xA5A5A5A5A5A5A5A5)
     Cpu(
         x: x,
+        vr: vr,
         sp: STACK_TOP,
         pc: entry,
         n: false,
@@ -122,8 +136,8 @@ fn base_of(c: Cpu, r: u64) -> u64 {
     xs(c, r)
 }
 
-fn index_of(addr: u64, size: u64) -> u64 {
-    let low = STACK_TOP - STACK_WORDS * 8
+fn index_of(words: u64, addr: u64, size: u64) -> u64 {
+    let low = STACK_TOP - words * 8
     if addr < low || addr >= STACK_TOP || STACK_TOP - addr < size || addr % size != 0 {
         fail("access at \(addr)")
     }
@@ -148,7 +162,7 @@ fn load_at(c: Cpu, addr: u64, size: u64) -> u64 {
         }
         return c.heap[(addr - HEAP) / 8]
     }
-    let w = c.mem[index_of(addr, size)]
+    let w = c.mem[index_of(list.len(c.mem), addr, size)]
     if size == 8 {
         return w
     }
@@ -156,7 +170,7 @@ fn load_at(c: Cpu, addr: u64, size: u64) -> u64 {
 }
 
 fn store_at(mut c: Cpu, addr: u64, size: u64, v: u64) {
-    let k = index_of(addr, size)
+    let k = index_of(list.len(c.mem), addr, size)
     if addr < c.low {
         c.low = addr
     }
@@ -169,9 +183,34 @@ fn store_at(mut c: Cpu, addr: u64, size: u64, v: u64) {
     c.mem[k] = (c.mem[k] & ~m) | ((v << at) & m)
 }
 
-fn sixty_four(w: u32) {
-    if w >> 31 != 1 {
-        fail("no executor form for the 32-bit word \(w)")
+const LOW32: u64 = 0xFFFFFFFF
+
+fn x_form(w: u32) -> bool {
+    w >> 31 == 1
+}
+
+fn bits_in(w: u32) -> u64 {
+    if x_form(w) {
+        64
+    } else {
+        32
+    }
+}
+
+// A result as its operation's width leaves it: a 32-bit form zeroes the upper half.
+fn sized(w: u32, v: u64) -> u64 {
+    if x_form(w) {
+        v
+    } else {
+        v & LOW32
+    }
+}
+
+fn sign_of(v: u64, bits: u64) -> u64 {
+    if (v >> (bits - 1)) & 1 == 1 {
+        v | ~((1u64 << (bits - 1)) - 1)
+    } else {
+        v
     }
 }
 
@@ -180,6 +219,25 @@ fn asr_of(v: u64, n: u64) -> u64 {
         ~(~v >> n)
     } else {
         v >> n
+    }
+}
+
+// The shifted register operand of a `bits`-wide form.
+fn shift_in(v: u64, kind: u64, amount: u64, bits: u64) -> u64 {
+    if bits == 64 {
+        return shift_of(v, kind, amount)
+    }
+    let x = v & LOW32
+    if amount == 0 {
+        x
+    } else if kind == 0 {
+        (x << amount) & LOW32
+    } else if kind == 1 {
+        x >> amount
+    } else if kind == 2 {
+        (asr_of(x << 32, amount) >> 32) & LOW32
+    } else {
+        ((x >> amount) | (x << (32 - amount))) & LOW32
     }
 }
 
@@ -208,6 +266,29 @@ fn add_carry(mut c: Cpu, x: u64, y: u64, carry: u64, flags: bool) -> u64 {
         c.v = ((x ^ s) & (y ^ s)) >> 63 == 1
     }
     s
+}
+
+// AddWithCarry of a 32-bit form, on the low words of `x` and `y`.
+fn add_carry32(mut c: Cpu, x: u64, y: u64, carry: u64, flags: bool) -> u64 {
+    let a = x & LOW32
+    let b = y & LOW32
+    let full = a + b + carry
+    let s = full & LOW32
+    if flags {
+        c.n = s >> 31 == 1
+        c.z = s == 0
+        c.c = full > LOW32
+        c.v = (((a ^ s) & (b ^ s)) >> 31) & 1 == 1
+    }
+    s
+}
+
+fn add_with(mut c: Cpu, w: u32, x: u64, y: u64, carry: u64, flags: bool) -> u64 {
+    if x_form(w) {
+        add_carry(mut c, x, y, carry, flags)
+    } else {
+        add_carry32(mut c, x, y, carry, flags)
+    }
 }
 
 fn holds(c: Cpu, cond: u64) -> bool {
@@ -281,6 +362,28 @@ fn branch_to(mut c: Cpu, offset: i64) {
     c.pc = int.narrow(pc + offset)
 }
 
+// A general-register load or store of `size` bytes at `addr`: opc 0 stores, 1 loads
+// zero-extended, 2 loads sign-extended to 64 bits and 3 to 32.
+fn access(mut c: Cpu, w: u32, addr: u64, size: u64) {
+    let rt = field(w, 0, 5)
+    let opc = field(w, 22, 2)
+    if opc == 0 {
+        store_at(mut c, addr, size, xr(c, rt))
+        return
+    }
+    if size == 8 && opc != 1 {
+        fail("no executor form for the access \(w)")
+    }
+    let v = load_at(c, addr, size)
+    if opc == 1 {
+        put(mut c, rt, v)
+    } else if opc == 2 {
+        put(mut c, rt, sign_of(v, size * 8))
+    } else {
+        put(mut c, rt, sign_of(v, size * 8) & LOW32)
+    }
+}
+
 // Run the word at pc.
 fn exec(mut c: Cpu, w: u32) {
     let rd = field(w, 0, 5)
@@ -324,14 +427,13 @@ fn exec(mut c: Cpu, w: u32) {
         let base: i64 = int.narrow(pc & ~0xFFFu64)
         put(mut c, rd, int.narrow(base + pages * 4096))
     } else if (w >> 23) & 0x3F == 0x22 {
-        sixty_four(w)
         let imm = field(w, 10, 12) << (field(w, 22, 1) * 12)
         let flags = field(w, 29, 1) == 1
         let x = xs(c, rn)
         let r = if field(w, 30, 1) == 1 {
-            add_carry(mut c, x, ~imm, 1, flags)
+            add_with(mut c, w, x, ~imm, 1, flags)
         } else {
-            add_carry(mut c, x, imm, 0, flags)
+            add_with(mut c, w, x, imm, 0, flags)
         }
         if flags {
             put(mut c, rd, r)
@@ -339,82 +441,90 @@ fn exec(mut c: Cpu, w: u32) {
             put_sp(mut c, rd, r)
         }
     } else if (w >> 24) & 0x1F == 0x0B && field(w, 21, 1) == 0 {
-        sixty_four(w)
-        let y = shift_of(xr(c, rm), field(w, 22, 2), field(w, 10, 6))
+        let y = shift_in(xr(c, rm), field(w, 22, 2), field(w, 10, 6), bits_in(w))
         let flags = field(w, 29, 1) == 1
         let x = xr(c, rn)
         let r = if field(w, 30, 1) == 1 {
-            add_carry(mut c, x, ~y, 1, flags)
+            add_with(mut c, w, x, ~y, 1, flags)
         } else {
-            add_carry(mut c, x, y, 0, flags)
+            add_with(mut c, w, x, y, 0, flags)
         }
         put(mut c, rd, r)
     } else if (w >> 24) & 0x1F == 0x0A {
-        sixty_four(w)
-        let mut y = shift_of(xr(c, rm), field(w, 22, 2), field(w, 10, 6))
+        let mut y = shift_in(xr(c, rm), field(w, 22, 2), field(w, 10, 6), bits_in(w))
         if field(w, 21, 1) == 1 {
             y = ~y
         }
         let x = xr(c, rn)
         let opc = field(w, 29, 2)
-        let r = if opc == 1 {
-            x | y
-        } else if opc == 2 {
-            x ^ y
-        } else {
-            x & y
-        }
+        let r = sized(
+            w,
+            if opc == 1 {
+                x | y
+            } else if opc == 2 {
+                x ^ y
+            } else {
+                x & y
+            },
+        )
         if opc == 3 {
-            c.n = r >> 63 == 1
+            c.n = (r >> (bits_in(w) - 1)) & 1 == 1
             c.z = r == 0
             c.c = false
             c.v = false
         }
         put(mut c, rd, r)
     } else if (w >> 23) & 0x3F == 0x24 {
-        sixty_four(w)
-        let Some(m) = decode_mask(field(w, 22, 1), field(w, 16, 6), field(w, 10, 6), 64) else {
+        let n = field(w, 22, 1)
+        let Some(m) = decode_mask(n, field(w, 16, 6), field(w, 10, 6), bits_in(w)) else {
+            fail("reserved mask in \(w)")
+        }
+        if !x_form(w) && n == 1 {
             fail("reserved mask in \(w)")
         }
         let x = xr(c, rn)
         let opc = field(w, 29, 2)
         if opc == 1 {
-            put_sp(mut c, rd, x | m)
+            put_sp(mut c, rd, sized(w, x | m))
         } else if opc == 2 {
-            put_sp(mut c, rd, x ^ m)
+            put_sp(mut c, rd, sized(w, x ^ m))
         } else if opc == 0 {
-            put_sp(mut c, rd, x & m)
+            put_sp(mut c, rd, sized(w, x & m))
         } else {
-            let r = x & m
-            c.n = r >> 63 == 1
+            let r = sized(w, x & m)
+            c.n = (r >> (bits_in(w) - 1)) & 1 == 1
             c.z = r == 0
             c.c = false
             c.v = false
             put(mut c, rd, r)
         }
     } else if (w >> 23) & 0x3F == 0x25 {
-        sixty_four(w)
         let hw = field(w, 21, 2) * 16
+        if hw >= bits_in(w) {
+            fail("unallocated move wide \(w)")
+        }
         let imm = field(w, 5, 16) << hw
         let opc = field(w, 29, 2)
         if opc == 2 {
             put(mut c, rd, imm)
         } else if opc == 0 {
-            put(mut c, rd, ~imm)
+            put(mut c, rd, sized(w, ~imm))
         } else if opc == 3 {
             let old = xr(c, rd)
-            put(mut c, rd, (old & ~(0xFFFFu64 << hw)) | imm)
+            put(mut c, rd, sized(w, (old & ~(0xFFFFu64 << hw)) | imm))
         } else {
             fail("unallocated move wide \(w)")
         }
     } else if (w >> 23) & 0x3F == 0x26 {
-        sixty_four(w)
         let opc = field(w, 29, 2)
-        if field(w, 16, 6) != 0 || opc == 1 || opc == 3 {
+        if field(w, 16, 6) != 0 || opc == 1 || opc == 3 || field(w, 22, 1) != field(w, 31, 1) {
             fail("no executor form for the bitfield \(w)")
         }
         let bits = field(w, 10, 6) + 1
-        let v = xr(c, rn)
+        if bits > bits_in(w) {
+            fail("reserved bitfield \(w)")
+        }
+        let v = sized(w, xr(c, rn))
         let mut r = v
         if bits < 64 {
             let low = v & ((1u64 << bits) - 1)
@@ -423,12 +533,12 @@ fn exec(mut c: Cpu, w: u32) {
                 r = low | ~((1u64 << bits) - 1)
             }
         }
-        put(mut c, rd, r)
+        put(mut c, rd, sized(w, r))
     } else if (w >> 21) & 0x3FF == 0x0D6 {
-        sixty_four(w)
         let op = field(w, 10, 6)
-        let x = xr(c, rn)
-        let y = xr(c, rm)
+        let bits = bits_in(w)
+        let x = sized(w, xr(c, rn))
+        let y = sized(w, xr(c, rm))
         let r = if op == 2 {
             if y == 0 {
                 0u64
@@ -436,20 +546,22 @@ fn exec(mut c: Cpu, w: u32) {
                 x / y
             }
         } else if op == 3 {
-            sdiv_of(x, y)
+            sdiv_of(sign_of(x, bits), sign_of(y, bits))
         } else if op == 8 {
-            x << (y & 63)
+            x << (y & (bits - 1))
         } else if op == 9 {
-            x >> (y & 63)
+            x >> (y & (bits - 1))
         } else if op == 10 {
-            asr_of(x, y & 63)
+            asr_of(sign_of(x, bits), y & (bits - 1))
         } else {
             fail("no executor form for the two-source word \(w)")
         }
-        put(mut c, rd, r)
+        put(mut c, rd, sized(w, r))
     } else if (w >> 24) & 0x7F == 0x1B {
-        sixty_four(w)
         let op = field(w, 21, 3)
+        if !x_form(w) && op != 0 {
+            fail("no executor form for the three-source word \(w)")
+        }
         let x = xr(c, rn)
         let y = xr(c, rm)
         let r = if op == 0 {
@@ -467,9 +579,8 @@ fn exec(mut c: Cpu, w: u32) {
         } else {
             fail("no executor form for the three-source word \(w)")
         }
-        put(mut c, rd, r)
+        put(mut c, rd, sized(w, r))
     } else if (w >> 21) & 0x1FF == 0x0D4 {
-        sixty_four(w)
         let r = if holds(c, field(w, 12, 4)) {
             xr(c, rn)
         } else {
@@ -487,19 +598,27 @@ fn exec(mut c: Cpu, w: u32) {
                 ~y
             }
         }
-        put(mut c, rd, r)
+        put(mut c, rd, sized(w, r))
     } else if (w >> 24) & 0x3F == 0x39 {
         let size = 1u64 << field(w, 30, 2)
+        access(mut c, w, base_of(c, rn) + field(w, 10, 12) * size, size)
+    } else if (w >> 24) & 0x3F == 0x38 && field(w, 21, 1) == 0 && field(w, 10, 2) == 0 {
+        let size = 1u64 << field(w, 30, 2)
+        let b: i64 = int.narrow(base_of(c, rn))
+        let addr: u64 = int.narrow(b + sext(field(w, 12, 9), 9))
+        access(mut c, w, addr, size)
+    } else if w & 0xFFFFFC1F == 0xD61F0000 {
+        c.pc = xr(c, rn)
+    } else if (w >> 24) & 0x3F == 0x3D && field(w, 30, 2) >= 2 && field(w, 23, 1) == 0 {
+        let size = 1u64 << field(w, 30, 2)
         let addr = base_of(c, rn) + field(w, 10, 12) * size
-        let opc = field(w, 22, 2)
-        if opc == 0 {
-            store_at(mut c, addr, size, xr(c, rd))
-        } else if opc == 1 {
-            let v = load_at(c, addr, size)
-            put(mut c, rd, v)
+        if field(w, 22, 1) == 1 {
+            c.vr[rd] = load_at(c, addr, size)
         } else {
-            fail("no executor form for the access \(w)")
+            store_at(mut c, addr, size, c.vr[rd])
         }
+    } else if w & 0x7F200000 == 0x1E200000 {
+        float_exec(mut c, w)
     } else if (w >> 25) & 0x1F == 0x14 && field(w, 30, 2) == 2 {
         let idx = field(w, 23, 2)
         let off = sext(field(w, 15, 7), 7) * 8
@@ -537,7 +656,18 @@ fn execute(image: List[u8], entry: u64, args: List[u64], budget: u64) -> Ran {
 }
 
 fn execute_with(image: List[u8], heap: List[u64], entry: u64, args: List[u64], budget: u64) -> Ran {
-    let mut c = cpu(image, heap, entry, args, budget)
+    execute_on(image, heap, entry, args, budget, STACK_WORDS)
+}
+
+fn execute_on(
+    image: List[u8],
+    heap: List[u64],
+    entry: u64,
+    args: List[u64],
+    budget: u64,
+    words: u64,
+) -> Ran {
+    let mut c = cpu(image, heap, entry, args, budget, words)
     for _ in 0u64 .. FUEL {
         if c.pc == SENTINEL {
             if c.sp != STACK_TOP {
@@ -894,13 +1024,15 @@ fn framed(frame: u64) -> member.Member {
 fn direct_aarch64_frames_keep_sp_aligned_and_a_frame_record() -> Result[(), ()] {
     // The frame record is the caller's x29 then the return address, at the new x29, 16
     // bytes below the entry sp; the frame lies below it and sp stays 16-byte aligned.
-    let frames: List[u64] = [0u64, 16, 4080, 4096, 4112, 32752, 32768, 40960, 65552]
+    let frames: List[
+        u64,
+    ] = [0u64, 16, 4080, 4096, 4112, 16384, 20480, 32752, 32768, 40960, 65552, 1052688]
     for i in 0u64 .. list.len(frames) {
         let f = frames[i]
         let mut members: List[member.Member] = list.new()
         list.push(mut members, framed(f))
         let l = clean(members)
-        let x = returned(execute(l.image, 0, [], 0))
+        let x = returned(execute_on(l.image, [], 0, [], 0, f / 8 + 64))
         assert(x[0] == STACK_TOP - 16 - f)
         assert(x[3] == STACK_TOP - 16)
         assert(x[1] == ENTRY_FP && x[2] == SENTINEL)
@@ -1210,13 +1342,15 @@ fn first_op(p: direct_aarch64.Plan, i: u64, from: u64, kind: u64) -> u64 {
 
 @test
 fn direct_aarch64_plan_check_refuses_broken_frames_moves_and_statuses() -> Result[(), ()] {
-    // A frame whose second page is opened without touching the first: ops 0 and 1 make
-    // the frame record, op 2 opens a page, op 3 probes it, and op 4 opens the next.
+    // A frame of more than four pages opens them in a loop: ops 0 and 1 make the frame
+    // record, op 2 sets the page count, then op 3 opens a page, op 4 probes it, op 5
+    // counts and op 6 branches back. A loop that opens pages without probing them, or
+    // one page too many, is refused.
     let big = load(far())
     let p = arm_plan_of(big)
     assert(direct_check.arm_plan(big, p) == Ok(()))
     assert(
-        p.blocks[0].ops[3]
+        p.blocks[0].ops[4]
             == direct_aarch64
                 .Do(aarch64.Scaled(
                 access: aarch64.Store,
@@ -1227,8 +1361,27 @@ fn direct_aarch64_plan_check_refuses_broken_frames_moves_and_statuses() -> Resul
             )),
     )
     let mut unprobed = clone(p)
-    unprobed.blocks[0].ops = arm_without(p.blocks[0].ops, 3)
-    assert(direct_check.arm_plan(big, unprobed) == Error(direct_check.Shape(block: 0, op: 3)))
+    unprobed.blocks[0].ops = arm_without(p.blocks[0].ops, 4)
+    assert(direct_check.arm_plan(big, unprobed) == Error(direct_check.Shape(block: 0, op: 2)))
+    let direct_aarch64.Do(aarch64.MoveWide(imm: pages, ..)) = p.blocks[0].ops[2] else {
+        fail("no page count")
+    }
+    assert(pages == p.frame / PAGE)
+    let mut over = clone(p)
+    over.blocks[0].ops[
+        2
+    ] = direct_aarch64
+        .Do(aarch64.MoveWide(
+        op: aarch64.Movz,
+        width: aarch64.X64,
+        rd: aarch64.IP0,
+        imm: pages + 1,
+        shift: 0,
+    ))
+    assert(direct_check.arm_plan(big, over) == Error(direct_check.Shape(block: 0, op: 2)))
+    let mut back = clone(p)
+    back.blocks[0].ops[6] = direct_aarch64.Do(aarch64.BranchCond(cond: aarch64.Ne, offset: -8))
+    assert(direct_check.arm_plan(big, back) == Error(direct_check.Shape(block: 0, op: 2)))
     // A far access whose base was never formed.
     let at = first_op(p, 0, 0, FAR_BASE)
     let mut baseless = clone(p)
@@ -1311,5 +1464,111 @@ fn direct_aarch64_plan_check_refuses_broken_frames_moves_and_statuses() -> Resul
     assert(
         direct_check.arm_plan(kept, overwritten) == Error(direct_check.Status(block: stub, op: st)),
     )
+    Ok(())
+}
+
+// A slot past the first mebibyte: the frame opens in a loop of probes.
+fn deep() -> String {
+    #|graph v1
+    #|values 4
+    #|addr a0 = s140000
+    #|b0(v0, v1):
+    #|  address a0
+    #|  store a0, v1
+    #|  step fail b1
+    #|  v2 = read a0
+    #|  v3 = add v2, v0 fail b1
+    #|  return v3
+    #|b1:
+    #|  propagate
+    #|
+}
+
+@test
+fn direct_aarch64_frames_past_a_mebibyte_probe_every_page_in_a_loop() -> Result[(), ()] {
+    let p = arm_plan_of(load(deep()))
+    assert(p.frame > 1048576)
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_member(deep(), 0))
+    list.push(mut members, arm_drop(0))
+    assert(relocations_hold(members))
+    let l = clean(members)
+    let words = p.frame / 8 + 64
+    let x = returned(execute_on(l.image, [], l.starts[0], [5u64, 37], 100, words))
+    assert(x[0] == 42 && x[1] == 0)
+    let y = returned(execute_on(l.image, [], l.starts[0], [5u64, 37], 0, words))
+    assert(y[1] == 2)
+    // A frame past the reach of a shifted 12-bit offset is refused.
+    let huge = load(
+        #|graph v1
+        #|values 1
+        #|addr a0 = s2100000
+        #|b0(v0):
+        #|  address a0
+        #|  store a0, v0
+        #|  return v0
+        #|
+        ,
+    )
+    let refused = match direct_aarch64.select(huge) {
+        Ok(_) => false,
+        Error(direct_aarch64.Frame(..)) => true,
+        Error(_) => false,
+    }
+    assert(refused)
+    Ok(())
+}
+
+@test
+fn direct_aarch64_page_references_are_refused_without_their_matching_low_half() -> Result[(), ()] {
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_drop(0))
+    list.push(
+        mut members,
+        arm_member(fp_constants("f64_add", 0x3FB999999999999A, 0x4040000000000000), 0),
+    )
+    let m = clone(members[1])
+    let mut page = ALL
+    let mut low = ALL
+    for r in 0u64 .. list.len(m.refs) {
+        if m.refs[r].kind == member.Page21 && page == ALL {
+            page = r
+        }
+    }
+    for r in 0u64 .. list.len(m.refs) {
+        if m.refs[r].kind == member.Low12Load && m.refs[r].insn == m.refs[page].insn + 4 {
+            low = r
+        }
+    }
+    assert(low != ALL)
+    let mut peers: List[member.Member] = list.new()
+    list.push(mut peers, clone(members[0]))
+    assert(checked_with(m, peers) == Ok(()))
+    // The low half naming the pool's other word, which is a valid word on its own.
+    let other = m.refs[page].addend + 8
+    let mut skewed = m.refs[low]
+    skewed.addend = other
+    assert(
+        checked_with(with_ref(m, low, skewed), peers) == Error(direct_check.Addend(reference: low)),
+    )
+    // A page with no low half.
+    let mut lone = clone(m)
+    list.clear(mut lone.refs)
+    for r in 0u64 .. list.len(m.refs) {
+        if r != low {
+            list.push(mut lone.refs, m.refs[r])
+        }
+    }
+    let page_after = if low < page {
+        page - 1
+    } else {
+        page
+    }
+    assert(checked_with(lone, peers) == Error(direct_check.Pattern(reference: page_after)))
+    // A low half loading through another register than the page's.
+    let mut rebased = clone(m)
+    let at = m.refs[low].insn
+    rebased.bytes[at + 0] = rebased.bytes[at + 0] ^ 0x20
+    assert(checked_with(rebased, peers) == Error(direct_check.Pattern(reference: low)))
     Ok(())
 }

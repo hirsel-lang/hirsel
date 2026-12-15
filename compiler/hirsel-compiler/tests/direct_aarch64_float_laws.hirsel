@@ -1,0 +1,819 @@
+// Scalar floats on the direct AArch64 backend: the executor's floating-point
+// instructions, written from the Arm architecture manual's pseudocode and sharing no code
+// with the encoder or the selector, and laws that run float bodies on it against the
+// host's IEEE 754 arithmetic, canonical NaNs and hand-worked bounds.
+
+// Scalar floats as the manual's FPProcessNaNs, FPCompare and friends leave them, with
+// the default rounding and NaN propagation (FPCR.DN clear); the arithmetic itself is the
+// host's IEEE 754 single and double.
+fn fp_nan(d: bool, b: u64) -> bool {
+    if d {
+        b & 0x7FFFFFFFFFFFFFFF > 0x7FF0000000000000
+    } else {
+        b & 0x7FFFFFFF > 0x7F800000
+    }
+}
+
+fn fp_quiet_bit(d: bool) -> u64 {
+    if d {
+        1u64 << 51
+    } else {
+        1u64 << 22
+    }
+}
+
+fn fp_signalling(d: bool, b: u64) -> bool {
+    fp_nan(d, b) && b & fp_quiet_bit(d) == 0
+}
+
+fn fp_default(d: bool) -> u64 {
+    if d {
+        0x7FF8000000000000
+    } else {
+        0x7FC00000
+    }
+}
+
+fn fp_f32(b: u64) -> f32 {
+    let w: u32 = int.truncate(b)
+    float.from_bits32(w)
+}
+
+fn fp_bits32(x: f32) -> u64 {
+    int.widen(float.to_bits32(x))
+}
+
+// A computed result: an invalid operation's NaN is the default one.
+fn fp_result(d: bool, r: u64) -> u64 {
+    if fp_nan(d, r) {
+        fp_default(d)
+    } else {
+        r
+    }
+}
+
+fn fp_two(d: bool, op: u64, a: u64, b: u64) -> u64 {
+    if fp_signalling(d, a) {
+        return a | fp_quiet_bit(d)
+    }
+    if fp_signalling(d, b) {
+        return b | fp_quiet_bit(d)
+    }
+    if fp_nan(d, a) {
+        return a
+    }
+    if fp_nan(d, b) {
+        return b
+    }
+    if d {
+        let x = float.from_bits64(a)
+        let y = float.from_bits64(b)
+        let r = if op == 0 {
+            x * y
+        } else if op == 1 {
+            x / y
+        } else if op == 2 {
+            x + y
+        } else {
+            x - y
+        }
+        fp_result(d, float.to_bits64(r))
+    } else {
+        let x = fp_f32(a)
+        let y = fp_f32(b)
+        let r = if op == 0 {
+            x * y
+        } else if op == 1 {
+            x / y
+        } else if op == 2 {
+            x + y
+        } else {
+            x - y
+        }
+        fp_result(d, fp_bits32(r))
+    }
+}
+
+// fmov, fabs, fneg, fsqrt and the frint forms (opcodes 8..12: n, p, m, z, a).
+fn fp_one(d: bool, op: u64, a: u64) -> u64 {
+    let sign = if d {
+        1u64 << 63
+    } else {
+        1u64 << 31
+    }
+    if op == 0 {
+        return a
+    }
+    if op == 1 {
+        return a & ~sign
+    }
+    if op == 2 {
+        return a ^ sign
+    }
+    if fp_nan(d, a) {
+        return a | fp_quiet_bit(d)
+    }
+    if op != 3 && (op < 8 || op > 12) {
+        fail("no executor form for the one-source float opcode \(op)")
+    }
+    if d {
+        let x = float.from_bits64(a)
+        let r = if op == 3 {
+            float.sqrt(x)
+        } else if op == 8 {
+            float.round_even(x)
+        } else if op == 9 {
+            float.ceil(x)
+        } else if op == 10 {
+            float.floor(x)
+        } else if op == 11 {
+            float.trunc(x)
+        } else {
+            float.round(x)
+        }
+        fp_result(d, float.to_bits64(r))
+    } else {
+        let x = fp_f32(a)
+        let r = if op == 3 {
+            float.sqrt(x)
+        } else if op == 8 {
+            float.round_even(x)
+        } else if op == 9 {
+            float.ceil(x)
+        } else if op == 10 {
+            float.floor(x)
+        } else if op == 11 {
+            float.trunc(x)
+        } else {
+            float.round(x)
+        }
+        fp_result(d, fp_bits32(r))
+    }
+}
+
+// fcvt from the other precision; a NaN keeps its sign and the top of its payload.
+fn fp_convert(to_d: bool, a: u64) -> u64 {
+    if to_d {
+        if fp_nan(false, a) {
+            return ((a >> 31) << 63) | 0x7FF8000000000000 | ((a & 0x3FFFFF) << 29)
+        }
+        float.to_bits64(float.widen(fp_f32(a)))
+    } else {
+        if fp_nan(true, a) {
+            return ((a >> 63) << 31) | 0x7FC00000 | ((a >> 29) & 0x3FFFFF)
+        }
+        fp_bits32(float.narrow(float.from_bits64(a)))
+    }
+}
+
+fn fp_wide(d: bool, a: u64) -> f64 {
+    if d {
+        float.from_bits64(a)
+    } else {
+        float.widen(fp_f32(a))
+    }
+}
+
+fn fp_compare(mut c: Cpu, d: bool, a: u64, b: u64) {
+    let x = fp_wide(d, a)
+    let y = fp_wide(d, b)
+    let unordered = fp_nan(d, a) || fp_nan(d, b)
+    let equal = !unordered && float.eq(x, y)
+    let less = !unordered && float.lt(x, y)
+    c.n = less
+    c.z = equal
+    c.c = !less
+    c.v = unordered
+}
+
+// fcvtzs and fcvtzu: toward zero, saturating, with NaN converting to 0.
+fn fp_to_int(d: bool, signed: bool, bits: u64, a: u64) -> u64 {
+    if fp_nan(d, a) {
+        return 0
+    }
+    let t = float.trunc(fp_wide(d, a))
+    let half: f64 = if bits == 64 {
+        9223372036854775808.0
+    } else {
+        2147483648.0
+    }
+    let mask = if bits == 64 {
+        ALL
+    } else {
+        LOW32
+    }
+    if signed {
+        if t < -half {
+            return 1u64 << (bits - 1)
+        }
+        if t >= half {
+            return (1u64 << (bits - 1)) - 1
+        }
+        let r: Result[i64, FloatError] = float.to_int(t)
+        let Ok(v) = r else {
+            fail("no conversion of \(a)")
+        }
+        return bits_of(v) & mask
+    }
+    if t < 0.0 {
+        return 0
+    }
+    if t >= half * 2.0 {
+        return mask
+    }
+    let r: Result[u64, FloatError] = float.to_int(t)
+    let Ok(v) = r else {
+        fail("no conversion of \(a)")
+    }
+    v
+}
+
+fn fp_from_int(d: bool, signed: bool, bits: u64, g: u64) -> u64 {
+    let v = if bits == 64 {
+        g
+    } else {
+        g & LOW32
+    }
+    if signed {
+        let s = signed_of(sign_of(v, bits))
+        if d {
+            let f: f64 = float.from_int(s)
+            float.to_bits64(f)
+        } else {
+            let f: f32 = float.from_int(s)
+            fp_bits32(f)
+        }
+    } else if d {
+        let f: f64 = float.from_int(v)
+        float.to_bits64(f)
+    } else {
+        let f: f32 = float.from_int(v)
+        fp_bits32(f)
+    }
+}
+
+// The manual's VFPExpandImm.
+fn fp_imm(d: bool, imm8: u64) -> u64 {
+    let (e, f): (u64, u64) = if d {
+        (11, 52)
+    } else {
+        (8, 23)
+    }
+    let b = (imm8 >> 6) & 1
+    let mut exp = (imm8 >> 4) & 3
+    if b == 1 {
+        exp = exp | (((1u64 << (e - 3)) - 1) << 2)
+    } else {
+        exp = exp | (1u64 << (e - 1))
+    }
+    ((imm8 >> 7) << (e + f)) | (exp << f) | ((imm8 & 15) << (f - 4))
+}
+
+fn fp_put(mut c: Cpu, d: bool, r: u64, v: u64) {
+    c.vr[r] = if d {
+        v
+    } else {
+        v & LOW32
+    }
+}
+
+fn float_exec(mut c: Cpu, w: u32) {
+    let rd = field(w, 0, 5)
+    let rn = field(w, 5, 5)
+    let rm = field(w, 16, 5)
+    let kind = field(w, 22, 2)
+    if kind > 1 {
+        fail("no executor form for the float type in \(w)")
+    }
+    let d = kind == 1
+    if w & 0x7F20FC00 == 0x1E200000 {
+        let bits = bits_in(w)
+        let mode = field(w, 19, 2)
+        let op = field(w, 16, 3)
+        if mode == 0 && op == 2 {
+            fp_put(mut c, d, rd, fp_from_int(d, true, bits, xr(c, rn)))
+        } else if mode == 0 && op == 3 {
+            fp_put(mut c, d, rd, fp_from_int(d, false, bits, xr(c, rn)))
+        } else if mode == 3 && op < 2 {
+            put(mut c, rd, fp_to_int(d, op == 0, bits, c.vr[rn]))
+        } else if mode == 0 && op == 6 && (bits == 64) == d {
+            put(mut c, rd, sized(w, c.vr[rn]))
+        } else if mode == 0 && op == 7 && (bits == 64) == d {
+            fp_put(mut c, d, rd, sized(w, xr(c, rn)))
+        } else {
+            fail("no executor form for the float conversion \(w)")
+        }
+        return
+    }
+    if x_form(w) {
+        fail("no executor form for \(w)")
+    }
+    if w & 0xFF207C00 == 0x1E204000 {
+        let op = field(w, 15, 6)
+        if op == 4 || op == 5 {
+            if (op == 5) == d {
+                fail("fcvt to its own precision in \(w)")
+            }
+            fp_put(mut c, op == 5, rd, fp_convert(op == 5, c.vr[rn]))
+        } else {
+            fp_put(mut c, d, rd, fp_one(d, op, c.vr[rn]))
+        }
+    } else if w & 0xFF20FC1F == 0x1E202000 {
+        fp_compare(mut c, d, c.vr[rn], c.vr[rm])
+    } else if w & 0xFF20FC1F == 0x1E202008 {
+        fp_compare(mut c, d, c.vr[rn], 0)
+    } else if w & 0xFF201FE0 == 0x1E201000 {
+        fp_put(mut c, d, rd, fp_imm(d, field(w, 13, 8)))
+    } else if w & 0xFF200C00 == 0x1E200800 && field(w, 12, 4) < 4 {
+        fp_put(mut c, d, rd, fp_two(d, field(w, 12, 4), c.vr[rn], c.vr[rm]))
+    } else if w & 0xFF200C00 == 0x1E200C00 {
+        let v = if holds(c, field(w, 12, 4)) {
+            c.vr[rn]
+        } else {
+            c.vr[rm]
+        }
+        fp_put(mut c, d, rd, v)
+    } else {
+        fail("no executor form for the float word \(w)")
+    }
+}
+
+// f0 of `text` linked after a drop operation, so its pool lies past the first cell.
+fn fp_link(text: String) -> layout.Link {
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_drop(0))
+    list.push(mut members, arm_member(text, 0))
+    assert(relocations_hold(members))
+    clean(members)
+}
+
+// x0 and x2 of f0, which must not fail.
+fn fp_run(l: layout.Link, args: List[u64]) -> (u64, u64) {
+    let x = returned(execute_on(l.image, [], l.starts[1], args, 100, 512))
+    if x[1] != 0 {
+        fail("a float operation failed with \(x[1])")
+    }
+    (x[0], x[2])
+}
+
+fn fp_value(l: layout.Link, args: List[u64]) -> u64 {
+    let (v, _) = fp_run(l, args)
+    v
+}
+
+fn fp_binary(name: String) -> String {
+    "graph v1\nvalues 3\nb0(v0, v1):\n  v2 = call rt.\(name) (v0, v1)\n  return v2\n"
+}
+
+fn fp_unary(name: String) -> String {
+    "graph v1\nvalues 2\nb0(v0):\n  v1 = call rt.\(name) (v0)\n  return v1\n"
+}
+
+// The language's result: any NaN is the canonical one.
+fn host_canonical64(x: f64) -> u64 {
+    if float.eq(x, x) {
+        float.to_bits64(x)
+    } else {
+        0x7FF8000000000000
+    }
+}
+
+fn host_canonical32(x: f32) -> u64 {
+    if float.eq(x, x) {
+        int.widen(float.to_bits32(x))
+    } else {
+        0x7FC00000
+    }
+}
+
+fn host_flag(b: bool) -> u64 {
+    if b {
+        1
+    } else {
+        0
+    }
+}
+
+fn host_single(b: u64) -> f32 {
+    let w: u32 = int.truncate(b)
+    float.from_bits32(w)
+}
+
+// Zeros, normals, the largest finite value, the least and greatest subnormals, both
+// infinities, a quiet NaN with a payload, a signalling NaN and a negative quiet NaN.
+fn doubles() -> List[u64] {
+    [
+        0u64,
+        0x8000000000000000,
+        0x3FF0000000000000,
+        0xC004000000000000,
+        0x3FB999999999999A,
+        0x7FEFFFFFFFFFFFFF,
+        1,
+        0x000FFFFFFFFFFFFF,
+        0x7FF0000000000000,
+        0xFFF0000000000000,
+        0x7FF8000000000123,
+        0x7FF0000000000001,
+        0xFFF8000000000000,
+    ]
+}
+
+fn singles() -> List[u64] {
+    [
+        0u64,
+        0x80000000,
+        0x3F800000,
+        0xC0200000,
+        0x3DCCCCCD,
+        0x7F7FFFFF,
+        1,
+        0x007FFFFF,
+        0x7F800000,
+        0xFF800000,
+        0x7FC00123,
+        0x7F800001,
+        0xFFC00000,
+    ]
+}
+
+fn host_binary64(op: u64, a: u64, b: u64) -> u64 {
+    let x = float.from_bits64(a)
+    let y = float.from_bits64(b)
+    if op == 0 {
+        host_canonical64(x + y)
+    } else if op == 1 {
+        host_canonical64(x - y)
+    } else if op == 2 {
+        host_canonical64(x * y)
+    } else if op == 3 {
+        host_canonical64(x / y)
+    } else if op == 4 {
+        host_flag(float.eq(x, y))
+    } else if op == 5 {
+        host_flag(float.lt(x, y))
+    } else {
+        host_flag(float.le(x, y))
+    }
+}
+
+fn host_binary32(op: u64, a: u64, b: u64) -> u64 {
+    let x = host_single(a)
+    let y = host_single(b)
+    if op == 0 {
+        host_canonical32(x + y)
+    } else if op == 1 {
+        host_canonical32(x - y)
+    } else if op == 2 {
+        host_canonical32(x * y)
+    } else if op == 3 {
+        host_canonical32(x / y)
+    } else if op == 4 {
+        host_flag(float.eq(x, y))
+    } else if op == 5 {
+        host_flag(float.lt(x, y))
+    } else {
+        host_flag(float.le(x, y))
+    }
+}
+
+fn binary_names() -> List[String] {
+    ["add", "sub", "mul", "div", "eq", "lt", "le"]
+}
+
+@test
+fn direct_aarch64_float_arithmetic_and_order_match_the_host_with_canonical_nans() -> Result[
+    (),
+    (),
+] {
+    let names = binary_names()
+    let ds = doubles()
+    let ss = singles()
+    for op in 0u64 .. list.len(names) {
+        let d = fp_link(fp_binary("f64_\(names[op])"))
+        let f = fp_link(fp_binary("f32_\(names[op])"))
+        for i in 0u64 .. list.len(ds) {
+            for j in 0u64 .. list.len(ds) {
+                let (r, _) = fp_run(d, [ds[i], ds[j]])
+                if r != host_binary64(op, ds[i], ds[j]) {
+                    fail("f64_\(names[op]) (\(ds[i]), \(ds[j])) gave \(r)")
+                }
+                let (q, _) = fp_run(f, [ss[i], ss[j]])
+                if q != host_binary32(op, ss[i], ss[j]) {
+                    fail("f32_\(names[op]) (\(ss[i]), \(ss[j])) gave \(q)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unary_names() -> List[String] {
+    ["sqrt", "floor", "ceil", "trunc", "round", "round_even", "canonical"]
+}
+
+fn host_unary64(op: u64, a: u64) -> u64 {
+    let x = float.from_bits64(a)
+    if op == 0 {
+        host_canonical64(float.sqrt(x))
+    } else if op == 1 {
+        host_canonical64(float.floor(x))
+    } else if op == 2 {
+        host_canonical64(float.ceil(x))
+    } else if op == 3 {
+        host_canonical64(float.trunc(x))
+    } else if op == 4 {
+        host_canonical64(float.round(x))
+    } else if op == 5 {
+        host_canonical64(float.round_even(x))
+    } else {
+        host_canonical64(x)
+    }
+}
+
+fn host_unary32(op: u64, a: u64) -> u64 {
+    let x = host_single(a)
+    if op == 0 {
+        host_canonical32(float.sqrt(x))
+    } else if op == 1 {
+        host_canonical32(float.floor(x))
+    } else if op == 2 {
+        host_canonical32(float.ceil(x))
+    } else if op == 3 {
+        host_canonical32(float.trunc(x))
+    } else if op == 4 {
+        host_canonical32(float.round(x))
+    } else if op == 5 {
+        host_canonical32(float.round_even(x))
+    } else {
+        host_canonical32(x)
+    }
+}
+
+@test
+fn direct_aarch64_float_roundings_and_roots_match_the_host() -> Result[(), ()] {
+    // Halves of both signs round away from zero or to even; the largest double below
+    // one half, and 2^52 + 1, have no fraction to round away.
+    let mut ds = doubles()
+    list.append(
+        mut ds,
+        [
+            0x4004000000000000u64,
+            0x3FE0000000000000,
+            0xBFE0000000000000,
+            0x3FF8000000000000,
+            0xBFF8000000000000,
+            0x3FDFFFFFFFFFFFFF,
+            0x4330000000000001,
+            0x4010000000000000,
+        ],
+    )
+    let mut ss = singles()
+    list.append(
+        mut ss,
+        [
+            0x40200000u64,
+            0x3F000000,
+            0xBF000000,
+            0x3FC00000,
+            0xBFC00000,
+            0x3EFFFFFF,
+            0x4B000001,
+            0x40800000,
+        ],
+    )
+    let names = unary_names()
+    for op in 0u64 .. list.len(names) {
+        let d = fp_link(fp_unary("f64_\(names[op])"))
+        let f = fp_link(fp_unary("f32_\(names[op])"))
+        for i in 0u64 .. list.len(ds) {
+            let (r, _) = fp_run(d, [ds[i]])
+            if r != host_unary64(op, ds[i]) {
+                fail("f64_\(names[op]) \(ds[i]) gave \(r)")
+            }
+        }
+        for i in 0u64 .. list.len(ss) {
+            let (q, _) = fp_run(f, [ss[i]])
+            if q != host_unary32(op, ss[i]) {
+                fail("f32_\(names[op]) \(ss[i]) gave \(q)")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn direct_aarch64_float_conversions_round_like_the_host() -> Result[(), ()] {
+    // Integers at the edges of each signedness, and ones a double or a single must round.
+    let ints: List[
+        u64,
+    ] = [0u64, 1, ALL, MIN, MAX, 9007199254740993, 16777217, 0xFFFFFFFFFFFFF801, minus(3)]
+    let from_i64 = fp_link(fp_unary("f64_from_i64"))
+    let from_u64 = fp_link(fp_unary("f64_from_u64"))
+    let single_i64 = fp_link(fp_unary("f32_from_i64"))
+    let single_u64 = fp_link(fp_unary("f32_from_u64"))
+    for k in 0u64 .. list.len(ints) {
+        let v = ints[k]
+        let s = signed_of(v)
+        let d_s: f64 = float.from_int(s)
+        let d_u: f64 = float.from_int(v)
+        let f_s: f32 = float.from_int(s)
+        let f_u: f32 = float.from_int(v)
+        assert(fp_value(from_i64, [v]) == float.to_bits64(d_s))
+        assert(fp_value(from_u64, [v]) == float.to_bits64(d_u))
+        assert(fp_value(single_i64, [v]) == int.widen(float.to_bits32(f_s)))
+        assert(fp_value(single_u64, [v]) == int.widen(float.to_bits32(f_u)))
+    }
+    // Widening is exact; narrowing rounds to even, overflows to infinity and flushes
+    // past the least subnormal to zero.
+    let widen = fp_link(fp_unary("f32_widen"))
+    let ss = singles()
+    for i in 0u64 .. list.len(ss) {
+        assert(fp_value(widen, [ss[i]]) == host_canonical64(float.widen(host_single(ss[i]))))
+    }
+    let narrow = fp_link(fp_unary("f64_narrow"))
+    let mut ds = doubles()
+    list.append(
+        mut ds,
+        [0x3FF0000010000000u64, 0x3FF0000030000000, 0x47EFFFFFF0000000, 0x36A0000000000000],
+    )
+    for i in 0u64 .. list.len(ds) {
+        let want = host_canonical32(float.narrow(float.from_bits64(ds[i])))
+        assert(fp_value(narrow, [ds[i]]) == want)
+    }
+    Ok(())
+}
+
+fn to_int_text(name: String) -> String {
+    "graph v1\nvalues 5\nb0(v0, v1, v2):\n  v3, v4 = call rt.\(name) (v0, v1, v2)\n  return v3, v4\n"
+}
+
+@test
+fn direct_aarch64_float_to_int_truncates_inside_its_bounds() -> Result[(), ()] {
+    // Bounds of i8, u64 and i64 as doubles: [lo, hi). The results are the value, or 0
+    // for a NaN and 1 for a value out of range, then whether it failed.
+    let i8_lo = 0xC060000000000000u64
+    let i8_hi = 0x4060000000000000u64
+    let two63 = 0x43E0000000000000u64
+    let two64 = 0x43F0000000000000u64
+    let minus63 = 0xC3E0000000000000u64
+    let cases: List[
+        (u64, u64, u64, u64, u64),
+    ] = [
+        (0x405FF9999999999Au64, i8_lo, i8_hi, 127, 0),
+        (0xC060000000000000, i8_lo, i8_hi, minus(128), 0),
+        (0xC0601CCCCCCCCCCD, i8_lo, i8_hi, minus(128), 0),
+        (0x4060000000000000, i8_lo, i8_hi, 1, 1),
+        (0xC060200000000000, i8_lo, i8_hi, 1, 1),
+        (0xBFE0000000000000, i8_lo, i8_hi, 0, 0),
+        (0x7FF8000000000123, i8_lo, i8_hi, 0, 1),
+        (0x7FF0000000000001, i8_lo, i8_hi, 0, 1),
+        (0x7FF0000000000000, i8_lo, i8_hi, 1, 1),
+        (0xFFF0000000000000, i8_lo, i8_hi, 1, 1),
+        (two63, 0, two64, MIN, 0),
+        (0x43EFFFFFFFFFFFFF, 0, two64, 0xFFFFFFFFFFFFF800, 0),
+        (two64, 0, two64, 1, 1),
+        (0xBFF0000000000000, 0, two64, 1, 1),
+        (0xBFECCCCCCCCCCCCD, 0, two64, 0, 0),
+        (minus63, minus63, two63, MIN, 0),
+        (0x43DFFFFFFFFFFFFF, minus63, two63, 0x7FFFFFFFFFFFFC00, 0),
+        (two63, minus63, two63, 1, 1),
+        (0xC3E0000000000001, minus63, two63, 1, 1),
+        (0xBFF8000000000000, minus63, two63, ALL, 0),
+    ]
+    let d = fp_link(to_int_text("f64_to_int"))
+    for k in 0u64 .. list.len(cases) {
+        let (x, lo, hi, value, failed) = cases[k]
+        let (v, t) = fp_run(d, [x, lo, hi])
+        if v != value || t != failed {
+            fail("f64_to_int \(x) in [\(lo), \(hi)) gave (\(v), \(t))")
+        }
+    }
+    // A single is widened first.
+    let singles: List[
+        (u64, u64, u64, u64, u64),
+    ] = [
+        (0x40700000u64, i8_lo, i8_hi, 3, 0),
+        (0xC0700000, i8_lo, i8_hi, minus(3), 0),
+        (0x7FC00001, i8_lo, i8_hi, 0, 1),
+        (0x5F000000, minus63, two63, 1, 1),
+        (0xDF000000, minus63, two63, MIN, 0),
+        (0x5F000000, 0, two64, MIN, 0),
+        (0x5F7FFFFF, 0, two64, 0xFFFFFF0000000000, 0),
+    ]
+    let f = fp_link(to_int_text("f32_to_int"))
+    for k in 0u64 .. list.len(singles) {
+        let (x, lo, hi, value, failed) = singles[k]
+        let (v, t) = fp_run(f, [x, lo, hi])
+        if v != value || t != failed {
+            fail("f32_to_int \(x) in [\(lo), \(hi)) gave (\(v), \(t))")
+        }
+    }
+    Ok(())
+}
+
+// Two float constants each added to the argument, which is negative zero so the sums
+// are the constants' own bits.
+fn fp_constants(add: String, k1: u64, k2: u64) -> String {
+    "graph v1\nvalues 5\nb0(v0):\n  v1 = const \(k1)\n  v2 = const \(k2)\n  v3 = call rt.\(add) (v1, v0)\n  v4 = call rt.\(add) (v2, v0)\n  return v3, v4\n"
+}
+
+@test
+fn direct_aarch64_float_constants_load_from_immediates_zero_and_the_pool() -> Result[(), ()] {
+    // 0.1 and 32.0 have no 8-bit immediate and come from the pool, as does negative zero;
+    // 1.0, 31.0 and 0.125 are immediates and positive zero a move from the zero register.
+    let doubles: List[
+        (u64, u64),
+    ] = [
+        (0x3FB999999999999Au64, 0x3FF0000000000000),
+        (0, 0x8000000000000000),
+        (0x403F000000000000, 0x4040000000000000),
+        (0x7FF0000000000000, 1),
+        (0x3FB999999999999A, 0x3FB999999999999A),
+        (0x3FC0000000000000, 0xC004000000000000),
+    ]
+    for k in 0u64 .. list.len(doubles) {
+        let (a, b) = doubles[k]
+        let l = fp_link(fp_constants("f64_add", a, b))
+        let (x, y) = fp_run(l, [0x8000000000000000u64])
+        assert(x == a && y == b)
+    }
+    let singles: List[
+        (u64, u64),
+    ] = [
+        (0x3DCCCCCDu64, 0x3F800000),
+        (0, 0x80000000),
+        (0x41F80000, 0x42000000),
+        (0x3DCCCCCD, 0x40400001),
+    ]
+    for k in 0u64 .. list.len(singles) {
+        let (a, b) = singles[k]
+        let l = fp_link(fp_constants("f32_add", a, b))
+        let (x, y) = fp_run(l, [0x80000000u64])
+        assert(x == a && y == b)
+    }
+    Ok(())
+}
+
+fn float_op_at(p: direct_aarch64.Plan, i: u64, kind: u64) -> u64 {
+    for j in 0u64 .. list.len(p.blocks[i].ops) {
+        let hit = match p.blocks[i].ops[j] {
+            direct_aarch64.PoolFloat(..) => kind == 0,
+            direct_aarch64.Do(aarch64.FMoveImm(..)) => kind == 1,
+            direct_aarch64.Do(aarch64.FArith(..)) => kind == 2,
+            _ => false,
+        }
+        if hit {
+            return j
+        }
+    }
+    fail("no float op of kind \(kind) in block \(i)")
+}
+
+@test
+fn direct_aarch64_plan_check_refuses_float_registers_off_their_constants() -> Result[(), ()] {
+    // 0.1 from the pool and 1.0 as an immediate, into the first operand register.
+    let b = load(fp_constants("f64_add", 0x3FB999999999999A, 0x3FF0000000000000))
+    let p = arm_plan_of(b)
+    assert(direct_check.arm_plan(b, p) == Ok(()))
+    let body = arm_block(p, machine.Body(block: 0))
+    // A pool word that is not the constant's bits.
+    let at = float_op_at(p, body, 0)
+    let direct_aarch64.PoolFloat(index: k, ..) = p.blocks[body].ops[at] else {
+        fail("no pool load")
+    }
+    let mut wrong = clone(p)
+    wrong.pool[k] = 0x3FB9999999999999
+    assert(
+        direct_check.arm_plan(b, wrong)
+            == Error(direct_check.Contents(block: body, op: at, want: 1, have: ALL)),
+    )
+    // An immediate standing for 2.0 where 1.0 is expected.
+    let im = float_op_at(p, body, 1)
+    let direct_aarch64.Do(aarch64.FMoveImm(prec: pr, rd: rd, ..)) = p.blocks[body].ops[im] else {
+        fail("no immediate")
+    }
+    let mut two = clone(p)
+    two.blocks[body].ops[im] = direct_aarch64.Do(aarch64.FMoveImm(prec: pr, rd: rd, imm8: 0))
+    assert(
+        direct_check.arm_plan(b, two)
+            == Error(direct_check.Contents(block: body, op: im + 1, want: 2, have: ALL - 7)),
+    )
+    // The constant loaded into a register the operation does not read, and one outside
+    // the eight a plan may use.
+    let mut aside = clone(p)
+    let direct_aarch64.PoolFloat(
+        ft: ft,
+        prec: q,
+        index: k2,
+        name: n,
+    ) = p.blocks[body].ops[at] else {
+        fail("no pool load")
+    }
+    aside.blocks[body].ops[at] = direct_aarch64.PoolFloat(ft: ft + 3, prec: q, index: k2, name: n)
+    assert(direct_check.arm_plan(b, aside) == Error(direct_check.Shape(block: body, op: at + 1)))
+    let mut high = clone(p)
+    high.blocks[body].ops[at] = direct_aarch64.PoolFloat(ft: 8, prec: q, index: k2, name: n)
+    assert(direct_check.arm_plan(b, high) == Error(direct_check.Shape(block: body, op: at)))
+    Ok(())
+}

@@ -12,9 +12,13 @@
 //
 // The frame: `stp x29, x30, [sp, #-16]!`, `mov x29, sp`, then `frame` bytes below the
 // frame pointer, a multiple of 16, so sp stays 16-byte aligned. Each whole page of a frame
-// is touched as sp passes it, so no allocation steps over a guard page. Slot `off` is the
-// word at `x29 - 8 - off`, which the plan reaches as `sp + frame - 8 - off`, through x8
-// beyond a scaled offset's reach.
+// is touched as sp passes it, so no allocation steps over a guard page: one by one up to
+// `UNROLLED` pages, in a loop counting pages down in x16 beyond. Slot `off` is the word at
+// `x29 - 8 - off`, which the plan reaches as `sp + frame - 8 - off`, through x8 beyond a
+// scaled offset's reach.
+//
+// Float operations are computed in place in v0..v7, which hold nothing from one
+// instruction to the next, and leave a NaN result canonical as the x86-64 routines do.
 
 pub const ARGS: u64 = 6
 
@@ -26,8 +30,12 @@ pub const SECOND: u8 = 2
 
 pub const BUDGET: u8 = 28
 
-// The most bytes a frame may take, which bounds its probes to 256.
-pub const FRAME_LIMIT: u64 = 1048576
+// The most bytes a frame may take: every slot stays in reach of an `add` of a shifted
+// 12-bit immediate and a scaled access.
+pub const FRAME_LIMIT: u64 = 16777216
+
+// The most whole pages a frame's opening touches one by one.
+pub const UNROLLED: u64 = 4
 
 pub const PAGE: u64 = 4096
 
@@ -43,11 +51,16 @@ pub type Op: key =
     | Call(member.Symbol)
     // `rd` = word `index` of the constant pool: `adrp rd` then `ldr rd, [rd, #lo12]`.
     | Pool(rd: u8, index: u64)
+    // Float register `ft` = the constant `name`, the single or double at word `index` of
+    // the constant pool: `adrp x16` then `ldr ft, [x16, #lo12]`.
+    | PoolFloat(ft: u8, prec: aarch64.Prec, index: u64, name: u64)
     // Check-only annotations, as in the x86-64 plan; they encode to nothing.
     | Origin(inst: u64)
     | Term
     | Expect(loc: machine.Loc, name: u64)
     | Define(loc: machine.Loc, name: u64)
+    // Float register `ft` holds `name`.
+    | ExpectFloat(ft: u8, name: u64)
 
 pub type Block {
     kind: machine.Kind,
@@ -123,18 +136,43 @@ pub fn prologue(mut ops: List[Op], frame: u64) {
         )),
     )
     adjust(mut ops, false, aarch64.FP, aarch64.SP, 0)
-    for _ in 0u64 .. frame / PAGE {
-        adjust(mut ops, true, aarch64.SP, aarch64.SP, PAGE)
+    let probe = Do(aarch64.Scaled(
+        access: aarch64.Store,
+        size: aarch64.Double,
+        rt: aarch64.ZR,
+        rn: aarch64.SP,
+        offset: 0,
+    ))
+    let pages = frame / PAGE
+    if pages <= UNROLLED {
+        for _ in 0u64 .. pages {
+            adjust(mut ops, true, aarch64.SP, aarch64.SP, PAGE)
+            list.push(mut ops, probe)
+        }
+    } else {
         list.push(
             mut ops,
-            Do(aarch64.Scaled(
-                access: aarch64.Store,
-                size: aarch64.Double,
-                rt: aarch64.ZR,
-                rn: aarch64.SP,
-                offset: 0,
+            Do(aarch64.MoveWide(
+                op: aarch64.Movz,
+                width: aarch64.X64,
+                rd: aarch64.IP0,
+                imm: pages,
+                shift: 0,
             )),
         )
+        adjust(mut ops, true, aarch64.SP, aarch64.SP, PAGE)
+        list.push(mut ops, probe)
+        list.push(
+            mut ops,
+            Do(aarch64.ArithImm(
+                op: aarch64.Subs,
+                width: aarch64.X64,
+                rd: aarch64.IP0,
+                rn: aarch64.IP0,
+                imm: 1,
+            )),
+        )
+        list.push(mut ops, Do(aarch64.BranchCond(cond: aarch64.Ne, offset: -12)))
     }
     if frame % PAGE != 0 {
         adjust(mut ops, true, aarch64.SP, aarch64.SP, frame % PAGE)
@@ -239,10 +277,28 @@ pub fn encode(p: Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFa
                         j,
                     )?
                 }
+                PoolFloat(ft: ft, prec: prec, index: k, ..) => {
+                    if k >= list.len(p.pool) {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    let addend: i64 = int.narrow(k * 8)
+                    list.push(mut refs, data_ref(member.Page21, at, addend, pool))
+                    list.push(mut refs, data_ref(member.Low12Load, at + 4, addend, pool))
+                    placed(aarch64.emit(mut a, aarch64.Adrp(rd: aarch64.IP0, pages: 0)), i, j)?
+                    let load = aarch64.FScaled(
+                        load: true,
+                        prec: prec,
+                        rt: ft,
+                        rn: aarch64.IP0,
+                        offset: 0,
+                    )
+                    placed(aarch64.emit(mut a, load), i, j)?
+                }
                 Origin(..) => {}
                 Term => {}
                 Expect(..) => {}
                 Define(..) => {}
+                ExpectFloat(..) => {}
             }
         }
     }
@@ -348,5 +404,109 @@ fn placed(r: Result[(), aarch64.Placed], block: u64, op: u64) -> Result[(), Enco
         Ok(()) => Ok(()),
         Error(aarch64.Placed(fault: aarch64.Full, ..)) => Error(Full),
         Error(aarch64.Placed(fault: f, ..)) => Error(Encoding(block: block, op: op, fault: f)),
+    }
+}
+
+// The float operations a body calls by runtime name, which this target computes in place.
+pub type FloatKind: key =
+    Arith(aarch64.FArithOp)
+    // `sqrt` and the roundings to an integral value.
+    | Unary(aarch64.FUnaryOp)
+    | Equal
+    | Less
+    | LessEqual
+    | Canonical
+    | FromInt(signed: bool)
+    // The value truncated toward zero, or the `FloatError` tag, then whether it failed.
+    | ToInt
+    | Widen
+    | Narrow
+
+// A float operation over operands of precision `prec`.
+pub type Float: key {
+    kind: FloatKind,
+    prec: aarch64.Prec
+}
+
+fn float_names() -> List[String] {
+    [
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "sqrt",
+        "floor",
+        "ceil",
+        "trunc",
+        "round",
+        "round_even",
+        "eq",
+        "lt",
+        "le",
+        "canonical",
+        "from_i64",
+        "from_u64",
+        "to_int",
+    ]
+}
+
+fn float_kinds() -> List[FloatKind] {
+    [
+        Arith(aarch64.Fadd),
+        Arith(aarch64.Fsub),
+        Arith(aarch64.Fmul),
+        Arith(aarch64.Fdiv),
+        Unary(aarch64.Fsqrt),
+        Unary(aarch64.Frintm),
+        Unary(aarch64.Frintp),
+        Unary(aarch64.Frintz),
+        Unary(aarch64.Frinta),
+        Unary(aarch64.Frintn),
+        Equal,
+        Less,
+        LessEqual,
+        Canonical,
+        FromInt(signed: true),
+        FromInt(signed: false),
+        ToInt,
+    ]
+}
+
+// The float operation instruction `k` calls, if it calls one.
+pub fn float_op(b: ir.Body, k: u64) -> Option[Float] {
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let ir.Runtime(r) = b.calls[int.widen(c.id)].callee else {
+        return None
+    }
+    if ir.spelled(b, r, "f32_widen") {
+        return Some(Float(kind: Widen, prec: aarch64.F32))
+    }
+    if ir.spelled(b, r, "f64_narrow") {
+        return Some(Float(kind: Narrow, prec: aarch64.F64))
+    }
+    let names = float_names()
+    let kinds = float_kinds()
+    for i in 0u64 .. list.len(names) {
+        if ir.spelled(b, r, "f32_\(names[i])") {
+            return Some(Float(kind: kinds[i], prec: aarch64.F32))
+        }
+        if ir.spelled(b, r, "f64_\(names[i])") {
+            return Some(Float(kind: kinds[i], prec: aarch64.F64))
+        }
+    }
+    None
+}
+
+// The operands and results a float operation takes.
+pub fn float_arity(kind: FloatKind) -> (u64, u64) {
+    match kind {
+        Arith(_) => (2, 1),
+        Equal => (2, 1),
+        Less => (2, 1),
+        LessEqual => (2, 1),
+        ToInt => (3, 2),
+        _ => (1, 1),
     }
 }
