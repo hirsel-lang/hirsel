@@ -152,6 +152,38 @@ const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
+const BPF_ALU: u16 = 0x04;
+const BPF_AND: u16 = 0x50;
+const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
+
+// A worker may start threads of its own process and nothing else. A Hirsel
+// worker's runtime starts one to read standard input. A thread shares this
+// process's memory, descriptors, credentials, seccomp filters, Landlock domain,
+// cgroup (whose pids.max still counts it) and rlimits, so it adds no authority.
+// `clone` is admitted only when its flags (the first argument on x86_64 and
+// aarch64) set every bit of THREAD_CLONE and none of the other bits in
+// THREAD_CLONE_MASK. That refuses fork, vfork and new namespaces.
+// The flags glibc's pthread_create passes always include THREAD_CLONE.
+// `clone3` passes its flags behind a pointer the filter cannot read, so it
+// fails with ENOSYS, and glibc then falls back to `clone`.
+const THREAD_CLONE: u32 = (libc::CLONE_VM
+    | libc::CLONE_FS
+    | libc::CLONE_FILES
+    | libc::CLONE_SIGHAND
+    | libc::CLONE_THREAD
+    | libc::CLONE_SYSVSEM) as u32;
+const THREAD_CLONE_MASK: u32 = THREAD_CLONE
+    | (libc::CLONE_VFORK
+        | libc::CLONE_PARENT
+        | libc::CLONE_PTRACE
+        | libc::CLONE_UNTRACED
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWCGROUP
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWUSER
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET) as u32;
 
 const WORKER_SYSCALLS: &[u32] = &[
     libc::SYS_read as u32,
@@ -218,6 +250,9 @@ const WORKER_SYSCALLS: &[u32] = &[
     libc::SYS_exit as u32,
     libc::SYS_exit_group as u32,
     libc::SYS_ppoll as u32,
+    // An anonymous in-process counter, like a pipe to itself; a Hirsel
+    // runtime's wake notice.
+    libc::SYS_eventfd2 as u32,
 ];
 #[cfg(target_arch = "x86_64")]
 const ARCH_SYSCALLS: &[u32] = &[
@@ -341,7 +376,9 @@ impl CgroupGuard {
         std::fs::write(dir.join("memory.max"), memory_bytes.to_string()).ok()?;
         std::fs::write(dir.join("memory.swap.max"), "0").ok()?;
         let _ = std::fs::write(dir.join("memory.oom.group"), "1");
-        std::fs::write(dir.join("pids.max"), "1").ok()?;
+        // The worker and one thread (a Hirsel worker's stdin reader). The
+        // seccomp filters refuse every clone but a thread's.
+        std::fs::write(dir.join("pids.max"), "2").ok()?;
 
         let procs_path = CString::new(dir.join("cgroup.procs").as_os_str().as_bytes()).ok()?;
         // SAFETY: procs_path is NUL-terminated.
@@ -468,7 +505,7 @@ impl Confinement {
                 // ruleset fd, cgroup fd, and any inherited parent descriptors) while
                 // keeping Rust's internal pre_exec error pipe intact until execve succeeds.
                 cloexec_above_stderr()?;
-                install_seccomp(&filter)?;
+                install_seccomp(&filter, 0)?;
                 Ok(())
             });
         }
@@ -839,6 +876,55 @@ fn build_seccomp_filter(launch: bool) -> Vec<SockFilter> {
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         },
+        // clone: a thread of this process only.
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 5,
+            k: libc::SYS_clone as u32,
+        },
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 16,
+        },
+        SockFilter {
+            code: BPF_ALU | BPF_AND | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: THREAD_CLONE_MASK,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: THREAD_CLONE,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: libc::SYS_clone3 as u32,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+        },
     ]);
     // Exact native numbers only. This also rejects all x32 syscall numbers.
     for &nr in allowed {
@@ -864,31 +950,34 @@ fn build_seccomp_filter(launch: bool) -> Vec<SockFilter> {
     filter
 }
 
-fn install_seccomp(filter: &[SockFilter]) -> io::Result<()> {
+fn install_seccomp(filter: &[SockFilter], flags: libc::c_ulong) -> io::Result<()> {
     let prog = SockFprog {
         len: filter.len() as u16,
         filter: filter.as_ptr(),
     };
     // SAFETY: PR_SET_NO_NEW_PRIVS is already set; prog points to live instructions.
-    if unsafe {
+    match unsafe {
         libc::syscall(
             libc::SYS_seccomp,
             SECCOMP_SET_MODE_FILTER,
-            0u32,
+            flags,
             &raw const prog,
         )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
+    } {
+        0 => Ok(()),
+        // With TSYNC, the id of a thread that could not take the filter.
+        1.. => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+        _ => Err(io::Error::last_os_error()),
     }
-    Ok(())
 }
 
 /// A guest evaluate worker runs under the same confinement as `check_library`.
 pub(crate) const CONFINES_GUEST: bool = true;
 
+/// The final filter, on every thread of the worker: a thread the worker's
+/// runtime started before the seal is sealed with it.
 pub(crate) fn seal_worker() -> io::Result<()> {
-    install_seccomp(&build_seccomp_filter(false))
+    install_seccomp(&build_seccomp_filter(false), SECCOMP_FILTER_FLAG_TSYNC)
 }
 
 pub(crate) fn seal_guest() -> io::Result<()> {

@@ -163,6 +163,9 @@ fn run_with(
             command.env(TOOLCHAIN_ENV, root);
         }
     }
+    if confinement.is_some() {
+        command.env(crate::check_library::SEAL_ENV, "1");
+    }
     if confinement.is_none()
         && let Some(path) = std::env::var_os(crate::grant::module::METRICS)
     {

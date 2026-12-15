@@ -587,6 +587,8 @@ fn worker_seals_before_reading_a_request(executable: &std::path::Path, arg: &str
     let mut worker = command
         .arg(arg)
         .env_clear()
+        // As `worker::run` launches every confined worker.
+        .env(crate::check_library::SEAL_ENV, "1")
         .current_dir(cwd.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

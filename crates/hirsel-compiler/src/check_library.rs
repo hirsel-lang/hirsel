@@ -29,6 +29,20 @@ pub fn seal_worker() -> std::io::Result<()> {
     host::seal_worker()
 }
 
+/// Set in the environment of every confined worker. A worker in Rust seals
+/// itself on its argv; a Hirsel worker's runtime calls [`seal_when_confined`].
+pub const SEAL_ENV: &str = "HIRSEL_WORKER_SEAL";
+
+/// Run by a Hirsel program's runtime before `main`, so before it reads any
+/// input: seals the process ([`seal_worker`]) when [`SEAL_ENV`] is set. A
+/// failed seal is returned, and the program does not start.
+pub fn seal_when_confined() -> std::io::Result<()> {
+    if std::env::var_os(SEAL_ENV).is_some() {
+        seal_worker()?;
+    }
+    Ok(())
+}
+
 /// Resource and input caps for registry `check_library` admission (`registry.md` §2).
 /// Separate from `Caps::HOST` (16 MiB module compile default).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
