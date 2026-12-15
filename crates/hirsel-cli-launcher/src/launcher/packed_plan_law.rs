@@ -69,6 +69,7 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
         "    let rights = runner.secret_rights()\n    Ok(x + list.len(rights))\n",
     );
     let clean = template("pack7_clean", "    Ok(x + 1u64)\n");
+    let clean_other = template("pack7_clean_other", "    Ok(x + 2u64)\n");
     let plan = |recipe: &str| {
         let manifest = work.join("stack.hcfg");
         fs::write(&manifest, format!(r#"pkg_v1.Stack(members: [
@@ -223,6 +224,10 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
     let digest = records.assembly(identity).unwrap().digest;
     drop((launcher, session));
     crate::packed_writer::laws::separate_receiver(&install, &code, root, digest);
+    let other_root = hirsel_core_driver::native::recipe_build::parse_root(&clean_other).unwrap();
+    crate::packed_writer::laws::session_reuses_compiled_units_and_cleans_up_on_drop(
+        &install, &code, root, other_root,
+    );
     let (_restarted, mut session) = bound_launcher(command(work), &state);
     assert_eq!(publish(&mut session, 3), identity);
     assert_eq!(

@@ -103,6 +103,16 @@ fn poll(control: &UnixStream, listener: Option<&UnixListener>) -> io::Result<Opt
     }
 }
 
+const SESSION_CACHE_MAX_BYTES: u64 = 256 << 20;
+const SESSION_CACHE_MIN_BYTES: u64 = 32 << 20;
+
+pub(super) fn session_cache_capacity_for_memory_limit(limit: Option<u64>) -> u64 {
+    match limit {
+        Some(limit) => (limit / 8).clamp(SESSION_CACHE_MIN_BYTES, SESSION_CACHE_MAX_BYTES),
+        None => SESSION_CACHE_MAX_BYTES,
+    }
+}
+
 pub(crate) struct Writer {
     channel: Mutex<UnixStream>,
     owner: Option<std::thread::JoinHandle<io::Result<()>>>,
@@ -110,9 +120,23 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub(crate) fn start(installed: &Installed, staging: Option<PathBuf>) -> io::Result<Self> {
+        let resident = staging.is_some();
+        Self::start_mode(installed, staging, resident)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_session_in(installed: &Installed, staging: PathBuf) -> io::Result<Self> {
+        Self::start_mode(installed, Some(staging), false)
+    }
+
+    fn start_mode(
+        installed: &Installed,
+        staging: Option<PathBuf>,
+        resident: bool,
+    ) -> io::Result<Self> {
         let path = installed.libexec("pack_host");
         let binary = File::open(&path)?;
-        let listener = if staging.is_some() {
+        let listener = if resident {
             match UnixListener::bind_addr(&address(installed)?) {
                 Ok(listener) => Some(listener),
                 Err(why) if why.kind() == io::ErrorKind::AddrInUse => None,
@@ -158,6 +182,8 @@ impl Writer {
                         command
                             .arg("local")
                             .stdout(Stdio::from(OwnedFd::from(socket.try_clone()?)));
+                    } else if resident {
+                        command.arg("resident");
                     }
                     let mut child = command.spawn()?;
                     drop(command);
@@ -208,14 +234,29 @@ pub fn run_packed_writer(
 ) -> io::Result<()> {
     crate::host::disable_pairing_core_dumps()?;
     let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let listener = match args {
-        [] => None,
-        [arg] if arg == "local" => Some(UnixListener::from(
-            io::stdout().as_fd().try_clone_to_owned()?,
-        )),
+    let (listener, session_cache) = match args {
+        [] => (None, true),
+        [arg] if arg == "local" => (
+            Some(UnixListener::from(
+                io::stdout().as_fd().try_clone_to_owned()?,
+            )),
+            false,
+        ),
+        [arg] if arg == "resident" => (None, false),
         _ => return Err(invalid("invalid compiler invocation")),
     };
     let dir = tempfile::tempdir()?;
+    let cas = if session_cache {
+        let cas = tempfile::tempdir()?;
+        let store = hirsel_store::Store::cas(cas.path())?;
+        store.set_capacity(session_cache_capacity_for_memory_limit(
+            hirsel_guard::limit(),
+        ))?;
+        drop(store);
+        Some(cas)
+    } else {
+        None
+    };
     let compiler = Arc::new(Compiler {
         identity,
         store: AdmissionStore::open(
@@ -223,6 +264,7 @@ pub fn run_packed_writer(
             hirsel_core_driver::code_admission::limits::control_limits().object_bytes,
         )?,
         passes: Verdicts::new(identity),
+        cas,
     });
     let slots = hirsel_config_schema::host_v1::LAUNCHER_ADMISSION_SLOTS as usize;
     while let Some(private) = poll(&control, listener.as_ref())? {

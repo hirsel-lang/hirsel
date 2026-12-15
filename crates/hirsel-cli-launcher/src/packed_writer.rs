@@ -177,12 +177,29 @@ pub(crate) fn build(
 #[derive(Default)]
 pub(crate) struct Session {
     private: Option<Writer>,
+    #[cfg(test)]
+    staging: Option<PathBuf>,
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn in_dir(staging: PathBuf) -> Self {
+        Self {
+            private: None,
+            staging: Some(staging),
+        }
+    }
+
     fn stream(&mut self, installed: &Installed) -> io::Result<UnixStream> {
         if let Some(writer) = &self.private {
             return writer.connect();
+        }
+        #[cfg(test)]
+        if let Some(staging) = self.staging.clone() {
+            return self
+                .private
+                .insert(Writer::start_session_in(installed, staging)?)
+                .connect();
         }
         if let Some(stream) = host::connect(installed)? {
             return Ok(stream);
@@ -217,6 +234,7 @@ struct Compiler {
     identity: CompilerIdentity,
     store: AdmissionStore,
     passes: Verdicts,
+    cas: Option<tempfile::TempDir>,
 }
 
 impl Compiler {
@@ -280,11 +298,22 @@ impl Compiler {
             PathBuf::new(),
         )
         .map_err(io::Error::other)?;
-        // Keep each request's disposable CAS packs in a per-request temp dir so
-        // they are unlinked immediately after assembly rather than accumulating
-        // in tmpfs across the lifetime of the long-lived packed writer process.
-        let cas = tempfile::tempdir()?;
-        options.cas = cas.path().to_path_buf();
+        // A private Session compiler reuses one bounded compile cache across
+        // its requests so shared compiled units carry from one template to the
+        // next and are reclaimed when the Session closes. A long-lived resident
+        // compiler isolates each request's disposable CAS packs in a per-request
+        // temp dir so they are unlinked immediately after assembly.
+        let request_cas = match &self.cas {
+            Some(shared) => {
+                options.cas = shared.path().to_path_buf();
+                None
+            }
+            None => {
+                let cas = tempfile::tempdir()?;
+                options.cas = cas.path().to_path_buf();
+                Some(cas)
+            }
+        };
         installation.check_registered_runtime(&launch.target, Flavour::PLAIN)?;
         let cancel = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
@@ -313,7 +342,7 @@ impl Compiler {
             watcher.join().unwrap();
             result
         });
-        drop(cas);
+        drop(request_cas);
         stream.set_write_timeout(Some(remaining(deadline)?))?;
         let reply = match result {
             Ok(Some(product)) => {

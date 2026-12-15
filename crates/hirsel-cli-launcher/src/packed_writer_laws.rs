@@ -144,6 +144,30 @@ fn metadata_round_trips_nonzero_assembly_work_into_tally() {
     assert_eq!(tally.work(), expected_work);
 }
 
+#[test]
+fn session_cache_capacity_is_bounded_for_memory_limits() {
+    assert_eq!(
+        host::session_cache_capacity_for_memory_limit(None),
+        256 << 20
+    );
+    assert_eq!(
+        host::session_cache_capacity_for_memory_limit(Some(2 << 30)),
+        256 << 20
+    );
+    assert_eq!(
+        host::session_cache_capacity_for_memory_limit(Some(8 << 30)),
+        256 << 20
+    );
+    assert_eq!(
+        host::session_cache_capacity_for_memory_limit(Some(512 << 20)),
+        64 << 20
+    );
+    assert_eq!(
+        host::session_cache_capacity_for_memory_limit(Some(64 << 20)),
+        32 << 20
+    );
+}
+
 fn hpack_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -234,4 +258,56 @@ pub(crate) fn separate_receiver(
         assert_eq!(module.header.coreir, root);
         hirsel_core_driver::module_placement::check_serving_pack7(&module).unwrap();
     }
+}
+
+pub(crate) fn session_reuses_compiled_units_and_cleans_up_on_drop(
+    install: &Path,
+    code: &Path,
+    first: ContentHash,
+    second: ContentHash,
+) {
+    assert_ne!(
+        first, second,
+        "cross-template test requires distinct recipes"
+    );
+    let installed = Installed::at(install).unwrap().unwrap();
+    let store = CodeStore::new(code);
+    let limits = control_limits();
+    let session_dir = tempfile::tempdir().unwrap();
+    let mut session = Session::in_dir(session_dir.path().to_path_buf());
+    let a = preflight(&mut session, &installed, &store, first, &limits)
+        .unwrap()
+        .unwrap();
+    assert!(a.meta.built, "first template must compile fresh");
+    assert!(
+        a.meta.work.app_partitions_lowered > 0,
+        "first template must report compiled units: {:?}",
+        a.meta.work
+    );
+    assert!(
+        hpack_bytes(session_dir.path()) > 0,
+        "session compile cache must retain compiled unit packs while session is open"
+    );
+    let b = preflight(&mut session, &installed, &store, second, &limits)
+        .unwrap()
+        .unwrap();
+    assert!(
+        b.meta.built,
+        "second distinct template must build its own module rather than hitting a whole-module product"
+    );
+    assert_ne!(a.meta.key, b.meta.key);
+    assert!(
+        b.meta.work.app_partitions_lowered < a.meta.work.app_partitions_lowered,
+        "second template in the same Session must reuse shared compiled units from the first (first={:?}, second={:?})",
+        a.meta.work,
+        b.meta.work
+    );
+    drop(session);
+    assert!(
+        std::fs::read_dir(session_dir.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "session compile cache directory must be completely removed on Session drop"
+    );
 }
