@@ -314,6 +314,7 @@ pub(super) fn finish(
     streams: Option<&[File; 2]>,
     mut run_output: Option<hirsel_store::Scratch>,
     rebindings: Option<&DirRebindings>,
+    sdk: Option<&super::NativeOptions>,
     meter: &mut Meter,
     metrics: Option<PathBuf>,
     remote: Option<&hirsel_core_driver::remote::Remote>,
@@ -466,6 +467,11 @@ pub(super) fn finish(
     }
     let fleet_sim = json && COMMAND.get() == Some("fleet sim");
     if fleet_sim && output.native.is_some() {
+    } else if let Some(options) =
+        sdk.filter(|_| output.native.is_some() && output.stopped.is_none())
+    {
+        let launch = crate::sdk_command::DescribeLaunch::from_build(options);
+        println!("{}", serde_json::to_string(&launch)?);
     } else if command == "build" && module_worker() {
         use hirsel_core_ids::module_build::ModuleBuild;
         let reply = if let Some(reason) = &output.module_unsupported {

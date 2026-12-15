@@ -210,6 +210,7 @@ impl Report {
         place_timeout: Duration,
         meter: &mut Meter,
     ) -> Result<Output<'_>, Box<dyn std::error::Error>> {
+        let _assembly = hirsel_meter::law_report::span("assemble");
         let built = match publication {
             Published::Place(publication) => {
                 let (retained, channel) = dev

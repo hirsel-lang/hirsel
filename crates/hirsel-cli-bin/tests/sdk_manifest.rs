@@ -68,7 +68,11 @@ fn sdk_ts_describes_a_library_place() {
     let config = fixture.join("hirsel.hcfg");
     let manifest = std::fs::read_to_string(source.with_extension("hcfg"))
         .unwrap()
-        .replace("main.hirsel", "place.hirsel");
+        .replace("main.hirsel", "place.hirsel")
+        .replace(
+            "    dependencies:",
+            "    place: Some(Place(n_place: Some(8388608))),\n    dependencies:",
+        );
     let lock = || run(Command::new(&hirsel).arg("lock").arg(&fixture));
     std::fs::write(&place, &library).unwrap();
     std::fs::write(&config, &manifest).unwrap();
@@ -96,9 +100,35 @@ fn sdk_ts_describes_a_library_place() {
         command
     };
     let bindings = work.path().join("sdk/main");
-    run(sdk("ts")
+    let phases = work.path().join("phases");
+    std::fs::File::create(&phases).unwrap();
+    let stdout = run(sdk("ts")
         .current_dir(work.path())
+        .env("HIRSEL_LAW_REPORT", &phases)
         .args(["--describe-out", "place.describe"]));
+    assert!(stdout.is_empty());
+    let report = std::fs::read_to_string(phases).unwrap();
+    let events: Vec<Value> = report
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for phase in [
+        "sdk_build",
+        "discovery",
+        "sdk_select",
+        "sdk_check",
+        "sdk_describe",
+        "sdk_decode",
+        "sdk_generate",
+    ] {
+        let span = events
+            .iter()
+            .find(|row| row["phase"] == phase)
+            .unwrap_or_else(|| panic!("missing {phase}"));
+        assert!(events.iter().any(|row| row["begin"] == phase
+            && row["pid"] == span["pid"]
+            && row["start_ns"] == span["start_ns"]));
+    }
     assert_describe_generates(
         &work.path().join("place.describe"),
         &bindings,
@@ -113,7 +143,20 @@ fn sdk_ts_describes_a_library_place() {
     };
     let generated: Value =
         serde_json::from_slice(&std::fs::read(bindings.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(generated["launch"]["n_place"], "8388608");
     assert_eq!(manifest_json(&mut sdk("json")), generated);
+    let collision = work.path().join("conflict");
+    let result = sdk("ts")
+        .args(["--browser-only", "--set", "place.n_place=8388608", "-o"])
+        .arg(&collision)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("place.n_place: set on the command line and in the configuration file")
+    );
+    assert!(!collision.exists());
     let out = work.path().join("hirsel_place");
     run(sdk("hirsel").arg("-o").arg(&out));
     assert!(out.join("place.hirsel").is_file());

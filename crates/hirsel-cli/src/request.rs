@@ -196,7 +196,7 @@ fn run_compiler_request(
     let mut foreign_symbols = None;
     let mut minimum = packages::Minimums::default();
     let dry_run = fix.as_ref().is_some_and(|run| run.dry_run);
-    let defer_lock = dry_run || entry.is_some() || !test_exact.is_empty();
+    let defer_lock = dry_run || sdk_describe || entry.is_some() || !test_exact.is_empty();
     let mut pending_lock = None;
     if manifest.is_some() {
         package_mode.require_workspace("--inputs")?;
@@ -857,6 +857,7 @@ fn run_compiler_request(
         let entry = selected_entry
             .as_ref()
             .ok_or("build/run requires an entry")?;
+        let _reach = hirsel_meter::law_report::span("reach");
         reach = Some(match &prepared {
             Some(Ok(options)) if use_recipe => product.reachable_recipe(entry, options)?,
             Some(Ok(options)) => objects::reach(&product, entry, options, &mut reach_native)?,
@@ -944,11 +945,13 @@ fn run_compiler_request(
             streams.as_ref(),
             temporary_output,
             rebound_run.as_ref(),
+            native_options.as_ref().filter(|_| sdk_describe),
             meter,
             metrics,
             remote.as_deref(),
         )
     };
+    drop(request_setup);
     let mut stopped = None;
     let mut module_unsupported = None;
     let mut undelivered = None;
@@ -968,21 +971,18 @@ fn run_compiler_request(
             let local_code = (!recipe_command && !grant_lines && !place_module)
                 .then(|| CodeStore::cache(&options.cas))
                 .transpose()?;
+            let store = local_code.as_ref().unwrap_or(&code_store);
+            let publishing = hirsel_meter::law_report::span("publish");
             let publication = if place_module {
                 product
-                    .publish_place_release(entry, reached, options, &code_store, n_place)
+                    .publish_place_release(entry, reached, options, store, n_place)
                     .map(release::Published::Place)
             } else {
                 product
-                    .publish_release(
-                        entry,
-                        reached,
-                        options,
-                        local_code.as_ref().unwrap_or(&code_store),
-                        n_place,
-                    )
+                    .publish_release(entry, reached, options, store, n_place)
                     .map(release::Published::Native)
             };
+            drop(publishing);
             match publication {
                 Ok(publication) => {
                     let mut report = release::Report::new(&product, reached, key, json);

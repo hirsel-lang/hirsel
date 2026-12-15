@@ -29,12 +29,14 @@ impl Driver {
             entry: None,
         };
         let prepared = self.prepared_image;
+        let select = crate::meter::law_report::span("sdk_select");
         let checked = self.check_reusing(
             request.clone(),
             meter,
             None,
             CheckReuse::Sdk(&mut selection),
         )?;
+        drop(select);
         let Some(entry) = selection.entry else {
             return Ok((checked, None));
         };
@@ -71,6 +73,7 @@ impl Driver {
         });
         request.entry = Some(entry.path.clone());
         self.prepared_image = prepared;
+        let _check = crate::meter::law_report::span("sdk_check");
         Ok((self.check_recorded(request, meter, None)?, Some(entry.path)))
     }
 }

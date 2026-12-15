@@ -345,7 +345,9 @@ pub(super) fn run(
                 }
             }
             let name = request.command.name;
+            let read = hirsel_meter::law_report::span("sdk_options");
             let options = crate::sdk_command::Options::read(request)?;
+            drop(read);
             let status = match name {
                 "sdk hirsel" => crate::sdk_command::run_hirsel(options)?,
                 "sdk swift-remote" => crate::sdk_command::run_swift_remote(options)?,
@@ -635,7 +637,10 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
     if let Some(worker) = compiler_worker(compiler, &args) {
         std::process::exit(worker);
     }
-    let report = if args.first().is_some_and(|arg| arg == "test") {
+    let report = if matches!(
+        args.first().map(String::as_str),
+        Some("test" | "sdk" | crate::sdk_command::BUILD_DESCRIBE)
+    ) {
         match hirsel_meter::law_report::Report::from_env() {
             Ok(report) => report,
             Err(error) => std::process::exit(report_request_error(&error)),

@@ -547,6 +547,7 @@ pub(super) fn answer_hit(
         streams,
         run_output,
         None,
+        None,
         meter,
         metrics,
         remote,

@@ -13,13 +13,33 @@ pub(crate) const BUILD_DESCRIBE: &str = "--build-sdk-describe";
 
 type Error = Box<dyn std::error::Error>;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct DescribeLaunch {
+    n_place: u64,
+    exec: Vec<String>,
+}
+
+impl DescribeLaunch {
+    pub(crate) fn from_build(options: &hirsel_core_driver::native::NativeOptions) -> Self {
+        Self {
+            n_place: options
+                .place_allowance
+                .unwrap_or(settings::PLACE_DEFAULT_BYTES),
+            exec: options
+                .exec_grants()
+                .iter()
+                .map(|grant| grant.argument())
+                .collect(),
+        }
+    }
+}
+
 pub struct Options {
     pub program: PathBuf,
     pub out: Option<PathBuf>,
     pub timeout: Duration,
-    pub n_place: u64,
+    launch: Option<DescribeLaunch>,
     pub build: Vec<String>,
-    pub exec: Vec<String>,
     ts_output: TsOutput,
     describe_out: Option<PathBuf>,
 }
@@ -40,6 +60,10 @@ impl Options {
         let mut ts_output = TsOutput::default();
         let mut describe_out = None;
         let mut settings = settings::Assignments::default();
+        let inputs = invocation
+            .options
+            .iter()
+            .any(|o| matches!(o, Opt::Inputs(_)));
         let mut build = Vec::new();
         for option in invocation.options {
             match option {
@@ -98,14 +122,21 @@ impl Options {
                 .unwrap_or(settings::PLACE_TIMEOUT_MS),
         )?;
         let cli_place = settings.number(settings::PLACE_BYTES)?;
-        let (manifest, exec) = if program.is_dir() {
-            hirsel_pkg::package_workspace::launch_settings_and_exec(&program)?
+        // A package build returns the settings of the workspace it checked.
+        // Explicit corpus inputs and Swift slices do not use that build.
+        let launch = if program.is_dir() && !inputs && invocation.command.name != "sdk swift" {
+            None
         } else {
-            Default::default()
+            let (manifest, exec) = if program.is_dir() {
+                hirsel_pkg::package_workspace::launch_settings_and_exec(&program)?
+            } else {
+                Default::default()
+            };
+            let n_place = settings::merge(settings::PLACE_BYTES.key, cli_place, manifest.n_place)?
+                .or_else(|| hirsel_launch::allowance(&program))
+                .unwrap_or(settings::PLACE_DEFAULT_BYTES);
+            Some(DescribeLaunch { n_place, exec })
         };
-        let n_place = settings::merge(settings::PLACE_BYTES.key, cli_place, manifest.n_place)?
-            .or_else(|| hirsel_launch::allowance(&program))
-            .unwrap_or(settings::PLACE_DEFAULT_BYTES);
         let root = settings.number(settings::BUILD_ROOT)?;
         settings.finish()?;
         if let Some(root) = root {
@@ -126,9 +157,8 @@ impl Options {
             program,
             out,
             timeout,
-            n_place,
+            launch,
             build,
-            exec,
             ts_output,
             describe_out,
         })
@@ -244,12 +274,19 @@ fn launch_and_generate(
     generate: impl FnOnce(Describe, Option<PathBuf>) -> Result<(), Error>,
 ) -> Result<i32, Error> {
     let work = tempfile::tempdir()?;
-    let executable = if options.program.is_file() {
+    let built = options.program.is_file();
+    let (executable, launch) = if built {
         if let Some(flag) = options.build.first() {
             return Err(format!("{flag} applies when building a program directory").into());
         }
-        options.program.canonicalize()?
+        (
+            options.program.canonicalize()?,
+            options
+                .launch
+                .ok_or("SDK program directory became a file")?,
+        )
     } else {
+        let _build = hirsel_meter::law_report::span("sdk_build");
         let executable = work.path().join("server");
         #[expect(
             clippy::disallowed_methods,
@@ -259,43 +296,53 @@ fn launch_and_generate(
         cmd.arg(BUILD_DESCRIBE)
             .arg(&options.program)
             .args(&options.build)
+            .arg("--no-debug-bundle")
             .arg("-o")
             .arg(&executable);
-        if options.out.is_none() {
-            let output = cmd.output()?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                let msg = if detail.is_empty() {
-                    format!(
-                        "sdk json: build failed with exit {}",
-                        output.status.code().unwrap_or(1)
-                    )
-                } else {
-                    detail
-                };
-                return Err(msg.into());
-            }
-        } else {
-            let status = cmd.stdout(Stdio::null()).status()?;
-            if !status.success() {
-                return Ok(status.code().unwrap_or(1));
-            }
+        if options.out.is_some() {
+            cmd.stderr(Stdio::inherit()).stdin(Stdio::inherit());
         }
-        executable
+        let output = cmd.output()?;
+        if !output.status.success() {
+            let code = output.status.code().unwrap_or(1);
+            if options.out.is_some() {
+                return Ok(code);
+            }
+            let detail = String::from_utf8_lossy(&output.stderr);
+            return Err(if detail.trim().is_empty() {
+                format!("sdk json: build failed with exit {code}")
+            } else {
+                detail.trim().to_owned()
+            }
+            .into());
+        }
+        let launch = match options.launch {
+            Some(launch) => launch,
+            None => serde_json::from_slice(&output.stdout)?,
+        };
+        (executable, launch)
     };
-    let exec: &[String] = if options.program.is_file() {
-        &[]
-    } else if hirsel_launch::services(&executable).is_ok_and(|services| services.exec) {
-        &options.exec
+    let DescribeLaunch { n_place, exec } = launch;
+    let exec: &[String] = if !built
+        && !exec.is_empty()
+        && hirsel_launch::services(&executable).is_ok_and(|services| services.exec)
+    {
+        &exec
     } else {
         &[]
     };
-    let response = describe(&executable, options.n_place, options.timeout, exec)?;
+    let launch = hirsel_meter::law_report::span("sdk_describe");
+    let response = describe(&executable, n_place, options.timeout, exec)?;
+    drop(launch);
+    let decode = hirsel_meter::law_report::span("sdk_decode");
     let description = Describe::read(&response)?;
+    drop(decode);
     let staged = (options.describe_out.as_deref())
         .map(|path| stage(path, &response))
         .transpose()?;
+    let emission = hirsel_meter::law_report::span("sdk_generate");
     generate(description, options.out)?;
+    drop(emission);
     if let (Some(staged), Some(path)) = (staged, &options.describe_out) {
         hirsel_durable_publish::durable_publish(&staged, path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -340,7 +387,7 @@ mod tests {
         );
         assert!(parse(&["sdk", "ts", "server", "--out", "bindings"]).is_err());
         assert_eq!(options.timeout, Duration::from_secs(10));
-        assert_eq!(options.n_place, 16 * 1024 * 1024);
+        assert_eq!(options.launch.unwrap().n_place, 16 * 1024 * 1024);
         let options = parse(&[
             "sdk",
             "ts",
@@ -354,7 +401,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(options.timeout, Duration::from_millis(500));
-        assert_eq!(options.n_place, 65536);
+        assert_eq!(options.launch.unwrap().n_place, 65536);
         for seconds in ["0", "-1", "NaN", "inf"] {
             assert!(
                 parse(&[
@@ -404,9 +451,11 @@ mod tests {
             program: server,
             out: Some(output.clone()),
             timeout: Duration::from_secs(10),
-            n_place: 7,
+            launch: Some(DescribeLaunch {
+                n_place: 7,
+                exec: vec!["--hirsel-exec=profiles.hcfg probe".into()],
+            }),
             build: vec![],
-            exec: vec!["--hirsel-exec=profiles.hcfg probe".into()],
             ts_output: TsOutput::Packaged,
             describe_out: None,
         };
@@ -421,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn sdk_command_reads_program_exec_grants_from_manifest() {
+    fn sdk_command_uses_the_build_for_package_launch_settings_only() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("app.hirsel"), "pub fn main() -> () {}\n").unwrap();
         std::fs::write(
@@ -442,9 +491,13 @@ mod tests {
 "#,
         )
         .unwrap();
-        let options = parse(&["sdk", "ts", dir.path().to_str().unwrap(), "-o", "out"]).unwrap();
+        let dir = dir.path().to_str().unwrap();
+        let package =
+            parse(&["sdk", "ts", dir, "--locked", "--offline", "--browser-only"]).unwrap();
+        assert!(package.launch.is_none());
+        let options = parse(&["sdk", "ts", dir, "--inputs", "corpus.json", "-o", "out"]).unwrap();
         assert_eq!(
-            options.exec,
+            options.launch.unwrap().exec,
             vec!["--hirsel-exec=profiles.hcfg probe,aux".to_owned()]
         );
     }
@@ -465,9 +518,11 @@ mod tests {
                 program: server.clone(),
                 out: Some(output.clone()),
                 timeout,
-                n_place,
+                launch: Some(DescribeLaunch {
+                    n_place,
+                    exec: vec![],
+                }),
                 build: vec![],
-                exec: vec![],
                 ts_output: TsOutput::Packaged,
                 describe_out: None,
             };

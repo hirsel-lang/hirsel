@@ -454,6 +454,7 @@ pub(super) fn images(
     installed: Option<&hirsel_core_driver::installation::Installed>,
     meter: &mut hirsel_core_driver::Meter,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let _images = hirsel_meter::law_report::span("images");
     if let Some(image) = explicit {
         if owner.is_some() {
             if !request.use_image(image)? {
