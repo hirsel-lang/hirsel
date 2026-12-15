@@ -32,7 +32,15 @@ fn package_dev_refuses_recording_before_creating_state() {
     assert!(!package.path().join(".hirsel-dev").exists());
 }
 
-fn head(state: &std::path::Path, prior: Option<&std::path::Path>) -> super::StoreId {
+#[derive(serde::Deserialize)]
+pub(super) struct StoreHead {
+    pub store: super::StoreId,
+    pub epoch: u64,
+    pub activation: u64,
+    pub binding: [u8; 32],
+}
+
+fn head(state: &std::path::Path, prior: Option<&std::path::Path>) -> StoreHead {
     use hirsel_cli_launcher::operator::{Answer, Ask, connect};
     let mut operator = connect(state).unwrap();
     operator
@@ -67,6 +75,10 @@ fn head(state: &std::path::Path, prior: Option<&std::path::Path>) -> super::Stor
 }
 
 pub(super) fn store_id(store: &std::path::Path) -> super::StoreId {
+    store_head(store).store
+}
+
+pub(super) fn store_head(store: &std::path::Path) -> StoreHead {
     head(&store.join("fleet"), None)
 }
 

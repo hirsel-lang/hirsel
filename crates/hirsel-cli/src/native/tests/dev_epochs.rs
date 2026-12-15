@@ -74,3 +74,99 @@ pub(super) fn restore_predecessor(
     dev.stop();
     old_version
 }
+
+fn add_value_index(fixture: &Fixture) {
+    let source = fixture.law.path("runner/dev_place.hirsel");
+    let original = fs::read_to_string(&source).unwrap();
+    let query = r#"    let value = option.unwrap(result.unwrap(store.fetch(tx, h.data, 0u64)))
+    Ok(Answer(value: value + DEV_FIXTURE_RELEASE, covers: covers()))"#;
+    assert_eq!(original.matches(query).count(), 1, "fixture query changed");
+    let mut edit = original
+        .replace(
+            "    data: DevFixtureTable,",
+            "    data: DevFixtureTable,\n    by_value: store.Index[u64, u64, u64, ()],",
+        )
+        .replace(
+            "let data = store.declare_table_with(",
+            "let mut data = store.declare_table_with(",
+        )
+        .replace(
+            "    let held = store.finish(",
+            r#"    let by_value = store.index_one(
+        mut declaration, mut data, "by_value", Unique, dev_by_value, std.codec.key_u64(),
+    )?
+    let held = store.finish("#,
+        )
+        .replace(
+            "        held: held,",
+            "        by_value: by_value,\n        held: held,",
+        )
+        .replace(
+            query,
+            r#"    let mut rows = result.unwrap(store.lookup(tx, h.by_value, Unbounded, Unbounded))
+    for k in 1u64 .. 33u64 {
+        assert(result.unwrap(store.next_indexed(mut rows)) == Some((k, 1000u64 + k)))
+    }
+    let (key, value) = option.unwrap(result.unwrap(store.next_indexed(mut rows)))
+    assert(key == 0u64)
+    assert(result.unwrap(store.next_indexed(mut rows)) == None)
+    Ok(Answer(value: value + 2u64, covers: covers()))"#,
+        );
+    edit.push_str(
+        "\nfn dev_by_value(_key: u64, value: u64) -> Result[u64, Capacity] {\n    Ok(value)\n}\n",
+    );
+    fs::write(source, edit).unwrap();
+}
+
+#[test]
+fn package_dev_cold_index_upgrade() {
+    let mut fixture = Fixture::dedicated();
+    fixture.external_store = Some(fixture.law.path("durable"));
+    diff_law::write_dev_diff_fixture(&fixture);
+    let (old, id) = seed_old(&fixture);
+    let mut writer = fixture.dev("writer", &[]);
+    writer.wait_for(PUBLIC);
+    let address = diff_law::dev_public_address(&writer);
+    for key in 1..=32 {
+        diff_law::dev_call_entry(
+            &fixture,
+            &address,
+            "runner/dev_fixture_put_row",
+            &["--k", &key.to_string(), "--v", &(1000 + key).to_string()],
+        );
+    }
+    let before = loopback_law::store_head(&fixture.store());
+    assert_eq!(before.store, id);
+    assert!(before.epoch > 1);
+    assert_eq!(old["identity"], serde_json::json!(before.binding));
+    writer.stop();
+
+    add_value_index(&fixture);
+    fs::remove_file(fixture.law.path("runner/.hirsel-dev/state.json")).unwrap();
+    let mut upgrade = fixture.dev("index", &[]);
+    upgrade.wait_for(PUBLIC);
+    let installed = loopback_law::store_head(&fixture.store());
+    assert_eq!(installed.store, id);
+    assert!(installed.activation > before.activation);
+    assert_ne!(installed.binding, before.binding);
+    let state = fixture.state();
+    assert!(state[2]["pending"].is_null());
+    assert_eq!(
+        state[2]["active"]["identity"],
+        serde_json::json!(installed.binding)
+    );
+    assert_eq!(fixture.probe(&upgrade, installed.activation, 271830), id);
+    assert!(
+        upgrade
+            .stop()
+            .contains(&format!("installed activation {}\n", installed.activation))
+    );
+
+    let mut reopened = fixture.dev("indexed-reopen", &[]);
+    reopened.wait_for(PUBLIC);
+    let again = loopback_law::store_head(&fixture.store());
+    assert_eq!(again.activation, installed.activation);
+    assert_eq!(again.binding, installed.binding);
+    assert_eq!(fixture.probe(&reopened, installed.activation, 271830), id);
+    assert!(!reopened.stop().contains("installed activation"));
+}

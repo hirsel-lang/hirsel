@@ -53,7 +53,9 @@ while at < len(head):
 assert 0x0100 in frames, "the Place HEAD has no streamed attachment"
 assert frames[0x0100][8] == 1, "the serving Place has no live stream"
 
-print(json.dumps([hi, lo]))
+base = frames[0x00A0]
+activation, = struct.unpack_from("<Q", base, 24)
+print(json.dumps(dict(store=[hi, lo], epoch=epoch, activation=activation, binding=list(base[104:136]))))
 if prior:
     saved = Path(prior[0])
     if saved.is_file():
