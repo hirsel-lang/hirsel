@@ -20,6 +20,61 @@ fn spin(m: u64, i: u64) -> (u64, u64) noalloc {
     (m, n)
 }
 
+fn count(i: u64) -> u64 noalloc {
+    let mut n = i
+    while n < 1000000000 {
+        n += 1
+    }
+    n
+}
+
+// An entry that opens its own step scopes, one inside another. The inner scope of
+// 5 steps cannot count to 10^9, so it ends as a value inside the entry (777) and the
+// step still commits.
+fn scoped_entry(m: u64, i: u64) -> (u64, u64) noalloc {
+    let outer = bound steps 500 {
+        let inner = bound steps 5 {
+            count(i)
+        }
+        match inner {
+            Ok(n) => n,
+            Error(_) => 777,
+        }
+    }
+    match outer {
+        Ok(r) => (m + 1, r),
+        Error(_) => (m, 0),
+    }
+}
+
+fn timed(i: u64) -> Result[u64, OutOfTime] noalloc {
+    bound steps 5 {
+        count(i)
+    }
+}
+
+fn quick(i: u64) -> Result[u64, OutOfTime] noalloc {
+    bound steps 500 {
+        i + 1
+    }
+}
+
+fn apply(f: fn(u64) -> Result[u64, OutOfTime] noalloc, i: u64) -> u64 noalloc {
+    match f(i) {
+        Ok(n) => n,
+        Error(_) => 777,
+    }
+}
+
+// An entry whose step scopes are opened by callees it reaches through a function value.
+fn routed(m: u64, i: u64) -> (u64, u64) noalloc {
+    if i % 2 == 0 {
+        (m + 1, apply(quick, i))
+    } else {
+        (m + 1, apply(timed, i))
+    }
+}
+
 fn reply(r: Result[u64, code.PreparedError]) -> u64 {
     match r {
         Ok(out) => out,
@@ -98,19 +153,106 @@ fn replace_swaps_entry_between_steps() -> u64 {
     (m * 1000 + out) * 1000 + back
 }
 
-// Preparing charges the reserve as ordinary memory: with no room left, prepare
-// returns Capacity instead of a step that could fail without its reserve.
-// expect: run prepare_without_room_is_capacity() = true
-fn prepare_without_room_is_capacity() -> bool {
-    let entry = code.bind(bump)
-    let made = bound bytes 0 {
-        match code.prepare(take entry, 1000) {
-            Ok(_) => false,
-            Error(_) => true,
-        }
+// Preparing charges as ordinary memory, in this order (MEM-24, logical sizes; a
+// resource counts 8 where it is held, and its block is its fields + 32): the Reserve
+// block 8 + 32 = 40, then the reserve's cell, charge.PREPARED_RESERVE = 32, then the
+// Prepared block, Code 8 + steps 8 + Reserve 8 + 32 = 56. So 128 bytes is exactly
+// enough. 71 bytes would hold the Prepared block, but after the Reserve block only 31
+// are left for the 32-byte cell, so the refusal is the reserve's own charge,
+// Capacity { requested: 32, available: 31 }; 127 bytes is refused one byte short at the
+// Prepared block, Capacity { requested: 56, available: 127 - 72 }. prepare runs no
+// guest code, and a refusal leaves its whole scope unspent, so its bytes can then be
+// reserved in one piece (8 and 15 u64s); after a prepared value is dropped its 128
+// bytes come back the same way (16 u64s). Each case returns 1 for Ok, else
+// requested * 1000 + available, and 0 when the scope's bytes did not all come back.
+fn refusal(r: Result[code.Prepared[u64, u64, u64], Capacity]) -> u64 {
+    match r {
+        Ok(_) => 1,
+        Error(c) => c.requested * 1000 + c.available,
     }
-    match made {
-        Ok(refused) => refused,
+}
+
+fn refunded(words: u64) -> bool {
+    let mut xs: List[u64] = list.new()
+    match list.try_reserve(mut xs, words) {
+        Ok(()) => true,
         Error(_) => false,
     }
+}
+
+// expect: run prepare_under_71() = 32031
+fn prepare_under_71() -> u64 {
+    let entry = code.bind(bump)
+    let seen = bound bytes 71 {
+        let r = refusal(code.prepare(take entry, 1000))
+        if refunded(8) {
+            r
+        } else {
+            0
+        }
+    }
+    match seen {
+        Ok(r) => r,
+        Error(_) => 0,
+    }
+}
+
+// expect: run prepare_under_127() = 56055
+fn prepare_under_127() -> u64 {
+    let entry = code.bind(bump)
+    let seen = bound bytes 127 {
+        let r = refusal(code.prepare(take entry, 1000))
+        if refunded(15) {
+            r
+        } else {
+            0
+        }
+    }
+    match seen {
+        Ok(r) => r,
+        Error(_) => 0,
+    }
+}
+
+// expect: run prepare_under_128() = 1
+fn prepare_under_128() -> u64 {
+    let entry = code.bind(bump)
+    let seen = bound bytes 128 {
+        let r = refusal(code.prepare(take entry, 1000))
+        if refunded(16) {
+            r
+        } else {
+            0
+        }
+    }
+    match seen {
+        Ok(r) => r,
+        Error(_) => 0,
+    }
+}
+
+// Step scopes the entry opens itself nest inside the step's own bound: the inner
+// scope's timeout is the entry's value, not the step's, so the step commits memory 6
+// with reply 777 and the reserve stays full (a Compute or Failed step would read 901
+// or 902).
+// expect: run nested_scopes_in_an_entry_commit() = 6777
+fn nested_scopes_in_an_entry_commit() -> u64 {
+    let mut p = prepared(code.bind(scoped_entry))
+    let mut m: u64 = 5
+    let out = reply(code.step(mut p, mut m, 7))
+    m * 1000 + out
+}
+
+// A replacement entry that reaches its step scopes through a function value runs
+// under the same step: i = 8 goes to quick (9), i = 7 to timed, whose own scope runs
+// out inside the entry (777). Both commit without a refill: 6009, then 7777.
+// expect: run replaced_entry_scopes_through_a_callee() = 60097777
+fn replaced_entry_scopes_through_a_callee() -> u64 {
+    let mut p = prepared(code.bind(bump))
+    let _ = code.replace(mut p, code.bind(routed))
+    let mut m: u64 = 5
+    let first = reply(code.step(mut p, mut m, 8))
+    let after_first = m * 1000 + first
+    let second = reply(code.step(mut p, mut m, 7))
+    after_first * 10000 + m * 1000 + second
 }
