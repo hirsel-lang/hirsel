@@ -145,7 +145,7 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
   or consumption. Only a warm unchanged prefix writes 0 bytes; alternating different caps
   that land on the same power-of-two tier (for example, 65,536 with prefix 0 and 32,769
   with prefix 32,767 on the 65,536 tier) can still write up to `tier_cap - cap` bytes
-  (32,767 bytes) even on dry calls.
+  (32,767 bytes) per host-take attempt, even on dry calls.
 - **Pre-issue refusals.** Non-credit/unbounded, served, and simulated transports as well as
   recorded runs and zero-room buffers are refused before issuing host discovery or reads.
   Native credit-controlled TLS members surface incomplete-record `TimedOut` as
@@ -156,8 +156,15 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
   without consuming socket bytes under the shared-receive note rule), and re-runs a
   complete `host.shared_hints` check before returning `ReadyToPark` (or `WorkAvailable` if
   a racing arrival landed in the unarmed window).
-- **Separate-class-sets control.** `net.ClassSetControl` runs the same monotonic key and
-  round-budget policy across one `SharedReceive` per class using ordinary FIFO takes.
+- **Separate-class-sets control.** `net.ClassSetControl` runs the same monotonic key,
+  round-budget, and shared power-of-two scratch tier policy across one `SharedReceive` per
+  class using ordinary FIFO takes. Because `net.class_set_take` falls through every
+  eligible class in one call and may run a second pass after refilling exhausted round
+  budgets, the `tier_cap - cap` prefix-write bound applies per class attempt rather than
+  per call: classes with different caps sharing a power-of-two tier repaint that shared
+  tier on every dry step even under steady traffic, and a single dry fall-through or
+  budget-rollover pass across classes sharing a tier can accumulate multiple repaints (each
+  transition to a smaller cap in the same tier writes up to `tier_cap - cap` bytes).
 
 ## Full writes and exact reads
 
