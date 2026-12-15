@@ -295,6 +295,10 @@ fn render_place(ir: &BindingIr<'_>, planned: &[PlannedEntry]) -> Result<String, 
          pub fn pending(api: Api) -> View[List[runner.client.PendingSummary]] in api noalloc {\n\
          \x20   runner.client.pending_list(api.pending)\n\
          }\n\n\
+         pub fn pending_phase(api: Api, intent: runner.client.IntentId) -> Option[\n\
+         \x20   View[runner.client.PendingPhase]] in api noalloc {\n\
+         \x20   runner.client.pending_phase(api.pending, intent)\n\
+         }\n\n\
          pub fn acknowledge(mut api: Api, intent: runner.client.IntentId) -> Result[(),\n\
          \x20   runner.client.AcknowledgeError] {\n\
          \x20   runner.client.acknowledge_intent(mut api.pending, intent)\n\

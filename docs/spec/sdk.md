@@ -79,6 +79,22 @@ declare. `localCapability` reports scoped reads, and no offline reopen or local 
 `view(handle, binding).image()` returns the decoded value with that image, boundaries included.
 `image.rows` lists each slot's rows by codec key.
 
+## Tracked calls in generated Hirsel bindings
+
+A generated `start_*` returns an intent ID. `poll_finished` delivers its result.
+`pending` borrows the ordered intent list and `pending_phase` borrows one
+intent's phase. Both inspections are allocation-free. A returned answer removes
+the intent. Other Runner outcomes remain as `Retained(outcome, version)` and
+client errors as `Failed(error)`, including their typed details.
+
+For `Failed(Unsettled(pending))`, use the matching `settle_*` with the same
+intent ID and bound caller. The client checks caller, entry and policy before
+taking the handle. A failed check leaves the original request available for
+retry. Another lost reply keeps the same stream, position and argument.
+`acknowledge` discards a retained outcome or error, including any retry handle.
+It refuses an in-flight intent with `NotRetained` and an absent ID with
+`UnknownIntent`.
+
 ## Rust remote
 
 Run `hirsel sdk rust-remote <program> --output remote_place` with a native Place or its

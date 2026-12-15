@@ -646,3 +646,117 @@ fn covered_read_boundary_and_reopen(
     result.unwrap(task.join(take peer))
     Ok(())
 }
+
+fn other_caller_peer(take job: (Listener, Clock)) waits {
+    let (take socket, clock) = take job
+    let mut listener = take socket
+    let (take reader, take writer, take output) = lane_connection(mut listener, clock)
+    let mut r = take reader
+    let mut w = take writer
+    let mut out = take output
+    if let Ok(_) = event_client_receive(mut r, mut w, mut out, clock, Never) {
+        fail("rejected settlement reached a different caller")
+    }
+}
+
+@test
+fn tracked_retry_survives_preflight(clock: Clock, random: Random, tasks: Tasks, net: Net) waits {
+    let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0u16), 2u16))
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        StartPeer(listener: take listener, clock, answers: 1u64),
+        start_peer,
+    )
+    let a: Callee[u8, u8] = remote_callee(b"entry_a", 1u64, 2u64, Transact, Some(Recovered))
+    let b: Callee[u8, u8] = remote_callee(b"entry_b", 1u64, 2u64, Transact, Some(Recovered))
+    let mut c = result.unwrap(lane_client(tasks, net, clock, random, address, [entry_key(a)], 1u32))
+    let mut book = pending_book()
+    let (nudge, woken): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    assert(notify(mut c, nudge, 1u64))
+    let Ok(Replied(answer: Returned(3u8), ..)) = call(mut c, a, 3u8, 5000u32) else {
+        fail("initial call failed")
+    }
+    let before = resume_at(c)
+    assert(before.next == 1u64)
+    let intent = result.unwrap(start_tracked(mut c, mut book, 0u64, a, "a", 7u8, 5000u32))
+    let Error(NotRetained) = acknowledge_intent(mut book, intent) else {
+        fail("acknowledged an in-flight call")
+    }
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    loop {
+        if let Some(take done) = poll_tracked(mut c, mut book) {
+            assert(
+                done.intent == intent && done.entry_name == "a" && done.entry_key == entry_key(a),
+            )
+            let Error(Unsettled(_)) = view done.result else {
+                fail("lost reply was not unsettled")
+            }
+            break
+        }
+        let _ = result.unwrap(channel.receive_until(woken, At(clock, until)))
+    }
+    result.unwrap(reopen(mut c, 5000u64))
+    let Error(Protocol(why)) = settle_tracked(mut c, mut book, b, intent, 5000u32) else {
+        fail("wrong entry reached settlement")
+    }
+    assert(why == "settle: the pending call names another entry")
+    let (
+        take other_listener,
+        other_address,
+    ) = result.unwrap(host.listen(net, std.net.localhost(0u16), 1u16))
+    let other_peer = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        (take other_listener, clock),
+        other_caller_peer,
+    )
+    let mut other = result
+        .unwrap(lane_client(tasks, net, clock, random, other_address, [entry_key(a)], 1u32))
+    let Error(CallerChanged) = settle_tracked(mut other, mut book, a, intent, 5000u32) else {
+        fail("wrong caller reached settlement")
+    }
+    close(take other)
+    result.unwrap(task.join(take other_peer))
+    match pending_phase(book, intent) {
+        Some(Failed(Unsettled(handle))) => {
+            assert(
+                handle.stream == before.stream && handle.p == before.next && handle.arg == b"\x07",
+            )
+        },
+        _ => fail("rejected preflight lost the retry handle"),
+    }
+    let Error(Unsettled(_)) = settle_tracked(mut c, mut book, a, intent, 0u32) else {
+        fail("timeout lost the original settlement")
+    }
+    let Ok(
+        Replied(answer: Returned(7u8), ..),
+    ) = settle_tracked(mut c, mut book, a, intent, 5000u32) else {
+        fail("original entry did not settle")
+    }
+    assert(option.is_none(pending_phase(book, intent)))
+    let expired = result.unwrap(start_tracked(mut c, mut book, 0u64, a, "a", 8u8, 0u32))
+    let missing = result.unwrap(start_tracked(mut c, mut book, 0u64, b, "b", 9u8, 5000u32))
+    let Some(Settlement(result: Error(Deadline(0u64)), ..)) = poll_tracked(mut c, mut book) else {
+        fail("queued expiry lost its deadline")
+    }
+    let Some(
+        Settlement(result: Ok((Refused(NoEntry), _)), ..),
+    ) = poll_tracked(mut c, mut book) else {
+        fail("missing entry was not refused")
+    }
+    let Some(Failed(Deadline(0u64))) = pending_phase(book, expired) else {
+        fail("retained error lost its typed data")
+    }
+    result.unwrap(acknowledge_intent(mut book, expired))
+    let Error(UnknownIntent) = acknowledge_intent(mut book, expired) else {
+        fail("acknowledged an intent twice")
+    }
+    let Some(Retained(Refused(NoEntry), _)) = pending_phase(book, missing) else {
+        fail("acknowledging the earlier failure lost the refusal")
+    }
+    result.unwrap(acknowledge_intent(mut book, missing))
+    assert(list.len(pending_list(book)) == 0u64)
+    close(take c)
+    result.unwrap(task.join(take peer))
+}

@@ -857,6 +857,10 @@ fn sdk_hirsel_generates_typed_bindings_without_server_bodies() {
     assert!(source.has("pub fn subscribe_entry_main__updates__z("));
     assert!(source.has("pub fn decode_entry_main__updates__z_event("));
     assert!(source.has("pub fn pending(api: Api)"));
+    assert!(source.has("pub fn pending_phase(api: Api, intent: runner.client.IntentId)"));
+    assert!(source.has("View[runner.client.PendingPhase]] in api noalloc"));
+    assert!(source.has("runner.client.pending_phase(api.pending, intent)"));
+    assert!(source.has("runner.client.settle_tracked(mut api.client, mut api.pending, entry_main__write_note__z_entry(),"));
     assert!(source.has("pub fn acknowledge(mut api: Api,"));
     assert!(source.has("pub fn entry_main__board__z_decode_raw("));
     assert!(source.has("pub fn entry_main__board__z_apply_raw_delta("));

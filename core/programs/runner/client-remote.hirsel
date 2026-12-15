@@ -776,7 +776,7 @@ pub type IntentId: codec + key + ordered + shareable + send {
     id: u64
 }
 
-pub type PendingPhase: send = InFlight | Unsettled | Retained(runner.Outcome, u64) | Failed(String)
+pub type PendingPhase: send = InFlight | Retained(runner.Outcome, u64) | Failed(CallError)
 
 pub type PendingSummary: send {
     intent: IntentId,
@@ -796,12 +796,11 @@ pub type Settlement {
 
 pub opaque type PendingBook {
     next_id: u64,
-    items: List[PendingSummary],
-    unsettled: Map[u64, Pending]
+    items: List[PendingSummary]
 }
 
 pub fn pending_book() -> PendingBook {
-    PendingBook(next_id: 1u64, items: list.new(), unsettled: map.new())
+    PendingBook(next_id: 1u64, items: list.new())
 }
 
 pub fn pending_list(book: PendingBook) -> View[List[PendingSummary]] in book noalloc {
@@ -820,79 +819,14 @@ fn find_pending_index(book: PendingBook, id: u64) -> Option[u64] noalloc {
     None
 }
 
-fn remove_pending_at(mut book: PendingBook, index: u64) -> PendingSummary {
-    let mut rebuilt: List[PendingSummary] = list.with_capacity(list.len(book.items) - 1u64)
-    let old = replace(mut book.items, list.new())
-    let mut removed: Option[PendingSummary] = None
-    let mut i = 0u64
-    for take item in take old {
-        if i == index {
-            removed = Some(take item)
-        } else {
-            list.push(mut rebuilt, take item)
-        }
-        i += 1u64
+pub fn pending_phase(
+    book: PendingBook,
+    intent: IntentId,
+) -> Option[View[PendingPhase]] in book noalloc {
+    let Some(index) = find_pending_index(book, intent.id) else {
+        return None
     }
-    book.items = take rebuilt
-    option.unwrap(take removed)
-}
-
-fn set_pending_phase(mut book: PendingBook, id: u64, take phase: PendingPhase) {
-    let mut rebuilt: List[PendingSummary] = list.with_capacity(list.len(book.items))
-    let old = replace(mut book.items, list.new())
-    let mut next_phase: Option[PendingPhase] = Some(take phase)
-    for take item in take old {
-        if item.intent.id == id {
-            let PendingSummary(
-                intent,
-                entry_name: take entry_name,
-                entry_key: take key_bytes,
-                ..,
-            ) = take item
-            list.push(
-                mut rebuilt,
-                PendingSummary(
-                    intent,
-                    entry_name: take entry_name,
-                    entry_key: take key_bytes,
-                    phase: option.unwrap(replace(mut next_phase, None)),
-                ),
-            )
-        } else {
-            list.push(mut rebuilt, take item)
-        }
-    }
-    book.items = take rebuilt
-}
-
-fn describe_call_error(err: CallError) -> String {
-    match err {
-        Deadline(_) => string.from("Deadline"),
-        Closed => string.from("Closed"),
-        Protocol(why) => clone(why),
-        WindowRefused(_, _) => string.from("WindowRefused"),
-        LocallyUnknown => string.from("LocallyUnknown"),
-        Unsettled(_) => string.from("Unsettled"),
-        Decode(_) => string.from("Decode"),
-        Full(_) => string.from("Full"),
-        ConnectDenied => string.from("ConnectDenied"),
-        ConnectUnavailable(_) => string.from("ConnectUnavailable"),
-        PeerClosed(_) => string.from("PeerClosed"),
-        Incompatible(_) => string.from("Incompatible"),
-        Unbound(_) => string.from("Unbound"),
-        CallerChanged => string.from("CallerChanged"),
-        SubjectTooLong(_, _) => string.from("SubjectTooLong"),
-        Underfunded(_) => string.from("Underfunded"),
-        BindingRevoked => string.from("BindingRevoked"),
-        Backlog(_) => string.from("Backlog"),
-        LaneCount(_) => string.from("LaneCount"),
-        LaneIndex(_, _) => string.from("LaneIndex"),
-        SubscriptionEnded(_) => string.from("SubscriptionEnded"),
-        Tls(_) => string.from("Tls"),
-        Behind(_) => string.from("Behind"),
-        BookmarkReset => string.from("BookmarkReset"),
-        SealedOffTls => string.from("SealedOffTls"),
-    }
+    Some(view book.items[index].phase)
 }
 
 pub fn acknowledge_intent(mut book: PendingBook, intent: IntentId) -> Result[(), AcknowledgeError] {
@@ -902,8 +836,7 @@ pub fn acknowledge_intent(mut book: PendingBook, intent: IntentId) -> Result[(),
     if let InFlight = book.items[index].phase {
         return Error(NotRetained)
     }
-    let _ = map.remove(mut book.unsettled, intent.id)
-    let _ = remove_pending_at(mut book, index)
+    let _ = list.remove(mut book.items, index)
     Ok(())
 }
 
@@ -947,34 +880,26 @@ pub fn poll_tracked_visiting(
     let Finished(tag, key: take key, result: take raw_result) = take done
     let intent = IntentId(id: tag)
     let entry_name = match find_pending_index(book, tag) {
-        Some(index) => clone(book.items[index].entry_name),
+        Some(index) => {
+            let name = clone(book.items[index].entry_name)
+            match raw_result {
+                Ok(Landed(outcome: Returned(_), ..)) => {
+                    let _ = list.remove(mut book.items, index)
+                },
+                Ok(Landed(outcome, version)) => {
+                    book.items[index].phase = Retained(clone(outcome), version)
+                },
+                Error(err) => {
+                    book.items[index].phase = Failed(clone(err))
+                },
+            }
+            take name
+        },
         None => string.from(""),
     }
     let settlement_result: Result[(runner.Outcome, u64), CallError] = match take raw_result {
-        Ok(Landed(outcome: take outcome, version)) => {
-            match view outcome {
-                Returned(_) => {
-                    if let Some(index) = find_pending_index(book, tag) {
-                        let _ = remove_pending_at(mut book, index)
-                    }
-                    let _ = map.remove(mut book.unsettled, tag)
-                },
-                _ => {
-                    set_pending_phase(mut book, tag, Retained(clone(outcome), version))
-                },
-            }
-            Ok((take outcome, version))
-        },
-        Error(Unsettled(take pending)) => {
-            let kept: Pending = clone(pending)
-            map.insert(mut book.unsettled, tag, take pending)
-            set_pending_phase(mut book, tag, Unsettled)
-            Error(Unsettled(take kept))
-        },
-        Error(take err) => {
-            set_pending_phase(mut book, tag, Failed(describe_call_error(err)))
-            Error(take err)
-        },
+        Ok(Landed(outcome: take outcome, version)) => Ok((take outcome, version)),
+        Error(take err) => Error(take err),
     }
     Some(Settlement(
         intent,
@@ -1002,42 +927,35 @@ pub fn settle_tracked_visiting[A: codec, R: codec](
     deadline_ms: u32,
     visit: EventVisitor,
 ) -> Result[Replied[R], CallError] waits {
-    let Some(take pending) = map.remove(mut book.unsettled, intent.id) else {
+    let Some(index) = find_pending_index(book, intent.id) else {
         return Error(Protocol("settle: intent has no unsettled handle"))
     }
-    match settle_visiting(mut c, e, take pending, deadline_ms, visit) {
-        Ok(take reply) => {
-            match view reply.answer {
-                Returned(_) => {
-                    if let Some(index) = find_pending_index(book, intent.id) {
-                        let _ = remove_pending_at(mut book, index)
-                    }
-                },
-                Failed(fault) => {
-                    set_pending_phase(
-                        mut book,
-                        intent.id,
-                        Retained(Failed(clone(fault)), reply.version),
-                    )
-                },
-                Refused(why) => {
-                    set_pending_phase(mut book, intent.id, Retained(Refused(why), reply.version))
-                },
-                Abandoned => {
-                    set_pending_phase(mut book, intent.id, Retained(Abandoned, reply.version))
-                },
-            }
-            Ok(take reply)
+    match view book.items[index].phase {
+        Failed(Unsettled(pending)) => validate_settlement(c, e, pending)?,
+        _ => return Error(Protocol("settle: intent has no unsettled handle")),
+    }
+    let Failed(Unsettled(take handle)) = replace(mut book.items[index].phase, InFlight) else {
+        fail("validated settlement lost its handle")
+    }
+    let result = settle_validated(mut c, e, take handle, deadline_ms, visit)
+    match result {
+        Ok(reply) => match reply.answer {
+            Returned(_) => {
+                let _ = list.remove(mut book.items, index)
+            },
+            Failed(fault) => {
+                book.items[index].phase = Retained(Failed(clone(fault)), reply.version)
+            },
+            Refused(why) => {
+                book.items[index].phase = Retained(Refused(why), reply.version)
+            },
+            Abandoned => {
+                book.items[index].phase = Retained(Abandoned, reply.version)
+            },
         },
-        Error(Unsettled(take still_pending)) => {
-            let kept: Pending = clone(still_pending)
-            map.insert(mut book.unsettled, intent.id, take still_pending)
-            set_pending_phase(mut book, intent.id, Unsettled)
-            Error(Unsettled(take kept))
-        },
-        Error(take err) => {
-            set_pending_phase(mut book, intent.id, Failed(describe_call_error(err)))
-            Error(take err)
+        Error(err) => {
+            book.items[index].phase = Failed(clone(err))
         },
     }
+    take result
 }
