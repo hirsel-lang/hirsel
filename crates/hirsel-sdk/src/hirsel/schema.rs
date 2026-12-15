@@ -65,29 +65,6 @@ const HIRSEL_KEYWORDS: &[&str] = &[
     "while",
 ];
 
-pub(super) fn sanitize_lower_ident(raw: &str) -> String {
-    let mut out = String::new();
-    for (i, ch) in raw.char_indices() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            if i == 0 && ch.is_ascii_digit() {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else if ch == '-' || ch == '/' || ch == '.' {
-            out.push('_');
-        } else {
-            let _ = write!(out, "_u{:x}_", u32::from(ch));
-        }
-    }
-    if out.is_empty() || out == "_" || HIRSEL_KEYWORDS.contains(&out.as_str()) {
-        out.push_str("_v");
-    }
-    if out.starts_with('_') {
-        out.insert(0, 'v');
-    }
-    out
-}
-
 pub(super) fn sanitize_field_ident(raw: &str) -> String {
     let mut out = String::new();
     for (i, ch) in raw.char_indices() {
