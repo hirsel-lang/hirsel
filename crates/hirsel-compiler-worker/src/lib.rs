@@ -5,7 +5,8 @@ use hirsel_pkg::installed::PackageRefusal;
 use std::io;
 use std::path::PathBuf;
 
-pub mod check_library;
+mod library;
+pub use library::Registry;
 pub mod module;
 
 /// A directory the supervisor named for this worker; never the current directory.

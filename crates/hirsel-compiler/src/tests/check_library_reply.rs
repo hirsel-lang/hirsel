@@ -245,3 +245,76 @@ fn check_library_worker_without_a_named_store_refuses_before_writing() {
     );
     assert_scratch_empty(cwd.path());
 }
+
+#[test]
+fn a_new_revision_needs_its_own_root_and_authority_card() {
+    if let Some(reason) = host::missing_confinement() {
+        assert!(
+            std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none(),
+            "{reason}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::new(
+        real_worker_path(),
+        dir.path().join("scratch"),
+        Caps::HOST,
+        1,
+        0,
+        u64::MAX,
+    )
+    .with_engine_free(engine_free_worker_path());
+    let revision = |body: &[u8]| {
+        encode_c_v7(
+            "fixture.test/revision",
+            (1, 0, 0),
+            "",
+            &[],
+            &[("api.hirsel", &["api"], body)],
+        )
+    };
+    let (a, old) = revision(b"pub fn run() -> u64 { 7 }\n");
+    let (b, new) = revision(b"pub fn run(_clock: Clock) -> u64 { 7 }\n");
+    let check = |root, content: &[u8], output_bytes| {
+        service.check_library_with_caps(
+            &CheckLibraryRequest {
+                root,
+                content,
+                closure: &[],
+                history: &[],
+            },
+            CheckLibraryCaps {
+                output_bytes,
+                ..CheckLibraryCaps::REGISTRY
+            },
+        )
+    };
+    let limit = CheckLibraryCaps::REGISTRY.output_bytes;
+    let original = check(a, &old, limit).unwrap();
+    assert_eq!(
+        original.authority.verdict,
+        AuthorityVerdict::Status("pure".into())
+    );
+    assert_eq!(
+        check(a, &new, limit),
+        Err(Refusal::Rejected(format!(
+            "root mismatch: expected sha256:{a}, computed sha256:{b}\n"
+        )))
+    );
+    let checked = check(b, &new, limit).unwrap();
+    assert_eq!(
+        checked.authority.verdict,
+        AuthorityVerdict::Status("conditional".into())
+    );
+    assert_eq!(checked.authority.carried["api/run"].takes, ["Clock"]);
+    assert_ne!(original.facts_digest, checked.facts_digest);
+    let exact = checked.facts_bytes.len() as u64;
+    assert_eq!(
+        check(b, &new, exact - 1),
+        Err(Refusal::Limit(Limit::Output))
+    );
+    assert_eq!(check(b, &new, exact).unwrap(), checked);
+    assert_eq!(check(a, &old, limit).unwrap(), original);
+    assert_scratch_empty(&service.scratch);
+}

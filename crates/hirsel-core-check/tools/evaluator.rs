@@ -28,15 +28,50 @@ fn modules(
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [sources, output, digest, scratch] = args.as_slice() else {
+    let [sources, output, digest, program, scratch] = args.as_slice() else {
         return Err(io::Error::other(
-            "expected staged sources, output, digest and work directory",
+            "expected staged sources, output, digest, program and work directory",
         ));
     };
     let sources = Path::new(sources);
-    let inputs = CorpusManifest {
-        core: package("core"),
-        packages: vec![
+    let mut packages = vec![
+        modules(
+            &sources.join("compiler/hirsel-source"),
+            "hirsel.ai/source",
+            &[
+                ("lex", "lex"),
+                ("number", "number"),
+                ("hcfg", "hcfg"),
+                ("keys", "hcfg"),
+                ("syntax", "syntax"),
+                ("syntax_items", "syntax"),
+            ],
+            &["core"],
+        ),
+        PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
+    ];
+    let (domain, roots): (&str, &[&str]) = if program == "registry" {
+        packages.insert(
+            0,
+            modules(
+                &sources.join("compiler/hirsel-registry-check"),
+                "hirsel.ai/registry_check",
+                &[
+                    ("manifest", "manifest"),
+                    ("closure", "manifest"),
+                    ("reply", "manifest"),
+                ],
+                &["core", "hirsel.ai/source"],
+            ),
+        );
+        (
+            "hirsel.registry-check.v1",
+            &["hirsel.ai/registry_check@1/manifest/worker"],
+        )
+    } else if program == "evaluator" {
+        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
+        packages.insert(
+            0,
             modules(
                 &sources.join("compiler/hirsel-guest-eval"),
                 "hirsel.ai/guest_eval",
@@ -70,22 +105,20 @@ fn main() -> io::Result<()> {
                 ],
                 &["core", "std", "hirsel.ai/source"],
             ),
-            modules(
-                &sources.join("compiler/hirsel-source"),
-                "hirsel.ai/source",
-                &[
-                    ("lex", "lex"),
-                    ("number", "number"),
-                    ("hcfg", "hcfg"),
-                    ("keys", "hcfg"),
-                    ("syntax", "syntax"),
-                    ("syntax_items", "syntax"),
-                ],
-                &["core"],
-            ),
-            PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
-            CheckRequest::source_std(&sources.join("core/std"))?,
-        ],
+        );
+        (
+            "hirsel.closed-evaluator.v1",
+            &[
+                "hirsel.ai/guest_eval@1/evaluator/document",
+                "hirsel.ai/guest_eval@1/evaluator/rule",
+            ],
+        )
+    } else {
+        return Err(io::Error::other("unknown closed program"));
+    };
+    let inputs = CorpusManifest {
+        core: package("core"),
+        packages,
     };
     let request = CheckRequest {
         manifest: None,
@@ -105,8 +138,8 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other(format!("{error:?}")));
     }
     let mut bytes = Vec::new();
-    for root in ["evaluator/document", "evaluator/rule"] {
-        let path = DefPath::from_full(&format!("hirsel.ai/guest_eval@1/{root}")).unwrap();
+    for root in roots {
+        let path = DefPath::from_full(root).unwrap();
         let (module, entry) = product
             .evaluate_code(&path, BuildTarget::Native(Target::X86_64Linux))
             .map_err(|why| io::Error::other(format!("{path}: {why:?}")))?;
@@ -115,8 +148,5 @@ fn main() -> io::Result<()> {
         encoding::write_compact_vec(&mut bytes, &(entry, &module))?;
     }
     std::fs::write(output, &bytes)?;
-    std::fs::write(
-        digest,
-        ContentHash::of_parts("hirsel.closed-evaluator.v1", [&bytes[..]]).0,
-    )
+    std::fs::write(digest, ContentHash::of_parts(domain, [&bytes[..]]).0)
 }

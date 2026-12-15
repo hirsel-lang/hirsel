@@ -197,3 +197,74 @@ fn staged_receiver_checks_real_worker_facts_and_terminal_framing() {
         assert_scratch_empty(&scratch);
     }
 }
+
+#[test]
+fn cancelling_a_seated_library_check_disconnects_the_producer_and_releases_the_seat() {
+    if let Some(reason) = host::missing_confinement() {
+        assert!(
+            std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none(),
+            "{reason}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::new(
+        real_worker_path(),
+        dir.path().join("scratch"),
+        Caps::HOST,
+        1,
+        0,
+        u64::MAX,
+    )
+    .with_engine_free(engine_free_worker_path());
+    let (root, content) = encode_c_v7(
+        "fixture.test/cancel",
+        (1, 0, 0),
+        "",
+        &[],
+        &[("api.hirsel", &["api"], b"pub fn value() -> u64 { 1 }\n")],
+    );
+    let (mut peer, socket) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            staged::run(
+                &service,
+                CheckLibraryCaps::REGISTRY,
+                Manifest {
+                    head: Extent {
+                        root,
+                        length: content.len() as u64,
+                    },
+                    closure: vec![],
+                    history: vec![],
+                },
+                socket,
+                &cancelled,
+            )
+        });
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [1]);
+        assert!(matches!(service.seat(0), Err(Refusal::Busy)));
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            job.join().unwrap(),
+            Err(Refusal::Unavailable("cancelled".into()))
+        );
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    });
+    assert_scratch_empty(&service.scratch);
+    let accepted = service
+        .check_library(&CheckLibraryRequest {
+            root,
+            content: &content,
+            closure: &[],
+            history: &[],
+        })
+        .unwrap();
+    assert_eq!(accepted.root, root.to_string());
+    assert_scratch_empty(&service.scratch);
+}

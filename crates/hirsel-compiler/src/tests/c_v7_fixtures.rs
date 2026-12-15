@@ -98,7 +98,7 @@ pub(super) fn encode_c_v7_exact_size(name: &str, exact_len: usize) -> (ContentHa
             (
                 "ext.hirsel",
                 &["ext"],
-                b"pub fn noop(f: Foreign[lib.Box]) -> u64\n",
+                b"pub fn noop(f: Foreign[lib.Box]) -> Result[u64, foreign.GuestStop]\n",
             ),
             (
                 "lib.hirsel",
@@ -115,9 +115,12 @@ pub(super) fn encode_c_v7_exact_size(name: &str, exact_len: usize) -> (ContentHa
     c_frame(&mut prefix, b"ext_");
     c_leb(&mut prefix, 1);
     c_frame(&mut prefix, b"ext.wasm");
-    let mut module = b"\0asm\x01\0\0\0".to_vec();
-    module.extend_from_slice(b"\x05\x03\x01\0\x01"); // (memory 1)
-    module.extend_from_slice(b"\x07\x0a\x01\x06memory\x02\0"); // (export "memory" (memory 0))
+    let mut module = [
+        &b"\0asm\x01\0\0\0\x01\x05\x01\x60\x00\x01\x7e\x03\x02\x01\x00\x05\x03\x01\x00\x01"[..],
+        b"\x07\x15\x02\x06memory\x02\x00\x08ext_noop\x00\x00\x0a\x06\x01\x04\x00\x42\x00\x0b",
+        b"\x00\x28\x0ahirsel_abiext_noop contained () -> u64\n",
+    ]
+    .concat();
     module.push(0); // custom section with an empty name
     let mut padding = exact_len - prefix.len() - module.len() - 40;
     loop {

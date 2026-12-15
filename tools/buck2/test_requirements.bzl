@@ -73,10 +73,12 @@ USER_SCOPE_TEST_CASES = {
         "registry_publish::laws::local_git::publish_local_git_proves_the_exact_closure_and_cold_install_needs_no_git",
     ],
     "hirsel-compiler-unittest": [
+        "tests::check_library_reply::a_new_revision_needs_its_own_root_and_authority_card",
         "tests::check_library_reply::check_library_worker_reply_matches_strict_reader",
         "tests::g22_check_library_boundary",
         "tests::pinned_worker::a_pinned_read_source_worker_over_its_memory_cap_is_a_memory_limit",
         "tests::pinned_worker::a_pinned_read_source_worker_serves_reads_confined",
+        "tests::staged_input::cancelling_a_seated_library_check_disconnects_the_producer_and_releases_the_seat",
         "tests::staged_input::staged_receiver_checks_real_worker_facts_and_terminal_framing",
         "tests::worker_result_tests::file_limit_guest_cache_preserves_worker_output_cap",
         "tests::worker_result_tests::guest_compiles_against_the_pinned_export",

@@ -272,6 +272,11 @@ def _rust(rule, name, component = None, **attrs):
         trust = ["tools/toolchain-dist/release-trust/" + file for file in ["keys.json", "root.pub"]]
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}
+    if attrs.get("crate_root") == "crates/hirsel-worker/src/main.rs":
+        attrs["mapped_srcs"] = {
+            "//:registry-package": "crates/hirsel-worker/registry.ir",
+            "//:registry-package[digest]": "crates/hirsel-worker/registry.digest",
+        }
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-guest-eval/witness.hirsel"]
     if attrs.get("crate_root") == "crates/hirsel-core-eval/src/lib.rs":
@@ -340,7 +345,7 @@ def _eval_package_impl(ctx):
     ctx.actions.run(
         cmd_args("/bin/sh", "-ec", SCRATCH_SH + 'exec "$@" "$scratch"', "sh",
                  ctx.attrs.producer[DefaultInfo].default_outputs[0], tree,
-                 package.as_output(), digest.as_output()),
+                 package.as_output(), digest.as_output(), ctx.attrs.program),
         category = "closed_evaluator",
         env = {"HIRSEL_NO_RESIDENT": "1", "HIRSEL_JOBS": "1"},
     )
@@ -351,6 +356,7 @@ def _eval_package_impl(ctx):
 _eval_package = rule(
     impl = _eval_package_impl,
     attrs = {
+        "program": attrs.string(default = "evaluator"),
         "producer": attrs.transition_dep(cfg = "root//tools/buck2:eval_transition"),
         "sources": attrs.list(attrs.source()),
     },
@@ -378,6 +384,15 @@ def _eval_producer(deps):
             "core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg",
             "compiler/hirsel-guest-eval/*.hirsel", "compiler/hirsel-source/*.hirsel",
         ], exclude = ["core/core/tests/**", "core/std/tests/**", "compiler/**/*_laws.hirsel"]),
+    )
+    _eval_package(
+        name = "registry-package",
+        program = "registry",
+        producer = ":eval-package-producer",
+        sources = native.glob([
+            "core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel",
+            "compiler/hirsel-registry-check/*.hirsel",
+        ], exclude = ["core/core/tests/**", "compiler/**/*_law.hirsel"]),
     )
 
 def _pool_opener_impl(ctx):

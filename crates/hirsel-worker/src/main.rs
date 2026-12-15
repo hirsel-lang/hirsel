@@ -18,9 +18,11 @@ fn main() {
             compiler,
             hirsel_compiler_worker::module::Serve::Evaluate,
         ),
-        [arg] if arg == check_library::WORKER_ARG => {
-            hirsel_compiler_worker::check_library::run_worker(compiler)
+        [arg] if arg == check_library::WORKER_ARG => hirsel_compiler_worker::Registry {
+            program: include_bytes!(concat!("../registry.", "ir")),
+            digest: include_bytes!(concat!("../registry.", "digest")),
         }
+        .serve(compiler),
         _ => {
             let _ = std::io::Write::write_all(
                 &mut hirsel_guard::output::stderr().lock(),

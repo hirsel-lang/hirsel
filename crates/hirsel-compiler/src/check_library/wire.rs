@@ -380,6 +380,12 @@ pub fn canonical_json(value: &Value) -> Result<String, CanonicalError> {
     Ok(out)
 }
 
+/// Encode one compiler projection for the closed registry program.
+pub fn canonical_fragment(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>, Failure> {
+    let value = serde_json::to_value(value).map_err(|e| Failure::Unavailable(e.to_string()))?;
+    bounded_canonical_json(&value, limit)
+}
+
 /// Size the canonical result before reserving the worker reply.
 pub fn bounded_canonical_json(value: &Value, limit: usize) -> Result<Vec<u8>, Failure> {
     struct Size {
