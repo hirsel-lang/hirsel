@@ -904,7 +904,9 @@ fn link_runtime(compiler: &mut Command, target: Target) -> &mut Command {
         .join(
             std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").expect("CoreIR native runtime test input"),
         );
-    compiler.arg(runtime);
+    // The sealed runtime links its data decode component from beside it.
+    let component = runtime.with_file_name("libhirsel_data_decode_component.a");
+    compiler.arg(runtime).arg(component);
     match target {
         Target::X86_64Linux | Target::Aarch64Linux => {
             compiler.args(["-lgcc_s", "-lpthread", "-ldl", "-lm", "-lrt", "-lutil"])

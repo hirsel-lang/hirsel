@@ -617,17 +617,13 @@ fn link_program_checked(scratch: &NativeArtifacts, source: &str, memcheck: bool)
 fn link_program_with(scratch: &NativeArtifacts, source: &str, mut compiler: Command) -> PathBuf {
     use cranelift_object::object::Object as _;
     fs::write(scratch.path().join("caller.c"), source).unwrap();
-    let archive = PathBuf::from(
-        std::env::var_os("HIRSEL_CORE_RT_ARCHIVE")
-            .expect("the core runtime archive is explicit test data"),
-    );
-    let archive = if archive.is_absolute() {
-        archive
-    } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(archive)
-    };
+    // An absolute archive path replaces the checkout root in `join`.
+    let archive = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(
+            std::env::var_os("HIRSEL_CORE_RT_ARCHIVE")
+                .expect("the core runtime archive is explicit test data"),
+        );
     let archive = fs::canonicalize(archive).expect("the declared core runtime archive exists");
     // Materialize the declared header data beside the embedded root header so
     // nested includes work in both the worker sandbox and the host checkout.
@@ -665,7 +661,8 @@ fn link_program_with(scratch: &NativeArtifacts, source: &str, mut compiler: Comm
         .current_dir(scratch.path())
         .args(["-fPIC", "caller.c", "input.o", "-I"])
         .arg(scratch.path())
-        .arg(archive)
+        .arg(&archive)
+        .arg(archive.with_file_name("libhirsel_data_decode_component.a"))
         .args(libraries)
         .args(["-pie", "-o", "run"])
         .args(

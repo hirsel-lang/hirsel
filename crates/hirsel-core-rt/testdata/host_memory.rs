@@ -129,7 +129,8 @@ fn check_abi(
         .arg(directory)
         .arg(directory.join("caller.c"))
         .arg(directory.join("input.o"))
-        .arg(archive)
+        .arg(&archive)
+        .arg(archive.with_file_name("libhirsel_data_decode_component.a"))
         .args([
             "-Wl,--wrap=mmap",
             "-lgcc_s",

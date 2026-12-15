@@ -533,6 +533,7 @@ int main(void) {{
                 .arg(dir.join("test.c"))
                 .arg(dir.join("core.o"))
                 .arg(&runtime)
+                .arg(runtime.with_file_name("libhirsel_data_decode_component.a"))
                 .args([
                     "-lgcc_s",
                     "-lpthread",
