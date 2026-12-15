@@ -107,8 +107,13 @@ impl Bindings for Live<'_> {
 
     /// FFI-12 Checked bodies: a target's reach, every body of each reached
     /// module included, runs only admitted operations and reaches no foreign
-    /// or guest call and no instance without a checked body. The first such
-    /// edge is reported with its path, in slot order.
+    /// or guest call and no instance without a checked body or a primitive
+    /// identity. The first such edge is reported with its path, in slot order.
+    ///
+    /// A primitive is a versioned core builtin with no dictionaries or
+    /// closures, the slot the code graph addresses by its semantics alone: it
+    /// has no body because the caller's module holds its lowered operations,
+    /// which `forbidden_call` checks before the walk reaches the slot.
     fn check(&mut self, target: &DefPath) -> Result<(), String> {
         let Some(instances) = self.instances else {
             return Ok(());
@@ -118,10 +123,16 @@ impl Bindings for Live<'_> {
             BTreeMap::from([(root.clone(), None)]);
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
+            let primitive = |node: &Identity| {
+                node.dictionaries.is_empty()
+                    && node.closures.is_empty()
+                    && hirsel_core_ir::is_versioned_builtin(&node.definition)
+            };
             let refusal = if instances.foreign.contains(&node) {
                 Some("a foreign call".to_owned())
             } else {
                 match instances.get_opt(&node) {
+                    None if primitive(&node) => continue,
                     None => Some("a call without a checked body".to_owned()),
                     Some(body) => match body.ir() {
                         Err(error) => Some(format!("an undecodable body ({error})")),

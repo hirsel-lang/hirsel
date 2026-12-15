@@ -270,6 +270,16 @@ pub fn queued(mut m: foreign.GuestMemory) -> () {{
     open()
 }}
 
+pub fn pushed(mut m: foreign.GuestMemory) -> () {{
+    pushes()
+    open()
+}}
+
+fn pushes() {{
+    let mut xs: List[u64] = list.new()
+    list.push(mut xs, 1u64)
+}}
+
 fn open() {{
     let _pair: (Sender[u64], Receiver[u64]) = channel.new(1u64)
 }}
@@ -420,6 +430,15 @@ fn open() {{
                 "queued",
                 format!(
                     "the core function channel.new is forbidden: {TARGET}/queued -> {TARGET}/open"
+                ),
+            ),
+            // `pushes` reaches core primitives that have no body of their
+            // own; the walk admits them and goes on to the forbidden edge.
+            (
+                WASI,
+                "pushed",
+                format!(
+                    "the core function channel.new is forbidden: {TARGET}/pushed -> {TARGET}/open"
                 ),
             ),
         ] {

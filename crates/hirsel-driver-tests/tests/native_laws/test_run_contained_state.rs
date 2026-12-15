@@ -21,6 +21,27 @@ pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
 }
 ";
 
+/// `TALLY_HOST`'s arithmetic through core primitives that have no body of
+/// their own: `list.push` on an empty list holds the one `x`, `map.insert`
+/// into a fresh map holds one entry, and `int.truncate` keeps `x` below 256.
+const PRIMITIVE_HOST: &str = "pub type Tally { n: u64, hits: u64 }
+
+pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
+    let mut xs: List[u64] = list.new()
+    list.push(mut xs, x)
+    let mut seen: Map[u64, u64] = map.new()
+    map.insert(mut seen, x, x)
+    s.n = s.n + list.len(xs) * x
+    s.hits = s.hits + map.len(seen)
+    if x >= 1000 {
+        foreign.guest_trap(mut m)
+    } else {
+        let low: u8 = int.truncate(x)
+        acc * 10 + int.widen(low)
+    }
+}
+";
+
 const TALLY_HEADERS: &str = "pub fn push(f: Foreign[api.Acc], mut s: host.Tally, x: u64) -> u64
 
 pub fn read(f: Foreign[api.Acc], mut s: host.Tally) -> u64
@@ -291,16 +312,18 @@ fn a_contained_interface_lends_each_call_its_own_host_state() {
             std::fs::remove_file(&image).unwrap();
             lines
         };
-        assert_eq!(
-            built(
-                &guest_module(seed, |_| {}),
-                TALLY_HOST,
-                TALLY_HEADERS,
-                &program(TALLY_MAIN)
-            ),
-            tally_lines(seed.into()),
-            "{engine} Tally"
-        );
+        for (host, what) in [(TALLY_HOST, "Tally"), (PRIMITIVE_HOST, "core primitives")] {
+            assert_eq!(
+                built(
+                    &guest_module(seed, |_| {}),
+                    host,
+                    TALLY_HEADERS,
+                    &program(TALLY_MAIN)
+                ),
+                tally_lines(seed.into()),
+                "{engine} {what}"
+            );
+        }
         // The same guest bytes for both: the first `mut Bytes` is a loan
         // when the targets take no state and the state when they take it.
         for state in [false, true] {
