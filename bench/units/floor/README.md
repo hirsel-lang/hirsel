@@ -91,6 +91,26 @@ empty turns and direct reads. MSG_RING uses io_uring_register. Global
 allocations include reallocations and exclude payload allocations that bypass
 the Rust global allocator. Diagnostic times are separate from acceptance RTTs.
 
+### Shared receive and remote release
+
+The echo uses ordinary TCP reads and keeps its payload in one Unit. Its
+round trips cannot measure shared buffer returns or remote refunds. Use
+these separate native workloads to check those paths. Build the harnesses
+with `.buck2/bin/buck2 build --show-full-output //:hirsel-rt-reactor-unittest-harness //:hirsel-rt-kernel-unittest-harness`
+and run each from its crate directory with the selector below.
+
+* On Linux, set `HIRSEL_TEST_REQUIRE_FILE_RING=1` for the reactor and run
+  `a_wrapped_ring_tail_loses_and_reorders_nothing_on_each_backend`.
+  The four-entry ring must return at least 81,920 buffers of up to 16 bytes.
+  The receiver checks the entire stream against the sent pattern and
+  finishes with no outstanding buffers. The readiness backend must agree.
+* In the kernel, run
+  `native_busy_home_recovers_remote_last_drop_without_reader_resuming`.
+  Each of 1,024 rounds freezes two successive wrappers with the same owner
+  layout. The second must avoid a global lookup. A different Unit reads
+  the sequence number and drops the sole holder. The home must recover
+  all three node charges before it can repeat under the same limit.
+
 ### Two hosts
 
 Keep NIC results in a separate directory. Build with `--listen "$server_ip"`

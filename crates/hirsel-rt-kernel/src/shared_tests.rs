@@ -326,6 +326,8 @@ fn native_remote_last_drop_wakes_idle_home_without_other_arrivals() {
     assert!(NATIVE_IDLE_RECOVERED.load(Ordering::Acquire));
 }
 
+const REMOTE_ROUNDS: u64 = 1024;
+
 unsafe extern "C" fn native_busy_reader(c: *mut Context, out: *mut u8, input: *mut u8) -> u8 {
     // SAFETY: `input` carries home's handshake client.
     unsafe {
@@ -340,11 +342,17 @@ unsafe extern "C" fn native_busy_reader(c: *mut Context, out: *mut u8, input: *m
         let sent = hirsel_core_conn_send(c, to_home, (&raw mut clients).cast(), 0, true);
         assert_eq!((sent.status, sent.outcome), (0, 0));
 
-        let mut holder: *mut u8 = ptr::null_mut();
-        let got = hirsel_core_conn_receive(c, holders.inbox, (&raw mut holder).cast(), 0, true);
-        assert_eq!(got.code_and_requested, 0);
-        let first_word = holder.add(8).cast::<u64>().read_unaligned();
-        hirsel_core_shared_release(c, holder);
+        let mut first_word = 0;
+        for round in 0..REMOTE_ROUNDS {
+            let mut holder: *mut u8 = ptr::null_mut();
+            let got = hirsel_core_conn_receive(c, holders.inbox, (&raw mut holder).cast(), 0, true);
+            assert_eq!(got.code_and_requested, 0);
+            let middle = holder.add(8).cast::<*mut u8>().read_unaligned();
+            let inner = middle.add(8).cast::<*mut u8>().read_unaligned();
+            first_word = inner.add(8).cast::<u64>().read_unaligned();
+            assert_eq!(first_word, 0xCAFE_BABE + round);
+            hirsel_core_shared_release(c, holder);
+        }
         hirsel_core_client_drop(c, to_home);
 
         let mut word = 0u64;
@@ -388,22 +396,47 @@ unsafe extern "C" fn native_busy_home(c: *mut Context, out: *mut u8, _input: *mu
         (*c).limit_enter(TIGHT_LIMIT).expect("tight limit");
         let room = (*c).available();
         let mut payload = [0u64; (PAYLOAD_BYTES / 8) as usize];
-        payload[0] = 0xCAFE_BABE;
-        let first = hirsel_core_shared_new(
-            c,
-            payload.as_ptr().cast(),
-            &cross_plain(PAYLOAD_BYTES),
-            NODE_CHARGE,
-        );
-        assert!(!first.node.is_null());
-        assert_eq!((*c).available(), room - NODE_CHARGE);
+        for round in 0..REMOTE_ROUNDS {
+            payload[0] = 0xCAFE_BABE + round;
+            let inner = hirsel_core_shared_new(
+                c,
+                payload.as_ptr().cast(),
+                &cross_plain(PAYLOAD_BYTES),
+                NODE_CHARGE,
+            );
+            assert!(!inner.node.is_null());
+            assert_eq!((*c).available(), room - NODE_CHARGE);
 
-        let mut holder = hirsel_core_shared_share(first.node);
-        let sent = hirsel_core_conn_send(c, clients.holders, (&raw mut holder).cast(), 0, true);
-        assert_eq!((sent.status, sent.outcome), (0, 0));
-        hirsel_core_shared_release(c, first.node);
+            let mut holder = hirsel_core_shared_share(inner.node);
+            hirsel_core_shared_release(c, inner.node);
+            assert_eq!((*c).available(), room - NODE_CHARGE);
+            for depth in 0..2 {
+                let before = GLOBAL_LOOKUPS.with(Cell::get);
+                let outer = hirsel_core_shared_new(
+                    c,
+                    (&raw const holder).cast(),
+                    &cross_shared(),
+                    NESTED_CHARGE,
+                );
+                assert!(!outer.node.is_null());
+                if depth == 1 {
+                    assert_eq!(GLOBAL_LOOKUPS.with(Cell::get), before);
+                }
+                holder = outer.node;
+            }
+            assert_eq!((*c).available(), room - NODE_CHARGE - 2 * NESTED_CHARGE);
 
-        // Stay continuously busy probing without blocking until both ack and refund arrive.
+            // Move the sole holder so even an immediate read must refund remotely.
+            let sent = hirsel_core_conn_send(c, clients.holders, (&raw mut holder).cast(), 0, true);
+            assert_eq!((sent.status, sent.outcome), (0, 0));
+            while (*c).available() < room {
+                let mut word = 0u64;
+                let _ = hirsel_core_conn_receive(c, idle.inbox, (&raw mut word).cast(), 0, false);
+                crate::tasks::checkpoint();
+            }
+            assert_eq!((*c).available(), room);
+        }
+
         loop {
             let mut none = Clients {
                 holders: ptr::null_mut(),
@@ -416,12 +449,6 @@ unsafe extern "C" fn native_busy_home(c: *mut Context, out: *mut u8, _input: *mu
             }
             crate::tasks::checkpoint();
         }
-        while (*c).available() < room {
-            let mut word = 0u64;
-            let _ = hirsel_core_conn_receive(c, idle.inbox, (&raw mut word).cast(), 0, false);
-            crate::tasks::checkpoint();
-        }
-        assert_eq!((*c).available(), room);
 
         // Recovered room must fund a fresh Shared allocation under the tight limit.
         payload[0] = 0x1234_5678;
@@ -443,7 +470,10 @@ unsafe extern "C" fn native_busy_home(c: *mut Context, out: *mut u8, _input: *mu
         hirsel_core_client_drop(c, clients.holders);
         let mut read = 0u64;
         let j: Join = hirsel_core_join(c, spawned.task, (&raw mut read).cast(), 0);
-        assert_eq!((j.kind, j.status, read), (0, 0, 0xCAFE_BABE));
+        assert_eq!(
+            (j.kind, j.status, read),
+            (0, 0, 0xCAFE_BABE + REMOTE_ROUNDS - 1)
+        );
         hirsel_core_client_drop(c, idle.client);
         hirsel_core_inbox_drop(c, idle.inbox);
         hirsel_core_inbox_drop(c, handshake.inbox);
