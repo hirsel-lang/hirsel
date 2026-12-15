@@ -937,15 +937,14 @@ fn queue_writer_retires_fenced_sends(
             }
             assert(send_id == id)
         }
-        if let Error(Empty) = channel.try_receive(returned) {} else {
+        if !nothing_returned(rig.work, returned) {
             return Error("a bounce or fence released writer credit")
         }
         wire_sent(mut rig.owner, mut rig.work)
-        let Ok(CallReleased(sent)) = channel.try_receive(returned) else {
+        let Some(sent) = freed_only(mut rig.work, returned, connection, cut + 1u64) else {
             return Error("writer completion lost its send credit")
         }
-        assert(sent.epoch == connection && sent.sequence == cut + 1u64)
-        shared_released(mut shared, [CallReleased(take sent)])
+        shared_released(mut shared, [CallReleased(sent)])
         let total = option.unwrap(seat_value(shared.ledger.peers, connection)).window.returned.calls
         assert(total == cut + 2u64 && map.len(shared.settling) == 0u64)
         if cut == 2u64 {
@@ -1127,7 +1126,7 @@ fn ordered_law_prepare(
     value: u32,
     sequence: u64,
     returns: Sender[CreditRelease],
-) -> Result[(HeadIn, Receiver[QueueStaged]), u16] {
+) -> Result[(HeadIn, Receiver[QueueAnswer]), u16] {
     let codec: std.codec.Codec[Result[u64, u32]] = std.codec.of()
     let key = w3c_key(
         code.identity(code.describe(w3c_put)),
@@ -1161,7 +1160,7 @@ fn ordered_law_request(
     value: u32,
     sequence: u64,
     returns: Sender[CreditRelease],
-) -> Receiver[QueueStaged] waits {
+) -> Receiver[QueueAnswer] waits {
     let (
         take item,
         take answer,
@@ -1250,7 +1249,7 @@ fn ordered_group_and_retained_reply(
     let genesis = store.main_commit_version(rig.head.db)
     let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(12u64)
     let mut port = queue_send_port(7u64)
-    let mut responses: List[Receiver[QueueStaged]] = list.new()
+    let mut responses: List[Receiver[QueueAnswer]] = list.new()
     let (
         take first,
         take first_row,
@@ -1301,9 +1300,36 @@ fn ordered_group_and_retained_reply(
     ) = ordered_law_prepare(rig, lease, mut port, owner, 0u32, 0u64, 8u32, 3u64, bad) {} else {
         return Error("conflicting live identity accepted")
     }
+    // The three joined answers are published with their head parts: none reached the relay.
+    let mut wire = wire_ordered(7u64)
     for id in 0 .. 3u64 {
-        let row = result.unwrap(channel.receive(responses[id]))
-        assert(row.version == at && row.credit.sequence == id)
+        let published = result.unwrap(channel.receive(responses[id]))
+        let (to, reply): (Sender[QueueAnswer], Receiver[QueueAnswer]) = channel.new(1u64)
+        result.unwrap(channel.try_send(to, take published))
+        map.insert(mut wire.replies, id, take reply)
+    }
+    rig.work.state.retained.ordered = Some(box.new(take wire))
+    if let Error(Empty) = channel.try_receive(returned) {} else {
+        return Error("a head part was returned before its answer reached the session")
+    }
+    // The session's poll takes the answers and frees each head part to the turn: no relay message.
+    let _ = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(false)))
+    if let Error(Empty) = channel.try_receive(returned) {} else {
+        return Error("an arrived answer sent its head part through the relay")
+    }
+    let heads = freed_calls(mut rig.work)
+    let taken = option.unwrap(replace(mut rig.work.state.retained.ordered, None))
+    let WireOrdered(replies: take left, staged: take arrived, ..) = box.unbox(take taken)
+    let mut arrived = take arrived
+    assert(list.len(heads) == 3u64 && map.len(left) == 0u64 && deque.len(arrived) == 3u64)
+    let mut counts: Map[u64, u64] = map.new()
+    for head in heads {
+        assert(head.epoch == 7u64)
+        map.insert(mut counts, head.sequence, 1u64)
+    }
+    while let Some(take row) = deque.pop_front(mut arrived) {
+        let id = row.credit.sequence
+        assert(row.version == at && option.copied(map.get(counts, id)) == Some(1u64))
         let WriteQueueUnit(
             QueueValue(take staged),
         ) = queue_law_handoff(mut rig, false, take row) else {
@@ -1329,15 +1355,15 @@ fn ordered_group_and_retained_reply(
         assert(raw == exact)
         drop(queue_writer_sent(mut port, QueueValue(take staged)))
     }
-    let after = result.unwrap(channel.receive(next))
+    let after = answer_row(result.unwrap(channel.receive(next)))
     assert(after.version == at && after.credit.sequence == 4u64)
     let WriteQueueUnit(QueueValue(take row)) = queue_law_handoff(mut rig, false, take after) else {
         return Error("p1 stayed blocked after the first row")
     }
     assert(row.payload == result.unwrap(encode_runner_reply(w3c_ok(at))))
     queue_writer_sent(mut port, QueueValue(take row))
-    let mut counts: Map[u64, u64] = map.new()
-    for _ in 0 .. 8u64 {
+    // Four writer parts at Sent, and p1's head part, dropped here with its unread answer.
+    for _ in 0 .. 5u64 {
         let Ok(CallReleased(part)) = channel.try_receive(returned) else {
             return Error("lost send backing")
         }
@@ -1346,6 +1372,9 @@ fn ordered_group_and_retained_reply(
             None => 0u64
         }
         map.insert(mut counts, part.sequence, n + 1u64)
+    }
+    if let Error(Empty) = channel.try_receive(returned) {} else {
+        return Error("a part returned twice")
     }
     for id in [0u64, 1u64, 2u64, 4u64] {
         assert(option.copied(map.get(counts, id)) == Some(2u64))
@@ -1467,7 +1496,7 @@ fn ordered_donor_transfer_cancels_worker(
         return Error("donor rotation")
     }
     let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
-    let (to, responses): (Sender[QueueStaged], Receiver[QueueStaged]) = channel.new(4u64)
+    let (to, responses): (Sender[QueueAnswer], Receiver[QueueAnswer]) = channel.new(4u64)
     let parts = credit_parts(
         release,
         7u64,
@@ -1480,7 +1509,7 @@ fn ordered_donor_transfer_cancels_worker(
     let publishing = ordered_law_publisher(mut rig, tasks)
     let before = store.main_commit_version(rig.head.db)
     result.unwrap(execute(mut rig.head, take q, take parked))
-    let rejected = result.unwrap(channel.receive(responses))
+    let rejected = answer_row(result.unwrap(channel.receive(responses)))
     let WriteQueueUnit(QueueValue(row)) = queue_law_handoff(mut rig, false, take rejected) else {
         return Error("live recipient lost its funded retry")
     }
@@ -1530,7 +1559,7 @@ fn ordered_donor_transfer_cancels_worker(
     }
     result.unwrap(execute(mut rig.head, take body, take fresh))
     result.unwrap(gate(mut rig.head))
-    let staged = result.unwrap(channel.receive(answer))
+    let staged = answer_row(result.unwrap(channel.receive(answer)))
     let WriteQueueUnit(QueueValue(take row)) = queue_law_handoff(mut rig, false, take staged) else {
         return Error("fresh worker lost its answer")
     }
@@ -1604,7 +1633,7 @@ fn ordered_law_local(
     value: u32,
     id: u64,
     release: Sender[CreditRelease],
-) -> (HeadIn, Receiver[QueueStaged]) {
+) -> (HeadIn, Receiver[QueueAnswer]) {
     let now = host.mono_ns(rig.owner.origin.clock)
     let a = admitted(clone(caller), None, [clone(key)], now, now, 65536u64, 65536u64)
     let arg = w3c_arg(value)
@@ -1692,7 +1721,7 @@ fn ordered_lease_fences_unrecovered_publish(
                 }
             )
         assert(store.main_commit_version(rig.head.db) == expected)
-        let staged = result.unwrap(channel.receive(answer))
+        let staged = answer_row(result.unwrap(channel.receive(answer)))
         let WriteQueueUnit(take unit) = queue_law_handoff(mut rig, false, take staged) else {
             return Error("missing local writer obligation")
         }
@@ -1920,7 +1949,7 @@ fn ordered_turn_replays_each_owners_issue(
     let mut seq = 0u64
     for requests in [[0u64, 1u64, 2u64, 3u64], [3u64, 0u64, 4u64, 5u64]] {
         let mut items: List[HeadIn] = list.new()
-        let mut answers: List[Receiver[QueueStaged]] = list.new()
+        let mut answers: List[Receiver[QueueAnswer]] = list.new()
         for id in requests {
             let PostedHead(lease) = view rig.work.state.retained.head else {
                 fail("missing posted head lease")
@@ -1948,7 +1977,7 @@ fn ordered_turn_replays_each_owners_issue(
         ordered_law_command(mut rig, RunRequests(Requests(to: None, items: take items)))
         for i in 0u64 .. list.len(answers) {
             let id = requests[i]
-            let staged = result.unwrap(channel.receive(answers[i]))
+            let staged = answer_row(result.unwrap(channel.receive(answers[i])))
             assert(staged.payload == result.unwrap(encode_runner_reply(w3c_ok(before + id + 1u64))))
             {
                 let Numbered(issue) = view staged.position else {
