@@ -689,14 +689,19 @@ dependencies: [("gen", Published(package: "fixture.test/gen", major: 1, root: "{
         };
         law.manifest(name, &format!("fixture.test/{name}"), "1.0.0", &format!(
             "sources: [(\"api.hirsel\", \"api\"), (\"bridge.hirsel\", \"bridge\")], dependencies: [], foreign: Some([(\"bridge\", {foreign})]),"));
-        law.write(
-            &format!("{name}/api.hirsel"),
-            "pub opaque type Api {}\npub fn ping(f: Foreign[Api]) -> u64 { bridge.ping(f) }",
-        );
-        law.write(
-            &format!("{name}/bridge.hirsel"),
-            "pub fn ping(f: Foreign[api.Api]) -> u64",
-        );
+        let (api_body, bridge_sig) = if contained {
+            (
+                "pub opaque type Api {}\npub fn ping(f: Foreign[Api]) -> Result[u64, foreign.GuestStop] { bridge.ping(f) }",
+                "pub fn ping(f: Foreign[api.Api]) -> Result[u64, foreign.GuestStop]",
+            )
+        } else {
+            (
+                "pub opaque type Api {}\npub fn ping(f: Foreign[Api]) -> u64 { bridge.ping(f) }",
+                "pub fn ping(f: Foreign[api.Api]) -> u64",
+            )
+        };
+        law.write(&format!("{name}/api.hirsel"), api_body);
+        law.write(&format!("{name}/bridge.hirsel"), bridge_sig);
         std::fs::create_dir_all(law.path("ffi")).unwrap();
         let pack = law.fixture(name, &format!("ffi/{name}.hpkg"));
         let root = pack.split_whitespace().last().unwrap();

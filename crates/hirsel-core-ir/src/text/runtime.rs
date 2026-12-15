@@ -343,12 +343,7 @@ pub(super) fn telemetry(name: &str) -> Option<RtOp> {
 }
 
 pub(super) fn stop(name: &str) -> Option<RtOp> {
-    Some(match name {
-        "fail_causes" => RtOp::FailCauses,
-        "guest_exit" => RtOp::GuestExit,
-        "guest_trap" => RtOp::GuestTrap,
-        _ => return None,
-    })
+    (name == "fail_causes").then_some(RtOp::FailCauses)
 }
 
 pub(super) fn crypto(name: &str) -> Option<RtOp> {
@@ -565,8 +560,6 @@ pub fn rt(op: RtOp) -> String {
         RtOp::Mldsa65Verify => "rt.mldsa65_verify".into(),
         RtOp::Argon2id => "rt.argon2id".into(),
         RtOp::FailCauses => "rt.fail_causes".into(),
-        RtOp::GuestExit => "rt.guest_exit".into(),
-        RtOp::GuestTrap => "rt.guest_trap".into(),
         RtOp::CauseNext => "rt.cause_next".into(),
         RtOp::CauseValue => "rt.cause_value".into(),
         RtOp::ArgsLen => "rt.args_len".into(),

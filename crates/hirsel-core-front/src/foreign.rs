@@ -286,7 +286,7 @@ impl Program<'_> {
                     .skip(1)
                     .map(|p| self.foreign_parameter(p))
                     .collect(),
-                result: self.foreign_result(fd.result),
+                result: self.foreign_result(fd.result, contained),
                 release: None,
             });
             let Some(first) = fd.params.first() else {
@@ -378,8 +378,16 @@ impl Program<'_> {
             let result_shape = if result == fd.result {
                 shape.result
             } else {
-                self.foreign_result(result)
+                self.foreign_result(result, contained)
             };
+            if contained && result != ERROR && self.outcome(result, "foreign.GuestStop").is_none() {
+                refusals.push(refusal(
+                    "FFI-12",
+                    fd.result_site,
+                    "a contained function returns Result[T, foreign.GuestStop]",
+                ));
+                continue;
+            }
             if release && (params.len() != 1 || !(result_shape.scalar_or_unit() || result == ERROR))
             {
                 refusals.push(refusal(
@@ -508,7 +516,28 @@ impl Program<'_> {
         }
     }
 
-    fn foreign_result(&self, ty: TyId) -> AbiType {
+    fn outcome(&self, ty: TyId, error: &str) -> Option<TyId> {
+        let TyKind::Adt(d, args) = self.types.kind(ty) else {
+            return None;
+        };
+        let [ok, err] = args.as_slice() else {
+            return None;
+        };
+        (is_core_prelude(&self.decls[d.index()].path, &["Result"])
+            && matches!(self.types.kind(*err), TyKind::Adt(e, args)
+                if args.is_empty() && self.decls[e.index()].path.is_core(error)))
+        .then_some(*ok)
+    }
+
+    fn foreign_result(&self, ty: TyId, contained: bool) -> AbiType {
+        let ty = if contained {
+            let Some(inner) = self.outcome(ty, "foreign.GuestStop") else {
+                return AbiType::Other;
+            };
+            inner
+        } else {
+            ty
+        };
         match self.types.kind(ty) {
             TyKind::Unit => AbiType::Unit,
             kind @ TyKind::Scalar(_) => ffi_scalar(kind).map_or(AbiType::Other, AbiType::Scalar),

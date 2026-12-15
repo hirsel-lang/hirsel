@@ -103,7 +103,7 @@ const _: () = {
 mod storage;
 use storage::DisplayBytes;
 pub(crate) use storage::cross_resource;
-pub use storage::{OwnedCell, ReservedStorage, assert_detail, record_fail_inline};
+pub use storage::{OwnedCell, ReservedStorage, assert_detail};
 #[cfg(feature = "unit-check")]
 pub use storage::{empty_thread_cells, fill_thread_cells};
 
@@ -234,7 +234,6 @@ impl Cell {
         } else if self.cause.kind() == FAIL
             && self.cause.message.capacity == 0
             && self.cause.message.len != 0
-            && !self.has_inline_message()
         {
             std::ptr::with_exposed_provenance(self.owner)
         } else {
@@ -380,6 +379,12 @@ impl Causes {
     pub fn is_empty(&self) -> bool {
         self.head.is_null()
     }
+    /// Compare across a callback to detect a newly appended failure even
+    /// when a finalizer entered with an unrelated primary already pending.
+    pub fn tail_ptr(&self) -> *const Cell {
+        self.tail
+    }
+
     pub fn append(&mut self, cell: OwnedCell) {
         let cell = cell.into_raw();
         if self.tail.is_null() {

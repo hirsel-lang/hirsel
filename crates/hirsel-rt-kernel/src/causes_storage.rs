@@ -292,48 +292,6 @@ impl Cell {
         }
     }
 
-    /// Store a bounded UTF-8 `Fail` message inline in this cell's prepaid
-    /// `DisplayBytes` slot so the cause owns its formatted bytes for its full
-    /// lifetime with zero extra allocation and zero shared mutable storage.
-    ///
-    /// # Safety
-    /// `cell` is exclusively owned and pinned, its cause is a `Fail`, and
-    /// `bytes` is valid UTF-8 of at most `ASSERT_DETAIL_BYTES` bytes.
-    pub(super) unsafe fn write_inline_fail_message(cell: *mut Self, bytes: &[u8]) {
-        assert!(bytes.len() <= hirsel_core_layout::show::ASSERT_DETAIL_BYTES);
-        // SAFETY: the live slot pins its own prepaid diagnostic array. Byte 0
-        // holds an empty assert-detail length (`0`), and bytes `1..1+len` hold
-        // the immutable inline `Fail` message for the lifetime of `cell`.
-        unsafe {
-            let payload = Cells::payload(NonNull::new_unchecked(cell)).cast::<u8>();
-            *payload = 0;
-            let data = if bytes.is_empty() {
-                ptr::null_mut()
-            } else {
-                let dst = payload.add(1);
-                ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-                dst
-            };
-            (*cell).cause.message = crate::cause::StringMessage {
-                data,
-                len: bytes.len() as u64,
-                capacity: 0,
-            };
-        }
-    }
-
-    /// Store a `Fail` cause whose UTF-8 message lives inline in this cell's
-    /// prepaid `DisplayBytes` slot.
-    ///
-    /// # Safety
-    /// This cell is exclusively owned and pinned, has disposed of any previous
-    /// message, and `text` is valid UTF-8 of at most `ASSERT_DETAIL_BYTES` bytes.
-    pub(crate) unsafe fn set_inline_fail(&mut self, site: u64, text: &[u8]) {
-        self.cause = Cause::fail(StringMessage::default(), site);
-        // SAFETY: this live slot is exclusively owned and pinned.
-        unsafe { Self::write_inline_fail_message(self, text) };
-    }
-
     /// Detached owned copy of a `Fail` message's bytes (PACK-9.7: detached
     /// copies own their backing, with zero truncation).
     pub fn detached_message_bytes(&self) -> Option<Vec<u8>> {
@@ -342,47 +300,9 @@ impl Cell {
             return Some(Vec::new());
         }
         // SAFETY: live cell keeps either the moved buffer, CauseData R/NX bytes,
-        // inline prepaid cell bytes, or immortal host literal bytes alive for `msg.len`.
+        // or immortal host literal bytes alive for `msg.len`.
         Some(unsafe { std::slice::from_raw_parts(msg.data, msg.len as usize) }.to_vec())
     }
-
-    /// Whether this cell's `Fail` message bytes live inline in its own prepaid
-    /// `DisplayBytes` slot rather than static/heap/CauseData storage.
-    pub fn has_inline_message(&self) -> bool {
-        if self.cause.kind() != crate::cause::FAIL
-            || self.cause.message.capacity != 0
-            || self.cause.message.len == 0
-        {
-            return false;
-        }
-        // SAFETY: `self` is a live cell from `CELLS`.
-        let inline = unsafe { Cells::payload(NonNull::from(self)).cast::<u8>().add(1) };
-        std::ptr::eq(self.cause.message.data, inline)
-    }
-}
-
-/// Record `Fail(text)` by copying bounded UTF-8 bytes directly into the current
-/// unused obligation cell's prepaid `DisplayBytes` slot. Allocates and admits
-/// nothing, and keeps the message stable and unaliased for the cell's lifetime.
-///
-/// # Safety
-/// Same obligation and source ownership contract as [`record`]. `text` must be
-/// valid UTF-8 of at most `ASSERT_DETAIL_BYTES` bytes.
-pub unsafe fn record_fail_inline(context: &mut Context, site: u64, text: &[u8]) {
-    let site_owner = if site == 0 {
-        ptr::null()
-    } else {
-        context.site_owner
-    };
-    let cell = take_cell(context);
-    let raw = cell.as_ptr();
-    // SAFETY: the freshly taken cell is pinned and exclusively owned, and
-    // `site_owner` is pinned by the active execution.
-    unsafe {
-        (*raw).set_inline_fail(site, text);
-        Cell::install_owners(raw, site_owner, ptr::null(), false, false);
-    }
-    context.causes.append(cell);
 }
 
 fn assert_bytes(cell: &Cell) -> &[u8] {

@@ -1,22 +1,13 @@
-// FFI-12 host state, end to end through the synthetic guest: an interface
-// whose import targets take `mut s: S` lends each call's own `S` to them, and
-// their writes reach the caller directly. Its headers take `mut s: S` after
-// `Foreign`, which never crosses into Wasm, so one guest serves a stateless
-// and a stateful interface alike. FAIL-16 keeps a caller's `mut` place out of
-// an `isolate` body, so a trapped call's state is the body's own and the
-// caller sees only that the instance was replaced. Every expected value is the
-// guest's and the targets' arithmetic, done by hand.
-
 /// `step` with a `Tally`: it counts each crossing before the guest can stop.
 const TALLY_HOST: &str = "pub type Tally { n: u64, hits: u64 }
 
-pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
+pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u64) -> Result[u64, foreign.Request] {
     s.n = s.n + x
     s.hits = s.hits + 1
     if x >= 1000 {
-        foreign.guest_trap(mut m)
+        Error(RequestTrap)
     } else {
-        acc * 10 + x
+        Ok(acc * 10 + x)
     }
 }
 ";
@@ -26,7 +17,7 @@ pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
 /// into a fresh map holds one entry, and `int.truncate` keeps `x` below 256.
 const PRIMITIVE_HOST: &str = "pub type Tally { n: u64, hits: u64 }
 
-pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
+pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u64) -> Result[u64, foreign.Request] {
     let mut xs: List[u64] = list.new()
     list.push(mut xs, x)
     let mut seen: Map[u64, u64] = map.new()
@@ -34,19 +25,20 @@ pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
     s.n = s.n + list.len(xs) * x
     s.hits = s.hits + map.len(seen)
     if x >= 1000 {
-        foreign.guest_trap(mut m)
+        Error(RequestTrap)
     } else {
         let low: u8 = int.truncate(x)
-        acc * 10 + int.widen(low)
+        Ok(acc * 10 + int.widen(low))
     }
 }
 ";
 
-const TALLY_HEADERS: &str = "pub fn push(f: Foreign[api.Acc], mut s: host.Tally, x: u64) -> u64
+const TALLY_HEADERS: &str =
+    "pub fn push(f: Foreign[api.Acc], mut s: host.Tally, x: u64) -> Result[u64, foreign.GuestStop]
 
-pub fn read(f: Foreign[api.Acc], mut s: host.Tally) -> u64
+pub fn read(f: Foreign[api.Acc], mut s: host.Tally) -> Result[u64, foreign.GuestStop]
 
-pub fn calls(f: Foreign[api.Acc], mut s: host.Tally) -> u64
+pub fn calls(f: Foreign[api.Acc], mut s: host.Tally) -> Result[u64, foreign.GuestStop]
 ";
 
 const PRELUDE: &str = r#"fn say(out: Stdout, text: String) waits {
@@ -60,21 +52,6 @@ fn number(out: Stdout, label: String, n: u64) waits {
     say(out, s)
 }
 
-fn primary(take outcome: Result[Result[u64, Causes], Capacity]) -> String {
-    match take outcome {
-        Ok(Ok(n)) => string.from("ok \(n)"),
-        Ok(Error(causes)) => {
-            for c in causes {
-                return match c.kind {
-                    Fail(message) => string.from(message),
-                    _ => string.from("other"),
-                }
-            }
-            string.from("none")
-        },
-        Error(_) => string.from("capacity"),
-    }
-}
 "#;
 
 const TALLY_MAIN: &str = r#"fn tally(out: Stdout, t: host.Tally) waits {
@@ -83,31 +60,29 @@ const TALLY_MAIN: &str = r#"fn tally(out: Stdout, t: host.Tally) waits {
 }
 
 fn state(out: Stdout, f: Foreign[api.Acc], mut t: host.Tally) waits {
-    number(out, "read", guest.read(f, mut t))
-    number(out, "calls", guest.calls(f, mut t))
+    number(out, "read", result.unwrap(guest.read(f, mut t)))
+    number(out, "calls", result.unwrap(guest.calls(f, mut t)))
 }
 
 fn child(take f: Foreign[api.Acc]) -> u64 {
     let mut c = host.Tally(n: 50, hits: 0)
-    let _ = guest.push(f, mut c, 5)
+    let _ = result.unwrap(guest.push(f, mut c, 5))
     c.n * 10 + c.hits
 }
 
 pub fn main(f: Foreign[api.Acc], tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
     let mut t = host.Tally(n: 0, hits: 0)
-    number(out, "push", guest.push(f, mut t, 1))
-    number(out, "push", guest.push(f, mut t, 2))
-    number(out, "push", guest.push(f, mut t, 3))
+    number(out, "push", result.unwrap(guest.push(f, mut t, 1)))
+    number(out, "push", result.unwrap(guest.push(f, mut t, 2)))
+    number(out, "push", result.unwrap(guest.push(f, mut t, 3)))
     tally(out, t)
     state(out, f, mut t)
-    say(out, primary(isolate(fn() -> u64 {
-        let mut w = host.Tally(n: 0, hits: 0)
-        guest.push(f, mut w, 1000)
-    })))
+    let Error(RequestedTrap) = guest.push(f, mut t, 1000) else { fail("expected request") }
+    say(out, "requested trap")
     state(out, f, mut t)
     tally(out, t)
     let mut u = host.Tally(n: 100, hits: 0)
-    number(out, "push", guest.push(f, mut u, 5))
+    number(out, "push", result.unwrap(guest.push(f, mut u, 5)))
     tally(out, u)
     tally(out, t)
     let spawned = task.spawn(tasks, bytes 1048576, f, child)
@@ -126,17 +101,15 @@ fn tally_lines(seed: u64) -> Vec<String> {
     // Each push lent `t`, so the target's writes are there: 1 + 2 + 3.
     lines.extend(pair("n", 6, "hits", 3));
     lines.extend(pair("read", seed * 1000 + 123, "calls", 3));
-    // The stop discards the instance (FFI-13); `t` was not lent to it.
-    lines.push("contained trap: unreachable".to_owned());
+    lines.push("requested trap".to_owned());
     lines.extend(pair("read", seed, "calls", 0));
-    lines.extend(pair("n", 6, "hits", 3));
-    // `u` is that call's state: 100 + 5, and `t` is not touched.
+    lines.extend(pair("n", 1006, "hits", 4));
     lines.push(format!("push {}", seed * 10 + 5));
     lines.extend(pair("n", 105, "hits", 1));
-    lines.extend(pair("n", 6, "hits", 3));
+    lines.extend(pair("n", 1006, "hits", 4));
     // The child lends its own `c`: (50 + 5) * 10 + 1.
     lines.push("child 551".to_owned());
-    lines.extend(pair("n", 6, "hits", 3));
+    lines.extend(pair("n", 1006, "hits", 4));
     lines
 }
 
@@ -144,6 +117,16 @@ fn tally_lines(seed: u64) -> Vec<String> {
 /// to the loan's first byte, then sets `acc = step(acc, x)` and returns it.
 /// `g1_loan_area` places loans at 1024. The rest is `guest_module`'s.
 fn loan_module(seed: u8) -> Vec<u8> {
+    loan_with_mark(
+        seed,
+        &[
+            0x23, 1, 0x42, 1, 0x7c, 0x24, 1, 0x20, 0, 0x41, 42, 0x3a, 0, 0, 0x23, 0, 0x20, 2, 0x10,
+            0, 0x24, 0, 0x23, 0, 0x0b,
+        ],
+    )
+}
+
+fn loan_with_mark(seed: u8, mark: &[u8]) -> Vec<u8> {
     const I32: u8 = 0x7f;
     const I64: u8 = 0x7e;
     assert!(seed < 0x40, "a one-byte signed LEB128 seed");
@@ -172,12 +155,6 @@ fn loan_module(seed: u8) -> Vec<u8> {
     }
     let initialize = [0x42, seed, 0x24, 0, 0x0b];
     let area = [0x41, 0x80, 0x08, 0x0b];
-    let mark = [
-        0x23, 1, 0x42, 1, 0x7c, 0x24, 1, // calls = calls + 1
-        0x20, 0, 0x41, 42, 0x3a, 0, 0, // store8(ptr, 42)
-        0x23, 0, 0x20, 2, 0x10, 0, 0x24, 0, // acc = step(acc, x)
-        0x23, 0, 0x0b,
-    ];
     let read = [0x23, 0, 0x0b];
     let calls = [0x23, 1, 0x0b];
     let mut abi = wasm_name("hirsel_abi");
@@ -191,7 +168,7 @@ fn loan_module(seed: u8) -> Vec<u8> {
         wasm_memory(),
         (6, vec![2, I64, 1, 0x42, 0, 0x0b, I64, 1, 0x42, 0, 0x0b]),
         (7, exports),
-        wasm_code(&[&initialize, &area, &mark, &read, &calls]),
+        wasm_code(&[&initialize, &area, mark, &read, &calls]),
         (0, abi),
     ])
 }
@@ -205,12 +182,12 @@ fn bytes_sources(state: bool) -> (String, String, &'static str) {
             ", mut s",
             "    number(out, \"state\", total(s))\n    number(out, \"len\", list.len(s))\n",
             "        let mut s: Bytes = list.with_capacity(1)\n        list.push(mut s, 0u8)\n",
-            "pub fn step(mut s: Bytes, mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
+            "pub fn step(mut s: Bytes, mut m: foreign.GuestMemory, acc: u64, x: u64) -> Result[u64, foreign.Request] {
     s[0] = 7u8
     if x >= 1000 {
-        foreign.guest_trap(mut m)
+        Error(RequestTrap)
     } else {
-        acc * 10 + x
+        Ok(acc * 10 + x)
     }
 }
 ",
@@ -221,22 +198,22 @@ fn bytes_sources(state: bool) -> (String, String, &'static str) {
             "",
             "",
             "",
-            "pub fn step(mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
+            "pub fn step(mut m: foreign.GuestMemory, acc: u64, x: u64) -> Result[u64, foreign.Request] {
     if x >= 1000 {
-        foreign.guest_trap(mut m)
+        Error(RequestTrap)
     } else {
-        acc * 10 + x
+        Ok(acc * 10 + x)
     }
 }
 ",
         )
     };
     let headers = format!(
-        "pub fn mark(f: Foreign[api.Acc]{param}, mut b: Bytes, x: u64) -> u64
+        "pub fn mark(f: Foreign[api.Acc]{param}, mut b: Bytes, x: u64) -> Result[u64, foreign.GuestStop]
 
-pub fn read(f: Foreign[api.Acc]{param}) -> u64
+pub fn read(f: Foreign[api.Acc]{param}) -> Result[u64, foreign.GuestStop]
 
-pub fn calls(f: Foreign[api.Acc]{param}) -> u64
+pub fn calls(f: Foreign[api.Acc]{param}) -> Result[u64, foreign.GuestStop]
 "
     );
     let main = format!(
@@ -253,15 +230,12 @@ pub fn main(f: Foreign[api.Acc], tasks: Tasks, out: Stdout) -> Result[(), Exit] 
     list.push(mut b, 1u8)
     list.push(mut b, 2u8)
     list.push(mut b, 3u8)
-    number(out, "mark", guest.mark(f{pass}, mut b, 4))
+    number(out, "mark", result.unwrap(guest.mark(f{pass}, mut b, 4)))
     number(out, "loan", total(b))
-{report}    say(out, primary(isolate(fn() -> u64 {{
-{working}        let mut c: Bytes = list.with_capacity(1)
-        list.push(mut c, 1u8)
-        guest.mark(f{pass}, mut c, 1000)
-    }})))
-    number(out, "read", guest.read(f{pass}))
-    number(out, "calls", guest.calls(f{pass}))
+{report}    let Error(RequestedTrap) = guest.mark(f{pass}, mut b, 1000) else {{ fail("expected request") }}
+    say(out, "requested trap")
+    number(out, "read", result.unwrap(guest.read(f{pass})))
+    number(out, "calls", result.unwrap(guest.calls(f{pass})))
     number(out, "loan", total(b))
 {report}    Ok(())
 }}
@@ -281,7 +255,7 @@ fn bytes_lines(seed: u64, state: bool) -> Vec<String> {
     };
     let mut lines = vec![format!("mark {}", seed * 10 + 4)];
     report(&mut lines);
-    lines.push("contained trap: unreachable".to_owned());
+    lines.push("requested trap".to_owned());
     lines.extend([format!("read {seed}"), "calls 0".to_owned()]);
     report(&mut lines);
     lines
@@ -368,9 +342,9 @@ fn a_contained_interface_lends_each_call_its_own_host_state() {
     let header = |name: &str, reason: String| format!("FFI-12: {GUEST}/guest/{name} {reason}");
     let other_main = r#"pub fn main(f: Foreign[api.Acc], tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
     let mut o = host.Other(n: 0)
-    number(out, "push", guest.push(f, mut o, 1))
-    number(out, "read", guest.read(f, mut o))
-    number(out, "calls", guest.calls(f, mut o))
+    number(out, "push", result.unwrap(guest.push(f, mut o, 1)))
+    number(out, "read", result.unwrap(guest.read(f, mut o)))
+    number(out, "calls", result.unwrap(guest.calls(f, mut o)))
     Ok(())
 }
 "#;
@@ -519,6 +493,17 @@ fn inspect_foreign_header_takes_host_state_from_the_bound_targets() {
             "state {state}: {header}"
         );
     }
+    // Retaining the Wasm signature does not admit a bare host result.
+    let (headers, main, host) = bytes_sources(false);
+    let bare = headers.replace("Result[u64, foreign.GuestStop]", "u64");
+    stage_sources(&law, &loan_module(7), host, &bare, &program(&main));
+    PackageLaw::refuse(
+        inspect("--foreign-abi"),
+        &format!(
+            "{}:1:59-62: FFI-12: a contained function returns Result[T, foreign.GuestStop]",
+            law.path("g1_guest/guest.hirsel").display()
+        ),
+    );
     // No header settles a state that rests on which targets the guest
     // imports, so inspect names the targets instead of printing a loan.
     let (headers, main, host) = bytes_sources(true);
@@ -543,5 +528,121 @@ fn inspect_foreign_header_takes_host_state_from_the_bound_targets() {
         for print in ["--foreign-abi", "--foreign-header"] {
             PackageLaw::refuse(inspect(print), &reason);
         }
+    }
+}
+
+#[test]
+fn completed_callbacks_publish_state_and_only_success_copies_the_loan() {
+    let wasm = loan_with_mark(
+        7,
+        &[
+            0x23, 1, 0x42, 1, 0x7c, 0x24, 1, // calls += 1
+            0x20, 0, 0x41, 0xaa, 1, 0x3a, 0, 0, // store8(ptr, 170)
+            0x20, 2, 0x42, 9, 0x10, 0, 0x24, 0, // acc = step(mode, 9)
+            0x20, 2, 0x42, 3, 0x51, 0x04, 0x40, 0x00, 0x0b, // mode 3 traps
+            0x20, 2, 0x50, 0x04, 0x40, 0x05, // mode != 0 calls again on illegal resumption
+            0x42, 0, 0x42, 1, 0x10, 0, 0x1a, 0x0b, 0x23, 0, 0x0b,
+        ],
+    );
+    let host = r#"pub type Tally { n: u64 }
+
+fn credit(mut s: Tally, x: u64, mode: u64) {
+    if mode == 4 {
+        fail("credit interrupted")
+    }
+    s.n = s.n + 1 + x
+}
+
+pub fn step(mut s: Tally, mut m: foreign.GuestMemory, mode: u64, x: u64) -> Result[u64, foreign.Request] {
+    s.n = s.n - 1
+    credit(mut s, x, mode)
+    if mode == 1 {
+        return Error(RequestExit(7u32))
+    }
+    if mode == 2 {
+        return Error(RequestTrap)
+    }
+    Ok(s.n)
+}
+"#;
+    let headers = "pub fn mark(f: Foreign[api.Acc], mut s: host.Tally, mut b: Bytes, mode: u64) -> Result[u64, foreign.GuestStop]
+
+pub fn read(f: Foreign[api.Acc], mut s: host.Tally) -> Result[u64, foreign.GuestStop]
+
+pub fn calls(f: Foreign[api.Acc], mut s: host.Tally) -> Result[u64, foreign.GuestStop]
+";
+    let main = r#"fn loan() -> Bytes {
+    let mut b: Bytes = list.with_capacity(4)
+    for i in 1 .. 5u64 {
+        list.push(mut b, int.narrow(i))
+    }
+    b
+}
+
+pub fn main(f: Foreign[api.Acc], tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    for mode in 0 .. 4u64 {
+        let mut s = host.Tally(n: 12)
+        let mut b = loan()
+        match guest.mark(f, mut s, mut b, mode) {
+            Ok(n) => number(out, "reply", n),
+            Error(RequestedExit(code)) => number(out, "exit", int.widen(code)),
+            Error(RequestedTrap) => say(out, "requested"),
+            Error(Unreachable) => say(out, "instruction"),
+            _ => fail("unexpected stop"),
+        }
+        number(out, "tally", s.n)
+        say(out, "loan \(b[0]) \(b[1]) \(b[2]) \(b[3])")
+        number(out, "calls", result.unwrap(guest.calls(f, mut s)))
+        number(out, "read", result.unwrap(guest.read(f, mut s)))
+    }
+    let outcome = isolate(fn() -> u64 {
+        let mut s = host.Tally(n: 12)
+        let mut b = loan()
+        result.unwrap(guest.mark(f, mut s, mut b, 4))
+    })
+    let Ok(Error(causes)) = take outcome else { fail("missing host failure") }
+    for c in causes {
+        match c.kind {
+            Fail(text) => say(out, text),
+            _ => fail("wrong host failure"),
+        }
+    }
+    Ok(())
+}
+"#;
+    let law = PackageLaw::new();
+    stage_sources(&law, &wasm, host, headers, &program(main));
+    let execution = ContainedExecution::new(&law);
+    for &engine in ContainedExecution::engines() {
+        let image = law.path(&format!("tally-{engine}"));
+        let (status, output, error) = build_guest(&law, &execution, engine, &image);
+        assert_eq!(status, Some(0), "{engine}\n{output}\n{error}");
+        assert_eq!(
+            run_guest(&law, &execution, engine, &image),
+            [
+                "reply 21",
+                "tally 21",
+                "loan 170 2 3 4",
+                "calls 1",
+                "read 21",
+                "exit 7",
+                "tally 21",
+                "loan 1 2 3 4",
+                "calls 0",
+                "read 7",
+                "requested",
+                "tally 21",
+                "loan 1 2 3 4",
+                "calls 0",
+                "read 7",
+                "instruction",
+                "tally 21",
+                "loan 1 2 3 4",
+                "calls 0",
+                "read 7",
+                "credit interrupted",
+            ],
+            "{engine}"
+        );
     }
 }

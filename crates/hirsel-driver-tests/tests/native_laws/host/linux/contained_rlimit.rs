@@ -9,14 +9,22 @@ fn contained_host_memory_refusal_stops_with_host_memory() {
     law.write(
         "wasm_laws/main.hirsel",
         r#"fn first(take f: Foreign[laws.Box]) -> u64 {
-    native.count(f)
+    match native.count(f) {
+        Ok(n) => n,
+        Error(_) => fail("unexpected stop"),
+    }
 }
 
 fn grows(take parts: (Foreign[laws.Box], Stdout)) -> i32 waits {
     let (f, out) = take parts
-    let _ = native.count(f)
+    let Ok(_) = native.count(f) else {
+        fail("unexpected stop")
+    }
     result.unwrap(stdout.write(out, "FW30 grow\n"))
-    native.grow(f, 2048)
+    match native.grow(f, 2048) {
+        Ok(n) => n,
+        Error(_) => fail("unexpected stop"),
+    }
 }
 
 pub fn main(f: Foreign[laws.Box], tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] waits {
@@ -25,7 +33,9 @@ pub fn main(f: Foreign[laws.Box], tasks: Tasks, argv: Args, out: Stdout) -> Resu
         return Error(Exit(status: 3))
     }
     if mode == "reserve" {
-        let _ = native.count(f)
+        let Ok(_) = native.count(f) else {
+            return Error(Exit(status: 4))
+        }
         return Ok(())
     }
     let one = task.spawn(tasks, bytes 1048576, f, first)

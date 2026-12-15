@@ -1,7 +1,7 @@
 use super::*;
 use crate::decode::{DecodeBudget, DecodeLimit, DecodeLimits};
 use hirsel_core_ids::DefPath;
-use hirsel_core_layout::abi_layout::contained_v3;
+use hirsel_core_layout::abi_layout::contained_v4;
 
 #[test]
 fn release_recipe_canonical_frame() {
@@ -251,16 +251,17 @@ fn release_recipe_canonical_frame() {
             rows: vec![ContainedImport {
                 namespace: "host".into(),
                 field: "tick".into(),
-                params: vec![contained_v3::Lane::I32, contained_v3::Lane::F64],
-                result: Some(contained_v3::Lane::I64),
+                params: vec![contained_v4::Lane::I32, contained_v4::Lane::F64],
+                result: Some(contained_v4::Lane::I64),
+                requesting: true,
                 target: target.clone(),
             }],
         },
     };
     let mut rows = vec![
-        1, 3, 1, 0, 1, 4, b'h', b'o', b's', b't', 4, b't', b'i', b'c', b'k',
+        2, 4, 1, 0, 1, 4, b'h', b'o', b's', b't', 4, b't', b'i', b'c', b'k',
     ];
-    rows.extend_from_slice(&[2, 1, 6, 3]);
+    rows.extend_from_slice(&[2, 1, 6, 3, 1]);
     target.encode(&mut rows);
     let table = b"hfl_\0\x01\x01\x06target";
     let at = bytes.windows(table.len()).position(|w| w == table).unwrap() + 4;
@@ -272,10 +273,23 @@ fn release_recipe_canonical_frame() {
     wasm.splice(after..after, rows);
     assert_eq!(contained.encode(), wasm);
     assert_eq!(decode(&wasm), Ok(contained.clone()));
+    for (offset, bad, reason) in [
+        (0, 1, "unsupported contained import table revision"),
+        (1, 3, "unsupported contained import table revision"),
+        (19, 2, "invalid contained request authority"),
+    ] {
+        let mut malformed = wasm.clone();
+        malformed[after + offset] = bad;
+        assert_eq!(decode(&malformed), Err(invalid(reason)));
+    }
     let mut stateful = contained;
     let ForeignCode::Wasm { imports, .. } = &mut stateful.foreign_modules[0].code else {
         unreachable!("a contained leaf")
     };
+    let digest = imports.digest();
+    imports.rows[0].requesting = false;
+    assert_ne!(digest, imports.digest());
+    imports.rows[0].requesting = true;
     imports.state = Some("lib@1/host/Tally".into());
     let mut stateful_bytes = wasm.clone();
     stateful_bytes.splice(

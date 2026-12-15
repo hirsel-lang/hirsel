@@ -37,26 +37,23 @@ use std::{
 };
 
 mod driver;
-mod exit_text;
 mod image;
 mod imports;
 mod loans;
 #[cfg(test)]
 mod measure;
 mod owned;
-#[cfg(test)]
-mod proof;
 mod slots;
 
+use abi::contained_v4 as v4;
 use image::{Image, RunEngine};
-use imports::{Callback, Crossing, ModuleV3};
+use imports::{Crossing, ModuleV4};
 use loans::{ArgumentType, LoanLayout, is_loan, loan_bytes, round8};
 
 #[derive(Default)]
 struct Instances {
     live: HashMap<InstanceKey, Box<Live>>,
-    pinned: HashMap<*const ModuleV3, InstanceKey>,
-    callback: Callback,
+    pinned: HashMap<*const ModuleV4, InstanceKey>,
 }
 
 impl Instances {
@@ -64,7 +61,7 @@ impl Instances {
         clippy::unwrap_used,
         reason = "a task's contained instances are Instances"
     )]
-    fn of<'a>(context: &'a mut Context, module: &ModuleV3) -> &'a mut Self {
+    fn of<'a>(context: &'a mut Context, module: &ModuleV4) -> &'a mut Self {
         context
             .contained
             .get_or_insert_with(|| TaskInstances {
@@ -92,20 +89,8 @@ pub(crate) struct Live {
     instance: Instance,
     memory: Memory,
     words: imports::Words,
-    module: *const ModuleV3,
+    module: *const ModuleV4,
 }
-
-/// `foreign.guest_exit(m, c)` ends the call as the trap `exit c` (FFI-12).
-#[derive(Debug)]
-struct Exit(u32);
-
-impl std::fmt::Display for Exit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "exit {}", self.0)
-    }
-}
-
-impl std::error::Error for Exit {}
 
 /// A store's data: its crossing words and the bytes its instance holds
 /// against the program's limits (FFI-13 Bytes). Dropping the store refunds
@@ -207,7 +192,7 @@ impl Drop for Charges {
 use hirsel_core_contained::continuation::{self, Stop as End};
 
 enum Stop {
-    Trap(Error),
+    Guest(u64),
     Capacity(Capacity),
     Recorded,
     Boundary(&'static [u8]),
@@ -226,6 +211,8 @@ macro_rules! metered {
             callback: Some(&mut invoke),
         };
         continuation::drive(store, &mut task, $entry).map_err(|end| match end {
+            End::RequestExit(code) => Stop::Guest(v4::exit_word(code)),
+            End::RequestTrap => Stop::Guest(u64::from(v4::REQUESTED_TRAP)),
             End::Recorded => Stop::Recorded,
             End::Boundary(text) => Stop::Boundary(text),
             End::Engine(error) if is_host_memory(&error) => {
@@ -238,10 +225,10 @@ macro_rules! metered {
                     .and_then(|s| s.data_mut().charges.refused.take())
                 {
                     Some(capacity) => Stop::Capacity(capacity),
-                    None => Stop::Trap(error),
+                    None => engine_stop(&error),
                 }
             }
-            End::Engine(error) => Stop::Trap(error),
+            End::Engine(error) => engine_stop(&error),
         })
     }};
 }
@@ -258,15 +245,13 @@ macro_rules! metered {
 )]
 unsafe fn instantiate(
     context: *mut Context,
-    module: &ModuleV3,
+    module: &ModuleV4,
     image: &Image,
     key: InstanceKey,
     host_state: *mut std::ffi::c_void,
     site: u64,
 ) -> Result<(), Stop> {
     let pre = &image.prepared;
-    // SAFETY: initialization may invoke imports before the instance is live.
-    Instances::of(unsafe { &mut *context }, module);
     let rows = module.rows();
     let state = State::new(imports::words(rows));
     let crossing = Crossing {
@@ -314,33 +299,25 @@ unsafe fn instantiate(
     Ok(())
 }
 
-enum TrapText {
-    Static(&'static [u8]),
-    Exit(exit_text::ExitText),
-}
-
-/// FFI-14 closed trap map. Other Wasmtime `Trap` variants belong to unadmitted
-/// features or disabled epochs; limiter refusals and host memory stops end
-/// before reaching this map.
-fn trap_text(error: &Error) -> TrapText {
-    if let Some(Exit(code)) = error.downcast_ref::<Exit>() {
-        return TrapText::Exit(exit_text::format_exit(*code));
-    }
-    let text: &'static [u8] = match error.downcast_ref::<Trap>() {
-        Some(Trap::UnreachableCodeReached) => b"contained trap: unreachable",
-        Some(Trap::MemoryOutOfBounds) => b"contained trap: memory out of bounds",
-        Some(Trap::TableOutOfBounds) => b"contained trap: table out of bounds",
-        Some(Trap::IndirectCallToNull) => b"contained trap: indirect call to null",
-        Some(Trap::BadSignature) => b"contained trap: bad signature",
-        Some(Trap::IntegerOverflow) => b"contained trap: integer overflow",
-        Some(Trap::IntegerDivisionByZero) => b"contained trap: integer division by zero",
-        Some(Trap::BadConversionToInteger) => b"contained trap: bad conversion to integer",
-        Some(Trap::StackOverflow) => b"contained trap: stack overflow",
-        Some(Trap::OutOfFuel) => b"contained trap: out of fuel",
-        // Closed under Wasmtime 48.0.10 + ADMITTED_FEATURES + HostMemory stops above.
-        _ => std::process::abort(),
+/// FFI-14. Only instruction traps enter the first nine GuestStop cases.
+/// Host memory, capacity and bounded exhaustion are handled upstream.
+fn engine_stop(error: &Error) -> Stop {
+    let tag = match error.downcast_ref::<Trap>() {
+        Some(Trap::UnreachableCodeReached) => v4::UNREACHABLE,
+        Some(Trap::MemoryOutOfBounds) => v4::MEMORY_OUT_OF_BOUNDS,
+        Some(Trap::TableOutOfBounds) => v4::TABLE_OUT_OF_BOUNDS,
+        Some(Trap::IndirectCallToNull) => v4::INDIRECT_CALL_TO_NULL,
+        Some(Trap::BadSignature) => v4::BAD_SIGNATURE,
+        Some(Trap::IntegerOverflow) => v4::INTEGER_OVERFLOW,
+        Some(Trap::IntegerDivisionByZero) => v4::INTEGER_DIVISION_BY_ZERO,
+        Some(Trap::BadConversionToInteger) => v4::BAD_CONVERSION_TO_INTEGER,
+        Some(Trap::StackOverflow) => v4::STACK_OVERFLOW,
+        Some(Trap::OutOfFuel) => return Stop::Boundary(b"contained trap: out of fuel"),
+        None => return Stop::Boundary(b"invalid engine continuation"),
+        // All other traps require features excluded by admission.
+        Some(_) => std::process::abort(),
     };
-    TrapText::Static(text)
+    Stop::Guest(u64::from(tag))
 }
 
 /// # Safety
@@ -371,7 +348,7 @@ unsafe fn types(call: &Call) -> &[ArgumentType] {
 }
 
 /// Ask the module for its loan area and copy the loans in. The outer
-/// error is a trap; the inner one refuses the call with the instance kept.
+/// error stops the entry. An invalid area preserves only stateless instances.
 ///
 /// # Safety
 /// The loans' Hirsel bytes are live and pinned.
@@ -383,7 +360,7 @@ unsafe fn types(call: &Call) -> &[ArgumentType] {
 unsafe fn lend(
     context: *mut Context,
     live: &mut Live,
-    module: &ModuleV3,
+    module: &ModuleV4,
     types: &[ArgumentType],
     arguments: *const Argument,
     layout: LoanLayout,
@@ -428,7 +405,12 @@ unsafe fn lend(
         || base + layout.total > size
         || base + last_offset > u64::from(u32::MAX)
     {
-        return Ok(Err(b"contained loan area out of bounds"));
+        let text: &'static [u8] = b"contained loan area out of bounds";
+        return if crossing.state.is_null() {
+            Ok(Err(text))
+        } else {
+            Err(Stop::Boundary(text))
+        };
     }
     let memory = live
         .memory
@@ -558,17 +540,16 @@ unsafe fn publish(
     }
 }
 
-/// FFI-13: discard the instance, orphaning its handles, and end the call
-/// with its trap, `OutOfTime` or `Capacity`. Dropping the instance refunds
-/// its memory charge.
+/// FFI-13: discard the instance and orphan its handles, or roll back
+/// preflight if instantiation failed. Only a guest stop writes a word.
 ///
 /// # Safety
 /// The current task owns its prepaid cause cell.
-#[expect(clippy::expect_used, reason = "an OutOfTime stop has a current bound")]
 unsafe fn stopped(
     context: *mut Context,
     operands: Operands,
     entered: bool,
+    result: *mut u64,
     stop: Stop,
     site: u64,
     quiet: bool,
@@ -582,36 +563,33 @@ unsafe fn stopped(
         unsafe { operands.rollback() }
     }
     // SAFETY: as above.
-    unsafe { report(context, stop, site, quiet) }
+    unsafe { report(context, result, stop, site, quiet) }
 }
 
 /// # Safety
-/// The current task owns its prepaid cause cell.
-unsafe fn report(context: *mut Context, stop: Stop, site: u64, quiet: bool) -> u8 {
-    // SAFETY: as above.
+/// The current task owns its prepaid cause cell and exclusive output word.
+unsafe fn report(
+    context: *mut Context,
+    result: *mut u64,
+    stop: Stop,
+    site: u64,
+    quiet: bool,
+) -> u8 {
+    // SAFETY: as above. No success storage is read on either error path.
     unsafe {
         match stop {
-            Stop::Trap(error) => {
-                let text = trap_text(&error);
-                if !quiet {
-                    match text {
-                        TrapText::Static(bytes) => foreign::fail(context, site, bytes),
-                        TrapText::Exit(exit) => {
-                            foreign::fail_inline(context, site, exit.as_bytes())
-                        }
-                    }
-                }
+            Stop::Guest(word) => {
+                result.write(word);
+                return v4::TYPED_BOUNDARY_STOP;
             }
-            Stop::Recorded => {}
             Stop::Boundary(text) if !quiet => foreign::fail(context, site, text),
-            Stop::Boundary(_) => {}
             Stop::Capacity(capacity) if !quiet => {
                 causes::record_capacity(&mut *context, capacity, site)
             }
-            Stop::Capacity(_) => {}
+            Stop::Recorded | Stop::Boundary(_) | Stop::Capacity(_) => {}
         }
     }
-    1
+    v4::RECORDED_CAUSE
 }
 
 /// The instance a call enters: the task's binding of a static module, a fresh
@@ -626,11 +604,11 @@ enum Target<'a> {
 
 const MODE_MISMATCH: &[u8] = b"contained instance mode mismatch";
 
-/// The contained call. Zero on success, with the result written; one on
-/// failure, with the cause recorded unless `quiet`.
+/// The contained call. Success and guest stops write disjoint results.
+/// Failures leave the output alone. Mechanical releases discard the result.
 ///
 /// # Safety
-/// As `hirsel_core_contained_call_v3`.
+/// As `hirsel_core_contained_call_v4`.
 unsafe fn call(
     context: *mut Context,
     call: &Call,
@@ -652,8 +630,8 @@ unsafe fn call(
             Err(_) => return 1,
         };
         let run = &*(*context).foreign.cast::<Run>();
-        // SAFETY: a v3 call descriptor names a v3 module (FFI-15).
-        let module = &*call.module.cast::<ModuleV3>();
+        // SAFETY: a v4 call descriptor names a v4 module (FFI-15).
+        let module = &*call.module.cast::<ModuleV4>();
         let pinned = std::ptr::from_ref(module);
         let per_call = matches!(target, Target::PerCall | Target::Fresh(_));
         let image = move || unwrap_host(host(site, || RunEngine::of(context).pinned(module)));
@@ -721,7 +699,7 @@ unsafe fn call(
         }
         if let Some(image) = fresh {
             if let Err(stop) = instantiate(context, module, image, key, state, site) {
-                return stopped(context, operands, false, stop, site, quiet);
+                return stopped(context, operands, false, result, stop, site, quiet);
             }
             if !per_call {
                 Instances::of(&mut *context, module)
@@ -729,8 +707,8 @@ unsafe fn call(
                     .insert(pinned, key);
             }
         }
-        // The guard excludes nested entries. Callbacks touch only the separate
-        // callback field, and abandonment leaves the box in task custody.
+        // The guard excludes nested entries and abandonment leaves the
+        // box in task custody. Callbacks need no access to the instance map.
         let Some(live) = Instances::of(&mut *context, module).live.get_mut(&key) else {
             std::process::abort()
         };
@@ -751,7 +729,7 @@ unsafe fn call(
             }
             Err(stop) => {
                 Instances::of(&mut *context, module).remove(key);
-                return stopped(context, operands, true, stop, site, quiet);
+                return stopped(context, operands, true, result, stop, site, quiet);
             }
         };
         operands.issue();
@@ -774,7 +752,7 @@ unsafe fn call(
             }
             Err(stop) => {
                 Instances::of(&mut *context, module).remove(key);
-                stopped(context, operands, true, stop, site, quiet)
+                stopped(context, operands, true, result, stop, site, quiet)
             }
         }
     }
@@ -791,7 +769,7 @@ unsafe fn release(context: *mut Context, release: &Call, ordinal: u64, key: Inst
     let mut result = 0;
     // SAFETY: the sole argument and result live through the call.
     unsafe {
-        call(
+        let status = call(
             context,
             release,
             std::ptr::null_mut(),
@@ -800,8 +778,14 @@ unsafe fn release(context: *mut Context, release: &Call, ordinal: u64, key: Inst
             0,
             true,
             Target::Owned(key),
-        )
-    };
+        );
+        // A stop while releasing has just orphaned the in-flight operand.
+        // This is its last mechanical cleanup opportunity.
+        if status != v4::OK {
+            let run = &*(*context).foreign.cast::<Run>();
+            run.handles.consume_orphan(ordinal);
+        }
+    }
 }
 
 /// FFI-13: when its task ends, after its finalizers, the task's instances
@@ -829,13 +813,13 @@ pub static hirsel_core_contained_ops: Operations = Operations { release, end_tas
 ///
 /// # Safety
 /// Context belongs to the current foreign-enabled run. The checked
-/// descriptor, its v3 module and the module's rows are static. When non-null,
+/// descriptor, its v4 module and the module's rows are static. When non-null,
 /// `state` is exclusively borrowed and pinned through the call for the
 /// module's reverse wrappers. The argument words and loans remain live and
 /// pinned through the call. The result word is an exclusive destination,
-/// written only on success.
+/// written on success or with a packed GuestStop on status 2.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_contained_call_v3(
+pub unsafe extern "C" fn hirsel_core_contained_call_v4(
     context: *mut Context,
     descriptor: *const Call,
     state: *mut std::ffi::c_void,
@@ -844,16 +828,15 @@ pub unsafe extern "C" fn hirsel_core_contained_call_v3(
     result: *mut u64,
     site: u64,
 ) -> u8 {
-    use abi::contained_v3 as v3;
     // SAFETY: as above.
     unsafe {
         hirsel_rt_kernel::process::deny_describe_capability(context);
         let call = &*descriptor;
-        let module = &*call.module.cast::<ModuleV3>();
+        let module = &*call.module.cast::<ModuleV4>();
         let target = match (module.mode, instance.as_ref()) {
-            (v3::MODE_TASK, None) => Target::Task,
-            (v3::MODE_PER_CALL, None) => Target::PerCall,
-            (v3::MODE_OWNED, Some(&key)) => Target::Owned(key),
+            (v4::MODE_TASK, None) => Target::Task,
+            (v4::MODE_PER_CALL, None) => Target::PerCall,
+            (v4::MODE_OWNED, Some(&key)) => Target::Owned(key),
             _ => {
                 foreign::fail(context, site, MODE_MISMATCH);
                 return 1;
@@ -872,6 +855,9 @@ pub unsafe extern "C" fn hirsel_core_contained_call_v3(
 pub unsafe extern "C" fn hirsel_core_contained_thunk(_: *mut u64) -> u64 {
     std::process::abort()
 }
+
+#[cfg(test)]
+mod proof;
 
 #[cfg(test)]
 mod tests {

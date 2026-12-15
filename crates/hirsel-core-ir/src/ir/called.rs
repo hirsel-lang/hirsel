@@ -147,8 +147,6 @@ fn no_callback(op: RtOp) -> bool {
             | ProfUnitState
             | ProfCount
             | FailCauses
-            | GuestExit
-            | GuestTrap
             | CauseNext
             | CauseValue
             | IsolateEnter { .. }

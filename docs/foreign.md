@@ -35,9 +35,53 @@ foreign: Some([
 ]),
 ```
 
-Wrapper code uses the same bodyless function headers, `Foreign[I]` parameter, and `foreign.Ptr[K]` handles as native FFI, while the runtime enforces containment at four checkpoints.
+Every contained export takes `Foreign[I]` and returns `Result[T, foreign.GuestStop]`.
+Only T crosses the Wasm boundary. A checked host callback returning R always
+replies on success. A callback returning `Result[R, foreign.Request]` can
+also end the invocation after completing its update.
 
-First, before compiling or linking, `FFI-11` checks the raw SHA-256 pin and verifies a core Wasm module (not a component). It validates the module against Wasmtime's admitted feature set (refusing Wasm threads, multi-memory, 64-bit memory, and relaxed SIMD), requires an exported `memory` and only fixed null imports, and matches every export against the `hirsel_abi` custom section and symbol prefix.
+For example, bind the guest's import to this callback in the host module.
+
+```hirsel
+pub type Tally { n: u64 }
+
+pub fn add(mut s: Tally, mut m: foreign.GuestMemory, x: u64) -> Result[u64, foreign.Request] {
+    s.n = s.n + x
+    if s.n >= 20 {
+        Error(RequestExit(7u32))
+    } else {
+        Ok(s.n)
+    }
+}
+```
+
+Suppose `native.push` calls that import with its last argument. The caller
+can inspect both the exit code and the updated tally.
+
+```hirsel
+fn check(f: Foreign[api.Acc]) {
+    let mut s = host.Tally(n: 12)
+    match native.push(f, mut s, 9) {
+        Error(RequestedExit(code)) => assert(code == 7 && s.n == 21),
+        _ => fail("expected a requested exit"),
+    }
+}
+```
+
+A separate interface with no host state can own handles. An explicit release
+can propagate a guest stop unchanged.
+
+```hirsel
+fn close(f: Foreign[api.Pool], p: foreign.Ptr[api.Cell]) -> Result[(), foreign.GuestStop] {
+    native.free(f, p)
+}
+```
+
+A finalizer that must fail on a stopped release can use
+`result.unwrap(native.free(o.f, o.p))`. Mechanical release quietly consumes
+an orphan. The compiler and runtime enforce containment at four checkpoints.
+
+First, before compiling or linking, `FFI-11` checks the raw SHA-256 pin and verifies a core Wasm module (not a component). It validates the module against Wasmtime's admitted feature set (refusing Wasm threads, multi-memory, 64-bit memory, and relaxed SIMD), requires an exported `memory` and checks each import against its statically bound Hirsel callback, and matches every export against the `hirsel_abi` custom section and symbol prefix.
 
 Second, under `FFI-13`, each task gets its own Wasmtime (48 LTS) `Store` per interface on first call, and contained handles are never `send`. Linear memory and tables charge against the caller's `bound bytes` (or root limit); Wasmtime fuel (16 fuel units per step) charges against `bound steps`.
 

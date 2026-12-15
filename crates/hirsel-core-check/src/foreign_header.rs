@@ -204,7 +204,7 @@ pub fn header(
         // FFI-12: a contained header's `mut s: S` is its interface's host
         // state, never an operand, whatever ABI form `S` also has.
         let operands = if *contained {
-            let abi = Abi::parse(&signature.header, state.as_deref()).ok_or_else(|| {
+            let abi = Abi::parse(&signature.header, true, state.as_deref()).ok_or_else(|| {
                 let why = contained_state_refusal(&signature.header, state.as_deref())
                     .unwrap_or_else(|| "is not a contained foreign header".into());
                 io::Error::other(format!("FFI-12: {} {why}", signature.path))

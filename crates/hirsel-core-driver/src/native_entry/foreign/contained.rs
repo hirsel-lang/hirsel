@@ -2,7 +2,7 @@
 //! wrapper through which the engine calls each import's Hirsel target.
 use super::*;
 use hirsel_core_ir::release_recipe::ContainedImport;
-use hirsel_core_layout::abi_layout::contained_v3::{self as v3, Lane};
+use hirsel_core_layout::abi_layout::contained_v4::{self as v4, Lane};
 
 #[derive(Serialize)]
 pub(in crate::native_entry) struct Import {
@@ -10,6 +10,7 @@ pub(in crate::native_entry) struct Import {
     field: String,
     params: Vec<u8>,
     result: u8,
+    requesting: bool,
     target: String,
     /// Whether the target takes the interface's host state first.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -23,7 +24,8 @@ impl Import {
             namespace: row.namespace.clone(),
             field: row.field.clone(),
             params: row.params.iter().map(|lane| lane.tag()).collect(),
-            result: row.result.map_or(v3::RESULT_UNIT, Lane::tag),
+            result: row.result.map_or(v4::RESULT_UNIT, Lane::tag),
+            requesting: row.requesting,
             target: row.target.identity.symbol(),
         }
     }
@@ -63,30 +65,30 @@ pub(super) fn module_data(
         .map_err(error)?;
     let name = data::bytes(object, None, module.loan_area.as_bytes().to_vec(), 1)?;
     let imports = table(object, unwind, c_abi, wrappers, index, &module.imports)?;
-    let mut bytes = vec![0; v3::MODULE_BYTES];
+    let mut bytes = vec![0; v4::MODULE_BYTES];
     for (offset, value) in [
-        (v3::MODULE_LEN, artifact.len()),
-        (v3::MODULE_LOAN_AREA_LEN, module.loan_area.len()),
-        (v3::MODULE_IMPORT_COUNT, module.imports.len()),
+        (v4::MODULE_LEN, artifact.len()),
+        (v4::MODULE_LOAN_AREA_LEN, module.loan_area.len()),
+        (v4::MODULE_IMPORT_COUNT, module.imports.len()),
     ] {
         bytes[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
     }
-    bytes[v3::MODULE_MODE] = v3::MODE_TASK;
+    bytes[v4::MODULE_MODE] = v4::MODE_TASK;
     let mut data = DataDescription::new();
     data.define(bytes.into_boxed_slice());
     data.set_align(8);
     let code = object.declare_func_in_data(code, &mut data);
-    data.write_function_addr(v3::MODULE_ARTIFACT, code);
+    data.write_function_addr(v4::MODULE_ARTIFACT, code);
     let name = object.declare_data_in_data(name, &mut data);
-    data.write_data_addr(v3::MODULE_LOAN_AREA, name, 0);
+    data.write_data_addr(v4::MODULE_LOAN_AREA, name, 0);
     let operations = object
         .declare_data("hirsel_core_contained_ops", Linkage::Import, false, false)
         .map_err(error)?;
     let operations = object.declare_data_in_data(operations, &mut data);
-    data.write_data_addr(v3::MODULE_OPERATIONS, operations, 0);
+    data.write_data_addr(v4::MODULE_OPERATIONS, operations, 0);
     if let Some(imports) = imports {
         let imports = object.declare_data_in_data(imports, &mut data);
-        data.write_data_addr(v3::MODULE_IMPORTS, imports, 0);
+        data.write_data_addr(v4::MODULE_IMPORTS, imports, 0);
     }
     define(object, &format!("hirsel.contained.module.{index}"), &data)
 }
@@ -102,18 +104,19 @@ fn table(
     if imports.is_empty() {
         return Ok(None);
     }
-    let mut bytes = vec![0; imports.len() * v3::IMPORT_ROW_BYTES];
+    let mut bytes = vec![0; imports.len() * v4::IMPORT_ROW_BYTES];
     let mut addresses = Vec::with_capacity(imports.len());
     for (row, import) in imports.iter().enumerate() {
-        let at = row * v3::IMPORT_ROW_BYTES;
+        let at = row * v4::IMPORT_ROW_BYTES;
         for (offset, value) in [
-            (v3::IMPORT_MOD_LEN, import.namespace.len()),
-            (v3::IMPORT_FIELD_LEN, import.field.len()),
-            (v3::IMPORT_PARAM_COUNT, import.params.len()),
+            (v4::IMPORT_MOD_LEN, import.namespace.len()),
+            (v4::IMPORT_FIELD_LEN, import.field.len()),
+            (v4::IMPORT_PARAM_COUNT, import.params.len()),
         ] {
             bytes[at + offset..at + offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
         }
-        bytes[at + v3::IMPORT_RESULT_TAG] = import.result;
+        bytes[at + v4::IMPORT_RESULT_TAG] = import.result;
+        bytes[at + v4::IMPORT_REQUESTING] = u8::from(import.requesting);
         let mut text = |bytes: &[u8]| {
             data::bytes(
                 object,
@@ -145,25 +148,19 @@ fn table(
     for (at, namespace, field, lanes, wrapper) in addresses {
         let at = at as u32;
         for (offset, id) in [
-            (v3::IMPORT_MOD_PTR, namespace),
-            (v3::IMPORT_FIELD_PTR, field),
-            (v3::IMPORT_LANES_PTR, lanes),
+            (v4::IMPORT_MOD_PTR, namespace),
+            (v4::IMPORT_FIELD_PTR, field),
+            (v4::IMPORT_LANES_PTR, lanes),
         ] {
             let global = object.declare_data_in_data(id, &mut data);
             data.write_data_addr(at + offset, global, 0);
         }
         let wrapper = object.declare_func_in_data(wrapper, &mut data);
-        data.write_function_addr(at + v3::IMPORT_FN_PTR, wrapper);
+        data.write_function_addr(at + v4::IMPORT_FN_PTR, wrapper);
     }
     define(object, &format!("hirsel.contained.imports.{index}"), &data).map(Some)
 }
 
-/// The reverse wrapper `invoke(ctx, state, memory_token, words, out, site)`
-/// of one import target. It reads one `u64` carrier per lane, calls the target
-/// directly with the caller's host state place, when the interface has one, and
-/// the memory token as its `GuestMemory` place, and writes the
-/// result only when the call completes. Any failure, a recorded guest stop
-/// included, returns `INVOKE_FAILED`; the frame tells the engine which.
 fn invoke(
     object: &mut ObjectModule,
     unwind: &mut Unwind,
@@ -192,11 +189,14 @@ fn invoke(
                 .map(|lane| Param::Value(Ty::Scalar(lane.scalar()))),
         )
         .collect();
-    let results = (import.result())
+    let results = import
+        .result()
+        .filter(|_| !import.requesting)
         .map(|lane| hirsel_core_ir::Result_::Value(Ty::Scalar(lane.scalar())))
         .into_iter()
         .collect();
-    let target = NativeSignature::foreign(&Signature::new(params, results, None), object, c_abi);
+    let dest = import.requesting.then_some(TypeId(0));
+    let target = NativeSignature::foreign(&Signature::new(params, results, dest), object, c_abi);
     let mut frontend = FunctionBuilderContext::new();
     let mut f = Code {
         object,
@@ -211,6 +211,14 @@ fn invoke(
     let memory = f.stack(8, 3);
     f.store(token, memory, 0);
     let mut args = vec![ctx];
+    let reply = import.result().map(Lane::scalar);
+    let request = import
+        .requesting
+        .then(|| outcome::OutcomeLayout::request(&mut f, reply))
+        .transpose()?;
+    if let Some((_, dest)) = &request {
+        args.push(*dest);
+    }
     args.extend(import.state.then_some(state));
     args.push(memory);
     for (lane, index) in import.lanes().zip(0..) {
@@ -230,14 +238,16 @@ fn invoke(
     let status = values.pop().expect("a Hirsel call returns its status");
     let (failed, done) = f.if_nonzero(status);
     f.b.switch_to_block(failed);
-    let code = f.b.ins().iconst(I8, i64::from(v3::INVOKE_FAILED));
+    let code = f.b.ins().iconst(I8, i64::from(v4::RECORDED_CAUSE));
     f.b.ins().return_(&[code]);
     f.b.switch_to_block(done);
-    if let Some(&value) = values.first() {
+    if let Some((layout, dest)) = request {
+        layout.respond(&mut f, dest, out, reply);
+    } else if let Some(&value) = values.first() {
         let word = as_word(&mut f, value);
         f.store(word, out, 0);
     }
-    let code = f.b.ins().iconst(I8, i64::from(v3::INVOKE_OK));
+    let code = f.b.ins().iconst(I8, i64::from(v4::OK));
     f.b.ins().return_(&[code]);
     f.b.seal_all_blocks();
     f.b.finalize(f.object.target_config());

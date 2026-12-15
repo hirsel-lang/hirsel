@@ -563,7 +563,8 @@ pub fn foreign_grant_lines(
                 .targets()
                 .iter()
                 .find(|row| row.target == *target && row.archive == archive)?;
-            let abi = crate::foreign_header::Abi::parse(&leaf.functions.first()?.header, None)?;
+            let abi =
+                crate::foreign_header::Abi::parse(&leaf.functions.first()?.header, false, None)?;
             (abi.interface == definition).then_some((leaf.thread(), &row.system))
         });
         let linked = match linked {

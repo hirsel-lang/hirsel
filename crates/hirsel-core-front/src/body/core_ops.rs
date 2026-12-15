@@ -77,8 +77,6 @@ pub(crate) enum Kernel {
     Spawn,
     TrySpawn,
     FailCauses,
-    GuestExit,
-    GuestTrap,
     CheckCancel,
     Cancel,
     Widen,
@@ -175,9 +173,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Kernel::Unique => self
                 .runtime_row(RtOp::DestId, &[], n)
                 .map(|values| values[0]),
-            Kernel::FailCauses | Kernel::GuestExit | Kernel::GuestTrap => {
-                self.stop(kernel, vals, n)
-            }
+            Kernel::FailCauses => self.stop(vals, n),
             Kernel::StringShorten => self.string_shorten(vals, n),
             Kernel::CarrierView => self.carrier_view(vals[0]?, result, n),
             Kernel::CarrierMove => {

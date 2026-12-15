@@ -63,7 +63,7 @@ impl RunEngine {
     pub unsafe fn prepare(
         &self,
         artifact: &[u8],
-        module: &ModuleV3,
+        module: &ModuleV4,
         pin: CodePin,
     ) -> Result<Image, Error> {
         let engine = ImageEngine::new(
@@ -83,7 +83,7 @@ impl RunEngine {
         })
     }
 
-    pub unsafe fn pinned(&self, module: &'static ModuleV3) -> Result<&Image, Error> {
+    pub unsafe fn pinned(&self, module: &'static ModuleV4) -> Result<&Image, Error> {
         // SAFETY: only static descriptors reach this cache. Replaceable
         // images own their InstancePre directly, outside the run cache.
         let artifact = unsafe { std::slice::from_raw_parts(module.base.artifact, module.base.len) };

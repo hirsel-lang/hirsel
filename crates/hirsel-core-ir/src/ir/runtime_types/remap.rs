@@ -206,8 +206,6 @@ impl RtOp {
             | RtOp::Mldsa65Verify
             | RtOp::Argon2id
             | RtOp::FailCauses
-            | RtOp::GuestExit
-            | RtOp::GuestTrap
             | RtOp::CauseNext
             | RtOp::CauseValue
             | RtOp::ArgsLen

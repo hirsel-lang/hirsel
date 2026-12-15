@@ -1,3 +1,6 @@
+mod outcome;
+pub use outcome::Outcome;
+
 use hirsel_core_ids::{DefPath, ForeignThread};
 use hirsel_core_ir::{Loan, Module, Param, PlaceTy, Result_, Signature};
 use hirsel_core_layout::{Body, Carried, FieldTy, Repr, Scalar, Ty};
@@ -22,6 +25,7 @@ pub enum Return<'a> {
 /// `state` is the contained interface's host state from its FFI-16 table: the
 /// header's `mut s: S` after `Foreign`, which never crosses into the guest.
 pub struct Abi<'a> {
+    contained: bool,
     pub interface: &'a str,
     pub waits: bool,
     pub state: Option<&'a str>,
@@ -30,8 +34,18 @@ pub struct Abi<'a> {
 }
 
 impl<'a> Abi<'a> {
-    pub fn parse(header: &'a str, state: Option<&'a str>) -> Option<Self> {
+    pub fn parse(header: &'a str, contained: bool, state: Option<&'a str>) -> Option<Self> {
         let (interface, arguments, waits, result) = split(header)?;
+        let result = if contained {
+            if waits {
+                return None;
+            }
+            result
+                .strip_prefix("core@1/core/Result[")?
+                .strip_suffix(",core@1/foreign/GuestStop]")?
+        } else {
+            result
+        };
         let arguments = match state {
             None => arguments,
             Some(state) => {
@@ -62,10 +76,11 @@ impl<'a> Abi<'a> {
         let mut count = 0;
         if !arguments.is_empty() {
             for argument in arguments.split(',') {
-                releases += usize::from(matches!(
-                    argument_kind(argument)?,
-                    Argument::Handle { release: true, .. }
-                ));
+                match argument_kind(argument)? {
+                    Argument::Dir if contained => return None,
+                    Argument::Handle { release: true, .. } => releases += 1,
+                    _ => {}
+                }
                 count += 1;
             }
         }
@@ -73,6 +88,7 @@ impl<'a> Abi<'a> {
             return None;
         }
         let abi = Self {
+            contained,
             interface,
             waits,
             state,
@@ -184,26 +200,56 @@ impl<'a> Abi<'a> {
         }) {
             return false;
         }
+        if self.contained {
+            return Outcome::GuestStop.matches(self.result, slot, module);
+        }
         match self.result {
             Return::Unit => slot.results.is_empty() && slot.dest.is_none(),
-            Return::Scalar(s) => slot.results == [Result_::Value(Ty::Scalar(s))] && slot.dest.is_none(),
-            Return::New(kind) => slot.results.is_empty() && slot.dest.is_some_and(|ty| {
-                let shape = &module.types[ty.index()];
-                shape.name.strip_prefix("core@1/core/Option[")
-                    .and_then(|name| name.strip_suffix(']'))
-                    .and_then(handle_kind)
-                    .is_some_and(|row| names_kind(row, kind))
-                    && shape.carried == Carried::Address
-                    && shape.repr == Repr::Own
-                    && shape.finalizer.is_none()
-                    && matches!(&shape.body, Body::Variant(cases) if matches!(cases.as_slice(),
-                        [none, some] if none.name == "None" && none.fields.is_empty()
-                            && some.name == "Some"
-                            && matches!(some.fields.as_slice(), [field] if matches!(field.ty,
-                                FieldTy::Inline(row) if hirsel_core_layout::foreign_kind(&module.types[row.index()]).is_some_and(|row| names_kind(row, kind))))))
-            }),
+            Return::Scalar(s) => {
+                slot.results == [Result_::Value(Ty::Scalar(s))] && slot.dest.is_none()
+            }
+            Return::New(kind) => {
+                slot.results.is_empty()
+                    && slot.dest.is_some_and(|ty| {
+                        module
+                            .types
+                            .get(ty.index())
+                            .is_some_and(|shape| matches_option(shape, module, kind))
+                    })
+            }
         }
     }
+}
+
+fn matches_option(shape: &hirsel_core_layout::Shape, module: &Module, kind: &str) -> bool {
+    let Body::Variant(cases) = &shape.body else {
+        return false;
+    };
+    let [none, some] = cases.as_slice() else {
+        return false;
+    };
+    let [field] = some.fields.as_slice() else {
+        return false;
+    };
+    let FieldTy::Inline(id) = field.ty else {
+        return false;
+    };
+    let Some(ptr) = module.types.get(id.index()) else {
+        return false;
+    };
+    shape
+        .name
+        .strip_prefix("core@1/core/Option[")
+        .and_then(|s| s.strip_suffix(']'))
+        == Some(ptr.name.as_str())
+        && hirsel_core_layout::foreign_kind(ptr).is_some_and(|row| names_kind(row, kind))
+        && shape.carried == Carried::Address
+        && shape.repr == Repr::Own
+        && shape.held.is_none()
+        && shape.finalizer.is_none()
+        && none.name == "None"
+        && none.fields.is_empty()
+        && some.name == "Some"
 }
 
 fn split(header: &str) -> Option<(&str, &str, bool, &str)> {
@@ -242,12 +288,16 @@ fn split(header: &str) -> Option<(&str, &str, bool, &str)> {
 /// `state` as `mut s: S` immediately after `Foreign`, or takes host state the
 /// interface does not have. `None` when it agrees.
 pub fn contained_state_refusal(header: &str, state: Option<&str>) -> Option<String> {
-    if Abi::parse(header, state).is_some() {
+    if Abi::parse(header, true, state).is_some() {
         return None;
     }
-    let Some((_, arguments, _, _)) = split(header) else {
+    let Some((_, arguments, _, result)) = split(header) else {
         return Some("is not a PROG-9 foreign header".into());
     };
+    if !result.starts_with("core@1/core/Result[") || !result.ends_with(",core@1/foreign/GuestStop]")
+    {
+        return Some("must return Result[T, foreign.GuestStop]".into());
+    }
     let unexpected = || Some("is not a contained foreign header".into());
     match state {
         Some(state) => {

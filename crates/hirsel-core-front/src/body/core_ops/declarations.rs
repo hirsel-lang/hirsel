@@ -67,8 +67,6 @@ pub(crate) fn assert_no_ambient_input(p: &Program<'_>) {
             | Kernel::StringList(_)
             | Kernel::Unique
             | Kernel::FailCauses
-            | Kernel::GuestExit
-            | Kernel::GuestTrap
             | Kernel::NewOwner(_)
             | Kernel::Share(_)
             | Kernel::TryUnwrap(_)

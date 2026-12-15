@@ -391,7 +391,7 @@ fn workspace_test_grants_contained_foreign_and_explicit_exec() {
     law.write("app/laws.hirsel", "pub opaque type Box {}\n");
     law.write(
         "app/native.hirsel",
-        "pub fn straight(f: Foreign[laws.Box]) -> i32\n",
+        "pub fn straight(f: Foreign[laws.Box]) -> Result[i32, foreign.GuestStop]\n",
     );
     for file in ["box.wasm", "wasi.hirsel"] {
         law.write(
@@ -404,7 +404,10 @@ fn workspace_test_grants_contained_foreign_and_explicit_exec() {
         r#"
 @test
 fn contained(f: Foreign[laws.Box]) -> Result[(), ()] {
-    if native.straight(f) == 2000i32 { Ok(()) } else { Error(()) }
+    match native.straight(f) {
+        Ok(2000i32) => Ok(()),
+        _ => Error(()),
+    }
 }
 
 @test
@@ -507,7 +510,7 @@ int hgt_read(void) { return 73; }
     law.write("app/laws.hirsel", "pub opaque type Box {}\n");
     law.write(
         "app/native.hirsel",
-        "pub fn straight(f: Foreign[laws.Box]) -> i32\n",
+        "pub fn straight(f: Foreign[laws.Box]) -> Result[i32, foreign.GuestStop]\n",
     );
     for file in ["box.wasm", "wasi.hirsel"] {
         law.write(
@@ -520,7 +523,10 @@ int hgt_read(void) { return 73; }
         r#"
 @test
 fn contained(f: Foreign[laws.Box]) -> Result[(), ()] {
-    if native.straight(f) == 2000i32 { Ok(()) } else { Error(()) }
+    match native.straight(f) {
+        Ok(2000i32) => Ok(()),
+        _ => Error(()),
+    }
 }
 
 @test

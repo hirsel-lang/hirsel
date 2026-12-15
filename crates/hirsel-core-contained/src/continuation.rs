@@ -12,6 +12,10 @@ use wasmtime::{Caller, Error, Memory, Store, Trap};
 pub enum Stop {
     Recorded,
     Boundary(&'static [u8]),
+    /// Only a normally completed import may request either stop. Neither
+    /// enters the engine trap ledger or resumes the guest with a reply.
+    RequestExit(u32),
+    RequestTrap,
     Engine(Error),
 }
 
@@ -363,9 +367,11 @@ impl<H: Host> Entry<'_, H> {
                     GuestMemory {
                         access: &mut access,
                     },
-                )?;
+                );
+                // Dispatch settled the callback window even on a request or
+                // failure. Check before returning a stop or granting fuel.
                 self.host.checkpoint()?;
-                value
+                value?
             }
             _ => return Err(INVALID),
         };
@@ -397,6 +403,7 @@ impl<H: Host> Entry<'_, H> {
                     let due = self.ledger.settle(left, true).ok_or(INVALID)?;
                     self.host
                         .debit(due.min(self.host.remaining().unwrap_or(due)))?;
+                    self.host.checkpoint()?;
                 }
                 Err(error.into())
             }

@@ -1,5 +1,5 @@
 //! FFI-11 static import bindings: one walk over the binary's imports in order.
-use hirsel_core_layout::abi_layout::contained_v3::Lane;
+use hirsel_core_layout::abi_layout::contained_v4::Lane;
 use std::collections::BTreeSet;
 use wasmparser::{FuncType, Import, TypeRef, ValType};
 
@@ -11,6 +11,7 @@ pub struct Lanes {
     pub state: Option<String>,
     pub params: Vec<Lane>,
     pub result: Option<Lane>,
+    pub requesting: bool,
 }
 
 impl Lanes {

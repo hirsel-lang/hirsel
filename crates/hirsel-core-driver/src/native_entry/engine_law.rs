@@ -81,7 +81,7 @@ fn a_link_takes_the_archive_its_reach_selects_or_stops() {
     use std::path::{Path, PathBuf};
 
     let dir = tempfile::tempdir().unwrap();
-    let call = hirsel_core_layout::abi_layout::contained_v3::CALL_SYMBOL;
+    let call = hirsel_core_layout::abi_layout::contained_v4::CALL_SYMBOL;
     let write = |name: &str, symbols: &[&str]| {
         let path = dir.path().join(name);
         std::fs::write(&path, archive(symbols)).unwrap();
@@ -144,6 +144,18 @@ fn a_link_takes_the_archive_its_reach_selects_or_stops() {
         linked(&options(ios, &base, None), Engine::Base),
         Ok(base.clone())
     );
+
+    let stale = write(
+        "stale.a",
+        &["hirsel_core_rt_entry", "hirsel_core_contained_call_v3"],
+    );
+    for (engine, pair) in [
+        (Engine::Base, options(linux, &stale, Some(&contained))),
+        (Engine::Contained, options(linux, &base, Some(&stale))),
+    ] {
+        let error = linked(&pair, engine).unwrap_err();
+        assert!(error.contains(call) && error.contains("stale.a"), "{error}");
+    }
 
     // An archive given for the other engine's slot is refused, both ways.
     let swapped = options(linux, &contained, Some(&base));

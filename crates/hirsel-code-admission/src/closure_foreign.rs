@@ -62,6 +62,7 @@ impl<'a> ForeignIndex<'a> {
                 budget.charge_slots(1)?;
                 let abi = Abi::parse(
                     &function.header,
+                    leaf.wasm().is_some(),
                     leaf.imports().and_then(|table| table.state.as_deref()),
                 )
                 .ok_or(AdmissionError::Binding("invalid foreign function header"))?;
@@ -129,13 +130,22 @@ pub(super) fn callback_matches(
     };
     let memory = matches!(memory, Param::Address { place: PlaceTy::Declared(ty), loan: Loan::Mut }
         if module.types.get(ty.index()).is_some_and(|shape| shape.name == GUEST_MEMORY));
-    let result = match row.result {
-        None => signature.results.is_empty(),
-        Some(lane) => signature.results == [Result_::Value(Ty::Scalar(lane.scalar()))],
+    let result = if row.requesting {
+        let reply = row
+            .result
+            .map_or(crate::foreign_header::Return::Unit, |lane| {
+                crate::foreign_header::Return::Scalar(lane.scalar())
+            });
+        crate::foreign_header::Outcome::Request.matches(reply, signature, module)
+    } else {
+        signature.dest.is_none()
+            && match row.result {
+                None => signature.results.is_empty(),
+                Some(lane) => signature.results == [Result_::Value(Ty::Scalar(lane.scalar()))],
+            }
     };
     memory
         && result
-        && signature.dest.is_none()
         && signature.anchors.is_empty()
         && !signature.never
         && params.len() == row.params.len()

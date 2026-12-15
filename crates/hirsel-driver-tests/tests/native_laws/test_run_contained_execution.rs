@@ -5,7 +5,6 @@ fn contained_calls_run_in_the_tasks_own_instance() {
     let law = PackageLaw::new();
     stage_wasm_laws(&law);
     let execution = ContainedExecution::new(&law);
-    let trap = |x: &str| format!("contained trap: {x}");
     let expected: [(&str, Vec<String>); 12] = [
         (
             "loans",
@@ -16,7 +15,7 @@ fn contained_calls_run_in_the_tasks_own_instance() {
                 "FW5 marked 1",
                 "FW5 sum 22",
                 "FW5 empty 0",
-                &trap("unreachable"),
+                "unreachable",
                 "FW5 kept",
                 "FW11 nan32 2143289344",
                 "FW11 div 9221120237041090560",
@@ -61,14 +60,14 @@ fn contained_calls_run_in_the_tasks_own_instance() {
                 "exit 7",
             ]
             .into_iter()
-            .flat_map(|x| [trap(x), "FW12 count 1".into()])
-            .chain([trap("stack overflow"), "FW16 after".into()])
+            .flat_map(|x| [x.into(), "FW12 count 1".into()])
+            .chain(["stack overflow".into(), "FW16 after".into()])
             .collect(),
         ),
         (
             "handles",
             vec![
-                trap("unreachable"),
+                "unreachable".into(),
                 "foreign instance discarded".into(),
                 "foreign handle released".into(),
                 "foreign instance discarded".into(),
@@ -204,7 +203,7 @@ fn contained_calls_run_in_the_tasks_own_instance() {
                 .output()
                 .unwrap()
         };
-        for (bytes, expected) in [(4096, "contained trap: stack overflow"), (1048576, "ok")] {
+        for (bytes, expected) in [(4096, "stack overflow"), (1048576, "ok")] {
             let out = execution
                 .runner
                 .command(&image)
@@ -252,10 +251,7 @@ fn contained_calls_run_in_the_tasks_own_instance() {
             "{engine} signals: {stderr}"
         );
         assert!(
-            !stdout.is_empty()
-                && stdout
-                    .lines()
-                    .all(|line| line == trap("memory out of bounds")),
+            !stdout.is_empty() && stdout.lines().all(|line| line == "memory out of bounds"),
             "{engine} signals: {stdout}"
         );
     }
@@ -559,33 +555,30 @@ fn say(out: Stdout, text: String) waits {
     result.unwrap(stdout.write(out, "\n"))
 }
 
-fn trapped[R](take outcome: Result[Result[R, Causes], Capacity]) -> bool {
-    match take outcome {
-        Ok(Error(_)) => true,
-        _ => false,
-    }
-}
-
 @test
 fn fw17_contained_replays(f: Foreign[laws.Box], out: Stdout) -> Result[(), ()] waits {
     let mut s = string.from("FW17 ")
-    string.push(mut s, "\(native.spin(f, 1000))")
+    let Ok(spun) = native.spin(f, 1000) else {
+        return Error(())
+    }
+    string.push(mut s, "\(spun)")
     let mut b: Bytes = list.with_capacity(4)
     list.fill(mut b, 4, 0)
+    let Ok(filled) = native.fill(f, mut b) else {
+        return Error(())
+    }
     string.push_char(mut s, ' ')
-    string.push(mut s, "\(native.fill(f, mut b))")
+    string.push(mut s, "\(filled)")
     let grown = match (bound bytes 1048576 {
         native.grow(f, 1)
     }) {
-        Ok(old) => old,
-        Error(_) => return Error(()),
+        Ok(Ok(old)) => old,
+        _ => return Error(()),
     }
     if grown < 0 {
         return Error(())
     }
-    if !trapped(isolate(fn() -> i32 {
-        native.trap(f, 7)
-    })) {
+    let Error(IntegerDivisionByZero) = native.trap(f, 7) else {
         return Error(())
     }
     say(out, s)
@@ -601,12 +594,10 @@ fn printer(take out: Stdout) -> u64 waits {
 fn fw27_overflow_replays(f: Foreign[laws.Box], tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
     let child = task.spawn(tasks, bytes 1048576, out, printer)
     let overflowed = match (bound steps 1000000000 {
-        trapped(isolate(fn() -> u32 {
-            native.recurse(f, 10000000)
-        }))
+        native.recurse(f, 10000000)
     }) {
-        Ok(t) => t,
-        Error(_) => false,
+        Ok(Error(StackOverflow)) => true,
+        _ => false,
     }
     let _ = task.join(take child)
     if overflowed { Ok(()) } else { Error(()) }
@@ -614,7 +605,7 @@ fn fw27_overflow_replays(f: Foreign[laws.Box], tasks: Tasks, out: Stdout) -> Res
 
 @test
 fn fl7_both(f: Foreign[laws.Box], g: Foreign[laws.Other]) -> Result[(), ()] {
-    let _ = native.count(f)
+    let _ = result.unwrap(native.count(f))
     let _ = other.poke(g)
     Ok(())
 }
@@ -721,7 +712,7 @@ fn contained_recipes_pin_their_module() {
 }
 
 const CONTAINED_RECIPE: &str = "\
-fn caller(f: Foreign[laws.Box]) -> u64 { native.count(f) }
+fn caller(f: Foreign[laws.Box]) -> Result[u64, foreign.GuestStop] { native.count(f) }
 fn plain() -> u64 { 9 }
 fn put[F](out: Stdout, s: StaticFn[F]) -> bool waits {
     let Some(r) = code.revision(s) else { return false };
@@ -729,11 +720,12 @@ fn put[F](out: Stdout, s: StaticFn[F]) -> bool waits {
     true
 }
 pub fn main(f: Foreign[laws.Box], out: Stdout) -> Result[(), Exit] waits {
-    if put(out, code.describe(caller)) && put(out, code.describe(plain)) && plain() == 9 && caller(f) == 1 {
-        Ok(())
-    } else {
-        Error(Exit(status: 2u8))
+    if put(out, code.describe(caller)) && put(out, code.describe(plain)) && plain() == 9 {
+        if let Ok(1) = caller(f) {
+            return Ok(())
+        }
     }
+    Error(Exit(status: 2u8))
 }
 ";
 
@@ -855,33 +847,33 @@ fn unit_contained_tests_execute_on_native_backends() {
 const CONTAINED_UNIT_TESTS: &str = r#"
 @test
 fn unit_unused_export(f: Foreign[laws.Box]) {
-    let _ = native.count(f)
+    let _ = result.unwrap(native.count(f))
 }
 
 @test
 fn unit_used_export(f: Foreign[laws.Box]) {
-    let first = native.count(f)
-    let second = native.count(f)
+    let first = result.unwrap(native.count(f))
+    let second = result.unwrap(native.count(f))
     assert(first == 1)
     assert(second == 2)
 }
 
 @test
 fn unit_unused_then_used(f: Foreign[laws.Box]) {
-    let _ = native.count(f)
-    assert(native.count(f) == 2)
+    let _ = result.unwrap(native.count(f))
+    assert(result.unwrap(native.count(f)) == 2)
 }
 
 @test
 fn unit_failing_assertion(f: Foreign[laws.Box]) {
-    let _ = native.count(f)
-    assert(native.count(f) == 99)
+    let _ = result.unwrap(native.count(f))
+    assert(result.unwrap(native.count(f)) == 99)
 }
 
 @test
 fn result_list_error_control(f: Foreign[laws.Box]) -> Result[(), List[u64]] {
-    let _ = native.count(f)
-    assert(native.count(f) == 2)
+    let _ = result.unwrap(native.count(f))
+    assert(result.unwrap(native.count(f)) == 2)
     Ok(())
 }
 
@@ -890,3 +882,4 @@ fn unit_no_handle_control() {
     assert(1u64 + 1 == 2)
 }
 "#;
+include!("test_run_contained_outcomes.rs");

@@ -93,11 +93,11 @@ pub const CONTAINED_RESULT_F32: u8 = 3;
 pub const CONTAINED_RESULT_F64: u8 = 4;
 pub const CONTAINED_RESULT_NEW: u8 = 5;
 /// Address slots hold relocated 64-bit target pointers; never serialized in recipes.
-pub mod contained_v3 {
+pub mod contained_v4 {
     use std::mem::{align_of, offset_of};
 
     #[repr(C, align(8))]
-    pub struct ContainedModuleV3 {
+    pub struct ContainedModuleV4 {
         pub artifact: u64,
         pub len: u64,
         pub loan_area: u64,
@@ -110,7 +110,7 @@ pub mod contained_v3 {
     }
 
     #[repr(C, align(8))]
-    pub struct ContainedCallV3 {
+    pub struct ContainedCallV4 {
         pub module: u64,
         pub name: u64,
         pub name_len: u64,
@@ -123,13 +123,13 @@ pub mod contained_v3 {
     }
 
     #[repr(C, align(8))]
-    pub struct ContainedInstanceV3 {
+    pub struct ContainedInstanceV4 {
         pub id: u64,
         pub generation: u64,
     }
 
     #[repr(C, align(8))]
-    pub struct ContainedImportRowV3 {
+    pub struct ContainedImportRowV4 {
         pub mod_ptr: u64,
         pub mod_len: u64,
         pub field_ptr: u64,
@@ -137,7 +137,8 @@ pub mod contained_v3 {
         pub lanes_ptr: u64,
         pub param_count: u64,
         pub result_tag: u8,
-        pub reserved: [u8; 7],
+        pub requesting: u8,
+        pub reserved: [u8; 6],
         pub fn_ptr: u64,
     }
 
@@ -179,7 +180,8 @@ pub mod contained_v3 {
     pub const IMPORT_LANES_PTR: u32 = 32;
     pub const IMPORT_PARAM_COUNT: usize = 40;
     pub const IMPORT_RESULT_TAG: usize = 48;
-    pub const IMPORT_RESERVED: usize = 49;
+    pub const IMPORT_REQUESTING: usize = 49;
+    pub const IMPORT_RESERVED: usize = 50;
     pub const IMPORT_FN_PTR: u32 = 56;
 
     pub const RESULT_UNIT: u8 = 0;
@@ -190,13 +192,38 @@ pub mod contained_v3 {
     pub const LANE_F32: u8 = 5;
     pub const LANE_F64: u8 = 6;
 
-    pub const CALL_SYMBOL: &str = "hirsel_core_contained_call_v3";
-    pub const INSTANTIATE_SYMBOL: &str = "hirsel_core_contained_instantiate_v3";
-    pub const DROP_SYMBOL: &str = "hirsel_core_contained_drop_v3";
-    pub const GUEST_EXIT_SYMBOL: &str = "hirsel_core_contained_guest_exit";
-    pub const GUEST_TRAP_SYMBOL: &str = "hirsel_core_contained_guest_trap";
-    pub const INVOKE_OK: u8 = 0;
-    pub const INVOKE_FAILED: u8 = 1;
+    pub const CALL_SYMBOL: &str = "hirsel_core_contained_call_v4";
+    pub const INSTANTIATE_SYMBOL: &str = "hirsel_core_contained_instantiate_v4";
+    pub const DROP_SYMBOL: &str = "hirsel_core_contained_drop_v4";
+    pub const VERSION: u8 = 4;
+    pub const REQUEST_EXIT: u8 = 0;
+    pub const REQUEST_TRAP: u8 = 1;
+    pub const UNREACHABLE: u8 = 0;
+    pub const MEMORY_OUT_OF_BOUNDS: u8 = 1;
+    pub const TABLE_OUT_OF_BOUNDS: u8 = 2;
+    pub const INDIRECT_CALL_TO_NULL: u8 = 3;
+    pub const BAD_SIGNATURE: u8 = 4;
+    pub const INTEGER_OVERFLOW: u8 = 5;
+    pub const INTEGER_DIVISION_BY_ZERO: u8 = 6;
+    pub const BAD_CONVERSION_TO_INTEGER: u8 = 7;
+    pub const STACK_OVERFLOW: u8 = 8;
+    pub const REQUESTED_EXIT: u8 = 9;
+    pub const REQUESTED_TRAP: u8 = 10;
+    pub const EXIT_SHIFT: u32 = 32;
+
+    pub const fn exit_word(code: u32) -> u64 {
+        ((code as u64) << EXIT_SHIFT) | REQUESTED_EXIT as u64
+    }
+
+    pub const fn decode_stop(word: u64) -> Option<(u8, u32)> {
+        let tag = word as u8;
+        let code = (word >> EXIT_SHIFT) as u32;
+        match tag {
+            REQUESTED_EXIT if word == exit_word(code) => Some((tag, code)),
+            UNREACHABLE..=REQUESTED_TRAP if word == tag as u64 => Some((tag, 0)),
+            _ => None,
+        }
+    }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
     #[repr(u8)]
@@ -263,9 +290,9 @@ pub mod contained_v3 {
     pub const TYPED_BOUNDARY_STOP: u8 = 2;
 
     const _: () = {
-        type Module = ContainedModuleV3;
-        type Call = ContainedCallV3;
-        type Row = ContainedImportRowV3;
+        type Module = ContainedModuleV4;
+        type Call = ContainedCallV4;
+        type Row = ContainedImportRowV4;
         assert!(size_of::<Module>() == MODULE_BYTES && align_of::<Module>() == 8);
         assert!(offset_of!(Module, artifact) == MODULE_ARTIFACT as usize);
         assert!(offset_of!(Module, len) == MODULE_LEN);
@@ -278,7 +305,7 @@ pub mod contained_v3 {
         assert!(offset_of!(Module, reserved) == MODULE_RESERVED);
         assert!(MODE_TASK == 0 && MODE_PER_CALL == 1 && MODE_OWNED == 2);
 
-        type Instance = ContainedInstanceV3;
+        type Instance = ContainedInstanceV4;
         assert!(size_of::<Instance>() == INSTANCE_BYTES && align_of::<Instance>() == 8);
         assert!(offset_of!(Instance, id) == INSTANCE_ID);
         assert!(offset_of!(Instance, generation) == INSTANCE_GENERATION);
@@ -302,6 +329,7 @@ pub mod contained_v3 {
         assert!(offset_of!(Row, lanes_ptr) == IMPORT_LANES_PTR as usize);
         assert!(offset_of!(Row, param_count) == IMPORT_PARAM_COUNT);
         assert!(offset_of!(Row, result_tag) == IMPORT_RESULT_TAG);
+        assert!(offset_of!(Row, requesting) == IMPORT_REQUESTING);
         assert!(offset_of!(Row, reserved) == IMPORT_RESERVED);
         assert!(offset_of!(Row, fn_ptr) == IMPORT_FN_PTR as usize);
 

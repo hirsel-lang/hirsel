@@ -252,7 +252,9 @@ fn contained_modules_are_admitted_before_anything_compiles() {
         r#"
 pub fn main(f: Foreign[laws.Box]) -> Result[(), Exit] {
     let mut b: Bytes = list.with_capacity(4)
-    let _ = native.fill(f, mut b)
+    let Ok(_) = native.fill(f, mut b) else {
+        return Error(Exit(status: 1))
+    }
     Ok(())
 }
 "#,

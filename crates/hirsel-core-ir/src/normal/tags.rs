@@ -624,8 +624,6 @@ tags!(RtOp {
     186 => CoresAvailable,
     187 => CoresSplit,
     188 => SpawnUnitOn { x, r },
-    189 => GuestExit,
-    190 => GuestTrap,
     191 => ProfMark,
     192 => ProfLink,
     193 => ProfUnitState,

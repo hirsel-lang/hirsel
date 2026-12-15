@@ -489,14 +489,17 @@ fn uses_host_clock(c: Clock) -> Result[(), ()] {
     law.write("foreign_app/laws.hirsel", "pub opaque type Box {}\n");
     law.write(
         "foreign_app/native.hirsel",
-        "pub fn straight(f: Foreign[laws.Box]) -> i32\n",
+        "pub fn straight(f: Foreign[laws.Box]) -> Result[i32, foreign.GuestStop]\n",
     );
     law.write(
         "foreign_app/tests.hirsel",
         r#"
 @test
 fn contained_wasm(f: Foreign[laws.Box]) -> Result[(), ()] {
-    if native.straight(f) == 2000i32 { Ok(()) } else { Error(()) }
+    match native.straight(f) {
+        Ok(2000i32) => Ok(()),
+        _ => Error(()),
+    }
 }
 "#,
     );

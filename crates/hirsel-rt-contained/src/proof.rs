@@ -612,9 +612,13 @@ fn protection_and_prior_cause() {
                     assert_eq!(calls, 1)
                 }
                 _ => {
-                    assert!(matches!(result, Err(End::Boundary(_))));
+                    assert!(matches!(result, Err(End::Recorded)));
                     assert_eq!(calls, 1);
-                    assert!((*ctx).cancel_requested.load(Ordering::Acquire))
+                    assert!(!(*ctx).cancel_requested.load(Ordering::Acquire));
+                    assert_eq!(
+                        (*ctx).causes.iter().next().unwrap().kind(),
+                        cause::CANCELLED
+                    );
                 }
             }
             assert!(!(*ctx).contained_active);
@@ -767,138 +771,96 @@ fn accesses_across_task_switches_observe_growth_without_reentering_the_guest() {
 }
 
 #[test]
-fn contained_exit_causes_retain_exact_u32_text_across_cleanup_and_subsequent_exits() {
-    use hirsel_rt_kernel::{foreign::handles::Handles, isolate};
-
-    let guest = module(NUMERIC);
-    root(|ctx| unsafe {
-        let handles = Handles::default();
-        let before = (*ctx).available();
-        let cell_charge = hirsel_core_layout::charge::CAUSE_CELL;
-
-        let trigger = |ctx: *mut Context, stop: Stop, site: u64| -> causes::Causes {
-            let entered = isolate::hirsel_core_isolate_enter(ctx);
-            assert!(entered.entered);
-            let fixture = Fixture::new(ctx, &guest, "echo");
-            // Contained instantiation debited 65536 bytes of linear memory.
-            assert!((*ctx).available() < before);
-            let operands = Operands {
-                table: &raw const handles,
-                arguments: std::ptr::null_mut(),
-                parameters: std::ptr::null(),
-                count: 0,
-                result: None,
-                release: false,
-                instance: Default::default(),
+fn trap_checkpoint_follows_the_surcharge_and_exhaustion_never_returns_a_stop() {
+    // No import, no fuel yield. Request cancellation only after entry, so
+    // the trap's final checkpoint is the only possible observation point.
+    let guest = module(
+        b"\0asm\x01\0\0\0\x01\x06\x01\x60\x01\x7f\x01\x7f\x03\x02\x01\0\x05\x03\x01\0\x01\
+        \x07\x0f\x02\x06memory\x02\0\x02go\0\0\x0a\x05\x01\x03\0\0\x0b",
+    );
+    for cancel in [false, true] {
+        root(|ctx| unsafe {
+            let mut f = Fixture::new(ctx, &guest, "go");
+            let mut bound = steps::Slot::new();
+            assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 2048));
+            let _guard = driver::Guard::enter(ctx, false, 73).unwrap();
+            let mut task = driver::Task {
+                context: ctx,
+                site: 73,
+                callback: None,
             };
-            // Drop the contained fixture (refunding its 65536-byte memory charge)
-            // before reporting the trap via `stopped`.
-            drop(fixture);
-            assert_eq!(stopped(ctx, operands, false, stop, site, false), 1);
-            let caught = isolate::hirsel_core_isolate_catch(ctx);
-            assert_eq!(caught.status, 0);
-            causes::Causes::from_raw(caught.causes)
+            (*ctx).cancel_requested.store(cancel, Ordering::Release);
+            let result = continuation::drive(&mut f.store, &mut task, async |s| {
+                f.function.call_async(s, 0).await
+            });
+            let used = 2048 * 16 + 1 - f.store.as_ref().unwrap().get_fuel().unwrap();
+            assert_eq!(
+                steps::remaining(&*ctx),
+                Some(2048 - (used + 16384).div_ceil(16))
+            );
+            if cancel {
+                assert!(matches!(result, Err(End::Recorded)));
+                let c = (*ctx).causes.iter().next().unwrap();
+                assert_eq!((c.kind(), c.site), (cause::CANCELLED, 73));
+            } else {
+                assert!(
+                    matches!(result, Err(End::Engine(e)) if e.downcast_ref::<Trap>() == Some(&Trap::UnreachableCodeReached))
+                );
+                assert!((*ctx).causes.is_empty());
+            }
+            steps::leave(&mut *ctx);
+        });
+    }
+    root(|ctx| unsafe {
+        let mut f = Fixture::new(ctx, &guest, "go");
+        let _guard = driver::Guard::enter(ctx, false, 73).unwrap();
+        let crossing = Crossing {
+            rows: &[],
+            words: imports::words(&[]),
+            state: std::ptr::null_mut(),
+            site: 73,
         };
-
-        // Trigger exit A (high bit set: 2147483648), retain across contained cleanup.
-        let cause_a = trigger(ctx, Stop::Trap(Error::new(Exit(i32::MIN as u32))), 101);
-        assert_eq!(before - (*ctx).available(), cell_charge);
-
-        // Trigger exit B (u32::MAX: 4294967295) and exit C (256) while cause_a is still retained.
-        let cause_b = trigger(ctx, Stop::Trap(Error::new(Exit(u32::MAX))), 102);
-        let cause_c = trigger(ctx, Stop::Trap(Error::new(Exit(256))), 103);
-        // Trigger a non-exit trap to confirm static trap paths are unchanged.
-        let cause_trap = trigger(ctx, Stop::Trap(Error::new(Trap::MemoryOutOfBounds)), 104);
-        assert_eq!(before - (*ctx).available(), 4 * cell_charge);
-
-        let inspect = |chain: &causes::Causes| -> (*const u8, Vec<u8>, u64, u64, bool, String) {
-            let cell = chain.iter_cells().next().unwrap();
-            let c = cell.cause();
-            assert_eq!(c.kind(), cause::FAIL);
-            let msg = c.message().unwrap();
-            let bytes = std::slice::from_raw_parts(msg.data, msg.len as usize).to_vec();
-            let detail = causes::assert_detail(c).to_owned();
-            (
-                msg.data.cast_const(),
-                bytes,
-                msg.capacity,
-                c.site,
-                cell.has_inline_message(),
-                detail,
-            )
-        };
-
-        let (ptr_a, bytes_a, cap_a, site_a, inline_a, detail_a) = inspect(&cause_a);
-        let (ptr_b, bytes_b, cap_b, site_b, inline_b, detail_b) = inspect(&cause_b);
-        let (ptr_c, bytes_c, cap_c, site_c, inline_c, detail_c) = inspect(&cause_c);
-        let (_, bytes_trap, cap_trap, site_trap, inline_trap, detail_trap) = inspect(&cause_trap);
-
-        assert_eq!(bytes_a, b"contained trap: exit 2147483648");
-        assert_eq!(bytes_b, b"contained trap: exit 4294967295");
-        assert_eq!(bytes_c, b"contained trap: exit 256");
-        assert_eq!(bytes_trap, b"contained trap: memory out of bounds");
-        assert_eq!((cap_a, cap_b, cap_c, cap_trap), (0, 0, 0, 0));
-        assert_eq!((site_a, site_b, site_c, site_trap), (101, 102, 103, 104));
+        // Force engine exhaustion with no Hirsel step bound.
+        let result = metered!(ctx, f.store, &crossing, false, async |s| {
+            s.set_fuel(0)?;
+            f.function.call_async(s, 0).await
+        });
+        let mut word = u64::MAX;
+        assert_eq!(report(ctx, &mut word, result.err().unwrap(), 73, false), 1);
+        assert_eq!(word, u64::MAX);
+        let cell = (*ctx).causes.iter_cells().next().unwrap();
+        assert_eq!(cell.cause().site, 73);
         assert_eq!(
-            (inline_a, inline_b, inline_c, inline_trap),
-            (true, true, true, false)
+            cell.detached_message_bytes().unwrap(),
+            b"contained trap: out of fuel"
         );
-        assert_eq!(
-            (
-                detail_a.as_str(),
-                detail_b.as_str(),
-                detail_c.as_str(),
-                detail_trap.as_str()
-            ),
-            ("", "", "", "")
-        );
-        // Zero aliasing between retained inline exit causes.
-        assert_ne!(ptr_a, ptr_b);
-        assert_ne!(ptr_a, ptr_c);
-        assert_ne!(ptr_b, ptr_c);
-
-        // Dropping all retained causes refunds every byte with zero leaked buffers.
-        drop(cause_a);
-        drop(cause_b);
-        drop(cause_c);
-        drop(cause_trap);
-        assert_eq!((*ctx).available(), before);
     });
 }
 
 #[test]
-fn non_exit_traps_keep_exact_static_texts() {
-    let cases: &[(Trap, &[u8])] = &[
-        (Trap::UnreachableCodeReached, b"contained trap: unreachable"),
-        (
-            Trap::MemoryOutOfBounds,
-            b"contained trap: memory out of bounds",
-        ),
-        (
-            Trap::TableOutOfBounds,
-            b"contained trap: table out of bounds",
-        ),
-        (
-            Trap::IndirectCallToNull,
-            b"contained trap: indirect call to null",
-        ),
-        (Trap::BadSignature, b"contained trap: bad signature"),
-        (Trap::IntegerOverflow, b"contained trap: integer overflow"),
-        (
-            Trap::IntegerDivisionByZero,
-            b"contained trap: integer division by zero",
-        ),
-        (
-            Trap::BadConversionToInteger,
-            b"contained trap: bad conversion to integer",
-        ),
-        (Trap::StackOverflow, b"contained trap: stack overflow"),
-        (Trap::OutOfFuel, b"contained trap: out of fuel"),
-    ];
-    for &(trap, expected) in cases {
-        match trap_text(&Error::new(trap)) {
-            TrapText::Static(actual) => assert_eq!(actual, expected),
-            TrapText::Exit(_) => panic!("expected static trap text for {trap:?}"),
-        }
+fn request_pays_dispatch_and_consumed_fuel_only() {
+    let guest = module(NUMERIC);
+    for steps in [1, 2, 2048] {
+        root(|ctx| unsafe {
+            let mut f = Fixture::new(ctx, &guest, "echo");
+            let mut bound = steps::Slot::new();
+            assert!(steps::hirsel_core_step_enter(ctx, bound.get(), steps));
+            let mut calls = 0;
+            let result = f.call(ctx, 9, &mut |_, _, _, _| {
+                calls += 1;
+                Err(End::RequestExit(u32::MAX))
+            });
+            assert_eq!(steps::remaining(&*ctx), Some(steps.saturating_sub(2)));
+            if steps == 1 {
+                assert_eq!(calls, 0);
+                assert!(matches!(result, Err(End::Recorded)));
+                assert!(steps::hirsel_core_step_catch(ctx).caught);
+            } else {
+                assert_eq!(calls, 1);
+                assert!(matches!(result, Err(End::RequestExit(u32::MAX))));
+                assert!((*ctx).causes.is_empty());
+                steps::leave(&mut *ctx);
+            }
+        });
     }
 }

@@ -561,7 +561,7 @@ impl SealedArchive {
         let abi = std::str::from_utf8(abi).unwrap_or("");
         for function in &leaf.functions {
             let symbol = format!("{}{}", leaf.symbols, function.identity.definition.0.name);
-            let expected = crate::foreign_header::Abi::parse(&function.header, None)
+            let expected = crate::foreign_header::Abi::parse(&function.header, false, None)
                 .ok_or(AdmissionError::Binding("invalid foreign function header"))?
                 .line(&symbol, leaf.thread());
             let mut lines = abi

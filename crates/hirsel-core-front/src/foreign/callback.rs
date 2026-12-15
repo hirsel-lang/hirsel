@@ -3,7 +3,7 @@ use crate::decls::{
 };
 use crate::{FnDecl, Mode, Program, TyId, TyKind};
 use hirsel_core_layout::Scalar;
-use hirsel_core_layout::abi_layout::contained_v3::Lane;
+use hirsel_core_layout::abi_layout::contained_v4::Lane;
 
 /// FFI-12: what an import target takes and returns across a contained
 /// crossing. `state` is the PROG-9 type text of its host state `S`, `None` for
@@ -13,6 +13,7 @@ pub struct CallbackLanes {
     pub state: Option<String>,
     pub params: Vec<Lane>,
     pub result: Option<Lane>,
+    pub requesting: bool,
 }
 
 impl Program<'_> {
@@ -81,11 +82,13 @@ impl Program<'_> {
                 })
             })
             .collect::<Result<_, _>>()?;
-        let result = match self.types.kind(function.result) {
+        let request = self.outcome(function.result, "foreign.Request");
+        let reply = request.unwrap_or(function.result);
+        let result = match self.types.kind(reply) {
             TyKind::Unit => None,
-            _ => Some(self.lane(function.result).ok_or_else(|| {
+            _ => Some(self.lane(reply).ok_or_else(|| {
                 format!(
-                    "{} returns other than (), i32, u32, i64, u64, f32 or f64",
+                    "{} returns other than (), i32, u32, i64, u64, f32 or f64 or such a result in Result[R, foreign.Request]",
                     function.path
                 )
             })?),
@@ -94,6 +97,7 @@ impl Program<'_> {
             state,
             params,
             result,
+            requesting: request.is_some(),
         })
     }
 

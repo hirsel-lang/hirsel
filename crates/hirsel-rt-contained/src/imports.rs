@@ -1,17 +1,13 @@
-//! FFI-15: a contained module's v3 descriptor and its import table. Each row
+//! FFI-15: a contained module's v4 descriptor and its import table. Each row
 //! is bound into the module's own linker with its exact scalar signature. A
 //! guest call parks the engine fiber with its lanes in the store's words; the
 //! task then calls the row's reverse wrapper with a token for the scoped guest
-//! memory. `foreign.guest_exit` and `foreign.guest_trap` record their stop for
-//! the running import, and the crossing turns it into the guest's trap.
-use super::{Exit, Instances, State, canonical_f32, canonical_f64};
+//! memory. Only a requesting row can end the entry with a normal request.
+use super::{State, canonical_f32, canonical_f64};
 use hirsel_core_contained::continuation::{self, GuestMemory, Stop as End};
-use hirsel_core_contained::wasmtime::{Caller, Error, FuncType, Linker, Trap, ValRaw, ValType};
-use hirsel_core_layout::abi_layout::{self as abi, contained_v3 as v3, contained_v3::Lane};
-use hirsel_rt_kernel::{
-    Context,
-    foreign::{self, contained::Module},
-};
+use hirsel_core_contained::wasmtime::{Caller, Error, FuncType, Linker, ValRaw, ValType};
+use hirsel_core_layout::abi_layout::{self as abi, contained_v4 as v4, contained_v4::Lane};
+use hirsel_rt_kernel::{Context, foreign::contained::Module};
 use std::{
     ffi::c_void,
     mem::MaybeUninit,
@@ -24,7 +20,7 @@ use std::{
 /// One contained module (FFI-15): the kernel's module record, then its
 /// import table, in binary order. The table address is null when it is empty.
 #[repr(C)]
-pub(crate) struct ModuleV3 {
+pub(crate) struct ModuleV4 {
     pub base: Module,
     imports: *const Row,
     import_count: usize,
@@ -33,8 +29,8 @@ pub(crate) struct ModuleV3 {
 }
 
 /// The reverse wrapper `(ctx, state, memory_token, words, out, site) -> u8`.
-/// It reads one `u64` per lane from `words` and writes `out` only on
-/// `INVOKE_OK`. The token is a `*mut GuestMemory` for the wrapper call alone.
+/// It writes a non-unit reply or a canonical request word to `out`.
+/// The token is a `*mut GuestMemory` for the wrapper call alone.
 pub(crate) type Wrapper =
     unsafe extern "C" fn(*mut Context, *mut c_void, *mut c_void, *mut u64, *mut u64, u64) -> u8;
 
@@ -47,46 +43,48 @@ pub(crate) struct Row {
     lanes: *const u8,
     param_count: usize,
     result: u8,
-    reserved: [u8; 7],
+    requesting: u8,
+    reserved: [u8; 6],
     invoke: Wrapper,
 }
 
 const _: () = {
     use std::mem::offset_of;
-    assert!(size_of::<ModuleV3>() == v3::MODULE_BYTES);
-    assert!(abi::CONTAINED_MODULE_ARTIFACT == v3::MODULE_ARTIFACT);
-    assert!(abi::CONTAINED_MODULE_LEN == v3::MODULE_LEN);
-    assert!(abi::CONTAINED_MODULE_LOAN_AREA == v3::MODULE_LOAN_AREA);
-    assert!(abi::CONTAINED_MODULE_LOAN_AREA_LEN == v3::MODULE_LOAN_AREA_LEN);
-    assert!(abi::CONTAINED_MODULE_OPERATIONS == v3::MODULE_OPERATIONS);
-    assert!(offset_of!(ModuleV3, base) == 0);
-    assert!(offset_of!(ModuleV3, imports) == v3::MODULE_IMPORTS as usize);
-    assert!(offset_of!(ModuleV3, import_count) == v3::MODULE_IMPORT_COUNT);
-    assert!(offset_of!(ModuleV3, mode) == v3::MODULE_MODE);
-    assert!(offset_of!(ModuleV3, reserved) == v3::MODULE_RESERVED);
-    assert!(size_of::<super::InstanceKey>() == v3::INSTANCE_BYTES);
-    assert!(offset_of!(super::InstanceKey, id) == v3::INSTANCE_ID);
-    assert!(offset_of!(super::InstanceKey, generation) == v3::INSTANCE_GENERATION);
-    assert!(abi::CONTAINED_CALL_BYTES == v3::CALL_BYTES);
-    assert!(abi::CONTAINED_CALL_MODULE == v3::CALL_MODULE);
-    assert!(abi::CONTAINED_CALL_NAME == v3::CALL_NAME);
-    assert!(abi::CONTAINED_CALL_NAME_LEN == v3::CALL_NAME_LEN);
-    assert!(abi::CONTAINED_CALL_PARAMETERS == v3::CALL_PARAMETERS);
-    assert!(abi::CONTAINED_CALL_TYPES == v3::CALL_TYPES);
-    assert!(abi::CONTAINED_CALL_COUNT == v3::CALL_COUNT);
-    assert!(abi::CONTAINED_CALL_NEW == v3::CALL_NEW);
-    assert!(abi::CONTAINED_CALL_RESULT == v3::CALL_RESULT);
-    assert!(abi::CONTAINED_CALL_RELEASE == v3::CALL_RELEASE);
-    assert!(size_of::<Row>() == v3::IMPORT_ROW_BYTES);
-    assert!(offset_of!(Row, namespace) == v3::IMPORT_MOD_PTR as usize);
-    assert!(offset_of!(Row, namespace_len) == v3::IMPORT_MOD_LEN);
-    assert!(offset_of!(Row, field) == v3::IMPORT_FIELD_PTR as usize);
-    assert!(offset_of!(Row, field_len) == v3::IMPORT_FIELD_LEN);
-    assert!(offset_of!(Row, lanes) == v3::IMPORT_LANES_PTR as usize);
-    assert!(offset_of!(Row, param_count) == v3::IMPORT_PARAM_COUNT);
-    assert!(offset_of!(Row, result) == v3::IMPORT_RESULT_TAG);
-    assert!(offset_of!(Row, reserved) == v3::IMPORT_RESERVED);
-    assert!(offset_of!(Row, invoke) == v3::IMPORT_FN_PTR as usize);
+    assert!(size_of::<ModuleV4>() == v4::MODULE_BYTES);
+    assert!(abi::CONTAINED_MODULE_ARTIFACT == v4::MODULE_ARTIFACT);
+    assert!(abi::CONTAINED_MODULE_LEN == v4::MODULE_LEN);
+    assert!(abi::CONTAINED_MODULE_LOAN_AREA == v4::MODULE_LOAN_AREA);
+    assert!(abi::CONTAINED_MODULE_LOAN_AREA_LEN == v4::MODULE_LOAN_AREA_LEN);
+    assert!(abi::CONTAINED_MODULE_OPERATIONS == v4::MODULE_OPERATIONS);
+    assert!(offset_of!(ModuleV4, base) == 0);
+    assert!(offset_of!(ModuleV4, imports) == v4::MODULE_IMPORTS as usize);
+    assert!(offset_of!(ModuleV4, import_count) == v4::MODULE_IMPORT_COUNT);
+    assert!(offset_of!(ModuleV4, mode) == v4::MODULE_MODE);
+    assert!(offset_of!(ModuleV4, reserved) == v4::MODULE_RESERVED);
+    assert!(size_of::<super::InstanceKey>() == v4::INSTANCE_BYTES);
+    assert!(offset_of!(super::InstanceKey, id) == v4::INSTANCE_ID);
+    assert!(offset_of!(super::InstanceKey, generation) == v4::INSTANCE_GENERATION);
+    assert!(abi::CONTAINED_CALL_BYTES == v4::CALL_BYTES);
+    assert!(abi::CONTAINED_CALL_MODULE == v4::CALL_MODULE);
+    assert!(abi::CONTAINED_CALL_NAME == v4::CALL_NAME);
+    assert!(abi::CONTAINED_CALL_NAME_LEN == v4::CALL_NAME_LEN);
+    assert!(abi::CONTAINED_CALL_PARAMETERS == v4::CALL_PARAMETERS);
+    assert!(abi::CONTAINED_CALL_TYPES == v4::CALL_TYPES);
+    assert!(abi::CONTAINED_CALL_COUNT == v4::CALL_COUNT);
+    assert!(abi::CONTAINED_CALL_NEW == v4::CALL_NEW);
+    assert!(abi::CONTAINED_CALL_RESULT == v4::CALL_RESULT);
+    assert!(abi::CONTAINED_CALL_RELEASE == v4::CALL_RELEASE);
+    assert!(size_of::<Row>() == v4::IMPORT_ROW_BYTES);
+    assert!(offset_of!(Row, namespace) == v4::IMPORT_MOD_PTR as usize);
+    assert!(offset_of!(Row, namespace_len) == v4::IMPORT_MOD_LEN);
+    assert!(offset_of!(Row, field) == v4::IMPORT_FIELD_PTR as usize);
+    assert!(offset_of!(Row, field_len) == v4::IMPORT_FIELD_LEN);
+    assert!(offset_of!(Row, lanes) == v4::IMPORT_LANES_PTR as usize);
+    assert!(offset_of!(Row, param_count) == v4::IMPORT_PARAM_COUNT);
+    assert!(offset_of!(Row, result) == v4::IMPORT_RESULT_TAG);
+    assert!(offset_of!(Row, requesting) == v4::IMPORT_REQUESTING);
+    assert!(offset_of!(Row, reserved) == v4::IMPORT_RESERVED);
+    assert!(offset_of!(Row, invoke) == v4::IMPORT_FN_PTR as usize);
 };
 
 /// # Safety
@@ -100,7 +98,7 @@ unsafe fn bytes(data: *const u8, len: usize) -> &'static [u8] {
     }
 }
 
-impl ModuleV3 {
+impl ModuleV4 {
     pub fn rows(&self) -> &'static [Row] {
         if self.import_count == 0 {
             &[]
@@ -117,6 +115,7 @@ pub(super) struct Binding {
     field: &'static [u8],
     lanes: &'static [u8],
     result: u8,
+    requesting: u8,
 }
 
 impl Row {
@@ -128,6 +127,7 @@ impl Row {
                 field: bytes(self.field, self.field_len),
                 lanes: bytes(self.lanes, self.param_count),
                 result: self.result,
+                requesting: self.requesting,
             }
         }
     }
@@ -147,7 +147,7 @@ impl Row {
             .map(|&tag| lane(tag))
             .collect::<Result<_, _>>()?;
         let result = match self.result {
-            v3::RESULT_UNIT => None,
+            v4::RESULT_UNIT => None,
             tag => Some(lane(tag)?),
         };
         Ok((params, result))
@@ -242,34 +242,6 @@ fn cross(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum GuestStop {
-    Exit(u32),
-    Trap,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Callback {
-    #[default]
-    Idle,
-    Running,
-    Stopped(GuestStop),
-}
-
-/// # Safety
-/// The current task owns `context`; the borrow ends before any task operation.
-pub(crate) unsafe fn callback<'a>(context: *mut Context) -> Option<&'a mut Callback> {
-    // SAFETY: as above.
-    unsafe {
-        (*context)
-            .contained
-            .as_mut()?
-            .instances
-            .downcast_mut::<Instances>()
-            .map(|instances| &mut instances.callback)
-    }
-}
-
 pub(crate) struct Crossing {
     pub rows: &'static [Row],
     pub words: Words,
@@ -279,8 +251,8 @@ pub(crate) struct Crossing {
 
 impl Crossing {
     /// Call row `slot`'s reverse wrapper. A completed call leaves its result
-    /// in the last word. A failed one leaves the words alone; it ends the
-    /// entry with the target's recorded cause, else with its guest stop.
+    /// in the last word. A failure never reads that word. A request can
+    /// carry only a canonical RequestedExit or RequestedTrap.
     ///
     /// # Safety
     /// The current task owns `context` and the engine is parked on `slot`.
@@ -293,30 +265,38 @@ impl Crossing {
         let Some(row) = self.rows.get(slot) else {
             return Err(End::Boundary(b"contained trap: host import"));
         };
-        // SAFETY: as above; no borrow of the callback state spans the wrapper.
+        if row.requesting > 1 || row.reserved != [0; 6] {
+            return Err(End::Boundary(b"invalid contained import row"));
+        }
+        // SAFETY: the parked guest lends its words exclusively. No borrow
+        // of the cause chain or the task spans the wrapper.
         unsafe {
-            let Some(state) = callback(context) else {
-                return Err(End::Boundary(b"contained trap: host import"));
-            };
-            *state = Callback::Running;
+            let prior = (*context).causes.tail_ptr();
             let words = self.words.as_ptr().cast_mut().cast::<u64>();
+            let out = words.add(self.words.len() - 1);
+            // An omitted request word must never reuse an earlier reply.
+            if row.requesting != 0 {
+                out.write(u64::MAX);
+            }
             let status = (row.invoke)(
                 context,
                 self.state,
                 (&raw mut memory).cast(),
                 words,
-                words.add(self.words.len() - 1),
+                out,
                 self.site,
             );
-            let state = callback(context).map_or(Callback::Idle, std::mem::take);
-            match state {
-                Callback::Running if status == v3::INVOKE_OK => Ok(0),
-                _ if !(*context).causes.is_empty() => Err(End::Recorded),
-                Callback::Stopped(GuestStop::Exit(code)) => {
-                    Err(End::Engine(Error::new(Exit(code))))
-                }
-                Callback::Stopped(GuestStop::Trap) => {
-                    Err(End::Engine(Trap::UnreachableCodeReached.into()))
+            if (*context).causes.tail_ptr() != prior {
+                return Err(End::Recorded);
+            }
+            match status {
+                v4::OK => Ok(0),
+                v4::TYPED_BOUNDARY_STOP if row.requesting == 1 => {
+                    match v4::decode_stop(out.read()) {
+                        Some((v4::REQUESTED_EXIT, code)) => Err(End::RequestExit(code)),
+                        Some((v4::REQUESTED_TRAP, 0)) => Err(End::RequestTrap),
+                        _ => Err(End::Boundary(b"invalid contained import request")),
+                    }
                 }
                 _ => Err(End::Boundary(b"contained trap: host import failed")),
             }
@@ -329,52 +309,6 @@ pub(crate) fn invoke(
 ) -> impl FnMut(*mut Context, usize, u32, GuestMemory<'_>) -> Result<u32, End> + '_ {
     // SAFETY: the driver dispatches on the task with the engine parked.
     move |context, slot, _, memory| unsafe { crossing.run(context, slot, memory) }
-}
-
-/// Record `stop` for the running import unless a cause or an earlier stop
-/// came first, and fail so the target unwinds. Outside an import it fails
-/// as a boundary.
-///
-/// # Safety
-/// The current task owns `context` and its prepaid cause cell.
-unsafe fn guest_stop(context: *mut Context, stop: GuestStop) -> u8 {
-    // SAFETY: as above.
-    unsafe {
-        let first = (*context).causes.is_empty();
-        match callback(context) {
-            Some(state) if *state == Callback::Running => {
-                if first {
-                    *state = Callback::Stopped(stop);
-                }
-            }
-            Some(Callback::Stopped(_)) => {}
-            _ if first => {
-                foreign::fail(context, 0, b"contained trap: guest stop outside an import")
-            }
-            _ => {}
-        }
-    }
-    1
-}
-
-/// `foreign.guest_exit(m, code)`: always nonzero.
-///
-/// # Safety
-/// Context is the running task's.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_contained_guest_exit(context: *mut Context, code: u32) -> u8 {
-    // SAFETY: as above.
-    unsafe { guest_stop(context, GuestStop::Exit(code)) }
-}
-
-/// `foreign.guest_trap(m)`: always nonzero.
-///
-/// # Safety
-/// Context is the running task's.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_contained_guest_trap(context: *mut Context) -> u8 {
-    // SAFETY: as above.
-    unsafe { guest_stop(context, GuestStop::Trap) }
 }
 
 #[cfg(test)]

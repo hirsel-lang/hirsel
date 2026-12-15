@@ -90,11 +90,12 @@ fn guest_exports(sections: &mut [(u8, Vec<u8>)], at: usize, name: &'static str, 
 }
 
 /// The bound target of `env.step`.
-const HOST: &str = "pub fn step(mut m: foreign.GuestMemory, acc: u64, x: u64) -> u64 {
+const HOST: &str =
+    "pub fn step(mut m: foreign.GuestMemory, acc: u64, x: u64) -> Result[u64, foreign.Request] {
     if x == 0 {
-        foreign.guest_trap(mut m)
+        Error(RequestTrap)
     } else {
-        acc * 10 + x
+        Ok(acc * 10 + x)
     }
 }
 ";
@@ -103,11 +104,11 @@ const GUEST_SOURCES: [(&str, &str); 3] = [
     ("api.hirsel", "pub opaque type Acc {}\n"),
     (
         "guest.hirsel",
-        "pub fn push(f: Foreign[api.Acc], x: u64) -> u64
+        "pub fn push(f: Foreign[api.Acc], x: u64) -> Result[u64, foreign.GuestStop]
 
-pub fn read(f: Foreign[api.Acc]) -> u64
+pub fn read(f: Foreign[api.Acc]) -> Result[u64, foreign.GuestStop]
 
-pub fn calls(f: Foreign[api.Acc]) -> u64
+pub fn calls(f: Foreign[api.Acc]) -> Result[u64, foreign.GuestStop]
 ",
     ),
     (
@@ -141,28 +142,29 @@ fn primary(take outcome: Result[Result[u64, Causes], Capacity]) -> String {
 }
 
 fn state(out: Stdout, f: Foreign[api.Acc]) waits {
-    number(out, "read", guest.read(f))
-    number(out, "calls", guest.calls(f))
+    number(out, "read", result.unwrap(guest.read(f)))
+    number(out, "calls", result.unwrap(guest.calls(f)))
 }
 
 fn child(take f: Foreign[api.Acc]) -> u64 {
-    let seed = guest.read(f)
-    seed * 1000 + guest.push(f, 5)
+    let seed = result.unwrap(guest.read(f))
+    seed * 1000 + result.unwrap(guest.push(f, 5))
 }
 
 pub fn main(f: Foreign[api.Acc], tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
     state(out, f)
-    number(out, "push", guest.push(f, 1))
-    number(out, "push", guest.push(f, 2))
-    number(out, "push", guest.push(f, 3))
+    number(out, "push", result.unwrap(guest.push(f, 1)))
+    number(out, "push", result.unwrap(guest.push(f, 2)))
+    number(out, "push", result.unwrap(guest.push(f, 3)))
     state(out, f)
-    say(out, primary(isolate(fn() -> u64 { guest.push(f, 0) })))
+    let Error(RequestedTrap) = guest.push(f, 0) else { fail("expected request") }
+    say(out, "requested trap")
     state(out, f)
-    number(out, "push", guest.push(f, 1))
+    number(out, "push", result.unwrap(guest.push(f, 1)))
     let huge: u64 = 18446744073709551615
-    say(out, primary(isolate(fn() -> u64 { guest.push(f, huge - 69) })))
+    say(out, primary(isolate(fn() -> u64 { result.unwrap(guest.push(f, huge - 69)) })))
     state(out, f)
-    let _ = guest.push(f, 4)
+    let _ = result.unwrap(guest.push(f, 4))
     let spawned = task.spawn(tasks, bytes 1048576, f, child)
     number(out, "child", result.unwrap(task.join(take spawned)))
     state(out, f)
@@ -215,19 +217,19 @@ fn stage_guest(law: &PackageLaw, module: &[u8], host: &str) {
 
 /// The lines the program prints for a guest whose `_initialize` stores
 /// `seed`. `step(acc, x)` is `acc * 10 + x`, and `step(acc, 0)` stops the
-/// guest with `foreign.guest_trap`.
+/// guest with `RequestTrap`.
 fn guest_lines(seed: u64) -> Vec<String> {
     let state = |acc: u64, calls: u64| [format!("read {acc}"), format!("calls {calls}")];
     let pushed = [seed * 10 + 1, seed * 100 + 12, seed * 1000 + 123];
     let mut lines = Vec::from(state(seed, 0));
     lines.extend(pushed.map(|n| format!("push {n}")));
     lines.extend(state(pushed[2], 3));
-    // FFI-14: the import's stop is the trap `unreachable`. The guest had
+    // The guest had
     // already counted the call, so a kept instance would read `calls 4` and
     // one restored to its state before the call `calls 3`. The instance is
     // discarded instead, so the next call instantiates again and
     // `_initialize` stores the seed again (FFI-13).
-    lines.push("contained trap: unreachable".to_owned());
+    lines.push("requested trap".to_owned());
     lines.extend(state(seed, 0));
     lines.push(format!("push {}", seed * 10 + 1));
     // `(seed * 10 + 1) * 10 + (2^64 − 70)` overflows in the import's own
@@ -424,7 +426,11 @@ fn a_synthetic_guest_keeps_import_state_per_instance_and_is_replaced() {
         ),
         (
             "pub fn step(mut m: foreign.GuestMemory, acc: u64, x: u64) -> bool { x == acc }\n",
-            " returns other than (), i32, u32, i64, u64, f32 or f64",
+            " returns other than (), i32, u32, i64, u64, f32 or f64 or such a result in Result[R, foreign.Request]",
+        ),
+        (
+            "pub type Request = Forged(u32) | Halt\n\npub fn step(mut m: foreign.GuestMemory, acc: u64, x: u64) -> Result[u64, Request] { Ok(acc + x) }\n",
+            " returns other than (), i32, u32, i64, u64, f32 or f64 or such a result in Result[R, foreign.Request]",
         ),
     ] {
         let expected = field(&admitted, "step", 0, &format!("{GUEST}/host/step{reason}"));
@@ -494,9 +500,9 @@ fn check_and_pack_admit_a_guest_s_imports_before_any_build() {
     let admitted = guest_module(7, |_| {});
     let narrow = "pub type Tally { n: u64, hits: u64 }
 
-pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u32) -> u64 {
+pub fn step(mut s: Tally, mut m: foreign.GuestMemory, acc: u64, x: u32) -> Result[u64, foreign.Request] {
     s.hits = s.hits + 1
-    acc
+    Ok(acc)
 }
 ";
     for (module, host, expected) in [

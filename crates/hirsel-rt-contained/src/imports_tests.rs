@@ -4,7 +4,7 @@ use crate::{
     proof::{module, root},
 };
 use hirsel_core_contained::wasmtime::{Instance, Module as Guest, Store, Val};
-use hirsel_rt_kernel::foreign::contained::{Call, Operations, TaskInstances};
+use hirsel_rt_kernel::{causes, foreign};
 use std::cell::RefCell;
 
 const I32: u8 = 0x7f;
@@ -108,10 +108,11 @@ fn guest() -> Guest {
 #[derive(Clone, Copy)]
 enum Mode {
     Complete,
-    Exit(u32),
-    Trap,
-    ExitThenTrap,
+    Request(u64),
+    MissingWord,
+    InvalidStatus,
     FailThenExit,
+    ExitThenFail,
     FailOnly,
     Silent,
 }
@@ -142,7 +143,7 @@ unsafe extern "C" fn all(
         assert_eq!(memory.write(65529, &[0; 8]), None);
         out.write(words[2].wrapping_add(1));
     }
-    v3::INVOKE_OK
+    v4::OK
 }
 
 unsafe extern "C" fn unit(
@@ -156,24 +157,29 @@ unsafe extern "C" fn unit(
     // SAFETY: the engine lends one lane word.
     unsafe {
         SEEN.with_borrow_mut(|seen| seen.push(words.read()));
-        let _ = out;
         match MODE.with_borrow(|mode| *mode) {
-            Mode::Complete => return v3::INVOKE_OK,
-            Mode::Exit(code) => assert_eq!(hirsel_core_contained_guest_exit(context, code), 1),
-            Mode::Trap => assert_eq!(hirsel_core_contained_guest_trap(context), 1),
-            Mode::ExitThenTrap => {
-                assert_eq!(hirsel_core_contained_guest_exit(context, 3), 1);
-                assert_eq!(hirsel_core_contained_guest_trap(context), 1);
+            Mode::Complete => return v4::OK,
+            Mode::Request(word) => {
+                out.write(word);
+                return v4::TYPED_BOUNDARY_STOP;
             }
+            Mode::MissingWord => return v4::TYPED_BOUNDARY_STOP,
+            Mode::InvalidStatus => return 3,
             Mode::FailThenExit => {
                 foreign::fail(context, site, b"target failed");
-                assert_eq!(hirsel_core_contained_guest_exit(context, 9), 1);
+                out.write(v4::exit_word(9));
+                return v4::TYPED_BOUNDARY_STOP;
+            }
+            Mode::ExitThenFail => {
+                out.write(v4::exit_word(9));
+                foreign::fail(context, site, b"cleanup failed");
+                return v4::TYPED_BOUNDARY_STOP;
             }
             Mode::FailOnly => foreign::fail(context, site, b"target failed"),
             Mode::Silent => {}
         }
     }
-    v3::INVOKE_FAILED
+    v4::RECORDED_CAUSE
 }
 
 macro_rules! result {
@@ -188,7 +194,7 @@ macro_rules! result {
         ) -> u8 {
             // SAFETY: the engine lends the result word.
             unsafe { out.write($word) };
-            v3::INVOKE_OK
+            v4::OK
         }
     };
 }
@@ -198,17 +204,17 @@ result!(r_u64, u64::MAX - 1);
 result!(r_f32, 0xffff_ffff_7fa0_0001);
 result!(r_f64, 1.5f64.to_bits());
 
-fn rows() -> &'static [Row] {
+fn rows() -> &'static mut [Row] {
     static LANES: [&[u8]; 7] = [
         &[
-            v3::LANE_I32,
-            v3::LANE_U32,
-            v3::LANE_I64,
-            v3::LANE_U64,
-            v3::LANE_F32,
-            v3::LANE_F64,
+            v4::LANE_I32,
+            v4::LANE_U32,
+            v4::LANE_I64,
+            v4::LANE_U64,
+            v4::LANE_F32,
+            v4::LANE_F64,
         ],
-        &[v3::LANE_U32],
+        &[v4::LANE_U32],
         &[],
         &[],
         &[],
@@ -216,13 +222,13 @@ fn rows() -> &'static [Row] {
         &[],
     ];
     let results = [
-        v3::LANE_I64,
-        v3::RESULT_UNIT,
-        v3::LANE_I32,
-        v3::LANE_U32,
-        v3::LANE_U64,
-        v3::LANE_F32,
-        v3::LANE_F64,
+        v4::LANE_I64,
+        v4::RESULT_UNIT,
+        v4::LANE_I32,
+        v4::LANE_U32,
+        v4::LANE_U64,
+        v4::LANE_F32,
+        v4::LANE_F64,
     ];
     let wrappers: [Wrapper; 7] = [all, unit, r_i32, r_u32, r_u64, r_f32, r_f64];
     let rows: Vec<_> = (0..7)
@@ -234,7 +240,8 @@ fn rows() -> &'static [Row] {
             lanes: LANES[i].as_ptr(),
             param_count: LANES[i].len(),
             result: results[i],
-            reserved: [0; 7],
+            requesting: u8::from(i == 1),
+            reserved: [0; 6],
             invoke: wrappers[i],
         })
         .collect();
@@ -242,7 +249,7 @@ fn rows() -> &'static [Row] {
 }
 
 /// # Safety
-/// This task owns its context, with contained instances installed.
+/// This task owns its context and store.
 unsafe fn enter<R>(
     ctx: *mut Context,
     store: &mut Option<Store<State>>,
@@ -259,24 +266,6 @@ unsafe fn enter<R>(
             callback: Some(&mut invoke),
         };
         continuation::drive(store, &mut task, operation)
-    }
-}
-
-static OPERATIONS: Operations = Operations {
-    release: no_release,
-    end_task: no_end,
-};
-unsafe fn no_release(_: *mut Context, _: &Call, _: u64, _: crate::InstanceKey) {}
-unsafe fn no_end(_: Box<dyn std::any::Any>, _: *const c_void) {}
-
-/// # Safety
-/// The current task owns `ctx`.
-unsafe fn install(ctx: *mut Context) {
-    unsafe {
-        (*ctx).contained = Some(TaskInstances {
-            instances: Box::<Instances>::default(),
-            operations: &OPERATIONS,
-        });
     }
 }
 
@@ -347,34 +336,19 @@ impl Bound {
     }
 }
 
-fn with_instances(mut body: impl FnMut(*mut Context, &Guest)) {
+fn with_guest(mut body: impl FnMut(*mut Context, &Guest)) {
     let guest = guest();
     root(|ctx| unsafe {
         let before = (*ctx).available();
-        install(ctx);
         body(ctx, &guest);
-        assert_eq!(callback(ctx).copied(), Some(Callback::Idle));
         assert!(!(*ctx).contained_active);
-        (*ctx).contained = None;
         assert_eq!((*ctx).available(), before);
     });
 }
 
-fn exit_code(result: &Result<Option<Val>, End>) -> Option<u32> {
-    match result {
-        Err(End::Engine(error)) => error.downcast_ref::<Exit>().map(|exit| exit.0),
-        _ => None,
-    }
-}
-
-fn unreachable(result: &Result<Option<Val>, End>) -> bool {
-    matches!(result, Err(End::Engine(error))
-        if error.downcast_ref::<Trap>() == Some(&Trap::UnreachableCodeReached))
-}
-
 #[test]
 fn rows_bind_each_scalar_lane_and_result() {
-    with_instances(|ctx, guest| unsafe {
+    with_guest(|ctx, guest| unsafe {
         let mut bound = Bound::new(ctx, guest, rows());
         SEEN.with_borrow_mut(Vec::clear);
         let nan64 = 0x7ff4_0000_0000_0001u64;
@@ -432,58 +406,170 @@ fn rows_bind_each_scalar_lane_and_result() {
 }
 
 #[test]
-fn guest_stops_end_the_entry_and_prior_cause_wins() {
-    for mode in [
-        Mode::Exit(7),
-        Mode::Trap,
-        Mode::ExitThenTrap,
-        Mode::FailThenExit,
-        Mode::FailOnly,
-        Mode::Silent,
-    ] {
-        with_instances(|ctx, guest| unsafe {
+fn normal_requests_end_dispatch_without_a_reply_or_a_cause() {
+    with_guest(|ctx, guest| unsafe {
+        let mut bound = Bound::new(ctx, guest, rows());
+        let primary = (*ctx).primary.as_ref().unwrap().as_ptr();
+        for code in [0, 7, 255, 256, 1 << 31, u32::MAX] {
+            MODE.set(Mode::Request(v4::exit_word(code)));
+            SEEN.with_borrow_mut(Vec::clear);
+            let result = bound.call(ctx, "repeat", &[Val::I32(2)]);
+            assert!(matches!(result, Err(End::RequestExit(c)) if c == code));
+            assert_eq!(SEEN.with_borrow(Vec::clone), [2]);
+        }
+        MODE.set(Mode::Request(10));
+        assert!(matches!(
+            bound.call(ctx, "unit", &[Val::I32(1)]),
+            Err(End::RequestTrap)
+        ));
+        assert!((*ctx).causes.is_empty());
+        assert_eq!((*ctx).primary.as_ref().unwrap().as_ptr(), primary);
+
+        // A finalizer runs with an unrelated primary still pending.
+        let resource = causes::resource_new(&*ctx, 8, 0, 8, 8).unwrap();
+        foreign::fail(ctx, 71, b"primary");
+        causes::finalizer_begin(&mut *ctx, resource);
+        assert!(matches!(
+            bound.call(ctx, "unit", &[Val::I32(1)]),
+            Err(End::RequestTrap)
+        ));
+        assert_eq!(
+            (*ctx).causes.iter().map(|c| c.site).collect::<Vec<_>>(),
+            [71]
+        );
+        MODE.set(Mode::FailThenExit);
+        assert!(matches!(
+            bound.call(ctx, "unit", &[Val::I32(1)]),
+            Err(End::Recorded)
+        ));
+        causes::finalizer_end(&mut *ctx, resource);
+        causes::resource_free(resource, 8);
+        assert_eq!(
+            (*ctx).causes.iter().map(|c| c.site).collect::<Vec<_>>(),
+            [71, 73]
+        );
+        (*ctx).primary = (*ctx).causes.take_first();
+        drop((*ctx).causes.take_first());
+        MODE.set(Mode::Complete);
+    });
+}
+
+#[test]
+fn malformed_or_unauthorized_requests_are_boundary_failures() {
+    with_guest(|ctx, guest| unsafe {
+        let mut bound = Bound::new(ctx, guest, rows());
+        for mode in [
+            Mode::Request(0),
+            Mode::Request(8),
+            Mode::Request(11),
+            Mode::Request(0x109),
+            Mode::Request((1 << 32) | 10),
+            Mode::MissingWord,
+            Mode::InvalidStatus,
+            Mode::Silent,
+        ] {
+            MODE.set(mode);
+            assert!(matches!(
+                bound.call(ctx, "unit", &[Val::I32(1)]),
+                Err(End::Boundary(_))
+            ));
+        }
+        for requesting in [0, 2] {
+            let table = rows();
+            table[1].requesting = requesting;
+            let mut bare = Bound::new(ctx, guest, table);
+            MODE.set(Mode::Request(10));
+            assert!(matches!(
+                bare.call(ctx, "unit", &[Val::I32(1)]),
+                Err(End::Boundary(_))
+            ));
+        }
+        MODE.set(Mode::Complete);
+    });
+}
+
+#[test]
+fn new_host_failure_wins_even_over_a_forged_request() {
+    for mode in [Mode::FailOnly, Mode::FailThenExit] {
+        with_guest(|ctx, guest| unsafe {
             let mut bound = Bound::new(ctx, guest, rows());
             MODE.set(mode);
-            let result = bound.call(ctx, "unit", &[Val::I32(1)]);
-            let recorded = (*ctx).causes.iter().count();
-            match mode {
-                Mode::Exit(code) => assert_eq!(exit_code(&result), Some(code)),
-                Mode::Trap => assert!(unreachable(&result)),
-                Mode::ExitThenTrap => assert_eq!(exit_code(&result), Some(3)),
-                Mode::FailThenExit | Mode::FailOnly => {
-                    assert!(matches!(result, Err(End::Recorded)))
-                }
-                Mode::Silent => assert!(matches!(result, Err(End::Boundary(_)))),
-                Mode::Complete => unreachable!(),
-            }
-            let failed = matches!(mode, Mode::FailThenExit | Mode::FailOnly);
-            assert_eq!(recorded, usize::from(failed));
+            assert!(matches!(
+                bound.call(ctx, "unit", &[Val::I32(1)]),
+                Err(End::Recorded)
+            ));
+            assert_eq!(
+                (*ctx).causes.iter().map(|c| c.site).collect::<Vec<_>>(),
+                [73]
+            );
             MODE.set(Mode::Complete);
         });
     }
 }
 
 #[test]
-fn guest_stops_outside_an_import_fail_as_a_boundary() {
-    for installed in [false, true] {
-        root(|ctx| unsafe {
-            if installed {
-                install(ctx);
-            }
-            assert_eq!(hirsel_core_contained_guest_exit(ctx, 4), 1);
-            assert_eq!((*ctx).causes.iter().count(), 1);
-            assert_eq!(hirsel_core_contained_guest_trap(ctx), 1);
-            assert_eq!((*ctx).causes.iter().count(), 1);
-            assert_eq!(callback(ctx).copied(), installed.then_some(Callback::Idle));
-            (*ctx).contained = None;
+fn exit_then_fail_cleanup_failure_wins_over_written_request() {
+    for (mode, expected_msg) in [
+        (Mode::ExitThenFail, b"cleanup failed".as_slice()),
+        (Mode::FailThenExit, b"target failed".as_slice()),
+    ] {
+        with_guest(|ctx, guest| unsafe {
+            let mut bound = Bound::new(ctx, guest, rows());
+            MODE.set(mode);
+            assert!(matches!(
+                bound.call(ctx, "unit", &[Val::I32(1)]),
+                Err(End::Recorded)
+            ));
+            assert_eq!(
+                (*ctx).causes.iter().map(|c| c.site).collect::<Vec<_>>(),
+                [73]
+            );
+            let message = (*ctx).causes.iter().next().unwrap().message().unwrap();
+            assert_eq!(
+                std::slice::from_raw_parts(message.data, message.len as usize),
+                expected_msg
+            );
+            MODE.set(Mode::Complete);
         });
     }
+
+    // With a pending primary in a finalizer, post-request cleanup failure still
+    // appends the new cause and takes precedence over the written exit request.
+    with_guest(|ctx, guest| unsafe {
+        let mut bound = Bound::new(ctx, guest, rows());
+        let resource = causes::resource_new(&*ctx, 8, 0, 8, 8).unwrap();
+        foreign::fail(ctx, 71, b"primary");
+        causes::finalizer_begin(&mut *ctx, resource);
+        MODE.set(Mode::ExitThenFail);
+        assert!(matches!(
+            bound.call(ctx, "unit", &[Val::I32(1)]),
+            Err(End::Recorded)
+        ));
+        causes::finalizer_end(&mut *ctx, resource);
+        causes::resource_free(resource, 8);
+        assert_eq!(
+            (*ctx).causes.iter().map(|c| c.site).collect::<Vec<_>>(),
+            [71, 73]
+        );
+        let msgs: Vec<_> = (*ctx)
+            .causes
+            .iter()
+            .map(|c| {
+                let m = c.message().unwrap();
+                std::slice::from_raw_parts(m.data, m.len as usize).to_vec()
+            })
+            .collect();
+        assert_eq!(msgs, [b"primary".to_vec(), b"cleanup failed".to_vec()]);
+        (*ctx).primary = (*ctx).causes.take_first();
+        drop((*ctx).causes.take_first());
+        MODE.set(Mode::Complete);
+    });
 }
 
 #[test]
 #[ignore = "isolated allocation counter, invoked by the named parent"]
 fn crossing_allocations_child() {
-    with_instances(|ctx, guest| unsafe {
+    with_guest(|ctx, guest| unsafe {
         let mut bound = Bound::new(ctx, guest, rows());
         MODE.set(Mode::Complete);
         SEEN.with_borrow_mut(|seen| seen.reserve(4096));
@@ -499,6 +585,18 @@ fn crossing_allocations_child() {
             counts[1..].iter().all(|&count| count == counts[4]),
             "{counts:?}"
         );
+        // Measure the stop publication itself separately from Wasmtime's
+        // engine error allocation and fiber disposal.
+        let primary = (*ctx).primary.as_ref().unwrap().as_ptr();
+        let before = crate::measure::ALLOCS.load(Ordering::Relaxed);
+        for word in (0..=10).chain([v4::exit_word(u32::MAX)]) {
+            let mut out = u64::MAX;
+            let status = crate::report(ctx, &mut out, crate::Stop::Guest(word), 73, false);
+            assert_eq!((status, out), (2, word));
+        }
+        assert_eq!(crate::measure::ALLOCS.load(Ordering::Relaxed), before);
+        assert_eq!((*ctx).primary.as_ref().unwrap().as_ptr(), primary);
+        assert!((*ctx).causes.is_empty());
     });
     println!("crossings allocate nothing");
 }

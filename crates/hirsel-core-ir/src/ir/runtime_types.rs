@@ -418,8 +418,6 @@ pub enum RtOp {
     TryAesRound,
     TryClmul,
     FailCauses,
-    GuestExit,
-    GuestTrap,
     WriterLast {
         output: TypeId,
     },

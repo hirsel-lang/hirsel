@@ -99,6 +99,7 @@ impl Bindings for Live<'_> {
                     state: lanes.state.clone(),
                     params: lanes.params.clone(),
                     result: lanes.result,
+                    requesting: lanes.requesting,
                 },
                 path.clone(),
             )),
@@ -406,6 +407,7 @@ impl CheckProduct {
                 field: row.field,
                 params: row.lanes.params,
                 result: row.lanes.result,
+                requesting: row.lanes.requesting,
                 target: MemberBinding { identity, address },
             })
         });

@@ -50,6 +50,7 @@ impl<'a> Bindings for Recorded<'a> {
                 state: self.table.state.clone(),
                 params: row.params.clone(),
                 result: row.result,
+                requesting: row.requesting,
             },
             &row.target,
         ))
@@ -105,7 +106,7 @@ pub fn admit_with<'a, B: Bindings>(
         let mut loans = false;
         for function in &leaf.functions {
             let site = function.identity.definition.to_string();
-            let abi = Abi::parse(&function.header, state).ok_or_else(|| {
+            let abi = Abi::parse(&function.header, true, state).ok_or_else(|| {
                 let why = contained_state_refusal(&function.header, state)
                     .unwrap_or_else(|| "is not a contained foreign header".into());
                 format!("FFI-12: {site} {why}")

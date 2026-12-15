@@ -911,3 +911,37 @@ pub unsafe extern "C" fn hirsel_core_step_out(context: *mut Context, site: u64) 
     }
     0
 }
+
+#[test]
+fn post_import_checkpoint_defers_release_and_preserves_a_recorded_failure() {
+    let mut ctx = crate::context::new(1 << 20);
+    causes::task_start(&mut ctx).unwrap();
+    let before = ctx.available();
+    let primary = ctx.primary.as_ref().unwrap().as_ptr();
+    // SAFETY: this test owns a started task and its exclusive cause cell.
+    unsafe {
+        enter_import(&mut ctx);
+        assert!(take_many(&mut ctx, 1, 41));
+        ctx.cancel_requested.store(true, Ordering::Release);
+        leave_import(&mut ctx);
+        assert!(ctx.import_credit.is_none());
+        ctx.contained_release = true;
+        assert!(contained_checkpoint(&mut ctx, 42));
+        assert!(ctx.cancel_requested.load(Ordering::Acquire));
+        assert!(ctx.causes.is_empty());
+        ctx.contained_release = false;
+        assert!(!contained_checkpoint(&mut ctx, 43));
+        assert_eq!(ctx.causes.tail_ptr(), primary.cast_const());
+        ctx.cancel_requested.store(true, Ordering::Release);
+        assert!(contained_checkpoint(&mut ctx, 44));
+        assert!(ctx.cancel_requested.load(Ordering::Acquire));
+        assert_eq!(
+            ctx.causes
+                .iter()
+                .map(|c| (c.kind(), c.site))
+                .collect::<Vec<_>>(),
+            [(cause::CANCELLED, 43)]
+        );
+        assert_eq!(ctx.available(), before);
+    }
+}

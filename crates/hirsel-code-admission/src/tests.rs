@@ -290,3 +290,70 @@ fn dev_admission_under_local_limits_refuses_each_changed_remembered_object() {
             .expect("the unchanged store must pass after a refusal");
     }
 }
+
+#[test]
+fn contained_headers_project_only_the_guest_lane() {
+    use crate::foreign_header::Abi;
+    let bare = "(core@1/core/Foreign[app@1/api/Acc])->u32";
+    let header =
+        "(core@1/core/Foreign[app@1/api/Acc])->core@1/core/Result[u32,core@1/foreign/GuestStop]";
+    assert!(Abi::parse(bare, false, None).is_some());
+    assert!(Abi::parse(bare, true, None).is_none());
+    assert!(Abi::parse(header, false, None).is_none());
+    for forged in [
+        header.replace("core@1/core/Result", "app@1/core/Result"),
+        header.replace("core@1/foreign", "app@1/foreign"),
+        header.replace("GuestStop", "Request"),
+        header.replace("u32", "bool"),
+    ] {
+        assert!(Abi::parse(&forged, true, None).is_none(), "{forged}");
+    }
+    let abi = Abi::parse(header, true, None).unwrap();
+    assert_eq!(abi.contained_line("push"), "push contained () -> u32");
+    let source = r#"core v1
+type t0 = own "core@1/foreign/GuestStop" | Unreachable { } | MemoryOutOfBounds { } | TableOutOfBounds { } | IndirectCallToNull { } | BadSignature { } | IntegerOverflow { } | IntegerDivisionByZero { } | BadConversionToInteger { } | StackOverflow { } | RequestedExit { 0: u32 } | RequestedTrap { }
+type t1 = own "core@1/core/Result[u32, core@1/foreign/GuestStop]" | Ok { 0: u32 } | Error { 0: t0 }
+sig g0 = (u64) -> () dest t1
+"#;
+    let accepts = |source: &str| {
+        let module = hirsel_core_ir::text::parse(source).unwrap();
+        abi.matches_slot(&module.signatures[0], &module)
+    };
+    assert!(accepts(source));
+    for forged in [
+        source.replace("core@1/foreign", "app@1/foreign"),
+        source.replace("RequestedTrap", "Unreachable"),
+        source.replace("RequestedExit { 0: u32", "RequestedExit { 0: u64"),
+        source.replace("Ok { 0: u32", "Ok { 0: i32"),
+        source.replace("() dest t1", "(u32)"),
+    ] {
+        assert!(!accepts(&forged), "{forged}");
+    }
+}
+
+#[test]
+fn requesting_callback_requires_the_declared_core_request() {
+    use crate::foreign_header::{Outcome, Return};
+    use hirsel_core_layout::Scalar;
+    let source = r#"core v1
+type t0 = own "core@1/foreign/Request" | RequestExit { 0: u32 } | RequestTrap { }
+type t1 = own "core@1/core/Result[i64, core@1/foreign/Request]" | Ok { 0: i64 } | Error { 0: t0 }
+sig g0 = () -> () dest t1
+"#;
+    let accepts = |source: &str| {
+        let module = hirsel_core_ir::text::parse(source).unwrap();
+        Outcome::Request.matches(Return::Scalar(Scalar::I64), &module.signatures[0], &module)
+    };
+    assert!(accepts(source));
+    for forged in [
+        source.replace("core@1/foreign", "app@1/foreign"),
+        source.replace(
+            "RequestExit { 0: u32 } | RequestTrap { }",
+            "RequestTrap { } | RequestExit { 0: u32 }",
+        ),
+        source.replace("u32", "i32"),
+        source.replace("i64", "u64"),
+    ] {
+        assert!(!accepts(&forged), "{forged}");
+    }
+}

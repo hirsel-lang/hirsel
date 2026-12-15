@@ -6,12 +6,13 @@ use crate::foreign_header::{Abi, Argument, Return};
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value};
 use hirsel_core_ir::release_recipe::ForeignLeaf;
 use hirsel_core_ir::{Loan, Param, PlaceTy, Signature, TypeId};
-use hirsel_core_layout::abi_layout::{self as abi, contained_v3 as v3};
+use hirsel_core_layout::abi_layout::{self as abi, contained_v4 as v4};
 use hirsel_core_layout::{Body, CAbi, Carried, Case, Field, FieldTy, Repr, Scalar, Shape, Ty};
 use hirsel_cranelift::core::{NativeSignature, c_param};
 use std::collections::BTreeMap;
 
 mod contained;
+mod outcome;
 
 #[derive(Serialize)]
 pub(super) struct Function<'a> {
@@ -33,6 +34,7 @@ pub(super) struct Function<'a> {
 /// and import bindings enter the plan, its artifact (FFI-15) follows from the pin.
 #[derive(Serialize)]
 pub(super) struct Contained<'a> {
+    abi: u8,
     pin: String,
     loan_area: String,
     imports: Vec<contained::Import>,
@@ -51,6 +53,7 @@ impl<'a> Function<'a> {
         for leaf in leaves {
             let contained = leaf.wasm().map(|module| {
                 modules.push(Contained {
+                    abi: v4::VERSION,
                     pin: module.hash.to_string(),
                     loan_area: format!("{}loan_area", leaf.symbols),
                     imports: (leaf.imports().into_iter())
@@ -139,8 +142,12 @@ pub(super) fn emit(
     let mut pending = Vec::new();
     let mut waits = false;
     for (index, function) in functions.iter().enumerate() {
-        let parsed =
-            Abi::parse(function.header, function.state).ok_or("invalid checked foreign header")?;
+        let parsed = Abi::parse(
+            function.header,
+            function.contained.is_some(),
+            function.state,
+        )
+        .ok_or("invalid checked foreign header")?;
         let route = match function.contained {
             None => Route::Native(thunk(
                 object,
@@ -290,11 +297,11 @@ fn contained_call(
         1,
     )?;
     let name = data::bytes(object, None, function.c_symbol.as_bytes().to_vec(), 1)?;
-    let mut bytes = vec![0; v3::CALL_BYTES];
-    bytes[v3::CALL_NAME_LEN..v3::CALL_NAME_LEN + 8]
+    let mut bytes = vec![0; v4::CALL_BYTES];
+    bytes[v4::CALL_NAME_LEN..v4::CALL_NAME_LEN + 8]
         .copy_from_slice(&(function.c_symbol.len() as u64).to_le_bytes());
-    bytes[v3::CALL_COUNT..v3::CALL_COUNT + 8].copy_from_slice(&(count as u64).to_le_bytes());
-    bytes[v3::CALL_RESULT] = match parsed.result {
+    bytes[v4::CALL_COUNT..v4::CALL_COUNT + 8].copy_from_slice(&(count as u64).to_le_bytes());
+    bytes[v4::CALL_RESULT] = match parsed.result {
         Return::Unit => abi::CONTAINED_RESULT_UNIT,
         Return::Scalar(Scalar::I64 | Scalar::U64) => abi::CONTAINED_RESULT_I64,
         Return::Scalar(Scalar::F32) => abi::CONTAINED_RESULT_F32,
@@ -302,15 +309,15 @@ fn contained_call(
         Return::Scalar(_) => abi::CONTAINED_RESULT_I32,
         Return::New(_) => abi::CONTAINED_RESULT_NEW,
     };
-    bytes[v3::CALL_RELEASE] = u8::from(release);
+    bytes[v4::CALL_RELEASE] = u8::from(release);
     let mut data = DataDescription::new();
     data.define(bytes.into_boxed_slice());
     data.set_align(8);
     for (offset, id) in [
-        (v3::CALL_MODULE, module),
-        (v3::CALL_NAME, name),
-        (v3::CALL_PARAMETERS, params),
-        (v3::CALL_TYPES, types),
+        (v4::CALL_MODULE, module),
+        (v4::CALL_NAME, name),
+        (v4::CALL_PARAMETERS, params),
+        (v4::CALL_TYPES, types),
     ] {
         let global = object.declare_data_in_data(id, &mut data);
         data.write_data_addr(offset, global, 0);
@@ -320,7 +327,7 @@ fn contained_call(
             .get(kind)
             .ok_or_else(|| format!("FFI-5: no reached release for {kind}"))?;
         let global = object.declare_data_in_data(id, &mut data);
-        data.write_data_addr(v3::CALL_NEW, global, 0);
+        data.write_data_addr(v4::CALL_NEW, global, 0);
     }
     define(object, &format!("hirsel.contained.call.{index}"), &data)
 }
@@ -530,6 +537,7 @@ fn slot(
         }))
         .collect();
     let (results, dest) = match parsed.result {
+        _ if matches!(runtime, Runtime::Contained) => (vec![], Some(TypeId(0))),
         Return::Unit => (vec![], None),
         Return::Scalar(s) => (vec![hirsel_core_ir::Result_::Value(Ty::Scalar(s))], None),
         Return::New(_) => (vec![], Some(TypeId(0))),
@@ -583,8 +591,10 @@ fn slot(
         }
     }
     let result = f.stack(8, 3);
-    let zero = f.constant(0);
-    f.store(zero, result, 0);
+    if matches!(runtime, Runtime::Foreign) {
+        let zero = f.constant(0);
+        f.store(zero, result, 0);
+    }
     let descriptor = f.address(descriptor);
     let status = match runtime {
         Runtime::Foreign => f.value_call(
@@ -604,79 +614,32 @@ fn slot(
                 result,
                 site,
             ];
-            f.value_call(v3::CALL_SYMBOL, I8, &args)?
+            f.value_call(v4::CALL_SYMBOL, I8, &args)?
         }
     };
-    let bits = f.load(I64, result, 0);
-    match parsed.result {
-        Return::Unit => sig.return_(&mut f.b, &[status], None),
-        Return::Scalar(s) => {
-            let value = from_word(&mut f, bits, scalar_type(s));
-            sig.return_(&mut f.b, &[value, status], None);
-        }
-        Return::New(_) => {
-            let (failed, done) = f.if_nonzero(status);
-            f.b.switch_to_block(failed);
-            sig.return_(&mut f.b, &[status], None);
-            f.b.switch_to_block(done);
-            option(&mut f, incoming[1], bits)?;
-            sig.return_(&mut f.b, &[status], None);
+    if matches!(runtime, Runtime::Contained) {
+        outcome::deliver(&mut f, parsed.result, incoming[1], status, result)?;
+    } else {
+        let bits = f.load(I64, result, 0);
+        match parsed.result {
+            Return::Unit => sig.return_(&mut f.b, &[status], None),
+            Return::Scalar(s) => {
+                let value = from_word(&mut f, bits, scalar_type(s));
+                sig.return_(&mut f.b, &[value, status], None);
+            }
+            Return::New(_) => {
+                let (failed, done) = f.if_nonzero(status);
+                f.b.switch_to_block(failed);
+                sig.return_(&mut f.b, &[status], None);
+                f.b.switch_to_block(done);
+                outcome::option(&mut f, incoming[1], bits)?;
+                sig.return_(&mut f.b, &[status], None);
+            }
         }
     }
     f.b.seal_all_blocks();
     f.b.finalize(f.object.target_config());
     unwind.define(object, id, &mut context).map_err(error)
-}
-
-fn option(f: &mut Code<'_, '_>, dest: Value, bits: Value) -> Result<()> {
-    let shape = Shape {
-        presentation: Default::default(),
-        name: "Option[foreign.Ptr]".into(),
-        repr: Repr::Own,
-        carried: Carried::Address,
-        body: Body::Variant(vec![
-            Case {
-                name: "None".into(),
-                fields: vec![],
-            },
-            Case {
-                name: "Some".into(),
-                fields: vec![Field {
-                    name: "0".into(),
-                    ty: FieldTy::Scalar(Scalar::U64),
-                }],
-            },
-        ]),
-        finalizer: None,
-        clone: None,
-        codec: None,
-        key_codec: None,
-        grant: 0,
-        send: true,
-        held: None,
-    };
-    let recipes = hirsel_core_layout::compute(&[hirsel_core_layout::Row::new(shape)])
-        .map_err(|e| format!("{e:?}"))?;
-    let Layout::Fixed(layout) = &recipes[0].layout else {
-        unreachable!("the synthetic C return shape is a fixed record of integer fields")
-    };
-    let tag = layout.tag.expect("Option with a u64 field has a tag");
-    let none = f.constant(hirsel_core_layout::case_word(&tag, 0).unwrap());
-    let some = f.constant(hirsel_core_layout::case_word(&tag, 1).unwrap());
-    let case = f.b.ins().select(bits, some, none);
-    let width = match tag.width {
-        1 => I8,
-        2 => ir::types::I16,
-        4 => I32,
-        8 => I64,
-        _ => unreachable!(
-            "C result words are constructed with widths of one, two, four or eight bytes"
-        ),
-    };
-    let case = from_word(f, case, width);
-    f.store(case, dest, tag.offset as i32);
-    f.store(bits, dest, layout.offsets[1][0] as i32);
-    Ok(())
 }
 
 fn scalar_type(scalar: Scalar) -> ir::Type {

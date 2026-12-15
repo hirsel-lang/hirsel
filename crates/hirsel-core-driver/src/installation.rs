@@ -404,6 +404,10 @@ pub fn check_runtime(path: &Path, bytes: &[u8], recording: bool) -> io::Result<(
 /// table: the GNU `/` or `/SYM64/` member, or a BSD (Darwin) `__.SYMDEF`
 /// member, whose names carry Mach-O's leading underscore.
 pub fn archive_defines_symbol(bytes: &[u8], symbol: &[u8]) -> bool {
+    archive_has_symbol(bytes, |name| name == symbol)
+}
+
+fn archive_has_symbol(bytes: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
     if !bytes.starts_with(b"!<arch>\n") {
         return false;
     }
@@ -449,16 +453,14 @@ pub fn archive_defines_symbol(bytes: &[u8], symbol: &[u8]) -> bool {
                 .is_some_and(|names| {
                     names
                         .split(|&b| b == 0)
-                        .any(|s| s.strip_prefix(b"_") == Some(symbol))
+                        .any(|s| s.strip_prefix(b"_").is_some_and(&matches))
                 });
         }
         if name.starts_with(b"/ ") && data.len() >= 4 {
             let count = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
             let strings_start = 4 + count * 4;
             if strings_start <= data.len() {
-                return data[strings_start..]
-                    .split(|&b| b == 0)
-                    .any(|s| s == symbol);
+                return data[strings_start..].split(|&b| b == 0).any(&matches);
             }
         } else if name.starts_with(b"/SYM64/ ") && data.len() >= 8 {
             let count = usize::try_from(u64::from_be_bytes(data[0..8].try_into().unwrap()));
@@ -466,7 +468,7 @@ pub fn archive_defines_symbol(bytes: &[u8], symbol: &[u8]) -> bool {
                 && let Some(strings_start) = count.checked_add(1).and_then(|n| n.checked_mul(8))
                 && let Some(names) = data.get(strings_start..)
             {
-                return names.split(|&b| b == 0).any(|s| s == symbol);
+                return names.split(|&b| b == 0).any(&matches);
             }
         }
         at = data_end + (size & 1);
@@ -479,9 +481,15 @@ pub fn archive_defines_symbol(bytes: &[u8], symbol: &[u8]) -> bool {
 /// contained call entry. This checks an archive against the slot it was
 /// given for; a link's requirement comes from its checked reach alone.
 pub fn check_runtime_engine(path: &Path, bytes: &[u8], engine: Engine) -> io::Result<()> {
-    let call = hirsel_core_layout::abi_layout::contained_v3::CALL_SYMBOL.as_bytes();
-    let contained = archive_defines_symbol(bytes, call);
-    if contained == (engine == Engine::Contained) {
+    let call = hirsel_core_layout::abi_layout::contained_v4::CALL_SYMBOL;
+    let valid = match engine {
+        Engine::Contained => archive_defines_symbol(bytes, call.as_bytes()),
+        // Older contained archives must not masquerade as the base engine.
+        Engine::Base => {
+            !archive_has_symbol(bytes, |s| s.starts_with(b"hirsel_core_contained_call_v"))
+        }
+    };
+    if valid {
         return Ok(());
     }
     let required = match engine {
@@ -489,7 +497,7 @@ pub fn check_runtime_engine(path: &Path, bytes: &[u8], engine: Engine) -> io::Re
         Engine::Base => "without the contained module engine",
     };
     Err(io::Error::other(format!(
-        "this slot requires a runtime archive {required} (hirsel_core_contained_call_v3): {}",
+        "this slot requires a runtime archive {required} ({call}): {}",
         path.display()
     )))
 }

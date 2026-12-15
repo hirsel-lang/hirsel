@@ -5,10 +5,10 @@ use crate::normal::{
     wire::{Read, Wire, invalid},
 };
 use hirsel_core_ids::ContentHash;
-use hirsel_core_layout::abi_layout::contained_v3::{self, Lane};
+use hirsel_core_layout::abi_layout::contained_v4::{self, Lane};
 
-pub const CONTAINED_IMPORTS_VERSION: u64 = 1;
-pub const CONTAINED_IMPORTS_ABI: u64 = 3;
+pub const CONTAINED_IMPORTS_VERSION: u64 = 2;
+pub const CONTAINED_IMPORTS_ABI: u64 = contained_v4::VERSION as u64;
 pub const CONTAINED_IMPORTS_METER: u64 = 1;
 
 /// FFI-16: a contained module's import table. `state` is the PROG-9 type text
@@ -26,6 +26,7 @@ pub struct ContainedImport {
     pub field: String,
     pub params: Vec<Lane>,
     pub result: Option<Lane>,
+    pub requesting: bool,
     pub target: MemberBinding,
 }
 
@@ -47,7 +48,8 @@ impl ContainedImports {
             text(bytes, &row.field);
             uleb(bytes, row.params.len() as u64);
             bytes.extend(row.params.iter().map(|lane| lane.tag()));
-            bytes.push(row.result.map_or(contained_v3::RESULT_UNIT, Lane::tag));
+            bytes.push(row.result.map_or(contained_v4::RESULT_UNIT, Lane::tag));
+            bytes.push(u8::from(row.requesting));
             row.target.encode(bytes);
         }
     }
@@ -80,7 +82,7 @@ impl ContainedImports {
                 .map(|&tag| lane(tag))
                 .collect::<Result<_, _>>()?;
             let result = match input.take(1)?[0] {
-                contained_v3::RESULT_UNIT => None,
+                contained_v4::RESULT_UNIT => None,
                 tag => Some(lane(tag)?),
             };
             Ok(ContainedImport {
@@ -88,6 +90,11 @@ impl ContainedImports {
                 field,
                 params,
                 result,
+                requesting: match input.take(1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("invalid contained request authority")),
+                },
                 target: MemberBinding::decode(input)?,
             })
         })?;
@@ -100,6 +107,6 @@ impl ContainedImports {
     pub fn digest(&self) -> ContentHash {
         let mut bytes = Vec::new();
         self.encode(&mut bytes);
-        ContentHash::of_parts("hirsel.contained-imports.v1", [&bytes[..]])
+        ContentHash::of_parts("hirsel.contained-imports.v2", [&bytes[..]])
     }
 }

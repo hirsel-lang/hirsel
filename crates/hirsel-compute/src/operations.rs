@@ -234,8 +234,6 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::Crc32
         | RtOp::Crc32c
         | RtOp::Crc64Nvme
-        | RtOp::GuestExit
-        | RtOp::GuestTrap
         | RtOp::Mldsa65Verify
         // A prepared step's reserve lives in the native kernel (PACK-14).
         | RtOp::IsolateEnter { reserve: true }

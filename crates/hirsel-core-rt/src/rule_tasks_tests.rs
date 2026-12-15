@@ -261,3 +261,41 @@ fn conc8_aligned_result_survives_another_spawn_during_cleanup() {
 
     assert_eq!(recorded(root, None).0, 41);
 }
+
+#[test]
+fn contained_import_settlement_replays_with_no_extra_scheduler_event() {
+    use hirsel_rt_kernel::steps;
+    unsafe extern "C" fn settle<const IMPORT: bool>(
+        ctx: *mut Context,
+        out: *mut u8,
+        _: *mut u8,
+    ) -> u8 {
+        // SAFETY: the root owns its lexical bound, callback window and output.
+        unsafe {
+            let mut slot = steps::Slot::new();
+            assert!(steps::hirsel_core_step_enter(ctx, slot.get(), 4096));
+            if IMPORT {
+                assert!(steps::contained_checkpoint(ctx, 71));
+                steps::enter_import(&mut *ctx);
+            }
+            assert!(steps::take_many(ctx, 1, 71));
+            assert!(steps::take_many(ctx, 2048, 72));
+            if IMPORT {
+                steps::leave_import(&mut *ctx);
+                assert!(steps::contained_checkpoint(ctx, 71));
+            }
+            out.cast::<u64>().write(steps::remaining(&*ctx).unwrap());
+            steps::leave(&mut *ctx);
+            assert!((*ctx).causes.is_empty());
+        }
+        0
+    }
+
+    let (left, first) = recorded(settle::<true>, None);
+    let (again, replay) = recorded(settle::<true>, Some(first.choices.clone()));
+    let (plain, reference) = recorded(settle::<false>, None);
+    assert_eq!([left, again, plain], [2047; 3]);
+    assert_eq!(first.events, replay.events);
+    assert_eq!(first.events, reference.events);
+    assert_eq!(first.choices, reference.choices);
+}

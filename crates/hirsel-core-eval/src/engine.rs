@@ -484,7 +484,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 }
                 return Err(Stop::Chained);
             }
-            RtOp::GuestExit | RtOp::GuestTrap => return Err(Stop::Run(PureStop::Foreign)),
             RtOp::CauseNext => vec![self.load(a[0] + CELL_NEXT, 8)],
             RtOp::CauseValue => vec![a[0]],
             RtOp::IsolateEnter { reserve } => {
