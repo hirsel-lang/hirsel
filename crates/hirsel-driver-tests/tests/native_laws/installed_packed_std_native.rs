@@ -134,9 +134,9 @@ fn installed_packed_std_members(work: &Path) {
         let built = build
             .unwrap_or_else(|error| panic!("{error:?}, differing owner {:?}", selection.mismatch));
         assert_eq!(selection.mismatch, None);
-        // An unchanged Place takes every recorded std root but those reaching
-        // a member it enters. Its class helpers are private copies, so the
-        // originals they project keep their recorded code.
+        // An unchanged Place takes every recorded std root but those whose
+        // parts link a member it enters. Its class helpers are private copies,
+        // so the originals they project keep their recorded code.
         assert!(
             (selection.blocked.iter()).all(|(_, row)| row.contains("kind=entered")),
             "{:?}",
@@ -158,6 +158,9 @@ fn installed_packed_std_members(work: &Path) {
                 .packed_roots
                 .is_disjoint(&selection.residual_roots)
         );
+        // The program lowers only what it enters and what its own units call:
+        // a unit only recorded parts call comes linked inside them.
+        assert!(selection.uncalled.is_empty(), "{:?}", selection.uncalled);
         assert!(
             selection
                 .residual_roots

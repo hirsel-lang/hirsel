@@ -1,9 +1,11 @@
 //! Which parts of an installed packed record a program takes. Every member
-//! the program admits under another owner, every member the Place enters,
-//! and every member with a changed site seeds a walk over the reverse edges
-//! of members and parts. A Place's class helpers are private copies, so the
-//! originals they project keep their recorded code. A part survives when the walk never
-//! reaches it; a lent module, only when it reaches none of its members.
+//! the program admits under another owner and every member with a changed
+//! site seeds a walk over the reverse edges of members and parts; every
+//! member the Place enters, which the program defines itself, seeds a walk
+//! over the parts that define it or link against those. A Place's class
+//! helpers are private copies, so the originals they project keep their
+//! recorded code. A part survives when no walk reaches it; a lent module,
+//! only when they reach none of its members.
 use super::*;
 use std::collections::VecDeque;
 
@@ -109,30 +111,29 @@ pub(super) fn select(record: &StdRecord, program: &Program<'_>) -> io::Result<Se
     for (at, unit) in record.units.iter().enumerate() {
         let owner = (program.owner)(&unit.identity, unit.owner)?;
         present[at] = owner.is_some();
-        let blocker = if program.entered.binary_search(&unit.identity).is_ok() {
-            Some(Blocker::Entered)
-        } else {
-            match owner {
-                None => None,
-                Some(actual) if actual != unit.owner => Some(Blocker::Owner {
-                    expected: unit.owner,
+        let changed = match owner {
+            None => None,
+            Some(actual) if actual != unit.owner => Some(Blocker::Owner {
+                expected: unit.owner,
+                actual,
+            }),
+            Some(_) => unit.files.iter().find_map(|&f| {
+                let (file, expected) = files[f as usize];
+                changed_files[f as usize].map(|actual| Blocker::Site {
+                    file: file.to_owned(),
+                    expected,
                     actual,
-                }),
-                Some(_) => unit.files.iter().find_map(|&f| {
-                    let (file, expected) = files[f as usize];
-                    changed_files[f as usize].map(|actual| Blocker::Site {
-                        file: file.to_owned(),
-                        expected,
-                        actual,
-                    })
-                }),
-            }
+                })
+            }),
         };
+        let blocker = changed.or_else(|| {
+            (program.entered.binary_search(&unit.identity).is_ok()).then_some(Blocker::Entered)
+        });
         if let Some(blocker) = blocker {
             seeds.insert(at, blocker);
         }
     }
-    let affected = reach(record, seeds.keys().copied());
+    let affected = reach(record, &seeds);
     let blocked = (record.roots.iter())
         .filter_map(|root| {
             let at = member(record, &root.identity);
@@ -201,11 +202,14 @@ struct Reached {
     via: Vec<Option<Option<usize>>>,
 }
 
-/// Nodes are members, then parts, then modules. A member reaches its
-/// callers, the parts that define it, and its modules; a module reaches
+/// Nodes are members, then parts, then modules. A changed member reaches
+/// its callers, the parts that define it, and its modules; a module reaches
 /// the parts that consume it; a part reaches the parts that name it and the
-/// member it defines.
-fn reach(record: &StdRecord, seeds: impl Iterator<Item = usize>) -> Reached {
+/// member it defines. An entered member keeps its code but the program
+/// defines it, so it reaches only the parts that define it, and a part only
+/// the parts that name it and its member: a part that took its code inline
+/// or through its module still holds that same code.
+fn reach(record: &StdRecord, seeds: &BTreeMap<usize, Blocker>) -> Reached {
     let units = record.units.len();
     let modules = units + record.parts.len();
     let mut reverse = vec![Vec::new(); modules + record.modules.len()];
@@ -227,6 +231,7 @@ fn reach(record: &StdRecord, seeds: impl Iterator<Item = usize>) -> Reached {
             }
         }
     }
+    let mut linked = vec![Vec::new(); modules];
     for (p, part) in record.parts.iter().enumerate() {
         for edge in &part.edges {
             let from = match *edge {
@@ -235,22 +240,32 @@ fn reach(record: &StdRecord, seeds: impl Iterator<Item = usize>) -> Reached {
                 Edge::Private(q) | Edge::Shared(q) | Edge::Imported(q) => units + q as usize,
             };
             reverse[from].push(units + p);
+            if !matches!(edge, Edge::Module) {
+                linked[from].push(units + p);
+            }
         }
         if let Some(at) = part.unit {
             reverse[units + p].push(at as usize);
+            linked[units + p].push(at as usize);
         }
     }
     let mut via = vec![None; reverse.len()];
-    let mut queue = VecDeque::new();
-    for seed in seeds {
-        via[seed] = Some(None);
-        queue.push_back(seed);
-    }
-    while let Some(node) = queue.pop_front() {
-        for &consumer in &reverse[node] {
-            if via[consumer].is_none() {
-                via[consumer] = Some(Some(node));
-                queue.push_back(consumer);
+    // A changed member's walk runs first, so a seed it reaches keeps that
+    // witness.
+    for (entered, edges) in [(false, &reverse), (true, &linked)] {
+        let mut queue = VecDeque::new();
+        for (&seed, blocker) in seeds {
+            if (*blocker == Blocker::Entered) == entered && via[seed].is_none() {
+                via[seed] = Some(None);
+                queue.push_back(seed);
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            for &consumer in edges.get(node).into_iter().flatten() {
+                if via[consumer].is_none() {
+                    via[consumer] = Some(Some(node));
+                    queue.push_back(consumer);
+                }
             }
         }
     }
@@ -433,6 +448,32 @@ mod laws {
                 id("client_b"),
                 Witness {
                     path: path(&["client_b"]),
+                    blocker: Blocker::Entered,
+                },
+            )]
+        );
+    }
+
+    #[test]
+    fn an_entered_member_drops_only_the_parts_linking_its_definition() {
+        let mut record = record();
+        // `client_b`'s part calls `ctl`'s by name; `client_a`'s inlined it.
+        record.parts[1].edges.push(Edge::Imported(4));
+        let chosen = run(&record, &ADMITTED, "b", &[id("ctl")]);
+        assert_eq!(chosen.roots, [true, false, true]);
+        assert_eq!(chosen.parts, [true, false, true, true, false]);
+        assert_eq!(chosen.lent, [false, false, true]);
+        assert_eq!(
+            chosen.blocked,
+            [(
+                id("client_b"),
+                Witness {
+                    path: vec![
+                        id("client_b").definition.to_string(),
+                        format!("part:{}", id("client_b").symbol()),
+                        format!("part:{}", id("ctl").symbol()),
+                        id("ctl").definition.to_string(),
+                    ],
                     blocker: Blocker::Entered,
                 },
             )]

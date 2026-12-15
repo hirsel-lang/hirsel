@@ -13,6 +13,9 @@ pub struct Trace {
     pub matched: BTreeMap<Identity, ContentHash>,
     pub packed_roots: BTreeSet<Identity>,
     pub residual_roots: BTreeSet<Identity>,
+    /// Each residual unit the Place neither enters nor calls from another
+    /// residual unit.
+    pub uncalled: BTreeSet<Identity>,
     pub mismatch: Option<Identity>,
     pub blocked: Vec<(Identity, String)>,
     change_site: Option<Identity>,
@@ -140,11 +143,23 @@ pub(super) fn blocked<'a>(rows: impl Iterator<Item = &'a (Identity, selection::W
     });
 }
 
-pub(in crate::native) fn residual_roots<'a>(roots: impl Iterator<Item = &'a Identity>) {
+pub(in crate::native) fn residual_roots(units: &BTreeMap<Identity, Unit>, entered: &[Identity]) {
     TRACE.with_borrow_mut(|trace| {
-        if let Some(trace) = trace {
-            trace.residual_roots.extend(roots.cloned());
+        let Some(trace) = trace else { return };
+        let mut called: BTreeSet<Identity> = entered.iter().cloned().collect();
+        for (identity, unit) in units {
+            let module = unit.unbound();
+            called.extend(
+                (module.functions.iter())
+                    .filter(|function| function.body.is_none())
+                    .map(|function| module.identity(function.instance))
+                    .filter(|callee| callee != identity),
+            );
         }
+        trace.residual_roots.extend(units.keys().cloned());
+        trace
+            .uncalled
+            .extend(units.keys().filter(|id| !called.contains(*id)).cloned());
     });
 }
 
