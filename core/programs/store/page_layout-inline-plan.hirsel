@@ -1,9 +1,16 @@
-// Edits arrive in key order. Each touched page appears once, and each child
-// occurs in the order of its first edited key.
-pub opaque type InlinePlan {
+type InlineLevel {
     slot: u64,
     stamp: u64,
     children_first: bool,
+    map_page: bool
+}
+
+// A plan holds a unary path through its first fork or leaf. Longer paths
+// continue in children, in the order of their first edited keys.
+pub opaque type InlinePlan {
+    path: Inline[InlineLevel, 5],
+    shadows: Inline[Option[Arc[Page]], 5],
+    depth: u64,
     children: List[InlinePlan],
     first_row: Option[(u64, page_inline.Fit)],
     rest_rows: List[(u64, page_inline.Fit)],
@@ -17,15 +24,14 @@ pub opaque type InlinePlan {
     leaf_first_locked: bool,
     prefix_ok: bool,
     grew: bool,
-    buffer: Option[Bytes],
-    shadow: Option[Arc[Page]]
+    buffer: Option[Bytes]
 }
 
 pub fn inline_plan(slot: u64) -> InlinePlan noalloc {
     InlinePlan(
-        slot: slot,
-        stamp: 0,
-        children_first: false,
+        path: [InlineLevel(slot: slot, stamp: 0, children_first: false, map_page: false); 5],
+        shadows: [None, None, None, None, None],
+        depth: 0,
         children: list.new(),
         first_row: None,
         rest_rows: list.new(),
@@ -40,7 +46,6 @@ pub fn inline_plan(slot: u64) -> InlinePlan noalloc {
         prefix_ok: true,
         grew: false,
         buffer: None,
-        shadow: None,
     )
 }
 
@@ -91,6 +96,17 @@ fn record_inline_fit(mut plan: InlinePlan, row: u64, fit: page_inline.Fit) {
     }
 }
 
+fn fork_inline_path(mut plan: InlinePlan, depth: u64) {
+    let root_slot = plan.path[0u64].slot
+    let mut previous = replace(mut plan, inline_plan(root_slot))
+    plan.depth = depth
+    plan.path = previous.path
+    previous.depth -= depth + 1
+    inline.copy_within(mut previous.path, depth + 1, 0, previous.depth + 1)
+    plan.children = list.with_capacity(2)
+    list.push(mut plan.children, take previous)
+}
+
 pub fn plan_inline_row(
     mut plan: InlinePlan,
     root: Arc[Page],
@@ -104,20 +120,51 @@ pub fn plan_inline_row(
     path: Option[page_inline.RowPath],
     mut charge_bytes: u64,
 ) -> bool {
+    plan_at(
+        mut plan,
+        0,
+        root,
+        collection,
+        key,
+        data,
+        inline,
+        row,
+        batch,
+        sibling,
+        path,
+        mut charge_bytes,
+    )
+}
+
+fn plan_at(
+    mut plan: InlinePlan,
+    depth: u64,
+    root: Arc[Page],
+    collection: Bytes,
+    key: Bytes,
+    data: Option[View[Bytes]],
+    inline: u64,
+    row: u64,
+    batch: bool,
+    sibling: bool,
+    path: Option[page_inline.RowPath],
+    mut charge_bytes: u64,
+) -> bool {
     let image = image_of(root)
     let map_page = key_domain(image) == CollectionMap
-    let fresh = list.len(plan.children) == 0 && option.is_none(plan.first_row)
+    let n = list.len(plan.children)
+    let fresh = depth == plan.depth && n == 0 && option.is_none(plan.first_row)
     if fresh {
-        plan.capacity = list.len(root.image.raw)
+        plan.path[depth].map_page = map_page
         charge_bytes += inline_copy_charge(root)
-        plan.children_first = batch && !map_page
-        if plan.children_first
+        plan.path[depth].children_first = batch && !map_page
+        if plan.path[depth].children_first
             && sibling
             && (list.len(payload(image)) < TARGET / 4 || (level(image) != 0 && count(image) == 1)) {
             return false
         }
         // The sorted batch reducer also joins a unary untouched sibling.
-        if plan.children_first && level(image) > 1 && count(image) > 1 {
+        if plan.path[depth].children_first && level(image) > 1 && count(image) > 1 {
             for slot in 0u64 .. count(image) {
                 let Some(HotPage(kid)) = child_slot(root, slot) else {
                     return false
@@ -128,42 +175,26 @@ pub fn plan_inline_row(
             }
         }
     }
-    if map_page && level(image) == 0 {
-        let n = list.len(plan.children)
-        if n != 0 {
-            let last = n - 1
-            let prev_slot = plan.children[last].slot
-            if leaf_key_matches(image, prev_slot, collection) {
-                let Some(HotPage(kid)) = child_slot(root, prev_slot) else {
-                    return false
-                }
-                return plan_inline_row(
-                    mut plan.children[last],
-                    kid,
-                    collection,
-                    key,
-                    data,
-                    inline,
-                    row,
-                    batch,
-                    false,
-                    path,
-                    mut charge_bytes,
-                )
-            }
-        }
+    let last = if depth < plan.depth {
+        Some(plan.path[depth + 1].slot)
+    } else if n != 0 {
+        Some(plan.children[n - 1].path[0u64].slot)
+    } else {
+        None
     }
-    // Stream edits are strictly increasing. Once the run reaches the
-    // last child or passes the original leaf, later keys stay there.
-    let children = list.len(plan.children)
-    let location: page_inline.Location = if !fresh
+    let location: page_inline.Location = if map_page
+        && level(image) == 0
+        && option.is_some(last)
+        && leaf_key_matches(image, option.unwrap(last), collection) {
+        Below(option.unwrap(last), false, path)
+    } else if !fresh
         && key_domain(image) == Unprefixed
-        && children != 0
-        && plan.children[children - 1].slot + 1 == count(image) {
+        && option.is_some(last)
+        && option.unwrap(last) + 1 == count(image) {
         Below(count(image) - 1, count(image) > 1, None)
     } else if !fresh
         && key_domain(image) == Unprefixed
-        && children == 0
+        && option.is_none(last)
         && int.widen(plan.leaf_scanned_orig) == count(image) {
         AtRow(count(image), false)
     } else {
@@ -175,13 +206,39 @@ pub fn plan_inline_row(
             let Some(HotPage(kid)) = child_slot(root, slot) else {
                 return false
             }
-            let n = list.len(plan.children)
-            if n == 0 || plan.children[n - 1].slot != slot {
+            if (fresh && depth < 4) || (depth < plan.depth && last == Some(slot)) {
+                if fresh {
+                    plan.depth += 1
+                    plan.path[depth + 1].slot = slot
+                }
+                return plan_at(
+                    mut plan,
+                    depth + 1,
+                    kid,
+                    collection,
+                    key,
+                    data,
+                    inline,
+                    row,
+                    batch,
+                    siblings,
+                    remaining,
+                    mut charge_bytes,
+                )
+            }
+            if depth < plan.depth {
+                fork_inline_path(mut plan, depth)
+            }
+            if last != Some(slot) {
+                if fresh {
+                    plan.children = list.with_capacity(1)
+                }
                 list.push(mut plan.children, inline_plan(slot))
             }
-            let last = list.len(plan.children) - 1
-            return plan_inline_row(
-                mut plan.children[last],
+            let at = list.len(plan.children) - 1
+            return plan_at(
+                mut plan.children[at],
+                0,
                 kid,
                 collection,
                 key,
@@ -204,6 +261,7 @@ pub fn plan_inline_row(
         return false
     }
     if option.is_none(plan.first_row) {
+        plan.capacity = list.len(root.image.raw)
         plan.leaf_count = int.truncate(orig_n)
         plan.leaf_heap = int.truncate(u32_at(payload(image), 16))
         if !batch {
@@ -347,22 +405,27 @@ pub fn stamp_inline_plan(mut plan: InlinePlan, mut next: u64) -> Result[(), Erro
     if option.is_none(plan.first_row) && list.len(plan.children) == 0 {
         return Ok(())
     }
-    if !plan.children_first {
-        plan.stamp = next
-        let Some(after) = int.checked_add(next, 1) else {
-            return Error(StampLimit)
+    for i in 0u64 .. plan.depth + 1 {
+        if !plan.path[i].children_first {
+            plan.path[i].stamp = next
+            let Some(after) = int.checked_add(next, 1) else {
+                return Error(StampLimit)
+            }
+            next = after
         }
-        next = after
     }
     for i in 0 .. list.len(plan.children) {
         stamp_inline_plan(mut plan.children[i], mut next)?
     }
-    if plan.children_first {
-        plan.stamp = next
-        let Some(after) = int.checked_add(next, 1) else {
-            return Error(StampLimit)
+    for i in 0u64 .. plan.depth + 1 {
+        let at = plan.depth - i
+        if plan.path[at].children_first {
+            plan.path[at].stamp = next
+            let Some(after) = int.checked_add(next, 1) else {
+                return Error(StampLimit)
+            }
+            next = after
         }
-        next = after
     }
     Ok(())
 }
@@ -387,10 +450,11 @@ pub fn inline_preserves_slots(plan: InlinePlan) -> bool noalloc {
 }
 
 pub fn inline_shadow_pages(plan: InlinePlan) -> u64 noalloc {
-    let mut copied = if let Some(_) = plan.shadow {
-        1u64
-    } else {
-        0u64
+    let mut copied = 0u64
+    for i in 0u64 .. plan.depth + 1 {
+        if let Some(_) = plan.shadows[i] {
+            copied += 1
+        }
     }
     for kid in plan.children {
         copied += inline_shadow_pages(kid)
@@ -426,17 +490,32 @@ pub fn inline_visit_hot_pages(
     plan: InlinePlan,
     visit: scoped fn(Arc[Page]) -> bool,
 ) -> bool {
+    let mut start = 0u64
+    // A collection visitor starts below any map levels on the same path.
+    if key_domain(root.image) == Collection {
+        while start < plan.depth && plan.path[start].map_page limit plan.depth {
+            start += 1
+        }
+    }
+    visit_hot_at(root, plan, start, visit)
+}
+
+fn visit_hot_at(
+    root: Arc[Page],
+    plan: InlinePlan,
+    depth: u64,
+    visit: scoped fn(Arc[Page]) -> bool,
+) -> bool {
     if !visit(root) {
         return false
     }
-    for kid_plan in plan.children {
-        match root.kids[kid_plan.slot] {
-            HotPage(kid) => {
-                if !inline_visit_hot_pages(kid, kid_plan, visit) {
-                    return false
-                }
-            },
-            ColdPage(_) => fail("page: inline path is resident"),
+    if depth < plan.depth {
+        let slot = plan.path[depth + 1].slot
+        return visit_hot_at(hot_child(root.kids[slot]), plan, depth + 1, visit)
+    }
+    for kid in plan.children {
+        if !visit_hot_at(hot_child(root.kids[kid.path[0u64].slot]), kid, 0, visit) {
+            return false
         }
     }
     true
@@ -447,36 +526,39 @@ pub fn inline_visit_collection_roots(
     plan: InlinePlan,
     visit: scoped fn(Arc[Page], View[Bytes], InlinePlan) -> bool,
 ) -> bool {
-    let image = image_of(root)
-    if key_domain(image) != CollectionMap {
-        return true
+    key_domain(root.image) != CollectionMap || visit_map_at(root, plan, 0, visit)
+}
+
+fn visit_map_at(
+    root: Arc[Page],
+    plan: InlinePlan,
+    depth: u64,
+    visit: scoped fn(Arc[Page], View[Bytes], InlinePlan) -> bool,
+) -> bool {
+    if depth < plan.depth {
+        return visit_map_edge(root, plan, depth + 1, visit)
     }
-    if level(image) != 0 {
-        for kid_plan in plan.children {
-            match root.kids[kid_plan.slot] {
-                HotPage(kid) => {
-                    if !inline_visit_collection_roots(kid, kid_plan, visit) {
-                        return false
-                    }
-                },
-                ColdPage(_) => fail("page: inline collection map is resident"),
-            }
-        }
-        return true
-    }
-    for kid_plan in plan.children {
-        let slot = kid_plan.slot
-        let descriptor = option.unwrap(value_at(root, slot))
-        match root.kids[slot] {
-            HotPage(kid) => {
-                if !visit(kid, descriptor, kid_plan) {
-                    return false
-                }
-            },
-            ColdPage(_) => fail("page: inline collection root is resident"),
+    for kid in plan.children {
+        if !visit_map_edge(root, kid, 0, visit) {
+            return false
         }
     }
     true
+}
+
+fn visit_map_edge(
+    root: Arc[Page],
+    plan: InlinePlan,
+    depth: u64,
+    visit: scoped fn(Arc[Page], View[Bytes], InlinePlan) -> bool,
+) -> bool {
+    let slot = plan.path[depth].slot
+    let kid = hot_child(root.kids[slot])
+    if level(root.image) == 0 {
+        visit(kid, option.unwrap(value_at(root, slot)), plan)
+    } else {
+        visit_map_at(kid, plan, depth, visit)
+    }
 }
 
 fn inline_copy_charge(root: Arc[Page]) -> u64 {
@@ -486,14 +568,21 @@ fn inline_copy_charge(root: Arc[Page]) -> u64 {
         + option.unwrap(charge.seq(bytes[BlobSlot], list.len(root.blobs)))
 }
 
-fn reserve_inline_node(mut page: Page, mut plan: InlinePlan) -> Result[(), Capacity] {
+fn reserve_inline_node(mut page: Page, mut plan: InlinePlan, depth: u64) -> Result[(), Capacity] {
+    if depth < plan.depth {
+        let slot = plan.path[depth + 1].slot
+        match page.kids[slot] {
+            HotPage(mut kid) => return reserve_at(mut kid, mut plan, depth + 1),
+            ColdPage(_) => fail("page: inline path is resident"),
+        }
+    }
     if list.capacity(page.image.raw) < plan.capacity {
         let mut reserved: Bytes = list.new()
         list.try_reserve(mut reserved, plan.capacity)?
         plan.buffer = Some(take reserved)
     }
     for i in 0 .. list.len(plan.children) {
-        let slot = plan.children[i].slot
+        let slot = plan.children[i].path[0u64].slot
         match page.kids[slot] {
             HotPage(mut kid) => reserve_inline_plan(mut kid, mut plan.children[i])?,
             ColdPage(_) => fail("page: inline path is resident"),
@@ -503,13 +592,17 @@ fn reserve_inline_node(mut page: Page, mut plan: InlinePlan) -> Result[(), Capac
 }
 
 pub fn reserve_inline_plan(mut root: Arc[Page], mut plan: InlinePlan) -> Result[(), Capacity] {
-    if plan.stamp == 0 {
+    reserve_at(mut root, mut plan, 0)
+}
+
+fn reserve_at(mut root: Arc[Page], mut plan: InlinePlan, depth: u64) -> Result[(), Capacity] {
+    if plan.path[depth].stamp == 0 {
         return Ok(())
     }
     let probed = arc.with_unique(
         mut root,
         scoped fn(mut page: Page) -> Result[(), Capacity] {
-            reserve_inline_node(mut page, mut plan)
+            reserve_inline_node(mut page, mut plan, depth)
         },
     )
     if let Some(take ready) = take probed {
@@ -523,89 +616,80 @@ pub fn reserve_inline_plan(mut root: Arc[Page], mut plan: InlinePlan) -> Result[
     option.unwrap(arc.with_unique(
         mut shadow,
         scoped fn(mut page: Page) -> Result[(), Capacity] {
-            reserve_inline_node(mut page, mut plan)
+            reserve_inline_node(mut page, mut plan, depth)
         },
     ))?
-    plan.shadow = Some(take shadow)
+    plan.shadows[depth] = Some(take shadow)
     Ok(())
 }
 
 pub type InlineRows = scoped fn(u64, scoped fn(Bytes, Bytes))
 
 pub fn apply_inline_plan(mut root: Arc[Page], mut plan: InlinePlan, source: InlineRows) {
-    if plan.stamp == 0 {
+    apply_at(mut root, mut plan, 0, source)
+}
+
+fn apply_at(mut root: Arc[Page], mut plan: InlinePlan, depth: u64, source: InlineRows) {
+    if plan.path[depth].stamp == 0 {
         return ()
     }
-    if let Some(take shadow) = replace(mut plan.shadow, None) {
+    if let Some(take shadow) = replace(mut plan.shadows[depth], None) {
         root = take shadow
     }
     let _ = option.unwrap(arc.with_unique(
         mut root,
         scoped fn(mut page: Page) {
-            if let Some(take reserved) = replace(mut plan.buffer, None) {
-                let mut raw = take reserved
-                list.append(mut raw, page.image.raw)
-                page.image.raw = take raw
-            }
-            if let Some(write) = plan.first_row {
-                if write.1.delete {
-                    page_inline.delete_canonical(mut page.image.raw, write.1)
-                    changed_totals(mut page, write.1.old_rows, write.1.old_charge, 0, 0)
-                } else {
-                    source(
-                        write.0,
-                        scoped fn(key: Bytes, data: Bytes) {
-                            page_inline.write(mut page.image.raw, key, data, write.1)
-                        },
-                    )
-                    if !write.1.rewrite {
-                        changed_totals(
-                            mut page,
-                            write.1.old_rows,
-                            write.1.old_charge,
-                            1,
-                            write.1.charge,
-                        )
-                    }
+            if depth < plan.depth {
+                apply_edge(mut page, mut plan, depth + 1, source)
+            } else {
+                if let Some(take reserved) = replace(mut plan.buffer, None) {
+                    let mut raw = take reserved
+                    list.append(mut raw, page.image.raw)
+                    page.image.raw = take raw
+                }
+                if let Some(write) = plan.first_row {
+                    apply_write(mut page, write, source)
+                }
+                for write in plan.rest_rows {
+                    apply_write(mut page, write, source)
+                }
+                for i in 0 .. list.len(plan.children) {
+                    apply_edge(mut page, mut plan.children[i], 0, source)
                 }
             }
-            for write in plan.rest_rows {
-                if write.1.delete {
-                    page_inline.delete_canonical(mut page.image.raw, write.1)
-                    changed_totals(mut page, write.1.old_rows, write.1.old_charge, 0, 0)
-                } else {
-                    source(
-                        write.0,
-                        scoped fn(key: Bytes, data: Bytes) {
-                            page_inline.write(mut page.image.raw, key, data, write.1)
-                        },
-                    )
-                    if !write.1.rewrite {
-                        changed_totals(
-                            mut page,
-                            write.1.old_rows,
-                            write.1.old_charge,
-                            1,
-                            write.1.charge,
-                        )
-                    }
-                }
-            }
-            for i in 0 .. list.len(plan.children) {
-                let slot = plan.children[i].slot
-                match page.kids[slot] {
-                    HotPage(mut kid) => apply_inline_plan(mut kid, mut plan.children[i], source),
-                    ColdPage(_) => fail("page: inline path is resident"),
-                }
-                if level(page.image) == 0 {
-                    refresh_collection(mut page, slot)
-                } else {
-                    refresh_child(mut page, slot)
-                }
-            }
-            list.set_word_le(mut page.image.raw, 8, plan.stamp)
+            list.set_word_le(mut page.image.raw, 8, plan.path[depth].stamp)
         },
     ))
+}
+
+fn apply_edge(mut page: Page, mut plan: InlinePlan, depth: u64, source: InlineRows) {
+    let slot = plan.path[depth].slot
+    match page.kids[slot] {
+        HotPage(mut kid) => apply_at(mut kid, mut plan, depth, source),
+        ColdPage(_) => fail("page: inline path is resident"),
+    }
+    if level(page.image) == 0 {
+        refresh_collection(mut page, slot)
+    } else {
+        refresh_child(mut page, slot)
+    }
+}
+
+fn apply_write(mut page: Page, write: (u64, page_inline.Fit), source: InlineRows) {
+    if write.1.delete {
+        page_inline.delete_canonical(mut page.image.raw, write.1)
+        changed_totals(mut page, write.1.old_rows, write.1.old_charge, 0, 0)
+    } else {
+        source(
+            write.0,
+            scoped fn(key: Bytes, data: Bytes) {
+                page_inline.write(mut page.image.raw, key, data, write.1)
+            },
+        )
+        if !write.1.rewrite {
+            changed_totals(mut page, write.1.old_rows, write.1.old_charge, 1, write.1.charge)
+        }
+    }
 }
 
 /// Install a prepared tree without allocating, reusing uniquely held Arcs.
