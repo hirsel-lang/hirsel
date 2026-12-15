@@ -237,6 +237,7 @@ fn release_recipe_canonical_frame() {
             len: 11,
         },
         imports: ContainedImports {
+            state: None,
             rows: vec![ContainedImport {
                 namespace: "host".into(),
                 field: "tick".into(),
@@ -260,7 +261,32 @@ fn release_recipe_canonical_frame() {
     let after = at + 1 + 33;
     wasm.splice(after..after, rows);
     assert_eq!(contained.encode(), wasm);
-    assert_eq!(decode(&wasm), Ok(contained));
+    assert_eq!(decode(&wasm), Ok(contained.clone()));
+    let mut stateful = contained;
+    let ForeignCode::Wasm { imports, .. } = &mut stateful.foreign_modules[0].code else {
+        unreachable!("a contained leaf")
+    };
+    imports.state = Some("lib@1/host/Tally".into());
+    let mut stateful_bytes = wasm.clone();
+    stateful_bytes.splice(
+        after + 3..after + 4,
+        [&[1, 16][..], b"lib@1/host/Tally"].concat(),
+    );
+    assert_eq!(stateful.encode(), stateful_bytes);
+    assert_eq!(decode(&stateful_bytes), Ok(stateful.clone()));
+    let ForeignCode::Wasm { imports, .. } = &mut stateful.foreign_modules[0].code else {
+        unreachable!("a contained leaf")
+    };
+    imports.rows.clear();
+    assert_eq!(
+        decode(&stateful.encode()),
+        Err(invalid("an import-free contained module has host state"))
+    );
+    stateful_bytes[after + 3] = 2;
+    assert_eq!(
+        decode(&stateful_bytes),
+        Err(invalid("unsupported contained host state"))
+    );
     wasm[at] = 2;
     assert_eq!(decode(&wasm), Err(invalid("invalid foreign containment")));
 

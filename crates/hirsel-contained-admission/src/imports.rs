@@ -3,10 +3,12 @@ use hirsel_core_layout::abi_layout::contained_v3::Lane;
 use std::collections::BTreeSet;
 use wasmparser::{FuncType, Import, TypeRef, ValType};
 
-/// The scalar signature of a bound target: its lanes after the guest memory,
-/// and its result, `None` for `()` (FFI-12).
+/// The signature of a bound target (FFI-12): the PROG-9 type text of the host
+/// state it takes first, `None` for unit state, its lanes after the guest
+/// memory, and its result, `None` for `()`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lanes {
+    pub state: Option<String>,
     pub params: Vec<Lane>,
     pub result: Option<Lane>,
 }
@@ -57,7 +59,7 @@ pub(crate) fn walk<B: Bindings>(
 ) -> Result<Vec<ImportRow<B::Target>>, String> {
     let mut seen = BTreeSet::new();
     let mut used = BTreeSet::new();
-    let mut rows = Vec::with_capacity(imports.len());
+    let mut rows: Vec<ImportRow<B::Target>> = Vec::with_capacity(imports.len());
     for (ordinal, import) in imports.iter().enumerate() {
         let refuse = |reason: String| {
             format!(
@@ -99,6 +101,22 @@ pub(crate) fn walk<B: Bindings>(
                 lanes.spelling(),
                 crate::admission::signature(&params, &results),
                 crate::admission::signature(ty.params(), ty.results()),
+            )));
+        }
+        if let Some(first) = rows.first()
+            && first.lanes.state != lanes.state
+        {
+            let takes = |state: &Option<String>| {
+                state
+                    .as_ref()
+                    .map_or("no host state".to_owned(), |s| format!("host state {s}"))
+            };
+            return Err(refuse(format!(
+                "its target takes {}, but the target of ({:?}, {:?}) takes {}",
+                takes(&lanes.state),
+                first.namespace,
+                first.field,
+                takes(&first.lanes.state),
             )));
         }
         bindings.check(&target).map_err(&refuse)?;

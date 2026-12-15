@@ -1,10 +1,10 @@
 //! FFI-11 admission of a pinned contained module against its foreign leaf.
 use crate::{
     AdmissionError,
-    foreign_header::{Abi, Argument, Return},
+    foreign_header::{Abi, Argument, Return, contained_state_refusal},
 };
 pub use hirsel_contained_admission::{Bindings, CheckedModule, Lanes};
-use hirsel_contained_admission::{Export, ValType, admit};
+use hirsel_contained_admission::{Export, Reached, ValType, admit};
 use hirsel_core_ir::release_recipe::{ContainedImports, ForeignLeaf, MemberBinding};
 use hirsel_core_layout::{Scalar, Target};
 
@@ -47,6 +47,7 @@ impl<'a> Bindings for Recorded<'a> {
         self.next += 1;
         Ok((
             Lanes {
+                state: self.table.state.clone(),
                 params: row.params.clone(),
                 result: row.result,
             },
@@ -99,46 +100,38 @@ pub fn admit_with<'a, B: Bindings>(
     bytes: &'a [u8],
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, AdmissionError> {
-    let headers = leaf
-        .functions
-        .iter()
-        .map(|function| {
-            let abi = Abi::parse(&function.header)
-                .ok_or(AdmissionError::Binding("invalid foreign function header"))?;
+    let reached = |state: Option<&str>| {
+        let mut exports = Vec::new();
+        let mut loans = false;
+        for function in &leaf.functions {
+            let site = function.identity.definition.to_string();
+            let abi = Abi::parse(&function.header, state).ok_or_else(|| {
+                let why = contained_state_refusal(&function.header, state)
+                    .unwrap_or_else(|| "is not a contained foreign header".into());
+                format!("FFI-12: {site} {why}")
+            })?;
             let symbol = format!("{}{}", leaf.symbols, function.identity.definition.0.name);
             let (params, results) = wasm_type(&abi);
-            let loans = abi
+            loans |= abi
                 .arguments()
                 .any(|argument| matches!(argument, Argument::List { .. }));
-            Ok((
-                symbol.clone(),
+            exports.push(Export {
+                abi_line: abi.contained_line(&symbol),
+                symbol,
                 params,
                 results,
-                abi.contained_line(&symbol),
-                function.identity.definition.to_string(),
-                loans,
-            ))
-        })
-        .collect::<Result<Vec<_>, AdmissionError>>()?;
-    let reached = headers
-        .iter()
-        .map(|(symbol, params, results, line, site, _)| Export {
-            symbol,
-            params,
-            results,
-            abi_line: line,
-            site,
-        })
-        .collect::<Vec<_>>();
-    let loans = headers.iter().any(|header| header.5);
+                site,
+            });
+        }
+        Ok(Reached { exports, loans })
+    };
     admit(
         bytes,
         pin,
         path,
         &leaf.module.to_string(),
         &leaf.symbols,
-        &reached,
-        loans,
+        reached,
         bindings,
     )
     .map_err(AdmissionError::Refused)

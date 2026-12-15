@@ -11,8 +11,12 @@ pub const CONTAINED_IMPORTS_VERSION: u64 = 1;
 pub const CONTAINED_IMPORTS_ABI: u64 = 3;
 pub const CONTAINED_IMPORTS_METER: u64 = 1;
 
+/// FFI-16: a contained module's import table. `state` is the PROG-9 type text
+/// of the interface's host state `S`, which every bound target takes first,
+/// or `None` for unit state.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContainedImports {
+    pub state: Option<String>,
     pub rows: Vec<ContainedImport>,
 }
 
@@ -30,7 +34,13 @@ impl ContainedImports {
         uleb(bytes, CONTAINED_IMPORTS_VERSION);
         uleb(bytes, CONTAINED_IMPORTS_ABI);
         uleb(bytes, CONTAINED_IMPORTS_METER);
-        bytes.push(0);
+        match &self.state {
+            None => bytes.push(0),
+            Some(state) => {
+                bytes.push(1);
+                text(bytes, state);
+            }
+        }
         uleb(bytes, self.rows.len() as u64);
         for row in &self.rows {
             text(bytes, &row.namespace);
@@ -53,9 +63,11 @@ impl ContainedImports {
         {
             return Err(invalid("unsupported contained import table revision"));
         }
-        if input.take(1)?[0] != 0 {
-            return Err(invalid("unsupported contained host state"));
-        }
+        let state = match input.take(1)?[0] {
+            0 => None,
+            1 => Some(Wire::read(input)?),
+            _ => return Err(invalid("unsupported contained host state")),
+        };
         let lane = |tag: u8| Lane::from_tag(tag).ok_or_else(|| invalid("invalid contained lane"));
         let count = input.count()?;
         let rows = input.read_vec(count, |input| {
@@ -79,7 +91,10 @@ impl ContainedImports {
                 target: MemberBinding::decode(input)?,
             })
         })?;
-        Ok(Self { rows })
+        if state.is_some() && rows.is_empty() {
+            return Err(invalid("an import-free contained module has host state"));
+        }
+        Ok(Self { state, rows })
     }
 
     pub fn digest(&self) -> ContentHash {

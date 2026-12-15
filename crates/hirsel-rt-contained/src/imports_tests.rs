@@ -299,6 +299,7 @@ impl Bound {
         let crossing = Crossing {
             rows,
             words: store.data().words.clone(),
+            state: std::ptr::null_mut(),
             site: 73,
         };
         let mut store = Some(store);

@@ -88,6 +88,9 @@ pub(crate) struct CheckedHeaders {
 }
 
 struct CallShape {
+    /// FFI-12: a contained function takes `mut s: S` after `Foreign`, which
+    /// is not an ABI operand. Binding derives whether `S` is the interface's.
+    state: bool,
     params: Vec<AbiType>,
     result: AbiType,
     release: Option<usize>,
@@ -187,9 +190,10 @@ impl Program<'_> {
                     if fd.site.module != module {
                         return None;
                     }
-                    let params = fd.params[1..]
+                    let operands = 1 + usize::from(shape.state);
+                    let params = fd.params[operands..]
                         .iter()
-                        .zip(&shape.params)
+                        .zip(&shape.params[usize::from(shape.state)..])
                         .map(|(p, shape)| {
                             let abi = match *shape {
                                 AbiType::Scalar(scalar) => AbiParameter::Scalar(scalar),
@@ -267,7 +271,9 @@ impl Program<'_> {
                     self.handle_site(fd, header)
                 }
             };
+            let contained = containment == Containment::Wasm;
             let shape = headers.calls.entry(function).or_insert_with(|| CallShape {
+                state: contained && fd.params.get(1).is_some_and(|p| self.host_state_slot(p)),
                 params: fd
                     .params
                     .iter()
@@ -331,7 +337,6 @@ impl Program<'_> {
                 _ => {}
             }
 
-            let contained = containment == Containment::Wasm;
             if contained && fd.waits {
                 refusals.push(refusal(
                     "FFI-12",
@@ -351,7 +356,14 @@ impl Program<'_> {
                     format!("a function of the pinned interface {path} is waits"),
                 ));
             }
-            let params = &fd.params[1..];
+            let state = usize::from(shape.state);
+            if let Some(p) = fd.params.get(1).filter(|_| shape.state)
+                && p.ty != ERROR
+                && self.host_state(p.ty).is_none()
+            {
+                refusals.push(refusal("FFI-12", p.site, "host state is closed owned data"));
+            }
+            let params = &fd.params[1 + state..];
             let release = params.iter().any(|p| p.mode == Mode::Take);
             let result = match self.types.kind(fd.callable) {
                 TyKind::Fn(_, result, ..) => *result,
@@ -371,7 +383,7 @@ impl Program<'_> {
                 ));
                 continue;
             }
-            for (p, &abi) in params.iter().zip(&shape.params) {
+            for (p, &abi) in params.iter().zip(&shape.params[state..]) {
                 match (abi, p.mode, p.bytes) {
                     (
                         AbiType::Handle {
@@ -454,6 +466,14 @@ impl Program<'_> {
             && !self.index.module_is_foreign(module)
             && self.index.module_package(module) == self.index.module_package(foreign))
         .then_some(*d)
+    }
+
+    /// A contained header's first parameter after `Foreign` that is `mut` and
+    /// no mutable list loan can only be host state.
+    fn host_state_slot(&self, param: &ParamDecl) -> bool {
+        param.mode == Mode::Mut
+            && !param.bytes
+            && !matches!(self.foreign_parameter(param), AbiType::List { .. })
     }
 
     fn foreign_parameter(&self, param: &ParamDecl) -> AbiType {

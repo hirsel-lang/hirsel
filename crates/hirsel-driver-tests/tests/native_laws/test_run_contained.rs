@@ -412,9 +412,7 @@ fn open() {{
             (
                 WASI,
                 "stateful",
-                format!(
-                    "{TARGET}/stateful takes host state, which contained imports do not admit yet"
-                ),
+                format!("{TARGET}/stateful takes its host state other than mut"),
             ),
             (WASI, "waiting", format!("{TARGET}/waiting is waits")),
             (
@@ -493,3 +491,4 @@ fn open() {{
 
 include!("test_run_contained_execution.rs");
 include!("test_run_contained_guest.rs");
+include!("test_run_contained_state.rs");

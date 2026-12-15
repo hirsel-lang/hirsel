@@ -92,10 +92,11 @@ impl Bindings for Live<'_> {
         match found {
             None => Err(format!("{} has no function {field:?}", modules.join("."))),
             Some((_, Err(reason))) => Err(reason.clone()),
-            Some((path, Ok((params, result)))) => Ok((
+            Some((path, Ok(lanes))) => Ok((
                 Lanes {
-                    params: params.clone(),
-                    result: *result,
+                    state: lanes.state.clone(),
+                    params: lanes.params.clone(),
+                    result: lanes.result,
                 },
                 path.clone(),
             )),
@@ -357,6 +358,7 @@ impl CheckProduct {
             })
         });
         Ok(ContainedImports {
+            state: checked.state,
             rows: rows.collect::<Result<_, String>>()?,
         })
     }

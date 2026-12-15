@@ -11,11 +11,15 @@ pub(in crate::native_entry) struct Import {
     params: Vec<u8>,
     result: u8,
     target: String,
+    /// Whether the target takes the interface's host state first.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    state: bool,
 }
 
 impl Import {
-    pub(super) fn new(row: &ContainedImport) -> Self {
+    pub(super) fn new(row: &ContainedImport, state: bool) -> Self {
         Self {
+            state,
             namespace: row.namespace.clone(),
             field: row.field.clone(),
             params: row.params.iter().map(|lane| lane.tag()).collect(),
@@ -156,7 +160,8 @@ fn table(
 
 /// The reverse wrapper `invoke(ctx, state, memory_token, words, out, site)`
 /// of one import target. It reads one `u64` carrier per lane, calls the target
-/// directly with the memory token as its `GuestMemory` place, and writes the
+/// directly with the caller's host state place, when the interface has one, and
+/// the memory token as its `GuestMemory` place, and writes the
 /// result only when the call completes. Any failure, a recorded guest stop
 /// included, returns `INVOKE_FAILED`; the frame tells the engine which.
 fn invoke(
@@ -175,11 +180,12 @@ fn invoke(
             &context.func.signature,
         )
         .map_err(error)?;
-    let memory = Param::Address {
+    let place = Param::Address {
         place: PlaceTy::Value(Ty::Ptr(hirsel_core_layout::PtRef(0))),
         loan: Loan::Mut,
     };
-    let params = std::iter::once(memory)
+    let params = (import.state.then_some(place).into_iter())
+        .chain([place])
         .chain(
             import
                 .lanes()
@@ -199,12 +205,14 @@ fn invoke(
     let entry = f.b.create_block();
     f.b.append_block_params_for_function_params(entry);
     f.b.switch_to_block(entry);
-    let [ctx, _state, token, words, out, site] = f.b.block_params(entry)[..] else {
+    let [ctx, state, token, words, out, site] = f.b.block_params(entry)[..] else {
         unreachable!("the wrapper takes six words")
     };
     let memory = f.stack(8, 3);
     f.store(token, memory, 0);
-    let mut args = vec![ctx, memory];
+    let mut args = vec![ctx];
+    args.extend(import.state.then_some(state));
+    args.push(memory);
     for (lane, index) in import.lanes().zip(0..) {
         let bits = f.load(I64, words, index * 8);
         args.push(from_word(&mut f, bits, scalar_type(lane.scalar())));

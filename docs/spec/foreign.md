@@ -382,7 +382,8 @@ create or that hook the runtime's loading: `method_exchangeImplementations`,
 symbols that only the linker defines, and the import check refuses it; its recipe compiles
 with `-fno-objc-msgsend-selector-stubs`.
 
-**ABI text.** A foreign module's **ABI text** is derived from its headers alone: one line per
+**ABI text.** A foreign module's **ABI text** is derived from its headers alone, less a
+contained module's host state, which its import bindings determine (FFI-12): one line per
 foreign function, in ascending order of C symbol bytewise, each
 `S MODE (P1, P2, ...) -> RESULT` and a line feed. `MODE` says where the function runs
 (FFI-7): `stack`, `waits`, or for a function of a pinned interface `own` or `initial`, the
@@ -1050,6 +1051,18 @@ interface declares no handle operations because a finalizer has no state to
 supply. For unit state omit the state parameter everywhere, including at the
 callback. Mechanical release uses the same static bindings. Import-free
 interfaces have no host state.
+
+An interface's state follows from its checked import targets, once. A target
+that takes `mut m: foreign.GuestMemory` first has unit state. A target that
+takes `mut s: S` first and `mut m: foreign.GuestMemory` second has state `S`,
+whatever `S` is, `Bytes` and other lists included. Every bound target takes the
+same `S` or none does; refuse a binding that mixes them. Then check every
+header against that state. With state `S`, its first parameter after
+`Foreign[I]` is `mut s: S` exactly, even where `S` also has an ABI form, so a
+stateful `mut s: Bytes` is the state and a later `mut b: Bytes` is a loan.
+With unit state, every parameter after `Foreign[I]` is an operand. Refuse a
+header that omits or mistypes the state, or takes state the targets do not.
+The import table records `S` (FFI-16).
 
 `S` is closed owned data built from scalars, text, bytes, products, sums and
 owned collections including maps. Check through type arguments, opaque types

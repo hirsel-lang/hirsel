@@ -261,6 +261,7 @@ unsafe fn instantiate(
     module: &ModuleV3,
     image: &Image,
     key: InstanceKey,
+    host_state: *mut std::ffi::c_void,
     site: u64,
 ) -> Result<(), Stop> {
     let pre = &image.prepared;
@@ -271,6 +272,7 @@ unsafe fn instantiate(
     let crossing = Crossing {
         rows,
         words: state.words.clone(),
+        state: host_state,
         site,
     };
     let mut store = Store::new(pre.module().engine(), state);
@@ -621,6 +623,7 @@ const MODE_MISMATCH: &[u8] = b"contained instance mode mismatch";
 unsafe fn call(
     context: *mut Context,
     call: &Call,
+    state: *mut std::ffi::c_void,
     arguments: *mut Argument,
     result: *mut u64,
     site: u64,
@@ -706,7 +709,7 @@ unsafe fn call(
             return 1;
         }
         if let Some(image) = fresh {
-            if let Err(stop) = instantiate(context, module, image, key, site) {
+            if let Err(stop) = instantiate(context, module, image, key, state, site) {
                 return stopped(context, operands, false, stop, site, quiet);
             }
             if !per_call {
@@ -723,6 +726,7 @@ unsafe fn call(
         let crossing = Crossing {
             rows: module.rows(),
             words: live.words.clone(),
+            state,
             site,
         };
         let area = match lend(context, live, module, types, arguments, layout, &crossing) {
@@ -779,6 +783,7 @@ unsafe fn release(context: *mut Context, release: &Call, ordinal: u64, key: Inst
         call(
             context,
             release,
+            std::ptr::null_mut(),
             &raw mut argument,
             &raw mut result,
             0,
@@ -806,20 +811,23 @@ unsafe fn end_task(instances: Box<dyn Any>, run: *const std::ffi::c_void) {
 pub static hirsel_core_contained_ops: Operations = Operations { release, end_task };
 
 /// The Hirsel-side entry to a contained call, FFI-12's protocol over
-/// FFI-6's handle table. A contained call's host state is unit: the image
-/// passes null for `_state` and every reverse wrapper receives null (FFI-15).
-/// `instance` selects an owned instance and is null in every other mode.
+/// FFI-6's handle table. `state` is borrowed strictly for this single call,
+/// forwarded to each reverse wrapper invoked during it, and never retained by
+/// the instance; stateless calls pass null (FFI-12, FFI-15). `instance`
+/// selects an owned instance and is null in every other mode.
 ///
 /// # Safety
 /// Context belongs to the current foreign-enabled run. The checked
-/// descriptor, its v3 module and the module's rows are static. The argument
-/// words and loans remain live and pinned through the call. The result word
-/// is an exclusive destination, written only on success.
+/// descriptor, its v3 module and the module's rows are static. When non-null,
+/// `state` is exclusively borrowed and pinned through the call for the
+/// module's reverse wrappers. The argument words and loans remain live and
+/// pinned through the call. The result word is an exclusive destination,
+/// written only on success.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_contained_call_v3(
     context: *mut Context,
     descriptor: *const Call,
-    _state: *mut std::ffi::c_void,
+    state: *mut std::ffi::c_void,
     instance: *const InstanceKey,
     arguments: *mut Argument,
     result: *mut u64,
@@ -840,7 +848,7 @@ pub unsafe extern "C" fn hirsel_core_contained_call_v3(
                 return 1;
             }
         };
-        self::call(context, call, arguments, result, site, false, target)
+        self::call(context, call, state, arguments, result, site, false, target)
     }
 }
 

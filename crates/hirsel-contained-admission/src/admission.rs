@@ -5,10 +5,12 @@ use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, ValType, Vali
 use crate::imports::{Bindings, ImportRow, walk};
 
 /// A module admitted against its content pin, shape, import bindings and
-/// reached headers, with its import table in binary order.
+/// reached headers, with its import table in binary order and the host state
+/// its bound targets agree on (FFI-12), `None` for unit state.
 pub struct CheckedModule<'a, T> {
     bytes: &'a [u8],
     pub imports: Vec<ImportRow<T>>,
+    pub state: Option<String>,
 }
 
 impl<'a, T> CheckedModule<'a, T> {
@@ -17,25 +19,31 @@ impl<'a, T> CheckedModule<'a, T> {
     }
 }
 
-pub struct Export<'a> {
-    pub symbol: &'a str,
-    pub params: &'a [ValType],
-    pub results: &'a [ValType],
-    pub abi_line: &'a str,
-    pub site: &'a str,
+pub struct Export {
+    pub symbol: String,
+    pub params: Vec<ValType>,
+    pub results: Vec<ValType>,
+    pub abi_line: String,
+    pub site: String,
+}
+
+/// The reached headers' exports and whether any takes a loan, derived once the
+/// walk has fixed the module's host state.
+pub struct Reached {
+    pub exports: Vec<Export>,
+    pub loans: bool,
 }
 
 /// FFI-11 admission in diagnostic order. The caller supplies the sealed bytes
-/// and their package identity for the refusal messages.
-#[allow(clippy::too_many_arguments)]
+/// and their package identity for the refusal messages, and reads its headers
+/// against the host state the bound targets agree on.
 pub fn admit<'a, B: Bindings>(
     bytes: &'a [u8],
     pin: [u8; 32],
     file: &str,
     package: &str,
     prefix: &str,
-    reached: &[Export<'_>],
-    needs_loan_area: bool,
+    reached: impl FnOnce(Option<&str>) -> Result<Reached, String>,
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, String> {
     let module = format!("FFI-11: module {file} of {package}");
@@ -149,10 +157,15 @@ pub fn admit<'a, B: Bindings>(
         }
         Ok(())
     };
-    for entry in reached {
-        check_type(entry.symbol, entry.params, entry.results, entry.site)?;
+    let state = imports.first().and_then(|row| row.lanes.state.clone());
+    let Reached {
+        exports: reached,
+        loans,
+    } = reached(state.as_deref())?;
+    for entry in &reached {
+        check_type(&entry.symbol, &entry.params, &entry.results, &entry.site)?;
     }
-    if needs_loan_area {
+    if loans {
         check_type(
             &format!("{prefix}loan_area"),
             &[ValType::I32],
@@ -164,7 +177,7 @@ pub fn admit<'a, B: Bindings>(
         .filter(|_| !duplicate_abi)
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .ok_or_else(|| format!("{module} has no ABI text"))?;
-    for entry in reached {
+    for entry in &reached {
         let mut lines = abi.split_terminator('\n').filter(|line| {
             line.split_once(' ')
                 .is_some_and(|(name, _)| name == entry.symbol)
@@ -177,7 +190,11 @@ pub fn admit<'a, B: Bindings>(
             ));
         }
     }
-    Ok(CheckedModule { bytes, imports })
+    Ok(CheckedModule {
+        bytes,
+        imports,
+        state,
+    })
 }
 
 fn type_matches(ty: &FuncType, params: &[ValType], results: &[ValType]) -> bool {

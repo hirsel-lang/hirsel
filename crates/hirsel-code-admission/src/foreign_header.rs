@@ -19,24 +19,30 @@ pub enum Return<'a> {
 
 /// A PROG-9 header as carried by a foreign leaf. Admission and codegen must
 /// interpret the same header the archive's ABI text was checked against.
+/// `state` is the contained interface's host state from its FFI-16 table: the
+/// header's `mut s: S` after `Foreign`, which never crosses into the guest.
 pub struct Abi<'a> {
     pub interface: &'a str,
     pub waits: bool,
+    pub state: Option<&'a str>,
     arguments: &'a str,
     pub result: Return<'a>,
 }
 
 impl<'a> Abi<'a> {
-    pub fn parse(header: &'a str) -> Option<Self> {
-        let (parameters, tail) = header.strip_prefix('(')?.split_once(')')?;
-        let (waits, tail) = tail
-            .strip_prefix("waits")
-            .map_or((false, tail), |t| (true, t));
-        let result = tail.strip_prefix("->")?;
-        let (interface, arguments) = match parameters.split_once(',') {
-            Some((_, "")) => return None,
-            Some(parts) => parts,
-            None => (parameters, ""),
+    pub fn parse(header: &'a str, state: Option<&'a str>) -> Option<Self> {
+        let (interface, arguments, waits, result) = split(header)?;
+        let arguments = match state {
+            None => arguments,
+            Some(state) => {
+                let rest = arguments.strip_prefix("mut ")?.strip_prefix(state)?;
+                match rest.strip_prefix(',') {
+                    Some("") => return None,
+                    Some(rest) => rest,
+                    None if rest.is_empty() => rest,
+                    None => return None,
+                }
+            }
         };
         let interface = definition_path(
             interface
@@ -66,12 +72,22 @@ impl<'a> Abi<'a> {
         if releases != 0 && (count != 1 || matches!(result, Return::New(_))) {
             return None;
         }
-        Some(Self {
+        let abi = Self {
             interface,
             waits,
+            state,
             arguments,
             result,
-        })
+        };
+        if state.is_some() && abi.handles() {
+            return None;
+        }
+        Some(abi)
+    }
+
+    fn handles(&self) -> bool {
+        matches!(self.result, Return::New(_))
+            || (self.arguments()).any(|argument| matches!(argument, Argument::Handle { .. }))
     }
 
     pub fn arguments(&self) -> impl Iterator<Item = Argument<'a>> {
@@ -132,6 +148,13 @@ impl<'a> Abi<'a> {
         else {
             return false;
         };
+        let params = match self.state {
+            None => params,
+            Some(state) => match params.split_first() {
+                Some((&state_param, rest)) if is_state(state_param, module, state) => rest,
+                _ => return false,
+            },
+        };
         if slot.never || !slot.anchors.is_empty() || params.len() != self.arguments().count() {
             return false;
         }
@@ -181,6 +204,176 @@ impl<'a> Abi<'a> {
             }),
         }
     }
+}
+
+fn split(header: &str) -> Option<(&str, &str, bool, &str)> {
+    let inner = header.strip_prefix('(')?;
+    let mut depth = 0usize;
+    let close = inner.bytes().position(|byte| match byte {
+        b'[' | b'(' => {
+            depth += 1;
+            false
+        }
+        b']' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        b')' if depth == 0 => true,
+        b')' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    })?;
+    let (parameters, tail) = (&inner[..close], &inner[close + 1..]);
+    let (waits, tail) = tail
+        .strip_prefix("waits")
+        .map_or((false, tail), |t| (true, t));
+    let result = tail.strip_prefix("->")?;
+    let (interface, arguments) = match parameters.split_once(',') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (parameters, ""),
+    };
+    Some((interface, arguments, waits, result))
+}
+
+/// FFI-12: why a contained header does not take its interface's host state
+/// `state` as `mut s: S` immediately after `Foreign`, or takes host state the
+/// interface does not have. `None` when it agrees.
+pub fn contained_state_refusal(header: &str, state: Option<&str>) -> Option<String> {
+    if Abi::parse(header, state).is_some() {
+        return None;
+    }
+    let Some((_, arguments, _, _)) = split(header) else {
+        return Some("is not a PROG-9 foreign header".into());
+    };
+    let unexpected = || Some("is not a contained foreign header".into());
+    match state {
+        Some(state) => {
+            let first = arguments.strip_prefix("mut ").and_then(|rest| {
+                rest.strip_prefix(state)
+                    .filter(|rest| rest.is_empty() || rest.starts_with(','))
+            });
+            Some(match first {
+                None => format!(
+                    "does not take mut s: {state} immediately after Foreign, \
+                     the host state its interface's import targets take"
+                ),
+                Some(_) => format!(
+                    "takes or makes a foreign handle, which no function of an \
+                     interface with host state {state} does"
+                ),
+            })
+        }
+        None => {
+            let Some(first) = top_level(arguments)
+                .next()
+                .and_then(|a| a.strip_prefix("mut "))
+            else {
+                return unexpected();
+            };
+            Some(format!(
+                "takes host state {first}, which no import target of its interface takes"
+            ))
+        }
+    }
+}
+
+/// The comma-separated items of a PROG-9 list, split outside brackets.
+fn top_level(text: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if start > text.len() {
+            return None;
+        }
+        for (offset, byte) in text.as_bytes()[at..].iter().enumerate() {
+            match byte {
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    let end = at + offset;
+                    let item = &text[start..end];
+                    start = end + 1;
+                    at = start;
+                    return Some(item);
+                }
+                _ => {}
+            }
+        }
+        let item = &text[start..];
+        start = text.len() + 1;
+        Some(item)
+    })
+}
+
+/// Whether a signature's parameter is the exclusive place of the host state
+/// whose PROG-9 type text is `state`.
+pub fn is_state(param: Param, module: &Module, state: &str) -> bool {
+    let Param::Address {
+        place,
+        loan: Loan::Mut,
+    } = param
+    else {
+        return false;
+    };
+    match place {
+        PlaceTy::Value(Ty::Scalar(scalar)) => scalar.name() == state,
+        PlaceTy::Declared(ty) => module
+            .types
+            .get(ty.index())
+            .and_then(|shape| type_text(&shape.name))
+            .is_some_and(|text| text == state),
+        PlaceTy::Value(_) => false,
+    }
+}
+
+/// A layout row's type name, as `Display` spells paths and `, ` separates
+/// arguments, in PROG-9's type text.
+fn type_text(name: &str) -> Option<String> {
+    fn item(name: &str, out: &mut String) -> Option<()> {
+        if let Some(inner) = name.strip_prefix('(') {
+            out.push('(');
+            list(inner.strip_suffix(')')?, out)?;
+            out.push(')');
+            return Some(());
+        }
+        let (head, arguments) = match name.split_once('[') {
+            Some((head, rest)) => (head, Some(rest.strip_suffix(']')?)),
+            None => (name, None),
+        };
+        if Scalar::from_name(head).is_some()
+            || head == "Inline"
+            || head.bytes().all(|b| b.is_ascii_digit())
+        {
+            out.push_str(head);
+        } else {
+            out.push_str(&DefPath::from_full(head)?.definition_identity());
+        }
+        if let Some(arguments) = arguments {
+            out.push('[');
+            list(arguments, out)?;
+            out.push(']');
+        }
+        Some(())
+    }
+    fn list(text: &str, out: &mut String) -> Option<()> {
+        if text.is_empty() {
+            return Some(());
+        }
+        for (index, part) in top_level(text).enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            item(part.trim_start(), out)?;
+        }
+        Some(())
+    }
+    let mut out = String::new();
+    item(name, &mut out)?;
+    Some(out)
 }
 
 fn argument_kind(text: &str) -> Option<Argument<'_>> {

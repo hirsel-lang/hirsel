@@ -273,6 +273,7 @@ pub(crate) unsafe fn callback<'a>(context: *mut Context) -> Option<&'a mut Callb
 pub(crate) struct Crossing {
     pub rows: &'static [Row],
     pub words: Words,
+    pub state: *mut c_void,
     pub site: u64,
 }
 
@@ -301,7 +302,7 @@ impl Crossing {
             let words = self.words.as_ptr().cast_mut().cast::<u64>();
             let status = (row.invoke)(
                 context,
-                std::ptr::null_mut(),
+                self.state,
                 (&raw mut memory).cast(),
                 words,
                 words.add(self.words.len() - 1),

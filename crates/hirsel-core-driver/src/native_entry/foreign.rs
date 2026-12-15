@@ -18,6 +18,10 @@ pub(super) struct Function<'a> {
     hirsel_symbol: String,
     c_symbol: String,
     header: &'a str,
+    /// FFI-12: the contained interface's host state, which the slot takes
+    /// after `Foreign` and lends to the import targets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'a str>,
     interface: u32,
     /// The contained module (FFI-12) whose export `c_symbol` this calls.
     /// Absent from a native function's encoding, which keeps its link key.
@@ -50,8 +54,13 @@ impl<'a> Function<'a> {
                     pin: module.hash.to_string(),
                     loan_area: format!("{}loan_area", leaf.symbols),
                     imports: (leaf.imports().into_iter())
-                        .flat_map(|table| &table.rows)
-                        .map(contained::Import::new)
+                        .flat_map(|table| {
+                            let state = table.state.is_some();
+                            table
+                                .rows
+                                .iter()
+                                .map(move |row| contained::Import::new(row, state))
+                        })
                         .collect(),
                     artifact: archives.and_then(|archives| archives.artifact(module.hash)),
                 });
@@ -71,6 +80,7 @@ impl<'a> Function<'a> {
                 hirsel_symbol: function.identity.symbol(),
                 c_symbol: format!("{}{}", leaf.symbols, function.identity.definition.0.name),
                 header: &function.header,
+                state: leaf.imports().and_then(|table| table.state.as_deref()),
                 interface,
                 contained,
             }));
@@ -120,7 +130,8 @@ pub(super) fn emit(
     let mut pending = Vec::new();
     let mut waits = false;
     for (index, function) in functions.iter().enumerate() {
-        let parsed = Abi::parse(function.header).ok_or("invalid checked foreign header")?;
+        let parsed =
+            Abi::parse(function.header, function.state).ok_or("invalid checked foreign header")?;
         let route = match function.contained {
             None => Route::Native(thunk(
                 object,
@@ -496,14 +507,17 @@ fn slot(
     descriptor: DataId,
     runtime: Runtime,
 ) -> Result<()> {
+    let address = |loan| Param::Address {
+        place: PlaceTy::Value(Ty::Ptr(hirsel_core_layout::PtRef(0))),
+        loan,
+    };
+    let state = parsed.state.map(|_| address(Loan::Mut));
     let params = std::iter::once(Param::Value(Ty::Scalar(Scalar::U64)))
+        .chain(state)
         .chain(parsed.arguments().map(|arg| match arg {
             Argument::Scalar(s) => Param::Value(Ty::Scalar(s)),
             Argument::Handle { .. } | Argument::Dir => Param::Value(Ty::Scalar(Scalar::U64)),
-            Argument::List { mutable, .. } => Param::Address {
-                place: PlaceTy::Value(Ty::Ptr(hirsel_core_layout::PtRef(0))),
-                loan: if mutable { Loan::Mut } else { Loan::View },
-            },
+            Argument::List { mutable, .. } => address(if mutable { Loan::Mut } else { Loan::View }),
         }))
         .collect();
     let (results, dest) = match parsed.result {
@@ -532,7 +546,8 @@ fn slot(
         u32::try_from(parsed.arguments().count().max(1) * 16).map_err(error)?,
         3,
     );
-    let first = 2 + usize::from(dest.is_some());
+    let state = state.map(|_| incoming[2 + usize::from(dest.is_some())]);
+    let first = 2 + usize::from(dest.is_some()) + usize::from(state.is_some());
     for (index, (arg, value)) in parsed
         .arguments()
         .zip(incoming[first..].iter().copied())
@@ -571,7 +586,15 @@ fn slot(
         // Unit host state and the task's instance are both null (FFI-15).
         Runtime::Contained => {
             let null = f.constant(0);
-            let args = [ctx, descriptor, null, null, words, result, site];
+            let args = [
+                ctx,
+                descriptor,
+                state.unwrap_or(null),
+                null,
+                words,
+                result,
+                site,
+            ];
             f.value_call(v3::CALL_SYMBOL, I8, &args)?
         }
     };

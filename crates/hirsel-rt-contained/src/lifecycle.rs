@@ -180,7 +180,7 @@ unsafe fn open(ctx: *mut Context, module: &ModuleV3, image: &Image) -> InstanceK
     let key = image.instance();
     unsafe {
         let _guard = driver::Guard::enter(ctx, false, 73).unwrap();
-        assert!(instantiate(ctx, module, image, key, 73).is_ok());
+        assert!(instantiate(ctx, module, image, key, ptr::null_mut(), 73).is_ok());
     }
     key
 }
@@ -192,6 +192,7 @@ unsafe fn invoke(ctx: *mut Context, export: &Call, target: Target<'_>, arg: u64)
         call(
             ctx,
             export,
+            ptr::null_mut(),
             &raw mut args,
             &raw mut result,
             73,
@@ -666,4 +667,234 @@ fn cancellation_at_the_entry_ends_the_call_once_without_copy_back() {
             assert_eq!(enter(0, &mut loan), (0, next), "{asked:?}");
         });
     }
+}
+
+/// `push(x, loan)` writes `0xaa` into `loan[0]`, calls `env.step(x)` and stores
+/// the result in global 0 (initial 50); `read()` returns global 0.
+const HOST_STATE_GUEST: &[u8] = b"\x00asm\x01\x00\x00\x00\
+    \x01\x16\x04\x60\x01\x7e\x01\x7e\x60\x01\x7f\x01\x7f\x60\x03\x7e\x7f\x7f\x01\x7e\x60\x00\x01\x7e\
+    \x02\x0c\x01\x03env\x04step\x00\x00\
+    \x03\x04\x03\x01\x02\x03\
+    \x05\x03\x01\x00\x01\
+    \x06\x06\x01\x7e\x01\x42\x32\x0b\
+    \x07\x1f\x04\x06memory\x02\x00\x04area\x00\x01\x04push\x00\x02\x04read\x00\x03\
+    \x0a\x1f\x03\x05\x00\x41\x80\x08\x0b\
+    \x12\x00\x20\x01\x41\xaa\x01\x3a\x00\x00\x20\x00\x10\x00\x24\x00\x23\x00\x0b\
+    \x04\x00\x23\x00\x0b";
+
+#[repr(C)]
+#[derive(Debug, Default, Eq, PartialEq)]
+struct HostTally {
+    total: u64,
+    calls: u64,
+}
+
+const STEP_TRAP_FLAG: u64 = 1 << 63;
+
+unsafe extern "C" fn stateful_step(
+    ctx: *mut Context,
+    state: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+    words: *mut u64,
+    out: *mut u64,
+    _: u64,
+) -> u8 {
+    // SAFETY: the engine lends one lane word and the result word; when non-null,
+    // `state` is the caller's exclusively borrowed `HostTally` for this call.
+    unsafe {
+        let word = words.read();
+        let trap = (word & STEP_TRAP_FLAG) != 0;
+        let delta = word & !STEP_TRAP_FLAG;
+        if let Some(tally) = state.cast::<HostTally>().as_mut() {
+            tally.total = tally.total.wrapping_add(delta);
+            tally.calls += 1;
+            if trap {
+                assert_eq!(imports::hirsel_core_contained_guest_trap(ctx), 1);
+                return v3::INVOKE_FAILED;
+            }
+            out.write(tally.total);
+        } else {
+            if trap {
+                assert_eq!(imports::hirsel_core_contained_guest_trap(ctx), 1);
+                return v3::INVOKE_FAILED;
+            }
+            out.write(delta.wrapping_add(1000));
+        }
+    }
+    v3::INVOKE_OK
+}
+
+#[test]
+fn host_state_lending_mutates_across_trap_resets_per_call_and_preserves_null_path() {
+    use super::Row;
+    let rows: &'static [Row; 1] = Box::leak(Box::new([Row {
+        namespace: b"env".as_ptr(),
+        namespace_len: 3,
+        field: b"step".as_ptr(),
+        field_len: 4,
+        lanes: [v3::LANE_U64].as_ptr(),
+        param_count: 1,
+        result: v3::LANE_U64,
+        reserved: [0; 7],
+        invoke: stateful_step,
+    }]));
+    static PUSH_TYPES: [u8; 4] = [
+        abi::CONTAINED_ARG_I64,
+        0,
+        abi::CONTAINED_ARG_MUT,
+        abi::CONTAINED_ARG_U8,
+    ];
+    let parameters: &'static [Parameter; 2] = Box::leak(Box::new([
+        Parameter {
+            kind: ptr::null(),
+            dir: false,
+        },
+        Parameter {
+            kind: ptr::null(),
+            dir: false,
+        },
+    ]));
+    let code = compile(HOST_STATE_GUEST);
+    // SAFETY: the leaked reservation is never unmapped.
+    let artifact = unsafe { publish(Slab::new().leak(), &code) };
+    let module: &'static ModuleV3 = Box::leak(Box::new(ModuleV3 {
+        base: Module {
+            artifact,
+            len: code.len(),
+            loan_area: b"area".as_ptr(),
+            loan_area_len: 4,
+            operations: &hirsel_core_contained_ops,
+        },
+        imports: rows.as_ptr(),
+        import_count: 1,
+        mode: v3::MODE_TASK,
+        reserved: [0; 7],
+    }));
+    let push = &Call {
+        module: &module.base,
+        name: b"push".as_ptr(),
+        name_len: 4,
+        parameters: parameters.as_ptr(),
+        types: PUSH_TYPES.as_ptr(),
+        count: 2,
+        new_kind: ptr::null(),
+        result: abi::CONTAINED_RESULT_I64,
+        release: false,
+    };
+    let read = &Call {
+        module: &module.base,
+        name: b"read".as_ptr(),
+        name_len: 4,
+        parameters: ptr::null(),
+        types: ptr::null(),
+        count: 0,
+        new_kind: ptr::null(),
+        result: abi::CONTAINED_RESULT_I64,
+        release: false,
+    };
+    with_run(|ctx, _, _| unsafe {
+        let call_push = move |arg: u64, loan: &mut [u8; 4], state: *mut std::ffi::c_void| {
+            let mut args: [Argument; 2] = [[arg, 0], [loan.as_mut_ptr() as u64, 4]];
+            let mut result = u64::MAX;
+            let status = hirsel_core_contained_call_v3(
+                ctx,
+                push,
+                state,
+                ptr::null(),
+                args.as_mut_ptr(),
+                &raw mut result,
+                73,
+            );
+            (status, result)
+        };
+        let call_read = move || {
+            let mut result = u64::MAX;
+            let status = hirsel_core_contained_call_v3(
+                ctx,
+                read,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                &raw mut result,
+                73,
+            );
+            (status, result)
+        };
+
+        // 1. Stateful calls mutate caller state directly and copy back separate mutable loans.
+        let mut tally_a = Box::new(HostTally::default());
+        let mut loan = [1, 2, 3, 4];
+        assert_eq!(call_push(5, &mut loan, (&raw mut *tally_a).cast()), (0, 5));
+        assert_eq!(loan, [0xaa, 2, 3, 4]);
+        let mut loan = [1, 2, 3, 4];
+        assert_eq!(call_push(7, &mut loan, (&raw mut *tally_a).cast()), (0, 12));
+        assert_eq!(loan, [0xaa, 2, 3, 4]);
+        assert_eq!(
+            *tally_a,
+            HostTally {
+                total: 12,
+                calls: 2,
+            }
+        );
+        assert_eq!(call_read(), (0, 12));
+
+        // 2. Real non-zero pre-trap mutation (+9) survives instance discard and refund,
+        //    while separate mutable loan copy-back does NOT happen and the next instance is fresh.
+        let while_live = (*ctx).available();
+        let mut loan = [1, 2, 3, 4];
+        assert_eq!(
+            call_push(STEP_TRAP_FLAG | 9, &mut loan, (&raw mut *tally_a).cast()),
+            (1, u64::MAX)
+        );
+        assert_eq!(cause(ctx), b"contained trap: unreachable");
+        assert_eq!(
+            *tally_a,
+            HostTally {
+                total: 21,
+                calls: 3,
+            }
+        );
+        assert_eq!(loan, [1, 2, 3, 4]);
+        assert_eq!((*ctx).available() - while_live, 65536);
+        assert_eq!(call_read(), (0, 50));
+
+        // 3. Drop tally_a and lend a fresh per-call state: no retained stale pointer.
+        drop(tally_a);
+        let mut tally_b = HostTally {
+            total: 100,
+            calls: 0,
+        };
+        let mut loan = [1, 2, 3, 4];
+        assert_eq!(call_push(4, &mut loan, (&raw mut tally_b).cast()), (0, 104));
+        assert_eq!(loan, [0xaa, 2, 3, 4]);
+        assert_eq!(
+            tally_b,
+            HostTally {
+                total: 104,
+                calls: 1,
+            }
+        );
+
+        // 4. Null state preserves the unchanged stateless path (normal and trapping).
+        let mut loan = [1, 2, 3, 4];
+        assert_eq!(call_push(42, &mut loan, ptr::null_mut()), (0, 1042));
+        assert_eq!(loan, [0xaa, 2, 3, 4]);
+        assert_eq!(
+            tally_b,
+            HostTally {
+                total: 104,
+                calls: 1,
+            }
+        );
+        assert_eq!(call_read(), (0, 1042));
+        let mut loan = [1, 2, 3, 4];
+        assert_eq!(
+            call_push(STEP_TRAP_FLAG | 3, &mut loan, ptr::null_mut()),
+            (1, u64::MAX)
+        );
+        assert_eq!(cause(ctx), b"contained trap: unreachable");
+        assert_eq!(loan, [1, 2, 3, 4]);
+        assert_eq!(call_read(), (0, 50));
+        assert!((*ctx).causes.is_empty());
+    });
 }

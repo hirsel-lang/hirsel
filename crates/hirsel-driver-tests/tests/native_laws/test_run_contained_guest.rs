@@ -243,63 +243,75 @@ fn guest_lines(seed: u64) -> Vec<String> {
     lines
 }
 
+fn build_guest(
+    law: &PackageLaw,
+    execution: &ContainedExecution,
+    engine: &str,
+    image: &Path,
+) -> (Option<i32>, String, String) {
+    let request = [
+        "build",
+        "g1_guest",
+        "--entry",
+        &format!("{GUEST}/main/main"),
+        "--backend",
+        engine,
+        "--target",
+        execution.target,
+        "--libraries",
+        law.libraries.to_str().unwrap(),
+        "--store",
+        law.path("build").to_str().unwrap(),
+        "--package-store",
+        law.path("packages").to_str().unwrap(),
+        "-o",
+        image.to_str().unwrap(),
+        "--grant",
+        &format!("Foreign={GUEST}/api/Acc"),
+        "--grant",
+        "Tasks",
+        "--grant",
+        "Stdout",
+        "--set",
+        "build.root_limit=268435456",
+    ]
+    .into_iter()
+    .chain(execution.link_args(&execution.runtime))
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    hirsel_native_fixtures::process::tape_request(&request, law.dir.path())
+}
+
+fn run_guest(
+    law: &PackageLaw,
+    execution: &ContainedExecution,
+    engine: &str,
+    image: &Path,
+) -> Vec<String> {
+    let command = execution.runner.command(image).unwrap();
+    let out = std::process::Command::new("timeout")
+        .arg("120s")
+        .arg(command.get_program())
+        .args(command.get_args())
+        .current_dir(law.dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{engine}: {:?}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout.lines().map(str::to_owned).collect()
+}
+
 #[test]
 fn a_synthetic_guest_keeps_import_state_per_instance_and_is_replaced() {
-    use std::process::Command;
-
     let law = PackageLaw::new();
     let execution = ContainedExecution::new(&law);
-    let build = |engine: &str, image: &Path| {
-        let request = [
-            "build",
-            "g1_guest",
-            "--entry",
-            &format!("{GUEST}/main/main"),
-            "--backend",
-            engine,
-            "--target",
-            execution.target,
-            "--libraries",
-            law.libraries.to_str().unwrap(),
-            "--store",
-            law.path("build").to_str().unwrap(),
-            "--package-store",
-            law.path("packages").to_str().unwrap(),
-            "-o",
-            image.to_str().unwrap(),
-            "--grant",
-            &format!("Foreign={GUEST}/api/Acc"),
-            "--grant",
-            "Tasks",
-            "--grant",
-            "Stdout",
-            "--set",
-            "build.root_limit=268435456",
-        ]
-        .into_iter()
-        .chain(execution.link_args(&execution.runtime))
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-        hirsel_native_fixtures::process::tape_request(&request, law.dir.path())
-    };
-    let run = |engine: &str, image: &Path| {
-        let command = execution.runner.command(image).unwrap();
-        let out = Command::new("timeout")
-            .arg("120s")
-            .arg(command.get_program())
-            .args(command.get_args())
-            .current_dir(law.dir.path())
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(
-            out.status.success(),
-            "{engine}: {:?}\n{stdout}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        stdout.lines().map(str::to_owned).collect::<Vec<_>>()
-    };
+    let build = |engine: &str, image: &Path| build_guest(&law, &execution, engine, image);
+    let run = |engine: &str, image: &Path| run_guest(&law, &execution, engine, image);
 
     for &engine in ContainedExecution::engines() {
         // The same store builds both guests, so a compiled guest reused for

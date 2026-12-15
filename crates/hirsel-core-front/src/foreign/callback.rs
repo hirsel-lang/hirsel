@@ -1,8 +1,19 @@
-use crate::{FnDecl, Mode, Program, TyKind};
+use crate::decls::{
+    H_CAPABILITY, H_OPAQUE, H_RAW_HANDLE, H_REGION, H_RESOURCE, H_SCOPED, bounded, holds_of,
+};
+use crate::{FnDecl, Mode, Program, TyId, TyKind};
 use hirsel_core_layout::Scalar;
 use hirsel_core_layout::abi_layout::contained_v3::Lane;
 
-pub type CallbackLanes = (Vec<Lane>, Option<Lane>);
+/// FFI-12: what an import target takes and returns across a contained
+/// crossing. `state` is the PROG-9 type text of its host state `S`, `None` for
+/// unit state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallbackLanes {
+    pub state: Option<String>,
+    pub params: Vec<Lane>,
+    pub result: Option<Lane>,
+}
 
 impl Program<'_> {
     pub fn contained_callback(&self, function: &FnDecl) -> Result<CallbackLanes, String> {
@@ -24,21 +35,23 @@ impl Program<'_> {
                 .get(index)
                 .is_some_and(|param| self.is_guest_memory(param.ty))
         };
-        let lanes = match function.params.first() {
-            Some(first) if memory(0) => {
+        let (state, rest) = match function.params.first() {
+            Some(_) if memory(0) => (None, &function.params[..]),
+            Some(first) if memory(1) => {
                 if first.mode != Mode::Mut {
                     return Err(format!(
-                        "{} takes its guest memory other than mut",
+                        "{} takes its host state other than mut",
                         function.path
                     ));
                 }
-                &function.params[1..]
-            }
-            Some(_) if memory(1) => {
-                return Err(format!(
-                    "{} takes host state, which contained imports do not admit yet",
-                    function.path
-                ));
+                let state = self.host_state(first.ty).ok_or_else(|| {
+                    format!(
+                        "{} takes host state {}, which is not closed owned data",
+                        function.path,
+                        self.index.symbols.text(first.name),
+                    )
+                })?;
+                (Some(state), &function.params[1..])
             }
             _ => {
                 return Err(format!(
@@ -47,6 +60,13 @@ impl Program<'_> {
                 ));
             }
         };
+        if rest[0].mode != Mode::Mut {
+            return Err(format!(
+                "{} takes its guest memory other than mut",
+                function.path
+            ));
+        }
+        let lanes = &rest[1..];
         let params = lanes
             .iter()
             .map(|param| {
@@ -70,7 +90,53 @@ impl Program<'_> {
                 )
             })?),
         };
-        Ok((params, result))
+        Ok(CallbackLanes {
+            state,
+            params,
+            result,
+        })
+    }
+
+    /// FFI-12: `S`'s PROG-9 type text when it is closed owned data: no
+    /// borrowed storage, resource, capability, region, foreign pointer,
+    /// callable or user finalizer at any depth.
+    pub(crate) fn host_state(&self, ty: TyId) -> Option<String> {
+        let forbidden = H_RESOURCE | H_CAPABILITY | H_SCOPED | H_REGION | H_OPAQUE | H_RAW_HANDLE;
+        if holds_of(&self.decls, &self.types, ty, &mut bounded(&[])) & forbidden != 0
+            || self.holds_function(ty)
+            || self.finalizes(ty)
+        {
+            return None;
+        }
+        crate::identity::closed_type_text(&self.decls, &self.types, ty)
+    }
+
+    fn finalizes(&self, ty: TyId) -> bool {
+        let mut stack = vec![ty];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(ty) = stack.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.kind(ty) {
+                TyKind::Tuple(xs) => stack.extend(xs.iter().copied()),
+                TyKind::Array(x, _) | TyKind::View(x) | TyKind::Anchored(x, _) => stack.push(*x),
+                TyKind::Adt(d, args) => {
+                    let decl = &self.decls[d.index()];
+                    if decl.finalizer.is_some() {
+                        return true;
+                    }
+                    stack.extend(args.iter().copied());
+                    stack.extend(
+                        decl.all_fields()
+                            .map(|field| field.ty)
+                            .filter(|&field| !matches!(self.types.kind(field), TyKind::Param(_))),
+                    );
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn is_guest_memory(&self, ty: crate::TyId) -> bool {

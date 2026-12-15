@@ -1,6 +1,6 @@
 use super::{AdmissionError, charge_map, charge_rows};
 use crate::fast_map::FxHashMap;
-use crate::foreign_header::Abi;
+use crate::foreign_header::{Abi, is_state};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::address::{contained_address, foreign_address};
 use hirsel_core_ir::decode::Debit;
@@ -60,8 +60,11 @@ impl<'a> ForeignIndex<'a> {
             };
             for function in &leaf.functions {
                 budget.charge_slots(1)?;
-                let abi = Abi::parse(&function.header)
-                    .ok_or(AdmissionError::Binding("invalid foreign function header"))?;
+                let abi = Abi::parse(
+                    &function.header,
+                    leaf.imports().and_then(|table| table.state.as_deref()),
+                )
+                .ok_or(AdmissionError::Binding("invalid foreign function header"))?;
                 let address = match code {
                     Ok((pin, imports)) => contained_address(function, &leaf.symbols, pin, imports),
                     Err(archives) => foreign_address(function, &leaf.symbols, archives),
@@ -102,17 +105,26 @@ impl<'a> ForeignIndex<'a> {
     }
 }
 
-/// FFI-12: an import target's checked signature is `(mut m:
-/// foreign.GuestMemory, p0, ...) -> R`, whose by-value scalars and result are
-/// exactly the row's recorded lanes. Unit host state has no parameter.
+/// FFI-12: an import target's checked signature is `(mut s: S, mut m:
+/// foreign.GuestMemory, p0, ...) -> R` for the interface's host state `S`, or
+/// `(mut m: foreign.GuestMemory, p0, ...) -> R` for unit state, whose by-value
+/// scalars and result are exactly the row's recorded lanes.
 pub(super) fn callback_matches(
     row: &ContainedImport,
+    state: Option<&str>,
     signature: &hirsel_core_ir::Signature,
     module: &hirsel_core_ir::Module,
 ) -> bool {
     use hirsel_core_ir::{Loan, Param, PlaceTy, Result_};
     use hirsel_core_layout::Ty;
-    let Some((&memory, params)) = signature.params.split_first() else {
+    let params = match state {
+        None => &signature.params[..],
+        Some(state) => match signature.params.split_first() {
+            Some((&first, params)) if is_state(first, module, state) => params,
+            _ => return false,
+        },
+    };
+    let Some((&memory, params)) = params.split_first() else {
         return false;
     };
     let memory = matches!(memory, Param::Address { place: PlaceTy::Declared(ty), loan: Loan::Mut }

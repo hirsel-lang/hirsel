@@ -301,7 +301,12 @@ pub(super) fn check_bindings(
                                     let module = &decoded.module;
                                     let signature =
                                         &module.signatures[module.functions[0].signature.index()];
-                                    if !closure_foreign::callback_matches(row, signature, module) {
+                                    if !closure_foreign::callback_matches(
+                                        row,
+                                        function.abi.state,
+                                        signature,
+                                        module,
+                                    ) {
                                         binding.get_or_insert(
                                             "an import target's signature differs from its lanes",
                                         );
