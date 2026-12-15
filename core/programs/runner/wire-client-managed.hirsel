@@ -1,0 +1,299 @@
+// A managed connection is explicit. Never infer the protocol from a payload
+// suffix or retry the opening using the ordinary Wire protocol.
+pub opaque type Managed {
+    socket: Option[std.wsock.Connected],
+    clock: Clock,
+    caller: runner.Caller,
+    rights: places.Permission,
+    entries: List[runner.FrontExport],
+    credit: runner.CallCredit,
+    next: u64,
+}
+
+pub fn managed_caller(c: Managed) -> runner.Caller {
+    clone(c.caller)
+}
+
+pub fn managed_rights(c: Managed) -> places.Permission {
+    c.rights
+}
+
+fn managed_welcome(
+    raw: Bytes,
+    expected: Bytes,
+) -> Result[(runner.Caller, places.Permission, runner.CallCredit), std.wsock.Error] {
+    let n = list.len(raw)
+    if n < 6u64 || list.len(expected) != 32u64 {
+        return Error(Protocol(1007u16))
+    }
+    let rights: places.Permission = match (raw[n - 2u64], raw[n - 1u64]) {
+        (1u8, 0u8) => Subscribe,
+        (2u8, 0u8) => Calls(false),
+        (2u8, 1u8) => Calls(true),
+        _ => return Error(Protocol(1007u16)),
+    }
+    let codec: std.codec.Codec[runner.Frame] = std.codec.of()
+    let Welcome(
+        take who,
+        1u64,
+        credit,
+        limit,
+        _,
+        release,
+        ..,
+    ) = std.codec.decode(codec, list.slice(raw, 0u64, n - 2u64)) ?=> |_| Protocol(1007u16) else {
+        return Error(Protocol(1007u16))
+    }
+    if who.issuer == 1u8
+        || list.len(who.subject) == 0u64
+        || list.len(who.subject) > runner.SUBJECT_MAX
+        || release != expected
+        || n > int.widen(limit)
+        || int.widen(credit.share_calls) > credit.calls
+        || credit.share_bytes > credit.byte_count
+        || (rights == Subscribe && (credit.calls != 0u64 || credit.byte_count != 0u64)) {
+        return Error(Protocol(1008u16))
+    }
+    Ok((take who, rights, credit))
+}
+
+fn managed_wants(
+    installed: List[runner.FrontExport],
+    entries: List[runner.FrontExport],
+) -> Result[List[runner.Want], std.wsock.Error] {
+    if list.len(entries) > 64u64 {
+        return Error(Configuration)
+    }
+    let mut offered: List[runner.Want] = list.new()
+    for entry in entries {
+        if entry.kind != Query && (entry.kind != Transact || entry.recovery != Some(Unrecovered)) {
+            return Error(Configuration)
+        }
+        let mut found = false
+        for row in installed {
+            if row.identity == entry.identity {
+                if found || row != entry {
+                    return Error(Configuration)
+                }
+                found = true
+            }
+        }
+        if !found {
+            return Error(Configuration)
+        }
+        for want in offered {
+            if want.identity == entry.identity {
+                return Error(Configuration)
+            }
+        }
+        list.push(
+            mut offered,
+            runner.Want(
+                identity: clone(entry.identity),
+                args_fp: entry.args_fp,
+                result_fp: entry.result_fp,
+                recovery: entry.recovery,
+            ),
+        )
+    }
+    Ok(take offered)
+}
+
+// Use net.split or tls.connect halves. Only a TLS stream with the required
+// name grant can send a sealed credential. The public upgrade offers just
+// hirsel.18. Nothing may precede the client's Hello on this protocol.
+pub fn open_managed(
+    take input: ReadHalf,
+    take output: WriteHalf,
+    authority: String,
+    path: String,
+    origin: String,
+    take token: Option[credential.Token],
+    clock: Clock,
+    random: Random,
+    describe: runner.Describe,
+    take entries: List[runner.FrontExport],
+) -> Result[Managed, std.wsock.Error] waits {
+    if list.len(describe.digest) != 32u64 {
+        return Error(Configuration)
+    }
+    let wants = managed_wants(runner.front_exports(describe.exported), entries)?
+    let hello: runner.Frame = Hello(take wants, one_call(65536u64), None, 65536u32)
+    let request = frame_bytes(hello)
+    if list.len(request) > 65536u64 {
+        return Error(Configuration)
+    }
+    let mut nonce: Bytes = list.with_capacity(16u64)
+    host.random(random, mut nonce)
+    let headers: List[
+        std.websocket.Header,
+    ] = [std.websocket.Header(name: "Origin", value: clone(string.as_bytes(origin)))]
+    let offer = match view token {
+        Some(
+            Sealed(_),
+        ) => std.websocket.offer_sealed(authority, path, ["hirsel.18"], headers, nonce),
+        Some(
+            Clear(b),
+        ) => std.websocket.offer_bearer(authority, path, ["hirsel.18"], headers, nonce, b),
+        None => std.websocket.offer(authority, path, ["hirsel.18"], headers, nonce),
+    }
+        ?=> route_refusal
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    let opened = match take token {
+        Some(
+            Sealed(take secret),
+        ) => std.websocket.open_sealed(
+            take input,
+            take output,
+            take offer,
+            take secret,
+            clock,
+            end,
+        ),
+        _ => std.websocket.open(take input, take output, take offer, clock, end),
+    }
+        ?=> route_refusal
+    let std.websocket.Opened(
+        input: take reader,
+        output: take writer,
+        read_ahead,
+        cursor,
+        protocol,
+    ) = take opened
+    if protocol != Some("hirsel.18") || cursor != list.len(read_ahead) {
+        return Error(Protocol(1008u16))
+    }
+    let mut config = std.wsock.defaults(std.http_origin.native_origin())
+    config.max_frame = 65536u64
+    let mut socket = std.wsock.admitted_client(
+        Stream(take reader),
+        Stream(take writer),
+        config,
+        clock,
+        random,
+    )?
+    send(mut socket.writer, mut socket.outgoing, 2u8, request, clock)?
+    let mut code: Option[u16] = None
+    let raw = read_message(
+        mut socket.reader,
+        mut socket.writer,
+        mut socket.outgoing,
+        clock,
+        At(clock, end),
+        mut code,
+    )?
+    let (take caller, rights, credit) = managed_welcome(raw, describe.digest)?
+    for i in 0u64 .. list.len(entries) {
+        let Placed(
+            Ready(slot),
+        ) = receive(
+            mut socket.reader,
+            mut socket.writer,
+            mut socket.outgoing,
+            clock,
+            At(clock, end),
+        )? else {
+            return Error(Protocol(1008u16))
+        }
+        if int.widen(slot) != i {
+            return Error(Protocol(1008u16))
+        }
+    }
+    Ok(Managed(
+        socket: Some(take socket),
+        clock,
+        caller: take caller,
+        rights,
+        entries: take entries,
+        credit,
+        next: 1u64,
+    ))
+}
+
+// Exactly one request at a time. Consume the socket on ambiguous transport
+// failure, including a lost reply. Never automatically repeat a local write.
+pub fn managed_request(
+    mut c: Managed,
+    slot: u32,
+    take arg: Bytes,
+    deadline_ms: u32,
+) -> Result[runner.Frame, std.wsock.Error] waits {
+    let index: u64 = int.widen(slot)
+    if index >= list.len(c.entries) || list.len(arg) > 65536u64 || c.next > 4294967295u64 {
+        return Error(Configuration)
+    }
+    let call = c.entries[index].kind == Transact
+    let id = c.next
+    let sub: u32 = int.narrow(id)
+    let frame: runner.Frame = if call {
+        if c.rights == Subscribe || c.credit.share_calls == 0u32 {
+            return Error(Configuration)
+        }
+        let item = runner.LocalItem(id, slot, deadline_ms, arg: take arg, trace: None)
+        Call([runner.inline_local(take item)], list.new())
+    } else {
+        Subscribe(sub, slot, take arg, None, None, None)
+    }
+    let payload = frame_bytes(frame)
+    if list.len(payload) > 65536u64
+        || (call && list.len(payload) - runner.CALL_FRAME_HEADER_BYTES > c.credit.share_bytes) {
+        return Error(Configuration)
+    }
+    let Some(take held) = replace(mut c.socket, None) else {
+        return Error(Eof)
+    }
+    let mut socket = take held
+    let until = within(c.clock, int.widen(deadline_ms))
+    send(mut socket.writer, mut socket.outgoing, 2u8, payload, c.clock)?
+    let response = receive(
+        mut socket.reader,
+        mut socket.writer,
+        mut socket.outgoing,
+        c.clock,
+        until,
+    )?
+    match view response {
+        Batch(_, Holder, _, groups, done, local, queues, None, None) => {
+            if list.len(done) + list.len(queues) != 0u64 {
+                return Error(Protocol(1008u16))
+            }
+            if call {
+                if list.len(groups) != 0u64 || list.len(local) != 1u64 || local[0u64].id != id {
+                    return Error(Protocol(1008u16))
+                }
+                let Credit(
+                    1u64,
+                    grant,
+                ) = receive(
+                    mut socket.reader,
+                    mut socket.writer,
+                    mut socket.outgoing,
+                    c.clock,
+                    until,
+                )? else {
+                    return Error(Protocol(1008u16))
+                }
+                if grant.calls <= c.credit.calls
+                    || grant.byte_count <= c.credit.byte_count
+                    || int.widen(grant.share_calls) > grant.calls
+                    || grant.share_bytes > grant.byte_count {
+                    return Error(Protocol(1008u16))
+                }
+                c.credit = grant
+            } else if list.len(local) != 0u64
+                || list.len(groups) != 1u64
+                || runner.group_sub(groups[0u64]) != sub {
+                return Error(Protocol(1008u16))
+            }
+        },
+        Ended(n, _) if !call && n == sub => {},
+        _ => return Error(Protocol(1008u16)),
+    }
+    c.next += 1u64
+    c.socket = Some(take socket)
+    Ok(take response)
+}
+
+pub fn stop_managed(take c: Managed) {
+    let _ = take c
+}
