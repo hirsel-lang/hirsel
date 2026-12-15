@@ -57,7 +57,7 @@ impl PackageArchive {
         byte_limit: usize,
         package_limit: usize,
     ) -> io::Result<()> {
-        crate::fs::atomic_write_with(
+        Ok(crate::fs::atomic_write_with(
             output,
             |staged| {
                 let limit = byte_limit.min(ARCHIVE_LIMIT);
@@ -77,7 +77,7 @@ impl PackageArchive {
             },
             #[cfg(hirsel_fault_laws)]
             None,
-        )
+        )?)
     }
 
     pub fn encode(

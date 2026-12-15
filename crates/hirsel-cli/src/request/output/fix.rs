@@ -2,6 +2,7 @@ use hirsel_core_driver::checked::Checked;
 use hirsel_core_driver::diagnostics::apply::{Admit, Candidate, Reason, Report};
 use hirsel_core_driver::diagnostics::verify::{self, Budget, Inputs, Pass};
 use hirsel_core_driver::{CheckRequest, Diagnostic, Driver, Meter, SourceFiles, working_sets};
+use hirsel_pkg::fs::WriteError;
 use hirsel_pkg::package_dir::MANIFEST;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -67,7 +68,7 @@ impl Run {
         &mut self,
         mut tree: Tree<S>,
         mut check: impl FnMut(&S, &BTreeMap<String, Vec<u8>>) -> Option<(S, Vec<Diagnostic>)>,
-        mut write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+        mut write: impl FnMut(&Path, &[u8]) -> Result<(), WriteError>,
     ) -> io::Result<Tree<S>> {
         let mut disk = tree
             .files
@@ -202,7 +203,7 @@ impl Run {
                 verify_maybe(driver, admit, &inputs.request, product, &mut rows).ok()?;
                 Some((State { inputs, checked }, rows))
             },
-            |path, bytes| hirsel_pkg::fs::atomic_write(path, bytes),
+            hirsel_pkg::fs::atomic_write,
         )?;
         if !self.dry_run && self.report.rounds > 0 {
             self.published = Some(tree.rows);
@@ -366,10 +367,12 @@ fn same_rows(a: &[Diagnostic], b: &[Diagnostic]) -> bool {
 
 /// Write each file of a validated round as `(path, before, after)`, or none
 /// of them when one no longer holds the bytes the round was checked from. A
-/// failed write restores the files the round already wrote.
+/// failed write restores the files the round already wrote, including the
+/// failed one when its rename had replaced it. When restoring fails too, the
+/// error names the failed write's file and error as well.
 fn publish(
     writes: &[(&Path, &[u8], &[u8])],
-    write: &mut impl FnMut(&Path, &[u8]) -> io::Result<()>,
+    write: &mut impl FnMut(&Path, &[u8]) -> Result<(), WriteError>,
 ) -> io::Result<bool> {
     if writes
         .iter()
@@ -378,9 +381,14 @@ fn publish(
         return Ok(false);
     }
     for (done, (path, _, after)) in writes.iter().enumerate() {
-        if let Err(error) = write(path, after) {
-            restore(&writes[..done])?;
-            return Err(error);
+        if let Err(WriteError { error, renamed }) = write(path, after) {
+            return Err(match restore(&writes[..done + usize::from(renamed)]) {
+                Ok(()) => error,
+                Err(restoring) => io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}; then {restoring}", path.display()),
+                ),
+            });
         }
     }
     Ok(true)
@@ -399,7 +407,7 @@ fn restore(written: &[(&Path, &[u8], &[u8])]) -> io::Result<()> {
                     path.display()
                 )));
             }
-            hirsel_pkg::fs::atomic_write(path, before)
+            Ok(hirsel_pkg::fs::atomic_write(path, before)?)
         });
         if let Err(error) = result {
             failure.get_or_insert(error);

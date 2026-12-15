@@ -165,7 +165,7 @@ impl PackageStore {
         }
         let path = self.path.join(commit_path(spelling));
         fs::create_dir_all(path.parent().unwrap())?;
-        crate::fs::atomic_write(&path, &root.0)
+        Ok(crate::fs::atomic_write(&path, &root.0)?)
     }
 
     pub fn admit_pin(&self, host: &PackageStore, root: Root, source: &str) -> io::Result<bool> {

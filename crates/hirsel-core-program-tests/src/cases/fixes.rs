@@ -830,6 +830,17 @@ fn exec_only(e: Exec) -> Result[(), ()] {
             .is_none(),
         "an unparsable candidate manifest is inconclusive"
     );
+    let undecodable = String::from_utf8(manifest_bytes.clone())
+        .unwrap()
+        .replace("grants: Some([])", "grants: Some([Cores(1), Cores(2)])");
+    hirsel_pkg::package_manifest::Manifest::parse(undecodable.as_bytes(), &manifest_path)
+        .expect("only the grant list fails to decode");
+    assert!(
+        driver
+            .probe(&candidate(undecodable.as_bytes()), &base, None)
+            .is_none(),
+        "a candidate grant list that does not decode is inconclusive"
+    );
     assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_bytes);
     std::fs::write(&manifest_path, &patched).unwrap();
     let prog_after = check_pkg(dir.path(), true, &[]);

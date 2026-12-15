@@ -128,7 +128,10 @@ pub fn scaffold(directory: &Path) -> std::io::Result<()> {
     let resolved = Resolution::resolve(workspace, store, true)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let root = hirsel_host_tools::fd_path(&resolved.workspace.root)?;
-    atomic_write(&root.join(NAME), encode(&make_rows(&resolved)).as_bytes())
+    Ok(atomic_write(
+        &root.join(NAME),
+        encode(&make_rows(&resolved)).as_bytes(),
+    )?)
 }
 
 pub struct Lock {
@@ -306,7 +309,7 @@ impl PackOutput {
     }
 
     pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
-        atomic_write(&self.path()?, bytes)
+        Ok(atomic_write(&self.path()?, bytes)?)
     }
 
     pub fn stage(

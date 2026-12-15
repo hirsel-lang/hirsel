@@ -177,8 +177,10 @@ A round that passes is published. Just before writing, the run reads every file
 of the round again. If any one no longer holds the bytes the round was checked
 from, the run writes none of them and refuses the round as `stale`. Otherwise
 it writes each changed file once. If a write fails, the run restores the files
-of the round it already wrote and stops with the error. A file that changed
-again since the run wrote it is left alone and named in the error. A round's
+of the round it already wrote, including the failed one when the failure came
+after its new bytes replaced it, and stops with the error. A file that changed
+again since the run wrote it is left alone and named in the error, after the
+failed write's file and error. A round's
 files are written one by one, so a crash between two writes can leave some
 written; the run makes no claim across files.
 

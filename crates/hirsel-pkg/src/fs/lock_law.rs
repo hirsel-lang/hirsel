@@ -1,4 +1,4 @@
-use super::{WriteLaw, atomic_write_with, durability_barrier};
+use super::{WriteError, WriteLaw, atomic_write_with, durability_barrier};
 use hirsel_test_platform::fault::{self, Action, Armed, Barrier, Identity, Role};
 use std::fs::File;
 use std::io::{self, Write};
@@ -35,7 +35,7 @@ pub fn arm_lock_faults(args: &mut Vec<String>) -> io::Result<()> {
     Ok(())
 }
 
-pub fn atomic_write_lock(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn atomic_write_lock(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     let controller = CONTROLLER.lock().unwrap().take();
     atomic_write_with(
         path,

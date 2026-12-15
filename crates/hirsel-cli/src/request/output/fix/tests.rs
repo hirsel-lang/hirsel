@@ -272,7 +272,7 @@ mod rounds {
                     files: files(dir.path(), &[("m.hirsel", source)]),
                 },
                 check,
-                |path, bytes| hirsel_pkg::fs::atomic_write(path, bytes),
+                hirsel_pkg::fs::atomic_write,
             )
             .unwrap();
             assert_eq!(run.report.rounds, 1);
@@ -316,29 +316,34 @@ mod rounds {
             .collect()
     }
 
+    /// The manifest goes stale like any source: a grant edit is checked
+    /// against the bytes captured once, and is not written over a manifest
+    /// edited since.
     #[test]
     fn a_file_changed_while_its_round_was_checked_keeps_its_bytes_and_the_round_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let files = files(dir.path(), &[("a.hirsel", "one"), ("b.hirsel", "two")]);
-        let (a, b) = (files["a.hirsel"].0.clone(), files["b.hirsel"].0.clone());
-        let mut run = Run::new(safe(), false);
-        run.settle(
-            Tree {
-                state: (),
-                rows: renames(&[("a.hirsel", "one", "uno"), ("b.hirsel", "two", "dos")]),
-                files,
-            },
-            |(), _| {
-                std::fs::write(&b, "concurrent").unwrap();
-                Some(((), Vec::new()))
-            },
-            |path, _| panic!("wrote {}", path.display()),
-        )
-        .unwrap();
-        assert_eq!(read(&a), "one");
-        assert_eq!(read(&b), "concurrent");
-        assert_eq!(run.report.rounds, 0);
-        assert_eq!(run.report.rejected.as_ref().unwrap().reason, Reason::Stale);
+        for stale in ["b.hirsel", MANIFEST] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = files(dir.path(), &[("a.hirsel", "one"), (stale, "two")]);
+            let (a, b) = (files["a.hirsel"].0.clone(), files[stale].0.clone());
+            let mut run = Run::new(safe(), false);
+            run.settle(
+                Tree {
+                    state: (),
+                    rows: renames(&[("a.hirsel", "one", "uno"), (stale, "two", "dos")]),
+                    files,
+                },
+                |(), _| {
+                    std::fs::write(&b, "concurrent").unwrap();
+                    Some(((), Vec::new()))
+                },
+                |path, _| panic!("wrote {}", path.display()),
+            )
+            .unwrap();
+            assert_eq!(read(&a), "one");
+            assert_eq!(read(&b), "concurrent");
+            assert_eq!(run.report.rounds, 0);
+            assert_eq!(run.report.rejected.as_ref().unwrap().reason, Reason::Stale);
+        }
     }
 
     #[test]
@@ -387,7 +392,10 @@ mod rounds {
                         if third_party {
                             std::fs::write(&a, "edited").unwrap();
                         }
-                        Err(io::Error::other("no space left"))
+                        Err(WriteError {
+                            error: io::Error::other("no space left"),
+                            renamed: false,
+                        })
                     },
                 )
                 .err()
@@ -404,6 +412,72 @@ mod rounds {
                 assert_eq!(read(&a), "one");
             }
             assert_eq!(read(&dir.path().join("z/b.hirsel")), "two");
+        }
+    }
+
+    /// A write that fails after its rename put the new bytes in place, for
+    /// example at the directory barrier, is restored with the files written
+    /// before it, whether it is the round's first file or a later one. A
+    /// write that fails before its rename leaves its file to whoever else
+    /// wrote it, and a published file edited since is still refused.
+    #[test]
+    fn a_write_that_fails_after_its_rename_is_restored_with_the_round() {
+        // (failing file, renamed, file another writer edits at the failure, a, b)
+        let cases = [
+            ("a", true, None, "one", "two"),
+            ("b", true, None, "one", "two"),
+            ("b", false, Some("b"), "one", "edited"),
+            ("b", true, Some("b"), "one", "edited"),
+            ("a", true, Some("a"), "edited", "two"),
+        ];
+        for (failing, renamed, edited, a_left, b_left) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let files = files(dir.path(), &[("a.hirsel", "one"), ("b.hirsel", "two")]);
+            let (a, b) = (files["a.hirsel"].0.clone(), files["b.hirsel"].0.clone());
+            let path = |name: &str| dir.path().join(format!("{name}.hirsel"));
+            let mut run = Run::new(safe(), false);
+            let left = run
+                .settle(
+                    Tree {
+                        state: (),
+                        rows: renames(&[("a.hirsel", "one", "uno"), ("b.hirsel", "two", "dos")]),
+                        files,
+                    },
+                    |(), _| Some(((), Vec::new())),
+                    |target, bytes| {
+                        if target != path(failing) {
+                            return hirsel_pkg::fs::atomic_write(target, bytes);
+                        }
+                        if renamed {
+                            hirsel_pkg::fs::atomic_write(target, bytes)?;
+                        }
+                        if let Some(name) = edited {
+                            std::fs::write(path(name), "edited").unwrap();
+                        }
+                        Err(WriteError {
+                            error: io::Error::other("barrier failed"),
+                            renamed,
+                        })
+                    },
+                )
+                .err()
+                .unwrap()
+                .to_string();
+            let case = (failing, renamed, edited);
+            let error = match edited.filter(|_| renamed) {
+                Some(name) => {
+                    let path = path(name);
+                    let path = path.display();
+                    format!("{path}: barrier failed; then {path} changed after hirsel fix wrote it")
+                }
+                None => "barrier failed".to_owned(),
+            };
+            assert_eq!(left, error, "{case:?}");
+            assert_eq!(
+                (read(&a), read(&b)),
+                (a_left.into(), b_left.into()),
+                "{case:?}"
+            );
         }
     }
 }
