@@ -1,0 +1,209 @@
+type WakeLawSession: send {
+    lease: HeadLease,
+    owner: store.QueueOwner,
+    port: QueueSendPort,
+    stream: u32,
+    next_p: u64,
+    to: Sender[WireEvent],
+    inbox: Receiver[WireEvent],
+}
+
+fn wake_law_session(mut rig: W3cRig, stream: u32, epoch: u64) -> WakeLawSession waits {
+    let lease = result.unwrap(head_lease(copy_wire_head(rig.owner.head)))
+    let mut seed = result.unwrap(owner_seed(lease))
+    let claim = owner_number(mut rig.head, lease.identity, mut seed)
+    let name = store.StreamKey(caller: group_caller(rig), id: w3c_stream(rig, stream))
+    let binding = store.queue_binding([1u8; 16], [2u8; 16])
+    let QueueReady(
+        take owner,
+        None,
+        None,
+    ) = result
+        .unwrap(store.resume_queue(
+        mut rig.head.db,
+        name,
+        binding,
+        1u64,
+        claim,
+        None,
+        None,
+        true,
+    )) else {
+        fail("queue claim failed")
+    }
+    // Room for every wake a batch could send, so a wake per answer would be seen.
+    let (to, inbox): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(16u64)
+    WakeLawSession(
+        lease: take lease,
+        owner: take owner,
+        port: queue_send_port(epoch),
+        stream,
+        next_p: 0u64,
+        to: take to,
+        inbox: take inbox,
+    )
+}
+
+fn wake_law_call(
+    rig: W3cRig,
+    mut s: WakeLawSession,
+    owner: store.QueueOwner,
+    sequence: u64,
+    release: Sender[CreditRelease],
+) -> (HeadIn, Receiver[QueueAnswer]) {
+    let p = s.next_p
+    s.next_p += 1u64
+    let (
+        take item,
+        take answer,
+    ) = result
+        .unwrap(ordered_law_prepare(
+        rig,
+        s.lease,
+        mut s.port,
+        owner,
+        s.stream,
+        p,
+        7u32,
+        sequence,
+        release,
+    ))
+    let mut posted = take item
+    if let Requested(mut q) = posted {
+        if let Ordered(mut route) = q.origin {
+            route.wake = Some(wire_port(channel.sender(s.to)))
+        }
+    }
+    (take posted, take answer)
+}
+
+fn wake_law_count(inbox: Receiver[WireEvent]) -> Result[u64, String] {
+    let mut wakes = 0u64
+    while let Ok(event) = channel.try_receive(inbox) {
+        let WireEvent(e: CreditWake) = view event else {
+            return Error("a session got a message other than a credit wake")
+        }
+        wakes += 1u64
+    }
+    Ok(wakes)
+}
+
+const NO_FOREIGN: u64 = 18446744073709551615u64
+
+// One RunRequests batch of ordered calls from several sessions, interleaved per `order`.
+// Calls from session `foreign` name session 0's queue, so the Head retires them.
+// Returns each session's wakes after the publisher has finished the batch.
+fn wake_law_batch(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+    sessions: u64,
+    order: List[u64],
+    foreign: u64,
+) -> Result[List[u64], String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let mut live: List[WakeLawSession] = list.new()
+    for i in 0u64 .. sessions {
+        list.push(mut live, wake_law_session(mut rig, int.narrow(i), 7u64 + i))
+    }
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    let mut items: List[HeadIn] = list.new()
+    let mut answers: List[(u64, u64, Receiver[QueueAnswer])] = list.new()
+    let mut sequences: List[u64] = list.new()
+    for _ in 0u64 .. sessions {
+        list.push(mut sequences, 0u64)
+    }
+    for at in order {
+        let sequence = sequences[at]
+        sequences[at] = sequence + 1u64
+        let owner = if at == foreign {
+            clone(live[0u64].owner)
+        } else {
+            clone(live[at].owner)
+        }
+        let (take item, take answer) = wake_law_call(rig, mut live[at], owner, sequence, release)
+        list.push(mut items, take item)
+        list.push(mut answers, (at, sequence, take answer))
+    }
+    ordered_law_command(mut rig, RunRequests(Requests(to: None, items: take items)))
+    for (at, sequence, answer) in answers {
+        let row = answer_row(result.unwrap(channel.receive(answer)))
+        if at == foreign {
+            if let Numbered(_) = view row.position {
+                return Error("a call on another session's queue was issued")
+            }
+            drop(queue_writer_sent(mut live[at].port, QueueValue(take row)))
+            continue
+        }
+        {
+            let Numbered(issue) = view row.position else {
+                return Error("an ordered answer lost its queue issue")
+            }
+            let (owner, p) = store.queue_issue_position(issue)
+            if owner != live[at].owner || p != sequence || row.credit.sequence != sequence {
+                return Error("an answer reached another session's call")
+            }
+        }
+        drop(queue_writer_sent(mut live[at].port, QueueValue(take row)))
+    }
+    ordered_law_finish(mut rig, take publishing)
+    let mut wakes: List[u64] = list.new()
+    for s in live {
+        list.push(mut wakes, wake_law_count(s.inbox)?)
+    }
+    w3c_close(take rig)
+    Ok(take wakes)
+}
+
+@test
+fn ordered_batch_wakes_its_session_once(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let wakes = wake_law_batch(
+        tasks,
+        clock,
+        random,
+        sink,
+        1u64,
+        [0u64, 0u64, 0u64, 0u64],
+        NO_FOREIGN,
+    )?
+    if wakes != [1u64] {
+        return Error("four answers to one session did not send exactly one wake")
+    }
+    Ok(())
+}
+
+@test
+fn ordered_batch_wakes_each_session_once(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let order: List[u64] = [0u64, 1u64, 0u64, 2u64, 1u64, 0u64, 2u64]
+    let wakes = wake_law_batch(tasks, clock, random, sink, 3u64, order, NO_FOREIGN)?
+    if wakes != [1u64, 1u64, 1u64] {
+        return Error("interleaved sessions did not each get exactly one wake")
+    }
+    Ok(())
+}
+
+@test
+fn ordered_batch_wakes_a_retired_session(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let wakes = wake_law_batch(tasks, clock, random, sink, 2u64, [0u64, 1u64, 0u64], 1u64)?
+    if list.len(wakes) != 2u64 || wakes[0u64] == 0u64 || wakes[1u64] != 1u64 {
+        return Error("a session lost its wake when its call was retired")
+    }
+    Ok(())
+}
