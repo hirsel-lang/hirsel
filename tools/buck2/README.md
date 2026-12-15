@@ -20,9 +20,11 @@ No lane commits a generated file, so no rebase can conflict on one
   metadata, then source inspection), and a stamp in `.buck2/` records each
   part's outputs and every file, existence test and glob it read. `--if-stale`
   regenerates only a part whose outputs are missing or edited or whose inputs
-  read differently, so a documentation edit regenerates nothing and a Rust
-  source edit reruns only the inventory; either part replaces an output only
-  when its bytes change. `sync.py` without flags regenerates both parts. After
+  read differently. When Rust source bytes change, the stamp compares the
+  same includes, path attributes, macro literals, guard and doctest flags
+  that generation uses. An ordinary function edit only updates the stamp.
+  A file also read as raw bytes still requires byte equality. Each part
+  replaces an output only when its bytes change. `sync.py` without flags regenerates both parts. After
   you edit sources or rebase, `.buck2/bin/buck2 build|test` checks the stamp
   before starting Buck and refuses stale inputs with the command
   `python3 tools/buck2/sync.py --if-stale`. It compares content digests,

@@ -24,14 +24,14 @@ Generation has two parts, each stamped with exactly what it read
 Cargo.lock, the Rust toolchain pin, the Reindeer pin, config and fixups;
 first-party inventory generation reads the manifests, Cargo's target layout,
 the Rust sources it inspects (compile-time includes, `#[path]` modules,
-doctests, `proptest!`, the memory guard) and the measurements and pins it renders. Both read this generator's own code.
+doctests, the memory guard) and the measurements and pins it renders. Both read this generator's own code.
 Either part writes an output only when its bytes change.
 
 Without flags, sync.py regenerates both parts. `--if-stale` regenerates only
 the parts whose outputs are missing or edited or whose inputs read differently
 since they were generated. Generation runs on this host with the pinned Rust
 toolchain and Reindeer that prepare.py installed, in every execution mode, so
-a Rust source edit reruns only the first-party inventory, in seconds. prepare.py
+only edits that change the source facts it uses rerun the inventory. prepare.py
 generates a fresh checkout's inputs on RE instead, where the action cache
 serves a tree another checkout already prepared. Both also update the committed Apple target records.
 `--check` refuses stale Apple records and regenerates stale gitignored parts.
@@ -45,7 +45,6 @@ import collections
 import functools
 import json
 import pathlib
-import re
 import subprocess
 import sys
 import tempfile
@@ -88,18 +87,11 @@ HERE = ROOT / "tools/buck2"
 THIRD_PARTY = ROOT / "third-party"
 REINDEER = HERE / "bin/reindeer"
 
-# A macro that includes `concat!("<prefix>", $arg)`: the file's string literals
-# that name a file under the prefix are what it includes.
-INCLUDE_CONCAT = re.compile(r'include(?:_str|_bytes)?!\(\s*concat!\(\s*"([^"]+)"\s*,\s*\$\w+\s*\)\s*\)')
-LITERAL = re.compile(r'"([^"\\\n]+)"')
-
 READS = generated.Reads(ROOT)
 
 # What each build script reads besides its own file, as repository paths.
 BUILD_SCRIPT_SOURCES = {"hirsel-config-schema": ["crates/hirsel-config-schema/build.rs", "crates/hirsel-config-schema/src/rules.rs"], "hirsel-bundled": ["crates/hirsel-bundled/build.rs", "crates/hirsel-bundled/src/vendor.rs"], "hirsel-core-diag": ["crates/hirsel-core-diag/build.rs", "crates/hirsel-core-diag/src/catalogue_source.rs", "crates/hirsel-core-diag/src/production.rs", "core/front/support/cases.rs"]}
 
-INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\(\s*"([^"]+)"\s*\)')
-PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\s*\]')
 IGNORED = ("target", ".git", "buck-out", ".buck2")
 
 
@@ -205,26 +197,26 @@ def relative(path: pathlib.Path) -> str:
 
 
 @functools.cache
-def _direct(source: pathlib.Path, text: str) -> tuple[frozenset[str], tuple[pathlib.Path, ...]]:
+def _direct(source: pathlib.Path, facts: generated.Source) -> tuple[frozenset[str], tuple[pathlib.Path, ...]]:
     """What one source file names at compile time: repository paths, and the
     files to scan next. Every target that reaches the file shares the scan."""
     found = set()
     follow = []
-    for prefix in set(INCLUDE_CONCAT.findall(text)):
-        for match in LITERAL.finditer(text):
-            target = (source.parent / (prefix + match.group(1))).resolve()
+    for prefix in facts.prefixes:
+        for literal in facts.literals:
+            target = (source.parent / (prefix + literal)).resolve()
             if target.is_relative_to(ROOT) and READS.is_file(target):
                 found.add(relative(target))
-    for match in INCLUDE.finditer(text):
-        target = (source.parent / match.group(1)).resolve()
+    for include in facts.includes:
+        target = (source.parent / include).resolve()
         found.add(relative(target))
         if target.suffix == ".rs":
             follow.append(target)
-    for match in PATH_ATTR.finditer(text):
+    for module in facts.modules:
         # `#[path]` is relative to the directory of the file holding it, or of a
         # non-mod.rs file's own module directory; both resolve in one of these.
         for base in (source.parent, source.with_suffix("")):
-            target = (base / match.group(1)).resolve()
+            target = (base / module).resolve()
             if READS.is_file(target):
                 # Its own `mod x;` items live beside it, so take its directory.
                 found.add("dir:" + relative(target.parent))
@@ -243,15 +235,10 @@ def references(source: pathlib.Path, seen: set[pathlib.Path]) -> set[str]:
         if source in seen or not READS.is_file(source):
             continue
         seen.add(source)
-        direct, follow = _direct(source, READS.text(source, errors="replace"))
+        direct, follow = _direct(source, READS.source(source, errors="replace"))
         found |= direct
         pending.extend(follow)
     return found
-
-
-# The memory guard (crates/hirsel-guard): every binary and test harness makes it
-# the global allocator, so each sets its HIRSEL_MEMORY_LIMIT before any work.
-GUARD = re.compile(r'^(?:hirsel_guard::)?install!\(', re.MULTILINE)
 
 
 def guarded(crate_root: pathlib.Path) -> bool:
@@ -260,11 +247,11 @@ def guarded(crate_root: pathlib.Path) -> bool:
     # The Exec helper installs no guard: its children inherit its limits (EXEC-3, EMB-3).
     if relative(crate_root) == 'crates/hirsel-exec-helper/src/main.rs':
         return True
-    text = READS.text(crate_root)
-    if GUARD.search(text):
+    facts = READS.source(crate_root)
+    if facts.guard:
         return True
-    return any(GUARD.search(READS.text(target))
-               for target in ((crate_root.parent / m.group(1)).resolve() for m in PATH_ATTR.finditer(text))
+    return any(READS.source(target).guard
+               for target in ((crate_root.parent / module).resolve() for module in facts.modules)
                if READS.is_file(target))
 
 
@@ -286,12 +273,9 @@ def sources(root_dir: pathlib.Path, crate_root: pathlib.Path) -> Raw:
     return Raw(expression)
 
 
-DOC_BLOCK = re.compile(r'^\s*//[/!]\s*```', re.MULTILINE)
-
-
 def has_doctests(package_dir):
     """Whether any documentation comment in the crate's src/ opens a code block."""
-    return any(DOC_BLOCK.search(READS.text(path)) for path in READS.glob(package_dir / "src", "**/*.rs"))
+    return any(READS.source(path).doctests for path in READS.glob(package_dir / "src", "**/*.rs"))
 
 
 def target_dir(package_dir: pathlib.Path, src: pathlib.Path) -> pathlib.Path:
@@ -562,13 +546,14 @@ def generate(out_root: pathlib.Path, parts=tuple(generated.PARTS)) -> dict[str, 
         found["first-party"] = write_first_party(meta, out_root, resolution)
     for reads in found.values():
         for path, digest in product_inputs.files.items():
-            reads.note(reads.files, path, digest)
+            reads.note_bytes(path, digest)
         code_reads(reads)
     return found
 
 
 def write_first_party(meta: dict, out_root: pathlib.Path, resolution: Resolution) -> generated.Reads:
     global READS
+    _direct.cache_clear()
     READS = generated.Reads(ROOT)
     READS.text(out_root / "third-party/units.json")
     for path in (apple_records.SOURCE, apple_records.RUST, apple_records.STARLARK):
@@ -682,7 +667,7 @@ def main() -> int:
     apple_records.sync(ROOT, args.check)
     if not REINDEER.is_file():
         raise SystemExit("Reindeer is missing. Run `python3 tools/buck2/prepare.py`.")
-    parts = generated.stale(ROOT) if args.if_stale or args.check else list(generated.PARTS)
+    parts = generated.stale(ROOT, refresh=True) if args.if_stale or args.check else list(generated.PARTS)
     if parts:
         for part, reads in generate(ROOT, parts).items():
             generated.record(ROOT, part, reads)

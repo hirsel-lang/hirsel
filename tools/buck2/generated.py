@@ -19,9 +19,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import sys
+from typing import NamedTuple
 
 # Each part's outputs. Third-party dependency generation (Cargo metadata, then
 # Reindeer) and first-party inventory generation (Cargo metadata, then source
@@ -43,6 +45,43 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# A macro that includes `concat!("<prefix>", $arg)`: the file's string literals
+# that name a file under the prefix are what it includes.
+INCLUDE_CONCAT = re.compile(r'include(?:_str|_bytes)?!\(\s*concat!\(\s*"([^"]+)"\s*,\s*\$\w+\s*\)\s*\)')
+LITERAL = re.compile(r'"([^"\\\n]+)"')
+
+INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\(\s*"([^"]+)"\s*\)')
+PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\s*\]')
+# The memory guard (crates/hirsel-guard): every binary and test harness makes it
+# the global allocator, so each sets its HIRSEL_MEMORY_LIMIT before any work.
+GUARD = re.compile(r'^(?:hirsel_guard::)?install!\(', re.MULTILINE)
+DOC_BLOCK = re.compile(r'^\s*//[/!]\s*```', re.MULTILINE)
+
+
+class Source(NamedTuple):
+    includes: tuple[str, ...]
+    modules: tuple[str, ...]
+    prefixes: tuple[str, ...]
+    literals: tuple[str, ...]
+    guard: bool
+    doctests: bool
+
+    def signature(self) -> str:
+        return json.dumps(self, separators=(',', ':'))
+
+
+def scan(text: str) -> Source:
+    """The only Rust source information available to inventory generation."""
+    prefixes = tuple(sorted(set(INCLUDE_CONCAT.findall(text))))
+    return Source(tuple(INCLUDE.findall(text)), tuple(PATH_ATTR.findall(text)), prefixes,
+                  tuple(LITERAL.findall(text)) if prefixes else (),
+                  bool(GUARD.search(text)), bool(DOC_BLOCK.search(text)))
+
+
+def decode(data: bytes, errors: str = 'strict') -> str:
+    return data.decode('utf-8', errors).replace('\r\n', '\n').replace('\r', '\n')
+
+
 class Reads:
     """What one part's generation read: each file's content digest, each path
     whose existence alone it tested, and each glob's matches. Generation reads
@@ -52,6 +91,7 @@ class Reads:
     def __init__(self, root: Path):
         self.root = root.resolve()
         self.files: dict[str, str] = {}
+        self.sources: dict[str, Source] = {}
         self.probes: dict[str, bool] = {}
         self.globs: dict[str, dict[str, list[str]]] = {}
 
@@ -60,8 +100,26 @@ class Reads:
 
     def bytes(self, path) -> bytes:
         data = Path(path).read_bytes()
-        self.note(self.files, self.key(path), digest(data))
+        self.note_bytes(self.key(path), digest(data))
         return data
+
+    def note_bytes(self, name: str, checksum: str) -> None:
+        self.note(self.files, name, checksum)
+        self.sources.pop(name, None)
+
+    def source(self, path, errors: str = 'strict') -> Source:
+        data = Path(path).read_bytes()
+        name = self.key(path)
+        text = decode(data, errors)
+        # Any raw read of this path requires byte equality, in either read order.
+        projected = name not in self.files or name in self.sources
+        self.note(self.files, name, digest(data))
+        if not projected or self.files[name] == CHANGED:
+            self.sources.pop(name, None)
+            return scan(text)
+        if name not in self.sources:
+            self.sources[name] = scan(text)
+        return self.sources[name]
 
     @staticmethod
     def note(record: dict, name: str, value) -> None:
@@ -72,8 +130,7 @@ class Reads:
 
     def text(self, path, errors: str = 'strict') -> str:
         """The file as `Path.read_text` reads it: UTF-8 with universal newlines."""
-        text = self.bytes(path).decode('utf-8', errors)
-        return text.replace('\r\n', '\n').replace('\r', '\n')
+        return decode(self.bytes(path), errors)
 
     def is_file(self, path) -> bool:
         found = Path(path).is_file()
@@ -86,7 +143,8 @@ class Reads:
         return matches
 
     def record(self) -> dict:
-        return {'files': self.files, 'probes': self.probes, 'globs': self.globs}
+        return {'files': self.files, 'probes': self.probes, 'globs': self.globs,
+                'sources': {name: facts.signature() for name, facts in self.sources.items()}}
 
 
 def key(root: Path, path) -> str:
@@ -97,13 +155,27 @@ def key(root: Path, path) -> str:
     return text[len(prefix) + 1:] if text.startswith(prefix + os.sep) else text
 
 
-def unchanged(root: Path, reads: dict) -> bool:
+def unchanged(root: Path, reads: dict, updates: dict) -> bool:
     """Whether every file, probe and glob a part's generation read reads the same now."""
     root = root.resolve()
+    if 'sources' not in reads:
+        return False
     for path, recorded in reads['files'].items():
         file = root / path
-        if not file.is_file() or digest(file.read_bytes()) != recorded:
+        if not file.is_file():
             return False
+        data = file.read_bytes()
+        current = digest(data)
+        if current == recorded:
+            continue
+        if recorded == CHANGED or path not in reads['sources']:
+            return False
+        try:
+            if scan(decode(data)).signature() != reads['sources'][path]:
+                return False
+        except UnicodeDecodeError:
+            return False
+        updates[path] = current
     if any((root / path).is_file() != found for path, found in reads['probes'].items()):
         return False
     return all([key(root, match) for match in sorted((root / directory).glob(pattern))] == matches
@@ -142,30 +214,32 @@ def write(path: Path, content: bytes | str) -> None:
 
 def record(root: Path, part: str, reads: Reads) -> None:
     """Note that a part's outputs, as they are now, were generated from `reads`."""
-    stamp = root / STAMP
-    stamp.parent.mkdir(exist_ok=True)
     parts = load(root) | {part: {'reads': reads.record(), 'outputs': outputs(root, part)}}
-    with tempfile.NamedTemporaryFile(mode='w', dir=stamp.parent, prefix=f'.{stamp.name}.', delete=False) as output:
-        pending = Path(output.name)
-        try:
-            output.write(json.dumps({'parts': parts}, indent=1, sort_keys=True) + '\n')
-            output.close()
-            pending.replace(stamp)
-        finally:
-            pending.unlink(missing_ok=True)
+    save(root, parts)
 
 
-def stale(root: Path) -> list[str]:
+def save(root: Path, parts: dict) -> None:
+    write(root / STAMP, json.dumps({'parts': parts}, indent=1, sort_keys=True) + '\n')
+
+
+def stale(root: Path, *, refresh: bool = False) -> list[str]:
     """The parts whose outputs are missing, edited, or generated from inputs
     that read differently now."""
     parts = load(root)
     found = []
+    changed = False
     for part in PARTS:
+        updates = {}
         entry = parts.get(part)
         current_outputs = outputs(root, part)
         if not (entry and all(current_outputs.values()) and entry.get('outputs') == current_outputs
-                and unchanged(root, entry['reads'])):
+                and unchanged(root, entry['reads'], updates)):
             found.append(part)
+        elif refresh and updates:
+            entry['reads']['files'].update(updates)
+            changed = True
+    if changed:
+        save(root, parts)
     return found
 
 
