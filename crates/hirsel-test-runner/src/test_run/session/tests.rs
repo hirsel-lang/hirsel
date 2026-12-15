@@ -115,6 +115,7 @@ fn report_single_outcome(
     outcome: TestOutcome,
 ) -> serde_json::Value {
     let units = Units {
+        builds: crate::test_run::build_grant::Budget::new(),
         reporter: &NULL_REPORTER,
         doc_locations: None,
         product: None,

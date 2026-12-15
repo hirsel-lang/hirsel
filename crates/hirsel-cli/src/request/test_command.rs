@@ -263,9 +263,11 @@ impl Request<'_> {
                 .into_iter()
                 .filter_map(|(test, _)| seen.insert(test.clone()).then_some(test))
                 .collect();
-            return Ok(Outcome::Exit(crate::link_only::link_only(
-                product, &options, &runs, &tests, json, meter, metrics,
-            )?));
+            let jobs = test_jobs.map_or_else(hirsel_guard::jobs, NonZeroUsize::get);
+            let exit = hirsel_guard::with_job_share(jobs, || {
+                crate::link_only::link_only(product, &options, &runs, &tests, json, meter, metrics)
+            })?;
+            return Ok(Outcome::Exit(exit));
         }
         let corpus = corpus_path
             .as_deref()

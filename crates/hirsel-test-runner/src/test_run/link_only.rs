@@ -36,12 +36,7 @@ pub fn stage(
 }
 
 fn link_pool() -> hirsel_guard::Pool {
-    let jobs = hirsel_guard::jobs().max(1);
-    // Cap concurrent linkers to 1..=4 per GiB so bundle/debug buffers do not exceed `RLIMIT_DATA`.
-    let threads = match hirsel_guard::limit() {
-        Some(limit) => jobs.min(((limit / (1 << 30)) as usize).clamp(1, 4)),
-        None => jobs,
-    };
+    let threads = super::build_grant::link_width(hirsel_guard::jobs());
     hirsel_guard::Pool {
         threads,
         stack: hirsel_guard::JOB_STACK,

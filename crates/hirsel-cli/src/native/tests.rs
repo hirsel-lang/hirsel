@@ -32,6 +32,7 @@ pub(crate) mod process {
 }
 mod byte_vectors;
 mod dev_laws;
+mod link_jobs;
 include!("../test_resident_native.rs");
 include!("../test_resident_settle_native.rs");
 include!("../test_run_namespace_native.rs");

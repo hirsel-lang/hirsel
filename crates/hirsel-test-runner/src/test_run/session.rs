@@ -500,6 +500,7 @@ pub struct TestSession {
 }
 
 pub struct Units {
+    builds: super::build_grant::Budget,
     reporter: &'static dyn Reporter,
     doc_locations: Option<BTreeMap<DefPath, String>>,
     product: Option<Arc<CheckProduct>>,
@@ -550,7 +551,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl TestSession {
-    pub fn prepare(mut prepare: Prepare) -> Self {
+    pub fn prepare(prepare: Prepare) -> Self {
+        hirsel_guard::with_job_share(prepare.jobs.get(), || Self::prepare_units(prepare))
+    }
+
+    fn prepare_units(mut prepare: Prepare) -> Self {
         let Prepare {
             product,
             options,
@@ -681,6 +686,7 @@ impl TestSession {
         });
         Self {
             units: Units {
+                builds: super::build_grant::Budget::new(),
                 product,
                 cache: prepare.cache,
                 options: prepare.options,
@@ -815,7 +821,7 @@ impl Units {
                 step()
             } else {
                 let _building = self.building.get(&self.instances[unit].0).map(lock);
-                super::build_grant::compile(step)
+                self.builds.compile(step)
             };
             match result {
                 Ok(spec) => return Some(spec),
