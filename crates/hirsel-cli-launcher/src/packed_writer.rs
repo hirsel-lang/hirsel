@@ -48,6 +48,7 @@ pub(crate) struct Metadata {
     pub(crate) digest: ContentHash,
     pub(crate) len: u64,
     pub(crate) built: bool,
+    pub(crate) work: hirsel_meter::trace::AssemblyWork,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -270,7 +271,7 @@ impl Compiler {
         if launch.target != hirsel_core_driver::host::HOST_TARGET.triple() {
             return Err(invalid("packed compiler requires a local target"));
         }
-        let (installation, options) = crate::toolchain::assembly_options(
+        let (installation, mut options) = crate::toolchain::assembly_options(
             self.identity,
             "packed assembly",
             &launch.target,
@@ -279,6 +280,11 @@ impl Compiler {
             PathBuf::new(),
         )
         .map_err(io::Error::other)?;
+        // Keep each request's disposable CAS packs in a per-request temp dir so
+        // they are unlinked immediately after assembly rather than accumulating
+        // in tmpfs across the lifetime of the long-lived packed writer process.
+        let cas = tempfile::tempdir()?;
+        options.cas = cas.path().to_path_buf();
         installation.check_registered_runtime(&launch.target, Flavour::PLAIN)?;
         let cancel = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
@@ -307,6 +313,7 @@ impl Compiler {
             watcher.join().unwrap();
             result
         });
+        drop(cas);
         stream.set_write_timeout(Some(remaining(deadline)?))?;
         let reply = match result {
             Ok(Some(product)) => {
@@ -319,6 +326,7 @@ impl Compiler {
                     digest: product.digest(),
                     len: product.len(),
                     built: product.built(),
+                    work: product.work(),
                 };
                 return write_message(
                     &mut stream,

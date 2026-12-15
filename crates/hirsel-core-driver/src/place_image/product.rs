@@ -48,6 +48,11 @@ impl PackedProduct {
     pub fn built(&self) -> bool {
         self.0.built
     }
+
+    /// Compilation work performed to produce this packed module.
+    pub fn work(&self) -> crate::meter::trace::AssemblyWork {
+        self.0.work
+    }
 }
 
 fn place_or_none(

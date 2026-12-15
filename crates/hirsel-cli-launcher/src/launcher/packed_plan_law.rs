@@ -163,10 +163,16 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
             "{admitted:?}"
         );
         let assembled = ask(session, Request::Assemble(attempt(n), None));
-        let Event::Assembled(a, key, digest, ..) = assembled else {
+        let Event::Assembled(a, key, digest, _, _, work) = assembled else {
             panic!("{assembled:?}")
         };
         assert_eq!(a, attempt(n));
+        if n == 2 {
+            assert!(
+                work.app_partitions_lowered > 0,
+                "packed assembly must report compilation work from pack_host: {work:?}"
+            );
+        }
         write_frame(&mut *session, &Request::Release(a)).unwrap();
         let records = super::super::objects::Records::read_only(&state.join("objects")).unwrap();
         let record = records

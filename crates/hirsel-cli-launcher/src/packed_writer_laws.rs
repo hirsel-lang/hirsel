@@ -63,6 +63,7 @@ fn invalid_compiler_replies_do_not_become_products() {
             digest: hirsel_mod::digest(bytes),
             len,
             built: false,
+            work: hirsel_meter::trace::AssemblyWork::default(),
         });
         let (client, mut compiler) = UnixStream::pair().unwrap();
         let response = build(
@@ -88,6 +89,77 @@ fn invalid_compiler_replies_do_not_become_products() {
     }
 }
 
+#[test]
+fn metadata_round_trips_nonzero_assembly_work_into_tally() {
+    let root = ContentHash([11; 32]);
+    let toolchain = ContentHash([5; 32]);
+    let key = hirsel_core_driver::native::recipe_build::packed_build_key(root, toolchain).unwrap();
+    let bytes = b"sealed packed module payload";
+    let mut sealed = hirsel_host_tools::SealedFile::new(c"hirsel-packed-work-test").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(sealed.path().unwrap())
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+    sealed.seal().unwrap();
+    let expected_work = hirsel_meter::trace::AssemblyWork {
+        app_partitions_lowered: 4,
+        installed_object_reads: 12,
+        std_lowered: 1,
+    };
+    let reply = Reply::Complete(Metadata {
+        recipe: root,
+        toolchain,
+        key,
+        digest: hirsel_mod::digest(bytes),
+        len: bytes.len() as u64,
+        built: true,
+        work: expected_work,
+    });
+    let (client, mut compiler) = UnixStream::pair().unwrap();
+    let tally = hirsel_meter::trace::tally();
+    let product = build(
+        client,
+        root,
+        &control_limits(),
+        Instant::now() + Duration::from_secs(5),
+        &AtomicBool::new(false),
+        |_| {
+            let _ = read_bounded(&mut compiler, std::mem::size_of::<Request>()).unwrap();
+            let ro = File::open(sealed.path().unwrap()).unwrap();
+            write_message(
+                &mut compiler,
+                &encode_fixed(&reply).unwrap(),
+                &[ro.as_raw_fd()],
+            )
+            .unwrap();
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(product.meta.work, expected_work);
+    hirsel_meter::trace::record_work(product.meta.work);
+    assert_eq!(tally.work(), expected_work);
+}
+
+fn hpack_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            total += hpack_bytes(&path);
+        } else if path.extension().is_some_and(|ext| ext == "hpack") {
+            total += path.metadata().map_or(0, |meta| meta.len());
+        }
+    }
+    total
+}
+
 pub(crate) fn separate_receiver(
     install: &Path,
     code: &Path,
@@ -95,7 +167,15 @@ pub(crate) fn separate_receiver(
     expected: ContentHash,
 ) {
     let installed = Installed::at(install).unwrap().unwrap();
-    let writer = Writer::start(&installed, None).unwrap();
+    // Installed prebuilt std discovery uses the physical pack_host path, never HOME/TMPDIR.
+    assert!(
+        Installed::discover(&installed.libexec("pack_host"))
+            .unwrap()
+            .is_some(),
+        "pack_host must discover its kit installation independent of HOME/TMPDIR"
+    );
+    let staging = tempfile::tempdir().unwrap();
+    let writer = Writer::start(&installed, Some(staging.path().to_path_buf())).unwrap();
     let store = CodeStore::new(code);
     let limits = control_limits();
     let until =
@@ -124,6 +204,19 @@ pub(crate) fn separate_receiver(
     assert_ne!(
         a.meta.built, b.meta.built,
         "one independent build in the receiver"
+    );
+    assert_eq!(a.meta.work, b.meta.work, "cached hit carries producer work");
+    assert!(
+        a.meta.work.app_partitions_lowered > 0,
+        "packed build must report non-zero app_partitions_lowered: {:?}",
+        a.meta.work
+    );
+    // Disposable per-request .hpack compilation packs must be unlinked while the
+    // writer is still running (only tiny tool-recipe metadata may remain in HOME).
+    let retained_hpack = hpack_bytes(staging.path());
+    assert!(
+        retained_hpack < 64 << 10,
+        "packed writer retained {retained_hpack} bytes of .hpack files in staging directory after request completion"
     );
     assert_eq!(a.meta.key, b.meta.key);
     assert_eq!(a.meta.digest, expected);

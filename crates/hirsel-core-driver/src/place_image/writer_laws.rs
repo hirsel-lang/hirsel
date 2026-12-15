@@ -265,3 +265,70 @@ fn products_are_read_only_and_must_match_the_digest_their_build_reported() {
     );
     assert!(conflicting.is_err());
 }
+
+#[test]
+fn product_writer_records_assembly_work_for_builds_and_hits() {
+    let writer = ProductWriter::new(LIMITS);
+    let key = ContentHash([30; 32]);
+    let expected = crate::meter::trace::AssemblyWork {
+        app_partitions_lowered: 2,
+        installed_object_reads: 5,
+        std_lowered: 1,
+    };
+    let built = writer
+        .obtain(
+            key,
+            provenance(30),
+            None,
+            None,
+            Box::new(move |path| {
+                crate::meter::trace::count(
+                    crate::meter::trace::APP_OBJECTS_COMPILED,
+                    expected.app_partitions_lowered,
+                );
+                crate::meter::trace::count(
+                    crate::meter::trace::INSTALLED_STD_OBJECT_READS,
+                    expected.installed_object_reads,
+                );
+                crate::meter::trace::count(
+                    crate::meter::trace::STD_UNITS_LOWERED,
+                    expected.std_lowered,
+                );
+                write(path, b"module-work")
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(built.built);
+    assert_eq!(built.work, expected);
+    let hit = writer
+        .obtain(
+            key,
+            provenance(30),
+            None,
+            None,
+            Box::new(|_| unreachable!()),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!hit.built);
+    assert_eq!(hit.work, expected);
+}
+
+#[test]
+fn writer_limits_scale_down_under_tight_memory_limit() {
+    let default = WriterLimits::for_memory_limit(None);
+    assert_eq!(default.producers, WriterLimits::INSTALLED.producers);
+    assert_eq!(
+        default.retained_bytes,
+        WriterLimits::INSTALLED.retained_bytes
+    );
+
+    let tight = WriterLimits::for_memory_limit(Some(2 << 30));
+    assert_eq!(tight.producers, 1);
+    assert_eq!(tight.retained_bytes, 256 << 20);
+
+    let generous = WriterLimits::for_memory_limit(Some(8 << 30));
+    assert_eq!(generous.producers, WriterLimits::INSTALLED.producers);
+    assert_eq!(generous.retained_bytes, 1 << 30);
+}

@@ -30,6 +30,23 @@ impl WriterLimits {
         product_bytes: 1 << 30,
         retained_bytes: 2 << 30,
     };
+
+    pub(crate) fn for_memory_limit(limit: Option<u64>) -> Self {
+        let Some(limit) = limit else {
+            return Self::INSTALLED;
+        };
+        let producers = if limit <= 2 << 30 {
+            1
+        } else {
+            Self::INSTALLED.producers
+        };
+        let retained_bytes = (limit / 8).min(Self::INSTALLED.retained_bytes);
+        Self {
+            producers,
+            retained_bytes,
+            ..Self::INSTALLED
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +63,7 @@ pub(crate) struct Product {
     pub digest: ContentHash,
     pub len: u64,
     pub built: bool,
+    pub work: crate::meter::trace::AssemblyWork,
 }
 
 struct Entry {
@@ -53,6 +71,7 @@ struct Entry {
     provenance: Provenance,
     digest: ContentHash,
     len: u64,
+    work: crate::meter::trace::AssemblyWork,
     used: AtomicU64,
 }
 
@@ -65,6 +84,7 @@ impl Entry {
             digest: self.digest,
             len: self.len,
             built,
+            work: self.work,
         })
     }
 }
@@ -107,11 +127,46 @@ pub struct ProductWriter {
 pub(crate) type Build<'a> =
     dyn FnOnce(&std::path::Path) -> Result<Option<ContentHash>, NativeStop> + 'a;
 
+fn installed_memory_limit() -> Option<u64> {
+    let guard = hirsel_guard::limit();
+    let cgroup = hirsel_host_tools::cgroup_membership(None)
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .and_then(|rel| {
+                    let mut path = std::path::PathBuf::from("/sys/fs/cgroup");
+                    let rel = rel.trim_start_matches('/');
+                    if !rel.is_empty() {
+                        path.push(rel);
+                    }
+                    let mut min: Option<u64> = None;
+                    loop {
+                        if let Ok(raw) = std::fs::read_to_string(path.join("memory.max"))
+                            && let Ok(bytes) = raw.trim().parse::<u64>()
+                        {
+                            min = Some(min.map_or(bytes, |m| m.min(bytes)));
+                        }
+                        if path == std::path::Path::new("/sys/fs/cgroup") || !path.pop() {
+                            break;
+                        }
+                    }
+                    min
+                })
+        });
+    match (guard, cgroup) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// This process's writer. A host that serves products to other processes
 /// hands out read-only handles from this writer.
 pub fn installed() -> &'static ProductWriter {
     static WRITER: std::sync::OnceLock<ProductWriter> = std::sync::OnceLock::new();
-    WRITER.get_or_init(|| ProductWriter::new(WriterLimits::INSTALLED))
+    WRITER.get_or_init(|| {
+        ProductWriter::new(WriterLimits::for_memory_limit(installed_memory_limit()))
+    })
 }
 
 const POLL: Duration = Duration::from_millis(20);
@@ -352,9 +407,12 @@ impl ProductWriter {
 
     fn produce(&self, provenance: Provenance, build: Box<Build<'_>>) -> Result<Shared, NativeStop> {
         let mut sealed = hirsel_host_tools::SealedFile::new(c"hirsel-packed-module")?;
+        let tally = crate::meter::trace::tally();
         let Some(reported) = build(&sealed.path()?)? else {
             return Ok(Shared::Absent);
         };
+        let work = tally.work();
+        drop(tally);
         sealed.seal()?;
         let len = sealed.file().metadata()?.len();
         if len > self.limits.product_bytes {
@@ -387,6 +445,7 @@ impl ProductWriter {
             provenance,
             digest,
             len,
+            work,
             used: AtomicU64::new(0),
         })))
     }

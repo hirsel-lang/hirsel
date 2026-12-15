@@ -217,6 +217,7 @@ pub(super) fn assemble<'a>(
                 }
                 hirsel_meter::trace::count("packed compiler builds", u64::from(product.meta.built));
                 hirsel_meter::trace::count("packed compiler hits", u64::from(!product.meta.built));
+                hirsel_meter::trace::record_work(product.meta.work);
                 let module = crate::checked_file::ReadBytes::open(&product.file, product.meta.len)
                     .map_err(|e| unassembled(&e))?;
                 let record = AssemblyRecord::new_packed(

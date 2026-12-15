@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +46,7 @@ pub const INSTALLED_STD_OBJECT_READS: &str = "installed std object reads";
 pub const STD_UNITS_LOWERED: &str = "std units lowered";
 
 /// The compilation work one assembly did, whether or not a request trace is on.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AssemblyWork {
     pub app_partitions_lowered: u64,
     pub installed_object_reads: u64,
@@ -217,6 +217,20 @@ pub fn count(name: &'static str, n: u64) {
             *trace.work.entry(name).or_default() += n;
         }
     });
+}
+
+/// Merge compilation work produced in a separate process (such as `pack_host`)
+/// into this thread's active tally and request trace.
+pub fn record_work(work: AssemblyWork) {
+    if work.app_partitions_lowered != 0 {
+        count(APP_OBJECTS_COMPILED, work.app_partitions_lowered);
+    }
+    if work.installed_object_reads != 0 {
+        count(INSTALLED_STD_OBJECT_READS, work.installed_object_reads);
+    }
+    if work.std_lowered != 0 {
+        count(STD_UNITS_LOWERED, work.std_lowered);
+    }
 }
 
 pub fn work(name: &str) -> u64 {
