@@ -1,0 +1,772 @@
+fn demand_entries() -> triggers.Entries {
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, result.unwrap(triggers.granted_attempt(demand_body))))
+    take entries
+}
+
+const DEMAND_PUBLIC: u64 = 2000000000u64
+
+const DEMAND_OPERATOR: u64 = 2000000001u64
+
+fn demand_class(who: runner.Caller) -> u64 {
+    if who == subject_caller(9u8) {
+        DEMAND_OPERATOR
+    } else {
+        DEMAND_PUBLIC
+    }
+}
+
+fn demand_connect(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    who: runner.Caller,
+    id: runner.SessionId,
+) -> Result[(), runner.ConnectRefusal] {
+    let class = demand_class(who)
+    let count = option.unwrap_or(result.unwrap(store.fetch(tx, h.counts, class)), 0u64)
+    result.unwrap(store.put(mut tx, h.counts, class, count + 1u64))
+    result.unwrap(store.put(mut tx, h.counts, 3000000000u64 + id.version, class))
+    if class == DEMAND_PUBLIC {
+        if option.is_some(result.unwrap(store.fetch(tx, h.counts, 0u64))) {
+            return Error(Denied)
+        }
+        if count >= 64u64 {
+            return Error(Busy)
+        }
+    }
+    Ok(())
+}
+
+fn demand_disconnect(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    who: runner.Caller,
+    id: runner.SessionId,
+    _why: runner.CloseCause,
+) -> Result[(), store.Error] {
+    let class = demand_class(who)
+    let key = 3000000000u64 + id.version
+    let count = option.unwrap_or(store.fetch(tx, h.counts, class)?, 0u64)
+    if count == 0u64 || store.fetch(tx, h.counts, key)? != Some(class) {
+        return Error(Changed("duplicate or unadmitted disconnect"))
+    }
+    let _ = store.delete(mut tx, h.counts, key)?
+    let _ = store.delete(mut tx, h.counts, 2u64 * id.version)?
+    store.put(mut tx, h.counts, class, count - 1u64)
+}
+
+fn demand_request(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    who: runner.Caller,
+    take request: (u8, bool),
+) -> Result[(u64, triggers.Id), u32] {
+    let Some(session) = runner.call_session(tx) else {
+        return Error(1u32)
+    }
+    let (scope, abort) = request
+    let run = if scope == 0u8 {
+        if who != subject_caller(9u8) {
+            return Error(2u32)
+        }
+        0u64
+    } else {
+        if who != subject_caller(scope)
+            || scope > 2u8
+            || option.is_some(store.fetch(tx, h.counts, 0u64) ?=> |_| 3u32) {
+            return Error(2u32)
+        }
+        session.version
+    }
+    if let Some(id) = store.fetch(tx, h.runs, run) ?=> |_| 3u32 {
+        return Ok((run, id))
+    }
+    let id = triggers.write_for(
+        mut tx,
+        h.triggers,
+        demand_entries(),
+        result.unwrap(triggers.granted_attempt(demand_body)),
+        run,
+        AfterCommit,
+        Obligation(list.new()),
+    )
+        ?=> |_| 4u32
+    store.put(mut tx, h.runs, run, id) ?=> |_| 3u32
+    store.put(mut tx, h.counts, 2u64 * run, id.version) ?=> |_| 3u32
+    if abort {
+        return Error(5u32)
+    }
+    Ok((run, id))
+}
+
+fn demand_observe(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    attempt: triggers.Attempt,
+    take run: u64,
+    _env: (),
+) -> Result[(), store.Error] {
+    assert(option.is_none(runner.call_session(tx)))
+    let token = triggers.run_id(attempt)
+    if store.fetch(tx, h.runs, run)? != Some(token)
+        || store.fetch(tx, h.counts, run * 2u64)? != Some(token.version)
+        || (run != 0u64 && option.is_some(store.fetch(tx, h.counts, 0u64)?)) {
+        return Ok(())
+    }
+    let key = run * 2u64 + 1u64
+    if option.is_none(store.fetch(tx, h.counts, key)?) {
+        store.put(mut tx, h.counts, key, token.version)?
+    }
+    Ok(())
+}
+
+fn demand_body(
+    g: LiveOpGrant,
+    ctx: runner.TriggerContext,
+    author: runner.Caller,
+    take run: u64,
+) -> Result[(), Capacity] waits {
+    assert(author == store.Caller(issuer: 0u8, subject: list.new()))
+    let attempt = runner.trigger_attempt(ctx)
+    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result
+        .unwrap(channel.send(
+        g.entered,
+        ReceiptEntry(run: triggers.number(attempt), resume: take resume),
+    ))
+    if let Error(_) = channel.receive(wait) {
+        result.unwrap(runner.trigger_boundary(ctx))
+    }
+    let c: std.codec.Codec[u64] = std.codec.of()
+    let key = result.unwrap(runner.attempt_key(demand_observe, c, std.codec.of_unit()))
+    if let Ok(Returned(_)) = runner.trigger_call(ctx, clone(key), w3_1_u64_arg(run)) {} else {
+        fail("first observation failed")
+    }
+    // Discard the answer and repeat the same operation before completing the local attempt.
+    if let Ok(
+        Returned(_),
+    ) = runner.trigger_call_finish(
+        ctx,
+        clone(key),
+        w3_1_u64_arg(run),
+        Returned(w3_1_u64_arg(run)),
+    ) {} else {
+        fail("second observation failed")
+    }
+    if let Error(StaleAttempt) = runner.trigger_call(ctx, take key, w3_1_u64_arg(run)) {} else {
+        fail("completed attempt could still write")
+    }
+    let (done, _unused): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result.unwrap(channel.send(g.entered, ReceiptEntry(run: 0u64, resume: take done)))
+    Ok(())
+}
+
+type DemandView: codec + send {
+    ordinary: u64,
+    operators: u64,
+    token: Option[triggers.Id],
+    live: Option[u64],
+    observed: Option[u64],
+    attempts: Option[u64],
+    complete: bool,
+}
+
+fn demand_view(
+    tx: store.Tx,
+    h: LiveOpTables,
+    take run: u64,
+) -> Result[runner.Answer[DemandView], Capacity] {
+    let token = result.unwrap(store.fetch(tx, h.runs, run))
+    let mut attempts: Option[u64] = None
+    let mut complete = false
+    if let Some(id) = token {
+        if let Some(p) = result.unwrap(triggers.fetch_pending(tx, h.triggers, id)) {
+            attempts = Some(triggers.attempts(p))
+        }
+        // A completed obligation removes its row without storing an invocation reply.
+        assert(option.is_none(result.unwrap(triggers.fetch_outcome(tx, h.triggers, id))))
+        complete = attempts == None
+    }
+    let state = DemandView(
+        ordinary: option.unwrap_or(result.unwrap(store.fetch(tx, h.counts, DEMAND_PUBLIC)), 0u64),
+        operators: option.unwrap_or(
+            result.unwrap(store.fetch(tx, h.counts, DEMAND_OPERATOR)),
+            0u64,
+        ),
+        token,
+        live: result.unwrap(store.fetch(tx, h.counts, run * 2u64)),
+        observed: result.unwrap(store.fetch(tx, h.counts, run * 2u64 + 1u64)),
+        attempts,
+        complete,
+    )
+    Ok(runner.Answer(value: take state, covers: runner.covers()))
+}
+
+fn demand_tick(
+    mut tx: store.Tx,
+    h: LiveOpTables,
+    _who: runner.Caller,
+    take expected: u64,
+) -> Result[u64, u32] {
+    let Some(session) = runner.call_session(tx) else {
+        return Error(1u32)
+    }
+    let key = 1000000000u64 + session.version
+    let prev = store.fetch(tx, h.counts, key) ?=> |_| 2u32
+    if option.unwrap_or(prev, 0u64) != expected {
+        return Error(3u32)
+    }
+    store.put(mut tx, h.counts, key, expected + 1u64) ?=> |_| 4u32
+    Ok(session.version)
+}
+
+fn demand_question(
+    mut tx: store.Tx,
+    _h: LiveOpTables,
+    who: runner.Caller,
+    take question: (u64, u64),
+) -> Result[u64, u32] {
+    let Some(session) = runner.call_session(tx) else {
+        return Error(1u32)
+    }
+    if who != subject_caller(9u8) || session.version != question.0 {
+        return Error(2u32)
+    }
+    Ok(question.1)
+}
+
+fn demand_place(
+    mut r: runner.Registry[LiveOpGrant, LiveOpTables],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut r,
+        fn(h: LiveOpTables) -> triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    runner.on_connect(mut r, demand_connect, 65536u64, runner.DEFAULT_STEPS)?
+    runner.on_disconnect(mut r, demand_disconnect, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, demand_request, 262144u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, demand_tick, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, demand_question, 65536u64, runner.DEFAULT_STEPS)?
+    runner.query(mut r, demand_view, runner.slots(), 131072u64, runner.DEFAULT_STEPS)?
+    runner.register_attempt(
+        mut r,
+        demand_observe,
+        (),
+        demand_observe,
+        131072u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.granted_attempt(mut r, demand_body, LIVE_OP_4M_ALLOWANCE, runner.DEFAULT_STEPS)
+}
+
+type DemandHost: send {
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+}
+
+fn demand_bind(
+    offered: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    let Named(take caller) = plain_probe_caller(offered)? else {
+        return Error(Rejected)
+    }
+    let mut bound = take caller
+    bound.origin = Some(b"https://queue.example")
+    Ok(Named(take bound))
+}
+
+fn demand_open(
+    env: DemandHost,
+    dir: Dir,
+    sink: Telemetry,
+    entered: Sender[ReceiptEntry],
+    take selection: runner.Selection,
+    seats: u64,
+    report: Option[Stdout],
+) -> (ReceiptPlace, Addr) waits {
+    let mut cfg = live_op_make_config(
+        dir,
+        env.clock,
+        env.random,
+        env.tasks,
+        env.net,
+        sink,
+        entered,
+        take selection,
+        false,
+    )
+    cfg.place = code.describe(demand_place)
+    cfg.wire = Some(runner.wire_plain(demand_bind, 65536u64, runner.DEFAULT_STEPS))
+    cfg.session = runner.wire_defaults(262144u64, std.http_origin.granted_origin())
+    cfg.max_sessions = seats
+    cfg.session.n_pool = 33554432u64
+    cfg.publisher_bytes = Some(16777216u64)
+    cfg
+        .triggers = Some(runner.TriggerConfig(
+        entries: demand_entries(),
+        author: store.Caller(issuer: 0u8, subject: list.new()),
+    ))
+    let needed = result.unwrap(runner.operate_task_bytes(cfg))
+    if let Some(out) = report {
+        let window = runner.operator.call_window(runner.operator.defaults())
+        let floor = result.unwrap(runner.wire_pool_floor(cfg.session, seats, window))
+        let operating = result.unwrap(runner.operate_bytes(cfg))
+        let front = result.unwrap(runner.front_bytes(cfg))
+        result
+            .unwrap(stdout.write(
+            out, "sessions \(seats) pool floor \(floor) operating \(operating) front \(front) task \(needed)\n",
+        ))
+    }
+    live_op_start(take cfg, needed, env.tasks)
+}
+
+fn demand_dial(
+    env: DemandHost,
+    at: Addr,
+    who: u8,
+) -> Result[client.Client, client.CallError] waits {
+    let mut config = std.wsock.defaults(std.http_origin.native_origin())
+    config.client_origin = Some("https://queue.example")
+    client.open(
+        env.tasks,
+        client.worker_cost(SocketWithProvider),
+        Tcp(env.net, at, b"127.0.0.1", "/hirsel"),
+        if who == 9u8 {
+            2u32
+        } else {
+            1u32
+        },
+        env.clock,
+        env.random,
+        result.unwrap(client.entry_keys(demand_place)),
+        config,
+        runner.credential.fixed(fixture.token(subject_caller(who).subject)),
+        None,
+        5000u64,
+    )
+}
+
+fn demand_send(
+    mut c: client.Client,
+    scope: u8,
+    abort: bool,
+) -> Result[(u64, triggers.Id), u32] waits {
+    let client.Replied(
+        answer: Returned(take answer),
+        ..,
+    ) = result
+        .unwrap(client.call(
+        mut c,
+        client.transact_entry(demand_request),
+        (scope, abort),
+        5000u32,
+    )) else {
+        fail("request did not reach transaction")
+    }
+    take answer
+}
+
+fn demand_read(mut c: client.Client, tasks: Tasks, run: u64) -> DemandView waits {
+    let read = client.query_entry(demand_view, runner.slots())
+    let client.Seen(
+        value: take state,
+        ..,
+    ) = result.unwrap(client.fence(mut c, read, run, tasks, 5000u64))
+    take state
+}
+
+fn demand_next(mut c: client.Client, expected: u64) -> u64 waits {
+    let client.Replied(
+        answer: Returned(Ok(session)),
+        ..,
+    ) = result
+        .unwrap(client.call(mut c, client.transact_entry(demand_tick), expected, 5000u32)) else {
+        fail("busy session lost its transaction")
+    }
+    session
+}
+
+fn demand_resume(entry: ReceiptEntry, entered: Receiver[ReceiptEntry], clock: Clock) waits {
+    result.unwrap(channel.send(entry.resume, ()))
+    assert(live_op_receive(entered, clock).run == 0u64)
+}
+
+@test
+fn session_demand_rechecks_after_disconnect(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    sink: Telemetry,
+) -> Result[(), ()] waits {
+    let env = DemandHost(clock, random, tasks, net)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(8u64)
+    let (place, at) = demand_open(env, dir, sink, to, Current(0u64), 4u64, None)
+    let mut a = result.unwrap(demand_dial(env, at, 1u8))
+    let mut b = result.unwrap(demand_dial(env, at, 2u8))
+    let session = demand_next(mut a, 0u64)
+    assert(demand_send(mut a, 2u8, false) == Error(2u32))
+    assert(demand_send(mut a, 0u8, false) == Error(2u32))
+    assert(demand_send(mut a, 1u8, true) == Error(5u32))
+    let empty = demand_read(mut b, tasks, session)
+    assert(empty.token == None && empty.live == None && empty.observed == None)
+    if let Error(Empty) = channel.try_receive(entered) {} else {
+        fail("aborted demand launched")
+    }
+    let (old, token) = result.unwrap(demand_send(mut a, 1u8, false))
+    assert(old == session)
+    let delayed = live_op_receive(entered, clock)
+    assert(delayed.run == 1u64)
+    assert(result.unwrap(demand_send(mut a, 1u8, false)) == (old, token))
+    let mut replacement = result.unwrap(demand_dial(env, at, 1u8))
+    let (new, fresh) = result.unwrap(demand_send(mut replacement, 1u8, false))
+    assert(new != old && fresh != token)
+    let read = client.query_entry(demand_view, runner.slots())
+    let sub = result.unwrap(client.subscribe(mut b, read, old, 5000u64))
+    let before = option.unwrap(result.unwrap(client.current(b, sub, 0u64)))
+    assert(before.value.live == Some(token.version) && before.value.attempts == Some(1u64))
+    client.close(take a)
+    let after = result.unwrap(client.changed(mut b, sub, before.version, 5000u64))
+    assert(after.value.live == None && after.value.token == Some(token))
+    result.unwrap(channel.send(delayed.resume, ()))
+    let mut finished = false
+    for _ in 0u64 .. 3u64 {
+        let notice = live_op_receive(entered, clock)
+        if notice.run == 0u64 {
+            if finished {
+                break
+            }
+            finished = true
+        } else {
+            assert(notice.run == 1u64)
+            result.unwrap(channel.send(notice.resume, ()))
+        }
+    }
+    let stale = demand_read(mut b, tasks, old)
+    let current = demand_read(mut b, tasks, new)
+    assert(stale.complete && stale.observed == None && stale.live == None)
+    assert(
+        current.complete && current.live == Some(fresh.version) && current.observed == current.live,
+    )
+    assert(result.unwrap(demand_send(mut replacement, 1u8, false)) == (new, fresh))
+    client.close(take replacement)
+    client.close(take b)
+    live_op_stop_any(take place)
+    if let Error(Empty) = channel.try_receive(entered) {} else {
+        fail("duplicate demand launched")
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
+
+@test
+fn pending_attempt_reopens_closed(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    sink: Telemetry,
+) -> Result[(), ()] waits {
+    let env = DemandHost(clock, random, tasks, net)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(8u64)
+    let (place, at) = demand_open(env, dir, sink, to, Current(0u64), 3u64, None)
+    let mut ordinary = result.unwrap(demand_dial(env, at, 1u8))
+    let mut owner = result.unwrap(demand_dial(env, at, 9u8))
+    let (run, token) = result.unwrap(demand_send(mut owner, 0u8, false))
+    assert(run == 0u64)
+    let lost = live_op_receive(entered, clock)
+    assert(lost.run == 1u64)
+    assert(demand_send(mut ordinary, 1u8, false) == Error(2u32))
+    let pending = demand_read(mut owner, tasks, run)
+    assert(
+        pending.token == Some(token) && pending.attempts == Some(1u64) && pending.observed == None,
+    )
+    client.close(take ordinary)
+    client.close(take owner)
+    live_op_stop_any(take place)
+    drop(take lost)
+    let (again, next) = demand_open(env, dir, sink, to, Reopen, 3u64, None)
+    let retry = live_op_receive(entered, clock)
+    assert(retry.run == 2u64)
+    if let Error(ConnectDenied) = demand_dial(env, next, 1u8) {} else {
+        fail("reopened before authority returned")
+    }
+    let mut reconnected = result.unwrap(demand_dial(env, next, 9u8))
+    let still = demand_read(mut reconnected, tasks, run)
+    assert(still.operators == 1u64 && still.ordinary == 0u64)
+    assert(still.token == Some(token) && still.attempts == Some(2u64) && still.observed == None)
+    assert(result.unwrap(demand_send(mut reconnected, 0u8, false)) == (run, token))
+    demand_resume(retry, entered, clock)
+    let done = demand_read(mut reconnected, tasks, run)
+    assert(done.complete && done.attempts == None && done.observed == Some(token.version))
+    assert(done.live == Some(token.version))
+    if let Error(ConnectDenied) = demand_dial(env, next, 1u8) {} else {
+        fail("local observation reopened admission")
+    }
+    client.close(take reconnected)
+    live_op_stop_any(take again)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
+
+type DemandWorker: send {
+    env: DemandHost,
+    address: Addr,
+    ready: Sender[u64],
+    stop: Receiver[()],
+}
+
+fn demand_worker(take job: DemandWorker) -> (u64, u64) waits {
+    let mut c = result.unwrap(demand_dial(job.env, job.address, 2u8))
+    let session = demand_next(mut c, 0u64)
+    assert(demand_next(mut c, 1u64) == session)
+    result.unwrap(channel.send(job.ready, session))
+    let mut count = 2u64
+    loop {
+        assert(demand_next(mut c, count) == session)
+        count += 1u64
+        if let Ok(()) = channel.try_receive(job.stop) {
+            break
+        }
+    }
+    assert(demand_next(mut c, count) == session)
+    client.close(take c)
+    (session, count + 1u64)
+}
+
+fn competing_open(take job: (DemandHost, Addr, bool)) -> bool waits {
+    match demand_dial(job.0, job.1, 2u8) {
+        Error(ConnectUnavailable(Some(1013u16))) => job.2,
+        Ok(take c) if !job.2 => {
+            client.close(take c)
+            true
+        },
+        _ => false,
+    }
+}
+
+fn demand_mixed(
+    mut owner: client.Client,
+    session: u64,
+    first: u64,
+    clock: Clock,
+) -> triggers.Id waits {
+    let ask = client.unrecovered_entry(demand_question)
+    let change = client.transact_entry(demand_request)
+    if let Ok(
+        client.Replied(answer: Returned(Error(2u32)), ..),
+    ) = client.call(mut owner, ask, (first, 1u64), 5000u32) {} else {
+        fail("previous session could answer")
+    }
+    let (to, ready): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    assert(client.notify(mut owner, to, 1u64))
+    let mut token: Option[triggers.Id] = None
+    for sequence in 1u64 .. 5u64 {
+        let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+        result.unwrap(client.start(mut owner, 1u64, ask, (session, sequence), 5000u32, 1u64))
+        result.unwrap(client.start(mut owner, 0u64, change, (0u8, false), 5000u32, 2u64))
+        let mut asked = false
+        let mut changed = false
+        while !asked || !changed {
+            while let Some(take done) = client.finished(mut owner) {
+                if client.finished_tag(done) == 1u64 {
+                    let Ok(
+                        client.Replied(answer: Returned(Ok(reply)), ..),
+                    ) = client.outcome_of(ask, take done) else {
+                        fail("unrecovered question failed")
+                    }
+                    assert(!asked && reply == sequence)
+                    asked = true
+                } else {
+                    assert(client.finished_tag(done) == 2u64)
+                    let Ok(
+                        client.Replied(answer: Returned(Ok((run, id))), ..),
+                    ) = client.outcome_of(change, take done) else {
+                        fail("recovered transaction failed")
+                    }
+                    assert(!changed && run == 0u64 && (token == None || token == Some(id)))
+                    changed = true
+                    token = Some(id)
+                }
+            }
+            if !asked || !changed {
+                assert(result.unwrap(channel.receive_until(ready, At(clock, until))) == 1u64)
+            }
+        }
+        assert(host.mono_ns(clock) < until)
+    }
+    option.unwrap(token)
+}
+
+@test
+fn busy_sessions_and_attempt_progress(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    sink: Telemetry,
+    out: Stdout,
+) -> Result[(), ()] waits {
+    for count in [1u64, 64u64] {
+        demand_load(parent, clock, random, tasks, net, sink, out, count)?
+    }
+    Ok(())
+}
+
+fn demand_load(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    sink: Telemetry,
+    out: Stdout,
+    count: u64,
+) -> Result[(), ()] waits {
+    let env = DemandHost(clock, random, tasks, net)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(8u64)
+    // Bound one old connection, one reconnect and one competing opening.
+    let (place, at) = demand_open(env, dir, sink, to, Current(0u64), count + 3u64, Some(out))
+    let mut owner = result.unwrap(demand_dial(env, at, 9u8))
+    let first = demand_next(mut owner, 0u64)
+    let _ = client.client_disconnect(mut owner)
+    std.clock.sleep_ns(clock, 15625000u64)
+    let mut c = result.unwrap(demand_dial(env, at, 1u8))
+    let session = demand_next(mut c, 0u64)
+    let (ready, arrivals): (Sender[u64], Receiver[u64]) = channel.new(63u64)
+    let mut workers: List[(Sender[()], Task[(u64, u64)])] = list.new()
+    for _ in 1u64 .. count {
+        let (stop, halt): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let job = DemandWorker(
+            env: DemandHost(clock, random, tasks, net),
+            address: at,
+            ready: channel.sender(ready),
+            stop: take halt,
+        )
+        let running = task.spawn(tasks, bytes 8388608u64, take job, demand_worker)
+        list.push(mut workers, (take stop, take running))
+    }
+    let mut active: Map[u64, ()] = map.new()
+    for _ in 1u64 .. count {
+        let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+        let id = result.unwrap(channel.receive_until(arrivals, At(clock, until)))
+        assert(id != session && id != first && option.is_none(map.get(active, id)))
+        map.insert(mut active, id, ())
+    }
+    assert(demand_next(mut c, 1u64) == session)
+    let sent = host.mono_ns(clock)
+    let (run, token) = result.unwrap(demand_send(mut c, 1u8, false))
+    assert(run == session)
+    let attempt = live_op_receive(entered, clock)
+    assert(attempt.run == 1u64)
+    let launched = host.mono_ns(clock)
+    assert(result.unwrap(demand_send(mut c, 1u8, false)) == (run, token))
+    // Budget one refill per subsequent arrival, including refusals.
+    std.clock.sleep_ns(clock, 8u64 * 15625000u64)
+    let mut previous = result.unwrap(demand_dial(env, at, 9u8))
+    let previous_id = demand_next(mut previous, 0u64)
+    let other = task.spawn(
+        tasks,
+        bytes 8388608u64,
+        (DemandHost(clock, random, tasks, net), at, count == 64u64),
+        competing_open,
+    )
+    let opening = host.mono_ns(clock)
+    result.unwrap(client.reopen(mut owner, 5000u64))
+    let admitted = host.mono_ns(clock)
+    let fresh = demand_next(mut owner, 0u64)
+    assert(fresh != first && fresh != previous_id && option.is_none(map.get(active, fresh)))
+    assert(result.unwrap(task.join(take other)))
+    assert(demand_next(mut c, 2u64) == session)
+    let pending = demand_read(mut c, tasks, run)
+    assert(
+        pending.token == Some(token) && pending.observed == None && pending.attempts == Some(1u64),
+    )
+    let released = host.mono_ns(clock)
+    drop(take attempt)
+    assert(live_op_receive(entered, clock).run == 0u64)
+    let answered = host.mono_ns(clock)
+    assert(launched - sent < 5000000000u64 && answered - released < 5000000000u64)
+    let observed = demand_read(mut c, tasks, run)
+    assert(
+        observed.complete
+            && observed.live == Some(token.version)
+            && observed.observed == observed.live,
+    )
+    assert(demand_next(mut c, 3u64) == session)
+    assert(observed.ordinary == count && observed.operators == 2u64)
+    assert(demand_send(mut c, 0u8, false) == Error(2u32))
+    let change = client.transact_entry(demand_request)
+    result.unwrap(client.start(mut previous, 0u64, change, (0u8, false), 5000u32, 7u64))
+    let work = live_op_receive(entered, clock)
+    assert(work.run == 1u64)
+    let committed = demand_read(mut c, tasks, 0u64)
+    assert(committed.attempts == Some(1u64) && committed.observed == None)
+    if let Error(ConnectDenied) = demand_dial(env, at, 2u8) {} else {
+        fail("closed admission did not refuse")
+    }
+    let _ = client.client_disconnect(mut owner)
+    let reopening = host.mono_ns(clock)
+    result.unwrap(client.reopen(mut owner, 5000u64))
+    let readmitted = host.mono_ns(clock)
+    let next = demand_next(mut owner, 0u64)
+    assert(next != fresh && next != previous_id)
+    let token_after = demand_mixed(mut owner, next, fresh, clock)
+    let exchanged = host.mono_ns(clock)
+    assert(committed.token == Some(token_after))
+    assert(exchanged - reopening < 5000000000u64)
+    assert(demand_next(mut c, 4u64) == session)
+    // The first client never consumed the committed reply.
+    let read = client.query_entry(demand_view, runner.slots())
+    let sub = result.unwrap(client.subscribe(mut c, read, 0u64, 5000u64))
+    let mut seen = option.unwrap(result.unwrap(client.current(c, sub, 0u64)))
+    let closing = host.mono_ns(clock)
+    client.close(take previous)
+    while seen.value.operators > 1u64 {
+        seen = result.unwrap(client.changed(mut c, sub, seen.version, 5000u64))
+    }
+    assert(seen.value.operators == 1u64 && seen.value.ordinary == count)
+    let cleaned = host.mono_ns(clock)
+    assert(cleaned - closing < 5000000000u64)
+    client.unsubscribe(mut c, sub)
+    demand_resume(work, entered, clock)
+    let state = demand_read(mut owner, tasks, 0u64)
+    assert(
+        state.token == Some(token_after)
+            && state.complete
+            && state.observed == Some(token_after.version),
+    )
+    assert(state.ordinary == count && state.operators == 1u64)
+    assert(demand_next(mut c, 5u64) == session)
+    client.close(take c)
+    let mut total = 0u64
+    for (stop, _) in workers {
+        result.unwrap(channel.send(stop, ()))
+    }
+    while let Some((_, take worker)) = list.pop(mut workers) {
+        let (id, calls) = result.unwrap(task.join(take worker))
+        total += calls
+        assert(calls >= 4u64 && option.is_some(map.remove(mut active, id)))
+    }
+    result
+        .unwrap(stdout.write(
+        out, "worker calls \(total) launch ns \(launched - sent) lost wake to answer ns \(answered - released) open ns \(admitted - opening) reopen ns \(readmitted - reopening) mixed ns \(exchanged - readmitted) cleanup ns \(cleaned - closing)\n",
+    ))
+    client.close(take owner)
+    live_op_stop_any(take place)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}

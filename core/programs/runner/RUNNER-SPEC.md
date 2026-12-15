@@ -416,9 +416,12 @@ trace sampling. An operator can read them with `hirsel dev trace`.
 
 After credential binding and Hello negotiation, the head derives a SessionId
 from the deciding Store transaction. The connect hook receives the transaction,
-schema handles, bound Caller and ID. Denial rolls back the transaction and
-closes the wire connection with 4403 before Welcome. A managed HTTP request
-receives an empty 403 response. On acceptance Runner waits for durability and
+schema handles, bound Caller and ID. Both hook refusals roll back the transaction
+and leave no disconnect obligation. `Denied` closes Wire with 4403 before Welcome
+and returns an empty 403 on managed HTTP. Temporary fullness (`Busy`) closes
+Wire with 1013 after upgrade and before Welcome and returns an empty 503 on
+managed HTTP. A hard opening limit still refuses Wire before upgrade with 503.
+On acceptance Runner waits for durability and
 sequences the release through the publisher before dispatch.
 
 With a disconnect hook, the same admission transaction inserts an obligation
@@ -1254,6 +1257,10 @@ Both Bucket openers start an object client with credentials. Sim attaches to sup
 **Status.** `digest`, `target` and `n_place` are the launch identity (launch.md). `release` is `release_digest(exported)`, which is SHA-256 over `u8 17 ‖ "hirsel.release.v1" ‖` the value codec's bytes of this registry's `List[Exported]` in registration order. It is empty until activation has committed. The preview child computes `release` with the same function for the manifest (§12.2). `activation` is the activation version: the store version that committed the serving activation, the greatest key of `hirsel.runner.releases` (§6), and the version a `NotCurrent` refusal names as `activation version v`. Ordinary commits between installs advance the store version, so successive activations are not numbered consecutively. `addr` is the bound address, present from `Listening` on. `store` is the store's `store.attention` answer, empty until the head's first turn and refreshed between the head's turns when `store.attention_mark` moves. `Step` and `Phase` are send-only: status and watch stay in-process, and the status route writes its own JSON.
 
 `status` is a `Latest[Status]` root (CONC-13). The caller makes it with `status_root()`, which holds `Starting(Recovering)` with an empty identity (no digest or target, `n_place` 0), an empty `release` and no `addr`, so a read before `operate` starts sees the first phase. `status_root` reads no launch words, so a serving factory can make it (packing.md PACK-7). Before its first publication `operate` fills the digest, target and `n_place` from its serving fields. `operate` is the only task that calls `latest.publish` on it: it publishes a new value at each phase change, and at each store section the head reports. Every other holder gets its own handle with `latest.handle`: S passes one to the route, and the fixture keeps one. Readers call `latest.read` and get the newest value. A read never waits and never consumes, so any number of readers see the same newest phase. In one reader's program order, phases never go backwards.
+
+**Supervision.** `serve_installed` consumes the sealed startup fields once. On the fresh root passed to it, `startup_supervision(status)` returns the installed observation during Starting and Ready. The initial empty root has no observation. The optional record follows the serving generation and precedes the seated flag. It identifies the supervisor domain, group name, incarnation and matching generation. Its retirement bit covers earlier executions under that supervisor only. A missing record or a false bit supplies no retirement evidence. A reader cannot carry the record. An invalid scope, generation mismatch or malformed startup fails closed.
+
+Use the same live root for both checks. `supervision(status)` returns the installed observation only while Ready. Standalone and simulated starts have none. A phase change never upgrades the launch observation. Check the entire tuple and the retirement bit on the live root. A saved observation or status image cannot establish continuing ownership. Use through commit requires the supervisor to exclude replacement through the operation. Owners outside that domain need independent evidence.
 
 **Waiting for a phase.** A reader that must wait for a phase, rather than sample it, passes a one-use receiver handoff. `operate` creates its own channel of capacity 6 and offers the receiver on the handoff before it publishes a phase. After it publishes each of the four steps, its first `Ready` and `Draining`, `operate` sends the same `Phase` on the channel it created. Those are at most six phases, so that channel never fills. A cutover's `Paused` and the `Ready` that ends it go to the status root only. A closed handoff or watch is ignored. A served Place passes `None`; the fixture takes the receiver and waits on it (§12.3).
 

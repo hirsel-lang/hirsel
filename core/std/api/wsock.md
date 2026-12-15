@@ -40,6 +40,11 @@ and 101 response, or an HTTP status. It refuses a [granted policy](http_origin.m
 with 403 because it cannot verify a grant. `refusal_head`
 returns the corresponding response bytes as a string.
 
+Network clients omit `Origin` by default. Set `Config.client_origin` to
+`Some("https://one.example")` for one client to send that exact value on each
+upgrade, including reconnects. A noncanonical HTTPS origin returns
+`Configuration` before the offer is sent. The server still verifies the binding.
+
 `Config.origin` applies to socket upgrades, including `server_with_http`.
 All three server entry points reject `granted_origin()` with `Configuration`
 before reading the request.
