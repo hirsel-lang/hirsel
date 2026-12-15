@@ -65,6 +65,10 @@ mod relay;
 #[cfg(feature = "unit-check")]
 mod relay_check;
 mod service;
+#[cfg(feature = "unit-check")]
+mod tier0_accounting_check;
+#[cfg(feature = "unit-check")]
+mod tier0_close_check;
 mod wire;
 #[cfg(feature = "unit-check")]
 mod wire_check;
@@ -85,6 +89,12 @@ pub use link_check::{
 };
 #[cfg(feature = "unit-check")]
 pub use relay_check::check_split_hub_tier1_relay;
+#[cfg(feature = "unit-check")]
+pub use tier0_accounting_check::{
+    check_tier0_ordinary_memory_accounting, check_tier0_payer_release_on_refusal_and_cancel,
+};
+#[cfg(feature = "unit-check")]
+pub use tier0_close_check::check_tier0_bidirectional_close_progress_and_teardown;
 pub use wire::{
     hirsel_core_place_link_accept, hirsel_core_place_link_close, hirsel_core_place_link_open,
     hirsel_core_place_link_recv, hirsel_core_place_link_send,

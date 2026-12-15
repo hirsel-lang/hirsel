@@ -422,10 +422,15 @@ pub unsafe extern "C" fn hirsel_core_place_link_open(
             _ => return status(UNAVAILABLE),
         };
         let mut reply = Vec::with_capacity(8 + 41 + 8);
-        reply.extend(d.service.bind(end).to_le_bytes());
+        let ordinal = d.service.bind(end);
+        reply.extend(ordinal.to_le_bytes());
         reply.extend_from_slice(&birth);
         reply.extend_from_slice(registration);
-        crate::host_ops::install_reply(context, &reply, output, Outcome::default())
+        let outcome = crate::host_ops::install_reply(context, &reply, output, Outcome::default());
+        if outcome.status != 0 || outcome.error != IoError::OK {
+            d.service.close_link(ordinal, carrier::CLOSE_BOTH);
+        }
+        outcome
     }
 }
 
@@ -571,7 +576,8 @@ pub unsafe extern "C" fn hirsel_core_place_link_accept(
             link::Carried::Socket(fd) => carrier::pump(fd, room),
         };
         let mut reply = Vec::with_capacity(8 + 1 + 8 + 42);
-        reply.extend(d.service.bind(end).to_le_bytes());
+        let ordinal = d.service.bind(end);
+        reply.extend(ordinal.to_le_bytes());
         reply.push(offer.kind as u8);
         reply.extend(offer.registration.to_le_bytes());
         match offer.source {
@@ -582,7 +588,11 @@ pub unsafe extern "C" fn hirsel_core_place_link_accept(
             }
             link::Source::Host => reply.push(2),
         }
-        crate::host_ops::install_reply(context, &reply, output, outcome)
+        let outcome = crate::host_ops::install_reply(context, &reply, output, outcome);
+        if outcome.status != 0 || outcome.error != IoError::OK {
+            d.service.close_link(ordinal, carrier::CLOSE_BOTH);
+        }
+        outcome
     }
 }
 

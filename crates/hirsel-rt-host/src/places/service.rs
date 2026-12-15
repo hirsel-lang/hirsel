@@ -104,6 +104,15 @@ impl Service {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         links.ends.len()
     }
+
+    #[cfg(feature = "unit-check")]
+    pub(super) fn pump_count(&self) -> usize {
+        let links = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        links.pumps.len()
+    }
 }
 
 impl Drop for Service {

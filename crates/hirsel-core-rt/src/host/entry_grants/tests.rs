@@ -402,6 +402,21 @@ fn link_close_is_noop_under_recording() -> std::io::Result<()> {
 }
 
 #[test]
+fn tier0_link_ordinary_memory_accounting_law() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_tier0_ordinary_memory_accounting()
+}
+
+#[test]
+fn tier0_link_payer_release_on_refusal_and_cancel_law() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_tier0_payer_release_on_refusal_and_cancel()
+}
+
+#[test]
+fn tier0_link_bidirectional_close_progress_and_teardown_law() -> std::io::Result<()> {
+    hirsel_rt_host::places::check_tier0_bidirectional_close_progress_and_teardown()
+}
+
+#[test]
 fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io::Result<()> {
     use hirsel_core_ids::launch::exchange::{Carrier, Exchange, LinkKind, LinkSource, Message};
     use hirsel_rt_host::places::{hirsel_core_place_link_accept, hirsel_core_place_link_send};
