@@ -16,6 +16,7 @@ const MAYBE: u8 = 2
 type Flow {
     base: u64,
     params: source.syntax.Range,
+    first: u64,
     codec: bool,
     owning: List[bool],
     // In a function returning a view, locals derived from the declared parameter.
@@ -111,6 +112,7 @@ fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64) -> Re
     let mut w = Flow(
         base: base,
         params: m.functions[f].params,
+        first: 0,
         codec: m.functions[f].codec_value,
         owning: list.new(),
         anchored: list.new(),
@@ -380,12 +382,26 @@ fn walk(
             explicit_mode(m, c, mut w, x, md)?
             alive
         }
-        Closure(token: t, ..) => {
+        Closure(params: ps, body: body, token: t, ..) => {
             let k: u64 = int.widen(c.target[at])
+            let mut inner = clone(w)
+            inner.params = ps
+            inner.first = int.widen(c.lifted[k].first) - w.base
+            inner.next = inner.first + int.widen(ps.len)
+            list.clear(mut inner.anchored)
+            list.clear(mut inner.heads)
             let caps = clone(c.lifted[k].captures)
             for i in 0u64 .. list.len(caps) {
                 available(m, w, caps[i], t)?
+                inner.owning[int.widen(caps[i]) - w.base] = false
             }
+            for i in 0u64 .. int.widen(ps.len) {
+                let p = m.params[low(ps) + i]
+                let j = inner.first + i
+                inner.names[j] = p.name
+                inner.owning[j] = p.mode == source.syntax.TAKE && owning_type(m, c, c.local_ty[w.base + j])
+            }
+            let _ = returned(m, mut c, mut inner, body)?
             true
         }
         Bound(size: x, body: b, ..) => {
@@ -488,7 +504,8 @@ fn used(
     if moving
         && !w.owning[k]
         && w.names[k] != source.syntax.NO_TOKEN
-        && owning_type(m, c, c.local_ty[int.widen(local)]) {
+        && (owning_type(m, c, c.local_ty[int.widen(local)])
+            || types.scoped_callable(c.tys, c.local_ty[int.widen(local)])) {
         return Error(refuse(m, n, "cannot move out of a view"))
     }
     if moving && w.owning[k] {
@@ -561,9 +578,20 @@ fn moving_call(
         }
         let copy_reader = kind == FUNCTION && types.has_view_field(m, c.tys, actual)
             && !owning_type(m, c, actual)
+        let mut reborrow = false
+        if nested && types.scoped_callable(c.tys, actual) {
+            let j = low(m.records[int.widen(c.target[at])].fields) + i
+            reborrow = a.mode == source.syntax.VIEW
+                || a.mode == source.syntax.PLAIN && reborrows_callback(c, actual, c.field_ty[j])
+        }
         let moving = a.mode != source.syntax.MUT
-            && !copy_reader && !borrowed_payload
+            && !copy_reader && !borrowed_payload && !reborrow
             && (a.mode == source.syntax.TAKE || takes(c, kind, c.target[at], i))
+        if moving && (kind == FUNCTION || kind == CALL_VALUE)
+            && a.mode != source.syntax.TAKE && assigned(m, a.value) != None
+            && owning_type(m, c, actual) && unique_storage(m, c, actual) {
+            return Error(refuse(m, token_of(m, a.value), "a moving place requires `take`"))
+        }
         if !walk(m, mut c, mut w, a.value, moving)? {
             return Ok(false)
         }
@@ -610,8 +638,8 @@ fn explicit_mode(
     }
     if mode == source.syntax.TAKE {
         let k = int.widen(c.target[at]) - w.base
-        if k < int.widen(w.params.len)
-            && (w.codec || m.params[low(w.params) + k].mode != source.syntax.TAKE) {
+        if k < w.first || k - w.first < int.widen(w.params.len)
+            && (w.codec || m.params[low(w.params) + k - w.first].mode != source.syntax.TAKE) {
             return Error(refuse(m, n, "cannot move out of a view"))
         }
         if w.names[k] == source.syntax.NO_TOKEN {
@@ -642,13 +670,19 @@ fn takes(c: Ctx, kind: u8, target: u32, i: u64) -> bool {
         || (kind == LIST_INSERT || kind == LIST_SET) && i == 2
 }
 
+fn reborrows_callback(c: Ctx, from: u32, to: u32) -> bool {
+    types.callable_scope(c.tys, from) == Some(source.syntax.VIEW)
+        && types.callable_scope(c.tys, to) == Some(source.syntax.SCOPED)
+}
+
 fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result[bool, Refusal] {
     match m.stmts[s] {
         Let(name: n, value: v, ..) => {
             let at: u64 = int.widen(v.index)
             let local = c.binds[s]
             let projected = local != NONE && c.local_view[int.widen(local)]
-            let by_view = projected || match source.syntax.expr(m, v) {
+            let reborrow = local != NONE && reborrows_callback(c, c.types[at], c.local_ty[int.widen(local)])
+            let by_view = projected || reborrow || match source.syntax.expr(m, v) {
                 Moved(mode: md, ..) => md == source.syntax.VIEW,
                 Call(..) => borrowed(m, c, w, v) || scoped_reader(m, c, c.types[at]),
                 _ => false,
@@ -661,7 +695,8 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 return Ok(true)
             }
             let k = int.widen(local) - w.base
-            w.owning[k] = owning_type(m, c, c.local_ty[int.widen(local)]) && !borrowed(m, c, w, v)
+            w.owning[k] = (owning_type(m, c, c.local_ty[int.widen(local)])
+                || types.scoped_callable(c.tys, c.local_ty[int.widen(local)])) && !borrowed(m, c, w, v)
             if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] {
                 let derived = (by_view || !types.plain(m, c.tys, c.field_ty, c.types[at]))
                     && anchored(m, c, w, v)
@@ -922,7 +957,7 @@ fn borrowed_field(m: source.syntax.Module, c: Ctx, t: u32, i: u64) -> bool {
     let j = low(def.fields) + i
     def.is_scoped && (mentions_view(m, m.fields[j].ty)
         || scoped_reader(m, c, c.field_ty[j])
-        || types.callable_parts(c.tys, c.field_ty[j]) != None)
+        || types.scoped_callable(c.tys, c.field_ty[j]))
 }
 
 fn reader_borrow(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
@@ -969,7 +1004,9 @@ fn unique_storage(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
         }
         list.push(mut seen, x)
         match c.tys[int.widen(x)] {
-            types.SenderOf(_) | types.ReceiverOf(_) | types.ClientOf(_) | types.InboxOf(_) => return true,
+            types.SenderOf(_) | types.ReceiverOf(_) | types.ClientOf(_) | types.InboxOf(_)
+                | types.TaskOf(_) => return true,
+            types.CallableOf(scope: sc, ..) if sc != source.syntax.PLAIN => return true,
             types.RecordOf(r) if m.records[int.widen(r)].is_resource
                 || m.records[int.widen(r)].is_scoped => return true,
             types.ListOf(el) | types.DequeOf(el) | types.ColumnsOf(el)

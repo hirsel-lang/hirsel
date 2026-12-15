@@ -289,7 +289,7 @@ fn known_bounds(m: source.syntax.Module, g: source.syntax.Range) -> Result[(), R
 }
 
 fn generic_handle(m: source.syntax.Module, name: u32) -> bool {
-    listed(" Sender Receiver Client Inbox Arc Shared ", token_text(m, name))
+    listed(" Sender Receiver Client Inbox Task Arc Shared ", token_text(m, name))
 }
 
 fn resolve_template_type(
@@ -371,6 +371,8 @@ fn handle_type(
         types.ArcOf(t)
     } else if spelled(m, n, "Client") {
         types.ClientOf(t)
+    } else if spelled(m, n, "Task") {
+        types.TaskOf(t)
     } else if spelled(m, n, "Inbox") {
         types.InboxOf(t)
     } else if spelled(m, n, "Shared") {
@@ -401,6 +403,9 @@ fn handle_bound(m: source.syntax.Module, c: Ctx, at: u32, h: u32) -> Result[(), 
                 return Error(refuse(m, at, "an Arc payload must be send"))
             }
         }
+        types.TaskOf(t) => if !has_bound(m, c, t, "send", mut seen) {
+            return Error(refuse(m, at, "a task result must be send"))
+        },
         types.ClientOf(t) | types.InboxOf(t) => if !has_bound(m, c, t, "cross", mut seen) {
             return Error(refuse(m, at, "a connection payload must be cross"))
         },
@@ -429,7 +434,7 @@ fn bounded(m: source.syntax.Module, mut c: Ctx, k: u64, t: u32, at: u32) -> Resu
         list.push(mut c.generic.bound_at, (at, t, int.narrow(k)))
         return Ok(())
     }
-    if scoped_reader(m, c, t) {
+    if scoped_reader(m, c, t) || types.scoped_callable(c.tys, t) {
         return Error(refuse(m, at, "a scoped value cannot be a type argument"))
     }
     let p = m.generics[k]
@@ -517,6 +522,8 @@ fn has_bound(m: source.syntax.Module, c: Ctx, t: u32, b: String, mut seen: List[
             b == "send" || b == "noalloc_drop" && has_bound(m, c, e, b, mut seen)
         }
         types.ClientOf(_) => b == "send" || b == "cross" || b == "noalloc_drop",
+        types.CallableOf(scope: sc, ..) => sc == source.syntax.PLAIN && (shared || b == "inert" || b == "noalloc_drop"),
+        types.TaskOf(e) => b == "noalloc_drop" && has_bound(m, c, e, b, mut seen),
         types.InboxOf(_) => b == "send" || b == "noalloc_drop",
         types.ArcOf(e) => b == "shareable" || b == "send"
             || listed(" key ordered inert noalloc_drop ", b) && has_bound(m, c, e, b, mut seen),
@@ -776,7 +783,7 @@ fn unify(
     if int.widen(got) >= types.FIRST_COMPOSITE {
         match c.tys[int.widen(got)] {
             types.SenderOf(e) | types.ReceiverOf(e) | types.ClientOf(e) | types.InboxOf(e)
-                | types.ArcOf(e) | types.SharedOf(e) | types.ListOf(e) => list.push(mut found, e),
+                | types.TaskOf(e) | types.ArcOf(e) | types.SharedOf(e) | types.ListOf(e) => list.push(mut found, e),
             types.DequeOf(e) => list.push(mut found, e),
             types.ColumnsOf(e) => list.push(mut found, e),
             types.OptionOf(e) | types.OptionViewOf(e) => list.push(mut found, e),
@@ -831,10 +838,7 @@ fn substituted(
     got
 }
 
-// Bind the parameters of `g` that callable parameter type `id` names from the written
-// parameter and result types of a function literal `x`, before the literal is checked
-// against the bound type.
-fn literal_shape(
+fn callable_shape(
     m: source.syntax.Module,
     mut c: Ctx,
     g: source.syntax.Range,
@@ -843,6 +847,25 @@ fn literal_shape(
     x: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
     let FnType(params: r, result: res, ..) = source.syntax.type_expr_of(m, id) else {
+        return Ok(())
+    }
+    if let Name(token: n) = source.syntax.expr(m, x) {
+        if local_of(m, c, n) != None || constant_in(m, c.unit, n) != None {
+            return Ok(())
+        }
+        let Some(f) = function_in(m, c.unit, n) else {
+            return Ok(())
+        }
+        let sig = view c.signatures[int.widen(f)]
+        if m.functions[int.widen(f)].generics.len != 0 || list.len(sig.params) != int.widen(r.len) {
+            return Ok(())
+        }
+        for i in 0u64 .. list.len(sig.params) {
+            unify(m, c, g, mut bound, m.params[low(r) + i].ty, sig.params[i])
+        }
+        if let Some(t) = res {
+            unify(m, c, g, mut bound, t, sig.result)
+        }
         return Ok(())
     }
     let Closure(params: q, result: written, ..) = source.syntax.expr(m, x) else {
@@ -903,7 +926,7 @@ fn generic_call(
     for i in 0u64 .. int.widen(ps.len) {
         let p = m.params[low(ps) + i]
         if open(m, g, bound, p.ty) {
-            literal_shape(m, mut c, g, mut bound, p.ty, arg(m, args, i).value)?
+            callable_shape(m, mut c, g, mut bound, p.ty, arg(m, args, i).value)?
         }
         let w = if open(m, g, bound, p.ty) {
             types.NO_TYPE
@@ -985,15 +1008,18 @@ fn generic_record(
         if !field_label(m, a, f.name) {
             return Error(refuse(m, token_of(m, a.value), "expected field label in order"))
         }
+        if open(m, g, bound, f.ty) {
+            callable_shape(m, mut c, g, mut bound, f.ty, a.value)?
+        }
         let w = if open(m, g, bound, f.ty) {
             types.NO_TYPE
         } else {
-            substituted(m, mut c, g, bound, def.unit, f.ty, false)?
+            substituted(m, mut c, g, bound, def.unit, f.ty, def.is_scoped)?
         }
         if def.is_scoped && mentions_view(m, f.ty) && a.mode != source.syntax.VIEW {
             return Error(refuse(m, n, "a scoped reader borrows its input with `view`"))
         }
-        let got = expr(m, mut c, a.value, w)?
+        let got = field_value(m, mut c, a.value, w)?
         unify(m, c, g, mut bound, f.ty, got)
     }
     for k in 0u64 .. int.widen(g.len) {
