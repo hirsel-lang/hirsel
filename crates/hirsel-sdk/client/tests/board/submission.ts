@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {ClientError} from '../../client/live.js';
+import {Frame} from '../../client/protocol/frame.js';
 import {fresh, queueKey, queueLock, tryMemoryLock, unlockMemoryLock} from '../../client/persistence.js';
 import {Loopback, RealInstallation} from './real-client.ts';
 
@@ -79,3 +80,23 @@ for (const ahead of ['idle', 'runIssue', 'active', 'reset'] as const) for (const
     } finally { release(); }
   });
 }
+
+test('revoking an outstanding numbered send reclaims its queue and reuses the decided position', async t => {
+  const net = new Loopback({project: 7n, cards: [], comments: [], tallies: [{counter: 1n, value: 4n}],
+    roster: {A: {read: true, write: true}}});
+  t.after(() => net.close());
+  const a = await RealInstallation.install(net, 'A', 'A');
+  a.dropReplies(true);
+  const answer = a.api.increment({counter: 1n, by: 2n});
+  await a.settle();
+  assert.deepEqual(await net.effects(), [{intent: 'a1', op: 2}]);
+  a.dropReplies(false);
+  const {socket} = a['conn']!;
+  socket.onmessage!({data: Frame.encode({tag: 'Revoked', value: 0n})});
+  await a.settle();
+  assert.equal(a['conn']?.socket, socket);
+  assert.deepEqual(a.logs.sends.map(row => row.intent), ['a1', 'a1']);
+  assert.deepEqual(await answer, {tag: 'Returned', value: {tag: 'Ok', value: {counter: 1n, value: 6n}}});
+  assert.deepEqual(await net.effects(), [{intent: 'a1', op: 2}]);
+  assert.deepEqual((await a['store'].read())!.queue, {});
+});

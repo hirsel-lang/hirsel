@@ -36,7 +36,7 @@ import { intentBytes } from './publication-driver.js';
     deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number) => void; retry(ms: number, fn: () => void): void; fail(): Promise<void>; fence(): Promise<void>; capacity(stream: string, p: bigint, request: bigint, reply: bigint): void; recovered(items: readonly Item[]): boolean; resubscribe(): Promise<void>; undecided(queue: bigint): void }} Host
  */
 /**
- * @typedef {{ queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean; authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number; handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; issueStamp: number; issueAllocated?: bigint; dispatched?: Item }} Claim
+ * @typedef {{ queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean; authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number; handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; issueStamp: number; issueAllocated?: bigint; dispatched?: Item; onceInFlight?: Item }} Claim
  */
 /**
  * @typedef {{ claim: Claim; item: Item; position: bigint; bytes: bigint; seenStamp: number }} Issued
@@ -76,9 +76,8 @@ const makeClaim = (/**
  * @param {boolean} [retired]
  * @returns {Claim}
  */
-(queue, record, reported, retired) => ({ queue, record, owned: false, authEpoch: -1, authBranch: -1, reported, retired, issueStamp: 0, issueAllocated: undefined }));
-// `eligible` yields nothing for a queue whose head is in flight when that head is all it holds, or
-// when the head is send-once, which holds its queue until decided. Pump and demand scans pass over it.
+(queue, record, reported, retired) => ({ queue, record, owned: false, authEpoch: -1, authBranch: -1, reported, retired, onceInFlight: undefined, issueStamp: 0, issueAllocated: undefined }));
+// A replacement claim can still have a head in flight under the previous claim.
 const idle = (/**
  * @param {Claim} claim
  */
@@ -568,7 +567,7 @@ export class OrderedDispatch {
             empty(candidates);
             for (let ci = 0; ci < list.length && calls < callsMax; ci++) {
                 const claim = list[ci];
-                if (claim.queue.items.first === undefined || idle(claim))
+                if (claim.onceInFlight || claim.queue.items.first === undefined || idle(claim))
                     continue;
                 this.eligible(claim, candidates, callsMax - calls);
                 for (let i = 0; i < candidates.length; i++) {
@@ -704,10 +703,13 @@ export class OrderedDispatch {
          */
         let owed;
         for (let i = 0; i < owned.length; i++) {
-            const queue = owned[i], first = queue.items.first, claim = (/**
+            const queue = owned[i], claim = (/**
              * @type {Claim | undefined}
              */
             (queue.claim));
+            if (claim?.onceInFlight)
+                continue;
+            const first = queue.items.first;
             if (first?.durable && !(claim && !claim.retired && idle(claim)))
                 queues.push(queue);
             if (first?.record.delivery) {
@@ -1007,11 +1009,13 @@ export class OrderedDispatch {
                          */
                         (r))).position = position;
                     }
-                    else
+                    else {
+                        claim.onceInFlight = item;
                         ((/**
                          * @type {{sent?: true}}
                          */
                         (r))).sent = true;
+                    }
                     const bytes = BigInt(price);
                     item.inFlight = id;
                     this.putSend(id, this.takeIssued(claim, item, position, bytes));
@@ -1129,11 +1133,13 @@ export class OrderedDispatch {
                              */
                             (item.record))).position = e.position;
                         }
-                        else
+                        else {
+                            claim.onceInFlight = item;
                             ((/**
                              * @type {{sent?: true}}
                              */
                             (item.record))).sent = true;
+                        }
                         item.inFlight = sendId;
                         this.putSend(sendId++, this.takeIssued(claim, item, e.position, bytes));
                         this.sentBytes += bytes;
@@ -1238,7 +1244,9 @@ export class OrderedDispatch {
                      * @type {string}
                      */
                     (claim.queue.stream))];
-                    if (!unrecovered(item.record.want))
+                    if (unrecovered(item.record.want))
+                        claim.onceInFlight = item;
+                    else
                         claim.dispatched = item;
                     item.record = edits[item.key];
                     item.inFlight = send;
@@ -1325,9 +1333,10 @@ export class OrderedDispatch {
                 await this.host.fail();
                 return;
             }
+            const { claim } = issued;
             this.forgetSend(frame.value, issued);
-            if (issued.claim.queue.claim === issued.claim)
-                this.deleteOwner(issued.claim.queue);
+            if (claim.queue.claim === claim)
+                this.deleteOwner(claim.queue);
             this.host.pump();
             return;
         }
@@ -1450,15 +1459,16 @@ export class OrderedDispatch {
         }
         for (let i = startIndex; i < unitCount; i++) {
             const unit = units[i], len = unit.length;
-            this.stagedSingle = undefined;
             this.stagedCount = len;
+            this.stagedSingle = len === 1 && !this.mismatch ? unit[0].item : undefined;
             for (let j = 0; j < len; j++) {
                 const { item, outcome, version } = unit[j];
                 this.host.queues.publish(item, outcome, (/**
                  * @type {bigint}
                  */
                 (version)));
-                this.stagedItems[j] = item;
+                if (!this.stagedSingle)
+                    this.stagedItems[j] = item;
             }
             const published = publish(frames[i]);
             if (published === false)
@@ -1758,6 +1768,8 @@ export class OrderedDispatch {
      * @returns {void}
      */
     forgetSend(id, issued) {
+        if (issued.claim.onceInFlight === issued.item)
+            issued.claim.onceInFlight = undefined;
         if (issued.item.inFlight === id)
             issued.item.inFlight = undefined;
         if (this.hasSingleSend && this.singleSendId === id) {

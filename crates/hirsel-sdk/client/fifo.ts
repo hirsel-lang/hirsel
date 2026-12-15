@@ -29,12 +29,14 @@ export class KeyTable<V> {
     return at < 0 ? undefined : this.items[this.index[at] - 1];
   }
   set(key: TableKey, value: V): void {
-    const hash = hashKey(key), at = this.count === 0 ? -1 : this.find(key, hash);
+    const hash = hashKey(key), at = this.find(key, hash);
     if (at >= 0) { this.items[this.index[at] - 1] = value; return; }
-    if (this.keys.length >= 2 * this.count + 8) this.compact();
+    const compact = this.keys.length >= 2 * this.count + 8;
+    if (compact) this.compact();
     this.keys.push(key); this.items.push(value); this.hashes.push(hash);
     if (2 * ++this.count > this.index.length) this.resize(2 * this.index.length);
-    else this.place(this.keys.length - 1);
+    else if (compact) this.place(this.keys.length - 1);
+    else this.index[~at] = this.keys.length;
   }
   delete(key: TableKey): boolean {
     if (this.count === 0) return false;
@@ -85,7 +87,7 @@ export class KeyTable<V> {
     const index = this.index, mask = index.length - 1;
     for (let at = hash >>> this.shift; ; at = (at + 1) & mask) {
       const entry = index[at];
-      if (entry === 0) return -1;
+      if (entry === 0) return ~at;
       if (this.hashes[entry - 1] === hash && this.keys[entry - 1] === key) return at;
     }
   }
