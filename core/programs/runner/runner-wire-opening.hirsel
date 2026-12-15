@@ -5,7 +5,25 @@ type OpeningRead {
     granted: u64,
 }
 
-type OpeningState = LocalOpening | Reading(Box[OpeningRead]) | Writing(Bytes, u64, bool)
+type VerifiedUpgrade: send {
+    origin: Bytes,
+    caller: Caller,
+    expires_at_ms: Option[u64],
+    watch_key: Option[Bytes],
+}
+
+type OpeningUpgrade {
+    ip: Ip,
+    credential: Option[Bytes],
+    observed: Option[Bytes],
+    current: bool,
+}
+
+type OpeningState =
+    LocalOpening
+    | Reading(Box[OpeningRead])
+    | Verifying(Bytes, Bytes, bool)
+    | Writing(Bytes, u64, bool)
 
 type WireOpening {
     socket: Socket,
@@ -14,6 +32,7 @@ type WireOpening {
     credential: Option[Bytes],
     until: u64,
     state: OpeningState,
+    verified: Option[Box[VerifiedUpgrade]],
 }
 
 fn opening_routes() -> List[(String, String)] {
@@ -54,6 +73,7 @@ fn send_opening_bytes(port: FrontPort, data: Bytes, offset: u64, maximum: u64) -
 
 fn opening_chunk(
     mut opening: WireOpening,
+    cross: Option[ServeCrossOutbox],
     history_open: u64,
     row: u64,
     part: Bytes,
@@ -71,7 +91,7 @@ fn opening_chunk(
     let (
         take upgrade_peer,
         take response,
-    ): (Option[(Ip, Option[Bytes])], Bytes) = if let Reading(mut read) = opening.state {
+    ): (Option[OpeningUpgrade], Bytes) = if let Reading(mut read) = opening.state {
         let n = list.len(part)
         if n == 0u64 || n > read.granted {
             return OpenFailed
@@ -115,20 +135,179 @@ fn opening_chunk(
     } else {
         return OpenFailed
     }
+    let Some(
+        OpeningUpgrade(ip, credential: take credential, observed: take observed, current),
+    ) = take upgrade_peer else {
+        return opening_write(mut opening, take response, false, port, maximum)
+    }
     let mut reply = take response
-    if history_open != 0 && option.is_some(upgrade_peer) {
+    if history_open != 0 && current {
         history_header(mut reply, history_open, row)
     }
+    opening.source = ip
+    opening.credential = take credential
+    if let Some(take origin) = take observed {
+        let Some(outbox) = view cross else {
+            return opening_refuse(mut opening, 403u16, port, maximum)
+        }
+        let ask = CrossBindAsk(
+            row,
+            UPGRADE_BIND,
+            clone(opening.credential),
+            store.Caller(issuer: 1u8, subject: b""),
+            false,
+            None,
+        )
+        if let Error(_) = conn.try_send(outbox.to_head, take ask) {
+            return opening_refuse(mut opening, 503u16, port, maximum)
+        }
+        opening.state = Verifying(take origin, take reply, current)
+        return AwaitMore
+    }
+    opening_write(mut opening, take reply, current, port, maximum)
+}
+
+fn opening_write(
+    mut opening: WireOpening,
+    take reply: Bytes,
+    accepted: bool,
+    port: FrontPort,
+    maximum: u64,
+) -> OpeningProgress waits {
     if list.len(reply) == 0u64 || !send_opening_bytes(port, reply, 0u64, maximum) {
         return OpenFailed
     }
-    let accepted = option.is_some(upgrade_peer)
-    if let Some((ip, take credential)) = take upgrade_peer {
-        opening.source = ip
-        opening.credential = take credential
-    }
     opening.state = Writing(take reply, 0u64, accepted)
     AwaitMore
+}
+
+fn opening_refuse(
+    mut opening: WireOpening,
+    code: u16,
+    port: FrontPort,
+    maximum: u64,
+) -> OpeningProgress waits {
+    let reply: Bytes = if code == 401u16 {
+        b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    } else {
+        clone(string.as_bytes(std.wsock.refusal_head(code)))
+    }
+    opening_write(mut opening, take reply, false, port, maximum)
+}
+
+fn opening_verified(
+    mut opening: WireOpening,
+    payload: Bytes,
+    port: FrontPort,
+    maximum: u64,
+    lifecycle: Option[ServeDrain],
+    clock: Clock,
+) -> OpeningProgress waits {
+    if host.mono_ns(clock) >= opening.until {
+        return OpenFailed
+    }
+    let Verifying(
+        take observed,
+        take reply,
+        current,
+    ) = replace(mut opening.state, LocalOpening) else {
+        return OpenFailed
+    }
+    if serve_closing(lifecycle, clock) {
+        return opening_refuse(mut opening, 503u16, port, maximum)
+    }
+    let codec: std.codec.Codec[CrossBindAnswerPayload] = std.codec.of()
+    let verified = match std.codec.decode(codec, payload) {
+        Ok(
+            CrossBindOk(
+                take caller,
+                end,
+                Some(CrossBindDetails(origin: Some(take origin), watch_key: take key)),
+                _,
+            ),
+        ) if origin == observed => {
+            if std.stream.auth_lapsed(clock, end) {
+                return opening_refuse(mut opening, 401u16, port, maximum)
+            }
+            VerifiedUpgrade(
+                origin: take origin,
+                caller: take caller,
+                expires_at_ms: end,
+                watch_key: take key,
+            )
+        },
+        Ok(CrossBindOk(..)) => return opening_refuse(mut opening, 403u16, port, maximum),
+        Ok(CrossBindErr(Unavailable))
+            | Ok(CrossBindErr(Underfunded(_)))
+            | Error(_) => return opening_refuse(mut opening, 503u16, port, maximum),
+        Ok(CrossBindErr(_)) => return opening_refuse(mut opening, 401u16, port, maximum),
+    }
+    opening.verified = Some(box.new(take verified))
+    opening_write(mut opening, take reply, current, port, maximum)
+}
+
+fn checked_hello(
+    clock: Clock,
+    take verified: Option[Box[VerifiedUpgrade]],
+    take given: Result[LiveBinding, BindRefusal],
+) -> (bool, Result[Caller, BindRefusal], Option[u64], Option[std.stream_watch.Guard]) waits {
+    let checked = unexpired(clock, take given)
+    let changed = match view verified {
+        Some(expected) => !upgrade_still_valid(expected, checked),
+        None => false,
+    }
+    match take checked {
+        Ok(
+            LiveBinding(
+                binding: BoundCaller(caller: take caller, expires_at_ms: end, ..),
+                guard: take guard,
+            ),
+        ) => (changed, Ok(take caller), end, take guard),
+        Error(why) => (changed, Error(why), None, None),
+    }
+}
+
+fn upgrade_still_valid(
+    expected: VerifiedUpgrade,
+    checked: Result[LiveBinding, BindRefusal],
+) -> bool {
+    let Ok(bound) = view checked else {
+        return false
+    }
+    let Some(origin) = view bound.binding.origin else {
+        return false
+    }
+    let key = match view bound.guard {
+        Some(guard) => std.stream_watch.guard_first_key(guard),
+        None => None,
+    }
+    origin == expected.origin
+        && bound.binding.caller == expected.caller
+        && bound.binding.expires_at_ms == expected.expires_at_ms
+        && key == expected.watch_key
+}
+
+fn opening_upgrade(
+    input: Bytes,
+    head: std.http1.Head,
+    policy: std.http_origin.OriginPolicy,
+) -> Result[(bool, Bytes, Option[Bytes]), u16] {
+    if !std.http_origin.is_granted(policy) {
+        let (current, take response) = std.wsock.upgrade_head(input, clone(head), policy)?
+        return Ok((current, take response, None))
+    }
+    let Some(origin) = std.http_origin.canonical_origin(input, view head) else {
+        return Error(403u16)
+    }
+    let mut parsed: std.http1.Head = clone(head)
+    let target = list.slice(input, head.target.start, head.target.end)
+    parsed.target.end = head.target.start + uri_path_end(target)
+    match std.websocket.server_head(input, parsed) {
+        Upgraded(_, take reply) => Ok((true, take reply, Some(clone(origin)))),
+        Revision(_, take reply) => Ok((false, take reply, Some(clone(origin)))),
+        Refused(code) => Error(code),
+        Waiting => Error(400u16),
+    }
 }
 
 fn opening_reply(
@@ -140,7 +319,7 @@ fn opening_reply(
     lifecycle: Option[ServeDrain],
     deployment: Bytes,
     clock: Clock,
-) -> (Option[(Ip, Option[Bytes])], Bytes) {
+) -> (Option[OpeningUpgrade], Bytes) {
     if let Some(life) = lifecycle {
         let path = list.slice(input, head.target.start, head.target.end)
         let method = list.slice(input, head.method.start, head.method.end)
@@ -173,9 +352,9 @@ fn opening_reply(
             }
         }
     }
-    match std.wsock.upgrade_head(input, clone(head), config.origin) {
+    match opening_upgrade(input, head, config.origin) {
         Error(code) => (None, clone(string.as_bytes(std.wsock.refusal_head(code)))),
-        Ok((current, take response)) => {
+        Ok((current, take response, take observed)) => {
             let ip = match ingress_policy.source_for_head(
                 input,
                 head,
@@ -189,15 +368,27 @@ fn opening_reply(
             if serve_closing(lifecycle, clock) {
                 return (None, clone(string.as_bytes(std.wsock.refusal_head(503u16))))
             }
-            if current {
-                return match std.websocket.upgrade_credential(input, head) {
-                    Ok(take offered) => (Some((ip, take offered)), take response),
-                    Error(code) => (None, clone(string.as_bytes(std.wsock.refusal_head(code)))),
+            let mut reply = take response
+            if !current {
+                list.append(mut reply, b"\x88\x0e\x11\x35WireRevision")
+                if option.is_none(observed) {
+                    return (None, take reply)
                 }
             }
-            let mut reply = take response
-            list.append(mut reply, b"\x88\x0e\x11\x35WireRevision")
-            (None, take reply)
+            match std.websocket.upgrade_credential(input, head) {
+                Ok(
+                    take offered,
+                ) => (
+                    Some(OpeningUpgrade(
+                        ip,
+                        credential: take offered,
+                        observed: take observed,
+                        current,
+                    )),
+                    take reply,
+                ),
+                Error(code) => (None, clone(string.as_bytes(std.wsock.refusal_head(code)))),
+            }
         },
     }
 }
@@ -265,6 +456,7 @@ fn begin_wire_opening[C: send](
             credential: None,
             until,
             state: Reading(take read),
+            verified: None,
         ),
         service: take service,
     ))))

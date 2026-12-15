@@ -693,3 +693,132 @@ fn pre_upgrade_http_serves_place_documents_and_custom_response(
     app_http_law_end(take served)
     Ok(())
 }
+
+@test
+fn wire_origin_policy_defaults() -> Result[(), String] {
+    let mut allowed: List[String] = list.new()
+    list.push(mut allowed, "https://one.example")
+    let listed = result.unwrap(std.http_origin.origin_policy(take allowed, true))
+    let native = std.http_origin.native_origin()
+    let optional = result.unwrap(std.http_origin.origin_policy(list.new(), false))
+    for (
+        field,
+        in_list,
+        absent,
+    ) in [
+        (b"", false, true),
+        (b"Origin: https://ONE.example\r\n", true, false),
+        (b"Origin: https://two.example\r\n", false, false),
+        (b"Origin: https://one.example\r\nOrigin: https://one.example\r\n", false, false),
+    ] {
+        let mut input: Bytes = clone(
+            b"GET /hirsel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.17\r\n",
+        )
+        list.append(mut input, field)
+        list.append(mut input, b"\r\n")
+        let mut head = std.http1.head()
+        let mut cursor = std.http1.cursor()
+        assert(std.http1.resume(input, mut head, mut cursor) == Complete)
+        for (
+            policy,
+            accepted,
+        ) in [(clone(listed), in_list), (clone(native), absent), (clone(optional), absent)] {
+            match opening_upgrade(input, head, policy) {
+                Ok(
+                    (true, reply, None),
+                ) if accepted && list.starts_with(reply, b"HTTP/1.1 101 ") => (),
+                Error(403u16) if !accepted => (),
+                _ => return Error("listed or native upgrade changed"),
+            }
+        }
+        if let Error(
+            403u16,
+        ) = std.wsock.upgrade_head(input, clone(head), std.http_origin.granted_origin()) {} else {
+            return Error("ordinary upgrade accepted a policy requiring a binding")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn watched_wire_probe_deadline(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take given) = provide.clock(0u64, 0u64)
+    let mut hand = take given
+    let mut config = wire_defaults(8192u64, std.http_origin.native_origin())
+    config.socket.max_frame = 4096u64
+    config.n_pool = 2097152u64
+    let window = operator.call_window(operator.defaults())
+    let (to, _events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let (out, _writes): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
+    let (publisher, _posted) = publisher_channel(4u64, RowsOnly)
+    let pool = result.unwrap(std.wsock.pending(config.socket))
+    let mut shared = result
+        .unwrap(wire_shared(
+        tasks,
+        config,
+        time,
+        config.n_pool,
+        2u64,
+        window,
+        to,
+        fn(mut _s: IsolationLawState, take _a: ServiceAllocation) -> Result[ServicePlan, u16] {
+            Error(1011u16)
+        },
+    ))
+    let mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]] = seat_table()
+    for id in 1u64 .. 3u64 {
+        isolation_law_seat(
+            mut seats,
+            mut shared,
+            id,
+            config,
+            window,
+            time,
+            tasks,
+            publisher,
+            to,
+            out,
+            pool,
+            0u64,
+        )
+        let Some(
+            SessionTask(row: Some(Resident(take held)), ..),
+        ) = seat_remove(mut seats, id) else {
+            return Error("missing probe row")
+        }
+        let mut row = box.unbox(take held)
+        let (
+            service,
+            probes,
+        ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(1u64)
+        row.turn.binding.auth_guard = Some(std.stream_watch.release_guard(service, b"key"))
+        row.turn.binding.auth_watch = Some(std.stream_watch.polled())
+        wire_owner_fire(mut row, DueProbe)
+        for live in [true, false] {
+            let Ok(take probe) = channel.try_receive(probes) else {
+                return Error("missing idle probe")
+            }
+            if live || id == 1u64 {
+                result.unwrap(channel.send(probe.reply, live))
+            }
+            let Some((at, DueProbe)) = wire_owner_due(mut row) else {
+                return Error("missing probe deadline")
+            }
+            assert(at == host.mono_ns(time) + 100000000u64)
+            clock.advance_to(mut hand, at)
+            wire_owner_fire(mut row, DueProbe)
+            if live {
+                assert(option.is_none(row.turn.output.done))
+            }
+        }
+        let event = option.unwrap(replace(mut row.turn.output.done, None))
+        match event.e {
+            AuthRevoked if id == 1u64 => (),
+            AuthExpired if id == 2u64 => (),
+            _ => return Error("wrong idle verdict"),
+        }
+    }
+    let WireShared(relay: take relay, ..) = take shared
+    let _ = task.cancel_join(take relay)
+    Ok(())
+}
