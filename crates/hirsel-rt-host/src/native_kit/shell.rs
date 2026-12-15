@@ -10,6 +10,7 @@
 //! geometry and exact inventories. Symbols are compared as sets, never by
 //! their spelling.
 
+pub mod filled;
 pub mod image;
 
 use super::{AdmittedKit, Digest, Grant, Kit, KitInput, Role, Side, batch::target_tag, digest};
@@ -61,6 +62,9 @@ pub struct ShellGeometry {
     pub occupied: Vec<ByteRange>,
     /// The shell image's file length; appended file bytes start at or after it.
     pub file_extent: u64,
+    /// Bytes from the end of the shell's RELRO, a whole number of pages,
+    /// that the layout may add to it: the immutable prefix of its data.
+    pub relro_growth: u64,
 }
 
 /// The verified native shell of a target kit.
@@ -78,6 +82,11 @@ pub struct TargetShellDescriptor {
     pub geometry: ShellGeometry,
     /// File ranges of the shell the layout may patch, pairwise disjoint.
     pub patchable: Vec<ByteRange>,
+    /// Shell header and dynamic fields the layout rewrites to attach what it
+    /// appends: the program and section header tables and the load-time
+    /// relocation table, each still holding everything the shell's held.
+    /// Disjoint from each other and from `patchable`.
+    pub link_fields: Vec<ByteRange>,
     /// File offsets where the layout may anchor its unwind lookup.
     pub unwind_anchors: BTreeSet<u64>,
 }
@@ -124,7 +133,9 @@ impl TargetShellDescriptor {
         put_ranges(&mut out, &[geometry.addresses]);
         put_ranges(&mut out, &geometry.occupied);
         put_u64(&mut out, geometry.file_extent);
+        put_u64(&mut out, geometry.relro_growth);
         put_ranges(&mut out, &self.patchable);
+        put_ranges(&mut out, &self.link_fields);
         put_len(&mut out, self.unwind_anchors.len());
         for anchor in &self.unwind_anchors {
             put_u64(&mut out, *anchor);
@@ -166,7 +177,7 @@ pub struct LoadSegment {
     pub protection: Protection,
 }
 
-/// One write into a patchable shell field.
+/// One write into a patchable shell field or a link field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Patch {
     pub field: ByteRange,
@@ -184,6 +195,8 @@ pub struct LayoutGeometry {
     pub patches: Vec<Patch>,
     /// The unwind anchor the layout patches, if any.
     pub unwind_anchor: Option<u64>,
+    /// Bytes the layout adds to the end of the shell's RELRO.
+    pub relro_growth: u64,
     /// Symbols the application imports from the shell.
     pub imports: BTreeSet<String>,
     /// Symbols the application exports to the shell.
@@ -210,8 +223,10 @@ pub enum ShellRefusal {
     },
     Abi,
     PageAlign(u64),
-    /// The descriptor's own patchable fields overlap or overflow.
+    /// The descriptor's own patchable or link fields overlap or overflow.
     PatchableFields,
+    /// More RELRO growth than the shell permits, or not whole pages.
+    RelroGrowth(u64),
     LoadSegments {
         count: usize,
         max: u16,
@@ -400,22 +415,23 @@ fn check_patches(
     shell: &TargetShellDescriptor,
     geometry: &LayoutGeometry,
 ) -> Result<(), ShellRefusal> {
-    for (at, field) in shell.patchable.iter().enumerate() {
-        if field.end().is_none()
-            || shell.patchable[..at]
-                .iter()
-                .any(|earlier| earlier.overlaps(*field))
-        {
+    let fields: Vec<ByteRange> = shell
+        .patchable
+        .iter()
+        .chain(&shell.link_fields)
+        .copied()
+        .collect();
+    for (at, field) in fields.iter().enumerate() {
+        if field.end().is_none() || fields[..at].iter().any(|earlier| earlier.overlaps(*field)) {
             return Err(ShellRefusal::PatchableFields);
         }
     }
+    let growth = geometry.relro_growth;
+    if growth > shell.geometry.relro_growth || growth % shell.geometry.page_align != 0 {
+        return Err(ShellRefusal::RelroGrowth(growth));
+    }
     for (index, patch) in geometry.patches.iter().enumerate() {
-        if patch.field.len == 0
-            || !shell
-                .patchable
-                .iter()
-                .any(|field| field.contains(patch.field))
-        {
+        if patch.field.len == 0 || !fields.iter().any(|field| field.contains(patch.field)) {
             return Err(ShellRefusal::PatchOutsideField { patch: index });
         }
         if geometry.patches[..index]

@@ -41,6 +41,7 @@ pub(crate) mod release;
 mod slab;
 #[path = "std_release.rs"]
 pub(crate) mod std_release;
+pub mod target_shell;
 use cleanup::result_cleanup;
 pub(crate) mod glue;
 mod table;

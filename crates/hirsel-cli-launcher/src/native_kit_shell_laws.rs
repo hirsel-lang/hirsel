@@ -38,8 +38,10 @@ fn shell() -> TargetShellDescriptor {
             // The shell's own startup and runtime pages at the window base.
             occupied: vec![range(BASE, 4 * PAGE)],
             file_extent: 4 * PAGE,
+            relro_growth: PAGE,
         },
         patchable: vec![range(0x100, 16), range(0x200, 8)],
+        link_fields: vec![range(0x20, 8)],
         unwind_anchors: [0x200].into(),
     }
 }
@@ -76,10 +78,16 @@ fn plan() -> LayoutGeometry {
             segment(LIMIT - PAGE, PAGE, RW),
         ],
         other_program_headers: 1,
-        patches: vec![Patch {
-            field: range(0x100, 8),
-        }],
+        patches: vec![
+            Patch {
+                field: range(0x100, 8),
+            },
+            Patch {
+                field: range(0x20, 8),
+            },
+        ],
         unwind_anchor: Some(0x200),
+        relro_growth: PAGE,
         imports: symbols(&["rt_alloc", "rt_write"]),
         exports: symbols(&["app_main"]),
     }
@@ -282,7 +290,26 @@ fn native_kit_shell_patch_and_symbol_refusals() {
     let shell = shell();
     let kit = bound(&shell);
     type Case = (&'static str, fn(&mut LayoutGeometry), ShellRefusal);
-    let cases: [Case; 7] = [
+    let cases: [Case; 10] = [
+        (
+            "patch straddling a link field and the bytes past it",
+            |p| {
+                p.patches.push(Patch {
+                    field: range(0x24, 8),
+                })
+            },
+            ShellRefusal::PatchOutsideField { patch: 2 },
+        ),
+        (
+            "RELRO grown past the shell's permit",
+            |p| p.relro_growth = 2 * PAGE,
+            ShellRefusal::RelroGrowth(2 * PAGE),
+        ),
+        (
+            "RELRO grown by part of a page",
+            |p| p.relro_growth = PAGE / 2,
+            ShellRefusal::RelroGrowth(PAGE / 2),
+        ),
         (
             "overlapping patches",
             |p| {
@@ -290,7 +317,7 @@ fn native_kit_shell_patch_and_symbol_refusals() {
                     field: range(0x104, 4),
                 })
             },
-            ShellRefusal::PatchOverlap { patch: 1 },
+            ShellRefusal::PatchOverlap { patch: 2 },
         ),
         (
             "patch straddling a field end",
@@ -332,11 +359,18 @@ fn native_kit_shell_patch_and_symbol_refusals() {
         mutate(&mut plan);
         assert_eq!(refusal(&shell, &kit, &plan), expected, "{name}");
     }
-    // A shell whose own patchable fields overlap is refused even when bound.
+    // A shell whose own patchable or link fields overlap is refused even
+    // when bound.
     let mut overlapping = shell.clone();
     overlapping.patchable.push(range(0x108, 16));
     assert_eq!(
         refusal(&overlapping, &bound(&overlapping), &plan()),
+        ShellRefusal::PatchableFields
+    );
+    let mut linked = shell.clone();
+    linked.link_fields.push(range(0x204, 2));
+    assert_eq!(
+        refusal(&linked, &bound(&linked), &plan()),
         ShellRefusal::PatchableFields
     );
 }

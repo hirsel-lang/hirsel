@@ -30,7 +30,7 @@ const EXPORTS: [&str; 3] = [
     "hirsel_core_os_run_without_digest",
 ];
 
-fn shell_bytes() -> Vec<u8> {
+pub(crate) fn shell_bytes() -> Vec<u8> {
     let path = std::env::var_os("HIRSEL_TARGET_SHELL_X86_64")
         .expect("run through //tools/target-shell:image-laws, which supplies the shell");
     // Buck names the shell from the project root; the laws run two levels below it.
@@ -46,7 +46,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> usize {
 
 /// The target kit of a standalone Direct layout with `shell` bound into its
 /// inventory, admitted with its producer kit.
-fn admitted(shell: &TargetShellDescriptor) -> AdmittedKit {
+pub(crate) fn admitted(shell: &TargetShellDescriptor) -> AdmittedKit {
     let producer = kit(1, X86, &EXECUTION);
     let mut target = kit(2, X86, &[KitInput::Provider]);
     bind_target_shell(&mut target, shell).unwrap();
@@ -84,6 +84,7 @@ fn plan(shell: &TargetShellDescriptor) -> LayoutGeometry {
             .map(|field| hirsel_rt_host::native_kit::shell::Patch { field: *field })
             .collect(),
         unwind_anchor: shell.unwind_anchors.iter().next().copied(),
+        relro_growth: 0,
         imports: EXPORTS.iter().map(|name| (*name).to_owned()).collect(),
         exports: [DIRECT_ENTRY.to_owned()].into(),
     }
@@ -128,7 +129,7 @@ fn native_kit_shell_image_real_shell_binds_admits_and_accepts_a_plan_at_its_wind
     );
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

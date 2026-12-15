@@ -35,22 +35,27 @@ const DATA: &str = ".hirsel_atom_data";
 const TABLE: &[u8] = b"__hirsel_atom_host_imports";
 const NAMES: &str = ".hirsel_host_names";
 
-const PT_LOAD: u32 = 1;
+pub(super) const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
-const PT_PHDR: u32 = 6;
-const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+pub(super) const PT_PHDR: u32 = 6;
+pub(super) const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 const PT_GNU_STACK: u32 = 0x6474_e551;
-const PT_GNU_RELRO: u32 = 0x6474_e552;
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
-const SHT_PROGBITS: u32 = 1;
-const SHT_SYMTAB: u32 = 2;
-const SHT_RELA: u32 = 4;
-const SHT_NOBITS: u32 = 8;
-const SHF_WRITE: u64 = 1;
-const SHF_ALLOC: u64 = 2;
-const SHF_EXECINSTR: u64 = 4;
-const R_X86_64_RELATIVE: u32 = 8;
+pub(super) const PT_GNU_RELRO: u32 = 0x6474_e552;
+pub(super) const PF_X: u32 = 1;
+pub(super) const PF_W: u32 = 2;
+pub(super) const SHT_PROGBITS: u32 = 1;
+pub(super) const SHT_SYMTAB: u32 = 2;
+pub(super) const SHT_RELA: u32 = 4;
+pub(super) const SHT_NOBITS: u32 = 8;
+const SHT_DYNAMIC: u32 = 6;
+const DT_NULL: u64 = 0;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELR: u64 = 36;
+pub(super) const SHF_WRITE: u64 = 1;
+pub(super) const SHF_ALLOC: u64 = 2;
+pub(super) const SHF_EXECINSTR: u64 = 4;
+pub(super) const R_X86_64_RELATIVE: u32 = 8;
 const STB_GLOBAL: u8 = 1;
 const STT_FUNC: u8 = 2;
 
@@ -120,10 +125,15 @@ pub fn shell_abi(target: Target, exports: &BTreeSet<String>, imports: &BTreeSet<
     digest(&out)
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn bytes(&self, at: u64, len: u64, what: &'static str) -> Result<&'a [u8], ShellImageRefusal> {
+    pub(super) fn bytes(
+        &self,
+        at: u64,
+        len: u64,
+        what: &'static str,
+    ) -> Result<&'a [u8], ShellImageRefusal> {
         let start = usize::try_from(at).map_err(|_| ShellImageRefusal::Truncated(what))?;
         let len = usize::try_from(len).map_err(|_| ShellImageRefusal::Truncated(what))?;
         start
@@ -132,42 +142,66 @@ impl<'a> Reader<'a> {
             .ok_or(ShellImageRefusal::Truncated(what))
     }
 
-    fn u16(&self, at: u64) -> Result<u16, ShellImageRefusal> {
+    pub(super) fn u16(&self, at: u64) -> Result<u16, ShellImageRefusal> {
         let b = self.bytes(at, 2, "header")?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn u32(&self, at: u64) -> Result<u32, ShellImageRefusal> {
+    pub(super) fn u32(&self, at: u64) -> Result<u32, ShellImageRefusal> {
         let b = self.bytes(at, 4, "header")?;
         Ok(u32::from_le_bytes(b.try_into().expect("four bytes")))
     }
 
-    fn u64(&self, at: u64) -> Result<u64, ShellImageRefusal> {
+    pub(super) fn u64(&self, at: u64) -> Result<u64, ShellImageRefusal> {
         let b = self.bytes(at, 8, "header")?;
         Ok(u64::from_le_bytes(b.try_into().expect("eight bytes")))
     }
 }
 
-#[derive(Clone, Copy)]
-struct Program {
-    kind: u32,
-    flags: u32,
-    offset: u64,
-    address: u64,
-    file_size: u64,
-    memory_size: u64,
-    align: u64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Program {
+    pub(super) kind: u32,
+    pub(super) flags: u32,
+    pub(super) offset: u64,
+    pub(super) address: u64,
+    pub(super) physical: u64,
+    pub(super) file_size: u64,
+    pub(super) memory_size: u64,
+    pub(super) align: u64,
+}
+
+impl Program {
+    pub(super) fn read(r: &Reader<'_>, at: u64) -> Result<Self, ShellImageRefusal> {
+        r.bytes(at, 56, "program headers")?;
+        Ok(Program {
+            kind: r.u32(at)?,
+            flags: r.u32(at + 4)?,
+            offset: r.u64(at + 8)?,
+            address: r.u64(at + 16)?,
+            physical: r.u64(at + 24)?,
+            file_size: r.u64(at + 32)?,
+            memory_size: r.u64(at + 40)?,
+            align: r.u64(at + 48)?,
+        })
+    }
+
+    /// The file offset holding the loaded byte at `address`, when this
+    /// segment's file bytes hold `len` bytes from it.
+    pub(super) fn file_offset(&self, address: u64, len: u64) -> Option<u64> {
+        let skip = address.checked_sub(self.address)?;
+        (skip.checked_add(len)? <= self.file_size).then(|| self.offset + skip)
+    }
 }
 
 #[derive(Clone, Copy)]
-struct Section<'a> {
-    name: &'a [u8],
-    kind: u32,
-    link: u32,
-    flags: u64,
-    address: u64,
-    offset: u64,
-    size: u64,
+pub(super) struct Section<'a> {
+    pub(super) name: &'a [u8],
+    pub(super) kind: u32,
+    pub(super) link: u32,
+    pub(super) flags: u64,
+    pub(super) address: u64,
+    pub(super) offset: u64,
+    pub(super) size: u64,
 }
 
 fn page_floor(value: u64, page: u64) -> u64 {
@@ -225,11 +259,37 @@ fn symbols<'a>(
         .collect()
 }
 
+/// What the filled-image reader needs of a verified shell besides its
+/// descriptor: where each field and table the layout rewrites or keeps lies.
+pub(super) struct ShellMap<'a> {
+    pub(super) page: u64,
+    pub(super) phoff: u64,
+    pub(super) programs: Vec<Program>,
+    pub(super) shoff: u64,
+    pub(super) sections: Vec<Section<'a>>,
+    pub(super) entry: Section<'a>,
+    pub(super) data: Section<'a>,
+    pub(super) eh_frame: Program,
+    /// The load-time relocation table `DT_RELA` and `DT_RELASZ` name.
+    pub(super) rela: Section<'a>,
+    /// File offsets of the `DT_RELA` and `DT_RELASZ` values.
+    pub(super) rela_fields: [u64; 2],
+    /// Each export's function address.
+    pub(super) exports: std::collections::BTreeMap<u64, String>,
+}
+
 /// Derives the descriptor of the unfilled shell `bytes` for `target`.
 pub fn read_shell_image(
     target: Target,
     bytes: &[u8],
 ) -> Result<TargetShellDescriptor, ShellImageRefusal> {
+    read(target, bytes).map(|(descriptor, _)| descriptor)
+}
+
+pub(super) fn read(
+    target: Target,
+    bytes: &[u8],
+) -> Result<(TargetShellDescriptor, ShellMap<'_>), ShellImageRefusal> {
     match target {
         Target::X86_64Linux => {}
         Target::Aarch64Linux
@@ -267,16 +327,7 @@ pub fn read_shell_image(
             let at = phoff
                 .checked_add(i * 56)
                 .ok_or(ShellImageRefusal::Truncated("program headers"))?;
-            r.bytes(at, 56, "program headers")?;
-            Ok(Program {
-                kind: r.u32(at)?,
-                flags: r.u32(at + 4)?,
-                offset: r.u64(at + 8)?,
-                address: r.u64(at + 16)?,
-                file_size: r.u64(at + 32)?,
-                memory_size: r.u64(at + 40)?,
-                align: r.u64(at + 48)?,
-            })
+            Program::read(&r, at)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let section_at = |i: u64| -> Result<(u32, u32, u64, u64, u64, u64, u32), ShellImageRefusal> {
@@ -482,6 +533,45 @@ pub fn read_shell_image(
     if let Some(slot) = relocated.iter().position(|count| *count != 1) {
         return Err(ShellImageRefusal::Relocation { slot });
     }
+    let export_addresses = targets
+        .iter()
+        .zip(&exports)
+        .filter_map(|(address, name)| Some(((*address)?, name.clone())))
+        .collect();
+
+    // The load-time relocation table the dynamic section names, whose two
+    // values a layout rewrites to append its own rows.
+    let dynamic = named(".dynamic")?;
+    if dynamic.kind != SHT_DYNAMIC || dynamic.size % 16 != 0 {
+        return Err(ShellImageRefusal::Section(".dynamic"));
+    }
+    let (mut rela_at, mut rela_size_at) = (None, None);
+    for at in (dynamic.offset..dynamic.offset + dynamic.size).step_by(16) {
+        let slot = match r.u64(at)? {
+            DT_NULL => break,
+            DT_RELA => &mut rela_at,
+            DT_RELASZ => &mut rela_size_at,
+            DT_RELR => return Err(ShellImageRefusal::Section(".dynamic")),
+            _ => continue,
+        };
+        if slot.replace(at + 8).is_some() {
+            return Err(ShellImageRefusal::Section(".dynamic"));
+        }
+    }
+    let (Some(rela_at), Some(rela_size_at)) = (rela_at, rela_size_at) else {
+        return Err(ShellImageRefusal::Missing("DT_RELA"));
+    };
+    let rela = named(".rela.dyn")?;
+    let rela_ok = rela.kind == SHT_RELA
+        && rela.size % 24 == 0
+        && r.u64(rela_at)? == rela.address
+        && r.u64(rela_size_at)? == rela.size
+        && loads
+            .iter()
+            .any(|load| load.file_offset(rela.address, rela.size) == Some(rela.offset));
+    if !rela_ok {
+        return Err(ShellImageRefusal::Section(".rela.dyn"));
+    }
 
     // Geometry: appended segments start past every shell byte and page, and
     // end where the entry field's rel32 jump stops reaching.
@@ -523,8 +613,25 @@ pub fn read_shell_image(
         },
     ];
     patchable.sort_by_key(|range| range.start);
+    // The header table fields (e_phoff, e_shoff, e_phnum, e_shnum) and the
+    // two relocation table values.
+    let mut link_fields = vec![
+        ByteRange { start: 32, len: 8 },
+        ByteRange { start: 40, len: 8 },
+        ByteRange { start: 56, len: 2 },
+        ByteRange { start: 60, len: 2 },
+        ByteRange {
+            start: rela_at,
+            len: 8,
+        },
+        ByteRange {
+            start: rela_size_at,
+            len: 8,
+        },
+    ];
+    link_fields.sort_by_key(|range| range.start);
     let imports: BTreeSet<String> = [DIRECT_ENTRY.to_owned()].into();
-    Ok(TargetShellDescriptor {
+    let descriptor = TargetShellDescriptor {
         target,
         abi: shell_abi(target, &exports, &imports),
         image: digest(bytes),
@@ -540,10 +647,26 @@ pub fn read_shell_image(
             },
             occupied,
             file_extent,
+            relro_growth: data.size - data.size % page,
         },
         patchable,
+        link_fields,
         unwind_anchors: [eh_frame.offset].into(),
-    })
+    };
+    let map = ShellMap {
+        page,
+        phoff,
+        programs,
+        shoff,
+        sections,
+        entry,
+        data,
+        eh_frame,
+        rela,
+        rela_fields: [rela_at, rela_size_at],
+        exports: export_addresses,
+    };
+    Ok((descriptor, map))
 }
 
 /// Refuses `bytes` unless they are exactly the image `shell` describes,
@@ -552,11 +675,19 @@ pub fn verify_shell_image(
     shell: &TargetShellDescriptor,
     bytes: &[u8],
 ) -> Result<(), ShellImageRefusal> {
+    verified(shell, bytes).map(|_| ())
+}
+
+pub(super) fn verified<'a>(
+    shell: &TargetShellDescriptor,
+    bytes: &'a [u8],
+) -> Result<ShellMap<'a>, ShellImageRefusal> {
     if digest(bytes) != shell.image {
         return Err(ShellImageRefusal::Substituted);
     }
-    if read_shell_image(shell.target, bytes)? != *shell {
+    let (derived, map) = read(shell.target, bytes)?;
+    if derived != *shell {
         return Err(ShellImageRefusal::Substituted);
     }
-    Ok(())
+    Ok(map)
 }
