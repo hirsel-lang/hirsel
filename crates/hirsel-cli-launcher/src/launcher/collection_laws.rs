@@ -118,6 +118,7 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
             target: "x86_64-unknown-linux-gnu".into(),
             root_limit: 1 << 20,
             n_place: 1 << 16,
+            unit: false,
             exit_status: true,
             accepts_place_links: false,
             sizing: None,

@@ -371,6 +371,7 @@ int main(int argc, char **argv) {
             target: options.target,
             root_limit: 1 << 20,
             n_place: 1 << 16,
+            unit: false,
             exit_status: true,
             accepts_place_links: false,
             sizing: None,

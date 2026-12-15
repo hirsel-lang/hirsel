@@ -148,6 +148,7 @@ impl ReleaseFixture {
                 target: TARGET.into(),
                 root_limit: 4096,
                 n_place: 0,
+                unit: false,
                 exit_status: false,
                 accepts_place_links: false,
                 sizing: None,

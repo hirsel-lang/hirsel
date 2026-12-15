@@ -685,3 +685,157 @@ pub fn main(f: Foreign[laws.Box], out: Stdout) -> Result[(), Exit] waits {
     }
 }
 ";
+
+#[test]
+fn unit_contained_tests_execute_on_native_backends() {
+    let law = PackageLaw::new();
+    let fixture = law.libraries.join("programs/wasm_laws");
+    stage_wasm_laws(&law);
+    let manifest = std::fs::read_to_string(fixture.join("hirsel.hcfg")).unwrap();
+    let (package, _) = manifest.split_once("    tests: Some(Tests(").unwrap();
+    let manifest = format!(
+        r#"{package}    tests: Some(Tests(
+        sources: [], root_limit: Some(268435456), runs: [],
+        grants: [Foreign("hirsel.ai/wasm_laws@1/laws/Box")],
+    )),
+)
+"#
+    );
+    law.write("wasm_laws/hirsel.hcfg", manifest);
+    law.write("wasm_laws/main.hirsel", CONTAINED_UNIT_TESTS);
+    let execution = ContainedExecution::new(&law);
+    let run_test = |engine: &str, name: &str| {
+        let exact = format!("hirsel.ai/wasm_laws@1/main/{name}");
+        let mut argv = [
+            "test",
+            "wasm_laws",
+            "--json",
+            "--backend",
+            engine,
+            "--target",
+            execution.target,
+            "--libraries",
+            law.libraries.to_str().unwrap(),
+            "--store",
+            law.path("store").to_str().unwrap(),
+            "--package-store",
+            law.path("packages").to_str().unwrap(),
+            "--exact",
+            &exact,
+        ]
+        .into_iter()
+        .chain(execution.link_args(&execution.runtime))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        if let hirsel_test_runner::test_run::Runner::Qemu { emulator, sysroot } = &execution.runner
+        {
+            argv.extend(
+                [
+                    "--emulator",
+                    emulator.to_str().unwrap(),
+                    "--sysroot",
+                    sysroot.to_str().unwrap(),
+                ]
+                .map(str::to_owned),
+            );
+        }
+        let command = hirsel_native_fixtures::process::tape_request_command(&argv, law.dir.path());
+        hirsel_native_fixtures::process::tape_request_output(command)
+    };
+    let passing = [
+        "unit_unused_export",
+        "unit_used_export",
+        "unit_unused_then_used",
+        "result_list_error_control",
+        "unit_no_handle_control",
+    ];
+    for &engine in ContainedExecution::engines() {
+        for name in passing {
+            let (code, out, err) = run_test(engine, name);
+            assert_eq!(code, Some(0), "{engine} {name}: {out}\n{err}");
+            let report = serde_json::from_str::<serde_json::Value>(&out).unwrap()["result"].take();
+            let tests = report["tests"].as_array().unwrap();
+            assert_eq!(tests.len(), 1, "{engine} {name}: {report}");
+            assert_eq!(
+                (&tests[0]["source"], &tests[0]["passed"]),
+                (&"executed".into(), &true.into()),
+                "{engine} {name}: {report}"
+            );
+            assert!(
+                tests[0]["wall_ms"].is_number(),
+                "{engine} {name}: expected executed wall_ms: {report}"
+            );
+        }
+        let (code, out, err) = run_test(engine, "unit_failing_assertion");
+        assert_eq!(
+            code,
+            Some(1),
+            "{engine} unit_failing_assertion: {out}\n{err}"
+        );
+        let report = serde_json::from_str::<serde_json::Value>(&out).unwrap()["result"].take();
+        let tests = report["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 1, "{engine} unit_failing_assertion: {report}");
+        assert_eq!(
+            (
+                &tests[0]["source"],
+                &tests[0]["passed"],
+                &tests[0]["failure"]["kind"],
+                &tests[0]["failure"]["detail"],
+            ),
+            (
+                &"executed".into(),
+                &false.into(),
+                &"Fail".into(),
+                &"differ: 2 vs 99".into(),
+            ),
+            "{engine} unit_failing_assertion: {report}"
+        );
+        assert!(
+            tests[0]["wall_ms"].is_number(),
+            "{engine} unit_failing_assertion: expected executed wall_ms: {report}"
+        );
+        assert!(
+            !out.contains("entry result has no emitted destination"),
+            "{engine} unit_failing_assertion must fail in executed body, not entry binding: {out}"
+        );
+    }
+}
+
+const CONTAINED_UNIT_TESTS: &str = r#"
+@test
+fn unit_unused_export(f: Foreign[laws.Box]) {
+    let _ = native.count(f)
+}
+
+@test
+fn unit_used_export(f: Foreign[laws.Box]) {
+    let first = native.count(f)
+    let second = native.count(f)
+    assert(first == 1)
+    assert(second == 2)
+}
+
+@test
+fn unit_unused_then_used(f: Foreign[laws.Box]) {
+    let _ = native.count(f)
+    assert(native.count(f) == 2)
+}
+
+@test
+fn unit_failing_assertion(f: Foreign[laws.Box]) {
+    let _ = native.count(f)
+    assert(native.count(f) == 99)
+}
+
+@test
+fn result_list_error_control(f: Foreign[laws.Box]) -> Result[(), List[u64]] {
+    let _ = native.count(f)
+    assert(native.count(f) == 2)
+    Ok(())
+}
+
+@test
+fn unit_no_handle_control() {
+    assert(1u64 + 1 == 2)
+}
+"#;

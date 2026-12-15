@@ -78,6 +78,7 @@ impl Publication {
             signature,
             wire::Serve::Program,
         )];
+        publication.recipe.launch.unit = false;
         publication.recipe.launch.exit_status = true;
         publication.recipe.launch.sizing = None;
         publication.recipe.launch.grants = grants

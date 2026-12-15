@@ -54,6 +54,7 @@ fn checked_snapshot_preserves_recipes_control_flow_and_sites() {
         target: Target::X86_64Linux.triple().into(),
         root_limit: 4096,
         n_place: 512,
+        unit: false,
         exit_status: false,
         accepts_place_links: false,
         sizing: None,

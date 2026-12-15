@@ -882,6 +882,26 @@ fn check_launch(
             ));
         }
     }
+    let described = entry_annex
+        .2
+        .as_deref()
+        .map(crate::entry_show::ErrorShown::decode);
+    if recipe.launch.unit {
+        if recipe.launch.exit_status
+            || matches!(
+                recipe.serve().map(|e| &e.role),
+                Some(Role::Serve(hirsel_core_ir::release_recipe::Serve::Place(_)))
+            )
+            || signature.dest.is_some()
+            || !signature.results.is_empty()
+            || described.is_some()
+        {
+            return Err(AdmissionError::Binding(
+                "unit entry differs from its result shape",
+            ));
+        }
+        return Ok(());
+    }
     let exit = signature.dest.is_some_and(|dest| {
         use hirsel_core_layout::{Body, FieldTy};
         let Body::Variant(cases) = &module.types[dest.index()].body else {
@@ -901,10 +921,6 @@ fn check_launch(
             "entry exit status differs from its result shape",
         ));
     }
-    let described = entry_annex
-        .2
-        .as_deref()
-        .map(crate::entry_show::ErrorShown::decode);
     if described.is_some() == exit || described.is_some_and(|d| d.is_err()) {
         return Err(AdmissionError::Binding(
             "entry error description differs from its result shape",

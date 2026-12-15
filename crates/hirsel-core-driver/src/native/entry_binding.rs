@@ -118,3 +118,96 @@ pub(crate) fn bound_entry_abi(
     })();
     binding.map_err(|e: &str| e.to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hirsel_core_ir::FuncId;
+
+    fn unit_decl(unit: bool) -> EntryDecl {
+        EntryDecl {
+            unit,
+            exit: false,
+            error: None,
+            parameters: vec![EntryParameter {
+                ty: "core@1/core/Foreign[app@1/api/Handle]".into(),
+                name: "f".into(),
+                hub: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn bound_entry_abi_preserves_unit_and_refuses_missing_or_malformed_destinations() {
+        let entry = DefPath::from_full("app@1/main/checked").unwrap();
+        let unit_module = hirsel_core_ir::text::parse(
+            r#"core v1
+sig g0 = (u64) -> ()
+inst n0 = app@1/main/checked [] []
+fn f0 = n0 g0 {
+b0(v0: u64):
+  return
+}
+"#,
+        )
+        .unwrap();
+        let (abi, cleanup) =
+            bound_entry_abi(&unit_decl(true), &entry, &unit_module, FuncId(0)).unwrap();
+        assert!(cleanup.is_none());
+        assert!(abi.exit_offset.is_none());
+        assert!(abi.error_text.is_none());
+        assert_eq!(abi.parameters.len(), 1);
+        assert!(matches!(
+            abi.recipe.layout,
+            Layout::Fixed(hirsel_core_layout::Fixed {
+                size: 0,
+                tag: None,
+                ..
+            })
+        ));
+
+        let missing_dest = bound_entry_abi(&unit_decl(false), &entry, &unit_module, FuncId(0))
+            .err()
+            .unwrap();
+        assert_eq!(missing_dest, "entry result has no emitted destination");
+
+        let scalar_unit = hirsel_core_ir::text::parse(
+            r#"core v1
+sig g0 = (u64) -> (u64)
+inst n0 = app@1/main/checked [] []
+fn f0 = n0 g0 {
+b0(v0: u64):
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let malformed_scalar = bound_entry_abi(&unit_decl(true), &entry, &scalar_unit, FuncId(0))
+            .err()
+            .unwrap();
+        assert_eq!(
+            malformed_scalar,
+            "unit test has a result in its emitted signature"
+        );
+
+        let dest_unit = hirsel_core_ir::text::parse(
+            r#"core v1
+type t0 = own "Result" | Ok { } | Error { }
+sig g0 = (u64) -> () dest t0
+inst n0 = app@1/main/checked [] []
+fn f0 = n0 g0 {
+b0(v0: ptr(place t0), v1: u64):
+  return
+}
+"#,
+        )
+        .unwrap();
+        let malformed_dest = bound_entry_abi(&unit_decl(true), &entry, &dest_unit, FuncId(0))
+            .err()
+            .unwrap();
+        assert_eq!(
+            malformed_dest,
+            "unit test has a result in its emitted signature"
+        );
+    }
+}

@@ -8,9 +8,9 @@ use crate::normal::{
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_ids::{ContentHash, DefPath, ForeignThread, PackageId};
 
-const MAGIC: &[u8] = b"HIRRECIP\0\x10\x00";
+const MAGIC: &[u8] = b"HIRRECIP\0\x11\x00";
 const NORMAL_FORM: u16 = crate::normal::VERSION;
-pub const HASH_DOMAIN: &str = "hirsel.release-recipe.v16";
+pub const HASH_DOMAIN: &str = "hirsel.release-recipe.v17";
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SourceRow {
@@ -132,6 +132,7 @@ pub struct Launch {
     pub target: String,
     pub root_limit: u64,
     pub n_place: u64,
+    pub unit: bool,
     pub exit_status: bool,
     pub accepts_place_links: bool,
     pub sizing: Option<Vec<u8>>,
@@ -533,6 +534,7 @@ impl Recipe {
             Some(b"HIRRECIP\0\x0d\x00") => "hirsel.release-recipe.v13",
             Some(b"HIRRECIP\0\x0e\x00") => "hirsel.release-recipe.v14",
             Some(b"HIRRECIP\0\x0f\x00") => "hirsel.release-recipe.v15",
+            Some(b"HIRRECIP\0\x10\x00") => "hirsel.release-recipe.v16",
             _ => return false,
         };
         ContentHash::of_parts(domain, [bytes]) == root
@@ -618,6 +620,7 @@ impl Recipe {
         text(&mut bytes, &launch.target);
         bytes.extend_from_slice(&launch.root_limit.to_le_bytes());
         bytes.extend_from_slice(&launch.n_place.to_le_bytes());
+        bytes.push(u8::from(launch.unit));
         bytes.push(u8::from(launch.exit_status));
         bytes.push(u8::from(launch.accepts_place_links));
         uleb(&mut bytes, launch.grants.len() as u64);
@@ -819,7 +822,11 @@ impl Recipe {
         let target = Wire::read(&mut input)?;
         let root_limit = Wire::read(&mut input)?;
         let n_place = Wire::read(&mut input)?;
+        let unit = Wire::read(&mut input)?;
         let exit_status = Wire::read(&mut input)?;
+        if unit && exit_status {
+            return Err(invalid("a unit entry cannot carry Exit status"));
+        }
         let accepts_place_links = Wire::read(&mut input)?;
         let mut prev = None;
         let count = input.count()?;
@@ -913,6 +920,7 @@ impl Recipe {
                 target,
                 root_limit,
                 n_place,
+                unit,
                 exit_status,
                 accepts_place_links,
                 sizing,

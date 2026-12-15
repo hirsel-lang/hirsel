@@ -97,6 +97,7 @@ fn release_recipe_canonical_frame() {
             target: "target".into(),
             root_limit: 9,
             n_place: 10,
+            unit: false,
             exit_status: true,
             accepts_place_links: true,
             sizing: Some(vec![0x21, 0x22]),
@@ -121,7 +122,7 @@ fn release_recipe_canonical_frame() {
             ],
         },
     };
-    let mut bytes = b"HIRRECIP\0\x10\0".to_vec();
+    let mut bytes = b"HIRRECIP\0\x11\0".to_vec();
     let normal_form = bytes.len();
     bytes.extend_from_slice(&crate::normal::VERSION.to_le_bytes());
     bytes.extend_from_slice(b"\x01\x04main\0");
@@ -162,7 +163,7 @@ fn release_recipe_canonical_frame() {
     bytes.extend_from_slice(&9u64.to_le_bytes());
     bytes.extend_from_slice(&10u64.to_le_bytes());
     bytes.extend_from_slice(
-        b"\x01\x01\x02\x02\0\x02\x01a\x01b\x03\x0c\x01\x13lib@1/wrapper/Audit\x01",
+        b"\x00\x01\x01\x02\x02\0\x02\x01a\x01b\x03\x0c\x01\x13lib@1/wrapper/Audit\x01",
     );
     bytes.extend_from_slice(&[8; 32]);
     bytes.push(12);
@@ -170,6 +171,15 @@ fn release_recipe_canonical_frame() {
     let decode = |bytes: &[u8]| Recipe::decode(bytes, &DecodeBudget::fixture().debit());
     assert_eq!(recipe.encode(), bytes);
     assert_eq!(decode(&bytes), Ok(recipe.clone()));
+    let mut unit_recipe = recipe.clone();
+    unit_recipe.launch.unit = true;
+    unit_recipe.launch.exit_status = false;
+    assert_eq!(decode(&unit_recipe.encode()), Ok(unit_recipe.clone()));
+    unit_recipe.launch.exit_status = true;
+    assert_eq!(
+        decode(&unit_recipe.encode()),
+        Err(invalid("a unit entry cannot carry Exit status"))
+    );
     let mut named = recipe.clone();
     named.launch.grants[0].kind = GrantKind::Hub;
     for (names, accepted) in [

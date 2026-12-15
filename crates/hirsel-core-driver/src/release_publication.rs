@@ -603,6 +603,7 @@ impl ReleasePublicationSteps for CheckProduct {
             target: options.target.clone(),
             root_limit,
             n_place,
+            unit: decl.unit,
             exit_status: decl.exit,
             accepts_place_links: crate::native_entry::accepts_place_links(
                 addresses.keys().map(|instance| &instance.definition),

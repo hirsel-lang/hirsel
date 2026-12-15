@@ -101,6 +101,7 @@ impl MockHost {
                 target: self.target.clone(),
                 root_limit: 1,
                 n_place: 1,
+                unit: false,
                 exit_status: false,
                 accepts_place_links: false,
                 sizing: None,

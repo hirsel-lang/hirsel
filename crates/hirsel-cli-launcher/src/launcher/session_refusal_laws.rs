@@ -44,6 +44,7 @@ fn pre_a1_runner_child_is_refused_before_serving() {
             target: hirsel_core_driver::host::HOST_TARGET.triple().into(),
             root_limit: 1,
             n_place: 1,
+            unit: false,
             exit_status: false,
             accepts_place_links: false,
             sizing: None,

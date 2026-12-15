@@ -175,7 +175,7 @@ pub(super) fn launch_options(
     Ok((
         options,
         EntryDecl {
-            unit: false,
+            unit: recipe.launch.unit,
             exit: recipe.launch.exit_status,
             parameters: parameters.to_vec(),
             error,

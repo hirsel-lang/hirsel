@@ -64,6 +64,7 @@ impl Fixture {
                     target: TARGET.into(),
                     root_limit: 1024,
                     n_place: 0,
+                    unit: false,
                     exit_status: false,
                     accepts_place_links: false,
                     sizing: None,
