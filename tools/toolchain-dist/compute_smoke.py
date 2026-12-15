@@ -890,7 +890,7 @@ def check_sizes(compiler, work):
             package = scratch / name
             package.mkdir()
             (package / 'hirsel.hcfg').write_text(
-                f'pkg_v1.Package(name: "app.example/{name}", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, '
+                f'pkg_v1.Package(name: "app.example/{name}", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
                 f'sources: [("{name}.hirsel", "{name}")], dependencies: [{", ".join(deps)}])\n')
             (package / f'{name}.hirsel').write_text(
                 (ROOT / source).read_text() if source else 'pub fn identity(value: u64) -> u64 { value }\n')
