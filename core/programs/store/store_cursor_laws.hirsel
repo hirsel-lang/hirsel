@@ -921,3 +921,393 @@ fn test_fetch_current_schema(c: Clock) -> Result[(), Error] waits {
     }
     Ok(())
 }
+
+// L36 (f): on an unhydrated, lazily reopened Directory snapshot a full page
+// looks at the next key through the traversal, its pages and its leaf record,
+// never through the value. Oracle: STORE-SPEC "The end" and "Limits", rows
+// 1, 2 and 3 of distinct values all under index key 7. A row's bytes are its
+// 4-byte table id, its 8-byte key, the 2-byte schema tag and the value's
+// u32 length prefix: 18 + width.
+fn lookahead_plan() -> OpenPlan {
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.pack_bytes = 4194304
+    options
+}
+
+fn lookahead_same(_key: u64, _value: Bytes) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.with_capacity(1)
+    list.push(mut keys, 7u64)
+    Ok(take keys)
+}
+
+fn lookahead_value(key: u64, width: u64) -> Bytes {
+    write_amp_incompressible(key * 1000003u64 + width, width)
+}
+
+fn lookahead_one() -> Limits {
+    Limits(rows: 1, byte_limit: 16777216, postings: 4096)
+}
+
+fn lookahead_fixture(
+    mut db: Db,
+    count: u64,
+    width: u64,
+) -> Result[(Table[u64, Bytes], Index[u64, u64, Bytes, ()]), Error] waits {
+    let mut d = declare(db, Migrate)?
+    let mut decl = declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let same = index(mut d, mut decl, "same", Many, lookahead_same, std.codec.key_u64())?
+    let rows = finish(mut d, take decl)?
+    let _ = seal(mut db, take d)?
+    for key in 1u64 .. count + 1 {
+        let written = run(
+            mut db,
+            None,
+            (copy_env(rows), copy_env(key), copy_env(width)),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, lookahead_value(env.1, env.2))
+            },
+        )?
+        let Committed(_) = written else {
+            fail("the lookahead fixture refused a row")
+        }
+    }
+    let _ = checkpoint(mut db)?
+    Ok((rows, take same))
+}
+
+// The checkpointed frame of the external value of row `ordinal` (from 0).
+fn lookahead_value_frame(
+    db: Db,
+    rows: Table[u64, Bytes],
+    ordinal: u64,
+) -> Result[page_layout.LocatedFrame, Error] {
+    let head = snapshot(db)
+    let prefix = failure_result_from_rep(catalog.prefix(rows.id))?
+    let tree = option.unwrap(page_layout.collection_child(head.roots.collections.root, prefix))
+    let (leaf, start) = option.unwrap(page_layout.leaf_at_rank_with_start(tree, ordinal))
+    let Some(
+        BlobEdge(body),
+    ) = page_layout.owning_edge(page_layout.image_of(leaf), ordinal - start) else {
+        fail("the lookahead value must be stored outside its leaf")
+    }
+    let locations = manifest.pack_locations(disk_state(db).packs)
+    let Some(found) = std.omap.get(locations.frames.values, body.stamp) else {
+        fail("the lookahead value must be checkpointed")
+    }
+    Ok(found.place)
+}
+
+fn lookahead_leaf_rows(db: Db, rows: Table[u64, Bytes], ordinal: u64) -> Result[u64, Error] {
+    let head = snapshot(db)
+    let prefix = failure_result_from_rep(catalog.prefix(rows.id))?
+    let tree = option.unwrap(page_layout.collection_child(head.roots.collections.root, prefix))
+    let (leaf, _) = option.unwrap(page_layout.leaf_at_rank_with_start(tree, ordinal))
+    Ok(page_layout.count(page_layout.image_of(leaf)))
+}
+
+fn lookahead_pack_over_512_kib(dir: Dir, name: String) -> Result[(), Error] waits {
+    let size = match host.stat(dir, name) {
+        Ok(file) => file.size,
+        Error(e) => return Error(Io(e)),
+    }
+    // A pack of at most 512 KiB is read whole, so the law needs one read by frame.
+    if size <= 524288 {
+        fail("the lookahead pack must exceed 512 KiB, not \(size) bytes")
+    }
+    Ok(())
+}
+
+fn lookahead_flip_frame(dir: Dir, place: page_layout.LocatedFrame) -> Result[String, Error] waits {
+    let name = failure_result_from_rep(manifest.paged_pack_path(place.pack))?
+    l66_flip_byte(dir, name, place.offset + 16 + int.widen(place.wire) - 1)?
+    Ok(name)
+}
+
+fn lookahead_lazy(db: Db) -> Result[(Reader, Snapshot), Error] waits {
+    if !has_lazy_checkpoint(db) {
+        fail("the reopen must stay lazy")
+    }
+    let r = reader(db)?
+    let s = snapshot(db)
+    if let Some(_) = view s.shared {
+        fail("the pages must read the checkpoint, not a shared capture")
+    }
+    let tree = resolve_reader_tree(r, s.roots.collections)
+    if !option.is_some(tree.checkpoint) {
+        fail("the pages must read the unhydrated checkpoint")
+    }
+    Ok((r, s))
+}
+
+fn lookahead_cached_blobs(r: Reader) -> u64 {
+    match view r.lazy_cache {
+        Some(slot) => {
+            let held = latest.read(slot)
+            map.len(held.blobs)
+        },
+        None => 0,
+    }
+}
+
+fn lookahead_row(page: Page[u64, Bytes], key: u64, width: u64) -> Result[(), Error] {
+    if list.len(page.rows) != 1
+        || page.rows[0u64] != (key, lookahead_value(key, width))
+        || page.byte_count != 18 + width {
+        fail("page \(key) must hold exactly row \(key) and its bytes")
+    }
+    Ok(())
+}
+
+// One row per page from row `key`, `last` the final row: a continuation after
+// each page but the last.
+fn lookahead_scan(
+    r: Reader,
+    s: Snapshot,
+    t: Table[u64, Bytes],
+    take first: Page[u64, Bytes],
+    key: u64,
+    last: u64,
+    width: u64,
+    limits: Limits,
+) -> Result[(), Error] waits {
+    let mut page = take first
+    let mut at = key
+    loop forever {
+        lookahead_row(page, at, width)?
+        let Page(rows: _, byte_count: _, next: take token) = take page
+        let Some(take resume) = take token else {
+            break
+        }
+        let Paged(take following) = scan_next(r, s, t, take resume, limits)? else {
+            fail("a continuation must stay on its snapshot")
+        }
+        page = take following
+        at += 1
+    }
+    if at != last {
+        fail("the walk from row \(key) must end at row \(last), not \(at)")
+    }
+    Ok(())
+}
+
+fn lookahead_find(
+    r: Reader,
+    s: Snapshot,
+    ix: Index[u64, u64, Bytes, ()],
+    width: u64,
+) -> Result[(), Error] waits {
+    let mut page = find_page(r, s, ix, Included(7u64), Included(7u64), lookahead_one())?
+    let mut at = 1u64
+    loop forever {
+        lookahead_row(page, at, width)?
+        let Page(rows: _, byte_count: _, next: take token) = take page
+        let Some(take resume) = take token else {
+            break
+        }
+        let Paged(take following) = find_next(r, s, ix, take resume, lookahead_one())? else {
+            fail("an index continuation must stay on its snapshot")
+        }
+        page = take following
+        at += 1
+    }
+    if at != 3 {
+        fail("equal index keys must page as three rows with two continuations")
+    }
+    Ok(())
+}
+
+fn lookahead_pages(
+    r: Reader,
+    s: Snapshot,
+    rows: Table[u64, Bytes],
+    same: Index[u64, u64, Bytes, ()],
+    width: u64,
+) -> Result[(), Error] waits {
+    let one = lookahead_one()
+    let whole = scan_page(r, s, rows, Unbounded, Unbounded, one)?
+    lookahead_scan(r, s, rows, take whole, 1, 3, width, one)?
+    lookahead_find(r, s, same, width)?
+    // An upper bound below row 2 leaves row 1 without a successor; one at row 2
+    // continues once; bounds past row 3 hold nothing.
+    let below = scan_page(r, s, rows, Unbounded, Excluded(2u64), one)?
+    lookahead_scan(r, s, rows, take below, 1, 1, width, one)?
+    let upto = scan_page(r, s, rows, Included(1u64), Included(2u64), one)?
+    lookahead_scan(r, s, rows, take upto, 1, 2, width, one)?
+    let past = scan_page(r, s, rows, Excluded(3u64), Unbounded, one)?
+    if list.len(past.rows) != 0 || option.is_some(past.next) {
+        fail("bounds past the last row must give one empty page")
+    }
+    // Two rows a page with bytes for one: a byte-limited page per row.
+    let capped = Limits(rows: 2, byte_limit: 18 + width, postings: 4096)
+    let first = scan_page(r, s, rows, Unbounded, Unbounded, capped)?
+    lookahead_scan(r, s, rows, take first, 1, 3, width, capped)
+}
+
+@test
+fn test_l36_lookahead_reads_no_external_value(
+    d: Dir,
+    c: Clock,
+    rng: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let width = 307200u64
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    let (rows, same) = lookahead_fixture(mut db, 3, width)?
+    let second = lookahead_value_frame(db, rows, 1)?
+    close(take db)?
+    {
+        let mut clean = open_funded(tasks, dir, c, rng, lookahead_plan())?
+        let (r, s) = lookahead_lazy(clean)?
+        lookahead_pages(r, s, rows, same, width)?
+        hydrate_checkpoint_holders(mut clean)?
+        let hr = reader(clean)?
+        let hs = snapshot(clean)
+        let hydrated = resolve_reader_tree(hr, hs.roots.collections)
+        if option.is_some(hydrated.checkpoint) {
+            fail("the hydrated control must leave the checkpoint")
+        }
+        lookahead_pages(hr, hs, rows, same, width)?
+        close(take clean)?
+    }
+    let pack = lookahead_flip_frame(dir, second)?
+    lookahead_pack_over_512_kib(dir, pack)?
+    let mut damaged = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    allow_unverified_teardown(mut damaged)
+    let (r, s) = lookahead_lazy(damaged)?
+    let one = lookahead_one()
+    // Only row 2's payload is damaged: page 1 stands, page 2 reports it.
+    let first = scan_page(r, s, rows, Unbounded, Unbounded, one)?
+    lookahead_row(first, 1, width)?
+    let Page(rows: _, byte_count: _, next: take token) = take first
+    let Some(take resume) = take token else {
+        fail("page 1 must continue to row 2")
+    }
+    match scan_next(r, s, rows, take resume, one) {
+        Error(Corrupt(fault)) if fault.file == pack && fault.offset == second.offset => (),
+        _ => fail("page 2 must report row 2's damaged payload at its frame"),
+    }
+    let by_index = find_page(r, s, same, Included(7u64), Included(7u64), one)?
+    lookahead_row(by_index, 1, width)?
+    // A byte-limited page reads its held-back row in full to size it.
+    let capped = Limits(rows: 2, byte_limit: 18 + width, postings: 4096)
+    match scan_page(r, s, rows, Unbounded, Unbounded, capped) {
+        Error(Corrupt(fault)) if fault.file == pack && fault.offset == second.offset => (),
+        _ => fail("a byte-limited page must read its held-back row"),
+    }
+    close(take damaged)
+}
+
+// Retained 2 KiB values: the reader cache gains one value a page, the row the
+// page returns, never the next one.
+@test
+fn test_l36_lookahead_retains_only_returned_values(
+    d: Dir,
+    c: Clock,
+    rng: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let width = 2048u64
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    let (rows, same) = lookahead_fixture(mut db, 3, width)?
+    close(take db)?
+    let reopened = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    let (r, s) = lookahead_lazy(reopened)?
+    let one = lookahead_one()
+    if lookahead_cached_blobs(r) != 0 {
+        fail("a lazy reopen must start with no cached values")
+    }
+    let mut page = scan_page(r, s, rows, Unbounded, Unbounded, one)?
+    let mut at = 1u64
+    loop forever {
+        lookahead_row(page, at, width)?
+        let cached = lookahead_cached_blobs(r)
+        if cached != at {
+            fail("after page \(at) the reader must hold \(at) values, not \(cached)")
+        }
+        let Page(rows: _, byte_count: _, next: take token) = take page
+        let Some(take resume) = take token else {
+            break
+        }
+        let Paged(take following) = scan_next(r, s, rows, take resume, one)? else {
+            fail("a continuation must stay on its snapshot")
+        }
+        page = take following
+        at += 1
+    }
+    if at != 3 {
+        fail("three rows must page with two continuations")
+    }
+    lookahead_pages(r, s, rows, same, width)?
+    close(take reopened)
+}
+
+// A page that ends at a leaf's last row finds its next key in the following
+// leaf, so it still loads and checks that page.
+@test
+fn test_l36_lookahead_crosses_leaf(
+    d: Dir,
+    c: Clock,
+    rng: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let width = 1000u64
+    let count = 640u64
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    let (rows, _) = lookahead_fixture(mut db, count, width)?
+    let leaf_rows = lookahead_leaf_rows(db, rows, 0)?
+    let first_leaf = cold_open_leaf(db, rows, 0)?
+    let next_leaf = cold_open_leaf(db, rows, leaf_rows)?
+    if leaf_rows < 2 || first_leaf.stamp == next_leaf.stamp {
+        fail("the fixture needs two leaves of several inline rows")
+    }
+    close(take db)?
+    {
+        let clean = open_funded(tasks, dir, c, rng, lookahead_plan())?
+        let (r, s) = lookahead_lazy(clean)?
+        let limits = Limits(rows: leaf_rows, byte_limit: 16777216, postings: 4096)
+        let mut page = scan_page(r, s, rows, Unbounded, Unbounded, limits)?
+        let mut at = 1u64
+        loop forever {
+            for row in page.rows {
+                if row != (at, lookahead_value(at, width)) {
+                    fail("leaf-sized pages must return every row in order")
+                }
+                at += 1
+            }
+            let Page(rows: _, byte_count: _, next: take token) = take page
+            let Some(take resume) = take token else {
+                break
+            }
+            let Paged(take following) = scan_next(r, s, rows, take resume, limits)? else {
+                fail("a continuation must stay on its snapshot")
+            }
+            if list.len(following.rows) == 0 {
+                fail("a continuation must lead to a row")
+            }
+            page = take following
+        }
+        if at != count + 1 {
+            fail("leaf-sized pages must reach the last row")
+        }
+        close(take clean)?
+    }
+    let name = lookahead_flip_frame(dir, next_leaf)?
+    lookahead_pack_over_512_kib(dir, name)?
+    let mut damaged = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    allow_unverified_teardown(mut damaged)
+    let (r, s) = lookahead_lazy(damaged)?
+    let inside = Limits(rows: leaf_rows - 1, byte_limit: 16777216, postings: 4096)
+    let short = scan_page(r, s, rows, Unbounded, Unbounded, inside)?
+    if list.len(short.rows) != leaf_rows - 1 || !option.is_some(short.next) {
+        fail("a page inside the first leaf must not reach the second")
+    }
+    let edge = Limits(rows: leaf_rows, byte_limit: 16777216, postings: 4096)
+    match scan_page(r, s, rows, Unbounded, Unbounded, edge) {
+        Error(Corrupt(fault)) if fault.file == name && fault.offset == next_leaf.offset => (),
+        _ => fail("a page ending at the first leaf must check the second leaf for its next key"),
+    }
+    close(take damaged)
+}

@@ -285,10 +285,12 @@ pub fn checkpoint_cursor_cached(
     Ok(take cursor)
 }
 
-pub fn checkpoint_next(
+// Advance to the next in-range leaf slot, descending through branches and
+// checking each cold child's edge order and page. None closes the reader.
+fn checkpoint_step(
     d: Dir,
     mut cursor: CheckpointCursor,
-) -> Result[Option[(Bytes, Bytes)], types.Failure] waits {
+) -> Result[Option[(Arc[page_layout.Page], u64)], types.Failure] waits {
     while list.len(cursor.positions) != 0 forever {
         let i = list.len(cursor.positions) - 1
         if cursor.positions[i].first >= cursor.positions[i].end {
@@ -304,53 +306,9 @@ pub fn checkpoint_next(
         }
         let page = arc.share(cursor.positions[i].page)
         let parent_ptr = cursor.positions[i].ptr
-        let image = page_layout.image_of(page)
-        let level = page_layout.level(image)
+        let level = page_layout.level(page_layout.image_of(page))
         if level == 0 {
-            let mut key: Bytes = list.new()
-            let _ = page_layout.key_at(mut key, image, slot)
-            let row = match page_inline.read_row(page, slot) {
-                Some(ResidentValue(data)) => types.copied(data)?,
-                Some(ExternalValue(body)) => {
-                    if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
-                        let name = paged_pack_path(body.pack)?
-                        let _ = cursor_close_reader(mut cursor)
-                        return Error(format.disk_fault(name, body.offset, Malformed))
-                    }
-                    if let Some(take cached_blob) = cursor_cached_blob(cursor, body.stamp) {
-                        types.copied(cached_blob)?
-                    } else {
-                        if let Error(take e) = cursor_ensure_reader(d, mut cursor) {
-                            let _ = cursor_close_reader(mut cursor)
-                            return Error(take e)
-                        }
-                        let loaded = match cursor.reader {
-                            Some(mut opened) => reader_load_blob(mut opened, body),
-                            None => Error(format.disk_fault(cursor.path, 0, Absent)),
-                        }
-                        let blob_arc = match take loaded {
-                            Ok(take b) => take b,
-                            Error(take e) => {
-                                let _ = cursor_close_reader(mut cursor)
-                                return Error(take e)
-                            },
-                        }
-                        if option.is_some(cursor.cache_slot) && list.len(blob_arc) <= 262144 {
-                            if let Ok(()) = map.try_reserve(mut cursor.local_blobs, 1) {
-                                map.insert(mut cursor.local_blobs, body.stamp, arc.share(blob_arc))
-                                cursor.dirty_frames += 1
-                            }
-                            cursor_flush_cache(mut cursor, false)
-                        }
-                        types.copied(blob_arc)?
-                    }
-                },
-                None => {
-                    let _ = cursor_close_reader(mut cursor)
-                    return Error(pages.malformed(0))
-                },
-            }
-            return Ok(Some((take key, take row)))
+            return Ok(Some((take page, slot)))
         }
         let child_slot = clone(option.unwrap(page_layout.child_slot(page, slot)))
         match take child_slot {
@@ -376,4 +334,90 @@ pub fn checkpoint_next(
     }
     cursor_close_reader(mut cursor)?
     Ok(None)
+}
+
+// Refuse an external value whose leaf reference is malformed, before any load.
+fn check_external_body(
+    mut cursor: CheckpointCursor,
+    body: page_layout.BlobRef,
+) -> Result[(), types.Failure] waits {
+    if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
+        let name = paged_pack_path(body.pack)?
+        let _ = cursor_close_reader(mut cursor)
+        return Error(format.disk_fault(name, body.offset, Malformed))
+    }
+    Ok(())
+}
+
+pub fn checkpoint_next(
+    d: Dir,
+    mut cursor: CheckpointCursor,
+) -> Result[Option[(Bytes, Bytes)], types.Failure] waits {
+    let Some((take page, slot)) = checkpoint_step(d, mut cursor)? else {
+        return Ok(None)
+    }
+    let mut key: Bytes = list.new()
+    let _ = page_layout.key_at(mut key, page_layout.image_of(page), slot)
+    let row = match page_inline.read_row(page, slot) {
+        Some(ResidentValue(data)) => types.copied(data)?,
+        Some(ExternalValue(body)) => {
+            check_external_body(mut cursor, body)?
+            if let Some(take cached_blob) = cursor_cached_blob(cursor, body.stamp) {
+                types.copied(cached_blob)?
+            } else {
+                if let Error(take e) = cursor_ensure_reader(d, mut cursor) {
+                    let _ = cursor_close_reader(mut cursor)
+                    return Error(take e)
+                }
+                let loaded = match cursor.reader {
+                    Some(mut opened) => reader_load_blob(mut opened, body),
+                    None => Error(format.disk_fault(cursor.path, 0, Absent)),
+                }
+                let blob_arc = match take loaded {
+                    Ok(take b) => take b,
+                    Error(take e) => {
+                        let _ = cursor_close_reader(mut cursor)
+                        return Error(take e)
+                    },
+                }
+                if option.is_some(cursor.cache_slot) && list.len(blob_arc) <= 262144 {
+                    if let Ok(()) = map.try_reserve(mut cursor.local_blobs, 1) {
+                        map.insert(mut cursor.local_blobs, body.stamp, arc.share(blob_arc))
+                        cursor.dirty_frames += 1
+                    }
+                    cursor_flush_cache(mut cursor, false)
+                }
+                types.copied(blob_arc)?
+            }
+        },
+        None => {
+            let _ = cursor_close_reader(mut cursor)
+            return Error(pages.malformed(0))
+        },
+    }
+    Ok(Some((take key, take row)))
+}
+
+/// Whether another in-range row follows, checked through the traversal, its
+/// pages and its leaf record but not its value: a cached value is not copied
+/// and an external payload is not read, so a fault confined to that payload
+/// surfaces when a later step requests it. The step is consumed.
+pub fn checkpoint_has_next(
+    d: Dir,
+    mut cursor: CheckpointCursor,
+) -> Result[bool, types.Failure] waits {
+    let Some((take page, slot)) = checkpoint_step(d, mut cursor)? else {
+        return Ok(false)
+    }
+    match page_inline.read_row(page, slot) {
+        Some(ResidentValue(_)) => Ok(true),
+        Some(ExternalValue(body)) => {
+            check_external_body(mut cursor, body)?
+            Ok(true)
+        },
+        None => {
+            let _ = cursor_close_reader(mut cursor)
+            Error(pages.malformed(0))
+        },
+    }
 }
