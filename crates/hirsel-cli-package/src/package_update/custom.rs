@@ -181,7 +181,12 @@ fn preview(report: &Value) {
                 "failed or incomplete"
             };
             println!("{}   {verdict}   {}", trial["roles"], trial["source"]);
-            if trial["passed"] != true {
+            if trial["passed"] == true {
+                println!(
+                    "Tests {}   Binding {}",
+                    trial["tests"]["result"]["result"]["summary"], trial["graph"]["binding"]
+                );
+            } else {
                 println!("{}", trial);
             }
         }
@@ -203,6 +208,8 @@ fn preview(report: &Value) {
         println!("Search unfinished.");
     }
     for key in [
+        "revision_files",
+        "observations",
         "local_changes",
         "supplier_changes",
         "proposed_diff",
@@ -269,6 +276,29 @@ fn workspace(mut state: Tree, source: &Tree, consumer: &Tree) -> Result<Tree> {
     Ok(state)
 }
 
+fn generated(tree: &Tree) -> Value {
+    let files: BTreeMap<_, _> = tree
+        .0
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                MANIFEST | "hirsel.lock" | "hirsel.test.lock" | "stock.hpkg" | "packages"
+            ) || key.starts_with("packages/")
+        })
+        .map(|(key, file)| (key, digest(&file.bytes)))
+        .collect();
+    json!(files)
+}
+
+fn record(output: &mut Tree, base: &Tree, mut origin: Value, graph: &Value) -> Result<()> {
+    origin["generated"] = generated(output);
+    origin["binding"] = graph["binding"].clone();
+    output.replace("base", base);
+    output.put(ORIGIN, serde_json::to_vec_pretty(&origin)?);
+    Ok(())
+}
+
 fn execute(compiler: CompilerIdentity, opts: &Options) -> Result<Value> {
     let mut budget = runner::Budget::new(opts)?;
     let limit = budget.bytes;
@@ -280,11 +310,18 @@ fn execute(compiler: CompilerIdentity, opts: &Options) -> Result<Value> {
         let source = Tree::read(path, limit)?;
         let consumer = Tree::read(checks, limit)?;
         let origin = release(&source, path)?;
+        if package(&consumer)?.dependencies.get("subject").is_some_and(|dep| {
+            !matches!(dep,hirsel_pkg::package_manifest::Dependency::Member(id,path,0) if id.to_string()==origin["id"] && path=="../source")
+        }) {
+            return Err("Reserve the alias subject for this supplier with empty authority.".into());
+        }
         let state = workspace(Tree::default(), &source, &consumer)?;
         let scratch = tempfile::tempdir()?;
         let (mut state, graph) = resolve::prepare(&state, &source, false, scratch.path())?;
-        state.replace("base", &source);
-        state.put(ORIGIN, serde_json::to_vec_pretty(&origin)?);
+        record(&mut state, &source, origin.clone(), &graph)?;
+        if Tree::read(path, limit)? != source || Tree::read(checks, limit)? != consumer {
+            return Err("The release or consumer changed during capture.".into());
+        }
         state.publish(opts.output()?, &[path, checks])?;
         return Ok(
             json!({"schema":"source-review-v1","graph":graph,"state":"editable","supplier":origin,"consumer":consumer.root(),"output":opts.output,"checks_ran":false}),
@@ -298,8 +335,31 @@ fn execute(compiler: CompilerIdentity, opts: &Options) -> Result<Value> {
     if origin["root"] != base.root() {
         return Err("Supplier comparison incomplete. Restore the exact recorded base before retiring edits.".into());
     }
+    if origin["generated"] != generated(&state) {
+        return Err("Generated bindings, lock or package files changed. Restore the reviewed files before updating.".into());
+    }
     let local = state.sub("source");
     let consumer = state.sub("consumer");
+    use hirsel_pkg::package_manifest::{Dependency, SourceLocation};
+    let owner_package = package(&consumer)?;
+    let subject = package(&base)?.id;
+    let bound = match owner_package.dependencies.get("subject") {
+        Some(Dependency::Member(id, path, 0)) => {
+            id == &subject && path == "../source" && origin["binding"]["kind"] == "member"
+        }
+        Some(Dependency::Published(id, pin, Some(SourceLocation::Archive(path)), 0)) => {
+            id == &subject
+                && path == "../stock.hpkg"
+                && origin["binding"]["root"] == pin.to_string()
+        }
+        _ => false,
+    };
+    if !bound {
+        return Err(
+            "The consumer's subject binding changed. Review the supplier and authority separately."
+                .into(),
+        );
+    }
     let git = git::expected(root, opts.git.as_deref())?;
     let mut cases: Vec<String> = consumer
         .0
@@ -317,6 +377,9 @@ fn execute(compiler: CompilerIdentity, opts: &Options) -> Result<Value> {
     let mut report = json!({"schema":"source-review-v1","cases":cases,"git":git,"policy":"preserve_local","budget":budget.limits,"state":"plan","checks_ran":false,"compiler":compiler.0.to_string(),
         "workspace":state.root(),"supplier":origin,"local":local.root(),"local_changes":base.diff(&local),
         "consumer":release(&consumer,&root.join("consumer"))?,"next":"Choose --incoming DIR --try --output DIR."});
+    if opts.git.is_some() {
+        report["revision_files"] = json!(state.0.keys().collect::<Vec<_>>());
+    }
     if let Some(path) = &opts.incoming {
         let incoming = Tree::read(path, limit)?;
         report["incoming"] = release(&incoming, path)?;

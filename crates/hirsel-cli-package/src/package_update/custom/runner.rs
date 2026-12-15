@@ -135,6 +135,7 @@ pub(super) fn trial(
         Value::Null
     };
     let mut observations = Vec::new();
+    let mut unavailable = vec![];
     for case in cases {
         let mut pair = vec![];
         if check["success"] == true {
@@ -147,8 +148,13 @@ pub(super) fn trial(
                     && answer["value"].is_string()
                 {
                     pair.push(answer["value"].clone());
+                } else {
+                    unavailable.push(json!({"input":case,"reason":value}));
                 }
             }
+        }
+        if pair.len() == 2 && pair[0] != pair[1] {
+            unavailable.push(json!({"input":case,"unstable":pair}));
         }
         observations.push(if pair.len() == 2 && pair[0] == pair[1] {
             pair.remove(0)
@@ -168,6 +174,6 @@ pub(super) fn trial(
     let passed = verified(&tests) && observations.iter().all(|v| !v.is_null());
     Ok((
         output,
-        json!({"graph":graph,"passed":passed,"check":check,"tests":tests,"observations":observations}),
+        json!({"graph":graph,"passed":passed,"check":check,"tests":tests,"observations":observations,"unavailable_observations":unavailable}),
     ))
 }

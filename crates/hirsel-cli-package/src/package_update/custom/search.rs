@@ -123,8 +123,12 @@ pub(super) fn propose(
     };
     let stock = search.propose(i.incoming, "incoming");
     let previous = search.attempt("previous", i.base, true);
-    let local = search.attempt("local", i.local, i.local == i.base);
-    let (carry, unresolved) = merge::carry(i.base, i.local, i.incoming)?;
+    let local = search.attempt(
+        "local",
+        i.local,
+        i.state.0.contains_key("stock.hpkg") && i.local == i.base,
+    );
+    let (carry, unresolved) = merge::carry(i.base, i.local, i.incoming, search.budget)?;
     let carried = search.propose(&carry, "carry");
     let mut draft = if let Some(path) = opts.draft.as_deref() {
         Tree::read(path, search.budget.bytes)?
@@ -132,8 +136,12 @@ pub(super) fn propose(
         carry.clone()
     };
     let selected = if opts.draft.is_some() || opts.repair {
-        if opts.repair {
-            draft = repair(i, &draft, search.budget)?;
+        if opts.repair && !search.budget.expired() {
+            match repair(i, &draft, search.budget) {
+                Ok(fixed) => draft = fixed,
+                Err(err) if search.budget.exhausted => report["repair"] = json!(err.to_string()),
+                Err(err) => return Err(err),
+            }
         }
         search.propose(&draft, "draft")
     } else {
@@ -181,11 +189,21 @@ pub(super) fn propose(
                 .all(|(n, v)| search.observation(Some(idx), *n) == *v)
         };
         let consistent = search.choices.iter().any(|(_, idx)| satisfies(*idx));
-        search
+        let menu = search
             .choices
             .iter()
-            .filter(|(_, idx)| !consistent || satisfies(*idx))
-            .min_by_key(|(tree, _)| merge::accounting(i.base, i.local, i.incoming, tree).1.len())
+            .filter(|(_, idx)| !consistent || satisfies(*idx));
+        // A disagreement keeps the local alternative on display. The owner
+        // selects an outcome explicitly by accepting that exact draft.
+        if examples.iter().any(|row| row["open"] == true) {
+            menu.clone()
+                .find(|(_, idx)| Some(*idx) == carried)
+                .or_else(|| menu.into_iter().next())
+        } else {
+            menu.min_by_key(|(tree, _)| {
+                merge::accounting(i.base, i.local, i.incoming, tree).1.len()
+            })
+        }
     };
     let mut checked = false;
     if let Some((tree, index)) = chosen {
@@ -196,6 +214,10 @@ pub(super) fn propose(
             row["proposed"] = search.observation(Some(*index), n);
         }
     }
+    if !checked && search.budget.exhausted {
+        report["checked_alternatives"] =
+            json!(search.choices.iter().map(|(_, n)| n).collect::<Vec<_>>());
+    }
     report["example"] = examples
         .iter()
         .find(|r| r["open"] == true)
@@ -205,7 +227,7 @@ pub(super) fn propose(
     report["unresolved"] = json!(unresolved);
     report["trials"] = json!(search.trials);
     report["checks_ran"] = json!(search.trials.iter().any(|t| !t["tests"].is_null()));
-    report["search_unfinished"] = json!(search.budget.exhausted);
+    report["search_unfinished"] = json!(search.budget.expired());
     report["commands"] = json!(search.budget.used);
     let (rows, removals) = merge::accounting(i.base, i.local, i.incoming, &draft);
     report["changes"] = json!(rows);
@@ -298,8 +320,12 @@ pub(super) fn accept(
     {
         return Err("The checked result is stale, unstable or failed. Review a new trial.".into());
     }
-    output.replace("base", i.incoming);
-    output.put(ORIGIN, serde_json::to_vec_pretty(&report["incoming"])?);
+    record(
+        &mut output,
+        i.incoming,
+        report["incoming"].clone(),
+        &trial["graph"],
+    )?;
     let verify = || {
         i.fresh(budget.bytes)?;
         if Tree::read(dir, budget.bytes)? != tree {
@@ -307,7 +333,7 @@ pub(super) fn accept(
         }
         Ok(())
     };
-    let mut result = json!({"state":"accepted","supplier":report["incoming"],"candidate":draft.root(),"digest":opts.accept,
+    let mut result = json!({"schema":"source-review-v1","state":"accepted","supplier":report["incoming"],"candidate":draft.root(),"digest":opts.accept,
         "checks_ran":true,"trial":trial,"output":opts.output,"workspace":output.root(),"git":i.git});
     if opts.git.is_some() {
         if opts.output.is_some() {
@@ -360,5 +386,5 @@ pub(super) fn review(dir: &Path, opts: &Options, limit: u64) -> Result<Value> {
     }
     fs::remove_file(dir.join("proposal.json"))?;
     let _ = fs::remove_dir(dir);
-    Ok(json!({"state":"discarded","digest":expected}))
+    Ok(json!({"schema":"source-review-v1","state":"discarded","digest":expected}))
 }

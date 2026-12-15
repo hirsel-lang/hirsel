@@ -29,7 +29,7 @@ def package(path, name="example.test/render", version="1.0.0", value=1, bonus=0)
     dependencies: [],
 )
 ''')
-    write(path / "render.hirsel", f"pub fn render(i: u64) -> u64 {{ i + {value}u64 + bonus() }}\n")
+    write(path / "render.hirsel", f"pub fn display(i: u64) -> u64 {{ i + {value}u64 + bonus() }}\n")
     write(path / "bonus.hirsel", f"fn bonus() -> u64 {{ {bonus}u64 }}\n")
     return path
 
@@ -54,7 +54,7 @@ class SourceUpdates(unittest.TestCase):
         self.env = dict(os.environ, HIRSEL_CACHE_DIR=str(self.root / "cache"), HIRSEL_NO_RESIDENT="1")
         self.before = package(self.root / "before")
         self.after = package(self.root / "after", version="1.1.0", bonus=1)
-        self.consumer = checks(self.root / "checks", "subject.render(2u64) == 4u64")
+        self.consumer = checks(self.root / "checks", "subject.display(2u64) == 4u64")
         self.owner = self.root / "owner"
 
     def run_cli(self, cwd, *args, exit_code=0):
@@ -93,6 +93,7 @@ class SourceUpdates(unittest.TestCase):
 
     def test_local_app_and_unmanaged_project(self):
         package(self.before, name="local/render")
+        checks(self.consumer, "subject.main.display(2u64) == 4u64")
         write(self.before / "render.hirsel", (self.before / "render.hirsel").read_text()
               + "pub fn main() -> Result[(), Exit] { Ok(()) }\n")
         write(self.before / "hirsel.hcfg", (self.before / "hirsel.hcfg").read_text()
@@ -129,10 +130,13 @@ class SourceUpdates(unittest.TestCase):
         self.assertEqual(empty["state"], "unchecked")
         self.accept(empty, "-o", self.root / "denied", exit_code=2)
         self.assertFalse((self.root / "denied").exists())
+        partial = self.trial("cancelled", "--budget", "1,0,0,1048576")
+        self.assertTrue(partial["search_unfinished"])
+        self.assertFalse(partial["checks_ran"])
 
     def test_two_individually_redundant_edits_cannot_both_retire(self):
         package(self.after, version="1.1.0")
-        checks(self.consumer, "subject.render(0u64) >= 2u64")
+        checks(self.consumer, "subject.display(0u64) >= 2u64")
         self.start()
         package(self.owner / "source", value=2, bonus=1)
         for file in ("bonus.hirsel", "render.hirsel"):
@@ -146,6 +150,50 @@ class SourceUpdates(unittest.TestCase):
         self.assertEqual(both["state"], "unchecked")
         self.accept(both, "--approve-removals", "-o", self.root / "neither", exit_code=2)
         self.assertFalse((self.root / "neither").exists())
+
+    def test_one_sided_change_and_missing_observation(self):
+        checks(self.consumer, "subject.display(2u64) > 0u64")
+        write(self.consumer / "cases.json", '["subject.display(2u64)"]')
+        self.start()
+        package(self.owner / "source", value=2)
+        package(self.after, version="1.1.0", value=1)
+        original = (self.after / "render.hirsel").read_text()
+        write(self.after / "render.hirsel", original.replace("1u64", "(1u64)"))
+        local = self.trial("preserve")
+        self.assert_checked(local)
+        self.assertIsNone(local["example"])
+        self.assertEqual(local["observations"][0]["policy"], "preserve_local")
+        self.assertEqual(local["observations"][0]["proposed"], "4")
+        write(self.owner / "consumer/cases.json", '["subject.unknown(2u64)"]')
+        unavailable = self.trial("unknown", "--budget", "1,4,30,1048576")
+        self.assertEqual(unavailable["example"]["policy"], "unknown")
+        self.assertEqual(unavailable["state"], "unchecked")
+        self.assertTrue(unavailable["trials"][0]["unavailable_observations"])
+
+    def test_generated_inputs_deletion_and_exact_repair(self):
+        write(self.before / "retired.txt", "unused")
+        write(self.after / "retired.txt", "unused")
+        self.start()
+        (self.owner / "source/retired.txt").unlink()
+        write(self.owner / "packages/notes", "owner bytes")
+        self.assertIn("Generated", self.update(self.owner, "--incoming", self.after, "--plan", exit_code=2))
+        (self.owner / "packages/notes").unlink()
+        plan = self.update(self.owner, "--incoming", self.after, "--plan")
+        self.assertIsNone(plan["local_changes"][0]["after"])
+        draft = shutil.copytree(self.after, self.root / "agent")
+        (draft / "retired.txt").unlink()
+        write(draft / "customer.txt", "independent draft")
+        report = self.trial("fixed", "--draft", draft, "--repair")
+        self.assert_checked(report)
+        self.assertEqual(report["changes"][0]["disposition"], "carried")
+        self.assertFalse((Path(report["location"]) / "retired.txt").exists())
+        write(self.after / "moved.txt", "concurrent edit")
+        self.assertIn("stale", self.accept(report, "-o", self.root / "never", exit_code=2))
+        (self.after / "moved.txt").unlink()
+        proposal = self.root / "fixed/proposal.json"
+        write(proposal, proposal.read_text() + " ")
+        self.assertIn("stale", self.accept(report, "-o", self.root / "never", exit_code=2))
+        self.assertFalse((self.root / "never").exists())
 
     def test_guest_free_plan_and_complete_inventory(self):
         self.start()
@@ -169,10 +217,10 @@ class SourceUpdates(unittest.TestCase):
     def test_stock_first_harmful_carry_and_distribution(self):
         with (self.consumer / "laws.hirsel").open("a") as f:
             for n in (0, 1):
-                f.write(f"@test\nfn offset_{n}() -> Result[(), ()] {{ assert(subject.render({n}u64) == {n+2}u64); Ok(()) }}\n")
+                f.write(f"@test\nfn offset_{n}() -> Result[(), ()] {{ assert(subject.display({n}u64) == {n+2}u64); Ok(()) }}\n")
         self.start()
         source = self.owner / "source"
-        write(source / "render.hirsel", "pub fn render(i: u64) -> u64 { i + 2u64 + bonus() }\n")
+        write(source / "render.hirsel", "pub fn display(i: u64) -> u64 { i + 2u64 + bonus() }\n")
         write(source / "logo.bin", "keep branding")
         write(source / "support.txt", "keep wording")
         write(self.owner / "consumer/private.txt", "private distributor fixture")
@@ -212,24 +260,24 @@ class SourceUpdates(unittest.TestCase):
         self.assertEqual((self.root / "customer-next/consumer/private.txt").read_text(), "customer only")
 
     def test_choice_retained_example_and_later_unrelated_release(self):
-        checks(self.consumer, "subject.render(2u64) > 0u64")
+        checks(self.consumer, "subject.display(2u64) > 0u64")
         with (self.consumer / "laws.hirsel").open("a") as f:
             f.write("@test\nfn shared() -> Result[(), ()] {\n"
                     "    let mut i = 0u64\n"
-                    "    while i < 512u64 { assert(subject.render(i) > i); i = i + 1u64 }\n"
+                    "    while i < 512u64 { assert(subject.display(i) > i); i = i + 1u64 }\n"
                     "    Ok(())\n}\n")
-        write(self.consumer / "cases.json", json.dumps(["subject.render(200u64)", "subject.render(2u64)"]))
+        write(self.consumer / "cases.json", json.dumps(["subject.display(200u64)", "subject.display(2u64)"]))
         self.start()
         package(self.owner / "source", value=2)
         package(self.after, version="1.1.0", value=3)
         choice = self.trial("choice")
         self.assert_checked(choice)
         example = choice["example"]
-        self.assertEqual(example["input"], "subject.render(2u64)")
+        self.assertEqual(example["input"], "subject.display(2u64)")
         self.assertEqual([example[k] for k in ("previous", "local", "incoming", "carry")], ["3", "4", "5", "4"])
         self.assertEqual(example["policy"], "choose")
         write(self.owner / "consumer/laws.hirsel", (self.owner / "consumer/laws.hirsel").read_text()
-              + "@test\nfn retained() -> Result[(), ()] { assert(subject.render(2u64) == 4u64); Ok(()) }\n")
+              + "@test\nfn retained() -> Result[(), ()] { assert(subject.display(2u64) == 4u64); Ok(()) }\n")
         self.assertIn("stale", self.accept(choice, "-o", self.root / "stale", exit_code=2))
         saved = self.trial("saved")
         self.assert_checked(saved)
@@ -241,6 +289,10 @@ class SourceUpdates(unittest.TestCase):
         target = self.root / "back"
         self.accept(stock, "--approve-removals", "-o", target)
         self.assertIn("Published(", (target / "consumer/hirsel.hcfg").read_text())
+        independent = self.root / "independent.hpkg"
+        subprocess.run([HIRSEL, "pack", self.after, "-o", independent, "--offline"],
+                       cwd=self.root, env=self.env, check=True)
+        self.assertEqual(independent.read_bytes(), (target / "stock.hpkg").read_bytes())
         self.assertEqual(self.update(target, "--plan")["local_changes"], [])
         self.run_cli(target, "test", "consumer", "--backend", "eval", "--frozen", "--rerun",
                      "--no-cache-write", "--package-store", target / "packages")

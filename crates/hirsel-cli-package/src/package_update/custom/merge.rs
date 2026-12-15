@@ -9,10 +9,19 @@ pub(super) fn take(tree: &mut Tree, from: &Tree, path: &str) {
     }
 }
 
-pub(super) fn carry(base: &Tree, local: &Tree, incoming: &Tree) -> Result<(Tree, Vec<String>)> {
+pub(super) fn carry(
+    base: &Tree,
+    local: &Tree,
+    incoming: &Tree,
+    budget: &mut runner::Budget,
+) -> Result<(Tree, Vec<String>)> {
     let mut result = incoming.clone();
     let mut unresolved = vec![];
     for path in base.changed(local) {
+        if budget.expired() {
+            unresolved.push(path);
+            continue;
+        }
         let old = base.0.get(&path);
         let here = local.0.get(&path);
         let new = incoming.0.get(&path);
@@ -44,6 +53,12 @@ pub(super) fn carry(base: &Tree, local: &Tree, incoming: &Tree) -> Result<(Tree,
                 unresolved.push(path);
                 continue;
             }
+            if budget.used >= budget.work {
+                budget.exhausted = true;
+                unresolved.push(path);
+                continue;
+            }
+            budget.used += 1;
             let temp = tempfile::tempdir()?;
             for (file, blob) in [("local", b), ("base", a), ("incoming", c)] {
                 fs::write(temp.path().join(file), &blob.bytes)?;
@@ -54,6 +69,11 @@ pub(super) fn carry(base: &Tree, local: &Tree, incoming: &Tree) -> Result<(Tree,
                 .output()?;
             if !out.status.success() {
                 unresolved.push(path.clone());
+                if budget.expired() || budget.used >= budget.work {
+                    budget.exhausted = true;
+                    continue;
+                }
+                budget.used += 1;
                 let alternative = Command::new("git")
                     .current_dir(temp.path())
                     .args(["merge-file", "-p", "--ours", "local", "base", "incoming"])

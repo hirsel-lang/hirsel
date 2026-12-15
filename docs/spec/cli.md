@@ -2751,7 +2751,7 @@ Update refuses `--locked` and `--frozen`, takes `--offline`, and its exit status
 To keep a customization through an update, start with a complete release
 directory and your own single-package Hirsel consumer. Its ordinary tests
 call the supplier through the reserved `subject` alias. For example, a test
-can assert `subject.render(2u64) == 4u64`. Keep your fixtures here too.
+can assert `subject.display(2u64) == 4u64`. Keep your fixtures here too.
 
 ```sh
 hirsel update --customize release-1 --checks my-tests -o mine
@@ -2788,7 +2788,7 @@ alone. Keep the owner repository private. Distribute only the intended
 package, never the whole owner directory.
 
 Optional `consumer/cases.json` is a JSON array of concrete pure expressions,
-for example `["subject.render(2u64)"]`. The preview evaluates each twice,
+for example `["subject.display(2u64)"]`. The preview evaluates each twice,
 shows the shortest open example by expression byte length and reports the
 observed answers. Inspect the remaining cases too. A display observation
 does not check storage or synchronization. To retain one result, add just
