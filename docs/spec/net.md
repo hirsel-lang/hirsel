@@ -2064,8 +2064,8 @@ socket named `key`, at most `buf`'s spare room, or `n = 0` when that socket fini
 its peer's end or by a failure. A finished socket gives nothing more. Pieces of one socket
 come in stream order; across sockets they come in the order they became available, and a
 socket that always has bytes does not keep the others from being taken. With nothing to
-take the result is `Error(TimedOut)`, and with no spare room in `buf` it is
-`Error(Other(ENOBUFS))`.
+take the result is `Error(TimedOut)`, and with no spare room in `buf` it is `Error(NoSpace)`
+before anything is read.
 
 `shared_remove` closes the read half named `key` and forgets the name; bytes received on
 it and not yet taken are dropped. It returns `Ok(())` for a socket that was live or ended

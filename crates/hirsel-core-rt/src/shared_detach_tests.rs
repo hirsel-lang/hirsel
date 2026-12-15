@@ -38,7 +38,7 @@ use std::{
 
 const NO_SPACE: IoError = IoError { tag: 14, code: 0 };
 
-fn scalar_u64_layout() -> ValueLayout {
+pub(crate) fn scalar_u64_layout() -> ValueLayout {
     ValueLayout {
         bytes: 8,
         align: 8,
@@ -73,7 +73,7 @@ fn free_guest_buffer(context: &Context, buf: &mut Buffer) {
     }
 }
 
-fn run_in_task(root: Body, input: *mut u8) {
+pub(crate) fn run_in_task(root: Body, input: *mut u8) {
     let rules = [RuleView::address(
         Rule::parse("Connect 127.0.0.0/8 1-65535").unwrap(),
     )];

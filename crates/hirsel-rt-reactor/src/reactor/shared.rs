@@ -20,14 +20,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod detach;
 mod ready;
+mod ready_list;
 mod stamps;
 pub use detach::SharedDetached;
 pub use ready::{SharedReady, SharedReadyQueue};
+use ready_list::ReadyList;
 use stamps::drain_tx_errqueue_for_set;
 
 pub(super) struct Member {
     set: u32,
     user: u64,
+    /// Its node in the set's ready list.
+    link: u32,
     queued: bool,
     done: bool,
     receive: Option<u64>,
@@ -61,17 +65,19 @@ impl Writer {
 }
 
 impl Member {
-    fn readable(&mut self, key: u64, sets: &mut BTreeMap<u32, Set>) {
+    fn readable(&mut self, _key: u64, sets: &mut BTreeMap<u32, Set>) {
         if self.receive.is_none() && !self.queued && !self.done && !self.paused {
             self.queued = true;
-            sets.get_mut(&self.set).unwrap().push_readable(key);
+            sets.get_mut(&self.set).unwrap().push_readable(self.link);
         }
     }
 }
 
 struct Set {
     notify: Option<SharedReady>,
-    ready: VecDeque<u64>,
+    ready: ReadyList,
+    /// Members whose ring receive runs ahead of any take.
+    prefetching: usize,
     writable: VecDeque<u64>,
     tx_stamps: VecDeque<TxStamp>,
     tx_stamps_dropped: u64,
@@ -91,7 +97,8 @@ impl Set {
             #[cfg(target_os = "linux")]
             arrivals: Arc::new(uring::recv::Arrivals::new(notify.clone())),
             notify,
-            ready: VecDeque::new(),
+            ready: ReadyList::default(),
+            prefetching: 0,
             writable: VecDeque::new(),
             tx_stamps: VecDeque::new(),
             tx_stamps_dropped: 0,
@@ -109,8 +116,8 @@ impl Set {
         }
     }
 
-    fn push_readable(&mut self, key: u64) {
-        self.ready.push_back(key);
+    fn push_readable(&mut self, link: u32) {
+        self.ready.push_back(link);
         self.mark_ready();
     }
 
@@ -360,9 +367,17 @@ impl Sockets {
             .and_then(|tcp| tcp.options.stamps)
             .is_some_and(|stamps| stamps.mask.rx);
         let prefetch = prefetch && !rx_stamped;
+        let link = self
+            .sets
+            .entries
+            .get_mut(&set)
+            .unwrap()
+            .ready
+            .register(key, user);
         let mut member = Member {
             set,
             user,
+            link,
             queued: false,
             done: false,
             receive: None,
@@ -380,16 +395,26 @@ impl Sockets {
             let (poller, owner) = self.home(record.home);
             if let Backend::Uring(ring) = &poller.backend {
                 let arrivals = self.sets.entries[&set].arrivals.clone();
-                member.receive =
-                    Some(ring.receive_add(tag, key, record.home, record.fd.clone(), arrivals)?);
+                let receive = ring.receive_add(tag, key, record.home, record.fd.clone(), arrivals);
+                let receive = match receive {
+                    Ok(receive) => receive,
+                    Err(error) => {
+                        self.sets.entries.get_mut(&set).unwrap().ready.release(link);
+                        return Err(error);
+                    }
+                };
+                member.receive = Some(receive);
                 // The receive reports what arrives; the poll keeps the rest.
                 ring.set_interest(tag, crate::ready::Ready::WRITABLE.poll_mask());
                 poller.submit_or_wake(owner);
             }
         }
-        if member.receive.is_none() {
+        let entry = self.sets.entries.get_mut(&set).unwrap();
+        if member.receive.is_some() {
+            entry.prefetching += 1;
+        } else {
             member.queued = true;
-            self.sets.entries.get_mut(&set).unwrap().push_readable(key);
+            entry.push_readable(link);
         }
         self.record_mut(key).shared = Some(member);
         self.waiting += 1;
@@ -399,9 +424,10 @@ impl Sockets {
     fn take_shared_member(&mut self, key: u64) -> Option<Member> {
         let member = self.record_mut(key).shared.take()?;
         self.waiting -= 1;
-        if member.queued {
-            let set = self.sets.entries.get_mut(&member.set).unwrap();
-            set.ready.retain(|&queued| queued != key);
+        let set = self.sets.entries.get_mut(&member.set).unwrap();
+        set.ready.release(member.link);
+        if member.receive.is_some() {
+            set.prefetching -= 1;
         }
         Some(member)
     }
@@ -587,30 +613,82 @@ impl Sockets {
     ) -> (SharedTaken, Option<RxStamp>) {
         loop {
             let ready = &mut self.sets.entries.get_mut(&set).unwrap().ready;
-            let Some(socket) = ready.pop_front() else {
+            let Some(link) = ready.pop_front() else {
                 return (SharedTaken::Empty, None);
             };
-            let record = self.slots[slot_of(socket)].record.as_mut().unwrap();
-            let fd = record.fd.as_raw_fd();
-            let rx_domain = if want_stamp {
-                record
-                    .tcp
-                    .as_ref()
-                    .and_then(|tcp| tcp.options.stamps)
-                    .filter(|stamps| stamps.mask.rx)
-                    .map(|stamps| stamps.domain)
-            } else {
-                None
-            };
-            let member = record.shared.as_mut().unwrap();
-            let key = member.user;
-            if member.layered {
-                member.queued = false;
-                return (SharedTaken::Readable { key, socket }, None);
+            let socket = ready.socket(link);
+            if let Some(taken) = self.read_member(set, socket, out, room, want_stamp) {
+                return taken;
             }
-            let limit = room(key).min(out.len());
-            let out = &mut out[..limit];
-            debug_assert!(!out.is_empty());
+        }
+    }
+
+    /// Names of the members a take would read next, front first, written
+    /// into `out` without reading, spending credit or reordering. Returns
+    /// how many there are, which exceeds `out.len()` when `out` was too
+    /// short, or `None` when a member's ring receive runs ahead of takes.
+    pub fn shared_hints(&self, set: u32, out: &mut [u64]) -> Option<usize> {
+        let set = &self.sets.entries[&set];
+        (set.prefetching == 0).then(|| set.ready.names(out))
+    }
+
+    /// Take from the member `socket` alone, leaving every other member where
+    /// it stands. `Empty` when it is not queued: paused, read dry, ended,
+    /// served by a ring receive, or no longer the socket under that key.
+    pub fn shared_take_selected(
+        &mut self,
+        socket: u64,
+        out: &mut [u8],
+        room: impl Fn(u64) -> usize,
+    ) -> SharedTaken {
+        let Some(member) = self
+            .slots
+            .get(slot_of(socket))
+            .filter(|slot| socket & 3 == 1 && u64::from(slot.generation) == socket >> 34)
+            .and_then(|slot| slot.record.as_ref())
+            .and_then(|record| record.shared.as_ref())
+            .filter(|member| member.queued && member.receive.is_none())
+        else {
+            return SharedTaken::Empty;
+        };
+        let (set, link) = (member.set, member.link);
+        self.sets.entries.get_mut(&set).unwrap().ready.unlink(link);
+        self.read_member(set, socket, out, &room, false)
+            .map_or(SharedTaken::Empty, |(taken, _)| taken)
+    }
+
+    /// Read the queued member `socket`, already unlinked. `None` when it was
+    /// dry and has left the queue.
+    fn read_member(
+        &mut self,
+        set: u32,
+        socket: u64,
+        out: &mut [u8],
+        room: &impl Fn(u64) -> usize,
+        want_stamp: bool,
+    ) -> Option<(SharedTaken, Option<RxStamp>)> {
+        let record = self.slots[slot_of(socket)].record.as_mut().unwrap();
+        let fd = record.fd.as_raw_fd();
+        let rx_domain = if want_stamp {
+            record
+                .tcp
+                .as_ref()
+                .and_then(|tcp| tcp.options.stamps)
+                .filter(|stamps| stamps.mask.rx)
+                .map(|stamps| stamps.domain)
+        } else {
+            None
+        };
+        let member = record.shared.as_mut().unwrap();
+        let key = member.user;
+        if member.layered {
+            member.queued = false;
+            return Some((SharedTaken::Readable { key, socket }, None));
+        }
+        let limit = room(key).min(out.len());
+        let out = &mut out[..limit];
+        debug_assert!(!out.is_empty());
+        loop {
             let read_result = if let Some(domain) = rx_domain {
                 super::tcp::stamps::recv_stamped_fd(fd, out, domain, libc::MSG_DONTWAIT)
             } else {
@@ -624,17 +702,18 @@ impl Sockets {
                     Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
                 }
             };
-            match read_result {
+            return match read_result {
                 Ok((len, stamp)) if len > 0 => {
                     if len == out.len() || record.read_terminal {
                         // It may hold more, or EOF/error already arrived on this
                         // edge: keep it queued behind peers until recv observes it.
-                        ready.push_back(socket);
+                        let ready = &mut self.sets.entries.get_mut(&set).unwrap().ready;
+                        ready.push_back(member.link);
                     } else {
                         // A short read drained it; the next byte is a new edge.
                         member.queued = false;
                     }
-                    return (SharedTaken::Bytes { key, len }, stamp);
+                    Some((SharedTaken::Bytes { key, len }, stamp))
                 }
                 Ok(_) => {
                     member.queued = false;
@@ -642,26 +721,26 @@ impl Sockets {
                     if let Some(errno) =
                         record.tcp.as_mut().and_then(|tcp| tcp.pending_error.take())
                     {
-                        return (SharedTaken::Failed { key, errno }, None);
+                        return Some((SharedTaken::Failed { key, errno }, None));
                     }
-                    return (SharedTaken::Ended { key }, None);
+                    Some((SharedTaken::Ended { key }, None))
                 }
-                Err(libc::EINTR) => ready.push_front(socket),
+                Err(libc::EINTR) => continue,
                 Err(libc::EAGAIN) => {
                     member.queued = false;
-                    if let Some(errno) =
-                        record.tcp.as_mut().and_then(|tcp| tcp.pending_error.take())
-                    {
-                        member.done = true;
-                        return (SharedTaken::Failed { key, errno }, None);
-                    }
+                    let errno = record
+                        .tcp
+                        .as_mut()
+                        .and_then(|tcp| tcp.pending_error.take())?;
+                    member.done = true;
+                    Some((SharedTaken::Failed { key, errno }, None))
                 }
                 Err(errno) => {
                     member.queued = false;
                     member.done = true;
-                    return (SharedTaken::Failed { key, errno }, None);
+                    Some((SharedTaken::Failed { key, errno }, None))
                 }
-            }
+            };
         }
     }
 
@@ -672,13 +751,8 @@ impl Sockets {
         member.paused = paused;
         if paused && member.queued {
             member.queued = false;
-            let set = member.set;
-            self.sets
-                .entries
-                .get_mut(&set)
-                .unwrap()
-                .ready
-                .retain(|&key| key != socket);
+            let (set, link) = (member.set, member.link);
+            self.sets.entries.get_mut(&set).unwrap().ready.unlink(link);
         } else if !paused {
             self.shared_requeue(socket);
         }
@@ -690,12 +764,8 @@ impl Sockets {
         let member = self.record_mut(socket).shared.as_mut().unwrap();
         if !member.queued && !member.done && !member.paused {
             member.queued = true;
-            let set = member.set;
-            self.sets
-                .entries
-                .get_mut(&set)
-                .unwrap()
-                .push_readable(socket);
+            let (set, link) = (member.set, member.link);
+            self.sets.entries.get_mut(&set).unwrap().push_readable(link);
         }
     }
 

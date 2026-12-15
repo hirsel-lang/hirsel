@@ -6,16 +6,16 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Backend {
+pub(super) enum Backend {
     Readiness,
     #[cfg(target_os = "linux")]
     Ring,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
-struct Trace {
+pub(super) struct Trace {
     streams: BTreeMap<u64, Stream>,
-    closed: Vec<u64>,
+    pub(super) closed: Vec<u64>,
     seen: Vec<Seen>,
 }
 
@@ -33,7 +33,7 @@ enum Seen {
 }
 
 impl Trace {
-    fn take(&mut self, piece: SharedTaken, buffer: &[u8]) {
+    pub(super) fn take(&mut self, piece: SharedTaken, buffer: &[u8]) {
         let key = match piece {
             SharedTaken::Empty => return,
             SharedTaken::Bytes { key, len } => {
@@ -51,12 +51,12 @@ impl Trace {
         self.closed.push(key);
     }
 
-    fn bytes(&self, key: u64) -> &[u8] {
+    pub(super) fn bytes(&self, key: u64) -> &[u8] {
         self.streams.get(&key).map_or(&[], |s| &s.bytes)
     }
 }
 
-fn on_each_backend(plan: ReactorPlan, body: fn(&mut Sockets, Backend) -> Trace) {
+pub(super) fn on_each_backend(plan: ReactorPlan, body: fn(&mut Sockets, Backend) -> Trace) {
     let readiness = Poller::new_readiness_with(ReactorPlan {
         readiness: Some(Fallback::Planned),
         ..plan
@@ -114,7 +114,7 @@ fn writable(sockets: &mut Sockets, set: u32, trace: &mut Trace) -> Option<u64> {
     seen
 }
 
-fn pair() -> (TcpStream, TcpStream) {
+pub(super) fn pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let socket =
@@ -130,7 +130,7 @@ fn turn(sockets: &mut Sockets) {
     }
 }
 
-fn tied_poll(sockets: &mut Sockets) {
+pub(super) fn tied_poll(sockets: &mut Sockets) {
     sockets
         .poll(Some(0), |_| panic!("unexpected socket waiter"))
         .unwrap();
@@ -173,7 +173,7 @@ fn take_until(
     taken
 }
 
-fn pattern(len: usize, seed: u8) -> Vec<u8> {
+pub(super) fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u8).wrapping_mul(31) ^ seed)
         .collect()

@@ -53,6 +53,7 @@ unsafe fn add(
                             done: None,
                             credit,
                             served: Some(reader),
+                            selectable: false,
                         },
                     );
                     Outcome::default()
@@ -79,6 +80,7 @@ unsafe fn add(
                             done: None,
                             credit,
                             served: None,
+                            selectable: false,
                         },
                     );
                     Outcome::default()
@@ -129,6 +131,7 @@ unsafe fn add(
                 done: None,
                 credit,
                 served: None,
+                selectable: credit.is_some(),
             },
         );
         Outcome::default()
@@ -352,6 +355,130 @@ pub unsafe extern "C" fn hirsel_core_host_shared_take(
     }
 }
 
+/// Before issue: a recorded run cannot express what a selective receive saw,
+/// and only credit-controlled sockets of this process's poller are visible.
+/// # Safety
+/// The run pins the set's files.
+unsafe fn selective(set: &Set) -> Option<Outcome> {
+    use hirsel_core_net::tcp_options::{OPTION_UNSUPPORTED, RECORDING_UNSUPPORTED};
+    // SAFETY: by the contract.
+    if unsafe { crate::net::tcp_info::recording_active_for(set.files, None) } {
+        return Some(crate::net::tcp_options::other_code(RECORDING_UNSUPPORTED));
+    }
+    (!set.members.all_selectable()).then(|| crate::net::tcp_options::other_code(OPTION_UNSUPPORTED))
+}
+
+/// Append the names of the members a take would read next, front first, to
+/// `keys`, reading nothing and spending no credit. The value is how many were
+/// appended; `written` is 1 when more were readable than `keys` had room for.
+/// # Safety
+/// A live shared receive and a live, exclusively borrowed `List[u64]` carrier.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_host_shared_hints(
+    _context: *mut Context,
+    shared: u64,
+    keys: *mut Buffer,
+    _site: u64,
+) -> Outcome {
+    // SAFETY: the task pins its run's files and the carrier.
+    unsafe {
+        let set = set_of(shared);
+        let list = &mut *keys;
+        let spare = list.capacity.saturating_sub(list.len);
+        if spare == 0 {
+            return crate::net::NO_SPACE;
+        }
+        if let Some(refused) = selective(set) {
+            return refused;
+        }
+        let out = std::slice::from_raw_parts_mut(list.data.cast::<u64>().add(list.len), spare);
+        let Some(total) = (*set.files).sockets.shared_hints(set.reactor, out) else {
+            return crate::net::tcp_options::other_code(
+                hirsel_core_net::tcp_options::OPTION_UNSUPPORTED,
+            );
+        };
+        let written = total.min(spare);
+        list.len += written;
+        Outcome {
+            value: written as u64,
+            written: u64::from(total > written),
+            ..Outcome::default()
+        }
+    }
+}
+
+/// Take from the member `name` alone into `buf`, encoded as `shared_take`:
+/// the value is `name` and `written` the bytes appended, 0 at its end. `TimedOut` when it has nothing to give
+/// now: no other member is read instead, and the note is not rearmed.
+/// # Safety
+/// A live shared receive and a live Bytes carrier.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_host_shared_take_selected(
+    _context: *mut Context,
+    shared: u64,
+    name: u64,
+    operand: *mut Buffer,
+    _site: u64,
+) -> Outcome {
+    // SAFETY: the task pins its run's files and the carrier.
+    unsafe {
+        let set = set_of(shared);
+        let buffer = (*operand).appendable();
+        let room = buffer.capacity.saturating_sub(buffer.len);
+        if room == 0 {
+            return crate::net::NO_SPACE;
+        }
+        if let Some(refused) = selective(set) {
+            return refused;
+        }
+        let Some(member) = set.members.get(&name) else {
+            return crate::os_net::error(libc::ENOENT);
+        };
+        if member.done.is_some() {
+            return crate::os_net::signal(6);
+        }
+        #[expect(clippy::unwrap_used, reason = "the set is live, so no replay")]
+        let socket = source(set.files, member.carrier).unwrap();
+        let out = std::slice::from_raw_parts_mut(buffer.data.add(buffer.len), room);
+        let files = set.files;
+        let taken = match (*files).sockets.shared_take_selected(socket, out, |_| {
+            set.members[&name].credit.unwrap_or(u64::MAX) as usize
+        }) {
+            SharedTaken::Readable { key, socket } => {
+                read_session(set, key, socket, out).unwrap_or(SharedTaken::Empty)
+            }
+            taken => taken,
+        };
+        match taken {
+            SharedTaken::Empty | SharedTaken::Readable { .. } => crate::os_net::signal(6),
+            SharedTaken::Bytes { key, len } => {
+                if let Some(credit) = set.members[&key].credit {
+                    set.credit(key, credit - len as u64);
+                }
+                (*operand).len = buffer.len + len;
+                Outcome {
+                    value: key,
+                    written: len as u64,
+                    ..Outcome::default()
+                }
+            }
+            SharedTaken::Ended { key } | SharedTaken::Failed { key, .. } => {
+                let errno = match taken {
+                    SharedTaken::Failed { errno, .. } => (errno as u32).max(1),
+                    _ => 0,
+                };
+                if let Some(member) = set.members.get_mut(&key) {
+                    member.done = Some(errno);
+                }
+                Outcome {
+                    value: key,
+                    ..Outcome::default()
+                }
+            }
+        }
+    }
+}
+
 unsafe fn take_live_and_record(
     set: &mut Set,
     out: &mut [u8],
@@ -383,7 +510,7 @@ unsafe fn take_live_and_record(
 /// The next piece of a live set. A TLS member's bytes come through its
 /// session, which may hold more than one take's worth.
 unsafe fn take_live(set: &mut Set, out: &mut [u8]) -> SharedTaken {
-    // SAFETY: the run pins its files, and a layered member has a session.
+    // SAFETY: the run pins its files.
     unsafe {
         let files = set.files;
         loop {
@@ -396,38 +523,47 @@ unsafe fn take_live(set: &mut Set, out: &mut [u8]) -> SharedTaken {
                     SharedTaken::Readable { key, socket } => (key, socket),
                     taken => return taken,
                 };
-            let fd = (*files).sockets.fd(socket);
-            #[expect(
-                clippy::unwrap_used,
-                reason = "a readable member here is layered, so it has a session"
-            )]
-            let stream = (*files).tls_sessions.get_mut(&(socket & !3)).unwrap();
-            let room = out
-                .len()
-                .min(set.members[&key].credit.unwrap_or(u64::MAX) as usize);
-            match stream.receive(fd, &mut out[..room]) {
-                // It read the socket dry: its next edge queues it again.
-                None => {}
-                Some(got) if got.error == IoError::OK && got.status == 0 && got.value != 0 => {
-                    (*files).sockets.shared_requeue(socket);
-                    return SharedTaken::Bytes {
-                        key,
-                        len: got.value as usize,
-                    };
-                }
-                Some(got) => {
-                    (*files).sockets.shared_finish(socket);
-                    return if got.error == IoError::OK && got.status == 0 {
-                        SharedTaken::Ended { key }
-                    } else {
-                        SharedTaken::Failed {
-                            key,
-                            errno: pack(got) as i32,
-                        }
-                    };
-                }
+            if let Some(taken) = read_session(set, key, socket, out) {
+                return taken;
             }
         }
+    }
+}
+
+/// Read the readable layered member `key` through its session. None when the
+/// session read the socket dry: its next edge queues it again.
+/// # Safety
+/// The run pins the set's files, and a layered member has a session.
+unsafe fn read_session(set: &Set, key: u64, socket: u64, out: &mut [u8]) -> Option<SharedTaken> {
+    // SAFETY: by the contract.
+    unsafe {
+        let files = set.files;
+        let fd = (*files).sockets.fd(socket);
+        #[expect(
+            clippy::unwrap_used,
+            reason = "a readable member here is layered, so it has a session"
+        )]
+        let stream = (*files).tls_sessions.get_mut(&(socket & !3)).unwrap();
+        let room = out
+            .len()
+            .min(set.members[&key].credit.unwrap_or(u64::MAX) as usize);
+        let got = stream.receive(fd, &mut out[..room])?;
+        if got.error == IoError::OK && got.status == 0 && got.value != 0 {
+            (*files).sockets.shared_requeue(socket);
+            return Some(SharedTaken::Bytes {
+                key,
+                len: got.value as usize,
+            });
+        }
+        (*files).sockets.shared_finish(socket);
+        Some(if got.error == IoError::OK && got.status == 0 {
+            SharedTaken::Ended { key }
+        } else {
+            SharedTaken::Failed {
+                key,
+                errno: pack(got) as i32,
+            }
+        })
     }
 }
 
@@ -450,39 +586,8 @@ pub(super) unsafe fn take_live_stamped(
                 SharedTaken::Readable { key, socket } => (key, socket),
                 taken => return (taken, stamp),
             };
-            let fd = (*files).sockets.fd(socket);
-            #[expect(
-                clippy::unwrap_used,
-                reason = "a readable member here is layered, so it has a session"
-            )]
-            let stream = (*files).tls_sessions.get_mut(&(socket & !3)).unwrap();
-            let room = out
-                .len()
-                .min(set.members[&key].credit.unwrap_or(u64::MAX) as usize);
-            match stream.receive(fd, &mut out[..room]) {
-                None => {}
-                Some(got) if got.error == IoError::OK && got.status == 0 && got.value != 0 => {
-                    (*files).sockets.shared_requeue(socket);
-                    return (
-                        SharedTaken::Bytes {
-                            key,
-                            len: got.value as usize,
-                        },
-                        None,
-                    );
-                }
-                Some(got) => {
-                    (*files).sockets.shared_finish(socket);
-                    let end = if got.error == IoError::OK && got.status == 0 {
-                        SharedTaken::Ended { key }
-                    } else {
-                        SharedTaken::Failed {
-                            key,
-                            errno: pack(got) as i32,
-                        }
-                    };
-                    return (end, None);
-                }
+            if let Some(taken) = read_session(set, key, socket, out) {
+                return (taken, None);
             }
         }
     }

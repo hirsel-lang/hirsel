@@ -24,11 +24,13 @@ use std::collections::{BTreeMap, HashMap};
 
 mod detach;
 mod local;
+mod members;
 mod read;
 pub use detach::{hirsel_core_host_shared_detach_reader, hirsel_core_host_shared_detach_writer};
 pub use read::{
     hirsel_core_host_shared_add, hirsel_core_host_shared_add_credit,
-    hirsel_core_host_shared_credit, hirsel_core_host_shared_remove, hirsel_core_host_shared_take,
+    hirsel_core_host_shared_credit, hirsel_core_host_shared_hints, hirsel_core_host_shared_remove,
+    hirsel_core_host_shared_take, hirsel_core_host_shared_take_selected,
 };
 mod served;
 #[cfg(feature = "sim-world")]
@@ -60,6 +62,9 @@ struct Member {
     credit: Option<u64>,
     /// A served socket's half: its calls stand in for readiness.
     served: Option<served::Reader>,
+    /// A credit-controlled socket of this process's poller, which a
+    /// selective receive can name and read alone.
+    selectable: bool,
 }
 
 /// TLS-2's guarded commit, which only a lent write half makes.
@@ -110,7 +115,7 @@ struct Set {
     /// The next thing to take publishes the note.
     armed: bool,
     ready: SharedReady,
-    members: BTreeMap<u64, Member>,
+    members: members::Members,
     writers: BTreeMap<u64, Writer>,
     served: served::Served,
     local: local::Local,
@@ -407,7 +412,7 @@ pub unsafe extern "C" fn hirsel_core_host_shared_receive(
             armed: true,
             served: served::Served::new(ready.clone()),
             ready,
-            members: BTreeMap::new(),
+            members: members::Members::default(),
             writers: BTreeMap::new(),
             local: Default::default(),
             #[cfg(feature = "sim-world")]

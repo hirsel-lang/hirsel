@@ -54,6 +54,11 @@ FILE_RING_TEST_CASES = {
         "bounded_short_read_before_eof_delivers_end",
         "shared_detach_done_or_eof_returns_terminal_and_preserves_residual",
         "shared_detach_under_load_preserves_every_byte_and_rejoins",
+    ]] + ["reactor::tests::shared_select_tests::" + case for case in [
+        "a_selected_end_is_delivered_once_on_each_backend",
+        "a_selected_take_reads_only_its_member_on_each_backend",
+        "hints_are_complete_distinct_and_nonconsuming_on_each_backend",
+        "hints_refuse_a_set_whose_ring_receive_runs_ahead",
     ]],
     "hirsel-core-rt-unittest": [
         "host::host::linux::file_tests::file_issuer_writes_and_reaps",
