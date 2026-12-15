@@ -1,12 +1,14 @@
-use super::overlay::{DependencyOverlay, DocOrigin, OverlayWarning, load_overlay};
+use super::overlay::{DependencyOverlay, DocOrigin, OverlayWarning, load_docs_overlay};
 use super::store::{DocsError, VerifiedSidecar};
 use super::{DocHeading, IndexRecord, extract_anchor_text, valid_dump_path};
 use hirsel_cli_args::{DocsOption, Request};
 use hirsel_cli_output::{
-    ContractMode, Diagnostic, DiagnosticKind, Effect, Envelope, Failure, RefusalCode, RetryPolicy,
+    ContractMode, Diagnostic, DiagnosticKind, Effect, Envelope, Failure, NextAction, RefusalCode,
+    RetryPolicy,
 };
+use hirsel_core_driver::diagnostics::spelling_distance;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write;
@@ -14,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 100;
+const MAX_SUGGESTIONS: usize = 5;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SearchHit {
@@ -67,30 +70,42 @@ pub struct DumpOutput {
 }
 
 pub(crate) fn run(request: Request<DocsOption>) -> i32 {
-    let command = request.command.name;
     let machine = request.options.contains(&DocsOption::Json);
-    let mut env = Envelope::read(command);
-    if command == "docs dump" {
-        env.contract = ContractMode::Execute;
-    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (mut env, human) = execute(&request, &cwd, VerifiedSidecar::open_current);
+    render(&mut env, machine, &human)
+}
+
+/// Runs one `hirsel docs` request from `cwd` and returns its envelope with the human stdout
+/// text. Overlay warnings travel as envelope diagnostics and miss suggestions as `next`
+/// actions, so machine stdout carries the envelope alone.
+pub(crate) fn execute(
+    request: &Request<DocsOption>,
+    cwd: &Path,
+    sidecar: impl FnOnce() -> Result<VerifiedSidecar, DocsError>,
+) -> (Envelope, String) {
+    let command = request.command.name;
+    let refuse = |err: DocsError, field: Option<&str>| {
+        (
+            build_error_envelope(command, &err, field, &[], &[]),
+            String::new(),
+        )
+    };
 
     let mut limit = DEFAULT_SEARCH_LIMIT;
     let mut section_filter: Option<String> = None;
     let mut package_store: Option<PathBuf> = None;
-
     for opt in &request.options {
         match opt {
             DocsOption::Json => {}
             DocsOption::DocsLimit(raw) => match raw.parse::<usize>() {
                 Ok(n) if (1..=MAX_SEARCH_LIMIT).contains(&n) => limit = n,
                 _ => {
-                    return fail_docs(
-                        &mut env,
+                    return refuse(
                         DocsError::Invalid(format!(
                             "--limit must be an integer between 1 and {MAX_SEARCH_LIMIT}, got `{raw}`"
                         )),
                         Some("limit"),
-                        machine,
                     );
                 }
             },
@@ -106,23 +121,17 @@ pub(crate) fn run(request: Request<DocsOption>) -> i32 {
             "docs dump" => "docs dump requires DIR",
             _ => "missing required operand",
         };
-        return fail_docs(
-            &mut env,
-            DocsError::Invalid(missing.to_owned()),
-            Some("arguments"),
-            machine,
-        );
+        return refuse(DocsError::Invalid(missing.to_owned()), Some("arguments"));
     };
 
-    let sidecar = match VerifiedSidecar::open_current() {
+    let sidecar = match sidecar() {
         Ok(sidecar) => sidecar,
-        Err(err) => return fail_docs(&mut env, err, None, machine),
+        Err(err) => return refuse(err, None),
     };
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     match command {
         "docs search" => {
-            let overlay = load_overlay(&cwd, package_store.as_deref());
+            let overlay = load_docs_overlay(cwd, package_store.as_deref());
             match execute_search(
                 &sidecar,
                 &overlay,
@@ -130,26 +139,51 @@ pub(crate) fn run(request: Request<DocsOption>) -> i32 {
                 section_filter.as_deref(),
                 limit,
             ) {
-                Ok(output) => render_search(&mut env, &output, &overlay.warnings, machine),
-                Err(err) => fail_docs(&mut env, err, None, machine),
+                Ok(output) => {
+                    let suggestions = if output.hits.is_empty() {
+                        suggest(&sidecar, &overlay, positional)
+                    } else {
+                        Vec::new()
+                    };
+                    let human = human_search(&output);
+                    (
+                        build_search_envelope(&output, &overlay.warnings, &suggestions),
+                        human,
+                    )
+                }
+                Err(err) => refuse(err, None),
             }
         }
         "docs show" => {
-            let overlay = load_overlay(&cwd, package_store.as_deref());
+            let overlay = load_docs_overlay(cwd, package_store.as_deref());
             match execute_show(&sidecar, &overlay, positional) {
-                Ok(output) => render_show(&mut env, &output, &overlay.warnings, machine),
-                Err(err) => fail_docs(&mut env, err, None, machine),
+                Ok(output) => {
+                    let human = human_show(&output);
+                    (build_show_envelope(&output, &overlay.warnings), human)
+                }
+                Err(err @ DocsError::NotFound(_)) => {
+                    let suggestions = suggest(&sidecar, &overlay, positional);
+                    (
+                        build_error_envelope(command, &err, None, &overlay.warnings, &suggestions),
+                        String::new(),
+                    )
+                }
+                Err(err) => refuse(err, None),
             }
         }
         "docs dump" => match execute_dump(&sidecar, Path::new(positional)) {
-            Ok(output) => render_dump(&mut env, &output, machine),
-            Err(err) => fail_docs(&mut env, err, None, machine),
+            Ok(output) => {
+                let human = format!(
+                    "dumped {} files ({} bytes) for {} to {}\n",
+                    output.files_written, output.bytes_written, output.release, output.destination
+                );
+                (build_dump_envelope(&output), human)
+            }
+            Err(err) => refuse(err, None),
         },
-        other => fail_docs(
-            &mut env,
+        other => refuse(
             DocsError::Invalid(format!("unsupported docs command `{other}`")),
             None,
-            machine,
         ),
     }
 }
@@ -312,7 +346,7 @@ pub(crate) fn score_record(
         }
     }
 
-    if rec.section != "dep" {
+    if !matches!(rec.section.as_str(), "dep" | "local") {
         score += 5;
     }
 
@@ -334,14 +368,13 @@ pub(crate) fn execute_show(
         None => (trimmed, None),
     };
 
-    if id.starts_with("dep/") {
+    let index = sidecar.load_index()?;
+    let Some(record) = index.records.iter().find(|r| r.id == id) else {
         let item = overlay
             .items
             .iter()
             .find(|item| item.document.id == id)
-            .ok_or_else(|| {
-                DocsError::NotFound(format!("unknown locked dependency document `{id}`"))
-            })?;
+            .ok_or_else(|| DocsError::NotFound(format!("unknown documentation ID `{id}`")))?;
         let (title, text) = slice_optional_anchor(&item.document, anchor)?;
         return Ok(ShowOutput {
             id: item.document.id.clone(),
@@ -349,19 +382,12 @@ pub(crate) fn execute_show(
             title,
             kind: item.document.kind.as_str(),
             source_path: item.document.source_path.clone(),
-            release: sidecar.manifest.tag.canonical().to_owned(),
+            release: index.release,
             origin: item.origin.clone(),
             headings: item.document.headings.clone(),
             text,
         });
-    }
-
-    let index = sidecar.load_index()?;
-    let record = index
-        .records
-        .iter()
-        .find(|r| r.id == id)
-        .ok_or_else(|| DocsError::NotFound(format!("unknown documentation ID `{id}`")))?;
+    };
 
     let section = sidecar.load_section(&record.section)?;
     let doc = section
@@ -403,6 +429,71 @@ fn slice_optional_anchor(
             Ok((heading.title.clone(), slice))
         }
     }
+}
+
+/// Up to five document IDs for a miss: near spellings of the written ID or its last
+/// segment first, then search matches for that segment.
+pub(crate) fn suggest(
+    sidecar: &VerifiedSidecar,
+    overlay: &DependencyOverlay,
+    written: &str,
+) -> Vec<String> {
+    let written = written.trim();
+    let written = written.split_once('#').map_or(written, |(id, _)| id);
+    let full = written.to_ascii_lowercase();
+    let leaf = full.rsplit('/').next().unwrap_or(&full).to_owned();
+    if leaf.is_empty() {
+        return Vec::new();
+    }
+    let Ok(index) = sidecar.load_index() else {
+        return Vec::new();
+    };
+    let ids = index
+        .records
+        .iter()
+        .map(|rec| &rec.id)
+        .chain(overlay.items.iter().map(|item| &item.record.id));
+    let limit = (leaf.chars().count() / 3).max(1);
+    let mut near: Vec<(usize, &String)> = ids
+        .filter_map(|id| {
+            let lower = id.to_ascii_lowercase();
+            let candidate = lower.rsplit('/').next().unwrap_or(&lower);
+            if lower == full || candidate.chars().count().abs_diff(leaf.chars().count()) > limit {
+                return None;
+            }
+            let distance = spelling_distance(&leaf, candidate);
+            (distance <= limit).then_some((distance, id))
+        })
+        .collect();
+    near.sort();
+    let mut out: Vec<String> = Vec::new();
+    for (_, id) in near {
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    if out.len() < MAX_SUGGESTIONS
+        && let Ok(found) = execute_search(sidecar, overlay, &leaf, None, MAX_SUGGESTIONS)
+    {
+        for hit in found.hits {
+            if hit.id.to_ascii_lowercase() != full && !out.contains(&hit.id) {
+                out.push(hit.id);
+            }
+        }
+    }
+    out.truncate(MAX_SUGGESTIONS);
+    out
+}
+
+fn suggestion_actions(suggestions: &[String]) -> Vec<NextAction> {
+    suggestions
+        .iter()
+        .map(|id| NextAction::Argv {
+            argv: vec!["hirsel".into(), "docs".into(), "show".into(), id.clone()],
+            method: None,
+            summary: Some("did you mean".into()),
+        })
+        .collect()
 }
 
 pub(crate) fn execute_dump(
@@ -508,52 +599,57 @@ pub(crate) fn execute_dump(
 pub(crate) fn build_search_envelope(
     output: &SearchOutput,
     warnings: &[OverlayWarning],
-) -> hirsel_envelope::Envelope<Value> {
+    suggestions: &[String],
+) -> Envelope {
     let mut env = Envelope::read("docs search");
     attach_overlay_warnings(&mut env, warnings);
+    env.next.extend(suggestion_actions(suggestions));
     env.set_result(json!(output));
     env.inner.normalize();
-    env.inner
+    env
 }
 
-pub(crate) fn build_show_envelope(
-    output: &ShowOutput,
-    warnings: &[OverlayWarning],
-) -> hirsel_envelope::Envelope<Value> {
+pub(crate) fn build_show_envelope(output: &ShowOutput, warnings: &[OverlayWarning]) -> Envelope {
     let mut env = Envelope::read("docs show");
     attach_overlay_warnings(&mut env, warnings);
     env.set_result(json!(output));
     env.inner.normalize();
-    env.inner
+    env
 }
 
-pub(crate) fn build_dump_envelope(output: &DumpOutput) -> hirsel_envelope::Envelope<Value> {
+pub(crate) fn build_dump_envelope(output: &DumpOutput) -> Envelope {
     let mut env = Envelope::read("docs dump");
     env.contract = ContractMode::Execute;
     env.set_outcome("Dumped", Effect::Committed);
     env.set_result(json!(output));
     env.inner.normalize();
-    env.inner
+    env
 }
 
 pub(crate) fn build_error_envelope(
     command: &'static str,
     err: &DocsError,
     field: Option<&str>,
-) -> hirsel_envelope::Envelope<Value> {
+    warnings: &[OverlayWarning],
+    suggestions: &[String],
+) -> Envelope {
     let mut env = Envelope::read(command);
     if command == "docs dump" {
         env.contract = ContractMode::Execute;
     }
-    env.fail(Failure::new(
-        err.refusal_code(),
-        err.exit_class(),
-        err,
-        RetryPolicy::None,
-        field.map(str::to_owned),
-    ));
+    attach_overlay_warnings(&mut env, warnings);
+    env.fail(
+        Failure::new(
+            err.refusal_code(),
+            err.exit_class(),
+            err,
+            RetryPolicy::None,
+            field.map(str::to_owned),
+        )
+        .with_next(suggestion_actions(suggestions)),
+    );
     env.inner.normalize();
-    env.inner
+    env
 }
 
 pub(crate) fn attach_overlay_warnings(env: &mut Envelope, warnings: &[OverlayWarning]) {
@@ -568,90 +664,67 @@ pub(crate) fn attach_overlay_warnings(env: &mut Envelope, warnings: &[OverlayWar
     }
 }
 
-fn render_search(
-    env: &mut Envelope,
-    output: &SearchOutput,
-    warnings: &[OverlayWarning],
-    machine: bool,
-) -> i32 {
-    attach_overlay_warnings(env, warnings);
-    if machine {
-        env.set_result(json!(output));
-        return env.render(true);
-    }
-    for warn in warnings {
-        eprintln!("warning: {}", warn.message);
-    }
+fn human_search(output: &SearchOutput) -> String {
     if output.hits.is_empty() {
-        println!("no matches for `{}`", output.query);
-        return 0;
+        return format!("no matches for `{}`\n", output.query);
     }
+    let mut text = String::new();
     for hit in &output.hits {
         let id_display = match &hit.matched_anchor {
             Some(anchor) => format!("{}#{anchor}", hit.id),
             None => hit.id.clone(),
         };
-        println!(
-            "{id_display}\t{}\t{}\t{} — {}",
+        text.push_str(&format!(
+            "{id_display}\t{}\t{}\t{} — {}\n",
             hit.kind,
             hit.origin.human_label(),
             hit.title,
             hit.summary
-        );
+        ));
     }
-    0
+    text
 }
 
-fn render_show(
-    env: &mut Envelope,
-    output: &ShowOutput,
-    warnings: &[OverlayWarning],
-    machine: bool,
-) -> i32 {
-    attach_overlay_warnings(env, warnings);
-    if machine {
-        env.set_result(json!(output));
-        return env.render(true);
-    }
-    for warn in warnings {
-        eprintln!("warning: {}", warn.message);
-    }
+fn human_show(output: &ShowOutput) -> String {
+    let mut text = String::new();
     if let Some(banner) = output.origin.banner() {
-        println!("{banner}\n");
+        text.push_str(&format!("{banner}\n\n"));
     }
-    print!("{}", output.text);
+    text.push_str(&output.text);
     if !output.text.ends_with('\n') {
-        println!();
+        text.push('\n');
     }
-    0
+    text
 }
 
-fn render_dump(env: &mut Envelope, output: &DumpOutput, machine: bool) -> i32 {
-    env.set_outcome("Dumped", Effect::Committed);
-    if machine {
-        env.set_result(json!(output));
-        return env.render(true);
-    }
-    println!(
-        "dumped {} files ({} bytes) for {} to {}",
-        output.files_written, output.bytes_written, output.release, output.destination
-    );
-    0
-}
-
-fn fail_docs(env: &mut Envelope, err: DocsError, field: Option<&str>, machine: bool) -> i32 {
-    env.fail(Failure::new(
-        err.refusal_code(),
-        err.exit_class(),
-        &err,
-        RetryPolicy::None,
-        field.map(str::to_owned),
-    ));
+/// Human mode: warnings, the error and miss suggestions on stderr; documents on stdout.
+fn render(env: &mut Envelope, machine: bool, human: &str) -> i32 {
     if machine {
         return env.render(true);
     }
-    let exit = env.inner.exit;
-    hirsel_cli_args::exits::admit(&env.inner.command, exit);
-    eprintln!("hirsel: {}: {err}", err.refusal_code());
-    exit
+    hirsel_cli_args::exits::admit(&env.command, env.exit);
+    for diagnostic in &env.diagnostics {
+        if diagnostic.severity == hirsel_cli_output::DiagnosticSeverity::Warning {
+            eprintln!("warning: {}", diagnostic.message);
+        }
+    }
+    if let Some(error) = &env.error {
+        eprintln!("hirsel: {}: {}", error.code, error.message);
+    }
+    print!("{human}");
+    eprint!("{}", human_suggestions(env));
+    env.exit
+}
+
+pub(crate) fn human_suggestions(env: &Envelope) -> String {
+    let mut text = String::new();
+    for next in &env.next {
+        if let NextAction::Argv { argv, .. } = next {
+            if text.is_empty() {
+                text.push_str("did you mean:\n");
+            }
+            text.push_str(&format!("  {}\n", argv.join(" ")));
+        }
+    }
+    text
 }

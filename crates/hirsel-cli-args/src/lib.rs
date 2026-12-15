@@ -711,10 +711,10 @@ commands! {
         exits Finite [Trust, Missing];
     "docs", "docs <search|show|dump>", "Search, view, and export signed offline documentation and symbol indexes.";
         Simple(NoOption), Namespace: HELP;
-    "docs search", "docs search QUERY [--section SECTION] [--limit N] [--package-store DIR] [--json]", "Search verified offline documentation and locally locked direct dependency declarations.";
+    "docs search", "docs search QUERY [--section SECTION] [--limit N] [--package-store DIR] [--json]", "Search verified offline documentation, the current package's saved declarations, and locally locked direct dependency declarations.";
         [DocsRead] Docs(DocsOption), One: DocsSection as Once, DocsLimit as Once, PackageStore as Once, Json as Once, HELP;
         exits Finite [Trust, Missing];
-    "docs show", "docs show ID [--package-store DIR] [--json]", "Show one verified offline document, #anchor subsection, or locked dependency declaration.";
+    "docs show", "docs show ID [--package-store DIR] [--json]", "Show one verified offline document, #anchor subsection, current-package declaration, or locked dependency declaration.";
         [DocsRead] Docs(DocsOption), One: PackageStore as Once, Json as Once, HELP;
         exits Finite [Trust, Missing];
     "docs dump", "docs dump DIR [--json]", "Export the verified built-in offline documentation corpus into a fresh directory.";

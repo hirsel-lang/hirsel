@@ -35,6 +35,12 @@ pub enum DocOrigin {
         root: Option<String>,
         trust: &'static str,
     },
+    Local {
+        package: String,
+        version: String,
+        dir: String,
+        trust: &'static str,
+    },
 }
 
 impl DocOrigin {
@@ -54,6 +60,7 @@ impl DocOrigin {
                 version,
                 ..
             } => format!("untrusted-dep:{alias} ({package} {version})"),
+            Self::Local { package, .. } => format!("local-unchecked:{package}"),
         }
     }
 
@@ -74,6 +81,14 @@ impl DocOrigin {
                     "[untrusted third-party dependency: alias `{alias}` -> {package} {version}{root_note}; public declarations only]"
                 ))
             }
+            Self::Local {
+                package,
+                version,
+                dir,
+                ..
+            } => Some(format!(
+                "[parsed unchecked local source: {package} {version} in `{dir}`; not type-checked; public declarations only]"
+            )),
         }
     }
 }
@@ -109,7 +124,16 @@ pub struct DependencyOverlay {
 }
 
 pub fn load_overlay(start_dir: &Path, package_store_override: Option<&Path>) -> DependencyOverlay {
-    load_dependencies(start_dir, package_store_override, None)
+    load(start_dir, package_store_override, None, false)
+}
+
+/// The `hirsel docs` overlay: the current package's saved public declarations, parsed but
+/// unchecked, followed by its direct locked dependencies.
+pub fn load_docs_overlay(
+    start_dir: &Path,
+    package_store_override: Option<&Path>,
+) -> DependencyOverlay {
+    load(start_dir, package_store_override, None, true)
 }
 
 pub(crate) fn load_dependencies(
@@ -117,14 +141,56 @@ pub(crate) fn load_dependencies(
     package_store_override: Option<&Path>,
     selected: Option<(&str, Option<&str>)>,
 ) -> DependencyOverlay {
+    load(start_dir, package_store_override, selected, false)
+}
+
+fn load(
+    start_dir: &Path,
+    package_store_override: Option<&Path>,
+    selected: Option<(&str, Option<&str>)>,
+    local: bool,
+) -> DependencyOverlay {
     let mut overlay = DependencyOverlay::default();
     let Some(discovered) = discover_manifests(start_dir, &mut overlay.warnings) else {
         return overlay;
     };
-    let Some(pkg) = discovered.package else {
+    let Some(pkg) = &discovered.package else {
         return overlay;
     };
+    let mut files_seen = 0usize;
+    let mut truncated = false;
+    if local {
+        load_local(
+            &discovered,
+            pkg,
+            &mut files_seen,
+            &mut truncated,
+            &mut overlay,
+        );
+    }
 
+    load_direct(
+        &discovered,
+        pkg,
+        package_store_override,
+        selected,
+        &mut files_seen,
+        &mut truncated,
+        &mut overlay,
+    );
+    overlay.note_truncated(truncated);
+    overlay
+}
+
+fn load_direct(
+    discovered: &DiscoveredManifests,
+    pkg: &hirsel_pkg::package_manifest::Package,
+    package_store_override: Option<&Path>,
+    selected: Option<(&str, Option<&str>)>,
+    files_seen: &mut usize,
+    truncated: &mut bool,
+    overlay: &mut DependencyOverlay,
+) {
     let mut direct: Vec<(String, Dependency)> = Vec::new();
     for (alias, dep) in &pkg.dependencies {
         let resolved = match dep {
@@ -140,7 +206,7 @@ pub(crate) fn load_dependencies(
         direct.push((alias.clone(), resolved));
     }
     if direct.is_empty() {
-        return overlay;
+        return;
     }
 
     let lock_path = discovered.workspace_dir.join(package_lock::NAME);
@@ -150,22 +216,22 @@ pub(crate) fn load_dependencies(
             overlay.warnings.push(OverlayWarning {
                 field: Some("hirsel.lock".into()),
                 message: format!(
-                    "no {} found at {}; showing built-in docs only (run `hirsel lock` to lock dependencies)",
+                    "no {} found at {}; dependency docs are unavailable (run `hirsel lock` to lock dependencies)",
                     package_lock::NAME,
                     lock_path.display()
                 ),
             });
-            return overlay;
+            return;
         }
         Err(err) => {
             overlay.warnings.push(OverlayWarning {
                 field: Some("hirsel.lock".into()),
                 message: format!(
-                    "unable to read {}: {err}; showing built-in docs only",
+                    "unable to read {}: {err}; dependency docs are unavailable",
                     lock_path.display()
                 ),
             });
-            return overlay;
+            return;
         }
     };
 
@@ -175,11 +241,11 @@ pub(crate) fn load_dependencies(
             overlay.warnings.push(OverlayWarning {
                 field: Some("hirsel.lock".into()),
                 message: format!(
-                    "ignoring unreadable {}: {err}; showing built-in docs only",
+                    "ignoring unreadable {}: {err}; dependency docs are unavailable",
                     lock_path.display()
                 ),
             });
-            return overlay;
+            return;
         }
     };
 
@@ -197,8 +263,6 @@ pub(crate) fn load_dependencies(
         })
         .flatten();
 
-    let mut files_seen = 0usize;
-    let mut truncated = false;
     for (alias, dep) in direct {
         if selected.is_some_and(|(target, _)| alias != target) {
             continue;
@@ -261,16 +325,21 @@ pub(crate) fn load_dependencies(
                     .map(str::to_owned);
                 let mut sources: Vec<(Vec<String>, String, String)> = Vec::new();
                 for (rel_path, source) in &lib.content.files {
-                    if files_seen >= MAX_OVERLAY_FILES {
-                        truncated = true;
+                    if *files_seen >= MAX_OVERLAY_FILES {
+                        *truncated = true;
                         break;
                     }
-                    files_seen += 1;
+                    *files_seen += 1;
                     if let Ok(text) = std::str::from_utf8(&source.bytes) {
                         sources.push((source.module.clone(), rel_path.clone(), text.to_owned()));
                     }
                 }
-                extract_package_overlay(&alias, &origin, &sources, &mut overlay.items);
+                extract_package_overlay(
+                    &Scope::dependency(&alias),
+                    &origin,
+                    &sources,
+                    &mut overlay.items,
+                );
             }
             RowKind::Member { version, dir, .. } => {
                 let Some(member_root) = contained_subdir(&discovered.workspace_dir, dir) else {
@@ -331,11 +400,11 @@ pub(crate) fn load_dependencies(
                 }
                 let mut sources = Vec::new();
                 for (rel_file, module_path) in &member_pkg.sources {
-                    if files_seen >= MAX_OVERLAY_FILES {
-                        truncated = true;
+                    if *files_seen >= MAX_OVERLAY_FILES {
+                        *truncated = true;
                         break;
                     }
-                    files_seen += 1;
+                    *files_seen += 1;
                     let Some(full) = contained_subdir(&member_root, rel_file) else {
                         continue;
                     };
@@ -345,18 +414,89 @@ pub(crate) fn load_dependencies(
                         sources.push((module_path.clone(), rel_file.clone(), text));
                     }
                 }
-                extract_package_overlay(&alias, &origin, &sources, &mut overlay.items);
+                extract_package_overlay(
+                    &Scope::dependency(&alias),
+                    &origin,
+                    &sources,
+                    &mut overlay.items,
+                );
             }
         }
     }
+}
 
-    if truncated {
-        overlay.warnings.push(OverlayWarning {
-            field: Some("hirsel.lock".into()),
-            message: format!("dependency overlay reached its {MAX_OVERLAY_FILES}-file limit"),
-        });
+impl DependencyOverlay {
+    fn note_truncated(&mut self, truncated: bool) {
+        if truncated {
+            self.warnings.push(OverlayWarning {
+                field: Some("hirsel.lock".into()),
+                message: format!("docs overlay reached its {MAX_OVERLAY_FILES}-file limit"),
+            });
+        }
     }
-    overlay
+}
+
+/// Reads the current package's saved sources and extracts their public declarations
+/// syntactically. Nothing here is type-checked, so a file with a type error still answers,
+/// while a file that cannot be read or parsed is omitted with a warning naming it.
+fn load_local(
+    discovered: &DiscoveredManifests,
+    pkg: &hirsel_pkg::package_manifest::Package,
+    files_seen: &mut usize,
+    truncated: &mut bool,
+    overlay: &mut DependencyOverlay,
+) {
+    let dir = discovered
+        .package_dir
+        .strip_prefix(&discovered.workspace_dir)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map_or_else(|| ".".to_owned(), |rel| rel.display().to_string());
+    let origin = DocOrigin::Local {
+        package: pkg.id.to_string(),
+        version: pkg.version.to_string(),
+        dir: dir.clone(),
+        trust: "parsed_unchecked_local",
+    };
+    let mut omit = |location: &str, reason: String| {
+        overlay.warnings.push(OverlayWarning {
+            field: Some(location.to_owned()),
+            message: format!("omitted local source `{location}` from docs: {reason}"),
+        });
+    };
+    let mut sources = Vec::new();
+    for (rel_file, module_path) in &pkg.sources {
+        if *files_seen >= MAX_OVERLAY_FILES {
+            *truncated = true;
+            break;
+        }
+        *files_seen += 1;
+        let location = if dir == "." {
+            rel_file.clone()
+        } else {
+            format!("{dir}/{rel_file}")
+        };
+        let Some(full) = contained_subdir(&discovered.package_dir, rel_file) else {
+            omit(&location, "path escapes the package directory".into());
+            continue;
+        };
+        match read_regular_nofollow(&full, MAX_SOURCE_BYTES) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => sources.push((module_path.clone(), location, text)),
+                Err(_) => omit(&location, "source is not UTF-8".into()),
+            },
+            Ok(None) => omit(&location, "file is missing".into()),
+            Err(err) => omit(&location, err.to_string()),
+        }
+    }
+    for (location, reason) in extract_package_overlay(
+        &Scope::local(&pkg.id.name),
+        &origin,
+        &sources,
+        &mut overlay.items,
+    ) {
+        omit(&location, reason);
+    }
 }
 
 fn locked_source(workspace: &Path, member: &str, path: &str) -> Option<String> {
@@ -384,6 +524,7 @@ fn read_locked_published(
 
 struct DiscoveredManifests {
     workspace_dir: PathBuf,
+    package_dir: PathBuf,
     package: Option<hirsel_pkg::package_manifest::Package>,
     workspace_deps: BTreeMap<String, Dependency>,
 }
@@ -438,13 +579,15 @@ fn discover_manifests(
     }
 
     match (first_pkg, workspace) {
-        (Some((_, pkg)), Some((ws_dir, ws_deps))) => Some(DiscoveredManifests {
+        (Some((pkg_dir, pkg)), Some((ws_dir, ws_deps))) => Some(DiscoveredManifests {
             workspace_dir: ws_dir,
+            package_dir: pkg_dir,
             package: Some(pkg),
             workspace_deps: ws_deps,
         }),
         (Some((pkg_dir, pkg)), None) => Some(DiscoveredManifests {
-            workspace_dir: pkg_dir,
+            workspace_dir: pkg_dir.clone(),
+            package_dir: pkg_dir,
             package: Some(pkg),
             workspace_deps: BTreeMap::new(),
         }),
@@ -452,26 +595,94 @@ fn discover_manifests(
     }
 }
 
+/// Where extracted declarations live in the docs namespace. Dependencies sit under
+/// `dep/<alias>/` and keep extracting what parses; the current package sits under
+/// `local/` and omits any file with a syntax error, so a sibling's declarations still answer.
+struct Scope {
+    id_prefix: String,
+    title_prefix: String,
+    section: &'static str,
+    root_module: String,
+    dependency: Option<String>,
+}
+
+impl Scope {
+    fn dependency(alias: &str) -> Self {
+        Self {
+            id_prefix: format!("dep/{alias}"),
+            title_prefix: format!("{alias}/"),
+            section: "dep",
+            root_module: alias.to_owned(),
+            dependency: Some(alias.to_owned()),
+        }
+    }
+
+    fn local(package: &str) -> Self {
+        Self {
+            id_prefix: "local".to_owned(),
+            title_prefix: String::new(),
+            section: "local",
+            root_module: package.rsplit('/').next().unwrap_or(package).to_owned(),
+            dependency: None,
+        }
+    }
+
+    fn source_path(&self, location: &str, line: Option<usize>) -> String {
+        match (&self.dependency, line) {
+            (Some(alias), _) => format!("dep:{alias}"),
+            (None, Some(line)) => format!("{location}:{line}"),
+            (None, None) => location.to_owned(),
+        }
+    }
+}
+
+struct Declaration {
+    name: String,
+    kind: &'static str,
+    signature: String,
+    doc: Option<String>,
+    location: String,
+    line: usize,
+}
+
+/// Extracts public declarations into `out` and returns the local files omitted because they
+/// do not parse, each with its first error.
 fn extract_package_overlay(
-    alias: &str,
+    scope: &Scope,
     origin: &DocOrigin,
     sources: &[(Vec<String>, String, String)],
     out: &mut Vec<OverlaidDoc>,
-) {
+) -> Vec<(String, String)> {
     struct Module {
         doc: Option<String>,
-        declarations: Vec<(String, &'static str, String, Option<String>)>,
+        location: String,
+        declarations: Vec<Declaration>,
     }
     let mut by_module: BTreeMap<String, Module> = BTreeMap::new();
     let mut symbols = Symbols::default();
+    let mut omitted = Vec::new();
 
-    for (module_path, _rel_file, text) in sources {
+    for (module_path, location, text) in sources {
         let mod_name = if module_path.is_empty() {
-            alias.to_owned()
+            scope.root_module.clone()
         } else {
             module_path.join("/")
         };
         let parsed = parse(text, ParseMode::Source, &mut symbols);
+        if scope.dependency.is_none() {
+            if let Some(refusal) = &parsed.resource_refusal {
+                omitted.push((location.clone(), format!("{refusal:?}")));
+                continue;
+            }
+            if let Some(error) = parsed.diagnostics.first() {
+                let line = line_of(text, error.primary.start as usize);
+                omitted.push((
+                    location.clone(),
+                    format!("line {line}: {} ({})", error.message, error.rule),
+                ));
+                continue;
+            }
+        }
         let module = by_module.entry(mod_name).or_insert_with(|| Module {
             doc: parsed
                 .syntax
@@ -479,8 +690,17 @@ fn extract_package_overlay(
                 .ok()
                 .flatten()
                 .map(|doc| doc.text),
+            location: location.clone(),
             declarations: Vec::new(),
         });
+        if scope.dependency.is_none() && module.doc.is_none() {
+            module.doc = parsed
+                .syntax
+                .module_doc()
+                .ok()
+                .flatten()
+                .map(|doc| doc.text);
+        }
         for item in parsed.syntax.items() {
             let root = item.tree.node(item.root);
             let children = item.tree.children(item.root);
@@ -513,37 +733,69 @@ fn extract_package_overlay(
             let opaque = children
                 .iter()
                 .any(|&child| item.tree.node(child).kind == NodeKind::Opaque);
-            let sig = signature(item, def_kind, opaque).to_owned();
-            let doc = doc_comment(item);
-            module
-                .declarations
-                .push((name.to_owned(), kind_str, sig, doc));
+            module.declarations.push(Declaration {
+                name: name.to_owned(),
+                kind: kind_str,
+                signature: signature(item, def_kind, opaque).to_owned(),
+                doc: doc_comment(item),
+                location: location.clone(),
+                line: line_of(text, start),
+            });
         }
     }
 
     let pkg_label = match origin {
-        DocOrigin::Dependency { package, .. } => Some(package.clone()),
+        DocOrigin::Dependency { package, .. } | DocOrigin::Local { package, .. } => {
+            Some(package.clone())
+        }
         DocOrigin::Builtin { .. } => None,
     };
+    let local = scope.dependency.is_none();
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
 
     for (
         mod_name,
         Module {
             doc,
+            location: mod_location,
             declarations: decls,
         },
     ) in by_module
     {
-        let mod_id = format!("dep/{alias}/{mod_name}");
-        let mut mod_md = format!("# `{alias}/{mod_name}`\n\n");
+        let prefix = &scope.id_prefix;
+        let title_prefix = &scope.title_prefix;
+        let mod_id = format!("{prefix}/{mod_name}");
+        let mut mod_md = format!("# `{title_prefix}{mod_name}`\n\n");
         if let Some(doc) = &doc {
             mod_md.push_str(doc);
             mod_md.push_str("\n\n");
         }
-        for (name, kind_str, sig, doc) in &decls {
-            let sym_id = format!("dep/{alias}/{mod_name}/{name}");
-            let mut sym_md =
-                format!("# `{alias}/{mod_name}/{name}` ({kind_str})\n\n```hirsel\n{sig}\n```\n");
+        let mut listed = 0usize;
+        for decl in &decls {
+            let Declaration {
+                name,
+                kind: kind_str,
+                signature: sig,
+                doc,
+                location,
+                line,
+            } = decl;
+            let sym_id = format!("{prefix}/{mod_name}/{name}");
+            let at = format!("{location}:{line}");
+            if local && let Some(first) = seen.get(&sym_id) {
+                omitted.push((
+                    location.clone(),
+                    format!("duplicate declaration `{mod_name}/{name}` at line {line}; showing the one at {first}"),
+                ));
+                continue;
+            }
+            seen.insert(sym_id.clone(), at.clone());
+            let title = format!("{title_prefix}{mod_name}/{name}");
+            let mut sym_md = format!("# `{title}` ({kind_str})\n\n");
+            if local {
+                sym_md.push_str(&format!("Declared at `{at}`.\n\n"));
+            }
+            sym_md.push_str(&format!("```hirsel\n{sig}\n```\n"));
             if let Some(doc_text) = doc {
                 sym_md.push('\n');
                 sym_md.push_str(doc_text);
@@ -554,18 +806,25 @@ fn extract_package_overlay(
                 |d| truncate_chars(d.lines().next().unwrap_or(sig), 220),
             );
             let keywords = extract_keywords(
-                &[alias, &mod_name, name, sig, doc.as_deref().unwrap_or("")],
+                &[
+                    &scope.root_module,
+                    &mod_name,
+                    name,
+                    sig,
+                    doc.as_deref().unwrap_or(""),
+                ],
                 24,
             );
             let headings = parse_headings(&sym_md);
+            let source_path = scope.source_path(location, Some(*line));
             out.push(OverlaidDoc {
                 record: IndexRecord {
                     id: sym_id.clone(),
-                    section: "dep".into(),
+                    section: scope.section.into(),
                     kind: DocKind::Symbol,
-                    title: format!("{alias}/{mod_name}/{name}"),
+                    title: title.clone(),
                     summary,
-                    source_path: format!("dep:{alias}"),
+                    source_path: source_path.clone(),
                     dump_path: String::new(),
                     package: pkg_label.clone(),
                     signature: Some(sig.clone()),
@@ -574,38 +833,36 @@ fn extract_package_overlay(
                 },
                 document: DocDocument {
                     id: sym_id,
-                    title: format!("{alias}/{mod_name}/{name}"),
+                    title,
                     kind: DocKind::Symbol,
-                    source_path: format!("dep:{alias}"),
+                    source_path,
                     dump_path: String::new(),
                     text: sym_md,
                     headings,
                 },
                 origin: origin.clone(),
             });
+            listed += 1;
             mod_md.push_str(&format!("- `{name}` (`{kind_str}`): `{sig}`\n"));
         }
 
         let mod_headings = parse_headings(&mod_md);
         let doc = doc.as_deref().unwrap_or("");
         let mod_summary = doc.lines().next().map_or_else(
-            || {
-                format!(
-                    "{} public declarations in `{alias}/{mod_name}`.",
-                    decls.len()
-                )
-            },
+            || format!("{listed} public declarations in `{title_prefix}{mod_name}`."),
             |line| truncate_chars(line, 220),
         );
-        let mod_keywords = extract_keywords(&[alias, &mod_name, &mod_summary, doc], 24);
+        let mod_keywords =
+            extract_keywords(&[&scope.root_module, &mod_name, &mod_summary, doc], 24);
+        let source_path = scope.source_path(&mod_location, None);
         out.push(OverlaidDoc {
             record: IndexRecord {
                 id: mod_id.clone(),
-                section: "dep".into(),
+                section: scope.section.into(),
                 kind: DocKind::Module,
-                title: format!("{alias}/{mod_name}"),
+                title: format!("{title_prefix}{mod_name}"),
                 summary: mod_summary,
-                source_path: format!("dep:{alias}"),
+                source_path: source_path.clone(),
                 dump_path: String::new(),
                 package: pkg_label.clone(),
                 signature: None,
@@ -614,9 +871,9 @@ fn extract_package_overlay(
             },
             document: DocDocument {
                 id: mod_id,
-                title: format!("{alias}/{mod_name}"),
+                title: format!("{title_prefix}{mod_name}"),
                 kind: DocKind::Module,
-                source_path: format!("dep:{alias}"),
+                source_path,
                 dump_path: String::new(),
                 text: mod_md,
                 headings: mod_headings,
@@ -624,6 +881,19 @@ fn extract_package_overlay(
             origin: origin.clone(),
         });
     }
+    if !local {
+        omitted.clear();
+    }
+    omitted
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    let end = offset.min(text.len());
+    text.as_bytes()[..end]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
 fn contained_subdir(root: &Path, relative: &str) -> Option<PathBuf> {

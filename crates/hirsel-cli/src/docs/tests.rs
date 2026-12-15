@@ -475,7 +475,7 @@ fn docs_search_show_dump_and_v2_json_envelope_laws() {
 
     let rule_hits = execute_search(&sidecar, &empty_overlay, "OWN-7", None, 10).unwrap();
     assert_eq!(rule_hits.hits[0].id, "rule/OWN-7");
-    let search_env = build_search_envelope(&rule_hits, &[]);
+    let search_env = build_search_envelope(&rule_hits, &[], &[]);
     assert_valid_docs_envelope(&search_env, "docs search", 0);
 
     let sym_hits =
@@ -529,7 +529,7 @@ fn docs_search_show_dump_and_v2_json_envelope_laws() {
 
     let overwrite_err = execute_dump(&sidecar, &dump_dir).unwrap_err();
     assert!(matches!(overwrite_err, DocsError::Invalid(_)));
-    let err_env = build_error_envelope("docs dump", &overwrite_err, Some("arguments"));
+    let err_env = build_error_envelope("docs dump", &overwrite_err, Some("arguments"), &[], &[]);
     assert_valid_docs_envelope(&err_env, "docs dump", 2);
 
     for (err, expected_exit, expected_code) in [
@@ -545,7 +545,7 @@ fn docs_search_show_dump_and_v2_json_envelope_laws() {
             "integrity_failure",
         ),
     ] {
-        let env = build_error_envelope("docs search", &err, None);
+        let env = build_error_envelope("docs search", &err, None, &[], &[]);
         let doc = assert_valid_docs_envelope(&env, "docs search", expected_exit);
         assert_eq!(doc["error"]["code"], expected_code);
     }
@@ -766,7 +766,7 @@ fn locked_dependency_overlay_is_read_only_labels_third_party_and_never_loads_pro
 
     let builtin_hits = execute_search(&sidecar, &overlay, "OWN-7", None, 10).unwrap();
     assert_eq!(builtin_hits.hits[0].id, "rule/OWN-7");
-    let env = build_search_envelope(&builtin_hits, &overlay.warnings);
+    let env = build_search_envelope(&builtin_hits, &overlay.warnings, &[]);
     let doc = assert_valid_docs_envelope(&env, "docs search", 0);
     assert_eq!(doc["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(doc["diagnostics"][0]["severity"], "warning");
@@ -932,4 +932,5 @@ fn docs_release_prefix_and_homebrew_libexec_symlink_lookup_parity() {
 }
 
 mod discovery;
+mod local;
 mod offline;

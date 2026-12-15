@@ -2987,12 +2987,14 @@ before bounded zstd decompression.
 - **`hirsel docs search QUERY [--section SECTION] [--limit N] [--package-store DIR] [--json]`**:
   ranks matches deterministically across `index.zst` (allowlisted guides, language/system
   specifications, diagnostic rules and examples, launch settings, and checked `core@1`,
-  `std@1`, `store@1`, `runner@1` symbol interfaces) plus the read-only overlay of direct
-  locally locked dependencies. `--limit` defaults to `20` (range `1..=100`).
+  `std@1`, `store@1`, `runner@1` symbol interfaces) plus the read-only overlays of the
+  current package and its direct locally locked dependencies. `--limit` defaults to `20`
+  (range `1..=100`). `--section local` or `--section dep` restricts results to one overlay.
 - **`hirsel docs show ID [--package-store DIR] [--json]`**: prints one verified built-in
-  document (`ID`), one heading subsection (`ID#anchor`), or one overlaid dependency
-  declaration (`dep/<alias>/<module>` or `dep/<alias>/<module>/<name>`). Only the single
-  section bundle holding `ID` is verified and decompressed.
+  document (`ID`), one heading subsection (`ID#anchor`), one current-package declaration
+  (`local/<module>` or `local/<module>/<name>`), or one overlaid dependency declaration
+  (`dep/<alias>/<module>` or `dep/<alias>/<module>/<name>`). Only the single section bundle
+  holding `ID` is verified and decompressed. A verified built-in ID always takes precedence.
 - **`hirsel docs dump DIR [--json]`**: stages and atomically writes all verified built-in
   sidecar documents (with validated relative paths and `MANIFEST.json`) into a fresh
   directory `DIR`. Existing paths are refused with exit `2`. Third-party dependencies are
@@ -3006,10 +3008,33 @@ built-in documentation stays usable. Third-party prose files (`README.md`, `USAG
 `AGENTS.md`) are excluded from `search`, `show` and `dump`. Every overlaid dependency entry
 is labeled `untrusted_third_party` with its alias, package identity, version, and content root.
 
+Inside a package, `search` and `show` also answer from the current package's saved
+sources, including a workspace member found from any directory below it. The overlay
+needs no `hirsel.lock`, no dependency bytes, and no successful check: it parses each file
+listed in the package's `sources` and extracts its public declarations with their
+signatures, `///` comments, module comments, and location (`source_path` is
+`<path>:<line>`, relative to the workspace root, or to the package root outside a
+workspace). It never type-checks, so a file with a type error still answers. A file that
+cannot be read or parsed is omitted; its valid siblings still answer, and a warning names
+the omitted file and its first syntax error. When two files declare the same
+`<module>/<name>`, the first in path order answers and a warning names the other. Every
+current-package entry is labeled with origin `kind: local`, its package identity, version,
+directory, and `trust: parsed_unchecked_local`; human output marks it
+`local-unchecked:<package>` in `search` and with a "parsed unchecked local source" banner in
+`show`. It is never presented as verified: `hirsel inspect --interface` remains the checked
+interface, and `dump` writes only the verified built-in corpus.
+
+When `show` cannot find an `ID`, or `search` finds nothing, the command suggests up to five
+document IDs: near spellings of the ID's last segment first, then search matches for it.
+Human output prints them after `did you mean:` on stderr. With `--json`, each is a `next`
+action `{"kind": "argv", "argv": ["hirsel", "docs", "show", ID], "summary": "did you
+mean"}`, so stdout holds only the envelope. A miss on `show` keeps exit `1` and `search`
+keeps exit `0`.
+
 With `--json`, all three commands emit the canonical `v: 2` envelope (`docs search` and
 `docs show` use contract `read`; `docs dump` uses contract `execute` with effect
-`committed`). Non-fatal overlay notices appear in top-level `diagnostics` with severity
-`warning`. Distinct offline failures use dedicated codes and exit statuses:
+`committed`). Non-fatal overlay notices, including omitted local files, appear in
+top-level `diagnostics` with severity `warning`. Distinct offline failures use dedicated codes and exit statuses:
 
 | Condition | `error.code` | Exit |
 | --- | --- | --- |

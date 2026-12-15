@@ -134,7 +134,7 @@ fn two_concurrent_signed_versions_match_own_sidecar_across_archive_and_homebrew_
     .unwrap();
     assert!(matches!(swapped, DocsError::Mismatch(_)));
     let swapped_doc = assert_valid_docs_envelope(
-        &build_error_envelope("docs search", &swapped, None),
+        &build_error_envelope("docs search", &swapped, None, &[], &[]),
         "docs search",
         1,
     );
@@ -161,7 +161,7 @@ fn two_concurrent_signed_versions_match_own_sidecar_across_archive_and_homebrew_
             .unwrap();
     assert!(matches!(tampered, DocsError::Integrity(_)));
     let tampered_doc = assert_valid_docs_envelope(
-        &build_error_envelope("docs search", &tampered, None),
+        &build_error_envelope("docs search", &tampered, None, &[], &[]),
         "docs search",
         6,
     );
@@ -176,7 +176,7 @@ fn two_concurrent_signed_versions_match_own_sidecar_across_archive_and_homebrew_
             .unwrap();
     assert!(matches!(corrupt, DocsError::Integrity(_)));
     let corrupt_doc = assert_valid_docs_envelope(
-        &build_error_envelope("docs search", &corrupt, None),
+        &build_error_envelope("docs search", &corrupt, None, &[], &[]),
         "docs search",
         6,
     );
@@ -190,7 +190,7 @@ fn two_concurrent_signed_versions_match_own_sidecar_across_archive_and_homebrew_
             .unwrap();
     assert!(matches!(missing, DocsError::Missing(_)));
     let missing_doc = assert_valid_docs_envelope(
-        &build_error_envelope("docs search", &missing, None),
+        &build_error_envelope("docs search", &missing, None, &[], &[]),
         "docs search",
         66,
     );
