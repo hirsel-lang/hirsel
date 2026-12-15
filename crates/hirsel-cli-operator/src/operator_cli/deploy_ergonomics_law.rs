@@ -480,6 +480,7 @@ fn saved_plan_approve_and_auto_approve_populate_held_paths() {
                         pause: Pause::NotStarted,
                         fetch_ns: None,
                         assemble_ns: None,
+                        work: None,
                         preview: Preview::default(),
                     },
                 ),

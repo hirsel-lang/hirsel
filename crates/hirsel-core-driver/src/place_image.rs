@@ -26,6 +26,9 @@ pub use describe::{
 };
 #[path = "place_image/build_identity.rs"]
 mod build_identity;
+#[path = "place_image/installed.rs"]
+mod installed;
+use installed::{installed_std_library, packed_libraries};
 #[path = "place_image/roots.rs"]
 mod roots;
 pub use build_identity::packed_build_key;
@@ -940,6 +943,7 @@ fn assemble_place_closure(
     };
     counters.source_map_rebased = 0;
     members.reads.report();
+    crate::meter::trace::count(crate::meter::trace::APP_OBJECTS_COMPILED, compiled as u64);
     let product = BuildProduct {
         debug_file: None,
         private_variants: 0,
@@ -972,28 +976,6 @@ fn assemble_place_closure(
             error,
         }),
     }
-}
-
-fn installed_std_library(compiler: hirsel_core_ids::CompilerIdentity) -> Option<PathBuf> {
-    let executable = hirsel_host_tools::compiler_executable().ok()?;
-    let installed = crate::installation::Installed::discover(&executable).ok()??;
-    installed
-        .product(compiler, "std")
-        .ok()?
-        .map(|image| image.store_root())
-}
-
-fn packed_libraries(target: &str, prepared: &[ContentHash]) -> Vec<(PathBuf, ContentHash)> {
-    if prepared.is_empty() {
-        return Vec::new();
-    }
-    hirsel_host_tools::compiler_executable()
-        .and_then(|path| crate::installation::Installed::discover(&path))
-        .ok()
-        .flatten()
-        .map_or_else(Vec::new, |install| {
-            install.packed_library_directories(target, prepared)
-        })
 }
 
 pub use hirsel_core_eval::PlaceProgram as EvaluatorPlace;

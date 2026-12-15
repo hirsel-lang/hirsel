@@ -1,5 +1,20 @@
 use super::*;
 
+impl Wire for Work {
+    fn put(&self, w: &mut Writer) {
+        w.u64(self.app_partitions_lowered);
+        w.u64(self.installed_object_reads);
+        w.u64(self.std_lowered);
+    }
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            app_partitions_lowered: r.u64()?,
+            installed_object_reads: r.u64()?,
+            std_lowered: r.u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TailOutcome {
     Records {
@@ -429,13 +444,21 @@ session_wire!(Event, "event tag", w, r;
         Summary::get(r)?,
         r.string()?,
     ),
-    15 => Assembled(a, key, digest, fetch, assembly) {
+    15 => Assembled(a, key, digest, fetch, assembly, work) {
         a.put(w);
         w.bytes(key);
         w.bytes(digest);
         w.u64(*fetch);
         w.u64(*assembly);
-    } => Self::Assembled(Attempt::get(r)?, r.bytes()?, r.bytes()?, r.u64()?, r.u64()?),
+        work.put(w);
+    } => Self::Assembled(
+        Attempt::get(r)?,
+        r.bytes()?,
+        r.bytes()?,
+        r.u64()?,
+        r.u64()?,
+        Work::get(r)?,
+    ),
     16 => AdmissionFailed(a, failure) {
         a.put(w);
         let (tag, why) = match failure {
@@ -497,9 +520,9 @@ session_wire!(Event, "event tag", w, r;
         a.put(w);
         reply.put(w);
     } => Self::CutoverResult(Child::get(r)?, Attempt::get(r)?, HostReply::get(r)?),
-    18 => RecoveredAssembly(a,k,d,f,b,proof) {
-        a.put(w); w.bytes(k); w.bytes(d); w.u64(*f); w.u64(*b); w.bytes(proof);
-    } => Self::RecoveredAssembly(Attempt::get(r)?,r.bytes()?,r.bytes()?,r.u64()?,r.u64()?,r.bytes()?),
+    18 => RecoveredAssembly(a,k,d,f,b,work,proof) {
+        a.put(w); w.bytes(k); w.bytes(d); w.u64(*f); w.u64(*b); work.put(w); w.bytes(proof);
+    } => Self::RecoveredAssembly(Attempt::get(r)?,r.bytes()?,r.bytes()?,r.u64()?,r.u64()?,Work::get(r)?,r.bytes()?),
     19 => StoreDeleted(name) { w.bytes(name.as_bytes()); } => Self::StoreDeleted(r.string()?),
     20 => PlacesAsked(child, n, param, frame) {
         child.put(w);
@@ -628,9 +651,9 @@ session_wire!(Event, "event tag", w, r;
     50 => PlacesCancelled(child, n) { child.put(w); w.u64(*n); }
         => Self::PlacesCancelled(Child::get(r)?, r.u64()?),
     53 => AssetsAccepted(a) { a.put(w); } => Self::AssetsAccepted(Attempt::get(r)?),
-    54 => DescribedAssembly(a, key, digest, fetch, assembly, description) {
-        a.put(w); w.bytes(key); w.bytes(digest); w.u64(*fetch); w.u64(*assembly); w.bytes(description);
-    } => Self::DescribedAssembly(Attempt::get(r)?, r.bytes()?, r.bytes()?, r.u64()?, r.u64()?, r.bytes()?),
+    54 => DescribedAssembly(a, key, digest, fetch, assembly, work, description) {
+        a.put(w); w.bytes(key); w.bytes(digest); w.u64(*fetch); w.u64(*assembly); work.put(w); w.bytes(description);
+    } => Self::DescribedAssembly(Attempt::get(r)?, r.bytes()?, r.bytes()?, r.u64()?, r.u64()?, Work::get(r)?, r.bytes()?),
     55 => PackagesStaged(a) { a.put(w); } => Self::PackagesStaged(Attempt::get(r)?),
     51 => TelemetryTailed(conn, outcome) { w.u64(*conn); outcome.put(w); }
         => Self::TelemetryTailed(r.u64()?, TailOutcome::get(r)?),

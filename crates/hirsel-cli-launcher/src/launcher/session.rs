@@ -400,11 +400,11 @@ pub enum Event {
     Answered(Child, Vec<u8>),
     Need(Attempt, Vec<ObjectKey>, bool),
     Admitted(Attempt, Vec<u8>, Summary, String),
-    Assembled(Attempt, Vec<u8>, Vec<u8>, u64, u64),
-    DescribedAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Vec<u8>),
+    Assembled(Attempt, Vec<u8>, Vec<u8>, u64, u64, Work),
+    DescribedAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Work, Vec<u8>),
     AdmissionFailed(Attempt, Failure),
     CutoverResult(Child, Attempt, HostReply),
-    RecoveredAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Vec<u8>),
+    RecoveredAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Work, Vec<u8>),
     StoreDeleted(String),
     PlacesAsked(Child, u64, String, Vec<u8>),
     PlaceSought(String),
@@ -621,6 +621,9 @@ mod admission;
 pub use admission::{
     Approvals, Failure, Green, Input, PublishChild, PublishLimit, PublishLimits, Summary,
 };
+
+/// One assembly's compilation work, as `launcher.Work` carries it.
+pub use hirsel_meter::trace::AssemblyWork as Work;
 
 #[path = "wanted.rs"]
 mod wanted;

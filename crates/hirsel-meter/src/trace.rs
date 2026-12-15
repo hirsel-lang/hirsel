@@ -35,6 +35,65 @@ pub fn body_work(enabled: bool, body_hits: usize, body_checks: usize, retained_b
 
 thread_local! {
     static ACTIVE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+    static TALLY: RefCell<Option<AssemblyWork>> = const { RefCell::new(None) };
+}
+
+/// Program objects this thread's builds compiled rather than reused.
+pub const APP_OBJECTS_COMPILED: &str = "app objects compiled";
+/// Installed release std objects this thread read for a link.
+pub const INSTALLED_STD_OBJECT_READS: &str = "installed std object reads";
+/// Release std units this thread lowered itself rather than took installed.
+pub const STD_UNITS_LOWERED: &str = "std units lowered";
+
+/// The compilation work one assembly did, whether or not a request trace is on.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AssemblyWork {
+    pub app_partitions_lowered: u64,
+    pub installed_object_reads: u64,
+    pub std_lowered: u64,
+}
+
+impl AssemblyWork {
+    fn add(&mut self, name: &str, n: u64) {
+        let field = match name {
+            APP_OBJECTS_COMPILED => &mut self.app_partitions_lowered,
+            INSTALLED_STD_OBJECT_READS => &mut self.installed_object_reads,
+            STD_UNITS_LOWERED => &mut self.std_lowered,
+            _ => return,
+        };
+        *field += n;
+    }
+}
+
+/// Counts this thread's assembly work from now until the tally drops,
+/// whether or not a request trace is on. A nested tally's work also counts
+/// toward the enclosing one.
+pub struct Tally(Option<AssemblyWork>, std::marker::PhantomData<*const ()>);
+
+pub fn tally() -> Tally {
+    Tally(
+        TALLY.replace(Some(AssemblyWork::default())),
+        std::marker::PhantomData,
+    )
+}
+
+impl Tally {
+    /// The work counted so far.
+    pub fn work(&self) -> AssemblyWork {
+        TALLY.with_borrow(|tally| tally.unwrap_or_default())
+    }
+}
+
+impl Drop for Tally {
+    fn drop(&mut self) {
+        let inner = TALLY.take().unwrap_or_default();
+        TALLY.set(self.0.take().map(|mut outer| {
+            outer.app_partitions_lowered += inner.app_partitions_lowered;
+            outer.installed_object_reads += inner.installed_object_reads;
+            outer.std_lowered += inner.std_lowered;
+            outer
+        }));
+    }
 }
 
 thread_local! {
@@ -148,6 +207,11 @@ fn record(phase: &'static str, boundary: Boundary) -> bool {
 }
 
 pub fn count(name: &'static str, n: u64) {
+    TALLY.with_borrow_mut(|tally| {
+        if let Some(tally) = tally {
+            tally.add(name, n);
+        }
+    });
     ACTIVE.with_borrow_mut(|active| {
         if let Some(trace) = active {
             *trace.work.entry(name).or_default() += n;

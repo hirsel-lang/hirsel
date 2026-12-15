@@ -157,7 +157,10 @@ impl StdSide {
         let products: Vec<_> = linked.into_values().collect();
         #[cfg(any(test, feature = "native-test-fixtures"))]
         adjacency_laws::selected(&products, installed_reads);
-        crate::meter::trace::count("installed std object reads", installed_reads);
+        crate::meter::trace::count(
+            crate::meter::trace::INSTALLED_STD_OBJECT_READS,
+            installed_reads,
+        );
         crate::meter::trace::count("installed std object bytes", installed_bytes);
         if self.parts.iter().any(|parts| parts.packed_library) {
             crate::meter::trace::count("installed packed library object reads", installed_reads);

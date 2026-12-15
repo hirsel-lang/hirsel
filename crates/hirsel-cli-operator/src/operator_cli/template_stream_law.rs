@@ -253,6 +253,7 @@ fn exchange_streams_fixed_class_template_and_reports_missing_template() {
                         let empty_report = Report {
                             fetch_ns: None,
                             assemble_ns: None,
+                            work: None,
                             pause: Pause::NotStarted,
                             preview: Preview::default(),
                         };
@@ -285,6 +286,7 @@ fn exchange_streams_fixed_class_template_and_reports_missing_template() {
                         let empty_report = Report {
                             fetch_ns: None,
                             assemble_ns: None,
+                            work: None,
                             pause: Pause::NotStarted,
                             preview: Preview::default(),
                         };

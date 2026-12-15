@@ -310,6 +310,7 @@ impl Admissions {
                     digest,
                     fetch,
                     assembly,
+                    work,
                     recovered,
                     hub_image,
                     description,
@@ -333,6 +334,7 @@ impl Admissions {
                             digest,
                             fetch,
                             assembly,
+                            work,
                             proof,
                         )
                     } else if let Some(description) = description {
@@ -342,10 +344,11 @@ impl Admissions {
                             digest,
                             fetch,
                             assembly,
+                            work,
                             description,
                         )
                     } else {
-                        Event::Assembled(attempt, key.to_vec(), digest, fetch, assembly)
+                        Event::Assembled(attempt, key.to_vec(), digest, fetch, assembly, work)
                     };
                     match publish {
                         Some(publish) => held.push((attempt, event, publish)),

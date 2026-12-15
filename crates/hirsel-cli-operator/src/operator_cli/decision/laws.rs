@@ -187,6 +187,7 @@ fn approve_held_leaves_store_migration_awaiting_decision() {
                             pause: Pause::NotStarted,
                             fetch_ns: None,
                             assemble_ns: None,
+                            work: None,
                             preview: Preview::default(),
                         },
                     ),

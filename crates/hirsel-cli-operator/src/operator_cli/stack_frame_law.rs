@@ -498,6 +498,7 @@ fn dogfood_stack_over_frame_uploads_recipes_on_demand() {
                             pause: Pause::NotStarted,
                             fetch_ns: None,
                             assemble_ns: None,
+                            work: None,
                             preview: Preview::default(),
                         },
                     ),

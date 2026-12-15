@@ -536,6 +536,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
                                     pause: Pause::NotStarted,
                                     fetch_ns: None,
                                     assemble_ns: None,
+                                    work: None,
                                     preview: Preview::default(),
                                 },
                             ),

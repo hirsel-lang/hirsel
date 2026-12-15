@@ -623,6 +623,7 @@ fn deploy_already_at_single_and_mixed_stack() {
                         pause: Pause::NotStarted,
                         fetch_ns: None,
                         assemble_ns: None,
+                        work: None,
                         preview: Preview::default(),
                     },
                 ),

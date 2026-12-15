@@ -401,6 +401,7 @@ pub(crate) fn std_side(
     };
     let (shared, remote) = (Store::cas(&options.cas)?, remote::for_build(options));
     let (store, key, record, lowered) = lower(&generator, kin, side_units, &shared, remote)?;
+    crate::meter::trace::count(crate::meter::trace::STD_UNITS_LOWERED, lowered);
     let whole = selection::Selection::whole(&record);
     side(vec![(store, key, record, whole)], key, lowered)
 }

@@ -125,15 +125,24 @@ fn installed_packed_std_members(work: &Path) {
             member.join("cas"),
         );
         options.backend = Backend::Llvm;
+        let tally = hirsel_meter::trace::tally();
         let (build, selection) = capture_installed(None, || {
             release.assemble_place_module(&host, &lease, &options)
         });
+        let work = tally.work();
+        drop(tally);
         let built = build
             .unwrap_or_else(|error| panic!("{error:?}, differing owner {:?}", selection.mismatch));
         assert_eq!(selection.mismatch, None);
         assert!(selection.installed_reads > 0);
         assert_eq!(built.reach.std_lowered, 0);
         assert!(built.compiled > 0);
+        // A launcher assembly reports this tally to the operator: every
+        // installed std object it linked, the program objects it compiled
+        // and no std of its own.
+        assert_eq!(work.installed_object_reads, selection.installed_reads);
+        assert_eq!(work.app_partitions_lowered, built.compiled as u64);
+        assert_eq!(work.std_lowered, 0);
         assert!(selection.packed_roots.contains(&runner));
         assert!(selection.packed_roots.contains(&store));
         assert!(

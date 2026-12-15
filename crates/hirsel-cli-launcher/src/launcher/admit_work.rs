@@ -215,6 +215,7 @@ pub(super) fn work(
     };
     let fail = |why| Some(Note::Failed(id, attempt, why));
     let build = Instant::now();
+    let tally = hirsel_meter::trace::tally();
     let publish = |record: &_| {
         code_publication::publication(&ad.records, &ad.code, prefix.as_ref(), record, deadline)
     };
@@ -254,6 +255,7 @@ pub(super) fn work(
                 digest: record.digest.0.to_vec(),
                 fetch,
                 assembly: nanos(build),
+                work: tally.work(),
                 publish: publish(record),
             })
         },

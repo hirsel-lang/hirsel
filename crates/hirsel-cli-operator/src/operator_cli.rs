@@ -171,6 +171,11 @@ fn report_json(report: &Report) -> serde_json::Value {
     serde_json::json!({
         "fetch_ns": report.fetch_ns.map(|v| v.to_string()),
         "assemble_ns": report.assemble_ns.map(|v| v.to_string()),
+        "work": report.work.map(|work| serde_json::json!({
+            "app_partitions_lowered": work.app_partitions_lowered,
+            "installed_object_reads": work.installed_object_reads,
+            "std_lowered": work.std_lowered,
+        })),
         "pause": pause,
         "preview": preview_json(&report.preview),
     })

@@ -169,6 +169,7 @@ pub(super) enum Note {
         digest: Vec<u8>,
         fetch: u64,
         assembly: u64,
+        work: super::session::Work,
         publish: Option<code_publication::Publish>,
     },
     Failed(u64, Attempt, Failure),

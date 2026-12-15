@@ -74,6 +74,7 @@ fn host(listener: UnixListener, id: u128, read: bool) -> std::thread::JoinHandle
             pause: Pause::NotStarted,
             fetch_ns: Some(u64::MAX - 1),
             assemble_ns: None,
+            work: None,
             preview: Preview::default(),
         };
         send(

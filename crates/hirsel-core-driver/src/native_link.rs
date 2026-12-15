@@ -61,6 +61,10 @@ pub(super) fn deliver(
     assembly: Option<AssemblyIdentity>,
     work: Work,
 ) -> Result<BuildProduct, NativeStop> {
+    crate::meter::trace::count(
+        crate::meter::trace::APP_OBJECTS_COMPILED,
+        work.compiled as u64,
+    );
     let mut product = BuildProduct {
         debug_file: None,
         private_variants: binary.private_variants,
