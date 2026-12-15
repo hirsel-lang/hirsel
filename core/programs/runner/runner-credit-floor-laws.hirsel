@@ -1,88 +1,83 @@
 const FLOOR_LAW_DELAY: u64 = 1000u64
 
-// The calls one release message returns, each part ended as the serve task ends it.
-fn released_calls(take release: CreditRelease) -> List[ReleasedCall] {
-    match take release {
-        CallReleased(released) => [released],
-        CallsReleased(take parts) => {
-            let mut calls: List[ReleasedCall] = list.with_capacity(list.len(parts))
-            for take part in parts {
-                let CreditPart(epoch, sequence, byte_count, reply_max, ..) = take part
-                list.push(mut calls, ReleasedCall(epoch, sequence, byte_count, reply_max))
-            }
-            take calls
-        },
-        _ => list.new(),
+// The calls a turn freed, taken from its write progress and ended as shared_settle ends them.
+fn freed_calls(mut work: WireWork) -> List[ReleasedCall] {
+    let parts = replace(mut work.state.writes.freed, list.new())
+    let mut calls: List[ReleasedCall] = list.with_capacity(list.len(parts))
+    for take part in parts {
+        let CreditPart(epoch, sequence, byte_count, reply_max, ..) = take part
+        list.push(mut calls, ReleasedCall(epoch, sequence, byte_count, reply_max))
     }
+    take calls
 }
 
-fn released_has(calls: List[ReleasedCall], epoch: u64, sequence: u64) -> bool {
+fn released_times(calls: List[ReleasedCall], epoch: u64, sequence: u64) -> u64 {
     let mut found = 0u64
     for c in calls {
         if c.epoch == epoch && c.sequence == sequence {
             found += 1u64
         }
     }
-    found == 1u64
+    found
 }
 
-fn released_count(release: CreditRelease) -> u64 {
-    match view release {
-        CallReleased(_) => 1u64,
-        CallsReleased(parts) => list.len(parts),
-        _ => 0u64,
-    }
+fn released_has(calls: List[ReleasedCall], epoch: u64, sequence: u64) -> bool {
+    released_times(calls, epoch, sequence) == 1u64
 }
 
-// A completed write's parts reach the serve task as one message. One message is one place
-// publish, so the peer learns the whole return in one Credit; split, the first share went out
-// alone and the rest followed in a second Credit. Unread, the message still returns every part,
-// once; read, each call's later part returns its credit exactly once.
+// A part freed to a turn sends nothing until the serve task settles it. A part the list has no
+// room for returns alone at once, and a list dropped unsettled (a failed step, an ended row)
+// returns each of its parts alone: every half of every call comes back exactly once.
 @test
-fn credit_write_returns_parts_together() -> Result[(), String] {
+fn credit_freed_parts_return_once() -> Result[(), String] {
     let (to, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
-    let mut gather = credit_gather(3u64)
+    let mut owners: List[CreditPart] = list.new()
+    let mut heads: List[CreditPart] = list.new()
     for sequence in 1u64 .. 4u64 {
         let CreditParts(
-            owner: take part,
+            owner: take owner,
+            head: take head,
             ..,
         ) = credit_parts(to, 9u64, sequence, 40u64, 128u64, None)
-        credit_gather_part(mut gather, take part)
+        list.push(mut owners, take owner)
+        list.push(mut heads, take head)
     }
-    let mut heads: List[ReleasedCall] = list.new()
-    while let Ok(take early) = channel.try_receive(returned) {
-        for c in released_calls(take early) {
-            list.push(mut heads, c)
-        }
+    let mut freed: List[CreditPart] = list.new()
+    let first = option.unwrap(list.pop(mut owners))
+    let _ = bound bytes 0u64 {
+        credit_free(mut freed, take first)
     }
-    if list.len(heads) != 3u64 {
-        return Error("gathering a write's parts released them before the write ended")
+    let mut back: List[ReleasedCall] = list.new()
+    let Ok(CallReleased(refused)) = channel.try_receive(returned) else {
+        return Error("a part the freed list had no room for was not returned")
     }
-    credit_return_gathered(take gather)
-    let Ok(take whole) = channel.try_receive(returned) else {
-        return Error("the write returned no credit")
+    list.push(mut back, refused)
+    if list.len(freed) != 0u64 {
+        return Error("a refused part was kept as well as returned")
     }
-    let CallsReleased(take parts) = take whole else {
-        return Error("the write's parts were not returned together")
+    for take part in owners {
+        credit_free(mut freed, take part)
+    }
+    for take part in heads {
+        credit_free_some(mut freed, Some(take part))
     }
     if let Ok(_) = channel.try_receive(returned) {
-        return Error("one write produced a second release message")
+        return Error("a freed part was released before its turn settled")
     }
-    // Dropped unread (a refused send, a stopped serve task), the parts return alone.
-    drop(take parts)
-    let mut alone: List[ReleasedCall] = list.new()
-    while let Ok(take r) = channel.try_receive(returned) {
-        for c in released_calls(take r) {
-            list.push(mut alone, c)
-        }
+    if list.len(freed) != 5u64 {
+        return Error("the freed list holds \(list.len(freed)) parts, not 5")
+    }
+    drop(take freed)
+    while let Ok(CallReleased(part)) = channel.try_receive(returned) {
+        list.push(mut back, part)
     }
     for sequence in 1u64 .. 4u64 {
-        if !released_has(alone, 9u64, sequence) || !released_has(heads, 9u64, sequence) {
-            return Error("part \(sequence) was lost or returned twice")
+        if released_times(back, 9u64, sequence) != 2u64 {
+            return Error("call \(sequence) did not return each of its halves exactly once")
         }
     }
-    if list.len(alone) != 3u64 {
-        return Error("an unread write returned \(list.len(alone)) parts, not 3")
+    if list.len(back) != 6u64 {
+        return Error("\(list.len(back)) halves returned, not 6")
     }
     Ok(())
 }
