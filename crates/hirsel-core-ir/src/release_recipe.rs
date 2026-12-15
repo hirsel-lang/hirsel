@@ -412,14 +412,16 @@ impl ForeignLeaf {
 
         let symbols: String = Wire::read(input)?;
         let mut prefix = symbols.bytes();
-        if symbols.len() > 32
-            || !prefix.next().is_some_and(|b| b.is_ascii_alphabetic())
-            || !prefix.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        let tag = input.take(1)?[0];
+        if !(tag == 1 && symbols.is_empty())
+            && (symbols.len() > 32
+                || !prefix.next().is_some_and(|b| b.is_ascii_alphabetic())
+                || !prefix.all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         {
             return Err(invalid("invalid foreign symbol prefix"));
         }
 
-        let code = match input.take(1)?[0] {
+        let code = match tag {
             0 => {
                 let thread = ForeignThread::from_byte(input.take(1)?[0])
                     .ok_or_else(|| invalid("invalid foreign thread"))?;

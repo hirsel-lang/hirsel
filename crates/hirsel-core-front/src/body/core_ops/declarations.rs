@@ -116,6 +116,8 @@ pub(crate) fn assert_no_ambient_input(p: &Program<'_>) {
             | Kernel::CodeTypeText
             | Kernel::ReserveNew
             | Kernel::ReserveRefill
+            | Kernel::GuestMemory(_)
+            | Kernel::InstanceDrop
             | Kernel::ReserveDrop
             | Kernel::Cell(_)
             | Kernel::Flow(_) => false,

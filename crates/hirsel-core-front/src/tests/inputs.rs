@@ -143,3 +143,120 @@ pub(super) fn m1_mechanical_acceptance(
     }
     mechanical_ok
 }
+
+#[test]
+fn contained_export_requires_guest_stop_result() {
+    use hirsel_core_resolve::Containment;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("api.hirsel"),
+        "pub opaque type Counter {}\n",
+    )
+    .unwrap();
+    for result in ["u64", "Result[u64, foreign.GuestStop]"] {
+        std::fs::write(
+            dir.path().join("guest.hirsel"),
+            format!("pub fn read(f: Foreign[api.Counter]) -> {result}\n"),
+        )
+        .unwrap();
+        let core = PackageManifest::directory(&core_dir(), package("core"), true).unwrap();
+        let mut library =
+            PackageManifest::directory(dir.path(), package("counter"), false).unwrap();
+        library.dependencies.push(package("core"));
+        let guest = library
+            .sources
+            .iter_mut()
+            .find(|s| s.modules == ["guest"])
+            .unwrap();
+        guest.foreign = Some(Containment::Wasm(hirsel_core_ids::Instances::Task));
+        let (index, modules) = inputs_with_libraries("", "main", "app", false, vec![core, library]);
+        assert!(index.diagnostics.is_empty(), "{:?}", index.diagnostics);
+        let id = modules
+            .iter()
+            .find(|m| index.module_is_foreign(m.id))
+            .unwrap()
+            .id;
+        let program = Program::declare(&index, &modules);
+        assert!(program.gaps.is_empty() && program.resource_refusals.is_empty());
+        if result == "u64" {
+            let [error] = program.refusals.as_slice() else {
+                panic!(
+                    "expected one contained result refusal, got {:?}",
+                    program.refusals
+                );
+            };
+            assert_eq!(error.primary.module, id);
+            assert_eq!(error.rule, "FFI-12");
+            assert_eq!(
+                error.message,
+                "a contained function returns Result[T, foreign.GuestStop]"
+            );
+        } else {
+            assert!(program.refusals.is_empty(), "{:?}", program.refusals);
+            let abi = program.foreign_abi(id).unwrap();
+            assert!(
+                matches!(abi.as_slice(), [entry] if entry.name == "read" && matches!(entry.result, AbiResult::Scalar(hirsel_core_layout::Scalar::U64)))
+            );
+        }
+    }
+}
+
+#[test]
+fn guest_memory_is_only_reborrowed_in_a_callback() {
+    let source = r#"
+fn probe(mut m: foreign.GuestMemory) -> u64 {
+    let mut b = foreign.guest_read(m, 0, 4)
+    foreign.guest_read_into(m, 3, mut b)
+    foreign.guest_write(mut m, 9, b)
+    let x = foreign.load_u32(m, 1)
+    let y = foreign.load_u64(m, 5)
+    foreign.store_u32(mut m, 1, x)
+    foreign.store_u64(mut m, 5, y)
+    foreign.guest_size(m)
+}
+fn copied(mut m: foreign.GuestMemory) { let other = m }
+fn stored(mut m: foreign.GuestMemory) { let pair = (1u64, m) }
+fn captured(mut m: foreign.GuestMemory) { let action = scoped fn() -> u64 { foreign.guest_size(m) } }
+"#;
+    let (index, modules) = program_inputs(source);
+    assert!(index.diagnostics.is_empty(), "{:?}", index.diagnostics);
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    for name in ["probe", "copied", "stored", "captured"] {
+        let f = p
+            .fns
+            .iter()
+            .position(|f| f.path.package_is("app", "1") && f.path.0.name == name)
+            .unwrap();
+        let mut e = Emitter::new();
+        let check = p.check_lower(f, &mut e);
+        assert!(check.gaps.is_empty(), "{name}: {check:?}");
+        if name == "probe" {
+            assert!(check.refusals.is_empty(), "{check:?}");
+            let body = e.module.functions[check.function.unwrap().index()]
+                .body
+                .as_ref()
+                .unwrap();
+            let ops: Vec<_> = body
+                .calls
+                .iter()
+                .filter_map(|call| match call.callee {
+                    hirsel_core_ir::Callee::Runtime(hirsel_core_ir::RtOp::GuestMemory(op)) => {
+                        Some(op)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for op in hirsel_core_ir::GuestOp::ALL {
+                assert_eq!(ops.iter().filter(|&&seen| seen == op).count(), 1, "{op:?}");
+            }
+            wf::module(&e.module).unwrap();
+        } else {
+            assert!(
+                check.refusals.iter().any(|r| r.rule == "FFI-12"),
+                "{name}: {check:?}"
+            );
+            assert!(check.function.is_none());
+        }
+    }
+}

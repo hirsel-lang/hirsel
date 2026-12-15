@@ -914,13 +914,22 @@ foreign: Some([
   pins the raw bytes. One module row serves every supported target.
 - [Canonical package content](packages.md#1-canonical-library-content) binds the
   contained module's path, pin and bytes in its foreign-module row.
-- `symbols` gives the module's symbol prefix. Foreign function `f` is the **export** whose
-  name is the prefix followed by `f`.
+- `symbols` is a shorthand prefix, which may be empty. An explicit
+  `export: Some([("read", "get")])` maps header `read` to guest export `get`.
+  Unmapped names use the prefix followed by the header name.
+- `memory: Some("heap")` selects the exported memory. The default is `memory`.
+  `initialize: Some("seed")` selects a required initializer. Omission selects
+  `_initialize` if exported. `loans: Some("alloc")` names the loan allocator.
+  A nonempty prefix supplies the shorthand `<prefix>loan_area` when omitted.
+- `instances: Some(Task)` (the default), `Some(PerCall)` and `Some(Owned)`
+  select the instance lifetime (FFI-13). These declarations, together with the
+  import bindings, belong to canonical package content and the recipe.
 
 The [Wasm fixture build](../../core/programs/wasm_laws/build.sh) shows how to produce
 a pinned module. The generated `hirsel inspect --foreign-header P` header uses 32-bit
-linear-memory addresses. `hirsel inspect --foreign-abi P` prints the exact text that
-the module supplies in its `hirsel_abi` custom section (FFI-11). Both take the
+linear-memory addresses. `hirsel inspect --foreign-abi P` prints the host ABI.
+Admission ignores custom sections, including `hirsel_abi`, and unrelated exports.
+Both inspection commands take the
 interface's host state from the import targets of its bound modules (FFI-12): with no
 namespace bound it is unit, and when those targets all take one `S` it is `S`. When they
 take more than one state, or there is no target, the state rests on which targets the
@@ -945,12 +954,11 @@ build. Sites and `P`, `F` and `S` are as in FFI-3.
 | its SHA-256 equals the pin (first, before any byte is parsed) | `FFI-11: module F of P does not match its pin: expected sha256 E, found sha256 O` |
 | it starts with `\0asm` and has version 1: a core module, not a component (layer 1) | `FFI-11: module F of P is not a core WebAssembly module` |
 | it validates under exactly the **admitted features** (below), with Wasmtime's `wasmparser` at the pinned version (FFI-15) | `FFI-11: module F of P is not valid with the admitted features: D`, `D` being the validator's first error |
-| it defines exactly one memory and imports none, and the memory is exported as `memory` (validation has already refused a second memory, a shared memory and a 64-bit memory) | `FFI-11: module F of P: X`, where `X` is `no memory`, `an imported memory` or `a memory not exported as memory` |
+| it defines exactly one memory and imports none, and the memory is exported under its declared name `N` (validation has already refused a second memory, a shared memory and a 64-bit memory) | `FFI-11: module F of P: X`, where `X` is `no memory`, `an imported memory` or `a memory not exported as N` |
 | every import is a distinct function with an exact static binding, signature and checked body (FFI-12) | `FFI-11: module F of P imports (MOD, NAME): D` |
-| it has no start function, exports no `_start`, and exports `_initialize` only as `[] -> []` | `FFI-11: module F of P has a start function` (or `exports _start`) |
-| every function it exports, other than `_initialize`, starts with `M`'s prefix | `FFI-11: module F of P exports NAME, which does not start with the prefix X` |
-| for each reached foreign function, `S` is exported as a function whose core type is the one FFI-12 derives from the header; when any reached function has a loan parameter, `<prefix>loan_area` is exported as `[i32] -> [i32]` | `FFI-11: module F of P does not export S, declared at SITE`, or `… exports S as T, but its header gives U` |
-| it has exactly one custom section `hirsel_abi`, and for each reached function its line equals the ABI text line, with `MODE` set to `contained` | `FFI-11: module F of P has no ABI text`, or `… the ABI of S is L, but its header declares A` |
+| it has no start function and exports no `_start` | `FFI-11: module F of P has a start function` or `… exports _start` |
+| the chosen initializer exists if declared and has type `[] -> []` | `… does not export N, declared at FFI-10` or `… exports N with a type other than [] -> []` |
+| each reached guest export exists with the core type derived from its header, and the allocator for any reached loan has type `[i32] -> [i32]` | `… does not export S, declared at SITE`, `… exports S as T, but its header gives U` or `… has loan parameters but no declared allocator` |
 
 **Static binding.** In `hirsel.hcfg`, the `Contained` row's optional field
 `imports: Some([("env", "host")])` maps the Wasm namespace `env` to the ordinary
@@ -989,8 +997,8 @@ FFI-3 says for archives, and passes only the sealed bytes to the compiler (FFI-1
 task's own instance (FFI-13). Every contained export declares
 `Result[T, foreign.GuestStop]`, including explicit releases, unit exports,
 handle makers, stateless calls and import-free modules. Only T enters the
-Wasm signature, C declaration and custom ABI text. The export parameters
-after `Foreign` and any host state, and T, map as follows. A
+Wasm signature, C declaration and ABI text. The export parameters
+after `Foreign`, any instance and any host state, and T, map as follows. A
 pointer is a 32-bit address in the instance's linear memory.
 
 | Hirsel | Wasm core type | C in the generated header | rule |
@@ -1007,15 +1015,16 @@ pointer is a 32-bit address in the instance's linear memory.
 | result `Option[foreign.Ptr[K]]` | `i32` | `void *` | 0 is `None` |
 
 `Dir` is refused in a contained module, at the parameter: `FFI-12: a contained function takes
-no Dir`. So is `waits`, at the header: `FFI-12: a contained function is never waits`. A
-contained call blocks on nothing. It runs on the calling task's thread, and when it computes
-for long it yields at slice ends (FFI-13), so `waits` would mean nothing. Leaving it out keeps
-the caller's signatures honest.
+no Dir`. Each header declares its own `waits`. A waiting import requires
+`waits` on each callable that binds it. The static namespace table binds every
+import to every callable, including a non-waiting sibling. A matching declaration
+allows checking. Executable builds still refuse a waiting target before entry.
+Ordinary guest computation yields at slice ends (FFI-13).
 
 **Loans are copies.** Linear memory is the module's, so a loan is never a pointer into Hirsel
 storage. FFI-5's loan rule gives each loan's elements, their representation and its length
 in elements, and a loan's **bytes** are its length times its element's size. When a call has
-loan parameters, the run first calls `<prefix>loan_area(n)` on the
+loan parameters, the run first calls the declared allocator with `n` on the
 instance. `n` is the sum, over the loans, of each loan's bytes rounded up to 8, and it is at most
 `2^32 − 8`. A larger total fails the call before anything runs, with `Fail("contained loans
 exceed linear memory")`. The returned address `a` must be nonzero, a multiple of 8, and satisfy
@@ -1028,7 +1037,7 @@ own place in the layout, which is nonzero, with length 0. After successful settl
 each exclusive loan's bytes are copied back into its Hirsel list, each NaN of a float loan as
 SEM-2's one NaN. The list's length never
 changes. On a guest stop, failure or cancellation, nothing is copied back, so an exclusive loan
-keeps its bytes from before the call. `loan_area` is the module's own code, and its fuel
+keeps its bytes from before the call. The allocator is the module's own code, and its fuel
 counts toward the call (FFI-13). Because a loan is a copy, a module that keeps a loan's address
 after the call reads only its own memory. The FFI-1 native contract on loans has nothing left
 to protect, and a contained module is not bound by it.
@@ -1036,8 +1045,8 @@ to protect, and a contained module is not bound by it.
 **Handles.** The handle table, its states and the call protocol of FFI-6 apply unchanged, with
 two differences. First, the pointer index is per instance. An address names memory in one
 instance only, so two instances may each return the address 16 for different objects, and both
-are accepted. Second, each handle records the instance generation that made it (FFI-13). A handle of a
-discarded generation is **orphaned** (FFI-13).
+are accepted. Second, each handle records the instance id and image generation (FFI-13).
+Using it with another instance fails before entry with `Fail("foreign handle of another instance")`. A handle of a discarded instance is **orphaned** (FFI-13).
 
 **A contained handle is not `send`.** For a contained kind `K`, `foreign.Ptr[K]` is plain but
 not `send`, and so is not `cross`. A resource that holds one may not declare `send` (CONC-2,
@@ -1046,8 +1055,8 @@ between tasks. Its instance belongs to the task, and a handle is an address in t
 memory. `Foreign[I]` itself stays plain, `shareable` and `send`, so every task can call `I`, on
 its own instance.
 
-**Host state.** For a stateful interface each bodyless header takes
-`mut s: S` immediately after `Foreign[I]`. This extra mode in FFI-2 and FFI-5
+**Host state.** For a stateful interface each guest header takes
+`mut s: S` immediately after `Foreign[I]` and any instance operand. This extra mode in FFI-2 and FFI-5
 is an exclusive loan for the whole call. The caller supplies it afresh, disjoint
 from all other operands including list loans. Omit it from the C header, ABI
 text, Wasm type and copy list. The instance never retains it. Ordinary `mut`
@@ -1065,10 +1074,10 @@ that takes `mut m: foreign.GuestMemory` first has unit state. A target that
 takes `mut s: S` first and `mut m: foreign.GuestMemory` second has state `S`,
 whatever `S` is, `Bytes` and other lists included. Every bound target takes the
 same `S` or none does; refuse a binding that mixes them. Then check every
-header against that state. With state `S`, its first parameter after
-`Foreign[I]` is `mut s: S` exactly, even where `S` also has an ABI form, so a
+guest header against that state. With state `S`, its first parameter after
+`Foreign[I]` and any instance is `mut s: S` exactly, even where `S` also has an ABI form, so a
 stateful `mut s: Bytes` is the state and a later `mut b: Bytes` is a loan.
-With unit state, every parameter after `Foreign[I]` is an operand. Refuse a
+With unit state, every parameter after `Foreign[I]` and any instance is an operand. Refuse a
 header that omits or mistypes the state, or takes state the targets do not.
 The import table records `S` (FFI-16).
 
@@ -1126,12 +1135,25 @@ and a transfer costs an additional ⌈`n` / 16,384⌉ work steps per direction.
 
 ### FFI-13: Instances, bounds and steps
 
-**One instance per task and interface.** A task's first call of a function of contained
+**Owned.** A bodyless `instantiate(f: Foreign[I]) -> Result[foreign.Instance[I], foreign.GuestStop]`
+creates a fresh instance. This host operation has no Wasm export. Every guest
+header takes `mut d: foreign.Instance[I]` immediately after `Foreign[I]`.
+The opaque resource belongs to one task and has no `send`, sharing or codec.
+The resource costs 16 bytes for its key and 32 for the finalizer cause cell
+(MEM-24). Refusal of that charge closes the new instance and records Capacity.
+Its finalizer drops the instance, consumes outstanding handles and refunds
+its memory. An initializer cannot borrow host state during owned creation.
+Refuse that combination before entry.
+
+**PerCall.** Each call gets a fresh instance and drops it on every exit.
+Headers take no instance and cannot take or make handles.
+
+**Task.** A task's first call of a function of contained
 interface `I` instantiates `I`'s module in a new Wasmtime `Store` that belongs to the task.
 Every later call by that task uses this **instance**, and no other task ever reaches it.
-Instantiation runs `_initialize` when the module exports it. Its memory and fuel are charged to
+Instantiation runs the selected initializer, if any. Its memory and fuel are charged to
 that first call, under the limit and step bound current at the call. A trap during
-instantiation (an active data or element segment out of range, or a trap in `_initialize`)
+instantiation (an active data or element segment out of range, or a trap in the initializer)
 returns FFI-14's stop to that first call and leaves no instance. The task's next call
 instantiates again. A flow stage (CONC-14) never calls contained code, because a stage body
 holds no capability and so no `Foreign[I]`. Because the instance is
@@ -1145,7 +1167,7 @@ kinds. A resource's mechanical release (FFI-6) still runs while the task lives.
 
 **Invocation.** Check cancellation before preflight. Refuse nested contained
 entry on the task before looking up an instance or changing operands. Bind the
-state and table before initialization and keep them through `loan_area` and the
+state and table before initialization and keep them through the allocator and the
 export. During an import park the guest with one exclusive borrow of its
 current memory. Run the callback on the calling task's stack. No scheduler
 switch runs on the host stack. While the guest is parked for a callback there
@@ -1154,7 +1176,7 @@ resuming or aborting. Reacquire it at each import, including after growth.
 
 **Discarding.** A pre-issue stop leaves the instance untouched and restores
 unissued operands. After entry a guest stop, failure, cancellation or exhausted bound
-aborts the continuation and **discards** the instance. An invalid `loan_area`
+aborts the continuation and **discards** the instance. An invalid allocator
 result preserves a stateless instance but discards a stateful one. Release
 borrows, drop the continuation before its store and clear the entry guard on
 every exit. Deliver results, handles and loan copies only after final settlement
@@ -1168,7 +1190,8 @@ discarded")` and enters nothing; a release passing it also consumes it, so a sec
 fails with `Fail("foreign handle released")`. FFI-6's mechanical release, after a resource's
 finalizer, skips an orphaned handle and consumes it without a cause. So a finalizer written as
 `drop(o) { let _ = result.unwrap(free(o.f, o.p)) }` fails with that cause, reported as every finalizer failure
-is (FAIL-12), and the handle is still consumed exactly once. The task's next call of `I` makes a new instance of the next **generation**. So
+is (FAIL-12), and the handle is still consumed exactly once. An image has one **generation**. Each instantiation gets a fresh **id**.
+Re-instantiating the same image keeps its generation. In Task mode the next call creates this fresh instance. So
 one bad input costs that task one instance. It never costs a later caller a wrong answer.
 
 **Bytes.** Linear memory is charged to the program's limits. At instantiation, the module's
@@ -1203,7 +1226,7 @@ by `contained_fiber_stack_bytes`.
 the call charges for copy-in and for any exclusive copy-back as
 [MEM-30](budgets.md#mem-30-step-bounds) charges byte loans. The call then charges
 the ceiling of each entry's fuel divided by `contained_fuel_per_step`.
-Instantiation, `_initialize`, `loan_area` and the foreign function are
+Instantiation, the initializer, the allocator and the foreign function are
 separately metered entries. The toolchain selects one operator cost table per build.
 Structural control operators, `nop` and `drop` cost no fuel. Other operators
 cost one fuel unit plus one per byte of a bulk memory copy, fill or initialization,
@@ -1380,8 +1403,7 @@ may return status 2 and only with those two tags. Reject every other
 encoding. No unwind crosses either boundary.
 
 The module's mode byte selects the instance a call enters, and `instance` is
-null unless the mode is 2. Mode 0 enters the calling task's instance (FFI-13)
-and is the only mode a build emits. Mode 1 enters a fresh instance of the image
+null unless the mode is 2. Mode 0 enters the calling task's instance (FFI-13). Mode 1 enters a fresh instance of the image
 for that call alone, dropped at return, and refuses a handle result with
 `Fail("contained handle requires an owned instance")`. Mode 2 enters the owned
 instance named by the 16-byte key at `instance`, its `u64` id at byte 0 and
@@ -1389,6 +1411,9 @@ generation at byte 8. `hirsel_core_contained_instantiate_v4(ctx, module, out, si
 returns 0 and writes both words of the key on success, 1 and leaves
 `out` untouched on failure, or 2 and writes only the packed stop word at
 byte 0 on a guest stop. Only status 0 creates a live instance.
+On success the generated entry moves the key into a resource block with
+`hirsel_core_contained_own_v4`. A null return means the instance was closed
+and a capacity cause recorded. The entry returns status 1 in that case.
 `hirsel_core_contained_drop_v4(ctx, module, instance, site)`
 drops it, refunds its memory and consumes its live handles with no release.
 A key of a dropped or discarded instance, of another generation or of another
@@ -1396,10 +1421,11 @@ module fails with `Fail("foreign instance discarded")`. Any other pairing of
 mode and key, an unknown mode, and a drop of another module's instance fail
 with `Fail("contained instance mode mismatch")`. These refusals enter nothing.
 
-The 64-byte call descriptor points to a 64-byte module descriptor. After
+The 64-byte call descriptor points to a 96-byte module descriptor. After
 artifact address and length, loan-area name address and length and operations
 address come the immutable import table address at byte 40 and count at 48,
-then the mode byte at 56 and seven zero bytes.
+then the mode byte at 56 and seven zero bytes. Memory and initializer
+name address-length pairs follow at bytes 64 and 80.
 Each 64-byte row aligned to 8 bytes holds namespace address and length, field address
 and length, lane-byte address and parameter count, result tag at 48, request
 authority at 49 (0 for a bare reply or 1 for a requesting target), six
@@ -1407,11 +1433,11 @@ zero bytes and relocated wrapper address at 56. Lengths and counts are `u64`.
 The slot is the import ordinal. Tags 1 through 6 denote `i32`, `u32`, `i64`,
 `u64`, `f32`, `f64` in order. Only a result may use 0 for unit.
 
-**Caching.** The part key is `H("hirsel.contained-object.v1", m ‖ t ‖ k ‖ i)`.
+**Caching.** The part key is `H("hirsel.contained-object.v3", m ‖ t ‖ k ‖ i ‖ r ‖ b)`.
 `m` is the module's 32-byte pin, `t` the target triple text, `k` the compiler
-identity and `i` the toolchain image identity. Together they commit the exact
-engine patch, features, guards and prices. This key covers only guest machine
-code. Even a cache hit requires validation of the linked table. A build uses its build user's
+identity, `i` the toolchain image identity, `r` the selected contained runtime
+archive identity and `b` the binding digest of FFI-16. Together they commit the exact
+engine patch, features, guards and prices. Even a cache hit requires validation of the linked table. A build uses its build user's
 part cache or compiles the verified module locally. Code stores and remote
 execution receive the pinned Wasm module bytes. A recipe build verifies those
 bytes before compiling them. The runtime loads compiled code from its image
@@ -1422,15 +1448,19 @@ and does not load code bytes supplied directly by a package, store or peer.
 A contained foreign function's code address is
 `H("hirsel.code-contained.v2", e ‖ s ‖ x ‖ m ‖ b)`. The inputs `e`, `s` and
 `x` are as in FFI-9, `m` is the module's 32-byte pin, and `b` is the hash
-of the canonical table under `hirsel.contained-imports.v2`. The table binds
-its version (2), ABI (4) and meter (1) revisions, state type identity and row count.
+of the canonical table followed by the leaf’s length-prefixed symbol prefix
+under `hirsel.contained-imports.v3`. The prefix selects default export and
+allocator names. The table binds
+its version (3), ABI (4) and meter (1) revisions, state type identity and row count.
 The authority byte follows each result lane and precedes its target binding.
 Refuse other versions and authority bytes outside 0 and 1.
 Each row in guest import order carries namespace and field as separate
 length-prefixed strings, ordered core lanes and result, exact Hirsel types
 and modes, request authority, target identity and transitive target code address. Use the
 recipe's canonical text and number encodings and bounded decode charges.
-No machine pointer enters a recipe. Compute callback addresses first.
+After the rows come the instance mode byte, memory, initializer and allocator
+names (empty for shorthand), then the export map count and text pairs in
+strictly increasing header-name order. No machine pointer enters a recipe. Compute callback addresses first.
 A cycle back to the guest is refused. Changing a helper changes the caller's
 revision even with identical guest bytes.
 
@@ -1450,7 +1480,7 @@ pinned module for its target (FFI-15).
 
 ### Contained laws
 
-The [contained module harness](../../crates/hirsel-core-driver/src/test_run_contained.rs)
+The [contained module harness](../../crates/hirsel-driver-tests/tests/native_laws/test_run_contained.rs)
 and [Wasm fixture](../../core/programs/wasm_laws/) own these cases.
 [Contained verification](../../core/programs/wasm_laws/VERIFICATION.md) lists the core fixture and refusal oracles.
 

@@ -457,6 +457,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }));
         for (i, &arg) in args.iter().enumerate() {
             let (mode, pt) = scratch.params[i];
+            if self.guest_borrow(pt) {
+                self.refuse("FFI-12", arg, "guest memory requires a direct helper call");
+            }
             let arg = self.step_argument(arg, mode);
             let bytes = mode == Mode::Bytes;
             let arg = match (self.kind(arg), bytes) {
@@ -1540,35 +1543,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             });
             return;
         }
-        if matches!(self.t.kind(original.ty),TyKind::Adt(d,_) if self.p.decls[d.index()].role==Some(Role::Writer))
-        {
-            self.refuse("MEM-4", n, "a Writer is never captured");
-        } else if owning {
-            if self.capture_holds(original.ty)
-                & (crate::decls::H_OTHER_RESOURCE
-                    | crate::H_CAPABILITY
-                    | crate::H_SCOPED
-                    | crate::H_REGION)
-                != 0
-            {
-                self.refuse(
-                    "LANG-14",
-                    n,
-                    "an owning closure capture holds a resource other than Latest, Sender or Receiver, a capability, a scoped value or a region reference",
-                );
-            } else if !self.copies(original.ty)
-                && matches!(
-                    original.origin,
-                    Origin::ViewParam | Origin::MutParam | Origin::PatternView
-                )
-            {
-                self.refuse(
-                    "LANG-14",
-                    n,
-                    "an owning closure cannot move a borrowed capture",
-                );
-            }
-        }
+        self.check_capture(original, owning, n);
         let send = has_bounds(&self.p.decls, &self.t, original.ty, &self.params) & crate::SEND != 0;
         let environment = self.capture_frame.as_ref().unwrap().environment;
         let place = environment.and_then(|_| self.slot_place(original.ty, n));

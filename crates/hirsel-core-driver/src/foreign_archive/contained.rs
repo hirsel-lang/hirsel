@@ -42,7 +42,7 @@ impl PartCache {
         })
     }
 
-    fn key(&self, pin: Sha256Digest, target: Target) -> ContentHash {
+    fn key(&self, pin: Sha256Digest, target: Target, binding: ContentHash) -> ContentHash {
         let [compiler, image] = &self.image;
         let contained = self
             .contained
@@ -54,8 +54,9 @@ impl PartCache {
             &compiler.0,
             &image.0,
             contained,
+            &binding.0,
         ];
-        ContentHash::of_parts("hirsel.contained-object.v2", parts)
+        ContentHash::of_parts("hirsel.contained-object.v3", parts)
     }
 }
 
@@ -98,7 +99,18 @@ pub(crate) fn compile_bytes(
 ) -> Result<Vec<u8>, AdmissionError> {
     let checked = admit_checked(leaf, pin.0, path, bytes)?;
     let target = supported_target(target)?;
-    let key = cache.map(|cache| (cache, cache.key(pin, target)));
+    let key = cache.map(|cache| {
+        (
+            cache,
+            cache.key(
+                pin,
+                target,
+                leaf.imports()
+                    .expect("checked contained table")
+                    .digest(&leaf.symbols),
+            ),
+        )
+    });
     if let Some((cache, key)) = key
         && let Some(artifact) = cache.store.get(key)?
     {
@@ -129,4 +141,66 @@ pub fn compile_fixture(
     target: &str,
 ) -> Result<Vec<u8>, AdmissionError> {
     compile_module(leaf, row, target, None)
+}
+
+#[test]
+fn contained_artifacts_do_not_cross_host_bindings() {
+    use hirsel_core_ids::DefPath;
+    use hirsel_core_ir::{
+        Identity,
+        release_recipe::{
+            ContainedImport, ContainedImports, ForeignCode, MemberBinding, ObjectRef,
+        },
+    };
+    use sha2::{Digest, Sha256};
+    let bytes = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x02\x07\x01\x01m\x01f\0\0\x05\x03\x01\0\x01\x07\x0a\x01\x06memory\x02\0";
+    let pin = Sha256Digest(Sha256::digest(bytes).into());
+    let leaf = |revision| ForeignLeaf {
+        module: DefPath::from_full("fixture@1/guest").unwrap(),
+        symbols: String::new(),
+        functions: vec![],
+        code: ForeignCode::Wasm {
+            module: ObjectRef {
+                hash: ContentHash(pin.0),
+                len: bytes.len() as u64,
+            },
+            imports: ContainedImports {
+                rows: vec![ContainedImport {
+                    namespace: "m".into(),
+                    field: "f".into(),
+                    params: vec![],
+                    result: None,
+                    requesting: false,
+                    target: MemberBinding {
+                        identity: Identity::plain(DefPath::from_full("fixture@1/host/f").unwrap()),
+                        address: ContentHash([revision; 32]),
+                    },
+                }],
+                ..Default::default()
+            },
+        },
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cache = PartCache {
+        store: crate::store::Store::cas(dir.path()).unwrap(),
+        image: [ContentHash([3; 32]), ContentHash([4; 32])],
+        contained: Some(ContentHash([5; 32])),
+    };
+    let target = Target::X86_64Linux;
+    let compile =
+        |leaf| compile_bytes(leaf, pin, "test.wasm", bytes, target.triple(), Some(&cache)).unwrap();
+    let (a, b) = (leaf(1), leaf(2));
+    let key =
+        |leaf: &ForeignLeaf| cache.key(pin, target, leaf.imports().unwrap().digest(&leaf.symbols));
+    let mut c = leaf(1);
+    c.symbols = "other_".into();
+    assert_ne!(key(&a), key(&b));
+    assert_ne!(key(&a), key(&c));
+    let first = compile(&a);
+    assert_eq!(cache.store.get(key(&a)).unwrap().as_ref(), Some(&first));
+    assert!(cache.store.get(key(&b)).unwrap().is_none());
+    assert!(cache.store.get(key(&c)).unwrap().is_none());
+    let second = compile(&b);
+    assert_eq!(cache.store.get(key(&b)).unwrap(), Some(second));
+    assert_eq!(compile(&a), first);
 }

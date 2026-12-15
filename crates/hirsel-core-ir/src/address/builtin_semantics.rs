@@ -162,6 +162,19 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
         ],
     ),
     (
+        "foreign",
+        &[
+            ("guest_read", 1),
+            ("guest_read_into", 1),
+            ("guest_size", 1),
+            ("guest_write", 1),
+            ("load_u32", 1),
+            ("load_u64", 1),
+            ("store_u32", 1),
+            ("store_u64", 1),
+        ],
+    ),
+    (
         "handover",
         &[
             ("adopt_listener", 1),

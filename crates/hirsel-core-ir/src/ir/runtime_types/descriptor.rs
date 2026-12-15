@@ -642,6 +642,31 @@ impl RtOp {
             RtOp::IsolateCatch { reserve } => (reserve_word(reserve), vec![causes]),
             RtOp::ReserveNew => (vec![], vec![u64_]),
             RtOp::ReserveRefill => (vec![w(u64_)], vec![bool_, u64_]),
+            RtOp::GuestMemory(op) => {
+                // A pointer to the opaque token slot. Only the native call
+                // reads its value, so it is never a Hirsel integer operand.
+                let token = RtParam::Borrow {
+                    ptr: RtPtr::Place(PlaceTy::Value(Ty::Scalar(Scalar::U64))),
+                    loan: if matches!(op, GuestOp::StoreU32 | GuestOp::StoreU64 | GuestOp::Write) {
+                        Loan::Mut
+                    } else {
+                        Loan::View
+                    },
+                };
+                let out32 = RtTy::Ptr(RtPtr::Place(PlaceTy::Value(Ty::Scalar(Scalar::U32))));
+                let params = match op {
+                    GuestOp::Size => vec![token, w(u64_place)],
+                    GuestOp::Read => vec![token, w(u32_), w(u32_), RtParam::out(byte_carrier)],
+                    GuestOp::ReadInto => vec![token, w(u32_), RtParam::out(byte_carrier)],
+                    GuestOp::Write => vec![token, w(u32_), w(byte_carrier)],
+                    GuestOp::LoadU32 => vec![token, w(u32_), w(out32)],
+                    GuestOp::LoadU64 => vec![token, w(u32_), w(u64_place)],
+                    GuestOp::StoreU32 => vec![token, w(u32_), w(u32_)],
+                    GuestOp::StoreU64 => vec![token, w(u32_), w(u64_)],
+                };
+                (params, vec![])
+            }
+            RtOp::InstanceDrop => (vec![w(u64_), w(u64_)], vec![]),
             RtOp::ReserveDrop => (vec![w(u64_)], vec![]),
             RtOp::CodeBind => (
                 vec![w(RtTy::Ptr(RtPtr::PackDescriptor))],

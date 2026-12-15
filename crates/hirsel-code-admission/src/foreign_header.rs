@@ -18,6 +18,7 @@ pub enum Return<'a> {
     Unit,
     Scalar(Scalar),
     New(&'a str),
+    Instance(&'a str),
 }
 
 /// A PROG-9 header as carried by a foreign leaf. Admission and codegen must
@@ -28,24 +29,55 @@ pub struct Abi<'a> {
     contained: bool,
     pub interface: &'a str,
     pub waits: bool,
+    pub instance: bool,
     pub state: Option<&'a str>,
     arguments: &'a str,
     pub result: Return<'a>,
 }
 
 impl<'a> Abi<'a> {
+    pub fn declares_waits(header: &str) -> bool {
+        split(header).is_some_and(|(_, _, waits, _)| waits)
+    }
+
     pub fn parse(header: &'a str, contained: bool, state: Option<&'a str>) -> Option<Self> {
         let (interface, arguments, waits, result) = split(header)?;
         let result = if contained {
-            if waits {
-                return None;
-            }
             result
                 .strip_prefix("core@1/core/Result[")?
                 .strip_suffix(",core@1/foreign/GuestStop]")?
         } else {
             result
         };
+        let interface = definition_path(
+            interface
+                .strip_prefix("core@1/core/Foreign[")?
+                .strip_suffix(']')?,
+        )?;
+        let mut instance = false;
+        let arguments = if contained && arguments.starts_with("mut core@1/foreign/Instance[") {
+            let tail = arguments
+                .strip_prefix("mut core@1/foreign/Instance[")?
+                .strip_prefix(interface)?
+                .strip_prefix(']')?;
+            instance = true;
+            if tail.is_empty() {
+                ""
+            } else {
+                tail.strip_prefix(',').filter(|s| !s.is_empty())?
+            }
+        } else {
+            arguments
+        };
+        let instantiate = contained
+            && result
+                .strip_prefix("core@1/foreign/Instance[")
+                .and_then(|s| s.strip_suffix(']'))
+                == Some(interface);
+        if instantiate && (instance || !arguments.is_empty()) {
+            return None;
+        }
+        let state = if instantiate { None } else { state };
         let arguments = match state {
             None => arguments,
             Some(state) => {
@@ -58,12 +90,8 @@ impl<'a> Abi<'a> {
                 }
             }
         };
-        let interface = definition_path(
-            interface
-                .strip_prefix("core@1/core/Foreign[")?
-                .strip_suffix(']')?,
-        )?;
         let result = match result {
+            _ if instantiate => Return::Instance(interface),
             "()" => Return::Unit,
             scalar if ffi_scalar(scalar).is_some() => Return::Scalar(ffi_scalar(scalar)?),
             result => Return::New(handle_kind(
@@ -91,6 +119,7 @@ impl<'a> Abi<'a> {
             contained,
             interface,
             waits,
+            instance,
             state,
             arguments,
             result,
@@ -101,7 +130,7 @@ impl<'a> Abi<'a> {
         Some(abi)
     }
 
-    fn handles(&self) -> bool {
+    pub(crate) fn handles(&self) -> bool {
         matches!(self.result, Return::New(_))
             || (self.arguments()).any(|argument| matches!(argument, Argument::Handle { .. }))
     }
@@ -152,6 +181,7 @@ impl<'a> Abi<'a> {
             })
             .collect();
         let result = match self.result {
+            Return::Instance(_) => "instance".into(),
             Return::Unit => "()".into(),
             Return::Scalar(s) => s.name().to_owned(),
             Return::New(kind) => format!("new {kind}"),
@@ -163,6 +193,28 @@ impl<'a> Abi<'a> {
         let Some((&Param::Value(Ty::Scalar(Scalar::U64)), params)) = slot.params.split_first()
         else {
             return false;
+        };
+        let params = if self.instance {
+            let Some((
+                &Param::Address {
+                    place: PlaceTy::Declared(id),
+                    loan: Loan::Mut,
+                },
+                rest,
+            )) = params.split_first()
+            else {
+                return false;
+            };
+            if !module
+                .types
+                .get(id.index())
+                .is_some_and(|shape| matches_instance(shape, self.interface))
+            {
+                return false;
+            }
+            rest
+        } else {
+            params
         };
         let params = match self.state {
             None => params,
@@ -204,6 +256,7 @@ impl<'a> Abi<'a> {
             return Outcome::GuestStop.matches(self.result, slot, module);
         }
         match self.result {
+            Return::Instance(_) => false,
             Return::Unit => slot.results.is_empty() && slot.dest.is_none(),
             Return::Scalar(s) => {
                 slot.results == [Result_::Value(Ty::Scalar(s))] && slot.dest.is_none()
@@ -219,6 +272,23 @@ impl<'a> Abi<'a> {
             }
         }
     }
+}
+
+fn matches_instance(shape: &hirsel_core_layout::Shape, interface: &str) -> bool {
+    shape
+        .name
+        .strip_prefix("core@1/foreign/Instance[")
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|name| names_kind(name, interface))
+        && shape.repr == Repr::Resource
+        && shape.carried == Carried::Address
+        && shape.finalizer.is_some()
+        && !shape.send
+        && shape.clone.is_none()
+        && shape.codec.is_none()
+        && shape.held.is_none()
+        && matches!(&shape.body, Body::Record(fields) if matches!(fields.as_slice(), [id,generation]
+            if id.name=="id" && generation.name=="generation" && id.ty==FieldTy::Scalar(Scalar::U64) && generation.ty==id.ty))
 }
 
 fn matches_option(shape: &hirsel_core_layout::Shape, module: &Module, kind: &str) -> bool {

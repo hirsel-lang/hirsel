@@ -79,7 +79,9 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
    as a number, then the raw bytes), and its import bindings
    ([FFI-11](foreign.md#ffi-11-a-contained-module-is-admitted-by-its-pin-and-its-shape)):
    their count, then each as the namespace (a text) and the bound module path, encoded as in
-   item 6, in strictly ascending bytewise order of namespace.
+   item 6, in strictly ascending bytewise order of namespace. Tag `2` carries the
+   same row followed by the non-default host declaration in FFI-16 order.
+   Only contained modules may use an empty prefix, which need not be unique.
 8. its **assets**, encoded as a count followed by rows in strictly increasing bytewise
    path order. Each row holds the path as text and the byte length as a number followed
    by the raw bytes. The count is mandatory, including zero. EOF follows this item.
@@ -186,7 +188,7 @@ store. It refuses, and its first failure is reported in these words:
 | a symbol prefix outside FFI-2's form, or two foreign modules with one prefix | `bad symbol prefix "<prefix>" of <m>` |
 | a target that is not 1 to 64 bytes of `[a-z0-9_.-]` | `bad target "<target>" of <m>` |
 | an archive whose bytes do not hash to its pin | `archive "<path>" of <m> for <target> does not match its pin` |
-| a containment tag above 1 | `bad number at byte <offset>` |
+| a containment tag above 2 | `bad number at byte <offset>` |
 | a contained module whose bytes do not hash to its pin | `module "<path>" of <m> does not match its pin` |
 | bytes that end inside an item | `truncated at <offset>` |
 | bytes left over at the end | `trailing bytes at <offset>` |

@@ -63,17 +63,30 @@ pub(super) fn module_data(
     object
         .define_function_bytes(code, 1 << 16, artifact, &[])
         .map_err(error)?;
-    let name = data::bytes(object, None, module.loan_area.as_bytes().to_vec(), 1)?;
+    let name = data::bytes(
+        object,
+        None,
+        if module.loan_area.is_empty() {
+            vec![0]
+        } else {
+            module.loan_area.as_bytes().to_vec()
+        },
+        1,
+    )?;
+    let memory = data::bytes(object, None, module.memory.as_bytes().to_vec(), 1)?;
+    let initialize = data::bytes(object, None, module.initialize.as_bytes().to_vec(), 1)?;
     let imports = table(object, unwind, c_abi, wrappers, index, &module.imports)?;
     let mut bytes = vec![0; v4::MODULE_BYTES];
     for (offset, value) in [
         (v4::MODULE_LEN, artifact.len()),
+        (v4::MODULE_MEMORY_LEN, module.memory.len()),
+        (v4::MODULE_INITIALIZE_LEN, module.initialize.len()),
         (v4::MODULE_LOAN_AREA_LEN, module.loan_area.len()),
         (v4::MODULE_IMPORT_COUNT, module.imports.len()),
     ] {
         bytes[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
     }
-    bytes[v4::MODULE_MODE] = v4::MODE_TASK;
+    bytes[v4::MODULE_MODE] = module.mode;
     let mut data = DataDescription::new();
     data.define(bytes.into_boxed_slice());
     data.set_align(8);
@@ -81,8 +94,20 @@ pub(super) fn module_data(
     data.write_function_addr(v4::MODULE_ARTIFACT, code);
     let name = object.declare_data_in_data(name, &mut data);
     data.write_data_addr(v4::MODULE_LOAN_AREA, name, 0);
+    for (offset, id) in [
+        (v4::MODULE_MEMORY, memory),
+        (v4::MODULE_INITIALIZE, initialize),
+    ] {
+        let global = object.declare_data_in_data(id, &mut data);
+        data.write_data_addr(offset, global, 0);
+    }
     let operations = object
-        .declare_data("hirsel_core_contained_ops", Linkage::Import, false, false)
+        .declare_data(
+            "hirsel_core_contained_ops_named_v4",
+            Linkage::Import,
+            false,
+            false,
+        )
         .map_err(error)?;
     let operations = object.declare_data_in_data(operations, &mut data);
     data.write_data_addr(v4::MODULE_OPERATIONS, operations, 0);

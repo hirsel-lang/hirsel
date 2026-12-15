@@ -34,7 +34,7 @@ pub use host_op::{HostOp, host_drop_symbol};
 mod signature;
 pub use pointee::{CarrierKind, Pointee, PtId, TokenKind};
 pub use runtime_types::{
-    RtOp, RtParam, RtPtr, RtSig, RtTy, Wait, WriterBuild, WriterCallback, writer_build,
+    GuestOp, RtOp, RtParam, RtPtr, RtSig, RtTy, Wait, WriterBuild, WriterCallback, writer_build,
     writer_callback,
 };
 pub use signature::{Held, Kept, KeptFrom, Loan, Param, Result_, Signature};

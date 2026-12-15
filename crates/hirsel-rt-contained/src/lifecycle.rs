@@ -139,12 +139,16 @@ fn with_run(mut f: impl FnMut(*mut Context, &Run, &'static ModuleV4)) {
             len: 0,
             loan_area: ptr::null(),
             loan_area_len: 0,
-            operations: &hirsel_core_contained_ops,
+            operations: &hirsel_core_contained_ops_named_v4,
         },
         imports: ptr::null(),
         import_count: 0,
         mode: v4::MODE_TASK,
         reserved: [0; 7],
+        memory: b"memory".as_ptr(),
+        memory_len: 6,
+        initialize: b"_initialize".as_ptr(),
+        initialize_len: 11,
     }));
     let run = foreign::Plan::new(false, &[], Default::default())
         .unwrap()
@@ -292,12 +296,16 @@ fn published(guest: &[u8], mode: u8) -> &'static ModuleV4 {
             len: guest.len(),
             loan_area: ptr::null(),
             loan_area_len: 0,
-            operations: &hirsel_core_contained_ops,
+            operations: &hirsel_core_contained_ops_named_v4,
         },
         imports: ptr::null(),
         import_count: 0,
         mode,
         reserved: [0; 7],
+        memory: b"memory".as_ptr(),
+        memory_len: 6,
+        initialize: b"_initialize".as_ptr(),
+        initialize_len: 11,
     }))
 }
 
@@ -572,12 +580,16 @@ fn cancellation_at_the_entry_ends_the_call_once_without_copy_back() {
             len: code.len(),
             loan_area: b"area".as_ptr(),
             loan_area_len: 4,
-            operations: &hirsel_core_contained_ops,
+            operations: &hirsel_core_contained_ops_named_v4,
         },
         imports: rows.as_ptr(),
         import_count: 1,
         mode: v4::MODE_TASK,
         reserved: [0; 7],
+        memory: b"memory".as_ptr(),
+        memory_len: 6,
+        initialize: b"_initialize".as_ptr(),
+        initialize_len: 11,
     }));
     let fill = &Call {
         module: &module.base,
@@ -737,6 +749,10 @@ unsafe extern "C" fn stateful_step(
 }
 
 fn stateful_guest(bytes: &[u8]) -> (&'static ModuleV4, Call) {
+    guest_with_step(bytes, stateful_step)
+}
+
+fn guest_with_step(bytes: &[u8], invoke: super::Wrapper) -> (&'static ModuleV4, Call) {
     use super::Row;
     let rows: &'static [Row; 1] = Box::leak(Box::new([Row {
         namespace: b"env".as_ptr(),
@@ -748,7 +764,7 @@ fn stateful_guest(bytes: &[u8]) -> (&'static ModuleV4, Call) {
         result: v4::LANE_U64,
         requesting: 1,
         reserved: [0; 6],
-        invoke: stateful_step,
+        invoke,
     }]));
     static PUSH_TYPES: [u8; 4] = [
         abi::CONTAINED_ARG_I64,
@@ -775,12 +791,16 @@ fn stateful_guest(bytes: &[u8]) -> (&'static ModuleV4, Call) {
             len: code.len(),
             loan_area: b"area".as_ptr(),
             loan_area_len: 4,
-            operations: &hirsel_core_contained_ops,
+            operations: &hirsel_core_contained_ops_named_v4,
         },
         imports: rows.as_ptr(),
         import_count: 1,
         mode: v4::MODE_TASK,
         reserved: [0; 7],
+        memory: b"memory".as_ptr(),
+        memory_len: 6,
+        initialize: b"_initialize".as_ptr(),
+        initialize_len: 11,
     }));
     let push = Call {
         module: &module.base,
@@ -919,3 +939,6 @@ fn host_state_lending_mutates_across_trap_resets_per_call_and_preserves_null_pat
 
 #[path = "outcomes.rs"]
 mod outcomes;
+
+#[path = "guest_tests.rs"]
+mod guest_tests;

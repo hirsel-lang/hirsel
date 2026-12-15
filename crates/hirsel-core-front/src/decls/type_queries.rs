@@ -94,6 +94,9 @@ fn copyable_in(
             TyKind::Tuple(xs) => xs.iter().all(|&x| copyable_in(decls, t, x, params, seen)),
             TyKind::Adt(d, args) => {
                 let decl = &decls[d.index()];
+                if decl.path.is_core("foreign.GuestMemory") {
+                    return false;
+                }
                 if decl.role.is_some() {
                     return decl.role == Some(Role::Region) || decl.role == Some(Role::View);
                 }

@@ -18,6 +18,7 @@ pub enum Print {
 /// contained, and a contained module's bound namespaces (FFI-2, FFI-10, FFI-11).
 pub struct Manifested {
     pub prefix: String,
+    pub binding: hirsel_core_ids::WasmBinding,
     pub contained: bool,
     pub thread: ForeignThread,
     pub imports: BTreeMap<String, Vec<String>>,
@@ -34,6 +35,7 @@ pub fn symbol_prefix<'a>(
         .find_map(|content| content.foreign.get(&parts))
         .map(|foreign| Manifested {
             prefix: foreign.symbols.clone(),
+            binding: foreign.binding().cloned().unwrap_or_default(),
             contained: foreign.wasm().is_some(),
             thread: foreign.thread(),
             imports: foreign.imports().cloned().unwrap_or_default(),
@@ -100,6 +102,7 @@ pub fn header(
 ) -> io::Result<String> {
     let Manifested {
         prefix,
+        binding,
         contained,
         thread,
         imports,
@@ -198,7 +201,7 @@ pub fn header(
     let mut prototypes = String::from("#include <stdint.h>\n\n");
     let mut text = String::new();
     for signature in signatures {
-        let symbol = format!("{prefix}{}", signature.name);
+        let symbol = binding.symbol(prefix, &signature.name);
         let mut c_params = Vec::new();
         let mut abi_params = Vec::new();
         // FFI-12: a contained header's `mut s: S` is its interface's host
@@ -279,8 +282,6 @@ pub fn header(
     if print == Print::Abi {
         return Ok(text);
     }
-    // A C section attribute makes no Wasm custom section: the contained
-    // build adds `--foreign-abi`'s text with llvm-objcopy instead (FFI-10).
     if *contained {
         return Ok(prototypes);
     }

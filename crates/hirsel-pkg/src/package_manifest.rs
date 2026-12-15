@@ -60,6 +60,7 @@ pub enum Code {
         archives: BTreeMap<String, Archive>,
     },
     Wasm {
+        binding: hirsel_core_ids::WasmBinding,
         module: Archive,
         imports: BTreeMap<String, Vec<String>>,
     },

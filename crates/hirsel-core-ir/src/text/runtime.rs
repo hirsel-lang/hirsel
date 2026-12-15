@@ -309,6 +309,10 @@ pub(super) fn isolate(name: &str) -> Option<RtOp> {
         "reserve_catch" => RtOp::IsolateCatch { reserve: true },
         "reserve_new" => RtOp::ReserveNew,
         "reserve_refill" => RtOp::ReserveRefill,
+        name if let Some(op) = crate::GuestOp::ALL.into_iter().find(|op| op.name() == name) => {
+            RtOp::GuestMemory(op)
+        }
+        "instance_drop" => RtOp::InstanceDrop,
         "reserve_drop" => RtOp::ReserveDrop,
         _ => return None,
     })
@@ -675,6 +679,8 @@ pub fn rt(op: RtOp) -> String {
         RtOp::IsolateCatch { reserve: true } => "rt.reserve_catch".into(),
         RtOp::ReserveNew => "rt.reserve_new".into(),
         RtOp::ReserveRefill => "rt.reserve_refill".into(),
+        RtOp::GuestMemory(op) => format!("rt.{}", op.name()),
+        RtOp::InstanceDrop => "rt.instance_drop".into(),
         RtOp::ReserveDrop => "rt.reserve_drop".into(),
         RtOp::StepPaid => "rt.step_paid".into(),
         RtOp::StepRoom => "rt.step_room".into(),

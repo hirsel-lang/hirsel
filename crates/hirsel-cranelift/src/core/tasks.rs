@@ -40,6 +40,7 @@ impl Function<'_, '_, '_> {
         let site = match op {
             RtOp::Host(_)
             | RtOp::Returnable(_)
+            | RtOp::GuestMemory(_)
             | RtOp::CheckCancel
             | RtOp::WriterCompleted { .. }
             | RtOp::WriterLast { .. }
@@ -156,6 +157,29 @@ impl Function<'_, '_, '_> {
             | RtOp::ReserveNew
             | RtOp::ReserveRefill
             | RtOp::ReserveDrop => self.isolate_row(op, &args, call.fail, &mut outputs)?,
+            RtOp::GuestMemory(access) => {
+                use hirsel_core_ir::GuestOp::*;
+                let types: &[Ty] = match access {
+                    Size => &[P, P, P, U],
+                    Read => &[P, P, W, W, P, U],
+                    ReadInto | Write | LoadU32 | LoadU64 => &[P, P, W, P, U],
+                    StoreU32 => &[P, P, W, W, U],
+                    StoreU64 => &[P, P, W, U, U],
+                };
+                args[0] = self
+                    .b
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), args[0], 0);
+                args[inputs.len()] = site;
+                let status =
+                    self.ctx_call(access.symbol(), types, &[K], &args[..=inputs.len()])?[0];
+                self.call_failure(status, call.fail)?;
+                0
+            }
+            RtOp::InstanceDrop => {
+                self.ctx_call(hirsel_core_instance_drop, &[P, U, U], &[], &args[..2])?;
+                0
+            }
             RtOp::WriterPush { .. }
             | RtOp::WriterScalar
             | RtOp::BuildStream { .. }

@@ -575,7 +575,7 @@ fn only_selected_closed_compute_roots_are_admitted() {
             Containment::Native(hirsel_core_ids::ForeignThread::Any),
             "Native foreign call",
         ),
-        (Containment::Wasm, "Wasm foreign call"),
+        (Containment::Wasm(Default::default()), "Wasm foreign call"),
     ] {
         let mut foreign = request.clone();
         let fixture = libraries.join("programs/wasm_laws");

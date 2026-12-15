@@ -18,6 +18,7 @@ pub(super) struct ForeignSlot<'a> {
     pub(super) abi: Abi<'a>,
     pub(super) archive: ObjectRef,
     pub(super) imports: &'a [ContainedImport],
+    pub(super) state: Option<&'a str>,
     pub(super) reached: bool,
 }
 
@@ -84,6 +85,7 @@ impl<'a> ForeignIndex<'a> {
                     function,
                     abi,
                     archive,
+                    state: leaf.imports().and_then(|table| table.state.as_deref()),
                     imports: leaf.imports().map_or(&[], |table| &table.rows),
                     reached: false,
                 });
@@ -129,7 +131,13 @@ pub(super) fn callback_matches(
         return false;
     };
     let memory = matches!(memory, Param::Address { place: PlaceTy::Declared(ty), loan: Loan::Mut }
-        if module.types.get(ty.index()).is_some_and(|shape| shape.name == GUEST_MEMORY));
+    if module.types.get(ty.index()).is_some_and(|shape| {
+        use hirsel_core_layout::{FieldTy, Repr, Scalar};
+        shape.name == GUEST_MEMORY
+            && shape.repr == Repr::Scoped
+            && shape.finalizer.is_none()
+            && matches!(shape.fields(None), Some([token]) if token.ty == FieldTy::Scalar(Scalar::U64))
+    }));
     let result = if row.requesting {
         let reply = row
             .result
@@ -190,8 +198,7 @@ pub(super) fn checked_reach(
         {
             return Ok(Some(refusal));
         }
-        drop((decoded, scratch));
-        for binding in &row.slots {
+        for (i, binding) in row.slots.iter().enumerate() {
             budget.reserve(&mut stack, 1)?;
             match *binding {
                 Binding::Value(_) => {}
@@ -203,7 +210,17 @@ pub(super) fn checked_reach(
                     Some(&member) => stack.push(member),
                     None => return Ok(Some("a foreign call".into())),
                 },
-                Binding::Builtin(_) => return Ok(Some("a builtin call".into())),
+                // A primitive has no callable body. Its lowered operations
+                // were checked above, just as in source admission.
+                Binding::Builtin(version) => {
+                    if !matches!(
+                        decoded.slots.get(i),
+                        Some(hirsel_core_ir::normal::Slot::Builtin(path))
+                            if hirsel_core_ir::address::builtin_semantics_number(path) == Some(version)
+                    ) {
+                        return Ok(Some("a builtin call".into()));
+                    }
+                }
             }
         }
     }

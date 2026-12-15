@@ -303,7 +303,7 @@ pub(super) fn check_bindings(
                                         &module.signatures[module.functions[0].signature.index()];
                                     if !closure_foreign::callback_matches(
                                         row,
-                                        function.abi.state,
+                                        function.state,
                                         signature,
                                         module,
                                     ) {
@@ -488,7 +488,7 @@ pub(super) fn check_bindings(
     let mut prefixes = BTreeSet::new();
     for leaf in &recipe.foreign_modules {
         charge_rows::<&str>(budget, 1)?;
-        if !prefixes.insert(leaf.symbols.as_str()) {
+        if !leaf.symbols.is_empty() && !prefixes.insert(leaf.symbols.as_str()) {
             return Err(AdmissionError::Conflict(Box::new(Identity::plain(
                 leaf.module.clone(),
             ))));

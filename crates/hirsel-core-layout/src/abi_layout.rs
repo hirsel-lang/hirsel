@@ -107,6 +107,10 @@ pub mod contained_v4 {
         pub import_count: u64,
         pub mode: u8,
         pub reserved: [u8; 7],
+        pub memory: u64,
+        pub memory_len: u64,
+        pub initialize: u64,
+        pub initialize_len: u64,
     }
 
     #[repr(C, align(8))]
@@ -142,7 +146,7 @@ pub mod contained_v4 {
         pub fn_ptr: u64,
     }
 
-    pub const MODULE_BYTES: usize = 64;
+    pub const MODULE_BYTES: usize = 96;
     pub const MODULE_ARTIFACT: u32 = 0;
     pub const MODULE_LEN: usize = 8;
     pub const MODULE_LOAN_AREA: u32 = 16;
@@ -152,6 +156,10 @@ pub mod contained_v4 {
     pub const MODULE_IMPORT_COUNT: usize = 48;
     pub const MODULE_MODE: usize = 56;
     pub const MODULE_RESERVED: usize = 57;
+    pub const MODULE_MEMORY: u32 = 64;
+    pub const MODULE_MEMORY_LEN: usize = 72;
+    pub const MODULE_INITIALIZE: u32 = 80;
+    pub const MODULE_INITIALIZE_LEN: usize = 88;
 
     pub const MODE_TASK: u8 = 0;
     pub const MODE_PER_CALL: u8 = 1;
@@ -303,6 +311,10 @@ pub mod contained_v4 {
         assert!(offset_of!(Module, import_count) == MODULE_IMPORT_COUNT);
         assert!(offset_of!(Module, mode) == MODULE_MODE);
         assert!(offset_of!(Module, reserved) == MODULE_RESERVED);
+        assert!(offset_of!(Module, memory) == MODULE_MEMORY as usize);
+        assert!(offset_of!(Module, memory_len) == MODULE_MEMORY_LEN);
+        assert!(offset_of!(Module, initialize) == MODULE_INITIALIZE as usize);
+        assert!(offset_of!(Module, initialize_len) == MODULE_INITIALIZE_LEN);
         assert!(MODE_TASK == 0 && MODE_PER_CALL == 1 && MODE_OWNED == 2);
 
         type Instance = ContainedInstanceV4;

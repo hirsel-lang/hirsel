@@ -614,7 +614,12 @@ impl Graph<'_> {
                                 .collect::<Result<_, String>>()?,
                         }
                     }
-                    crate::package_manifest::Code::Wasm { module, imports } => ForeignCode::Wasm {
+                    crate::package_manifest::Code::Wasm {
+                        module,
+                        imports,
+                        binding,
+                    } => ForeignCode::Wasm {
+                        binding: binding.clone(),
                         module: row(module, "module")?,
                         imports: imports.clone(),
                     },

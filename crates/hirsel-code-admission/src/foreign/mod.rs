@@ -53,7 +53,7 @@ pub struct SealedArchive {
 #[derive(Default)]
 pub struct ArchiveInputs(
     BTreeMap<ContentHash, StagedArchive>,
-    BTreeMap<ContentHash, Vec<u8>>,
+    BTreeMap<ContentHash, BTreeMap<ContentHash, Vec<u8>>>,
 );
 
 struct StagedArchive {
@@ -133,12 +133,12 @@ impl ArchiveInputs {
         self.0.keys().chain(self.1.keys()).copied()
     }
 
-    pub fn contain(&mut self, pin: ContentHash, artifact: Vec<u8>) {
-        self.1.insert(pin, artifact);
+    pub fn contain(&mut self, pin: ContentHash, binding: ContentHash, artifact: Vec<u8>) {
+        self.1.entry(pin).or_default().insert(binding, artifact);
     }
 
-    pub fn artifact(&self, pin: ContentHash) -> Option<&[u8]> {
-        self.1.get(&pin).map(Vec::as_slice)
+    pub fn artifact(&self, pin: ContentHash, binding: ContentHash) -> Option<&[u8]> {
+        self.1.get(&pin)?.get(&binding).map(Vec::as_slice)
     }
 
     pub fn contains(&self, pin: ContentHash) -> bool {

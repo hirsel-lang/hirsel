@@ -1,6 +1,40 @@
 use super::*;
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    pub(super) fn check_capture(&mut self, original: Var, owning: bool, n: NodeId) {
+        if self.guest_borrow(original.ty) {
+            self.refuse("FFI-12", n, "guest memory cannot be captured");
+        } else if matches!(self.t.kind(original.ty),TyKind::Adt(d,_) if self.p.decls[d.index()].role==Some(Role::Writer))
+        {
+            self.refuse("MEM-4", n, "a Writer is never captured");
+        } else if owning {
+            if self.capture_holds(original.ty)
+                & (crate::decls::H_OTHER_RESOURCE
+                    | crate::H_CAPABILITY
+                    | crate::H_SCOPED
+                    | crate::H_REGION)
+                != 0
+            {
+                self.refuse(
+                    "LANG-14",
+                    n,
+                    "an owning closure capture holds a resource other than Latest, Sender or Receiver, a capability, a scoped value or a region reference",
+                );
+            } else if !self.copies(original.ty)
+                && matches!(
+                    original.origin,
+                    Origin::ViewParam | Origin::MutParam | Origin::PatternView
+                )
+            {
+                self.refuse(
+                    "LANG-14",
+                    n,
+                    "an owning closure cannot move a borrowed capture",
+                );
+            }
+        }
+    }
+
     pub(super) fn close_capture_record(&mut self, n: NodeId) -> Option<TypeId> {
         let frame = self.capture_frame.as_ref()?;
         if frame.owning {

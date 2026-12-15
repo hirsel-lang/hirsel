@@ -281,6 +281,22 @@ impl Program<'_> {
                 _ => {}
             }
         }
+        for param in &params {
+            if param.mode == Mode::Take && self.is_guest_memory(param.ty) {
+                self.refusals.push(refusal(
+                    "FFI-12",
+                    param.site,
+                    "guest memory cannot be taken",
+                ));
+            }
+        }
+        if self.is_guest_memory(result) {
+            self.refusals.push(refusal(
+                "FFI-12",
+                self.fns[f].site,
+                "guest memory cannot be returned",
+            ));
+        }
         let mut anchors = vec![];
         for &a in &anchor_nodes {
             let root = self.root_ty(at, a);

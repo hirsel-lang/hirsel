@@ -31,7 +31,8 @@ pub fn admitted(op: RtOp) -> bool {
     use RtOp::*;
     matches!(
         op,
-        CompareBytes
+        GuestMemory(_)
+            | CompareBytes
             | MapHashBytes
             | MapHashWord
             | MapHashStart

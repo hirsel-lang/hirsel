@@ -283,7 +283,11 @@ impl ReleaseRecipeForeignSteps for CheckProduct {
             let row = match &self.foreign_capture(function)?.1.code {
                 ForeignCode::Wasm { module, .. } => {
                     let artifact = contained::compile_module(leaf, module, target, cache)?;
-                    sealed.contain(ContentHash(module.pin.0), artifact);
+                    sealed.contain(
+                        ContentHash(module.pin.0),
+                        leaf.imports().unwrap().digest(&leaf.symbols),
+                        artifact,
+                    );
                     selected.insert(ContentHash(module.pin.0), module);
                     continue;
                 }

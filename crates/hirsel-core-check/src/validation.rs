@@ -648,6 +648,8 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
         | RtOp::IsolateCatch { .. }
         | RtOp::ReserveNew
         | RtOp::ReserveRefill
+        | RtOp::GuestMemory(_)
+        | RtOp::InstanceDrop
         | RtOp::ReserveDrop
         | RtOp::StepEnter
         | RtOp::StepRemaining

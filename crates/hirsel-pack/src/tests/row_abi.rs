@@ -21,6 +21,30 @@ fn pack_rows_preserve_function_and_data_addresses() {
             None
         };
 
+        (hirsel_core_guest_read) => {
+            None
+        };
+        (hirsel_core_guest_read_into) => {
+            None
+        };
+        (hirsel_core_guest_size) => {
+            None
+        };
+        (hirsel_core_guest_write) => {
+            None
+        };
+        (hirsel_core_load_u32) => {
+            None
+        };
+        (hirsel_core_load_u64) => {
+            None
+        };
+        (hirsel_core_store_u32) => {
+            None
+        };
+        (hirsel_core_store_u64) => {
+            None
+        };
         (hirsel_core_cause_owner) => {
             Some((&raw const hirsel_rt_kernel::cause_data::hirsel_core_cause_owner).addr())
         };

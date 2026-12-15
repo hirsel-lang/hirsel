@@ -33,8 +33,18 @@ impl Content {
                     ForeignCode::Wasm {
                         module: row,
                         imports,
+                        binding,
                     } => {
                         part(&[1])?;
+                        part(&[binding.instances as u8])?;
+                        part(binding.memory.as_bytes())?;
+                        part(binding.initialize.as_bytes())?;
+                        part(binding.loans.as_bytes())?;
+                        part(&(binding.exports.len() as u64).to_le_bytes())?;
+                        for (key, value) in &binding.exports {
+                            part(key.as_bytes())?;
+                            part(value.as_bytes())?;
+                        }
                         part(&row.pin.0)?;
                         part(&(row.bytes.len() as u64).to_le_bytes())?;
                         part(&archive_digest(&row.bytes))?;

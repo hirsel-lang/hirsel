@@ -7,7 +7,7 @@ use crate::normal::{
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::abi_layout::contained_v4::{self, Lane};
 
-pub const CONTAINED_IMPORTS_VERSION: u64 = 2;
+pub const CONTAINED_IMPORTS_VERSION: u64 = 3;
 pub const CONTAINED_IMPORTS_ABI: u64 = contained_v4::VERSION as u64;
 pub const CONTAINED_IMPORTS_METER: u64 = 1;
 
@@ -16,6 +16,7 @@ pub const CONTAINED_IMPORTS_METER: u64 = 1;
 /// or `None` for unit state.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContainedImports {
+    pub binding: hirsel_core_ids::WasmBinding,
     pub state: Option<String>,
     pub rows: Vec<ContainedImport>,
 }
@@ -51,6 +52,16 @@ impl ContainedImports {
             bytes.push(row.result.map_or(contained_v4::RESULT_UNIT, Lane::tag));
             bytes.push(u8::from(row.requesting));
             row.target.encode(bytes);
+        }
+        let binding = &self.binding;
+        bytes.push(binding.instances as u8);
+        text(bytes, &binding.memory);
+        text(bytes, &binding.initialize);
+        text(bytes, &binding.loans);
+        uleb(bytes, binding.exports.len() as u64);
+        for (key, value) in &binding.exports {
+            text(bytes, key);
+            text(bytes, value);
         }
     }
 
@@ -101,12 +112,45 @@ impl ContainedImports {
         if state.is_some() && rows.is_empty() {
             return Err(invalid("an import-free contained module has host state"));
         }
-        Ok(Self { state, rows })
+        use hirsel_core_ids::{Instances, WasmBinding};
+        let instances = match input.take(1)?[0] {
+            0 => Instances::Task,
+            1 => Instances::PerCall,
+            2 => Instances::Owned,
+            _ => return Err(invalid("invalid contained instance mode")),
+        };
+        let memory = Wire::read(input)?;
+        let initialize = Wire::read(input)?;
+        let loans = Wire::read(input)?;
+        let count = input.count()?;
+        let exports = input.read_vec(count, |input| {
+            let key: String = Wire::read(input)?;
+            let value: String = Wire::read(input)?;
+            if key.is_empty() || value.is_empty() {
+                return Err(invalid("empty Wasm export binding"));
+            }
+            Ok((key, value))
+        })?;
+        if !exports.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            return Err(invalid("unordered Wasm export map"));
+        }
+        Ok(Self {
+            binding: WasmBinding {
+                instances,
+                memory,
+                initialize,
+                loans,
+                exports,
+            },
+            state,
+            rows,
+        })
     }
 
-    pub fn digest(&self) -> ContentHash {
+    pub fn digest(&self, prefix: &str) -> ContentHash {
         let mut bytes = Vec::new();
         self.encode(&mut bytes);
-        ContentHash::of_parts("hirsel.contained-imports.v2", [&bytes[..]])
+        text(&mut bytes, prefix);
+        ContentHash::of_parts("hirsel.contained-imports.v3", [&bytes[..]])
     }
 }

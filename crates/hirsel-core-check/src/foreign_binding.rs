@@ -46,7 +46,10 @@ pub fn recipe_code(
         },
         hirsel_core_resolve::ForeignCode::Wasm { module: row, .. } => ForeignCode::Wasm {
             module: archive_ref(row),
-            imports: imports(),
+            imports: ContainedImports {
+                binding: capture.binding().unwrap().clone(),
+                ..imports()
+            },
         },
     }
 }
@@ -76,6 +79,7 @@ struct Live<'p> {
     /// The walked targets whose checked bodies FFI-12 admits; a check, which
     /// walks none, admits the bindings alone.
     instances: Option<&'p InstanceSet>,
+    non_waiting: Option<&'p DefPath>,
 }
 
 impl Bindings for Live<'_> {
@@ -94,15 +98,27 @@ impl Bindings for Live<'_> {
         match found {
             None => Err(format!("{} has no function {field:?}", modules.join("."))),
             Some((_, Err(reason))) => Err(reason.clone()),
-            Some((path, Ok(lanes))) => Ok((
-                Lanes {
-                    state: lanes.state.clone(),
-                    params: lanes.params.clone(),
-                    result: lanes.result,
-                    requesting: lanes.requesting,
-                },
-                path.clone(),
-            )),
+            Some((path, Ok(lanes))) => {
+                if lanes.waits {
+                    if let Some(header) = self.non_waiting {
+                        return Err(format!("{path} is waits but {header} is not"));
+                    }
+                    if self.instances.is_some() {
+                        return Err(format!(
+                            "{path} is waits and contained execution cannot suspend"
+                        ));
+                    }
+                }
+                Ok((
+                    Lanes {
+                        state: lanes.state.clone(),
+                        params: lanes.params.clone(),
+                        result: lanes.result,
+                        requesting: lanes.requesting,
+                    },
+                    path.clone(),
+                ))
+            }
         }
     }
 
@@ -272,7 +288,7 @@ impl CheckProduct {
     }
 
     /// FFI-11 at check: each captured contained module's pin, shape and import
-    /// bindings. The reached headers' exports and ABI text, and the targets'
+    /// bindings. The reached headers' exports, and the targets'
     /// FFI-12 bodies, are admitted where a build reaches the module.
     pub fn admit_contained_imports(&self) -> Result<(), String> {
         for (package, modules) in &self.foreign_inputs {
@@ -292,10 +308,16 @@ impl CheckProduct {
                     package,
                     namespaces,
                     instances: None,
+                    non_waiting: self.foreign_headers.iter().find_map(|(f, (_, header))| {
+                        (&f.0.package == package
+                            && &f.0.modules == path
+                            && !hirsel_code_admission::foreign_header::Abi::declares_waits(header))
+                        .then_some(f)
+                    }),
                 };
                 admit_imports(
                     &foreign.to_string(),
-                    &capture.symbols,
+                    capture.binding().unwrap(),
                     module.pin.0,
                     &module.path,
                     &module.bytes,
@@ -364,6 +386,11 @@ impl CheckProduct {
             package: &leaf.module.0.package,
             namespaces,
             instances: Some(&closed),
+            non_waiting: leaf
+                .functions
+                .iter()
+                .find(|f| !hirsel_code_admission::foreign_header::Abi::declares_waits(&f.header))
+                .map(|f| &f.identity.definition),
         };
         let checked = admit_with(leaf, module.pin.0, &module.path, &module.bytes, &mut live)
             .map_err(|error| error.to_string())?;
@@ -412,6 +439,7 @@ impl CheckProduct {
             })
         });
         Ok(ContainedImports {
+            binding: capture.binding().unwrap().clone(),
             state: checked.state,
             rows: rows.collect::<Result<_, String>>()?,
         })

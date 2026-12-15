@@ -14,6 +14,7 @@ pub struct CallbackLanes {
     pub params: Vec<Lane>,
     pub result: Option<Lane>,
     pub requesting: bool,
+    pub waits: bool,
 }
 
 impl Program<'_> {
@@ -23,9 +24,6 @@ impl Program<'_> {
         }
         if !function.generics.is_empty() {
             return Err(format!("{} is generic", function.path));
-        }
-        if function.waits {
-            return Err(format!("{} is waits", function.path));
         }
         if function.body.is_none() {
             return Err(format!("{} has no body", function.path));
@@ -98,6 +96,7 @@ impl Program<'_> {
             params,
             result,
             requesting: request.is_some(),
+            waits: function.waits,
         })
     }
 
@@ -143,7 +142,7 @@ impl Program<'_> {
         false
     }
 
-    fn is_guest_memory(&self, ty: crate::TyId) -> bool {
+    pub(crate) fn is_guest_memory(&self, ty: crate::TyId) -> bool {
         matches!(self.types.kind(ty), TyKind::Adt(d, args)
             if args.is_empty() && self.decls[d.index()].path.is_core("foreign.GuestMemory"))
     }

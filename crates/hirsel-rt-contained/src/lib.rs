@@ -1,6 +1,6 @@
 //! FFI-12 to FFI-15: the contained engine, its bound imports and the calling
 //! task's instances. Generated code reaches it only through the
-//! `hirsel_core_contained_*` symbols here, in `imports` and in `owned`.
+//! contained entry points and the scoped memory operations in `guest`.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![deny(clippy::disallowed_methods)]
 
@@ -37,6 +37,7 @@ use std::{
 };
 
 mod driver;
+mod guest;
 mod image;
 mod imports;
 mod loans;
@@ -52,6 +53,7 @@ use loans::{ArgumentType, LoanLayout, is_loan, loan_bytes, round8};
 
 #[derive(Default)]
 struct Instances {
+    guest: guest::Slot,
     live: HashMap<InstanceKey, Box<Live>>,
     pinned: HashMap<*const ModuleV4, InstanceKey>,
 }
@@ -251,6 +253,8 @@ unsafe fn instantiate(
     host_state: *mut std::ffi::c_void,
     site: u64,
 ) -> Result<(), Stop> {
+    // _initialize can call an import before this instance is published.
+    unsafe { Instances::of(&mut *context, module) };
     let pre = &image.prepared;
     let rows = module.rows();
     let state = State::new(imports::words(rows));
@@ -270,8 +274,10 @@ unsafe fn instantiate(
             .instantiate_async(s)
             .await)?
     };
+    // SAFETY: the admitted image pins the static descriptor and export names.
+    let (memory_name, initialize_name) = unsafe { module.names() };
     let memory = instance
-        .get_memory(store.as_mut().unwrap(), "memory")
+        .get_memory(store.as_mut().unwrap(), memory_name)
         .expect("an admitted module exports its memory");
     store
         .as_mut()
@@ -279,7 +285,7 @@ unsafe fn instantiate(
         .data_mut()
         .exchange
         .bind(memory, (key.id, key.generation));
-    if let Some(initialize) = instance.get_func(store.as_mut().unwrap(), "_initialize") {
+    if let Some(initialize) = instance.get_func(store.as_mut().unwrap(), initialize_name) {
         // SAFETY: as above.
         unsafe {
             metered!(context, store, &crossing, false, async |s| initialize
@@ -807,7 +813,11 @@ unsafe fn end_task(instances: Box<dyn Any>, run: *const std::ffi::c_void) {
 }
 
 #[unsafe(no_mangle)]
-pub static hirsel_core_contained_ops: Operations = Operations { release, end_task };
+pub static hirsel_core_contained_ops_named_v4: Operations = Operations {
+    release,
+    end_task,
+    drop_owned: owned::finalize,
+};
 
 /// The Hirsel-side entry to a contained call, FFI-12's protocol over
 /// FFI-6's handle table. `state` is borrowed strictly for this single call,

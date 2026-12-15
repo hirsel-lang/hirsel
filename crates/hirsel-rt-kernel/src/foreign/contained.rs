@@ -5,7 +5,24 @@ use crate::Context;
 use hirsel_core_layout::abi_layout as abi;
 use std::any::Any;
 
+/// # Safety
+/// The active task owns the instance and its foreign run is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_instance_drop(
+    context: *mut Context,
+    id: u64,
+    generation: u64,
+) {
+    // SAFETY: only the current task's provider can resolve its opaque key.
+    unsafe {
+        if let Some(operations) = (*context).contained.as_ref().map(|state| state.operations) {
+            (operations.drop_owned)(context, super::handles::InstanceKey { id, generation });
+        }
+    }
+}
+
 pub struct Operations {
+    pub drop_owned: unsafe fn(*mut Context, super::handles::InstanceKey),
     pub release: unsafe fn(*mut Context, &Call, u64, super::handles::InstanceKey),
     pub end_task: unsafe fn(Box<dyn Any>, *const std::ffi::c_void),
 }

@@ -14,6 +14,42 @@ pub(super) fn open_type_parameters<'a>(
 }
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
+    pub(super) fn copies(&self, ty: TyId) -> bool {
+        if ty.0 <= HOLE.0 {
+            return true;
+        }
+        if let Some(facts) = self.closed_type_facts.get(ty.0 as usize)
+            && let Some(kind) = facts.kind(self.p, ty)
+        {
+            return match kind {
+                Kind::Plain | Kind::Region => true,
+                Kind::Own | Kind::Resource | Kind::Counted | Kind::Generic => false,
+                Kind::Scoped => *facts
+                    .scoped_copies
+                    .get_or_init(|| copyable(&self.p.decls, &self.p.types, ty, &[])),
+            };
+        }
+        let Some((kind, copies)) = self.kind_cache.get(&ty) else {
+            return copyable(&self.p.decls, &self.t, ty, &self.params);
+        };
+        match kind {
+            Kind::Plain | Kind::Region => true,
+            Kind::Own | Kind::Resource | Kind::Counted | Kind::Generic => false,
+            Kind::Scoped => {
+                if let Some(value) = copies.get() {
+                    return value;
+                }
+                let value = copyable(&self.p.decls, &self.t, ty, &self.params);
+                copies.set(Some(value));
+                value
+            }
+        }
+    }
+
+    pub(super) fn guest_borrow(&self, ty: TyId) -> bool {
+        matches!(self.t.kind(self.bare(ty)), TyKind::Adt(d, _) if self.p.decls[d.index()].path.is_core("foreign.GuestMemory"))
+    }
+
     pub(super) fn result_parts(&self, ty: TyId) -> Option<(DeclId, TyId, Option<TyId>)> {
         let TyKind::Adt(d, args) = self.t.kind(ty) else {
             return None;

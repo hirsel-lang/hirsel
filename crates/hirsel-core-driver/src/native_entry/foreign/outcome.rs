@@ -106,6 +106,8 @@ impl OutcomeLayout {
     fn new(reply: Return<'_>, error: Outcome) -> Result<Self> {
         let mut rows = vec![];
         let value = match reply {
+            // The Result carries the resource block pointer, never its fields.
+            Return::Instance(_) => FieldTy::Scalar(Scalar::U64),
             Return::Unit => {
                 rows.push(row("()", Body::Record(vec![]), Carried::Nothing));
                 FieldTy::Inline(TypeRef(0))
@@ -197,6 +199,7 @@ pub(super) fn deliver(
     dest: Value,
     status: Value,
     result: Value,
+    [ctx, descriptor, site]: [Value; 3],
 ) -> Result<()> {
     let OutcomeLayout { outer, error } = OutcomeLayout::new(reply, Outcome::GuestStop)?;
     let (other, ok) = f.if_nonzero(status);
@@ -224,9 +227,21 @@ pub(super) fn deliver(
     let done = f.b.ins().iconst(I8, i64::from(v4::OK));
     f.b.ins().return_(&[done]);
     f.b.switch_to_block(ok);
-    write_case(f, dest, &outer, 0);
     let at = outer.offsets[0][0];
     match reply {
+        Return::Instance(_) => {
+            let block = f.value_call(
+                "hirsel_core_contained_own_v4",
+                I64,
+                &[ctx, descriptor, result, site],
+            )?;
+            let (owned, refused) = f.if_nonzero(block);
+            f.b.switch_to_block(refused);
+            let failure = f.b.ins().iconst(I8, i64::from(v4::RECORDED_CAUSE));
+            f.b.ins().return_(&[failure]);
+            f.b.switch_to_block(owned);
+            f.store(block, dest, at as i32);
+        }
         Return::Unit => {}
         Return::Scalar(s) => {
             let bits = f.load(I64, result, 0);
@@ -239,6 +254,7 @@ pub(super) fn deliver(
             option(f, value, bits)?;
         }
     }
+    write_case(f, dest, &outer, 0);
     f.b.ins().return_(&[status]);
     Ok(())
 }

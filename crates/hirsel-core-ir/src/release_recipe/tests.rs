@@ -247,6 +247,7 @@ fn release_recipe_canonical_frame() {
             len: 11,
         },
         imports: ContainedImports {
+            binding: Default::default(),
             state: None,
             rows: vec![ContainedImport {
                 namespace: "host".into(),
@@ -259,10 +260,11 @@ fn release_recipe_canonical_frame() {
         },
     };
     let mut rows = vec![
-        2, 4, 1, 0, 1, 4, b'h', b'o', b's', b't', 4, b't', b'i', b'c', b'k',
+        3, 4, 1, 0, 1, 4, b'h', b'o', b's', b't', 4, b't', b'i', b'c', b'k',
     ];
     rows.extend_from_slice(&[2, 1, 6, 3, 1]);
     target.encode(&mut rows);
+    rows.extend([0; 5]);
     let table = b"hfl_\0\x01\x01\x06target";
     let at = bytes.windows(table.len()).position(|w| w == table).unwrap() + 4;
     let mut wasm = bytes.clone();
@@ -286,9 +288,9 @@ fn release_recipe_canonical_frame() {
     let ForeignCode::Wasm { imports, .. } = &mut stateful.foreign_modules[0].code else {
         unreachable!("a contained leaf")
     };
-    let digest = imports.digest();
+    let digest = imports.digest("hfl_");
     imports.rows[0].requesting = false;
-    assert_ne!(digest, imports.digest());
+    assert_ne!(digest, imports.digest("hfl_"));
     imports.rows[0].requesting = true;
     imports.state = Some("lib@1/host/Tally".into());
     let mut stateful_bytes = wasm.clone();

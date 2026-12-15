@@ -650,41 +650,22 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         };
         Ok(())
     }
-    pub(super) fn copies(&self, ty: TyId) -> bool {
-        if ty.0 <= HOLE.0 {
-            return true;
-        }
-        if let Some(facts) = self.closed_type_facts.get(ty.0 as usize)
-            && let Some(kind) = facts.kind(self.p, ty)
-        {
-            return match kind {
-                Kind::Plain | Kind::Region => true,
-                Kind::Own | Kind::Resource | Kind::Counted | Kind::Generic => false,
-                Kind::Scoped => *facts
-                    .scoped_copies
-                    .get_or_init(|| copyable(&self.p.decls, &self.p.types, ty, &[])),
-            };
-        }
-        let Some((kind, copies)) = self.kind_cache.get(&ty) else {
-            return copyable(&self.p.decls, &self.t, ty, &self.params);
-        };
-        match kind {
-            Kind::Plain | Kind::Region => true,
-            Kind::Own | Kind::Resource | Kind::Counted | Kind::Generic => false,
-            Kind::Scoped => {
-                if let Some(value) = copies.get() {
-                    return value;
-                }
-                let value = copyable(&self.p.decls, &self.t, ty, &self.params);
-                copies.set(Some(value));
-                value
-            }
-        }
-    }
-
     pub(super) fn use_place(&mut self, at: At, how: Use, n: NodeId) {
         crate::cost_scope!("phase", "ownership state");
         let s = at.place.slot;
+        if self.guest_borrow(at.ty)
+            && !matches!(
+                how,
+                Use::View(Hold::CallView(..)) | Use::Mut(Hold::CallMut(..))
+            )
+        {
+            self.refuse(
+                "FFI-12",
+                n,
+                "guest memory can only be reborrowed for a call",
+            );
+            return;
+        }
         if !self.capture_move(s, how, at.ty, n) {
             return;
         }

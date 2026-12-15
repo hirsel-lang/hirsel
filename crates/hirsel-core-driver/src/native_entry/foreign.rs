@@ -37,6 +37,10 @@ pub(super) struct Contained<'a> {
     abi: u8,
     pin: String,
     loan_area: String,
+    mode: u8,
+    memory: String,
+    initialize: String,
+    binding: String,
     imports: Vec<contained::Import>,
     #[serde(skip)]
     artifact: Option<&'a [u8]>,
@@ -52,10 +56,21 @@ impl<'a> Function<'a> {
         let mut pins = Vec::new();
         for leaf in leaves {
             let contained = leaf.wasm().map(|module| {
+                let table = leaf.imports().expect("contained table");
+                let binding = &table.binding;
+                let digest = table.digest(&leaf.symbols);
                 modules.push(Contained {
                     abi: v4::VERSION,
                     pin: module.hash.to_string(),
-                    loan_area: format!("{}loan_area", leaf.symbols),
+                    loan_area: binding.allocator(&leaf.symbols),
+                    mode: binding.instances as u8,
+                    memory: binding.memory_name().to_owned(),
+                    initialize: if binding.initialize.is_empty() {
+                        "_initialize".into()
+                    } else {
+                        binding.initialize.clone()
+                    },
+                    binding: digest.to_string(),
                     imports: (leaf.imports().into_iter())
                         .flat_map(|table| {
                             let state = table.state.is_some();
@@ -65,7 +80,7 @@ impl<'a> Function<'a> {
                                 .map(move |row| contained::Import::new(row, state))
                         })
                         .collect(),
-                    artifact: archives.and_then(|archives| archives.artifact(module.hash)),
+                    artifact: archives.and_then(|archives| archives.artifact(module.hash, digest)),
                 });
                 modules.len() - 1
             });
@@ -81,7 +96,13 @@ impl<'a> Function<'a> {
             };
             functions.extend(leaf.functions.iter().map(|function| Self {
                 hirsel_symbol: function.identity.symbol(),
-                c_symbol: format!("{}{}", leaf.symbols, function.identity.definition.0.name),
+                c_symbol: leaf.imports().map_or_else(
+                    || format!("{}{}", leaf.symbols, function.identity.definition.0.name),
+                    |t| {
+                        t.binding
+                            .symbol(&leaf.symbols, &function.identity.definition.0.name)
+                    },
+                ),
                 header: &function.header,
                 state: leaf.imports().and_then(|table| table.state.as_deref()),
                 interface,
@@ -189,7 +210,7 @@ pub(super) fn emit(
                 release = true;
             }
         }
-        waits |= parsed.waits && function.interface == 0;
+        waits |= parsed.waits && function.interface == 0 && function.contained.is_none();
         entries.push((function, parsed, route, release));
     }
     let mut calls = Vec::with_capacity(entries.len());
@@ -207,6 +228,9 @@ pub(super) fn emit(
                 )?,
                 Runtime::Foreign,
             ),
+            Route::Contained(module) if matches!(parsed.result, Return::Instance(_)) => {
+                (module, Runtime::Contained)
+            }
             Route::Contained(module) => (
                 contained_call(object, index, function, &parsed, module, release, &kinds)?,
                 Runtime::Contained,
@@ -302,6 +326,7 @@ fn contained_call(
         .copy_from_slice(&(function.c_symbol.len() as u64).to_le_bytes());
     bytes[v4::CALL_COUNT..v4::CALL_COUNT + 8].copy_from_slice(&(count as u64).to_le_bytes());
     bytes[v4::CALL_RESULT] = match parsed.result {
+        Return::Instance(_) => unreachable!("host operation"),
         Return::Unit => abi::CONTAINED_RESULT_UNIT,
         Return::Scalar(Scalar::I64 | Scalar::U64) => abi::CONTAINED_RESULT_I64,
         Return::Scalar(Scalar::F32) => abi::CONTAINED_RESULT_F32,
@@ -488,6 +513,7 @@ fn thunk(
         }
     }
     c_signature.returns.extend(match parsed.result {
+        Return::Instance(_) => unreachable!("host operation"),
         Return::Unit => None,
         Return::Scalar(s) => Some(c_param(c_abi, Ty::Scalar(s))),
         Return::New(_) => Some(AbiParam::new(I64)),
@@ -529,6 +555,7 @@ fn slot(
     };
     let state = parsed.state.map(|_| address(Loan::Mut));
     let params = std::iter::once(Param::Value(Ty::Scalar(Scalar::U64)))
+        .chain(parsed.instance.then(|| address(Loan::Mut)))
         .chain(state)
         .chain(parsed.arguments().map(|arg| match arg {
             Argument::Scalar(s) => Param::Value(Ty::Scalar(s)),
@@ -540,7 +567,7 @@ fn slot(
         _ if matches!(runtime, Runtime::Contained) => (vec![], Some(TypeId(0))),
         Return::Unit => (vec![], None),
         Return::Scalar(s) => (vec![hirsel_core_ir::Result_::Value(Ty::Scalar(s))], None),
-        Return::New(_) => (vec![], Some(TypeId(0))),
+        Return::New(_) | Return::Instance(_) => (vec![], Some(TypeId(0))),
     };
     let sig = NativeSignature::foreign(&Signature::new(params, results, dest), object, c_abi);
     let mut context = object.make_context();
@@ -563,8 +590,14 @@ fn slot(
         u32::try_from(parsed.arguments().count().max(1) * 16).map_err(error)?,
         3,
     );
-    let state = state.map(|_| incoming[2 + usize::from(dest.is_some())]);
-    let first = 2 + usize::from(dest.is_some()) + usize::from(state.is_some());
+    let after_grant = 2 + usize::from(dest.is_some());
+    // A mutable resource operand borrows the slot holding its block pointer.
+    let instance = parsed
+        .instance
+        .then(|| f.load(I64, incoming[after_grant], 0));
+    let state_at = after_grant + usize::from(parsed.instance);
+    let state = state.map(|_| incoming[state_at]);
+    let first = state_at + usize::from(state.is_some());
     for (index, (arg, value)) in parsed
         .arguments()
         .zip(incoming[first..].iter().copied())
@@ -590,7 +623,15 @@ fn slot(
             }
         }
     }
-    let result = f.stack(8, 3);
+    let instantiate = matches!(parsed.result, Return::Instance(_));
+    let result = f.stack(
+        if instantiate {
+            v4::INSTANCE_BYTES as u32
+        } else {
+            8
+        },
+        3,
+    );
     if matches!(runtime, Runtime::Foreign) {
         let zero = f.constant(0);
         f.store(zero, result, 0);
@@ -602,14 +643,16 @@ fn slot(
             I8,
             &[ctx, descriptor, words, result, site],
         )?,
-        // Unit host state and the task's instance are both null (FFI-15).
+        Runtime::Contained if instantiate => {
+            f.value_call(v4::INSTANTIATE_SYMBOL, I8, &[ctx, descriptor, result, site])?
+        }
         Runtime::Contained => {
             let null = f.constant(0);
             let args = [
                 ctx,
                 descriptor,
                 state.unwrap_or(null),
-                null,
+                instance.unwrap_or(null),
                 words,
                 result,
                 site,
@@ -618,10 +661,18 @@ fn slot(
         }
     };
     if matches!(runtime, Runtime::Contained) {
-        outcome::deliver(&mut f, parsed.result, incoming[1], status, result)?;
+        outcome::deliver(
+            &mut f,
+            parsed.result,
+            incoming[1],
+            status,
+            result,
+            [ctx, descriptor, site],
+        )?;
     } else {
         let bits = f.load(I64, result, 0);
         match parsed.result {
+            Return::Instance(_) => unreachable!("host operation"),
             Return::Unit => sig.return_(&mut f.b, &[status], None),
             Return::Scalar(s) => {
                 let value = from_word(&mut f, bits, scalar_type(s));

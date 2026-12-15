@@ -581,6 +581,8 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 self.reserves.insert(a[0], Some(cur.clone()));
                 vec![1, 0]
             }
+            RtOp::GuestMemory(_) => unreachable!("guest memory requires a native callback"),
+            RtOp::InstanceDrop => unreachable!("contained instances are native-only"),
             RtOp::ReserveDrop => {
                 if let Some(limit) = self.reserves.remove(&a[0]).expect("a live reserve") {
                     self.refund(limit, charge::PREPARED_RESERVE);

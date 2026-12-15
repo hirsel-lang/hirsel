@@ -1,5 +1,6 @@
 use super::*;
-use hirsel_core_ir::{Counted, HostOp, RtOp};
+use hirsel_core_ir::{Counted, GuestOp, HostOp, RtOp};
+mod guest;
 use hirsel_core_layout::flow::Op as FlowOp;
 mod argon2;
 mod binding;
@@ -118,6 +119,8 @@ pub(crate) enum Kernel {
     ReserveNew,
     ReserveRefill,
     ReserveDrop,
+    GuestMemory(GuestOp),
+    InstanceDrop,
     Flow(FlowOp),
     Cell(cell::CellOp),
 }
@@ -143,23 +146,6 @@ struct Entry {
     private: bool,
 }
 impl<'c, 'a> Cx<'c, 'a, '_> {
-    fn pending_code(
-        &mut self,
-        entry: &Entry,
-        f: usize,
-        types: &[TyId],
-        vals: &[Option<ValueId>],
-        result: TyId,
-        n: NodeId,
-    ) -> Option<Option<ValueId>> {
-        match (entry.module, entry.name) {
-            ("core", "isolate") => Some(self.pending_isolate(f, types, vals, false, result, n)),
-            ("code", "isolate_in") => Some(self.pending_isolate(f, types, vals, true, result, n)),
-            ("target", "unsupported") => self.target_unsupported(n),
-            _ => None,
-        }
-    }
-
     fn runtime_kernel(
         &mut self,
         kernel: Kernel,
@@ -314,6 +300,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 );
                 None
             }
+            Kernel::GuestMemory(op) => self.guest_memory(op, vals, result, n),
+            Kernel::InstanceDrop => self.instance_drop(vals, n),
             Kernel::ReserveNew | Kernel::ReserveRefill | Kernel::ReserveDrop => {
                 self.reserve_kernel(kernel, vals, result, n)
             }

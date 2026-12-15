@@ -93,3 +93,57 @@ pub unsafe extern "C" fn hirsel_core_contained_drop_v4(
         }
     }
 }
+
+/// Resolve through the task's live table. A discarded key has no module
+/// left to drop. The resource never carries a machine address.
+pub(super) unsafe fn finalize(context: *mut Context, key: InstanceKey) {
+    // SAFETY: the task pins its provider and all live descriptors through drop.
+    unsafe {
+        let module = (*context)
+            .contained
+            .as_ref()
+            .and_then(|task| task.instances.downcast_ref::<Instances>())
+            .and_then(|instances| instances.live.get(&key))
+            .map(|live| live.module);
+        if let Some(module) = module {
+            hirsel_core_contained_drop_v4(context, module.cast(), &key, 0);
+        }
+    }
+}
+
+/// Move a newly instantiated key into a normal Hirsel resource block. If the
+/// block cannot be admitted, no caller owns the instance, so close it here.
+///
+/// # Safety
+/// The task owns the live key for this module and has not published it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_contained_own_v4(
+    context: *mut Context,
+    module: *const foreign::contained::Module,
+    key: *const InstanceKey,
+    site: u64,
+) -> *mut InstanceKey {
+    use hirsel_rt_kernel::causes;
+    // SAFETY: the two u64 fields are the entire resource payload. The
+    // generated finalizer needs no grant and the caller takes the sole owner.
+    unsafe {
+        match causes::resource_new(
+            &*context,
+            16,
+            0,
+            size_of::<InstanceKey>(),
+            align_of::<InstanceKey>(),
+        ) {
+            Ok(block) => {
+                let payload = block.cast::<InstanceKey>().as_ptr();
+                payload.write(*key);
+                payload
+            }
+            Err(capacity) => {
+                hirsel_core_contained_drop_v4(context, module, key, site);
+                causes::record_capacity(&mut *context, capacity, site);
+                std::ptr::null_mut()
+            }
+        }
+    }
+}

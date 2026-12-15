@@ -154,6 +154,8 @@ fn no_callback(op: RtOp) -> bool {
             | IsolateCatch { .. }
             | ReserveNew
             | ReserveRefill
+            | GuestMemory(_)
+            | InstanceDrop
             | ReserveDrop
             | StepRoom
             | StepPaid

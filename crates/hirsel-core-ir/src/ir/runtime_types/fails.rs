@@ -46,6 +46,7 @@ impl RtOp {
                     | RtOp::WriterFinishRecord { .. }
                     | RtOp::DataDecode { .. }
                     | RtOp::Argon2id
+                    | RtOp::GuestMemory(_)
                     | RtOp::WorkSteps
                     | RtOp::ChannelNew { .. }
                     | RtOp::Send { .. }

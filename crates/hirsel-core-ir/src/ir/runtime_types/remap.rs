@@ -232,6 +232,8 @@ impl RtOp {
             | RtOp::IsolateCatch { .. }
             | RtOp::ReserveNew
             | RtOp::ReserveRefill
+            | RtOp::GuestMemory(_)
+            | RtOp::InstanceDrop
             | RtOp::ReserveDrop
             | RtOp::StepRoom
             | RtOp::StepPaid

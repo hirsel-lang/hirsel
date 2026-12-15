@@ -211,6 +211,7 @@ impl FunctionEmitter<'_> {
         let at = if matches!(
             op,
             RtOp::Join { .. }
+                | RtOp::GuestMemory(_)
                 | RtOp::CheckCancel
                 | RtOp::Argon2id
                 | RtOp::StepEnter
@@ -369,6 +370,30 @@ impl FunctionEmitter<'_> {
                 if !self.contain.closed_reserve(self.row) {
                     self.runtime_void(hirsel_core_reserve_leave, &[ptr(CONTEXT), u(&args[0])]);
                 }
+                Vec::new()
+            }
+            RtOp::GuestMemory(access) => {
+                use hirsel_core_ir::GuestOp::*;
+                let token = self.load(&Type::Ptr, &args[0], 8);
+                let mut operands = vec![ptr(CONTEXT), ptr(token)];
+                let w = |v: &Value| arg(Type::I32, v.clone());
+                match access {
+                    Size => operands.push(p(&args[1])),
+                    Read => operands.extend([w(&args[1]), w(&args[2]), p(&args[3])]),
+                    ReadInto | Write | LoadU32 | LoadU64 => {
+                        operands.extend([w(&args[1]), p(&args[2])])
+                    }
+                    StoreU32 => operands.extend([w(&args[1]), w(&args[2])]),
+                    StoreU64 => operands.extend([w(&args[1]), u(&args[2])]),
+                }
+                operands.push(u(&at));
+                self.native_call(access.symbol(), &[K], &operands)
+            }
+            RtOp::InstanceDrop => {
+                self.runtime_void(
+                    hirsel_core_instance_drop,
+                    &[ptr(CONTEXT), word(args[0].clone()), word(args[1].clone())],
+                );
                 Vec::new()
             }
             RtOp::ReserveDrop => {

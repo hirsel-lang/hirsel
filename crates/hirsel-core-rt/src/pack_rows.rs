@@ -69,6 +69,7 @@ mod functions {
     pub(super) use hirsel_rt_kernel::channel::*;
     pub(super) use hirsel_rt_kernel::code::held::*;
     pub(super) use hirsel_rt_kernel::code::*;
+    pub(super) use hirsel_rt_kernel::foreign::contained::hirsel_core_instance_drop;
     pub(super) use hirsel_rt_kernel::foreign::*;
     pub(super) use hirsel_rt_kernel::glue::*;
     pub(super) use hirsel_rt_kernel::isolate::*;
@@ -130,6 +131,31 @@ macro_rules! address {
         marker!(hirsel_core_prof_count)
     };
 
+    // Guest memory is only available to a contained callback.
+    (hirsel_core_guest_read) => {
+        None
+    };
+    (hirsel_core_guest_read_into) => {
+        None
+    };
+    (hirsel_core_guest_size) => {
+        None
+    };
+    (hirsel_core_guest_write) => {
+        None
+    };
+    (hirsel_core_load_u32) => {
+        None
+    };
+    (hirsel_core_load_u64) => {
+        None
+    };
+    (hirsel_core_store_u32) => {
+        None
+    };
+    (hirsel_core_store_u64) => {
+        None
+    };
     (hirsel_core_law_observe) => {
         None
     };

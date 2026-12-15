@@ -121,6 +121,7 @@ fn matches_reply(reply: Return<'_>, name: &str, ty: &FieldTy, module: &Module) -
                 && plain(row, Carried::Nothing)
                 && matches!(&row.body, Body::Record(fields) if fields.is_empty())
         }
+        Return::Instance(interface) => super::matches_instance(row, interface),
         Return::New(kind) => super::matches_option(row, module, kind),
         Return::Scalar(_) => unreachable!(),
     }

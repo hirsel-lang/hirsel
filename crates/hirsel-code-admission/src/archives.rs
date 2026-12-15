@@ -74,7 +74,11 @@ pub fn verify_archives(
                     )
                 })?;
                 let artifact = compile_contained(leaf, module.hash, &bytes, target)?;
-                link_archives.contain(module.hash, artifact);
+                link_archives.contain(
+                    module.hash,
+                    leaf.imports().unwrap().digest(&leaf.symbols),
+                    artifact,
+                );
                 continue;
             }
             let row = leaf

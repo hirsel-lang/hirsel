@@ -468,10 +468,13 @@ impl Content {
                 return Err(format!("foreign module {name} is formed by {files} files"));
             }
             let symbols = input.text()?.to_owned();
-            if !symbol_prefix(&symbols) || !prefixes.insert(symbols.clone()) {
+            let tag = input.number(2)?;
+            if !(tag != 0 && symbols.is_empty())
+                && (!symbol_prefix(&symbols) || !prefixes.insert(symbols.clone()))
+            {
                 return Err(format!("bad symbol prefix {symbols:?} of {name}"));
             }
-            let code = match input.number(1)? {
+            let code = match tag {
                 0 => {
                     let thread = hirsel_core_ids::ForeignThread::from_byte(input.number(2)? as u8)
                         .expect("validated 0..=2");
@@ -552,7 +555,37 @@ impl Content {
                         let target = input.module()?;
                         imports.insert(namespace, target);
                     }
+                    use hirsel_core_ids::{Instances, WasmBinding};
+                    let mut binding = WasmBinding::default();
+                    if tag == 2 {
+                        binding.instances = match input.number(2)? {
+                            0 => Instances::Task,
+                            1 => Instances::PerCall,
+                            _ => Instances::Owned,
+                        };
+                        binding.memory = input.text()?.into();
+                        binding.initialize = input.text()?.into();
+                        binding.loans = input.text()?.into();
+                        for _ in 0..input.count()? {
+                            let key = input.text()?;
+                            let value = input.text()?;
+                            if key.is_empty()
+                                || value.is_empty()
+                                || binding
+                                    .exports
+                                    .last()
+                                    .is_some_and(|(prev, _)| prev.as_str() >= key)
+                            {
+                                return Err("invalid Wasm export map".into());
+                            }
+                            binding.exports.push((key.into(), value.into()));
+                        }
+                        if binding == WasmBinding::default() {
+                            return Err("redundant Wasm binding".into());
+                        }
+                    }
                     ForeignCode::Wasm {
+                        binding,
                         module: row,
                         imports,
                     }
@@ -650,8 +683,10 @@ impl ContentInventory<'_> {
                 ForeignCode::Wasm {
                     module: row,
                     imports,
+                    binding,
                 } => {
-                    out.number(1);
+                    let extended = *binding != Default::default();
+                    out.number(if extended { 2 } else { 1 });
                     out.text(&row.path);
                     out.raw(&row.pin.0);
                     out.frame(&row.bytes);
@@ -659,6 +694,17 @@ impl ContentInventory<'_> {
                     for (namespace, target) in imports {
                         out.text(namespace);
                         out.module(target);
+                    }
+                    if extended {
+                        out.number(binding.instances as usize);
+                        out.text(&binding.memory);
+                        out.text(&binding.initialize);
+                        out.text(&binding.loans);
+                        out.number(binding.exports.len());
+                        for (key, value) in &binding.exports {
+                            out.text(key);
+                            out.text(value);
+                        }
                     }
                 }
             }

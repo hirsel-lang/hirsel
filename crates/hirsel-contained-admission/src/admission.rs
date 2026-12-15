@@ -23,7 +23,6 @@ pub struct Export {
     pub symbol: String,
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
-    pub abi_line: String,
     pub site: String,
 }
 
@@ -34,17 +33,24 @@ pub struct Reached {
     pub loans: bool,
 }
 
+pub struct Names<'a> {
+    pub memory: &'a str,
+    pub initialize: &'a str,
+    pub loans: &'a str,
+    pub owned: bool,
+}
+
 /// FFI-11 admission in diagnostic order. The caller supplies the sealed bytes
 /// and their package identity for the refusal messages, and reads its headers
 /// against the host state the bound targets agree on. With no reached headers
 /// (`None`), it admits the module's pin, shape and import bindings, and leaves
-/// the exports and ABI text to whatever reaches it.
+/// the exports to whatever reaches it.
 pub fn admit<'a, B: Bindings>(
     bytes: &'a [u8],
     pin: [u8; 32],
     file: &str,
     package: &str,
-    prefix: &str,
+    names: Names<'_>,
     reached: impl FnOnce(Option<&str>) -> Result<Option<Reached>, String>,
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, String> {
@@ -74,8 +80,6 @@ pub fn admit<'a, B: Bindings>(
     let mut imports = Vec::new();
     let mut exports = BTreeMap::new();
     let mut start = false;
-    let mut abi = None;
-    let mut duplicate_abi = false;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(&invalid)? {
             Payload::ImportSection(section) => {
@@ -90,9 +94,6 @@ pub fn admit<'a, B: Bindings>(
                 }
             }
             Payload::StartSection { .. } => start = true,
-            Payload::CustomSection(section) if section.name() == "hirsel_abi" => {
-                duplicate_abi |= abi.replace(section.data()).is_some();
-            }
             _ => {}
         }
     }
@@ -104,10 +105,13 @@ pub fn admit<'a, B: Bindings>(
         return Err(format!("{module}: an imported memory"));
     }
     if !exports
-        .get("memory")
+        .get(names.memory)
         .is_some_and(|export| export.kind == ExternalKind::Memory)
     {
-        return Err(format!("{module}: a memory not exported as memory"));
+        return Err(format!(
+            "{module}: a memory not exported as {}",
+            names.memory
+        ));
     }
     let imports = walk(
         &module,
@@ -132,21 +136,23 @@ pub fn admit<'a, B: Bindings>(
             .filter(|export| export.kind == ExternalKind::Func)
             .map(|export| types[types.core_function_at(export.index)].unwrap_func())
     };
-    if exports.contains_key("_initialize")
-        && !function("_initialize").is_some_and(|ty| type_matches(ty, &[], &[]))
+    let initialize = if names.initialize.is_empty() {
+        "_initialize"
+    } else {
+        names.initialize
+    };
+    if !names.initialize.is_empty() && !exports.contains_key(initialize) {
+        return Err(format!(
+            "{module} does not export {initialize}, declared at FFI-10"
+        ));
+    }
+    if exports.contains_key(initialize)
+        && !function(initialize).is_some_and(|ty| type_matches(ty, &[], &[]))
     {
         return Err(format!(
-            "{module} exports _initialize with a type other than [] -> []"
+            "{module} exports {initialize} with a type other than [] -> []"
         ));
     }
-    if let Some((name, _)) = exports.iter().find(|(name, export)| {
-        export.kind == ExternalKind::Func && **name != "_initialize" && !name.starts_with(prefix)
-    }) {
-        return Err(format!(
-            "{module} exports {name}, which does not start with the prefix {prefix}"
-        ));
-    }
-
     let check_type = |symbol: &str, params: &[ValType], results: &[ValType], site: &str| {
         let ty = function(symbol)
             .ok_or_else(|| format!("{module} does not export {symbol}, declared at {site}"))?;
@@ -160,6 +166,11 @@ pub fn admit<'a, B: Bindings>(
         Ok(())
     };
     let state = imports.first().and_then(|row| row.lanes.state.clone());
+    if names.owned && state.is_some() && exports.contains_key(initialize) {
+        return Err(format!(
+            "{module} cannot initialize an owned instance with borrowed host state"
+        ));
+    }
     let Some(Reached {
         exports: reached,
         loans,
@@ -175,29 +186,12 @@ pub fn admit<'a, B: Bindings>(
         check_type(&entry.symbol, &entry.params, &entry.results, &entry.site)?;
     }
     if loans {
-        check_type(
-            &format!("{prefix}loan_area"),
-            &[ValType::I32],
-            &[ValType::I32],
-            "FFI-12",
-        )?;
-    }
-    let abi = abi
-        .filter(|_| !duplicate_abi)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .ok_or_else(|| format!("{module} has no ABI text"))?;
-    for entry in &reached {
-        let mut lines = abi.split_terminator('\n').filter(|line| {
-            line.split_once(' ')
-                .is_some_and(|(name, _)| name == entry.symbol)
-        });
-        let actual = lines.next().unwrap_or("<missing>");
-        if actual != entry.abi_line || lines.next().is_some() {
+        if names.loans.is_empty() {
             return Err(format!(
-                "{module}: the ABI of {} is {actual}, but its header declares {}",
-                entry.symbol, entry.abi_line,
+                "{module} has loan parameters but no declared allocator"
             ));
         }
+        check_type(names.loans, &[ValType::I32], &[ValType::I32], "FFI-12")?;
     }
     Ok(CheckedModule {
         bytes,

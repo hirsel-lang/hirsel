@@ -8,6 +8,8 @@ mod carriers;
 mod check;
 mod descriptor;
 mod fails;
+mod guest;
+pub use guest::GuestOp;
 mod remap;
 mod rows;
 mod wait;
@@ -255,6 +257,8 @@ pub enum RtOp {
     ReserveNew,
     ReserveRefill,
     ReserveDrop,
+    GuestMemory(GuestOp),
+    InstanceDrop,
     StepEnter,
     StepLeave,
     StepCatch,

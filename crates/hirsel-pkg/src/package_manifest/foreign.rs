@@ -31,7 +31,9 @@ pub(super) fn modules<'a>(
         if test_sources.values().any(|path| *path == components) {
             return Err(format!("{field}: a test-only file joins module {name}"));
         }
-        if !symbol_prefix(symbols) || !prefixes.insert(symbols) {
+        if !(symbols.is_empty() && matches!(module, cfg::ForeignModule::Contained { .. }))
+            && (!symbol_prefix(symbols) || !prefixes.insert(symbols))
+        {
             return Err(format!("{field}.symbols: bad symbol prefix {:?}", symbols));
         }
         let code = match module {
@@ -39,6 +41,11 @@ pub(super) fn modules<'a>(
                 file,
                 sha256,
                 imports,
+                export,
+                loans,
+                memory,
+                initialize,
+                instances,
                 ..
             } => {
                 path_rule(file, ".wasm")
@@ -67,7 +74,34 @@ pub(super) fn modules<'a>(
                         })?;
                     bound.insert(namespace.clone(), path);
                 }
+                use hirsel_core_ids::{Instances, WasmBinding};
+                if [memory, loans, initialize]
+                    .iter()
+                    .any(|name| name.as_ref().is_some_and(String::is_empty))
+                    || export
+                        .iter()
+                        .flatten()
+                        .any(|(key, value)| key.is_empty() || value.is_empty())
+                {
+                    return Err(format!("{field}: empty Wasm binding name"));
+                }
+                let mut exports = export.clone().unwrap_or_default();
+                exports.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if exports.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                    return Err(format!("{field}: duplicate Wasm export binding"));
+                }
                 Code::Wasm {
+                    binding: WasmBinding {
+                        instances: match instances {
+                            None | Some(cfg::Instances::Task) => Instances::Task,
+                            Some(cfg::Instances::PerCall) => Instances::PerCall,
+                            Some(cfg::Instances::Owned) => Instances::Owned,
+                        },
+                        memory: memory.clone().unwrap_or_default(),
+                        initialize: initialize.clone().unwrap_or_default(),
+                        loans: loans.clone().unwrap_or_default(),
+                        exports,
+                    },
                     module: Archive {
                         file: file.clone(),
                         pin,

@@ -94,6 +94,8 @@ struct CallShape {
     /// FFI-12: a contained function takes `mut s: S` after `Foreign`, which
     /// is not an ABI operand. Binding derives whether `S` is the interface's.
     state: bool,
+    instance: bool,
+    instantiate: bool,
     params: Vec<AbiType>,
     result: AbiType,
     release: Option<usize>,
@@ -193,10 +195,14 @@ impl Program<'_> {
                     if fd.site.module != module {
                         return None;
                     }
-                    let operands = 1 + usize::from(shape.state);
+                    if shape.instantiate {
+                        return None;
+                    }
+                    let skipped = usize::from(shape.state) + usize::from(shape.instance);
+                    let operands = 1 + skipped;
                     let params = fd.params[operands..]
                         .iter()
-                        .zip(&shape.params[usize::from(shape.state)..])
+                        .zip(&shape.params[skipped..])
                         .map(|(p, shape)| {
                             let abi = match *shape {
                                 AbiType::Scalar(scalar) => AbiParameter::Scalar(scalar),
@@ -277,9 +283,21 @@ impl Program<'_> {
                     self.handle_site(fd, header)
                 }
             };
-            let contained = containment == Containment::Wasm;
+            use hirsel_core_ids::Instances;
+            let contained = matches!(containment, Containment::Wasm(_));
+            let owned = containment == Containment::Wasm(Instances::Owned);
+            let instantiate = owned && fd.path.0.name == "instantiate";
+            let instance = owned && !instantiate && fd.params.len() > 1;
+            let state_at = 1 + usize::from(instance);
             let shape = headers.calls.entry(function).or_insert_with(|| CallShape {
-                state: contained && fd.params.get(1).is_some_and(|p| self.host_state_slot(p)),
+                instance,
+                instantiate,
+                state: contained
+                    && !instantiate
+                    && fd
+                        .params
+                        .get(state_at)
+                        .is_some_and(|p| self.host_state_slot(p)),
                 params: fd
                     .params
                     .iter()
@@ -343,11 +361,44 @@ impl Program<'_> {
                 _ => {}
             }
 
-            if contained && fd.waits {
+            let is_instance = |ty| {
+                matches!(self.types.kind(ty), TyKind::Adt(d,args)
+                if self.decls[d.index()].path.is_core("foreign.Instance") && args.as_slice() == [interface_ty])
+            };
+            if instantiate {
+                if fd.params.len() != 1
+                    || !self
+                        .outcome(fd.result, "foreign.GuestStop")
+                        .is_some_and(is_instance)
+                {
+                    refusals.push(refusal("FFI-13",fd.site,"instantiate takes Foreign[I] and returns Result[foreign.Instance[I], foreign.GuestStop]"));
+                }
+                continue;
+            }
+            if owned
+                && !fd
+                    .params
+                    .get(1)
+                    .is_some_and(|p| p.mode == Mode::Mut && !p.bytes && is_instance(p.ty))
+            {
                 refusals.push(refusal(
-                    "FFI-12",
+                    "FFI-13",
                     fd.site,
-                    "a contained function is never waits",
+                    "an Owned function takes mut foreign.Instance[I] after Foreign[I]",
+                ));
+                continue;
+            }
+            if containment == Containment::Wasm(Instances::PerCall)
+                && (matches!(shape.result, AbiType::New(_))
+                    || shape
+                        .params
+                        .iter()
+                        .any(|a| matches!(a, AbiType::Handle { .. })))
+            {
+                refusals.push(refusal(
+                    "FFI-13",
+                    fd.site,
+                    "a PerCall function takes and makes no handles",
                 ));
             }
             if matches!(
@@ -362,8 +413,8 @@ impl Program<'_> {
                     format!("a function of the pinned interface {path} is waits"),
                 ));
             }
-            let state = usize::from(shape.state);
-            if let Some(p) = fd.params.get(1).filter(|_| shape.state)
+            let state = usize::from(shape.state) + usize::from(shape.instance);
+            if let Some(p) = fd.params.get(state_at).filter(|_| shape.state)
                 && p.ty != ERROR
                 && self.host_state(p.ty).is_none()
             {

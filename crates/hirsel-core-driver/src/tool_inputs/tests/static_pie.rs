@@ -95,7 +95,7 @@ fn foreign_link(
     use hirsel_core_layout::OutputKind;
 
     let mut archives = LinkArchives::default();
-    archives.contain(ContentHash::default(), Vec::new());
+    archives.contain(ContentHash::default(), ContentHash::default(), Vec::new());
     assert_eq!(
         archives
             .link_recipe(

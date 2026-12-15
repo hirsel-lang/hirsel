@@ -139,6 +139,7 @@ pub enum ForeignCode {
         archives: std::collections::BTreeMap<String, ForeignArchiveCapture>,
     },
     Wasm {
+        binding: hirsel_core_ids::WasmBinding,
         module: ForeignArchiveCapture,
         imports: std::collections::BTreeMap<String, Vec<String>>,
     },
@@ -149,14 +150,14 @@ pub enum ForeignCode {
 )]
 pub enum Containment {
     Native(ForeignThread),
-    Wasm,
+    Wasm(hirsel_core_ids::Instances),
 }
 
 impl Containment {
     pub fn name(self) -> &'static str {
         match self {
             Self::Native(_) => "Native",
-            Self::Wasm => "Wasm",
+            Self::Wasm(_) => "Wasm",
         }
     }
 }
@@ -171,7 +172,7 @@ impl ForeignModuleCapture {
     pub fn containment(&self) -> Containment {
         match self.code {
             ForeignCode::Native { thread, .. } => Containment::Native(thread),
-            ForeignCode::Wasm { .. } => Containment::Wasm,
+            ForeignCode::Wasm { ref binding, .. } => Containment::Wasm(binding.instances),
         }
     }
 
@@ -186,6 +187,13 @@ impl ForeignModuleCapture {
         match &self.code {
             ForeignCode::Native { archives, .. } => Some(archives),
             ForeignCode::Wasm { .. } => None,
+        }
+    }
+
+    pub fn binding(&self) -> Option<&hirsel_core_ids::WasmBinding> {
+        match &self.code {
+            ForeignCode::Wasm { binding, .. } => Some(binding),
+            _ => None,
         }
     }
 

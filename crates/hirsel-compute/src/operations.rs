@@ -238,6 +238,7 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::IsolateCatch { reserve: true }
         | RtOp::ReserveNew
         | RtOp::ReserveRefill
+        | RtOp::GuestMemory(_) | RtOp::InstanceDrop
         | RtOp::ReserveDrop => Err(format!("unavailable runtime operation {op:?}")),
     }
 }

@@ -166,6 +166,17 @@ tags!(hirsel_core_layout::Body {
     1 => Variant(part0),
 });
 
+tags!(crate::GuestOp {
+    0 => Size,
+    1 => Read,
+    2 => ReadInto,
+    3 => Write,
+    4 => LoadU32,
+    5 => LoadU64,
+    6 => StoreU32,
+    7 => StoreU64,
+});
+
 tags!(hirsel_core_layout::flow::Op {
     0 => New,
     1 => Sink,
@@ -633,6 +644,8 @@ tags!(RtOp {
     197 => ReserveDrop,
     198 => PrepareSession,
     199 => StagedBindings { output },
+    200 => InstanceDrop,
+    201 => GuestMemory(part0),
 });
 
 tags!(Wait {

@@ -54,6 +54,7 @@ fn runtime_probes() -> Module {
         RtOp::ReserveNew,
         RtOp::ReserveRefill,
         RtOp::ReserveDrop,
+        RtOp::InstanceDrop,
         RtOp::StepEnter,
         RtOp::StepEnterClamped,
         RtOp::StepRemaining,
@@ -215,6 +216,11 @@ fn runtime_probes() -> Module {
         RtOp::Closed(0),
     ]
     .into_iter()
+    .chain(
+        hirsel_core_ir::GuestOp::ALL
+            .into_iter()
+            .map(RtOp::GuestMemory),
+    )
     .chain(HostOp::ALL.iter().copied().map(RtOp::Host))
     .chain(flow::Op::ALL.iter().copied().map(RtOp::Flow))
     .collect::<Vec<_>>();

@@ -1444,7 +1444,7 @@ fn callable_value() { let _ = bad_callback }
 
 #[test]
 fn foreign_frontend_cases() {
-    for name in ["contained", "types", "headers"] {
+    for name in ["contained", "owned", "types", "headers"] {
         foreign_case(name);
     }
     foreign_declaration_restore();

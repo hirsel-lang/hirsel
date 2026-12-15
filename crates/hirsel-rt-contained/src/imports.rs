@@ -26,11 +26,15 @@ pub(crate) struct ModuleV4 {
     import_count: usize,
     pub mode: u8,
     reserved: [u8; 7],
+    memory: *const u8,
+    memory_len: usize,
+    initialize: *const u8,
+    initialize_len: usize,
 }
 
 /// The reverse wrapper `(ctx, state, memory_token, words, out, site) -> u8`.
 /// It writes a non-unit reply or a canonical request word to `out`.
-/// The token is a `*mut GuestMemory` for the wrapper call alone.
+/// The opaque token is valid only for this wrapper call.
 pub(crate) type Wrapper =
     unsafe extern "C" fn(*mut Context, *mut c_void, *mut c_void, *mut u64, *mut u64, u64) -> u8;
 
@@ -61,6 +65,10 @@ const _: () = {
     assert!(offset_of!(ModuleV4, import_count) == v4::MODULE_IMPORT_COUNT);
     assert!(offset_of!(ModuleV4, mode) == v4::MODULE_MODE);
     assert!(offset_of!(ModuleV4, reserved) == v4::MODULE_RESERVED);
+    assert!(offset_of!(ModuleV4, memory) == v4::MODULE_MEMORY as usize);
+    assert!(offset_of!(ModuleV4, memory_len) == v4::MODULE_MEMORY_LEN);
+    assert!(offset_of!(ModuleV4, initialize) == v4::MODULE_INITIALIZE as usize);
+    assert!(offset_of!(ModuleV4, initialize_len) == v4::MODULE_INITIALIZE_LEN);
     assert!(size_of::<super::InstanceKey>() == v4::INSTANCE_BYTES);
     assert!(offset_of!(super::InstanceKey, id) == v4::INSTANCE_ID);
     assert!(offset_of!(super::InstanceKey, generation) == v4::INSTANCE_GENERATION);
@@ -99,6 +107,18 @@ unsafe fn bytes(data: *const u8, len: usize) -> &'static [u8] {
 }
 
 impl ModuleV4 {
+    /// # Safety
+    /// The image pins both admitted names.
+    pub(super) unsafe fn names(&self) -> (&'static str, &'static str) {
+        // SAFETY: the compiler emits static UTF-8 names.
+        unsafe {
+            (
+                std::str::from_utf8_unchecked(bytes(self.memory, self.memory_len)),
+                std::str::from_utf8_unchecked(bytes(self.initialize, self.initialize_len)),
+            )
+        }
+    }
+
     pub fn rows(&self) -> &'static [Row] {
         if self.import_count == 0 {
             &[]
@@ -278,18 +298,13 @@ impl Crossing {
             if row.requesting != 0 {
                 out.write(u64::MAX);
             }
-            let status = (row.invoke)(
-                context,
-                self.state,
-                (&raw mut memory).cast(),
-                words,
-                out,
-                self.site,
-            );
+            let status = super::guest::scoped(context, &mut memory, |token| {
+                (row.invoke)(context, self.state, token, words, out, self.site)
+            });
             if (*context).causes.tail_ptr() != prior {
                 return Err(End::Recorded);
             }
-            match status {
+            match status? {
                 v4::OK => Ok(0),
                 v4::TYPED_BOUNDARY_STOP if row.requesting == 1 => {
                     match v4::decode_stop(out.read()) {

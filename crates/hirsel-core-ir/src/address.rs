@@ -162,7 +162,12 @@ pub fn foreign_address(
     prefix: &str,
     archives: ContentHash,
 ) -> ContentHash {
-    foreign_code("hirsel.code-foreign.v1", function, prefix, &archives.0)
+    foreign_code(
+        "hirsel.code-foreign.v1",
+        function,
+        &format!("{prefix}{}", function.identity.definition.0.name),
+        &archives.0,
+    )
 }
 
 pub fn contained_address(
@@ -173,22 +178,26 @@ pub fn contained_address(
 ) -> ContentHash {
     let mut code = [0; 64];
     code[..32].copy_from_slice(&pin);
-    code[32..].copy_from_slice(&imports.digest().0);
-    foreign_code("hirsel.code-contained.v2", function, prefix, &code)
+    code[32..].copy_from_slice(&imports.digest(prefix).0);
+    foreign_code(
+        "hirsel.code-contained.v2",
+        function,
+        &imports
+            .binding
+            .symbol(prefix, &function.identity.definition.0.name),
+        &code,
+    )
 }
 
 fn foreign_code(
     domain: &str,
     function: &ForeignFunction,
-    prefix: &str,
+    symbol: &str,
     code: &[u8],
 ) -> ContentHash {
     let mut bytes = crate::normal::encode_identity(&function.identity);
     text(&mut bytes, &function.header);
-    let name = &function.identity.definition.0.name;
-    uleb(&mut bytes, (prefix.len() + name.len()) as u64);
-    bytes.extend_from_slice(prefix.as_bytes());
-    bytes.extend_from_slice(name.as_bytes());
+    text(&mut bytes, symbol);
     bytes.extend_from_slice(code);
     ContentHash::of_parts(domain, [&bytes[..]])
 }

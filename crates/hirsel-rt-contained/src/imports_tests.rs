@@ -123,7 +123,7 @@ thread_local! {
 }
 
 unsafe extern "C" fn all(
-    _: *mut Context,
+    context: *mut Context,
     state: *mut c_void,
     token: *mut c_void,
     words: *mut u64,
@@ -136,11 +136,22 @@ unsafe extern "C" fn all(
     unsafe {
         let words = std::slice::from_raw_parts(words, 6);
         SEEN.with_borrow_mut(|seen| seen.extend(words));
-        let memory = &mut *token.cast::<GuestMemory<'_>>();
-        assert_eq!(memory.size(), Some(65536));
-        memory.write(65528, &words[3].to_le_bytes()).unwrap();
-        assert_eq!(memory.read::<8>(65528), Some(words[3].to_le_bytes()));
-        assert_eq!(memory.write(65529, &[0; 8]), None);
+        let mut size = 0;
+        let mut word = 0;
+        assert_eq!(
+            crate::guest::hirsel_core_guest_size(context, token, &mut size, site),
+            0
+        );
+        assert_eq!(size, 65536);
+        assert_eq!(
+            crate::guest::hirsel_core_store_u64(context, token, 65528, words[3], site),
+            0
+        );
+        assert_eq!(
+            crate::guest::hirsel_core_load_u64(context, token, 65528, &mut word, site),
+            0
+        );
+        assert_eq!(word, words[3]);
         out.write(words[2].wrapping_add(1));
     }
     v4::OK
@@ -340,7 +351,12 @@ fn with_guest(mut body: impl FnMut(*mut Context, &Guest)) {
     let guest = guest();
     root(|ctx| unsafe {
         let before = (*ctx).available();
+        (*ctx).contained = Some(crate::TaskInstances {
+            instances: Box::<crate::Instances>::default(),
+            operations: &crate::hirsel_core_contained_ops_named_v4,
+        });
         body(ctx, &guest);
+        drop((*ctx).contained.take());
         assert!(!(*ctx).contained_active);
         assert_eq!((*ctx).available(), before);
     });
@@ -599,4 +615,67 @@ fn crossing_allocations_child() {
         assert!((*ctx).causes.is_empty());
     });
     println!("crossings allocate nothing");
+}
+
+#[test]
+fn refused_writes_leave_the_entire_parked_page_unchanged_before_discard() {
+    use crate::{guest::*, steps};
+    use hirsel_rt_kernel::provider::Buffer;
+
+    unsafe extern "C" fn write(
+        ctx: *mut Context,
+        _: *mut c_void,
+        token: *mut c_void,
+        words: *mut u64,
+        _: *mut u64,
+        site: u64,
+    ) -> u8 {
+        static SOURCE: [u8; 49152] = [93; 49152];
+        let src = Buffer {
+            data: SOURCE.as_ptr().cast_mut(),
+            len: SOURCE.len(),
+            capacity: 0,
+        };
+        unsafe {
+            match words.read() {
+                0 => hirsel_core_guest_write(ctx, token, 65535, &src, site),
+                1 => hirsel_core_guest_write(ctx, token, u32::MAX - 15, &src, site),
+                2 => hirsel_core_store_u32(ctx, token, 65533, u32::MAX, site),
+                3 => hirsel_core_store_u64(ctx, token, 65529, u64::MAX, site),
+                4 => hirsel_core_store_u64(ctx, token, u32::MAX - 2, u64::MAX, site),
+                _ => {
+                    let left = steps::remaining(&*ctx).unwrap();
+                    assert!(steps::take_many(ctx, left - 2, site));
+                    hirsel_core_guest_write(ctx, token, 3, &src, site)
+                }
+            }
+        }
+    }
+
+    with_guest(|ctx, guest| unsafe {
+        let table = rows();
+        table[1].invoke = write;
+        for case in 0..6 {
+            let mut bound = Bound::new(ctx, guest, table);
+            let store = bound.store.as_mut().unwrap();
+            let memory = bound.instance.get_memory(&mut *store, "memory").unwrap();
+            memory.data_mut(&mut *store).fill(37);
+            let before = memory.data(&*store).to_vec();
+            let mut budget = steps::Slot::new();
+            assert!(steps::hirsel_core_step_enter(ctx, budget.get(), 32));
+            let result = bound.call(ctx, "unit", &[Val::I32(case)]);
+            assert_eq!(memory.data(bound.store.as_ref().unwrap()), before);
+            if case == 5 {
+                assert!(matches!(result, Err(End::Recorded)));
+                assert!(steps::hirsel_core_step_catch(ctx).caught);
+            } else {
+                assert!(
+                    matches!(result, Err(End::Engine(e)) if e.downcast_ref::<crate::Trap>() == Some(&crate::Trap::MemoryOutOfBounds))
+                );
+                assert_eq!(steps::remaining(&*ctx), Some(30));
+                steps::leave(&mut *ctx);
+            }
+            assert!((*ctx).causes.is_empty());
+        }
+    });
 }

@@ -100,8 +100,8 @@ impl LinkArchives {
         Ok(())
     }
 
-    pub(crate) fn contain(&mut self, pin: ContentHash, artifact: Vec<u8>) {
-        self.inputs.contain(pin, artifact);
+    pub(crate) fn contain(&mut self, pin: ContentHash, binding: ContentHash, artifact: Vec<u8>) {
+        self.inputs.contain(pin, binding, artifact);
     }
 
     pub(crate) fn listed_budget(&self) -> DecodeBudget {
@@ -119,8 +119,8 @@ impl LinkArchives {
     pub(crate) fn pins(&self) -> impl Iterator<Item = ContentHash> + '_ {
         self.inputs.pins()
     }
-    pub(crate) fn artifact(&self, pin: ContentHash) -> Option<&[u8]> {
-        self.inputs.artifact(pin)
+    pub(crate) fn artifact(&self, pin: ContentHash, binding: ContentHash) -> Option<&[u8]> {
+        self.inputs.artifact(pin, binding)
     }
     pub(crate) fn definitions(
         &self,

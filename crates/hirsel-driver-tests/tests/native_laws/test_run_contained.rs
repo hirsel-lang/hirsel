@@ -426,7 +426,11 @@ fn open() {{
                 "stateful",
                 format!("{TARGET}/stateful takes its host state other than mut"),
             ),
-            (WASI, "waiting", format!("{TARGET}/waiting is waits")),
+            (
+                WASI,
+                "waiting",
+                format!("{TARGET}/waiting is waits but hirsel.ai/wasm_laws@1/native/clock is not"),
+            ),
             (
                 WASI,
                 "queued",
@@ -471,12 +475,64 @@ fn open() {{
             )),
             "FW4 type",
         );
-        repin(&no_abi, None);
+        repin_with(
+            &bare.replace(
+                "symbols: \"hwl_\"",
+                "symbols: \"\", export: Some([(\"fill\", \"hwl_fill\")])",
+            ),
+            &no_abi,
+            None,
+        );
         refused(
             engine,
-            &line(format!("{MODULE} has no ABI text")),
-            "FW4 ABI",
+            &line(format!(
+                "{MODULE} has loan parameters but no declared allocator"
+            )),
+            "FW4 missing allocator",
         );
+        let declared = bare.replace(
+            "symbols: \"hwl_\"",
+            "symbols: \"\", export: Some([(\"fill\", \"hwl_fill\")]), loans: Some(\"hwl_loan_area\")",
+        );
+        for (field, reason) in [
+            (
+                "memory: Some(\"absent\")",
+                ": a memory not exported as absent",
+            ),
+            (
+                "initialize: Some(\"absent\")",
+                " does not export absent, declared at FFI-10",
+            ),
+            (
+                "initialize: Some(\"hwl_fill\")",
+                " exports hwl_fill with a type other than [] -> []",
+            ),
+        ] {
+            repin_with(
+                &declared.replace("Contained(", &format!("Contained({field},")),
+                &no_abi,
+                None,
+            );
+            refused(engine, &line(format!("{MODULE}{reason}")), field);
+        }
+        for (name, reason) in [
+            ("absent", "does not export absent, declared at FFI-12"),
+            (
+                "hwl_fill",
+                "exports hwl_fill as [i32 i32] -> [i64], but its header gives [i32] -> [i32]",
+            ),
+        ] {
+            repin_with(&declared.replace("hwl_loan_area", name), &no_abi, None);
+            refused(engine, &line(format!("{MODULE} {reason}")), name);
+        }
+        repin_with(&declared, &no_abi, None);
+        let (status, output, error) = build(engine);
+        assert_eq!(status, Some(0), "FW4 declared allocator\n{output}\n{error}");
+        fs::remove_file(law.path("image")).unwrap();
+        repin(&no_abi, None);
+        let (status, output, error) = build(engine);
+        assert_eq!(status, Some(0), "FW4 no custom section\n{output}\n{error}");
+        fs::remove_file(law.path("image")).unwrap();
     }
 
     law.write(
@@ -513,3 +569,5 @@ fn open() {{
 include!("test_run_contained_execution.rs");
 include!("test_run_contained_guest.rs");
 include!("test_run_contained_state.rs");
+include!("test_run_contained_bindings.rs");
+include!("test_run_contained_memory.rs");

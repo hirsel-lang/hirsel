@@ -10,6 +10,66 @@ pub mod dir_port;
 pub mod embed;
 pub mod encoding;
 pub mod foreign_settings;
+
+/// Static host declaration for a pinned Wasm module. Empty optional names
+/// select the conventional exports when a prefix is used.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WasmBinding {
+    pub instances: Instances,
+    pub memory: String,
+    pub initialize: String,
+    pub loans: String,
+    pub exports: Vec<(String, String)>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[repr(u8)]
+pub enum Instances {
+    #[default]
+    Task,
+    PerCall,
+    Owned,
+}
+
+impl WasmBinding {
+    pub fn symbol(&self, prefix: &str, name: &str) -> String {
+        match self
+            .exports
+            .binary_search_by(|(key, _)| key.as_str().cmp(name))
+        {
+            Ok(i) => self.exports[i].1.clone(),
+            Err(_) => format!("{prefix}{name}"),
+        }
+    }
+
+    pub fn allocator(&self, prefix: &str) -> String {
+        if self.loans.is_empty() && !prefix.is_empty() {
+            format!("{prefix}loan_area")
+        } else {
+            self.loans.clone()
+        }
+    }
+
+    pub fn memory_name(&self) -> &str {
+        if self.memory.is_empty() {
+            "memory"
+        } else {
+            &self.memory
+        }
+    }
+}
 pub mod hex;
 pub mod hirsel_version;
 pub mod host_op;

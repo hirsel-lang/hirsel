@@ -8,7 +8,7 @@ hirsel_guard::install!();
 mod admission;
 mod imports;
 
-pub use admission::{CheckedModule, Export, Reached, admit};
+pub use admission::{CheckedModule, Export, Names, Reached, admit};
 pub use hirsel_core_layout::abi_layout::contained_v4::Lane;
 pub use imports::{Bindings, ImportRow, Lanes};
 pub use wasmparser::{ExternalKind, ValType, WasmFeatures};

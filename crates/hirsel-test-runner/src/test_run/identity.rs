@@ -417,6 +417,49 @@ mod tests {
     use hirsel_core_driver::{Driver, Meter, native::Backend};
     use hirsel_pkg::grant::{SimClock, SimProviders, SimRandom, SimTelemetry};
 
+    #[test]
+    fn test_key_tracks_the_reached_address() {
+        let test = DefPath::from_full("app@1/main/check_sum").unwrap();
+        let decl = EntryDecl {
+            unit: true,
+            exit: false,
+            error: None,
+            parameters: vec![hirsel_core_ir::normal::EntryParameter {
+                name: "f".into(),
+                ty: "core@1/core/Foreign[math@1/api/Sum]".into(),
+                hub: None,
+            }],
+        };
+        let leaves = [TestLeaf {
+            identity: hirsel_core_ir::Identity::plain(test.clone()),
+            body: ContentHash::of_bytes(b"check_sum body"),
+            annex: Some(ContentHash::of_bytes(b"check_sum entry")),
+            values: vec![],
+            edges: vec![],
+        }];
+        let foreign = [ContentHash::of_bytes(b"sum.wasm")];
+        let launch = ContentHash::of_bytes(b"native dispatch");
+        let options = NativeOptions::development(
+            hirsel_compiler_id::IDENTITY,
+            hirsel_core_driver::host::HOST_TARGET.triple().into(),
+            "rt.a".into(),
+            hirsel_core_driver::native::Link::Driver("cc".into()),
+            "program".into(),
+            "cas".into(),
+        );
+        let key = |address| {
+            test_key(
+                &test, &decl, address, &leaves, &foreign, launch, &options, false,
+            )
+            .unwrap()
+        };
+        let a = ContentHash::of_bytes(b"reached code A");
+        let b = ContentHash::of_bytes(b"reached code B");
+        let first = key(a);
+        assert_ne!(first, key(b));
+        assert_eq!(first, key(a));
+    }
+
     fn check(source: &str, dir: &std::path::Path) -> std::sync::Arc<CheckProduct> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut request = hirsel_core_driver::test_fixtures::source_request(

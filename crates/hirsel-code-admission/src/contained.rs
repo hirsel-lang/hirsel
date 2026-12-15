@@ -4,7 +4,7 @@ use crate::{
     foreign_header::{Abi, Argument, Return, contained_state_refusal},
 };
 pub use hirsel_contained_admission::{Bindings, CheckedModule, Lanes};
-use hirsel_contained_admission::{Export, Reached, ValType, admit};
+use hirsel_contained_admission::{Export, Names, Reached, ValType, admit};
 use hirsel_core_ir::release_recipe::{ContainedImports, ForeignLeaf, MemberBinding};
 use hirsel_core_layout::{Scalar, Target};
 
@@ -101,6 +101,10 @@ pub fn admit_with<'a, B: Bindings>(
     bytes: &'a [u8],
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, AdmissionError> {
+    let binding = &leaf
+        .imports()
+        .ok_or(AdmissionError::Binding("missing contained declaration"))?
+        .binding;
     let reached = |state: Option<&str>| {
         let mut exports = Vec::new();
         let mut loans = false;
@@ -111,13 +115,29 @@ pub fn admit_with<'a, B: Bindings>(
                     .unwrap_or_else(|| "is not a contained foreign header".into());
                 format!("FFI-12: {site} {why}")
             })?;
-            let symbol = format!("{}{}", leaf.symbols, function.identity.definition.0.name);
+            use hirsel_core_ids::Instances;
+            let name = &function.identity.definition.0.name;
+            let owned = binding.instances == Instances::Owned;
+            if matches!(abi.result, Return::Instance(_)) {
+                if !owned || name != "instantiate" {
+                    return Err(format!("FFI-13: {site} cannot instantiate this interface"));
+                }
+                continue;
+            }
+            if owned != abi.instance || (owned && name == "instantiate") {
+                return Err(format!("FFI-13: {site} has the wrong instance operand"));
+            }
+            if binding.instances == Instances::PerCall && abi.handles() {
+                return Err(format!(
+                    "FFI-13: {site} takes or makes a handle in PerCall mode"
+                ));
+            }
+            let symbol = binding.symbol(&leaf.symbols, name);
             let (params, results) = wasm_type(&abi);
             loans |= abi
                 .arguments()
                 .any(|argument| matches!(argument, Argument::List { .. }));
             exports.push(Export {
-                abi_line: abi.contained_line(&symbol),
                 symbol,
                 params,
                 results,
@@ -131,7 +151,12 @@ pub fn admit_with<'a, B: Bindings>(
         pin,
         path,
         &leaf.module.to_string(),
-        &leaf.symbols,
+        Names {
+            owned: binding.instances == hirsel_core_ids::Instances::Owned,
+            memory: binding.memory_name(),
+            initialize: &binding.initialize,
+            loans: &binding.allocator(&leaf.symbols),
+        },
         reached,
         bindings,
     )
@@ -142,14 +167,27 @@ pub fn admit_with<'a, B: Bindings>(
 /// which hold whatever reaches it. `module` names its foreign module.
 pub fn admit_imports<'a, B: Bindings>(
     module: &str,
-    symbols: &str,
+    binding: &hirsel_core_ids::WasmBinding,
     pin: [u8; 32],
     path: &str,
     bytes: &'a [u8],
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, AdmissionError> {
-    admit(bytes, pin, path, module, symbols, |_| Ok(None), bindings)
-        .map_err(AdmissionError::Refused)
+    admit(
+        bytes,
+        pin,
+        path,
+        module,
+        Names {
+            owned: binding.instances == hirsel_core_ids::Instances::Owned,
+            memory: binding.memory_name(),
+            initialize: &binding.initialize,
+            loans: "",
+        },
+        |_| Ok(None),
+        bindings,
+    )
+    .map_err(AdmissionError::Refused)
 }
 
 fn wasm_type(abi: &Abi<'_>) -> (Vec<ValType>, Vec<ValType>) {
@@ -170,6 +208,7 @@ fn wasm_type(abi: &Abi<'_>) -> (Vec<ValType>, Vec<ValType>) {
         }
     }
     let results = match abi.result {
+        Return::Instance(_) => unreachable!("instantiate is a host operation"),
         Return::Unit => vec![],
         Return::Scalar(s) => vec![scalar(s)],
         Return::New(_) => vec![ValType::I32],

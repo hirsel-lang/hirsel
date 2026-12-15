@@ -372,9 +372,9 @@ fn a_synthetic_guest_keeps_import_state_per_instance_and_is_replaced() {
             format!("{GUEST_MODULE} exports _initialize with a type other than [] -> []"),
         ),
         (
-            guest_module(7, |sections| guest_exports(sections, 1, "helper", 1)),
+            guest_module(7, |sections| guest_exports(sections, 2, "helper", 2)),
             HOST,
-            format!("{GUEST_MODULE} exports helper, which does not start with the prefix g1_"),
+            format!("{GUEST_MODULE} does not export g1_push, declared at {GUEST}/guest/push"),
         ),
         (
             guest_module(7, |sections| {

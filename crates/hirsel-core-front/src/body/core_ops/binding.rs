@@ -59,6 +59,15 @@ operations! {
     ("code", "isolate_in", Lane::PendingCode, "A", "exec-1b", true),
     ("code", "reserve_new", Lane::Runtime(Kernel::ReserveNew), "A", "exec-1b", true),
     ("code", "reserve_refill", Lane::Runtime(Kernel::ReserveRefill), "A", "exec-1b", true),
+    ("foreign", "guest_size", Lane::Runtime(Kernel::GuestMemory(GuestOp::Size)), "A", "ffi-12", false),
+    ("foreign", "guest_read", Lane::Runtime(Kernel::GuestMemory(GuestOp::Read)), "A", "ffi-12", false),
+    ("foreign", "guest_read_into", Lane::Runtime(Kernel::GuestMemory(GuestOp::ReadInto)), "A", "ffi-12", false),
+    ("foreign", "guest_write", Lane::Runtime(Kernel::GuestMemory(GuestOp::Write)), "A", "ffi-12", false),
+    ("foreign", "load_u32", Lane::Runtime(Kernel::GuestMemory(GuestOp::LoadU32)), "A", "ffi-12", false),
+    ("foreign", "load_u64", Lane::Runtime(Kernel::GuestMemory(GuestOp::LoadU64)), "A", "ffi-12", false),
+    ("foreign", "store_u32", Lane::Runtime(Kernel::GuestMemory(GuestOp::StoreU32)), "A", "ffi-12", false),
+    ("foreign", "store_u64", Lane::Runtime(Kernel::GuestMemory(GuestOp::StoreU64)), "A", "ffi-12", false),
+    ("foreign", "instance_drop", Lane::Runtime(Kernel::InstanceDrop), "A", "ffi-13", true),
     ("code", "reserve_drop", Lane::Runtime(Kernel::ReserveDrop), "A", "exec-1b", true),
     ("host", "open_bytes", Lane::Runtime(Kernel::Host(HostOp::Open)), "B", "dir-components-12f2", true),
     ("host", "stat_bytes", Lane::Runtime(Kernel::Host(HostOp::Stat)), "B", "dir-components-12f2", true),
@@ -802,6 +811,23 @@ impl Cx<'_, '_, '_> {
                 },
                 n,
             );
+        }
+    }
+
+    fn pending_code(
+        &mut self,
+        entry: &Entry,
+        f: usize,
+        types: &[TyId],
+        vals: &[Option<ValueId>],
+        result: TyId,
+        n: NodeId,
+    ) -> Option<Option<ValueId>> {
+        match (entry.module, entry.name) {
+            ("core", "isolate") => Some(self.pending_isolate(f, types, vals, false, result, n)),
+            ("code", "isolate_in") => Some(self.pending_isolate(f, types, vals, true, result, n)),
+            ("target", "unsupported") => self.target_unsupported(n),
+            _ => None,
         }
     }
 
