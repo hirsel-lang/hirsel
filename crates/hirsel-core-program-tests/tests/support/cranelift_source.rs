@@ -262,6 +262,7 @@ fn cancelled(tasks: Tasks) -> u64 waits {
             heads: Vec::new(),
             events: Vec::new(),
             timed_out: false,
+            absent: None,
         };
         execute_reports(
             &module,

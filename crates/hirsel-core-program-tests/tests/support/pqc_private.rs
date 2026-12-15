@@ -133,8 +133,25 @@ fn fill(mut out: Inline[u32, 4], secret: u32) noalloc { out[1] = secret }
 @private_kernel
 fn forward(mut out: Inline[u32, 4], secret: u32) noalloc { fill(mut out, secret) }
 @private_kernel
-fn probe(secret: u32, table: Inline[u32, 4], mut scratch: Inline[u32, 4]) -> u32 noalloc {
+fn put(mut out: Bytes, secret: u8) noalloc { out[1] = secret }
+type Lanes { lo: u64, hi: u64 }
+@private_kernel
+fn lanes(mut s: Bytes) -> Lanes noalloc {
+    let mut lo = 0u64
+    for j in 0u64 .. 8 { lo = lo ^ (int.widen(s[j]) << (8 * j)) }
+    Lanes(lo: lo, hi: int.widen(s[8]))
+}
+@private_kernel
+fn permute(mut s: Bytes) noalloc {
+    let p = lanes(mut s)
+    for j in 0u64 .. 8 { s[8 + j] = int.truncate(p.lo >> (8 * j)) }
+}
+@private_kernel
+fn probe(secret: u32, table: Inline[u32, 4], mut scratch: Inline[u32, 4], key: Bytes, mut out: Bytes) -> u32 noalloc {
     forward(mut scratch, secret)
+    put(mut out, int.truncate(secret))
+    permute(mut out)
+    if list.len(out) > 2 { out[2] = key[0] ^ out[1] }
 "#;
     for (body, refusal) in [
         ("int.wrapping_add(scratch[1], table[0])", None),
@@ -151,6 +168,9 @@ fn probe(secret: u32, table: Inline[u32, 4], mut scratch: Inline[u32, 4]) -> u32
             "scratch[int.widen(table[0])] = 1; scratch[0]",
             Some("private"),
         ),
+        ("out[int.widen(key[1])] = 1; 0", Some("private address")),
+        ("if out[1] == 0 { 0 } else { 1 }", Some("private branch")),
+        ("int.saturating_add(secret, 1)", Some("Saturating")),
     ] {
         let checked = Checked::source(&format!("{prelude}{body}\n}}"), None);
         let diagnostics: Vec<_> = checked

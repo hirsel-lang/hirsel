@@ -139,18 +139,17 @@ pub fn check(
             Param::Value(Ty::Ptr(_)) | Param::Own(_) | Param::Borrow { .. } => true,
             Param::Value(_) => false,
             Param::Address { place, loan } => {
-                if word_storage(m, place) {
+                if word_storage(m, place) || byte_header(m, place) {
                     !matches!(loan, Loan::View | Loan::Mut)
                 } else {
                     loan != Loan::View
-                        || !(byte_header(m, place)
-                            || matches!(place, PlaceTy::Declared(id) if plain_record(m,id)))
+                        || !matches!(place, PlaceTy::Declared(id) if plain_record(m,id))
                 }
             }
         })
     {
         return Err(
-            "private kernels require values, fixed integer arrays, or immutable byte and scalar-record views"
+            "private kernels require values, fixed integer arrays, byte loans, or immutable scalar-record views"
                 .into(),
         );
     }
@@ -165,6 +164,17 @@ pub fn check(
         .zip(&entry[usize::from(dest.is_some())..])
         .filter_map(|(p, &v)| {
             matches!(p, Param::Address {place, loan: Loan::View} if byte_header(m, *place))
+                .then_some(v)
+        })
+        .collect();
+    // A mutable byte loan is a fixed-length destination: its length stays
+    // public and only its elements may be written, at public indices.
+    let bytes_mut: Vec<_> = sig
+        .params
+        .iter()
+        .zip(&entry[usize::from(dest.is_some())..])
+        .filter_map(|(p, &v)| {
+            matches!(p, Param::Address {place, loan: Loan::Mut} if byte_header(m, *place))
                 .then_some(v)
         })
         .collect();
@@ -230,17 +240,18 @@ pub fn check(
         }
         AddressBase::Slot(_) => base,
     };
+    let byte_loan = |v: ValueId| public_buffers.contains(&v) || bytes_mut.contains(&v);
     let public_header = |address: AddressId| {
         let a = &b.addresses[address.index()];
-        matches!(base_origin(a.base), AddressBase::Value(v) if public_buffers.contains(&v))
+        matches!(base_origin(a.base), AddressBase::Value(v) if byte_loan(v))
             && matches!(
                 a.steps.get(&b.pools.steps).unwrap(),
                 [Step::Field(0), Step::Seq(_)] | [Step::Seq(_)]
             )
     };
-    let public_carrier_deref = |address: AddressId| {
+    let carrier_element = |address: AddressId, loans: &[ValueId]| {
         let a = &b.addresses[address.index()];
-        matches!(base_origin_fields(a.base), AddressBase::Value(v) if public_buffers.contains(&v))
+        matches!(base_origin_fields(a.base), AddressBase::Value(v) if loans.contains(&v))
             && matches!(
                 a.steps.get(&b.pools.steps).unwrap(),
                 [Step::Field(0), Step::Deref, Step::Index(_) | Step::Byte(_)]
@@ -253,6 +264,11 @@ pub fn check(
         }
         let a = &b.addresses[address.index()];
         let steps = a.steps.get(&b.pools.steps).unwrap();
+        if let AddressBase::Address(at) = origin(b, &pointers, address)
+            && carrier_element(at, &bytes_mut)
+        {
+            return true;
+        }
         match base_origin(a.base) {
             AddressBase::Value(v) if Some(v) == dest => matches!(steps, [] | [Step::Field(_)]),
             AddressBase::Value(v) if array_mut.contains(&v) => {
@@ -333,7 +349,11 @@ pub fn check(
                     .steps
                     .get(&b.pools.steps)
                     .unwrap();
-                if taint || (steps.contains(&Step::Deref) && !public_carrier_deref(address)) {
+                if taint
+                    || (steps.contains(&Step::Deref)
+                        && !carrier_element(address, &public_buffers)
+                        && !carrier_element(address, &bytes_mut))
+                {
                     return Err("private address or unchecked pointer indirection".into());
                 }
             }
@@ -351,7 +371,10 @@ pub fn check(
                     ));
                 }
             }
-            Inst::IntArith { op, .. } if !taint || op != ArithOp::Div => {}
+            // Saturation selects on the private carry, and division time
+            // depends on its operands on common targets.
+            Inst::IntArith { op, mode, .. }
+                if !taint || (op != ArithOp::Div && mode != ArithMode::Saturating) => {}
             Inst::Convert { mode, .. }
                 if !taint || matches!(mode, ConvertMode::Widen | ConvertMode::Truncate) => {}
             Inst::Call { call } => {
@@ -379,14 +402,15 @@ pub fn check(
                         return Err("private call requires a proven view".into());
                     };
                     if loan == Loan::Mut
-                        && word_storage(m, place)
                         && matches!(projection_root(b, &pointers, a, true),
-                            AddressBase::Value(v) if array_mut.contains(&v))
+                            AddressBase::Value(v)
+                            if word_storage(m, place) && array_mut.contains(&v)
+                                || byte_header(m, place) && bytes_mut.contains(&v))
                     {
                         continue;
                     }
                     let public_shape = !byte_header(m, place)
-                        || matches!(origin(b, &pointers, a), AddressBase::Value(v) if public_buffers.contains(&v));
+                        || matches!(origin(b, &pointers, a), AddressBase::Value(v) if byte_loan(v));
                     if loan != Loan::View || !public_shape {
                         return Err(
                             "private call requires an immutable view with public shape".into()
