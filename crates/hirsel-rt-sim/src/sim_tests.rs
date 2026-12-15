@@ -645,7 +645,8 @@ unsafe extern "C" fn cpu_bound_root(c: *mut Context, out: *mut u8, _input: *mut 
         let spawned = hirsel_core_spawn_unit(c, 0, 8192, (&raw mut arg).cast(), &entry, 0);
         assert!(!spawned.task.is_null());
 
-        assert!(hirsel_core_step_enter(c, 1_000_000));
+        let mut bound = hirsel_rt_kernel::steps::Slot::new();
+        assert!(hirsel_core_step_enter(c, bound.get(), 1_000_000));
         let mut slices = 0u64;
         while !SIBLING_RAN.load(Ordering::Acquire) {
             (*c).steps = 0;

@@ -237,6 +237,9 @@ pub(super) unsafe fn teardown_ended(run: &mut Scheduler, root: *mut Task) -> End
         let mut task = run.tasks.first_task();
         while !task.is_null() {
             let next = Task::older_task(task);
+            // Its open step scopes are records on its stack: settle them,
+            // releasing any account shared with a child, before it goes.
+            crate::steps::abandon(&mut *(*task).running.context);
             // Drop each task's stack whole (munmap) without trimming/recycling.
             drop((*task).stack.take());
             if task != root {

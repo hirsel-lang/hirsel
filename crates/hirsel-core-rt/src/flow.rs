@@ -476,11 +476,14 @@ impl<T, Q: Fifo<T>> Reference<T, Q> {
             body: Box::new(move |key, input| {
                 hirsel_rt_kernel::tasks::private_flow_step(|| {
                     stage.current.bind();
+                    let mut bound = hirsel_rt_kernel::steps::Slot::new();
                     // SAFETY: the reference exclusively owns this context, and no
-                    // stage code can park or enter another task.
+                    // stage code can park or enter another task. The item's scope
+                    // closes before `bound` goes.
                     unsafe {
                         if !hirsel_rt_kernel::steps::hirsel_core_step_enter(
                             &mut stage,
+                            bound.get(),
                             charge.item_steps,
                         ) {
                             return (Err(Halt::OutOfTime), false);

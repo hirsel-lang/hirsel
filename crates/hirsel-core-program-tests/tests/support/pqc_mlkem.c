@@ -65,7 +65,8 @@ int main(int argc, char **argv) {
         if (trace && !(kind == 'D' && (id == 86 || id == 87))) continue;
         Bytes row = {fixture, size, 0};
         Context *ctx = hirsel_core_test_context_new(1u << 20);
-        assert(ctx && hirsel_core_step_enter(ctx, 100000000));
+        _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) unsigned char bound[HIRSEL_CORE_BOUND_SLOT_BYTES];
+        assert(ctx && hirsel_core_step_enter(ctx, bound, 100000000));
         unsigned before = erased;
         switch (kind) {
             case 'G': check(keygen_vector(ctx, &row, 0), true, kind, id); break;

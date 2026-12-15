@@ -30,7 +30,8 @@ int main(int argc, char **argv) {{
     for (unsigned i=0; i<256; ++i) t[i] = i ^ 0xa5;
     HirselCoreBuffer a = {{x,32,32}}, b = {{y,32,32}}, table = {{t,256,256}};
     HirselCoreContext *ctx = hirsel_core_test_context_new(65536);
-    assert(ctx && hirsel_core_step_enter(ctx, 2000000));
+    _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) unsigned char bound[HIRSEL_CORE_BOUND_SLOT_BYTES];
+    assert(ctx && hirsel_core_step_enter(ctx, bound, 2000000));
     for (unsigned run=0; run<6; ++run) {{
         uint8_t idx = (uint8_t)(run * 51);
         y[run % 2 ? 31 : 0] = run & 1;
@@ -276,7 +277,8 @@ int main(void) {{
             assert(hirsel_core_test_run(ctx,cancelled,&in,&result,sizeof in,sizeof result)==0);
             assert(result.status==0 && result.value==1);
         }} else {{
-            assert(hirsel_core_step_enter(ctx,mode==3 ? 300 : 10000));
+            _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) unsigned char bound[HIRSEL_CORE_BOUND_SLOT_BYTES];
+            assert(hirsel_core_step_enter(ctx, bound, mode==3 ? 300 : 10000));
             result={run}(ctx,mode,0);
             assert((mode==0) == (result.status==0));
             hirsel_core_step_leave(ctx);
@@ -340,7 +342,8 @@ int main(int argc, char **argv) {{
     fclose(f);
     uint32_t product[256], s[256], u[256];
     HirselCoreContext *ctx = hirsel_core_test_context_new(1u << 20);
-    assert(ctx && hirsel_core_step_enter(ctx, 2000000));
+    _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) unsigned char bound[HIRSEL_CORE_BOUND_SLOT_BYTES];
+    assert(ctx && hirsel_core_step_enter(ctx, bound, 2000000));
     VALGRIND_MAKE_MEM_UNDEFINED(key, sizeof key);
     assert({name}(ctx, key, key+384, key+768, c, c+320, c+640, c+960,
                   product, s, u, message, 0) == 0);

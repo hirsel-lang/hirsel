@@ -286,8 +286,6 @@ impl Context {
                 scratch: c.scratch.take(),
             })
         });
-        // An emptied nested bounds vector can still own backing.
-        drop(mem::take(&mut c.step_bounds));
         Custody {
             // SAFETY: ManuallyDrop suppresses the old owner's retirement.
             // This is the single move of the non-optional funding handle.

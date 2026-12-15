@@ -177,8 +177,9 @@ fn import_floor() {
                                 ..Work::default()
                             }
                         }
+                        let mut bound = steps::Slot::new();
                         if arm == 2 {
-                            assert!(steps::hirsel_core_step_enter(ctx, BUDGET))
+                            assert!(steps::hirsel_core_step_enter(ctx, bound.get(), BUDGET))
                         }
                         let before = ALLOCS.load(Ordering::Relaxed);
                         let start = Instant::now();

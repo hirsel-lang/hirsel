@@ -1051,9 +1051,9 @@ fn scram_checks(run: &mut Run) {
     let (server_prefix, _) = SERVER_FIRST.split_at(SERVER_FIRST.len() - b"4096".len());
     let mut count = |field: &[u8], tag| {
         let server = [server_prefix, field].concat();
-        let context = &raw mut *run.context;
+        let (context, mut bound) = (&raw mut *run.context, steps::Slot::new());
         // The compiler charges the call before entering the adapter.
-        assert!(unsafe { steps::hirsel_core_step_enter(context, 1) });
+        assert!(unsafe { steps::hirsel_core_step_enter(context, bound.get(), 1) });
         assert!(unsafe { steps::take_many(context, 1, 1) });
         let refused = run.scram_send(key, secret, CLIENT_FIRST, &server);
         assert_eq!((refused.status, refused.error.tag), (0, tag));
@@ -1124,8 +1124,8 @@ fn scram_iteration_steps(run: &mut Run) {
             CA,
             if budget == 4097 { 106 } else { 0 },
         );
-        let context = &raw mut *run.context;
-        assert!(unsafe { steps::hirsel_core_step_enter(context, budget) });
+        let (context, mut bound) = (&raw mut *run.context, steps::Slot::new());
+        assert!(unsafe { steps::hirsel_core_step_enter(context, bound.get(), budget) });
         assert!(unsafe { steps::take_many(context, 1, 1) });
         let result = run.scram_send(key, secret, CLIENT_FIRST, SERVER_FIRST);
         if budget == 4097 {

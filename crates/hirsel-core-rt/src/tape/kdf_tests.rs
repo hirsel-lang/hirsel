@@ -181,7 +181,8 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
                 }
 
                 (*context).limit_enter(0).unwrap();
-                assert!(hirsel_core_step_enter(context, 512));
+                let mut bound = hirsel_rt_kernel::steps::Slot::new();
+                assert!(hirsel_core_step_enter(context, bound.get(), 512));
                 assert!(hirsel_rt_kernel::steps::take_many(context, 1, 11));
                 assert_ne!(argon(password, b"mac").status, 0);
                 assert!(hirsel_core_step_catch(context).caught);
@@ -229,7 +230,8 @@ fn kdf_grants_charge_before_issue_and_replay_without_keys() {
                 hirsel_core_secret_drop(context, hkdf_child.value);
 
                 (*context).limit_enter(CHARGE).unwrap();
-                assert!(hirsel_core_step_enter(context, 513));
+                let mut bound = hirsel_rt_kernel::steps::Slot::new();
+                assert!(hirsel_core_step_enter(context, bound.get(), 513));
                 assert!(hirsel_rt_kernel::steps::take_many(context, 1, 11));
                 let argon_child = argon(password, b"mac");
                 assert_eq!(argon_child.error.tag, 0);

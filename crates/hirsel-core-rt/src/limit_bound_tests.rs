@@ -313,8 +313,11 @@ fn flow_stage_refuses_an_item_that_cannot_enter_the_copied_bound() {
     let mut context = context::new(10_000);
     let mut flow = Reference::<u64>::default();
     let sink = flow.sink().unwrap();
+    let mut bound = hirsel_rt_kernel::steps::Slot::new();
     // SAFETY: the fixture owns the context and closes the bound after wiring.
-    assert!(unsafe { hirsel_rt_kernel::steps::hirsel_core_step_enter(&mut context, 2500) });
+    assert!(unsafe {
+        hirsel_rt_kernel::steps::hirsel_core_step_enter(&mut context, bound.get(), 2500)
+    });
     let stage = flow
         .stage(
             &context,

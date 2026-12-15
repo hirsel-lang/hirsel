@@ -316,7 +316,8 @@ fn hse1_open_chunk_denies_oversized_proof_before_work_and_allocation() {
 
         // An 11-digest (528 B > 10 * 48 B) proof must be refused with Denied before
         // take_work / host allocation / tape issue, and must not poison the opening.
-        assert!(steps::hirsel_core_step_enter(ctx, 1_000_000));
+        let mut bound = hirsel_rt_kernel::steps::Slot::new();
+        assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 1_000_000));
         let before = steps::remaining(&*ctx).unwrap();
         let oversized_proof = [0u8; 11 * 48];
         let refused = hirsel_core_hse1_open_chunk(
@@ -417,7 +418,8 @@ fn secret_wrap_of_granted_store_restore_is_step_deterministic_on_replay() {
                 len: 0,
                 capacity: blob_buf.len(),
             };
-            assert!(steps::hirsel_core_step_enter(ctx, 1_000_000));
+            let mut bound = hirsel_rt_kernel::steps::Slot::new();
+            assert!(steps::hirsel_core_step_enter(ctx, bound.get(), 1_000_000));
             let before = steps::remaining(&*ctx).unwrap();
             let got = hirsel_core_secret_wrap(ctx, keys[0], keys[1], &mut wrapped, 1);
             let after = steps::remaining(&*ctx).unwrap();

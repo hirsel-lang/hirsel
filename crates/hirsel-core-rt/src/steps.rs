@@ -23,9 +23,11 @@ mod tests {
         let mut child = context::new(4096);
         // SAFETY: each charged step runs with exclusive access to its task.
         unsafe {
-            assert!(hirsel_core_step_enter(&mut parent, 100));
+            let mut outer = hirsel_rt_kernel::steps::Slot::new();
+            assert!(hirsel_core_step_enter(&mut parent, outer.get(), 100));
             assert!(take_many(&mut parent, 7, 1));
-            assert!(hirsel_core_step_enter(&mut parent, 60));
+            let mut inner = hirsel_rt_kernel::steps::Slot::new();
+            assert!(hirsel_core_step_enter(&mut parent, inner.get(), 60));
             assert!(take_many(&mut parent, 9, 2));
             let id = parent.step_bounds.last().unwrap().id();
             share(&mut child, &mut parent);
@@ -58,7 +60,8 @@ mod tests {
                         .map(|_| {
                             // SAFETY: this thread owns the context.
                             unsafe {
-                                assert!(hirsel_core_step_enter(&mut context, 1));
+                                let mut bound = hirsel_rt_kernel::steps::Slot::new();
+                                assert!(hirsel_core_step_enter(&mut context, bound.get(), 1));
                                 let id = context.step_bounds.last().unwrap().id();
                                 hirsel_core_step_leave(&mut context);
                                 id

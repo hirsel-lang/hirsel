@@ -197,12 +197,14 @@ fn finalizer_entry_refusal_is_a_capacity_value() {
 #[test]
 fn out_of_time_primary_bypasses_only_isolates_in_its_bound() {
     let mut context = started(4096);
+    let mut bound = hirsel_rt_kernel::steps::Slot::new();
     // SAFETY: this models engine cleanup with a primary and a finalizer cell.
     unsafe {
         let resource = causes::resource_new(&context, 8, 72, 8, 8).unwrap();
         assert!(hirsel_core_isolate_enter(&mut context).entered);
         assert!(hirsel_rt_kernel::steps::hirsel_core_step_enter(
             &mut context,
+            bound.get(),
             13
         ));
         assert!(hirsel_core_isolate_enter(&mut context).entered);

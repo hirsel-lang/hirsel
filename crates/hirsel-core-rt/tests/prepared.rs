@@ -97,6 +97,7 @@ enum Outcome {
 /// One prepared step as the lowering drives it: the reserve's isolate around
 /// the step's own bound around the entry's body.
 fn step(context: &mut Context, reserve: u64, body: Body) -> Outcome {
+    let mut bound = steps::Slot::new();
     // SAFETY: the fixture owns the context and reserve exclusively and pairs rows.
     unsafe {
         let enter = hirsel_core_reserve_enter(context, reserve);
@@ -105,7 +106,7 @@ fn step(context: &mut Context, reserve: u64, body: Body) -> Outcome {
             assert_eq!(enter.available, 0);
             return Outcome::Refused;
         }
-        assert!(steps::hirsel_core_step_enter(context, LIMIT));
+        assert!(steps::hirsel_core_step_enter(context, bound.get(), LIMIT));
         match body {
             Body::Returns => {
                 steps::hirsel_core_step_leave(context);
@@ -250,13 +251,14 @@ fn prepared_steps_make_no_allocator_call_free_or_lock() {
 fn a_step_nested_in_outer_scopes_stays_quiet() {
     let mut context = started(1 << 20);
     let ctx = &mut context;
+    let (mut outer, mut inner) = (steps::Slot::new(), steps::Slot::new());
     // SAFETY: the fixture pairs every ordinary row it opens.
     unsafe {
         assert!(hirsel_core_isolate_enter(ctx).entered);
-        assert!(steps::hirsel_core_step_enter(ctx, 10_000));
-        assert!(steps::hirsel_core_step_enter(ctx, 5_000));
+        assert!(steps::hirsel_core_step_enter(ctx, outer.get(), 10_000));
+        assert!(steps::hirsel_core_step_enter(ctx, inner.get(), 5_000));
     }
-    // Prepared at this depth: the step's own bound is the third and fits in place.
+    // Prepared at this depth: the step's own bound is the third.
     let reserve = prepared(ctx);
     for body in [Body::Returns, Body::TimesOut, Body::Faults] {
         let outcome = quiet("nested step", || step(ctx, reserve, body));
@@ -279,11 +281,12 @@ fn a_step_deeper_than_its_last_refill_runs_quiet() {
     let ctx = &mut context;
     let reserve = prepared(ctx);
     let available = ctx.available();
-    // Each pass opens one more ordinary outer bound, through the inline scopes
-    // and past every vector capacity on the way, with no refill in between.
+    let mut outers = [const { steps::Slot::new() }; 9];
+    // Each pass opens one more ordinary outer bound, with no refill in between.
     for depth in 1..=9 {
+        let bound = outers[depth - 1].get();
         // SAFETY: the fixture pairs every outer bound it opens.
-        unsafe { assert!(steps::hirsel_core_step_enter(ctx, 1 << (40 - depth))) };
+        unsafe { assert!(steps::hirsel_core_step_enter(ctx, bound, 1 << (40 - depth))) };
         for body in [Body::Returns, Body::TimesOut, Body::Returns] {
             assert_eq!(
                 quiet("deeper than refill", || step(ctx, reserve, body)),
@@ -309,8 +312,9 @@ fn a_step_under_a_bound_shared_with_a_child_stays_quiet() {
     let mut context = started(1 << 20);
     let mut child = context::new(1 << 20);
     let ctx = &mut context;
+    let mut outer = steps::Slot::new();
     // SAFETY: the fixture pairs the outer bound.
-    unsafe { assert!(steps::hirsel_core_step_enter(ctx, 1 << 30)) };
+    unsafe { assert!(steps::hirsel_core_step_enter(ctx, outer.get(), 1 << 30)) };
     // The child participates in the outer account, which is now shared.
     steps::share(&mut child, ctx);
     let reserve = prepared(ctx);
@@ -327,6 +331,181 @@ fn a_step_under_a_bound_shared_with_a_child_stays_quiet() {
     assert!(left <= 1 << 30);
     release_held();
     drop_reserve(ctx, reserve);
+}
+
+/// Scopes the entry itself opens inside its step, past any fixed inline or
+/// spilled capacity a task could keep.
+const DEEP: usize = 13;
+/// The step's own bound in the deep laws; every budget stays inside one slice.
+const DEEP_LIMIT: u64 = 50_000;
+
+/// The budget of the entry's scope at `level` (1 is outermost).
+fn deep_budget(level: usize) -> u64 {
+    40_000 - 1_000 * level as u64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Deep {
+    /// The innermost scope runs out and its own `bound` catches the timeout;
+    /// the entry returns and the step commits.
+    Caught,
+    /// One more scope asks for more than the innermost can fund: refused with
+    /// nothing opened; the entry handles the refusal and commits.
+    Starved,
+    /// The entry faults at the innermost scope; every scope unwinds through its
+    /// catch row and the reserve catches the failure.
+    Faults,
+}
+
+/// One prepared step whose entry opens `DEEP` nested `bound steps` scopes,
+/// odd levels clamped (`bound steps <= n`), each in its own frame slot.
+fn deep_step(context: &mut Context, reserve: u64, ending: Deep) -> Outcome {
+    let mut own = steps::Slot::new();
+    let mut slots = [const { steps::Slot::new() }; DEEP + 1];
+    // SAFETY: the fixture owns the context and reserve exclusively and pairs rows.
+    unsafe {
+        assert!(hirsel_core_reserve_enter(context, reserve).entered);
+        assert!(steps::hirsel_core_step_enter(
+            context,
+            own.get(),
+            DEEP_LIMIT
+        ));
+        for level in 1..=DEEP {
+            let (bound, budget) = (slots[level - 1].get(), deep_budget(level));
+            if level % 2 == 1 {
+                let reserved = steps::hirsel_core_step_enter_clamped(context, bound, budget);
+                assert_eq!(reserved, budget, "level {level}: funded in full");
+            } else {
+                assert!(
+                    steps::hirsel_core_step_enter_at(context, bound, budget, level as u64),
+                    "level {level}"
+                );
+            }
+        }
+        let innermost = deep_budget(DEEP);
+        assert_eq!(steps::remaining(context), Some(innermost));
+        match ending {
+            Deep::Caught => {
+                context.steps -= innermost as i64 + 1;
+                assert_eq!(steps::hirsel_core_step_out(context, 21), 1);
+                let caught = steps::hirsel_core_step_catch(context);
+                assert!(caught.caught && caught.site == 21);
+                // The parent gets back exactly what the exhausted scope did not spend.
+                assert_eq!(
+                    steps::remaining(context),
+                    Some(deep_budget(DEEP - 1) - innermost)
+                );
+                for _ in 1..DEEP {
+                    steps::hirsel_core_step_leave(context);
+                }
+            }
+            Deep::Starved => {
+                let more = slots[DEEP].get();
+                assert!(!steps::hirsel_core_step_enter_at(
+                    context, more, 1_000_000, 22
+                ));
+                assert_eq!(steps::remaining(context), Some(innermost));
+                assert!(
+                    context.causes.is_empty(),
+                    "a refusal is a value, not a cause"
+                );
+                for _ in 0..DEEP {
+                    steps::hirsel_core_step_leave(context);
+                }
+            }
+            Deep::Faults => {
+                causes::record(context, Cause::new(cause::UNWRAP, 23));
+                for _ in 0..DEEP {
+                    assert!(!steps::hirsel_core_step_catch(context).caught);
+                }
+                assert!(!steps::hirsel_core_step_catch(context).caught);
+                return held(hirsel_core_reserve_catch(context, reserve).causes);
+            }
+        }
+        // Every inner scope returned its unspent budget to the step's own bound.
+        let spent = if ending == Deep::Caught { innermost } else { 0 };
+        assert_eq!(steps::remaining(context), Some(DEEP_LIMIT - spent));
+        steps::hirsel_core_step_leave(context);
+        hirsel_core_reserve_leave(context, reserve);
+        Outcome::Returned
+    }
+}
+
+/// Bug class: nested scopes an entry opens inside its step took the task's
+/// scope storage, which grew (allocated) past a fixed capacity or was capped.
+/// Thirteen funded scopes open on a context that never nested before, and
+/// again warm; a handled timeout, a starved scope's refusal and a fault all
+/// unwind exactly; every step is quiet.
+#[test]
+fn deep_scopes_inside_a_step_stay_quiet() {
+    let mut context = started(1 << 20);
+    let ctx = &mut context;
+    let reserve = prepared(ctx);
+    for round in 0..3 {
+        for ending in [Deep::Caught, Deep::Starved, Deep::Faults] {
+            let outcome = quiet("deep scopes", || deep_step(ctx, reserve, ending));
+            let expect = if ending == Deep::Faults {
+                Outcome::Failed(cause::UNWRAP)
+            } else {
+                Outcome::Returned
+            };
+            assert_eq!(outcome, expect, "{ending:?} round {round}");
+            assert!(refill(ctx, reserve).entered);
+            assert!(ctx.step_bounds.is_empty(), "{ending:?}: every scope closed");
+        }
+    }
+    release_held();
+    drop_reserve(ctx, reserve);
+}
+
+/// Bug class: a run stop unmapped a task's stack with step records still
+/// linked into it, so a bound shared with a child kept the parent's interest
+/// (its residual never returned) and the context pointed into freed frames.
+/// The stop path settles the whole list first, with no allocation, free or
+/// lock, releasing the shared account before the frames go.
+#[test]
+fn a_run_stop_settles_deep_scopes_and_a_shared_bound_before_the_stack_goes() {
+    const OUTER: u64 = 1 << 30;
+    let mut context = started(1 << 20);
+    let mut child = context::new(1 << 20);
+    let ctx = &mut context;
+    let mut outer = steps::Slot::new();
+    // SAFETY: the stop below settles the outer bound.
+    unsafe { assert!(steps::hirsel_core_step_enter(ctx, outer.get(), OUTER)) };
+    steps::share(&mut child, ctx);
+    let interests = |child: &Context| match child.step_bounds.last() {
+        Some(steps::Bound::Shared(account)) => std::sync::Arc::strong_count(account),
+        _ => panic!("the child shares the outer account"),
+    };
+    assert_eq!(interests(&child), 2, "parent and child");
+    let reserve = prepared(ctx);
+    let mut own = steps::Slot::new();
+    let mut slots = [const { steps::Slot::new() }; DEEP];
+    quiet("stop with deep scopes open", || {
+        // SAFETY: the frames stay live until the stop path settles them.
+        unsafe {
+            assert!(hirsel_core_reserve_enter(ctx, reserve).entered);
+            assert!(steps::hirsel_core_step_enter(ctx, own.get(), DEEP_LIMIT));
+            for (level, slot) in slots.iter_mut().enumerate() {
+                assert!(steps::hirsel_core_step_enter(
+                    ctx,
+                    slot.get(),
+                    deep_budget(level + 1)
+                ));
+            }
+            ctx.steps -= 7;
+        }
+        // The run stop, before the task's stack is unmapped.
+        steps::abandon(ctx);
+    });
+    assert!(ctx.step_bounds.is_empty(), "nothing points into the stack");
+    assert_eq!(interests(&child), 1, "the parent's interest is released");
+    // The account holds everything but the steps spent before the stop.
+    assert_eq!(steps::remaining(&child), Some(OUTER - 7));
+    steps::end(&mut child);
+    let mut other = started(1 << 20);
+    drop(context);
+    drop_reserve(&mut other, reserve);
 }
 
 /// A step takes and returns cells only through its reserve. A fresh thread's
@@ -460,10 +639,11 @@ fn images() -> &'static Images {
 /// `StaticString` row as the entry's loaded code runs it.
 fn literal_failure(context: &mut Context, reserve: u64, image: usize) -> Outcome {
     let (data, len) = images().literal(image);
+    let mut bound = steps::Slot::new();
     // SAFETY: the fixture pairs the rows of one prepared step.
     unsafe {
         assert!(hirsel_core_reserve_enter(context, reserve).entered);
-        assert!(steps::hirsel_core_step_enter(context, LIMIT));
+        assert!(steps::hirsel_core_step_enter(context, bound.get(), LIMIT));
         let literal = causes::static_string_in(context, data, len);
         let message = StringMessage {
             data: literal.data,
@@ -567,11 +747,12 @@ fn a_run_stop_inside_a_step_releases_each_literal_owner_exactly_once() {
         let mut context = started(1 << 20);
         let ctx = &mut context;
         let reserve = prepared(ctx);
+        let mut bound = steps::Slot::new();
         quiet("materialized inside the step", || {
             // SAFETY: the step is abandoned with its frame open, as by a run stop.
             unsafe {
                 assert!(hirsel_core_reserve_enter(ctx, reserve).entered);
-                assert!(steps::hirsel_core_step_enter(ctx, LIMIT));
+                assert!(steps::hirsel_core_step_enter(ctx, bound.get(), LIMIT));
                 let _inside = causes::static_string_in(ctx, data, len);
             }
         });

@@ -134,7 +134,8 @@ fn a_step_boundary_credits_the_child_and_keeps_parent_refunds_on_the_parent() {
             let start = (*ctx).available();
             let parent = Block::new(&*ctx, Some(11), 11, 1).unwrap();
             (*ctx).limit_enter(32).unwrap();
-            assert!(hirsel_core_step_enter(ctx, SLICE + 1));
+            let mut bound = hirsel_rt_kernel::steps::Slot::new();
+            assert!(hirsel_core_step_enter(ctx, bound.get(), SLICE + 1));
             let child = Foreign(vec![Block::new(&*ctx, Some(7), 7, 1).unwrap()]);
             drop(parent);
             std::thread::spawn(move || child.release()).joined();

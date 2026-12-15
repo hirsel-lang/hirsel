@@ -92,7 +92,8 @@ static void check_memory(void) {{
 
     memcpy(backing, before, sizeof before);
     ctx = hirsel_core_test_context_new(4096);
-    assert(hirsel_core_step_enter(ctx, 1));
+    _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) unsigned char bound[HIRSEL_CORE_BOUND_SLOT_BYTES];
+    assert(hirsel_core_step_enter(ctx, bound, 1));
     assert({metered}(ctx, backing, 0) == 1);
     check_cause(ctx, 7);
     hirsel_core_step_leave(ctx);
@@ -100,7 +101,7 @@ static void check_memory(void) {{
     hirsel_core_context_free(ctx);
 
     ctx = hirsel_core_test_context_new(4096);
-    assert(hirsel_core_step_enter(ctx, 2));
+    assert(hirsel_core_step_enter(ctx, bound, 2));
     assert({metered}(ctx, backing, 0) == 0);
     hirsel_core_step_leave(ctx);
     for (size_t i = 1; i <= {lanes}; i++) after[i] = UINT64_C({one_bits});

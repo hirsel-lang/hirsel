@@ -2,9 +2,9 @@
 //! cause cell and its own isolate frame, admitted once outside service. A
 //! step enters with neither allocator calls, frees, locks nor charges, and is
 //! refused before invocation only once a caught failure has spent the cell.
-//! Depth never refuses: the frame is intrusive and the task's step scopes keep
-//! room for the step's own bound outside every prepared step
-//! ([`crate::steps::push`]). Published outer accounts are lock-free.
+//! Depth never refuses: the frame is intrusive, and the step's own bound, like
+//! every lexical scope, lives in its caller's frame ([`crate::steps::Bounds`]).
+//! Published outer accounts are lock-free.
 //!
 //! Every row passes the reserve as one word, its address, and charges at most
 //! the logical cause cell (`ISOLATE_CELL`, the layout's `CAUSE_CELL`); the
@@ -33,8 +33,7 @@ fn funded(context: &mut Context) -> Result<OwnedCell, u64> {
     Ok(causes::ReservedStorage::new_uninit().write(Cell::reserved(context.current.isolate_keep())))
 }
 
-/// Whether the innermost open isolate frame is a prepared step's: its own
-/// bound takes the room ordinary scopes keep, and restores none, and the
+/// Whether the innermost open isolate frame is a prepared step's: the
 /// literals its entry materializes borrow the image its `Prepared` pins.
 pub(crate) fn in_step(context: &Context) -> bool {
     context.scratch.is_some_and(|scratch| {

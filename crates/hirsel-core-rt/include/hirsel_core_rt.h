@@ -58,11 +58,17 @@ void hirsel_core_memory_checkpoint(const uint8_t *name, size_t len);
 #define HIRSEL_CORE_NATIVE_RESOURCE 2
 typedef struct HirselCoreContext HirselCoreContext;
 /* MEM-30. StepEnter false leaves the current bound unchanged. StepCatch closes
-   its bound and refunds/catches only a chain of that bound's OutOfTime causes. */
-bool hirsel_core_step_enter(HirselCoreContext *, uint64_t steps);
-bool hirsel_core_step_enter_at(HirselCoreContext *, uint64_t steps, uint64_t site);
+   its bound and refunds/catches only a chain of that bound's OutOfTime causes.
+   bound is the caller frame's slot for the scope's record, live until its
+   leave or catch: HIRSEL_CORE_BOUND_SLOT_BYTES, aligned to _ALIGN. */
+#define HIRSEL_CORE_BOUND_SLOT_BYTES 48
+#define HIRSEL_CORE_BOUND_SLOT_ALIGN 8
+bool hirsel_core_step_enter(HirselCoreContext *, void *bound, uint64_t steps);
+bool hirsel_core_step_enter_at(HirselCoreContext *, void *bound, uint64_t steps,
+    uint64_t site);
 uint64_t hirsel_core_step_remaining(const HirselCoreContext *);
-uint64_t hirsel_core_step_enter_clamped(HirselCoreContext *, uint64_t maximum);
+uint64_t hirsel_core_step_enter_clamped(HirselCoreContext *, void *bound,
+    uint64_t maximum);
 void hirsel_core_step_leave(HirselCoreContext *);
 typedef struct { bool caught; uint64_t site; } HirselStepCatch;
 HirselStepCatch hirsel_core_step_catch(HirselCoreContext *);
@@ -199,8 +205,8 @@ void hirsel_core_limit_exit(HirselCoreContext *);
    made and room is the byte bound's available result. Leave takes its scopes
    innermost first, four bits each from the low end: 1 bytes, 2 steps, 3 isolate. */
 typedef struct { uint64_t layers; uint64_t room; } HirselCoreEntered;
-HirselCoreEntered hirsel_core_contain_enter(HirselCoreContext *, uint64_t order,
-    uint64_t bytes, uint64_t steps, uint64_t site);
+HirselCoreEntered hirsel_core_contain_enter(HirselCoreContext *, void *bound,
+    uint64_t order, uint64_t bytes, uint64_t steps, uint64_t site);
 void hirsel_core_contain_leave(HirselCoreContext *, uint64_t layers);
 typedef struct HirselCoreRegion HirselCoreRegion;
 HirselCoreRegion *hirsel_core_region_open(const HirselCoreContext *);

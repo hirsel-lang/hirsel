@@ -167,7 +167,8 @@ fn decode_with<C: Component + 'static>(
     in_task(move |cx| unsafe {
         let mut out = [0xAAAA_AAAA_AAAA_AAAA_u64; 2];
         let entered = (*cx).limit_enter(bytes).is_ok() && (*cx).available() == bytes;
-        let scoped = hirsel_core_step_enter(cx, steps);
+        let mut bound = hirsel_rt_kernel::steps::Slot::new();
+        let scoped = hirsel_core_step_enter(cx, bound.get(), steps);
         let settled = boundary::decode(
             cx,
             &mut stub,

@@ -14,12 +14,14 @@ pub struct Entered {
 }
 
 /// `order` 0 enters the byte bound and then the step bound; 1 the step bound
-/// and then the byte bound. `site` is the step bound's.
+/// and then the byte bound. `bound` and `site` are the step bound's.
 /// # Safety
 /// The current task owns context exclusively; its native counter is flushed.
+/// `bound` is the step row's frame slot, as for `hirsel_core_step_enter_at`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_contain_enter(
     context: *mut Context,
+    bound: *mut u8,
     order: u64,
     bytes: u64,
     steps: u64,
@@ -34,10 +36,12 @@ pub unsafe extern "C" fn hirsel_core_contain_enter(
                     room: capacity.available,
                 };
             }
-            let layers = 1 + u64::from(steps::hirsel_core_step_enter_at(context, steps, site));
+            let layers = 1 + u64::from(steps::hirsel_core_step_enter_at(
+                context, bound, steps, site,
+            ));
             Entered { layers, room: 0 }
         } else {
-            if !steps::hirsel_core_step_enter_at(context, steps, site) {
+            if !steps::hirsel_core_step_enter_at(context, bound, steps, site) {
                 return Entered { layers: 0, room: 0 };
             }
             match limit::limit_enter(&mut *context, bytes) {

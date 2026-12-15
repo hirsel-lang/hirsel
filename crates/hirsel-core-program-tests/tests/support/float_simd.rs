@@ -281,7 +281,8 @@ static int check(const Case *cases, size_t len) {
         uint64_t out[13] = {0};
         for (size_t j = 1; j < 10; j++) out[j] = 0xa3;
         hirsel_core_test_step_observe(ctx, false, 0);
-        assert(hirsel_core_step_enter(ctx, 4096));
+        _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) unsigned char bound[HIRSEL_CORE_BOUND_SLOT_BYTES];
+        assert(hirsel_core_step_enter(ctx, bound, 4096));
         out[0] = c->run(ctx, out + 1, c->args, 0);
         if (out[0] != c->bounds) {
             fprintf(stderr, "case %zu: status %lu, want %u\n", i, (unsigned long)out[0], c->bounds);

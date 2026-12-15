@@ -5,6 +5,9 @@ use hirsel_core_layout::abi_layout;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+mod bounds;
+pub use bounds::{BoundNode, Bounds, Slot};
+
 #[derive(Clone, Copy)]
 pub struct Balance {
     budget: u64,
@@ -96,120 +99,10 @@ pub enum Bound {
     Shared(Arc<Account>),
 }
 
-/// The first two scopes fit in the task itself. A task that nests deeper keeps
-/// its spill vector for later calls.
-///
-/// Outside a prepared step the stack always has room for one more scope
-/// ([`push`]), so a prepared step's own bound opens in place at any depth.
-#[derive(Default)]
-pub enum Bounds {
-    #[default]
-    Empty,
-    One(Bound),
-    Two([Bound; 2]),
-    Nested(Vec<Bound>),
-}
-
-impl std::ops::Deref for Bounds {
-    type Target = [Bound];
-
-    fn deref(&self) -> &[Bound] {
-        match self {
-            Self::Empty => &[],
-            Self::One(bound) => std::slice::from_ref(bound),
-            Self::Two(bounds) => bounds,
-            Self::Nested(bounds) => bounds,
-        }
-    }
-}
-
-impl std::ops::DerefMut for Bounds {
-    fn deref_mut(&mut self) -> &mut [Bound] {
-        match self {
-            Self::Empty => &mut [],
-            Self::One(bound) => std::slice::from_mut(bound),
-            Self::Two(bounds) => bounds,
-            Self::Nested(bounds) => bounds,
-        }
-    }
-}
-
-impl Bounds {
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::One(_) | Self::Two(_) => false,
-            Self::Nested(bounds) => bounds.is_empty(),
-        }
-    }
-
-    /// Open a scope without restoring room after it: a prepared step's own
-    /// bound, and every scope its entry opens. Ordinary scopes use [`push`].
-    #[inline]
-    fn push_in_place(&mut self, bound: Bound) {
-        match self {
-            Self::Nested(bounds) => bounds.push(bound),
-            _ => match std::mem::take(self) {
-                Self::Empty => *self = Self::One(bound),
-                Self::One(first) => *self = Self::Two([first, bound]),
-                Self::Two([first, second]) => self.spill([first, second, bound]),
-                Self::Nested(_) => unreachable!("matched above"),
-            },
-        }
-    }
-
-    /// Whether one more scope opens without allocating.
-    pub fn has_room(&self) -> bool {
-        match self {
-            Self::Empty | Self::One(_) => true,
-            Self::Two(_) => false,
-            Self::Nested(bounds) => bounds.len() < bounds.capacity(),
-        }
-    }
-
-    /// Restore room for one more scope after an ordinary scope filled the last.
-    #[cold]
-    fn make_room(&mut self) {
-        match std::mem::take(self) {
-            Self::Two(bounds) => self.spill(bounds),
-            Self::Nested(mut bounds) => {
-                bounds.reserve(1);
-                *self = Self::Nested(bounds);
-            }
-            inline => *self = inline,
-        }
-    }
-
-    #[cold]
-    fn spill<const N: usize>(&mut self, bounds: [Bound; N]) {
-        let mut nested = Vec::with_capacity(4.max(N + 1));
-        nested.extend(bounds);
-        *self = Self::Nested(nested);
-    }
-
-    pub fn pop(&mut self) -> Option<Bound> {
-        if let Self::Nested(bounds) = self {
-            return bounds.pop();
-        }
-        match std::mem::take(self) {
-            Self::One(bound) => Some(bound),
-            Self::Two([first, second]) => {
-                *self = Self::One(first);
-                Some(second)
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Open an ordinary scope on `context` and keep room for one more, unless a
-/// prepared step is running: its own bound used the room ordinary code left.
 #[inline]
-pub(crate) fn push(context: &mut Context, bound: Bound) {
-    context.step_bounds.push_in_place(bound);
-    if !context.step_bounds.has_room() && !crate::reserve::in_step(context) {
-        context.step_bounds.make_room();
-    }
+fn push(context: &mut Context, bound: Bound) {
+    // SAFETY: a null slot opens the task-level bound.
+    unsafe { context.step_bounds.push(bound, std::ptr::null_mut()) };
 }
 
 impl Bound {
@@ -279,14 +172,18 @@ impl Bound {
 /// A child can outlive every lexical scope on this stack. Promote the inline
 /// suffix from its funder outwards, giving each new edge one interest. A
 /// running parent's prepaid window remains with that fiber until it suspends.
-pub fn promote(stack: &mut [Bound]) -> Option<Arc<Account>> {
-    let start = stack.iter().rposition(|b| matches!(b, Bound::Shared(_)));
-    let mut parent = start.and_then(|i| match &stack[i] {
-        Bound::Shared(account) => Some(account.clone()),
-        Bound::Inline { .. } => None,
+pub fn promote(stack: &mut Bounds) -> Option<Arc<Account>> {
+    let shared = stack.iter().position(|b| matches!(b, Bound::Shared(_)));
+    let inline = shared.unwrap_or_else(|| stack.iter().count());
+    let mut parent = shared.and_then(|depth| match stack.nth_mut(depth) {
+        Some(Bound::Shared(account)) => Some(account.clone()),
+        _ => None,
     });
-    // Every bound after the last shared one is inline.
-    for bound in &mut stack[start.map_or(0, |i| i + 1)..] {
+    // Every bound inside the innermost shared one is inline.
+    for depth in (0..inline).rev() {
+        let Some(bound) = stack.nth_mut(depth) else {
+            continue;
+        };
         let Bound::Inline { id, balance } = *bound else {
             continue;
         };
@@ -543,7 +440,8 @@ pub fn share(child: &mut Context, parent: &mut Context) {
 pub fn copy(stage: &mut Context, parent: &Context) {
     if let Some(left) = remaining(parent) {
         stage.step_slice_tail = SLICE;
-        open_inline(stage, left);
+        // SAFETY: a null slot opens the stage's task-level bound.
+        unsafe { open_inline(stage, left, std::ptr::null_mut()) };
     }
 }
 
@@ -596,6 +494,23 @@ pub fn end(context: &mut Context) {
     context.steps = initial_unbounded_steps();
 }
 
+/// The task's stack is going without its frames returning (a run stop): close
+/// every lexical scope linked into it, innermost first, before it is
+/// unmapped, so each published account it holds is released. A task-level
+/// bound stays with the context.
+pub fn abandon(context: &mut Context) {
+    if context.step_bounds.top.is_null() {
+        return;
+    }
+    flush(context);
+    while !context.step_bounds.top.is_null() {
+        #[expect(clippy::expect_used, reason = "a linked scope is open")]
+        let bound = context.step_bounds.pop().expect("a linked scope");
+        bound.close(0, context.step_bounds.last_mut());
+    }
+    context.steps = 0;
+}
+
 /// Whether two tasks hold a common account.
 #[cfg(feature = "record")]
 pub(crate) fn shares(a: &Context, b: &Context) -> bool {
@@ -616,9 +531,9 @@ pub fn leave(context: &mut Context) {
         if let Some(credit) = &mut context.import_credit {
             *credit += window;
         }
-        if matches!(context.step_bounds, Bounds::One(Bound::Inline { .. })) {
+        if context.step_bounds.only_inline() {
             // The unpublished root has neither a funder nor another participant.
-            context.step_bounds = Bounds::Empty;
+            drop(context.step_bounds.pop());
         } else {
             context.steps -= window as i64;
             #[expect(clippy::expect_used, reason = "the scope being closed is open")]
@@ -638,18 +553,30 @@ pub fn leave(context: &mut Context) {
     }
 }
 
+/// A host's lexical scope at no source site.
+///
 /// # Safety
-/// The current task owns context exclusively; its native counter is flushed.
+/// As [`hirsel_core_step_enter_at`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_step_enter(context: *mut Context, steps: u64) -> bool {
-    unsafe { hirsel_core_step_enter_at(context, steps, 0) }
+pub unsafe extern "C" fn hirsel_core_step_enter(
+    context: *mut Context,
+    bound: *mut u8,
+    steps: u64,
+) -> bool {
+    unsafe { hirsel_core_step_enter_at(context, bound, steps, 0) }
 }
 
+/// Opens a lexical scope whose record lives in `bound`, the caller frame's
+/// slot; refused (nothing written) when the current bound cannot fund it.
+///
 /// # Safety
 /// The current task owns context exclusively; its native counter is flushed.
+/// `bound` is a writable `BOUND_SLOT_BYTES` slot aligned to `BOUND_SLOT_ALIGN`
+/// that stays live until the scope's leave or catch row.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_step_enter_at(
     context: *mut Context,
+    bound: *mut u8,
     steps: u64,
     _site: u64,
 ) -> bool {
@@ -664,7 +591,8 @@ pub unsafe extern "C" fn hirsel_core_step_enter_at(
     if !context.step_bounds.is_empty() && !fund_nested(context, steps, _site) {
         return false;
     }
-    open_inline(context, steps);
+    // SAFETY: the caller's frame provides the slot.
+    unsafe { open_inline(context, steps, bound) };
     #[cfg(feature = "prof")]
     crate::mem_prof::scope_enter(1, 0, steps, false);
     true
@@ -698,10 +626,11 @@ fn fund_nested(context: &mut Context, steps: u64, _site: u64) -> bool {
 /// Opens a step scope and returns the amount reserved.
 ///
 /// # Safety
-/// The current task owns context exclusively; its native counter is flushed.
+/// As [`hirsel_core_step_enter_at`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_step_enter_clamped(
     context: *mut Context,
+    bound: *mut u8,
     maximum: u64,
 ) -> u64 {
     // SAFETY: the caller provides its live exclusive task context.
@@ -721,15 +650,19 @@ pub unsafe extern "C" fn hirsel_core_step_enter_clamped(
         crate::mem_prof::step_remaining(parent.available());
         steps
     });
-    open_inline(context, steps);
+    // SAFETY: the caller's frame provides the slot.
+    unsafe { open_inline(context, steps, bound) };
     #[cfg(feature = "prof")]
     crate::mem_prof::scope_enter(1, 0, steps, false);
     steps
 }
 
 /// Install the first window directly. Only a published account needs a lock.
+///
+/// # Safety
+/// As [`Bounds::push`].
 #[inline]
-fn open_inline(context: &mut Context, steps: u64) {
+unsafe fn open_inline(context: &mut Context, steps: u64, slot: *mut u8) {
     if context.step_bounds.is_empty() && context.import_credit.is_some() {
         context.import_credit = Some(window_left(context));
     }
@@ -741,13 +674,12 @@ fn open_inline(context: &mut Context, steps: u64) {
     }
     rewindow(context, |context| {
         let id = context.step_ids.take();
-        push(
-            context,
-            Bound::Inline {
-                id,
-                balance: Balance::new(steps, steps - window),
-            },
-        );
+        let bound = Bound::Inline {
+            id,
+            balance: Balance::new(steps, steps - window),
+        };
+        // SAFETY: as this function's contract.
+        unsafe { context.step_bounds.push(bound, slot) };
         context.step_slice_tail -= window;
         context.steps = window as i64;
     });

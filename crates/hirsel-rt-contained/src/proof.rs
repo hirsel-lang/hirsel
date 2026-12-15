@@ -151,7 +151,8 @@ fn metered_bulk_and_lease() {
                 let before = (*ctx).available();
                 let mut fixture = Fixture::new(ctx, &module, "bulk");
                 assert_eq!(before - (*ctx).available(), 65536);
-                assert!(steps::hirsel_core_step_enter(ctx, r));
+                let mut bound = steps::Slot::new();
+                assert!(steps::hirsel_core_step_enter(ctx, bound.get(), r));
                 let mut calls = 0;
                 let out = fixture.call(ctx, n, &mut |c, slot, word, mut bytes| {
                     let local = 0u8;
@@ -191,8 +192,9 @@ fn callback_countdown_and_cause_order() {
         for work in [true, false] {
             root(|ctx| unsafe {
                 let mut fixture = Fixture::new(ctx, &module, "bulk");
+                let mut slot = steps::Slot::new();
                 if let Some(r) = bound {
-                    assert!(steps::hirsel_core_step_enter(ctx, r))
+                    assert!(steps::hirsel_core_step_enter(ctx, slot.get(), r))
                 }
                 let mut calls = 0;
                 let mut copied = 17;
@@ -269,7 +271,8 @@ fn nested_bound_preserves_the_unbounded_callback_countdown() {
         let mut fixture = Fixture::new(ctx, &guest, "echo");
         let result = fixture.call(ctx, 1, &mut |c, _, n, _| {
             assert!(steps::take_many(c, 100, 91));
-            assert!(steps::hirsel_core_step_enter(c, 5000));
+            let mut bound = steps::Slot::new();
+            assert!(steps::hirsel_core_step_enter(c, bound.get(), 5000));
             assert!(steps::take_many(c, 900, 91));
             steps::leave(&mut *c);
             (*c).cancel_requested.store(true, Ordering::Release);
@@ -360,9 +363,10 @@ fn schedule(action: Action) -> Vec<tasks::Event> {
     };
     let events = root(|ctx| unsafe {
         let bounded = action != Action::Unbounded;
+        let (mut outer, mut inner) = (steps::Slot::new(), steps::Slot::new());
         if bounded {
-            assert!(steps::hirsel_core_step_enter(ctx, 200_000));
-            assert!(steps::hirsel_core_step_enter(ctx, 150_000));
+            assert!(steps::hirsel_core_step_enter(ctx, outer.get(), 200_000));
+            assert!(steps::hirsel_core_step_enter(ctx, inner.get(), 150_000));
             let (donor, grant) = steps::grant(&mut *ctx).unwrap();
             assert_eq!(grant, 75000);
             // Keep the separate grant outstanding across the child's slices.
