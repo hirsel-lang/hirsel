@@ -1868,6 +1868,16 @@ new ID. A `busy` answer, a lost connection or an unrecognised reply carries no v
 leaves the effect `possible`: `next` is the same command with `--request-id`, and only that
 resend is safe.
 
+`hirsel fleet class-history --group NAME@INC --class PARAM@INC --days DAYS --request-id U64 [--context NAME|/FILE] [--json]`
+sets [class history retention](fleet.md#class-history-retention) through the local
+controller. Both positive incarnations are required and checked against the pinned
+Catalog snapshot. Supply positive `u32` days and a decimal `u64` request ID. Exit 0
+returns the verified signed prefix under `result.prefix`. An equal-days no-op keeps
+the previous `revision_request` distinct from `request_id`. Replaying an ID returns
+its original prefix without asserting current policy or installation. Invalid input
+or context exits 2, stale pins or invalid replies exit 1 and a lost reply exits 75.
+For effect `possible`, retry the exact `next` argv against the same Fleet.
+
 `hirsel fleet restore-source --place P --state DIR [--json]` prints Place P as a restore
 source ([FLT-6](fleet.md#flt-6-code-trust-revocation-clearance-transport-and-bucket-boundaries)):
 the Place's prefix `PREFIX/place/P/`, the code prefix `PREFIX/code/`, and the IAM policy to

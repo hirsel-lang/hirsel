@@ -278,6 +278,9 @@ flags! {
     FrontProvider ["--provider"] "NAME" => "Select a named DNS provider entry from host.certs.dns.";
     FrontManifest ["--manifest"] "PATH" => "Read front names from this manifest file or directory instead of positional NAME arguments.";
     Encrypted ["--encrypted"] => "Read a ciphertext envelope produced for this host and generation.";
+    FleetClass ["--class"] "PARAM@INC" => "Pin the class parameter and its positive incarnation in the group's Catalog.";
+    FleetDays ["--days"] "DAYS" => "Retain history for a positive decimal u32 number of days.";
+    FleetRequestId ["--request-id"] "U64" => "Decimal u64 request ID scoped to this class incarnation. Reuse only for the same days and scope.";
     FleetState ["--state"] "DIR" => "Controller state directory: store, identity/key.der and cert.der (link identity), identity/assign.der and assign.pub (the Fleet's Ed25519 assignment key) and the operator socket fleet.sock.";
     Joined ["--joined"] => "Start the installed host using its signed Fleet enrollment.";
     Join ["--join"] "TOKEN" => "Join the Fleet named by this single-use invitation.";

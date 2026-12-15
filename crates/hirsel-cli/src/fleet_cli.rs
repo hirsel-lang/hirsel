@@ -141,6 +141,11 @@ pub(crate) fn controller(
     if hirsel_core_driver::working_sets::serving() {
         return Err("a resident compiler serves check, build, run and test requests only".into());
     }
+    if invocation.command.name == "fleet class-history" {
+        return Ok(Outcome::Exit(
+            hirsel_cli_launcher::operator_cli::class_history::run(invocation),
+        ));
+    }
     if invocation.command.name == "fleet dev" {
         crate::fleet_dev::run(invocation)?;
         return Ok(Outcome::Exit(0));
@@ -167,6 +172,13 @@ pub(crate) fn controller(
             FleetOption::Wait(limit) => wait = Some(Some(limit)),
             FleetOption::WaitErased => wait = Some(None),
             FleetOption::Json => json = true,
+            FleetOption::GroupName(_)
+            | FleetOption::FleetClass(_)
+            | FleetOption::FleetDays(_)
+            | FleetOption::FleetRequestId(_)
+            | FleetOption::Context(_) => {
+                return Err(format!("{name} does not accept class history options").into());
+            }
             FleetOption::FleetNodes(_)
             | FleetOption::FleetPort(_)
             | FleetOption::FleetStoreShareBytes(_)

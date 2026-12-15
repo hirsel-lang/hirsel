@@ -6,11 +6,13 @@ Fleet founder on the loopback S3 simulator with sealed fleet_bucket credentials 
 streamed journal; any other value forks a Directory Place. Setting HIRSEL_FORK_RECORDED=1
 runs the driver under HIRSEL_RECORD to verify fail-closed Unsupported (G-134)."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import struct
 import sys
 import tempfile
@@ -31,6 +33,94 @@ FLEET_JOURNAL_PLAN = (
     'pool: StreamPool(lanes: Some(2), reserve: Some(1)))'
 )
 UNSUPPORTED_REFUSAL_HEX = "0c000000"
+
+
+def class_history_law(hirsel, env, state, context, birth, backing):
+    # This fixture creates the first items class in an empty Catalog.
+    group = f"hub@{birth}"
+
+    def command(request, days, hub=group, param="items@1"):
+        return ["fleet", "class-history", "--context", str(context), "--group", hub,
+                "--class", param, "--days", str(days), "--request-id", str(request), "--json"]
+
+    def decide(*args, code=0):
+        return run_json(hirsel, env, *command(*args), expected_code=code)
+
+    first = decide(1, 1)
+    receipt = first["result"]
+    assert first["contract"] == "submit" and first["operation"]["request_id"] == "1", first
+    assert receipt["incarnation_source"] == "pinned_catalog_snapshot"
+    assert first["outcome"]["effect"] == "committed" and receipt["revision"] == "1", first
+    assert receipt["request_id"] == receipt["revision_request"] == "1" and not receipt["no_op"]
+    assert receipt["days"] == 1 and receipt["class_incarnation"] == "1"
+    assert receipt["group_incarnation"] == str(birth) and receipt["class"] == "items"
+    assert receipt["fleet_key"] == (state / "identity/assign.pub").read_bytes().hex()
+    assert len(receipt["prefix"]) == 1 and len(bytes.fromhex(receipt["prefix"][0]["signature"])) == 64
+    if backing != "local_bucket":
+        return
+
+    for args in [(2, 2, f"hub@{int(birth) + 1}"), (2, 2, group, "items@2"), (2, 2, group, "missing@1")]:
+        refused = decide(*args, code=1)
+        assert refused["outcome"]["effect"] == "none" and "stale" in refused["error"]["message"], refused
+    for days in (0, -1, 4294967296):
+        assert decide(2, days, code=2)["outcome"]["effect"] == "none"
+    unchanged = decide(2, 1)["result"]
+    assert unchanged["no_op"] and unchanged["request_id"] == "2" and unchanged["revision_request"] == "1"
+    assert unchanged["prefix"] == receipt["prefix"]
+    conflict = decide(2, 2, code=1)
+    assert "different days" in conflict["error"]["message"], conflict
+
+    from fleet_deploy_delivery import exchange, field
+
+    # Only the first request reaches Fleet. The proxy reuses its signed reply for the refusal cases.
+    path, original = state / "fleet.sock", state / "real.sock"
+    request = command(2**64 - 1, 2)
+    path.rename(original)
+    try:
+        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as pool:
+            listener.bind(str(path))
+            path.chmod(0o600)
+            listener.listen()
+            listener.settimeout(10)
+
+            def intercept(damaged=None):
+                with listener.accept()[0] as peer, peer.makefile("rb") as stream:
+                    size, = struct.unpack("<I", stream.read(4))
+                    body = stream.read(size)
+                    assert len(body) == size
+                    if damaged is None:
+                        return exchange(original, body)
+                    peer.sendall(field(damaged))
+
+            lost = pool.submit(intercept)
+            unknown = run_json(hirsel, env, *request, expected_code=75)
+            reply = lost.result()
+            assert unknown["outcome"]["effect"] == "possible", unknown
+            retry = unknown["next"][0]["argv"]
+            assert retry == ["hirsel", *request], retry
+
+            signature = bytes.fromhex(receipt["prefix"][0]["signature"])
+            assert reply.count(signature) == 1
+            damaged = reply.replace(signature, bytes([signature[0] ^ 1]) + signature[1:])
+            other = command(2**64 - 1, 2, group, "sessions@1")
+            for argv, response, detail in [
+                (request, reply + b"\0", "malformed"),
+                (request, damaged, "signature"),
+                (other, reply, "scope"),
+            ]:
+                sent = pool.submit(intercept, response)
+                invalid = run_json(hirsel, env, *argv, expected_code=1)
+                sent.result()
+                assert invalid["error"]["code"] == "invalid_reply" and detail in invalid["error"]["message"], invalid
+                assert invalid["outcome"]["effect"] == "possible" and invalid["next"][0]["argv"] == ["hirsel", *argv]
+    finally:
+        original.replace(path)
+    recovered = run_json(hirsel, env, *retry[1:])["result"]
+    assert recovered["revision"] == "2" and recovered["revision_request"] == str(2**64 - 1), recovered
+    assert recovered["prefix"][:-1] == receipt["prefix"]
+    assert decide(1, 1)["result"] == receipt
+    assert decide(2, 1)["result"] == unchanged
+    assert decide(3, 1)["result"]["revision"] == "3"
 
 
 def place_fork_law(hirsel, work, backing, *, recorded=False):
@@ -205,17 +295,7 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
             return ws_query(hirsel, env, module, url, "main/read_kv", "key")["value"]
 
         if is_bucket and not recorded:
-            from fleet_deploy_delivery import exchange, field
-
-            # The first items class in this Hub has incarnation 1. Its source must
-            # install a Fleet-signed history revision before its first retained cut.
-            scope = (struct.pack("<I", 1) + field(b"hub") + struct.pack("<Q", int(hub["incarnation"]))
-                     + field(b"items") + struct.pack("<Q", 1))
-            decision = struct.pack("<I", 10) + field(scope) + struct.pack("<IIQ", 1, 1, 1)
-            reply = exchange(state / "fleet.sock", decision)
-            assert reply.startswith(struct.pack("<IIQ", 21, 1, 1)), ("DecideHorizonPolicy", reply[:8].hex())
-            fleet_len, = struct.unpack_from("<I", reply, 16)
-            assert fleet_len == 32 and reply[20 + fleet_len:].startswith(field(scope) + struct.pack("<QI", 1, 1))
+            class_history_law(hirsel, env, state, work / "pin.hcfg", hub["incarnation"], backing)
 
         initial = route("spawn", Key="source", Seed="parent-seed")
         assert initial["status"] == "created", initial

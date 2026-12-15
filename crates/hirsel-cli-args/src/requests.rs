@@ -310,6 +310,11 @@ pub enum LeanOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FleetOption {
+    GroupName(String),
+    FleetClass(String),
+    FleetDays(String),
+    FleetRequestId(String),
+    Context(String),
     FleetState(String),
     FleetListen(String),
     FleetFounder,

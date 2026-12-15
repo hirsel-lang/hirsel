@@ -900,7 +900,7 @@ fn send_answers(take answered: List[(WriteHalf, platform.operator.Answer)], c: C
     }
 }
 
-fn exchange(n: Net, c: Clock, question: live.OperatorAsk) -> Option[live.OperatorAnswer] waits {
+fn exchange_raw(n: Net, c: Clock, question: live.OperatorAsk) -> Option[Bytes] waits {
     let Ok(take s) = host.connect_unix(n, "fleet", "fleet.sock", within(c, EXCHANGE_MS)) else {
         return None
     }
@@ -915,11 +915,185 @@ fn exchange(n: Net, c: Clock, question: live.OperatorAsk) -> Option[live.Operato
     if !runner.send_frame(mut w, body, FRAME, within(c, EXCHANGE_MS)) {
         return None
     }
-    let raw = runner.read_frame(mut r, FRAME, within(c, EXCHANGE_MS))?
+    runner.read_frame(mut r, FRAME, within(c, EXCHANGE_MS))
+}
+
+fn exchange(n: Net, c: Clock, question: live.OperatorAsk) -> Option[live.OperatorAnswer] waits {
+    let raw = exchange_raw(n, c, question)?
     let answers: std.codec.Codec[live.OperatorAnswer] = std.codec.of()
     match std.codec.decode(answers, raw) {
         Ok(take a) => Some(take a),
         Error(_) => None,
+    }
+}
+
+fn history_receipt(
+    policies: List[store.format.SignedHorizonPolicy],
+    fleet: Bytes,
+    scope: Bytes,
+    days: u32,
+    request: u64,
+) -> Result[String, String] {
+    let count = list.len(policies)
+    if count == 0 {
+        return Error("empty history prefix")
+    }
+    let mut requests: Map[u64, ()] = map.new()
+    for i in 0 .. count {
+        let signed = view policies[i]
+        if !store.format.horizon_policy_verified(signed, fleet, scope) {
+            return Error("invalid Fleet key, class scope or history signature")
+        }
+        let p = view signed.policy
+        if p.revision != i + 1 {
+            return Error("non-contiguous history prefix")
+        }
+        if map.contains(requests, p.request) || (p.request == request && p.revision != count) {
+            return Error("inconsistent signed revision request")
+        }
+        map.insert(mut requests, p.request, ())
+        if i > 0 && policies[i - 1].policy.days == p.days {
+            return Error("unchanged days cannot create a revision")
+        }
+    }
+    let last = view policies[count - 1].policy
+    if last.days != days {
+        return Error("history request ID already decided for different days")
+    }
+    let mut line = string.new()
+    std.json.write(
+        mut line,
+        false,
+        scoped fn(w: std.json.Writer, mut root: String) {
+            std.json.object(
+                w,
+                mut root,
+                0,
+                scoped fn(o, mut obj, mut fields) {
+                    std.json.field_string(o, mut obj, mut fields, "scope", "\(scope:x)")
+                    std.json.field_string(o, mut obj, mut fields, "revision", "\(count)")
+                    std.json.field_string(
+                        o,
+                        mut obj,
+                        mut fields,
+                        "revision_request", "\(last.request)",
+                    )
+                    std.json.field_bool(o, mut obj, mut fields, "no_op", last.request != request)
+                    std.json.write_member(o, mut obj, mut fields, "prefix")
+                    std.json.array(
+                        o,
+                        mut obj,
+                        fields.depth,
+                        scoped fn(a, mut arr, mut entries) {
+                            for signed in policies {
+                                std.json.element(a, mut arr, mut entries)
+                                history_revision(a, mut arr, entries.depth, signed)
+                            }
+                        },
+                    )
+                },
+            )
+        },
+    )
+    Ok(take line)
+}
+
+fn history_revision(
+    writer: std.json.Writer,
+    mut output: String,
+    depth: u64,
+    signed: store.format.SignedHorizonPolicy,
+) {
+    std.json.object(
+        writer,
+        mut output,
+        depth,
+        scoped fn(w, mut obj, mut fields) {
+            let p = view signed.policy
+            std.json.field_string(w, mut obj, mut fields, "revision", "\(p.revision)")
+            std.json.field_string(w, mut obj, mut fields, "request", "\(p.request)")
+            std.json.field_u64(w, mut obj, mut fields, "days", int.widen(p.days))
+            std.json.field_string(w, mut obj, mut fields, "committed_at_ms", "\(p.committed_at_ms)")
+            std.json.field_string(w, mut obj, mut fields, "signature", "\(signed.signature:x)")
+        },
+    )
+}
+
+fn ask_class_history(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let verb = "class-history"
+    let (
+        Some(key),
+        Some(group),
+        Some(birth),
+        Some(param),
+        Some(line),
+        Some(days),
+        Some(request),
+    ) = (
+        args.get(argv, 2),
+        args.get(argv, 3),
+        count_arg(argv, 4, 18446744073709551615),
+        args.get(argv, 5),
+        count_arg(argv, 6, 18446744073709551615),
+        count_arg(argv, 7, 4294967295),
+        zeroable_count_arg(argv, 8, 18446744073709551615),
+    ) else {
+        return Error(refuse(err, verb, "expected Fleet key, pinned class, days and request", 64))
+    }
+    let mut fleet: Bytes = list.new()
+    if !std.hex.decode(mut fleet, string.as_bytes(key))
+        || list.len(fleet) != 32
+        || group == ""
+        || param == "" {
+        return Error(refuse(err, verb, "invalid Fleet key, class pins or days", 64))
+    }
+    let scope = platform
+        .operator
+        .encode_horizon_scope(HorizonClassScope(
+        string.from(group),
+        birth,
+        string.from(param),
+        line,
+    ))
+    if list.len(scope) > platform.operator.HORIZON_SCOPE_BYTES {
+        return Error(refuse(err, verb, "class scope too long", 64))
+    }
+    let wanted: u32 = int.narrow(days)
+    let ask: live.OperatorAsk = DecideHorizonPolicy(clone(scope), Some(wanted), request)
+    let Some(raw) = exchange_raw(n, c, ask) else {
+        return Error(refuse(err, verb, "no complete reply from Fleet", 75))
+    }
+    let answers: std.codec.Codec[live.OperatorAnswer] = std.codec.of()
+    match std.codec.decode(answers, raw) {
+        Ok(HorizonPolicyDecided(policies)) => {
+            match history_receipt(policies, fleet, scope, wanted, request) {
+                Ok(text) => {
+                    stdout.write_line(out, text) ?=> |_| Exit(status: 75)
+                    Ok(())
+                },
+                Error(reason) => Error(refuse(err, verb, reason, 65)),
+            }
+        },
+        Ok(
+            HorizonPolicyRefused(PolicyStorage),
+        ) => Error(refuse(err, verb, "policy storage unavailable", 75)),
+        Ok(
+            HorizonPolicyRefused(PolicyTimeUnavailable),
+        ) => Error(refuse(err, verb, "Fleet time unavailable", 1)),
+        Ok(
+            HorizonPolicyRefused(PolicySignerUnavailable),
+        ) => Error(refuse(err, verb, "Fleet signer unavailable", 1)),
+        Ok(
+            HorizonPolicyRefused(PolicyInvalidScope),
+        ) => Error(refuse(err, verb, "invalid scope", 1)),
+        Ok(NotController) => Error(refuse(err, verb, "not the controller", 1)),
+        _ => Error(refuse(err, verb, "malformed or unexpected history reply", 65)),
     }
 }
 
@@ -1706,6 +1880,9 @@ pub fn ask(n: Net, c: Clock, argv: Args, out: Stdout, err: Stderr) -> Result[(),
     }
     if verb == "revoke" {
         return ask_revoke(n, c, argv, json, out, err)
+    }
+    if verb == "class-history" {
+        return ask_class_history(n, c, argv, out, err)
     }
     if verb == "restore-source" {
         return ask_restore_source(n, c, argv, json, out, err)

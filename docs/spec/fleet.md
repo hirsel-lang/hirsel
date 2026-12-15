@@ -2350,6 +2350,54 @@ packs. Replaying a committed finish returns the recorded order after first claim
 - **The decision (obligation 1).** The deploy transaction that records a release compares the subject's `pitr_days` with the scope's newest revision. Equal days decide nothing; different days, or a first `pitr_days`, decide revision `newest + 1` (dropping `pitr_days` decides `days = 0`). Replay of the same `request` returns the prefix it returned first byte-equal, whatever was decided after it, so revisions for a scope are consecutive from 1. `committed_at_ms` `C` is `max(now, reserved_ms)`; if the controller's synchronized clock is unavailable, the decision is refused `TimeUnavailable`. The controller signs `HorizonPolicy { request, fleet, scope, revision, days, committed_at_ms }` under the Fleet assignment key in the same turn and answers `TimeUnavailable` for that scope on `HorizonTimes` until `now >= C` (obligation 2).
 - **Delivery without a gated cutover.** There is no cutover wait or install receipt: the release proceeds and each Place installs missing revisions at its next cut. The Catalog asks the controller to decide a root release against its signed Place scope. It stores the returned list before starting a candidate or accepting the first order for a registration with a policy. The controller includes the scope's current list when it sends an assignment or move to another host. A host stores the scope's whole Fleet-signed revision list (`platform.horizon_policies[scope]`) after verifying each signature under the pinned Fleet assignment key, and every Store-opening launch (`Serve.horizon`, `ClassInstall.horizon`) carries the full list `1..=n` in order so a cold Place waking across multiple changes installs each revision without a gap.
 
+### Class history retention
+
+```
+hirsel fleet class-history --group NAME@INC --class PARAM@INC --days DAYS --request-id U64 [--context NAME|/FILE] [--json]
+```
+
+The operator supplies both positive decimal `u64` incarnations, a positive decimal
+`u32` day count and a decimal `u64` request ID (zero is valid). Use a fresh ID for
+each change within the exact class scope. Select a local operator context on the
+controller host with the creating Catalog. The command checks the context's
+Catalog identity and compares the enrolled Fleet assignment key with the local
+controller's `identity/assign.pub`. It checks both pins against the active group
+and class rows in one read-only snapshot of that same Catalog. A missing row,
+retiring group, ending class, mismatched pin or unreadable snapshot stops the
+command before submission. Neither a status rollout parameter nor a class
+registration proves class incarnation. The snapshot check does not lock the
+Catalog across submission. A later replacement has a different scope.
+
+The Fleet operator client submits `DecideHorizonPolicy` on the local controller
+socket with `HorizonClassScope(NAME, group incarnation, PARAM, class incarnation)`,
+`Some(DAYS)` and the request ID. It requires a nonempty prefix with consecutive
+revisions from 1. It verifies every signature against the pinned Fleet key and
+exact encoded scope, rejects repeated signed requests and adjacent equal day
+counts, and requires the last revision to match DAYS. A submitted ID appearing
+earlier in the prefix is inconsistent with replay.
+
+With `--json`, the finite submit envelope reports `HorizonPolicyDecided`, effect
+`committed`, exit 0. The receipt under `result` includes `group`, `group_incarnation`,
+`class`, `class_incarnation`, `incarnation_source` (`pinned_catalog_snapshot`),
+`fleet_key`, `scope`, `days`, `request_id`, `revision`, `revision_request`, `no_op`
+and `prefix`. Each prefix entry carries `revision`, `request`, `days`,
+`committed_at_ms` and `signature`. Keys, scopes and signatures are hex, day
+counts are numbers and all `u64` values are decimal strings.
+`operation.request_id` and `result.request_id` identify the submission. On an
+equal-days no-op the controller records the request against the existing
+prefix. Its last signed `revision_request` differs from the submitted ID and
+`no_op` is true. The signature covers the revision. The association of a no-op
+request with that revision comes from the authenticated controller exchange.
+
+Replay returns the original prefix even after later decisions. The receipt
+proves neither the latest policy nor installation on any Place. Invalid inputs
+or context exit 2. Stale snapshot pins, a controller refusal or an invalid
+reply exit 1. A disconnect or indeterminate storage outcome exits 75. After a
+possibly effective submission without a verified receipt, `outcome.effect` is
+`possible` and `next` gives the exact retry argv. Keep the same context, Fleet,
+pins, request ID and days. A different day count on replay cannot revise the
+recorded result.
+
 ### What this adds below userspace
 
 Three points reach below Fleet, and each slice that depends on one names it.

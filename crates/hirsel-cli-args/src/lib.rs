@@ -553,7 +553,7 @@ commands! {
     "store custody-recipient", "store custody-recipient (--custody DIR | --state DIR) [--epoch N] [--recipient HEX]... [--json]", "Create a new epoch opener key and update the backup custody recipient list.";
         [StoreCustody] Store(StoreOption), None: HELP, StoreCustody as Once, HostState as Once, CustodyEpoch as Once, CustodyRecipient as Repeatable, Json as Once;
         exits Finite [] forwards;
-    "fleet", "fleet <control|status|drain|place|remove|invite|revoke|bucket|dev|sim>", "Run a Fleet controller, local multi-node dev cluster, ask it, or simulate a Fleet.";
+    "fleet", "fleet <control|status|drain|place|class-history|remove|invite|revoke|bucket|dev|sim>", "Run a Fleet controller, local multi-node dev cluster, ask it, or simulate a Fleet.";
         Simple(NoOption), Namespace: HELP;
     "fleet dev", "fleet dev [start|status|stop|reset|snapshot NAME|fork FROM TO|rewind NAME] [--state DIR] [--nodes N] [--port PORT] [--no-fsync] [--json]", "Run or control an unprivileged multi-node local Fleet dev cluster over a shared loopback local_bucket with objects-cache=0 and distinct role credentials.";
         [FleetDev] Fleet(FleetOption), Many: HELP, FleetState as Once, FleetNodes as Once, FleetPort as Once,
@@ -574,6 +574,8 @@ commands! {
     "fleet place", "fleet place --group NAME --place P [--node N]... [--request-id HEX] [--context NAME|/FILE] [--json]", "Ask the controlling catalog to assign root group NAME to Place P on an eligible node, or on one of the named nodes. Resending the same request ID returns its committed verdict.";
         [FleetSubmit] FleetPlace(FleetPlaceOption), None: HELP, GroupName as Once, FleetPlace as Once, FleetNode as Repeatable, RequestId as Once, Context as Once, Json as Once;
 
+    "fleet class-history", "fleet class-history --group NAME@INC --class PARAM@INC --days DAYS --request-id U64 [--context NAME|/FILE] [--json]", "Decide history retention for a class on the local Fleet controller. Supply both incarnations. Retry the identical request to recover its original signed prefix, which need not be current or installed.";
+        [FleetSubmit] Fleet(FleetOption), None: HELP, GroupName as Once, FleetClass as Once, FleetDays as Once, FleetRequestId as Once, Context as Once, Json as Once;
     "fleet restore-source", "fleet restore-source --place P --state DIR [--json]", "Print what a restore of Place P reads: its prefix and the code prefix, the read-only policy to grant the restore principal, and for a retained Place the tombstone pair and receipt its removal recorded.";
         [FleetRead] Fleet(FleetOption), None: HELP, FleetState as Once, FleetPlace as Once, Json as Once;
         exits Finite [] forwards;

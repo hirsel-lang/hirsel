@@ -13,6 +13,7 @@ use std::time::Duration;
 pub(crate) mod aws_endpoint;
 pub mod bounds;
 pub mod bucket;
+pub mod class_history;
 pub mod config;
 pub mod context;
 pub(crate) mod control_bucket;
