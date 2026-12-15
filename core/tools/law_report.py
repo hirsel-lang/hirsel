@@ -91,12 +91,18 @@ def read_test_report(path):
                     raise ValueError(f"unknown task at {path}:{number}")
             elif (name := row.get("begin", row.get("phase"))) in TIMING_ORDER:
                 if not all(type(row.get(field)) is int for field in ("pid", "start_ns")) or (
-                        "begin" not in row and type(row.get("end_ns")) is not int):
+                        "begin" not in row and (type(row.get("end_ns")) is not int
+                                                or row["end_ns"] < row["start_ns"])):
                     raise ValueError(f"invalid phase at {path}:{number}")
-                if name == "worker_process" and "begin" in row and "task" in row:
-                    workers[row["span"]] = row["task"]
-                if "worker" in row and row["worker"] in workers:
-                    row["task"] = workers[row["worker"]]
+                if name == "worker_process" and "begin" in row:
+                    workers[row.get("span")] = row.get("task")
+                if "worker" in row:
+                    # A worker row names the worker_process span that launched it. A span that
+                    # never started or already ended leaves the row without a task to report.
+                    if row["worker"] not in workers:
+                        raise ValueError(f"dangling worker span at {path}:{number}")
+                    if workers[row["worker"]] is not None:
+                        row["task"] = workers[row["worker"]]
                 key = (name, row["pid"], row["start_ns"], row.get("span"), row.get("worker"))
                 if "begin" in row:
                     if key in pending:
@@ -170,4 +176,5 @@ def render_timing(evidence, wall_ns):
     print(f"  measured {total / 1e9:.3f}s of {wall_ns / 1e9:.3f}s elapsed"
           f" · store work: {work} · completed bodies {body_elapsed / 1e9:.3f}s"
           f" · test rows {worker_elapsed / 1000:.3f}s", flush=True)
-    print(f"  progress: {evidence.progress()}", flush=True)
+    if not report or evidence.open_phases:
+        print(f"  progress: {evidence.progress()}", flush=True)

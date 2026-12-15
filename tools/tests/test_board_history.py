@@ -1,4 +1,6 @@
 """The board history should ignore flat counters and short wall-time series."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -759,6 +761,39 @@ CrashingStore(sys.argv[1], clock=lambda: "2026-11-30T08:04:00Z").submit("store",
             path.write_text('{"tests":[]}\n')
             with self.assertRaises(ValueError):
                 read_test_report(path)
+
+    def test_law_report_refuses_impossible_rows_and_quiets_complete_runs(self):
+        from perf_board.check_jobs import law_receipt
+        from law_report import read_test_report, render_timing
+
+        launch = dict(pid=1, start_ns=1, begin="worker_process", task=1, span=10)
+        plan = dict(first=1, scheduled=[dict(definition="pkg/test")])
+        final = dict(v=2, result=dict(tests=[]))
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory)
+            path = logs / "tests.jsonl"
+            for name, rows in [
+                ("reversed phase", [dict(pid=1, phase="body", start_ns=5, end_ns=4)]),
+                ("unstarted worker", [plan, launch, dict(pid=2, start_ns=2, begin="body", worker=99)]),
+                ("closed worker", [plan, launch, dict(pid=1, start_ns=1, phase="worker_process", task=1, span=10, end_ns=3),
+                                   dict(pid=2, start_ns=2, phase="body", end_ns=3, worker=10)]),
+            ]:
+                with self.subTest(name=name):
+                    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    with self.assertRaises(ValueError):
+                        read_test_report(path)
+                    self.assertEqual(law_receipt(logs, 0).outcome, "partial")
+            # A complete run prints no progress line; an incomplete one, or a verdict that left a
+            # phase open, still does.
+            closed = [plan, launch, dict(pid=2, start_ns=2, phase="body", end_ns=3, worker=10),
+                      dict(pid=1, start_ns=1, phase="worker_process", task=1, span=10, end_ns=4), dict(pid=1, start_ns=4, phase="reporting", end_ns=5)]
+            for rows, quiet in [(closed + [final], True), (closed, False), ([plan, launch, final], False)]:
+                with self.subTest(quiet=quiet, rows=len(rows)):
+                    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    stdout = io.StringIO()
+                    with redirect_stdout(stdout):
+                        render_timing(read_test_report(path), 10)
+                    self.assertEqual("progress:" in stdout.getvalue(), not quiet)
 
     def test_parallel_law_progress_survives_before_verdict_and_during_repeat(self):
         from perf_board.check_jobs import _law_failure_lines, law_receipt
