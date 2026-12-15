@@ -29,6 +29,7 @@ const FAULT: i64 = 4;
 const CALL_STATE: i32 = 0;
 const CALL_BYTES: [i32; 3] = [8, 24, 40];
 const CALL_LIMITS: i64 = 56;
+const CALL_KEY: i64 = 128;
 const CALL_EXECUTE: i32 = 160;
 const RETURN_STATUS: i32 = 0;
 const RETURN_STEPS: i32 = 8;
@@ -631,14 +632,14 @@ fn entry(
     let public = &tables.signatures[root.signature.index()];
     let wrong = || {
         error(format!(
-            "the closed component's root is not (plan, ops, input, limits, execute, admit, emit, mirror) -> Settled: {}",
+            "the closed component's root is not (plan, ops, input, limits, key, execute, admit, emit, mirror) -> Settled: {}",
             public.clif
         ))
     };
     let shape: Vec<_> = public.clif.params.iter().map(|p| p.value_type).collect();
-    let mut expected = vec![types::I64; 10];
-    expected[5] = types::I8;
-    if shape != expected || public.indirect || public.dest || core.params.len() != 8 {
+    let mut expected = vec![types::I64; 11];
+    expected[6] = types::I8;
+    if shape != expected || public.indirect || public.dest || core.params.len() != 9 {
         return Err(wrong());
     }
     let returned: Vec<_> = public.clif.returns.iter().map(|r| r.value_type).collect();
@@ -649,7 +650,7 @@ fn entry(
     };
     let mut thunks = Vec::new();
     for (k, thunk) in THUNKS.into_iter().enumerate() {
-        let callable = core.params[5 + k]
+        let callable = core.params[6 + k]
             .row()
             .and_then(|t| match &input.types[t.index()].body {
                 hirsel_core_layout::Body::Record(fields) => match fields[..] {
@@ -724,6 +725,7 @@ fn entry(
         args.push(list);
     }
     args.push(b.ins().iadd_imm_s(call, CALL_LIMITS));
+    args.push(b.ins().iadd_imm_s(call, CALL_KEY));
     args.push(b.ins().load(types::I8, flags, call, CALL_EXECUTE));
     let closures = slot(&mut b, 16 * THUNKS.len() as u32);
     for (k, &thunk) in thunks.iter().enumerate() {
