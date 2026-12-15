@@ -6,12 +6,14 @@ use std::cell::Cell;
 
 use hirsel_rt_kernel::{
     Context,
-    cause::{self, Cause},
+    cause::{self, Cause, StringMessage},
+    cause_data::{CauseData, CauseDataRef},
     causes::{self, Causes},
     context,
     isolate::*,
     lock_count,
     reserve::*,
+    run_stop::{Execution, ExecutionScope},
     steps,
 };
 
@@ -267,32 +269,117 @@ fn a_step_nested_in_outer_scopes_stays_quiet() {
 }
 
 #[test]
-fn a_deeper_step_than_prepared_is_refused_until_refilled() {
+fn a_step_deeper_than_its_last_refill_runs_quiet() {
     let mut context = started(1 << 20);
     let ctx = &mut context;
     let reserve = prepared(ctx);
-    // SAFETY: the fixture pairs the outer bound.
-    unsafe { assert!(steps::hirsel_core_step_enter(ctx, 10_000)) };
-    // One outer bound is inline; the step's bound would spill it into a vector.
     let available = ctx.available();
-    assert_eq!(
-        quiet("unprepared depth", || step(ctx, reserve, Body::Returns)),
-        Outcome::Refused
-    );
-    assert_eq!(ctx.available(), available);
-    assert!(refill(ctx, reserve).entered);
-    assert_eq!(
-        ctx.available(),
-        available,
-        "a full reserve is charged nothing"
-    );
-    assert_eq!(
-        quiet("prepared depth", || step(ctx, reserve, Body::Returns)),
-        Outcome::Returned
-    );
+    // Each pass opens one more ordinary outer bound, through the inline scopes
+    // and past every vector capacity on the way, with no refill in between.
+    for depth in 1..=9 {
+        // SAFETY: the fixture pairs every outer bound it opens.
+        unsafe { assert!(steps::hirsel_core_step_enter(ctx, 1 << (40 - depth))) };
+        for body in [Body::Returns, Body::TimesOut, Body::Returns] {
+            assert_eq!(
+                quiet("deeper than refill", || step(ctx, reserve, body)),
+                if body == Body::Returns {
+                    Outcome::Returned
+                } else {
+                    Outcome::TimedOut
+                },
+                "depth {depth}"
+            );
+        }
+    }
+    assert_eq!(ctx.available(), available, "an unspent reserve stays full");
+    for _ in 1..=9 {
+        // SAFETY: closes the outer bounds.
+        unsafe { steps::hirsel_core_step_leave(ctx) };
+    }
+    drop_reserve(ctx, reserve);
+}
+
+#[test]
+fn a_step_under_a_bound_shared_with_a_child_stays_quiet() {
+    let mut context = started(1 << 20);
+    let mut child = context::new(1 << 20);
+    let ctx = &mut context;
+    // SAFETY: the fixture pairs the outer bound.
+    unsafe { assert!(steps::hirsel_core_step_enter(ctx, 1 << 30)) };
+    // The child participates in the outer account, which is now shared.
+    steps::share(&mut child, ctx);
+    let reserve = prepared(ctx);
+    for body in [Body::Returns, Body::TimesOut, Body::Faults, Body::Returns] {
+        let outcome = quiet("under a shared bound", || step(ctx, reserve, body));
+        assert_ne!(outcome, Outcome::Refused, "{body:?}");
+        assert!(refill(ctx, reserve).entered);
+    }
+    // The outer account still settles exactly with its child.
+    let left = steps::remaining(ctx).expect("the outer bound");
+    steps::end(&mut child);
     // SAFETY: closes the outer bound.
     unsafe { steps::hirsel_core_step_leave(ctx) };
+    assert!(left <= 1 << 30);
+    release_held();
     drop_reserve(ctx, reserve);
+}
+
+/// A loaded literal's owner and its guest-held `Fail` message, as the
+/// `StaticString` row materializes it in loaded code.
+fn literal_message(owner: &CauseDataRef) -> StringMessage {
+    let raw = owner.as_ptr();
+    // SAFETY: the owner is live; the tagged word transfers the guest count taken.
+    unsafe { causes::hirsel_core_share_static_frozen(raw.expose_provenance() as u64 | 1) };
+    let (data, len) = owner.literals();
+    StringMessage {
+        data: data.cast_mut(),
+        len: len as u64,
+        capacity: hirsel_core_layout::STRING_LITERAL_TAG | (raw.addr() as u64 >> 2),
+    }
+}
+
+#[test]
+fn a_literal_failure_in_a_step_takes_no_lock_and_outlives_its_image() {
+    const TEXT: &[u8] = b"generic literal failure";
+    let image = CauseData::new(TEXT, &[]).expect("a literal owner");
+    let execution = Execution::new(false);
+    // SAFETY: the execution outlives the scope on this thread.
+    let scope = unsafe { ExecutionScope::enter(&execution) };
+    let mut context = started(1 << 20);
+    let ctx = &mut context;
+    let before = ctx.available();
+    let reserve = prepared(ctx);
+    for pass in 0..4 {
+        let outcome = quiet("literal failure", || {
+            // SAFETY: the fixture pairs the rows of one prepared step.
+            unsafe {
+                assert!(hirsel_core_reserve_enter(ctx, reserve).entered);
+                assert!(steps::hirsel_core_step_enter(ctx, LIMIT));
+                let message = literal_message(&image);
+                causes::record(ctx, Cause::fail(message, 11));
+                steps::hirsel_core_step_leave(ctx);
+                held(hirsel_core_reserve_catch(ctx, reserve).causes)
+            }
+        });
+        assert_eq!(outcome, Outcome::Failed(cause::FAIL), "pass {pass}");
+        assert!(refill(ctx, reserve).entered);
+    }
+    // The image goes (a replaced entry) and the reserve drops: every held
+    // diagnostic still reads its literal.
+    drop_reserve(ctx, reserve);
+    assert_eq!(image.ref_count(), 1 + 4, "the image and each held cell");
+    let weak = image.as_ptr();
+    drop(image);
+    HELD.with(|h| {
+        for chain in h.borrow().iter() {
+            let cell = chain.iter_cells().next().expect("a held cause");
+            assert_eq!(cell.detached_message_bytes().as_deref(), Some(TEXT));
+            assert_eq!(cell.literal_owner(), weak);
+        }
+    });
+    release_held();
+    assert_eq!(ctx.available(), before, "every cell refunds once");
+    drop(scope);
 }
 
 #[test]

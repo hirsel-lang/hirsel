@@ -1,7 +1,10 @@
 //! A prepared step's reserve (PACK-14, prepared steps): one funded FAIL-16
 //! cause cell and its own isolate frame, admitted once outside service. A
 //! step enters with neither allocator calls, frees, locks nor charges, and is
-//! refused before invocation once a caught failure has spent the cell.
+//! refused before invocation only once a caught failure has spent the cell.
+//! Depth never refuses: the frame is intrusive and the task's step scopes keep
+//! room for the step's own bound outside every prepared step
+//! ([`crate::steps::push`]). Published outer accounts are lock-free.
 //!
 //! Every row passes the reserve as one word, its address, and charges at most
 //! the logical cause cell (`ISOLATE_CELL`, the layout's `CAUSE_CELL`); the
@@ -30,11 +33,13 @@ fn funded(context: &mut Context) -> Result<OwnedCell, u64> {
     Ok(causes::ReservedStorage::new_uninit().write(Cell::reserved(context.current.isolate_keep())))
 }
 
-/// Size the task's scratch and step scopes so this step's isolate frame and
-/// step bound open without allocating at the current depth.
-fn make_room(context: &mut Context) {
-    context.scratch_mut();
-    context.step_bounds.make_room();
+/// Whether the innermost open isolate frame is a prepared step's: its own
+/// bound takes the room ordinary scopes keep, and restores none.
+pub(crate) fn in_step(context: &Context) -> bool {
+    context.scratch.is_some_and(|scratch| {
+        // SAFETY: the task's scratch and every frame linked on it are live.
+        unsafe { scratch.as_ref().isolates.as_ref() }.is_some_and(|top| top.storage.is_none())
+    })
 }
 
 /// The reserve a row's word addresses.
@@ -46,23 +51,23 @@ unsafe fn reserve<'a>(word: u64) -> &'a mut Reserve {
 }
 
 /// Create a spent reserve outside service and return its word. It charges
-/// nothing; the first `hirsel_core_reserve_refill` admits its cell.
+/// nothing; the first `hirsel_core_reserve_refill` admits its cell. The task's
+/// scratch, which links the step's frame, exists from here on.
 /// # Safety
 /// `context` is the running task's, which the engine owns exclusively.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_reserve_new(context: *mut Context) -> u64 {
     // SAFETY: the engine owns this task context exclusively at every runtime row.
-    make_room(unsafe { &mut *context });
+    unsafe { &mut *context }.scratch_mut();
     Box::into_raw(Box::new(Reserve {
         cell: None,
         frame: Reservation::vacant(),
     })) as usize as u64
 }
 
-/// Admit a spent reserve's cell outside service, and size the step's frames
-/// for the current depth. A full reserve is charged nothing. Refusal is a
-/// value: the reserve stays spent, nothing is charged, and `available` is the
-/// limit's room against the cell's charge.
+/// Admit a spent reserve's cell outside service. A full reserve is charged
+/// nothing. Refusal is a value: the reserve stays spent, nothing is charged,
+/// and `available` is the limit's room against the cell's charge.
 /// # Safety
 /// `context` is the running task's; `word` is a live reserve with no open step.
 #[unsafe(no_mangle)]
@@ -72,7 +77,6 @@ pub unsafe extern "C" fn hirsel_core_reserve_refill(
 ) -> IsolateEnter {
     // SAFETY: the caller passes its live context and exclusively owned reserve.
     let (context, reserve) = unsafe { (&mut *context, reserve(word)) };
-    make_room(context);
     if reserve.cell.is_none() {
         match funded(context) {
             Ok(cell) => reserve.cell = Some(cell),
@@ -91,9 +95,9 @@ pub unsafe extern "C" fn hirsel_core_reserve_refill(
 }
 
 /// Open the step's isolate frame. Refused as `{false, 0}`, with nothing
-/// changed, when a caught failure spent the cell or the step's own bound would
-/// not open in place at this depth; `hirsel_core_reserve_refill` restores both
-/// outside service.
+/// changed, exactly when a caught failure spent the cell;
+/// `hirsel_core_reserve_refill` restores it outside service. At any depth the
+/// step's own bound then opens in place.
 /// # Safety
 /// `context` is the running task's; `word` is a live reserve with no open step.
 #[unsafe(no_mangle)]
@@ -103,9 +107,12 @@ pub unsafe extern "C" fn hirsel_core_reserve_enter(
 ) -> IsolateEnter {
     // SAFETY: the caller passes its live context and exclusively owned reserve.
     let (context, reserve) = unsafe { (&mut *context, reserve(word)) };
-    let entered =
-        reserve.cell.is_some() && context.scratch.is_some() && context.step_bounds.has_room();
+    let entered = reserve.cell.is_some();
     if entered {
+        debug_assert!(
+            context.scratch.is_some(),
+            "hirsel_core_reserve_new made the scratch"
+        );
         reserve.frame.open(context, None);
     }
     IsolateEnter {

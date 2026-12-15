@@ -1,7 +1,9 @@
 //! A lexical account stays on the task stack until a child needs its identity.
+//! A published account is lock-free: its balance and interest are atomics, so a
+//! task drawing from an account it shares with a child never waits for it.
 use hirsel_core_layout::abi_layout;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Clone, Copy)]
 pub struct Balance {
@@ -27,12 +29,11 @@ impl Balance {
 pub struct Account {
     id: u64,
     parent: Option<Arc<Account>>,
-    state: Mutex<State>,
-}
-
-pub struct State {
-    pub balance: Balance,
-    pub interest: u32,
+    budget: u64,
+    left: AtomicU64,
+    /// Set once a refusal names this account; it lends nothing after.
+    exhausted: AtomicBool,
+    interest: AtomicU32,
 }
 
 impl Account {
@@ -40,21 +41,53 @@ impl Account {
         Arc::new(Self {
             id,
             parent,
-            state: Mutex::new(State {
-                balance,
-                interest: 1,
-            }),
+            budget: balance.budget,
+            left: AtomicU64::new(balance.left),
+            exhausted: AtomicBool::new(balance.exhausted),
+            interest: AtomicU32::new(1),
         })
     }
 
-    pub fn state(&self) -> MutexGuard<'_, State> {
-        #[cfg(feature = "unit-check")]
-        crate::lock_count::note();
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn participate(&self) {
+        self.interest.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn participate(&self) {
-        self.state().interest += 1;
+    fn available(&self) -> u64 {
+        if self.exhausted.load(Ordering::Acquire) {
+            0
+        } else {
+            self.left.load(Ordering::Acquire)
+        }
+    }
+
+    fn credit(&self, steps: u64) {
+        self.left.fetch_add(steps, Ordering::AcqRel);
+    }
+
+    /// Debit what `amount` chooses from the available balance, atomically
+    /// with the balance it chose from.
+    fn take(&self, amount: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+        let mut left = self.left.load(Ordering::Acquire);
+        loop {
+            let available = if self.exhausted.load(Ordering::Acquire) {
+                0
+            } else {
+                left
+            };
+            let take = amount(available)?;
+            if take == 0 {
+                return Some(0);
+            }
+            match self.left.compare_exchange_weak(
+                left,
+                left - take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(take),
+                Err(now) => left = now,
+            }
+        }
     }
 }
 
@@ -63,13 +96,17 @@ pub enum Bound {
     Shared(Arc<Account>),
 }
 
-/// The first scope fits in the task itself. A task that nests scopes keeps
+/// The first two scopes fit in the task itself. A task that nests deeper keeps
 /// its spill vector for later calls.
+///
+/// Outside a prepared step the stack always has room for one more scope
+/// ([`push`]), so a prepared step's own bound opens in place at any depth.
 #[derive(Default)]
 pub enum Bounds {
     #[default]
     Empty,
     One(Bound),
+    Two([Bound; 2]),
     Nested(Vec<Bound>),
 }
 
@@ -80,6 +117,7 @@ impl std::ops::Deref for Bounds {
         match self {
             Self::Empty => &[],
             Self::One(bound) => std::slice::from_ref(bound),
+            Self::Two(bounds) => bounds,
             Self::Nested(bounds) => bounds,
         }
     }
@@ -90,6 +128,7 @@ impl std::ops::DerefMut for Bounds {
         match self {
             Self::Empty => &mut [],
             Self::One(bound) => std::slice::from_mut(bound),
+            Self::Two(bounds) => bounds,
             Self::Nested(bounds) => bounds,
         }
     }
@@ -99,49 +138,53 @@ impl Bounds {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Empty => true,
-            Self::One(_) => false,
+            Self::One(_) | Self::Two(_) => false,
             Self::Nested(bounds) => bounds.is_empty(),
         }
     }
 
+    /// Open a scope without restoring room after it: a prepared step's own
+    /// bound, and every scope its entry opens. Ordinary scopes use [`push`].
     #[inline]
-    pub fn push(&mut self, bound: Bound) {
+    fn push_in_place(&mut self, bound: Bound) {
         match self {
-            Self::Empty => *self = Self::One(bound),
             Self::Nested(bounds) => bounds.push(bound),
-            Self::One(_) => self.spill(bound),
+            _ => match std::mem::take(self) {
+                Self::Empty => *self = Self::One(bound),
+                Self::One(first) => *self = Self::Two([first, bound]),
+                Self::Two([first, second]) => self.spill([first, second, bound]),
+                Self::Nested(_) => unreachable!("matched above"),
+            },
         }
     }
 
     /// Whether one more scope opens without allocating.
     pub fn has_room(&self) -> bool {
         match self {
-            Self::Empty => true,
-            Self::One(_) => false,
+            Self::Empty | Self::One(_) => true,
+            Self::Two(_) => false,
             Self::Nested(bounds) => bounds.len() < bounds.capacity(),
         }
     }
 
-    /// Make [`Self::has_room`] hold until the scopes grow past their current depth.
-    pub fn make_room(&mut self) {
-        match self {
-            Self::Empty => {}
-            Self::One(_) => {
-                #[expect(clippy::expect_used, reason = "one inline scope is open")]
-                let first = self.pop().expect("one inline scope");
-                let mut bounds = Vec::with_capacity(2);
-                bounds.push(first);
+    /// Restore room for one more scope after an ordinary scope filled the last.
+    #[cold]
+    fn make_room(&mut self) {
+        match std::mem::take(self) {
+            Self::Two(bounds) => self.spill(bounds),
+            Self::Nested(mut bounds) => {
+                bounds.reserve(1);
                 *self = Self::Nested(bounds);
             }
-            Self::Nested(bounds) => bounds.reserve(1),
+            inline => *self = inline,
         }
     }
 
     #[cold]
-    fn spill(&mut self, second: Bound) {
-        #[expect(clippy::expect_used, reason = "spill follows an inline scope")]
-        let first = self.pop().expect("one inline scope");
-        *self = Self::Nested(vec![first, second]);
+    fn spill<const N: usize>(&mut self, bounds: [Bound; N]) {
+        let mut nested = Vec::with_capacity(4.max(N + 1));
+        nested.extend(bounds);
+        *self = Self::Nested(nested);
     }
 
     pub fn pop(&mut self) -> Option<Bound> {
@@ -150,8 +193,22 @@ impl Bounds {
         }
         match std::mem::take(self) {
             Self::One(bound) => Some(bound),
+            Self::Two([first, second]) => {
+                *self = Self::One(first);
+                Some(second)
+            }
             _ => None,
         }
+    }
+}
+
+/// Open an ordinary scope on `context` and keep room for one more, unless a
+/// prepared step is running: its own bound used the room ordinary code left.
+#[inline]
+pub(crate) fn push(context: &mut Context, bound: Bound) {
+    context.step_bounds.push_in_place(bound);
+    if !context.step_bounds.has_room() && !crate::reserve::in_step(context) {
+        context.step_bounds.make_room();
     }
 }
 
@@ -166,14 +223,41 @@ impl Bound {
     pub fn available(&self) -> u64 {
         match self {
             Self::Inline { balance, .. } => balance.available(),
-            Self::Shared(account) => account.state().balance.available(),
+            Self::Shared(account) => account.available(),
         }
     }
 
-    pub fn with_balance<R>(&mut self, f: impl FnOnce(&mut Balance) -> R) -> R {
+    pub fn credit(&mut self, steps: u64) {
         match self {
-            Self::Inline { balance, .. } => f(balance),
-            Self::Shared(account) => f(&mut account.state().balance),
+            Self::Inline { balance, .. } => balance.left += steps,
+            Self::Shared(account) => account.credit(steps),
+        }
+    }
+
+    /// Debit what `amount` chooses from the available balance, or nothing
+    /// when it declines.
+    pub fn take(&mut self, amount: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+        match self {
+            Self::Inline { balance, .. } => {
+                let take = amount(balance.available())?;
+                balance.left -= take;
+                Some(take)
+            }
+            Self::Shared(account) => account.take(amount),
+        }
+    }
+
+    /// Lend nothing more; the account's budget names the refusal.
+    pub fn exhaust(&mut self) -> u64 {
+        match self {
+            Self::Inline { balance, .. } => {
+                balance.exhausted = true;
+                balance.budget
+            }
+            Self::Shared(account) => {
+                account.exhausted.store(true, Ordering::Release);
+                account.budget
+            }
         }
     }
 
@@ -181,11 +265,11 @@ impl Bound {
         match self {
             Self::Inline { balance, .. } => {
                 if let Some(parent) = parent {
-                    parent.with_balance(|b| b.left += balance.left + window);
+                    parent.credit(balance.left + window);
                 }
             }
             Self::Shared(account) => {
-                account.state().balance.left += window;
+                account.credit(window);
                 release(account);
             }
         }
@@ -219,18 +303,15 @@ pub fn promote(stack: &mut [Bound]) -> Option<Arc<Account>> {
 /// Drop one interest; the last participant returns the residual once per edge.
 pub fn release(mut account: Arc<Account>) {
     loop {
-        let left = {
-            let mut state = account.state();
-            state.interest -= 1;
-            if state.interest != 0 {
-                return;
-            }
-            state.balance.left
-        };
+        if account.interest.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        // Every participant's credit happened before its interest went.
+        let left = account.left.load(Ordering::Acquire);
         let Some(parent) = account.parent.clone() else {
             return;
         };
-        parent.state().balance.left += left;
+        parent.credit(left);
         account = parent;
     }
 }
@@ -393,7 +474,7 @@ fn flush(context: &mut Context) {
     rewindow(context, |context| {
         let window = window_left(context);
         if let Some(current) = context.step_bounds.last_mut() {
-            current.with_balance(|b| b.left += window);
+            current.credit(window);
             context.step_slice_tail += window;
             if let Some(credit) = &mut context.import_credit {
                 *credit += window;
@@ -407,14 +488,13 @@ fn flush(context: &mut Context) {
 fn draw(context: &mut Context) -> u64 {
     #[expect(clippy::expect_used, reason = "a funded fiber has an account")]
     let current = context.step_bounds.last_mut().expect("a step account");
-    let window = current.with_balance(|b| {
-        let window = b
-            .available()
-            .min(context.step_slice_tail)
-            .min(context.import_credit.unwrap_or(SLICE));
-        b.left -= window;
-        window
-    });
+    let (tail, credit) = (
+        context.step_slice_tail,
+        context.import_credit.unwrap_or(SLICE),
+    );
+    let window = current
+        .take(|available| Some(available.min(tail).min(credit)))
+        .unwrap_or(0);
     if window != 0 {
         rewindow(context, |context| {
             context.step_slice_tail -= window;
@@ -453,7 +533,7 @@ pub unsafe extern "C" fn hirsel_core_step_remaining(context: *const Context) -> 
 pub fn share(child: &mut Context, parent: &mut Context) {
     if let Some(account) = promote(&mut parent.step_bounds) {
         account.participate();
-        child.step_bounds.push(Bound::Shared(account));
+        push(child, Bound::Shared(account));
         child.step_slice_tail = SLICE;
         child.steps = 0;
     }
@@ -472,13 +552,8 @@ pub fn copy(stage: &mut Context, parent: &Context) {
 pub fn grant(context: &mut Context) -> Option<(Arc<Account>, u64)> {
     flush(context);
     let donor = promote(&mut context.step_bounds)?;
-    let grant = {
-        let mut s = donor.state();
-        let grant = s.balance.available() / 2;
-        s.balance.left -= grant;
-        s.interest += 1;
-        grant
-    };
+    let grant = donor.take(|available| Some(available / 2)).unwrap_or(0);
+    donor.participate();
     draw(context);
     Some((donor, grant))
 }
@@ -488,7 +563,7 @@ pub fn grant(context: &mut Context) -> Option<(Arc<Account>, u64)> {
 pub(crate) fn install_grant(context: &mut Context, grant: Option<u64>) -> Option<Arc<Account>> {
     let left = grant?;
     let account = Account::new(context.step_ids.take(), Balance::new(left, left), None);
-    context.step_bounds.push(Bound::Shared(account.clone()));
+    push(context, Bound::Shared(account.clone()));
     context.step_slice_tail = SLICE;
     context.steps = 0;
     draw(context);
@@ -498,14 +573,17 @@ pub(crate) fn install_grant(context: &mut Context, grant: Option<u64>) -> Option
 /// A helper root's unused credit once every participant has ended; credit
 /// a participant still holds is not returned.
 pub(crate) fn residual(root: &Account) -> u64 {
-    let s = root.state();
-    if s.interest == 0 { s.balance.left } else { 0 }
+    if root.interest.load(Ordering::Acquire) == 0 {
+        root.left.load(Ordering::Acquire)
+    } else {
+        0
+    }
 }
 
 /// The owner consumed or abandoned a helper's handle: its residual goes to the
 /// donor once, and the handle's interest goes.
 pub fn settle(donor: Arc<Account>, residual: u64) {
-    donor.state().balance.left += residual;
+    donor.credit(residual);
     release(donor);
 }
 
@@ -599,17 +677,11 @@ fn fund_nested(context: &mut Context, steps: u64, _site: u64) -> bool {
     flush(context);
     #[expect(clippy::unwrap_used, reason = "a funded fiber has an account")]
     let current = context.step_bounds.last_mut().unwrap();
-    let admitted = current.with_balance(|b| {
-        if b.available() < steps {
-            #[cfg(feature = "prof")]
-            crate::mem_prof::step_remaining(b.available());
-            return false;
-        }
-        b.left -= steps;
-        #[cfg(feature = "prof")]
-        crate::mem_prof::step_remaining(b.left);
-        true
-    });
+    let admitted = current
+        .take(|available| (available >= steps).then_some(steps))
+        .is_some();
+    #[cfg(feature = "prof")]
+    crate::mem_prof::step_remaining(current.available());
     if !admitted {
         #[cfg(feature = "testing")]
         if let Some(obs) = &mut context.step_observation {
@@ -642,13 +714,12 @@ pub unsafe extern "C" fn hirsel_core_step_enter_clamped(
         .unwrap_or(maximum);
     flush(context);
     let steps = context.step_bounds.last_mut().map_or(maximum, |parent| {
-        parent.with_balance(|balance| {
-            let steps = maximum.min(balance.available());
-            balance.left -= steps;
-            #[cfg(feature = "prof")]
-            crate::mem_prof::step_remaining(balance.left);
-            steps
-        })
+        let steps = parent
+            .take(|available| Some(maximum.min(available)))
+            .unwrap_or(0);
+        #[cfg(feature = "prof")]
+        crate::mem_prof::step_remaining(parent.available());
+        steps
     });
     open_inline(context, steps);
     #[cfg(feature = "prof")]
@@ -669,10 +740,14 @@ fn open_inline(context: &mut Context, steps: u64) {
         *credit -= window;
     }
     rewindow(context, |context| {
-        context.step_bounds.push(Bound::Inline {
-            id: context.step_ids.take(),
-            balance: Balance::new(steps, steps - window),
-        });
+        let id = context.step_ids.take();
+        push(
+            context,
+            Bound::Inline {
+                id,
+                balance: Balance::new(steps, steps - window),
+            },
+        );
         context.step_slice_tail -= window;
         context.steps = window as i64;
     });
@@ -887,10 +962,7 @@ pub unsafe extern "C" fn hirsel_core_step_out(context: *mut Context, site: u64) 
         }
         #[expect(clippy::unwrap_used, reason = "a refusal has an open scope")]
         let current = ctx.step_bounds.last_mut().unwrap();
-        let budget = current.with_balance(|b| {
-            b.exhausted = true;
-            b.budget
-        });
+        let budget = current.exhaust();
         let id = current.id();
         #[cfg(feature = "prof")]
         crate::mem_prof::step_refused();
