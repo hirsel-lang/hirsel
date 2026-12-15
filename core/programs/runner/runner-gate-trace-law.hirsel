@@ -658,3 +658,121 @@ fn ready_arrivals_join_the_free_group(
 ) -> Result[(), String] waits {
     ready_arrivals_one_group(tasks, clock, random, trace_sink)
 }
+
+const RJ_STREAMS: u32 = 4
+
+const RJ_ROUNDS: u64 = 240
+
+// A round's call rows, in Release order. Upkeep releases carry none.
+fn rj_rows(rig: W3cRig, mut got: Bytes) {
+    while let Ok(Command(take message)) = channel.try_receive(plain_messages(rig.releases)) {
+        if let Released(Release(owed: take owed, ..)) = take message {
+            for row in owed.outcomes {
+                group_row(rig, row, mut got)
+            }
+        }
+    }
+}
+
+// TEND-6 relief with the default journal limit, where a cut falls due exactly
+// at H_w: the head starts and runs each cut as tend quanta between turns, so
+// no commit reaches H_w and runs a cut inline (the bug: every cut ran whole
+// inside one commit). Every round's replies match, cuts keep publishing with U
+// below H_w, no removals pile up, and a crash after the last round keeps every
+// acknowledged version.
+@test
+fn head_relieves_journal_before_high_water(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let checkpoint = 16384u64
+    // The default journal limit is checkpoint_bytes plus the frame limit, so
+    // H_w = min(2 × checkpoint_bytes, J − F) = checkpoint_bytes.
+    let high = checkpoint
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(1048576u64)
+    options.settings.checkpoint_bytes = Some(checkpoint)
+    let (dir, server) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(53u64))
+    let db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let mut rig = gt_rig(take db, None, tasks, clock, Migrate, trace_sink)
+    rig.head.wakes = true
+    let lease = result.unwrap(head_lease(copy_wire_head(rig.owner.head)))
+    let base = gt_version(rig)
+    let mut calls = 0u64
+    let mut peak = 0u64
+    let mut published = 0u64
+    let mut last = store.accounts(rig.head.db).journal
+    for round in 0 .. RJ_ROUNDS {
+        let mut want: Bytes = list.new()
+        let (to_head, from_head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(8u64)
+        let mut items: List[HeadIn] = list.new()
+        for s in 0 .. RJ_STREAMS {
+            let value = 1000u32 * s + int.narrow(round)
+            list.push(
+                mut items,
+                group_request(rig, lease, GroupCall(stream: s, p: round, value: value)),
+            )
+            calls += 1u64
+            group_expected(s, round, w3c_ok(base + calls), mut want)
+        }
+        if let Error(
+            _,
+        ) = channel.try_send(
+            to_head,
+            RunRequests(Requests(to: Some(copy_port(wire_me(rig.owner))), items: take items)),
+        ) {
+            return Error("relief: the inbox is full")
+        }
+        let _ = take to_head
+        let mut no_triggers: Option[triggers.Tables] = None
+        let mut failed_cleanup: Option[(SessionId, CloseCause)] = None
+        let _ = result
+            .unwrap(serve_head(
+            mut rig.head,
+            take from_head,
+            place_order(),
+            None,
+            mut no_triggers,
+            mut failed_cleanup,
+        ))
+        let mut got: Bytes = list.new()
+        rj_rows(rig, mut got)
+        if got != want {
+            return Error("relief: round \(round) replies differ")
+        }
+        let u = store.accounts(rig.head.db).journal
+        peak = order.max(peak, u)
+        if u < last {
+            published += 1u64
+        }
+        last = u
+    }
+    let pressed = store.accounts(rig.head.db).backpressure_quanta
+    let limits = tend_limits(rig.head)
+    let backlog = match store.tend(mut rig.head.db, limits) {
+        Ok(debt) => debt.removals,
+        Error(_) => 999999u64,
+    }
+    let seen = "calls=\(calls) peak_u=\(peak) high=\(high) published=\(published) inline_quanta=\(pressed) head_relief_quanta=\(rig.head.upkeep.relieved) removal_backlog=\(backlog)"
+    if pressed != 0u64 || peak >= high || published < 4u64 || backlog != 0u64 {
+        return Error("relief: \(seen)")
+    }
+    let _ = take lease
+    drop(take rig)
+    let (take image, _) = fate_crash_unmount(take dir, take server)
+    let mut cut = take image
+    let mut plan = std.sim.world.plan(59u64)
+    std.sim.fs.crash(mut cut, mut plan)
+    let (again, again_server) = fate_crash_mount(tasks, clock, take cut, std.sim.world.plan(61u64))
+    options.settings.create = Some(false)
+    let reopened = result.unwrap(store.open(tasks, again, clock, random, options))
+    let kept = store.version(store.snapshot(reopened))
+    drop(take reopened)
+    let _ = fate_crash_unmount(take again, take again_server)
+    if kept != base + calls {
+        return Error("relief: reopen kept \(kept), acknowledged \(base + calls)")
+    }
+    Ok(())
+}

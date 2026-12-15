@@ -1,5 +1,7 @@
-// STORE-SPEC §11.12a TEND-6: journal backpressure. A commit that leaves the
-// journal's uncovered bytes at or above H_w runs the owed cut's quanta inline.
+// STORE-SPEC §11.12a TEND-6: journal relief and backpressure. Within a quarter
+// of H_w of it the owner runs the cut as `tend` quanta between its calls. A commit
+// that still leaves the journal's uncovered bytes at or above H_w runs the owed
+// cut's quanta inline.
 
 // TEND-6 backpressure: H_w = min(2 × checkpoint_bytes, J − F).
 fn journal_high_water(db: Db) -> u64 {
@@ -8,6 +10,39 @@ fn journal_high_water(db: Db) -> u64 {
         int.saturating_mul(2, options.checkpoint_bytes),
         int.saturating_sub(options.journal_limit, db.limits.frame),
     )
+}
+
+// TEND-6 relief: U is within the largest lead, a quarter of H_w, of H_w with
+// a cut in flight, due or ready to pin early. An early pin falls inside it, and
+// U only grows until that cut publishes.
+fn relief_due(db: Db) -> bool {
+    if !is_disk(db) {
+        return false
+    }
+    let high = journal_high_water(db)
+    queue_accounting(disk_state(db)).uncovered > high - high / 4 && tend_cut_ready(db)
+}
+
+/// Whether the journal is within a quarter of H_w of it with a cut in flight,
+/// due or ready to pin early (TEND-6). The next `tend` serves that cut.
+pub fn relief_owed(db: Db) -> bool {
+    relief_due(db)
+}
+
+/// The cut quanta the owner owes after a committing turn (TEND-6): none unless
+/// relief is owed, else enough that a small cut's 16 quanta would run within
+/// half of the room left below H_w at the journal growth since the last tend
+/// entry. It keeps the bookkeeping `tend` does first.
+pub fn relief_quanta(mut db: Db) -> u64 {
+    let gap = note_tend_gap(mut db)
+    if !relief_due(db) {
+        return 0
+    }
+    let room = int.saturating_sub(
+        journal_high_water(db),
+        queue_accounting(disk_state(db)).uncovered,
+    )
+    int.saturating_mul(gap, 32) / order.max(room, 1) + 1
 }
 
 // A commit that hands over a frame and leaves U ≥ H_w with a cut due or in
@@ -54,6 +89,7 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
     mark_cut_wait(waiting, batch, prof.EDGE_BEGIN)
     let mut quanta = 0u64
     let relieved = relieve_cut(mut db, mut quanta)
+    db.tend.backpressured = int.saturating_add(db.tend.backpressured, quanta)
     mark_cut_wait(waiting, batch, prof.EDGE_END)
     prof.mark(
         prof.STAGE_CUT,
@@ -129,19 +165,21 @@ fn relieve_cut(mut db: Db, mut quanta: u64) -> Result[(), Error] waits {
 
 // The journal bytes since the previous tend call feed the cut's lead. A second
 // call with no commit between adds a zero gap, so it changes nothing.
-fn note_tend_gap(mut db: Db) {
-    if directory_journal(db) {
-        let since = queue_accounting(disk_state(db)).since_cut
-        let gap = int.saturating_sub(since, db.tend.last_tend_bytes)
-        db.tend.largest_gap = order.max(db.tend.largest_gap, gap)
-        db.tend.last_tend_bytes = since
+fn note_tend_gap(mut db: Db) -> u64 {
+    if !directory_journal(db) {
+        return 0
     }
+    let since = queue_accounting(disk_state(db)).since_cut
+    let gap = int.saturating_sub(since, db.tend.last_tend_bytes)
+    db.tend.largest_gap = order.max(db.tend.largest_gap, gap)
+    db.tend.last_tend_bytes = since
+    gap
 }
 
 /// Whether the next `tend` call would run a quantum rather than return Idle at
 /// once: a cut, a removal, a projector step or a watched Follower's look. It
 /// keeps the same bookkeeping `tend` does first, so the two agree.
 pub fn tend_owed(mut db: Db) -> bool {
-    note_tend_gap(mut db)
+    let _ = note_tend_gap(mut db)
     option.is_some(tend_class(db)) || follower_watched(db)
 }

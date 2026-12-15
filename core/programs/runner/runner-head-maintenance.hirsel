@@ -20,7 +20,10 @@ type Upkeep {
     walks: u64,
     walk_findings: u64,
     project_checked: u64,
-    projected: u64
+    projected: u64,
+    // The main-branch version at the last relief check, and the relief quanta run.
+    relieved_at: u64,
+    relieved: u64
 }
 
 fn upkeep(take policy: operator.UpkeepPolicy) -> Upkeep {
@@ -47,6 +50,8 @@ fn upkeep(take policy: operator.UpkeepPolicy) -> Upkeep {
         walk_findings: 0u64,
         project_checked: 0u64,
         projected: 0u64,
+        relieved_at: 0u64,
+        relieved: 0u64,
     )
 }
 
@@ -180,6 +185,9 @@ fn upkeep_retain[G: send, H: shareable + inert + send](
 fn interleave_projector[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
+    if relieve_turn(mut hd)? {
+        return Ok(true)
+    }
     if store.export_leased(hd.db)
         || int.saturating_sub(store.main_commit_version(hd.db), hd.upkeep.project_checked)
             < hd.upkeep.policy.project_commits {
@@ -194,6 +202,58 @@ fn interleave_projector[G: send, H: shareable + inert + send](
         }
     }
     tend_quantum(mut hd)
+}
+
+// TEND-6 relief: within a quarter of H_w of it, each turn that committed runs
+// the cut quanta Store paces for it, ahead of the commit count and under an
+// export lease too. As for a projector quantum, the head first closes any open
+// group and releases earlier writes once durable: a pin drains the journal
+// through the last frame sent, and must not overtake a group still in flight.
+fn relieve_turn[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+) -> Result[bool, store.Error] waits {
+    let version = store.main_commit_version(hd.db)
+    if version == hd.upkeep.relieved_at {
+        return Ok(false)
+    }
+    hd.upkeep.relieved_at = version
+    let owed = store.relief_quanta(mut hd.db)
+    if owed == 0 {
+        return Ok(false)
+    }
+    hd.upkeep.settled_at = None
+    if unreleased(hd) {
+        gate(mut hd)?
+        if hd.cut {
+            return Ok(true)
+        }
+    }
+    let limits = tend_limits(hd)
+    for _ in 0 .. owed {
+        if !store.relief_owed(hd.db) {
+            break
+        }
+        hd.upkeep.relieved += 1u64
+        let tended = store.tend(mut hd.db, limits)
+        match take tended {
+            Ok(take debt) => {
+                if let Cut(Install) = debt.did {
+                    upkeep_release(mut hd)?
+                }
+            },
+            Error(Store(Poisoned(e))) => return Error(Poisoned(e)),
+            Error(_) => break,
+        }
+    }
+    Ok(true)
+}
+
+fn tend_limits[G: send, H: shareable + inert + send](hd: Head[G, H]) -> store.Limits {
+    store.Limits(
+        rows: hd.upkeep.policy.rows,
+        byte_limit: hd.upkeep.policy.projector_bytes,
+        postings: hd.upkeep.policy.projector_postings,
+    )
 }
 
 fn upkeep_tend[G: send, H: shareable + inert + send](
@@ -211,11 +271,7 @@ fn tend_quantum[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
     let before = store.main_commit_version(hd.db)
-    let limits = store.Limits(
-        rows: hd.upkeep.policy.rows,
-        byte_limit: hd.upkeep.policy.projector_bytes,
-        postings: hd.upkeep.policy.projector_postings,
-    )
+    let limits = tend_limits(hd)
     let tended = store.tend(mut hd.db, limits)
     let after = store.main_commit_version(hd.db)
     hd.upkeep.project_checked = after
