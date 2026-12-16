@@ -1,4 +1,5 @@
-pub opaque type ServingConfig[G: send, H: shareable + inert + send, S: send, A: send]: send {
+pub opaque type ServingConfig[G: send, H: shareable + inert + send, S: send, A: send] {
+    lifetime: Option[ServingLifetime],
     net: Option[Net],
     telemetry: Option[Telemetry],
     session: WireConfig,
@@ -12,6 +13,110 @@ pub opaque type ServingConfig[G: send, H: shareable + inert + send, S: send, A: 
     author: Option[Caller],
     http: Option[PlaceHttp[G, H, A]],
     members: Option[LocalMembers[G, H]],
+}
+
+pub opaque type ServingObserver: send {
+    status: Latest[Status],
+    ended: Receiver[()],
+}
+
+resource type ServingLifetime {
+    status: Latest[Status],
+    signals: List[Sender[()]],
+    workers: List[Task[()]],
+} drop(life) {
+    list.clear(mut life.signals)
+    let mut clean = true
+    while let Some(take worker) = list.pop(mut life.workers) {
+        if let Error(_) = task.join(take worker) {
+            clean = false
+        }
+    }
+    if !clean {
+        fail("serving background task failed")
+    }
+}
+
+fn serving_ended(observer: ServingObserver) -> bool {
+    match channel.try_receive(observer.ended) {
+        Error(Empty) => false,
+        _ => true,
+    }
+}
+
+/// The latest snapshot of this execution, or None once teardown begins.
+pub fn serving_status(observer: ServingObserver) -> Option[Arc[Status]] {
+    let current = latest.read(observer.status)
+    if serving_ended(observer) {
+        return None
+    }
+    Some(take current)
+}
+
+pub fn wait_serving_end(observer: ServingObserver) waits {
+    let _ = channel.receive(observer.ended)
+}
+
+/// Wait through startup. Teardown wakes the waiter even if the clock has stopped.
+pub fn wait_serving_ready(observer: ServingObserver, clock: Clock) -> bool waits {
+    loop {
+        let Some(current) = serving_status(observer) else {
+            return false
+        }
+        match current.phase {
+            Ready => return true,
+            Draining | Paused => return false,
+            Starting(_) => (),
+        }
+        let until = std.clock.deadline_after_ms(host.mono_ns(clock), 1u64)
+        if let Error(Closed) = channel.receive_until(observer.ended, At(clock, until)) {
+            return false
+        }
+    }
+}
+
+pub fn serve_observer[G: send, H: shareable + inert + send, S: send, A: send](
+    mut config: ServingConfig[G, H, S, A],
+) -> Result[ServingObserver, Capacity] {
+    if let None = view config.lifetime {
+        let life = ServingLifetime(status: status_root()?, signals: list.new(), workers: list.new())
+            ?=> |(cap, _)| cap
+        config.lifetime = Some(take life)
+    }
+    if let Some(mut life) = config.lifetime {
+        list.try_reserve(mut life.signals, 1u64)?
+        let (to, ended): (Sender[()], Receiver[()]) = channel.new(1u64)
+        list.push(mut life.signals, take to)
+        return Ok(ServingObserver(status: latest.handle(life.status), ended: take ended))
+    }
+    fail("missing serving lifetime")
+}
+
+/// Starts the worker now. The config wakes all observers before joining any
+/// worker, including when configuration is abandoned before serving.
+pub fn serve_background[G: send, H: shareable + inert + send, S: send, A: send, W: send](
+    mut config: ServingConfig[G, H, S, A],
+    tasks: Tasks,
+    allowance: u64,
+    take input: W,
+    run: fn(take (W, ServingObserver)) -> () waits,
+) -> Result[(), Capacity] {
+    let observer = serve_observer(mut config)?
+    if let Some(mut life) = config.lifetime {
+        if let Error(cap) = list.try_reserve(mut life.workers, 1u64) {
+            drop(list.pop(mut life.signals))
+            return Error(cap)
+        }
+        match task.try_spawn(tasks, bytes allowance, (take input, take observer), run) {
+            Ok(take worker) => list.push(mut life.workers, take worker),
+            Error((cap, _)) => {
+                drop(list.pop(mut life.signals))
+                return Error(cap)
+            },
+        }
+        return Ok(())
+    }
+    fail("missing serving lifetime")
 }
 
 pub fn anonymous[G: send, H: shareable + inert + send, S: send, A: send](
@@ -39,6 +144,7 @@ fn serving_defaults[G: send, H: shareable + inert + send, S: send, A: send](
     take author: Option[Caller],
 ) -> ServingConfig[G, H, S, A] {
     ServingConfig(
+        lifetime: None,
         net: Some(net),
         telemetry: Some(trace),
         session: wire_defaults(65536u64, std.http_origin.native_origin()),
@@ -228,7 +334,11 @@ pub fn serving_place_config[G: send, H: shareable + inert + send, S: send, A: se
     random: Random,
     take config: ServingConfig[G, H, S, A],
 ) -> Result[PlaceConfig[G, H, S, A], StartError] {
+    if option.is_some(config.lifetime) {
+        return Error(InapplicableSetting("serving lifetime"))
+    }
     let ServingConfig(
+        lifetime: _,
         net,
         telemetry,
         session: take session,
@@ -419,9 +529,16 @@ fn serve_store[G: send, H: shareable + inert + send, S: send, A: send](
     take stop: Option[StopInput],
     errors: Option[Stderr],
 ) -> Result[Ended, MainError] waits {
-    let status = status_root() ?=> |cap| Start(hosting_shortage(cap))
-    let run = serving_place_run(take side, take config) ?=> Start
-    Ok(serve_registration(take entry, take run, take stop, status, errors) ?=> Start)
+    let mut serving = take config
+    let lifetime = replace(mut serving.lifetime, None)
+    let status = match lifetime {
+        Some(life) => latest.handle(life.status),
+        None => status_root() ?=> |cap| Start(hosting_shortage(cap)),
+    }
+    let run = serving_place_run(take side, take serving) ?=> Start
+    let ended = serve_registration(take entry, take run, take stop, status, errors)
+    drop(take lifetime)
+    Ok(ended ?=> Start)
 }
 
 fn hosted_split[G: send, H: shareable + inert + send, S: send, A: send](
@@ -467,6 +584,7 @@ fn hosted_split[G: send, H: shareable + inert + send, S: send, A: send](
         random,
     )
     let serving = ServingConfig(
+        lifetime: None,
         net: None,
         telemetry,
         session: take session,
