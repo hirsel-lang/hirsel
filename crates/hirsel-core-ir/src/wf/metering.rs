@@ -37,7 +37,7 @@ impl Checks {
         comparisons: false,
         kernels: false,
         short_hashes: false,
-        scopes: false,
+        scopes: true,
     };
     pub const STRICT: Self = Self {
         cycles: Cycles::Reentrant,

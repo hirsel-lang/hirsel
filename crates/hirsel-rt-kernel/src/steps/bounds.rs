@@ -145,6 +145,19 @@ impl Bounds {
         }
     }
 
+    pub(super) fn assert_flat(&self) {
+        assert!(
+            self.top.is_null(),
+            "task ended with an unclosed lexical step scope"
+        );
+    }
+
+    pub(super) fn close_base(&mut self) {
+        if let Some(bound) = self.base.take() {
+            bound.close(0, None);
+        }
+    }
+
     /// Close the only open scope when it is an unpublished one, which owns
     /// nothing to release; false, with nothing changed, otherwise.
     pub(super) fn pop_only_inline(&mut self) -> bool {
@@ -162,5 +175,23 @@ impl Bounds {
             self.top = std::ptr::null_mut();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slot;
+    use crate::{context, steps};
+
+    #[test]
+    #[should_panic(expected = "task ended with an unclosed lexical step scope")]
+    fn end_refuses_an_unclosed_lexical_step_scope() {
+        let mut ctx = context::new(1 << 16);
+        let mut slot = Slot::new();
+        // SAFETY: `ctx` is exclusively owned and `slot` stays live across `end`.
+        unsafe {
+            assert!(steps::hirsel_core_step_enter(&mut ctx, slot.get(), 10));
+        }
+        steps::end(&mut ctx);
     }
 }

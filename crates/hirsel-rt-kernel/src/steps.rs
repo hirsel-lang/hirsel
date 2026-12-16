@@ -487,12 +487,11 @@ pub fn settle(donor: Arc<Account>, residual: u64) {
     release(donor);
 }
 
-/// A task ended: its interest in each account still on its stack.
+/// A task ended: release its task-level account.
 pub fn end(context: &mut Context) {
+    context.step_bounds.assert_flat();
     flush(context);
-    while let Some(bound) = context.step_bounds.pop() {
-        bound.close(0, context.step_bounds.last_mut());
-    }
+    context.step_bounds.close_base();
     draw(context);
 }
 

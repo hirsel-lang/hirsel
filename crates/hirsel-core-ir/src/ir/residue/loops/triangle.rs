@@ -310,7 +310,7 @@ impl Triangle {
                         op: BinaryOp::Add,
                         left,
                         right,
-                        fail: None,
+                        ..
                     }
                     | Inst::IntArith {
                         result,
@@ -371,8 +371,12 @@ impl Triangle {
                         op,
                         left,
                         right,
-                        fail: None,
-                    } if row.can_fail(b) => {
+                        fail,
+                    } if row.can_fail(b)
+                        && fail.is_none_or(|t| {
+                            !self.path.contains(&t.index()) && t.index() != self.header
+                        }) =>
+                    {
                         let flagged = match op {
                             BinaryOp::Add => ArithOp::Add,
                             BinaryOp::Sub => ArithOp::Sub,
@@ -398,7 +402,7 @@ impl Triangle {
                                 op,
                                 left,
                                 right,
-                                fail: None,
+                                fail,
                             },
                             site,
                         )]);

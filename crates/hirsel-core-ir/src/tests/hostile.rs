@@ -486,6 +486,26 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         };
         *condition = ValueId(4);
     }),
+    ("unbalanced local step scope", STEPS, |m| {
+        let b = m.functions[11].body.as_mut().unwrap();
+        let sub = b
+            .insts
+            .iter_mut()
+            .find(|i| {
+                matches!(
+                    i,
+                    Inst::Binary {
+                        op: BinaryOp::Sub,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let Inst::Binary { fail, .. } = sub else {
+            unreachable!()
+        };
+        *fail = None;
+    }),
     ("carrier target is not a carrier place", CLOSURE, |m| {
         let (b, i) = find(m, |_, x| matches!(x, Inst::Closure { .. }));
         let Inst::Closure { to, .. } = b.insts[i] else {
