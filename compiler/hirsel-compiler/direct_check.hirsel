@@ -23,6 +23,8 @@ const TOP: u64 = 18446744073709551611
 
 const REGS: u64 = 16
 
+const COPY_LOCS: u64 = 64
+
 pub type CheckFault: key =
     Shape(block: u64, op: u64)
     | Contents(block: u64, op: u64, want: u64, have: u64)
@@ -40,17 +42,56 @@ type Group {
     term: bool,
     failed: bool,
     expects: List[u64],
-    defines: List[u64]
+    defines: List[u64],
+    uses: List[u64],
+    defs: List[u64]
+}
+
+fn new_group() -> Group {
+    Group(
+        inst: 0,
+        open: false,
+        next: 0,
+        term: false,
+        failed: false,
+        expects: list.new(),
+        defines: list.new(),
+        uses: list.new(),
+        defs: list.new(),
+    )
+}
+
+fn reset_group(mut g: Group, next: u64) {
+    g.inst = 0
+    g.open = false
+    g.next = next
+    g.term = false
+    g.failed = false
+    list.clear(mut g.expects)
+    list.clear(mut g.defines)
+    list.clear(mut g.uses)
+    list.clear(mut g.defs)
 }
 
 type Ctx {
     locs: u64,
+    words: u64,
     status: u64,
     common: List[u64],
     present: List[u64],
     exceptions: List[List[(u64, u64)]],
     reached: List[bool],
+    dirty: List[u64],
     changed: bool
+}
+
+type Scratch {
+    state: List[u64],
+    live: List[u64],
+    out: List[u64],
+    out_live: List[u64],
+    copies: Copies,
+    group: Group
 }
 
 fn index(c: Ctx, at: machine.Loc) -> Option[u64] {
@@ -84,18 +125,26 @@ fn get(c: Ctx, s: List[u64], at: machine.Loc, block: u64, op: u64) -> Result[u64
     }
 }
 
-fn set(
+fn set_live(
     c: Ctx,
     mut s: List[u64],
+    mut live: List[u64],
     at: machine.Loc,
     tag: u64,
     block: u64,
     op: u64,
-) -> Result[(), CheckFault] {
+) -> Result[u64, CheckFault] {
     match index(c, at) {
         Some(i) => {
             s[i] = tag
-            Ok(())
+            let w = i / 64
+            let mask = 1u64 << int.narrow(i % 64)
+            if tag == UNKNOWN {
+                live[w] = live[w] & ~mask
+            } else {
+                live[w] = live[w] | mask
+            }
+            Ok(i)
         }
         None => Error(Shape(block: block, op: op)),
     }
@@ -109,23 +158,134 @@ fn kill(mut s: List[u64], tag: u64) {
     }
 }
 
+fn kill_live(mut s: List[u64], mut live: List[u64], tag: u64) {
+    for w in 0u64 .. list.len(live) {
+        let mut bits = live[w]
+        if bits == 0 {
+            continue
+        }
+        let mut keep = bits
+        let base = w * 64
+        while bits != 0 {
+            let b: u64 = int.widen(int.trailing_zeros(bits))
+            let loc = base + b
+            if s[loc] == tag {
+                s[loc] = UNKNOWN
+                keep = keep ^ (1u64 << int.narrow(b))
+            }
+            bits = bits & (bits - 1)
+        }
+        live[w] = keep
+    }
+}
+
+fn clear_live(mut s: List[u64], mut live: List[u64]) {
+    for w in 0u64 .. list.len(live) {
+        let mut bits = live[w]
+        if bits == 0 {
+            continue
+        }
+        let base = w * 64
+        while bits != 0 {
+            let b: u64 = int.widen(int.trailing_zeros(bits))
+            s[base + b] = UNKNOWN
+            bits = bits & (bits - 1)
+        }
+        live[w] = 0
+    }
+}
+
+fn copy_live(mut sc: Scratch) {
+    let words = list.len(sc.live)
+    list.copy_from_slice(mut sc.out_live, 0, sc.live)
+    for w in 0u64 .. words {
+        let mut bits = sc.live[w]
+        let base = w * 64
+        while bits != 0 {
+            let b: u64 = int.widen(int.trailing_zeros(bits))
+            let loc = base + b
+            sc.out[loc] = sc.state[loc]
+            bits = bits & (bits - 1)
+        }
+    }
+}
+
+fn mark_dirty(mut dirty: List[u64], block: u64) {
+    let w = block / 64
+    dirty[w] = dirty[w] | (1u64 << int.narrow(block % 64))
+}
+
 // A block can copy a name before redefining it. Index all writes of
 // names, checking the current contents again when invalidating copies.
 type Copies {
     first: List[u64],
-    writes: List[(u64, u64)]
+    touched: List[u64],
+    writes: List[(u64, u64)],
+    built: bool
+}
+
+fn new_copies() -> Copies {
+    Copies(first: list.new(), touched: list.new(), writes: list.new(), built: false)
 }
 
 fn remember(mut copies: Copies, loc: u64, name: u64) {
-    if name < list.len(copies.first) {
+    if copies.built && name < list.len(copies.first) {
         let prev = copies.first[name]
+        if prev == UNKNOWN {
+            list.push(mut copies.touched, name)
+        }
         copies.first[name] = list.len(copies.writes)
         list.push(mut copies.writes, (loc, prev))
     }
 }
 
+fn reset_copies(mut copies: Copies) {
+    if !copies.built {
+        return
+    }
+    for i in 0u64 .. list.len(copies.touched) {
+        copies.first[copies.touched[i]] = UNKNOWN
+    }
+    list.clear(mut copies.touched)
+    list.clear(mut copies.writes)
+    copies.built = false
+}
+
+fn build_copies_sparse(mut copies: Copies, names: u64, s: List[u64], live: List[u64]) {
+    if list.len(copies.first) == 0 {
+        list.fill(mut copies.first, names, UNKNOWN)
+    }
+    copies.built = true
+    for w in 0u64 .. list.len(live) {
+        let mut bits = live[w]
+        let base = w * 64
+        while bits != 0 {
+            let b: u64 = int.widen(int.trailing_zeros(bits))
+            let loc = base + b
+            let tag = s[loc]
+            if tag < names {
+                remember(mut copies, loc, tag)
+            }
+            bits = bits & (bits - 1)
+        }
+    }
+}
+
+fn build_copies_dense(mut copies: Copies, names: u64, s: List[u64]) {
+    if list.len(copies.first) == 0 {
+        list.fill(mut copies.first, names, UNKNOWN)
+    }
+    copies.built = true
+    for loc in 0u64 .. list.len(s) {
+        let tag = s[loc]
+        if tag < names {
+            remember(mut copies, loc, tag)
+        }
+    }
+}
+
 fn invalidate(mut copies: Copies, mut s: List[u64], name: u64) {
-    if name >= list.len(copies.first) {
+    if !copies.built || name >= list.len(copies.first) {
         kill(mut s, name)
         return
     }
@@ -140,32 +300,78 @@ fn invalidate(mut copies: Copies, mut s: List[u64], name: u64) {
     copies.first[name] = UNKNOWN
 }
 
+fn invalidate_live(mut copies: Copies, mut s: List[u64], mut live: List[u64], name: u64) {
+    if !copies.built || name >= list.len(copies.first) {
+        kill_live(mut s, mut live, name)
+        return
+    }
+    let mut at = copies.first[name]
+    while at != UNKNOWN {
+        let (loc, prev) = copies.writes[at]
+        if s[loc] == name {
+            s[loc] = UNKNOWN
+            let w = loc / 64
+            live[w] = live[w] & ~(1u64 << int.narrow(loc % 64))
+        }
+        at = prev
+    }
+    copies.first[name] = UNKNOWN
+}
+
 // Join `s` into the entry state of machine block `to`.
-fn join(mut c: Ctx, to: u64, s: List[u64]) {
-    let base = to * c.locs
+fn join(mut c: Ctx, to: u64, s: List[u64], s_live: List[u64]) {
+    let row = to * c.words
     if !c.reached[to] {
         c.reached[to] = true
-        for i in 0u64 .. c.locs {
-            if s[i] == UNKNOWN { continue }
-            if c.common[i] == UNKNOWN { c.common[i] = s[i] }
-            if s[i] == c.common[i] {
-                let bit = base + i
-                c.present[bit / 64] = c.present[bit / 64] | (1u64 << int.narrow(bit % 64))
-            } else {
-                list.push(mut c.exceptions[to], (i, s[i]))
+        for w in 0u64 .. c.words {
+            let mut bits = s_live[w]
+            if bits == 0 {
+                continue
             }
+            let base = w * 64
+            let mut present = 0u64
+            while bits != 0 {
+                let b: u64 = int.widen(int.trailing_zeros(bits))
+                let loc = base + b
+                let tag = s[loc]
+                if tag != UNKNOWN {
+                    if c.common[loc] == UNKNOWN {
+                        c.common[loc] = tag
+                    }
+                    if tag == c.common[loc] {
+                        present = present | (1u64 << int.narrow(b))
+                    } else {
+                        list.push(mut c.exceptions[to], (loc, tag))
+                    }
+                }
+                bits = bits & (bits - 1)
+            }
+            c.present[row + w] = present
         }
+        mark_dirty(mut c.dirty, to)
         c.changed = true
         return
     }
-    for i in 0u64 .. c.locs {
-        if s[i] != c.common[i] {
-            let bit = base + i
-            let mask = 1u64 << int.narrow(bit % 64)
-            if c.present[bit / 64] & mask != 0 {
-                c.present[bit / 64] = c.present[bit / 64] ^ mask
-                c.changed = true
+    let mut lowered = false
+    for w in 0u64 .. c.words {
+        let cur = c.present[row + w]
+        if cur == 0 {
+            continue
+        }
+        let mut keep = cur & s_live[w]
+        let mut scan = keep
+        let base = w * 64
+        while scan != 0 {
+            let b: u64 = int.widen(int.trailing_zeros(scan))
+            let loc = base + b
+            if s[loc] != c.common[loc] {
+                keep = keep ^ (1u64 << int.narrow(b))
             }
+            scan = scan & (scan - 1)
+        }
+        if keep != cur {
+            c.present[row + w] = keep
+            lowered = true
         }
     }
     let mut i = 0u64
@@ -175,9 +381,15 @@ fn join(mut c: Ctx, to: u64, s: List[u64]) {
             i += 1
         } else {
             let last = option.unwrap(list.pop(mut c.exceptions[to]))
-            if i < list.len(c.exceptions[to]) { c.exceptions[to][i] = last }
-            c.changed = true
+            if i < list.len(c.exceptions[to]) {
+                c.exceptions[to][i] = last
+            }
+            lowered = true
         }
+    }
+    if lowered {
+        mark_dirty(mut c.dirty, to)
+        c.changed = true
     }
 }
 
@@ -194,24 +406,52 @@ fn has(xs: List[u64], x: u64) -> bool {
     false
 }
 
-// The edges block `t`'s terminator leaves by.
-fn term_edges(b: ir.Body, t: u64) -> List[u64] {
-    let mut out: List[u64] = list.new()
-    match b.blocks[t].term {
-        ir.Jump(e) => list.push(mut out, int.widen(e.id)),
+fn has_term_edge(b: ir.Body, f: u64, e: u64) -> bool {
+    match b.blocks[f].term {
+        ir.Jump(x) => int.widen(x.id) == e,
+        ir.Branch(yes: y, no: n, ..) => int.widen(y.id) == e || int.widen(n.id) == e,
+        ir.Switch(arms: arms, otherwise: o, ..) => {
+            if int.widen(o.id) == e {
+                return true
+            }
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                if int.widen(b.arms[i].edge.id) == e {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn has_empty_term_edge_to(b: ir.Body, f: u64, t: u64) -> bool {
+    match b.blocks[f].term {
+        ir.Jump(x) => {
+            let edge = b.edges[int.widen(x.id)]
+            int.widen(edge.target.id) == t && edge.args.len == 0
+        }
         ir.Branch(yes: y, no: n, ..) => {
-            list.push(mut out, int.widen(y.id))
-            list.push(mut out, int.widen(n.id))
+            let ey = b.edges[int.widen(y.id)]
+            let en = b.edges[int.widen(n.id)]
+            (int.widen(ey.target.id) == t && ey.args.len == 0)
+                || (int.widen(en.target.id) == t && en.args.len == 0)
         }
         ir.Switch(arms: arms, otherwise: o, ..) => {
-            for i in int.widen(arms.start) .. ir.end(arms) {
-                list.push(mut out, int.widen(b.arms[i].edge.id))
+            let eo = b.edges[int.widen(o.id)]
+            if int.widen(eo.target.id) == t && eo.args.len == 0 {
+                return true
             }
-            list.push(mut out, int.widen(o.id))
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                let ea = b.edges[int.widen(b.arms[i].edge.id)]
+                if int.widen(ea.target.id) == t && ea.args.len == 0 {
+                    return true
+                }
+            }
+            false
         }
-        _ => {}
+        _ => false,
     }
-    out
 }
 
 // Whether instruction `k` must leave through a failure transfer.
@@ -225,50 +465,67 @@ fn fallible(b: ir.Body, k: u64) -> bool {
     }
 }
 
-// Control leaving machine block `from` for `to` with state `s`.
+// Control leaving machine block `from` for `to` with state `sc.state`.
 fn transfer(
     b: ir.Body,
     p: machine.Plan,
     mut c: Ctx,
+    mut sc: Scratch,
     from: u64,
     to: u64,
-    g: Group,
-    s: List[u64],
     op: u64,
 ) -> Result[(), CheckFault] {
     if to >= list.len(p.blocks) {
         return Error(Shape(block: from, op: op))
     }
-    let mut out = clone(s)
     let src = p.blocks[from].kind
     match p.blocks[to].kind {
         machine.Body(block: t) => {
             let params = p.params[t]
-            let mut args: List[u64] = list.new()
+            let param_len: u64 = int.widen(params.len)
+            let param_start: u64 = int.widen(params.start)
             match src {
                 machine.Entry => {
                     if t != 0 {
                         return Error(Shape(block: from, op: op))
                     }
-                    for i in 0u64 .. int.widen(params.len) {
-                        list.push(mut args, ir.value_name(ir.param(b, 0, i)))
+                    for i in 0u64 .. param_len {
+                        let home = p.homes[param_start + i]
+                        let have = get(c, sc.state, home, from, op)?
+                        let want = ir.value_name(ir.param(b, 0, i))
+                        if have != want {
+                            return Error(EdgeArgument(edge: UNKNOWN, param: want, have: have))
+                        }
                     }
                 }
                 machine.Edge(edge: e) => {
                     let edge = b.edges[e]
-                    if int.widen(edge.target.id) != t {
+                    if int.widen(edge.target.id) != t || edge.args.len != params.len {
                         return Error(Shape(block: from, op: op))
                     }
-                    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
-                        list.push(mut args, ir.value_name(b.pool[i]))
+                    let arg_start: u64 = int.widen(edge.args.start)
+                    for i in 0u64 .. param_len {
+                        let home = p.homes[param_start + i]
+                        let have = get(c, sc.state, home, from, op)?
+                        let want = ir.value_name(b.pool[arg_start + i])
+                        if have != want {
+                            return Error(EdgeArgument(
+                                edge: e,
+                                param: ir.value_name(ir.param(b, t, i)),
+                                have: have,
+                            ))
+                        }
                     }
                 }
                 machine.Fail(inst: k) => {
                     if ir.fail_of(b, b.insts[k]) != Some(ir.BlockId(id: int.narrow(t))) {
                         return Error(FailEdge(inst: k))
                     }
-                    if !status_ok(c, s) {
+                    if !status_ok(c, sc.state) {
                         return Error(Status(block: from, op: op))
+                    }
+                    if param_len > 0 {
+                        return Error(Shape(block: from, op: op))
                     }
                 }
                 machine.Body(block: f) => {
@@ -277,58 +534,49 @@ fn transfer(
                             if int.widen(x.id) != t {
                                 return Error(Shape(block: from, op: op))
                             }
-                            if !status_ok(c, s) {
+                            if !status_ok(c, sc.state) {
                                 return Error(Status(block: from, op: op))
                             }
                         }
                         _ => {
-                            let mut ok = false
-                            let es = term_edges(b, f)
-                            for i in 0u64 .. list.len(es) {
-                                let edge = b.edges[es[i]]
-                                ok = ok || (int.widen(edge.target.id) == t && edge.args.len == 0)
-                            }
-                            if !ok {
+                            if !has_empty_term_edge_to(b, f, t) {
                                 return Error(Shape(block: from, op: op))
                             }
                         }
                     }
+                    if param_len > 0 {
+                        return Error(Shape(block: from, op: op))
+                    }
                 }
                 _ => return Error(Shape(block: from, op: op)),
             }
-            if list.len(args) != int.widen(params.len) && list.len(args) != 0 {
-                return Error(Shape(block: from, op: op))
-            }
-            if params.len > 0 && list.len(args) == 0 {
-                return Error(Shape(block: from, op: op))
-            }
-            for i in 0u64 .. list.len(args) {
-                let home = p.homes[int.widen(params.start) + i]
-                let have = get(c, s, home, from, op)?
-                if have != args[i] {
-                    return Error(EdgeArgument(
-                        edge: match src {
-                            machine.Edge(edge: e) => e,
-                            _ => UNKNOWN,
-                        },
-                        param: ir.value_name(ir.param(b, t, i)),
-                        have: have,
-                    ))
+            if param_len > 0 {
+                copy_live(mut sc)
+                for i in 0u64 .. param_len {
+                    kill_live(mut sc.out, mut sc.out_live, ir.value_name(ir.param(b, t, i)))
                 }
-            }
-            for i in 0u64 .. int.widen(params.len) {
-                kill(mut out, ir.value_name(ir.param(b, t, i)))
-            }
-            for i in 0u64 .. int.widen(params.len) {
-                let home = p.homes[int.widen(params.start) + i]
-                set(c, mut out, home, ir.value_name(ir.param(b, t, i)), from, op)?
+                for i in 0u64 .. param_len {
+                    let home = p.homes[param_start + i]
+                    let _ = set_live(
+                        c,
+                        mut sc.out,
+                        mut sc.out_live,
+                        home,
+                        ir.value_name(ir.param(b, t, i)),
+                        from,
+                        op,
+                    )?
+                }
+                join(mut c, to, sc.out, sc.out_live)
+                clear_live(mut sc.out, mut sc.out_live)
+                return Ok(())
             }
         }
         machine.Edge(edge: e) => {
             let machine.Body(block: f) = src else {
                 return Error(Shape(block: from, op: op))
             }
-            if !has(term_edges(b, f), e) || !g.term {
+            if !has_term_edge(b, f, e) || !sc.group.term {
                 return Error(Shape(block: from, op: op))
             }
         }
@@ -336,7 +584,7 @@ fn transfer(
             let machine.Body(..) = src else {
                 return Error(Shape(block: from, op: op))
             }
-            if !g.open || g.inst != k {
+            if !sc.group.open || sc.group.inst != k {
                 return Error(FailEdge(inst: k))
             }
         }
@@ -349,29 +597,51 @@ fn transfer(
                 }
                 _ => {}
             }
-            if !status_ok(c, s) {
+            if !status_ok(c, sc.state) {
                 return Error(Status(block: from, op: op))
             }
         }
         machine.Entry => return Error(Shape(block: from, op: op)),
     }
-    join(mut c, to, out)
+    join(mut c, to, sc.state, sc.live)
     Ok(())
 }
 
-fn sorted(xs: List[u64]) -> List[u64] {
-    let mut out = clone(xs)
-    let n = list.len(out)
+fn sort_in_place(mut xs: List[u64]) {
+    let n = list.len(xs)
+    for i in 1u64 .. n {
+        let v = xs[i]
+        let mut j = i
+        while j > 0 && xs[j - 1] > v {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = v
+    }
+}
+
+fn same_multiset(mut a: List[u64], mut b: List[u64]) -> bool {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    if n == 0 {
+        return true
+    }
+    if n == 1 {
+        return a[0] == b[0]
+    }
+    if n == 2 {
+        return (a[0] == b[0] && a[1] == b[1]) || (a[0] == b[1] && a[1] == b[0])
+    }
+    sort_in_place(mut a)
+    sort_in_place(mut b)
     for i in 0u64 .. n {
-        for j in 0u64 .. n - 1 - i {
-            if out[j] > out[j + 1] {
-                let t = out[j]
-                out[j] = out[j + 1]
-                out[j + 1] = t
-            }
+        if a[i] != b[i] {
+            return false
         }
     }
-    out
+    true
 }
 
 // Close the open group: its reads and results are exactly the instruction's or the
@@ -380,23 +650,23 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
     if !g.open {
         return Ok(())
     }
-    let mut uses: List[u64] = list.new()
-    let mut defs: List[u64] = list.new()
+    list.clear(mut g.uses)
+    list.clear(mut g.defs)
     if g.term {
         match b.blocks[t].term {
-            ir.Branch(condition: x, ..) => list.push(mut uses, ir.value_name(x)),
-            ir.Switch(value: x, ..) => list.push(mut uses, ir.value_name(x)),
-            ir.Return(..) => ir.terminator_uses(b, t, mut uses),
-            ir.Raise(..) => ir.terminator_uses(b, t, mut uses),
+            ir.Branch(condition: x, ..) => list.push(mut g.uses, ir.value_name(x)),
+            ir.Switch(value: x, ..) => list.push(mut g.uses, ir.value_name(x)),
+            ir.Return(..) => ir.terminator_uses(b, t, mut g.uses),
+            ir.Raise(..) => ir.terminator_uses(b, t, mut g.uses),
             _ => {}
         }
     } else {
-        ir.operands(b, b.insts[g.inst], mut uses, mut defs)
+        ir.operands(b, b.insts[g.inst], mut g.uses, mut g.defs)
         if fallible(b, g.inst) && !g.failed {
             return Error(FailEdge(inst: g.inst))
         }
     }
-    if sorted(g.expects) != sorted(uses) || sorted(g.defines) != sorted(defs) {
+    if !same_multiset(mut g.expects, mut g.uses) || !same_multiset(mut g.defines, mut g.defs) {
         return Error(Operands(
             inst: if g.term {
                 UNKNOWN
@@ -413,38 +683,44 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
 }
 
 // Run machine block `i` from its entry state, joining into its successors.
-fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault] {
-    if !c.reached[i] { return Ok(()) }
-    let mut s: List[u64] = list.new()
-    list.fill(mut s, c.locs, UNKNOWN)
-    for loc in 0u64 .. c.locs {
-        let bit = i * c.locs + loc
-        if c.present[bit / 64] & (1u64 << int.narrow(bit % 64)) != 0 { s[loc] = c.common[loc] }
+fn run(
+    b: ir.Body,
+    p: machine.Plan,
+    mut c: Ctx,
+    mut sc: Scratch,
+    i: u64,
+) -> Result[(), CheckFault] {
+    if !c.reached[i] {
+        return Ok(())
     }
-    for pair in c.exceptions[i] { s[pair.0] = pair.1 }
-    let mut copies = Copies(first: list.new(), writes: list.new())
-    if c.locs > 256 {
-        list.fill(mut copies.first, ir.names(b), UNKNOWN)
-        for loc in 0u64 .. c.locs {
-            remember(mut copies, loc, s[loc])
+    let row = i * c.words
+    list.copy_from_slice(mut sc.live, 0, list.slice(c.present, row, row + c.words))
+    for w in 0u64 .. c.words {
+        let mut bits = sc.live[w]
+        let base = w * 64
+        while bits != 0 {
+            let b_idx: u64 = int.widen(int.trailing_zeros(bits))
+            let loc = base + b_idx
+            sc.state[loc] = c.common[loc]
+            bits = bits & (bits - 1)
         }
+    }
+    for pair in c.exceptions[i] {
+        sc.state[pair.0] = pair.1
+        let w = pair.0 / 64
+        sc.live[w] = sc.live[w] | (1u64 << int.narrow(pair.0 % 64))
     }
     let blk = view p.blocks[i]
     let body = match blk.kind {
         machine.Body(block: t) => Some(t),
         _ => None,
     }
-    let mut g = Group(
-        inst: 0,
-        open: false,
-        next: match body {
+    reset_group(
+        mut sc.group,
+        match body {
             Some(t) => int.widen(b.blocks[t].insts.start),
             None => 0,
         },
-        term: false,
-        failed: false,
-        expects: list.new(),
-        defines: list.new(),
     )
     let n = list.len(blk.ops)
     // A failed drop may add a cause but never replace one already stored.
@@ -455,6 +731,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault
         },
         _ => false,
     }
+    let mut defines = 0u64
     for j in 0u64 .. n {
         let last = j + 1 == n
         if drop_stub {
@@ -478,16 +755,15 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault
                     (machine.Slot(_), machine.Slot(_)) => return Error(Shape(block: i, op: j)),
                     _ => {}
                 }
-                let tag = get(c, s, x, i, j)?
-                set(c, mut s, d, tag, i, j)?
-                if let Some(loc) = index(c, d) {
-                    remember(mut copies, loc, tag)
-                }
+                let tag = get(c, sc.state, x, i, j)?
+                let loc = set_live(c, mut sc.state, mut sc.live, d, tag, i, j)?
+                remember(mut sc.copies, loc, tag)
             }
             machine.Imm(dst: d, bits: bits) => {
-                set(
+                let _ = set_live(
                     c,
-                    mut s,
+                    mut sc.state,
+                    mut sc.live,
                     machine.Reg(d),
                     if bits == 0 {
                         ZERO
@@ -499,9 +775,10 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault
                 )?
             }
             machine.Status(code: code) => {
-                set(
+                let _ = set_live(
                     c,
-                    mut s,
+                    mut sc.state,
+                    mut sc.live,
                     machine.Slot(c.status),
                     if code == 0 {
                         ZERO
@@ -513,54 +790,90 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault
                 )?
             }
             machine.KeepStatus => {
-                if s[int.widen(machine.RDX)] != STATUS {
+                if sc.state[int.widen(machine.RDX)] != STATUS {
                     return Error(Status(block: i, op: j))
                 }
-                set(c, mut s, machine.Slot(c.status), STATUS, i, j)?
-                set(c, mut s, machine.Reg(machine.R10), UNKNOWN, i, j)?
+                let _ = set_live(
+                    c,
+                    mut sc.state,
+                    mut sc.live,
+                    machine.Slot(c.status),
+                    STATUS,
+                    i,
+                    j,
+                )?
+                let _ = set_live(
+                    c,
+                    mut sc.state,
+                    mut sc.live,
+                    machine.Reg(machine.R10),
+                    UNKNOWN,
+                    i,
+                    j,
+                )?
             }
             machine.Lea(dst: d, slot: off) => {
-                let _ = get(c, s, machine.Slot(off), i, j)?
-                set(c, mut s, machine.Reg(d), RESULT, i, j)?
+                let _ = get(c, sc.state, machine.Slot(off), i, j)?
+                let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
             }
-            machine.Arith(dst: d, ..) => set(c, mut s, machine.Reg(d), RESULT, i, j)?,
+            machine.Arith(dst: d, ..) => {
+                let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
+            }
             machine.Wide(..) => {
-                s[int.widen(machine.RAX)] = RESULT
-                s[int.widen(machine.RDX)] = RESULT
+                sc.state[int.widen(machine.RAX)] = RESULT
+                sc.state[int.widen(machine.RDX)] = RESULT
+                sc.live[0] = sc.live[0]
+                    | (1u64 << int.narrow(machine.RAX))
+                    | (1u64 << int.narrow(machine.RDX))
             }
-            machine.Shift(dst: d, ..) => set(c, mut s, machine.Reg(d), RESULT, i, j)?,
+            machine.Shift(dst: d, ..) => {
+                let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
+            }
             machine.Cmp(..) => {}
-            machine.Select(dst: d, ..) => set(c, mut s, machine.Reg(d), RESULT, i, j)?,
-            machine.Load(dst: d) => set(c, mut s, machine.Reg(d), RESULT, i, j)?,
+            machine.Select(dst: d, ..) => {
+                let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
+            }
+            machine.Load(dst: d) => {
+                let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
+            }
             machine.Store(..) => {}
-            machine.LoadByte(dst: d) => set(c, mut s, machine.Reg(d), RESULT, i, j)?,
+            machine.LoadByte(dst: d) => {
+                let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
+            }
             machine.StoreByte(..) => {}
             machine.Charge => {}
             machine.Call(_) => {
                 for r in 0u64 .. REGS {
                     if machine.clobbered(int.narrow(r)) {
-                        s[r] = UNKNOWN
+                        sc.state[r] = UNKNOWN
+                        sc.live[0] = sc.live[0] & ~(1u64 << int.narrow(r))
                     }
                 }
-                s[int.widen(machine.RAX)] = RESULT
-                s[int.widen(machine.R11)] = RESULT
-                s[int.widen(machine.RDX)] = STATUS
+                sc.state[int.widen(machine.RAX)] = RESULT
+                sc.state[int.widen(machine.R11)] = RESULT
+                sc.state[int.widen(machine.RDX)] = STATUS
+                sc.live[0] = sc.live[0]
+                    | (1u64 << int.narrow(machine.RAX))
+                    | (1u64 << int.narrow(machine.R11))
+                    | (1u64 << int.narrow(machine.RDX))
             }
             machine.Test(_) => {}
             machine.Branch(to: to, ..) => {
-                match p.blocks[to].kind {
-                    machine.Fail(..) => {
-                        g.failed = true
+                if to < list.len(p.blocks) {
+                    match p.blocks[to].kind {
+                        machine.Fail(..) => {
+                            sc.group.failed = true
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-                transfer(b, p, mut c, i, to, g, s, j)?
+                transfer(b, p, mut c, mut sc, i, to, j)?
             }
             machine.Jump(to: to) => {
                 if !last {
                     return Error(Shape(block: i, op: j))
                 }
-                transfer(b, p, mut c, i, to, g, s, j)?
+                transfer(b, p, mut c, mut sc, i, to, j)?
             }
             machine.Ret => {
                 if !last {
@@ -570,7 +883,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault
                     machine.Exit => STATUS,
                     _ => ZERO,
                 }
-                if s[int.widen(machine.RDX)] != want {
+                if sc.state[int.widen(machine.RDX)] != want {
                     return Error(Status(block: i, op: j))
                 }
                 match body {
@@ -590,43 +903,45 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault
                 let Some(t) = body else {
                     return Error(Shape(block: i, op: j))
                 }
-                close(b, t, mut g)?
-                if g.term || k != g.next || k >= ir.end(b.blocks[t].insts) {
+                close(b, t, mut sc.group)?
+                if sc.group.term || k != sc.group.next || k >= ir.end(b.blocks[t].insts) {
                     return Error(Operands(inst: k))
                 }
-                g.inst = k
-                g.next = k + 1
-                g.open = true
+                sc.group.inst = k
+                sc.group.next = k + 1
+                sc.group.open = true
             }
             machine.Term => {
                 let Some(t) = body else {
                     return Error(Shape(block: i, op: j))
                 }
-                close(b, t, mut g)?
-                if g.next != ir.end(b.blocks[t].insts) {
-                    return Error(Operands(inst: g.next))
+                close(b, t, mut sc.group)?
+                if sc.group.next != ir.end(b.blocks[t].insts) {
+                    return Error(Operands(inst: sc.group.next))
                 }
-                g.term = true
-                g.open = true
+                sc.group.term = true
+                sc.group.open = true
             }
             machine.Expect(loc: at, name: name) => {
-                let have = get(c, s, at, i, j)?
+                let have = get(c, sc.state, at, i, j)?
                 if have != name {
                     return Error(Contents(block: i, op: j, want: name, have: have))
                 }
-                list.push(mut g.expects, name)
+                list.push(mut sc.group.expects, name)
             }
             machine.Define(loc: at, name: name) => {
-                let have = get(c, s, at, i, j)?
+                let have = get(c, sc.state, at, i, j)?
                 if have != RESULT && have != ZERO {
                     return Error(Result(block: i, op: j))
                 }
-                invalidate(mut copies, mut s, name)
-                set(c, mut s, at, name, i, j)?
-                if let Some(loc) = index(c, at) {
-                    remember(mut copies, loc, name)
+                if c.locs > COPY_LOCS && defines == 1 && !sc.copies.built {
+                    build_copies_sparse(mut sc.copies, ir.names(b), sc.state, sc.live)
                 }
-                list.push(mut g.defines, name)
+                invalidate_live(mut sc.copies, mut sc.state, mut sc.live, name)
+                let loc = set_live(c, mut sc.state, mut sc.live, at, name, i, j)?
+                remember(mut sc.copies, loc, name)
+                defines += 1
+                list.push(mut sc.group.defines, name)
             }
         }
         if last {
@@ -643,13 +958,15 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, i: u64) -> Result[(), CheckFault
     }
     match body {
         Some(t) => {
-            if !g.term {
+            if !sc.group.term {
                 return Error(Shape(block: i, op: n))
             }
-            close(b, t, mut g)?
+            close(b, t, mut sc.group)?
         }
         None => {}
     }
+    clear_live(mut sc.state, mut sc.live)
+    reset_copies(mut sc.copies)
     Ok(())
 }
 
@@ -678,31 +995,73 @@ pub fn plan(b: ir.Body, p: machine.Plan) -> Result[(), CheckFault] {
     let Some(cells) = int.checked_mul(nb, locs) else {
         return Error(Shape(block: 0, op: 0))
     }
+    let words = (locs + 63) / 64
+    let Some(present_words) = int.checked_mul(nb, words) else {
+        return Error(Shape(block: 0, op: 0))
+    }
+    let dirty_words = (nb + 63) / 64
     let mut c = Ctx(
-        locs: locs, status: p.status, common: list.new(), present: list.new(),
-        exceptions: list.new(), reached: list.new(), changed: false,
+        locs: locs,
+        words: words,
+        status: p.status,
+        common: list.new(),
+        present: list.new(),
+        exceptions: list.new(),
+        reached: list.new(),
+        dirty: list.new(),
+        changed: false,
     )
     list.fill(mut c.common, locs, UNKNOWN)
-    list.fill(mut c.present, cells / 64 + 1, 0)
+    list.fill(mut c.present, present_words, 0)
     list.fill(mut c.reached, nb, false)
-    for _ in 0u64 .. nb { list.push(mut c.exceptions, list.new()) }
-    let mut initial: List[u64] = list.new()
-    list.fill(mut initial, locs, UNKNOWN)
+    list.fill(mut c.dirty, dirty_words, 0)
+    for _ in 0u64 .. nb {
+        list.push(mut c.exceptions, list.new())
+    }
+    let mut sc = Scratch(
+        state: list.new(),
+        live: list.new(),
+        out: list.new(),
+        out_live: list.new(),
+        copies: new_copies(),
+        group: new_group(),
+    )
+    list.fill(mut sc.state, locs, UNKNOWN)
+    list.fill(mut sc.live, words, 0)
+    list.fill(mut sc.out, locs, UNKNOWN)
+    list.fill(mut sc.out_live, words, 0)
     let entry = b.blocks[0].params
     if int.widen(entry.len) > machine.ARGS {
         return Error(Shape(block: 0, op: 0))
     }
     for i in 0u64 .. int.widen(entry.len) {
-        initial[int.widen(machine.arg_reg(i))] = ir.value_name(ir.param(b, 0, i))
+        let r: u64 = int.widen(machine.arg_reg(i))
+        sc.state[r] = ir.value_name(ir.param(b, 0, i))
+        sc.live[0] = sc.live[0] | (1u64 << int.narrow(r))
     }
-    join(mut c, 0, initial)
+    join(mut c, 0, sc.state, sc.live)
+    clear_live(mut sc.state, mut sc.live)
     // Each changing pass lowers some entry word, which can fall at most twice.
     let limit = cells * 2 + 2
     let mut passes = 0u64
     loop {
         c.changed = false
-        for i in 0u64 .. nb {
-            run(b, p, mut c, i)?
+        for w in 0u64 .. dirty_words {
+            let mut cursor = 0u64
+            loop {
+                let pending = c.dirty[w] >> int.narrow(cursor)
+                if pending == 0 {
+                    break
+                }
+                let step: u64 = int.widen(int.trailing_zeros(pending))
+                let bit = cursor + step
+                c.dirty[w] = c.dirty[w] & ~(1u64 << int.narrow(bit))
+                run(b, p, mut c, mut sc, w * 64 + bit)?
+                cursor = bit + 1
+                if cursor >= 64 {
+                    break
+                }
+            }
         }
         if !c.changed {
             return Ok(())

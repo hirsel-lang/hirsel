@@ -720,3 +720,352 @@ fn forced_spill_overlap_on_failure_edge_is_refused_by_checker() -> Result[(), ()
     }
     Ok(())
 }
+
+@test
+fn plan_check_refuses_delayed_invalidation_across_copy_paths() -> Result[(), ()] {
+    let b = load(
+        #|graph v1
+        #|values 5
+        #|b0(v0):
+        #|  v1 = const 1
+        #|  v2 = const 2
+        #|  jump b1
+        #|b1:
+        #|  v3 = const 3
+        #|  v4 = const 4
+        #|  v2 = const 5
+        #|  return v2
+        #|
+        ,
+    )
+    // Exercise both sparse scan (locs <= 64, frame = 64) and lazy copy index (locs > 64, frame = 512).
+    for frame in [64u64, 512u64] {
+        let entry_copy = machine.Slot(24)
+        let local_copy = machine.Slot(32)
+        let home_v2 = machine.Slot(16)
+        let make_plan = fn(expect_loc: machine.Loc) -> machine.Plan {
+            machine.Plan(
+                blocks: [
+                    machine.MBlock(
+                        kind: machine.Entry,
+                        ops: [
+                            machine.Enter(bytes: frame),
+                            machine.Status(code: 0),
+                            machine.Jump(to: 1),
+                        ],
+                    ),
+                    machine.MBlock(
+                        kind: machine.Body(block: 0),
+                        ops: [
+                            machine.Origin(inst: 0),
+                            machine.Imm(dst: machine.RAX, bits: 1),
+                            machine.Define(loc: machine.Reg(machine.RAX), name: 1),
+                            machine.Origin(inst: 1),
+                            machine.Imm(dst: machine.RCX, bits: 2),
+                            machine.Define(loc: machine.Reg(machine.RCX), name: 2),
+                            machine.Move(dst: home_v2, src: machine.Reg(machine.RCX)),
+                            machine.Move(dst: entry_copy, src: machine.Reg(machine.RCX)),
+                            machine.Term,
+                            machine.Jump(to: 2),
+                        ],
+                    ),
+                    machine.MBlock(
+                        kind: machine.Body(block: 1),
+                        ops: [
+                            machine.Origin(inst: 2),
+                            machine.Imm(dst: machine.RAX, bits: 3),
+                            machine.Define(loc: machine.Reg(machine.RAX), name: 3),
+                            machine.Origin(inst: 3),
+                            machine.Imm(dst: machine.RCX, bits: 4),
+                            machine.Define(loc: machine.Reg(machine.RCX), name: 4),
+                            // Copy inherited `v2` after the second define activates the copy index.
+                            machine.Move(dst: machine.Reg(machine.R8), src: entry_copy),
+                            machine.Move(dst: local_copy, src: machine.Reg(machine.R8)),
+                            machine.Origin(inst: 4),
+                            machine.Imm(dst: machine.R9, bits: 5),
+                            machine.Define(loc: machine.Reg(machine.R9), name: 2),
+                            machine.Move(dst: home_v2, src: machine.Reg(machine.R9)),
+                            machine.Term,
+                            machine.Expect(loc: expect_loc, name: 2),
+                            machine.Move(dst: machine.Reg(machine.RAX), src: home_v2),
+                            machine.Imm(dst: machine.RDX, bits: 0),
+                            machine.Ret,
+                        ],
+                    ),
+                ],
+                body: [1u64, 2],
+                params: [ir.Range(start: 0, len: 1), ir.Range(start: 1, len: 0)],
+                homes: [machine.Reg(machine.RDI)],
+                frame: frame,
+                status: 0,
+            )
+        }
+        assert(direct_check.plan(b, make_plan(home_v2)) == Ok(()))
+        assert(
+            direct_check.plan(b, make_plan(entry_copy))
+                == Error(direct_check.Contents(block: 2, op: 13, want: 2, have: 18446744073709551615)),
+        )
+        assert(
+            direct_check.plan(b, make_plan(local_copy))
+                == Error(direct_check.Contents(block: 2, op: 13, want: 2, have: 18446744073709551615)),
+        )
+    }
+    Ok(())
+}
+
+@test
+fn plan_check_preserves_self_loop_backedge_and_first_fault_order() -> Result[(), ()] {
+    // Self-loop: b1 clobbers v0 on its backedge to itself; pass 0 succeeds, pass 1 must fault.
+    let self_ir = load(
+        #|graph v1
+        #|values 1
+        #|b0(v0):
+        #|  jump b1
+        #|b1:
+        #|  branch v0, b1, b2
+        #|b2:
+        #|  return v0
+        #|
+        ,
+    )
+    let self_plan = fn(clobber: bool) -> machine.Plan {
+        let mut b1_ops: List[machine.Op] = [
+            machine.Term,
+            machine.Expect(loc: machine.Reg(machine.RDI), name: 0),
+            machine.Test(machine.RDI),
+            machine.Branch(cond: machine.Equal, to: 3),
+        ]
+        if clobber {
+            list.push(mut b1_ops, machine.Imm(dst: machine.RDI, bits: 9))
+        }
+        list.push(mut b1_ops, machine.Jump(to: 2))
+        machine.Plan(
+            blocks: [
+                machine.MBlock(
+                    kind: machine.Entry,
+                    ops: [
+                        machine.Enter(bytes: 16),
+                        machine.Status(code: 0),
+                        machine.Jump(to: 1),
+                    ],
+                ),
+                machine.MBlock(
+                    kind: machine.Body(block: 0),
+                    ops: [machine.Term, machine.Jump(to: 2)],
+                ),
+                machine.MBlock(kind: machine.Body(block: 1), ops: take b1_ops),
+                machine.MBlock(
+                    kind: machine.Body(block: 2),
+                    ops: [
+                        machine.Term,
+                        machine.Expect(loc: machine.Reg(machine.RDI), name: 0),
+                        machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDI)),
+                        machine.Imm(dst: machine.RDX, bits: 0),
+                        machine.Ret,
+                    ],
+                ),
+            ],
+            body: [1u64, 2, 3],
+            params: [
+                ir.Range(start: 0, len: 1),
+                ir.Range(start: 1, len: 0),
+                ir.Range(start: 1, len: 0),
+            ],
+            homes: [machine.Reg(machine.RDI)],
+            frame: 16,
+            status: 0,
+        )
+    }
+    assert(direct_check.plan(self_ir, self_plan(false)) == Ok(()))
+    assert(
+        direct_check.plan(self_ir, self_plan(true))
+            == Error(direct_check.Contents(block: 2, op: 1, want: 0, have: 18446744073709551615)),
+    )
+
+    // Two-block cycle: backedge b2 -> b1 clobbers v0, invalidating both b1 (block 2) and
+    // b2 (block 3) on pass 1; deterministic ascending order must report block 2 first.
+    let cycle_ir = load(
+        #|graph v1
+        #|values 1
+        #|b0(v0):
+        #|  jump b1
+        #|b1:
+        #|  branch v0, b2, b3
+        #|b2:
+        #|  branch v0, b1, b3
+        #|b3:
+        #|  return v0
+        #|
+        ,
+    )
+    let cycle_plan = fn(clobber: bool, bad_target: bool) -> machine.Plan {
+        let mut b2_ops: List[machine.Op] = [
+            machine.Term,
+            machine.Expect(loc: machine.Reg(machine.RDI), name: 0),
+            machine.Test(machine.RDI),
+            machine.Branch(
+                cond: machine.Equal,
+                to: if bad_target { 99 } else { 4 },
+            ),
+        ]
+        if clobber {
+            list.push(mut b2_ops, machine.Imm(dst: machine.RDI, bits: 7))
+        }
+        list.push(mut b2_ops, machine.Jump(to: 2))
+        machine.Plan(
+            blocks: [
+                machine.MBlock(
+                    kind: machine.Entry,
+                    ops: [
+                        machine.Enter(bytes: 16),
+                        machine.Status(code: 0),
+                        machine.Jump(to: 1),
+                    ],
+                ),
+                machine.MBlock(
+                    kind: machine.Body(block: 0),
+                    ops: [machine.Term, machine.Jump(to: 2)],
+                ),
+                machine.MBlock(
+                    kind: machine.Body(block: 1),
+                    ops: [
+                        machine.Term,
+                        machine.Expect(loc: machine.Reg(machine.RDI), name: 0),
+                        machine.Test(machine.RDI),
+                        machine.Branch(cond: machine.Equal, to: 4),
+                        machine.Jump(to: 3),
+                    ],
+                ),
+                machine.MBlock(kind: machine.Body(block: 2), ops: take b2_ops),
+                machine.MBlock(
+                    kind: machine.Body(block: 3),
+                    ops: [
+                        machine.Term,
+                        machine.Expect(loc: machine.Reg(machine.RDI), name: 0),
+                        machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDI)),
+                        machine.Imm(dst: machine.RDX, bits: 0),
+                        machine.Ret,
+                    ],
+                ),
+            ],
+            body: [1u64, 2, 3, 4],
+            params: [
+                ir.Range(start: 0, len: 1),
+                ir.Range(start: 1, len: 0),
+                ir.Range(start: 1, len: 0),
+                ir.Range(start: 1, len: 0),
+            ],
+            homes: [machine.Reg(machine.RDI)],
+            frame: 16,
+            status: 0,
+        )
+    }
+    assert(direct_check.plan(cycle_ir, cycle_plan(false, false)) == Ok(()))
+    assert(
+        direct_check.plan(cycle_ir, cycle_plan(true, false))
+            == Error(direct_check.Contents(block: 2, op: 1, want: 0, have: 18446744073709551615)),
+    )
+    assert(
+        direct_check.plan(cycle_ir, cycle_plan(false, true))
+            == Error(direct_check.Shape(block: 3, op: 3)),
+    )
+    Ok(())
+}
+
+@test
+fn plan_check_joins_common_and_exception_entries_across_backedges() -> Result[(), ()] {
+    // Slot(8) first gets v0 on entry to b1 (setting c.common), then b1 puts v1 into Slot(8)
+    // before entering b2 (placing Slot(8) -> v1 in c.exceptions[b2]). A backedge b3 -> b2
+    // overwrites Slot(8) with v0, which must drop the exception entry and re-dirty b2.
+    let ir_text = load(
+        #|graph v1
+        #|values 2
+        #|b0(v0, v1):
+        #|  jump b1
+        #|b1:
+        #|  jump b2
+        #|b2:
+        #|  branch v1, b3, b4
+        #|b3:
+        #|  jump b2
+        #|b4:
+        #|  return v1
+        #|
+        ,
+    )
+    let make_plan = fn(overwrite_on_backedge: bool) -> machine.Plan {
+        let shared = machine.Slot(8)
+        let mut b3_ops: List[machine.Op] = [machine.Term]
+        if overwrite_on_backedge {
+            list.push(mut b3_ops, machine.Move(dst: shared, src: machine.Reg(machine.RDI)))
+        }
+        list.push(mut b3_ops, machine.Jump(to: 3))
+        machine.Plan(
+            blocks: [
+                machine.MBlock(
+                    kind: machine.Entry,
+                    ops: [
+                        machine.Enter(bytes: 32),
+                        machine.Status(code: 0),
+                        machine.Jump(to: 1),
+                    ],
+                ),
+                machine.MBlock(
+                    kind: machine.Body(block: 0),
+                    ops: [
+                        machine.Move(dst: shared, src: machine.Reg(machine.RDI)),
+                        machine.Term,
+                        machine.Jump(to: 2),
+                    ],
+                ),
+                machine.MBlock(
+                    kind: machine.Body(block: 1),
+                    ops: [
+                        machine.Move(dst: shared, src: machine.Reg(machine.RSI)),
+                        machine.Term,
+                        machine.Jump(to: 3),
+                    ],
+                ),
+                machine.MBlock(
+                    kind: machine.Body(block: 2),
+                    ops: [
+                        machine.Term,
+                        machine.Expect(loc: shared, name: 1),
+                        machine.Move(dst: machine.Reg(machine.RAX), src: shared),
+                        machine.Test(machine.RAX),
+                        machine.Branch(cond: machine.Equal, to: 5),
+                        machine.Jump(to: 4),
+                    ],
+                ),
+                machine.MBlock(kind: machine.Body(block: 3), ops: take b3_ops),
+                machine.MBlock(
+                    kind: machine.Body(block: 4),
+                    ops: [
+                        machine.Term,
+                        machine.Expect(loc: shared, name: 1),
+                        machine.Move(dst: machine.Reg(machine.RAX), src: shared),
+                        machine.Imm(dst: machine.RDX, bits: 0),
+                        machine.Ret,
+                    ],
+                ),
+            ],
+            body: [1u64, 2, 3, 4, 5],
+            params: [
+                ir.Range(start: 0, len: 2),
+                ir.Range(start: 2, len: 0),
+                ir.Range(start: 2, len: 0),
+                ir.Range(start: 2, len: 0),
+                ir.Range(start: 2, len: 0),
+            ],
+            homes: [machine.Reg(machine.RDI), machine.Reg(machine.RSI)],
+            frame: 32,
+            status: 0,
+        )
+    }
+    assert(direct_check.plan(ir_text, make_plan(false)) == Ok(()))
+    assert(
+        direct_check.plan(ir_text, make_plan(true))
+            == Error(direct_check.Contents(block: 3, op: 1, want: 1, have: 18446744073709551615)),
+    )
+    Ok(())
+}
