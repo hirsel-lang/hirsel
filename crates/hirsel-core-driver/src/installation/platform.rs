@@ -367,7 +367,6 @@ mod tests {
             )]
             .into(),
             bindings: Default::default(),
-            extension: Default::default(),
             foreign: Default::default(),
             extension: Default::default(),
         };
