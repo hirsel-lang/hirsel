@@ -532,3 +532,76 @@ fn raw_argon2id_recomputes_the_tag_on_replay() {
         });
     }
 }
+
+#[test]
+fn recorded_derivation_refusal_replays_even_when_live_input_would_succeed() {
+    use hirsel_core_net::secret_kdf::BASE64_PARENT_MAX;
+    use hirsel_rt_host::secret::{kdf::hirsel_core_secret_derive_base64, resolve};
+    use zeroize::Zeroizing;
+
+    let mut store = Store::default();
+    let mut h = header(REVISION);
+    h.kind = TapeKind::Run(Grants::default());
+    for mode in [Mode::Record, Mode::Replay] {
+        in_task(mode == Mode::Record, &mut |context| {
+            // SAFETY: the task pins the store, policy and both inputs.
+            unsafe {
+                let (tape, _) =
+                    Tape::open(REVISION, store.dir(), b"t", mode, &h, &expect()).unwrap();
+                (*host_file::files(context)).secret_mac_tape = Some(tape.secret_mac());
+                let policy = view(b"tls_send(alpha.test)");
+                let before = (*context).available();
+                for first in [true, false] {
+                    let len = if first && mode == Mode::Record {
+                        BASE64_PARENT_MAX + 1
+                    } else {
+                        32
+                    };
+                    let grant = Granted::embedded_material(
+                        SecretPolicy::parse("tls_send(alpha.test)").unwrap(),
+                        if first { 1 } else { 2 },
+                        Zeroizing::new(vec![0xb4; len]),
+                    )
+                    .unwrap();
+                    let key = (*host_file::files(context))
+                        .registry
+                        .run_grants()
+                        .secrets()
+                        .lock()
+                        .unwrap()
+                        .register(grant.secret);
+                    let child = hirsel_core_secret_derive_base64(
+                        context,
+                        key,
+                        &view(b""),
+                        &view(b""),
+                        &policy,
+                        2,
+                    );
+                    if first {
+                        assert_eq!(
+                            (child.status, child.error, child.value, child.written),
+                            (0, IoError { tag: 1, code: 0 }, 0, 0)
+                        );
+                    } else {
+                        assert_eq!(child.error, IoError::OK);
+                        assert_eq!(
+                            resolve(context, child.value).bytes.is_some(),
+                            mode == Mode::Record
+                        );
+                        hirsel_core_secret_drop(context, child.value);
+                    }
+                    assert_eq!((*context).available(), before);
+                }
+                tape.end(&Ending::returned(&[])).unwrap();
+            }
+        });
+    }
+    let frames = tape_frames(store.file());
+    assert!(matches!(frames.as_slice(), [
+        Frame::Op { op: SECRET_KDF, out: Out { status: Status::Error { tag: 1, code: 0 }, value: 0, payload, .. }, .. },
+        Frame::Op { op: SECRET_KDF, out: Out { status: Status::Ok, value: 4, .. }, .. },
+        Frame::Take { gap: 2, point: TakePoint::Operation, count: 1, body },
+        Frame::End { gap: 0, .. }
+    ] if payload.is_empty() && matches!(body.arrival(), Arrival::Refund(Credit { counted: true, limit: 0, amount: 4176 }))));
+}

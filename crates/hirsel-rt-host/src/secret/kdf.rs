@@ -189,6 +189,47 @@ pub unsafe extern "C" fn hirsel_core_tls_derive(
     }
 }
 
+/// The result policy is fixed before admission. Only a successful delivery
+/// transfers its charge to the designation. All other exits refund both parts.
+struct SealedResult {
+    policy: SecretPolicy,
+    retained: Charge,
+    working: Charge,
+}
+
+impl SealedResult {
+    unsafe fn admit(
+        context: *mut Context,
+        policy: SecretPolicy,
+        (len, steps, working): (u64, u64, u64),
+        site: u64,
+    ) -> Result<Self, Outcome> {
+        let retained = SecretGrant::logical_size(policy.pattern_bytes(), len).ok_or(INVALID)?;
+        let total_size = retained.checked_add(working).ok_or(INVALID)?;
+        if steps != 0 && !unsafe { hirsel_rt_kernel::steps::take_many(context, steps, site) } {
+            return Err(Outcome::CANCELLED);
+        }
+        let payer = unsafe { (*context).current.payer() };
+        let mut total = admit_size(payer, Some(total_size))?;
+        let working = total.partition(working);
+        Ok(Self {
+            policy,
+            retained: total,
+            working,
+        })
+    }
+
+    unsafe fn commit(
+        self,
+        context: *mut Context,
+        bytes: Option<Arc<SecretBytes>>,
+        origin: Origin,
+    ) -> Outcome {
+        drop(self.working);
+        unsafe { store_sealed(context, self.policy, bytes, self.retained, Some(origin)) }
+    }
+}
+
 unsafe fn derive(
     context: *mut Context,
     s: u64,
@@ -211,16 +252,8 @@ unsafe fn derive(
         else {
             return INVALID;
         };
-        let (len, steps, working) = derivation.charges();
-        if steps != 0 && !hirsel_rt_kernel::steps::take_many(context, steps, site) {
-            return hirsel_rt_kernel::provider::Outcome::CANCELLED;
-        }
-        let Some(child_size) = SecretGrant::logical_size(child.pattern_bytes(), len) else {
-            return INVALID;
-        };
-        let payer = (*context).current.payer();
-        let mut charge = match admit_size(payer, child_size.checked_add(working)) {
-            Ok(charge) => charge,
+        let result = match SealedResult::admit(context, child, derivation.charges(), site) {
+            Ok(result) => result,
             Err(error) => return error,
         };
         let mode = match derivation {
@@ -237,7 +270,7 @@ unsafe fn derive(
             info_or_data,
             derivation: Some(derivation),
             #[cfg(feature = "record")]
-            child: &child,
+            child: &result.policy,
             output: None,
         };
         let mut request = Request {
@@ -250,10 +283,6 @@ unsafe fn derive(
             site,
         };
         let outcome = crate::secret::sink::drive_secret_sink(context, KDF_PROVIDER, &mut request);
-        if working != 0 {
-            payer.refund(working);
-            charge.set_bytes(child_size);
-        }
         if outcome.error.tag != 0 {
             return outcome;
         }
@@ -273,6 +302,6 @@ unsafe fn derive(
         // A replay leaves bytes absent. The sinks that can read this key
         // are themselves replay deliveries.
         let bytes = args.output;
-        store_sealed(context, child, bytes, charge, Some(origin))
+        result.commit(context, bytes, origin)
     }
 }
