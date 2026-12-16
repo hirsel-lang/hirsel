@@ -306,3 +306,17 @@ pub(crate) fn zero_part(fd: RawFd, iov: &[libc::iovec], at: i64, ring: bool) -> 
     disk_fault::raw(fault, result as i64);
     checked(result).map(|n| n as usize)
 }
+
+pub const SUPPORTS_PIPE_NOWAIT: bool = true;
+
+/// Non-blocking stream read at the current file offset without mutating `O_NONBLOCK`.
+///
+/// # Safety
+/// `fd` is open and `dst` points to `len` writable bytes pinned through the syscall.
+pub(crate) unsafe fn read_nowait(fd: RawFd, dst: *mut u8, len: usize) -> Result<isize, i32> {
+    let mut iov = libc::iovec {
+        iov_base: dst.cast(),
+        iov_len: len,
+    };
+    crate::os_net::retry(|| unsafe { libc::preadv2(fd, &mut iov, 1, -1, libc::RWF_NOWAIT) })
+}

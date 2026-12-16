@@ -1,6 +1,12 @@
-//! One helper owns the input stream. A pending read borrows no bytes from a
-//! task's stack until the scheduler delivers a fragment to that task.
+//! Direct non-blocking stdin reads with a poll/staging helper fallback. A
+//! pending read never borrows bytes from a task's stack across suspension.
+#[path = "stdin_direct.rs"]
+mod direct;
+
 use crate::{entry, provider::*};
+#[cfg(feature = "unit-check")]
+pub use direct::stats;
+use direct::{DirectRead, ReadMode, classify, read_regular_file, try_direct_nonblock};
 use hirsel_rt_kernel::tasks::Outside;
 use hirsel_rt_kernel::{
     Context,
@@ -10,11 +16,14 @@ use hirsel_rt_kernel::{
 use std::{
     collections::VecDeque,
     io,
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     ptr,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) type Until = Option<(Provider, u64, u64)>;
 const CHUNK: usize = 64 * 1024;
@@ -22,22 +31,22 @@ const CHUNK: usize = 64 * 1024;
 pub struct Stream {
     // Retain startup errors, including a closed fd 0, for the first read.
     input: Result<Arc<OwnedFd>, u32>,
+    mode: Arc<AtomicU8>,
+    #[cfg(feature = "unit-check")]
+    stats: Arc<stats::Counters>,
+    helper_started: AtomicBool,
     helper: Mutex<Option<hirsel_rt_kernel::installed::Installed<Reader>>>,
     // Taken at the run's first secret read, given back at the run's end.
     secret_terminal: Mutex<Option<SecretTerminal>>,
 }
 
-/// The first read starts this worker. Its owner closes the queue on run
-/// teardown, after any pending secret read has restored the terminal.
+/// The first parked or secret read starts this worker. Its owner closes the
+/// queue on run teardown, after any pending secret read has restored the terminal.
 struct Reader(Arc<Helper>);
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed = true;
+        self.0.lock().closed = true;
         self.0.changed();
     }
 }
@@ -45,6 +54,9 @@ impl Drop for Reader {
 struct Helper {
     changed: Notice,
     work: Condvar,
+    mode: Arc<AtomicU8>,
+    #[cfg(feature = "unit-check")]
+    stats: Arc<stats::Counters>,
     state: Mutex<State>,
 }
 
@@ -55,6 +67,10 @@ struct State {
     reading: bool,
     pending: VecDeque<Pending>,
     fragment: Option<Fragment>,
+    // Monotonic timestamp when poll() saw input readable for a direct-mode waiter.
+    ready_at: Option<u64>,
+    // Reused staging buffer for buffered reads; zeroed while idle and wiped on drop.
+    staging: Zeroizing<Vec<u8>>,
 }
 
 struct Pending {
@@ -68,8 +84,9 @@ struct Pending {
 struct Fragment {
     owner: u64,
     at: u64,
-    // Every read is wiped when dropped; a secret line must be.
+    // Every read is wiped when consumed or dropped; a secret line must be.
     result: Result<Zeroizing<Vec<u8>>, u32>,
+    len: usize,
     offset: usize,
     secret: bool,
 }
@@ -80,11 +97,41 @@ pub(crate) const BUSY: u8 = 2;
 
 impl Stream {
     pub fn new(input: io::Result<OwnedFd>) -> Self {
+        let input = input.map(Arc::new).map_err(errno);
+        let mode = input
+            .as_ref()
+            .map_or(ReadMode::Buffered, |fd| classify(fd.as_raw_fd()));
+        Self::with_mode(input, mode)
+    }
+
+    fn with_mode(input: Result<Arc<OwnedFd>, u32>, mode: ReadMode) -> Self {
         Self {
-            input: input.map(Arc::new).map_err(errno),
+            input,
+            mode: Arc::new(AtomicU8::new(mode as u8)),
+            #[cfg(feature = "unit-check")]
+            stats: Arc::new(stats::Counters::default()),
+            helper_started: AtomicBool::new(false),
             helper: Mutex::default(),
             secret_terminal: Mutex::default(),
         }
+    }
+
+    #[cfg(feature = "unit-check")]
+    pub fn stats(&self) -> stats::Snapshot {
+        self.stats.snapshot()
+    }
+
+    #[cfg(feature = "unit-check")]
+    pub fn new_buffered(input: io::Result<OwnedFd>) -> Self {
+        Self::with_mode(input.map(Arc::new).map_err(errno), ReadMode::Buffered)
+    }
+
+    fn read_mode(&self) -> ReadMode {
+        ReadMode::from_u8(self.mode.load(Ordering::Acquire))
+    }
+
+    fn demote_to_buffered(&self) {
+        self.mode.store(ReadMode::Buffered as u8, Ordering::Release);
     }
 
     fn helper(&self) -> Result<Arc<Helper>, u32> {
@@ -96,22 +143,63 @@ impl Stream {
             return Ok(Arc::clone(&helper.0));
         }
         let input = self.input.as_ref().map_err(|&code| code)?;
-        let started = Helper::start(Arc::clone(input)).map_err(errno)?;
+        let started = Helper::start(
+            Arc::clone(input),
+            Arc::clone(&self.mode),
+            #[cfg(feature = "unit-check")]
+            Arc::clone(&self.stats),
+        )
+        .map_err(errno)?;
         *helper = Some(hirsel_rt_kernel::installed::Installed::new(Reader(
             Arc::clone(&started),
         )));
+        self.helper_started.store(true, Ordering::Release);
         Ok(started)
     }
 
     #[cfg(feature = "unit-check")]
     pub fn has_fragment(&self) -> bool {
-        self.helper().is_ok_and(|helper| {
-            let state = helper.state.lock();
-            state
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .fragment
-                .is_some()
+        let helper = self
+            .helper
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        helper.as_ref().is_some_and(|installed| {
+            let state = installed.0.lock();
+            state.fragment.is_some() || state.ready_at.is_some()
         })
+    }
+
+    #[cfg(feature = "unit-check")]
+    pub fn helper_started(&self) -> bool {
+        self.helper_started.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "unit-check")]
+    pub fn staging_is_zeroed(&self) -> bool {
+        let helper = self
+            .helper
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(installed) = helper.as_ref() else {
+            return true;
+        };
+        let state = installed.0.lock();
+        if !state.staging.iter().all(|&b| b == 0) {
+            return false;
+        }
+        if let Some(part) = &state.fragment
+            && !part.secret
+            && let Ok(bytes) = &part.result
+        {
+            let consumed_zero = bytes
+                .get(..part.offset)
+                .is_none_or(|prefix| prefix.iter().all(|&b| b == 0));
+            let tail_zero = bytes
+                .get(part.len..)
+                .is_none_or(|tail| tail.iter().all(|&b| b == 0));
+            return consumed_zero && tail_zero;
+        }
+        true
     }
 }
 
@@ -133,11 +221,9 @@ impl Stream {
         if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
             return Err(refuse(NOT_TERMINAL));
         }
+        self.demote_to_buffered();
         let helper = self.helper().map_err(other)?;
-        let mut state = helper
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = helper.lock();
         if state.reading || !state.pending.is_empty() {
             return Err(refuse(BUSY));
         }
@@ -155,7 +241,8 @@ impl Stream {
             crate::term_restore::ArmError::Busy => refuse(BUSY),
             crate::term_restore::ArmError::Other(code) => other(code),
         })?;
-        state.fragment = None;
+        state.discard_fragment();
+        state.ready_at = None;
         state.pending.push_back(Pending {
             token,
             spare: crate::stdin_secret::LINE_MAX + 2,
@@ -169,11 +256,6 @@ impl Stream {
         Ok(armed)
     }
 
-    /// The line the helper edited for the secret read `token`, once it has
-    /// ended, and not when it ended after `deadline`. Delivering echoes the
-    /// Enter that ended it, then restores the modes in `armed` before the read
-    /// leaves the queue, so the flush has discarded input typed after the line
-    /// before a read behind it can start.
     pub(crate) fn take_secret(
         &self,
         token: u64,
@@ -181,17 +263,13 @@ impl Stream {
         armed: &mut Option<Box<dyn Send>>,
     ) -> Option<Result<Zeroizing<Vec<u8>>, u32>> {
         let helper = self.helper().ok()?;
-        let mut state = helper
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = helper.lock();
         if state.pending.front()?.token != token {
             return None;
         }
         let part = state.fragment.as_ref()?;
         if part.owner != token || !part.secret {
-            // Read-ahead from before the modes changed is never the line.
-            state.fragment = None;
+            state.discard_fragment();
             drop(state);
             helper.changed();
             return None;
@@ -212,15 +290,9 @@ impl Stream {
         Some(part.result)
     }
 
-    /// Ends the secret read `token` without a line; any bytes read for it go.
-    /// As for a delivery, the modes are restored before the read leaves the
-    /// queue.
     pub(crate) fn cancel_secret(&self, token: u64, armed: &mut Option<Box<dyn Send>>) {
         if let Ok(helper) = self.helper() {
-            let mut state = helper
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = helper.lock();
             armed.take();
             state.remove(token);
             drop(state);
@@ -238,7 +310,6 @@ struct SecretTerminal {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // The run ends with a secret read still pending: restore its modes.
         if let Some(terminal) = self
             .secret_terminal
             .get_mut()
@@ -254,10 +325,17 @@ impl Drop for Stream {
 }
 
 impl Helper {
-    fn start(input: Arc<OwnedFd>) -> io::Result<Arc<Self>> {
+    fn start(
+        input: Arc<OwnedFd>,
+        mode: Arc<AtomicU8>,
+        #[cfg(feature = "unit-check")] stats: Arc<stats::Counters>,
+    ) -> io::Result<Arc<Self>> {
         let helper = Arc::new(Self {
             changed: Notice::new(true)?,
             work: Condvar::new(),
+            mode,
+            #[cfg(feature = "unit-check")]
+            stats,
             state: Mutex::default(),
         });
         let worker = Arc::clone(&helper);
@@ -268,21 +346,32 @@ impl Helper {
         Ok(helper)
     }
 
+    fn read_mode(&self) -> ReadMode {
+        ReadMode::from_u8(self.mode.load(Ordering::Acquire))
+    }
+
     fn changed(&self) {
         self.work.notify_one();
         // A full notice is already readable, so the helper still sees the change.
         let _ = crate::os_net::retry(|| sys::post(self.changed.writer()));
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn run(&self, input: &OwnedFd) {
         // Bind this thread's allocator arena now, not inside a read.
         drop(std::hint::black_box(Box::new(0u8)));
         loop {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !state.closed && (state.pending.is_empty() || state.fragment.is_some()) {
+            let mut state = self.lock();
+            while !state.closed
+                && (state.pending.is_empty()
+                    || state.fragment.is_some()
+                    || state.ready_at.is_some())
+            {
                 state = self
                     .work
                     .wait(state)
@@ -311,85 +400,169 @@ impl Helper {
                 // The helper is the notice's only reader.
                 let _ = crate::os_net::retry(|| sys::take(self.changed.reader()));
             }
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.lock();
             if state.closed {
                 return;
+            }
+            if state.fragment.is_some() || state.ready_at.is_some() {
+                continue;
             }
             let Some(first) = state.pending.front() else {
                 continue;
             };
             let (owner, spare, secret) = (first.token, first.spare, first.secret.is_some());
-            let result = match poll {
-                Err(code) => Err(code as u32),
+            match poll {
+                Err(code) => state.publish_error(owner, code as u32, secret),
                 Ok(_) if fds[1].revents == 0 => continue,
-                Ok(_) => {
-                    // A secret read cannot begin while this read is outside the lock.
-                    state.reading = true;
-                    drop(state);
-                    let mut bytes = Zeroizing::new(vec![0; spare.min(CHUNK)]);
-                    let read = crate::os_net::retry(|| unsafe {
-                        libc::read(input.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len())
-                    });
-                    state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.reading = false;
-                    match read {
-                        Ok(n) => {
-                            bytes.truncate(n as usize);
-                            Ok(bytes)
-                        }
-                        // The inherited description may already be nonblocking.
-                        Err(libc::EAGAIN) => continue,
-                        Err(code) => Err(code as u32),
-                    }
+                Ok(_) if !secret && self.read_mode() != ReadMode::Buffered => {
+                    state.ready_at = Some(hirsel_rt_kernel::tasks::clock::monotonic_ns());
+                    state.signal_front();
                 }
-            };
-            let at = hirsel_rt_kernel::tasks::clock::monotonic_ns();
-            let owned = state
-                .pending
-                .front()
-                .is_some_and(|first| first.token == owner);
-            // A secret read's bytes go to its line editor, and only the ended
-            // line is delivered. Bytes for a read that has ended are wiped,
-            // never kept as read-ahead.
-            let result = match (secret, result) {
-                (true, _) if !owned => continue,
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "an owned secret read is the front one, with its editor"
-                )]
-                (true, Ok(typed)) => {
-                    let first = state.pending.front_mut().unwrap();
-                    let editor = first.secret.as_mut().unwrap();
-                    if !(editor.feed)(editor, &typed) {
-                        continue;
-                    }
-                    Ok(first.secret.take().unwrap().into_line())
+                Ok(_) => self.read_buffered(input, state, owner, spare, secret),
+            }
+        }
+    }
+
+    fn read_buffered(
+        &self,
+        input: &OwnedFd,
+        mut state: std::sync::MutexGuard<'_, State>,
+        owner: u64,
+        spare: usize,
+        secret: bool,
+    ) {
+        let want = spare.min(CHUNK);
+        let mut bytes = std::mem::take(&mut state.staging);
+        // A secret read cannot begin while this read is outside the lock.
+        state.reading = true;
+        drop(state);
+        if bytes.len() < want {
+            let need = want - bytes.len();
+            #[cfg(feature = "unit-check")]
+            if bytes.capacity() < want {
+                self.stats.add(stats::STAGING_ALLOCS, 1);
+                self.stats.add(stats::STAGING_ALLOC_BYTES, want as u64);
+            }
+            bytes.reserve_exact(need);
+            bytes.resize(want, 0);
+        }
+        #[cfg(feature = "unit-check")]
+        self.stats.add(stats::HELPER_READS, 1);
+        let read = crate::os_net::retry(|| unsafe {
+            libc::read(input.as_raw_fd(), bytes.as_mut_ptr().cast(), want)
+        });
+        let mut state = self.lock();
+        state.reading = false;
+        let at = hirsel_rt_kernel::tasks::clock::monotonic_ns();
+        let owned = state
+            .pending
+            .front()
+            .is_some_and(|first| first.token == owner);
+        match read {
+            Err(libc::EAGAIN) => state.recycle(bytes, 0),
+            Err(code) => {
+                state.recycle(bytes, 0);
+                if owned {
+                    state.publish_error(owner, code as u32, secret);
                 }
-                (_, result) => result,
-            };
-            if (!secret && result.as_ref().is_ok_and(|bytes| !bytes.is_empty())) || owned {
-                state.fragment = Some(Fragment {
-                    owner,
-                    at,
-                    result,
-                    offset: 0,
-                    secret,
-                });
-                state.signal_front();
+            }
+            Ok(n) => {
+                let n = n as usize;
+                if secret {
+                    if !owned {
+                        state.recycle(bytes, n);
+                        return;
+                    }
+                    #[expect(
+                        clippy::unwrap_used,
+                        reason = "an owned secret read is the front one, with its editor"
+                    )]
+                    let finished = {
+                        let first = state.pending.front_mut().unwrap();
+                        let editor = first.secret.as_mut().unwrap();
+                        (editor.feed)(editor, bytes.get(..n).unwrap_or_default())
+                    };
+                    state.recycle(bytes, n);
+                    if !finished {
+                        return;
+                    }
+                    #[expect(
+                        clippy::unwrap_used,
+                        reason = "an owned secret read is the front one, with its editor"
+                    )]
+                    let line = state
+                        .pending
+                        .front_mut()
+                        .unwrap()
+                        .secret
+                        .take()
+                        .unwrap()
+                        .into_line();
+                    let len = line.len();
+                    state.publish_fragment(owner, at, Ok(line), len, true);
+                } else if n != 0 || owned {
+                    state.publish_fragment(owner, at, Ok(bytes), n, false);
+                } else {
+                    state.recycle(bytes, 0);
+                }
             }
         }
     }
 }
 
 impl State {
+    fn publish_fragment(
+        &mut self,
+        owner: u64,
+        at: u64,
+        result: Result<Zeroizing<Vec<u8>>, u32>,
+        len: usize,
+        secret: bool,
+    ) {
+        self.fragment = Some(Fragment {
+            owner,
+            at,
+            result,
+            len,
+            offset: 0,
+            secret,
+        });
+        self.signal_front();
+    }
+
+    fn publish_error(&mut self, owner: u64, code: u32, secret: bool) {
+        self.publish_fragment(
+            owner,
+            hirsel_rt_kernel::tasks::clock::monotonic_ns(),
+            Err(code),
+            0,
+            secret,
+        );
+    }
+
+    fn recycle(&mut self, mut buf: Zeroizing<Vec<u8>>, used: usize) {
+        if let Some(slice) = buf.get_mut(..used) {
+            slice.zeroize();
+        }
+        if buf.len() <= CHUNK && self.staging.capacity() < buf.capacity() {
+            self.staging = buf;
+        }
+    }
+
+    fn discard_fragment(&mut self) {
+        if let Some(part) = self.fragment.take()
+            && !part.secret
+            && let Ok(mut bytes) = part.result
+        {
+            if let Some(slice) = bytes.get_mut(part.offset..part.len) {
+                slice.zeroize();
+            }
+            self.recycle(bytes, 0);
+        }
+    }
+
     fn signal_front(&self) {
-        if self.fragment.is_some()
+        if (self.fragment.is_some() || self.ready_at.is_some())
             && let Some(first) = self.pending.front()
         {
             first.outside.ready(first.token);
@@ -406,18 +579,26 @@ impl State {
         } else {
             self.pending.retain(|entry| entry.token != token);
         }
+        if self.pending.is_empty() {
+            self.ready_at = None;
+        }
         if self.fragment.as_ref().is_some_and(|part| {
-            part.owner == token
-                && (part.secret || part.result.as_ref().map_or(true, |bytes| bytes.is_empty()))
+            part.owner == token && (part.secret || part.result.is_err() || part.len == 0)
         }) {
-            self.fragment = None;
+            self.discard_fragment();
         }
         if removed_head {
             self.signal_front();
         }
     }
 
-    fn deliver(&mut self, token: u64, deadline: u64, buffer: &mut Buffer) -> Option<Outcome> {
+    fn deliver(
+        &mut self,
+        token: u64,
+        deadline: u64,
+        buffer: &mut Buffer,
+        #[cfg(feature = "unit-check")] stats: &stats::Counters,
+    ) -> Option<Outcome> {
         if self.pending.front()?.token != token {
             return None;
         }
@@ -425,35 +606,82 @@ impl State {
         if deadline != 0 && part.at > deadline {
             return None;
         }
-        let value = match &part.result {
+        let (value, finished) = match &mut part.result {
             Ok(bytes) => {
-                let source = &bytes[part.offset..];
-                let n = source.len().min(buffer.capacity - buffer.len);
+                let remaining = part.len.saturating_sub(part.offset);
+                let n = remaining.min(buffer.capacity - buffer.len);
                 if n != 0 {
-                    // SAFETY: n bytes fit the pinned buffer's spare extent.
-                    unsafe {
-                        ptr::copy_nonoverlapping(source.as_ptr(), buffer.data.add(buffer.len), n)
-                    };
-                    part.offset += n;
+                    let end = part.offset + n;
+                    if let Some(source) = bytes.get_mut(part.offset..end) {
+                        // SAFETY: n bytes fit the pinned buffer's spare extent.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                source.as_ptr(),
+                                buffer.data.add(buffer.len),
+                                n,
+                            )
+                        };
+                        source.zeroize();
+                        #[cfg(feature = "unit-check")]
+                        stats.add(stats::STAGING_COPIED_BYTES, n as u64);
+                    }
+                    part.offset = end;
                     buffer.len += n;
                 }
-                if part.offset == bytes.len() {
-                    self.fragment = None;
-                }
-                Outcome {
-                    value: n as u64,
-                    ..Outcome::default()
-                }
+                (
+                    Outcome {
+                        value: n as u64,
+                        ..Outcome::default()
+                    },
+                    part.offset == part.len,
+                )
             }
-            Err(code) => {
-                let value = other(*code);
-                self.fragment = None;
-                value
-            }
+            Err(code) => (other(*code), true),
         };
+        if finished {
+            self.discard_fragment();
+        }
         self.remove(token);
         Some(value)
     }
+}
+
+unsafe fn try_ready_direct(
+    stream: &Stream,
+    state: &mut State,
+    token: u64,
+    deadline: u64,
+    buffer: &mut Buffer,
+) -> Option<DirectRead> {
+    let mode = stream.read_mode();
+    if mode == ReadMode::Buffered
+        || !state.pending.front().is_some_and(|p| p.token == token)
+        || !state
+            .ready_at
+            .is_some_and(|at| deadline == 0 || at <= deadline)
+    {
+        return None;
+    }
+    let Ok(input) = &stream.input else {
+        return None;
+    };
+    state.ready_at = None;
+    // SAFETY: forwarded from step/abort where buffer is pinned.
+    let result = unsafe {
+        try_direct_nonblock(
+            input.as_raw_fd(),
+            mode,
+            buffer,
+            #[cfg(feature = "unit-check")]
+            &stream.stats,
+        )
+    };
+    match &result {
+        DirectRead::Done(_) => state.remove(token),
+        DirectRead::WouldBlock => {}
+        DirectRead::Unsupported => stream.demote_to_buffered(),
+    }
+    Some(result)
 }
 
 fn errno(error: io::Error) -> u32 {
@@ -502,6 +730,34 @@ fn done(outcome: Outcome) -> Step {
     }
 }
 
+unsafe fn try_direct_issue(
+    stream: &Stream,
+    fd: RawFd,
+    mode: ReadMode,
+    due: hirsel_rt_kernel::provider::deadline::Due,
+    buffer: &mut Buffer,
+) -> Option<Step> {
+    if due == hirsel_rt_kernel::provider::deadline::Due::Passed {
+        return Some(done(crate::os_net::signal(6)));
+    }
+    match unsafe {
+        try_direct_nonblock(
+            fd,
+            mode,
+            buffer,
+            #[cfg(feature = "unit-check")]
+            &stream.stats,
+        )
+    } {
+        DirectRead::Done(outcome) => Some(done(outcome)),
+        DirectRead::WouldBlock => None,
+        DirectRead::Unsupported => {
+            stream.demote_to_buffered();
+            None
+        }
+    }
+}
+
 unsafe fn step(request: *mut Request, token: u64, issue: bool) -> Step {
     // SAFETY: the adapter pins ReadRequest and the carrier, and the live OS
     // grant supplies a Stream for this run. The worker never borrows them.
@@ -517,14 +773,49 @@ unsafe fn step(request: *mut Request, token: u64, issue: bool) -> Step {
             read.deadline = due.host().unwrap_or(0);
         }
         let stream = &*(request.handle as *const Stream);
+        let input = match &stream.input {
+            Ok(input) => input,
+            Err(code) => return done(other(*code)),
+        };
+        let mode = stream.read_mode();
+        if mode == ReadMode::RegularFile {
+            if due == hirsel_rt_kernel::provider::deadline::Due::Passed {
+                return done(crate::os_net::signal(6));
+            }
+            return done(read_regular_file(
+                input.as_raw_fd(),
+                &mut request.buffer,
+                #[cfg(feature = "unit-check")]
+                &stream.stats,
+            ));
+        }
+        if issue
+            && mode != ReadMode::Buffered
+            && !stream.helper_started.load(Ordering::Acquire)
+            && let Some(step) =
+                try_direct_issue(stream, input.as_raw_fd(), mode, due, &mut request.buffer)
+        {
+            return step;
+        }
         let helper = match stream.helper() {
             Ok(helper) => helper,
             Err(code) => return done(other(code)),
         };
-        let mut state = helper
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = helper.lock();
+        let mode = stream.read_mode();
+        if issue
+            && mode != ReadMode::Buffered
+            && state.pending.is_empty()
+            && state.fragment.is_none()
+            && !state.reading
+        {
+            state.ready_at = None;
+            if let Some(step) =
+                try_direct_issue(stream, input.as_raw_fd(), mode, due, &mut request.buffer)
+            {
+                return step;
+            }
+        }
         if issue {
             state.pending.push_back(Pending {
                 token,
@@ -533,15 +824,43 @@ unsafe fn step(request: *mut Request, token: u64, issue: bool) -> Step {
                 outside: Outside::begin(),
             });
         }
-        let outcome = state
-            .deliver(token, read.deadline, &mut request.buffer)
-            .or_else(|| {
-                (due == hirsel_rt_kernel::provider::deadline::Due::Passed).then(|| {
-                    state.remove(token);
-                    crate::os_net::signal(6)
-                })
-            });
-        if issue || outcome.is_some() {
+        let mut outcome = state.deliver(
+            token,
+            read.deadline,
+            &mut request.buffer,
+            #[cfg(feature = "unit-check")]
+            &stream.stats,
+        );
+        let mut wake_helper = if issue {
+            outcome.is_none() || !state.pending.is_empty()
+        } else {
+            outcome.is_some() && !state.pending.is_empty()
+        };
+        if outcome.is_none()
+            && !issue
+            && let Some(direct) = try_ready_direct(
+                stream,
+                &mut state,
+                token,
+                read.deadline,
+                &mut request.buffer,
+            )
+        {
+            match direct {
+                DirectRead::Done(done_outcome) => {
+                    outcome = Some(done_outcome);
+                    wake_helper = !state.pending.is_empty();
+                }
+                DirectRead::WouldBlock | DirectRead::Unsupported => wake_helper = true,
+            }
+        }
+        if outcome.is_none() && due == hirsel_rt_kernel::provider::deadline::Due::Passed {
+            state.remove(token);
+            outcome = Some(crate::os_net::signal(6));
+            wake_helper = true;
+        }
+        drop(state);
+        if wake_helper {
             helper.changed();
         }
         outcome.map_or(
@@ -559,15 +878,27 @@ unsafe fn abort(request: *mut Request, token: u64, reason: u8) -> Outcome {
     // SAFETY: a pending OS read pins its stream and both operands until abort.
     unsafe {
         let request = &mut *request;
+        let stream = &*(request.handle as *const Stream);
         #[expect(clippy::unwrap_used, reason = "a pending read's issue made the helper")]
-        let helper = (&*(request.handle as *const Stream)).helper().unwrap();
-        let mut state = helper
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let helper = stream.helper().unwrap();
+        let mut state = helper.lock();
         let outcome = if reason == ABORT_DEADLINE {
             let deadline = (*request.path.cast::<ReadRequest>()).deadline;
-            state.deliver(token, deadline, &mut request.buffer)
+            state
+                .deliver(
+                    token,
+                    deadline,
+                    &mut request.buffer,
+                    #[cfg(feature = "unit-check")]
+                    &stream.stats,
+                )
+                .or_else(|| {
+                    match try_ready_direct(stream, &mut state, token, deadline, &mut request.buffer)
+                    {
+                        Some(DirectRead::Done(outcome)) => Some(outcome),
+                        _ => None,
+                    }
+                })
         } else {
             None
         }
@@ -575,6 +906,7 @@ unsafe fn abort(request: *mut Request, token: u64, reason: u8) -> Outcome {
             state.remove(token);
             crate::os_net::signal(if reason == ABORT_CANCEL { 7 } else { 6 })
         });
+        drop(state);
         helper.changed();
         outcome
     }

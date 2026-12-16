@@ -221,3 +221,11 @@ pub(crate) fn zero_part(fd: RawFd, iov: &[libc::iovec], at: i64, _ring: bool) ->
     disk_fault::raw(fault, result as i64);
     checked(result).map(|n| n as usize)
 }
+
+pub const SUPPORTS_PIPE_NOWAIT: bool = false;
+
+/// # Safety
+/// Unused on Darwin; always returns `EOPNOTSUPP`.
+pub(crate) unsafe fn read_nowait(_fd: RawFd, _dst: *mut u8, _len: usize) -> Result<isize, i32> {
+    Err(libc::EOPNOTSUPP)
+}

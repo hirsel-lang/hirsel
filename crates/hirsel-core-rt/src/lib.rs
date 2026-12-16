@@ -144,6 +144,8 @@ mod shared_select_tests;
 #[cfg(test)]
 mod sleep_subms_tests;
 #[cfg(test)]
+mod stdin_tests;
+#[cfg(test)]
 mod tcp_info_tests;
 
 #[cfg(test)]
