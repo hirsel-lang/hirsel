@@ -1,22 +1,41 @@
+type DevTemplate {
+    attempt: launcher.Attempt,
+    index: u64,
+    summary: Option[launcher.Summary],
+}
+
 type DevCheck {
+    id: u64,
+    pending: Option[DevTemplate],
+    images: List[(String, ClassImage)],
     assembly: Bytes,
     lines: List[(u32, operator.ClassLine)],
 }
 
 fn dev_excess(line: operator.ClassLine, limit: operator.ClassLine) -> Option[String] {
-    let Published(roots, count) = view line.code else {
-        return Some("class")
-    }
-    let Published(allowed, maximum) = view limit.code else {
-        return Some("class")
-    }
-    for root in roots {
-        if !list.contains(allowed, root) {
-            return Some("roots")
-        }
-    }
-    if count > maximum {
-        return Some("publications")
+    match (clone(line.code), clone(limit.code)) {
+        (Pinned(root), Pinned(held)) => {
+            if root != held {
+                return Some("recipe")
+            }
+            if plan_bytes(line.ceiling) != plan_bytes(limit.ceiling) {
+                return Some("ceiling")
+            }
+            if plan_bytes(line.delegation) != plan_bytes(limit.delegation) {
+                return Some("delegation")
+            }
+        },
+        (Published(roots, count), Published(allowed, maximum)) => {
+            for root in roots {
+                if !list.contains(allowed, root) {
+                    return Some("roots")
+                }
+            }
+            if count > maximum {
+                return Some("publications")
+            }
+        },
+        _ => return Some("class"),
     }
     for grant in line.ceiling.other {
         if !list.any(
@@ -88,18 +107,42 @@ fn dev_scope(lines: List[operator.ClassLine]) -> Result[(), Refused] {
     if let Some(why) = class_policy_refusal(lines) {
         return Error(Denied(why))
     }
+    for line in lines {
+        let Pinned(_) = view line.code else {
+            continue
+        }
+        for grant in line.ceiling.other {
+            if grant.kind == Places
+                && !list.any(
+                    lines,
+                    fn(target: operator.ClassLine) -> bool {
+                        target.param == grant.values[0u64] && option.is_some(target.delegation)
+                    },
+                ) {
+                return Error(Denied("Places `\(line.param)`: target requires approved delegation"))
+            }
+        }
+    }
     Ok(())
 }
 
 fn dev_classes(
     mut h: Host,
+    id: u64,
     key: String,
     assembly: Bytes,
     take checked: List[(u32, operator.ClassLine)],
     approved: List[operator.ClassLine],
-) -> Result[Option[launcher.Child], Refused] waits {
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
     if !dev_group(h, key) {
         return Error(Denied("invalid package dev class selection"))
+    }
+    if let Some(Some(prior)) = map.get(h.dev_checks, key) {
+        if let Some(pending) = view prior.pending {
+            list.push(mut out, Release(pending.attempt))
+        }
     }
     map.insert(mut h.dev_checks, string.from(key), None)
     if list.len(assembly) != 32u64 {
@@ -137,12 +180,240 @@ fn dev_classes(
             return Error(Denied("package dev cannot implicitly retire class `\(name)`"))
         }
     }
-    map.insert(
-        mut h.dev_checks,
-        string.from(key),
-        Some(DevCheck(assembly: clone(assembly), lines: take checked)),
+    let review = DevCheck(
+        id,
+        assembly: clone(assembly),
+        lines: take checked,
+        pending: None,
+        images: list.new(),
     )
-    Ok(None)
+    dev_next_template(mut h, key, take review, now, mut out)
+}
+
+fn dev_next_template(
+    mut h: Host,
+    key: String,
+    take review: DevCheck,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let mut next = take review
+    next.pending = None
+    for i in 0 .. list.len(next.lines) {
+        let line = view next.lines[i].1
+        let Pinned(root) = view line.code else {
+            continue
+        }
+        if list.any(
+            next.images,
+            fn(row: (String, ClassImage)) -> bool {
+                row.0 == line.param
+            },
+        ) {
+            continue
+        }
+        let g = group_row(h, key)? ?=> |_| Unknown
+        let deadline = admission_deadline(h, now) ?=> |_| Denied("admission deadline overflow")
+        let made = store.run(
+            mut h.db,
+            None,
+            store.copy_env(h.t),
+            fn(mut tx, t) -> Result[launcher.Attempt, Refused] {
+                fresh_attempt(mut tx, t)
+            },
+        )
+        let a = decided(mut h, take made)?
+        let approvals = class_approvals(
+            line.ceiling,
+            class_room(line, g.tenant, key),
+            g.packages,
+            None,
+        )
+        list.push(
+            mut out,
+            Admit(
+                group_of(key, g.incarnation),
+                a,
+                Publication(clone(root)),
+                take approvals,
+                deadline,
+            ),
+        )
+        next.pending = Some(DevTemplate(attempt: a, index: i, summary: None))
+        break
+    }
+    if option.is_none(next.pending) {
+        dev_finish(h, next.id, key, Ok(None), mut out)
+    }
+    map.insert(mut h.dev_checks, string.from(key), Some(take next))
+    Ok(())
+}
+
+fn dev_attempt(h: Host, a: launcher.Attempt) -> Option[String] {
+    for (name, selection) in h.dev_checks {
+        if let Some(review) = view selection {
+            if let Some(pending) = view review.pending {
+                if same_attempt(pending.attempt, a) {
+                    return Some(string.from(name))
+                }
+            }
+        }
+    }
+    None
+}
+
+fn dev_template_failed(
+    mut h: Host,
+    key: String,
+    why: String,
+    mut out: List[launcher.Request],
+) waits {
+    if let Some(Some(review)) = map.remove(mut h.dev_checks, key) {
+        if let Some(pending) = view review.pending {
+            list.push(mut out, Release(pending.attempt))
+        }
+        dev_finish(h, review.id, key, Error(Denied(string.from(why))), mut out)
+    }
+    map.insert(mut h.dev_checks, string.from(key), None)
+}
+
+fn dev_template_refusal(
+    line: operator.ClassLine,
+    root: Bytes,
+    summary: launcher.Summary,
+) -> Option[String] {
+    let Pinned(expected) = view line.code else {
+        return Some("expected a pinned class")
+    }
+    if expected != root {
+        return Some("admission returned another pinned recipe")
+    }
+    if let Some(b) = unapproved_binding(line.ceiling, summary.bindings) {
+        return Some("unapproved grant: \(ceiling_text(binding_scope(b)))")
+    }
+    if let Some(limit) = view line.ceiling.cores {
+        if !list.any(
+            summary.bindings,
+            fn(b: launcher.Binding) -> bool {
+                b.kind == Cores && core_count(b.values) == Some(limit.dedicated)
+            },
+        ) {
+            return Some("missing dedicated cores")
+        }
+    }
+    for grant in line.ceiling.other {
+        if !list.any(
+            summary.bindings,
+            fn(b: launcher.Binding) -> bool {
+                if b.kind == Net && grant.kind == Net && list.len(grant.values) == 1u64 {
+                    return list.contains(b.values, grant.values[0])
+                }
+                plan_bytes(binding_scope(b)) == plan_bytes(grant)
+            },
+        ) {
+            return Some("missing grant: \(ceiling_text(grant))")
+        }
+    }
+    if let Some(maximum) = line.memory {
+        if summary.root_limit > maximum {
+            return Some("the template exceeds its memory allowance")
+        }
+    }
+    None
+}
+
+fn dev_review(h: Host, key: String) -> Option[DevCheck] {
+    if let Some(review) = map.get(h.dev_checks, key) {
+        return clone(review)
+    }
+    None
+}
+
+fn dev_admitted(
+    mut h: Host,
+    key: String,
+    root: Bytes,
+    summary: launcher.Summary,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(take review) = dev_review(h, key) else {
+        return
+    }
+    let Some(pending) = view review.pending else {
+        return
+    }
+    if option.is_some(pending.summary) {
+        dev_template_failed(mut h, key, "duplicate pinned admission", mut out)
+        return
+    }
+    let line = view review.lines[pending.index].1
+    if let Some(why) = dev_template_refusal(line, root, summary) {
+        let text = "Places `\(line.param)`: \(why)"
+        dev_template_failed(mut h, key, text, mut out)
+        return
+    }
+    let a = pending.attempt
+    let mut next = clone(review)
+    next
+        .pending = Some(DevTemplate(
+        attempt: a,
+        index: pending.index,
+        summary: Some(clone(summary)),
+    ))
+    map.insert(mut h.dev_checks, string.from(key), Some(take next))
+    list.push(mut out, AssembleDescribe(a, code_prefix(h, list.new())))
+}
+
+fn dev_assembled(
+    mut h: Host,
+    key: String,
+    assembly: Bytes,
+    digest: Bytes,
+    reply: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(take review) = dev_review(h, key) else {
+        return
+    }
+    let Some(pending) = view review.pending else {
+        return
+    }
+    let Some(summary) = view pending.summary else {
+        dev_template_failed(mut h, key, "missing pinned admission", mut out)
+        return
+    }
+    let Ok(take description) = runner.decode_description(reply) else {
+        dev_template_failed(mut h, key, "invalid pinned Describe", mut out)
+        return
+    }
+    let Ok(take binding) = runner.identity_digest(description) else {
+        dev_template_failed(mut h, key, "missing pinned release identity", mut out)
+        return
+    }
+    if list.len(assembly) != 32u64
+        || description.digest != digest
+        || description.n_place != summary.n_place
+        || description.target != summary.target {
+        dev_template_failed(mut h, key, "pinned Describe does not match admission", mut out)
+        return
+    }
+    let built = template_image(
+        assembly,
+        pending.attempt,
+        summary,
+        take description,
+        take binding,
+        reply,
+    )
+    let id = review.id
+    let mut next = clone(review)
+    list.push(mut next.images, (string.from(review.lines[pending.index].1.param), take built))
+    list.push(mut out, Release(pending.attempt))
+    map.insert(mut h.dev_checks, string.from(key), None)
+    if let Error(why) = dev_next_template(mut h, key, take next, now, mut out) {
+        dev_finish(h, id, key, Error(take why), mut out)
+    }
 }
 
 fn dev_class_selection(
@@ -153,6 +424,9 @@ fn dev_class_selection(
     if let Some(selection) = map.get(h.dev_checks, key) {
         let Some(review) = view selection else {
             return Error(Denied("package dev classes require approval"))
+        }
+        if option.is_some(review.pending) {
+            return Error(Denied("package dev pinned admission is incomplete"))
         }
         if review.assembly != digest {
             return Error(Denied("package dev class selection names another image"))
@@ -172,6 +446,24 @@ fn dev_class_changes(
 ) -> Result[bool, Refused] waits {
     let live = live_classes(h, key)?
     for (name, row) in live {
+        if let Pinned(_) = view row.code {
+            let Some(held) = view row.image else {
+                return Ok(true)
+            }
+            let Some(Some(review)) = map.get(h.dev_checks, key) else {
+                return Ok(true)
+            }
+            if !list.any(
+                review.images,
+                fn(entry: (String, ClassImage)) -> bool {
+                    entry.0 == name
+                        && entry.1.assembly == held.assembly
+                        && entry.1.digest == held.digest
+                },
+            ) {
+                return Ok(true)
+            }
+        }
         if !list.any(
             checked,
             fn(entry: (u32, operator.ClassLine)) -> bool {
@@ -195,16 +487,36 @@ fn dev_install_classes(
         return Ok(())
     }
     class_needs_stream(h)?
+    let Some(take review) = dev_review(h, key) else {
+        return Error(Denied("package dev classes require approval"))
+    }
+    let images = clone(review.images)
     let made = {
         let t = view h.t
         store.run(
             mut h.db,
             None,
-            (store.copy_env(t), store.copy_env(key), store.copy_env(checked)),
+            (
+                store.copy_env(t),
+                store.copy_env(key),
+                store.copy_env(checked),
+                store.copy_env(images),
+            ),
             fn(mut tx, e) -> Result[(), Refused] {
                 for (slot, line) in e.2 {
                     let id = ClassId(hub: string.from(e.1), param: string.from(line.param))
-                    class_put(mut tx, e.0, id, approved_line(line), None)?
+                    let mut built: Option[ClassImage] = None
+                    if let Pinned(_) = view line.code {
+                        for (param, image) in e.3 {
+                            if param == line.param {
+                                built = Some(clone(image))
+                            }
+                        }
+                        if option.is_none(built) {
+                            return Error(Missing("pinned class admission"))
+                        }
+                    }
+                    class_put(mut tx, e.0, id, approved_line(line), built)?
                     let mut row = st(store.fetch(tx, e.0.classes, id))? ?=> |_| Unknown
                     row.slot = slot
                     st(store.put(mut tx, e.0.classes, id, take row))?

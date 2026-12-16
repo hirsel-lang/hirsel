@@ -229,13 +229,11 @@ fn dev_lines(root: &Path) -> Result<Vec<crate::operator::ClassLine>, String> {
         .check(&capture, &selection)
         .map_err(|d| d.to_string())?;
     let capture = evaluator.revalidate(&plan).map_err(|d| d.to_string())?;
-    super::dev_class_lines(&plan, &capture, "hub").map_err(|e| e.to_string())
+    super::dev_class_lines(&plan, &capture, "hub", &Default::default()).map_err(|e| e.to_string())
 }
 
 /// A dev session reviews and its Catalog installs exactly the lines a release of the same App
-/// registers, so an approval in dev covers what the hosted rules check; a Pinned class, which
-/// needs an attested recipe, and a Hub that delegates the Places parameter of a class it
-/// manages are refused by name, in dev and release alike.
+/// registers. Refuse an unbound pin and a Hub grant that collides with its managed parameter.
 #[test]
 fn dev_class_lines_are_the_release_lines() {
     let p = classes_project(false);
@@ -335,7 +333,10 @@ fn dev_class_lines_are_the_release_lines() {
 
     let pinned = classes_project(true);
     let err = dev_lines(pinned.path()).unwrap_err();
-    assert!(err.contains("Places `fixed`: a Pinned class"), "{err}");
+    assert!(
+        err.contains("Places `fixed`: missing attested recipe for room"),
+        "{err}"
+    );
 
     let delegated = classes_project(false);
     let manifest = delegated.path().join("hub/hirsel.hcfg");

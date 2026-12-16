@@ -285,35 +285,38 @@ pub(super) fn assemble<'a>(
     if let Some(store) = source_store {
         native.cas = store;
     }
-    let executable = hub
-        .as_ref()
-        .map(|_| verified.describe_executable(&lease))
+    let executable = (hub.is_some() || describe)
+        .then(|| verified.describe_executable(&lease))
         .transpose()
         .map_err(native_assembly_failure)?;
-    let describe_hub = |image: &Path, digest| {
-        hub.as_ref()
-            .zip(executable)
-            .map(|(hub, bind)| {
-                let len = image.metadata().map_err(|why| unassembled(&why))?.len();
-                if len > hub.image_bytes {
-                    return Err(Failure::ImageFull(hub.image_bytes));
-                }
-                let answer = describe_template(
-                    bind(digest),
-                    root,
-                    digest,
-                    launch_allowance,
-                    &installed.libexec("pack_host"),
-                    staging.path(),
-                    cancel,
-                    deadline,
-                    ad.diagnostics_bytes as usize,
-                    Some(hub),
-                    ad.limits.decoded_bytes as u64,
-                )?;
-                Ok::<_, Failure>((len, recipe_bytes, answer))
-            })
-            .transpose()
+    let inspect = |image: &Path, digest| {
+        let Some(bind) = executable else {
+            return Ok((None, None));
+        };
+        let len = image.metadata().map_err(|why| unassembled(&why))?.len();
+        if let Some(hub) = &hub
+            && len > hub.image_bytes
+        {
+            return Err(Failure::ImageFull(hub.image_bytes));
+        }
+        let answer = describe_template(
+            bind(digest),
+            root,
+            digest,
+            launch_allowance,
+            &installed.libexec("pack_host"),
+            staging.path(),
+            cancel,
+            deadline,
+            ad.diagnostics_bytes as usize,
+            hub.as_ref(),
+            ad.limits.decoded_bytes as u64,
+        )?;
+        if hub.is_some() {
+            Ok((Some((len, recipe_bytes, answer)), None))
+        } else {
+            Ok((None, Some(answer)))
+        }
     };
     publish_locked()?;
     within_deadline()?;
@@ -335,8 +338,9 @@ pub(super) fn assemble<'a>(
                 .map_err(|e| unassembled(&e))?;
         }
         within_deadline()?;
-        let hub_image = describe_hub(&ad.records.image_path(record.digest), record.digest)?;
-        return Ok((note(&record, hub_image, None)?, guard));
+        let (hub_image, description) =
+            inspect(&ad.records.image_path(record.digest), record.digest)?;
+        return Ok((note(&record, hub_image, description)?, guard));
     }
     let library = if native.codegen.optimized() {
         installed
@@ -371,8 +375,9 @@ pub(super) fn assemble<'a>(
                     .map_err(|e| unassembled(&e))?;
             }
             within_deadline()?;
-            let hub_image = describe_hub(&ad.records.image_path(record.digest), record.digest)?;
-            Ok((note(&record, hub_image, None)?, guard))
+            let (hub_image, description) =
+                inspect(&ad.records.image_path(record.digest), record.digest)?;
+            Ok((note(&record, hub_image, description)?, guard))
         }
         Err(product) => {
             let record = product
@@ -385,7 +390,7 @@ pub(super) fn assemble<'a>(
                     .map_err(|e| unassembled(&e))?;
             }
             let image = fs::read(&product.executable).map_err(|e| unassembled(&e))?;
-            let hub_image = describe_hub(&product.executable, record.digest)?;
+            let (hub_image, description) = inspect(&product.executable, record.digest)?;
             let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
             within_deadline()?;
             ad.records
@@ -393,7 +398,7 @@ pub(super) fn assemble<'a>(
                 .map_err(|e| unassembled(&e))?;
             within_deadline()?;
             drop(lease);
-            Ok((note(&record, hub_image, None)?, guard))
+            Ok((note(&record, hub_image, description)?, guard))
         }
     }
 }

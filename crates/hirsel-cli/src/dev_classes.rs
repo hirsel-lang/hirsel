@@ -76,9 +76,17 @@ pub(super) fn widened(checked: &ClassLine, approved: Option<&ClassLine>) -> Vec<
                 fields.push("publications");
             }
         }
+        (Code::Pinned(root), Code::Pinned(held)) => {
+            if root != held {
+                fields.push("recipe");
+            }
+        }
         _ => return vec!["class"],
     }
-    if ceiling_widens(&checked.ceiling, &approved.ceiling) {
+    let pinned = matches!(checked.code, Code::Pinned(_));
+    if (pinned && checked.ceiling != approved.ceiling)
+        || ceiling_widens(&checked.ceiling, &approved.ceiling)
+    {
         fields.push("ceiling");
     }
     if checked.children > approved.children {
@@ -107,7 +115,9 @@ pub(super) fn widened(checked: &ClassLine, approved: Option<&ClassLine>) -> Vec<
     if checked.retire != approved.retire {
         fields.push("retire");
     }
-    if let Some(requested) = &checked.delegation
+    if pinned && checked.delegation != approved.delegation {
+        fields.push("delegation");
+    } else if let Some(requested) = &checked.delegation
         && approved.delegation.as_ref().is_none_or(|held| {
             requested.depth > held.depth
                 || requested.births > held.births
@@ -197,12 +207,14 @@ impl Review {
         let mut out = Vec::new();
         for (member, lines) in &self.pending {
             for line in lines {
-                let (roots, publications) = match &line.code {
-                    Code::Published(roots, n) => (roots.len(), *n),
-                    Code::Pinned(_) => (0, 0),
+                let code = match &line.code {
+                    Code::Published(roots, n) => format!("roots={} publications={n}", roots.len()),
+                    Code::Pinned(root) => {
+                        format!("pinned recipe={}", hirsel_core_ids::hex::encode(root))
+                    }
                 };
                 out.push(format!(
-                    "{member}/{}: roots={roots} publications={publications} children={} memory={} retire={:?} room={:?} fork={} origin={:?} asset_bytes={} net_allowances={:?} delegation={:?} ceiling=[{}]",
+                    "{member}/{}: {code} children={} memory={} retire={:?} room={:?} fork={} origin={:?} asset_bytes={} net_allowances={:?} delegation={:?} ceiling=[{}]",
                     line.param,
                     line.children,
                     line.memory.map_or("default".into(), |m| m.to_string()),

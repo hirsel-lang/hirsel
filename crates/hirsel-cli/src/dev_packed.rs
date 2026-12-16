@@ -524,7 +524,7 @@ impl<'a> Supervisor<'a> {
             self.catalog.state(self.directory),
             self.catalog.places,
             self.options.platform_host.clone(),
-            (self.options.timing, self.options.retired_code_bytes),
+            (self.options.timing, self.options.policy),
             self.telemetry.clone(),
         );
         let name = self.options.name.clone();
@@ -536,14 +536,14 @@ impl<'a> Supervisor<'a> {
         let history = self.history.clone();
         let answer = self.catalog.run(true, move |held| {
             if held.packed.is_none() {
-                let (compiler, state, places, program, (timing, retired), telemetry) = start;
+                let (compiler, state, places, program, (timing, policy), telemetry) = start;
                 let started = Packed::start(
                     compiler,
                     &state,
                     places,
                     program.as_deref(),
                     timing,
-                    retired,
+                    policy,
                     telemetry,
                 );
                 held.packed = Some(started.map_err(|error| io::Error::other(error.to_string()))?);
@@ -580,7 +580,8 @@ impl<'a> Supervisor<'a> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (name, assembly) = (self.options.name.clone(), host.assembly);
-        self.packed(move |packed| packed.classes(&name, assembly, &checked, stopped))?;
+        let recipes = self.options.recipes.clone();
+        self.packed(move |packed| packed.classes(&name, assembly, &checked, &recipes, stopped))?;
         Ok(())
     }
 

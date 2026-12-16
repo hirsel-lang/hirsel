@@ -237,3 +237,47 @@ fn an_approval_records_only_pending_members() {
     assert_eq!(record.approvals, 1);
     assert_eq!(record.lines["hub"], asked[1].1);
 }
+
+#[test]
+fn pinned_review_binds_the_recipe_and_delegated_target() {
+    let mut record = Held::default();
+    let mut manager = line("workers");
+    manager.code = Code::Pinned([0x42; 32]);
+    manager.ceiling.other = vec![CeilingBinding {
+        kind: GrantKind::Places,
+        parameter: Some("parts".into()),
+        values: vec!["pieces".into()],
+    }];
+    let review = Review::new(&record, &requests(vec![manager.clone()])).unwrap();
+    assert!(
+        review.event()["lines"][0]
+            .as_str()
+            .unwrap()
+            .contains(&"42".repeat(32))
+    );
+    settle(&review, &mut record, prompt("approve\n"), quiet).unwrap();
+    assert!(
+        Review::new(&record, &requests(vec![manager.clone()]))
+            .unwrap()
+            .is_clear()
+    );
+    for field in ["recipe", "ceiling"] {
+        let mut changed = manager.clone();
+        if field == "recipe" {
+            changed.code = Code::Pinned([0x43; 32]);
+        } else {
+            changed.ceiling.other[0].values[0] = "other".into();
+        }
+        let next = Review::new(&record, &requests(vec![changed])).unwrap();
+        assert_eq!(next.widened[0].field, field);
+        let stale = Answer::<Empty, Sink>::Digest(review.digest.clone());
+        assert!(
+            settle(&next, &mut record, stale, quiet)
+                .unwrap_err()
+                .to_string()
+                .contains("names another review")
+        );
+        assert_eq!(record.lines["hub"], [manager.clone()]);
+        assert_eq!(record.approvals, 1);
+    }
+}

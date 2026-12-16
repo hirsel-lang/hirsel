@@ -111,7 +111,7 @@ flags! {
     InspectStd ["--std"] => "Inspect the source standard library from --libraries or the bundled sources.";
     InspectDriver ["--driver"] => "Show the driver the program selects: its entry, exports, resolved client references, phases, provider and grants.";
     InspectCore ["--core"] => "Inspect core declarations from --libraries or the bundled sources.";
-    MemberRecipe ["--recipe"] "MEMBER=HASH" => "Bind one release recipe slot to a 64-digit lowercase hexadecimal hash. Repeat once per slot; a bare HASH binds the only slot of a one-slot release.";
+    MemberRecipe ["--recipe"] "MEMBER=HASH" => "Bind a release slot or pinned dev template key to a 64-digit lowercase hexadecimal hash. Repeat once per key. A single-slot deploy also accepts a bare HASH.";
     Recipe ["--recipe"] "HASH" => "Assemble an existing recipe in --code-store.";
     CodeStore ["--code-store"] "DIR" => "Select the immutable code store.";
     Control ["--control"] "SOCKET" => "Launcher control socket.";
@@ -390,7 +390,7 @@ flags! {
     DevPort ["--port"] "PORT" => "Bind the public listener for one Place on 127.0.0.1 (default port 0).";
     DevMember ["--member"] "KEY" => "Select this App member key. dev and build accept it repeated.";
     DevAttach ["--attach"] "CONSUMER/SLOT=ADDRESS" => "Deliver a running service at ADDRESS (http://, tcp:// or udp:// HOST:PORT) to this declared App input instead of starting its provider. Repeat for more inputs.";
-    DevApproveClasses ["--approve-classes"] "DIGEST" => "Approve the App classes of the pending class review with this digest: their package roots, grant ceilings and limits.";
+    DevApproveClasses ["--approve-classes"] "DIGEST" => "Approve the App classes of the pending class review with this digest: their recipes, package roots, grant ceilings, delegation and limits.";
     DevDisconnected ["--disconnected"] => "Start no local provider for App inputs: optional inputs stay unbound and a required one refuses.";
     Place ["--place"] => "Create a Runner Place with a local issuer, blobs, and a browser client.";
     Link ["--link"] => "Bind a loopback byte relay for hirsel dev on an OS-assigned port.";

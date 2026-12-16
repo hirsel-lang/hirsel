@@ -139,13 +139,13 @@ impl Launcher<DevImages> {
         compiler: hirsel_core_ids::CompilerIdentity,
         state: &Path,
         program: PathBuf,
+        policy: crate::launch_settings::HostPolicy,
         (members, headroom): (u64, super::approval::Headroom),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if members == 0 {
             return Err("a package dev session has at least one member".into());
         }
         let mut settings = crate::launch_settings::Assignments::default();
-        let policy = crate::launch_settings::HostPolicy::resolve(&mut settings, None)?;
         let limits = admit::launcher_envelope(&mut settings, None)?;
         let bounds = crate::operator_cli::bounds::to_wire(&limits, policy, state)?;
         let profile = loopback::profile(&mut settings)?;

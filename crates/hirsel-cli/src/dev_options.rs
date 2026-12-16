@@ -11,7 +11,7 @@ pub(super) struct Options {
     pub(super) build_root: Option<u64>,
     /// The release memory a checked App's `app.limits` admits for this Place.
     pub(super) release_memory: Option<u64>,
-    pub(super) retired_code_bytes: u64,
+    pub(super) policy: crate::launch_settings::HostPolicy,
     net: bool,
     pub(super) exec: Vec<String>,
     pub(super) arguments: Vec<String>,
@@ -32,6 +32,8 @@ pub(super) struct Options {
     /// The class lines an App Hub member's checked plan requests, each within the developer's
     /// approval.
     pub(super) classes: Vec<crate::operator::ClassLine>,
+    /// The attested templates bound for this session.
+    pub(super) recipes: hirsel_cli_launcher::operator_cli::config::DevRecipes,
 }
 
 impl Options {
@@ -45,6 +47,7 @@ impl Options {
     ) -> Result<Self, Error> {
         use crate::launch_settings as settings;
         let mut settings = settings::Assignments::default();
+        let mut host = settings::Assignments::default();
         let mut timing_file = None;
         let (mut provider, mut approval) = (None, None);
         for option in &invocation.options {
@@ -59,15 +62,27 @@ impl Options {
                         hirsel_config_schema::host_v1::DevSession,
                     >(Path::new(path))?);
                 }
-                Opt::Setting(assignment) => settings.insert(assignment)?,
+                Opt::Setting(assignment) => {
+                    let key = assignment.split_once('=').map(|(key, _)| key);
+                    if [
+                        settings::MODULE_RETIRED,
+                        settings::PLACE_IMAGE_BYTES,
+                        settings::PLACE_PUBLISH_MEMORY,
+                    ]
+                    .iter()
+                    .any(|field| Some(field.key) == key)
+                    {
+                        host.insert(assignment)?;
+                    } else {
+                        settings.insert(assignment)?;
+                    }
+                }
                 _ => {}
             }
         }
         let mut options = Self {
             release_memory: None,
-            retired_code_bytes: settings
-                .number(settings::MODULE_RETIRED)?
-                .unwrap_or_else(|| settings::MODULE_RETIRED.default.unwrap()),
+            policy: settings::HostPolicy::resolve(&mut host, None)?,
             timing: DevTiming::resolve(
                 &mut settings,
                 timing_file.as_ref().and_then(|s| s.host.dev.as_ref()),
@@ -97,6 +112,7 @@ impl Options {
             driver: super::driver::DriverInputs::read(provider, approval)?,
             compiler,
             app: None,
+            recipes: Default::default(),
             classes: Vec::new(),
         };
         for option in invocation.options.iter().cloned() {
@@ -109,6 +125,8 @@ impl Options {
                 | Opt::DevRecord
                 | Opt::DriverProvider(_)
                 | Opt::DriverApproval(_)
+                | Opt::MemberRecipe(_)
+                | Opt::CodeStore(_)
                 | Opt::DevApproveClasses(_) => {
                     continue;
                 }

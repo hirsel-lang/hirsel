@@ -138,6 +138,7 @@ fn plan(
                 compiler,
                 &invocation,
                 &app,
+                &capture,
             )?));
         }
         return app_plan(compiler, &invocation, &app, &capture).map(Served::Places);
@@ -252,6 +253,13 @@ fn refuse_app_inputs(invocation: &Request<Opt>) -> Result<(), Error> {
     if invocation
         .options
         .iter()
+        .any(|o| matches!(o, Opt::MemberRecipe(_) | Opt::CodeStore(_)))
+    {
+        return Err("--recipe and --code-store require an App with pinned Place classes".into());
+    }
+    if invocation
+        .options
+        .iter()
         .any(|o| matches!(o, Opt::DevApproveClasses(_)))
     {
         return Err("--approve-classes approves the classes of an App (app.hirsel)".into());
@@ -275,9 +283,6 @@ fn app_plan(
     let mut members = Vec::new();
     for m in &session.members {
         let mut member = lower_place(compiler, invocation, app, &workspace, m, &mut outputs)?;
-        member.options.classes =
-            hirsel_cli_launcher::operator_cli::config::dev_class_lines(app, capture, &m.key)
-                .map_err(|why| app_refusal(&m.key, &why.to_string()))?;
         for a in &m.args {
             let e = match a {
                 ServiceArg::ArgText(text) => {
@@ -324,12 +329,48 @@ fn app_plan(
         }
     }
     single_place_options(members.len(), invocation)?;
-    let state = share_catalog(&workspace, &app.key, &mut members)?;
-    approve_classes(invocation, &members, state)?;
+    prepare_catalog(invocation, app, capture, &workspace, &mut members)?;
     Ok(Plan {
         members,
         edges: Vec::new(),
     })
+}
+
+/// Bind and review all selected Place classes before starting any Place, program or tool.
+fn prepare_catalog<'a>(
+    invocation: &Request<Opt>,
+    app: &CheckedPlan,
+    capture: &Capture,
+    workspace: &Path,
+    members: impl IntoIterator<Item = &'a mut Member>,
+) -> Result<(), Error> {
+    let bindings = invocation.options.iter().filter_map(|o| match o {
+        Opt::MemberRecipe(text) => Some(text.as_str()),
+        _ => None,
+    });
+    let store = invocation.options.iter().find_map(|o| match o {
+        Opt::CodeStore(path) => Some(Path::new(path)),
+        _ => None,
+    });
+    let recipes =
+        hirsel_cli_launcher::operator_cli::config::DevRecipes::open(app, capture, bindings, store)
+            .map_err(|why| app_refusal(&app.key, &why.to_string()))?;
+    let mut members = members.into_iter().collect::<Vec<_>>();
+    for member in &mut members {
+        member.options.recipes = recipes.clone();
+        member.options.classes = hirsel_cli_launcher::operator_cli::config::dev_class_lines(
+            app,
+            capture,
+            &member.options.name,
+            &recipes,
+        )
+        .map_err(|why| app_refusal(&member.options.name, &why.to_string()))?;
+    }
+    if members.is_empty() {
+        return Ok(());
+    }
+    let state = share_catalog(workspace, &app.key, &mut members)?;
+    approve_classes(invocation, &members, state)
 }
 
 /// Review every selected Hub member's requested class lines against the developer's approval
@@ -338,7 +379,7 @@ fn app_plan(
 /// prompt on a terminal.
 fn approve_classes(
     invocation: &Request<Opt>,
-    members: &[Member],
+    members: &[&mut Member],
     state: PathBuf,
 ) -> Result<(), Error> {
     use super::classes::{Answer, CatalogRecord, Review, settle};
@@ -375,12 +416,11 @@ fn approve_classes(
 /// Give each selected Place member of App `app` in `workspace` its own dev state root in the
 /// App's home, and the session one Catalog they share, with a Place for each. Returns the
 /// Catalog's state directory.
-fn share_catalog<'m>(
+fn share_catalog(
     workspace: &Path,
     app: &str,
-    members: impl IntoIterator<Item = &'m mut Member>,
+    members: &mut [&mut Member],
 ) -> Result<PathBuf, Error> {
-    let members: Vec<&mut Member> = members.into_iter().collect();
     let fresh = members.iter().any(|m| m.options.fresh);
     let home = Arc::new(directory::AppHome::open(workspace, app, fresh)?);
     let keys: Vec<(String, PathBuf)> = members
@@ -392,7 +432,7 @@ fn share_catalog<'m>(
         .map(|(k, p)| (k.as_str(), p.as_path()))
         .collect();
     let shares = super::packed::AppMember::allocate(&home, &keys);
-    for (member, share) in members.into_iter().zip(shares) {
+    for (member, share) in members.iter_mut().zip(shares) {
         member.options.app = Some(share);
     }
     Ok(home.catalog())

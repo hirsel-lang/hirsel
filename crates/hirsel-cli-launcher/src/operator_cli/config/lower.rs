@@ -267,13 +267,106 @@ fn class(fact: &Fact, package: h::Package) -> Result<Class, Error> {
     })
 }
 
-/// The hosted lines of the classes Hub `member` of a checked dev plan declares, lowered as a
-/// release lowers them. A dev session runs only Published classes: a Pinned template needs an
-/// attested recipe.
+/// Immutable template bindings shared by all Place members of one dev session.
+/// Each root is read before review and then admitted by the launcher under its class policy.
+#[derive(Clone, Default)]
+pub struct DevRecipes {
+    roots: BTreeMap<String, hirsel_core_ids::ContentHash>,
+    pub(crate) store: Option<hirsel_core_driver::code_store::CodeStore>,
+}
+
+impl DevRecipes {
+    pub fn open<'a>(
+        plan: &CheckedPlan,
+        capture: &Capture,
+        bindings: impl Iterator<Item = &'a str>,
+        directory: Option<&Path>,
+    ) -> Result<Self, Error> {
+        use hirsel_core_driver::{code_admission::read_stored_recipe, code_store::CodeStore};
+        use hirsel_core_ir::release_recipe::{Role, Serve};
+        let mut roots = BTreeMap::new();
+        for binding in bindings {
+            let (key, hash) = binding
+                .split_once('=')
+                .ok_or("--recipe requires MEMBER=HASH")?;
+            let root = hirsel_core_driver::native::recipe_build::parse_root(hash)?;
+            if roots.insert(key.to_owned(), root).is_some() {
+                return Err(format!("duplicate --recipe binding for {key}").into());
+            }
+        }
+        let templates = plan
+            .own
+            .configuration
+            .iter()
+            .filter(|f| f.kind == Kind::Class && f.required)
+            .map(|f| (f.peer.as_str(), f))
+            .collect::<BTreeMap<_, _>>();
+        for key in roots.keys() {
+            if !templates.contains_key(key.as_str()) {
+                return Err(format!("no selected pinned template named {key}").into());
+            }
+        }
+        if templates.is_empty() {
+            if directory.is_some() {
+                return Err("--code-store requires a pinned template".into());
+            }
+            return Ok(Self::default());
+        }
+        let store = match directory {
+            Some(path) => CodeStore::new(path),
+            None => CodeStore::cache(&hirsel_config_schema::user_config::compiler_store()?)?,
+        };
+        let limits = crate::launcher::admit::launcher_envelope(&mut Default::default(), None)?;
+        for (key, fact) in templates {
+            let root = roots.get(key).ok_or_else(|| missing_recipe(fact))?;
+            let recipe = read_stored_recipe(&store, *root, &limits)
+                .map_err(|why| format!("template {key} recipe {root}: {why}"))?;
+            if recipe.launch.target != hirsel_core_driver::host::HOST_TARGET.triple() {
+                return Err(
+                    format!("template {key}: attested recipe cannot run on this host").into(),
+                );
+            }
+            let package = captured_manifest(capture, &fact.selector)?.0;
+            let major = package.version.split('.').next().unwrap_or_default();
+            if !recipe.serve().is_some_and(|serve| {
+                matches!(serve.role, Role::Serve(Serve::Place(_)))
+                    && serve
+                        .identity
+                        .definition
+                        .0
+                        .package
+                        .package_is(&package.name, major)
+            }) {
+                return Err(format!(
+                    "template {key}: recipe does not serve Place package {}",
+                    package.name
+                )
+                .into());
+            }
+        }
+        Ok(Self {
+            roots,
+            store: Some(store),
+        })
+    }
+
+    pub(crate) fn contains(&self, root: hirsel_core_ids::ContentHash) -> bool {
+        self.roots.values().any(|r| *r == root)
+    }
+}
+
+fn missing_recipe(fact: &Fact) -> String {
+    format!(
+        "Places `{}`: missing attested recipe for {}; pass --recipe {}=HASH",
+        fact.slot, fact.peer, fact.peer
+    )
+}
+
 pub fn dev_class_lines(
     plan: &CheckedPlan,
     capture: &Capture,
     member: &str,
+    recipes: &DevRecipes,
 ) -> Result<Vec<ClassLine>, Error> {
     let mut classes = plan.own.classes_for(member).peekable();
     if classes.peek().is_none() {
@@ -293,15 +386,17 @@ pub fn dev_class_lines(
     classes
         .map(|fact| {
             refuse_managed_delegation(&hub, &fact.slot)?;
-            if fact.required {
-                return Err(format!(
-                    "Places `{}`: a Pinned class needs an attested recipe; dev runs Published classes",
-                    fact.slot
-                )
-                .into());
-            }
             let class = class(fact, captured_manifest(capture, &fact.selector)?.0)?;
-            class_line(&class, published(&class)?)
+            let code = if class.pinned {
+                let root = recipes
+                    .roots
+                    .get(&class.template)
+                    .ok_or_else(|| missing_recipe(fact))?;
+                crate::operator::Code::Pinned(root.0)
+            } else {
+                published(&class)?
+            };
+            class_line(&class, code)
         })
         .collect()
 }

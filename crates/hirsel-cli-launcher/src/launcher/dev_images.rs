@@ -42,9 +42,9 @@ impl Launcher<DevImages> {
     pub(super) fn package_dev(
         compiler: CompilerIdentity,
         state: &Path,
+        policy: crate::launch_settings::HostPolicy,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut settings = crate::launch_settings::Assignments::default();
-        let policy = crate::launch_settings::HostPolicy::resolve(&mut settings, None)?;
         let limits = admit::launcher_envelope(&mut settings, None)?;
         let mut launcher = Self::new_with(
             state,
@@ -140,7 +140,8 @@ mod tests {
     };
 
     fn open(state: &Path) -> Launcher<DevImages> {
-        let mut launcher = Launcher::package_dev(hirsel_compiler_id::IDENTITY, state).unwrap();
+        let mut launcher =
+            Launcher::package_dev(hirsel_compiler_id::IDENTITY, state, Default::default()).unwrap();
         launcher
             .supervisor
             .supervise_dev_pack_host("/bin/false".into(), state.into());

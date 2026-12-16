@@ -224,6 +224,7 @@ pub(super) fn run(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: &Request<Opt>,
     app: &CheckedPlan,
+    capture: &hirsel_core_driver::app::Capture,
 ) -> Result<i32, Error> {
     let plan = SessionPlan::from_checked(app, &BTreeSet::new())?;
     let workspace = std::fs::canonicalize(&app.workspace)?;
@@ -246,9 +247,7 @@ pub(super) fn run(
         }
     }
     super::single_place_options(lowered.len(), invocation)?;
-    if !lowered.is_empty() {
-        super::share_catalog(&workspace, &app.key, lowered.values_mut())?;
-    }
+    super::prepare_catalog(invocation, app, capture, &workspace, lowered.values_mut())?;
     for (key, package) in plan
         .members
         .iter()

@@ -515,6 +515,8 @@ pub enum DevOption {
     DevAttach(String),
     DevDisconnected,
     DevApproveClasses(String),
+    MemberRecipe(String),
+    CodeStore(String),
     SettingsFile(String),
     Setting(String),
     Json,

@@ -50,7 +50,15 @@ pub(super) fn work(
                 Some(Release::Archived { profile, .. }) => {
                     recovery::code::send(&mut local, Path::new(profile), root, &ad.limits, deadline)
                 }
-                _ => send_release_until(&mut local, &ad.code, root, &ad.limits, deadline),
+                _ => {
+                    let source = ad
+                        .dev_recipes
+                        .get()
+                        .filter(|recipes| recipes.contains(root))
+                        .and_then(|recipes| recipes.store.as_ref())
+                        .unwrap_or(&ad.code);
+                    send_release_until(&mut local, source, root, &ad.limits, deadline)
+                }
             })
         });
         let mut admitted = ad.store.admit_for_runtime(

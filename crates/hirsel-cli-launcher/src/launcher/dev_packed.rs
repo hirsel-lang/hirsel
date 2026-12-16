@@ -70,7 +70,7 @@ impl Packed {
         members: u64,
         program: Option<&Path>,
         timing: DevTiming,
-        retired_code_bytes: u64,
+        policy: crate::launch_settings::HostPolicy,
         telemetry: dev_telemetry::Session,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         history::allowed(timing, false)?;
@@ -90,7 +90,7 @@ impl Packed {
         let state = private_dir(state.to_path_buf())?;
         let ingress = state.join("ingress");
         std::fs::create_dir_all(ingress.join("catalog"))?;
-        let mut launcher = Launcher::package_dev(compiler, &state)?;
+        let mut launcher = Launcher::package_dev(compiler, &state, policy)?;
         let front = Ingress::new(
             program.clone(),
             ingress,
@@ -103,14 +103,14 @@ impl Packed {
         launcher.supervisor.supervise_ingress(front);
         let pack_host = crate::operator_cli::installed("pack_host")
             .map_err(|error| io::Error::other(error.to_string()))?;
-        launcher.supervisor.retired_code_bytes = retired_code_bytes;
+        launcher.supervisor.retired_code_bytes = policy.retired_code_bytes;
         launcher
             .supervisor
             .supervise_dev_pack_host(pack_host, state.clone());
         launcher.supervisor.dev_trace = Some(telemetry);
         let approval = approval::ClassApproval::load(&state)?;
         let headroom = approval.headroom(members)?;
-        launcher.start_package_catalog(compiler, &state, program, (members, headroom))?;
+        launcher.start_package_catalog(compiler, &state, program, policy, (members, headroom))?;
         Ok(Self {
             launcher,
             history: BTreeMap::new(),
@@ -149,7 +149,7 @@ impl Packed {
         Ok(headroom.max_places > started.max_places)
     }
 
-    /// Hand `member`'s checked Published class lines for image `assembly`, each with its
+    /// Hand `member`'s checked class lines for image `assembly`, each with its
     /// admitted Places slot, to the Catalog beside the developer's approval. The Catalog
     /// refuses lines beyond that approval before anything starts.
     pub fn classes(
@@ -157,12 +157,42 @@ impl Packed {
         member: &str,
         assembly: [u8; 32],
         checked: &[(u32, crate::operator::ClassLine)],
+        recipes: &crate::operator_cli::config::DevRecipes,
         stopped: impl Fn() -> bool,
     ) -> io::Result<()> {
+        let admission = self
+            .launcher
+            .admitting
+            .as_ref()
+            .expect("package dev admission")
+            .admission();
+        let held = admission.dev_recipes.get_or_init(|| recipes.clone());
+        for (_, line) in checked {
+            if let crate::operator::Code::Pinned(root) = line.code
+                && !held.contains(hirsel_core_ids::ContentHash(root))
+            {
+                return Err(io::Error::other(format!(
+                    "Places `{}`: missing dev recipe",
+                    line.param
+                )));
+            }
+        }
         let approval = &self.approval;
         let request = |id| approval.request(id, member, &assembly, checked);
+        // DevClasses admits templates sequentially. Each one has the Catalog's
+        // admission deadline, independent of the later Place open handshake.
+        let mut timing = self.timing;
+        let per_pin = Duration::from_millis(hirsel_config_schema::host_v1::DEFAULT_ADMISSION_MS);
+        for (_, line) in checked {
+            if matches!(line.code, crate::operator::Code::Pinned(_)) {
+                timing.ready = timing
+                    .ready
+                    .checked_add(per_pin)
+                    .ok_or_else(|| io::Error::other("dev class admission deadline overflow"))?;
+            }
+        }
         self.launcher
-            .ask_package_catalog(member, request, self.timing, &stopped)?;
+            .ask_package_catalog(member, request, timing, &stopped)?;
         Ok(())
     }
 
