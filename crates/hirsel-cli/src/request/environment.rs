@@ -1,3 +1,4 @@
+use super::{Mode, Opt, Outcome, OutputKind, Request, conclude};
 use hirsel_config_schema::install_layout;
 use hirsel_core_driver::installation::{
     CachePaths, DOCS_URL, Environment, Flavour, Installed, Observation, version,
@@ -48,7 +49,6 @@ pub(super) fn configure_source(
     command: &str,
     config: &hirsel_config_schema::user_v1::Config,
 ) {
-    use super::Opt;
     use crate::launch_settings::{SCHEMA_DEPTH, SCHEMA_NODES};
     if matches!(command, "check" | "build" | "run")
         && let Some(data) = config.host.as_ref().and_then(|host| host.data.as_ref())
@@ -243,5 +243,86 @@ fn print_environment(report: &Environment) {
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), |p| p.display().to_string())
         );
+    }
+}
+
+pub(super) fn show_settings(
+    mut invocation: Request<Opt>,
+    mode: Mode,
+    package_store: Option<PathBuf>,
+    output_kind: OutputKind,
+    emit_recipe: bool,
+) -> Result<Outcome, Box<dyn std::error::Error>> {
+    use super::{CompilerFlags, module, output};
+    use hirsel_cli_output::{Effect, Envelope};
+    use hirsel_core_driver::native::Backend;
+    use hirsel_pkg::package_store::PackageStore;
+    use hirsel_test_runner::test_run::Engine;
+    use serde_json::json;
+
+    let command = invocation.command.name;
+    let workspace = invocation.options.contains(&Opt::Workspace);
+    let remote_test = crate::request::remote_test::requested(&invocation);
+    invocation
+        .options
+        .retain(|option| !matches!(option, Opt::ShowSettings | Opt::Workspace | Opt::Remote(_)));
+    let flags = CompilerFlags::read(invocation.options, command)?;
+    output::validate_target_and_flags(command, module::admitted_kind(output_kind), &flags)?;
+    flags.admit_opt_goal(emit_recipe, output_kind)?;
+    let (backend, codegen) = Backend::resolve(flags.backend, flags.release, flags.opt_goal);
+    let store = store_path(flags.store, flags.install_root.as_deref())?;
+    let package_store = PackageStore::new(package_store)?;
+    let installed = Installed::discover(&compiler_executable()?)?;
+    let engines: Vec<_> = flags
+        .test_schedule
+        .engines
+        .iter()
+        .map(|e| e.name())
+        .collect();
+    let facts = json!({
+        "positional": invocation.positional, "workspace": workspace,
+        "manifest": flags.manifest, "recipe_root": flags.recipe_root,
+        "kind": output_kind, "emit_recipe": emit_recipe, "release": flags.release,
+        "target": flags.target, "codegen": codegen, "entry": flags.entry,
+        "grants": flags.grants, "remote_test": remote_test,
+        "engines": engines, "native": Engine::Native(backend).name(),
+        "store": store, "package_store": package_store.path(),
+        "locked": mode.locked, "offline": mode.offline,
+        "libraries": flags.libraries, "checkout": libraries(None, true),
+        "source_core": flags.source_core, "source_std": flags.source_std,
+        "core_product": flags.core_product, "installed_cache": installed.as_ref().map(Installed::cache),
+        "image_path": flags.image_path, "root_limit": flags.root_limit,
+        "workers": flags.workers, "instance_limit": flags.instance_limit,
+        "n_place": flags.n_place, "stack_reserve": flags.stack_reserve,
+        "recording_build": flags.recording_build, "schema_limits": flags.schema_limits.unwrap_or_default(),
+    });
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.show-settings.v1",
+        include_bytes!(concat!("../../show-settings.", "ir")),
+        include_bytes!(concat!("../../show-settings.", "digest")),
+        serde_json::to_vec(&facts)?,
+    )?;
+    let mut settings: serde_json::Value = serde_json::from_slice(&bytes)?;
+    for key in [
+        "directory",
+        "inputs",
+        "store",
+        "package_store",
+        "libraries",
+        "core_product",
+        "image",
+    ] {
+        if let Some(path) = settings[key].as_str() {
+            settings[key] = serde_json::to_value(std::path::absolute(path)?)?;
+        }
+    }
+    if flags.json {
+        let mut envelope = Envelope::read(command);
+        envelope.set_outcome("settings", Effect::None);
+        envelope.set_result(settings);
+        conclude(Outcome::Exit(envelope.render(true)))
+    } else {
+        println!("{}", serde_json::to_string_pretty(&settings)?);
+        conclude(Outcome::Exit(0))
     }
 }

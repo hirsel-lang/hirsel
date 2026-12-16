@@ -14,8 +14,6 @@ pub(crate) mod envelope;
 mod internal;
 #[path = "replay.rs"]
 mod replay;
-#[path = "show_settings.rs"]
-mod show_settings;
 #[cfg(test)]
 #[path = "show_settings_tests.rs"]
 mod show_settings_tests;
@@ -667,7 +665,10 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
         None
     };
     let bypass_resident = structured_execution(&args).is_some()
-        || show_settings::requested(&args)
+        || args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--show-settings")
         || super::rebind::requested(&args);
     #[cfg(hirsel_fault_laws)]
     let bypass_resident = bypass_resident || hirsel_test_platform::fault::test_fixture_armed();
@@ -837,7 +838,7 @@ pub(in crate::request) fn run_compiler(
         )?;
     }
     if show_settings {
-        return show_settings::run(
+        return environment::show_settings(
             invocation,
             package_mode,
             package_store,

@@ -36,7 +36,7 @@ _eval_package = rule(
 )
 
 def evaluator_packages(scratch_sh):
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "diagnostic", "lean_bindings", "foreign_header", "interface_view", "mcp_schema", "place_url", "suggestions", "test_report", "package_report", "release_manifest", "release_partition", "std_side_select", "launch_config"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "diagnostic", "lean_bindings", "foreign_header", "interface_view", "mcp_schema", "place_url", "show_settings", "suggestions", "test_report", "package_report", "release_manifest", "release_partition", "std_side_select", "launch_config"]}
     common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
     std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     tests = ["core/core/tests/**", "core/std/tests/**"]
@@ -46,7 +46,7 @@ def evaluator_packages(scratch_sh):
         sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel"] + workers.values()),
     )
     for name, source in workers.items():
-        inputs = common + [source] + (std if name in ["compute_descriptor", "interface_view", "mcp_schema", "suggestions", "test_report", "package_report", "release_manifest"] else [])
+        inputs = common + [source] + (std if name in ["compute_descriptor", "interface_view", "mcp_schema", "show_settings", "suggestions", "test_report", "package_report", "release_manifest"] else [])
         _eval_package(
             name = name.replace("_", "-") + "-package",
             program = name,

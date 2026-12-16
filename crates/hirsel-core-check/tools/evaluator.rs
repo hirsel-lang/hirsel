@@ -169,6 +169,7 @@ fn main() -> io::Result<()> {
             "diagnostic" => "hirsel.diagnostic.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
+            "show_settings" => "hirsel.show-settings.v1",
             "mcp_schema" => "hirsel.mcp-schema.v1",
             "place_url" => "hirsel.place-url.v1",
             "submission" => "hirsel.guest-submission.v4",
@@ -179,6 +180,7 @@ fn main() -> io::Result<()> {
             name,
             "compute_descriptor"
                 | "interface_view"
+                | "show_settings"
                 | "mcp_schema"
                 | "suggestions"
                 | "test_report"
