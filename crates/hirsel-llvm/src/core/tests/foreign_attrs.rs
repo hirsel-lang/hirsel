@@ -348,7 +348,7 @@ b0(v0: ptr(place t0), v1: ptr(storage seq u8)):
 }
 
 #[test]
-fn paired_work_advances_only_after_the_store() {
+fn paired_work_advances_only_after_the_byte_fill() {
     let source = r#"core v1
 type t0 = own "sample@1/count/Buf" { bytes: seq u8 }
 sig g0 = (&mut t0, u64, u8) -> ()
@@ -384,11 +384,25 @@ b4:
     let m = text::parse(source).unwrap();
     wf::module(&m).unwrap();
     let ir = emit_ir(&m).unwrap();
-    let (before, after) = ir
-        .split_once("\nwork_advance")
-        .unwrap_or_else(|| panic!("{ir}"));
-    assert!(before.contains("store i8 "), "{ir}");
-    assert!(after.contains("@hirsel_core_work_next("), "{ir}");
-    assert!(ir.contains("@hirsel_core_work_begin("), "{ir}");
+    let block = |label: &str| {
+        ir.split_once(label)
+            .unwrap()
+            .1
+            .split_once("  br ")
+            .unwrap()
+            .0
+    };
+    let latch = block("\nb2:");
+    let (_, after) = latch.split_once("call void @llvm.memset.p0.i64").unwrap();
+    assert!(
+        after.contains("call zeroext i8 @hirsel_core_work_next("),
+        "{ir}"
+    );
+    assert!(
+        block("\nb4:").contains("call zeroext i8 @hirsel_core_work_begin("),
+        "{ir}"
+    );
+    assert!(!latch.contains("store i8 "), "{ir}");
+    assert!(!ir.contains("work_advance"), "{ir}");
     assert!(!ir.contains("@hirsel_core_work_steps("), "{ir}");
 }

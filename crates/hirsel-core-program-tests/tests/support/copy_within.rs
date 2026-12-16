@@ -1,6 +1,9 @@
 #[test]
 fn copy_within_lowers_to_one_memmove_and_agrees_on_overlap_and_edges() {
     let source = r#"
+fn shift_bytes(mut xs: Bytes, src: u64, dst: u64, count: u64) {
+    list.copy_within(mut xs, src, dst, count)
+}
 fn shift_list(mut xs: List[u16], src: u64, dst: u64, count: u64) {
     list.copy_within(mut xs, src, dst, count)
 }
@@ -33,9 +36,16 @@ fn on_inline(src: u64, dst: u64, count: u64) -> u64 {
     let ir =
         emit_ir_for_test_with_facts(&program, Target::X86_64Linux, false, false, true).unwrap();
     verify_ir(&ir);
-    for name in ["shift_list", "shift_inline"] {
+    for name in ["shift_bytes", "shift_list", "shift_inline"] {
         let body = emitted_body(&ir, &symbol(&program, names[name]));
-        assert_eq!(body.matches("call void @llvm.memmove").count(), 1, "{body}");
+        assert_eq!(
+            body.matches("call zeroext i8 @hirsel_core_copy_work(")
+                .count(),
+            1,
+            "{body}"
+        );
+        assert!(!body.contains("@hirsel_core_work_steps("), "{body}");
+        assert!(!body.contains("call void @llvm.mem"), "{body}");
         assert!(!body.contains(" phi "), "{body}");
     }
     let runs: [((u64, u64, u64), Option<u64>); 7] = [

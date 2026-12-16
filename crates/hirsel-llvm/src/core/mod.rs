@@ -904,6 +904,7 @@ fn emit_prepared(
                     .map_err(|e| Error::Llvm(e.into()))?;
             let cursor = (words != 0).then(|| e.temp(Type::words(words)));
             let fills = hirsel_core_ir::fills::fills(module, body);
+            let copies = e.byte_copies();
             e.set_flag(0, None);
             e.br(Label::block(0u32));
             for (i, b) in body.blocks.iter().enumerate() {
@@ -917,11 +918,9 @@ fn emit_prepared(
                 }
                 let ending = forwarding.ending(module, &recipes, sig, e.constants, i);
                 let mut returned = false;
-                let fill = fills
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .filter(|_| !repeats.latches.contains_key(&i));
+                let fill = fills.get(i).copied().flatten();
+                let repeat = repeats.latches.get(&i);
+                let mut filled = false;
                 let groups = &step_groups[i];
                 let skipped = groups
                     .values()
@@ -937,13 +936,14 @@ fn emit_prepared(
                     {
                         continue;
                     }
-                    if let Some(fill) = fill {
-                        e.bulk_fill(fill)?;
-                        for index in b.insts.start as usize..(b.insts.start + b.insts.len) as usize
-                        {
-                            e.ends_after(index);
-                        }
+                    if offset == 0 && e.emit_fill(i, repeat, cursor.as_ref(), fill)? {
+                        filled = true;
                         break;
+                    }
+                    // Only the paid branch takes the backedge here. A short
+                    // window must still execute the original store before Step.
+                    if let Some(copy) = copies.get(&index) {
+                        e.copy_if_paid(copy);
                     }
                     if let Some(group) = groups.get(&index) {
                         e.step_effect_group(*group, |anchor| {
@@ -969,8 +969,8 @@ fn emit_prepared(
                 if !returned {
                     e.anchor = b.anchor;
                     e.debug_location = function_debug.map(|d| d.location(b.anchor));
-                    if let Some(&repeat) = repeats.latches.get(&i) {
-                        e.advance_repeat(repeat, cursor.as_ref().unwrap());
+                    if let Some(&repeat) = repeat {
+                        e.advance_repeat(repeat, cursor.as_ref().unwrap(), filled);
                     }
                     e.term(i)?;
                 }

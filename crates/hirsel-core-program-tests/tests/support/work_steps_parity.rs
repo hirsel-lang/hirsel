@@ -434,3 +434,165 @@ fn substituted_cursor_source_is_refused_before_native_emission() {
                 .contains("work cursors require package-private toolchain definitions")
     }));
 }
+
+#[test]
+fn metered_byte_loops() {
+    let source = r#"
+fn digest(raw: Bytes, offset: u64) -> u64 {
+    if offset > list.len(raw) || list.len(raw) - offset < 32u64 { return 0 }
+    let mut b: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32 {
+        b[i] = raw[offset + i]
+    }
+    int.widen(b[31])
+}
+fn page(mut raw: Bytes, at: u64, count: u64) {
+    list.fill_slice(mut raw, at, count, 0u8)
+}
+type State { start: u64, out: Inline[u8, 256], tail: Inline[u8, 64] }
+fn short(mut s: State, b: Bytes, lo: u64, hi: u64) {
+    let raw = list.slice(b, lo, hi)
+    let n = list.len(raw)
+    if n >= 64 {
+        for i in 0u64 .. 64 {
+            s.tail[i] = raw[n - 64 + i]
+        }
+    }
+    if s.start < 240 {
+        let n = list.len(raw)
+        let count = if n < 240 - s.start { n } else { 240 - s.start }
+        for i in 0u64 .. count {
+            s.out[s.start+i] = raw[i]
+        }
+    }
+}
+fn init() -> State {
+    State(start: 3, out: [0; 256], tail: [0; 64])
+}
+fn annotate() -> Inline[u8, 240] { [0; 240] }
+fn transfer(mut out: Inline[u8, 32], raw: Bytes, count: u64) {
+    for i in 0u64 .. count { out[i] = raw[i] }
+}
+fn overlap() -> u64 {
+    let mut out: Inline[u8, 4] = [1,2,3,4]
+    for i in 0u64 .. 3 { out[i+1] = out[i] }
+    int.widen(out[3])
+}
+fn exercise() -> u64 {
+    let raw = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcd"
+    let mut s = init()
+    short(mut s, raw, 1, 66)
+    let a = annotate()
+    int.widen(s.out[3]) + int.widen(s.out[67]) + int.widen(s.tail[0]) +
+        int.widen(s.tail[63]) + digest(raw, 2) + int.widen(a[239]) + overlap()
+}
+fn child(take x: u64) -> u64 {
+    let result = exercise()
+    task.check_cancel()
+    result + x
+}
+fn cancelled(tasks: Tasks) -> u64 waits {
+    let mut h = task.spawn(tasks, bytes 65536, 1u64, child)
+    task.cancel(mut h)
+    match task.join(take h) {
+        Ok(_) => 0,
+        Error(Cancelled(take cause)) => { let _ = take cause; 1 },
+        Error(Failed(take cause)) => { let _ = take cause; 2 },
+    }
+}
+"#;
+    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
+    let ir =
+        emit_ir_for_test_with_facts(&program, Target::X86_64Linux, false, false, true).unwrap();
+    verify_ir(&ir);
+    let body = |name| emitted_body(&ir, &symbol(&program, names[name]));
+    for (name, count) in [("digest", 1), ("page", 1), ("init", 2), ("annotate", 1)] {
+        let ir = body(name);
+        assert_eq!(bulk_fills(ir).len(), count, "{name}: {ir}");
+        assert_eq!(
+            ir.matches("@hirsel_core_work_begin(").count(),
+            count,
+            "{ir}"
+        );
+        assert_eq!(ir.matches("@hirsel_core_work_next(").count(), count, "{ir}");
+        assert!(!ir.contains("work_advance"), "{ir}");
+    }
+    for (name, n) in [("digest", 1), ("short", 2), ("transfer", 1), ("overlap", 0)] {
+        let ir = body(name);
+        assert_eq!(ir.matches("\ncopy_paid").count(), n, "{name}: {ir}");
+        for paid in ir.split("\ncopy_paid").skip(1) {
+            let (fast, slow) = paid.split_once("\ncopy_checked").unwrap();
+            assert!(
+                fast.contains("call void @llvm.memcpy") && fast.contains("sub i64"),
+                "{fast}"
+            );
+            assert!(slow.contains("@hirsel_core_step_out("), "{slow}");
+        }
+    }
+    let bindings = format!(
+        r#"
+typedef struct {{ uint8_t *p; uint64_t len, cap; }} Buffer;
+static void check_bytes(HirselCoreContext *ctx) {{
+    _Alignas(HIRSEL_CORE_BOUND_SLOT_ALIGN) uint8_t slot[HIRSEL_CORE_BOUND_SLOT_BYTES];
+    static uint8_t page[8195];
+    memset(page, 7, sizeof page);
+    Buffer b = {{page, sizeof page, sizeof page}};
+    assert(!hirsel_core_work_steps(ctx, 65534, 0, 0, 1));
+    assert(hirsel_core_step_enter(ctx, slot, 4));
+    assert(!{page}(ctx, &b, 1, 8193, 0));
+    assert(hirsel_core_step_remaining(ctx) == 0);
+    hirsel_core_step_leave(ctx);
+    for (int i=0; i<8195; ++i) assert(page[i] == ((i==0 || i==8194) ? 7 : 0));
+    memset(page, 7, sizeof page);
+    assert(hirsel_core_step_enter(ctx, slot, 3));
+    assert({page}(ctx, &b, 1, 8193, 0));
+    assert(hirsel_core_step_catch(ctx).caught);
+    for (int i=0; i<8195; ++i) assert(page[i] == 7);
+    for (unsigned budget=0; budget<=33; ++budget) {{
+        uint8_t out[32] = {{0}};
+        assert(hirsel_core_step_enter(ctx, slot, budget));
+        assert({transfer}(ctx, out, &b, 32, 0) == (budget<32));
+        if (budget<32) {{
+            assert(hirsel_core_step_catch(ctx).caught);
+        }} else {{
+            assert(hirsel_core_step_remaining(ctx) == budget-32);
+            hirsel_core_step_leave(ctx);
+        }}
+        for (unsigned i=0; i<32; ++i) assert(out[i] == (i<=budget ? 7 : 0));
+    }}
+    b.len=1;
+    for (unsigned budget=0; budget<=1; ++budget) {{
+        uint8_t out[32] = {{0}};
+        assert(hirsel_core_step_enter(ctx, slot, budget));
+        assert({transfer}(ctx, out, &b, 2, 0));
+        assert(out[0]==7 && out[1]==0);
+        assert(hirsel_core_step_catch(ctx).caught == (budget==0));
+        if (budget) {{
+            HirselCoreCauseCell *cause=hirsel_core_causes_take(ctx);
+            assert(cause && hirsel_core_cause_kind(hirsel_core_cause_value(cause))==1);
+            hirsel_core_causes_drop(cause);
+        }}
+    }}
+}}
+#define SETUP_CASE(ctx) check_bytes(ctx)
+"#,
+        page = symbol(&program, names["page"]),
+        transfer = symbol(&program, names["transfer"])
+    );
+    let cases = [("exercise", vec![]), ("cancelled", vec![0])].map(|(name, args)| Case {
+        function: names[name],
+        args,
+        limit: 1 << 20,
+        injection: None,
+    });
+    let expected = [49 + 100 + 50 + 100 + 120 + 1, 1].map(|v| eval::Outcome::Returned(vec![v]));
+    let exports = ["exercise", "cancelled", "page", "transfer"].map(|name| names[name]);
+    let cranelift = program.cranelift_object("x86_64-unknown-linux-gnu", false, false, false);
+    let llvm = program.llvm_program(Target::X86_64Linux, false, false, &exports);
+    for (mode, object) in [(Optimization::None, cranelift), (Optimization::Speed, llvm)] {
+        let reports = execute_object(&program, &cases, &bindings, "", mode, Some(object));
+        for (report, outcome) in reports.into_iter().zip(&expected) {
+            assert_eq!(&report.outcome, outcome, "{mode:?}");
+        }
+    }
+}
