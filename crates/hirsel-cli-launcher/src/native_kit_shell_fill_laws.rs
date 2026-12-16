@@ -641,8 +641,8 @@ pub(crate) fn effect_program(padding: usize) -> Vec<u8> {
 #[test]
 #[ignore = "reads the built shell; run //tools/target-shell:fill-laws"]
 fn standalone_reuses_one_kit_across_data_growth_and_publishes_only_verified_images() {
-    use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_direct_standalone};
-    use crate::native_kit_laws::{edge, listing};
+    use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_with_kits};
+    use crate::native_kit_laws::{Provider, edge, listing};
     use crate::native_kit_shell_image_laws::inventory;
     use hirsel_rt_host::native_kit::batch::BatchRefusal;
     use hirsel_rt_host::native_kit::shell::image::ShellImageRefusal;
@@ -663,27 +663,28 @@ fn standalone_reuses_one_kit_across_data_growth_and_publishes_only_verified_imag
         host: X86,
         output: X86,
         edge: &pins,
-        producer: &producer,
-        target: Some(&target),
         request: 1,
         sequence: 0,
         settings: [0; 32],
         output_limit: 4 * 1024 * 1024,
         items: vec![effect_program(padding)],
     };
-    let run = |run| run_direct_standalone(run, Some(&bytes), out);
+    let dispatch = |run, kit, shell| {
+        let mut provider = Provider::honest();
+        let result = run_with_kits(run, &producer, kit, shell, &mut provider, out);
+        assert!(provider.calls.is_empty());
+        result
+    };
+    let run = |run| dispatch(run, Some(&target), Some(bytes.as_slice()));
     assert!(matches!(
-        run(NativeRun {
-            target: None,
-            ..request(0)
-        }),
+        dispatch(request(0), None, Some(&bytes)),
         Err(NativeRunRefusal::Kit(KitRefusal::MissingKit {
             side: Side::Target
         }))
     ));
     for missing in [None, Some(&[][..])] {
         assert!(matches!(
-            run_direct_standalone(request(0), missing, out),
+            dispatch(request(0), Some(&target), missing),
             Err(NativeRunRefusal::Kit(KitRefusal::MissingInput {
                 side: Side::Target,
                 input: KitInput::TargetShell
@@ -694,12 +695,11 @@ fn standalone_reuses_one_kit_across_data_growth_and_publishes_only_verified_imag
     unsupported.target = Target::Aarch64Darwin;
     let unsupported_pins = edge(role, &producer, &unsupported);
     assert!(matches!(
-        run(NativeRun {
+        dispatch(NativeRun {
             output: unsupported.target,
             edge: &unsupported_pins,
-            target: Some(&unsupported),
             ..request(0)
-        }),
+        }, Some(&unsupported), Some(&bytes)),
         Err(NativeRunRefusal::Layout(ShellLayoutStop::Shell(
             ShellImageRefusal::UnsupportedTarget(target)
         ))) if target == unsupported.target

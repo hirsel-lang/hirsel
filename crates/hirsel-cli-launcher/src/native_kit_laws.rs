@@ -1,9 +1,9 @@
-//! Laws for the native kit boundary, through `run_native_operation`
+//! Laws for the native kit boundary, through `run_with_kits`
 //! with an independent observer: the provider's call log and the output
 //! directory listing.
 
 use crate::native_kit::{
-    NativeOutcome, NativeProvider, NativeRun, NativeRunRefusal, run_native_operation,
+    NativeOutcome, NativeProvider, NativeRun, NativeRunRefusal, run_with_kits,
 };
 use hirsel_core_layout::Target;
 use hirsel_rt_host::native_kit::batch::{BatchRefusal, BatchRequest, ReplyEntry, encode_reply};
@@ -203,20 +203,21 @@ pub(crate) fn run(
     provider: &mut Provider,
     out: &Path,
 ) -> Result<NativeOutcome, NativeRunRefusal> {
-    run_native_operation(
+    run_with_kits(
         NativeRun {
             role,
             host: HOST,
             output: if role.uses_target_kit() { OUTPUT } else { HOST },
             edge,
-            producer,
-            target,
             request: 41,
             sequence: 7,
             settings: [9; 32],
             output_limit: 64,
             items: vec![b"a".to_vec(), b"bc".to_vec()],
         },
+        producer,
+        target,
+        None,
         provider,
         out,
     )
@@ -513,15 +514,30 @@ fn native_kit_missing_consumed_input_refuses_and_unconsumed_omission_admits() {
         let valid = edge(role, &producer, &target);
         let target_kit = role.uses_target_kit().then_some(&target);
         let out = tempfile::tempdir().unwrap();
-        run(
+        let mut provider = Provider::honest();
+        let result = run(
             role,
             &valid,
             &producer,
             target_kit,
-            &mut Provider::honest(),
+            &mut provider,
             out.path(),
-        )
-        .unwrap_or_else(|refusal| panic!("{role:?} with only consumed inputs: {refusal:?}"));
+        );
+        if role == (Role::DirectLayout { standalone: true }) {
+            assert!(matches!(
+                result,
+                Err(NativeRunRefusal::Kit(KitRefusal::MissingInput {
+                    side: Side::Target,
+                    input: KitInput::TargetShell,
+                }))
+            ));
+            assert!(provider.calls.is_empty());
+            assert!(listing(out.path()).is_empty());
+        } else {
+            result.unwrap_or_else(|refusal| {
+                panic!("{role:?} with only consumed inputs: {refusal:?}")
+            });
+        }
         for (side, consumed) in [
             (Side::Producer, &consumed_producer),
             (Side::Target, &consumed_target),
@@ -589,20 +605,21 @@ fn native_kit_pin_shape_and_target_refusals() {
     };
     let out = tempfile::tempdir().unwrap();
     let mut provider = Provider::honest();
-    run_native_operation(
+    run_with_kits(
         NativeRun {
             role: Role::Link,
             host: HOST,
             output: HOST,
             edge: &same,
-            producer: &native,
-            target: Some(&native),
             request: 41,
             sequence: 7,
             settings: [9; 32],
             output_limit: 64,
             items: vec![b"a".to_vec(), b"bc".to_vec()],
         },
+        &native,
+        Some(&native),
+        None,
         &mut provider,
         out.path(),
     )

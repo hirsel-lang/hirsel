@@ -248,27 +248,46 @@ fn real_file(side: Side, target: Target, input: KitInput) -> PathBuf {
     Path::new("../..").join(std::env::var_os(variable).unwrap())
 }
 
-fn run_relocated_standalone(request: KitRequest<'_>, kits: &InstalledKits, capacity: u64) {
-    use crate::native_kit::{NativeOutcome, NativeRun, run_direct_standalone};
+fn run_relocated_standalone(request: KitRequest<'_>, root: &Path, capacity: u64) {
+    use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_native_operation};
+    use crate::native_kit_laws::{Provider, listing};
     use crate::native_kit_shell_fill_laws::effect_program;
 
     let out = tempfile::tempdir().unwrap();
-    let run = NativeRun {
-        role: request.role,
-        host: request.host,
-        output: request.output,
-        edge: request.edge,
-        producer: &kits.producer,
-        target: kits.target.as_ref(),
-        request: 1,
-        sequence: 0,
-        settings: [0; 32],
-        output_limit: 4 * 1024 * 1024,
-        items: vec![effect_program(capacity as usize)],
+    let run = |edge: &BuildEdge| {
+        let mut provider = Provider::honest();
+        let result = run_native_operation(
+            NativeRun {
+                role: request.role,
+                host: request.host,
+                output: request.output,
+                edge,
+                request: 1,
+                sequence: 0,
+                settings: [0; 32],
+                output_limit: 4 * 1024 * 1024,
+                items: vec![effect_program(capacity as usize)],
+            },
+            root,
+            &mut provider,
+            out.path(),
+        );
+        assert!(provider.calls.is_empty());
+        result
     };
+    let mut swapped = request.edge.clone();
+    swapped.target.as_mut().unwrap().origin[0] ^= 1;
+    let Err(NativeRunRefusal::Registration(error)) = run(&swapped) else {
+        panic!("wrong target origin reached standalone layout");
+    };
+    assert_eq!(
+        error.to_string(),
+        "installed native kit differs from authorized pin"
+    );
+    assert!(listing(out.path()).is_empty());
     let path = out.path().join("item-0");
     assert_eq!(
-        run_direct_standalone(run, kits.shell.as_deref(), out.path()).unwrap(),
+        run(request.edge).unwrap(),
         NativeOutcome::Published(vec![path.clone()])
     );
     let result = std::process::Command::new(path).output().unwrap();
@@ -328,7 +347,7 @@ fn real_kits_relocate_with_new_mtimes_and_no_relinks() {
                 digest(&fs::read(&t.files.inputs[&KitInput::TargetShell]).unwrap())
             );
             if output == X86 && HOST_TARGET == X86 {
-                run_relocated_standalone(request, &after, descriptor.patchable[1].len);
+                run_relocated_standalone(request, &moved, descriptor.patchable[1].len);
             }
         } else {
             assert!(after.shell.is_none());

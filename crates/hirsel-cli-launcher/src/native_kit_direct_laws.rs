@@ -1,8 +1,8 @@
 //! Laws for the Direct roles of the v2 native kit operation ABI, through
-//! `run_native_operation` with the provider's raw request bytes, call log and
+//! `run_with_kits` with the provider's raw request bytes, call log and
 //! the output directory listing as independent observers.
 
-use crate::native_kit::{NativeOutcome, NativeRun, run_native_operation};
+use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_with_kits};
 use crate::native_kit_laws::{
     ALL_OPERATIONS, EXECUTION, HOST, OUTPUT, Provider, edge, full, input_digest, kit, listing, pin,
     refused_kit, run, set,
@@ -55,17 +55,32 @@ fn native_kit_direct_roles_run_as_operations_10_and_11_without_engine_or_linker(
             Some(&target),
             &mut provider,
             out.path(),
-        )
-        .unwrap_or_else(|refusal| panic!("{role:?}: {refusal:?}"));
-        assert_eq!(provider.wire_operations, [wire], "{role:?}");
-        let (producer_seen, target_seen, request) = &provider.calls[0];
-        assert_eq!(*producer_seen, set(&EXECUTION), "{role:?}");
-        assert_eq!(*target_seen, Some(set(&target_inputs)), "{role:?}");
+        );
         let mut expected: Vec<[u8; 32]> = set(&EXECUTION)
             .iter()
             .map(|input| input_digest(1, *input))
             .collect();
         expected.extend(set(&target_inputs).iter().map(|i| input_digest(2, *i)));
+        if role == STANDALONE {
+            let admitted = admit_edge(role, HOST, OUTPUT, &edge, &producer, Some(&target)).unwrap();
+            assert_eq!(admitted.role.operation().tag(), wire);
+            assert_eq!(admitted.input_digests(), expected);
+            assert!(matches!(
+                outcome,
+                Err(NativeRunRefusal::Kit(KitRefusal::MissingInput {
+                    side: Side::Target,
+                    input: KitInput::TargetShell,
+                }))
+            ));
+            assert!(provider.calls.is_empty());
+            assert!(listing(out.path()).is_empty());
+            continue;
+        }
+        let outcome = outcome.unwrap_or_else(|refusal| panic!("{role:?}: {refusal:?}"));
+        assert_eq!(provider.wire_operations, [wire], "{role:?}");
+        let (producer_seen, target_seen, request) = &provider.calls[0];
+        assert_eq!(*producer_seen, set(&EXECUTION), "{role:?}");
+        assert_eq!(*target_seen, Some(set(&target_inputs)), "{role:?}");
         assert_eq!(request.inputs, expected, "{role:?}");
         assert!(matches!(outcome, NativeOutcome::Published(_)), "{role:?}");
         assert_eq!(
@@ -86,30 +101,52 @@ fn native_kit_direct_roles_run_as_operations_10_and_11_without_engine_or_linker(
     };
     let out = tempfile::tempdir().unwrap();
     let mut provider = Provider::honest();
-    run_native_operation(
+    let admitted = admit_edge(STANDALONE, HOST, HOST, &same, &native, Some(&native)).unwrap();
+    assert_eq!(
+        admitted
+            .producer
+            .inputs
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        set(&EXECUTION)
+    );
+    assert_eq!(
+        admitted
+            .target
+            .unwrap()
+            .inputs
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        set(&[KitInput::Provider, KitInput::TargetShell])
+    );
+    let refused = run_with_kits(
         NativeRun {
             role: STANDALONE,
             host: HOST,
             output: HOST,
             edge: &same,
-            producer: &native,
-            target: Some(&native),
             request: 41,
             sequence: 7,
             settings: [9; 32],
             output_limit: 64,
             items: vec![b"a".to_vec(), b"bc".to_vec()],
         },
+        &native,
+        Some(&native),
+        Some(b"invalid shell"),
         &mut provider,
         out.path(),
-    )
-    .unwrap();
-    let (producer_seen, target_seen, _) = &provider.calls[0];
-    assert_eq!(*producer_seen, set(&EXECUTION));
-    assert_eq!(
-        *target_seen,
-        Some(set(&[KitInput::Provider, KitInput::TargetShell]))
     );
+    assert!(matches!(
+        refused,
+        Err(NativeRunRefusal::Layout(
+            hirsel_core_driver::native::target_shell::ShellLayoutStop::Shell(_)
+        ))
+    ));
+    assert!(provider.calls.is_empty());
+    assert!(listing(out.path()).is_empty());
     // A coincident pin widened on the target side alone is refused on that
     // side, before work: each side is still checked against its own pin.
     let mut widened = same.clone();

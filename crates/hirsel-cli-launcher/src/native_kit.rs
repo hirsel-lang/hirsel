@@ -1,6 +1,5 @@
 //! The host side of one native kit operation: admit the producer and the
-//! target kit independently, run one bounded batch through the provider,
-//! validate the whole reply and only then publish its outputs.
+//! target kit independently and publish only verified outputs.
 //!
 //! Nothing here is reachable from a command, flag or environment variable;
 //! public admission of native kits stays closed.
@@ -27,8 +26,6 @@ pub struct NativeRun<'a> {
     pub host: Target,
     pub output: Target,
     pub edge: &'a BuildEdge,
-    pub producer: &'a Kit,
-    pub target: Option<&'a Kit>,
     pub request: u64,
     pub sequence: u32,
     pub settings: Digest,
@@ -48,7 +45,7 @@ pub enum NativeOutcome {
 #[derive(Debug)]
 pub enum NativeRunRefusal {
     Kit(KitRefusal),
-    StandaloneRole(Role),
+    Registration(io::Error),
     Layout(ShellLayoutStop),
     Provider(io::Error),
     Reply(BatchRefusal),
@@ -56,29 +53,15 @@ pub enum NativeRunRefusal {
     Publish(io::Error),
 }
 
-/// A standalone request contains the entry object followed by its members.
-/// Layout runs in this root. Only one independently verified executable can
-/// reach the assigned output directory, and only with producer publication.
-pub fn run_direct_standalone(
+fn standalone(
     run: NativeRun<'_>,
+    edge: &AdmittedEdge,
     shell: Option<&[u8]>,
     out: &Path,
 ) -> Result<NativeOutcome, NativeRunRefusal> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    if run.role != (Role::DirectLayout { standalone: true }) {
-        return Err(NativeRunRefusal::StandaloneRole(run.role));
-    }
-    let edge = admit_edge(
-        run.role,
-        run.host,
-        run.output,
-        run.edge,
-        run.producer,
-        run.target,
-    )
-    .map_err(NativeRunRefusal::Kit)?;
     let target = edge
         .target
         .as_ref()
@@ -116,23 +99,47 @@ pub fn run_direct_standalone(
     Ok(NativeOutcome::Published(vec![path]))
 }
 
-/// Runs `run`. With a publication grant, publishes item `i`'s output as
-/// `out/item-<i>`, all or none; otherwise returns the outputs and writes
-/// nothing.
+/// Reopen the authorized kits on each operation. Standalone layout consumes the
+/// entry object followed by its members and produces one verified executable.
 pub fn run_native_operation(
     run: NativeRun<'_>,
+    root: &Path,
     provider: &mut dyn NativeProvider,
     out: &Path,
 ) -> Result<NativeOutcome, NativeRunRefusal> {
-    let admitted = admit_edge(
-        run.role,
-        run.host,
-        run.output,
-        run.edge,
-        run.producer,
-        run.target,
+    let kits = installed::read(
+        root,
+        installed::KitRequest {
+            role: run.role,
+            host: run.host,
+            output: run.output,
+            edge: run.edge,
+        },
     )
-    .map_err(NativeRunRefusal::Kit)?;
+    .map_err(NativeRunRefusal::Registration)?;
+    run_with_kits(
+        run,
+        &kits.producer,
+        kits.target.as_ref(),
+        kits.shell.as_deref(),
+        provider,
+        out,
+    )
+}
+
+pub(crate) fn run_with_kits(
+    run: NativeRun<'_>,
+    producer: &Kit,
+    target: Option<&Kit>,
+    shell: Option<&[u8]>,
+    provider: &mut dyn NativeProvider,
+    out: &Path,
+) -> Result<NativeOutcome, NativeRunRefusal> {
+    let admitted = admit_edge(run.role, run.host, run.output, run.edge, producer, target)
+        .map_err(NativeRunRefusal::Kit)?;
+    if admitted.role == (Role::DirectLayout { standalone: true }) {
+        return standalone(run, &admitted, shell, out);
+    }
     let request = BatchRequest {
         operation: run.role.operation(),
         request: run.request,
