@@ -34,6 +34,20 @@ mod packed_prepare;
 
 pub(super) use layout::move_envelope;
 
+pub fn check_program_arguments(arguments: &[String]) -> Result<(), String> {
+    if arguments
+        .iter()
+        .take_while(|arg| arg.starts_with("--hirsel-"))
+        .any(|arg| {
+            arg.starts_with("--hirsel-compiler-set=")
+                || arg.starts_with("--hirsel-compiler-settings=")
+        })
+    {
+        return Err("Compiler grant settings must come from operator --settings or --set".into());
+    }
+    Ok(())
+}
+
 pub(super) fn launch_arguments(
     command: &mut Command,
     boundary: impl AsRef<OsStr>,

@@ -1470,7 +1470,10 @@ approval, tenant quotas and host envelope still apply. A plain `hirsel run` has 
 publication stage.
 
 For an existing `Compiler` grant, dev forwards the three [check limits](../operator-settings.md#host-registry-check-cpu-seconds)
-to each designated member. For example, `hirsel dev --set host.registry.check.wall_ms=18000`
+to each designated member and each admitted Process child, including pinned children
+of a Hub without `Compiler`. Each start uses the current session’s settings, including
+when reopening an installed child. The child can report the effective values with
+`compiler.limits`. For example, `hirsel dev --set host.registry.check.wall_ms=18000`
 limits each worker to 18 seconds. `hirsel run` accepts the same assignments and reads
 `registry.Settings` with `--settings FILE`. Worker memory must fit the host along with
 every other worker, the result and diagnostic channels, and one input and reply.

@@ -11,10 +11,9 @@ pub(super) struct Options {
     pub(super) build_root: Option<u64>,
     /// The release memory a checked App's `app.limits` admits for this Place.
     pub(super) release_memory: Option<u64>,
-    pub(super) policy: crate::launch_settings::HostPolicy,
+    pub(super) policy: launcher::DevPolicy,
     net: bool,
     pub(super) exec: Vec<String>,
-    pub(super) compiler_args: Vec<String>,
     pub(super) arguments: Vec<String>,
     pub(super) store: Option<PathBuf>,
     pub(super) fresh: bool,
@@ -38,10 +37,9 @@ pub(super) struct Options {
 }
 
 pub(super) struct SessionSettings {
-    pub(super) compiler_args: Vec<String>,
     timing: DevTiming,
     pub(super) settings: crate::launch_settings::Assignments,
-    policy: crate::launch_settings::HostPolicy,
+    pub(super) policy: launcher::DevPolicy,
 }
 
 impl SessionSettings {
@@ -96,10 +94,12 @@ impl SessionSettings {
         }
         let compiler_args = crate::request::flags::compiler_settings::arguments(None, compiler)?;
         Ok(Self {
-            compiler_args,
             timing: DevTiming::resolve(&mut settings, file.as_ref().and_then(|h| h.dev.as_ref()))?,
             settings,
-            policy,
+            policy: launcher::DevPolicy {
+                host: policy,
+                compiler_args,
+            },
         })
     }
 }
@@ -115,7 +115,6 @@ impl Options {
     ) -> Result<Self, Error> {
         use crate::launch_settings as settings;
         let SessionSettings {
-            compiler_args,
             timing,
             mut settings,
             policy,
@@ -129,7 +128,6 @@ impl Options {
             }
         }
         let mut options = Self {
-            compiler_args,
             release_memory: None,
             policy,
             timing,
@@ -292,7 +290,7 @@ impl Options {
     }
 
     pub(super) fn validate_arguments(&self) -> Result<(), Error> {
-        crate::request::flags::compiler_settings::check_program_arguments(&self.arguments)?;
+        crate::launcher::spawn::check_program_arguments(&self.arguments)?;
         if self.arguments.iter().any(|arg| {
             arg == "--hirsel-install"
                 || arg.starts_with("--hirsel-activation=")
@@ -415,12 +413,12 @@ mod tests {
             }
             let from_cli = SessionSettings::read(&cli).unwrap();
             for settings in [&from_file, &from_cli] {
-                assert_eq!(settings.policy.place_image_bytes, image);
-                assert_eq!(settings.policy.place_publish_cpu_seconds, cpu);
-                assert_eq!(settings.policy.place_publish_wall_ms, wall);
-                assert_eq!(settings.policy.place_publish_memory_bytes, memory);
+                assert_eq!(settings.policy.host.place_image_bytes, image);
+                assert_eq!(settings.policy.host.place_publish_cpu_seconds, cpu);
+                assert_eq!(settings.policy.host.place_publish_wall_ms, wall);
+                assert_eq!(settings.policy.host.place_publish_memory_bytes, memory);
                 assert_eq!(
-                    settings.compiler_args,
+                    settings.policy.compiler_args,
                     [
                         format!("--hirsel-compiler-set=host.registry.check.cpu_seconds={cpu}"),
                         format!("--hirsel-compiler-set=host.registry.check.wall_ms={wall}"),

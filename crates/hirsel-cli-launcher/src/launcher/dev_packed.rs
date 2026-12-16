@@ -77,7 +77,7 @@ impl Packed {
         members: u64,
         program: Option<&Path>,
         timing: DevTiming,
-        policy: crate::launch_settings::HostPolicy,
+        session: DevPolicy,
         telemetry: dev_telemetry::Session,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         history::allowed(timing, false)?;
@@ -97,7 +97,8 @@ impl Packed {
         let state = private_dir(state.to_path_buf())?;
         let ingress = state.join("ingress");
         std::fs::create_dir_all(ingress.join("catalog"))?;
-        let mut launcher = Launcher::package_dev(compiler, &state, policy)?;
+        let policy = session.host;
+        let mut launcher = Launcher::package_dev(compiler, &state, session)?;
         let front = Ingress::new(
             program.clone(),
             ingress,

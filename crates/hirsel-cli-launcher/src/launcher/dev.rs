@@ -26,6 +26,7 @@ mod images;
 pub use approval::{approve_dev_classes, dev_class_approval};
 pub use desk::{DeskEndpoint, DevEndpoint};
 use images::DevImages;
+pub use images::DevPolicy;
 
 pub enum Open {
     Ready(Option<DevChild>, Option<PlaceReady>),

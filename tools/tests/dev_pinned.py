@@ -31,42 +31,43 @@ def ensure(handle, key):
     let body = string.from(reach.base)'''
 
 
+def member(root, name, slots=(), extra="", probe=None):
+    manifest = (FIXTURES / "deploy-golden-path/sidecar/hirsel.hcfg").read_text()
+    place = Template((SOURCE / "place.hirsel.in").read_text())
+
+    directory = root / name
+    directory.mkdir()
+    grants = 'Dir("."), Clock, Random, Tasks, Stderr' + extra
+    spec = manifest.replace("golden_sidecar", name).replace(
+        "    build:", f"    program: Some(Program(grants: Some([{grants}]))),\n    build:"
+    )
+    # Each dedicated Place opens its own Store and native HTTP service.
+    spec = spec.replace("root_limit: Some(134217728)", "root_limit: Some(268435456)")
+    if probe is None:
+        spec = spec.replace('sources: [("main.hirsel", "main")]', 'sources: []')
+    (directory / "hirsel.hcfg").write_text(spec)
+    if probe is not None:
+        params = "".join(f"    {key}: {kind},\n" for key, kind in slots)
+        source = place.substitute(
+            fields=params or "    ok: bool,\n",
+            params=params,
+            copy=", ".join(f"{key}: s.{key}" for key, _ in slots) or "ok: s.ok",
+            seed=", ".join(key for key, _ in slots) or "ok: true",
+            probe=probe,
+            # The Hub's publish request includes a native build.
+            handler_ms=300000 if name == "hub" else 10000,
+        )
+        (directory / "main.hirsel").write_text(source)
+
+
 def stage(root, hirsel):
     root.mkdir()
     shutil.copyfile(SOURCE / "app.hirsel", root / "app.hirsel")
     (root / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["hub", "manager", "pieces", "checks"])\n')
-    manifest = (FIXTURES / "deploy-golden-path/sidecar/hirsel.hcfg").read_text()
-    place = Template((SOURCE / "place.hirsel.in").read_text())
-
-    def member(name, slots=(), extra="", probe=None):
-        directory = root / name
-        directory.mkdir()
-        grants = 'Dir("."), Clock, Random, Tasks, Stderr' + extra
-        spec = manifest.replace("golden_sidecar", name).replace(
-            "    build:", f"    program: Some(Program(grants: Some([{grants}]))),\n    build:"
-        )
-        # Each dedicated Place opens its own Store and native HTTP service.
-        spec = spec.replace("root_limit: Some(134217728)", "root_limit: Some(268435456)")
-        if probe is None:
-            spec = spec.replace('sources: [("main.hirsel", "main")]', 'sources: []')
-        (directory / "hirsel.hcfg").write_text(spec)
-        if probe is not None:
-            params = "".join(f"    {key}: {kind},\n" for key, kind in slots)
-            source = place.substitute(
-                fields=params or "    ok: bool,\n",
-                params=params,
-                copy=", ".join(f"{key}: s.{key}" for key, _ in slots) or "ok: s.ok",
-                seed=", ".join(key for key, _ in slots) or "ok: true",
-                probe=probe,
-                # The Hub's publish request includes a native build.
-                handler_ms=300000 if name == "hub" else 10000,
-            )
-            (directory / "main.hirsel").write_text(source)
-
-    member("pieces", probe='    let body = string.from("piece")')
-    member("checks", [("service", "Compiler")], ", Compiler",
+    member(root, "pieces", probe='    let body = string.from("piece")')
+    member(root, "checks", [("service", "Compiler")], ", Compiler",
            '    let _ = result.unwrap(compiler.limits(app.service))\n    let body = string.from("compiler")')
-    member("manager", [("parts", "places.Places")], ', Places(parameter: "parts", class: "pieces")',
+    member(root, "manager", [("parts", "places.Places")], ', Places(parameter: "parts", class: "pieces")',
            r'''    let mut key = option.unwrap(places.delegated_prefix(app.parts))
     list.append(mut key, b"\x04part")
 ''' + ensure("app.parts", "key"))
@@ -83,14 +84,14 @@ def stage(root, hirsel):
         f'("approved_{i}", Published(package: "{name}", major: {major}, root: "{pin}", locator: Store, authority: [])),'
         for i, (name, major, pin) in enumerate(pins)
     )
-    member("open")
+    member(root, "open")
     ceiling = root / "open/hirsel.hcfg"
     ceiling.write_text(ceiling.read_text().replace("dependencies: [", "dependencies: [" + approvals))
     files = ", ".join(
         f'places.TreeFile(path: "{name}", content: b{json.dumps((published / name).read_text())})'
         for name in ("hirsel.hcfg", "hirsel.lock", "main.hirsel")
     )
-    member("hub", [(name, "places.Places") for name in (*PINS, "open")], probe='''    let class = match std.http.field(req, b"x-class") {
+    member(root, "hub", [(name, "places.Places") for name in (*PINS, "open")], probe='''    let class = match std.http.field(req, b"x-class") {
         Some(v) if v == b"checks" => app.checks,
         Some(v) if v == b"retire" => {
             let prior = result.unwrap(places.inspect(app.checks, b"item"))

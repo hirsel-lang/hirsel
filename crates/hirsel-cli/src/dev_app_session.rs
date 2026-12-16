@@ -280,13 +280,13 @@ pub(super) fn run(
     let mut foreground_build = RunBuild {
         compiler,
         requests: requests.clone(),
-        compiler_args: session.compiler_args.clone(),
+        compiler_args: session.policy.compiler_args.clone(),
         kept: Vec::new(),
     };
     let build = RunBuild {
         compiler,
         requests,
-        compiler_args: session.compiler_args,
+        compiler_args: session.policy.compiler_args,
         kept: Vec::new(),
     };
     let mut processes = Processes::new(build, shared.clone());

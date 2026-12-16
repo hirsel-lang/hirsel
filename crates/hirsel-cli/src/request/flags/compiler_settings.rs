@@ -32,17 +32,3 @@ pub(in crate::request) fn arguments(
     );
     Ok(args)
 }
-
-pub(crate) fn check_program_arguments(arguments: &[String]) -> Result<(), String> {
-    if arguments
-        .iter()
-        .take_while(|arg| arg.starts_with("--hirsel-"))
-        .any(|arg| {
-            arg.starts_with("--hirsel-compiler-set=")
-                || arg.starts_with("--hirsel-compiler-settings=")
-        })
-    {
-        return Err("Compiler grant settings must come from operator --settings or --set".into());
-    }
-    Ok(())
-}

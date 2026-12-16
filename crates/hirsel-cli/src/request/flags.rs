@@ -785,7 +785,7 @@ pub(super) fn run_grants(
     run_args: &mut Vec<String>,
 ) -> Result<(), String> {
     if command == "run" {
-        compiler_settings::check_program_arguments(run_args)?;
+        crate::launcher::spawn::check_program_arguments(run_args)?;
         run_args.splice(
             ..0,
             grants

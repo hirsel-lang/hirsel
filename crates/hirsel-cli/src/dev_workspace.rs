@@ -478,7 +478,7 @@ fn prepare_catalog<'a>(
         members.len() as u64,
         options.platform_host.as_deref(),
         options.timing,
-        options.policy,
+        options.policy.clone(),
         telemetry,
     )?;
     if let Some((index, param, root)) = target {

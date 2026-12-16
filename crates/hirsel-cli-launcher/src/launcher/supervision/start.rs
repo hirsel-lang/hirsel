@@ -159,6 +159,11 @@ impl ChildSupervisor {
             }
             Some(None) => {}
         }
+        if self.dev_members.is_some()
+            && let Err(why) = spawn::check_program_arguments(&launch.args)
+        {
+            return StartCheck::Refused(Refusal::Image(why));
+        }
         let member = self.dev_dirs(&launch.group.name).is_some();
         let refusal = match self.listener(&launch.group) {
             None => Some(Refusal::UnknownGroup),

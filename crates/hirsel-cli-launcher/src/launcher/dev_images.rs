@@ -33,7 +33,15 @@ impl Image {
     }
 }
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
+pub struct DevPolicy {
+    pub host: crate::launch_settings::HostPolicy,
+    pub compiler_args: Vec<String>,
+}
+
 pub(super) struct DevImages {
+    compiler_args: Vec<String>,
     members: BTreeMap<String, BTreeMap<[u8; 32], Image>>,
     published: Stores,
 }
@@ -42,7 +50,10 @@ impl Launcher<DevImages> {
     pub(super) fn package_dev(
         compiler: CompilerIdentity,
         state: &Path,
-        policy: crate::launch_settings::HostPolicy,
+        DevPolicy {
+            host: policy,
+            compiler_args,
+        }: DevPolicy,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut settings = crate::launch_settings::Assignments::default();
         let limits = admit::launcher_envelope(&mut settings, None)?;
@@ -52,6 +63,7 @@ impl Launcher<DevImages> {
             Lifecycle::Leader,
             || {
                 Ok(DevImages {
+                    compiler_args,
                     members: BTreeMap::new(),
                     published: Stores::open(
                         compiler,
@@ -71,6 +83,13 @@ impl Launcher<DevImages> {
 }
 
 impl DevImages {
+    fn apply_policy(&self, mut image: Image) -> Image {
+        if image.services.compiler && matches!(image.artifact, Artifact::Executable { .. }) {
+            image.prefix.extend_from_slice(&self.compiler_args);
+        }
+        image
+    }
+
     pub(super) fn insert(&mut self, member: &str, image: Image) {
         self.members
             .entry(member.to_owned())
@@ -97,15 +116,20 @@ impl Images for DevImages {
             .get(member)
             .and_then(|images| images.get(&digest))
             .and_then(Image::copy)
+            .map(|image| self.apply_policy(image))
             .ok_or_else(|| format!("dev member {member} holds no image with this digest"))
     }
 
     fn resolve(&self, assembly: [u8; 32]) -> Result<Image, String> {
-        self.published.resolve(assembly)
+        self.published
+            .resolve(assembly)
+            .map(|image| self.apply_policy(image))
     }
 
     fn for_image(&self, digest: [u8; 32]) -> Result<Image, String> {
-        self.published.for_image(digest)
+        self.published
+            .for_image(digest)
+            .map(|image| self.apply_policy(image))
     }
 
     fn remember_description(
@@ -140,8 +164,12 @@ mod tests {
     };
 
     fn open(state: &Path) -> Launcher<DevImages> {
+        let policy = DevPolicy {
+            host: Default::default(),
+            compiler_args: vec!["--hirsel-compiler-set=host.registry.check.wall_ms=1".into()],
+        };
         let mut launcher =
-            Launcher::package_dev(hirsel_compiler_id::IDENTITY, state, Default::default()).unwrap();
+            Launcher::package_dev(hirsel_compiler_id::IDENTITY, state, policy).unwrap();
         launcher
             .supervisor
             .supervise_dev_pack_host("/bin/false".into(), state.into());
@@ -213,6 +241,72 @@ mod tests {
             net_allowances: None,
             core_allowances: None,
         }
+    }
+
+    #[test]
+    fn dev_child_cannot_supply_compiler_policy_or_gain_a_designation() {
+        use crate::launcher::objects::AssembledArtifact;
+        use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+        use hirsel_core_driver::test_fixtures::admission::Fixture;
+        use hirsel_core_ids::ContentHash;
+
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = open(dir.path());
+        let recipe = CodeStore::new(dir.path().join("code"))
+            .put(ObjectKind::Recipe, &Fixture::leaf().recipe.encode())
+            .unwrap();
+        let bytes = std::fs::read("/bin/sh").unwrap();
+        let record = hirsel_core_driver::native::recipe_build::assembly_record(
+            recipe,
+            ContentHash::default(),
+            ContentHash::default(),
+            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64,
+            &bytes,
+            false,
+        );
+        launcher
+            .objects
+            .images
+            .published
+            .records()
+            .put_assembly(&record, AssembledArtifact::Executable(&bytes))
+            .unwrap();
+        let mut rig = Rig { dir, launcher };
+        rig.bind();
+        let mut start = child_launch(
+            record.identity.0.to_vec(),
+            Mode::Serving(1, serve_fixture(0, None)),
+        );
+        for injection in [
+            "--hirsel-compiler-set=host.registry.check.wall_ms=60000",
+            "--hirsel-compiler-settings=/tmp/other",
+        ] {
+            start.args = vec![
+                "--hirsel-set=host.foreign.wasm_stack=65536".into(),
+                injection.into(),
+            ];
+            assert_eq!(
+                rig.ask(Request::Start(start.clone())),
+                [Event::Refused(
+                    start.child(),
+                    Refusal::Image(
+                        "Compiler grant settings must come from operator --settings or --set"
+                            .into()
+                    )
+                )]
+            );
+        }
+        start.args.clear();
+        let StartCheck::Ready(ChildProgram::Application(image, _)) = rig
+            .launcher
+            .supervisor
+            .check_start(&start, &mut rig.launcher.objects.images)
+        else {
+            panic!("valid child refused")
+        };
+        assert!(!image.services.compiler);
+        assert!(image.prefix.is_empty());
+        rig.launcher.supervisor.release_claim(&start.child());
     }
 
     #[test]
