@@ -174,6 +174,9 @@ POOL_TEST_CASES = {
         "launcher::pack_host::retirement_law::packed_retirement_reserves_headroom_before_runner_stage",
         "launcher::s1_assembly_laws::s1_launcher_single_executor_and_assembly_cache_law",
         "launcher::source_laws::publish_bounds_laws::cold_fleet_place_assembles_under_two_gib",
+        "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_query_place_fits_64_mib_image",
+        "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_web_place_fits_64_mib_image",
+        "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_dedicated_image_over_limit_refuses_before_retention",
     ],
     "hirsel-driver-tests-test-native_laws": [
         case for case in PLACE_INSTALL_CASES["hirsel-driver-tests-test-native_laws"] if case not in DRIVER_WORKSPACE_CASES

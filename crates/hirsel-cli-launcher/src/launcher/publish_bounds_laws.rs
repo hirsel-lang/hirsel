@@ -734,6 +734,9 @@ fn open_publish_assembly_refuses_pack7_violation() {
     }
 }
 
+#[path = "dedicated_image_laws.rs"]
+mod dedicated_image_laws;
+
 include!("packed_plan_law.rs");
 
 #[test]
