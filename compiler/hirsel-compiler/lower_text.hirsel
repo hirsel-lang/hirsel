@@ -78,7 +78,74 @@ fn release_text(mut l: Lower, h: ir.ValueId) {
     l.cur = Some(done)
 }
 
-// Both reservation and append must detach static text before changing its header.
+// Detach static text before changing its header or bytes.
+fn writable_text(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: Place,
+) -> Result[ir.ValueId, String] {
+    let a = spot(mut l, p, 0)
+    let h = load(mut l, a)
+    let fixed = fixed_text(mut l, h)
+    let shared = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, fixed, shared, done)
+    l.cur = Some(shared)
+    let Some(x) = clone_value(m, c, mut l, types.STRING, [h]) else {
+        return Error("a copy of static text")
+    }
+    let back = spot(mut l, p, 0)
+    emit(mut l, ir.Store(address: back, value: x[0]))
+    jump(mut l, done, list.new())
+    l.cur = Some(done)
+    let at = spot(mut l, p, 0)
+    Ok(load(mut l, at))
+}
+
+fn make_ascii_lower(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: Place,
+) -> Result[(), String] {
+    let at = spot(mut l, p, 0)
+    let text = load(mut l, at)
+    let len = read_word(mut l, text, 1)
+    let zero = constant(mut l, 0)
+    // An empty literal needs no writable storage.
+    let empty = compare(mut l, ir.Eq, types.U64, len, zero)
+    let done = block(mut l, 0)
+    let detach = block(mut l, 0)
+    branch(mut l, empty, done, detach)
+    l.cur = Some(detach)
+    let ptr = writable_text(m, c, mut l, p)?
+    let data = read_word(mut l, ptr, 0)
+    let one_byte = constant(mut l, 1)
+    let first = constant(mut l, int.widen(b'A'))
+    let letters = constant(mut l, 26)
+    let bit = constant(mut l, 32)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let more = compare(mut l, ir.Lt, types.U64, i, len)
+    branch(mut l, more, body, done)
+    l.cur = Some(body)
+    let addr = address(mut l, ir.ValueBase(data), [ir.Byte(i)])
+    let b = load(mut l, addr)
+    let offset = wrap(mut l, ir.Sub, b, first)
+    let upper = compare(mut l, ir.Lt, types.U64, offset, letters)
+    let lower = wrap(mut l, ir.BitOr, b, bit)
+    let mapped = select(mut l, upper, lower, b)
+    emit(mut l, ir.Store(address: addr, value: mapped))
+    let next = wrap(mut l, ir.Add, i, one_byte)
+    jump(mut l, head, [next])
+    l.cur = Some(done)
+    Ok(())
+}
+
 fn grow_text(
     m: source.syntax.Module,
     c: check.Checked,
@@ -102,22 +169,7 @@ fn grow_text(
         branch(mut l, empty, finish, grow)
         l.cur = Some(grow)
     }
-    let a = spot(mut l, p, 0)
-    let h = load(mut l, a)
-    let fixed = fixed_text(mut l, h)
-    let shared = block(mut l, 0)
-    let done = block(mut l, 0)
-    branch(mut l, fixed, shared, done)
-    l.cur = Some(shared)
-    let Some(x) = clone_value(m, c, mut l, types.STRING, [h]) else {
-        return Error("a copy of static text")
-    }
-    let back = spot(mut l, p, 0)
-    emit(mut l, ir.Store(address: back, value: x[0]))
-    jump(mut l, done, list.new())
-    l.cur = Some(done)
-    let at = spot(mut l, p, 0)
-    let own = load(mut l, at)
+    let own = writable_text(m, c, mut l, p)?
     if room {
         let n = read_word(mut l, own, 1)
         let _ = reserve(mut l, own, 1, from[0])
@@ -344,6 +396,52 @@ fn append(
     let s = constant(mut l, size)
     let span = binary_op(mut l, ir.Mul, types.U64, count, s)
     let _ = runtime(mut l, "move_bytes", [dst, data, span], 0, false)
+}
+
+// The first differing unsigned byte decides. Only a common prefix reaches the length
+// comparison. The prelude Order tags are Less (0), Equal (1), Greater (2).
+fn compare_bytes(mut l: Lower, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
+    let left = read_word(mut l, a, 0)
+    let right = read_word(mut l, b, 0)
+    let n = read_word(mut l, a, 1)
+    let m = read_word(mut l, b, 1)
+    let shorter = compare(mut l, ir.Lt, types.U64, n, m)
+    let len = select(mut l, shorter, n, m)
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let two = constant(mut l, 2)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let prefix = block(mut l, 0)
+    let advance = block(mut l, 0)
+    let differ = block(mut l, 0)
+    let done = block(mut l, 1)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let more = compare(mut l, ir.Lt, types.U64, i, len)
+    branch(mut l, more, body, prefix)
+    l.cur = Some(body)
+    let x = address(mut l, ir.ValueBase(left), [ir.Byte(i)])
+    let y = address(mut l, ir.ValueBase(right), [ir.Byte(i)])
+    let u = load(mut l, x)
+    let v = load(mut l, y)
+    let same = compare(mut l, ir.Eq, types.U64, u, v)
+    branch(mut l, same, advance, differ)
+    l.cur = Some(advance)
+    let next = wrap(mut l, ir.Add, i, unit)
+    jump(mut l, head, [next])
+    l.cur = Some(differ)
+    let before = compare(mut l, ir.Lt, types.U64, u, v)
+    let order = select(mut l, before, zero, two)
+    jump(mut l, done, [order])
+    l.cur = Some(prefix)
+    let same_len = compare(mut l, ir.Eq, types.U64, n, m)
+    let unequal = select(mut l, shorter, zero, two)
+    let by_len = select(mut l, same_len, unit, unequal)
+    jump(mut l, done, [by_len])
+    l.cur = Some(done)
+    params_of(l, done)[0]
 }
 
 // Whether the lists at `a` and `b`, of elements `size` bytes each, are equal.

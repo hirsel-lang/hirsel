@@ -18,6 +18,9 @@ def run():
         subprocess.run([driver, "build", "compiler/hirsel-compiler",
                         "--set", "build.root_limit=268435456", "-o", compiler],
                        env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
+        reference = work / "reference-reader"
+        subprocess.run([driver, "build", "compiler/hirsel-read-source", "-o", reference],
+                       env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         inputs = bootstrap.freeze_input(Path("compiler/hirsel-compiler"), work)
         with open(inputs["stream"], "rb") as source, (work / "compiler.o").open("wb") as output:
             subprocess.run([compiler, "native-object", *inputs["units"]],

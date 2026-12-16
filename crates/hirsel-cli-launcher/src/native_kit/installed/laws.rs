@@ -607,6 +607,93 @@ fn self_compiled_compiler_runs_through_registered_shell() {
         table.stdout,
         fs::read("../hirsel-rt-kernel/src/size_class/small_classes.bin").unwrap()
     );
+
+    registered_source_reader(&compiler, &work.join("reference-reader"));
+}
+
+fn registered_source_reader(compiler: &Path, reference: &Path) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // The path dependency first, then the worker, in manifest order.
+    let sources = [
+        ("source.lex", "source/lex"),
+        ("source.number", "source/number"),
+        ("source.hcfg", "source/hcfg"),
+        ("source.hcfg", "source/keys"),
+        ("source.syntax", "source/syntax"),
+        ("source.syntax", "source/syntax_items"),
+        ("source.syntax", "source/syntax_copy"),
+        ("content", "read-source/content"),
+        ("exports", "read-source/exports"),
+        ("query", "read-source/query"),
+        ("main", "read-source/main"),
+    ]
+    .map(|(name, file)| {
+        (
+            name,
+            fs::read(format!("../../compiler/hirsel-{file}.hirsel")).unwrap(),
+        )
+    });
+    let units = sources
+        .each_ref()
+        .map(|(name, data)| (*name, data.as_slice()));
+    let dest = tempfile::tempdir().unwrap();
+    let reader = compile_registered(compiler, &units, &[], dest.path());
+
+    // Encoding 7, two ordered members sharing a directory. Only the second has text.
+    let text = "// 猫\n// α\n".as_bytes();
+    let archive = [
+        b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1".as_slice(),
+        b"\0\0\0\0\0\x02\x10src/empty.hirsel\x01\x05empty\0",
+        b"\x0esrc/one.hirsel\x01\x04leaf\x0d",
+        text,
+        b"\0\0",
+    ]
+    .concat();
+    let member = |path: &str, limit: u64, content: &[u8]| {
+        let n = content.len() as u64;
+        let mut frame: Vec<_> = [n, limit, 1 + path.len() as u64, n, 0, 6, 0]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        frame.push(0);
+        frame.extend_from_slice(path.as_bytes());
+        frame.extend_from_slice(content);
+        frame
+    };
+    let observe = |frame: &[u8], code: i32, stdout: &[u8]| {
+        for worker in [reference, &reader] {
+            let mut child = Command::new(worker)
+                .arg("__read-source")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(frame).unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert_eq!(result.status.code(), Some(code), "{worker:?}: {result:?}");
+            assert_eq!(result.stdout, stdout, "{worker:?}");
+            assert!(result.stderr.is_empty(), "{worker:?}: {result:?}");
+        }
+    };
+    let path = "src/one.hirsel";
+    let exact = member(path, 13, &archive);
+    observe(&exact, 0, text);
+    observe(&member("src/empty.hirsel", 0, &archive), 0, b"");
+    observe(&member(path, 12, &archive), 77, b"");
+    observe(&member("src/two.hirsel", 13, &archive), 75, b"");
+    observe(&member("../one.hirsel", 13, &archive), 74, b"");
+    observe(&exact[..exact.len() - 1], 2, b"");
+
+    let first = archive.windows(4).position(|w| w == b"src/").unwrap();
+    let mut invalid = archive.clone();
+    invalid[first] = b'S'; // Same directory, different spelling.
+    observe(&member(path, 13, &invalid), 76, b"");
+    invalid[first] = b's';
+    invalid[first + 4] = b'z'; // Members out of byte order.
+    observe(&member(path, 13, &invalid), 76, b"");
 }
 
 #[test]
