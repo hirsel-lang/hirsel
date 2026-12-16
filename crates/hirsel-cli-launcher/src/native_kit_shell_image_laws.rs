@@ -1,7 +1,7 @@
-//! Target shell image laws over the real x86-64 Linux shell that
+//! Target shell image laws over the real x86-64 and AArch64 Linux shells that
 //! `//tools/target-shell:shells` links from the startup object and the
 //! base Core runtime archive. Run them with `//tools/target-shell:image-laws`,
-//! which supplies the shell as `HIRSEL_TARGET_SHELL_X86_64`.
+//! which supplies both shells and the tool and runtime inputs.
 //!
 //! The descriptor is derived from the shell's own bytes, bound into the
 //! target kit inventory and admitted through `admit_edge`. Every missing,
@@ -10,6 +10,7 @@
 
 use crate::native_kit_laws::{EXECUTION, edge, kit};
 use hirsel_core_layout::Target;
+use hirsel_rt_host::native_kit::inventory::{InventoryError, KitFiles};
 use hirsel_rt_host::native_kit::shell::image::{
     DIRECT_ENTRY, ShellImageRefusal, X86_64_ENTRY_STUB, read_shell_image, verify_shell_image,
 };
@@ -20,21 +21,21 @@ use hirsel_rt_host::native_kit::shell::{
 use hirsel_rt_host::native_kit::{
     AdmittedKit, Engine, Kit, KitInput, KitRefusal, Role, Side, admit_edge, digest, operation_table,
 };
+use object::Object;
+use std::path::{Path, PathBuf};
 
 const X86: Target = Target::X86_64Linux;
+const ARM: Target = Target::Aarch64Linux;
 const STANDALONE: Role = Role::DirectLayout { standalone: true };
-/// The runtime surface `tools/target-shell/x86_64-unknown-linux-gnu.s` exports.
+/// The shared runtime surface exported by both Linux startup objects.
 const EXPORTS: [&str; 3] = [
     "hirsel_core_main_error",
     "hirsel_core_os_run_output_streams",
     "hirsel_core_os_run_without_digest",
 ];
 
-pub(crate) fn shell_bytes() -> Vec<u8> {
-    let path = std::env::var_os("HIRSEL_TARGET_SHELL_X86_64")
-        .expect("run through //tools/target-shell:image-laws, which supplies the shell");
-    // Buck names the shell from the project root; the laws run two levels below it.
-    std::fs::read(std::path::Path::new("../..").join(path)).unwrap()
+pub(crate) fn shell_bytes(target: Target) -> Vec<u8> {
+    std::fs::read(path(target, KitInput::TargetShell)).unwrap()
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> usize {
@@ -44,54 +45,87 @@ fn find(haystack: &[u8], needle: &[u8]) -> usize {
     first
 }
 
-fn artifact(input: KitInput) -> std::io::Result<Vec<u8>> {
-    let name = match input {
-        KitInput::Kernel => "HIRSEL_KIT_KERNEL",
-        KitInput::Provider => "HIRSEL_KIT_PROVIDER",
-        KitInput::Supervisor => "HIRSEL_KIT_SUPERVISOR",
-        KitInput::Loader => "HIRSEL_KIT_LOADER",
-        KitInput::Engine(Engine::Cranelift) => "HIRSEL_KIT_CRANELIFT",
-        KitInput::Engine(Engine::Llvm) => "HIRSEL_KIT_LLVM",
-        KitInput::Engine(Engine::Wasm) => "HIRSEL_KIT_WASM",
-        KitInput::TargetShell => "HIRSEL_TARGET_SHELL_X86_64",
-        _ => panic!("unexpected input {input:?}"),
+fn path(target: Target, input: KitInput) -> PathBuf {
+    let name = match (target, input) {
+        (X86, KitInput::Kernel) => "HIRSEL_KIT_KERNEL",
+        (X86, KitInput::Provider) => "HIRSEL_KIT_PROVIDER",
+        (X86, KitInput::Supervisor) => "HIRSEL_KIT_SUPERVISOR",
+        (X86, KitInput::Loader) => "HIRSEL_KIT_LOADER",
+        (X86, KitInput::Engine(Engine::Cranelift)) => "HIRSEL_KIT_CRANELIFT",
+        (X86, KitInput::Engine(Engine::Llvm)) => "HIRSEL_KIT_LLVM",
+        (X86, KitInput::Engine(Engine::Wasm)) => "HIRSEL_KIT_WASM",
+        (X86, KitInput::TargetShell) => "HIRSEL_TARGET_SHELL_X86_64",
+        (ARM, KitInput::Provider) => "HIRSEL_KIT_PROVIDER_AARCH64",
+        (ARM, KitInput::TargetShell) => "HIRSEL_TARGET_SHELL_AARCH64",
+        _ => panic!("unexpected input {input:?} for {target:?}"),
     };
     let path = std::env::var_os(name).unwrap_or_else(|| panic!("missing Buck input {name}"));
-    let bytes = std::fs::read(std::path::Path::new("../..").join(path))?;
-    let magic: &[u8] = match input {
-        KitInput::Engine(Engine::Llvm) | KitInput::TargetShell => b"\x7fELF",
-        _ => b"!<arch>\n",
-    };
-    assert!(
-        bytes.starts_with(magic),
-        "{input:?} must supply linkable code"
-    );
-    Ok(bytes)
+    Path::new("../..").join(path)
 }
 
-fn inventory(role: Role, side: Side) -> Kit {
-    Kit::from_artifacts(
-        digest(&artifact(KitInput::Provider).unwrap()),
-        X86,
-        operation_table(&[role.operation()]),
-        [(role, role.authority(side))].into(),
-        side,
-        artifact,
-    )
-    .unwrap()
+fn files(role: Role, side: Side, target: Target) -> KitFiles {
+    KitFiles {
+        target,
+        inputs: role
+            .consumes(side)
+            .into_iter()
+            .map(|input| (input, path(target, input)))
+            .collect(),
+    }
+}
+
+pub(crate) fn inventory(role: Role, side: Side, target: Target) -> Kit {
+    let files = files(role, side, target);
+    let origin = digest(&std::fs::read(&files.inputs[&KitInput::Provider]).unwrap());
+    files
+        .inventory(
+            side,
+            origin,
+            operation_table(&[role.operation()]),
+            [(role, role.authority(side))].into(),
+        )
+        .unwrap()
+}
+
+/// Inspect the object members independently of the kit builder. Rust metadata
+/// may also be present, but it cannot stand in for a target code object.
+fn check_archive(bytes: &[u8], target: Target) {
+    let archive = object::read::archive::ArchiveFile::parse(bytes).unwrap();
+    let mut code = false;
+    for member in archive.members() {
+        let member = member.unwrap();
+        if !member.name().ends_with(b".o") {
+            continue;
+        }
+        let object = object::File::parse(member.data(bytes).unwrap()).unwrap();
+        let arch = match target.arch() {
+            hirsel_core_layout::Arch::X86_64 => object::Architecture::X86_64,
+            hirsel_core_layout::Arch::Aarch64 => object::Architecture::Aarch64,
+        };
+        assert_eq!(object.architecture(), arch);
+        code = true;
+    }
+    assert!(code, "expected a linkable archive for {target:?}");
 }
 
 /// Both sides of the layout use the real build artifacts. The shell
 /// descriptor the writer uses must match the one derived by the inventory.
 pub(crate) fn admitted(shell: &TargetShellDescriptor) -> AdmittedKit {
-    let producer = inventory(STANDALONE, Side::Producer);
-    let target = inventory(STANDALONE, Side::Target);
+    let producer = inventory(STANDALONE, Side::Producer, X86);
+    let target = inventory(STANDALONE, Side::Target, shell.target);
     assert_eq!(target.inputs[&KitInput::TargetShell], shell.digest());
     let edge = edge(STANDALONE, &producer, &target);
-    admit_edge(STANDALONE, X86, X86, &edge, &producer, Some(&target))
-        .unwrap()
-        .target
-        .unwrap()
+    admit_edge(
+        STANDALONE,
+        X86,
+        shell.target,
+        &edge,
+        &producer,
+        Some(&target),
+    )
+    .unwrap()
+    .target
+    .unwrap()
 }
 
 #[test]
@@ -101,8 +135,8 @@ fn native_kit_real_inputs_bind_each_side_and_only_the_requested_engine() {
         .into_iter()
         .chain(Engine::ALL.map(|engine| Role::ModuleGen { engine }))
     {
-        let producer = inventory(role, Side::Producer);
-        let target = inventory(role, Side::Target);
+        let producer = inventory(role, Side::Producer, X86);
+        let target = inventory(role, Side::Target, X86);
         let pins = edge(role, &producer, &target);
         let admitted = admit_edge(role, X86, X86, &pins, &producer, Some(&target)).unwrap();
         assert_eq!(admitted.producer.inputs, producer.inputs);
@@ -110,7 +144,13 @@ fn native_kit_real_inputs_bind_each_side_and_only_the_requested_engine() {
         for (side, kit) in [(Side::Producer, &producer), (Side::Target, &target)] {
             for (&input, &pin) in &kit.inputs {
                 if input != KitInput::TargetShell {
-                    assert_eq!(pin, digest(&artifact(input).unwrap()));
+                    let bytes = std::fs::read(path(kit.target, input)).unwrap();
+                    if input == KitInput::Engine(Engine::Llvm) {
+                        assert!(bytes.starts_with(b"\x7fELF"));
+                    } else {
+                        check_archive(&bytes, kit.target);
+                    }
+                    assert_eq!(pin, digest(&bytes));
                 }
                 let mut changed = kit.clone();
                 changed.inputs.get_mut(&input).unwrap()[0] ^= 1;
@@ -144,7 +184,7 @@ fn plan(shell: &TargetShellDescriptor) -> LayoutGeometry {
         },
     };
     LayoutGeometry {
-        target: X86,
+        target: shell.target,
         abi: shell.abi,
         segments: vec![segment(start, true), segment(start + page, false)],
         other_program_headers: 0,
@@ -163,7 +203,7 @@ fn plan(shell: &TargetShellDescriptor) -> LayoutGeometry {
 #[test]
 #[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
 fn native_kit_shell_image_real_shell_binds_admits_and_accepts_a_plan_at_its_window() {
-    let bytes = shell_bytes();
+    let bytes = shell_bytes(X86);
     let shell = read_shell_image(X86, &bytes).unwrap();
     assert_eq!(shell.image, digest(&bytes));
     let exports: Vec<&str> = shell.exports.iter().map(String::as_str).collect();
@@ -206,35 +246,37 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 #[test]
 #[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
 fn native_kit_shell_image_substituted_bytes_are_refused_against_the_bound_shell() {
-    let bytes = shell_bytes();
-    let shell = read_shell_image(X86, &bytes).unwrap();
-    let kit = admitted(&shell);
-    // One byte of runtime code changed, outside every declared field.
-    let mut code = bytes.clone();
-    code[usize::try_from(shell.patchable[0].start).unwrap() - 32] ^= 0x01;
-    let substituted = read_shell_image(X86, &code).unwrap();
-    assert_ne!(substituted.image, shell.image);
-    assert_eq!(
-        verify_shell_image(&shell, &code),
-        Err(ShellImageRefusal::Substituted)
-    );
-    assert_eq!(
-        validate_target_shell(&substituted, &kit, &plan(&substituted)),
-        Err(ShellRefusal::Tampered)
-    );
-    // An extra byte past the shell.
-    let mut longer = bytes.clone();
-    longer.push(0);
-    assert_eq!(
-        verify_shell_image(&shell, &longer),
-        Err(ShellImageRefusal::Substituted)
-    );
+    for target in [X86, ARM] {
+        let bytes = shell_bytes(target);
+        let shell = read_shell_image(target, &bytes).unwrap();
+        let kit = admitted(&shell);
+        // One byte of runtime code changed, outside every declared field.
+        let mut code = bytes.clone();
+        code[usize::try_from(shell.patchable[0].start).unwrap() - 32] ^= 0x01;
+        let substituted = read_shell_image(target, &code).unwrap();
+        assert_ne!(substituted.image, shell.image);
+        assert_eq!(
+            verify_shell_image(&shell, &code),
+            Err(ShellImageRefusal::Substituted)
+        );
+        assert_eq!(
+            validate_target_shell(&substituted, &kit, &plan(&substituted)),
+            Err(ShellRefusal::Tampered)
+        );
+        // An extra byte past the shell.
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(
+            verify_shell_image(&shell, &longer),
+            Err(ShellImageRefusal::Substituted)
+        );
+    }
 }
 
 #[test]
 #[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
 fn native_kit_shell_image_filled_or_altered_shells_are_refused() {
-    let bytes = shell_bytes();
+    let bytes = shell_bytes(X86);
     let shell = read_shell_image(X86, &bytes).unwrap();
     let entry = usize::try_from(shell.patchable[0].start).unwrap();
     let data = usize::try_from(shell.patchable[1].start).unwrap();
@@ -277,14 +319,18 @@ fn native_kit_shell_image_filled_or_altered_shells_are_refused() {
     ));
     assert_eq!(
         read_shell_image(Target::Aarch64Linux, &bytes),
-        Err(ShellImageRefusal::UnsupportedTarget(Target::Aarch64Linux))
+        Err(ShellImageRefusal::Header("machine"))
+    );
+    assert_eq!(
+        read_shell_image(Target::Aarch64Darwin, &bytes),
+        Err(ShellImageRefusal::UnsupportedTarget(Target::Aarch64Darwin))
     );
 }
 
 #[test]
 #[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
 fn native_kit_shell_image_missing_or_misbound_shells_are_refused() {
-    let bytes = shell_bytes();
+    let bytes = shell_bytes(X86);
     let shell = read_shell_image(X86, &bytes).unwrap();
     let producer = kit(1, X86, &EXECUTION);
 
@@ -336,4 +382,239 @@ fn native_kit_shell_image_missing_or_misbound_shells_are_refused() {
         })
     );
     assert_eq!(arm.inventory_digest(), before);
+}
+
+#[test]
+#[ignore = "reads the built kit; run //tools/target-shell:image-laws"]
+fn native_kit_cross_target_uses_its_own_provider_and_shell() {
+    let producer = inventory(STANDALONE, Side::Producer, X86);
+    let target = inventory(STANDALONE, Side::Target, ARM);
+    let pins = edge(STANDALONE, &producer, &target);
+    let admit = |kit: &Kit| admit_edge(STANDALONE, X86, ARM, &pins, &producer, Some(kit));
+    let admitted = admit(&target).unwrap();
+    let provider = std::fs::read(path(ARM, KitInput::Provider)).unwrap();
+    check_archive(&provider, ARM);
+    assert_eq!(target.inputs[&KitInput::Provider], digest(&provider));
+    assert_ne!(
+        target.inputs[&KitInput::Provider],
+        producer.inputs[&KitInput::Provider]
+    );
+    let bytes = shell_bytes(ARM);
+    let shell = read_shell_image(ARM, &bytes).unwrap();
+    assert_eq!(
+        shell.exports.iter().map(String::as_str).collect::<Vec<_>>(),
+        EXPORTS
+    );
+    let kit = admitted.target.unwrap();
+    let verified = validate_target_shell(&shell, &kit, &plan(&shell)).unwrap();
+    assert_eq!(verified.target(), ARM);
+    assert_eq!(verified.image(), digest(&bytes));
+    assert_eq!(verified.shell(), target.inputs[&KitInput::TargetShell]);
+    assert_eq!(
+        read_shell_image(X86, &bytes),
+        Err(ShellImageRefusal::Header("machine"))
+    );
+    eprintln!(
+        "AArch64 shell {} descriptor {} provider {}",
+        hex(&shell.image),
+        hex(&shell.digest()),
+        hex(&digest(&provider))
+    );
+
+    let mut supplied = files(STANDALONE, Side::Target, ARM);
+    let read = |files: &KitFiles| {
+        files.inventory(
+            Side::Target,
+            target.origin,
+            target.operation_table.clone(),
+            target.approved.clone(),
+        )
+    };
+    supplied
+        .inputs
+        .insert(KitInput::Provider, path(X86, KitInput::Provider));
+    assert_eq!(
+        admit(&read(&supplied).unwrap()),
+        Err(KitRefusal::Inventory { side: Side::Target })
+    );
+    supplied.inputs.remove(&KitInput::Provider);
+    assert!(
+        matches!(read(&supplied), Err(InventoryError::Read(KitInput::Provider, error)) if error.kind() == std::io::ErrorKind::NotFound)
+    );
+    supplied
+        .inputs
+        .insert(KitInput::Provider, path(ARM, KitInput::Provider));
+    supplied
+        .inputs
+        .insert(KitInput::TargetShell, path(X86, KitInput::TargetShell));
+    assert!(matches!(
+        read(&supplied),
+        Err(InventoryError::Shell(ShellImageRefusal::Header("machine")))
+    ));
+}
+
+#[test]
+#[ignore = "reads the built kit; run //tools/target-shell:image-laws"]
+fn native_kit_producer_rechecks_the_selected_engine_file() {
+    let role = Role::ModuleGen {
+        engine: Engine::Cranelift,
+    };
+    let producer = inventory(role, Side::Producer, X86);
+    let target = inventory(role, Side::Target, ARM);
+    let pins = edge(role, &producer, &target);
+    let selected = KitInput::Engine(Engine::Cranelift);
+    let mut supplied = files(role, Side::Producer, X86);
+    let read = |files: &KitFiles| {
+        files.inventory(
+            Side::Producer,
+            producer.origin,
+            producer.operation_table.clone(),
+            producer.approved.clone(),
+        )
+    };
+    let empty = tempfile::NamedTempFile::new().unwrap();
+    supplied
+        .inputs
+        .insert(KitInput::Engine(Engine::Llvm), empty.path().into());
+    let actual = read(&supplied).unwrap();
+    let admitted = admit_edge(role, X86, ARM, &pins, &actual, Some(&target)).unwrap();
+    assert_eq!(
+        admitted
+            .producer
+            .inputs
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        role.consumes(Side::Producer)
+    );
+    supplied.inputs.insert(selected, empty.path().into());
+    assert!(matches!(read(&supplied), Err(InventoryError::Empty(input)) if input == selected));
+    supplied
+        .inputs
+        .insert(selected, path(X86, KitInput::Engine(Engine::Wasm)));
+    assert_eq!(
+        admit_edge(
+            role,
+            X86,
+            ARM,
+            &pins,
+            &read(&supplied).unwrap(),
+            Some(&target)
+        ),
+        Err(KitRefusal::Inventory {
+            side: Side::Producer
+        })
+    );
+}
+
+#[test]
+#[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
+fn native_kit_shell_reserves_space_for_the_moved_program_table() {
+    for target in [X86, ARM] {
+        let bytes = shell_bytes(target);
+        let shell = read_shell_image(target, &bytes).unwrap();
+        let kit = admitted(&shell);
+        let mut layout = plan(&shell);
+        assert_eq!(shell.geometry.reserved_program_headers, 2);
+        layout.other_program_headers = 1;
+        assert_eq!(
+            validate_target_shell(&shell, &kit, &layout),
+            Err(ShellRefusal::ProgramHeaders {
+                needed: 3,
+                reserved: 2
+            })
+        );
+        let mut invalid = bytes.clone();
+        let phoff = usize::try_from(u64::from_le_bytes(bytes[32..40].try_into().unwrap())).unwrap();
+        assert_eq!(&bytes[phoff..phoff + 4], &6u32.to_le_bytes()); // PT_PHDR
+        invalid[phoff + 32] ^= 1;
+        assert_eq!(
+            read_shell_image(target, &invalid),
+            Err(ShellImageRefusal::Header("PT_PHDR"))
+        );
+        // The original count would fit the loader limit, the two extra rows would not.
+        invalid = bytes.clone();
+        let count = (65536u32 / 56 - 1) as u16;
+        invalid[56..58].copy_from_slice(&count.to_le_bytes());
+        assert_eq!(
+            read_shell_image(target, &invalid),
+            Err(ShellImageRefusal::HeaderReservation)
+        );
+        invalid = bytes.clone();
+        let loader = invalid.windows(4).position(|w| w == b"/lib").unwrap();
+        invalid[loader] ^= 1;
+        assert_eq!(
+            read_shell_image(target, &invalid),
+            Err(ShellImageRefusal::Header("interpreter"))
+        );
+    }
+}
+
+#[test]
+#[ignore = "reads the built shell; run //tools/target-shell:image-laws"]
+fn arm_shell_checks_branch_window_entry_alignment_and_loader_pages() {
+    use object::ObjectSection;
+    let bytes = shell_bytes(ARM);
+    let shell = read_shell_image(ARM, &bytes).unwrap();
+    let kit = admitted(&shell);
+    let file = object::File::parse(&*bytes).unwrap();
+    let entry = file.section_by_name(".hirsel_host_entry").unwrap();
+    let page = shell.geometry.page_align;
+    assert_eq!(page, 65536);
+    let end = entry.address() + (1 << 27);
+    assert_eq!(shell.geometry.addresses.end(), Some(end));
+    let mut near = plan(&shell);
+    let code = &mut near.segments[0];
+    code.address = end - end % page;
+    code.memory_size = end - code.address;
+    code.file_size = code.memory_size;
+    validate_target_shell(&shell, &kit, &near).unwrap();
+    near.segments[0].memory_size += 1;
+    assert_eq!(
+        validate_target_shell(&shell, &kit, &near),
+        Err(ShellRefusal::OutOfRange { segment: 0 })
+    );
+    let word = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let entry_header = word(40) as usize + entry.index().0 * 64;
+    let offset = word(entry_header + 24) as usize;
+    let mut bad = bytes.clone();
+    bad[offset] ^= 1;
+    assert_eq!(
+        read_shell_image(ARM, &bad),
+        Err(ShellImageRefusal::EntryNotInitial)
+    );
+    bad = bytes.clone();
+    bad[shell.patchable[1].start as usize] = 1;
+    assert_eq!(
+        read_shell_image(ARM, &bad),
+        Err(ShellImageRefusal::DataNotZero)
+    );
+    // Keep both the mapping and the stub intact, shifting by half a word.
+    bad = bytes.clone();
+    bad.copy_within(offset..offset + 16, offset + 2);
+    for at in [entry_header + 16, entry_header + 24] {
+        bad[at..at + 8].copy_from_slice(&(word(at) + 2).to_le_bytes());
+    }
+    assert_eq!(
+        read_shell_image(ARM, &bad),
+        Err(ShellImageRefusal::Section(".hirsel_host_entry"))
+    );
+    let phoff = word(32) as usize;
+    let header = |kind: u32| {
+        (0..usize::from(u16::from_le_bytes(bytes[56..58].try_into().unwrap())))
+            .map(|i| phoff + 56 * i)
+            .find(|&at| bytes[at..at + 4] == kind.to_le_bytes())
+            .unwrap()
+    };
+    bad = bytes.clone();
+    let align = header(1) + 48;
+    bad[align..align + 8].copy_from_slice(&4096u64.to_le_bytes());
+    assert_eq!(
+        read_shell_image(ARM, &bad),
+        Err(ShellImageRefusal::Load { index: 0 })
+    );
+    bad = bytes.clone();
+    let relro = header(0x6474_e552) + 40;
+    bad[relro..relro + 8].copy_from_slice(&(word(relro) - 4096).to_le_bytes());
+    assert_eq!(read_shell_image(ARM, &bad), Err(ShellImageRefusal::Relro));
 }

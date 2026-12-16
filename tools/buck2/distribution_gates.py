@@ -267,6 +267,18 @@ def native_toolchain_pins(reads, header) -> str:
 
 
 def distribution_gates(out, call, Raw, reads, slots):
+    out.append("\n" + call("hirsel_script_test", name="test-native-kit-aliases",
+                            script="tools/tests/buck2_kit.py", needs_llvm=False,
+                            data=["//tools/buck2:cargo_units.py", "//tools/buck2:rust_environment.py"]))
+    kit_files = {"HIRSEL_KIT_" + name.upper(): "//:kit-" + name + "[static_pic]"
+                 for name in ("kernel", "provider", "supervisor", "loader", "cranelift", "wasm")}
+    kit_files["HIRSEL_KIT_LLVM"] = "//:kit-llvm"
+    for arch in ("x86_64", "aarch64"):
+        kit_files["HIRSEL_KIT_PROVIDER_" + arch.upper()] = f"//:kit-provider-{arch}[static_pic]"
+        kit_files["HIRSEL_TARGET_SHELL_" + arch.upper()] = f"//tools/target-shell:shells[{arch}-unknown-linux-gnu]"
+    out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",
+                            owner="hirsel-cli-launcher", case_filter="native_kit::installed::laws::real_",
+                            data=["crates/hirsel-cli-launcher/Cargo.toml"], files_env=kit_files))
     out.append("\n" + call("export_file", name="system-library-registry", src="tools/native-toolchain/system-libraries.json", mode="reference", visibility=["PUBLIC"]))
     for family in ("darwin", "ios", "linux"):
         for path in reads.glob(reads.root / "tools/native-toolchain" / family, "*.symbols"):

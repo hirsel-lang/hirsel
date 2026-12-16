@@ -33,6 +33,7 @@ pub(super) fn finish(
     placed: &[FxHashMap<usize, (bool, u64)>],
     text: Range<usize>,
     room: &object::read::elf::ElfSection64<'_, '_, Le>,
+    backing: Range<usize>,
     rela: Range<usize>,
     unwind: frames::Frames,
 ) -> io::Result<()> {
@@ -82,12 +83,14 @@ pub(super) fn finish(
     }
     names_of_data.sort_unstable();
     let data = room.address() as usize;
-    let (data_file, capacity) = room
-        .file_range()
-        .ok_or_else(|| Error::other("missing atom host data"))?;
-    let data_file = data_file as usize;
-    let prefix = names_of_data.first().map_or(capacity as usize, |v| v.0);
-    sections[room.index().0].sh_size.set(Le, prefix as u64);
+    let data_file = backing.start;
+    let capacity = backing.len();
+    let prefix = names_of_data.first().map_or(capacity, |v| v.0);
+    locate(
+        &mut sections[room.index().0],
+        data_file..data_file + prefix,
+        false,
+    );
     let mut add = |label: &[u8],
                    kind,
                    flags,
@@ -130,7 +133,7 @@ pub(super) fn finish(
     let mut bands = vec![(0, elf::SymbolSection::new(room.index().0 as u32))];
     for (i, &(start, size, label, align)) in names_of_data.iter().enumerate() {
         let end = start + size;
-        let next = names_of_data.get(i + 1).map_or(capacity as usize, |v| v.0);
+        let next = names_of_data.get(i + 1).map_or(capacity, |v| v.0);
         if end > next {
             return Err(Error::other("overlapping atom metadata"));
         }

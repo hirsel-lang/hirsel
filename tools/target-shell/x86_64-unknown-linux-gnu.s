@@ -1,10 +1,10 @@
 # The x86-64 Linux Direct target shell's startup object.
 #
-# The pinned link kit links this object with the shipped Core runtime archive
+# The pinned link kit links this object with the base Core runtime archive
 # into a PIE shell: crt startup, the glibc loader contract, the runtime, and
 # the reservations below. A standalone Direct layout appends its own load
 # segments and patches only the declared fields; it writes no other byte.
-# hirsel_rt_host::native_kit::shell::read_shell_image derives the shell's
+# hirsel_rt_host::native_kit::shell::image::read_shell_image derives the shell's
 # TargetShellDescriptor from the linked bytes and refuses a shell whose
 # fields carry anything but these initial contents.
 

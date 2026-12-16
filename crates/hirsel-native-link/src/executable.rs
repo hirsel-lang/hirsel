@@ -166,6 +166,28 @@ fn entry_jump(arch: Arch, delta: i64) -> Result<Vec<u8>, &'static str> {
     }
 }
 
+/// Leave room for the moved program headers, at least one page of code,
+/// and the first read-only byte before allocating the data backing.
+fn after_data(
+    offset: usize,
+    len: usize,
+    page: usize,
+    table_len: usize,
+    reach: u64,
+) -> io::Result<usize> {
+    offset
+        .checked_add(len)
+        .and_then(|end| end.checked_next_multiple_of(page))
+        .filter(|&start| {
+            start
+                .checked_add(table_len)
+                .and_then(|n| n.checked_next_multiple_of(page))
+                .and_then(|n| n.checked_add(page))
+                .is_some_and(|ro| (ro as u64) < reach)
+        })
+        .ok_or_else(|| Error::other("atom data exceeds shell address window"))
+}
+
 pub fn fill(
     host: &[u8],
     mut atoms: ExecutableAtoms,
@@ -180,7 +202,7 @@ pub fn fill(
         ));
     }
     let mut ph = file.elf_program_headers().to_vec();
-    let loads = ph.iter().filter(|p| p.p_type.get(Le) == elf::PT_LOAD);
+    let mut loads = ph.iter().filter(|p| p.p_type.get(Le) == elf::PT_LOAD);
     let image = &mut atoms.image;
     let page = loads
         .clone()
@@ -188,16 +210,26 @@ pub fn fill(
         .max()
         .unwrap_or(4096)
         .max(4096);
-    let start = loads
-        .map(|p| (p.p_vaddr.get(Le) + p.p_memsz.get(Le)) as usize)
-        .max()
-        .unwrap_or(0)
-        .max(host.len())
-        .next_multiple_of(page);
-    let mut out = host.to_vec();
-    out.resize(start + (ph.len() + 2) * size_of::<Program>(), 0);
-    pad(&mut out, page.max(image.text_align as usize));
-    let t = out.len();
+    let invalid = || Error::other("atom layout exceeds shell geometry");
+    if !page.is_power_of_two() {
+        return Err(invalid());
+    }
+    let end = loads
+        .try_fold(host.len() as u64, |end, p| {
+            p.p_vaddr
+                .get(Le)
+                .checked_add(p.p_memsz.get(Le))
+                .map(|next| end.max(next))
+        })
+        .ok_or_else(invalid)?;
+    let mut start = usize::try_from(end)
+        .ok()
+        .and_then(|n| n.checked_next_multiple_of(page))
+        .ok_or_else(invalid)?;
+    let table_len = (ph.len() + 2) * size_of::<Program>();
+    if table_len > 65536 {
+        return Err(invalid());
+    }
     let room = file
         .section_by_name(DATA)
         .ok_or_else(|| Error::other("missing atom host data"))?;
@@ -205,7 +237,8 @@ pub fn fill(
     let (data_file, capacity) = room
         .file_range()
         .ok_or_else(|| Error::other("empty atom host data"))?;
-    let data_file = data_file as usize;
+    let mut data_file = data_file as usize;
+    let mut capacity = capacity as usize;
     // Every check on the entry and the reservation runs before a fixup or a
     // copy changes a byte.
     let entry = file
@@ -215,12 +248,73 @@ pub fn fill(
         .file_range()
         .ok_or_else(|| Error::other("missing host entry bytes"))?
         .0 as usize;
-    let delta = (t + image.entry as usize) as i64 - entry.address() as i64;
-    let jump = entry_jump(image.target.arch(), delta).map_err(Error::other)?;
-    let data_len = image.imports.len() * 8 + image.data.len();
-    if data_len as u64 > capacity || d % image.data_align as usize != 0 {
-        return Err(Error::other("atom host data reservation does not fit"));
+    let data_len = image
+        .imports
+        .len()
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(image.data.len()))
+        .ok_or_else(invalid)?;
+    if !image.text_align.is_power_of_two()
+        || !image.data_align.is_power_of_two()
+        || d % image.data_align as usize != 0
+        || atoms.protected > data_len as u64
+        || atoms.protected % page as u64 != 0
+    {
+        return Err(invalid());
     }
+    let reach = entry
+        .address()
+        .checked_add(match image.target.arch() {
+            Arch::X86_64 => 5 + i32::MAX as u64,
+            Arch::Aarch64 => 1 << 27,
+        })
+        .ok_or_else(invalid)?;
+    if data_len > capacity {
+        // Only a dedicated last load can be rebound. In particular a host
+        // with globals or BSS following the reservation cannot grow here.
+        let load = ph
+            .iter_mut()
+            .rfind(|p| p.p_type.get(Le) == elf::PT_LOAD)
+            .ok_or_else(invalid)?;
+        if load.p_flags.get(Le) != elf::PF_R | elf::PF_W
+            || load.p_vaddr.get(Le) != room.address()
+            || load.p_paddr.get(Le) != room.address()
+            || load.p_offset.get(Le) != data_file as u64
+            || load.p_filesz.get(Le) != capacity as u64
+            || load.p_memsz.get(Le) != capacity as u64
+            || load.p_align.get(Le) != page as u64
+            || d % page != 0
+        {
+            return Err(Error::other("atom host data load is not growable"));
+        }
+        data_file = start;
+        capacity = data_len;
+        start = after_data(data_file, data_len, page, table_len, reach)?;
+        load.p_offset.set(Le, data_file as u64);
+        load.p_filesz.set(Le, data_len as u64);
+        load.p_memsz.set(Le, data_len as u64);
+    }
+    let t = start
+        .checked_add(table_len)
+        .and_then(|n| n.checked_next_multiple_of(page.max(image.text_align as usize)))
+        .ok_or_else(invalid)?;
+    if t.checked_add(image.text.len())
+        .is_none_or(|end| end as u64 >= reach)
+        || data_file
+            .checked_add(data_len)
+            .is_none_or(|end| end > start)
+        || image.entry as usize >= image.text.len()
+    {
+        return Err(invalid());
+    }
+    let delta = i64::try_from(t + image.entry as usize)
+        .map_err(Error::other)?
+        .checked_sub(i64::try_from(entry.address()).map_err(Error::other)?)
+        .ok_or_else(invalid)?;
+    let jump = entry_jump(image.target.arch(), delta).map_err(Error::other)?;
+    let mut out = host.to_vec();
+    out.try_reserve(t - host.len()).map_err(Error::other)?;
+    out.resize(t, 0);
     let mut data = vec![0; image.imports.len() * 8];
     data.append(&mut image.data);
     hirsel_mod::fixup::apply(
@@ -239,7 +333,9 @@ pub fn fill(
     let rela = relocations::write(&file, &mut out, image, &data, d)?;
     let unwind = frames::write(&file, &mut out, members, &atoms.sections, t)?;
     let meta_end = out.len();
-    let table_len = (ph.len() + 2) * size_of::<Program>();
+    if meta_end as u64 > reach {
+        return Err(invalid());
+    }
     let mut has_phdr = false;
     let mut has_relro = false;
     for p in &mut ph {
@@ -250,10 +346,11 @@ pub fn fill(
             }
             elf::PT_GNU_RELRO => {
                 let size = p.p_memsz.get(Le);
-                if p.p_vaddr.get(Le) + size != d as u64 || atoms.protected % page as u64 != 0 {
+                if p.p_vaddr.get(Le).checked_add(size) != Some(d as u64) {
                     return Err(Error::other("atom reserve does not follow host RELRO"));
                 }
-                p.p_memsz.set(Le, size + atoms.protected);
+                p.p_memsz
+                    .set(Le, size.checked_add(atoms.protected).ok_or_else(invalid)?);
                 has_relro = true;
             }
             elf::PT_GNU_EH_FRAME => {
@@ -292,6 +389,7 @@ pub fn fill(
         &atoms.sections,
         t..t + image.text.len(),
         &room,
+        data_file..data_file + capacity,
         rela,
         unwind,
     )?;
@@ -302,6 +400,21 @@ pub fn fill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_growth_is_checked_before_allocation() {
+        let start = 0x10_0000;
+        for (page, reach) in [(4096, 1 << 31), (65536, 1 << 27)] {
+            let max = reach - 3 * page - start;
+            assert_eq!(
+                after_data(start, max, page, 840, reach as u64).unwrap(),
+                reach - 3 * page
+            );
+            for len in [max + 1, usize::MAX - start, usize::MAX] {
+                assert!(after_data(start, len, page, 840, reach as u64).is_err());
+            }
+        }
+    }
 
     #[test]
     fn the_entry_jump_reaches_both_signed_edges_and_refuses_past_them() {

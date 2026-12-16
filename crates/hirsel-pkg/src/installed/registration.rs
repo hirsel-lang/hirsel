@@ -97,6 +97,7 @@ pub struct Registration {
     pub products: BTreeMap<String, PathBuf>,
     pub platform: BTreeMap<String, PlatformSelection>,
     pub runtimes: BTreeMap<(Flavour, String), PathBuf>,
+    pub native_kits: Vec<NativeKitRow>,
     pub exec_helpers: BTreeMap<String, PathBuf>,
     /// Each linked target's recipe, relative to the root.
     pub links: BTreeMap<String, PathBuf>,
@@ -110,6 +111,8 @@ struct RegistrationFile {
     platform: BTreeMap<String, PlatformSelection>,
     prepared: BTreeMap<String, Vec<PreparedSelection>>,
     runtimes: Vec<RuntimeRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    native_kits: Vec<NativeKitRow>,
     exec_helpers: BTreeMap<String, PathBuf>,
     links: BTreeMap<String, PathBuf>,
 }
@@ -141,6 +144,54 @@ struct RuntimeRow {
     #[serde(flatten)]
     flavour: Flavour,
     path: PathBuf,
+}
+
+/// These are presentations. The caller supplies the authorized edge independently.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeKitRow {
+    pub role: u8,
+    pub producer: NativeKitSide,
+    pub target: Option<NativeKitSide>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeKitSide {
+    pub triple: String,
+    pub origin: [u8; 32],
+    pub abi: [u8; 32],
+    pub inventory: [u8; 32],
+    pub grants: Vec<u8>,
+    pub operation_table: Vec<u8>,
+    pub approved: Vec<(u8, Vec<u8>)>,
+    pub inputs: Vec<(u8, [u8; 32])>,
+}
+
+fn check_native_kits(rows: &[NativeKitRow]) -> io::Result<()> {
+    let mut slots = std::collections::BTreeSet::new();
+    for row in rows {
+        let target = row.target.as_ref().map(|kit| &kit.triple);
+        if !slots.insert((row.role, &row.producer.triple, target)) {
+            return Err(io::Error::other("duplicate native kit role and targets"));
+        }
+        for kit in std::iter::once(&row.producer).chain(&row.target) {
+            if Target::from_triple(&kit.triple).is_none()
+                || kit.inputs.is_empty()
+                || !kit.inputs.is_sorted_by(|a, b| a.0 < b.0)
+                || !kit.approved.is_sorted_by(|a, b| a.0 < b.0)
+                || !kit.approved.iter().any(|(role, _)| *role == row.role)
+                || !kit.grants.is_sorted_by(|a, b| a < b)
+                || kit
+                    .approved
+                    .iter()
+                    .any(|(_, grants)| !grants.is_sorted_by(|a, b| a < b))
+            {
+                return Err(io::Error::other("invalid native kit registration"));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Registration {
@@ -190,6 +241,7 @@ impl Registration {
                 "installed source target table differs from the compiler",
             ));
         }
+        check_native_kits(&file.native_kits)?;
         let mut runtimes = BTreeMap::new();
         for row in file.runtimes {
             check_runtime_slot(&row.target, row.flavour)?;
@@ -207,18 +259,21 @@ impl Registration {
             platform: file.platform,
             prepared: file.prepared,
             runtimes,
+            native_kits: file.native_kits,
             exec_helpers: file.exec_helpers,
             links: file.links,
         }))
     }
 
     pub fn write(self, root: &Path) -> io::Result<()> {
+        check_native_kits(&self.native_kits)?;
         let file = RegistrationFile {
             version: VERSION,
             source_targets: source_targets(),
             products: self.products,
             platform: self.platform,
             prepared: self.prepared,
+            native_kits: self.native_kits,
             runtimes: self
                 .runtimes
                 .into_iter()

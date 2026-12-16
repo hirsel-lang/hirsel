@@ -213,6 +213,8 @@ pub enum ShellRefusal {
     },
     /// The target pin lacks executable output.
     ExecutableOutput,
+    /// The target kit lacks its provider input or binding grant.
+    ProviderBindings,
     /// The admitted target kit holds no shell.
     MissingShell,
     /// The descriptor is not the shell the target kit pins.
@@ -313,6 +315,11 @@ pub fn validate_target_shell(
     }
     if !kit.pin.grants.contains(Grant::ExecutableOutput) {
         return Err(ShellRefusal::ExecutableOutput);
+    }
+    if !kit.pin.grants.contains(Grant::ProviderBindings)
+        || !kit.inputs.contains_key(&KitInput::Provider)
+    {
+        return Err(ShellRefusal::ProviderBindings);
     }
     let bound = kit
         .inputs

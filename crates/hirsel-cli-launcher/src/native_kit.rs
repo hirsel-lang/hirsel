@@ -5,10 +5,13 @@
 //! Nothing here is reachable from a command, flag or environment variable;
 //! public admission of native kits stays closed.
 
+pub mod installed;
+
+use hirsel_core_driver::native::target_shell::{self, ShellLayoutStop};
 use hirsel_core_layout::Target;
 use hirsel_rt_host::native_kit::batch::{BatchRefusal, BatchRequest, ItemResult, decode_reply};
 use hirsel_rt_host::native_kit::{
-    AdmittedEdge, BuildEdge, Digest, Kit, KitInput, KitRefusal, Role, admit_edge,
+    AdmittedEdge, BuildEdge, Digest, Kit, KitInput, KitRefusal, Role, Side, admit_edge,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -45,10 +48,72 @@ pub enum NativeOutcome {
 #[derive(Debug)]
 pub enum NativeRunRefusal {
     Kit(KitRefusal),
+    StandaloneRole(Role),
+    Layout(ShellLayoutStop),
     Provider(io::Error),
     Reply(BatchRefusal),
     Engine { index: usize, failure: Vec<u8> },
     Publish(io::Error),
+}
+
+/// A standalone request contains the entry object followed by its members.
+/// Layout runs in this root. Only one independently verified executable can
+/// reach the assigned output directory, and only with producer publication.
+pub fn run_direct_standalone(
+    run: NativeRun<'_>,
+    shell: Option<&[u8]>,
+    out: &Path,
+) -> Result<NativeOutcome, NativeRunRefusal> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    if run.role != (Role::DirectLayout { standalone: true }) {
+        return Err(NativeRunRefusal::StandaloneRole(run.role));
+    }
+    let edge = admit_edge(
+        run.role,
+        run.host,
+        run.output,
+        run.edge,
+        run.producer,
+        run.target,
+    )
+    .map_err(NativeRunRefusal::Kit)?;
+    let target = edge
+        .target
+        .as_ref()
+        .ok_or(NativeRunRefusal::Kit(KitRefusal::MissingKit {
+            side: Side::Target,
+        }))?;
+    let bytes = shell
+        .filter(|b| !b.is_empty())
+        .ok_or(NativeRunRefusal::Kit(KitRefusal::MissingInput {
+            side: Side::Target,
+            input: KitInput::TargetShell,
+        }))?;
+    let objects = run.items.into_iter().map(Into::into).collect();
+    let (image, _) =
+        target_shell::standalone(target, bytes, objects).map_err(NativeRunRefusal::Layout)?;
+    if image.len() as u64 > run.output_limit {
+        return Err(NativeRunRefusal::Reply(BatchRefusal::OutputLimit {
+            limit: run.output_limit,
+        }));
+    }
+    if !edge.publishes() {
+        return Ok(NativeOutcome::Results(vec![image]));
+    }
+    let path = out.join("item-0");
+    let publish = || -> io::Result<()> {
+        let mut staged = tempfile::NamedTempFile::new_in(out)?;
+        staged.write_all(&image)?;
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        let staged = staged.into_temp_path();
+        hirsel_durable_publish::durable_publish(&staged, &path)
+    };
+    publish().map_err(NativeRunRefusal::Publish)?;
+    Ok(NativeOutcome::Published(vec![path]))
 }
 
 /// Runs `run`. With a publication grant, publishes item `i`'s output as

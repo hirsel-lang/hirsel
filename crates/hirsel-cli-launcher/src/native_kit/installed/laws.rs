@@ -1,0 +1,354 @@
+use super::*;
+use crate::native_kit_laws::edge;
+use hirsel_core_driver::host::HOST_TARGET;
+use hirsel_pkg::installed::REGISTRATION;
+use hirsel_rt_host::native_kit::{Engine, digest, operation_table, shell::image::read_shell_image};
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::time::Duration;
+
+const X86: Target = Target::X86_64Linux;
+const ARM: Target = Target::Aarch64Linux;
+const STANDALONE: Role = Role::DirectLayout { standalone: true };
+
+struct Fixture {
+    files: KitFiles,
+    kit: Kit,
+}
+
+impl Fixture {
+    fn new(role: Role, side: Side, target: Target, path: impl Fn(KitInput) -> PathBuf) -> Self {
+        let files = KitFiles {
+            target,
+            inputs: role
+                .consumes(side)
+                .into_iter()
+                .map(|input| (input, path(input)))
+                .collect(),
+        };
+        let kit = files
+            .inventory(
+                side,
+                digest(target.triple().as_bytes()),
+                operation_table(&[role.operation()]),
+                [(role, role.authority(side))].into(),
+            )
+            .unwrap();
+        Self { files, kit }
+    }
+
+    fn source(&self) -> KitSource<'_> {
+        KitSource {
+            files: &self.files,
+            kit: &self.kit,
+        }
+    }
+}
+
+fn prefix(root: &Path) {
+    fs::create_dir(root).unwrap();
+    Registration::default().write(root).unwrap();
+    let doc: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(REGISTRATION)).unwrap()).unwrap();
+    assert_eq!(doc["version"], 12);
+    assert!(doc.get("native_kits").is_none());
+}
+
+fn synthetic(dir: &Path, role: Role, side: Side, target: Target) -> Fixture {
+    Fixture::new(role, side, target, |input| {
+        let path = dir.join(name(side, input.inventory_tag()));
+        fs::write(&path, format!("{side:?}/{target:?}/{input:?}")).unwrap();
+        path
+    })
+}
+
+#[test]
+fn authorized_roles_require_every_file_on_its_own_side() {
+    for role in Role::ALL.into_iter().filter(|role| *role != STANDALONE) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("prefix");
+        let p = synthetic(tmp.path(), role, Side::Producer, X86);
+        let t = synthetic(tmp.path(), role, Side::Target, ARM);
+        let pins = edge(role, &p.kit, &t.kit);
+        let request = KitRequest {
+            role,
+            host: X86,
+            output: ARM,
+            edge: &pins,
+        };
+        assert!(read(&root, request).is_err());
+        prefix(&root);
+        assert!(read(&root, request).is_err());
+        let target = role.uses_target_kit().then_some(t.source());
+        write(&root, request, p.source(), target).unwrap();
+        let opened = read(&root, request).unwrap();
+        assert_eq!(opened.producer.inputs, p.kit.inputs);
+        assert_eq!(
+            opened.target.map(|kit| kit.inputs),
+            role.uses_target_kit().then_some(t.kit.inputs)
+        );
+        assert!(opened.shell.is_none());
+        for entry in fs::read_dir(request.directory(&root)).unwrap() {
+            let path = entry.unwrap().path();
+            let original = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert!(
+                read(&root, request)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("NotFound")
+            );
+            fs::write(&path, b"unrelated archive").unwrap();
+            assert_eq!(
+                read(&root, request).unwrap_err().to_string(),
+                "native kit input differs from registration"
+            );
+            fs::write(&path, original).unwrap();
+        }
+        read(&root, request).unwrap();
+    }
+}
+
+#[test]
+fn registration_and_files_cannot_authorize_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("prefix");
+    prefix(&root);
+    let role = Role::ModuleGen {
+        engine: Engine::Llvm,
+    };
+    let mut p = synthetic(tmp.path(), role, Side::Producer, X86);
+    let t = synthetic(tmp.path(), role, Side::Target, ARM);
+    let pins = edge(role, &p.kit, &t.kit);
+    let request = KitRequest {
+        role,
+        host: X86,
+        output: ARM,
+        edge: &pins,
+    };
+    let record = root.join(REGISTRATION);
+    let empty = fs::read(&record).unwrap();
+    let provider = KitInput::Provider;
+    let original = p
+        .files
+        .inputs
+        .insert(provider, t.files.inputs[&provider].clone())
+        .unwrap();
+    assert!(write(&root, request, p.source(), Some(t.source())).is_err());
+    p.files.inputs.insert(provider, original);
+    assert!(write(&root, request, p.source(), None).is_err());
+    assert_eq!(fs::read(&record).unwrap(), empty);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    write(&root, request, p.source(), Some(t.source())).unwrap();
+    assert!(write(&root, request, p.source(), Some(t.source())).is_err());
+    assert!(
+        read(
+            &root,
+            KitRequest {
+                role: Role::DirectEmit,
+                ..request
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        read(
+            &root,
+            KitRequest {
+                output: X86,
+                ..request
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        read(
+            &root,
+            KitRequest {
+                host: ARM,
+                ..request
+            }
+        )
+        .is_err()
+    );
+
+    let pristine = fs::read(&record).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&pristine).unwrap();
+    let row = &doc["native_kits"][0];
+    let mut duplicate = doc.clone();
+    duplicate["native_kits"]
+        .as_array_mut()
+        .unwrap()
+        .push(row.clone());
+    fs::write(&record, duplicate.to_string()).unwrap();
+    assert_eq!(
+        read(&root, request).unwrap_err().to_string(),
+        "duplicate native kit role and targets"
+    );
+    for pointer in [
+        "/role",
+        "/producer/origin/0",
+        "/target/abi/0",
+        "/producer/operation_table/0",
+        "/target/inventory/0",
+        "/producer/grants/0",
+        "/producer/approved/0/1/0",
+        "/producer/inputs/0/0",
+        "/target/inputs/0/1/0",
+    ] {
+        let mut changed = doc.clone();
+        let byte = changed["native_kits"][0].pointer_mut(pointer).unwrap();
+        *byte = (byte.as_u64().unwrap() ^ 1).into();
+        fs::write(&record, changed.to_string()).unwrap();
+        assert!(read(&root, request).is_err(), "{pointer}");
+    }
+    let mut swapped = doc.clone();
+    swapped["native_kits"][0]["producer"] = row["target"].clone();
+    swapped["native_kits"][0]["target"] = row["producer"].clone();
+    fs::write(&record, swapped.to_string()).unwrap();
+    assert!(read(&root, request).is_err());
+
+    let engine = KitInput::Engine(Engine::Llvm);
+    let path = request
+        .directory(&root)
+        .join(name(Side::Producer, engine.inventory_tag()));
+    let mut forged = doc;
+    let substitution = b"other engine";
+    fs::write(&path, substitution).unwrap();
+    let index = p.kit.inputs.keys().position(|k| *k == engine).unwrap();
+    forged["native_kits"][0]["producer"]["inputs"][index][1] =
+        serde_json::json!(digest(substitution));
+    fs::write(&record, forged.to_string()).unwrap();
+    assert!(
+        read(&root, request)
+            .unwrap_err()
+            .to_string()
+            .contains("Inventory { side: Producer }")
+    );
+    fs::write(&record, pristine).unwrap();
+    fs::remove_file(&path).unwrap();
+    symlink(&p.files.inputs[&engine], &path).unwrap();
+    assert!(read(&root, request).is_err());
+}
+
+fn real_file(side: Side, target: Target, input: KitInput) -> PathBuf {
+    let variable = match (side, target, input) {
+        (Side::Producer, _, KitInput::Kernel) => "HIRSEL_KIT_KERNEL",
+        (Side::Producer, _, KitInput::Provider) => "HIRSEL_KIT_PROVIDER",
+        (Side::Producer, _, KitInput::Supervisor) => "HIRSEL_KIT_SUPERVISOR",
+        (Side::Producer, _, KitInput::Loader) => "HIRSEL_KIT_LOADER",
+        (Side::Producer, _, KitInput::Engine(Engine::Cranelift)) => "HIRSEL_KIT_CRANELIFT",
+        (Side::Producer, _, KitInput::Engine(Engine::Llvm)) => "HIRSEL_KIT_LLVM",
+        (Side::Producer, _, KitInput::Engine(Engine::Wasm)) => "HIRSEL_KIT_WASM",
+        (Side::Target, X86, KitInput::Provider) => "HIRSEL_KIT_PROVIDER_X86_64",
+        (Side::Target, ARM, KitInput::Provider) => "HIRSEL_KIT_PROVIDER_AARCH64",
+        (Side::Target, X86, KitInput::TargetShell) => "HIRSEL_TARGET_SHELL_X86_64",
+        (Side::Target, ARM, KitInput::TargetShell) => "HIRSEL_TARGET_SHELL_AARCH64",
+        _ => panic!("unexpected {input:?}"),
+    };
+    Path::new("../..").join(std::env::var_os(variable).unwrap())
+}
+
+fn run_relocated_standalone(request: KitRequest<'_>, kits: &InstalledKits, capacity: u64) {
+    use crate::native_kit::{NativeOutcome, NativeRun, run_direct_standalone};
+    use crate::native_kit_shell_fill_laws::effect_program;
+
+    let out = tempfile::tempdir().unwrap();
+    let run = NativeRun {
+        role: request.role,
+        host: request.host,
+        output: request.output,
+        edge: request.edge,
+        producer: &kits.producer,
+        target: kits.target.as_ref(),
+        request: 1,
+        sequence: 0,
+        settings: [0; 32],
+        output_limit: 4 * 1024 * 1024,
+        items: vec![effect_program(capacity as usize)],
+    };
+    let path = out.path().join("item-0");
+    assert_eq!(
+        run_direct_standalone(run, kits.shell.as_deref(), out.path()).unwrap(),
+        NativeOutcome::Published(vec![path.clone()])
+    );
+    let result = std::process::Command::new(path).output().unwrap();
+    assert_eq!(result.status.code(), Some(42), "{result:?}");
+    assert_eq!(result.stdout, b"OK\n");
+    assert!(result.stderr.is_empty());
+    eprintln!("relocated Direct x86-64 padding={capacity} stdout=OK exit=42");
+}
+
+#[test]
+#[ignore = "run //:installed-native-kits"]
+fn real_kits_relocate_with_new_mtimes_and_no_relinks() {
+    for (role, output) in [(STANDALONE, X86), (STANDALONE, ARM)]
+        .into_iter()
+        .chain(Engine::ALL.map(|engine| (Role::ModuleGen { engine }, HOST_TARGET)))
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("prefix");
+        prefix(&root);
+        let p = Fixture::new(role, Side::Producer, HOST_TARGET, |input| {
+            real_file(Side::Producer, HOST_TARGET, input)
+        });
+        let t = Fixture::new(role, Side::Target, output, |input| {
+            real_file(Side::Target, output, input)
+        });
+        let pins = edge(role, &p.kit, &t.kit);
+        let request = KitRequest {
+            role,
+            host: HOST_TARGET,
+            output,
+            edge: &pins,
+        };
+        write(&root, request, p.source(), Some(t.source())).unwrap();
+        let before = read(&root, request).unwrap();
+        let moved = tmp.path().join("other prefix");
+        fs::rename(&root, &moved).unwrap();
+        assert!(!root.exists());
+        let mut stamps = Vec::new();
+        for entry in fs::read_dir(request.directory(&moved)).unwrap() {
+            let path = entry.unwrap().path();
+            let file = File::open(&path).unwrap();
+            let prior = file.metadata().unwrap();
+            let changed = prior.modified().unwrap() + Duration::from_secs(60);
+            file.set_modified(changed).unwrap();
+            stamps.push((path, prior.ino(), changed));
+        }
+        let after = read(&moved, request).unwrap();
+        assert_eq!(before.shell, after.shell);
+        assert_eq!(after.producer.inputs, p.kit.inputs);
+        assert_eq!(after.target.as_ref().unwrap().inputs, t.kit.inputs);
+        if role == STANDALONE {
+            let bytes = after.shell.as_deref().unwrap();
+            let descriptor = read_shell_image(output, bytes).unwrap();
+            assert_eq!(descriptor.digest(), t.kit.inputs[&KitInput::TargetShell]);
+            assert_eq!(
+                descriptor.image,
+                digest(&fs::read(&t.files.inputs[&KitInput::TargetShell]).unwrap())
+            );
+            if output == X86 && HOST_TARGET == X86 {
+                run_relocated_standalone(request, &after, descriptor.patchable[1].len);
+            }
+        } else {
+            assert!(after.shell.is_none());
+        }
+        for (path, ino, modified) in stamps {
+            let current = fs::metadata(path).unwrap();
+            assert_eq!(
+                (current.ino(), current.modified().unwrap()),
+                (ino, modified)
+            );
+        }
+        let (side, input) = match role {
+            Role::ModuleGen { engine } => (Side::Producer, KitInput::Engine(engine)),
+            _ => (Side::Target, KitInput::TargetShell),
+        };
+        let file = request
+            .directory(&moved)
+            .join(name(side, input.inventory_tag()));
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, b"substitute").unwrap();
+        assert!(read(&moved, request).is_err());
+    }
+}

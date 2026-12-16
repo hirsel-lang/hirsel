@@ -1,6 +1,5 @@
-//! Filled target shell laws over the real x86-64 Linux shell. Run them with
-//! `//tools/target-shell:fill-laws`, which supplies the shell as
-//! `HIRSEL_TARGET_SHELL_X86_64`.
+//! Filled target shell laws over the real x86-64 and AArch64 Linux shells. Run them with
+//! `//tools/target-shell:fill-laws`, which supplies both target kits.
 //!
 //! A program is laid out over the shell through the Direct layout entry, and
 //! the kernel and loader running the result are the independent observer of
@@ -135,7 +134,7 @@ struct Filled {
 }
 
 fn filled() -> Filled {
-    let bytes = shell_bytes();
+    let bytes = shell_bytes(X86);
     let shell = read_shell_image(X86, &bytes).unwrap();
     let kit = admitted(&shell);
     let (image, verified) =
@@ -242,7 +241,7 @@ fn native_kit_shell_fill_the_laid_out_program_runs_and_writes_only_authorized_by
 #[test]
 #[ignore = "reads the built shell; run //tools/target-shell:fill-laws"]
 fn native_kit_shell_fill_the_unfilled_shell_does_not_qualify_as_a_layout() {
-    let bytes = shell_bytes();
+    let bytes = shell_bytes(X86);
     let shell = read_shell_image(X86, &bytes).unwrap();
     let kit = admitted(&shell);
     assert_eq!(
@@ -311,6 +310,14 @@ fn native_kit_shell_fill_unauthorized_writes_are_refused() {
 
     // Program headers: a kept entry rewritten, RELRO past the reservation or
     // by part of a page, and an appended load writable and executable.
+    let grown_count = u16::try_from(u16_at(&image, 56) + 1).unwrap();
+    assert_eq!(
+        edited(&|b| b[56..58].copy_from_slice(&grown_count.to_le_bytes())),
+        Err(FilledRefusal::Plan(ShellRefusal::ProgramHeaders {
+            needed: 3,
+            reserved: 2
+        }))
+    );
     let dynamic = program_header(&image, PT_DYNAMIC);
     let index = program_headers(&image)
         .iter()
@@ -368,7 +375,7 @@ fn native_kit_shell_fill_unauthorized_writes_are_refused() {
         .chunks_exact(24)
         .take_while(|row| u64_at(row, 8) == R_X86_64_RELATIVE)
         .count();
-    let shell_lead = shell_relative_rows(&bytes);
+    let shell_lead = shell_relative_rows(&bytes, R_X86_64_RELATIVE);
     assert!(
         lead > shell_lead,
         "the layout adds relative rows after the shell's"
@@ -423,7 +430,7 @@ fn relro_in(bytes: &[u8]) -> usize {
 }
 
 /// The leading relative rows of the shell's relocation table.
-fn shell_relative_rows(bytes: &[u8]) -> usize {
+fn shell_relative_rows(bytes: &[u8], relative: u64) -> usize {
     let shoff = usize::try_from(u64_at(bytes, 40)).unwrap();
     let names = shoff + 64 * u16_at(bytes, 62);
     let names = usize::try_from(u64_at(bytes, names + 24)).unwrap();
@@ -437,7 +444,7 @@ fn shell_relative_rows(bytes: &[u8]) -> usize {
     let (offset, size) = (u64_at(bytes, rela + 24), u64_at(bytes, rela + 32));
     bytes[usize::try_from(offset).unwrap()..][..usize::try_from(size).unwrap()]
         .chunks_exact(24)
-        .take_while(|row| u64_at(row, 8) == R_X86_64_RELATIVE)
+        .take_while(|row| u64_at(row, 8) == relative)
         .count()
 }
 
@@ -448,4 +455,318 @@ fn frame_of_program(image: &[u8], header: usize) -> usize {
     let last = header + 12 + 8 * (count - 1);
     let rel = i64::from(u32_at(image, last + 4) as i32);
     usize::try_from(header as i64 + rel).unwrap()
+}
+
+/// AArch64 main loads an imported address through its GOT slot and returns 42.
+fn arm_program() -> Vec<u8> {
+    let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+    let text = obj.add_section(Vec::new(), b".text.main".to_vec(), SectionKind::Text);
+    let code = [
+        0x9000_0000u32, // adrp x0, :got:export
+        0xf940_0000,    // ldr x0, [x0, :got_lo12:export]
+        0xb400_0040,    // cbz x0, ret (return zero for a missing pointer)
+        0x5280_0540,    // mov w0, #42
+        0xd65f_03c0,    // ret
+    ];
+    obj.append_section_data(text, &code.map(u32::to_le_bytes).concat(), 4);
+    obj.add_symbol(Symbol {
+        name: b"main".to_vec(),
+        value: 0,
+        size: std::mem::size_of_val(&code) as u64,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Linkage,
+        weak: false,
+        section: SymbolSection::Section(text),
+        flags: SymbolFlags::None,
+    });
+    let symbol = obj.add_symbol(Symbol {
+        name: b"hirsel_core_main_error".to_vec(),
+        value: 0,
+        size: 0,
+        kind: SymbolKind::Unknown,
+        scope: SymbolScope::Unknown,
+        weak: false,
+        section: SymbolSection::Undefined,
+        flags: SymbolFlags::None,
+    });
+    for (offset, r_type) in [
+        (0, elf::R_AARCH64_ADR_GOT_PAGE),
+        (4, elf::R_AARCH64_LD64_GOT_LO12_NC),
+    ] {
+        obj.add_relocation(
+            text,
+            Relocation {
+                offset,
+                symbol,
+                addend: 0,
+                flags: RelocationFlags::Elf { r_type },
+            },
+        )
+        .unwrap();
+    }
+    obj.write().unwrap()
+}
+
+#[test]
+#[ignore = "reads the built shell; run //tools/target-shell:fill-laws"]
+fn native_kit_shell_fill_cross_checks_arm_branch_and_relative_relocation() {
+    let bytes = shell_bytes(Target::Aarch64Linux);
+    let shell = read_shell_image(Target::Aarch64Linux, &bytes).unwrap();
+    let kit = admitted(&shell);
+    let (image, verified) =
+        lay_out_on_shell(&shell, &kit, &bytes, vec![Arc::from(arm_program())]).unwrap();
+    assert_eq!(verified.shell(), kit.inputs[&KitInput::TargetShell]);
+    assert_eq!(verified.segments(), 2);
+    let root = std::path::Path::new("../..");
+    let qemu = root
+        .join(std::env::var_os("HIRSEL_TOOLCHAIN_QEMU").unwrap())
+        .join("qemu-aarch64");
+    let sysroot = root
+        .join(std::env::var_os("HIRSEL_TOOLCHAIN_ARM").unwrap())
+        .join("aarch64-none-linux-gnu/libc");
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("arm");
+    for (program, expected) in [(&bytes, 103), (&image, STARTED)] {
+        std::fs::write(&executable, program).unwrap();
+        std::fs::set_permissions(
+            &executable,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let result = std::process::Command::new(&qemu)
+            .arg("-L")
+            .arg(&sysroot)
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(expected), "{result:?}");
+    }
+    let verify = |copy: &[u8]| verify_filled_image(&shell, &kit, &bytes, copy);
+    let entry = usize::try_from(shell.patchable[0].start).unwrap();
+    assert_eq!(u32_at(&image, entry) >> 26, 0b000101);
+    for (offset, mask) in [(3, 0x80), (4, 1)] {
+        // BL instead of B, or a clobbered stub tail
+        let mut bad = image.clone();
+        bad[entry + offset] ^= mask;
+        assert_eq!(verify(&bad), Err(FilledRefusal::Entry));
+    }
+    // B .-4, the largest positive displacement, and -128 MiB (also
+    // what a truncated +128 MiB displacement would encode).
+    for instruction in [0x17ff_ffffu32, 0x15ff_ffff, 0x1600_0000] {
+        let mut bad = image.clone();
+        bad[entry..entry + 4].copy_from_slice(&instruction.to_le_bytes());
+        assert_eq!(verify(&bad), Err(FilledRefusal::Entry));
+    }
+
+    let row = shell_relative_rows(&bytes, u64::from(elf::R_AARCH64_RELATIVE.0));
+    let dynamic = program_header(&image, PT_DYNAMIC);
+    let mut at = usize::try_from(u64_at(&image, dynamic + 8)).unwrap();
+    while u64_at(&image, at) != DT_RELA {
+        at += 16;
+    }
+    let info = usize::try_from(u64_at(&image, at + 8)).unwrap() + row * 24 + 8;
+    assert_eq!(u64_at(&image, info), u64::from(elf::R_AARCH64_RELATIVE.0));
+    let mut bad = image.clone();
+    bad[info..info + 8].copy_from_slice(&R_X86_64_RELATIVE.to_le_bytes());
+    assert_eq!(verify(&bad), Err(FilledRefusal::Relocation { row }));
+}
+
+/// Resolve a pointer at the far end of immutable data, edit the writable
+/// bytes it names and write them to stdout. Both referenced cells are live.
+pub(crate) fn effect_program(padding: usize) -> Vec<u8> {
+    let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let code = [
+        0x48, 0x8b, 0x35, 0, 0, 0, 0, // mov pointer(%rip), %rsi
+        0xc6, 0x06, b'O', // movb $'O', (%rsi)
+        0xb8, 1, 0, 0, 0, // write
+        0xbf, 1, 0, 0, 0, // stdout
+        0xba, 3, 0, 0, 0, // three bytes
+        0x0f, 0x05, // syscall
+        0xb8, 42, 0, 0, 0, 0xc3, // return 42
+    ];
+    let mut define = |name: &[u8], kind, bytes: &[u8], value| {
+        let section = obj.add_section(Vec::new(), name.to_vec(), kind);
+        obj.append_section_data(section, bytes, 8);
+        let text = kind == SectionKind::Text;
+        let symbol = obj.add_symbol(Symbol {
+            name: if text {
+                b"main".to_vec()
+            } else {
+                name[1..].to_vec()
+            },
+            value,
+            size: bytes.len() as u64 - value,
+            kind: if text {
+                SymbolKind::Text
+            } else {
+                SymbolKind::Data
+            },
+            scope: if text {
+                SymbolScope::Linkage
+            } else {
+                SymbolScope::Compilation
+            },
+            weak: false,
+            section: SymbolSection::Section(section),
+            flags: SymbolFlags::None,
+        });
+        (section, symbol)
+    };
+    let (text, _) = define(b".text.main", SectionKind::Text, &code, 0);
+    let (ro, pointer) = define(
+        b".rodata.pointer",
+        SectionKind::ReadOnlyData,
+        &vec![0; padding + 8],
+        padding as u64,
+    );
+    let (_, message) = define(b".data.message", SectionKind::Data, b"?K\n", 0);
+    for (section, offset, symbol, r_type, addend) in [
+        (text, 3, pointer, elf::R_X86_64_PC32, -4),
+        (ro, padding as u64, message, elf::R_X86_64_64, 0),
+    ] {
+        obj.add_relocation(
+            section,
+            Relocation {
+                offset,
+                symbol,
+                addend,
+                flags: RelocationFlags::Elf { r_type },
+            },
+        )
+        .unwrap();
+    }
+    obj.write().unwrap()
+}
+
+#[test]
+#[ignore = "reads the built shell; run //tools/target-shell:fill-laws"]
+fn standalone_reuses_one_kit_across_data_growth_and_publishes_only_verified_images() {
+    use crate::native_kit::{NativeOutcome, NativeRun, NativeRunRefusal, run_direct_standalone};
+    use crate::native_kit_laws::{edge, listing};
+    use crate::native_kit_shell_image_laws::inventory;
+    use hirsel_rt_host::native_kit::batch::BatchRefusal;
+    use hirsel_rt_host::native_kit::shell::image::ShellImageRefusal;
+    use hirsel_rt_host::native_kit::{Grant, GrantSet, KitRefusal, Role, Side};
+    let role = Role::DirectLayout { standalone: true };
+    let producer = inventory(role, Side::Producer, X86);
+    let target = inventory(role, Side::Target, X86);
+    let pins = edge(role, &producer, &target);
+    let bytes = shell_bytes(X86);
+    let shell = read_shell_image(X86, &bytes).unwrap();
+    let kit = admitted(&shell);
+    let capacity = shell.patchable[1].len;
+    assert_eq!(capacity, 65536);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let request = |padding| NativeRun {
+        role,
+        host: X86,
+        output: X86,
+        edge: &pins,
+        producer: &producer,
+        target: Some(&target),
+        request: 1,
+        sequence: 0,
+        settings: [0; 32],
+        output_limit: 4 * 1024 * 1024,
+        items: vec![effect_program(padding)],
+    };
+    let run = |run| run_direct_standalone(run, Some(&bytes), out);
+    assert!(matches!(
+        run(NativeRun {
+            target: None,
+            ..request(0)
+        }),
+        Err(NativeRunRefusal::Kit(KitRefusal::MissingKit {
+            side: Side::Target
+        }))
+    ));
+    for missing in [None, Some(&[][..])] {
+        assert!(matches!(
+            run_direct_standalone(request(0), missing, out),
+            Err(NativeRunRefusal::Kit(KitRefusal::MissingInput {
+                side: Side::Target,
+                input: KitInput::TargetShell
+            }))
+        ));
+    }
+    let mut unsupported = target.clone();
+    unsupported.target = Target::Aarch64Darwin;
+    let unsupported_pins = edge(role, &producer, &unsupported);
+    assert!(matches!(
+        run(NativeRun {
+            output: unsupported.target,
+            edge: &unsupported_pins,
+            target: Some(&unsupported),
+            ..request(0)
+        }),
+        Err(NativeRunRefusal::Layout(ShellLayoutStop::Shell(
+            ShellImageRefusal::UnsupportedTarget(target)
+        ))) if target == unsupported.target
+    ));
+    let mut no_publish = pins.clone();
+    no_publish.producer.grants = GrantSet::of(&[Grant::ArtifactRead]);
+    let NativeOutcome::Results(private) = run(NativeRun {
+        edge: &no_publish,
+        ..request(0)
+    })
+    .unwrap() else {
+        panic!()
+    };
+    assert!(listing(out).is_empty());
+    let path = out.join("item-0");
+    for padding in [0, capacity as usize, 2 * capacity as usize] {
+        assert_eq!(
+            run(request(padding)).unwrap(),
+            NativeOutcome::Published(vec![path.clone()])
+        );
+        let image = std::fs::read(&path).unwrap();
+        let result = std::process::Command::new(&path).output().unwrap();
+        assert_eq!(result.status.code(), Some(STARTED), "{result:?}");
+        assert_eq!(result.stdout, b"OK\n");
+        assert!(result.stderr.is_empty());
+        let verify = |b: &[u8]| verify_filled_image(&shell, &kit, &bytes, b);
+        let verified = verify(&image).unwrap();
+        let relro = u64_at(&image, relro_in(&image)) - u64_at(&bytes, relro_in(&bytes));
+        eprintln!(
+            "Direct x86 padding={padding} relro={relro} image={} sha256={} stdout=OK exit=42",
+            image.len(),
+            hex(&digest(&image))
+        );
+        if padding == 0 {
+            assert_eq!(private[0], image);
+            continue;
+        }
+        assert!(relro > capacity);
+        let (index, load) = program_headers(&image)
+            .into_iter()
+            .enumerate()
+            .find(|&(_, p)| {
+                u32_at(&image, p) == PT_LOAD
+                    && u64_at(&image, p + 8) == shell.geometry.addresses.start
+            })
+            .unwrap();
+        let extent = u64_at(&image, load + 32);
+        assert!(extent >= relro + 3 && extent < relro + shell.geometry.page_align);
+        assert_eq!(u64_at(&image, load + 40), extent);
+        let mut edited = image.clone();
+        for field in [4, 8, 16, 24, 32, 40, 48] {
+            edited[load + field] ^= 1;
+            assert_eq!(verify(&edited), Err(FilledRefusal::ProgramHeader { index }));
+            edited[load + field] ^= 1;
+            assert_eq!(verify(&edited), Ok(verified.clone()));
+        }
+        for field in [32, 40] {
+            edited[load + field..load + field + 8]
+                .copy_from_slice(&(shell.geometry.addresses.len + 1).to_le_bytes());
+        }
+        assert_eq!(verify(&edited), Err(FilledRefusal::ProgramHeader { index }));
+        let limit = image.len() as u64 - 1;
+        assert!(
+            matches!(run(NativeRun { output_limit: limit, ..request(padding) }),
+            Err(NativeRunRefusal::Reply(BatchRefusal::OutputLimit { limit: actual })) if actual == limit)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), image);
+        assert_eq!(listing(out), ["item-0".to_owned()].into());
+    }
 }

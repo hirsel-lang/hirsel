@@ -4,7 +4,7 @@ Each shell is its startup object, the base Core runtime archive and the
 shell layout script, linked by the same pinned desktop link kit and recipe as
 the Exec helper. A shell is a target kit input (`KitInput::TargetShell`); the
 kit binds its `TargetShellDescriptor` digest, which
-`hirsel_rt_host::native_kit::shell::read_shell_image` derives from these bytes.
+`hirsel_rt_host::native_kit::shell::image::read_shell_image` derives from these bytes.
 """
 
 def _target_shells_impl(ctx):
@@ -23,8 +23,11 @@ def _target_shells_impl(ctx):
         runtime = ctx.attrs.runtimes[triple][DefaultInfo].default_outputs[0]
         name = triple + "/hirsel-target-shell"
         shell = ctx.actions.declare_output(name)
+        # LLD pads RELRO to the common page, while the data reservation starts
+        # on MAXPAGESIZE. The two must meet even on a 64 KiB Linux target.
+        options = ["-z", "common-page-size=65536"] if triple == "aarch64-unknown-linux-gnu" else []
         ctx.actions.run(
-            cmd_args("python3", ctx.attrs._link, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout),
+            cmd_args("python3", ctx.attrs._link, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout, options),
             category = "target_shell_link",
             identifier = triple,
         )

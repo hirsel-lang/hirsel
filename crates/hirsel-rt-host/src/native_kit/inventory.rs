@@ -3,16 +3,85 @@
 //! independent pins of the build edge.
 
 use super::shell::image::{ShellImageRefusal, read_shell_image};
-use super::{Digest, GrantSet, Kit, KitInput, Role, Side, digest};
+use super::{Digest, Grant, GrantSet, Kit, KitInput, Role, Side, digest};
 use hirsel_core_layout::Target;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::{Path, PathBuf};
+
+/// Stable tags used by both the canonical inventory and installed kit records.
+pub trait InventoryTag: Copy {
+    fn inventory_tag(self) -> u8;
+}
+
+impl InventoryTag for Role {
+    fn inventory_tag(self) -> u8 {
+        self.tag()
+    }
+}
+
+impl InventoryTag for Grant {
+    fn inventory_tag(self) -> u8 {
+        self.tag()
+    }
+}
+
+impl InventoryTag for KitInput {
+    fn inventory_tag(self) -> u8 {
+        self.tag()
+    }
+}
 
 #[derive(Debug)]
 pub enum InventoryError {
     Read(KitInput, io::Error),
     Empty(KitInput),
     Shell(ShellImageRefusal),
+}
+
+/// An explicit set of artifact paths for one side of an edge. A cross build
+/// supplies separate sets even when some files happen to be identical.
+/// No implicit search path or fallback to the other side is permitted.
+pub struct KitFiles {
+    pub target: Target,
+    pub inputs: BTreeMap<KitInput, PathBuf>,
+}
+
+impl KitFiles {
+    /// Build a fresh presentation from the files the supplier approves for
+    /// this side. The caller must still check it against the edge's pins.
+    pub fn inventory(
+        &self,
+        side: Side,
+        origin: Digest,
+        operation_table: Vec<u8>,
+        approved: BTreeMap<Role, GrantSet>,
+    ) -> Result<Kit, InventoryError> {
+        self.inventory_with(side, origin, operation_table, approved, |_, path| {
+            std::fs::read(path)
+        })
+    }
+
+    pub fn inventory_with(
+        &self,
+        side: Side,
+        origin: Digest,
+        operation_table: Vec<u8>,
+        approved: BTreeMap<Role, GrantSet>,
+        mut read: impl FnMut(KitInput, &Path) -> io::Result<Vec<u8>>,
+    ) -> Result<Kit, InventoryError> {
+        Kit::from_artifacts(
+            origin,
+            self.target,
+            operation_table,
+            approved,
+            side,
+            |input| {
+                let path = self.inputs.get(&input).ok_or(io::ErrorKind::NotFound)?;
+                read(input, path)
+            },
+        )
+    }
 }
 
 impl Kit {

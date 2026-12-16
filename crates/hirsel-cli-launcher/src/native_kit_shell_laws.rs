@@ -154,6 +154,20 @@ fn native_kit_shell_binding_refusals() {
         refusal(&shell, &missing, &plan()),
         ShellRefusal::MissingShell
     );
+    let mut unbound = kit.clone();
+    unbound.inputs.remove(&KitInput::Provider);
+    assert_eq!(
+        refusal(&shell, &unbound, &plan()),
+        ShellRefusal::ProviderBindings
+    );
+    let mut ungranted = kit.clone();
+    ungranted.pin.grants = hirsel_rt_host::native_kit::GrantSet::of(&[
+        hirsel_rt_host::native_kit::Grant::ExecutableOutput,
+    ]);
+    assert_eq!(
+        refusal(&shell, &ungranted, &plan()),
+        ShellRefusal::ProviderBindings
+    );
     let mut unexecutable = kit.clone();
     unexecutable.pin.grants = hirsel_rt_host::native_kit::GrantSet::of(&[
         hirsel_rt_host::native_kit::Grant::ProviderBindings,

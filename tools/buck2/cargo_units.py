@@ -469,8 +469,19 @@ class Resolution:
 
     def native_kit_aliases(self):
         """Expose the actual Linux shell and compiler units, including their feature sets."""
-        def dependency(key, name):
-            return dict(self.variant(key, 'linux-x86_64')['edges'])[name]
+        linux = {'linux-x86_64': 'x86_64', 'linux-arm64': 'aarch64'}
+        producer = linux[self.host_platform]
+
+        def dependency(key, name, platform=self.host_platform):
+            # A missing target variant must never inherit the first platform's edges.
+            variants = self.units[key]['variants']
+            if platform not in variants:
+                raise ValueError(f'no native kit unit for {name} on {platform}')
+            return dict(variants[platform]['edges'])[name]
+
+        def configured(name, label, platform):
+            return (f'configured_alias(name="kit-{name}", actual="{label}", '
+                    f'platform="root//tools/buck2:{platform}", visibility=["PUBLIC"])')
 
         base = self.runtime_unit(['standalone'])
         host = dependency(base, 'hirsel_rt_host')
@@ -479,15 +490,19 @@ class Resolution:
             'kernel': dependency(base, 'hirsel_rt_kernel'),
             'provider': host,
             'supervisor': dependency(host, 'hirsel_compiler'),
-            'loader': self.preferred['hirsel-code'],  # native_host in core_gates.py
+            'loader': self.preferred['hirsel-code'],
         }.items():
-            yield (f'configured_alias(name="kit-{name}", actual="{self.label(key)}", '
-                   'platform="root//tools/buck2:runtime-x86_64", visibility=["PUBLIC"])')
-        for name, key in {
-            'cranelift': dependency(driver, 'cranelift_codegen'),
-            'wasm': dependency(dependency(driver, 'hirsel_core_contained'), 'wasmtime'),
+            yield configured(name, self.label(key), 'runtime-' + producer)
+        for platform, arch in linux.items():
+            provider = dependency(base, 'hirsel_rt_host', platform)
+            yield configured('provider-' + arch, self.label(provider), 'runtime-' + arch)
+        # A cross layout changes the target provider, never the running engine.
+        for name, label in {
+            'cranelift': self.label(dependency(driver, 'cranelift_codegen')),
+            'wasm': self.label(dependency(dependency(driver, 'hirsel_core_contained'), 'wasmtime')),
+            'llvm': 'toolchains//:engine-llvm',
         }.items():
-            yield f'alias(name="kit-{name}", actual="{self.label(key)}", visibility=["PUBLIC"])'
+            yield configured(name, label, 'checked')
 
     def first_party(self, source, render):
         emitted = set()

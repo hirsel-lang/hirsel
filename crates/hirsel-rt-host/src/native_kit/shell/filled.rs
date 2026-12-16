@@ -10,7 +10,8 @@
 //!   intact;
 //! - the program header table keeps every shell entry, rewriting only
 //!   `PT_PHDR` (to describe itself), `PT_GNU_RELRO` (grown into the data
-//!   reservation) and `PT_GNU_EH_FRAME` (to the layout's header), and appends
+//!   reservation), the dedicated data load (to its extended backing)
+//!   and `PT_GNU_EH_FRAME` (to the layout's header), and appends
 //!   only load segments;
 //! - the relocation table keeps every shell row in place and adds only
 //!   relative rows inside the data reservation, each pointing at a shell
@@ -24,19 +25,18 @@
 //! It shares no code with any ELF writer.
 
 use super::image::{
-    self, DIRECT_ENTRY, PF_W, PF_X, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_LOAD, PT_PHDR, Program,
-    R_X86_64_RELATIVE, Reader, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS, SHT_PROGBITS,
-    SHT_SYMTAB, ShellImageRefusal, ShellMap, X86_64_ENTRY_STUB,
+    self, AARCH64_ENTRY_STUB, DIRECT_ENTRY, PF_R, PF_W, PF_X, PHENT, PT_GNU_EH_FRAME, PT_GNU_RELRO,
+    PT_LOAD, PT_PHDR, Program, Reader, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS,
+    SHT_PROGBITS, SHT_SYMTAB, ShellImageRefusal, ShellMap, X86_64_ENTRY_STUB,
 };
 use super::{
     AdmittedKit, ByteRange, LayoutGeometry, LoadSegment, Patch, Protection, ShellRefusal,
     TargetShellDescriptor, VerifiedShell, validate_target_shell,
 };
+use hirsel_core_layout::Arch;
 use std::collections::BTreeSet;
 
-const PF_R: u32 = 4;
 const SHT_NOTE: u32 = 7;
-const PHENT: u64 = 56;
 const SHENT: u64 = 64;
 const RELA: u64 = 24;
 
@@ -89,7 +89,7 @@ pub fn verify_filled_image(
     shell_bytes: &[u8],
     filled: &[u8],
 ) -> Result<VerifiedShell, FilledRefusal> {
-    let map = image::verified(shell, shell_bytes).map_err(FilledRefusal::Shell)?;
+    let mut map = image::verified(shell, shell_bytes).map_err(FilledRefusal::Shell)?;
     if filled.len() < shell_bytes.len() {
         return Err(FilledRefusal::Truncated("shell"));
     }
@@ -97,16 +97,23 @@ pub fn verify_filled_image(
     let f = Reader(filled);
 
     let (phoff, shoff) = (f.u64(32)?, f.u64(40)?);
-    let (phnum, shnum) = (u64::from(f.u16(56)?), u64::from(f.u16(60)?));
-    let programs = (0..phnum)
+    let shnum = u64::from(f.u16(60)?);
+    let kept = map.programs.len();
+    let phnum = f.u16(56)?;
+    let count = usize::from(phnum);
+    let needed = count
+        .checked_sub(kept)
+        .ok_or(FilledRefusal::ProgramHeader { index: count })?;
+    let reserved = shell.geometry.reserved_program_headers;
+    if needed > usize::from(reserved) {
+        return Err(FilledRefusal::Plan(ShellRefusal::ProgramHeaders {
+            needed,
+            reserved,
+        }));
+    }
+    let programs = (0..u64::from(phnum))
         .map(|i| Program::read(&f, phoff.checked_add(i * PHENT).ok_or(too_short())?))
         .collect::<Result<Vec<_>, _>>()?;
-    let kept = map.programs.len();
-    if programs.len() < kept {
-        return Err(FilledRefusal::ProgramHeader {
-            index: programs.len(),
-        });
-    }
     let appended = &programs[kept..];
     for (index, load) in appended.iter().enumerate() {
         if load.kind != PT_LOAD || load.physical != load.address || load.align != map.page {
@@ -116,20 +123,62 @@ pub fn verify_filled_image(
         }
         f.bytes(load.offset, load.file_size, "appended load")?;
     }
-    let loads = Loads(appended);
+    let mut loads = Loads {
+        appended,
+        backing: None,
+    };
 
     let mut relro_growth = 0;
     let mut header = None;
     for (index, (old, new)) in map.programs.iter().zip(&programs).enumerate() {
         let kind = old.kind == new.kind && old.flags == new.flags && old.align == new.align;
         let ok = match old.kind {
-            PT_PHDR if phoff == map.phoff => new == old,
+            PT_PHDR if phoff == map.phoff => needed == 0 && new == old,
             PT_PHDR => {
                 kind && new.offset == phoff
-                    && new.file_size == phnum * PHENT
+                    && new.file_size == u64::from(phnum) * PHENT
                     && new.memory_size == new.file_size
                     && new.physical == new.address
                     && loads.any(new.address, new.file_size) == Some(phoff)
+            }
+            PT_LOAD if new != old && Some(index) == map.data_load => {
+                let window = shell.geometry.addresses;
+                let end = new.offset.checked_add(new.file_size);
+                let valid = new.offset == window.start
+                    && new.file_size > old.file_size
+                    && new.file_size <= window.len
+                    && new.file_size == new.memory_size
+                    && Program {
+                        offset: old.offset,
+                        file_size: old.file_size,
+                        memory_size: old.memory_size,
+                        ..*new
+                    } == *old
+                    && end.is_some_and(|end| {
+                        appended
+                            .iter()
+                            .all(|other| other.offset >= end && other.address >= end)
+                    });
+                if !valid {
+                    return Err(FilledRefusal::ProgramHeader { index });
+                }
+                f.bytes(new.offset, new.file_size, "extended data")?;
+                if let Some(at) = f
+                    .bytes(old.offset, old.file_size, "old data")?
+                    .iter()
+                    .position(|&b| b != 0)
+                {
+                    return Err(FilledRefusal::Stray {
+                        at: old.offset + at as u64,
+                    });
+                }
+                map.data.offset = new.offset;
+                map.data.size = new.file_size;
+                loads.backing = Some(ByteRange {
+                    start: new.offset,
+                    len: new.file_size,
+                });
+                true
             }
             PT_GNU_RELRO => {
                 relro_growth = new.memory_size.wrapping_sub(old.memory_size);
@@ -152,6 +201,9 @@ pub fn verify_filled_image(
         }
     }
 
+    if relro_growth > map.data.size {
+        return Err(FilledRefusal::Plan(ShellRefusal::RelroGrowth(relro_growth)));
+    }
     let exports = entry(&map, filled, &loads)?;
     let (imports, rela) = relocations(&map, shell_bytes, &f, &loads)?;
     if let Some(header) = header {
@@ -244,11 +296,14 @@ fn authorized_patches(
 }
 
 /// The load segments the layout appends.
-struct Loads<'p>(&'p [Program]);
+struct Loads<'p> {
+    appended: &'p [Program],
+    backing: Option<ByteRange>,
+}
 
 impl Loads<'_> {
     fn find(&self, address: u64, len: u64, keep: impl Fn(&Program) -> bool) -> Option<u64> {
-        self.0
+        self.appended
             .iter()
             .filter(|load| keep(load))
             .find_map(|load| load.file_offset(address, len))
@@ -270,7 +325,7 @@ impl Loads<'_> {
 
     /// File bytes the appended loads end at.
     fn end(&self) -> u64 {
-        self.0
+        self.appended
             .iter()
             .map(|load| load.offset + load.file_size)
             .max()
@@ -286,18 +341,34 @@ fn entry(
     loads: &Loads<'_>,
 ) -> Result<BTreeSet<String>, FilledRefusal> {
     let at = usize::try_from(map.entry.offset).expect("inside the shell");
-    let field = &filled[at..at + X86_64_ENTRY_STUB.len()];
-    if field == X86_64_ENTRY_STUB {
-        return Ok(BTreeSet::new());
-    }
-    if field[0] != 0xe9 || field[5..] != X86_64_ENTRY_STUB[5..] {
-        return Err(FilledRefusal::Entry);
-    }
-    let rel = i32::from_le_bytes(field[1..5].try_into().expect("four bytes"));
-    let target = (map.entry.address + 5)
-        .checked_add_signed(i64::from(rel))
+    let field = &filled[at..at + 16];
+    let (target, width) = match map.arch {
+        Arch::X86_64 => {
+            if field == X86_64_ENTRY_STUB {
+                return Ok(BTreeSet::new());
+            }
+            if field[0] != 0xe9 || field[5..] != X86_64_ENTRY_STUB[5..] {
+                return Err(FilledRefusal::Entry);
+            }
+            let rel = i32::from_le_bytes(field[1..5].try_into().expect("four bytes"));
+            (map.entry.address.checked_add_signed(5 + i64::from(rel)), 1)
+        }
+        Arch::Aarch64 => {
+            if field == AARCH64_ENTRY_STUB {
+                return Ok(BTreeSet::new());
+            }
+            let instruction = u32::from_le_bytes(field[..4].try_into().expect("four bytes"));
+            if instruction >> 26 != 0b000101 || field[4..] != AARCH64_ENTRY_STUB[4..] {
+                return Err(FilledRefusal::Entry);
+            }
+            // B imm26 is signed, scaled by four, relative to the instruction.
+            let delta = ((instruction << 6) as i32) >> 4;
+            (map.entry.address.checked_add_signed(i64::from(delta)), 4)
+        }
+    };
+    loads
+        .code(target.ok_or(FilledRefusal::Entry)?, width)
         .ok_or(FilledRefusal::Entry)?;
-    loads.code(target, 1).ok_or(FilledRefusal::Entry)?;
     Ok([DIRECT_ENTRY.to_owned()].into())
 }
 
@@ -334,7 +405,7 @@ fn relocations(
     let new_rows = f.bytes(offset, size, "relocations")?;
     // The shell's leading relative rows stay first; added rows follow them.
     let lead = rows(old_rows)
-        .take_while(|(_, info, _)| *info == u64::from(R_X86_64_RELATIVE))
+        .take_while(|(_, info, _)| *info == map.relative)
         .count();
     let added = usize::try_from((size - map.rela.size) / RELA).expect("short");
     let (old_head, old_tail) = old_rows.split_at(lead * 24);
@@ -357,7 +428,7 @@ fn relocations(
     for (index, (site, info, addend)) in rows(new_added).enumerate() {
         let row = FilledRefusal::Relocation { row: lead + index };
         let inside = data.contains(&site) && site + 8 <= data.end;
-        if info != u64::from(R_X86_64_RELATIVE) || !inside || !sites.insert(site) {
+        if info != map.relative || !inside || !sites.insert(site) {
             return Err(row);
         }
         if let Some(name) = map.exports.get(&addend) {
@@ -542,7 +613,7 @@ fn sections(
         return Err(FilledRefusal::Section { index: shnum });
     }
     if tables.shoff == map.shoff {
-        if shnum != kept {
+        if shnum != kept || loads.backing.is_some() {
             return Err(FilledRefusal::Section { index: kept });
         }
         return zero_padding(f, extent, loads, Vec::new());
@@ -566,6 +637,7 @@ fn sections(
         start: tables.shoff,
         len: tables.shnum * SHENT,
     }];
+    let mut described = 0;
     for (index, (old, new)) in olds.iter().zip(&headers).enumerate() {
         let refuse = FilledRefusal::Section { index };
         let name = map.sections[index].name;
@@ -578,13 +650,11 @@ fn sections(
                 old.moved(header.offset, header.address, header.file_size)
             })
         } else if name == map.data.name {
-            if new.size > old.size {
+            if new.size > map.data.size {
                 return Err(refuse);
             }
-            Header {
-                size: new.size,
-                ..*old
-            }
+            described = new.size;
+            old.moved(map.data.offset, map.data.address, new.size)
         } else if Some(index) == symtab || Some(index) == strtab || index == shstrndx {
             let (offset, size) = (new.offset, new.size);
             if offset < trailing || size < old.size {
@@ -629,15 +699,18 @@ fn sections(
         } else if header.flags & SHF_EXECINSTR != 0 {
             header.flags & SHF_WRITE == 0
                 && loads.code(header.address, header.size) == Some(header.offset)
-        } else if header.flags & SHF_WRITE != 0 {
-            data.contains(&header.address)
-                && header.address + header.size <= data.end
-                && header.offset == map.data.offset + (header.address - map.data.address)
+        } else if data.contains(&header.address) {
+            // Named program sections split the prefix. They must cover the
+            // rest of its backing exactly, with no gaps or duplicate bytes.
+            let next = header.address - data.start;
+            if next != described || header.size > data.end - header.address {
+                return Err(refuse);
+            }
+            described += header.size;
+            header.offset == map.data.offset + next
         } else {
-            loads.read_only(header.address, header.size) == Some(header.offset)
-                || (data.contains(&header.address)
-                    && header.address + header.size <= data.end
-                    && header.offset == map.data.offset + (header.address - map.data.address))
+            header.flags & SHF_WRITE == 0
+                && loads.read_only(header.address, header.size) == Some(header.offset)
         };
         if !matches!(header.kind, SHT_PROGBITS | SHT_NOTE)
             || !placed
@@ -648,6 +721,9 @@ fn sections(
         if header.flags & SHF_ALLOC == 0 {
             metadata.extend(header.file());
         }
+    }
+    if described != map.data.size {
+        return Err(FilledRefusal::Section { index: kept });
     }
     zero_padding(f, extent, loads, metadata)
 }
@@ -661,12 +737,13 @@ fn zero_padding(
     metadata: Vec<ByteRange>,
 ) -> Result<(), FilledRefusal> {
     let mut covered: Vec<ByteRange> = loads
-        .0
+        .appended
         .iter()
         .map(|load| ByteRange {
             start: load.offset,
             len: load.file_size,
         })
+        .chain(loads.backing)
         .chain(metadata)
         .collect();
     covered.sort_by_key(|range| range.start);

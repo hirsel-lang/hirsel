@@ -11,7 +11,7 @@
 
 use super::{ByteRange, ShellGeometry, TargetShellDescriptor};
 use crate::native_kit::{Digest, batch::target_tag, digest};
-use hirsel_core_layout::Target;
+use hirsel_core_layout::{Arch, Target};
 use std::collections::BTreeSet;
 
 /// The application entry a standalone layout supplies: the target of the
@@ -23,6 +23,15 @@ pub const DIRECT_ENTRY: &str = "hirsel_direct_entry";
 pub const X86_64_ENTRY_STUB: [u8; 16] = [
     0xb8, 0x67, 0, 0, 0, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
 ];
+
+/// AArch64: mov w0, #103; ret; brk #0; brk #0.
+pub const AARCH64_ENTRY_STUB: [u8; 16] = [
+    0xe0, 0x0c, 0x80, 0x52, 0xc0, 3, 0x5f, 0xd6, 0, 0, 0x20, 0xd4, 0, 0, 0x20, 0xd4,
+];
+
+pub(super) const PHENT: u64 = 56;
+/// Linux load_elf_phdrs limits the entire table to 64 KiB.
+const MAX_PHDR_BYTES: u64 = 65536;
 
 /// Load segments a standalone layout appends: its code and its read-only
 /// relocation and unwind metadata. The program header table is rewritten
@@ -41,6 +50,7 @@ pub(super) const PT_PHDR: u32 = 6;
 pub(super) const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 pub(super) const PT_GNU_RELRO: u32 = 0x6474_e552;
+pub(super) const PF_R: u32 = 4;
 pub(super) const PF_X: u32 = 1;
 pub(super) const PF_W: u32 = 2;
 pub(super) const SHT_PROGBITS: u32 = 1;
@@ -55,7 +65,8 @@ const DT_RELR: u64 = 36;
 pub(super) const SHF_WRITE: u64 = 1;
 pub(super) const SHF_ALLOC: u64 = 2;
 pub(super) const SHF_EXECINSTR: u64 = 4;
-pub(super) const R_X86_64_RELATIVE: u32 = 8;
+const R_X86_64_RELATIVE: u64 = 8;
+const R_AARCH64_RELATIVE: u64 = 1027;
 const STB_GLOBAL: u8 = 1;
 const STT_FUNC: u8 = 2;
 
@@ -66,8 +77,10 @@ pub enum ShellImageRefusal {
     UnsupportedTarget(Target),
     /// A header, table or named range lies outside the image.
     Truncated(&'static str),
-    /// Not a little-endian ELF64 x86-64 position-independent executable.
+    /// Not a little-endian ELF64 position-independent executable for the target.
     Header(&'static str),
+    /// The program header table cannot grow by the reserved entries.
+    HeaderReservation,
     /// A load segment is malformed: misaligned, smaller in memory than in
     /// the file, or writable and executable.
     Load { index: usize },
@@ -108,10 +121,8 @@ pub fn shell_abi(target: Target, exports: &BTreeSet<String>, imports: &BTreeSet<
     out.push(target_tag(target));
     let contract: &[u8] = match target {
         Target::X86_64Linux => b"sysv-x86_64;elf64-pie;glibc-2.28;entry-jmp-rel32;not-started-103",
-        Target::Aarch64Linux
-        | Target::Aarch64Darwin
-        | Target::Aarch64Ios
-        | Target::Aarch64IosSim => b"",
+        Target::Aarch64Linux => b"aapcs64;elf64-pie;glibc-2.28;entry-b-imm26;not-started-103",
+        Target::Aarch64Darwin | Target::Aarch64Ios | Target::Aarch64IosSim => b"",
     };
     out.extend(u64::try_from(contract.len()).expect("short").to_le_bytes());
     out.extend(contract);
@@ -262,6 +273,8 @@ fn symbols<'a>(
 /// What the filled-image reader needs of a verified shell besides its
 /// descriptor: where each field and table the layout rewrites or keeps lies.
 pub(super) struct ShellMap<'a> {
+    pub(super) arch: Arch,
+    pub(super) relative: u64,
     pub(super) page: u64,
     pub(super) phoff: u64,
     pub(super) programs: Vec<Program>,
@@ -269,6 +282,8 @@ pub(super) struct ShellMap<'a> {
     pub(super) sections: Vec<Section<'a>>,
     pub(super) entry: Section<'a>,
     pub(super) data: Section<'a>,
+    /// Only a dedicated, terminal data load may be rebound to appended bytes.
+    pub(super) data_load: Option<usize>,
     pub(super) eh_frame: Program,
     /// The load-time relocation table `DT_RELA` and `DT_RELASZ` name.
     pub(super) rela: Section<'a>,
@@ -290,15 +305,25 @@ pub(super) fn read(
     target: Target,
     bytes: &[u8],
 ) -> Result<(TargetShellDescriptor, ShellMap<'_>), ShellImageRefusal> {
-    match target {
-        Target::X86_64Linux => {}
-        Target::Aarch64Linux
-        | Target::Aarch64Darwin
-        | Target::Aarch64Ios
-        | Target::Aarch64IosSim => {
+    let (machine, interpreter, stub, relative, reach): (_, &[u8], _, _, _) = match target {
+        Target::X86_64Linux => (
+            62,
+            b"/lib64/ld-linux-x86-64.so.2\0",
+            X86_64_ENTRY_STUB,
+            R_X86_64_RELATIVE,
+            5 + i32::MAX as u64,
+        ),
+        Target::Aarch64Linux => (
+            183,
+            b"/lib/ld-linux-aarch64.so.1\0",
+            AARCH64_ENTRY_STUB,
+            R_AARCH64_RELATIVE,
+            1 << 27,
+        ),
+        Target::Aarch64Darwin | Target::Aarch64Ios | Target::Aarch64IosSim => {
             return Err(ShellImageRefusal::UnsupportedTarget(target));
         }
-    }
+    };
     let r = Reader(bytes);
     let ident = r.bytes(0, 16, "identification")?;
     if ident[..4] != *b"\x7fELF" {
@@ -312,20 +337,27 @@ pub(super) fn read(
             "not a position-independent executable",
         ));
     }
-    if r.u16(18)? != 62 {
+    if r.u16(18)? != machine {
         return Err(ShellImageRefusal::Header("machine"));
     }
     let entry_point = r.u64(24)?;
     let (phoff, shoff) = (r.u64(32)?, r.u64(40)?);
     let (phentsize, phnum) = (r.u16(54)?, r.u16(56)?);
     let (shentsize, shnum, shstrndx) = (r.u16(58)?, r.u16(60)?, r.u16(62)?);
-    if phentsize != 56 || shentsize != 64 {
+    if u64::from(phentsize) != PHENT || shentsize != 64 {
         return Err(ShellImageRefusal::Header("header entry size"));
+    }
+    // The writer moves the table into an appended load. Its reservation is
+    // capacity for additional entries, not slack at the old file offset.
+    let table_size = u64::from(phnum) * PHENT;
+    let grown_size = table_size + u64::from(APPENDED_LOADS) * PHENT;
+    if grown_size > MAX_PHDR_BYTES {
+        return Err(ShellImageRefusal::HeaderReservation);
     }
     let programs = (0..u64::from(phnum))
         .map(|i| {
             let at = phoff
-                .checked_add(i * 56)
+                .checked_add(i * PHENT)
                 .ok_or(ShellImageRefusal::Truncated("program headers"))?;
             Program::read(&r, at)
         })
@@ -387,9 +419,11 @@ pub(super) fn read(
             _ => Err(ShellImageRefusal::Missing(what)),
         }
     };
-    one(PT_PHDR, "PT_PHDR")?;
+    let phdr = one(PT_PHDR, "PT_PHDR")?;
     let interp = one(PT_INTERP, "PT_INTERP")?;
-    r.bytes(interp.offset, interp.file_size, "interpreter")?;
+    if r.bytes(interp.offset, interp.file_size, "interpreter")? != interpreter {
+        return Err(ShellImageRefusal::Header("interpreter"));
+    }
     if one(PT_GNU_STACK, "PT_GNU_STACK")?.flags & PF_X != 0 {
         return Err(ShellImageRefusal::ExecutableStack);
     }
@@ -406,7 +440,11 @@ pub(super) fn read(
     }
     let mut page = 4096;
     for (index, load) in loads.iter().enumerate() {
-        let bad = !load.align.is_power_of_two()
+        let aligned = match target.arch() {
+            Arch::X86_64 => load.align.is_power_of_two(),
+            Arch::Aarch64 => load.align == 65536,
+        };
+        let bad = !aligned
             || load.address % load.align != load.offset % load.align
             || load.memory_size < load.file_size
             || load.flags & (PF_W | PF_X) == PF_W | PF_X
@@ -416,6 +454,15 @@ pub(super) fn read(
             return Err(ShellImageRefusal::Load { index });
         }
         page = page.max(load.align);
+    }
+    if phdr.offset != phoff
+        || phdr.file_size != table_size
+        || phdr.memory_size != table_size
+        || !loads
+            .iter()
+            .any(|load| load.file_offset(phdr.address, table_size) == Some(phoff))
+    {
+        return Err(ShellImageRefusal::Header("PT_PHDR"));
     }
     let executable = |address: u64| {
         loads.iter().any(|load| {
@@ -430,14 +477,22 @@ pub(super) fn read(
 
     // The entry field: allocated code, exactly the refusing stub.
     let entry = named(ENTRY)?;
+    let entry_alignment = match target.arch() {
+        Arch::X86_64 => 1,
+        Arch::Aarch64 => 4,
+    };
     if entry.kind != SHT_PROGBITS
         || entry.flags & (SHF_ALLOC | SHF_EXECINSTR) != SHF_ALLOC | SHF_EXECINSTR
         || entry.size != 16
-        || !executable(entry.address)
+        || entry.address % entry_alignment != 0
+        || !loads.iter().any(|load| {
+            load.flags & PF_X != 0
+                && load.file_offset(entry.address, entry.size) == Some(entry.offset)
+        })
     {
         return Err(ShellImageRefusal::Section(ENTRY));
     }
-    if r.bytes(entry.offset, entry.size, "entry field")? != X86_64_ENTRY_STUB {
+    if r.bytes(entry.offset, entry.size, "entry field")? != stub {
         return Err(ShellImageRefusal::EntryNotInitial);
     }
 
@@ -446,6 +501,9 @@ pub(super) fn read(
     if data.kind != SHT_PROGBITS
         || data.flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR) != SHF_ALLOC | SHF_WRITE
         || data.size == 0
+        || !loads.iter().any(|load| {
+            load.flags & PF_W != 0 && load.file_offset(data.address, data.size) == Some(data.offset)
+        })
     {
         return Err(ShellImageRefusal::Section(DATA));
     }
@@ -523,8 +581,8 @@ pub(super) fn read(
                 continue;
             }
             let slot = usize::try_from((place - table.address) / 8).expect("small");
-            let relative = info & 0xffff_ffff == u64::from(R_X86_64_RELATIVE) && info >> 32 == 0;
-            if (place - table.address) % 8 != 0 || !relative || targets[slot] != Some(addend) {
+            if (place - table.address) % 8 != 0 || info != relative || targets[slot] != Some(addend)
+            {
                 return Err(ShellImageRefusal::Relocation { slot });
             }
             relocated[slot] += 1;
@@ -574,7 +632,7 @@ pub(super) fn read(
     }
 
     // Geometry: appended segments start past every shell byte and page, and
-    // end where the entry field's rel32 jump stops reaching.
+    // end at the target entry branch's reach.
     let occupied = loads
         .iter()
         .map(|load| {
@@ -598,10 +656,47 @@ pub(super) fn read(
         .max()
         .and_then(|end| page_ceil(end, page))
         .ok_or(ShellImageRefusal::Window)?;
-    let reach = entry.address + 5 + u64::try_from(i32::MAX).expect("positive");
-    if reach <= start {
+    let reach = entry
+        .address
+        .checked_add(reach)
+        .ok_or(ShellImageRefusal::Window)?;
+    if start
+        .checked_add(grown_size)
+        .and_then(|end| page_ceil(end, page))
+        .is_none_or(|code| code >= reach)
+    {
         return Err(ShellImageRefusal::Window);
     }
+    // Older shells share this load with mutable runtime globals. They can
+    // use their original reservation but cannot rebind the load or extend it.
+    let data_load = programs
+        .iter()
+        .rposition(|p| p.kind == PT_LOAD)
+        .filter(|&index| {
+            let load = programs[index];
+            load.address == data.address
+                && load.physical == data.address
+                && load.offset == data.offset
+                && load.file_size == data.size
+                && load.memory_size == data.size
+                && load.flags == PF_R | PF_W
+                && load.align == page
+                && data.address % page == 0
+                && occupied[..occupied.len() - 1]
+                    .iter()
+                    .all(|range| range.end().is_some_and(|end| end <= data.address))
+        });
+    let relro_growth = if data_load.is_some() {
+        // The backing begins at start. Leave space for the moved PHDR,
+        // at least one page of code, and the read-only tables.
+        let code_and_headers = page_ceil(grown_size, page)
+            .and_then(|n| n.checked_add(page))
+            .ok_or(ShellImageRefusal::Window)?;
+        page_floor((reach - start - 1).saturating_sub(code_and_headers), page)
+            .max(page_floor(data.size, page))
+    } else {
+        page_floor(data.size, page)
+    };
     let mut patchable = vec![
         ByteRange {
             start: entry.offset,
@@ -647,13 +742,15 @@ pub(super) fn read(
             },
             occupied,
             file_extent,
-            relro_growth: data.size - data.size % page,
+            relro_growth,
         },
         patchable,
         link_fields,
         unwind_anchors: [eh_frame.offset].into(),
     };
     let map = ShellMap {
+        arch: target.arch(),
+        relative,
         page,
         phoff,
         programs,
@@ -661,6 +758,7 @@ pub(super) fn read(
         sections,
         entry,
         data,
+        data_load,
         eh_frame,
         rela,
         rela_fields: [rela_at, rela_size_at],
