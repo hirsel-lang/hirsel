@@ -50,12 +50,15 @@ def codec : Hirsel.std.codec.Codec UInt64 := ⟨fun x => .ok [x.toUInt8]⟩
 def entry (k : UInt64) : Entry UInt64 :=
   { ref := { path := if k == 2 then bytes 5 else bytes 1,
              schema := if k == 1 then bytes 4 else bytes 3,
-             granted := k != 2 },
+             granted := k != 2, host := none },
     codec := codec }
 
 def pending (id : Id) : Pending :=
-  { id := id, row := { path := [], schema := [], arg := [], due := 0, after_commit := false, observer := .Run .Invocation, granted := false, attempt := 0,
-                       revision := [], state := .Waiting, cancel := false } }
+  let entryDef : EntryDef := ⟨[], [], false⟩
+  { id := id, key := id.key, «def» := entryDef, revision := [],
+    stored := { def_id := entryDef, arg := [], due := 0, after_commit := false,
+                observer := .Run .Invocation, attempt := 0, revision := [], state := .Waiting,
+                cancel := false } }
 
 /-- `diff_apply`: one transaction body. -/
 def apply (entries : Entries) (target : Entry UInt64) :
@@ -118,23 +121,20 @@ def showError : Error → String
   | .CancelRequested => "CancelRequested"
   | .NotDue => "NotDue"
 
-def showRow (r : SubRow) : String :=
+def showRow (r : StoredSubRow) : String :=
   let state := match r.state with
     | .Waiting => "Waiting"
     | .Running => "Running"
     | .Parked (.Request a st x y) => s!"Request {a} {st} {showBytes x} {showBytes y}"
     | .Parked (.Revision x y) => s!"Revision {showBytes x} {showBytes y}"
     | .Parked (.InDoubt a i first) => s!"InDoubt {a} {i} {first}"
-  s!"path={showBytes r.path} schema={showBytes r.schema} due={r.due} granted={showBool r.granted} " ++
+  s!"path={showBytes r.def_id.path} schema={showBytes r.def_id.schema} due={r.due} granted={showBool r.def_id.granted} " ++
     s!"attempt={r.attempt} revision={showBytes r.revision} state={state} cancel={showBool r.cancel}"
 
-/-- The table's scan order: the `put_id` key, big-endian fields in declaration order. -/
-def idLe (a b : Id) : Bool :=
-  let ka := [a.store_hi.toNat, a.store_lo.toNat, a.branch.toNat, a.version.toNat, a.index.toNat]
-  let kb := [b.store_hi.toNat, b.store_lo.toNat, b.branch.toNat, b.version.toNat, b.index.toNat]
-  decide (ka ≤ kb)
-
-def sorted {V : Type} (m : Map Id V) : List (Id × V) := m.entries.mergeSort (fun a b => idLe a.1 b.1)
+/-- All keys in one fresh store have the same origin. -/
+def sorted {V : Type} (m : Map TriggerKey V) : List (TriggerKey × V) :=
+  m.entries.mergeSort fun (a, _) (b, _) =>
+    decide (a.version < b.version ∨ (a.version = b.version ∧ a.index ≤ b.index))
 
 def attempt (ids : Array Id) (numbers : Array UInt64) (i : Nat) : StateM UInt64 Attempt := do
   let n := numbers[i]!
@@ -204,7 +204,7 @@ def trace (seed : UInt64) (steps : Nat) (envs : List Env) : Except String String
   let mut entries : Entries := { listed := [] }
   let mut ids : Array Id := #[0, 1, 2].map fun j => { store_hi := 0, store_lo := 0, branch := 0, version := 0, index := j }
   let mut numbers : Array UInt64 := #[0, 0, 0]
-  let mut data : Tables.Data := { rows := Map.empty, outcomes := Map.empty, ready := Map.empty }
+  let mut data : Tables.Data := { defs := Map.empty, rows := Map.empty, outcomes := Map.empty, ready := Map.empty }
   let mut envs := envs
   let opening := seed % 3
   out := out ++ s!"allow {opening}"
@@ -264,10 +264,10 @@ def trace (seed : UInt64) (steps : Nat) (envs : List Env) : Except String String
       | (.ok (.error err), _) => out := out ++ " abort " ++ showError err
       | (.error c, _) => out := out ++ s!" raised {repr c}"
       out := out ++ "\n"
-      for (id, row) in sorted data.rows do
-        out := out ++ s!"  row {showId id} {showRow row}\n"
-      for (id, t) in sorted data.outcomes do
-        out := out ++ s!"  outcome {showId id} {showTerminal t}\n"
+      for (key, row) in sorted data.rows do
+        out := out ++ s!"  row {showId key.id} {showRow row}\n"
+      for (key, t) in sorted data.outcomes do
+        out := out ++ s!"  outcome {showId key.id} {showTerminal t}\n"
   return .ok out
 
 /-- The reference output, split into traces: seed, text, env lines. -/

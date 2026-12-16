@@ -12,7 +12,7 @@ refuse extraction before it replaces the output.
 Use the same arguments with `hirsel lean status` to compare the current extraction with
 a saved file. Different bytes or a missing file report `stale` with exit status 0.
 `hirsel lean probe` takes one or more full definition paths after `--` and runs the same extraction over each
-function and the functions of its file it calls. It lists every refusal, not just the first:
+function and the functions of its file it calls, up to the prelude bindings. It lists every refusal, not just the first:
 excluded operations, types with no Lean type, and calls with no Lean binding. Extraction's
 report lists them the same way. A probe with no refusals extracts.
 
@@ -35,8 +35,14 @@ extractor and its prelude against Hirsel:
 - **Triggers.** Five theorems cover stale attempts, the next issued attempt, and
   stability of terminal outcomes over arbitrarily long committed histories. They
   cover the trigger operations exercised by `check_trigger_model`. `Store.lean` names
-  the transaction and codec assumptions. `request_cancel` is `read`, the client queue's
-  `withdraw` and the extracted `mark_cancel` (`TriggersCancel.lean`). `withdraw` scans the
+  the transaction and codec assumptions. The logical `TriggerKey` contains the resolved
+  store and branch. Rows carry decoded fields, definitions and revision bytes. The
+  prelude models catalog interning and lookup, row encoding and decoding, and the
+  maximum index scan over each table. The evaluator runs those operations on the
+  real store and resolves every scanned key and row from the committed snapshot.
+  Missing references and invalid encodings fail the comparison.
+  `request_cancel` is `read_with_key`, the client queue's `withdraw` and the extracted
+  `mark_cancel` (`TriggersCancel.lean`). `withdraw` scans the
   ready table in key order, which the store model lacks, so it stays outside; assumption
   Q1 is that it writes only that table. The simulator, scheduler, and host effects
   stay outside the proof.

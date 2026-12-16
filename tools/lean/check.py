@@ -22,9 +22,12 @@ from tools.lib.verdict import Verdict, file_hash, key  # noqa: E402
 TARGETS = {
     'Triggers': (
         'runner@1/triggers', 'core/programs/runner/triggers.hirsel',
-        ('stored', 'copy_bytes', 'allow', 'listed', 'allocate_id', 'write_at', 'write',
-         'revision_mismatch', 'read', 'parked', 'running', 'current_attempt', 'current',
-         'fence', 'start', 'hold', 'release', 'mark_cancel', 'consume', 'finish',
+        ('stored', 'copy_bytes', 'allow', 'listed', 'next_index_for_version',
+         'allocate_id', 'write_at', 'write',
+         'revision_mismatch', 'read_owned_with_key', 'read_with_key', 'parked', 'running',
+         'current_attempt', 'current_with_key',
+         'fence', 'start', 'hold', 'release', 'mark_cancel', 'is_obligation',
+         'consume_key', 'consume_row', 'finish_row', 'finish',
          'finish_cancel', 'alarm_owner', 'finish_transact'),
         'int.checked_add(row.attempt, 1u64)', 'int.checked_add(row.attempt, 2u64)',
         'TriggersProofs',
@@ -254,8 +257,9 @@ def differential(evaluator, inputs, work, project):
     bins = project / '.lake/build/bin'
     if observations[0].get('stdout'):
         trigger_text = bytes(observations[0]['stdout']).decode()
-        if len(re.findall(r'^trace ', trigger_text, re.M)) != 240:
-            errors.append('expected 240 trigger traces')
+        seeds = re.findall(r'^trace (.*)$', trigger_text, re.M)
+        if seeds != [str(seed) for seed in range(1, 241)]:
+            errors.append('expected trigger traces 1 through 240 in order')
         else:
             reference = work / 'triggers.txt'
             reference.write_text(trigger_text)

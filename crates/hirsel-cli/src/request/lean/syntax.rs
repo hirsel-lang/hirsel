@@ -240,6 +240,7 @@ impl<'a> ModuleInfo<'a> {
                     "u64" => "UInt64".into(),
                     "bool" => "Bool".into(),
                     "Bytes" => "Hirsel.Bytes".into(),
+                    "runner.HostDirection" => "Hirsel.runner.HostDirection".into(),
                     "store.Error" => "Hirsel.store.Error".into(),
                     "store.CallInfo" => "Hirsel.store.CallInfo".into(),
                     "store.Caller" => "Hirsel.store.Caller".into(),

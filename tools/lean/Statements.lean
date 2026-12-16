@@ -15,33 +15,33 @@ open Hirsel
 section Triggers
 open runner.triggers Hirsel.store
 
-example (a : Attempt) (tx : T) (row : SubRow)
-    (h : tx.data.rows.get a.id = some row) (hne : row.attempt ≠ a.number) :
+example (a : Attempt) (tx : T) (row : StoredSubRow)
+    (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
     run (fence Tables.handle a) tx = (.ok (.error .StaleAttempt), tx) :=
   fence_stale a tx row h hne
 
-example (a : Attempt) (t : Terminal) (tx : T) (row : SubRow)
-    (h : tx.data.rows.get a.id = some row) (hne : row.attempt ≠ a.number) :
+example (a : Attempt) (t : Terminal) (tx : T) (row : StoredSubRow)
+    (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
     run (finish Tables.handle a t) tx = (.ok (.error .StaleAttempt), tx) :=
   finish_stale a t tx row h hne
 
-example (a : Attempt) (step : UInt64) (x y : Bytes) (tx : T) (row : SubRow)
-    (h : tx.data.rows.get a.id = some row) (hne : row.attempt ≠ a.number) :
+example (a : Attempt) (step : UInt64) (x y : Bytes) (tx : T) (row : StoredSubRow)
+    (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
     run (hold Tables.handle a step x y) tx = (.ok (.error .StaleAttempt), tx) :=
   hold_stale a step x y tx row h hne
 
 example (p : Pending) (rev : Bytes) (tx tx' : T) (a : Attempt)
     (h : run (start Tables.handle p rev) tx = (.ok (.ok (.Body a)), tx')) :
-    ∃ row, tx.data.rows.get p.id = some row ∧ a.number.toNat = row.attempt.toNat + 1 ∧
-      tx'.data.rows.get p.id = some { row with
+    ∃ row, tx.data.rows.get p.id.key = some row ∧ a.number.toNat = row.attempt.toNat + 1 ∧
+      tx'.data.rows.get p.id.key = some { row with
         attempt := a.number
         state := .Running
         revision := (if row.attempt = 0 then rev else row.revision) } :=
   start_issues_next p rev tx tx' a h
 
 example {d v d' v'} (h0 : History Tables.Data.empty 0 d v)
-    (h : History d v d' v') {id : Id} {t : Terminal} (ho : d.outcomes.get id = some t) :
-    d'.outcomes.get id = some t :=
+    (h : History d v d' v') {id : Id} {t : Terminal} (ho : d.outcomes.get id.key = some t) :
+    d'.outcomes.get id.key = some t :=
   terminal_never_changes h0 h ho
 
 end Triggers

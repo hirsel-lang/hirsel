@@ -73,7 +73,7 @@ impl Fx<'_, '_> {
                 }
                 let v = self.expr(value)?;
                 if let Some(els) = els {
-                    let e = self.else_throw(els)?;
+                    let e = self.else_return(els)?;
                     writeln!(out, "{p}{kw} {pat_s}{ty_s} := {v} | {e}").unwrap();
                 } else if let Some(inner) = v
                     .strip_prefix("(← ")
@@ -122,7 +122,7 @@ impl Fx<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn else_throw(&mut self, n: NodeId) -> R<String> {
+    pub(super) fn else_return(&mut self, n: NodeId) -> R<String> {
         let s = self.s;
         if let [st] = s.kids(n) {
             let e = s.kid(*st, 0)?;
@@ -131,12 +131,12 @@ impl Fx<'_, '_> {
                 if let Some(x) = self.result_ctor(v, "Error")? {
                     return Ok(format!("throw {}", atom(x)));
                 }
+                if let Some(x) = self.result_ctor(v, "Ok")? {
+                    return Ok(format!("return {}", atom(x)));
+                }
             }
         }
-        bail!(
-            "{}: a `let … else` whose else is not `return Error(…)`",
-            self.f.name
-        )
+        bail!("{}: a `let … else` without a Result return", self.f.name)
     }
 
     pub(super) fn result_ctor(&mut self, n: NodeId, which: &str) -> R<Option<String>> {
@@ -315,6 +315,7 @@ impl Fx<'_, '_> {
     pub(super) fn is_prog_call(&mut self, call: NodeId) -> R<bool> {
         Ok(match self.resolve(call)? {
             Resolved::Extracted(name) => self.m.fns[&name].prog.is_some(),
+            Resolved::Prelude(p) => p.effect == bindings::Effect::Program,
             _ => false,
         })
     }

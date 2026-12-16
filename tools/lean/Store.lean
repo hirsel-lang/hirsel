@@ -14,6 +14,10 @@
 -/
 import Hirsel
 
+inductive Hirsel.runner.HostDirection
+  | ToHub | FromHub
+  deriving DecidableEq, Repr
+
 namespace Hirsel.store
 
 structure StoreId where
@@ -101,6 +105,20 @@ def delete [DecidableEq K] (t : Table D K V) (k : K) : Hirsel.Prog (Tx D) E (Exc
     Hirsel.run (delete t k : Hirsel.Prog (Tx D) E _) tx =
       (.ok (.ok (.ok ((t.get tx.data).get k).isSome)),
         { tx with data := t.set tx.data ((t.get tx.data).erase k) }) := rfl
+
+/-- Logical table operations for triggers. Under S4 the row codec is total, origins,
+    definitions and revisions denote their catalog values and no catalog slot is observable.
+    Looking up an absent origin is equivalent to looking in its empty key space. -/
+def putRow [DecidableEq K] (t : Table D K V) (k : K) (v : V) : Hirsel.Prog (Tx D) E Unit := do
+  let _ ← put t k v
+
+def scanMaxIndex {O : Type} [DecidableEq O] (parts : K → O × UInt64 × UInt64)
+    (t : Table D K V) (origin : O) (version : UInt64) (found : Bool) (largest : UInt64) :
+    Hirsel.Prog (Tx D) E (Bool × UInt64) := do
+  let rows := t.get (← Hirsel.get).data
+  return rows.entries.foldl (fun acc item =>
+    let (o, v, i) := parts item.1
+    if o = origin ∧ v = version ∧ (!acc.1 || i > acc.2) then (true, i) else acc) (found, largest)
 
 end Hirsel.store
 

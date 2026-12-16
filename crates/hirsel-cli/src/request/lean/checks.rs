@@ -1,4 +1,5 @@
 use super::*;
+use hirsel_core_ir::CarrierKind;
 
 pub(super) fn check_body(
     f: &FnInfo,
@@ -77,6 +78,11 @@ fn allowed(inst: &Inst) -> bool {
             | Inst::StackCheck { .. }
             | Inst::Share { .. }
             | Inst::BuiltinUse { .. }
+            | Inst::Carrier {
+                kind: CarrierKind::Empty | CarrierKind::Slice { .. },
+                ..
+            }
+            | Inst::SeqPush { .. }
             | Inst::Pointer { .. }
             | Inst::LayoutConst { .. }
     )
@@ -196,6 +202,30 @@ pub(super) fn verify_joins(fx: &mut Fx<'_, '_>) {
     let name = &fx.f.name;
     for (inst, anchor) in body.insts.iter().zip(&body.inst_anchors) {
         let span = anchor.map(|a| (a.start, a.end));
+        let builtin = match inst {
+            Inst::Carrier {
+                kind: CarrierKind::Empty,
+                ..
+            } => Some("core@1/list/new"),
+            Inst::Carrier {
+                kind: CarrierKind::Slice { .. },
+                ..
+            } => Some("core@1/list/slice"),
+            Inst::SeqPush { .. } => Some("core@1/list/push"),
+            _ => None,
+        };
+        if let Some(path) = builtin
+            && !span.is_some_and(|s| {
+                fx.join.at(s).any(|i| {
+                matches!(i, Inst::BuiltinUse { definition } if definition.to_string() == path)
+            })
+            })
+        {
+            fx.stats.unresolved_ir.push(format!(
+                "{name}: {} without {path} at {span:?}",
+                kind_name(inst)
+            ));
+        }
         let effects = match inst {
             Inst::BuiltinUse { .. } | Inst::Call { .. } | Inst::Share { .. } => Some(&fx.joined_ir),
             Inst::Binary { .. } | Inst::Address { .. } if inst.can_fail(body) => {

@@ -1,5 +1,5 @@
 /-
-  `request_cancel` (triggers.hirsel) runs `read`, then `withdraw`, then the extracted
+  `request_cancel` (triggers.hirsel) runs `read_with_key`, then `withdraw`, then the extracted
   `mark_cancel`. `withdraw` (triggers-queue.hirsel) removes a queued item's slot from the
   client queue's `ready` table, through an ordered range scan the store model does not
   have, so it stays outside the model. Assumption Q1: `withdraw` writes only `ready`, never
@@ -12,8 +12,14 @@ import Generated.Triggers
 namespace runner.triggers
 open Hirsel
 
+def Id.key (id : Id) : TriggerKey :=
+  ⟨⟨id.store_hi, id.store_lo, id.branch⟩, id.version, id.index⟩
+
+def TriggerKey.id (key : TriggerKey) : Id :=
+  ⟨key.origin.store_hi, key.origin.store_lo, key.origin.branch, key.version, key.index⟩
+
 def request_cancel (t : Tables) (id : Id) : Prog (store.Tx Tables.Data) Error Unit := do
-  let row ← read t id
-  mark_cancel t id row
+  let (key, row) ← read_with_key t id
+  mark_cancel t key row
 
 end runner.triggers

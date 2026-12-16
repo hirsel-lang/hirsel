@@ -72,6 +72,11 @@ fn probe_one(product: &CheckProduct, path: &DefPath, out: &mut String) -> R<()> 
                 let same_file_fn = item_of(product, callee).is_some_and(|(item, fi)| {
                     fi == file && Src { item }.kind(item.root) == K::Function
                 });
+                if prefix == bindings::TRIGGERS
+                    && bindings::trigger_binding(&names[i - 1], rest).is_some()
+                {
+                    continue;
+                }
                 if same_file_fn && !names.iter().any(|n| n == rest) {
                     names.push(rest.to_owned());
                 }

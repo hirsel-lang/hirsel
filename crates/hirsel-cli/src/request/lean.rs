@@ -343,6 +343,13 @@ fn extract(product: &CheckProduct, prefix: &str, names: &[String]) -> R<Extracti
             }
         }
     }
+    if prefix == bindings::TRIGGERS
+        && m.fns.contains_key("write_at")
+        && let Some((lean, Some(0), owner)) = m.ctors.get_mut("Unstamped")
+        && owner == "RevStamp"
+    {
+        *lean = "([] : Hirsel.Bytes)".into();
+    }
     let tables: Vec<String> = m
         .types
         .values()
@@ -399,6 +406,18 @@ fn extract(product: &CheckProduct, prefix: &str, names: &[String]) -> R<Extracti
                 .iter()
                 .flat_map(|(_, ps)| ps)
                 .for_each(|n| m.type_refs(ti.src, *n, &mut deps)),
+        }
+        if let TypeBody::Record(fields) = &ti.body {
+            for (field, n) in fields {
+                if let Some(dep) = m.projected_field(ti, field, *n)
+                    && dep != "Hirsel.Bytes"
+                {
+                    if !m.types.contains_key(dep) {
+                        bail!("missing projected type {dep}");
+                    }
+                    deps.insert(dep.into());
+                }
+            }
         }
         let mut deps: Vec<&TypeInfo> = deps
             .iter()
@@ -671,7 +690,11 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
             let text = src.text(*n);
             if text.starts_with("store.Table[") {
                 let k = src.kids(*n);
-                let (key, val) = (m.ty(src, k[1], &t.generics)?, m.ty(src, k[2], &t.generics)?);
+                let key = m.ty(src, k[1], &t.generics)?;
+                let val = m
+                    .projected_field(t, f, *n)
+                    .map(str::to_owned)
+                    .unwrap_or(m.ty(src, k[2], &t.generics)?);
                 writeln!(
                     out,
                     "  {} : Hirsel.Map {} {}",
@@ -685,7 +708,8 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
         writeln!(out).unwrap();
         writeln!(out, "-- `{header}`\nstructure {} where", t.name).unwrap();
         for (f, n) in fs {
-            writeln!(out, "  {} : {}", mangle(f), m.ty(src, *n, &t.generics)?).unwrap();
+            let ty = m.field_ty(t, f, *n)?;
+            writeln!(out, "  {} : {}", mangle(f), ty).unwrap();
         }
         writeln!(out).unwrap();
         writeln!(
@@ -747,7 +771,8 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
             } else {
                 writeln!(out, "structure {}{params} where", t.name).unwrap();
                 for (f, n) in fs {
-                    writeln!(out, "  {} : {}", mangle(f), m.ty(src, *n, &t.generics)?).unwrap();
+                    let ty = m.field_ty(t, f, *n)?;
+                    writeln!(out, "  {} : {}", mangle(f), ty).unwrap();
                 }
             }
         }
@@ -798,7 +823,15 @@ fn emit_fn(fx: &mut Fx, out: &mut String) -> R<()> {
             sig,
             " ({} : {})",
             mangle(&p.name),
-            fx.m.ty(s, p.ty, &f.generics)?
+            if fx.m.prefix == bindings::TRIGGERS
+                && f.name == "next_index_for_version"
+                && p.name == "origin_id"
+                && s.text(p.ty) == "u32"
+            {
+                "Origin".into()
+            } else {
+                fx.m.ty(s, p.ty, &f.generics)?
+            }
         )
         .unwrap();
     }

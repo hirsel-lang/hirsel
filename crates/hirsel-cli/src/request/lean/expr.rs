@@ -88,6 +88,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                     if self.m.fns.contains_key(rest) {
                         return Ok(Resolved::Extracted(rest.to_owned()));
                     }
+                    if self.m.prefix == bindings::TRIGGERS
+                        && let Some(p) = bindings::trigger_binding(&self.f.name, rest)
+                    {
+                        return Ok(Resolved::Prelude(p));
+                    }
                     bail!(
                         "{}: calls {d}, which is not in the extracted set",
                         self.f.name
@@ -485,7 +490,16 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let args = self.args(n, p.tx_args)?;
                 let args = self.arg_list(&args)?;
                 let e = format!("{}{args}", p.lean);
-                Ok(if p.effect { lift(e) } else { e })
+                Ok(
+                    if matches!(
+                        p.effect,
+                        bindings::Effect::State | bindings::Effect::Program
+                    ) {
+                        lift(e)
+                    } else {
+                        e
+                    },
+                )
             }
             Resolved::Builtin(path) => {
                 let args: Vec<NodeId> = s.kids(n)[1..].to_vec();
@@ -537,6 +551,16 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     pub(super) fn try_expr(&mut self, n: NodeId) -> R<String> {
         let s = self.s;
+        if let [call, arm] = s.kids(n)
+            && s.kind(*call) == K::Call
+            && let Resolved::Prelude(p) = self.resolve(*call)?
+            && p.effect == bindings::Effect::Result
+        {
+            let value = self.call(*call, false)?;
+            let pat = self.pattern(s.kid(*arm, 0)?)?;
+            let err = self.expr(s.kid(*arm, 1)?)?;
+            return Ok(format!("(← Hirsel.tryMap ({value}) (fun {pat} => {err}))"));
+        }
         if s.kids(n).len() != 1 {
             bail!("{}: `?=>` is modelled only as a statement", self.f.name);
         }
@@ -545,6 +569,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             bail!("{}: `?` on a non-call", self.f.name);
         }
         match self.resolve(inner)? {
+            Resolved::Prelude(p) if p.effect == bindings::Effect::Program => {
+                self.call(inner, false)
+            }
             Resolved::Extracted(name) if self.m.fns[&name].prog.is_some() => {
                 self.call(inner, false)
             }

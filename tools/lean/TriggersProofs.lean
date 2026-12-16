@@ -1,5 +1,5 @@
 /-
-  Proofs about the generated runner.triggers (Generated/Triggers.lean, 100% extracted).
+  Proofs about the generated runner.triggers (Generated/Triggers.lean).
   Hand-written; zero sorry. Every theorem is about `Tables.handle`, the handle whose tables
   are distinct fields of `Tables.Data` (the store gives each declared table its own key
   space). Store assumptions S1..S5 are in Store.lean; S5 is the explicit
@@ -15,67 +15,64 @@ abbrev T := Tx Tables.Data
 
 /-! ## Stale-attempt fencing: a stale attempt is refused and writes nothing -/
 
-theorem fence_stale (a : Attempt) (tx : T) (row : SubRow)
-    (h : tx.data.rows.get a.id = some row) (hne : row.attempt ≠ a.number) :
+def localId (id : Id) (tx : T) : Prop :=
+  id.store_hi = tx.info.id.store.hi ∧ id.store_lo = tx.info.id.store.lo ∧
+  id.branch = tx.info.id.branch
+
+instance (id : Id) (tx : T) : Decidable (localId id tx) := by unfold localId; infer_instance
+
+@[simp] theorem run_read (id : Id) (tx : T) :
+    run (read_with_key Tables.handle id) tx =
+      (if localId id tx then
+        match tx.data.rows.get id.key with
+        | some row => (.ok (.ok (id.key, row)), tx)
+        | none => (.ok (.error .StaleAttempt), tx)
+       else (.ok (.error .StaleAttempt), tx)) := by
+  by_cases h : localId id tx
+  · rw [ite_eq_left h]
+    obtain ⟨h₁, h₂, h₃⟩ := h
+    cases hr : tx.data.rows.get id.key <;>
+      simp [Id.key, h₁, h₂, h₃] at hr <;>
+      simp [read_with_key, read_owned_with_key, stored, Tables.handle, Id.key, h₁, h₂, h₃, hr]
+  · have ho : (id.store_hi ≠ tx.info.id.store.hi ∨ id.store_lo ≠ tx.info.id.store.lo) ∨
+        id.branch ≠ tx.info.id.branch := by unfold localId at h; grind
+    simp [read_with_key, read_owned_with_key, h, ho]
+
+theorem fence_stale (a : Attempt) (tx : T) (row : StoredSubRow)
+    (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
     run (fence Tables.handle a) tx = (.ok (.error .StaleAttempt), tx) := by
-  simp [fence, current, read, stored, Tables.handle, current_attempt, h, hne]
+  by_cases ho : localId a.id tx <;> simp [fence, current_with_key, current_attempt, ho, h, hne]
 
-theorem finish_stale (a : Attempt) (t : Terminal) (tx : T) (row : SubRow)
-    (h : tx.data.rows.get a.id = some row) (hne : row.attempt ≠ a.number) :
+theorem finish_stale (a : Attempt) (t : Terminal) (tx : T) (row : StoredSubRow)
+    (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
     run (finish Tables.handle a t) tx = (.ok (.error .StaleAttempt), tx) := by
-  simp [finish, read, stored, Tables.handle, h, hne]
+  by_cases ho : localId a.id tx <;> simp [finish, finish_row, ho, h, hne]
 
-theorem hold_stale (a : Attempt) (step : UInt64) (x y : Bytes) (tx : T) (row : SubRow)
-    (h : tx.data.rows.get a.id = some row) (hne : row.attempt ≠ a.number) :
+theorem hold_stale (a : Attempt) (step : UInt64) (x y : Bytes) (tx : T) (row : StoredSubRow)
+    (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
     run (hold Tables.handle a step x y) tx = (.ok (.error .StaleAttempt), tx) := by
-  simp [hold, current, read, stored, Tables.handle, current_attempt, h, hne]
+  by_cases ho : localId a.id tx <;> simp [hold, current_with_key, current_attempt, ho, h, hne]
 
 /-! ## start issues the row's previous attempt plus one -/
 
 theorem start_issues_next (p : Pending) (rev : Bytes) (tx tx' : T) (a : Attempt)
     (h : run (start Tables.handle p rev) tx = (.ok (.ok (.Body a)), tx')) :
-    ∃ row, tx.data.rows.get p.id = some row ∧ a.number.toNat = row.attempt.toNat + 1 ∧
-      tx'.data.rows.get p.id = some { row with
+    ∃ row, tx.data.rows.get p.id.key = some row ∧ a.number.toNat = row.attempt.toNat + 1 ∧
+      tx'.data.rows.get p.id.key = some { row with
         attempt := a.number
         state := .Running
         revision := (if row.attempt = 0 then rev else row.revision) } := by
-  simp only [start, read, stored, Tables.handle, copy_bytes, run_bind, run_info, run_fetch, run_pure] at h
-  rcases hr : tx.data.rows.get p.id with _ | row <;> simp [hr] at h
+  by_cases ho : localId p.id tx <;> simp [start, ho] at h
+  rcases hr : tx.data.rows.get p.id.key with _ | row <;> simp [hr] at h
   refine ⟨row, rfl, ?_⟩
-  by_cases origin : (p.id.store_hi ≠ tx.info.id.store.hi ∨
-      p.id.store_lo ≠ tx.info.id.store.lo) ∨ p.id.branch ≠ tx.info.id.branch <;>
-    simp [origin] at h
   by_cases h1 : tx.info.at < row.due <;> simp [h1] at h
   by_cases h2 : row.cancel = true ∨ parked row.state = true <;> simp [h2] at h
-  by_cases h3 : revision_mismatch row rev = true <;> simp [h3] at h
   rcases hn : int.checked_add row.attempt 1 with _ | n
-  · split at h <;> simp [hn] at h
+  · repeat' (split at h <;> simp [hn, copy_bytes, putRow] at h)
   · have hn' := int.checked_add_u64 hn
     have h1' : (1 : UInt64).toNat = 1 := rfl
-    split at h <;> simp [hn] at h <;> obtain ⟨rfl, rfl⟩ := h <;> simp_all
-
-/-! ## Loops -/
-
-/-- A loop whose body leaves the state alone and keeps `P` of its carried values leaves the
-    state alone and returns a value with `P`. -/
-theorem loop_inv {S E σ : Type} {P : σ → Prop} {body : σ → Prog S E (Step σ)}
-    (hb : ∀ x s, P x → (run (body x) s).2 = s ∧
-      ∀ y, ((run (body x) s).1 = .ok (.ok (.next y)) ∨ (run (body x) s).1 = .ok (.ok (.done y))) → P y)
-    {x : σ} {s s' : S} {r : Except Cause (Except E σ)} (hx : P x)
-    (h : run (Hirsel.loop x body) s = (r, s')) : s' = s ∧ ∀ y, r = .ok (.ok y) → P y := by
-  unfold Hirsel.loop at h
-  generalize Hirsel.fuel = n at h
-  induction n generalizing x with
-  | zero => simp at h; obtain ⟨rfl, rfl⟩ := h; simp
-  | succ n ih =>
-    rw [run_loopN] at h
-    obtain ⟨hs, hy⟩ := hb x s hx
-    rcases hbx : run (body x) s with ⟨_ | _ | (y | y), s1⟩ <;> rw [hbx] at hs hy <;>
-      simp only at hs <;> subst hs <;> simp [hbx] at h
-    · obtain ⟨rfl, rfl⟩ := h; simp
-    · obtain ⟨rfl, rfl⟩ := h; simp
-    · exact ih (hy y (.inl rfl)) h
-    · obtain ⟨rfl, rfl⟩ := h; exact ⟨rfl, fun z hz => by cases hz; exact hy y (.inr rfl)⟩
+    repeat' (split at h <;> simp [hn, copy_bytes, putRow] at h)
+    all_goals obtain ⟨rfl, rfl⟩ := h; simp_all [Tables.handle]
 
 /-! ## The history law: a terminal, once written, never changes -/
 
@@ -119,7 +116,7 @@ def Rewrites (tx tx' : T) : Prop :=
 
 theorem Rewrites.rfl' (tx : T) : Rewrites tx tx := ⟨rfl, rfl, fun _ h => h⟩
 
-theorem Rewrites.put {tx : T} {k : Id} {old new : SubRow} (h : tx.data.rows.get k = some old) :
+theorem Rewrites.put {tx : T} {k : TriggerKey} {old new : StoredSubRow} (h : tx.data.rows.get k = some old) :
     Rewrites tx { tx with data := { tx.data with rows := tx.data.rows.insert k new } } := by
   refine ⟨rfl, rfl, fun j hj => ?_⟩
   by_cases e : j = k
@@ -132,8 +129,9 @@ def CreatesFresh (tx tx' : T) : Prop :=
     ∀ j, tx'.data.rows.get j ≠ tx.data.rows.get j → j.version = tx.info.id.version
 
 macro "run_simp" : tactic => `(tactic| simp only [Op.body, write, start, hold, release,
-  request_cancel, mark_cancel, finish, finish_cancel, finish_transact, consume, current, read, stored,
-  copy_bytes, Tables.handle, run_bind, run_info, run_fetch, run_put, run_delete, run_pure,
+  request_cancel, mark_cancel, finish, finish_cancel, finish_transact, consume_row, finish_row,
+  current_with_key, run_read, stored, putRow,
+  copy_bytes, run_bind, run_info, run_fetch, run_put, run_delete, run_pure,
   run_throw, run_map, run_ite, run_tryMap, run_get, run_modify, andThen_ok, andThen_error,
   andThen_cause, andThen_ite] at *)
 
@@ -144,62 +142,52 @@ macro "split_run" : tactic => `(tactic| (repeat' (split at h <;> try run_simp)))
 theorem hold_rewrites (a : Attempt) (s : UInt64) (x y : Bytes) (tx tx' : T) r
     (h : run (hold Tables.handle a s x y) tx = (r, tx')) : Rewrites tx tx' := by
   run_simp
-  rcases hf : tx.data.rows.get a.id with _ | row <;> simp [hf] at h
+  by_cases ho : localId a.id tx <;> simp [ho] at h
+  · rcases hf : tx.data.rows.get a.id.key with _ | row <;> simp [hf] at h
+    · obtain ⟨rfl, rfl⟩ := h; exact .rfl' _
+    · split_run
+      all_goals cases h
+      all_goals first | exact .rfl' _ | exact Rewrites.put hf
   · obtain ⟨rfl, rfl⟩ := h; exact .rfl' _
-  · split_run
-    all_goals (cases h)
-    all_goals first | exact .rfl' _ | exact Rewrites.put hf
 
 theorem start_rewrites (p : Pending) (rev : Bytes) (tx tx' : T) r
     (h : run (start Tables.handle p rev) tx = (r, tx')) : Rewrites tx tx' := by
   run_simp
-  rcases hf : tx.data.rows.get p.id with _ | row <;> simp [hf] at h
+  by_cases ho : localId p.id tx <;> simp [ho] at h
+  · rcases hf : tx.data.rows.get p.id.key with _ | row <;> simp [hf] at h
+    · obtain ⟨rfl, rfl⟩ := h; exact .rfl' _
+    · split_run
+      all_goals cases h
+      all_goals first | exact .rfl' _ | exact Rewrites.put hf
   · obtain ⟨rfl, rfl⟩ := h; exact .rfl' _
-  · split_run
-    all_goals (cases h)
-    all_goals first | exact .rfl' _ | exact Rewrites.put hf
 
 theorem release_rewrites (id : Id) (rev : Option Bytes) (tx tx' : T) r
     (h : run (release Tables.handle id rev) tx = (r, tx')) : Rewrites tx tx' := by
   run_simp
-  rcases hf : tx.data.rows.get id with _ | row <;> simp [hf] at h
+  by_cases ho : localId id tx <;> simp [ho] at h
+  · rcases hf : tx.data.rows.get id.key with _ | row <;> simp [hf] at h
+    · obtain ⟨rfl, rfl⟩ := h; exact .rfl' _
+    · split_run
+      all_goals cases h
+      all_goals first | exact .rfl' _ | exact Rewrites.put hf
   · obtain ⟨rfl, rfl⟩ := h; exact .rfl' _
-  · split_run
-    all_goals (cases h)
-    all_goals first | exact .rfl' _ | exact Rewrites.put hf
 
 theorem request_cancel_rewrites (id : Id) (tx tx' : T) r
     (h : run (request_cancel Tables.handle id) tx = (r, tx')) : Rewrites tx tx' := by
   run_simp
-  rcases hf : tx.data.rows.get id with _ | row <;> simp [hf] at h
+  by_cases ho : localId id tx <;> simp [ho] at h
+  · rcases hf : tx.data.rows.get id.key with _ | row <;> simp [hf] at h
+    · obtain ⟨rfl, rfl⟩ := h; exact .rfl' _
+    · obtain ⟨rfl, rfl⟩ := h; exact Rewrites.put hf
   · obtain ⟨rfl, rfl⟩ := h; exact .rfl' _
-  · split_run
-    all_goals (cases h)
-    all_goals first | exact .rfl' _ | exact Rewrites.put hf
 
-/-- The probe loop keeps the proposed version and leaves the store unchanged. -/
 theorem allocate_id_fresh {A : Type} (e : Entries) (tg : Entry A) (tx tx' : T) r
     (h : run (allocate_id Tables.handle e tg) tx = (r, tx')) :
-    tx' = tx ∧ ∀ p, r = .ok (.ok p) → p.1.version = tx.info.id.version := by
-  simp only [allocate_id, run_bind, run_ite, run_throw, run_info, run_pure, andThen_ok, andThen_error,
-    andThen_ite] at h
-  split at h
-  · cases h
-    simp
-  rcases andThen_eq h with ⟨id, tx1, hl, hk⟩ | ⟨e, tx1, hl, hk⟩ | ⟨c, tx1, hl, hk⟩ <;> clear h
-  all_goals
-    obtain ⟨rfl, hv⟩ := loop_inv (P := fun i : Id => i.version = tx.info.id.version) (hx := rfl)
-      (hb := by
-        intro x s hx
-        simp only [stored, Tables.handle, run_bind, run_fetch, run_pure, run_throw, andThen_ok,
-          andThen_error]
-        split <;> (try split) <;> simp_all) hl
-  · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hk
-    exact ⟨rfl, fun p hp => by cases hp; exact hv _ rfl⟩
-  · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hk
-    simp
-  · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hk
-    simp
+    tx' = tx ∧ ∀ p, r = .ok (.ok p) →
+      p.1.version = tx.info.id.version ∧ p.2.1 = p.1.key := by
+  simp [allocate_id, next_index_for_version, scanMaxIndex] at h
+  split_run
+  all_goals cases h; simp [Id.key]
 
 /-- A successful write creates a row only at the running version. -/
 theorem write_fresh {A : Type} (e : Entries) (tg : Entry A) (arg : A) (w : Due) (tx tx' : T) r
@@ -207,11 +195,11 @@ theorem write_fresh {A : Type} (e : Entries) (tg : Entry A) (arg : A) (w : Due) 
   simp only [write, run_bind] at h
   rcases andThen_eq h with ⟨p, s, ha, hs⟩ | ⟨_, s, ha, hs⟩ | ⟨_, s, ha, hs⟩ <;>
     obtain ⟨rfl, fresh⟩ := allocate_id_fresh e tg _ _ _ ha
-  · have hv := fresh p rfl
-    rcases p with ⟨id, dueAt⟩
+  · have hv := (congrArg TriggerKey.version (fresh p rfl).2).trans (fresh p rfl).1
+    rcases p with ⟨id, key, dueAt⟩
     have h := hs
     clear hs
-    simp only [write_at] at h
+    simp only [write_at, putRow, Tables.handle] at h
     run_simp
     split_run
     all_goals
@@ -244,12 +232,12 @@ theorem settled_of_fresh {tx tx' : T} (hinv : Settled tx.data tx.info.id.version
   · rw [e, hn]
   · have := hrows id e; rw [this] at hv; exact absurd hv (UInt64.lt_irrefl _)
 
-/-- What `consume` leaves, for an id with a row below the running version: the invariant and
+/-- What `consume_row` leaves when it records a terminal, for an id with a row below the running version: the invariant and
     every earlier terminal still hold. -/
-theorem consume_settles {tx : T} {k : Id} {term : Terminal} {row : SubRow}
+theorem consume_settles {tx : T} {k : TriggerKey} {term : Terminal} {row : StoredSubRow}
     (hrow : tx.data.rows.get k = some row) (hk : k.version < tx.info.id.version)
     (hinv : Settled tx.data tx.info.id.version) :
-    Settled ⟨tx.data.rows.erase k, tx.data.outcomes.insert k term, tx.data.ready⟩ tx.info.id.version ∧
+    Settled { tx.data with rows := tx.data.rows.erase k, outcomes := tx.data.outcomes.insert k term } tx.info.id.version ∧
       ∀ id t, tx.data.outcomes.get id = some t →
         (tx.data.outcomes.insert k term).get id = some t := by
   refine ⟨fun id t ho => ?_, fun id t ho => ?_⟩
@@ -259,6 +247,11 @@ theorem consume_settles {tx : T} {k : Id} {term : Terminal} {row : SubRow}
   · by_cases e : id = k
     · subst e; have := (hinv _ _ ho).1; simp_all
     · simp [e, ho]
+
+theorem erase_rewrites (tx : T) (k : TriggerKey) :
+    Rewrites tx { tx with data := { tx.data with rows := tx.data.rows.erase k } } := by
+  refine ⟨rfl, rfl, fun j hj => ?_⟩
+  simp [hj]
 
 theorem op_preserves (o : Op) (tx tx' : T) (r : Except Error Unit)
     (hinv : Settled tx.data tx.info.id.version) (hs : o.named_below tx.info.id.version)
@@ -284,37 +277,43 @@ theorem op_preserves (o : Op) (tx tx' : T) (r : Except Error Unit)
   | requestCancel id => exact ofR (request_cancel_rewrites _ _ _ _ h)
   | finish a t =>
     simp only [Op.named_below] at hs
-    simp only [Op.body, finish, read, stored, Tables.handle, run_bind, run_fetch, run_pure, run_throw,
-      run_ite, consume, run_put, run_delete] at h
-    rcases hf : tx.data.rows.get a.id with _ | row <;> simp [hf] at h
+    run_simp
+    by_cases ho : localId a.id tx <;> simp [ho] at h
+    · rcases hf : tx.data.rows.get a.id.key with _ | row <;> simp [hf] at h
+      · obtain ⟨rfl, rfl⟩ := h; exact ofR (.rfl' _)
+      · split_run
+        all_goals cases h
+        all_goals first
+          | exact ofR (.rfl' _)
+          | exact ofR (erase_rewrites tx a.id.key)
+          | exact ⟨rfl, consume_settles hf hs hinv⟩
     · obtain ⟨rfl, rfl⟩ := h; exact ofR (.rfl' _)
-    · split_run
-      all_goals (cases h)
-      all_goals first
-        | exact ofR (.rfl' _)
-        | exact ⟨rfl, consume_settles hf hs hinv⟩
   | finishCancel p =>
     simp only [Op.named_below] at hs
-    simp only [Op.body, finish_cancel, read, stored, Tables.handle, run_bind, run_fetch, run_pure,
-      run_throw, run_ite, consume, run_put, run_delete] at h
-    rcases hf : tx.data.rows.get p.id with _ | row <;> simp [hf] at h
+    run_simp
+    by_cases ho : localId p.id tx <;> simp [ho] at h
+    · rcases hf : tx.data.rows.get p.id.key with _ | row <;> simp [hf] at h
+      · obtain ⟨rfl, rfl⟩ := h; exact ofR (.rfl' _)
+      · split_run
+        all_goals cases h
+        all_goals first
+          | exact ofR (.rfl' _)
+          | exact ofR (erase_rewrites tx p.id.key)
+          | exact ⟨rfl, consume_settles hf hs hinv⟩
     · obtain ⟨rfl, rfl⟩ := h; exact ofR (.rfl' _)
-    · split_run
-      all_goals (cases h)
-      all_goals first
-        | exact ofR (.rfl' _)
-        | exact ⟨rfl, consume_settles hf hs hinv⟩
   | finishTransact p t =>
     simp only [Op.named_below] at hs
-    simp only [Op.body, finish_transact, read, stored, Tables.handle, run_bind, run_fetch, run_pure,
-      run_throw, run_ite, consume, run_put, run_delete] at h
-    rcases hf : tx.data.rows.get p.id with _ | row <;> simp [hf] at h
+    run_simp
+    by_cases ho : localId p.id tx <;> simp [ho] at h
+    · rcases hf : tx.data.rows.get p.id.key with _ | row <;> simp [hf] at h
+      · obtain ⟨rfl, rfl⟩ := h; exact ofR (.rfl' _)
+      · split_run
+        all_goals cases h
+        all_goals first
+          | exact ofR (.rfl' _)
+          | exact ofR (erase_rewrites tx p.id.key)
+          | exact ⟨rfl, consume_settles hf hs hinv⟩
     · obtain ⟨rfl, rfl⟩ := h; exact ofR (.rfl' _)
-    · split_run
-      all_goals (cases h)
-      all_goals first
-        | exact ofR (.rfl' _)
-        | exact ⟨rfl, consume_settles hf hs hinv⟩
 
 /-! ## Histories: transactions of operations, committed at increasing versions -/
 
@@ -338,7 +337,7 @@ inductive History : Tables.Data → UInt64 → Tables.Data → UInt64 → Prop
   | refl (d : Tables.Data) (v : UInt64) : History d v d v
   | step {d v d1 v1 d2 v2} : History d v d1 v1 → Commit d1 v1 d2 v2 → History d v d2 v2
 
-def Tables.Data.empty : Tables.Data := ⟨Map.empty, Map.empty, Map.empty⟩
+def Tables.Data.empty : Tables.Data := ⟨Map.empty, Map.empty, Map.empty, Map.empty⟩
 
 theorem steps_preserve {tx tx' : T} (hs : Steps tx tx')
     (hinv : Settled tx.data tx.info.id.version) :
@@ -380,8 +379,8 @@ theorem history_settled {d v} (h : History Tables.Data.empty 0 d v) :
 /-- **The settlement law.** Along any committed history from the empty store, under S1–S5, a
     terminal once committed for an id stays that terminal in every later committed state. -/
 theorem terminal_never_changes {d v d' v'} (h0 : History Tables.Data.empty 0 d v)
-    (h : History d v d' v') {id : Id} {t : Terminal} (ho : d.outcomes.get id = some t) :
-    d'.outcomes.get id = some t := by
+    (h : History d v d' v') {id : Id} {t : Terminal} (ho : d.outcomes.get id.key = some t) :
+    d'.outcomes.get id.key = some t := by
   induction h with
   | refl => exact ho
   | @step d1 v1 _ _ hprev hc ih =>
@@ -391,6 +390,6 @@ theorem terminal_never_changes {d v d' v'} (h0 : History Tables.Data.empty 0 d v
       intro id t ho
       obtain ⟨hn, hv⟩ := hset id t ho
       exact ⟨hn, UInt64.lt_of_le_of_lt hv hlt⟩
-    exact (steps_preserve hs hinv).2.2 id t ih
+    exact (steps_preserve hs hinv).2.2 id.key t ih
 
 end runner.triggers
