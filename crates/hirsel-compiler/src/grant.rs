@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 pub mod module;
+pub mod workspace;
 
 struct Bound {
     admitted_bytes: Mutex<u64>,
@@ -110,6 +111,9 @@ impl Designation {
             }
             return Ok(());
         }
+        if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
+            return workspace::admit(frame, input.len(), self.bounds).map_err(refusal);
+        }
         admit(Input(input), self.bounds, false)
             .map(|_| ())
             .map_err(refusal)
@@ -187,6 +191,9 @@ impl Designation {
     }
 
     pub fn run_admitted(&self, input: &[u8], cancelled: &AtomicBool) -> (u64, Vec<u8>) {
+        if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
+            return workspace::run(self, frame, input, cancelled);
+        }
         match self.service() {
             Ok(bound) => check(&bound.service, self.bounds, input, cancelled),
             Err(error) => (9, error.to_string().into_bytes()),
@@ -427,7 +434,7 @@ fn check_reply(checked: Result<CheckedLibrary, Refusal>, caps: CheckLibraryCaps)
     }
 }
 
-fn refusal(error: Refusal) -> (u64, Vec<u8>) {
+pub(crate) fn refusal(error: Refusal) -> (u64, Vec<u8>) {
     match error {
         Refusal::Rejected(s) => (1, s.into_bytes()),
         Refusal::Unsupported(s) => (2, s.into_bytes()),

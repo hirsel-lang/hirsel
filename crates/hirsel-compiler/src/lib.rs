@@ -34,6 +34,7 @@ pub mod read_source;
 mod release;
 mod supervise;
 mod worker;
+pub mod workspace;
 
 /// The worker that links no code-generation engine, beside the `hirsel` it
 /// serves.
