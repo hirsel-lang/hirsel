@@ -99,6 +99,7 @@ struct UnitProduct {
 pub(super) struct Facts {
     uses: ViewUses,
     pub(super) bindings: Binding,
+    pub(super) local_callables: Vec<(ContentHash, String)>,
     pub(super) view: bool,
 }
 
@@ -116,6 +117,7 @@ impl Facts {
         Ok(Self {
             uses: ViewUses::of(module, &module.link_symbols()),
             bindings,
+            local_callables: module.pack_callable_descriptors(),
             view: crate::instances::view_results::defines_view(module),
         })
     }

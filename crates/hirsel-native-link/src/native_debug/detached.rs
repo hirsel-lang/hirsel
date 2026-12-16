@@ -209,7 +209,7 @@ fn has_dwarf(file: &object::File<'_>) -> bool {
 /// A release build bundle carries the linker's DWARF as its own section.
 /// Seek past the checked program and its sources, which a native PC cannot use.
 fn read_symbols(path: &Path) -> io::Result<Vec<u8>> {
-    use hirsel_core_ir::debug_bundle::{self, MAGIC, NATIVE_DWARF};
+    use hirsel_observation_format::debug_bundle::{self, MAGIC, NATIVE_DWARF};
     use io::{BufRead as _, Read as _, Seek as _};
     let mut file = io::BufReader::new(std::fs::File::open(path)?);
     let mut bytes = Vec::new();

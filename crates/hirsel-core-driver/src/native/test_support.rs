@@ -52,6 +52,7 @@ pub fn link_objects(
     super::link_objects(
         entry,
         exports,
+        &[],
         objects,
         archives,
         image,

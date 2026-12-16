@@ -87,8 +87,10 @@ fn prepare_publication_call(
     let contracts = crate::instances::view_results::recipe_contracts(
         publication.units.iter().map(|(id, u)| (id, u.unbound())),
     )?;
+    let mut local_callables = Vec::new();
     for (id, unit) in &publication.units {
         let module = unit.module();
+        local_callables.extend(module.pack_callable_descriptors());
         let symbols = module.link_symbols();
         if *id == adapter {
             adapter_symbol = Some(symbols[0].clone());
@@ -117,18 +119,26 @@ fn prepare_publication_call(
     objects.extend(cleanup.0.into_values().flatten());
     let root = link::Root {
         role: hirsel_mod::EntryRole::Callable,
-        identity: Some(request.address),
+        identity: request.address,
         symbol: adapter_symbol.as_deref().expect("checked adapter"),
         descriptor: descriptor.as_deref(),
         signature,
         waits: false,
     };
+    let link_local_callables = crate::native::module::activation::local_callables(&local_callables);
     let header = options.module_header(target, request.module_root());
     let site_bytes =
         crate::native_entry::encode_module_sources(&sources).map_err(NativeStop::Link)?;
     let inputs = objects.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let image =
-        link::link(header, &inputs, &[root], site_bytes, None).map_err(NativeStop::Module)?;
+    let image = link::link(
+        header,
+        &inputs,
+        &[root],
+        &link_local_callables,
+        site_bytes,
+        None,
+    )
+    .map_err(NativeStop::Module)?;
     Ok(image.encode())
 }
 

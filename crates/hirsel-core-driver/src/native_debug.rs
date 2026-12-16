@@ -2,6 +2,7 @@
 pub mod bundle;
 pub(crate) mod detached;
 pub(crate) mod positions;
+pub use positions::{SourceBindings, bind_object};
 #[cfg(test)]
 mod tests;
 

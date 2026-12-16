@@ -9,6 +9,7 @@ pub(super) struct Dependencies {
     pub addresses: Vec<ContentHash>,
     /// The closed binding adapters an activation's instances define.
     pub binding: Option<link::Binding>,
+    pub local_callables: Vec<(ContentHash, String)>,
 }
 
 use hirsel_mod::BindingOperation;
@@ -175,6 +176,17 @@ pub(in crate::native) fn collect_bindings(
         }
     }
     Ok(())
+}
+
+pub(in crate::native) fn local_callables<'a>(
+    rows: &'a [(ContentHash, String)],
+) -> Vec<link::LocalCallable<'a>> {
+    rows.iter()
+        .map(|(identity, descriptor)| link::LocalCallable {
+            identity: *identity,
+            descriptor: descriptor.as_str(),
+        })
+        .collect()
 }
 
 pub(in crate::native) fn merge_bindings(
@@ -388,13 +400,9 @@ pub(super) fn dependencies(
     resolver.add(&children);
     let inputs = crate::native::native_inputs(product, options)?;
     let instances = crate::instances::InstanceSet::compact().for_target(Some(target));
-    // Building the activation directory reads the closed adapters' layouts even
-    // when their object code was already published.
-    let mut materialized = if decl.activation.is_some() {
-        instances.materialize_hits()
-    } else {
-        instances
-    };
+    // Pack module linking supplies explicit local-callable descriptor designations
+    // (and activation binding layouts) from the materialized units.
+    let mut materialized = instances.materialize_hits();
     let damaged = BTreeSet::new();
     let records = inputs.records.as_ref().map(|records| {
         (
@@ -441,6 +449,15 @@ pub(super) fn dependencies(
     for id in &ids {
         items.extend(materialized.items(id)?.iter().cloned());
     }
+    let mut local_callables = decl.module.pack_callable_descriptors();
+    for id in &ids {
+        local_callables.extend(
+            materialized
+                .get(id)
+                .transient_ir()?
+                .pack_callable_descriptors(),
+        );
+    }
     let (objects, _) = product.emit_instances(&ids, &materialized, &inputs, None, options)?;
     let binding = decl
         .activation
@@ -456,6 +473,7 @@ pub(super) fn dependencies(
         revisions,
         addresses,
         binding,
+        local_callables,
     })
 }
 

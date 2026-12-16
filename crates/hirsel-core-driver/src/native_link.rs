@@ -409,12 +409,12 @@ pub(super) fn load_debug_rows(
 
 pub(super) fn emit_debug_object(
     rows: &[Arc<hirsel_core_ir::source::NativeDebug>],
-    sources: &dyn hirsel_native_link::native_debug::SourceBindings,
+    sources: &dyn crate::native_debug::SourceBindings,
     entry_plan: &crate::native_entry::Plan<'_>,
     target: &str,
     dir: &Path,
 ) -> Result<PathBuf, NativeStop> {
-    let debug = hirsel_native_link::native_debug::bind(
+    let debug = crate::native_debug::bind_object(
         rows.iter().map(|d| &**d),
         sources,
         entry_plan.release_debug_sites,
@@ -562,7 +562,7 @@ pub(super) fn finalize_image<'a>(
     bytes: ImageBytes,
     scratch: &Path,
     rows: impl IntoIterator<Item = &'a Arc<hirsel_core_ir::source::NativeDebug>>,
-    sources: &dyn hirsel_native_link::native_debug::SourceBindings,
+    sources: &dyn crate::native_debug::SourceBindings,
     sources_key: Option<ContentHash>,
     release_debug_sites: &[hirsel_core_ir::source::ReleaseSite],
     remarks: &[hirsel_core_ir::source::CodegenRemark],

@@ -160,6 +160,7 @@ impl Layout {
     pub(super) fn finalize_full_link(
         mut self,
         roots: &[Root<'_>],
+        local_callables: &[LocalCallable<'_>],
         image: Image<Text>,
         at: Placement,
         applied: FxHashMap<Part, Applied>,
@@ -176,7 +177,15 @@ impl Layout {
         self.refused = refused;
         self.reused_sections = reused_count;
         self.relocated_sections = relocated_count;
-        self.remember_owned(roots, image, at, applied, names, reuse_meta);
+        self.remember_owned(
+            roots,
+            local_callables,
+            image,
+            at,
+            applied,
+            names,
+            reuse_meta,
+        );
         let linked = self.linked.as_mut().expect("retained link");
         let (pre_bind_data, pre_bind_df) =
             (linked.image.data.len(), linked.image.data_fixups.len());
@@ -284,6 +293,7 @@ pub(super) struct EditUndo {
 
 pub(super) struct Linked {
     roots: Vec<RootSpec>,
+    local_callables: Vec<LocalCallableSpec>,
     pub(super) image: Image<Text>,
     pub(super) at: Placement,
     pub(super) applied: FxHashMap<Part, Applied>,
@@ -337,7 +347,7 @@ impl Linked {
 #[derive(PartialEq)]
 struct RootSpec {
     role: hirsel_mod::EntryRole,
-    identity: Option<ContentHash>,
+    identity: ContentHash,
     symbol: String,
     descriptor: Option<String>,
     signature: ContentHash,
@@ -357,10 +367,27 @@ impl From<&Root<'_>> for RootSpec {
     }
 }
 
+#[derive(PartialEq)]
+struct LocalCallableSpec {
+    identity: ContentHash,
+    descriptor: String,
+}
+
+impl From<&LocalCallable<'_>> for LocalCallableSpec {
+    fn from(callable: &LocalCallable<'_>) -> Self {
+        Self {
+            identity: callable.identity,
+            descriptor: callable.descriptor.to_owned(),
+        }
+    }
+}
+
 impl Layout {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn remember_owned(
         &mut self,
         roots: &[Root<'_>],
+        local_callables: &[LocalCallable<'_>],
         image: Image<Text>,
         at: Placement,
         applied: FxHashMap<Part, Applied>,
@@ -369,6 +396,10 @@ impl Layout {
     ) {
         self.linked = Some(Linked {
             roots: roots.iter().map(RootSpec::from).collect(),
+            local_callables: local_callables
+                .iter()
+                .map(LocalCallableSpec::from)
+                .collect(),
             image,
             at,
             applied,
@@ -384,8 +415,9 @@ impl Layout {
         header: Header,
         members: &[Arc<LinkMember>],
         roots: &[Root<'_>],
+        local_callables: &[LocalCallable<'_>],
     ) -> Result<EditDirty, &'static str> {
-        self.edit_in_place(header, members, roots)
+        self.edit_in_place(header, members, roots, local_callables)
     }
 
     pub(super) fn edit_in_place(
@@ -393,6 +425,7 @@ impl Layout {
         header: Header,
         members: &[Arc<LinkMember>],
         roots: &[Root<'_>],
+        local_callables: &[LocalCallable<'_>],
     ) -> Result<EditDirty, &'static str> {
         let linked = self.linked.as_mut().ok_or("no retained link")?;
         linked.restore_base();
@@ -402,28 +435,29 @@ impl Layout {
                 .iter()
                 .zip(&linked.roots)
                 .any(|(root, prior)| RootSpec::from(root) != *prior)
+            || local_callables.len() != linked.local_callables.len()
+            || local_callables
+                .iter()
+                .zip(&linked.local_callables)
+                .any(|(callable, prior)| LocalCallableSpec::from(callable) != *prior)
         {
             return Err("the target or the roots changed");
         }
         if members.len() != self.members.len() {
             return Err("the member count changed");
         }
-        let suffix = hirsel_core_ir::PACK_CALLABLE_SUFFIX.as_bytes();
         let rooted = |name: &[u8]| {
             roots.iter().any(|root| {
                 root.symbol.as_bytes() == name
-                    || match root.descriptor {
-                        Some(descriptor) => descriptor.as_bytes() == name,
-                        None => name
-                            .strip_suffix(b"$static")
-                            .is_some_and(|symbol| symbol == root.symbol.as_bytes()),
-                    }
-            })
+                    || root
+                        .descriptor
+                        .is_some_and(|descriptor| descriptor.as_bytes() == name)
+            }) || local_callables
+                .iter()
+                .any(|callable| callable.descriptor.as_bytes() == name)
         };
         let headers = HeaderStore::Loaded(&self.members);
-        let read = |name: &[u8]| {
-            linked.names.shared_aliases.contains(name) || name.ends_with(suffix) || rooted(name)
-        };
+        let read = |name: &[u8]| linked.names.shared_aliases.contains(name) || rooted(name);
         let mut renamed = FxHashSet::default();
         let mut patches = Vec::new();
         let slots = 8 * u64::from(linked.at.row_count);

@@ -438,11 +438,17 @@ where
 
 pub struct Root<'a> {
     pub role: hirsel_mod::EntryRole,
-    pub identity: Option<ContentHash>,
+    pub identity: ContentHash,
     pub symbol: &'a str,
     pub descriptor: Option<&'a str>,
     pub signature: ContentHash,
     pub waits: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalCallable<'a> {
+    pub identity: ContentHash,
+    pub descriptor: &'a str,
 }
 
 #[derive(Default)]

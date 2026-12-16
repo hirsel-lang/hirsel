@@ -19,12 +19,12 @@ use tables::{
     chunk_size_for, expected_arch, fx_hash_bytes, offset32, parallel_in_order,
     parse_headers_streaming, refuse, resolve_symbol,
 };
-pub use tables::{Binding, Root};
+pub use tables::{Binding, LocalCallable, Root};
 mod layout;
 mod text;
 pub use layout::{Layout, Text};
 mod entries;
-use entries::{finish_bindings, identity, local_callables};
+use entries::{finish_bindings, local_callables};
 mod slab;
 pub use slab::{ExecutableAtoms, archive_demands, link_executable, link_slab};
 
@@ -42,30 +42,57 @@ pub fn link(
     header: Header,
     objects: &[&[u8]],
     roots: &[Root<'_>],
+    local_callables: &[LocalCallable<'_>],
     sites: Vec<u8>,
     binding: Option<Binding>,
 ) -> Result<Image, String> {
     let shared: Vec<Arc<[u8]>> = objects.iter().map(|bytes| Arc::from(*bytes)).collect();
     let members = LinkMember::read_all_shared(shared)?;
-    link_members(header, &members, roots, sites, binding, None)
-        .map(|image| image.map_text(Text::into_owned))
+    link_members(
+        header,
+        &members,
+        roots,
+        local_callables,
+        sites,
+        binding,
+        None,
+    )
+    .map(|image| image.map_text(Text::into_owned))
 }
 
 pub fn link_members(
     header: Header,
     objects: &[Arc<LinkMember>],
     roots: &[Root<'_>],
+    local_callables: &[LocalCallable<'_>],
     sites: Vec<u8>,
     binding: Option<Binding>,
     layout: Option<&mut Layout>,
 ) -> Result<Image<Text>, String> {
     match layout {
         Some(layout) => {
-            link_members_in_place(header, objects, roots, sites, binding, layout)?;
+            link_members_in_place(
+                header,
+                objects,
+                roots,
+                local_callables,
+                sites,
+                binding,
+                layout,
+            )?;
             Ok(layout.image().expect("retained link holds image").clone())
         }
         None => {
-            let linked = link_core(header, objects, roots, sites, binding, None, Imports::Rows)?;
+            let linked = link_core(
+                header,
+                objects,
+                roots,
+                local_callables,
+                sites,
+                binding,
+                None,
+                Imports::Rows,
+            )?;
             Ok(linked.image)
         }
     }
@@ -75,6 +102,7 @@ pub fn link_members_in_place(
     header: Header,
     objects: &[Arc<LinkMember>],
     roots: &[Root<'_>],
+    local_callables: &[LocalCallable<'_>],
     sites: Vec<u8>,
     binding: Option<Binding>,
     layout: &mut Layout,
@@ -82,7 +110,7 @@ pub fn link_members_in_place(
     let activation_root = roots
         .iter()
         .any(|root| root.role == hirsel_mod::EntryRole::Activation);
-    let refused = match layout.edit_in_place(header, objects, roots) {
+    let refused = match layout.edit_in_place(header, objects, roots, local_callables) {
         Ok(edit_dirty) => {
             layout.finish_edit(edit_dirty, sites, binding, activation_root)?;
             return Ok(());
@@ -102,6 +130,7 @@ pub fn link_members_in_place(
         Some(objects),
         no_loader,
         roots,
+        local_callables,
         sites,
         binding,
         Some(layout),
@@ -117,6 +146,7 @@ pub fn link_streaming<B, F>(
     member_count: usize,
     load_member: F,
     roots: &[Root<'_>],
+    local_callables: &[LocalCallable<'_>],
     sites: Vec<u8>,
     binding: Option<Binding>,
 ) -> Result<Image<Text>, String>
@@ -133,6 +163,7 @@ where
         None,
         Some(&load_member),
         roots,
+        local_callables,
         sites,
         binding,
         None,
@@ -151,10 +182,12 @@ struct Linked {
     protected: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn link_core(
     header: Header,
     objects: &[Arc<LinkMember>],
     roots: &[Root<'_>],
+    local_callables: &[LocalCallable<'_>],
     sites: Vec<u8>,
     binding: Option<Binding>,
     mut layout: Option<&mut Layout>,
@@ -165,7 +198,7 @@ fn link_core(
         .any(|root| root.role == hirsel_mod::EntryRole::Activation);
     let refused = match layout
         .as_deref_mut()
-        .map(|prior| prior.edit_in_place(header, objects, roots))
+        .map(|prior| prior.edit_in_place(header, objects, roots, local_callables))
     {
         Some(Ok(edit_dirty)) => {
             let layout = layout.expect("layout present");
@@ -195,6 +228,7 @@ fn link_core(
         Some(objects),
         no_loader,
         roots,
+        local_callables,
         sites,
         binding,
         layout,
@@ -211,6 +245,7 @@ fn link_engine<'a, B, F>(
     loaded: Option<&'a [Arc<LinkMember>]>,
     load_member: Option<&F>,
     roots: &[Root<'_>],
+    designated_callables: &[LocalCallable<'_>],
     sites: Vec<u8>,
     binding: Option<Binding>,
     layout: Option<&mut Layout>,
@@ -279,6 +314,9 @@ where
     let mut entries = Vec::new();
     let mut activation = None;
     for root in roots {
+        if root.role == hirsel_mod::EntryRole::LocalCallable {
+            return refuse("local callables must be designated separately from roots");
+        }
         let root_key = PrehashedName::from_bytes(root.symbol.as_bytes());
         let Some(&(object, symbol, _)) = globals.get(&root_key) else {
             return refuse(format_args!("entry {} is not defined", root.symbol));
@@ -302,26 +340,24 @@ where
             activation = Some((object, symbol));
         }
         pending.push(part);
-        let descriptor = root
-            .descriptor
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{}$static", root.symbol));
-        let descriptor_key = PrehashedName::from_bytes(descriptor.as_bytes());
-        if let Some(&(object, symbol, _)) = globals.get(&descriptor_key)
-            && let Target::Place(part, _) = resolve_symbol(
-                headers,
-                |name| globals.get(&name).map(|&(other, index, _)| (other, index)),
-                imports,
-                |name| {
-                    let next = hosts.len() as u32;
-                    *hosts.entry(name).or_insert(next)
-                },
-                object,
-                symbol,
-                0,
-            )?
-        {
-            pending.push(part);
+        if let Some(descriptor) = root.descriptor {
+            let descriptor_key = PrehashedName::from_bytes(descriptor.as_bytes());
+            if let Some(&(object, symbol, _)) = globals.get(&descriptor_key)
+                && let Target::Place(part, _) = resolve_symbol(
+                    headers,
+                    |name| globals.get(&name).map(|&(other, index, _)| (other, index)),
+                    imports,
+                    |name| {
+                        let next = hosts.len() as u32;
+                        *hosts.entry(name).or_insert(next)
+                    },
+                    object,
+                    symbol,
+                    0,
+                )?
+            {
+                pending.push(part);
+            }
         }
         entries.push((root, (object, symbol)));
     }
@@ -856,22 +892,22 @@ where
         }
     }
     for (root, (object, symbol)) in entries {
-        let Some(identity) = root.identity.or_else(|| identity(root.symbol)) else {
-            return refuse(format_args!("entry {} has no code identity", root.symbol));
-        };
+        let identity = root.identity;
         let (band, offset) = resolved.at.place(resolved.resolve(object, symbol, 0)?)?;
         if band != Band::Text {
             return refuse(format_args!("entry {} is not code", root.symbol));
         }
-        let descriptor = root
-            .descriptor
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{}$static", root.symbol));
-        let descriptor_key = PrehashedName::from_bytes(descriptor.as_bytes());
-        let descriptor = match resolved.globals.get(&descriptor_key) {
-            Some(&(object, symbol, _)) => {
-                let (_, offset) = resolved.at.place(resolved.resolve(object, symbol, 0)?)?;
-                offset32(offset, "entry descriptor")?
+        let descriptor = match root.descriptor {
+            Some(descriptor) => {
+                let descriptor_key = PrehashedName::from_bytes(descriptor.as_bytes());
+                match resolved.globals.get(&descriptor_key) {
+                    Some(&(object, symbol, _)) => {
+                        let (_, offset) =
+                            resolved.at.place(resolved.resolve(object, symbol, 0)?)?;
+                        offset32(offset, "entry descriptor")?
+                    }
+                    None => NO_DESCRIPTOR,
+                }
             }
             None => NO_DESCRIPTOR,
         };
@@ -895,7 +931,7 @@ where
         });
     }
     if imports == Imports::Rows {
-        local_callables(&resolved, &mut image)?;
+        local_callables(&resolved, designated_callables, &mut image)?;
     }
     let mut host_names = vec![String::new(); resolved.at.row_count as usize];
     for (name, &import) in &resolved.hosts {
@@ -921,6 +957,7 @@ where
         );
         let next = next.finalize_full_link(
             roots,
+            designated_callables,
             image,
             resolved.at,
             applied,

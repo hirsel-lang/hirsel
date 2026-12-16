@@ -128,13 +128,13 @@ fn loaded_module() {
         };
         let root = Root {
             role: EntryRole::Callable,
-            identity: Some(identity),
+            identity,
             symbol,
             descriptor: None,
             signature: Increment::DIGEST,
             waits: false,
         };
-        let image = module_link::link(header, &[&bytes], &[root], vec![], None).unwrap();
+        let image = module_link::link(header, &[&bytes], &[root], &[], vec![], None).unwrap();
         let key = image.header.key();
         let encoded = image.encode();
         let load = || loader.load::<Increment>(&encoded, &identity, true);
@@ -190,13 +190,13 @@ fn prelinked_module() {
         };
         let root = Root {
             role: EntryRole::Callable,
-            identity: Some(identity),
+            identity,
             symbol,
             descriptor: None,
             signature: Increment::DIGEST,
             waits: false,
         };
-        let image = module_link::link(header, &[&bytes], &[root], vec![], None).unwrap();
+        let image = module_link::link(header, &[&bytes], &[root], &[], vec![], None).unwrap();
         assert!((image.header.text_align as usize) <= page);
         assert!((image.header.data_align as usize) <= page);
         let key = image.header.key();

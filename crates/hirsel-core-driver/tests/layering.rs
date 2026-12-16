@@ -387,7 +387,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
             matches!(
                 to,
                 "hirsel-core-ids"
-                    | "hirsel-core-ir"
                     | "hirsel-core-layout"
                     | "hirsel-guard"
                     | "hirsel-macho-input"
@@ -932,5 +931,7 @@ fn layering_controls() {
         )
         .is_err()
     );
+    assert!(check_edge("hirsel-native-link", "hirsel-core-ir", Kind::Production).is_err());
+    assert!(check_edge("hirsel-native-link", "hirsel-core-ir", Kind::Dev).is_ok());
     assert!(check_edge("hirsel-new", "hirsel-core-ir", Kind::Production).is_err());
 }

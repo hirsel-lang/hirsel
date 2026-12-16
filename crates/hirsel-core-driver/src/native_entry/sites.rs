@@ -709,7 +709,7 @@ mod tests {
 
         let eager = make_plan().finish();
         assert_eq!(eager.items.len(), 8198);
-        use hirsel_native_link::native_debug::SourceBindings;
+        use crate::native_debug::SourceBindings;
         for (item, binding) in &eager.items {
             assert_eq!(plan.item(item), Some(*binding));
         }

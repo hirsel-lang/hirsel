@@ -1,7 +1,6 @@
-use super::Position;
+use super::{LineSequence, Position, SourcePosition};
 use gimli::LittleEndian;
-use gimli::write::{Address, DebugLine, EndianVec, FileId, LineProgram, Result, Writer};
-use hirsel_core_ir::source::{LineSequence, NativeLocation};
+use gimli::write::{Address, DebugLine, EndianVec, FileId, LineProgram, Writer};
 use rustc_hash::FxHashMap;
 
 pub(super) struct Rows {
@@ -24,24 +23,41 @@ impl Rows {
         lines: &mut LineProgram,
         begin: Address,
         sequence: &LineSequence,
-        mut position: impl FnMut(Option<NativeLocation>, &mut LineProgram) -> Option<Position>,
-    ) -> Result<()> {
+        mut position: impl FnMut(
+            Option<SourcePosition>,
+            &mut LineProgram,
+        ) -> Result<Option<Position>, String>,
+    ) -> Result<(), String> {
+        if sequence.range.begin > sequence.range.end {
+            return Err("debug line sequence range is inverted".into());
+        }
+        let span = sequence.range.end - sequence.range.begin;
         if lines.is_empty() {
             // This also makes gimli emit DW_AT_stmt_list for a rows-only CU.
             lines.set_address(begin);
         } else {
-            self.bytes.write(&[0, 9, gimli::DW_LNE_set_address.0])?;
+            self.bytes
+                .write(&[0, 9, gimli::DW_LNE_set_address.0])
+                .map_err(super::error)?;
             match begin {
-                Address::Constant(base) => self.bytes.write_u64(base)?,
+                Address::Constant(base) => self.bytes.write_u64(base).map_err(super::error)?,
                 Address::Symbol { .. } => self.symbols.push((self.bytes.len(), begin)),
             }
         }
         let (mut offset, mut line, mut column, mut file, mut statement) = (0, 1, 0, 1, true);
         for row in &sequence.rows {
+            if row.offset < sequence.range.begin || row.offset > sequence.range.end {
+                return Err("debug line row offset lies outside its sequence range".into());
+            }
             let at = row.offset - sequence.range.begin;
-            let position = position(row.source, lines);
+            if at < offset {
+                return Err("debug line row offsets are not monotonic".into());
+            }
+            let position = position(row.position, lines)?;
             if statement != position.is_some() {
-                self.bytes.write_u8(gimli::DW_LNS_negate_stmt.0)?;
+                self.bytes
+                    .write_u8(gimli::DW_LNS_negate_stmt.0)
+                    .map_err(super::error)?;
                 statement = position.is_some();
             }
             let mut next = (0, 0);
@@ -57,26 +73,33 @@ impl Rows {
                 }
                 let next_file = self.files[&p.file];
                 if next_file != file {
-                    self.bytes.write_u8(gimli::DW_LNS_set_file.0)?;
-                    self.bytes.write_uleb128(next_file)?;
+                    self.bytes
+                        .write_u8(gimli::DW_LNS_set_file.0)
+                        .map_err(super::error)?;
+                    self.bytes.write_uleb128(next_file).map_err(super::error)?;
                     file = next_file;
                 }
                 next = (p.line, p.column);
             }
             if next.1 != column {
-                self.bytes.write_u8(gimli::DW_LNS_set_column.0)?;
-                self.bytes.write_uleb128(next.1)?;
+                self.bytes
+                    .write_u8(gimli::DW_LNS_set_column.0)
+                    .map_err(super::error)?;
+                self.bytes.write_uleb128(next.1).map_err(super::error)?;
                 column = next.1;
             }
-            self.row(at - offset, next.0 as i64 - line as i64)?;
+            self.row(at - offset, next.0 as i64 - line as i64)
+                .map_err(super::error)?;
             line = next.0;
             offset = at;
         }
-        self.advance(sequence.range.end - sequence.range.begin - offset)?;
-        self.bytes.write(&[0, 1, gimli::DW_LNE_end_sequence.0])
+        self.advance(span - offset).map_err(super::error)?;
+        self.bytes
+            .write(&[0, 1, gimli::DW_LNE_end_sequence.0])
+            .map_err(super::error)
     }
 
-    fn row(&mut self, mut advance: u64, delta: i64) -> Result<()> {
+    fn row(&mut self, mut advance: u64, delta: i64) -> gimli::write::Result<()> {
         let encoding = gimli::LineEncoding::default();
         let base = 13; // The first special opcode after DW_LNS_set_isa.
         let range = u64::from(encoding.line_range);
@@ -108,7 +131,7 @@ impl Rows {
         })
     }
 
-    fn advance(&mut self, delta: u64) -> Result<()> {
+    fn advance(&mut self, delta: u64) -> gimli::write::Result<()> {
         if delta != 0 {
             self.bytes.write_u8(gimli::DW_LNS_advance_pc.0)?;
             self.bytes.write_uleb128(delta)?;
@@ -116,7 +139,7 @@ impl Rows {
         Ok(())
     }
 
-    pub(super) fn append(self, section: &mut DebugLine<impl Writer>) -> Result<()> {
+    pub(super) fn append(self, section: &mut DebugLine<impl Writer>) -> gimli::write::Result<()> {
         if self.bytes.len() == 0 {
             return Ok(());
         }

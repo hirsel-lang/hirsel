@@ -10,6 +10,7 @@ pub enum Linked {
 pub(super) fn link_objects(
     entry_plan: &crate::native_entry::Plan<'_>,
     module_exports: &[&crate::PackExportDecl],
+    module_local_callables: &[(ContentHash, String)],
     objects: Vec<ObjectProduct>,
     link_archives: &crate::foreign_archive::LinkArchives,
     image: Option<&Store>,
@@ -93,6 +94,7 @@ pub(super) fn link_objects(
         return module::pack(
             entry_plan,
             module_exports,
+            module_local_callables,
             objects,
             options,
             || sources().map(|(sources, key)| (sources.finish(), key)),

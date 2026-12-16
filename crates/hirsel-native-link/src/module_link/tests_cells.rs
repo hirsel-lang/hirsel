@@ -79,12 +79,12 @@ fn a_capacity_threshold_crossed_and_recrossed_links_as_a_clean_link() {
         let callees: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
         let objects = callers(&callees);
         let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
-        let clean = link(h, &refs, &root(), vec![], None).unwrap().encode();
+        let clean = link(h, &refs, &root(), &[], vec![], None).unwrap().encode();
         let members: Vec<_> = objects
             .iter()
             .map(|raw| Arc::new(LinkMember::read(raw).unwrap()))
             .collect();
-        let retained = link_members(h, &members, &root(), vec![], None, Some(&mut layout))
+        let retained = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout))
             .unwrap()
             .encode();
         assert_eq!(retained, clean, "{n}");
@@ -121,7 +121,7 @@ fn edit_place_packs_text_and_keeps_warm_bytes_equal_to_streaming() {
                 .map(|raw| Arc::new(LinkMember::read(raw).unwrap()))
                 .collect();
         }
-        link_members_in_place(h, &members, &roots, vec![], None, &mut layout).unwrap();
+        link_members_in_place(h, &members, &roots, &[], vec![], None, &mut layout).unwrap();
         let image = layout.image().unwrap();
         assert_eq!(image.header.density, Density::Edit);
         assert_eq!(image.text.byte_len(), TEXT_BASE + n * 16 + 32);
@@ -131,6 +131,7 @@ fn edit_place_packs_text_and_keeps_warm_bytes_equal_to_streaming() {
             members.len(),
             |i| Ok(members[i].raw()),
             &roots,
+            &[],
             vec![],
             None,
         )
@@ -188,7 +189,7 @@ fn a_permutation_of_the_members_links_to_equal_bytes() {
     }
     let link_in = |order: &[usize]| {
         let refs: Vec<&[u8]> = order.iter().map(|&i| objects[i].as_slice()).collect();
-        link(h, &refs, &root(), vec![], None).unwrap().encode()
+        link(h, &refs, &root(), &[], vec![], None).unwrap().encode()
     };
     let first = link_in(&[0, 1, 2, 3, 4, 5]);
     for order in [[5, 4, 3, 2, 1, 0], [2, 4, 0, 5, 1, 3], [4, 5, 1, 0, 3, 2]] {
@@ -223,7 +224,7 @@ fn layout_edit_incremental_write_hashes_only_dirty_blocks_and_matches_clean() {
     let mut file = Cursor::new(Vec::new());
     let mut state: Option<hirsel_mod::WriteState> = None;
 
-    let img0 = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let img0 = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
     let w0 = img0
         .write_and_digest_over(&mut file, &mut state, layout.dirty())
         .unwrap();
@@ -233,7 +234,7 @@ fn layout_edit_incremental_write_hashes_only_dirty_blocks_and_matches_clean() {
 
     for (idx, fill) in [(4usize, 0x91u8), (10, 0x92), (4, 0x90)] {
         members[idx] = make_callee(&callees[idx - 1], fill);
-        let img = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+        let img = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
         assert!(layout.refusal().is_none());
         let w = img
             .write_and_digest_over(&mut file, &mut state, layout.dirty())
@@ -246,7 +247,9 @@ fn layout_edit_incremental_write_hashes_only_dirty_blocks_and_matches_clean() {
             w.blocks
         );
         let raw_refs: Vec<&[u8]> = members.iter().map(|m| m.raw()).collect();
-        let clean = link(h, &raw_refs, &root(), vec![], None).unwrap().encode();
+        let clean = link(h, &raw_refs, &root(), &[], vec![], None)
+            .unwrap()
+            .encode();
         assert_eq!(file.get_ref().as_slice(), clean.as_slice());
         assert_eq!(w.digest, hirsel_mod::digest(&clean));
     }
@@ -279,7 +282,7 @@ fn pass2_reuse_across_size_class_change_matches_clean_and_reuses_unchanged_secti
     let mut file = Cursor::new(Vec::new());
     let mut state: Option<hirsel_mod::WriteState> = None;
 
-    let img0 = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let img0 = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
     assert_eq!(layout.reused_sections(), 0);
     let _ = img0
         .write_and_digest_over(&mut file, &mut state, layout.dirty())
@@ -288,7 +291,7 @@ fn pass2_reuse_across_size_class_change_matches_clean_and_reuses_unchanged_secti
     let bytes0 = file.get_ref().clone();
 
     members[4] = make_callee(&callees[3], 512, 0x90);
-    let img1 = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let img1 = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
     assert!(layout.refusal().is_some());
     assert!(
         layout.reused_sections() >= 25,
@@ -307,13 +310,15 @@ fn pass2_reuse_across_size_class_change_matches_clean_and_reuses_unchanged_secti
         .unwrap();
     layout.record_written(state.as_ref().unwrap().id());
     let raw_refs: Vec<&[u8]> = members.iter().map(|m| m.raw()).collect();
-    let clean1 = link(h, &raw_refs, &root(), vec![], None).unwrap().encode();
+    let clean1 = link(h, &raw_refs, &root(), &[], vec![], None)
+        .unwrap()
+        .encode();
     assert_eq!(file.get_ref().as_slice(), clean1.as_slice());
     assert_eq!(w1.digest, hirsel_mod::digest(&clean1));
 
     let orig5 = Arc::clone(&members[6]);
     members[6] = make_callee(&callees[5], 64, 0x91);
-    let img2 = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let img2 = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
     assert!(layout.refusal().is_none());
     let _ = img2
         .write_and_digest_over(&mut file, &mut state, layout.dirty())
@@ -322,7 +327,7 @@ fn pass2_reuse_across_size_class_change_matches_clean_and_reuses_unchanged_secti
 
     members[6] = orig5;
     members[4] = make_callee(&callees[3], 64, 0x90);
-    let img3 = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let img3 = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
     assert!(layout.refusal().is_some());
     assert!(layout.reused_sections() >= 25);
     let w3 = img3
@@ -359,13 +364,13 @@ fn pass2_reuse_across_member_add_remove_and_constant_change_matches_clean() {
         }))
         .collect();
     let mut layout = Layout::default();
-    let _ = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let _ = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
 
     let mut callees21 = callees.clone();
     callees21.push("c_20".into());
     members[0] = Arc::new(LinkMember::read(&callers(&callees21).swap_remove(0)).unwrap());
     members.push(make_const_callee("c_20", &shared));
-    let img_add = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let img_add = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
     assert!(
         layout.reused_sections() >= 15,
         "reused={}",
@@ -374,11 +379,14 @@ fn pass2_reuse_across_member_add_remove_and_constant_change_matches_clean() {
     let raw_add: Vec<&[u8]> = members.iter().map(|m| m.raw()).collect();
     assert_eq!(
         img_add.encode(),
-        link(h, &raw_add, &root(), vec![], None).unwrap().encode()
+        link(h, &raw_add, &root(), &[], vec![], None)
+            .unwrap()
+            .encode()
     );
 
     members[3] = make_const_callee("c_2", &[0x99u8; 32]);
-    let img_const = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let img_const =
+        link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
     assert_eq!(
         layout.refusal(),
         Some("a constant changed, and its bytes key its cell")
@@ -391,12 +399,14 @@ fn pass2_reuse_across_member_add_remove_and_constant_change_matches_clean() {
     let raw_const: Vec<&[u8]> = members.iter().map(|m| m.raw()).collect();
     assert_eq!(
         img_const.encode(),
-        link(h, &raw_const, &root(), vec![], None).unwrap().encode()
+        link(h, &raw_const, &root(), &[], vec![], None)
+            .unwrap()
+            .encode()
     );
 
     members.pop();
     members[0] = Arc::new(LinkMember::read(&callers(&callees).swap_remove(0)).unwrap());
-    let img_rm = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let img_rm = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
     assert!(
         layout.reused_sections() >= 15,
         "reused={}",
@@ -405,7 +415,9 @@ fn pass2_reuse_across_member_add_remove_and_constant_change_matches_clean() {
     let raw_rm: Vec<&[u8]> = members.iter().map(|m| m.raw()).collect();
     assert_eq!(
         img_rm.encode(),
-        link(h, &raw_rm, &root(), vec![], None).unwrap().encode()
+        link(h, &raw_rm, &root(), &[], vec![], None)
+            .unwrap()
+            .encode()
     );
 }
 

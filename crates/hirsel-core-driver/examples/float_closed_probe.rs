@@ -28,14 +28,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     header.coreir = hirsel_core_ids::ContentHash::of_parts("float probe", inputs.iter().copied());
     let root = module_link::Root {
         role: entry.role,
-        identity: Some(entry.identity),
+        identity: entry.identity,
         symbol: "probe",
         descriptor: None,
         signature: entry.signature,
         waits: false,
     };
     let image =
-        module_link::link(header, &inputs, &[root], module.sites().to_vec(), None)?.encode();
+        module_link::link(header, &inputs, &[root], &[], module.sites().to_vec(), None)?.encode();
     let linked = hirsel_mod::Module::parse(&image).map_err(|e| format!("linked probe: {e:?}"))?;
     if linked.imports().len() != 0 {
         return Err("FMA probe has host imports".into());

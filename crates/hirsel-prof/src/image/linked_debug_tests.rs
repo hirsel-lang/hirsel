@@ -73,14 +73,9 @@ fn runtime_crate_paths_and_their_monomorphized_callers_are_runtime() {
 #[test]
 fn detached_profile_keeps_the_native_idle_search_inline() {
     let linked = include_bytes!("../../testdata/worker.elf");
-    let debug = hirsel_native_link::native_debug::bind_linked(
-        std::iter::empty::<(_, ())>(),
-        &hirsel_core_ir::source::SourceMap::default(),
-        &[],
-        &[],
-        linked,
-    )
-    .unwrap();
+    let debug =
+        hirsel_native_link::native_debug::bind_linked(std::iter::empty(), &[], None, linked)
+            .unwrap();
     let stripped = include_bytes!("../../testdata/worker.stripped.elf");
     let image = Image::parse(stripped, SymbolSource::DetachedDwarf(debug), true).unwrap();
     let frames = image.frames(0x2012c0).unwrap();

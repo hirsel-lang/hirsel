@@ -834,14 +834,9 @@ mod tests {
     fn detached_debug_preserves_native_source_without_hirsel_rows() {
         let linked = include_bytes!("../testdata/host-guest.debug");
         let stripped = include_bytes!("../testdata/host-guest.elf");
-        let debug = hirsel_native_link::native_debug::bind_linked(
-            std::iter::empty::<(_, ())>(),
-            &hirsel_core_ir::source::SourceMap::default(),
-            &[],
-            &[],
-            linked,
-        )
-        .unwrap();
+        let debug =
+            hirsel_native_link::native_debug::bind_linked(std::iter::empty(), &[], None, linked)
+                .unwrap();
         let image = Image::parse(stripped, SymbolSource::DetachedDwarf(debug), true).unwrap();
         let frames = image.frames(0x401004).unwrap();
         assert_eq!(frames[0].function.as_ref().unwrap().name, "fixture_host");

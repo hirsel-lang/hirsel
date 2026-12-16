@@ -91,7 +91,7 @@ fn x86() -> Object<'static> {
 fn root() -> [Root<'static>; 1] {
     [Root {
         role: hirsel_mod::EntryRole::Program,
-        identity: None,
+        identity: ContentHash([0xaa; 32]),
         symbol: ENTRY,
         descriptor: None,
         signature: ContentHash([9; 32]),
@@ -105,13 +105,13 @@ fn elf_function_size_must_fit_the_module_span() {
     let code = section(&mut object, ".text.a", SectionKind::Text, &[0xc3], 16);
     let entry = symbol(&mut object, ENTRY, Some((code, 1)), true);
     let bytes = object.write().unwrap();
-    let image = link(header(), &[&bytes], &root(), vec![], None).unwrap();
+    let image = link(header(), &[&bytes], &root(), &[], vec![], None).unwrap();
     assert_eq!(image.spans[0].length, 1);
 
     for size in [u64::from(u32::MAX) + 1, u64::from(u32::MAX) + 2] {
         object.symbol_mut(entry).size = size;
         let bytes = object.write().unwrap();
-        let Err(error) = link(header(), &[&bytes], &root(), vec![], None) else {
+        let Err(error) = link(header(), &[&bytes], &root(), &[], vec![], None) else {
             panic!("accepted an ELF function declaring {size} bytes");
         };
         assert_eq!(error, "function symbol size exceeds a module's 4 GiB");
@@ -185,7 +185,7 @@ fn a_link_resolves_each_reference_kind_to_its_laid_out_target() {
     relocate(&mut object, dead, 1, unknown, elf::R_X86_64_PLT32, -4);
     let bytes = object.write().unwrap();
 
-    let image = link(header(), &[&bytes], &root(), vec![], None)
+    let image = link(header(), &[&bytes], &root(), &[], vec![], None)
         .unwrap()
         .encode();
     let module = Module::parse(&image).unwrap();
@@ -373,7 +373,7 @@ fn a_link_resolves_the_aarch64_reference_forms() {
         let bytes = object.write().unwrap();
 
         let header = Header { target, ..header() };
-        let image = link(header, &[&bytes], &root(), vec![], None)
+        let image = link(header, &[&bytes], &root(), &[], vec![], None)
             .unwrap()
             .encode();
         let module = Module::parse(&image).unwrap();
@@ -440,9 +440,9 @@ fn a_link_resolves_the_aarch64_reference_forms() {
 
 #[test]
 fn a_link_refuses_what_a_module_cannot_hold() {
-    let stop = |objects: &[&[u8]]| link(header(), objects, &root(), vec![], None).unwrap_err();
+    let stop = |objects: &[&[u8]]| link(header(), objects, &root(), &[], vec![], None).unwrap_err();
     let fine = reaching("hirsel_core_alloc", SectionKind::Text);
-    link(header(), &[&fine], &root(), vec![], None).unwrap();
+    link(header(), &[&fine], &root(), &[], vec![], None).unwrap();
     assert_eq!(
         stop(&[&reaching("not_a_row", SectionKind::Text)]),
         "import not_a_row is not in the row table"
@@ -530,7 +530,7 @@ fn local_data_aarch64_relocations_keep_the_symbol_offset() {
         target: Target::Aarch64Linux,
         ..header()
     };
-    let image = link(header, &[&obj.write().unwrap()], &root(), vec![], None)
+    let image = link(header, &[&obj.write().unwrap()], &root(), &[], vec![], None)
         .unwrap()
         .encode();
     let module = Module::parse(&image).unwrap();
@@ -562,7 +562,14 @@ fn local_data_pc32_uses_instruction_end_and_checks_target() {
         let data = section(&mut obj, ".rodata", SectionKind::ReadOnlyData, &[0; 16], 1);
         let k = symbol(&mut obj, "k", Some((data, 16)), false);
         relocate(&mut obj, code, 2, k, elf::R_X86_64_PC32, addend);
-        link(header(), &[&obj.write().unwrap()], &root(), vec![], None)
+        link(
+            header(),
+            &[&obj.write().unwrap()],
+            &root(),
+            &[],
+            vec![],
+            None,
+        )
     };
     for offset in [0, 1, 15, 16] {
         let bytes = link_cmp(offset - 5).unwrap().encode();
@@ -589,7 +596,14 @@ fn pc32_text_accepts_both_signed_limits_and_refuses_overflow() {
         let section = section(&mut obj, ".text", SectionKind::Text, &[0xe9, 0, 0, 0, 0], 1);
         let target = symbol(&mut obj, ENTRY, Some((section, 5)), true);
         relocate(&mut obj, section, 1, target, elf::R_X86_64_PC32, addend);
-        link(header(), &[&obj.write().unwrap()], &root(), vec![], None)
+        link(
+            header(),
+            &[&obj.write().unwrap()],
+            &root(),
+            &[],
+            vec![],
+            None,
+        )
     };
     for limit in [i32::MIN, i32::MAX] {
         let image = branch(i64::from(limit) + 1).unwrap();
@@ -600,58 +614,6 @@ fn pc32_text_accepts_both_signed_limits_and_refuses_overflow() {
     }
     for addend in [i64::from(i32::MIN), i64::from(i32::MAX) + 2, i64::MIN] {
         assert_eq!(branch(addend).unwrap_err(), "a branch farther than 2 GiB");
-    }
-}
-
-#[test]
-fn aarch64_branch26_patches_only_b_or_bl_within_its_signed_reach() {
-    let branch = |word: u32, addend: i64| {
-        let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
-        let text = section(&mut obj, ".text", SectionKind::Text, &word.to_le_bytes(), 4);
-        let target = symbol(&mut obj, ENTRY, Some((text, 4)), true);
-        relocate(&mut obj, text, 0, target, elf::R_AARCH64_JUMP26, addend);
-        let header = Header {
-            target: Target::Aarch64Linux,
-            ..header()
-        };
-        link(header, &[&obj.write().unwrap()], &root(), vec![], None)
-    };
-    for (word, addend, patched) in [
-        (0x1400_0000u32, (1 << 27) - 4, 0x15ff_ffffu32),
-        (0x1400_0000, -(1 << 27), 0x1600_0000),
-        (0x9400_0000, (1 << 27) - 4, 0x95ff_ffff),
-        (0x9400_0000, -(1 << 27), 0x9600_0000),
-        (0x9400_0000, -4, 0x97ff_ffff),
-        (0x17ff_ffff, 8, 0x1400_0002),
-    ] {
-        let image = branch(word, addend).unwrap();
-        let mut expected = patched.to_le_bytes().to_vec();
-        expected.extend(0xd420_0000u32.to_le_bytes().repeat(3));
-        assert_eq!(image.text[TEXT_BASE..], expected, "{word:#x} {addend}");
-    }
-    for addend in [1 << 27, -(1 << 27) - 4, i64::MAX - 3, i64::MIN] {
-        assert_eq!(
-            branch(0x9400_0000, addend).unwrap_err(),
-            "a branch farther than 128 MiB"
-        );
-    }
-    for addend in [(1 << 27) - 3, -(1 << 27) + 2, (1 << 27) + 1, -(1 << 27) - 1] {
-        assert_eq!(
-            branch(0x1400_0000, addend).unwrap_err(),
-            "a misaligned branch"
-        );
-    }
-    for word in [
-        0x5400_0000u32,
-        0xb400_0000,
-        0x1000_0000,
-        0x1800_0000,
-        0xd65f_03c0,
-    ] {
-        assert_eq!(
-            branch(word, 0).unwrap_err(),
-            format!("a branch relocation on {word:#010x}")
-        );
     }
 }
 
@@ -692,12 +654,13 @@ fn edited_member_relocates_against_retained_sections() {
         let edit = caller(padding);
         let mut h = header();
         h.coreir = ContentHash([generation as u8; 32]);
-        let clean = link(h, &[&edit, &raw], &root(), vec![], None).unwrap();
+        let clean = link(h, &[&edit, &raw], &root(), &[], vec![], None).unwrap();
         let changed = Arc::new(LinkMember::read(&edit).unwrap());
         let actual = link_members(
             h,
             &[changed, retained.clone()],
             &root(),
+            &[],
             vec![],
             None,
             Some(&mut layout),
@@ -722,6 +685,7 @@ fn leaf_edits_reuse_only_an_unchanged_relocation_plan() {
         header(),
         &[Arc::new(LinkMember::read(&raw).unwrap())],
         &root(),
+        &[],
         vec![1],
         None,
         Some(&mut layout),
@@ -731,13 +695,13 @@ fn leaf_edits_reuse_only_an_unchanged_relocation_plan() {
     let members = [Arc::new(LinkMember::read(&changed).unwrap())];
     let mut h = header();
     h.coreir = ContentHash([9; 32]);
-    assert!(layout.edit(h, &members, &root()).is_ok());
-    let actual = link_members(h, &members, &root(), vec![2], None, Some(&mut layout)).unwrap();
-    let expected = link(h, &[&changed], &root(), vec![2], None).unwrap();
+    assert!(layout.edit(h, &members, &root(), &[]).is_ok());
+    let actual = link_members(h, &members, &root(), &[], vec![2], None, Some(&mut layout)).unwrap();
+    let expected = link(h, &[&changed], &root(), &[], vec![2], None).unwrap();
     assert_eq!(actual.encode(), expected.encode());
     let mut different = root();
     different[0].signature = ContentHash([3; 32]);
-    assert!(layout.edit(h, &members, &different).is_err());
+    assert!(layout.edit(h, &members, &different, &[]).is_err());
 
     let branch = |addend: i64| {
         let mut obj = x86();
@@ -751,6 +715,7 @@ fn leaf_edits_reuse_only_an_unchanged_relocation_plan() {
         h,
         &[Arc::new(LinkMember::read(&original).unwrap())],
         &root(),
+        &[],
         vec![],
         None,
         Some(&mut layout),
@@ -758,9 +723,9 @@ fn leaf_edits_reuse_only_an_unchanged_relocation_plan() {
     .unwrap();
     let replacement = branch(-3);
     let members = [Arc::new(LinkMember::read(&replacement).unwrap())];
-    assert!(layout.edit(h, &members, &root()).is_err());
-    let actual = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
-    let expected = link(h, &[&replacement], &root(), vec![], None).unwrap();
+    assert!(layout.edit(h, &members, &root(), &[]).is_err());
+    let actual = link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
+    let expected = link(h, &[&replacement], &root(), &[], vec![], None).unwrap();
     assert_eq!(actual.encode(), expected.encode());
 
     let relocated = |value: u8| {
@@ -783,6 +748,7 @@ fn leaf_edits_reuse_only_an_unchanged_relocation_plan() {
         h,
         &[Arc::new(LinkMember::read(&original).unwrap())],
         &root(),
+        &[],
         vec![],
         None,
         Some(&mut layout),
@@ -791,9 +757,10 @@ fn leaf_edits_reuse_only_an_unchanged_relocation_plan() {
     for value in [2, 3, 1, 3] {
         let replacement = relocated(value);
         let members = [Arc::new(LinkMember::read(&replacement).unwrap())];
-        assert!(layout.edit(h, &members, &root()).is_ok());
-        let actual = link_members(h, &members, &root(), vec![], None, Some(&mut layout)).unwrap();
-        let expected = link(h, &[&replacement], &root(), vec![], None).unwrap();
+        assert!(layout.edit(h, &members, &root(), &[]).is_ok());
+        let actual =
+            link_members(h, &members, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
+        let expected = link(h, &[&replacement], &root(), &[], vec![], None).unwrap();
         assert_eq!(actual.encode(), expected.encode());
     }
 
@@ -833,13 +800,14 @@ fn leaf_edits_reuse_only_an_unchanged_relocation_plan() {
         let original = keyed(1, from);
         let kept = Arc::new(LinkMember::read(&entry).unwrap());
         let before = [kept.clone(), Arc::new(LinkMember::read(&original).unwrap())];
-        link_members(h, &before, &root(), vec![], None, Some(&mut layout)).unwrap();
+        link_members(h, &before, &root(), &[], vec![], None, Some(&mut layout)).unwrap();
         let replacement = keyed(2, to);
         let after = [kept, Arc::new(LinkMember::read(&replacement).unwrap())];
-        assert_eq!(layout.edit(h, &after, &root()).is_ok(), edits, "{to}");
-        let actual =
-            link_members(h, &after, &root(), vec![], None, Some(&mut layout)).map(Image::encode);
-        let expected = link(h, &[&entry, &replacement], &root(), vec![], None).map(Image::encode);
+        assert_eq!(layout.edit(h, &after, &root(), &[]).is_ok(), edits, "{to}");
+        let actual = link_members(h, &after, &root(), &[], vec![], None, Some(&mut layout))
+            .map(Image::encode);
+        let expected =
+            link(h, &[&entry, &replacement], &root(), &[], vec![], None).map(Image::encode);
         assert_eq!(actual, expected);
         assert_eq!(expected.is_ok(), links);
     }
@@ -924,13 +892,21 @@ fn streaming_cold_link_matches_retained_layout_byte_for_byte() {
         Arc::new(LinkMember::read(&bytes_weak).unwrap()),
         Arc::new(LinkMember::read(&bytes_strong).unwrap()),
     ];
-    let cold = link_members(header(), &members, &root(), vec![], None, None)
+    let cold = link_members(header(), &members, &root(), &[], vec![], None, None)
         .unwrap()
         .encode();
     let mut layout = Layout::default();
-    let retained = link_members(header(), &members, &root(), vec![], None, Some(&mut layout))
-        .unwrap()
-        .encode();
+    let retained = link_members(
+        header(),
+        &members,
+        &root(),
+        &[],
+        vec![],
+        None,
+        Some(&mut layout),
+    )
+    .unwrap()
+    .encode();
     assert_eq!(cold, retained);
     let parsed = Module::parse(&cold).unwrap();
     assert_eq!(parsed.text()[TEXT_BASE + 16 + 20], 0x8d);
@@ -954,6 +930,7 @@ fn streaming_cold_link_matches_retained_layout_byte_for_byte() {
             Ok(Arc::clone(&raw_inputs[i]))
         },
         &root(),
+        &[],
         vec![],
         None,
     )
@@ -964,6 +941,9 @@ fn streaming_cold_link_matches_retained_layout_byte_for_byte() {
     assert_eq!(loads[1].load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(loads[2].load(std::sync::atomic::Ordering::Relaxed), 2);
 }
+
+#[path = "tests_entries.rs"]
+mod entries_laws;
 
 #[path = "tests_streaming.rs"]
 mod streaming;

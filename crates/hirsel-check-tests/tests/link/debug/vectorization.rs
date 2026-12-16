@@ -1,6 +1,6 @@
+use hirsel_core_driver::native_debug::bind_object;
 use hirsel_core_ids::DefPath;
 use hirsel_core_ir::source::*;
-use hirsel_native_link::native_debug::bind;
 
 pub(crate) fn llvm_vectorization_case() {
     use hirsel_core_layout::Target;
@@ -86,7 +86,7 @@ pub(crate) fn llvm_vectorization_case() {
         let debug = dir.path().join("source.o");
         fs::write(
             &debug,
-            bind(
+            bind_object(
                 [],
                 &sources,
                 &release,

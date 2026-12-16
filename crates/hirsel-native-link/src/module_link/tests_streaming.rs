@@ -70,18 +70,27 @@ fn streaming_and_parallel_multi_member_link_is_deterministic_and_zero_copy() {
         }
     }
 
-    let in_memory = link_members(header(), &members, &root(), vec![], None, None)
+    let in_memory = link_members(header(), &members, &root(), &[], vec![], None, None)
         .unwrap()
         .encode();
     let mut layout = Layout::default();
-    let retained = link_members(header(), &members, &root(), vec![], None, Some(&mut layout))
-        .unwrap()
-        .encode();
+    let retained = link_members(
+        header(),
+        &members,
+        &root(),
+        &[],
+        vec![],
+        None,
+        Some(&mut layout),
+    )
+    .unwrap()
+    .encode();
     let streamed = link_streaming(
         header(),
         raw_objects.len(),
         |i| Ok(Arc::clone(&raw_objects[i])),
         &root(),
+        &[],
         vec![],
         None,
     )
@@ -153,8 +162,10 @@ fn streaming_and_parallel_multi_member_link_is_deterministic_and_zero_copy() {
         }
         let raw: Arc<[u8]> = Arc::from(obj.write().unwrap());
         let h = Header { target, ..header() };
-        let direct = link(h, &[&raw], &root(), vec![], None).unwrap().encode();
-        let streamed = link_streaming(h, 1, |_| Ok(Arc::clone(&raw)), &root(), vec![], None)
+        let direct = link(h, &[&raw], &root(), &[], vec![], None)
+            .unwrap()
+            .encode();
+        let streamed = link_streaming(h, 1, |_| Ok(Arc::clone(&raw)), &root(), &[], vec![], None)
             .unwrap()
             .encode();
         assert_eq!(streamed, direct);
@@ -222,13 +233,22 @@ fn private_rodata_constants_dedupe_skipping_shf_merge_and_keeping_layout_edit_so
     let m1 = make_member("helper", None, &payload, false, false, 0x90);
     let members = LinkMember::read_all_shared(vec![Arc::clone(&m0), Arc::clone(&m1)]).unwrap();
     let mut layout = Layout::default();
-    let retained =
-        link_members(header(), &members, &root(), vec![], None, Some(&mut layout)).unwrap();
+    let retained = link_members(
+        header(),
+        &members,
+        &root(),
+        &[],
+        vec![],
+        None,
+        Some(&mut layout),
+    )
+    .unwrap();
     let streamed = link_streaming(
         header(),
         2,
         |i| Ok(Arc::clone(if i == 0 { &m0 } else { &m1 })),
         &root(),
+        &[],
         vec![],
         None,
     )
@@ -254,6 +274,7 @@ fn private_rodata_constants_dedupe_skipping_shf_merge_and_keeping_layout_edit_so
         header(),
         &edited_same,
         &root(),
+        &[],
         vec![],
         None,
         Some(&mut layout),
@@ -279,6 +300,7 @@ fn private_rodata_constants_dedupe_skipping_shf_merge_and_keeping_layout_edit_so
         header(),
         &edited_diff,
         &root(),
+        &[],
         vec![],
         None,
         Some(&mut layout),
@@ -298,7 +320,7 @@ fn private_rodata_constants_dedupe_skipping_shf_merge_and_keeping_layout_edit_so
 
     let merge0 = make_member(ENTRY, Some("helper"), &payload, false, true, 0x90);
     let merge1 = make_member("helper", None, &payload, false, true, 0x90);
-    let merge_img = link(header(), &[&merge0, &merge1], &root(), vec![], None).unwrap();
+    let merge_img = link(header(), &[&merge0, &merge1], &root(), &[], vec![], None).unwrap();
     assert_eq!(
         merge_img.data.len(),
         base + 2 * cell,
@@ -307,7 +329,7 @@ fn private_rodata_constants_dedupe_skipping_shf_merge_and_keeping_layout_edit_so
 
     let glob0 = make_member(ENTRY, Some("helper"), &payload, true, false, 0x90);
     let glob1 = make_member("helper", None, &payload, true, false, 0x90);
-    let glob_img = link(header(), &[&glob0, &glob1], &root(), vec![], None).unwrap();
+    let glob_img = link(header(), &[&glob0, &glob1], &root(), &[], vec![], None).unwrap();
     assert_eq!(
         glob_img.data.len(),
         base + 2 * cell,

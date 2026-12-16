@@ -91,7 +91,7 @@ fn link_host_atoms(
     };
     let root = Root {
         role: hirsel_mod::EntryRole::Program,
-        identity: Some(zero),
+        identity: zero,
         symbol: "main",
         descriptor: None,
         signature: zero,
@@ -103,7 +103,16 @@ fn link_host_atoms(
         words,
         sections,
         protected,
-    } = link_core(header, objects, &[root], Vec::new(), None, None, imports)?;
+    } = link_core(
+        header,
+        objects,
+        &[root],
+        &[],
+        Vec::new(),
+        None,
+        None,
+        imports,
+    )?;
     Ok(ExecutableAtoms {
         protected,
         sections,

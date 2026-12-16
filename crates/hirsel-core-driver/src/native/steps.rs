@@ -483,8 +483,9 @@ impl NativeSteps for CheckProduct {
             options,
             instances,
         )?;
+        let entry_id = Identity::plain(entry.clone());
         let entry_plan = crate::native_entry::Plan::new(
-            Identity::plain(entry.clone()).symbol(),
+            entry_id.symbol(),
             entry.to_string(),
             &link.abi,
             link.cleanup.as_ref().map(|c| c.identity.symbol()),
@@ -492,29 +493,63 @@ impl NativeSteps for CheckProduct {
             &launch,
             options,
         )?
+        .with_entry_digest(entry_id.digest())
         .with_place(place, options)?
         .with_store_teardown(options.store_teardown, instances.iter())
         .with_reach(self.reach(options)?.map(|sites| &**sites))
         .with_foreign(foreign_modules.values(), Some(&link_archives))
         .with_opaque_spawns(&opaque_spawns);
-        let module_exports: Vec<&crate::PackExportDecl> =
-            if options.output_kind == OutputKind::Module {
-                options
-                    .module_exports
-                    .iter()
-                    .map(|path| {
-                        self.pack_exports.get(path).ok_or_else(|| {
-                            NativeStop::Entry(format!("missing checked module export {path:?}"))
-                        })
+        let (module_exports, module_local_callables): (
+            Vec<&crate::PackExportDecl>,
+            Vec<(ContentHash, String)>,
+        ) = if options.output_kind == OutputKind::Module {
+            let exports = options
+                .module_exports
+                .iter()
+                .map(|path| {
+                    self.pack_exports.get(path).ok_or_else(|| {
+                        NativeStop::Entry(format!("missing checked module export {path:?}"))
                     })
-                    .collect::<Result<_, _>>()?
-            } else {
-                vec![]
-            };
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut local_callables = Vec::new();
+            let mut missing_body = false;
+            for id in instances {
+                if let Some(body) = reached.materialized.get_opt(id) {
+                    local_callables.extend(body.transient_ir()?.pack_callable_descriptors());
+                } else {
+                    missing_body = true;
+                }
+            }
+            if missing_body {
+                let target = super::build_target(options)?;
+                let full = self.reachable_inner(
+                    entry,
+                    options.instances(),
+                    None,
+                    None,
+                    Some(target),
+                    options.store_teardown,
+                )?;
+                local_callables.clear();
+                for id in full.require()? {
+                    local_callables.extend(
+                        full.materialized
+                            .get(id)
+                            .transient_ir()?
+                            .pack_callable_descriptors(),
+                    );
+                }
+            }
+            (exports, local_callables)
+        } else {
+            (vec![], vec![])
+        };
         let link = source_link(&link_archives, inputs, options, entry_plan.engine())?;
         link_objects(
             &entry_plan,
             &module_exports,
+            &module_local_callables,
             objects,
             &link_archives,
             inputs.library.as_ref(),

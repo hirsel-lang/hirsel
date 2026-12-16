@@ -165,6 +165,8 @@ impl Activation {
 pub struct Plan<'a> {
     symbol: String,
     identity: String,
+    #[serde(skip)]
+    pub(crate) entry_digest: Option<hirsel_core_ids::ContentHash>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tests: Vec<Plan<'a>>,
     #[serde(skip)]
@@ -485,6 +487,7 @@ impl<'a> Plan<'a> {
             symbol,
             front_reload_stdin: launch_config::front_reload_stdin(&identity, launch, options),
             identity,
+            entry_digest: None,
             layout,
             exit_offset: binding.exit_offset,
             error_text: binding.error_text.as_ref().map(|show| show.encode()),
@@ -536,6 +539,11 @@ impl<'a> Plan<'a> {
 
     pub(super) fn is_place(&self) -> bool {
         self.place || self.activation.is_some()
+    }
+
+    pub fn with_entry_digest(mut self, digest: hirsel_core_ids::ContentHash) -> Self {
+        self.entry_digest = Some(digest);
+        self
     }
 
     pub fn with_closed_image(mut self, closed_image: bool) -> Self {

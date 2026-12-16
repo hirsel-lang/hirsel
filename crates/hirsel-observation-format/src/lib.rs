@@ -1,6 +1,7 @@
 #[cfg(test)]
 hirsel_guard::install!();
 
+pub mod debug_bundle;
 pub mod outcome;
 
 pub const CODEGEN_REMARK_SECTION: &str = ".debug_hirsel_remarks";

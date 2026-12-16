@@ -525,8 +525,9 @@ impl StagedObjectBuild {
             &self.options,
             &instances,
         )?;
+        let entry_id = Identity::plain(self.entry.clone());
         let entry_plan = crate::native_entry::Plan::new(
-            Identity::plain(self.entry.clone()).symbol(),
+            entry_id.symbol(),
             self.entry.to_string(),
             &self.entry_abi,
             cleanup,
@@ -534,6 +535,7 @@ impl StagedObjectBuild {
             &launch,
             &self.options,
         )?
+        .with_entry_digest(entry_id.digest())
         .with_tests(&adapters, &launch, &self.options)?
         .with_place(self.place, &self.options)?
         .with_store_teardown(self.options.store_teardown, instances.iter())
@@ -553,6 +555,7 @@ impl StagedObjectBuild {
         )?;
         let linked = link_objects(
             &entry_plan,
+            &[],
             &[],
             objects,
             &self.link_archives,

@@ -136,8 +136,29 @@ fn append_private_descriptor<Text>(
 
 pub(super) fn local_callables(
     link: &ResolvedLink<'_>,
+    designated: &[LocalCallable<'_>],
     image: &mut Image<impl Sized>,
 ) -> Result<(), String> {
+    let mut by_descriptor: FxHashMap<&[u8], ContentHash> = FxHashMap::default();
+    let mut callables: Vec<(ContentHash, &[u8])> = Vec::with_capacity(designated.len());
+    for callable in designated {
+        let name = callable.descriptor.as_bytes();
+        match by_descriptor.entry(name) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(callable.identity);
+                callables.push((callable.identity, name));
+            }
+            std::collections::hash_map::Entry::Occupied(existing) => {
+                if *existing.get() != callable.identity {
+                    return refuse(format_args!(
+                        "local callable descriptor {} maps to conflicting identities",
+                        callable.descriptor
+                    ));
+                }
+            }
+        }
+    }
+    callables.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     let named: FxHashSet<u32> = image.entries.iter().map(|row| row.descriptor).collect();
     let text_targets: FxHashMap<u32, i64> = image
         .data_fixups
@@ -145,17 +166,12 @@ pub(super) fn local_callables(
         .filter(|fixup| fixup.kind == Kind::Rel64Text)
         .map(|fixup| (fixup.site, fixup.addend))
         .collect();
-    let suffix = hirsel_core_ir::PACK_CALLABLE_SUFFIX.as_bytes();
-    let mut callables: Vec<(&[u8], usize, SymbolIndex)> = link
-        .globals
-        .iter()
-        .filter_map(|(name, &(object, symbol, _))| {
-            let adapter = name.bytes.strip_suffix(suffix)?;
-            Some((adapter, object, symbol))
-        })
-        .collect();
-    callables.sort_unstable_by_key(|&(adapter, _, _)| adapter);
-    for (adapter, object, symbol) in callables {
+    let mut seen_identities: FxHashSet<ContentHash> = FxHashSet::default();
+    for (identity, descriptor_name) in callables {
+        let key = PrehashedName::from_bytes(descriptor_name);
+        let Some(&(object, symbol, _)) = link.globals.get(&key) else {
+            continue;
+        };
         let Target::Place(part, offset) = link.resolve(object, symbol, 0)? else {
             continue;
         };
@@ -166,14 +182,13 @@ pub(super) fn local_callables(
         if named.contains(&descriptor) {
             continue;
         }
+        if !seen_identities.insert(identity) {
+            return refuse(format_args!("duplicate local callable identity {identity}"));
+        }
         let text = text_targets
             .get(&descriptor)
             .and_then(|&n| u32::try_from(n).ok())
             .ok_or("local callable descriptor lacks a text fixup")?;
-        let identity = std::str::from_utf8(adapter)
-            .ok()
-            .and_then(identity)
-            .ok_or("local callable has no adapter identity")?;
         image.entries.push(Entry {
             role: hirsel_mod::EntryRole::LocalCallable,
             identity,
@@ -185,19 +200,6 @@ pub(super) fn local_callables(
     }
     Ok(())
 }
-
-pub(super) fn identity(symbol: &str) -> Option<ContentHash> {
-    let hex = symbol.strip_prefix('h')?.as_bytes();
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0; 32];
-    for (byte, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(ContentHash(out))
-}
-
 #[cfg(test)]
 #[test]
 fn development_constructor_requires_the_linked_handoff_table_and_output() {

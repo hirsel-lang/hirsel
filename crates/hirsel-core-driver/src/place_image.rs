@@ -452,7 +452,7 @@ fn assemble_place_closure(
     let link_roots = [
         module_link::Root {
             role: EntryRole::Activation,
-            identity: Some(placement.registration.identity.digest()),
+            identity: placement.registration.identity.digest(),
             symbol: &roots.activation_symbol,
             descriptor: Some(&roots.activation_descriptor),
             signature: roots.activation_signature,
@@ -460,7 +460,7 @@ fn assemble_place_closure(
         },
         module_link::Root {
             role: EntryRole::ServingFactory,
-            identity: Some(entry.digest()),
+            identity: entry.digest(),
             symbol: hirsel_mod::SERVING_FACTORY,
             descriptor: Some(&roots.server_descriptor),
             signature: declaration.adapter,
@@ -468,7 +468,7 @@ fn assemble_place_closure(
         },
         module_link::Root {
             role: EntryRole::ClassInstall,
-            identity: Some(serving_recipe.install.member),
+            identity: serving_recipe.install.member,
             symbol: hirsel_mod::CLASS_INSTALL,
             descriptor: None,
             signature: serving_recipe.install.signature,
@@ -476,7 +476,7 @@ fn assemble_place_closure(
         },
         module_link::Root {
             role: EntryRole::Prepare,
-            identity: Some(prepare_recipe.entry.member),
+            identity: prepare_recipe.entry.member,
             symbol: hirsel_mod::PREPARE,
             descriptor: None,
             signature: prepare_recipe.entry.signature,
@@ -505,6 +505,7 @@ fn assemble_place_closure(
     };
     let (store, checked_source) = options.place_store(root)?;
     let revisions: Vec<_> = Arc::unwrap_or_clone(export.addresses).into_iter().collect();
+    let mut local_callables: Vec<(ContentHash, String)> = Vec::new();
     let (objects, symbols, sites, compiled, use_retained) = if options.backend == Backend::Llvm {
         let phase = crate::meter::trace::span("Place partitioned LLVM emission");
         let mut ordered: Vec<_> = export.units.into_iter().collect();
@@ -526,6 +527,7 @@ fn assemble_place_closure(
                     |package| toolchain.binary_search(package).is_ok(),
                     &mut table,
                 )?;
+                local_callables.extend(module.pack_callable_descriptors());
                 if &identity != entry {
                     entered.push(identity.clone());
                 }
@@ -671,6 +673,7 @@ fn assemble_place_closure(
         }
         for facts in &facts {
             activation::merge_bindings(&mut table, &facts.bindings)?;
+            local_callables.extend(facts.local_callables.iter().cloned());
         }
         let placed = members.units(
             retained.as_deref(),
@@ -755,6 +758,7 @@ fn assemble_place_closure(
         }
         NativeStop::Module(reason)
     };
+    let link_local_callables = activation::local_callables(&local_callables);
     let phase = crate::meter::trace::span("Place link and encode");
     let (file, identity, write_error, placement_summary) = if use_retained
         && let Some(link) = retained.as_deref_mut()
@@ -789,6 +793,7 @@ fn assemble_place_closure(
             header,
             &inputs,
             &link_roots,
+            &link_local_callables,
             sites,
             Some(table),
             &mut link.layout,
@@ -899,6 +904,7 @@ fn assemble_place_closure(
                 Ok(raw)
             },
             &link_roots,
+            &link_local_callables,
             sites,
             Some(table),
         )

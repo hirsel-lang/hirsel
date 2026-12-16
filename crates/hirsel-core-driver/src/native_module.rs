@@ -55,7 +55,7 @@ fn link_root(export: &PackExportDecl, activation: bool) -> link::Root<'_> {
         } else {
             hirsel_mod::EntryRole::Callable
         },
-        identity: Some(export.entry_identity),
+        identity: export.entry_identity,
         symbol: &export.adapter_symbol,
         descriptor: export.descriptor_symbol.as_deref(),
         signature: export.signature,
@@ -152,6 +152,7 @@ fn emit_adapter(
 pub(super) fn pack(
     entry: &crate::native_entry::Plan<'_>,
     exports: &[&PackExportDecl],
+    local_callables: &[(ContentHash, String)],
     objects: &[super::ObjectProduct],
     options: &NativeOptions,
     sources: impl FnOnce() -> io::Result<(Arc<hirsel_core_ir::source::SourceMap>, Option<ContentHash>)>,
@@ -229,10 +230,17 @@ pub(super) fn pack(
             inputs.extend(baseline_fma(target));
             inputs.extend(adapter_objects.iter().map(|b| b.as_slice()));
             inputs.extend(members.iter().map(|member| &member[..]));
+            let mut all_local_callables = local_callables.to_vec();
+            for export in exports {
+                all_local_callables.extend(export.module.pack_callable_descriptors());
+            }
+            let link_local_callables = activation::local_callables(&all_local_callables);
             let roots: Vec<link::Root<'_>> = if exports.is_empty() {
                 vec![link::Root {
                     role: hirsel_mod::EntryRole::Program,
-                    identity: None,
+                    identity: entry
+                        .entry_digest
+                        .ok_or_else(|| build_error("missing module program entry identity"))?,
                     symbol: entry.symbol(),
                     descriptor: None,
                     signature: entry.signature()?,
@@ -246,8 +254,15 @@ pub(super) fn pack(
             };
             let site_bytes =
                 crate::native_entry::encode_module_sources(&sources).map_err(build_error)?;
-            let image = link::link(header, &inputs, &roots, site_bytes, None)
-                .map_err(NativeStop::Module)?;
+            let image = link::link(
+                header,
+                &inputs,
+                &roots,
+                &link_local_callables,
+                site_bytes,
+                None,
+            )
+            .map_err(NativeStop::Module)?;
             let bytes = image.encode();
             (bytes, true)
         }
@@ -451,6 +466,7 @@ impl NativeModuleProduct for CheckProduct {
         let mut roots = Vec::with_capacity(plan.len());
         let mut glue = super::glue::Transient::default();
         let mut binding = None;
+        let mut local_callables = Vec::new();
         for ((selection, decl), functions) in plan {
             roots.push(link_root(decl, functions.len() == 2));
             let deps = activation::dependencies(self, decl, &functions, options, target)?;
@@ -460,6 +476,7 @@ impl NativeModuleProduct for CheckProduct {
             all_revisions.extend(deps.revisions);
             all_items.extend(deps.items);
             binding = binding.or(deps.binding);
+            local_callables.extend(deps.local_callables);
             let objects = deps.objects;
             let definitions = super::glue::collect(&objects);
             for (key, obj) in definitions {
@@ -506,10 +523,18 @@ impl NativeModuleProduct for CheckProduct {
         inputs.extend(baseline_fma(target));
         inputs.extend(adapter_objects.iter().map(|b| b.as_slice()));
         inputs.extend(seen_instances.values().map(AsRef::as_ref));
+        let link_local_callables = activation::local_callables(&local_callables);
         let site_bytes =
             crate::native_entry::encode_module_sources(&sources).map_err(build_error)?;
-        let image =
-            link::link(header, &inputs, &roots, site_bytes, binding).map_err(NativeStop::Module)?;
+        let image = link::link(
+            header,
+            &inputs,
+            &roots,
+            &link_local_callables,
+            site_bytes,
+            binding,
+        )
+        .map_err(NativeStop::Module)?;
         Ok((image, root_addresses))
     }
 }

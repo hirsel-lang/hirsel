@@ -1,9 +1,70 @@
 mod lines;
 use super::elf::{self, error};
 use gimli::write::{self, Address, AttributeValue, FileId, LineProgram, LineString, UnitEntryId};
-use hirsel_core_ids::DefPath;
-use hirsel_core_ir::source::*;
+use hirsel_core_ids::ContentHash;
 use rustc_hash::FxHashMap;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DebugFile<'a> {
+    pub path: &'a str,
+    pub digest: Option<ContentHash>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct SourcePosition {
+    pub file: u32,
+    pub line: u64,
+    pub column: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CodeSection<'a> {
+    pub symbol: &'a str,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CodeRange {
+    pub section: u32,
+    pub begin: u64,
+    pub end: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LineRow {
+    pub offset: u64,
+    pub position: Option<SourcePosition>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LineSequence {
+    pub range: CodeRange,
+    pub rows: Vec<LineRow>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScopeKind<'a> {
+    Function { linkage: &'a str },
+    Inline,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DebugScope<'a> {
+    pub parent: Option<u32>,
+    pub origin: Option<u32>,
+    pub kind: ScopeKind<'a>,
+    pub name: &'a str,
+    pub declaration: Option<SourcePosition>,
+    pub call: Option<SourcePosition>,
+    pub ranges: Vec<CodeRange>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DebugUnit<'a> {
+    pub sections: Vec<CodeSection<'a>>,
+    pub sequences: Vec<LineSequence>,
+    pub scopes: Vec<DebugScope<'a>>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct Position {
@@ -12,294 +73,49 @@ struct Position {
     column: u64,
 }
 
-struct FileIndex {
-    lines: Vec<usize>,
-    // Cumulative excess UTF-8 bytes, indexed at each non-ASCII scalar's end.
-    excess: Vec<(usize, usize)>,
-}
-impl FileIndex {
-    fn new(text: &str) -> Self {
-        let mut lines = vec![0];
-        let mut excess = Vec::new();
-        let mut total = 0;
-        for (at, c) in text.char_indices() {
-            if c == '\n' {
-                lines.push(at + 1);
-            } else if !c.is_ascii() {
-                total += c.len_utf8() - 1;
-                excess.push((at + c.len_utf8(), total));
-            }
-        }
-        Self { lines, excess }
-    }
-    fn excess(&self, byte: usize) -> usize {
-        let n = self.excess.partition_point(|&(at, _)| at <= byte);
-        n.checked_sub(1).map_or(0, |i| self.excess[i].1)
-    }
-    fn position(&self, byte: usize) -> (u64, u64) {
-        let line = self.lines.partition_point(|&at| at <= byte) - 1;
-        let start = self.lines[line];
-        (
-            line as u64 + 1,
-            (byte - start - (self.excess(byte) - self.excess(start))) as u64 + 1,
-        )
-    }
-}
-
-struct File<'a> {
-    points: Option<&'a [(u32, u32)]>,
-    index: Option<FileIndex>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Located {
-    pub file: Option<u32>,
-    at: Option<(u64, u64)>,
-}
-
-pub trait ProductLocations {
-    fn resolve(
-        &mut self,
-        location: Option<NativeLocation>,
-        locate: impl FnOnce() -> Located,
-    ) -> Located;
-    fn finish(self);
-}
-
-impl ProductLocations for () {
-    fn resolve(&mut self, _: Option<NativeLocation>, locate: impl FnOnce() -> Located) -> Located {
-        locate()
-    }
-
-    fn finish(self) {}
-}
-
-pub trait SourceBindings {
-    fn files(&self) -> &[SourceFile];
-    fn points(&self, file: &str) -> Option<&[(u32, u32)]>;
-    fn item(&self, item: &DefPath) -> Option<ItemSource>;
-}
-
-impl SourceBindings for SourceMap {
-    fn files(&self) -> &[SourceFile] {
-        &self.files
-    }
-
-    fn points(&self, file: &str) -> Option<&[(u32, u32)]> {
-        self.points.get(file).map(Vec::as_slice)
-    }
-
-    fn item(&self, item: &DefPath) -> Option<ItemSource> {
-        self.items.get(item).copied()
-    }
-}
-
-struct Sources<'a> {
-    map: &'a dyn SourceBindings,
-    files: FxHashMap<u32, File<'a>>,
+struct FileTable<'a> {
+    files: &'a [DebugFile<'a>],
     ids: FxHashMap<u32, FileId>,
-    release: FxHashMap<DefPath, Vec<Option<(ItemSource, u32)>>>,
 }
-impl<'a> Sources<'a> {
-    fn new(map: &'a dyn SourceBindings, release: &[ReleaseSite]) -> Self {
-        let mut sources = Self {
-            map,
-            files: FxHashMap::default(),
+
+impl<'a> FileTable<'a> {
+    fn new(files: &'a [DebugFile<'a>]) -> Self {
+        Self {
+            files,
             ids: FxHashMap::default(),
-            release: FxHashMap::default(),
-        };
-        for binding in release {
-            let item = sources.map.item(&binding.item);
-            let rows = sources
-                .release
-                .entry(release_debug_owner(&binding.item, binding.partition))
-                .or_default();
-            debug_assert_eq!(rows.len(), binding.ordinal as usize);
-            rows.push(item.map(|item| (item, binding.start)));
-        }
-        sources
-    }
-
-    fn resolve(&self, owner: &DefPath, start: u32) -> Option<(ItemSource, u32)> {
-        if let Some(item) = self.map.item(owner) {
-            Some((item, start))
-        } else {
-            self.release
-                .get(owner)?
-                .get(start as usize)
-                .copied()
-                .flatten()
         }
     }
 
-    fn locate(
+    fn position(
         &mut self,
-        items: &[DefPath],
-        owners: &mut [Option<Option<ItemSource>>],
-        location: Option<NativeLocation>,
-    ) -> Located {
-        let resolved = location.and_then(|location| {
-            let index = location.item as usize;
-            let map = self.map;
-            match *owners[index].get_or_insert_with(|| map.item(&items[index])) {
-                Some(item) => Some((item, location.start)),
-                None => self
-                    .release
-                    .get(&items[index])?
-                    .get(location.start as usize)
-                    .copied()
-                    .flatten(),
-            }
-        });
-        match resolved {
-            Some((item, start)) => Located {
-                file: Some(item.file),
-                at: self.coordinates(item, start),
-            },
-            None => Located {
-                file: None,
-                at: None,
-            },
-        }
-    }
-
-    fn coordinates(&mut self, item: ItemSource, start: u32) -> Option<(u64, u64)> {
-        let map = self.map;
-        let source = &map.files()[item.file as usize];
-        let file = self.files.entry(item.file).or_insert_with(|| File {
-            points: map.points(&source.path),
-            index: None,
-        });
-        let offset = item.file_offset as usize + start as usize;
-        match file.points {
-            Some(points) => {
-                let &(line, column) = points.get(offset)?;
-                Some((u64::from(line), u64::from(column)))
-            }
-            None => Some(
-                file.index
-                    .get_or_insert_with(|| FileIndex::new(&source.text))
-                    .position(offset),
-            ),
-        }
-    }
-
-    fn position(&mut self, located: Located, lines: &mut LineProgram) -> Option<Position> {
-        let file = located.file?;
-        let map = self.map;
-        let id = *self.ids.entry(file).or_insert_with(|| {
+        at: Option<SourcePosition>,
+        lines: &mut LineProgram,
+    ) -> Result<Option<Position>, String> {
+        let Some(at) = at else {
+            return Ok(None);
+        };
+        let Some(file) = self.files.get(at.file as usize) else {
+            return Err(format!("debug file index {} out of range", at.file));
+        };
+        let id = *self.ids.entry(at.file).or_insert_with(|| {
             lines.add_file(
-                LineString::String(map.files()[file as usize].path.as_bytes().to_vec()),
+                LineString::String(file.path.as_bytes().to_vec()),
                 lines.default_directory(),
                 None,
             )
         });
-        let (line, column) = located.at?;
-        Some(Position {
+        Ok(Some(Position {
             file: id,
-            line,
-            column,
-        })
-    }
-
-    fn position_at(
-        &mut self,
-        item: ItemSource,
-        start: u32,
-        lines: &mut LineProgram,
-    ) -> Option<Position> {
-        let located = Located {
-            file: Some(item.file),
-            at: self.coordinates(item, start),
-        };
-        self.position(located, lines)
+            line: at.line,
+            column: at.column,
+        }))
     }
 }
 
-fn write_remarks(
-    object: &mut object::write::Object<'_>,
-    lines: &mut LineProgram,
-    sources: &dyn SourceBindings,
-    release: &[ReleaseSite],
-    remarks: &[CodegenRemark],
-) -> Result<(), String> {
-    if remarks.is_empty() {
-        return Ok(());
-    }
-    let mut sources = Sources::new(sources, release);
-    let mut counts = std::collections::BTreeMap::new();
-    for remark in remarks {
-        let Some((item, start)) = sources.resolve(&remark.owner, remark.start) else {
-            continue;
-        };
-        let Some(pos) = sources.position_at(item, start, lines) else {
-            continue;
-        };
-        let file = &sources.map.files()[item.file as usize].path;
-        *counts
-            .entry((
-                &remark.definition,
-                &remark.linkage,
-                file,
-                pos.line,
-                pos.column,
-                &remark.kind,
-            ))
-            .or_insert(0u64) += 1;
-    }
-    let records = counts
-        .into_iter()
-        .map(|((definition, linkage, file, line, col, kind), count)| {
-            let (kind, outcome, llvm) = match kind {
-                RemarkKind::BoundsCheck => ("bounds_check", "elided", None),
-                RemarkKind::OverflowCheck => ("overflow_check", "elided", None),
-                RemarkKind::StepSync => ("step_sync", "coalesced", None),
-                RemarkKind::LlvmPipeline(pipeline) => (
-                    "llvm_pipeline",
-                    "selected",
-                    Some(serde_json::json!({ "pipeline": pipeline })),
-                ),
-                RemarkKind::LlvmVectorization {
-                    pipeline,
-                    pass,
-                    outcome,
-                    reason,
-                    vector_width,
-                    interleave,
-                } => {
-                    let outcome = match outcome {
-                        LlvmVectorizationOutcome::Passed => "passed",
-                        LlvmVectorizationOutcome::Missed => "missed",
-                        LlvmVectorizationOutcome::Analysis => "analysis",
-                    };
-                    let mut details = serde_json::json!({
-                        "pipeline": pipeline,
-                        "pass": pass,
-                        "reason": reason,
-                    });
-                    if let Some(width) = vector_width {
-                        details["vector_width"] = (*width).into();
-                    }
-                    if let Some(count) = interleave {
-                        details["interleave"] = (*count).into();
-                    }
-                    ("llvm_vectorization", outcome, Some(details))
-                }
-            };
-            (
-                definition.to_string(),
-                linkage,
-                file,
-                line,
-                col,
-                kind,
-                outcome,
-                count,
-                llvm,
-            )
-        })
-        .collect::<Vec<_>>();
-    let data = serde_json::to_vec(&records).map_err(error)?;
+fn write_remarks_section(object: &mut object::write::Object<'_>, remarks_section: Option<&[u8]>) {
+    let Some(data) = remarks_section.filter(|data| !data.is_empty()) else {
+        return;
+    };
     let section = object.add_section(
         vec![],
         hirsel_observation_format::CODEGEN_REMARK_SECTION
@@ -307,8 +123,7 @@ fn write_remarks(
             .to_vec(),
         object::SectionKind::Debug,
     );
-    object.append_section_data(section, &data, 1);
-    Ok(())
+    object.append_section_data(section, data, 1);
 }
 
 fn location(unit: &mut write::Unit, id: UnitEntryId, p: Option<Position>, call: bool) {
@@ -337,30 +152,33 @@ fn range(
     unit: &mut write::Unit,
     id: UnitEntryId,
     ranges: &[CodeRange],
-    address: impl Fn(CodeRange) -> Option<Address>,
-) {
-    let ranges = ranges
-        .iter()
-        .filter_map(|&r| {
-            Some(write::Range::StartLength {
-                begin: address(r)?,
+    address: impl Fn(CodeRange) -> Result<Option<Address>, String>,
+) -> Result<(), String> {
+    let mut resolved = Vec::with_capacity(ranges.len());
+    for &r in ranges {
+        if r.begin > r.end {
+            return Err("debug scope range is inverted".into());
+        }
+        if let Some(begin) = address(r)? {
+            resolved.push(write::Range::StartLength {
+                begin,
                 length: r.end - r.begin,
-            })
-        })
-        .collect::<Vec<_>>();
-    if ranges.is_empty() {
-        return;
+            });
+        }
     }
-    let ranges = unit.ranges.add(write::RangeList(ranges));
+    if resolved.is_empty() {
+        return Ok(());
+    }
+    let ranges = unit.ranges.add(write::RangeList(resolved));
     unit.get_mut(id)
         .set(gimli::DW_AT_ranges, AttributeValue::RangeListRef(ranges));
+    Ok(())
 }
 
 pub fn bind<'a>(
-    products: impl IntoIterator<Item = &'a NativeDebug>,
-    sources: &dyn SourceBindings,
-    release: &[ReleaseSite],
-    remarks: &[CodegenRemark],
+    units: impl IntoIterator<Item = DebugUnit<'a>>,
+    files: &[DebugFile<'_>],
+    remarks_section: Option<&[u8]>,
     target: &str,
 ) -> Result<Vec<u8>, String> {
     let architecture = match hirsel_core_layout::Target::from_triple(target) {
@@ -382,8 +200,7 @@ pub fn bind<'a>(
     };
     let mut object = debug_object(architecture);
     let mut symbols = Vec::new();
-    let products = products.into_iter().map(|product| (product, ()));
-    let (mut dwarf, rows) = unit(products, sources, release, |section| {
+    let (mut dwarf, rows) = unit(units, files, |section| {
         let index = symbols.len();
         symbols.push(object.add_symbol(object::write::Symbol {
             name: section.symbol.as_bytes().to_vec(),
@@ -399,17 +216,10 @@ pub fn bind<'a>(
             symbol: index,
             addend: 0,
         })
-    })
-    .map_err(error)?;
+    })?;
     let mut sections = write::Sections::new(elf::Section::default());
-    write_source_digests(&mut object, sources)?;
-    write_remarks(
-        &mut object,
-        &mut dwarf.unit.line_program,
-        sources,
-        release,
-        remarks,
-    )?;
+    write_source_digests(&mut object, files)?;
+    write_remarks_section(&mut object, remarks_section);
     dwarf.write(&mut sections).map_err(error)?;
     rows.append(&mut sections.debug_line).map_err(error)?;
     elf::write_sections(&mut object, &sections, &symbols)?;
@@ -426,15 +236,16 @@ fn debug_object(architecture: object::Architecture) -> object::write::Object<'st
 
 fn write_source_digests(
     object: &mut object::write::Object<'_>,
-    sources: &dyn SourceBindings,
+    files: &[DebugFile<'_>],
 ) -> Result<(), String> {
-    let files: std::collections::BTreeMap<_, _> = sources
-        .files()
+    let digests: std::collections::BTreeMap<_, _> = files
         .iter()
-        .filter(|file| file.digest.0 != [0; 32])
-        .map(|file| (&file.path, file.digest))
+        .filter_map(|file| {
+            let digest = file.digest.filter(|digest| digest.0 != [0; 32])?;
+            Some((file.path, digest))
+        })
         .collect();
-    if !files.is_empty() {
+    if !digests.is_empty() {
         let section = object.add_section(
             vec![],
             hirsel_observation_format::SOURCE_DIGEST_SECTION
@@ -442,16 +253,15 @@ fn write_source_digests(
                 .to_vec(),
             object::SectionKind::Debug,
         );
-        object.append_section_data(section, &serde_json::to_vec(&files).map_err(error)?, 1);
+        object.append_section_data(section, &serde_json::to_vec(&digests).map_err(error)?, 1);
     }
     Ok(())
 }
 
-pub fn bind_linked<'a, L: ProductLocations>(
-    products: impl IntoIterator<Item = (&'a NativeDebug, L)>,
-    sources: &dyn SourceBindings,
-    release: &[ReleaseSite],
-    remarks: &[CodegenRemark],
+pub fn bind_linked<'a>(
+    units: impl IntoIterator<Item = DebugUnit<'a>>,
+    files: &[DebugFile<'_>],
+    remarks_section: Option<&[u8]>,
     image: &[u8],
 ) -> Result<Vec<u8>, String> {
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
@@ -487,13 +297,9 @@ pub fn bind_linked<'a, L: ProductLocations>(
                 .collect()
         }
     };
-    let (mut dwarf, rows) = unit(products, sources, release, |section| {
-        symbols
-            .get(section.symbol.as_str())
-            .copied()
-            .map(Address::Constant)
-    })
-    .map_err(error)?;
+    let (mut dwarf, rows) = unit(units, files, |section| {
+        symbols.get(section.symbol).copied().map(Address::Constant)
+    })?;
     let mut object = debug_object(file.architecture());
     if file.format() == object::BinaryFormat::Elf {
         // Keep linked Rust/C DWARF in a separate section namespace. Offsets
@@ -529,14 +335,8 @@ pub fn bind_linked<'a, L: ProductLocations>(
             });
         }
     }
-    write_source_digests(&mut object, sources)?;
-    write_remarks(
-        &mut object,
-        &mut dwarf.unit.line_program,
-        sources,
-        release,
-        remarks,
-    )?;
+    write_source_digests(&mut object, files)?;
+    write_remarks_section(&mut object, remarks_section);
     let mut sections = write::Sections::new(write::EndianVec::new(gimli::LittleEndian));
     dwarf.write(&mut sections).map_err(error)?;
     rows.append(&mut sections.debug_line).map_err(error)?;
@@ -557,12 +357,11 @@ pub fn bind_linked<'a, L: ProductLocations>(
     object.write().map_err(error)
 }
 
-fn unit<'a, L: ProductLocations>(
-    products: impl IntoIterator<Item = (&'a NativeDebug, L)>,
-    sources: &dyn SourceBindings,
-    release: &[ReleaseSite],
-    mut section_address: impl FnMut(&CodeSection) -> Option<Address>,
-) -> write::Result<(write::DwarfUnit, lines::Rows)> {
+fn unit<'a>(
+    units: impl IntoIterator<Item = DebugUnit<'a>>,
+    files: &[DebugFile<'_>],
+    mut section_address: impl FnMut(&CodeSection<'_>) -> Option<Address>,
+) -> Result<(write::DwarfUnit, lines::Rows), String> {
     let encoding = gimli::Encoding {
         format: gimli::Format::Dwarf32,
         version: 5,
@@ -592,10 +391,11 @@ fn unit<'a, L: ProductLocations>(
         None,
     );
     let mut row_program = lines::Rows::new();
-    let mut sources = Sources::new(sources, release);
+    let mut file_table = FileTable::new(files);
     let mut unit_ranges = Vec::new();
-    let mut abstracts = FxHashMap::default();
-    for (product, mut lookups) in products {
+    let mut abstracts: FxHashMap<(String, String, Option<Position>), UnitEntryId> =
+        FxHashMap::default();
+    for product in units {
         let addresses = product
             .sections
             .iter()
@@ -609,36 +409,52 @@ fn unit<'a, L: ProductLocations>(
                 });
             }
         }
-        let address = |r: CodeRange| match addresses[r.section as usize]? {
-            Address::Constant(base) => Some(Address::Constant(base + r.begin)),
-            Address::Symbol { symbol, addend } => Some(Address::Symbol {
-                symbol,
-                addend: addend + r.begin as i64,
-            }),
-        };
-        let mut owners = vec![None; product.items.len()];
-        let mut positions = FxHashMap::default();
-        let mut position = |loc: Option<NativeLocation>, lines: &mut LineProgram| {
-            if let Some(&p) = positions.get(&loc) {
-                return p;
-            }
-            let at = lookups.resolve(loc, || sources.locate(&product.items, &mut owners, loc));
-            let p = sources.position(at, lines);
-            positions.insert(loc, p);
-            p
+        let address = |r: CodeRange| -> Result<Option<Address>, String> {
+            let Some(&slot) = addresses.get(r.section as usize) else {
+                return Err(format!("debug section index {} out of range", r.section));
+            };
+            let Some(base) = slot else {
+                return Ok(None);
+            };
+            Ok(Some(match base {
+                Address::Constant(base) => Address::Constant(
+                    base.checked_add(r.begin)
+                        .ok_or("debug constant address overflow")?,
+                ),
+                Address::Symbol { symbol, addend } => {
+                    let delta =
+                        i64::try_from(r.begin).map_err(|_| "debug symbol addend overflow")?;
+                    Address::Symbol {
+                        symbol,
+                        addend: addend
+                            .checked_add(delta)
+                            .ok_or("debug symbol addend overflow")?,
+                    }
+                }
+            }))
         };
         for sequence in &product.sequences {
             let r = sequence.range;
-            let Some(begin) = address(r) else { continue };
-            row_program.sequence(&mut lines, begin, sequence, &mut position)?;
+            if r.begin > r.end {
+                return Err("debug line sequence range is inverted".into());
+            }
+            let Some(begin) = address(r)? else { continue };
+            row_program.sequence(&mut lines, begin, sequence, |pos, lines| {
+                file_table.position(pos, lines)
+            })?;
         }
         let mut scopes = Vec::with_capacity(product.scopes.len());
-        for scope in &product.scopes {
-            let parent = scope.parent.map_or(root, |id| scopes[id as usize]);
-            let declaration = position(scope.declaration, &mut lines);
-            let abstract_key = match &scope.kind {
+        for (index, scope) in product.scopes.iter().enumerate() {
+            let parent = match scope.parent {
+                None => root,
+                Some(id) => *scopes.get(id as usize).ok_or_else(|| {
+                    format!("debug scope parent {id} out of range for scope {index}")
+                })?,
+            };
+            let declaration = file_table.position(scope.declaration, &mut lines)?;
+            let abstract_key = match scope.kind {
                 ScopeKind::Function { linkage } if scope.ranges.is_empty() => {
-                    Some((linkage.clone(), scope.name.clone(), declaration))
+                    Some((linkage.to_owned(), scope.name.to_owned(), declaration))
                 }
                 _ => None,
             };
@@ -664,7 +480,7 @@ fn unit<'a, L: ProductLocations>(
                 .unit
                 .get_mut(id)
                 .set(gimli::DW_AT_name, AttributeValue::StringRef(name));
-            if let ScopeKind::Function { linkage } = &scope.kind {
+            if let ScopeKind::Function { linkage } = scope.kind {
                 let linkage = dwarf.strings.add(linkage.as_bytes());
                 dwarf.unit.get_mut(id).set(
                     gimli::DW_AT_linkage_name,
@@ -672,18 +488,25 @@ fn unit<'a, L: ProductLocations>(
                 );
             }
             location(&mut dwarf.unit, id, declaration, false);
-            location(&mut dwarf.unit, id, position(scope.call, &mut lines), true);
-            range(&mut dwarf.unit, id, &scope.ranges, address);
+            location(
+                &mut dwarf.unit,
+                id,
+                file_table.position(scope.call, &mut lines)?,
+                true,
+            );
+            range(&mut dwarf.unit, id, &scope.ranges, address)?;
         }
         for (scope, id) in product.scopes.iter().zip(&scopes) {
             if let Some(origin) = scope.origin {
+                let &target = scopes
+                    .get(origin as usize)
+                    .ok_or_else(|| format!("debug scope origin {origin} out of range"))?;
                 dwarf.unit.get_mut(*id).set(
                     gimli::DW_AT_abstract_origin,
-                    AttributeValue::UnitRef(scopes[origin as usize]),
+                    AttributeValue::UnitRef(target),
                 );
             }
         }
-        lookups.finish();
     }
     if !unit_ranges.is_empty() {
         let ranges = dwarf.unit.ranges.add(write::RangeList(unit_ranges));

@@ -217,6 +217,7 @@ fn a_far_branch_lands_on_its_own_routine_through_one_veneer_per_destination() {
             arm_header(),
             &[&raw, &extra_member(16)],
             &root(),
+            &[],
             vec![],
             None,
         )
@@ -273,12 +274,13 @@ fn a_retained_relink_reroutes_a_branch_whose_veneer_moved() {
         let extra = extra_member(len);
         let mut h = arm_header();
         h.coreir = ContentHash([generation as u8; 32]);
-        let clean = link(h, &[&far, &extra], &root(), vec![], None).unwrap();
+        let clean = link(h, &[&far, &extra], &root(), &[], vec![], None).unwrap();
         let edited = Arc::new(LinkMember::read(&extra).unwrap());
         let actual = link_members(
             h,
             &[retained.clone(), edited],
             &root(),
+            &[],
             vec![],
             None,
             Some(&mut layout),

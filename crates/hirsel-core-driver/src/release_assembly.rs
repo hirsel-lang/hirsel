@@ -926,6 +926,7 @@ impl Publication {
             &launch,
             &options,
         )?
+        .with_entry_digest(entry.digest())
         .with_tests(&adapters, &launch, &options)?
         .with_closed_image(closed_image)
         .with_place((is_place, activation), &options)?
@@ -939,6 +940,7 @@ impl Publication {
         }
         let result = link_objects(
             &plan,
+            &[],
             &[],
             objects,
             &self.link_archives,

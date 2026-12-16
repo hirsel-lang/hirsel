@@ -64,17 +64,29 @@ impl Module {
         )
     }
 
-    pub fn descriptor_symbol(&self, function: FuncId, function_symbol: &str) -> String {
+    pub fn pack_callable_descriptor(&self, function: FuncId) -> Option<(ContentHash, String)> {
         let f = &self.functions[function.index()];
         let name = &self.instances[f.instance.index()].definition.0.name;
-        if name
-            .split_once("$pack_export")
+        name.split_once("$pack_export")
             .is_some_and(|(_, suffix)| suffix.is_empty() || suffix.starts_with("[instance:"))
-        {
-            return format!(
-                "{}{PACK_CALLABLE_SUFFIX}",
-                symbol(self.code_identity(function))
-            );
+            .then(|| {
+                let identity = self.code_identity(function);
+                (
+                    identity,
+                    format!("{}{PACK_CALLABLE_SUFFIX}", symbol(identity)),
+                )
+            })
+    }
+
+    pub fn pack_callable_descriptors(&self) -> Vec<(ContentHash, String)> {
+        (0..self.functions.len())
+            .filter_map(|i| self.pack_callable_descriptor(FuncId(i as u32)))
+            .collect()
+    }
+
+    pub fn descriptor_symbol(&self, function: FuncId, function_symbol: &str) -> String {
+        if let Some((_, symbol)) = self.pack_callable_descriptor(function) {
+            return symbol;
         }
         match self.described_instance(function) {
             Some(identity) => format!("{}$static", identity.symbol()),

@@ -265,7 +265,7 @@ pub(in crate::native) enum Sources {
 /// A pending source plan, bound as the debug map's source bindings.
 pub(crate) struct PlanBindings(crate::source_delta::SourcePlan);
 
-impl hirsel_native_link::native_debug::SourceBindings for PlanBindings {
+impl crate::native_debug::SourceBindings for PlanBindings {
     fn files(&self) -> &[SourceFile] {
         self.0.files()
     }
@@ -278,7 +278,7 @@ impl hirsel_native_link::native_debug::SourceBindings for PlanBindings {
 }
 
 impl Sources {
-    pub(in crate::native) fn debug(&self) -> &dyn hirsel_native_link::native_debug::SourceBindings {
+    pub(in crate::native) fn debug(&self) -> &dyn crate::native_debug::SourceBindings {
         match self {
             Self::Ready(sources) => sources.as_ref(),
             Self::Pending(plan) => plan,

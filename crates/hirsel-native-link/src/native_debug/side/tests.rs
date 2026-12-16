@@ -1,16 +1,14 @@
 use super::*;
-use hirsel_core_ids::DefPath;
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
-use std::collections::BTreeMap;
 
-fn product() -> NativeDebug {
-    let declaration = Some(NativeLocation { item: 0, start: 0 });
-    NativeDebug {
-        items: vec![DefPath::from_full("app@1/main/f").unwrap()],
-        sections: vec![CodeSection {
-            symbol: "__hirsel_debug_1".into(),
-            size: 8,
-        }],
+fn unit_record(symbol: &'static str, linkage: &'static str, line: u64) -> DebugUnit<'static> {
+    let declaration = Some(SourcePosition {
+        file: 0,
+        line: line - 1,
+        column: 1,
+    });
+    DebugUnit {
+        sections: vec![CodeSection { symbol, size: 8 }],
         sequences: vec![LineSequence {
             range: CodeRange {
                 section: 0,
@@ -20,15 +18,23 @@ fn product() -> NativeDebug {
             rows: vec![
                 LineRow {
                     offset: 0,
-                    source: Some(NativeLocation { item: 0, start: 9 }),
+                    position: Some(SourcePosition {
+                        file: 0,
+                        line,
+                        column: 2,
+                    }),
                 },
                 LineRow {
                     offset: 2,
-                    source: None,
+                    position: None,
                 },
                 LineRow {
                     offset: 4,
-                    source: Some(NativeLocation { item: 0, start: 12 }),
+                    position: Some(SourcePosition {
+                        file: 0,
+                        line,
+                        column: 4,
+                    }),
                 },
             ],
         }],
@@ -37,9 +43,9 @@ fn product() -> NativeDebug {
                 parent: None,
                 origin: None,
                 kind: ScopeKind::Function {
-                    linkage: "hprivate1".into(),
+                    linkage: "hprivate1",
                 },
-                name: "f".into(),
+                name: "f",
                 declaration,
                 call: None,
                 ranges: vec![],
@@ -48,9 +54,9 @@ fn product() -> NativeDebug {
                 parent: None,
                 origin: None,
                 kind: ScopeKind::Function {
-                    linkage: "hprivate2".into(),
+                    linkage: "hprivate2",
                 },
-                name: "f".into(),
+                name: "f",
                 declaration,
                 call: None,
                 ranges: vec![],
@@ -58,10 +64,8 @@ fn product() -> NativeDebug {
             DebugScope {
                 parent: None,
                 origin: Some(0),
-                kind: ScopeKind::Function {
-                    linkage: "hworker1".into(),
-                },
-                name: "worker".into(),
+                kind: ScopeKind::Function { linkage },
+                name: "worker",
                 declaration,
                 call: None,
                 ranges: vec![CodeRange {
@@ -74,9 +78,13 @@ fn product() -> NativeDebug {
                 parent: Some(2),
                 origin: Some(1),
                 kind: ScopeKind::Inline,
-                name: "f".into(),
+                name: "f",
                 declaration,
-                call: Some(NativeLocation { item: 0, start: 12 }),
+                call: Some(SourcePosition {
+                    file: 0,
+                    line,
+                    column: 4,
+                }),
                 ranges: vec![CodeRange {
                     section: 0,
                     begin: 4,
@@ -87,13 +95,13 @@ fn product() -> NativeDebug {
     }
 }
 
-fn linked_image(architecture: object::Architecture, products: [&NativeDebug; 2]) -> Vec<u8> {
+fn linked_image(architecture: object::Architecture, symbols: [&str; 2]) -> Vec<u8> {
     let mut image = debug_object(architecture);
     let text = image.section_id(object::write::StandardSection::Text);
     image.append_section_data(text, &[0; 0x110], 1);
-    for (i, product) in products.into_iter().enumerate() {
+    for (i, symbol) in symbols.into_iter().enumerate() {
         image.add_symbol(object::write::Symbol {
-            name: product.sections[0].symbol.as_bytes().to_vec(),
+            name: symbol.as_bytes().to_vec(),
             value: (i as u64 + 1) * 0x80,
             size: 8,
             kind: object::SymbolKind::Text,
@@ -107,107 +115,68 @@ fn linked_image(architecture: object::Architecture, products: [&NativeDebug; 2])
 }
 
 #[test]
-fn link_rebinds_rows_and_inline_calls_without_changing_native_code() {
-    let first = product();
-    let mut second = first.clone();
-    second.sections[0].symbol = "__hirsel_debug_2".into();
-    second.scopes[2].kind = ScopeKind::Function {
-        linkage: "hworker2".into(),
-    };
-    let encode = || {
-        let mut bytes = Vec::new();
-        hirsel_core_ids::encoding::write_fixed(&mut bytes, &(&first, &second)).unwrap();
-        bytes
-    };
-    let neutral = encode();
-    let remark = CodegenRemark {
-        definition: first.items[0].clone(),
-        linkage: "hprivate1".into(),
-        owner: release_debug_owner(&first.items[0], None),
-        start: 0,
-        kind: RemarkKind::BoundsCheck,
-    };
-    let release = [ReleaseSite {
-        item: first.items[0].clone(),
-        start: 12,
-        ordinal: 0,
-        partition: None,
+fn link_rebinds_rows_and_inline_calls_from_physical_records() {
+    let files = [DebugFile {
+        path: "/a/source.hirsel",
+        digest: Some(ContentHash([0x33; 32])),
     }];
-    let mut sources = SourceMap {
-        points: Default::default(),
-        files: vec![SourceFile {
-            path: "/a/source.hirsel".into(),
-            digest: hirsel_core_ids::ContentHash([0; 32]),
-            text: "// π\n\nfn f(){\n\tλ + 1\r\n}\n".into(),
-        }],
-        items: BTreeMap::from([(
-            first.items[0].clone(),
-            ItemSource {
-                file: 0,
-                file_offset: 7,
-            },
-        )]),
-    };
     for (target, detached) in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
         .into_iter()
         .flat_map(|target| [(target, false), (target, true)])
     {
-        for moved in [false, true] {
-            if moved {
-                sources.files[0].text.insert_str(0, "\n\n");
-                sources.items.values_mut().next().unwrap().file_offset += 2;
-            }
+        for line in [4u64, 6u64] {
+            let first = unit_record("__hirsel_debug_1", "hworker1", line);
+            let second = unit_record("__hirsel_debug_2", "hworker2", line);
+            let remarks = serde_json::to_vec(&serde_json::json!([[
+                "app@1/main/f",
+                "hprivate1",
+                "/a/source.hirsel",
+                line,
+                4,
+                "bounds_check",
+                "elided",
+                1,
+                null
+            ]]))
+            .unwrap();
             let bytes = if detached {
                 let architecture = if target.starts_with("x86_64") {
                     object::Architecture::X86_64
                 } else {
                     object::Architecture::Aarch64
                 };
-                let image = linked_image(architecture, [&first, &second]);
-                bind_linked(
-                    [(&first, ()), (&second, ())],
-                    &sources,
-                    &release,
-                    std::slice::from_ref(&remark),
-                    &image,
-                )
+                let image = linked_image(architecture, ["__hirsel_debug_1", "__hirsel_debug_2"]);
+                bind_linked([first, second], &files, Some(&remarks), &image)
             } else {
-                bind(
-                    [&first, &second],
-                    &sources,
-                    &release,
-                    std::slice::from_ref(&remark),
-                    target,
-                )
+                bind([first, second], &files, Some(&remarks), target)
             }
             .unwrap();
             let file = object::File::parse(bytes.as_slice()).unwrap();
             assert!(file.section_by_name(".text").is_none());
-            let line = if moved { 6 } else { 4 };
-            let remarks = file
+            let remarks_sec = file
                 .section_by_name(hirsel_observation_format::CODEGEN_REMARK_SECTION)
                 .unwrap();
+            assert_eq!(remarks_sec.data().unwrap(), remarks.as_slice());
+            let digests_sec = file
+                .section_by_name(hirsel_observation_format::SOURCE_DIGEST_SECTION)
+                .unwrap();
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(remarks.data().unwrap()).unwrap(),
-                serde_json::json!([[
-                    "app@1/main/f",
-                    "hprivate1",
-                    "/a/source.hirsel",
-                    line,
-                    4,
-                    "bounds_check",
-                    "elided",
-                    1,
-                    null
-                ]])
+                serde_json::from_slice::<std::collections::BTreeMap<String, ContentHash>>(
+                    digests_sec.data().unwrap()
+                )
+                .unwrap(),
+                std::collections::BTreeMap::from([(
+                    "/a/source.hirsel".into(),
+                    ContentHash([0x33; 32]),
+                )])
             );
             assert_eq!(
                 super::super::source_positions(&bytes).unwrap(),
                 [
-                    ("/a/source.hirsel".into(), line, 2),
-                    ("/a/source.hirsel".into(), line, 4),
-                    ("/a/source.hirsel".into(), line, 2),
-                    ("/a/source.hirsel".into(), line, 4),
+                    ("/a/source.hirsel".into(), line as u32, 2),
+                    ("/a/source.hirsel".into(), line as u32, 4),
+                    ("/a/source.hirsel".into(), line as u32, 2),
+                    ("/a/source.hirsel".into(), line as u32, 4),
                 ]
             );
             let sections = gimli::DwarfSections::load(|id| -> Result<Vec<u8>, String> {
@@ -255,10 +224,7 @@ fn link_rebinds_rows_and_inline_calls_without_changing_native_code() {
                     assert_eq!(path.to_string_lossy(), "/a/source.hirsel");
                     assert!(!row.end_sequence());
                     assert_eq!(row.address(), base + offset);
-                    assert_eq!(
-                        row.line().map_or(0, |line| line.get()),
-                        u64::from(expected_line)
-                    );
+                    assert_eq!(row.line().map_or(0, |line| line.get()), expected_line);
                     assert_eq!(
                         row.column(),
                         std::num::NonZeroU64::new(expected_col)
@@ -285,7 +251,7 @@ fn link_rebinds_rows_and_inline_calls_without_changing_native_code() {
                             .attr_value(gimli::DW_AT_call_line)
                             .unwrap()
                             .udata_value(),
-                        Some(line as u64)
+                        Some(line)
                     );
                     assert_eq!(
                         entry
@@ -313,60 +279,137 @@ fn link_rebinds_rows_and_inline_calls_without_changing_native_code() {
             }
             assert_eq!(abstracts, 2, "abstract scopes deduplicate across objects");
             assert_eq!(inlines, 2);
-            assert_eq!(encode(), neutral);
         }
-        sources.files[0].text.replace_range(..2, "");
-        sources.items.values_mut().next().unwrap().file_offset -= 2;
     }
 }
 
 #[test]
-fn indexed_scalar_positions_match_the_source_map() {
-    let product = product();
-    let text = "// π\n\tλ雪\r\nabc\t🙂\n";
-    let map = SourceMap {
-        points: Default::default(),
-        files: vec![SourceFile {
-            path: "unicode.hirsel".into(),
-            digest: hirsel_core_ids::ContentHash([0; 32]),
-            text: text.into(),
+fn malformed_physical_debug_records_are_rejected() {
+    let files = [DebugFile {
+        path: "/a/source.hirsel",
+        digest: None,
+    }];
+    let target = "x86_64-unknown-linux-gnu";
+
+    let bad_file = DebugUnit {
+        sections: vec![CodeSection {
+            symbol: "__hirsel_debug_1",
+            size: 8,
         }],
-        items: BTreeMap::from([(
-            product.items[0].clone(),
-            ItemSource {
-                file: 0,
-                file_offset: 0,
+        sequences: vec![LineSequence {
+            range: CodeRange {
+                section: 0,
+                begin: 0,
+                end: 8,
             },
-        )]),
+            rows: vec![LineRow {
+                offset: 0,
+                position: Some(SourcePosition {
+                    file: 1,
+                    line: 1,
+                    column: 1,
+                }),
+            }],
+        }],
+        scopes: vec![],
     };
-    let mut lines = LineProgram::new(
-        gimli::Encoding {
-            format: gimli::Format::Dwarf32,
-            version: 5,
-            address_size: 8,
-        },
-        gimli::LineEncoding::default(),
-        LineString::String(vec![]),
-        None,
-        LineString::String(b"Hirsel".to_vec()),
-        None,
-    );
-    let mut sources = Sources::new(&map, &[]);
-    let positions = map.positions();
-    for byte in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
-        let location = Some(NativeLocation {
-            item: 0,
-            start: byte as u32,
-        });
-        let located = sources.locate(&product.items, &mut [None], location);
-        let position = sources.position(located, &mut lines).unwrap();
-        let (_, line, column) = positions.position(&product.items[0], byte as u32).unwrap();
-        assert_eq!(
-            (position.line, position.column),
-            (u64::from(line), u64::from(column))
-        );
-    }
-    assert_eq!(sources.files.len(), 1);
+    assert!(bind([bad_file], &files, None, target).is_err());
+
+    let bad_section = DebugUnit {
+        sections: vec![CodeSection {
+            symbol: "__hirsel_debug_1",
+            size: 8,
+        }],
+        sequences: vec![LineSequence {
+            range: CodeRange {
+                section: 1,
+                begin: 0,
+                end: 8,
+            },
+            rows: vec![],
+        }],
+        scopes: vec![],
+    };
+    assert!(bind([bad_section], &files, None, target).is_err());
+
+    let inverted_range = DebugUnit {
+        sections: vec![CodeSection {
+            symbol: "__hirsel_debug_1",
+            size: 8,
+        }],
+        sequences: vec![LineSequence {
+            range: CodeRange {
+                section: 0,
+                begin: 8,
+                end: 4,
+            },
+            rows: vec![],
+        }],
+        scopes: vec![],
+    };
+    assert!(bind([inverted_range], &files, None, target).is_err());
+
+    let non_monotonic_rows = DebugUnit {
+        sections: vec![CodeSection {
+            symbol: "__hirsel_debug_1",
+            size: 8,
+        }],
+        sequences: vec![LineSequence {
+            range: CodeRange {
+                section: 0,
+                begin: 0,
+                end: 8,
+            },
+            rows: vec![
+                LineRow {
+                    offset: 4,
+                    position: None,
+                },
+                LineRow {
+                    offset: 2,
+                    position: None,
+                },
+            ],
+        }],
+        scopes: vec![],
+    };
+    assert!(bind([non_monotonic_rows], &files, None, target).is_err());
+
+    let bad_parent = DebugUnit {
+        sections: vec![CodeSection {
+            symbol: "__hirsel_debug_1",
+            size: 8,
+        }],
+        sequences: vec![],
+        scopes: vec![DebugScope {
+            parent: Some(0),
+            origin: None,
+            kind: ScopeKind::Inline,
+            name: "cycle",
+            declaration: None,
+            call: None,
+            ranges: vec![],
+        }],
+    };
+    assert!(bind([bad_parent], &files, None, target).is_err());
+
+    let bad_origin = DebugUnit {
+        sections: vec![CodeSection {
+            symbol: "__hirsel_debug_1",
+            size: 8,
+        }],
+        sequences: vec![],
+        scopes: vec![DebugScope {
+            parent: None,
+            origin: Some(3),
+            kind: ScopeKind::Inline,
+            name: "dangling",
+            declaration: None,
+            call: None,
+            ranges: vec![],
+        }],
+    };
+    assert!(bind([bad_origin], &files, None, target).is_err());
 }
 
 #[test]
@@ -404,9 +447,10 @@ fn streamed_rows_match_the_complete_gimli_line_program() {
                     offset += [0, 1, 15, 17, 18, 33, 35, 513][i % 8];
                     LineRow {
                         offset,
-                        source: (i % 5 != 0).then_some(NativeLocation {
-                            item: (i % files.len()) as u32,
-                            start: i as u32,
+                        position: (i % 5 != 0).then_some(SourcePosition {
+                            file: (i % files.len()) as u32,
+                            line: 1000 + u64::from(((i as u32) % 19) * (1 + (i as u32) % 9)),
+                            column: u64::from((i as u32) % 80),
                         }),
                     }
                 })
@@ -418,20 +462,20 @@ fn streamed_rows_match_the_complete_gimli_line_program() {
             },
         };
         let begin = Address::Constant(0x500000 + n * 0x100000);
-        let locate = |loc: Option<NativeLocation>| {
-            loc.map(|loc| Position {
-                file: files[loc.item as usize],
-                line: 1000 + u64::from((loc.start % 19) * (1 + loc.start % 9)),
-                column: u64::from(loc.start % 80),
+        let locate = |pos: Option<SourcePosition>| {
+            pos.map(|pos| Position {
+                file: files[pos.file as usize],
+                line: pos.line,
+                column: pos.column,
             })
         };
-        rows.sequence(&mut header, begin, &sequence, |loc, _| locate(loc))
+        rows.sequence(&mut header, begin, &sequence, |pos, _| Ok(locate(pos)))
             .unwrap();
         oracle.begin_sequence(Some(begin));
         for row in &sequence.rows {
             let target = oracle.row();
             target.address_offset = row.offset - sequence.range.begin;
-            if let Some(p) = locate(row.source) {
+            if let Some(p) = locate(row.position) {
                 target.file = p.file;
                 target.line = p.line;
                 target.column = p.column;

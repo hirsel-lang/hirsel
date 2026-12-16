@@ -39,7 +39,7 @@ fn arm(
         target: Target::Aarch64Linux,
         ..header()
     };
-    let linked = link(header, &[&obj.write().unwrap()], &root(), vec![], None)?;
+    let linked = link(header, &[&obj.write().unwrap()], &root(), &[], vec![], None)?;
     let fixups = Module::parse(&linked.encode_ref())
         .unwrap()
         .text_fixups()
@@ -331,31 +331,22 @@ fn macho_text_aliases_do_not_shadow_exported_place_entries() {
         .unwrap();
     };
 
-    let act_desc = format!("{act_name}$static");
-    let srv_desc = format!("{}$static", hirsel_mod::SERVING_FACTORY);
+    let act_desc = format!("{act_name}_desc");
+    let srv_desc = format!("{}_desc", hirsel_mod::SERVING_FACTORY);
+    let fact_desc = "fact_explicit_desc";
+    let key_desc = "key_explicit_desc";
+    let rel_desc = "rel_explicit_desc";
     add_descriptor(&mut obj, &act_desc, act_sym);
     add_descriptor(&mut obj, &srv_desc, factory_sym);
-    add_descriptor(
-        &mut obj,
-        &format!("{fact_name}{}", hirsel_core_ir::PACK_CALLABLE_SUFFIX),
-        fact_sym,
-    );
-    add_descriptor(
-        &mut obj,
-        &format!("{key_name}{}", hirsel_core_ir::PACK_CALLABLE_SUFFIX),
-        key_sym,
-    );
-    add_descriptor(
-        &mut obj,
-        &format!("{rel_name}{}", hirsel_core_ir::PACK_CALLABLE_SUFFIX),
-        rel_sym,
-    );
+    add_descriptor(&mut obj, fact_desc, fact_sym);
+    add_descriptor(&mut obj, key_desc, key_sym);
+    add_descriptor(&mut obj, rel_desc, rel_sym);
 
     let bytes = obj.write().unwrap();
     let roots = [
         Root {
             role: hirsel_mod::EntryRole::Activation,
-            identity: Some(ContentHash([0x11; 32])),
+            identity: ContentHash([0x11; 32]),
             symbol: act_name,
             descriptor: Some(&act_desc),
             signature: ContentHash([0x21; 32]),
@@ -363,7 +354,7 @@ fn macho_text_aliases_do_not_shadow_exported_place_entries() {
         },
         Root {
             role: hirsel_mod::EntryRole::ServingFactory,
-            identity: Some(ContentHash([0x12; 32])),
+            identity: ContentHash([0x12; 32]),
             symbol: hirsel_mod::SERVING_FACTORY,
             descriptor: Some(&srv_desc),
             signature: ContentHash([0x22; 32]),
@@ -371,7 +362,7 @@ fn macho_text_aliases_do_not_shadow_exported_place_entries() {
         },
         Root {
             role: hirsel_mod::EntryRole::ClassInstall,
-            identity: Some(ContentHash([0x13; 32])),
+            identity: ContentHash([0x13; 32]),
             symbol: hirsel_mod::CLASS_INSTALL,
             descriptor: None,
             signature: ContentHash([0x23; 32]),
@@ -379,11 +370,25 @@ fn macho_text_aliases_do_not_shadow_exported_place_entries() {
         },
         Root {
             role: hirsel_mod::EntryRole::Prepare,
-            identity: Some(ContentHash([0x14; 32])),
+            identity: ContentHash([0x14; 32]),
             symbol: hirsel_mod::PREPARE,
             descriptor: None,
             signature: ContentHash([0x24; 32]),
             waits: false,
+        },
+    ];
+    let local_callables = [
+        LocalCallable {
+            identity: ContentHash([0x22; 32]),
+            descriptor: fact_desc,
+        },
+        LocalCallable {
+            identity: ContentHash([0x33; 32]),
+            descriptor: key_desc,
+        },
+        LocalCallable {
+            identity: ContentHash([0x44; 32]),
+            descriptor: rel_desc,
         },
     ];
     let binding = Binding {
@@ -411,6 +416,7 @@ fn macho_text_aliases_do_not_shadow_exported_place_entries() {
         },
         &[&bytes],
         &roots,
+        &local_callables,
         vec![],
         Some(binding),
     )
@@ -438,4 +444,56 @@ fn macho_text_aliases_do_not_shadow_exported_place_entries() {
                 && *name != "ltmp0"),
         "alias symbols must not appear as function spans: {spans:?}"
     );
+}
+
+#[test]
+fn aarch64_branch26_patches_only_b_or_bl_within_its_signed_reach() {
+    let branch = |word: u32, addend: i64| {
+        let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+        let text = section(&mut obj, ".text", SectionKind::Text, &word.to_le_bytes(), 4);
+        let target = symbol(&mut obj, ENTRY, Some((text, 4)), true);
+        relocate(&mut obj, text, 0, target, elf::R_AARCH64_JUMP26, addend);
+        let header = Header {
+            target: Target::Aarch64Linux,
+            ..header()
+        };
+        link(header, &[&obj.write().unwrap()], &root(), &[], vec![], None)
+    };
+    for (word, addend, patched) in [
+        (0x1400_0000u32, (1 << 27) - 4, 0x15ff_ffffu32),
+        (0x1400_0000, -(1 << 27), 0x1600_0000),
+        (0x9400_0000, (1 << 27) - 4, 0x95ff_ffff),
+        (0x9400_0000, -(1 << 27), 0x9600_0000),
+        (0x9400_0000, -4, 0x97ff_ffff),
+        (0x17ff_ffff, 8, 0x1400_0002),
+    ] {
+        let image = branch(word, addend).unwrap();
+        let mut expected = patched.to_le_bytes().to_vec();
+        expected.extend(0xd420_0000u32.to_le_bytes().repeat(3));
+        assert_eq!(image.text[TEXT_BASE..], expected, "{word:#x} {addend}");
+    }
+    for addend in [1 << 27, -(1 << 27) - 4, i64::MAX - 3, i64::MIN] {
+        assert_eq!(
+            branch(0x9400_0000, addend).unwrap_err(),
+            "a branch farther than 128 MiB"
+        );
+    }
+    for addend in [(1 << 27) - 3, -(1 << 27) + 2, (1 << 27) + 1, -(1 << 27) - 1] {
+        assert_eq!(
+            branch(0x1400_0000, addend).unwrap_err(),
+            "a misaligned branch"
+        );
+    }
+    for word in [
+        0x5400_0000u32,
+        0xb400_0000,
+        0x1000_0000,
+        0x1800_0000,
+        0xd65f_03c0,
+    ] {
+        assert_eq!(
+            branch(word, 0).unwrap_err(),
+            format!("a branch relocation on {word:#010x}")
+        );
+    }
 }
