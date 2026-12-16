@@ -264,3 +264,169 @@ impl TestInputsProduct for CheckProduct {
         self.headers.row(id)
     }
 }
+
+#[derive(Deserialize)]
+struct TestGrants {
+    mask: u64,
+    directories: usize,
+    exec: usize,
+    loaders: usize,
+    cores: bool,
+    network: bool,
+    env: bool,
+    clock: bool,
+    random: bool,
+    telemetry: bool,
+    net: bool,
+    fs: bool,
+    promote: bool,
+    secrets: Vec<String>,
+    credentials: Vec<String>,
+    foreign: Vec<String>,
+    hosts: Vec<String>,
+    providers: Vec<u8>,
+}
+
+fn sim_boundary<T: serde::de::DeserializeOwned>(facts: impl Serialize) -> Result<T, NativeStop> {
+    use hirsel_core_ids::encoding;
+    type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>;
+    thread_local! {
+        static RUN: Box<Program> = Box::new(hirsel_core_eval::validate::prepare_program(
+            "hirsel.sim-boundary.v1",
+            include_bytes!(concat!("../sim-boundary.", "ir")),
+            include_bytes!(concat!("../sim-boundary.", "digest")),
+        ).expect("sealed test grant program"));
+    }
+    let input = encoding::encode_fixed(&facts)?;
+    let output = RUN.with(|run| run(input)).map_err(NativeStop::Entry)?;
+    encoding::read_fixed::<Result<T, String>>(&output)?.map_err(NativeStop::Entry)
+}
+
+impl NativeOptions {
+    /// Project the declared grants for planning. At launch also resolve the
+    /// simulated world and report every parameter left on a host provider.
+    pub fn bind_test_grants(
+        &mut self,
+        decl: &crate::entry_binding::EntryDecl,
+        launch: bool,
+    ) -> Result<Vec<String>, NativeStop> {
+        use crate::native::EntryProvider;
+        use hirsel_core_ids::launch::{SIM_DIR_SLOT, SIM_FS_SLOT};
+        use hirsel_pkg::grant::{self, GRANT_NAMES};
+        let cfg = self.sim_config.as_ref();
+        let sim = &mut self.sim_providers;
+        let slots = self
+            .directories
+            .iter()
+            .map(|s| match s.as_str() {
+                SIM_DIR_SLOT => 1u8,
+                SIM_FS_SLOT => 2,
+                _ => 0,
+            })
+            .collect::<Vec<_>>();
+        let parameters = decl
+            .parameters
+            .iter()
+            .map(|p| {
+                let (kind, bit) = grant::kind_of_type(&p.ty)
+                    .map_or(("", 0), |tag| (GRANT_NAMES[tag as usize], 1u64 << tag));
+                (kind, bit, &p.name, p.foreign_interface())
+            })
+            .collect::<Vec<_>>();
+        let patterns = self
+            .env_patterns
+            .as_ref()
+            .map(|p| p.text())
+            .unwrap_or_default();
+        let plan: TestGrants = sim_boundary((
+            0u8,
+            launch && sim.sim_world,
+            cfg.is_some_and(|c| c.allow_host_grants),
+            cfg.is_some_and(|c| c.replay.is_some()),
+            cfg.is_some_and(|c| c.fail_on_starvation),
+            self.grant_mask,
+            (
+                sim.clock.is_some(),
+                sim.random.is_some(),
+                sim.telemetry.is_some(),
+                sim.net.is_some(),
+                sim.fs.is_some(),
+            ),
+            !self.net_rules.is_empty() || !self.unix_roots.is_empty(),
+            hirsel_core_net::TEST_SIM_SEED,
+            patterns.split(',').collect::<Vec<_>>(),
+            slots,
+            parameters,
+        ))?;
+        let clock = sim.clock.unwrap_or_default();
+        if plan.providers.len() != decl.parameters.len() {
+            return Err(NativeStop::Entry("invalid test provider count".into()));
+        }
+        self.entry_providers = plan
+            .providers
+            .iter()
+            .map(|tag| {
+                Ok(match tag {
+                    0 => EntryProvider::Host,
+                    1 => EntryProvider::sim_clock(clock),
+                    2 => EntryProvider::sim_random(),
+                    3 => EntryProvider::sim_telemetry(),
+                    4 => EntryProvider::sim_net(),
+                    5 => EntryProvider::sim_dir(),
+                    6 => EntryProvider::sim_fs(),
+                    _ => return Err(NativeStop::Entry("invalid test provider".into())),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        sim.clock = plan.clock.then_some(clock);
+        sim.random = plan.random.then_some(grant::SimRandom);
+        sim.telemetry = plan.telemetry.then_some(grant::SimTelemetry);
+        sim.net = plan.net.then_some(grant::SimNet);
+        sim.fs = plan.fs.then_some(grant::SimFs);
+        self.grant_mask = plan.mask;
+        self.directories.truncate(plan.directories);
+        if plan.promote {
+            self.directories
+                .retain(|s| s != SIM_DIR_SLOT && s != SIM_FS_SLOT);
+        }
+        if !plan.cores {
+            self.cores = None;
+        }
+        if !plan.network {
+            self.net_rules.clear();
+            self.unix_roots.clear();
+        }
+        if !plan.env {
+            self.env_patterns = None;
+        }
+        self.secret_grants
+            .retain(|g| plan.secrets.iter().any(|name| name == g.parameter()));
+        self.cred_grants
+            .retain(|g| plan.credentials.iter().any(|name| name == g.parameter()));
+        self.foreign_grants.retain(|g| plan.foreign.contains(g));
+        self.limit_entry_grants(plan.exec, plan.loaders);
+        Ok(plan.hosts)
+    }
+
+    pub fn check_sim_foreign(
+        &self,
+        product: &CheckProduct,
+        decl: &crate::entry_binding::EntryDecl,
+        reached: &Reachable<'_>,
+    ) -> Result<(), NativeStop> {
+        if !self.sim_providers.sim_world {
+            return Ok(());
+        }
+        let interfaces = decl
+            .parameters
+            .iter()
+            .filter_map(|p| p.foreign_interface())
+            .map(|name| (name, product.contains_foreign_module(name)))
+            .collect::<Vec<_>>();
+        let functions = reached
+            .native_foreign_functions(product)
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>();
+        sim_boundary((1u8, interfaces, functions))
+    }
+}

@@ -793,3 +793,50 @@ fn cores_budget(tasks: Tasks, c: Cores) -> Result[(), ()] waits {
         assert_eq!(tests[0]["seed"], 7, "{backend}: {report}");
     }
 }
+
+#[test]
+fn sim_mixed_directories_keep_host_bindings_in_parameter_order() {
+    use hirsel_core_driver::{entry_binding::EntryDecl, native::EntryProvider};
+    use hirsel_core_ids::launch::SIM_DIR_SLOT;
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = NativeOptions::development(
+        hirsel_compiler_id::IDENTITY,
+        hirsel_core_driver::host::HOST_TARGET.triple().into(),
+        dir.path().join("rt.a"),
+        hirsel_core_driver::native::Link::Driver(dir.path().join("cc")),
+        dir.path().join("program"),
+        dir.path().join("cas"),
+    );
+    options.sim_providers.sim_world = true;
+    options.sim_config = Some(hirsel_core_ids::sim_token::SimRunConfig {
+        allow_host_grants: true,
+        ..Default::default()
+    });
+    let decl = EntryDecl {
+        unit: false,
+        exit: false,
+        error: None,
+        parameters: ["in_memory", "real", "implicit"]
+            .into_iter()
+            .map(|name| hirsel_core_ir::normal::EntryParameter {
+                ty: "core@1/core/Dir".into(),
+                name: name.into(),
+                hub: None,
+            })
+            .collect(),
+    };
+    options.directories = vec![SIM_DIR_SLOT.into(), "fixture".into()];
+    assert_eq!(
+        options.bind_test_grants(&decl, true).unwrap(),
+        ["HostDir parameter `real`"]
+    );
+    assert_eq!(options.directories, ["fixture"]);
+    assert_eq!(
+        options.entry_providers,
+        [
+            EntryProvider::sim_fs(),
+            EntryProvider::Host,
+            EntryProvider::sim_fs()
+        ]
+    );
+}

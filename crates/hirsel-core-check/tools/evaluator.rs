@@ -210,6 +210,7 @@ fn main() -> io::Result<()> {
             "compiler_flags_plan" => "hirsel.compiler-flags-plan.v1",
             "internal_route" => "hirsel.internal-route.v1",
             "show_settings" => "hirsel.show-settings.v1",
+            "sim_boundary" => "hirsel.sim-boundary.v1",
             "sim_flags" => "hirsel.sim-flags.v1",
             "lsp_format" => "hirsel.lsp-format.v1",
             "mcp_schema" => "hirsel.mcp-schema.v1",

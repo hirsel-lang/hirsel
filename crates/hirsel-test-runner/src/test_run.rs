@@ -23,7 +23,6 @@ mod rebind_dir;
 mod replay;
 mod selection;
 pub mod session;
-mod sim_boundary;
 pub mod sim_minimize;
 mod slots;
 mod snapshot;
@@ -295,8 +294,6 @@ impl Source {
         }
     }
 }
-
-pub(crate) use sim_boundary::grant_parameters;
 
 pub fn affinity_jobs() -> io::Result<NonZeroUsize> {
     hirsel_host_tools::available_cpus()
@@ -773,8 +770,8 @@ impl<'product> TestProduct<'product> {
             .ok_or_else(|| NativeStop::Entry(format!("{test} is not a discovered @test")))?
             .as_ref()
             .map_err(|error| NativeStop::Entry(error.clone()))?;
-        let mut options = self.granted(test, options);
-        let host_grants = sim_boundary::apply_sim_world_grants(decl, &mut options)?;
+        let mut options = Self::test_options(options);
+        let host_grants = options.bind_test_grants(decl, true)?;
         if let Some(remote) = &options.remote {
             options.remote = Some(std::sync::Arc::new(remote.test_build()));
         }
@@ -798,7 +795,7 @@ impl<'product> TestProduct<'product> {
             }
         };
         let (mut reached, mut native) = reach(&options)?;
-        sim_boundary::check_sim_foreign(self.0, decl, &reached, &options)?;
+        options.check_sim_foreign(self.0, decl, &reached)?;
         let foreign_laws =
             recorded.is_some() && reached.unit_opacity(self.0, test)?.root_reaches_native();
         if foreign_laws {
@@ -955,12 +952,19 @@ impl<'product> TestProduct<'product> {
         }
     }
 
-    fn granted(&self, test: &DefPath, options: &NativeOptions) -> NativeOptions {
+    fn test_options(options: &NativeOptions) -> NativeOptions {
         let mut options = options.clone();
         options.law_timing = true;
         options.keep_image = false;
+        options
+    }
+
+    fn granted(&self, test: &DefPath, options: &NativeOptions) -> NativeOptions {
+        let mut options = Self::test_options(options);
         if let Some(Ok(decl)) = self.0.test_entry(test) {
-            grant_parameters(decl, &mut options);
+            options
+                .bind_test_grants(decl, false)
+                .expect("sealed test grant projection");
         }
         options
     }
