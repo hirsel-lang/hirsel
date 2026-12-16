@@ -3454,7 +3454,11 @@ bounded Fleet GC root (refused with `Unsupported` until GC pins land). `resolve_
 the same narrowing as `ensure_from`, and under recording both tag 7 and `ForkAt` selector 3
 fail closed with `Unavailable` before send. Retry an ambiguous answer with the original
 source birth, selector, mode and request ID. The receipt returns the selected cut after
-source retirement. An `EvaluateOnly` receipt does not extend retention.
+source retirement. An `EvaluateOnly` receipt does not extend retention. On a Bucket host,
+the reader requires checkpoint custody for the source tenant. A missing custody record
+returns `Unsupported`, including in local dev. If the source retires before selection,
+the Catalog records `SourceMissing` without waiting for a retry. An issued reader keeps
+its worker and capture charges until the launcher confirms it has drained.
 
 #### Identity
 
@@ -5675,8 +5679,8 @@ generation, refusal)`: `None` starts the worker with the bucket coordinates and 
 descriptors (`ForkReader::{Place, Code}`, `BucketFounder::{Place, Code}`, set-3 fields
 `FORK_PLACE_LINK` and `FORK_CODE_LINK`) and no credential; any other decision, a lost
 helper or a Catalog restart closes every pair and answers the dispatch empty. A dispatch
-under tape, without a helper or bucket, or whose custody tenant is not the job's, gets its
-digest alone with no offer. See [Fork links](fleet.md#the-seats-journal-slot).
+under tape, without a helper, bucket or checkpoint custody record, or for another custody
+tenant gets its digest alone with no offer. See [Fork links](fleet.md#the-seats-journal-slot).
 
 <a id="journal-slot-right"></a>
 

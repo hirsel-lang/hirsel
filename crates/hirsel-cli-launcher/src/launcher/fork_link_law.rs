@@ -3,7 +3,12 @@ fn fork_dispatch_unsupported_before_any_offer() {
     const LAW: &str = "launcher::laws::fork_dispatch_unsupported_before_any_offer";
     const CASE: &str = "HIRSEL_LAW_FORK_DISPATCH_CASE";
     let Some(case) = std::env::var_os(CASE) else {
-        for (case, recorded) in [("recorded", true), ("foreign", false), ("served", false)] {
+        for (case, recorded) in [
+            ("recorded", true),
+            ("foreign", false),
+            ("missing", false),
+            ("served", false),
+        ] {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             let xdg = dir.path().join("xdg");
             fs::create_dir_all(&xdg).unwrap();
@@ -32,8 +37,10 @@ fn fork_dispatch_unsupported_before_any_offer() {
     let state = super::private_dir(root.join("state")).unwrap();
     let vault = crate::sealed_store::Vault::at(&state);
     vault.init([7u8; 32]).unwrap();
-    crate::operator_cli::store_custody::custody_init(&state, "deploy-a", "acme", &[], false)
-        .unwrap();
+    if case != "missing" {
+        crate::operator_cli::store_custody::custody_init(&state, "deploy-a", "acme", &[], false)
+            .unwrap();
+    }
     let mut launcher = Launcher::new(&state, Leader, || Ok(images(&root, &[SLEEP]))).unwrap();
     launcher.supervisor.bucket = Some(super::seat::Credentials::Sealed("fleet_bucket".into()));
     launcher.supervise_journal(

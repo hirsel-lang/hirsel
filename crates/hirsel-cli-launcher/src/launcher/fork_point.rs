@@ -224,7 +224,7 @@ impl<I: super::super::Images> super::super::Launcher<I> {
         if crate::operator_cli::store_process::is_recording_or_replaying()
             || self.supervisor.bucket.is_none()
             || !self.journal.enabled()
-            || self.forks.foreign_custody(dispatch.tenant())
+            || self.forks.lacks_custody(dispatch.tenant())
         {
             return self.emit(dispatch.answer(unsupported(dispatch.job())));
         }
@@ -269,9 +269,11 @@ fn remove_founder_scratch(forks: &File, attempt: &Attempt) -> io::Result<()> {
 }
 
 impl DirectoryForks {
-    fn foreign_custody(&self, tenant: &str) -> bool {
-        crate::operator_cli::store_custody::read_custody_record(&self.state)
-            .is_ok_and(|custody| custody.tenant != tenant)
+    fn lacks_custody(&self, tenant: &str) -> bool {
+        match crate::operator_cli::store_custody::read_custody_record(&self.state) {
+            Ok(custody) => custody.tenant != tenant,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
     }
 
     fn offer(&mut self, journal: &mut Journal, dispatch: Dispatch) -> Result<Event, Dispatch> {

@@ -1852,8 +1852,8 @@ links; admission is all or nothing. A link ends at its socket's EOF, at helper a
 `FORK_LINK_MS` = 900,000 ms (never extended), when the Catalog connection closes or when
 the helper restarts. Refusals: `Malformed`, `Overlap` and `Live` are terminal `Denied`;
 `Missing` (the transfer was lost) and `Pool` are retried by the next dispatch; `TooLarge`
-is `Unsupported`. A host with no journal helper or no bucket, a dispatch whose custody
-tenant differs from the job's, and a driver under tape (`HIRSEL_RECORD`, `HIRSEL_RECORD_ID`
+is `Unsupported`. A host without a journal helper, bucket or checkpoint custody record,
+a dispatch for another custody tenant, and a driver under tape (`HIRSEL_RECORD`, `HIRSEL_RECORD_ID`
 or `HIRSEL_REPLAY`) answer the dispatch with its digest alone (terminal `Unsupported`)
 before any offer, so no fork link exists under tape. A worker that receives
 `Fatal(Malformed)` from its link maps it to terminal `Denied` and never retries.
