@@ -17,9 +17,9 @@ pub use geometry::{BLOCK, Block, Density, File, Geometry, Part, SectionId};
 pub use write::{Dirty, ModuleFile, TextBand, WriteState, Written};
 
 pub use read::{
-    ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, Descriptor, Handoff, InstallEntry,
-    Malformed, Module, PinnedDescriptor, PrepareRecipe, RegistrationKind, ServingRecipe,
-    has_bindings_getter,
+    ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, Descriptor, DevBinding, Handoff,
+    InstallEntry, Malformed, Module, PinnedDescriptor, PrepareRecipe, RegistrationKind,
+    ServingRecipe, has_bindings_getter,
 };
 pub use rows::{ROWS, private_runner_row, registered_row};
 

@@ -10,7 +10,7 @@ const ENTRY: &str = "haaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const TEXT_BASE: usize = (2 * hirsel_mod::SLOTS).next_multiple_of(PAGE as usize);
 const DATA_START: usize = hirsel_mod::SLOTS.next_multiple_of(PAGE as usize);
 
-fn header() -> Header {
+pub(super) fn header() -> Header {
     Header {
         target: Target::X86_64Linux,
         backend: Backend::Cranelift,

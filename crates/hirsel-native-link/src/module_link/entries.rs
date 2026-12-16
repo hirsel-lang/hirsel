@@ -5,6 +5,13 @@ pub(super) fn finish_bindings<Text>(
     activation: bool,
     binding: Option<Binding>,
 ) -> Result<(), String> {
+    if !activation
+        && binding
+            .as_ref()
+            .is_some_and(|binding| binding.dev.is_some())
+    {
+        return Err("development constructor requires activation".into());
+    }
     if activation {
         let tail = image.data.len();
         let binding = binding.ok_or("an activation has no binding table")?;
@@ -46,10 +53,24 @@ pub(super) fn finish_bindings<Text>(
                     entry.role == hirsel_mod::EntryRole::LocalCallable && entry.identity == identity
                 })
                 .ok_or("serving handoff is missing its descriptor")?;
+            if let Some(dev) = binding.dev
+                && (dev.table != input
+                    || dev.output != output
+                    || dev.constructor == identity
+                    || !image
+                        .entries
+                        .iter()
+                        .any(|row| row.role == hirsel_mod::EntryRole::ServingFactory))
+            {
+                return Err("development constructor does not match the serving handoff".into());
+            }
             Some(hirsel_mod::Handoff {
+                dev: binding.dev,
                 descriptor: entry.descriptor,
                 output,
             })
+        } else if binding.dev.is_some() {
+            return Err("development constructor requires a serving handoff".into());
         } else {
             None
         };
@@ -175,4 +196,83 @@ pub(super) fn identity(symbol: &str) -> Option<ContentHash> {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(ContentHash(out))
+}
+
+#[cfg(test)]
+#[test]
+fn development_constructor_requires_the_linked_handoff_table_and_output() {
+    use hirsel_mod::{DevBinding, EntryRole};
+    let hash = |i| ContentHash([i; 32]);
+    let dev = DevBinding {
+        config: hash(1),
+        constructor: hash(2),
+        table: hash(3),
+        supply: hash(4),
+        output: hash(5),
+    };
+    let link = |dev: DevBinding, role| {
+        let binding = Binding {
+            table: (8, 8),
+            table_type: Some(hash(3)),
+            handoff: Some((hash(6), hash(3), hash(5))),
+            accessors: [Some(hash(7)); 3],
+            dev: Some(dev),
+            ..Binding::default()
+        };
+        let row = |id, role| Entry {
+            role,
+            identity: hash(id),
+            signature: ContentHash::default(),
+            descriptor: hirsel_mod::SLOTS as u32 + 32 * u32::from(id),
+            text: u32::from(id),
+            waits: false,
+        };
+        let mut image = Image {
+            header: super::tests::header(),
+            text: vec![0; 8],
+            data: vec![0; 256],
+            entries: vec![
+                row(1, EntryRole::ServingFactory),
+                row(2, role),
+                row(6, EntryRole::LocalCallable),
+                row(7, EntryRole::LocalCallable),
+            ],
+            imports: vec![hirsel_mod::row("hirsel_core_installed_bindings").unwrap()],
+            spans: vec![],
+            names: vec![],
+            cfi: vec![],
+            sites: vec![],
+            text_fixups: vec![],
+            data_fixups: vec![],
+        };
+        finish_bindings(&mut image, true, Some(binding))?;
+        Ok::<_, String>(image.data)
+    };
+    for bad in [
+        DevBinding {
+            table: hash(8),
+            ..dev
+        },
+        DevBinding {
+            output: hash(8),
+            ..dev
+        },
+        DevBinding {
+            constructor: hash(6),
+            ..dev
+        },
+        DevBinding {
+            constructor: hash(8),
+            ..dev
+        },
+    ] {
+        assert!(link(bad, EntryRole::LocalCallable).is_err());
+    }
+    assert!(link(dev, EntryRole::Callable).is_err());
+    let data = link(dev, EntryRole::LocalCallable).unwrap();
+    assert_eq!(&data[data.len() - 8..data.len() - 4], &2u32.to_le_bytes());
+    assert_eq!(
+        &data[data.len() - 68..data.len() - 64],
+        &(hirsel_mod::SLOTS as u32 + 64).to_le_bytes()
+    );
 }

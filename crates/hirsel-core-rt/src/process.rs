@@ -121,7 +121,8 @@ pub unsafe extern "C" fn hirsel_core_ingress_right(
 /// Read a Runner-private seat right from this Execution. Roles 0 and 1 select Net and Cred.
 /// Roles 2, 5 and 6 take the streamed seat's journal data, control and object-link sockets once.
 /// Roles 3 and 4 read a text length and a text byte. Role 9 selects the Cred right labelled
-/// `index`. Role 10 takes the local (0) or upstream (1) Hub relay socket from serving startup.
+/// `index`. Role 10 takes the local (0) or upstream (1) Hub relay socket
+/// or the authorized development issuer control socket (2) from serving startup.
 /// Role 11 reads the launch's Places flag. Role 12 reads the designated Clock's host epoch plus one.
 /// Roles 14 and 15 take a fork worker's place and code links once; roles 16 and 17 take the
 /// journal helper's place and code links of fork transfer `index` once.
@@ -182,6 +183,7 @@ pub unsafe extern "C" fn hirsel_core_seat_right(
             let fd = unsafe { serving_input(context, entry) }.and_then(|startup| match index {
                 0 => startup.take_places_local(),
                 1 => startup.take_places_upstream(),
+                2 => startup.take_dev_control(),
                 _ => None,
             });
             // SAFETY: the caller pins this worker's host socket registry.

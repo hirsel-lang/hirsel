@@ -8,8 +8,8 @@ use hirsel_core_layout::Target;
 
 mod binding;
 pub use binding::{
-    ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, Handoff, RegistrationKind,
-    has_bindings_getter,
+    ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, DevBinding, Handoff,
+    RegistrationKind, has_bindings_getter,
 };
 mod descriptor;
 pub use descriptor::{Descriptor, InstallEntry, PinnedDescriptor, PrepareRecipe, ServingRecipe};

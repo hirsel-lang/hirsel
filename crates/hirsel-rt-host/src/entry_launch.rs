@@ -17,6 +17,7 @@ pub struct ServingStartup {
     pub(crate) bound: AtomicBool,
     pub(crate) places_local: std::sync::Mutex<Option<OwnedFd>>,
     pub(crate) places_upstream: std::sync::Mutex<Option<OwnedFd>>,
+    pub(super) dev_control: std::sync::OnceLock<std::sync::Mutex<Option<OwnedFd>>>,
     front_rights: FrontRights,
     scratch: std::sync::atomic::AtomicU64,
     pub(crate) serving_fields: Box<[u8]>,
@@ -47,6 +48,7 @@ impl ServingStartup {
             front: front.into(),
             places_local: places_local.into(),
             places_upstream: places_upstream.into(),
+            dev_control: Default::default(),
             front_rights: if role == StartupRole::Writer {
                 FrontRights::from_launcher()
             } else {
@@ -114,6 +116,7 @@ impl ServingStartup {
             front: None.into(),
             places_local: None.into(),
             places_upstream: None.into(),
+            dev_control: Default::default(),
             front_rights: FrontRights::default(),
             control: None.into(),
             scratch: 0.into(),

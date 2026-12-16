@@ -133,7 +133,6 @@ fn front_stream_is_taken_once_by_its_place() {
                 || local == upstream
                 || crate::process::hirsel_core_seat_right(ctx, 0, HUB_PLACES_RIGHT, entry) != 0
                 || crate::process::hirsel_core_seat_right(ctx, 1, HUB_PLACES_RIGHT, entry) != 0
-                || crate::process::hirsel_core_seat_right(ctx, 2, HUB_PLACES_RIGHT, entry) != 0
             {
                 return 1;
             }
@@ -167,6 +166,9 @@ fn front_stream_is_taken_once_by_its_place() {
             }
             let mut byte = 0u8;
             let expected = place_budget as u8;
+            if !serving::check_dev_stream(ctx, entry, expected) {
+                return 1;
+            }
             if crate::process::hirsel_core_seat_right(ctx, 0, PLACES_ENABLED_RIGHT, 0)
                 != u64::from(expected == b'x')
             {
@@ -220,7 +222,7 @@ fn front_stream_is_taken_once_by_its_place() {
     };
     let (startup_a, mut local_a, mut upstream_a) = startup(sx, cx, b'x');
     let (startup_b, mut local_b, mut upstream_b) = startup(sy, cy, b'y');
-    a.install_serving_startup(startup_a.clone()).unwrap();
+    let issuer = serving::dev_stream(&a, &startup_a);
     b.install_serving_startup(startup_b).unwrap();
     assert_eq!(
         a.install_serving_startup(startup_a).unwrap_err().kind(),
@@ -279,6 +281,7 @@ fn front_stream_is_taken_once_by_its_place() {
             assert_eq!(echoed, [byte]);
         }
     }
+    serving::check_ack(issuer);
 }
 
 #[inline(never)]

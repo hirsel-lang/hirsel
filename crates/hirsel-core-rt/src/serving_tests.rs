@@ -328,3 +328,56 @@ fn entry_is_bound_before_activation_and_cannot_cross_executions() {
         prior = key;
     }
 }
+
+pub(super) fn dev_stream(a: &Execution, startup_a: &Arc<entry::ServingStartup>) -> UnixStream {
+    let mut issuer = startup_a.open_dev_control().unwrap();
+    assert_eq!(
+        startup_a.open_dev_control().unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(startup_a.take_dev_control().is_none());
+    issuer
+        .write_all([1u64, 2, 3, 0].map(u64::to_le_bytes).as_flattened())
+        .unwrap();
+    a.install_serving_startup(startup_a.clone()).unwrap();
+    assert_eq!(
+        startup_a.open_dev_control().unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    issuer
+}
+
+pub(super) unsafe fn check_dev_stream(ctx: *mut Context, entry: u64, expected: u8) -> bool {
+    unsafe {
+        if crate::process::hirsel_core_seat_right(ctx, 2, HUB_PLACES_RIGHT, entry + 1) != 0 {
+            return false;
+        }
+        let dev = crate::process::hirsel_core_seat_right(ctx, 2, HUB_PLACES_RIGHT, entry);
+        if (dev != 0) != (expected == b'x')
+            || crate::process::hirsel_core_seat_right(ctx, 2, HUB_PLACES_RIGHT, entry) != 0
+        {
+            return false;
+        }
+        if dev != 0 {
+            let fd = (*(*ctx).host_files.open()).fd(dev);
+            let mut command = [0u8; 32];
+            if libc::read(fd, command.as_mut_ptr().cast(), 32) != 32
+                || command.as_slice() != [1u64, 2, 3, 0].map(u64::to_le_bytes).as_flattened()
+                || libc::write(fd, command.as_ptr().cast(), 24) != 24
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn check_ack(mut issuer: UnixStream) {
+    let mut ack = [0u8; 24];
+    issuer.read_exact(&mut ack).unwrap();
+    assert_eq!(
+        ack.as_slice(),
+        [1u64, 2, 3].map(u64::to_le_bytes).as_flattened()
+    );
+}

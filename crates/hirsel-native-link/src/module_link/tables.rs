@@ -454,6 +454,7 @@ pub struct Binding {
     pub class_install: Option<hirsel_mod::PinnedDescriptor>,
     pub table: (u32, u32),
     pub table_type: Option<ContentHash>,
+    pub dev: Option<hirsel_mod::DevBinding>,
     pub handoff: Option<(ContentHash, ContentHash, ContentHash)>,
 }
 

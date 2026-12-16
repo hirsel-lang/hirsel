@@ -9,7 +9,8 @@ use hirsel_core_ids::module_build::ExportSelection;
 use hirsel_mod::{BindingCandidate, RegistrationKind, ServingRecipe};
 use hirsel_rt_host::entry::ExecutionGrants;
 use hirsel_rt_host::runner_bindings::{
-    RegistrationLease, ServingFactory, StageRefusal, StagedRegistration, candidate::Scope,
+    RegistrationLease, ServingFactory, StageRefusal, StagedRegistration,
+    candidate::{Owner, Scope, Supplier},
 };
 use hirsel_rt_kernel::run_stop::{ContainedWorker, DormantExecution, Execution};
 use std::sync::{Arc, Mutex, Weak};
@@ -77,6 +78,10 @@ impl PackedImage {
 
     pub fn registration(&self) -> &ExportSelection {
         self.bindings.registration()
+    }
+
+    pub fn dev_constructor(&self) -> Option<(hirsel_mod::DevBinding, usize)> {
+        self.bindings.dev_constructor(self.identity.revision)
     }
 
     pub fn prestage(&mut self, prepared: &PreparedRoutes, n_place: u64, limit: u64) {
@@ -187,6 +192,15 @@ pub enum PackedError {
     Draining(u64),
 }
 
+impl From<StageRefusal> for PackedError {
+    fn from(refusal: StageRefusal) -> Self {
+        match refusal {
+            StageRefusal::Draining(generation) => Self::Draining(generation),
+            StageRefusal::Refused(kind) => Self::Admission(kind),
+        }
+    }
+}
+
 pub struct PackedSlot {
     slot: BindingSlot,
 }
@@ -197,6 +211,8 @@ struct Activation {
     // A stopped execution reclaims its guest owners before storage drops its image.
     execution: Arc<Execution>,
     storage: Storage,
+    // Keep the reservation through the table's final guest release.
+    _issuer: Option<Arc<Scope>>,
     limit: u64,
 }
 
@@ -228,6 +244,7 @@ impl Drop for Activation {
 }
 
 struct FactoryLaunch {
+    dev: bool,
     grants: ExecutionGrants,
     reservation: ServingFactory,
 }
@@ -310,35 +327,6 @@ impl PackedSlot {
         )
     }
 
-    pub fn stage_candidate(
-        &self,
-        worker: &mut ContainedWorker,
-        head: &HeadCheckout,
-        image: &PackedImage,
-        root_limit: u64,
-        n_place: u64,
-        scope: Arc<Scope>,
-    ) -> Result<StagedPlace, PackedError> {
-        if !self.slot.owns(&head.checkout)
-            || !image.bindings.handoff().is_some_and(|transfer| {
-                scope.matches(
-                    hirsel_core_ids::ContentHash(image.identity.digest),
-                    transfer.output,
-                )
-            })
-        {
-            return Err(PackedError::Entry(Refusal::Mismatch("candidate scope")));
-        }
-        self.register(
-            worker,
-            head.checkout.version(),
-            image,
-            root_limit,
-            n_place,
-            Registration::Replacement(&head.execution, Some(scope)),
-        )
-    }
-
     fn register(
         &self,
         worker: &mut ContainedWorker,
@@ -365,15 +353,25 @@ impl PackedSlot {
         };
         let dormant = matches!(registration, Registration::Dormant);
         let serving = match registration {
-            Registration::Serving(grants) => Some(FactoryLaunch {
-                reservation: grants.bind_factory(&execution)?,
-                grants,
-            }),
+            Registration::Serving(grants) => {
+                let dev = grants
+                    .serving_startup()
+                    .is_some_and(|startup| startup.has_dev_control());
+                if dev && image.dev_constructor().is_none() {
+                    return Err(PackedError::Entry(Refusal::Mismatch("development factory")));
+                }
+                Some(FactoryLaunch {
+                    dev,
+                    reservation: grants.bind_factory(&execution)?,
+                    grants,
+                })
+            }
             _ => None,
         };
         let mut activation = Activation {
             lease: None,
             execution,
+            _issuer: candidate.clone(),
             storage: Storage::new(image.bindings.clone()).map_err(PackedError::Activation)?,
             limit: root_limit,
         };
@@ -382,6 +380,10 @@ impl PackedSlot {
         let result = bound_worker::run(worker, &activation.execution, root_limit, |ctx| {
             // SAFETY: this worker is in the image's pool. All owners stay on its host stack.
             unsafe {
+                #[cfg(test)]
+                if candidate.is_some() {
+                    candidate_laws::INITIALIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 activation.storage.initialize(ctx, n_place)?;
                 activation.storage.read_rows(ctx, &mut rows)?;
                 if dormant {
@@ -432,29 +434,25 @@ impl PackedSlot {
                     // SAFETY: the stage and its publication hold the table, its image
                     // and the lease together, and drop the lease first.
                     match unsafe {
-                        StagedRegistration::stage(&activation.execution, Arc::new(directory))
-                    } {
-                        Ok(staged) => {
-                            if let Some(scope) = candidate
-                                && !staged.0.record.bind(scope)
-                            {
-                                return Err(PackedError::Admission(
-                                    std::io::ErrorKind::PermissionDenied,
-                                ));
-                            }
-                            lease = Some(staged);
+                        match &candidate {
+                            Some(scope) => StagedRegistration::stage_candidate(
+                                &activation.execution,
+                                Arc::new(directory),
+                                scope.clone(),
+                            ),
+                            None => StagedRegistration::stage(
+                                &activation.execution,
+                                Arc::new(directory),
+                            ),
                         }
+                    } {
+                        Ok(staged) => lease = Some(staged),
                         // A head called only by its host has no Runner dispatch to protect.
                         Err(StageRefusal::Refused(std::io::ErrorKind::NotFound))
                             if candidate.is_none() => {}
                         Err(refusal) => {
                             activation.close(worker)?;
-                            return Err(match refusal {
-                                StageRefusal::Draining(generation) => {
-                                    PackedError::Draining(generation)
-                                }
-                                StageRefusal::Refused(kind) => PackedError::Admission(kind),
-                            });
+                            return Err(refusal.into());
                         }
                     }
                 }
@@ -497,6 +495,9 @@ impl StagedPlace {
     }
 
     pub fn publish(mut self, worker: &mut ContainedWorker) -> Result<PackedPlace, PackedError> {
+        if self.serving.as_ref().is_some_and(|factory| factory.dev) {
+            self.instance.install_factory(worker, &self.routes)?;
+        }
         let slot = || self.binding.publish().map_err(PackedError::Slot);
         let published = match self.lease.take() {
             Some(staged) => staged
@@ -511,8 +512,10 @@ impl StagedPlace {
                 return Err(error);
             }
         };
-        if let Instance::Guest { activation, .. } = &mut self.instance {
-            activation.lease = lease;
+        if let Some(lease) = lease
+            && let Instance::Guest { activation, .. } = &mut self.instance
+        {
+            activation.lease = Some(lease);
         }
         Ok(PackedPlace {
             serving: self.serving,
@@ -529,6 +532,7 @@ impl StagedPlace {
 }
 
 pub struct HeadCheckout {
+    routes: Weak<Routes>,
     checkout: Checkout,
     execution: Arc<Execution>,
 }
@@ -544,20 +548,6 @@ enum Instance {
         activation: Box<Activation>,
         captures: Box<[Capture]>,
     },
-}
-
-impl HeadCheckout {
-    pub fn registration_handle(&self) -> Option<u64> {
-        hirsel_rt_host::runner_bindings::leases::current_handle(&self.execution)
-    }
-
-    pub fn bind_current(&self, scope: Arc<Scope>) -> bool {
-        hirsel_rt_host::runner_bindings::leases::bind_current(&self.execution, scope)
-    }
-
-    pub fn version(&self) -> u64 {
-        self.checkout.version()
-    }
 }
 
 struct ServingDirectory {
@@ -676,6 +666,7 @@ impl Instance {
             let mut activation = Activation {
                 lease: None,
                 execution: execution.share_execution(),
+                _issuer: None,
                 storage: Storage::new(routes.image.clone()).map_err(PackedError::Activation)?,
                 limit: routes.limit,
             };
@@ -795,6 +786,7 @@ impl PackedPlace {
     }
     pub fn head_checkout(&self) -> HeadCheckout {
         HeadCheckout {
+            routes: Arc::downgrade(&self.routes),
             checkout: self.checkout.clone(),
             execution: self.instance.share_execution(),
         }
@@ -852,6 +844,7 @@ impl PackedPlace {
         worker
             .with_checkout(&checkout, move || {
                 let FactoryLaunch {
+                    dev,
                     grants,
                     reservation,
                 } = self
@@ -859,19 +852,16 @@ impl PackedPlace {
                     .take()
                     .ok_or(PackedError::Entry(Refusal::NoEntry))?;
                 let config = grants.config();
-                if let Some(transfer) = self.routes.image.handoff() {
-                    let (activation, captures) = self.instance.wake(runtime, &self.routes)?;
-                    let directory = ServingDirectory {
-                        candidate: None,
-                        routes: self.routes.clone(),
-                        captures: std::mem::take(captures),
-                        table: activation.storage.table() as usize,
-                        transfer,
-                    };
-                    // SAFETY: the activation holds the table and image through retirement.
-                    activation.lease = Some(unsafe {
-                        RegistrationLease::install(&execution, Arc::new(directory))
-                    }?);
+                if dev {
+                    let (activation, _) = self.instance.wake(runtime, &self.routes)?;
+                    let issuer = activation
+                        .lease
+                        .as_ref()
+                        .and_then(|lease| lease.record.issuer())
+                        .ok_or(PackedError::Admission(std::io::ErrorKind::PermissionDenied))?;
+                    activation._issuer = Some(issuer.clone());
+                } else {
+                    self.instance.install_factory(runtime, &self.routes)?;
                 }
                 let PackedPlace {
                     instance,
@@ -983,3 +973,8 @@ impl PackedPlace {
         self.instance.close(worker)
     }
 }
+
+#[cfg(test)]
+mod candidate_laws;
+
+mod candidate;

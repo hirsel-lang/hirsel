@@ -31,6 +31,7 @@ pub struct Bindings {
         usize,
         hirsel_core_ids::ContentHash,
     )>,
+    dev: Option<(hirsel_mod::DevBinding, usize, hirsel_core_ids::ContentHash)>,
     size: usize,
     align: usize,
     candidates: Box<[BindingCandidate]>,
@@ -115,6 +116,25 @@ impl Installed {
                     ))
                 })
                 .transpose()?,
+            dev: table
+                .handoff
+                .and_then(|h| h.dev)
+                .map(|dev| {
+                    let row = locals
+                        .binary_search_by_key(&dev.constructor, |e| e.identity)
+                        .map_err(|_| Refusal::NoEntry)?;
+                    let revision = module
+                        .serving_factory()
+                        .map_err(Refusal::Malformed)?
+                        .and_then(|factory| factory.revision)
+                        .ok_or(Refusal::NoEntry)?;
+                    Ok::<_, Refusal>((
+                        dev,
+                        locals[row].text as usize,
+                        hirsel_core_ids::ContentHash(*revision),
+                    ))
+                })
+                .transpose()?,
             size: table.size as usize,
             align: table.align as usize,
             candidates,
@@ -171,6 +191,13 @@ impl Bindings {
                 entry: self.text(entry),
                 output,
             })
+    }
+
+    /// The private development adapter is callable only while this image is pinned.
+    pub fn dev_constructor(&self, revision: [u8; 32]) -> Option<(hirsel_mod::DevBinding, usize)> {
+        self.dev
+            .filter(|(_, _, pin)| pin.0 == revision)
+            .map(|(dev, entry, _)| (dev, self.text(entry)))
     }
 
     /// The table's `(size, align)`.

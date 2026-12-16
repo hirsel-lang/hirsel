@@ -48,6 +48,41 @@ impl StartupRole {
 }
 
 impl ServingStartup {
+    /// Called by the launcher only for an authorized development open, before
+    /// the startup streams are bound to an execution.
+    pub fn open_dev_control(&self) -> io::Result<UnixStream> {
+        if !matches!(self.role, StartupRole::Packed | StartupRole::Dev)
+            || !self.serves_front()
+            || self.bound.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (host, guest) = UnixStream::pair()?;
+        host.set_nonblocking(true)?;
+        guest.set_nonblocking(true)?;
+        self.dev_control
+            .set(Some(guest.into()).into())
+            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        Ok(host)
+    }
+
+    pub fn has_dev_control(&self) -> bool {
+        self.dev_control.get().is_some()
+    }
+
+    pub fn take_dev_control(&self) -> Option<OwnedFd> {
+        if !self.bound.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.dev_control.get()?.lock().ok()?.take()
+    }
+
+    pub(crate) fn dev_control_taken(&self) -> bool {
+        self.dev_control
+            .get()
+            .is_some_and(|fd| fd.lock().is_ok_and(|guest| guest.is_none()))
+    }
+
     pub fn reader(&self) -> bool {
         self.role == StartupRole::Reader
     }

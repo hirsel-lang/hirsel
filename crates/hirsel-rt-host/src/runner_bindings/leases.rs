@@ -73,6 +73,17 @@ enum Other {
 }
 
 impl Registrations {
+    fn can_stage(&self) -> Result<(), StageRefusal> {
+        match &self.other {
+            // SAFETY: a listed record is alive until its lease removes it under this lock.
+            Some(Other::Draining(draining)) => {
+                Err(StageRefusal::Draining(unsafe { &*draining.as_ptr() }.id))
+            }
+            Some(Other::Staged(_)) => Err(ErrorKind::WouldBlock.into()),
+            None => Ok(()),
+        }
+    }
+
     fn allocate(&mut self, installed: Arc<dyn Installed>) -> io::Result<Arc<Registration>> {
         let id = self.last_id.checked_add(1).ok_or(ErrorKind::StorageFull)?;
         self.last_id = id;
@@ -199,6 +210,14 @@ pub(super) fn retire_resident(execution: &Execution) {
 pub struct StagedRegistration(pub RegistrationLease);
 
 impl StagedRegistration {
+    pub fn can_stage(execution: &Execution) -> Result<(), StageRefusal> {
+        installed(execution)
+            .ok_or(ErrorKind::NotFound)?
+            .generations
+            .records()
+            .can_stage()
+    }
+
     /// Reserve the other slot for a checked candidate on this resident head. A
     /// head holds at most a serving and a draining generation, so a candidate
     /// waits until Runner retired the one before.
@@ -210,6 +229,24 @@ impl StagedRegistration {
         execution: &Arc<Execution>,
         installed: Arc<dyn Installed>,
     ) -> Result<StagedRegistration, StageRefusal> {
+        Self::stage_inner(execution, installed, None)
+    }
+
+    /// # Safety
+    /// As for stage. The scope must have passed admission for this table.
+    pub unsafe fn stage_candidate(
+        execution: &Arc<Execution>,
+        installed: Arc<dyn Installed>,
+        scope: Arc<Scope>,
+    ) -> Result<StagedRegistration, StageRefusal> {
+        Self::stage_inner(execution, installed, Some(scope))
+    }
+
+    fn stage_inner(
+        execution: &Arc<Execution>,
+        installed: Arc<dyn Installed>,
+        candidate: Option<Arc<Scope>>,
+    ) -> Result<StagedRegistration, StageRefusal> {
         let mut records = runner(execution).generations.records();
         if records.last_id == 0 {
             return Err(ErrorKind::NotFound.into());
@@ -220,20 +257,20 @@ impl StagedRegistration {
         if current.take_state.load(Ordering::Acquire) != TRANSFERRED {
             return Err(ErrorKind::InvalidInput.into());
         }
-        match &records.other {
-            // SAFETY: a listed record is alive until its lease removes it under this lock.
-            Some(Other::Draining(draining)) => {
-                return Err(StageRefusal::Draining(unsafe { &*draining.as_ptr() }.id));
-            }
-            Some(Other::Staged(_)) => return Err(ErrorKind::WouldBlock.into()),
-            None => {}
-        }
+        records.can_stage()?;
         if current.installed.handoff().1 != installed.handoff().1 {
             return Err(ErrorKind::InvalidData.into());
         }
         let record = records
             .allocate(installed)
             .map_err(|error| StageRefusal::Refused(error.kind()))?;
+        if let Some(scope) = candidate
+            && (!current.authorized()
+                || !scope.registered(execution, current.id, record.id)
+                || !record.bind(scope))
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         records.other = Some(Other::Staged(Arc::downgrade(&record)));
         Ok(StagedRegistration(RegistrationLease {
             execution: execution.clone(),
@@ -258,6 +295,12 @@ impl StagedRegistration {
         if !matches!(&records.other, Some(Other::Staged(r)) if std::ptr::eq(r.as_ptr(), &*self.0.record))
             || records.current.is_none()
             || self.0.record.take_state.load(Ordering::Acquire) != TRANSFERRED
+            || self
+                .0
+                .record
+                .authority
+                .get()
+                .is_some_and(|scope| !scope.armed(self.0.record.id))
         {
             return Err(io::Error::from(ErrorKind::InvalidInput).into());
         }
@@ -270,6 +313,19 @@ impl StagedRegistration {
         drop(records);
         Ok((result, self.0))
     }
+}
+
+pub(super) fn candidate_predecessor(execution: &Execution, output: ContentHash) -> Option<u64> {
+    let startup = execution.serving_startup()?;
+    if startup.role != super::StartupRole::Packed
+        || !startup.dev_control_taken()
+        || execution.is_ended()
+    {
+        return None;
+    }
+    let records = installed(execution)?.generations.records();
+    let current = records.current.as_ref()?.upgrade()?;
+    (current.authorized() && current.installed.handoff().1 == output).then_some(current.id)
 }
 
 pub fn current_handle(execution: &Execution) -> Option<u64> {
@@ -290,8 +346,18 @@ pub fn bind_current(execution: &Execution, scope: Arc<Scope>) -> bool {
 }
 
 impl Registration {
+    pub fn issuer(&self) -> Option<&Arc<Scope>> {
+        self.authority.get().filter(|scope| scope.permits(self.id))
+    }
+
+    fn authorized(&self) -> bool {
+        self.take_state.load(Ordering::Acquire) == TRANSFERRED && self.issuer().is_some()
+    }
+
     pub fn bind(&self, scope: Arc<Scope>) -> bool {
-        self.id & super::adopted::ADOPTED == 0 && self.authority.set(scope).is_ok()
+        self.id & super::adopted::ADOPTED == 0
+            && scope.attach()
+            && self.authority.set(scope).is_ok()
     }
 
     unsafe fn take(&self, context: *mut Context, out: *mut c_void) -> u8 {

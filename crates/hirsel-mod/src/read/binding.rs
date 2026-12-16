@@ -5,6 +5,8 @@ pub const ACTIVATOR: &str = "hirsel_pack_place_bind";
 const WIDTH: usize = 3 * 32 + 5 * 4;
 const FOOTER: usize = 7 * 4;
 const SCHEMA: usize = 32;
+const DEV: u32 = 2;
+const DEV_WIDTH: usize = 4 * 32 + 4;
 
 pub fn has_bindings_getter(mut imports: impl Iterator<Item = u32>) -> bool {
     let getter = const {
@@ -14,7 +16,17 @@ pub fn has_bindings_getter(mut imports: impl Iterator<Item = u32>) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DevBinding {
+    pub config: ContentHash,
+    pub constructor: ContentHash,
+    pub table: ContentHash,
+    pub supply: ContentHash,
+    pub output: ContentHash,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handoff {
+    pub dev: Option<DevBinding>,
     pub descriptor: u32,
     pub output: ContentHash,
 }
@@ -80,6 +92,23 @@ impl<Text> Image<Text> {
             return Err("serving getter and handoff differ");
         }
         if let Some(handoff) = table.handoff {
+            if let Some(dev) = handoff.dev {
+                let mut entries = self.entries.iter().filter(|e| {
+                    e.role == crate::EntryRole::LocalCallable && e.identity == dev.constructor
+                });
+                let entry = entries.next().ok_or("missing development constructor")?;
+                if entries.next().is_some()
+                    || entry.descriptor == handoff.descriptor
+                    || dev.output != handoff.output
+                    || self.header.policy & crate::RECORDING != 0
+                {
+                    return Err("invalid development constructor");
+                }
+                for hash in [dev.config, dev.constructor, dev.table, dev.supply] {
+                    self.data.extend_from_slice(&hash.0);
+                }
+                self.data.extend_from_slice(&entry.descriptor.to_le_bytes());
+            }
             self.data.extend_from_slice(&handoff.output.0);
             self.data
                 .extend_from_slice(&handoff.descriptor.to_le_bytes());
@@ -93,7 +122,12 @@ impl<Text> Image<Text> {
             table.release,
             table.size,
             table.align,
-            u32::from(table.schema.is_some()),
+            u32::from(table.schema.is_some())
+                | if table.handoff.is_some_and(|h| h.dev.is_some()) {
+                    DEV
+                } else {
+                    0
+                },
             count,
         ] {
             self.data.extend_from_slice(&word.to_le_bytes());
@@ -171,7 +205,8 @@ impl Module<'_> {
                     .unwrap(),
             )
         };
-        let (records_end, schema) = match footer(5) {
+        let dev = footer(5) & DEV != 0;
+        let (records_end, schema) = match footer(5) & !DEV {
             0 => (end, None),
             1 => {
                 let at = end.checked_sub(SCHEMA).ok_or(Malformed::Bindings)?;
@@ -192,7 +227,50 @@ impl Module<'_> {
             }) {
                 return Err(Malformed::Bindings);
             }
-            (at, Some(Handoff { descriptor, output }))
+            let (at, dev) = if dev {
+                let start = at.checked_sub(DEV_WIDTH).ok_or(Malformed::Bindings)?;
+                let bytes = &self.data()[start..at];
+                let dev = DevBinding {
+                    config: super::hash_at(bytes, 0),
+                    constructor: super::hash_at(bytes, 32),
+                    table: super::hash_at(bytes, 64),
+                    supply: super::hash_at(bytes, 96),
+                    output,
+                };
+                let site = super::u32_at(bytes, 128);
+                let mut entries = self
+                    .entry_records()
+                    .filter(|entry| entry.descriptor == site);
+                let entry = entries.next().ok_or(Malformed::Bindings)?;
+                if self.header.policy & crate::RECORDING != 0
+                    || self.serving_factory()?.is_none()
+                    || site == descriptor
+                    || entries.next().is_some()
+                    || entry.role != crate::EntryRole::LocalCallable
+                    || entry.identity != dev.constructor
+                    || !self.data_fixups().any(|f| {
+                        f.site == site
+                            && f.kind == crate::Kind::Rel64Text
+                            && f.bias == 0
+                            && f.addend == i64::from(entry.text)
+                    })
+                {
+                    return Err(Malformed::Bindings);
+                }
+                (start, Some(dev))
+            } else {
+                (at, None)
+            };
+            (
+                at,
+                Some(Handoff {
+                    descriptor,
+                    output,
+                    dev,
+                }),
+            )
+        } else if dev {
+            return Err(Malformed::Bindings);
         } else {
             (records_end, None)
         };
