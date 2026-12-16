@@ -468,13 +468,14 @@ pub(super) fn spawn_child(
             (image.place && launch.seat.is_none() && launch.place.is_none()).then_some(scratch),
         )?
     };
-    let mut command = if dev_workdir.is_some() {
-        let mut command = super::dev::session(path);
-        super::dev::prepare_environment(&mut command);
-        command
-    } else {
-        crate::child_env::command(path, kind)
-    };
+    let mut command =
+        if dev_workdir.is_some() && !matches!(kind, crate::child_env::Kind::Inspection) {
+            let mut command = super::dev::session(path);
+            super::dev::prepare_environment(&mut command);
+            command
+        } else {
+            crate::child_env::command(path, kind)
+        };
     if image.edge.is_none() {
         protected.designate(&mut command);
     }

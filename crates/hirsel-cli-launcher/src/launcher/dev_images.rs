@@ -12,9 +12,11 @@ impl Image {
         let mut hash = hirsel_core_ids::sha256::Sha256Writer::default();
         io::copy(&mut file, &mut hash)?;
         let digest = hash.finish();
-        let services = hirsel_launch::read_services(&file)?;
+        let mut services = hirsel_launch::read_services(&file)?;
         Ok(Self {
-            sealed: Vec::new(),
+            sealed: crate::launcher::sealed::Entry::executable(std::mem::take(
+                &mut services.sealed,
+            ))?,
             artifact: Artifact::Executable {
                 path: path.to_owned(),
                 file: ImageFile::Verified(file),
@@ -241,6 +243,160 @@ mod tests {
             net_allowances: None,
             core_allowances: None,
         }
+    }
+
+    fn sealed_place(work: &Path, name: &str) -> io::Result<Image> {
+        use hirsel_core_driver::prelude::*;
+        use hirsel_core_driver::test_fixtures::{native_options, source_request};
+        use hirsel_core_driver::{Driver, Meter, native::Backend};
+        use hirsel_core_ids::{DefPath, PackageId};
+        use std::fs;
+
+        let mut inputs = hirsel_driver_fixtures::native_source_inputs(
+            "pub fn main(k: Secret) -> Result[(), Exit] { runner.describe_launch() }",
+            work,
+        );
+        let core = work.join("core.hirsel");
+        let declarations = fs::read_to_string(&core).unwrap();
+        fs::write(core, declarations + "pub opaque resource type Secret\n").unwrap();
+        let runner = work.join("runner.hirsel");
+        fs::write(
+            &runner,
+            "pub fn describe_launch() -> Result[(), Exit] { Ok(()) }",
+        )
+        .unwrap();
+        let mut host = inputs.packages[0].clone();
+        host.package = PackageId::v1("runner");
+        host.toolchain = true;
+        host.sources[0].file = runner;
+        host.sources[0].modules = vec!["runner".into()];
+        inputs.packages[0].dependencies.push(host.package.clone());
+        inputs.packages.push(host);
+
+        let compiler = hirsel_compiler_id::IDENTITY;
+        let checked = Driver::new(compiler)
+            .check(source_request(inputs, work), &mut Meter::new(false))
+            .unwrap();
+        assert!(checked.accepted(), "{:?}", checked.diagnostics);
+        let mut options = native_options(compiler, Backend::Cranelift, work);
+        options.root_limit = 64 << 20;
+        options.secret_grants.push(
+            hirsel_core_net::SecretGrant::new("k", &format!("sealed:{name}"), "mac").unwrap(),
+        );
+        let entry = DefPath::from_full("app@1/main/main").unwrap();
+        let path = checked.build(&entry, &options).unwrap().executable;
+        assert!(hirsel_launch::is_place(&File::open(&path).unwrap()));
+        Image::dev_executable(&path, options.root_limit, vec![])
+    }
+
+    #[test]
+    fn dev_executable_refuses_host_reserved_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = crate::sealed_store::FLEET_WORKER;
+        let Err(error) = sealed_place(dir.path(), name) else {
+            panic!("accepted a host-reserved secret");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            format!("HostSealRefused: sealed secret `{name}` is host-reserved")
+        );
+    }
+
+    #[test]
+    fn dev_executable_serves_only_with_its_declared_sealed_right() {
+        use crate::launcher::session::{ResolvedRoom, ServingRoom, Status};
+        use crate::sealed_store::{self, Vault};
+
+        if std::env::var_os("HIRSEL_TEST_SEALED_STATE").is_none() {
+            let config = tempfile::tempdir().unwrap();
+            let mut child = hirsel_test_platform::process::command();
+            child
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("HIRSEL_TEST_SEALED_STATE", config.path());
+            hirsel_test_platform::process::run_exactly(
+                child,
+                "launcher::dev::images::tests::dev_executable_serves_only_with_its_declared_sealed_right",
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let image = sealed_place(work, "root_k").unwrap();
+        let digest = image.digest;
+        let vault = Vault::at(work);
+        vault
+            .init(hirsel_core_net::host_envelope::public(&[7; 32]).unwrap())
+            .unwrap();
+        let install = |name, byte| {
+            let sealed =
+                sealed_store::encrypt(name, 1, &vault.recipient().unwrap(), &[byte; 32]).unwrap();
+            vault.install(name, &sealed, false).unwrap();
+        };
+        install("other", 11);
+        let mut launcher = open(work);
+        launcher.supervisor.add_dev_member(
+            "g",
+            DevDirs {
+                workdir: work.into(),
+                store: work.into(),
+                assets: None,
+            },
+        );
+        launcher.supervisor.dev_trace = Some(
+            crate::dev_telemetry::Session::start(work, "test".into(), "g".into(), false).unwrap(),
+        );
+        let inspect =
+            r#"test -z "${HIRSEL_SECRET_RIGHTS+x}${XDG_CONFIG_HOME+x}" && ! ( : <&3 ) 2>/dev/null"#;
+        let mut probe = Image::dev_executable(
+            Path::new("/bin/sh"),
+            image.n_place,
+            vec!["-c".into(), inspect.into()],
+        )
+        .unwrap();
+        probe.sealed = image.sealed.clone();
+        let probe_digest = probe.digest;
+        launcher.objects.images.insert("g", probe);
+        launcher.objects.images.insert("g", image);
+        let mut rig = Rig { dir, launcher };
+        rig.bind();
+        let launch = |digest: [u8; 32], mode| {
+            let mut launch = child_launch(digest.to_vec(), mode);
+            launch.seat = None;
+            launch.place = None;
+            launch
+        };
+        let mut serve = serve_fixture(0, None);
+        serve.room = ServingRoom::Required(ResolvedRoom::Process);
+        let missing = launch(digest, Mode::Serving(1, serve.clone()));
+        let child = missing.child();
+        assert_eq!(
+            rig.ask(Request::Start(missing)),
+            [Event::Refused(
+                child,
+                Refusal::Spawn(io::Error::from_raw_os_error(libc::ENOENT).to_string())
+            )]
+        );
+        let mut run = |digest, mode| {
+            let request = launch(digest, mode);
+            let child = request.child();
+            rig.launcher.handle(Request::Start(request));
+            let events = rig.until(|events| {
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::Ended(c, _) | Event::Refused(c, _) if c == &child))
+            });
+            assert!(
+                events.iter().any(|e| matches!(e, Event::Ended(c, end) if c == &child && end.status == Status::Code(0))),
+                "{events:?}"
+            );
+        };
+        run(digest, Mode::Describe(attempt(2)));
+        run(digest, Mode::Preview(attempt(3), vec![]));
+        install("root_k", 22);
+        run(probe_digest, Mode::Describe(attempt(4)));
+        run(probe_digest, Mode::Preview(attempt(5), vec![]));
+        run(digest, Mode::Serving(2, serve));
     }
 
     #[test]

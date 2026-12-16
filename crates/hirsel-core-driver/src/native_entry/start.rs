@@ -497,7 +497,9 @@ pub mod launch_config {
     use hirsel_core_ids::launch::GrantKind;
     use hirsel_core_layout::ObjectFormat;
     use hirsel_core_net::{GrantRule, LaunchBinding, LaunchParameter, LaunchPlan, UnixDirection};
-    use hirsel_launch::{ELF_SECTION, MACHO_SEGMENT_SECTION, PlacesService, Services};
+    use hirsel_launch::{
+        ELF_SECTION, MACHO_SEGMENT_SECTION, PlacesService, SealedGrant, SealedSlot, Services,
+    };
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize)]
@@ -618,6 +620,37 @@ pub mod launch_config {
         }
     }
 
+    fn sealed_grants(parameters: &[LaunchParameter]) -> Vec<SealedGrant> {
+        use hirsel_core_net::{CredSource, SecretSource, bound_cred_grants, bound_secret_grants};
+        let secrets = bound_secret_grants(parameters)
+            .enumerate()
+            .filter_map(|(i, grant)| {
+                let grant = grant?;
+                let SecretSource::Sealed(name) = grant.source() else {
+                    return None;
+                };
+                Some(SealedGrant {
+                    slot: SealedSlot::Secret(i as u32),
+                    name: name.clone(),
+                    policy: grant.policy().text(),
+                })
+            });
+        let creds = bound_cred_grants(parameters)
+            .enumerate()
+            .filter_map(|(i, grant)| {
+                let grant = grant?;
+                let CredSource::Sealed(name) = grant.source() else {
+                    return None;
+                };
+                Some(SealedGrant {
+                    slot: SealedSlot::Cred(i as u32),
+                    name: name.clone(),
+                    policy: grant.policy().text(),
+                })
+            });
+        secrets.chain(creds).collect()
+    }
+
     /// What a launch of `plan` needs from its launcher, as a linked image's launch section
     /// records it.
     pub fn services(plan: &LaunchPlan) -> Services {
@@ -628,6 +661,7 @@ pub mod launch_config {
         })
         .expect("valid launch_config eval");
         Services {
+            sealed: sealed_grants(&plan.parameters),
             handover: evaluated.handover,
             cores: evaluated.cores,
             resolver: super::super::resolver::from_grants(
@@ -717,8 +751,14 @@ pub mod launch_config {
             ..Default::default()
         })?;
         let mut bytes = evaluated.launch_word.to_le_bytes().to_vec();
-        if evaluated.emit_services {
+        let sealed = if plan.place && plan.replay.is_none() {
+            sealed_grants(plan.parameters)
+        } else {
+            Vec::new()
+        };
+        if evaluated.emit_services || !sealed.is_empty() {
             let services = Services {
+                sealed,
                 handover: evaluated.handover,
                 cores: evaluated.cores,
                 resolver: ceiling,

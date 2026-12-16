@@ -49,7 +49,25 @@ impl Entry {
         entries
     }
     pub(crate) fn check_recipe(grants: &[GrantBinding]) -> io::Result<Vec<Self>> {
-        let entries = Self::recipe(grants);
+        Self::checked(Self::recipe(grants))
+    }
+    pub(crate) fn executable(grants: Vec<hirsel_launch::SealedGrant>) -> io::Result<Vec<Self>> {
+        use hirsel_launch::SealedSlot;
+        Self::checked(
+            grants
+                .into_iter()
+                .map(|grant| Self {
+                    label: match grant.slot {
+                        SealedSlot::Secret(i) => secret_rights::label(ENTRY_SECRET, i),
+                        SealedSlot::Cred(i) => secret_rights::label(ENTRY_CRED, i),
+                    },
+                    source: Source::Sealed(grant.name),
+                    policy: grant.policy,
+                })
+                .collect(),
+        )
+    }
+    fn checked(entries: Vec<Self>) -> io::Result<Vec<Self>> {
         for entry in &entries {
             if let Source::Sealed(name) = &entry.source
                 && crate::sealed_store::is_host_reserved(name)

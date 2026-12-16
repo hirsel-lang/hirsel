@@ -170,6 +170,9 @@ impl Stores {
     }
 
     fn cache_image(&self, assembly: [u8; 32], image: &Image) {
+        if matches!(image.artifact, Artifact::Executable { .. }) && !image.sealed.is_empty() {
+            return;
+        }
         if let Some(copy) = image.copy() {
             let mut resolved = self.resolved.lock().unwrap();
             if resolved.len() >= RESOLVED_CACHE_LIMIT && !resolved.contains_key(&assembly) {

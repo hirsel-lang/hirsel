@@ -49,8 +49,23 @@ pub struct PlacesService {
     pub seed: bool,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub enum SealedSlot {
+    Secret(u32),
+    Cred(u32),
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct SealedGrant {
+    pub slot: SealedSlot,
+    pub name: String,
+    pub policy: String,
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Services {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sealed: Vec<SealedGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<(u16, u16, bool)>,
     pub resolver: resolver::Ceiling,

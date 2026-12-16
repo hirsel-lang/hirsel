@@ -69,7 +69,7 @@ impl super::Image {
             super::Artifact::Executable {
                 path,
                 file: super::ImageFile::Verified(file),
-            } if self.sealed.is_empty() => super::Artifact::Executable {
+            } => super::Artifact::Executable {
                 path: path.clone(),
                 file: super::ImageFile::Verified(file.try_clone().ok()?),
             },
