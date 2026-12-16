@@ -6,19 +6,17 @@ use hirsel_sdk::Schema;
 use std::collections::BTreeSet;
 use std::io;
 
-mod attribution;
 pub mod descriptor;
 pub mod frame;
 mod link;
 pub mod operations;
 
-pub use attribution::RetainedSymbol;
 pub use hirsel_core_layout::{
     COMPUTE_WIRE_BYTES_DEFAULT as DEFAULT_WIRE_BYTES, COMPUTE_WIRE_BYTES_MAX as MAX_WIRE_BYTES,
 };
 pub use link::{
     ComputeKit, ComputeProfile, EngineDepth, LINK_PROFILE, LinkTools, ModuleBuild, ModuleLink,
-    ObjectCache, Observe, Units, has_f, link, link_module, validate_abi,
+    ObjectCache, Observe, RetainedSymbol, Units, has_f, link, link_module, validate_abi,
 };
 
 #[cfg(test)]

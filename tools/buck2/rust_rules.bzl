@@ -274,6 +274,7 @@ def _rust(rule, name, component = None, **attrs):
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}
     root = attrs.get("crate_root", "")
     programs = {
+        "crates/hirsel-compute/src/lib.rs": ["compute-map"],
         "crates/hirsel-core-driver/src/lib.rs": ["module-plan"],
         "crates/hirsel-cli-package/src/lib.rs": ["package-report"],
         "crates/hirsel-cli-launcher/src/lib.rs": ["suggestions"],
@@ -387,7 +388,7 @@ def _eval_producer(deps):
         exec_compatible_with = _compile_constraints("eval-package-producer"),
         target_compatible_with = ["root//tools/buck2:eval_generator"],
     )
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "diagnostic", "foreign_header", "interface_view", "suggestions", "test_report", "package_report", "release_manifest"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "compute_map", "diagnostic", "foreign_header", "interface_view", "suggestions", "test_report", "package_report", "release_manifest"]}
     common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
     std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     tests = ["core/core/tests/**", "core/std/tests/**"]

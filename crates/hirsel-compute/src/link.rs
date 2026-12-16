@@ -1,8 +1,7 @@
 //! The compute link: a closed module lowered through LLVM, one object per
 //! partition and the closing unit last, linked with the kit's runtime archive
 //! and admitted by the C and engine stack bounds.
-use super::attribution::{self, RetainedSymbol};
-use hirsel_core_ids::ContentHash;
+use hirsel_core_ids::{ContentHash, encoding};
 use hirsel_core_ir::{CodeRow, FuncId, Identity, Module, code_addresses, code_revision};
 use hirsel_llvm_lazy::core::compute;
 use std::collections::{BTreeMap, BTreeSet};
@@ -575,22 +574,23 @@ pub fn link(
     let wasm = std::fs::read(binary)?;
     let graph = validate_abi(&wasm, profile.memory_pages, packet_grants)?;
     let map = std::fs::read_to_string(map)?;
-    let names = attribution::code_functions(&map)?;
+    let parsed = parse_compute_map(&map, module, wasm.len() as u64, symbols.is_some())?;
     if packet_grants
-        && !names
+        && !parsed
+            .code_functions
             .iter()
-            .any(|name| name == "hirsel_runtime_stage_packet_open")
+            .any(|entry| entry.name == "hirsel_runtime_stage_packet_open")
     {
         return Err(io::Error::other(
             "compute kit lacks the browser packet-open runtime",
         ));
     }
-    if names.len() != graph.functions() {
+    if parsed.code_functions.len() != graph.functions() {
         return Err(io::Error::other(
             "compute linker map differs from the linked code",
         ));
     }
-    let data = attribution::data_addresses(&map)?;
+    let data: BTreeMap<String, u32> = parsed.data_addresses.into_iter().collect();
     let at = |name: &str| {
         data.get(name)
             .copied()
@@ -602,16 +602,20 @@ pub fn link(
         trace: at(compute::TRACE).ok().zip(at(compute::TRACE_COUNT).ok()),
         trace_cap: compute::TRACE_CAP,
     };
-    let functions = attribution::Functions::new(module);
-    let refused = |refusal| io::Error::other(stack_refusal(refusal, &names, module, &functions));
-    graph.deepest(abort(&names)).map_err(refused)?;
-    let engine = graph.engine(abort(&names)).map_err(refused)?;
+    let refused = |refusal| io::Error::other(stack_refusal(refusal, &parsed.code_functions));
+    graph
+        .deepest(abort(&parsed.code_functions))
+        .map_err(refused)?;
+    let engine = graph
+        .engine(abort(&parsed.code_functions))
+        .map_err(refused)?;
     let estimate = compute::classify::classify(module, compute::g0_options()).depth;
-    let depths = names
+    let depths = parsed
+        .code_functions
         .iter()
         .zip(engine.depth)
-        .filter_map(|(name, proven)| {
-            let function = functions.function(name)?;
+        .filter_map(|(entry, proven)| {
+            let function = FuncId(entry.function?);
             Some(EngineDepth {
                 function,
                 proven,
@@ -620,7 +624,7 @@ pub fn link(
         })
         .collect();
     if let Some(symbols) = symbols {
-        *symbols = attribution::symbols(&map, module, &functions, wasm.len())?;
+        *symbols = parsed.symbols;
     }
     Ok(ModuleLink {
         wasm,
@@ -632,34 +636,106 @@ pub fn link(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Section {
+    Code,
+    Data,
+}
+
+/// A named range from the linker map. Ranges can overlap for aliased symbols.
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RetainedSymbol {
+    section: Section,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    definition: Option<String>,
+    address: Option<u32>,
+    file_offset: Option<u32>,
+    bytes: u32,
+}
+
+#[derive(Debug, Eq, PartialEq, serde::Deserialize)]
+struct CodeFunction {
+    name: String,
+    function: Option<u32>,
+    definition: Option<String>,
+}
+
+#[derive(Debug, Eq, PartialEq, serde::Deserialize)]
+struct ParsedMap {
+    code_functions: Vec<CodeFunction>,
+    data_addresses: Vec<(String, u32)>,
+    symbols: Vec<RetainedSymbol>,
+}
+
+fn parse_compute_map(
+    map: &str,
+    module: &Module,
+    wasm_bytes: u64,
+    want_symbols: bool,
+) -> io::Result<ParsedMap> {
+    let link_symbols: Vec<(String, String)> = hirsel_core_ir::capture::link_symbols(module)
+        .into_iter()
+        .enumerate()
+        .map(|(i, symbol)| {
+            let definition = module.instances[module.functions[i].instance.index()]
+                .definition
+                .to_string();
+            (symbol, definition)
+        })
+        .collect();
+    parse_map_facts(map, wasm_bytes, want_symbols, &link_symbols)
+}
+
+fn parse_map_facts(
+    map: &str,
+    wasm_bytes: u64,
+    want_symbols: bool,
+    link_symbols: &[(String, String)],
+) -> io::Result<ParsedMap> {
+    let facts = encoding::encode_fixed(&(map, wasm_bytes, want_symbols, link_symbols))?;
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.compute-map.v1",
+        include_bytes!(concat!("../compute-map.", "ir")),
+        include_bytes!(concat!("../compute-map.", "digest")),
+        facts,
+    )
+    .map_err(io::Error::other)?;
+    encoding::read_fixed::<Result<ParsedMap, String>>(&bytes)?.map_err(io::Error::other)
+}
+
 /// Activations of the runtime abort renderer's recursion: `HIRSEL_ABORT_DEPTH`
 /// levels below the call at depth 0.
 const ABORT_DEPTH: u32 = 6;
 
 /// The one recursion a compute module may hold: the runtime abort renderer,
 /// which stops at [`ABORT_DEPTH`] levels. No D function recurses.
-fn abort(names: &[String]) -> impl Fn(&[u32]) -> Option<u32> + '_ {
+fn abort(names: &[CodeFunction]) -> impl Fn(&[u32]) -> Option<u32> + '_ {
     |members: &[u32]| {
         members
             .iter()
-            .all(|&f| matches!(names[f as usize].as_str(), "abort_value" | "abort_parts"))
+            .all(|&f| {
+                matches!(
+                    names[f as usize].name.as_str(),
+                    "abort_value" | "abort_parts"
+                )
+            })
             .then_some(ABORT_DEPTH + 1)
     }
 }
 
 fn stack_refusal(
     refusal: hirsel_core_contained::compile::StackRefusal,
-    names: &[String],
-    module: &Module,
-    functions: &attribution::Functions,
+    names: &[CodeFunction],
 ) -> String {
     use hirsel_core_contained::compile::{ENGINE_STACK_BUDGET, StackRefusal};
     let name = |f: u32| {
-        let name = &names[f as usize];
-        match functions.definition(name, module) {
-            Some(definition) => definition,
-            None if name == "hirsel_drop_dispatch" => "the drop glue".into(),
-            None => format!("runtime {name}"),
+        let entry = &names[f as usize];
+        match &entry.definition {
+            Some(definition) => definition.clone(),
+            None if entry.name == "hirsel_drop_dispatch" => "the drop glue".into(),
+            None => format!("runtime {}", entry.name),
         }
     };
     let names = |functions: &[u32]| {

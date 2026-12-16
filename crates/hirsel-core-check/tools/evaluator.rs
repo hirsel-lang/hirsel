@@ -118,6 +118,7 @@ fn main() -> io::Result<()> {
         let name = program.to_str().unwrap_or_default();
         let domain = match name {
             "suggestions" => "hirsel.suggestions.v1",
+            "compute_map" => "hirsel.compute-map.v1",
             "package_report" => "hirsel.package-report.v1",
             "release_manifest" => "hirsel.release-manifest.v1",
             "test_report" => "hirsel.test-report.v1",
