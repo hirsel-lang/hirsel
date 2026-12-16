@@ -2,6 +2,13 @@ use hirsel_core_ids::DefPath;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+/// Only report live progress to a terminal. Captured requests and pipes
+/// reserve stderr for diagnostics, including during a clean installation.
+pub fn interactive_progress() -> bool {
+    use std::io::IsTerminal as _;
+    !hirsel_guard::output::capturing() && std::io::stderr().is_terminal()
+}
+
 pub(super) struct Progress {
     current: Mutex<Option<Phase>>,
 }
@@ -53,7 +60,7 @@ pub(super) fn watch<T>(total: usize, stage: impl FnOnce(&Progress) -> T) -> T {
     };
     std::thread::scope(|scope| {
         let (stop, done) = mpsc::channel::<()>();
-        if !hirsel_guard::output::capturing() {
+        if interactive_progress() {
             let progress = &progress;
             let _ = std::thread::Builder::new()
                 .name("test-progress".into())

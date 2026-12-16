@@ -19,6 +19,12 @@ use std::time::Duration;
 mod docs;
 pub(super) use docs::examples;
 
+pub(super) fn report_preparation() {
+    if test_run::interactive_progress() {
+        eprintln!("hirsel test: preparing libraries and checking the package");
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Unmatched {
     pub filters: Vec<String>,

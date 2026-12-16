@@ -385,7 +385,7 @@ fn run_compiler_request(
     }
     let needs_rt = !test_schedule.no_rt(test_command, emit_recipe, output_kind);
     if test_command && !test_explain && needs_rt {
-        eprintln!("hirsel test: preparing libraries and checking the package");
+        test_command::report_preparation();
     }
     let mut meter = output::meter(metrics.is_some(), profile_front)?;
     let installed_std = output::installed_std_image(

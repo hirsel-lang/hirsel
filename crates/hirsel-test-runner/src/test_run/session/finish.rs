@@ -69,7 +69,10 @@ fn stage_units(
     let total = units.len();
     let mut cached = 0;
     let start = std::time::Instant::now();
-    eprintln!("hirsel test: checking pass cache and preparing native tests ({total} selected)");
+    let interactive = crate::test_run::interactive_progress();
+    if interactive {
+        eprintln!("hirsel test: checking pass cache and preparing native tests ({total} selected)");
+    }
     for (index, unit) in units.iter_mut().enumerate() {
         let _task = first_task.map(|first| law_report::task(first + index));
         let options = match std::mem::replace(&mut unit.phase, Phase::Done) {
@@ -112,17 +115,19 @@ fn stage_units(
             }
         }
     }
-    let pending = units
-        .iter()
-        .filter(|unit| matches!(unit.phase, Phase::Staged(_)))
-        .count();
-    if pending == 0 {
-        eprintln!("hirsel test: {cached}/{total} cached");
-    } else {
-        eprintln!(
-            "hirsel test: {cached}/{total} cached, staged {pending} in {:.1}s, building harnesses",
-            start.elapsed().as_secs_f64()
-        );
+    if interactive {
+        let pending = units
+            .iter()
+            .filter(|unit| matches!(unit.phase, Phase::Staged(_)))
+            .count();
+        if pending == 0 {
+            eprintln!("hirsel test: {cached}/{total} cached");
+        } else {
+            eprintln!(
+                "hirsel test: {cached}/{total} cached, staged {pending} in {:.1}s, building harnesses",
+                start.elapsed().as_secs_f64()
+            );
+        }
     }
     staged.objects.finish_staging();
     (all_staged, batch.then_some(staged.objects))

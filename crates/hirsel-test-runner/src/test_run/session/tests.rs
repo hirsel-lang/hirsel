@@ -140,6 +140,7 @@ fn report_single_outcome(
         laws: false,
         debug: None,
         rebindings: None,
+        compiler_args: Vec::new(),
         member: None,
         first_row: 0,
         plain_runtime: None,

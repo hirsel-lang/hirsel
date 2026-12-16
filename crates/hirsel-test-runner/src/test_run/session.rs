@@ -896,7 +896,9 @@ impl Units {
             };
             match result {
                 Ok(spec) => {
-                    if state.engine != Engine::Eval && (unit == 0 || (unit + 1).is_multiple_of(32))
+                    if state.engine != Engine::Eval
+                        && (unit == 0 || (unit + 1).is_multiple_of(32))
+                        && crate::test_run::interactive_progress()
                     {
                         eprintln!(
                             "hirsel test: running {}/{} {}",

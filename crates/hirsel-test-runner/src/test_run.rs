@@ -18,6 +18,7 @@ pub use launch::capture;
 mod laws;
 pub mod link_only;
 mod progress;
+pub use progress::interactive_progress;
 mod rebind_dir;
 mod replay;
 mod selection;
