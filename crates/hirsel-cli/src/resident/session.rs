@@ -158,3 +158,127 @@ pub(super) fn serve(session: hirsel_test_runner::test_run::TestSession) -> bool 
     let _ = send(&Answer::Exit(code.unwrap_or(101)));
     finished
 }
+
+pub(crate) const NO_RESIDENT_VARIABLE: &str = "HIRSEL_NO_RESIDENT";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize)]
+pub(super) enum Mode {
+    Disabled,
+    AutoConnectOnly,
+    AutoStart,
+}
+
+pub(super) struct Route {
+    pub(super) retryable: bool,
+    pub(super) is_test: bool,
+    pub(super) watch: bool,
+    pub(super) input: super::memo::Input,
+}
+
+fn route_eval<I: serde::Serialize, O: serde::de::DeserializeOwned>(input: &I) -> Option<O> {
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.resident-route.v1",
+        include_bytes!(concat!("../../resident-route.", "ir")),
+        include_bytes!(concat!("../../resident-route.", "digest")),
+        hirsel_core_ids::encoding::encode_fixed(input).ok()?,
+    )
+    .ok()?;
+    hirsel_core_ids::encoding::read_fixed(&bytes).ok()
+}
+
+pub(super) fn parse_mode(
+    no_resident: Option<&[u8]>,
+    buck_scratch: Option<&[u8]>,
+    test_cwd: Option<&[u8]>,
+    ci: Option<&[u8]>,
+    private_runtime: bool,
+) -> Result<Mode, String> {
+    route_eval(&(
+        0u8,
+        no_resident,
+        buck_scratch,
+        test_cwd,
+        ci,
+        private_runtime,
+    ))
+    .unwrap_or_else(|| Err("resident mode evaluator failed".to_owned()))
+}
+
+pub(super) fn mode() -> Result<Mode, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let vars = [
+        NO_RESIDENT_VARIABLE,
+        "BUCK_SCRATCH_PATH",
+        "HIRSEL_TEST_CWD",
+        "CI",
+    ]
+    .map(std::env::var_os);
+    parse_mode(
+        vars[0].as_deref().map(OsStrExt::as_bytes),
+        vars[1].as_deref().map(OsStrExt::as_bytes),
+        vars[2].as_deref().map(OsStrExt::as_bytes),
+        vars[3].as_deref().map(OsStrExt::as_bytes),
+        hirsel_host_tools::has_private_runtime_directory(),
+    )
+}
+
+pub(super) fn route(args: &[String]) -> Option<Route> {
+    use hirsel_cli_args::{Action, CompilerOption as Opt, EvalOption as EOpt, Invocation};
+    let Action::Invoke(invocation) = hirsel_cli_args::parse(args.iter().cloned()).ok()? else {
+        return None;
+    };
+    let (kind, name, positional, opts): (u8, &str, Option<&str>, Vec<(u8, &str)>) =
+        match &invocation {
+            Invocation::Eval(inv) => (
+                0,
+                "eval",
+                inv.positional.as_deref(),
+                inv.options
+                    .iter()
+                    .filter_map(|o| match o {
+                        EOpt::EvalDev => Some((1, "")),
+                        EOpt::EvalStore(_) => Some((2, "")),
+                        EOpt::InPackage(dir) => Some((3, dir.as_str())),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            Invocation::Compiler(inv) => (
+                1,
+                inv.command.name,
+                inv.positional.as_deref(),
+                inv.options
+                    .iter()
+                    .filter_map(|o| match o {
+                        Opt::Watch => Some((1, "")),
+                        Opt::Workspace => Some((2, "")),
+                        Opt::Remote(_) => Some((3, "")),
+                        Opt::Inputs(v) => Some((4, v.as_str())),
+                        Opt::Recipe(v) => Some((5, v.as_str())),
+                        Opt::Entry(v) => Some((6, v.as_str())),
+                        Opt::CodeStore(_) => Some((7, "")),
+                        Opt::Cc(_) => Some((8, "")),
+                        Opt::Grant(v) => Some((9, v.as_str())),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => return None,
+        };
+    let (retryable, is_test, watch, input_kind, first, second) =
+        route_eval::<_, Option<(bool, bool, bool, u8, String, Option<String>)>>(&(
+            1u8, kind, name, positional, opts,
+        ))??;
+    let input = match input_kind {
+        0 => super::memo::Input::Recipe(first),
+        1 => super::memo::Input::Manifest(std::path::PathBuf::from(first), second),
+        2 => super::memo::Input::Package(std::path::PathBuf::from(first), second),
+        _ => return None,
+    };
+    Some(Route {
+        retryable,
+        is_test,
+        watch,
+        input,
+    })
+}
