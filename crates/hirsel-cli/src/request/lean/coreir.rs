@@ -35,14 +35,14 @@ pub(super) fn write_residue(
             let bytes = render(std::mem::replace(facts, vec![4, 0]))?;
             file.write_all(&bytes).map_err(|e| e.to_string())
         };
-        let mut planned = residue::specialize_with_report(&linked, &roots, |row| {
+        let mut planned = residue::specialize_with_report(&linked, &roots, |row, outcome| {
             let site = row
                 .anchor
                 .and_then(|a| positions.position(&linked.items[a.item.index()], a.start))
                 .map(|(f, l, c)| (&f.path, u64::from(l), u64::from(c)));
             let name = linked.render_instance(linked.functions[row.function.index()].instance);
             let point = (name, row.headers, row.block, row.instruction, site);
-            let check = (row.kind, row.proven, row.fact, row.reason);
+            let check = (row.kind, row.proven, outcome.label(), row.fact, row.reason);
             write_fixed_vec(&mut facts, &(false, point, check)).map_err(|e| e.to_string())?;
             flush(&mut facts, false)
         })?;

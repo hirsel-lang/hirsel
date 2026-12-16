@@ -1,3 +1,4 @@
+use crate::decode::DecodeLimit;
 use crate::*;
 use body::{Facts, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,51 @@ pub struct Check<'a> {
     pub fact: String,
     pub proven: bool,
     pub reason: Option<&'static str>,
+    site: Option<usize>,
+}
+
+/// What planning did to a reported check. `Check::proven` stays the analysis
+/// verdict; a check can be implied yet retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// No removal was planned for this check.
+    Kept,
+    Removed,
+    Retained(Retained),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retained {
+    /// The removal verifier stopped at this bound before confirming the function.
+    Exhausted(DecodeLimit),
+    /// The removal verifier refused the function's input.
+    Invalid,
+    /// The removal verifier did not confirm this site.
+    Unverified,
+    /// The address descriptor is also evaluated at a site that keeps its check.
+    SharedAddress,
+    /// The rewritten function failed its facts check and was restored whole.
+    RolledBack,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Kept => "kept",
+            Self::Removed => "removed",
+            Self::Retained(Retained::Exhausted(limit)) => match limit {
+                DecodeLimit::Bytes { .. } => "exhausted:bytes",
+                DecodeLimit::Members { .. } => "exhausted:members",
+                DecodeLimit::Slots { .. } => "exhausted:slots",
+                DecodeLimit::Depth { .. } => "exhausted:depth",
+                DecodeLimit::Deadline => "exhausted:deadline",
+            },
+            Self::Retained(Retained::Invalid) => "invalid",
+            Self::Retained(Retained::Unverified) => "unverified",
+            Self::Retained(Retained::SharedAddress) => "shared-address",
+            Self::Retained(Retained::RolledBack) => "rolled-back",
+        }
+    }
 }
 
 fn headers(b: &Body) -> Vec<Vec<usize>> {
@@ -162,7 +208,24 @@ pub fn report<E>(
         |_, f| headers(f.b),
         |id, f, headers, block, at, s| {
             let anchor = at.map_or(f.b.blocks[block].anchor, |i| f.b.inst_anchors[i]);
+            // The planner rewrites the instruction itself, the definition of a
+            // branch condition, or only the last bound of an element address.
+            let site = match (at, &f.b.terminators[block]) {
+                (Some(i), _) => Some(i),
+                (None, Terminator::Branch { condition, .. }) => f.defs[condition.index()],
+                (None, _) => None,
+            };
+            let mut bounds = match at.map(|i| &f.b.insts[i]) {
+                Some(Inst::Address { address, .. }) => f.bounds[address.index()].len(),
+                _ => 0,
+            };
             checks::at(f, s, block, at, &failures, |kind, proven, fact| {
+                let site = if kind == "inline-bounds" {
+                    bounds -= 1;
+                    site.filter(|_| bounds == 0)
+                } else {
+                    site
+                };
                 emit(Check {
                     function: id,
                     headers: &headers[block],
@@ -174,6 +237,7 @@ pub fn report<E>(
                     kind,
                     fact,
                     proven,
+                    site,
                 })
             })
         },

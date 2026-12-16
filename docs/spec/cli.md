@@ -2981,10 +2981,24 @@ capture's recent history while the program runs.
 The residue command checks and links the named functions and writes a tab-separated
 report for their call closure. Each row identifies the function, enclosing natural
 loop headers, block, instruction or terminator, source location and condition.
-An empty header field denotes a site outside a natural loop. `implied` means the
-analysis establishes the condition at that site. `open` gives the fact still
-needed. The report includes source decisions and checks on failure or growth paths.
-The counts describe checked CoreIR before backend optimization.
+An empty header field denotes a site outside a natural loop. The status is the
+analysis result: `implied` means the analysis establishes the condition at that
+site, and `open` gives the fact still needed. The outcome is what the planner did
+with the check, independently of the status. `removed` means the planned CoreIR no
+longer performs it and `kept` means no removal was planned. A planned removal the
+check survived names its cause:
+
+| Outcome | Cause |
+|---|---|
+| `exhausted:BOUND` | The removal verifier stopped at its `bytes`, `members`, `slots`, `depth` or `deadline` bound, so the whole function keeps its checks. |
+| `invalid` | The removal verifier refused the function's input. |
+| `unverified` | The removal verifier did not confirm this site. |
+| `shared-address` | Another evaluation of the same address keeps its bounds check. |
+| `rolled-back` | The rewritten function failed its facts check and was restored whole. |
+
+A fast loop row has the outcome `versioned`. The report includes source decisions
+and checks on failure or growth paths. The counts describe checked CoreIR before
+backend optimization.
 
 See [live capture](profiling.md#linux-sampling), [tape replay](profiling.md#tape-replay),
 [memory and budgets](profiling.md#memory-and-budgets),

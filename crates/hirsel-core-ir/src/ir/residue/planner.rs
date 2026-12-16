@@ -1,6 +1,48 @@
 use super::*;
 use wf::facts::Removal as Rewrite;
 
+#[derive(Default)]
+pub(super) struct Ledger {
+    pub(super) proven: BTreeSet<(FuncId, Option<usize>)>,
+    pub(super) refused: BTreeMap<FuncId, &'static str>,
+    /// Rows a helper retarget inserted into a caller, as `(at, count)` in
+    /// application order.
+    pub(super) inserted: BTreeMap<FuncId, Vec<(usize, usize)>>,
+    sites: BTreeMap<(FuncId, usize), Outcome>,
+}
+
+impl Ledger {
+    fn record(&mut self, id: FuncId, site: usize, outcome: Outcome) {
+        let mut at = site;
+        for &(start, count) in self.inserted.get(&id).into_iter().flatten().rev() {
+            if at >= start + count {
+                at -= count;
+            } else if at >= start {
+                return;
+            }
+        }
+        self.sites.insert((id, at), outcome);
+    }
+
+    fn explain(&self, row: &mut Check<'_>) -> Outcome {
+        if !row.proven && matches!(row.kind, "guard" | "arithmetic" | "checked-arithmetic") {
+            if self.proven.contains(&(row.function, row.instruction)) {
+                row.proven = true;
+                row.reason = None;
+                row.fact.push_str(" (verified at every direct call)");
+                return Outcome::Removed;
+            }
+            if let Some(&why) = self.refused.get(&row.function) {
+                row.reason = Some(why);
+            }
+        }
+        row.site
+            .and_then(|at| self.sites.get(&(row.function, at)))
+            .copied()
+            .unwrap_or(Outcome::Kept)
+    }
+}
+
 fn decide(f: &Facts, s: &State, inst: &Inst) -> Option<Rewrite> {
     let b = f.b;
     match *inst {
@@ -80,7 +122,8 @@ pub(super) fn proven_arithmetic(
     ) || s.fits(f, op, left, right)
 }
 
-pub(super) fn rewrite(b: &mut Body, mut edits: BTreeMap<usize, Rewrite>) {
+/// Returns the element sites left checked because their descriptor is shared.
+pub(super) fn rewrite(b: &mut Body, mut edits: BTreeMap<usize, Rewrite>) -> Vec<usize> {
     // Descriptors are shared by all evaluations of an AddressId. Narrow one
     // only when the last projection is safe at every instruction that uses it.
     let mut candidates = BTreeSet::new();
@@ -94,7 +137,14 @@ pub(super) fn rewrite(b: &mut Body, mut edits: BTreeMap<usize, Rewrite>) {
             }
         }
     }
-    edits.retain(|_, edit| !matches!(edit, Rewrite::Element(address) if checked.contains(address)));
+    let mut shared = Vec::new();
+    edits.retain(|&at, edit| {
+        let keep = !matches!(edit, Rewrite::Element(address) if checked.contains(address));
+        if !keep {
+            shared.push(at);
+        }
+        keep
+    });
     for &address in candidates.difference(&checked) {
         let addr = &mut b.addresses[address.index()];
         let mut steps = addr.steps.get(&b.pools.steps).unwrap().to_vec();
@@ -241,6 +291,7 @@ pub(super) fn rewrite(b: &mut Body, mut edits: BTreeMap<usize, Rewrite>) {
         }
         block.insts = PoolRange::new(start as u32, (b.insts.len() - start) as u32);
     }
+    shared
 }
 
 /// `roots` names every external entry for a closed executable. Separately
@@ -254,24 +305,24 @@ pub fn specialize(m: &mut Module, roots: Option<&[FuncId]>) {
 pub fn specialize_with_report<E>(
     m: &Module,
     roots: &[FuncId],
-    mut emit: impl FnMut(Check<'_>) -> Result<(), E>,
+    mut emit: impl FnMut(Check<'_>, Outcome) -> Result<(), E>,
 ) -> Result<Module, E> {
     let mut planned = m.clone();
-    let outcome = specialize_program(&mut planned, Some(roots));
+    let ledger = specialize_program(&mut planned, Some(roots));
     report(m, roots, |mut row| {
-        outcome.explain(&mut row);
-        emit(row)
+        let outcome = ledger.explain(&mut row);
+        emit(row, outcome)
     })?;
     Ok(planned)
 }
 
-fn specialize_program(m: &mut Module, roots: Option<&[FuncId]>) -> helpers::Outcome {
+fn specialize_program(m: &mut Module, roots: Option<&[FuncId]>) -> Ledger {
     checked("specialize input", || wf::module(m));
-    let mut outcome = helpers::Outcome::default();
-    plan(m, roots, &mut outcome);
+    let mut ledger = Ledger::default();
+    plan(m, roots, &mut ledger);
     m.intern();
     checked("specialize output", || wf::specialized_module(m));
-    outcome
+    ledger
 }
 
 /// Plan a separately emitted unit whose view results are already specialized.
@@ -279,7 +330,7 @@ pub fn specialize_unit(m: &mut Module, imported: &crate::extent::ViewImports) {
     checked("specialize_unit input", || {
         wf::specialized_unit(m, imported)
     });
-    let edited = plan(m, None, &mut helpers::Outcome::default());
+    let edited = plan(m, None, &mut Ledger::default());
     let interned = m.intern();
     if edited || interned {
         checked("specialize_unit output", || {
@@ -296,12 +347,12 @@ pub(super) fn checked(pass: &str, verify: impl FnOnce() -> Result<(), String>) {
     }
 }
 
-fn plan(m: &mut Module, roots: Option<&[FuncId]>, outcome: &mut helpers::Outcome) -> bool {
+fn plan(m: &mut Module, roots: Option<&[FuncId]>, ledger: &mut Ledger) -> bool {
     let Ok(recipes) = hirsel_core_layout::compute(&m.types) else {
         return false;
     };
     if let Some(roots) = roots {
-        helpers::apply(m, roots, &recipes, outcome);
+        helpers::apply(m, roots, &recipes, ledger);
     }
     let mut edits = BTreeMap::<FuncId, BTreeMap<usize, Rewrite>>::new();
     bodies(
@@ -319,27 +370,56 @@ fn plan(m: &mut Module, roots: Option<&[FuncId]>, outcome: &mut helpers::Outcome
     )
     .unwrap_or_else(|never| match never {});
     let mut changed = false;
-    for (id, changes) in edits {
+    for (id, proposed) in edits {
         let sig_id = m.functions[id.index()].signature;
         let original = m.functions[id.index()].body.as_ref().unwrap();
-        let changes = wf::facts::verified_removals(
+        let sites: Vec<usize> = proposed.keys().copied().collect();
+        let verified = match wf::facts::try_removals(
             m,
             &m.signatures[sig_id.index()],
             original,
             &recipes,
-            changes,
-        );
-        if changes.is_empty() {
+            proposed,
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                let why = match error {
+                    wf::Error::Limit(limit) => Retained::Exhausted(limit),
+                    wf::Error::Invalid(_) | wf::Error::Own(_) => Retained::Invalid,
+                };
+                for at in sites {
+                    ledger.record(id, at, Outcome::Retained(why));
+                }
+                continue;
+            }
+        };
+        for &at in &sites {
+            if !verified.contains_key(&at) {
+                ledger.record(id, at, Outcome::Retained(Retained::Unverified));
+            }
+        }
+        if verified.is_empty() {
             continue;
         }
         let orig = original.clone();
-        rewrite(m.functions[id.index()].body.as_mut().unwrap(), changes);
+        let applied: Vec<usize> = verified.keys().copied().collect();
+        let shared = rewrite(m.functions[id.index()].body.as_mut().unwrap(), verified);
         let sig = &m.signatures[sig_id.index()];
         let body = m.functions[id.index()].body.as_ref().unwrap();
-        if wf::facts::check_body_facts(m, sig, body, &recipes).is_err() {
+        let result = if wf::facts::check_body_facts(m, sig, body, &recipes).is_err() {
             m.functions[id.index()].body = Some(orig);
+            Outcome::Retained(Retained::RolledBack)
         } else {
             changed = true;
+            Outcome::Removed
+        };
+        for at in applied {
+            let site = if shared.contains(&at) {
+                Outcome::Retained(Retained::SharedAddress)
+            } else {
+                result
+            };
+            ledger.record(id, at, site);
         }
     }
     changed

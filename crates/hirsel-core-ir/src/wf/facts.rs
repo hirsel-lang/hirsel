@@ -28,7 +28,7 @@ pub(super) use helpers::Part;
 use helpers::*;
 use lemmas::*;
 use live::EntryUse;
-pub(crate) use preop::{Removal, try_removals, verified_removals};
+pub(crate) use preop::{Removal, try_removals};
 use sizes::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

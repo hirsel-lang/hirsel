@@ -36,30 +36,20 @@ pub(super) fn boundaries(m: &Module, roots: &[FuncId]) -> Vec<Option<&'static st
     why
 }
 
-#[derive(Default)]
-pub(super) struct Outcome {
-    proven: BTreeSet<(FuncId, Option<usize>)>,
-    refused: BTreeMap<FuncId, &'static str>,
-}
-
-impl Outcome {
-    pub(super) fn explain(&self, row: &mut Check<'_>) {
-        if row.proven || !matches!(row.kind, "guard" | "arithmetic" | "checked-arithmetic") {
-            return;
-        }
-        if self.proven.contains(&(row.function, row.instruction)) {
-            row.proven = true;
-            row.reason = None;
-            row.fact.push_str(" (verified at every direct call)");
-        } else if let Some(&why) = self.refused.get(&row.function) {
-            row.reason = Some(why);
-        }
-    }
-}
-
 const EXHAUSTED: &str = "helper specialization budget exhausted";
 const UNKNOWN: &str = "caller bound unproven at the call";
 const STORAGE: &str = "current carrier or projected storage not verified";
+
+fn verifier_limit(limit: crate::decode::DecodeLimit) -> &'static str {
+    use crate::decode::DecodeLimit::*;
+    match limit {
+        Bytes { .. } => "helper verifier bytes budget exhausted",
+        Members { .. } => "helper verifier members budget exhausted",
+        Slots { .. } => "helper verifier slots budget exhausted",
+        Depth { .. } => "helper verifier depth budget exhausted",
+        Deadline => "helper verifier deadline exhausted",
+    }
+}
 
 struct Demand {
     edits: Edits,
@@ -386,11 +376,19 @@ fn variant(m: &mut Module, id: FuncId, demand: &Demand) -> Function {
     f
 }
 
-fn redirect(caller: &mut Body, at: usize, target: FuncId, f: &Function, demand: &Demand) {
+/// Returns the `(at, count)` of instructions inserted before the call.
+fn redirect(
+    caller: &mut Body,
+    at: usize,
+    target: FuncId,
+    f: &Function,
+    demand: &Demand,
+) -> Option<(usize, usize)> {
     let Inst::Call { call } = caller.insts[at] else {
         unreachable!("selected call indices are rewritten in descending order")
     };
     let i = call.index();
+    let mut inserted = None;
     if let Some((a, base, index)) = demand.element {
         let mut args = caller.calls[i]
             .args
@@ -457,10 +455,13 @@ fn redirect(caller: &mut Body, at: usize, target: FuncId, f: &Function, demand: 
             address: element,
             fail: None,
         });
+        let count = rows.len();
         insert(caller, at, rows, caller.inst_anchors[at]);
+        inserted = Some((at, count));
     }
     caller.calls[i].callee = Callee::Direct(target);
     caller.calls[i].signature = f.signature;
+    inserted
 }
 
 const MAX_SITES: usize = 16;
@@ -487,7 +488,7 @@ pub(super) fn apply(
     m: &mut Module,
     roots: &[FuncId],
     recipes: &[RecipeRow],
-    outcome: &mut Outcome,
+    ledger: &mut planner::Ledger,
 ) {
     if m.external_call_sites
         || m.pack_module
@@ -524,7 +525,7 @@ pub(super) fn apply(
             continue;
         }
         if !bounded(b, MAX_LEAF_ROWS) || sites.len() > MAX_SITES || attempts < sites.len() {
-            outcome.refused.insert(id, EXHAUSTED);
+            ledger.refused.insert(id, EXHAUSTED);
             continue;
         }
         let Some(d) = demand(b, &m.signatures[f.signature.index()]) else {
@@ -564,14 +565,14 @@ pub(super) fn apply(
             let sig = &m.signatures[caller.signature.index()];
             match wf::facts::try_removals(m, sig, &proof, recipes, edits.clone()) {
                 Ok(verified) if verified == edits => selected.entry(i).or_default().push(at),
-                Err(wf::Error::Limit(_)) => reason = EXHAUSTED,
+                Err(wf::Error::Limit(limit)) => reason = verifier_limit(limit),
                 Err(_) => reason = STORAGE,
                 _ => {}
             }
         }
         let n = selected.values().map(Vec::len).sum::<usize>();
         if n == 0 {
-            outcome.refused.insert(id, reason);
+            ledger.refused.insert(id, reason);
             continue;
         }
         let all = n == sites.len();
@@ -582,7 +583,7 @@ pub(super) fn apply(
                 b.insts.len() + b.blocks.len()
             };
         if cost > growth {
-            outcome.refused.insert(id, EXHAUSTED);
+            ledger.refused.insert(id, EXHAUSTED);
             continue;
         }
         // Build both sides off to the side. The original signature may be
@@ -597,10 +598,12 @@ pub(super) fn apply(
         let mut callers = Vec::new();
         for (i, ats) in selected {
             let mut candidate = m.functions[i].body.clone().unwrap();
-            for at in ats.into_iter().rev() {
-                redirect(&mut candidate, at, target, &fast, &d);
-            }
-            callers.push((i, candidate));
+            let inserted: Vec<_> = ats
+                .into_iter()
+                .rev()
+                .filter_map(|at| redirect(&mut candidate, at, target, &fast, &d))
+                .collect();
+            callers.push((i, candidate, inserted));
         }
         let old = if all {
             Some(std::mem::replace(&mut m.functions[id.index()], fast))
@@ -609,8 +612,11 @@ pub(super) fn apply(
             None
         };
         let fast = &m.functions[target.index()];
-        let changed = std::iter::once((fast.signature, fast.body.as_ref().unwrap()))
-            .chain(callers.iter().map(|(i, b)| (m.functions[*i].signature, b)));
+        let changed = std::iter::once((fast.signature, fast.body.as_ref().unwrap())).chain(
+            callers
+                .iter()
+                .map(|(i, b, _)| (m.functions[*i].signature, b)),
+        );
         if !wf::metering::check_bodies(m, changed).is_empty() {
             if let Some(old) = old {
                 m.functions[id.index()] = old;
@@ -619,12 +625,12 @@ pub(super) fn apply(
             }
             m.signatures.truncate(sizes.0);
             m.pointees.truncate(sizes.1);
-            outcome.refused.insert(id, STORAGE);
+            ledger.refused.insert(id, STORAGE);
             continue;
         }
         if all {
             for (&at, &edit) in &d.edits {
-                outcome
+                ledger
                     .proven
                     .insert((id, (edit == Removal::Arithmetic).then_some(at)));
             }
@@ -634,12 +640,17 @@ pub(super) fn apply(
                 [m.code_identity(id).0.as_slice()],
             );
             m.code_variants.insert(target, key);
-            outcome
+            ledger
                 .refused
                 .insert(id, "mixed callers retain the checked entry");
         }
-        for (i, body) in callers {
+        for (i, body, inserted) in callers {
             m.functions[i].body = Some(body);
+            ledger
+                .inserted
+                .entry(FuncId(i as u32))
+                .or_default()
+                .extend(inserted);
         }
         growth -= cost;
     }

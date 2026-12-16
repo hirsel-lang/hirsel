@@ -16,16 +16,6 @@ pub(crate) enum Removal {
 
 type Edits = BTreeMap<usize, Removal>;
 
-pub(crate) fn verified_removals(
-    m: &Module,
-    sig: &Signature,
-    b: &Body,
-    recipes: &[RecipeRow],
-    proposed: Edits,
-) -> Edits {
-    try_removals(m, sig, b, recipes, proposed).unwrap_or_default()
-}
-
 pub(crate) fn try_removals(
     m: &Module,
     sig: &Signature,
@@ -319,7 +309,7 @@ b0(v0: u64, v1: u64):
     fn check(m: &Module, edits: Edits) -> Edits {
         let b = m.functions[0].body.as_ref().unwrap();
         let recipes = hirsel_core_layout::compute(&m.types).unwrap();
-        verified_removals(m, &m.signatures[0], b, &recipes, edits)
+        try_removals(m, &m.signatures[0], b, &recipes, edits).unwrap()
     }
 
     #[test]

@@ -858,9 +858,9 @@ b2:
         ))
         .unwrap();
         let mut guards = Vec::new();
-        let planned = residue::specialize_with_report(&m, &[FuncId(0)], |row| {
+        let planned = residue::specialize_with_report(&m, &[FuncId(0)], |row, outcome| {
             if row.function == FuncId(1) && row.kind == "guard" {
-                guards.push((row.proven, row.reason));
+                guards.push((row.proven, row.reason, outcome));
             }
             Ok::<_, ()>(())
         })
@@ -868,10 +868,96 @@ b2:
         assert_eq!(guards.len(), 1);
         assert_eq!(guards[0].0, proven, "{actual}: {guards:?}");
         assert_eq!(
+            guards[0].2,
+            if proven {
+                residue::Outcome::Removed
+            } else {
+                residue::Outcome::Kept
+            }
+        );
+        assert_eq!(
             planned.signatures[planned.functions[1].signature.index()]
                 .params
                 .len(),
             if proven { 3 } else { 2 }
         );
+    }
+}
+
+#[test]
+fn residue_names_the_verifier_bound_that_retains_an_implied_check() {
+    use residue::{Outcome, Retained};
+    // The removal verifier admits 4096 slots and first charges instructions,
+    // blocks, then values: 4 + n, 6 and 7 + n here.
+    for padding in [0u64, 2100] {
+        let expected = if padding == 0 {
+            Outcome::Removed
+        } else {
+            Outcome::Retained(Retained::Exhausted(crate::decode::DecodeLimit::Slots {
+                used: 17 + 2 * padding,
+                limit: 4096,
+            }))
+        };
+        let inert: String = (0..padding)
+            .map(|i| format!("  v{}: u64 = const 0\n", 7 + i))
+            .collect();
+        let m = crate::text::parse(&format!(
+            "core v1
+sig g0 = (u64, u64) -> (u64)
+inst n0 = app@1/example/sum [] []
+fn f0 = n0 g0 {{
+b0(v0: u64, v1: u64):
+  v2: u64 = const 100
+  v3: bool = lt v0, v2
+  branch v3, b1, b3
+b1:
+  v4: bool = lt v1, v2
+  branch v4, b2, b3
+b2:
+  v5: u64, v6: bool = checked_add v0, v1
+{inert}  branch v6, b4, b5
+b3:
+  return v0
+b4:
+  raise bounds
+b5:
+  return v5
+}}
+"
+        ))
+        .unwrap();
+        let mut rows = Vec::new();
+        let planned = residue::specialize_with_report(&m, &[FuncId(0)], |row, outcome| {
+            if row.block == 2 {
+                rows.push((row.kind, row.instruction, row.proven, row.reason, outcome));
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("checked-arithmetic", Some(3), true, None, expected),
+                ("guard", None, true, None, expected),
+            ],
+            "padding {padding}"
+        );
+        let add = &planned.functions[0].body.as_ref().unwrap().insts[3];
+        let original = &m.functions[0].body.as_ref().unwrap().insts[3];
+        if expected == Outcome::Removed {
+            assert_eq!(
+                add,
+                &Inst::IntArith {
+                    result: ValueId(5),
+                    flag: None,
+                    op: ArithOp::Add,
+                    mode: ArithMode::Wrapping,
+                    left: ValueId(0),
+                    right: ValueId(1),
+                }
+            );
+        } else {
+            assert_eq!(add, original);
+        }
     }
 }

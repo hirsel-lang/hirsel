@@ -80,11 +80,12 @@ fn helper_proofs_matched() {
     ]);
     assert_eq!(dev, expected);
     let mut release = BTreeMap::new();
-    let planned =
-        residue::specialize_with_report(&program, &[names["probe"], names["public_read"]], |row| {
-            count(&program, row, &mut release)
-        })
-        .unwrap();
+    let planned = residue::specialize_with_report(
+        &program,
+        &[names["probe"], names["public_read"]],
+        |row, _| count(&program, row, &mut release),
+    )
+    .unwrap();
     expected.insert("private".into(), [1, 2]);
     assert_eq!(release, expected);
     wf::specialized_module(&planned).unwrap();
@@ -104,7 +105,7 @@ fn helper_proofs_variants_and_replay() {
     let (program, names) = SourceProgram::lower(spans::SOURCE, None);
     let roots = [names["probe"], names["public_read"]];
     let mut mixed = None;
-    let planned = residue::specialize_with_report(&program, &roots, |row| {
+    let planned = residue::specialize_with_report(&program, &roots, |row, _| {
         if row.function == names["mixed_read"] && row.kind == "guard" {
             mixed = row.reason;
         }
@@ -241,7 +242,7 @@ fn helper_proofs_keep_checked_entry_on_exhaustion_and_recursion() {
     );
     let (program, names) = SourceProgram::lower(&source, None);
     let mut why = None;
-    let planned = residue::specialize_with_report(&program, &[names["entry"]], |row| {
+    let planned = residue::specialize_with_report(&program, &[names["entry"]], |row, _| {
         if row.function == names["distance"] && row.kind == "arithmetic" {
             why = row.reason;
         }
@@ -314,7 +315,7 @@ fn rectangular_proofs() {
         "scan_cells",
     ];
     let mut totals = BTreeMap::<_, [usize; 4]>::new();
-    let planned = residue::specialize_with_report(&program, &roots.map(|n| names[n]), |row| {
+    let planned = residue::specialize_with_report(&program, &roots.map(|n| names[n]), |row, _| {
         if let Some(name) = roots
             .into_iter()
             .chain(["cell_at"])

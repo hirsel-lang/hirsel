@@ -374,10 +374,10 @@ fn prof_residue_publishes_checked_sites_and_preserves_output_on_refusal() {
     let mut lines = report.lines();
     assert_eq!(
         lines.next(),
-        Some("function\tloop_headers\tblock\tinstruction\tsite\tkind\tstatus\tfact")
+        Some("function\tloop_headers\tblock\tinstruction\tsite\tkind\tstatus\toutcome\tfact")
     );
     assert!(lines.any(|line| matches!(line.split('\t').collect::<Vec<_>>().as_slice(),
-        ["app@1/main/divide", "", block, instruction, site, kind, "open", fact]
+        ["app@1/main/divide", "", block, instruction, site, kind, "open", "kept", fact]
         if block.starts_with('b') && instruction.parse::<usize>().is_ok()
             && site.contains("main.hirsel:2:") && kind.ends_with("arithmetic") && fact.contains("!= 0")
     )), "{report}");
