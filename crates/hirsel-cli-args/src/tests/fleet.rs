@@ -17,3 +17,34 @@ fn fleet_revoke_takes_one_node() {
         assert!(parse(args).is_err(), "accepted {args:?}");
     }
 }
+
+#[test]
+fn fleet_execution_options_are_stage_specific_and_single_use() {
+    for (verb, flag) in [
+        ("execution-fence", "--group"),
+        ("authorize-execution", "--deployment"),
+        ("witness-execution", "--request"),
+    ] {
+        let args = ["fleet", verb, flag, "value", "--json"];
+        let Ok(Action::Invoke(crate::Invocation::Fleet(req))) =
+            crate::parse(args.map(str::to_owned))
+        else {
+            panic!()
+        };
+        assert_eq!(req.command.name, format!("fleet {verb}"));
+        for extra in [
+            flag,
+            "--key",
+            "--sign",
+            if flag == "--request" {
+                "--deployment"
+            } else {
+                "--request"
+            },
+        ] {
+            assert!(
+                crate::parse(args.into_iter().chain([extra, "value"]).map(str::to_owned)).is_err()
+            );
+        }
+    }
+}

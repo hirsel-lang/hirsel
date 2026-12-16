@@ -1,0 +1,180 @@
+type ExecutionObservation: codec {
+    token: Bytes,
+    candidate: Option[platform.operator.ExecutionCandidate],
+    request: Option[platform.operator.ExecutionRequest],
+}
+
+type AdmissionReceipt: codec {
+    commitment: Bytes,
+}
+
+fn execution_input[T: codec](text: String) -> Option[T] {
+    let format: std.json.Format[T] = result.unwrap(std.json.typed())
+    let Ok(take value) = std.json.from_string_in_scope(format, text) else {
+        return None
+    }
+    Some(take value)
+}
+
+fn execution_json[T: codec](value: T) -> Option[String] {
+    let format: std.json.Format[T] = result.unwrap(std.json.typed())
+    let mut line = string.new()
+    let mut scratch: Bytes = list.new()
+    if let Error(_) = std.json.push_typed(mut line, format, value, mut scratch) {
+        return None
+    }
+    Some(take line)
+}
+
+fn execution_token(text: String) -> Option[Bytes] {
+    let mut token: Bytes = list.new()
+    if !std.base64.decode(mut token, string.as_bytes(text)) || list.len(token) != 32 {
+        return None
+    }
+    Some(take token)
+}
+
+fn deployment_fields(pin: live.ExecutionDeployment) -> bool {
+    live.enrollment_fields(pin)
+        && live.external_endpoint(pin.bucket.endpoint)
+        && pin.bucket.name != ""
+        && pin.bucket.aws_region != ""
+        && string.byte_len(pin.candidate.group) <= 127
+        && match pin.predecessor {
+            Creation(id) => id == pin.policy.creation,
+            AdmittedThrough(head) => list.len(head) == 32,
+        }
+}
+
+fn request_fields(request: platform.operator.ExecutionRequest) -> bool {
+    let opening = view request.opening
+    live.policy_fields(request.policy)
+        && live.opening_fields(request)
+        && opening.term.domain != (0u64, 0u64)
+        && opening.term.incarnation > 0
+        && opening.term.group != ""
+        && string.byte_len(opening.term.group) <= 127
+        && opening.store_id != (0u64, 0u64)
+        && opening.store_id == request.policy.original
+        && list.len(opening.binding) == 32
+        && list.len(opening.release) == 32
+        && list.len(opening.executable) == 32
+}
+
+fn execution_ask(verb: String, fields: List[String]) -> Option[live.OperatorAsk] {
+    if verb == "execution-fence" && list.len(fields) == 2 {
+        let node = parse_bounded(fields[0], 0, 18446744073709551615)?
+        if fields[1] == "" || string.byte_len(fields[1]) > 127 {
+            return None
+        }
+        return Some(ExecutionFence(node, clone(fields[1])))
+    }
+    if verb == "authorize-execution" && list.len(fields) == 2 {
+        let token = execution_token(fields[0])?
+        let pin: live.ExecutionDeployment = execution_input(fields[1])?
+        if !deployment_fields(pin) {
+            return None
+        }
+        return Some(AuthorizeExecution(take token, take pin))
+    }
+    if verb != "witness-execution" || list.len(fields) != 5 {
+        return None
+    }
+    let node = parse_bounded(fields[0], 0, 18446744073709551615)?
+    let token = execution_token(fields[1])?
+    let request: platform.operator.ExecutionRequest = execution_input(fields[2])?
+    let mut raw: Bytes = list.new()
+    if !request_fields(request)
+        || !std.hex.decode(mut raw, string.as_bytes(fields[3]))
+        || list.len(raw) != 32 {
+        return None
+    }
+    let mut place_head = [0u8; 32]
+    for i in 0 .. 32u64 {
+        place_head[i] = raw[i]
+    }
+    let vacant: Option[(u64, u64)] = execution_input(fields[4])?
+    if let Some((first, last)) = vacant {
+        if first == 0 || first > last || last != request.opening.term.generation - 1 {
+            return None
+        }
+    }
+    let proof = live.ExecutionWitness(request: take request, place_head, vacant)
+    Some(WitnessExecution(node, take token, take proof))
+}
+
+fn execution_result(ask: live.OperatorAsk, answer: live.OperatorAnswer) -> Option[String] {
+    match (view ask, view answer) {
+        (ExecutionFence(_, group), ExecutionFenced(token, candidate, request)) => {
+            if list.len(token) != 32 {
+                return None
+            }
+            if let Some(found) = candidate {
+                if found.group != group || !live.candidate_fields(found) {
+                    return None
+                }
+            }
+            if let Some(pending) = request {
+                let Some(found) = candidate else {
+                    return None
+                }
+                if !request_fields(pending) || !live.matches_candidate(found, pending) {
+                    return None
+                }
+            }
+            execution_json(ExecutionObservation(
+                token: clone(token),
+                candidate: clone(candidate),
+                request: clone(request),
+            ))
+        },
+        (AuthorizeExecution(..), ExecutionAuthorized) => Some("{\"authorized\":true}"),
+        (WitnessExecution(..), ExecutionAdmitted(head)) if list.len(head) == 32 => {
+            execution_json(AdmissionReceipt(commitment: clone(head)))
+        },
+        _ => None,
+    }
+}
+
+fn ask_execution(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    verb: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut fields: List[String] = list.new()
+    for i in 2u64 .. args.len(argv) {
+        let Some(text) = argument(argv, i) else {
+            return Error(refuse(err, verb, "missing execution evidence", 64))
+        }
+        list.push(mut fields, take text)
+    }
+    let Some(question) = execution_ask(verb, fields) else {
+        return Error(refuse(err, verb, "invalid execution evidence or fence token", 64))
+    }
+    let line = match execution_exchange(n, c, question) {
+        Ok(take text) => take text,
+        Error((code, reason)) => return Error(refuse(err, verb, reason, code)),
+    }
+    stdout.write_line(out, line) ?=> |_| Exit(status: 75)
+    Ok(())
+}
+
+fn execution_exchange(
+    n: Net,
+    c: Clock,
+    question: live.OperatorAsk,
+) -> Result[String, (u8, String)] waits {
+    let Some(answer) = exchange(n, c, question) else {
+        return Error((75, "no complete reply from Fleet; reconcile before proceeding"))
+    }
+    if let ExecutionPending = answer {
+        return Error((1, "execution pending or refused; reconcile before proceeding"))
+    }
+    let Some(line) = execution_result(question, answer) else {
+        return Error((65, "unexpected Fleet execution reply; reconcile before proceeding"))
+    }
+    Ok(take line)
+}

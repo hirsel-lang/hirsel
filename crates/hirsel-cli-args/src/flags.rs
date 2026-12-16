@@ -278,6 +278,12 @@ flags! {
     FrontProvider ["--provider"] "NAME" => "Select a named DNS provider entry from host.certs.dns.";
     FrontManifest ["--manifest"] "PATH" => "Read front names from this manifest file or directory instead of positional NAME arguments.";
     Encrypted ["--encrypted"] => "Read a ciphertext envelope produced for this host and generation.";
+    ExecutionNode ["--node"] "N" => "Authenticated Fleet node number (decimal u64).";
+    ExecutionToken ["--token"] "BASE64" => "Latest 32-byte fence token in padded standard base64.";
+    ExecutionDeployment ["--deployment"] "JSON" => "Strict ExecutionDeployment with control, bucket, node, incarnation, candidate including registration and custody, policy including namespace and 32-byte all_inside, and predecessor (Creation or AdmittedThrough). Use decimal strings for u64 and padded base64 for bytes.";
+    ExecutionRequest ["--request"] "JSON" => "Strict ExecutionRequest with independently verified policy, opening and challenge. Use decimal strings for u64 and padded base64 for bytes.";
+    ExecutionHead ["--place-head"] "HEX" => "SHA-256 of the entire independently verified original Place head object, as 64 hex digits.";
+    ExecutionVacant ["--vacant"] "JSON" => "Supply null for adjacent generations or [\"FIRST\",\"LAST\"] for an independently proven inclusive vacancy.";
     FleetClass ["--class"] "PARAM@INC" => "Pin the class parameter and its positive incarnation in the group's Catalog.";
     FleetDays ["--days"] "DAYS" => "Retain history for a positive decimal u32 number of days.";
     FleetRequestId ["--request-id"] "U64" => "Decimal u64 request ID scoped to this class incarnation. Reuse only for the same days and scope.";

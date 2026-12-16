@@ -1,0 +1,220 @@
+const FIRST_TOKEN: String = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+
+const SECOND_TOKEN: String = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+
+const PLACE_HASH: String = "0101010101010101010101010101010101010101010101010101010101010101"
+
+@test
+fn execution_operator_rejects_incomplete_evidence() -> Result[(), ()] {
+    let pin = live.deployment_fixture(option.unwrap(execution_token(FIRST_TOKEN)))
+    let mut wrong = clone(pin)
+    list.truncate(mut wrong.policy.all_inside, 31)
+    let short = option.unwrap(execution_json(wrong))
+    assert(option.is_none(execution_ask("authorize-execution", [FIRST_TOKEN, short])))
+    wrong = clone(pin)
+    wrong.predecessor = AdmittedThrough(b"short")
+    assert(option
+        .is_none(execution_ask(
+        "authorize-execution",
+        [FIRST_TOKEN, option.unwrap(execution_json(wrong))],
+    )))
+    assert(option.is_none(execution_ask("authorize-execution", [FIRST_TOKEN, "{}"])))
+    assert(option
+        .is_none(execution_ask("authorize-execution", ["bad", option.unwrap(execution_json(pin))])))
+    let mut proof = live.execution_proof(pin)
+    let request = option.unwrap(execution_json(proof.request))
+    assert(option
+        .is_none(execution_ask(
+        "witness-execution",
+        ["1", SECOND_TOKEN, clone(request), PLACE_HASH],
+    )))
+    assert(option
+        .is_none(execution_ask(
+        "witness-execution",
+        ["1", SECOND_TOKEN, clone(request), "00", "null"],
+    )))
+    assert(option
+        .is_none(execution_ask(
+        "witness-execution",
+        ["1", SECOND_TOKEN, clone(request), PLACE_HASH, "[\"1\",\"2\"]"],
+    )))
+    proof.request.opening.term.generation = 3
+    let gap = option.unwrap(execution_json(proof.request))
+    let Some(
+        WitnessExecution(1, _, supplied),
+    ) = execution_ask(
+        "witness-execution",
+        ["1", SECOND_TOKEN, gap, PLACE_HASH, "[\"1\",\"2\"]"],
+    ) else {
+        fail("missing explicit vacancy")
+    }
+    assert(supplied.vacant == Some((1u64, 2u64)))
+    proof.request.policy.all_inside = b""
+    assert(option
+        .is_none(execution_ask(
+        "witness-execution",
+        ["1", SECOND_TOKEN, option.unwrap(execution_json(proof.request)), PLACE_HASH, "null"],
+    )))
+    Ok(())
+}
+
+fn socket_client(take job: (Net, Clock, live.OperatorAsk)) -> Result[String, (u8, String)] waits {
+    let (network, clock, take question) = take job
+    execution_exchange(network, clock, question)
+}
+
+fn send_execution(
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    verb: String,
+    fields: List[String],
+) -> Task[Result[String, (u8, String)]] {
+    let question = option.unwrap(execution_ask(verb, fields))
+    task.spawn(tasks, bytes 16777216, (network, clock, take question), socket_client)
+}
+
+@test
+fn execution_operator_socket(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let listener = result.unwrap(host.listen_unix(network, "fleet", "fleet.sock", 8u16))
+    let (to, from): (Sender[Request], Receiver[Request]) = channel.new(4u64)
+    let accepting = task.spawn(
+        tasks,
+        bytes 4194304,
+        Accepter(listener: take listener, placement: false, clock, to: take to),
+        accept_operators,
+    )
+    let (
+        take base,
+        cell,
+        take links,
+        take state,
+        take delivery,
+    ) = control_test_state(clock, clock, random)
+    let mut db = take base
+    let mut hub = take links
+    let mut control = take state
+    let mut deliveries = take delivery
+    let pin = live.deployment_fixture(deliveries.signer.public)
+    let proof = live.execution_proof(pin)
+    let deployment = option.unwrap(execution_json(pin))
+    let request = option.unwrap(execution_json(proof.request))
+    let key = (pin.node, clone(pin.candidate.group))
+    control.execution.external = Some(pin.control)
+    let mut first = string.new()
+    for stage in 0 .. 3u64 {
+        let expected: Option[platform.operator.ExecutionRequest] = if stage == 0 {
+            None
+        } else {
+            Some(clone(proof.request))
+        }
+        let approved: Option[live.ExecutionDeployment] = if stage == 0 {
+            None
+        } else {
+            Some(clone(pin))
+        }
+        map.insert(
+            mut control.execution.pending,
+            clone(key),
+            live.Enrollment(
+                incarnation: pin.incarnation,
+                fence: None,
+                candidate: Some(clone(pin.candidate)),
+                deployment: take approved,
+                request: clone(expected),
+            ),
+        )
+        let poll = send_execution(network, clock, tasks, "execution-fence", ["1", "scheduler"])
+        let Request(ask: take asked, output: take out) = result.unwrap(channel.receive(from))
+        let ExecutionFence(1, "scheduler") = view asked else {
+            fail("wrong slot")
+        }
+        let mut output = take out
+        let fenced = live.operator(mut control, mut deliveries, mut db, mut hub, cell, asked)
+        reply(mut output, fenced, clock)
+        let text = result.unwrap(result.unwrap(task.join(take poll)))
+        let seen: ExecutionObservation = option.unwrap(execution_input(text))
+        assert(seen.candidate == Some(clone(pin.candidate)) && seen.request == expected)
+        let mut token = string.new()
+        std.base64.encode(mut token, seen.token)
+        if stage == 0 {
+            first = clone(token)
+            let client = send_execution(
+                network,
+                clock,
+                tasks,
+                "authorize-execution",
+                [take token, clone(deployment)],
+            )
+            let Request(ask: take sent, output: take sink) = result.unwrap(channel.receive(from))
+            let AuthorizeExecution(held, actual) = view sent else {
+                fail("expected deployment")
+            }
+            assert(
+                held == seen.token && actual.control == pin.control && actual.bucket == pin.bucket,
+            )
+            assert(actual.node == 1 && actual.incarnation == 6 && actual.candidate == pin.candidate)
+            assert(actual.policy == pin.policy)
+            let Creation(id) = view actual.predecessor else {
+                fail("missing affirmative creation")
+            }
+            assert(id == pin.policy.creation)
+            let mut w = take sink
+            reply(mut w, ExecutionAuthorized, clock)
+            assert(result.unwrap(result.unwrap(task.join(take client))) == "{\"authorized\":true}")
+            continue
+        }
+        assert(token != first)
+        let stale = stage == 1
+        let supplied = if stale {
+            clone(first)
+        } else {
+            take token
+        }
+        let client = send_execution(
+            network,
+            clock,
+            tasks,
+            "witness-execution",
+            ["1", take supplied, clone(request), PLACE_HASH, "null"],
+        )
+        let Request(ask: take sent, output: take sink) = result.unwrap(channel.receive(from))
+        let WitnessExecution(1, held, actual) = view sent else {
+            fail("expected witness")
+        }
+        assert(
+            actual.request == proof.request
+                && actual.place_head == proof.place_head
+                && actual.vacant == None,
+        )
+        let mut w = take sink
+        if stale {
+            assert(held != seen.token)
+            let version = store.version(store.snapshot(db))
+            let refused = live.operator(mut control, mut deliveries, mut db, mut hub, cell, sent)
+            let ExecutionPending = view refused else {
+                fail("accepted stale fence")
+            }
+            assert(!map.contains(control.execution.pending, key))
+            assert(store.version(store.snapshot(db)) == version)
+            reply(mut w, refused, clock)
+            let Error((1, _)) = result.unwrap(task.join(take client)) else {
+                fail("missing refusal")
+            }
+        } else {
+            assert(held == seen.token)
+            let head = live.commit_socket_witness(mut db, control.tables, pin, actual)
+            reply(mut w, ExecutionAdmitted(clone(head)), clock)
+            let text = result.unwrap(result.unwrap(task.join(take client)))
+            let receipt: AdmissionReceipt = option.unwrap(execution_input(text))
+            assert(receipt.commitment == head)
+        }
+    }
+    let _ = task.cancel_join(take accepting)
+    Ok(())
+}

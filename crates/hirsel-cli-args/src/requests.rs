@@ -310,6 +310,12 @@ pub enum LeanOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FleetOption {
+    ExecutionNode(String),
+    ExecutionToken(String),
+    ExecutionDeployment(String),
+    ExecutionRequest(String),
+    ExecutionHead(String),
+    ExecutionVacant(String),
     GroupName(String),
     FleetClass(String),
     FleetDays(String),

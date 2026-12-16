@@ -76,6 +76,13 @@ fn generate_types(out: &mut String, label: &str, source: &str, mode: ParseMode, 
             continue;
         }
         let name = schema.name(item.root);
+        // The Fleet link carries these inner records as opaque Bytes through Ask and Answer.
+        if matches!(
+            name,
+            "ExecutionCandidate" | "ExecutionApproval" | "ExecutionRequest" | "ExecutionReply"
+        ) {
+            continue;
+        }
         if !names.is_empty() && !names.contains(&name) {
             continue;
         }

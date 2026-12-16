@@ -24,6 +24,7 @@ pub fn secret_state(selected: Option<&str>) -> Result<PathBuf, hirsel_cli_output
 }
 #[path = "tape_desk.rs"]
 pub mod desk;
+pub mod execution;
 pub mod helper_output;
 pub mod operators;
 pub(crate) mod pairing;

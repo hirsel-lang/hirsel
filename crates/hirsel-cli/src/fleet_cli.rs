@@ -115,6 +115,27 @@ fn valid_domain(label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn fleet_execution_routes_missing_evidence_to_input_refusal() {
+        use hirsel_cli_args::{Action, Invocation};
+        for verb in [
+            "execution-fence",
+            "authorize-execution",
+            "witness-execution",
+        ] {
+            let Action::Invoke(Invocation::Fleet(req)) = hirsel_cli_args::parse(
+                ["fleet", verb, "--state", "ctl", "--json"].map(str::to_owned),
+            )
+            .unwrap() else {
+                panic!()
+            };
+            assert!(matches!(
+                super::controller(req),
+                Ok(super::Outcome::Exit(2))
+            ));
+        }
+    }
+
+    #[test]
     fn fleet_invite_domain_bytes() {
         for label in ["a", "0", "0a-._z", &"z".repeat(63)] {
             assert!(super::valid_domain(label));
@@ -140,6 +161,14 @@ pub(crate) fn controller(
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     if hirsel_core_driver::working_sets::serving() {
         return Err("a resident compiler serves check, build, run and test requests only".into());
+    }
+    if matches!(
+        invocation.command.name,
+        "fleet execution-fence" | "fleet authorize-execution" | "fleet witness-execution"
+    ) {
+        return Ok(Outcome::Exit(
+            hirsel_cli_launcher::operator_cli::execution::run(invocation),
+        ));
     }
     if invocation.command.name == "fleet class-history" {
         return Ok(Outcome::Exit(
@@ -172,12 +201,18 @@ pub(crate) fn controller(
             FleetOption::Wait(limit) => wait = Some(Some(limit)),
             FleetOption::WaitErased => wait = Some(None),
             FleetOption::Json => json = true,
-            FleetOption::GroupName(_)
+            FleetOption::ExecutionNode(_)
+            | FleetOption::ExecutionToken(_)
+            | FleetOption::ExecutionDeployment(_)
+            | FleetOption::ExecutionRequest(_)
+            | FleetOption::ExecutionHead(_)
+            | FleetOption::ExecutionVacant(_)
+            | FleetOption::GroupName(_)
             | FleetOption::FleetClass(_)
             | FleetOption::FleetDays(_)
             | FleetOption::FleetRequestId(_)
             | FleetOption::Context(_) => {
-                return Err(format!("{name} does not accept class history options").into());
+                return Err(format!("{name} does not accept these operator options").into());
             }
             FleetOption::FleetNodes(_)
             | FleetOption::FleetPort(_)

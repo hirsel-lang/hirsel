@@ -1868,6 +1868,47 @@ new ID. A `busy` answer, a lost connection or an unrecognised reply carries no v
 leaves the effect `possible`: `next` is the same command with `--request-id`, and only that
 resend is safe.
 
+Execution approval uses the operator's private controller directory and its
+`fleet.sock`. Keep the enrollment and admission record outside the restore set.
+The commands accept inline strict typed JSON. Encode every u64 as a decimal
+string, each StoreId or domain as `["hi","lo"]`, and byte strings as standard
+padded base64. Except for the nonempty namespace, each byte string is 32 bytes.
+
+1. `hirsel fleet execution-fence --state DIR --node N --group NAME [--json]`
+   arms or polls the slot. Each poll invalidates the previous token. Under
+   `result`, `token` is single-use and `candidate` and `request` are nullable
+   observations. Wait for a candidate with no request. Compare every field
+   against independent deployment, original registration and live custody evidence.
+2. `hirsel fleet authorize-execution --state DIR --token BASE64 --deployment JSON [--json]`
+   takes `{control,bucket,node,incarnation,candidate,policy,predecessor}` before
+   opening. Pin the external control StoreId, exact bucket
+   `{endpoint,aws_region,name,prefix}`, node and authenticated link incarnation.
+   Supply the approved candidate
+   `{group,incarnation,place,registration,custody,original,activation,binding,release,executable}`
+   and policy `{namespace,original,creation,all_inside,authority}`. Use the original
+   Place StoreId, consumer-selected namespace and confinement digest, and the
+   independently enrolled Ed25519 assignment public key. Creation is SHA-256 of
+   `hirsel.execution.creation.v1`, one zero byte, registration and custody in
+   order. Supply `{"Creation":creation}` only with affirmative proof of genesis and
+   no admissions, otherwise `{"AdmittedThrough":commitment}` from the last
+   independently retained admission. Success returns `result.authorized=true`.
+3. Fence again until the request arrives. Independently verify the submitted
+   `{policy,opening,challenge}` including the fresh challenge and the exact opening
+   `{term,store_id,branch,version,activation,binding,release,executable,nonce}`.
+   The term is `{domain,group,incarnation,generation,prior_retired}`. Require
+   `prior_retired=true` and numeric branch zero. Verify live custody and current
+   descent from the original Place, then hash the complete binary object at
+   `PREFIX/place/P/head`. A digest alone cannot establish lineage.
+4. Persist the intended witness independently before running
+   `hirsel fleet witness-execution --state DIR --node N --token BASE64 --request JSON --place-head HEX --vacant JSON [--json]`.
+   Supply the SHA-256 as 64 hex digits and explicit `null` for adjacency or
+   `["FIRST","LAST"]` with independent proof of no admissions throughout the
+   inclusive gap. Retain the returned `result.commitment` as the next predecessor.
+   Admission records a durable decision. Delivery and consumer acceptance are
+   separate. A refusal or uncertain reply exits nonzero. Reconcile independently
+   before another attempt. Neither the response nor a co-restored file proves
+   continuity.
+
 `hirsel fleet class-history --group NAME@INC --class PARAM@INC --days DAYS --request-id U64 [--context NAME|/FILE] [--json]`
 sets [class history retention](fleet.md#class-history-retention) through the local
 controller. Both positive incarnations are required and checked against the pinned
