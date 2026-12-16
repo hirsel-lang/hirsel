@@ -2,6 +2,7 @@
 
 load("@prelude//:artifacts.bzl", "ArtifactGroupInfo")
 load("//tools/buck2:platforms.bzl", "special_budget")
+load("//tools/buck2:rust_rules.bzl", "GENERATED_MAPPED_SRCS")
 
 def _registry(ctx):
     out = ctx.actions.declare_output("vendor", dir = True)
@@ -27,11 +28,16 @@ def _check(ctx):
     stamp = ctx.actions.declare_output("checked")
     clang = ctx.attrs._clang[DefaultInfo].default_outputs[0]
     sysroot = ctx.attrs.sysroot[DefaultInfo].default_outputs[0]
+    mapped_srcs = ctx.actions.write_json("mapped-srcs.json", ctx.attrs.mapped_srcs)
     command = cmd_args(
         "/usr/bin/python3", ctx.attrs._script, "check", stamp.as_output(),
-        ctx.attrs._cargo, sysroot, clang, ctx.attrs._registry, ctx.attrs.triple,
+        ctx.attrs._cargo, sysroot, clang, ctx.attrs._registry, mapped_srcs, ctx.attrs.triple,
         ctx.attrs.check_args,
-        hidden = ctx.attrs.srcs + [f for dep in ctx.attrs.filegroups for f in dep[ArtifactGroupInfo].artifacts],
+        hidden = (
+            ctx.attrs.srcs +
+            list(ctx.attrs.mapped_srcs.values()) +
+            [f for dep in ctx.attrs.filegroups for f in dep[ArtifactGroupInfo].artifacts]
+        ),
     )
     ctx.actions.run(command, category = "apple_metadata_check", identifier = ctx.attrs.triple)
     return [DefaultInfo(default_output = stamp)]
@@ -40,6 +46,7 @@ apple_metadata_check = rule(impl = _check, attrs = {
     "triple": attrs.string(),
     "check_args": attrs.list(attrs.string()),
     "srcs": attrs.list(attrs.source()),
+    "mapped_srcs": attrs.dict(attrs.string(), attrs.source(), default = {}),
     "filegroups": attrs.list(attrs.dep(providers = [ArtifactGroupInfo])),
     "sysroot": attrs.exec_dep(),
     "_cargo": attrs.source(default = "root//tools/buck2:cargo-check-tool[bin/cargo]"),
@@ -50,6 +57,7 @@ apple_metadata_check = rule(impl = _check, attrs = {
 
 def apple_metadata_checks(targets):
     sources = native.glob([
+        "compiler/**",
         "crates/**",
         "core/core/**",
         "core/front/**",
@@ -91,6 +99,7 @@ def apple_metadata_checks(targets):
             triple = triple,
             check_args = args,
             srcs = sources,
+            mapped_srcs = GENERATED_MAPPED_SRCS,
             filegroups = [
                 "//crates/hirsel-llvm/bridge:compiler-source",
                 "//crates/hirsel-llvm-lazy/bridge:compiler-source",

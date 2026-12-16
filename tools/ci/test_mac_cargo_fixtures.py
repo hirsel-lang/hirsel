@@ -1,14 +1,19 @@
 """Unit tests for Mac Cargo mapped_srcs, decode component, and LLVM prefix staging."""
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
 
 import mac_native
+
+sys.path.insert(0, str(mac_native.ROOT / "tools/buck2"))
+import apple_action
 
 
 def _fake_llvm_sdk(root):
@@ -335,6 +340,111 @@ def _rust(rule, name, **attrs):
                 self.assertEqual(env["CC"], str(clang.absolute()))
                 self.assertEqual(env["CC_aarch64_apple_darwin"], str(clang.absolute()))
                 self.assertIn(f"-isysroot {sdk} -arch arm64 -fsanitize=address", env["CFLAGS_aarch64_apple_darwin"])
+
+    def test_apple_action_stages_mapped_srcs_in_isolated_workspace_without_mutating_repo(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo = root / "repo"
+            (repo / "crates/hirsel-core-eval/src").mkdir(parents=True)
+            (repo / "crates/hirsel-core-eval/src/sealed.rs").write_text("const X: &[u8] = include_bytes!(\"../evaluator.ir\");\n")
+            (repo / "crates/hirsel-core-eval/evaluator.ir").write_text("stale-repo-bytes")
+            (repo / "crates/hirsel-cli/src/app_bundle").mkdir(parents=True)
+            (repo / "crates/hirsel-cli/src/app_bundle/mod.rs").write_text("mod app_bundle;\n")
+            (repo / "crates/hirsel-other/src").mkdir(parents=True)
+            (repo / "crates/hirsel-other/src/lib.rs").write_text("pub fn ok() {}\n")
+            (repo / "buck-out/v2/art").mkdir(parents=True)
+            (repo / ".git").mkdir()
+            (repo / "Cargo.toml").write_text("[workspace]\n")
+
+            art_eval = repo / "buck-out/v2/art/evaluator.ir"
+            art_eval.write_text("buck-eval-ir")
+            art_seal = repo / "buck-out/v2/art/evaluator.seal"
+            art_seal.write_text("buck-eval-seal")
+            art_app = repo / "buck-out/v2/art/app-image.ir"
+            art_app.write_text("buck-app-ir")
+
+            workspace = root / "isolated-workspace"
+            apple_action.stage_workspace(
+                repo,
+                workspace,
+                {
+                    "crates/hirsel-core-eval/evaluator.ir": "buck-out/v2/art/evaluator.ir",
+                    "crates/hirsel-core-eval/evaluator.seal": str(art_seal),
+                    "crates/hirsel-cli/app-image.ir": "buck-out/v2/art/app-image.ir",
+                },
+            )
+
+            self.assertFalse((workspace / "buck-out").exists())
+            self.assertFalse((workspace / ".git").exists())
+            self.assertTrue((workspace / "crates/hirsel-core-eval/src").is_dir())
+            self.assertFalse((workspace / "crates/hirsel-core-eval/src").is_symlink())
+            self.assertFalse((workspace / "crates/hirsel-cli/src/app_bundle").is_symlink())
+            self.assertTrue((workspace / "crates/hirsel-other").is_symlink())
+
+            # Relative `..` traversal from nested source dirs must stay inside workspace.
+            self.assertEqual(
+                (workspace / "crates/hirsel-core-eval/src/../evaluator.ir").read_text(),
+                "buck-eval-ir",
+            )
+            self.assertEqual(
+                (workspace / "crates/hirsel-core-eval/src/../evaluator.seal").read_text(),
+                "buck-eval-seal",
+            )
+            self.assertEqual(
+                (workspace / "crates/hirsel-cli/src/app_bundle/../../app-image.ir").read_text(),
+                "buck-app-ir",
+            )
+            # Real repo tree must not be mutated.
+            self.assertEqual((repo / "crates/hirsel-core-eval/evaluator.ir").read_text(), "stale-repo-bytes")
+            self.assertFalse((repo / "crates/hirsel-core-eval/evaluator.seal").exists())
+            self.assertFalse((repo / "crates/hirsel-cli/app-image.ir").exists())
+
+            with self.assertRaises(ValueError):
+                apple_action.stage_workspace(repo, root / "bad1", {"../escape.ir": str(art_eval)})
+            with self.assertRaises(FileNotFoundError):
+                apple_action.stage_workspace(repo, root / "bad2", {"crates/x/a.ir": str(root / "missing.ir")})
+
+    def test_apple_action_check_runs_cargo_in_staged_workspace_and_uses_rust_rules_single_source(self):
+        apple_bzl = (mac_native.ROOT / "tools/buck2/apple_check.bzl").read_text(encoding="utf-8")
+        self.assertIn('load("//tools/buck2:rust_rules.bzl", "GENERATED_MAPPED_SRCS")', apple_bzl)
+        self.assertIn("mapped_srcs = GENERATED_MAPPED_SRCS", apple_bzl)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo = root / "repo"
+            (repo / "crates/hirsel-core-eval/src").mkdir(parents=True)
+            (repo / "crates/hirsel-core-eval/src/sealed.rs").write_text("")
+            art = root / "evaluator.ir"
+            art.write_text("sealed-bytes")
+            manifest = root / "mapped-srcs.json"
+            manifest.write_text(json.dumps({"crates/hirsel-core-eval/evaluator.ir": str(art)}))
+            out = root / "checked"
+            seen = {}
+
+            def fake_run(cmd, cwd=None, env=None):
+                seen["cmd"] = cmd
+                seen["cwd"] = Path(cwd)
+                seen["eval_ir"] = (Path(cwd) / "crates/hirsel-core-eval/src/../evaluator.ir").read_text()
+                seen["env"] = env
+                return type("Result", (), {"returncode": 0})()
+
+            old_cwd = Path.cwd()
+            os.chdir(repo)
+            try:
+                with patch.object(apple_action.subprocess, "run", side_effect=fake_run):
+                    rc = apple_action.check(
+                        out, root / "cargo", root / "sysroot", root / "clang", root / "registry",
+                        manifest, "aarch64-apple-darwin", "--workspace",
+                    )
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.read_text(), "aarch64-apple-darwin\n")
+            self.assertNotEqual(seen["cwd"], repo)
+            self.assertEqual(seen["eval_ir"], "sealed-bytes")
+            self.assertEqual(seen["env"]["HIRSEL_METADATA_CHECK"], "1")
+            self.assertFalse((repo / "crates/hirsel-core-eval/evaluator.ir").exists())
 
 
 if __name__ == "__main__":

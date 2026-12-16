@@ -265,6 +265,29 @@ def _component_deps(deps):
         fail("the component producer requires exactly one compiler identity")
     return [component_target(dep) if dep == identities[0] else dep for dep in deps]
 
+_PACKAGE_PROGRAMS = {
+    "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map", "compute-operations"],
+    "crates/hirsel-core-driver/src/lib.rs": ["module-plan", "compute-signature", "foreign-imports", "foreign-late-load", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config", "recipe-grants", "sim-boundary", "test-selection", "test-session-row"],
+    "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-add-options", "package-consent"],
+    "crates/hirsel-cli-launcher/src/lib.rs": ["aws-endpoint", "fleet-settings", "net-allowances", "saved-plan", "sizing-evidence", "source-tree", "suggestions", "operator-preview", "tape-report", "tape-verdict"],
+    "crates/hirsel-cli/src/lib.rs": ["app-image", "submission", "dev-classes", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "dns-providers", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "fleet-cli", "lean-bindings", "lean-audit", "lean-syntax", "lean-stmt-emit", "lean-expr-emit", "lean-extract", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-fix", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compute-parity-plan", "compiler-flags-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
+    "crates/hirsel-cli/src/lsp/unit_tests.rs": ["lsp-format"],
+    "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
+}
+
+_EVAL_MAPPED_SRCS = {
+    "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
+    "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
+    "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
+}
+
+GENERATED_MAPPED_SRCS = {
+    root.split("/src/")[0] + "/" + program + extension: "//:" + program + "-package" + suffix
+    for root, programs in _PACKAGE_PROGRAMS.items()
+    for program in programs
+    for suffix, extension in [("", ".ir"), ("[digest]", ".digest")]
+} | {dest: target for target, dest in _EVAL_MAPPED_SRCS.items()}
+
 def _rust(rule, name, component = None, **attrs):
     if name in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
         attrs["labels"] = attrs.get("labels", []) + ["hirsel_fault_laws"]
@@ -275,15 +298,7 @@ def _rust(rule, name, component = None, **attrs):
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}
     root = attrs.get("crate_root", "")
-    programs = {
-        "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map", "compute-operations"],
-        "crates/hirsel-core-driver/src/lib.rs": ["module-plan", "compute-signature", "foreign-imports", "foreign-late-load", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config", "recipe-grants", "sim-boundary", "test-selection", "test-session-row"],
-        "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-add-options", "package-consent"],
-        "crates/hirsel-cli-launcher/src/lib.rs": ["aws-endpoint", "fleet-settings", "net-allowances", "saved-plan", "sizing-evidence", "source-tree", "suggestions", "operator-preview", "tape-report", "tape-verdict"],
-        "crates/hirsel-cli/src/lib.rs": ["app-image", "submission", "dev-classes", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "dns-providers", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "fleet-cli", "lean-bindings", "lean-audit", "lean-syntax", "lean-stmt-emit", "lean-expr-emit", "lean-extract", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-fix", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compute-parity-plan", "compiler-flags-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
-        "crates/hirsel-cli/src/lsp/unit_tests.rs": ["lsp-format"],
-        "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
-    }.get(root)
+    programs = _PACKAGE_PROGRAMS.get(root)
     if programs:
         directory = root.split("/src/")[0]
         attrs["mapped_srcs"] = {
@@ -296,11 +311,7 @@ def _rust(rule, name, component = None, **attrs):
     if attrs.get("crate_root") == "crates/hirsel-core-eval/src/lib.rs":
         attrs["mapped_srcs"] = select({
             "root//tools/buck2:eval_generator": {},
-            "DEFAULT": {
-                "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
-                "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
-                "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
-            },
+            "DEFAULT": _EVAL_MAPPED_SRCS,
         })
         attrs["rustc_flags"] = attrs["rustc_flags"] + select({
             "root//tools/buck2:eval_generator": ["--cfg=eval_package_producer"],
