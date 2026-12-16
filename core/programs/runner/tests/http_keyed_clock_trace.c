@@ -18,6 +18,7 @@ HirselCoreHostOutcome __wrap_hirsel_core_provide_clock(
     HirselCoreHostOutcome result = __real_hirsel_core_provide_clock(context, mono, wall, site);
     if (result.status == 0) {
         if (count == sizeof(clocks) / sizeof(clocks[0])) abort();
+        fprintf(stderr, "provided %zu %" PRIu64 "\n", count, wall);
         clocks[count++] = result.value;
         if (mono == 37470) trace_pack_reads = 1;
     }

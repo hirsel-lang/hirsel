@@ -98,13 +98,12 @@ def fixture(work, compiler, cc, runtime):
 
 
 def keyed_claim_rebuild(work, compiler, runtime, engine, cc):
-    work.mkdir()
     source, libraries = runner_fixture_sources(work, compiler)
     directory = work / "disk"
     directory.mkdir()
     command = [
         compiler, "build", source, "--entry", "runner@1/runner/keyed_http_claim_deploy",
-        "--backend", engine, "--libraries", libraries, "--set", "build.recording=true",
+        "--backend", engine, "--libraries", libraries, "--source-std", "--set", "build.recording=true",
         "--cc", cc, '--set', 'build.root_limit=67108864', "--dir", directory,
         "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks", "--grant", NET,
     ]
@@ -212,8 +211,11 @@ def test_stderr(outputs, test):
 def check_keyed_clock(test, stderr):
     name = test["definition"].rsplit("/", 1)[-1]
     events = []
+    webhook_clocks = []
     for line in stderr.splitlines():
         fields = line.split()
+        if fields and fields[0] == "provided" and int(fields[2]) == WEBHOOK_WALL_MS:
+            webhook_clocks.append(int(fields[1]))
         if fields and fields[0] in ("wall", "mono", "sleep"):
             kind, clock, value = fields
             events.append((kind, int(clock), int(value)))
@@ -226,12 +228,13 @@ def check_keyed_clock(test, stderr):
     elif name in STORE_WALL_READS:
         expect_wall_reads(name, events, STORE_WALL_READS[name])
     elif name == "keyed_http_webhook_history":
+        _, response, freshness = webhook_clocks
         expected_freshness = [WEBHOOK_WALL_MS, WEBHOOK_WALL_MS, 1614265630999,
                               1614265631000, *([WEBHOOK_WALL_MS] * 7)]
-        expect_wall_reads(name, (e for e in events if e[1] == 1),
-                          [("Date", 1, WEBHOOK_WALL_MS)] * 20)
-        expect_wall_reads(name, (e for e in events if e[1] == 2),
-                          [("freshness", 2, value) for value in expected_freshness])
+        expect_wall_reads(name, (e for e in events if e[1] == response),
+                          [("Date", response, WEBHOOK_WALL_MS)] * 20)
+        expect_wall_reads(name, (e for e in events if e[1] == freshness),
+                          [("freshness", freshness, value) for value in expected_freshness])
     elif name == "quiet_reopen_recovers_bound_claims_once":
         interval = 10**9
         arms = []
@@ -256,11 +259,13 @@ def keyed_clock_linker(work):
     return wrapper
 
 
-def keyed_replay(compiler, runtime, engine, cc, work):
+def keyed_replay(compiler, runtime, engine, cc, work, part):
     for package, cases in KEYED_REPLAY_CASES.items():
+        if part not in ("all", package):
+            continue
         command = [compiler, "test", RUNNER.parent / package, "--libraries", ROOT / "core",
-                   "--backend", engine, "--replay", "--rerun", "--cc", cc, "-j", "1", "--json",
-                   "--test-outputs", work / "test-outputs" / package]
+                   "--backend", engine, "--source-std", "--replay", "--rerun", "--cc", cc, "-j", "1", "--json",
+                   "--test-timeout", "300", "--test-outputs", work / "test-outputs" / package]
         if runtime is not None:
             command.extend(["--runtime", runtime])
         names = {f"{package}@1/{package}/{name}" for name in cases}
@@ -271,7 +276,8 @@ def keyed_replay(compiler, runtime, engine, cc, work):
         for test in laws:
             check_keyed_clock(test, test_stderr(work / "test-outputs" / package, test))
         print(f"{engine} {package} | {len(laws)} keyed replay laws")
-    keyed_claim_rebuild(work, compiler, runtime, engine, cc)
+    if part in ("all", "deploy"):
+        keyed_claim_rebuild(work, compiler, runtime, engine, cc)
 
 
 def delivery_linker(work):
@@ -291,10 +297,13 @@ def delivery_linker(work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", required=True, type=Path)
-    parser.add_argument("--runtime", type=Path, help="ordinary runtime for an uninstalled compiler")
-    parser.add_argument("--keyed-replay", action="store_true")
-    parser.add_argument("--record-runtime", type=Path)
+    install = os.environ.get("HIRSEL_RUNNER_TEST_INSTALL")
+    compiler = Path(install) / "hirsel" if install else os.environ.get("HIRSEL_HTTP_COMPILER")
+    parser.add_argument("--compiler", required=not compiler, type=Path, default=compiler)
+    parser.add_argument("--runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_ARCHIVE"),
+                        help="ordinary runtime for an uninstalled compiler")
+    parser.add_argument("--keyed-replay", nargs="?", const="all", choices=("all", *KEYED_REPLAY_CASES, "deploy"))
+    parser.add_argument("--record-runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_RECORD_ARCHIVE"))
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     prepared_llvm = ROOT / "tools/buck2/toolchains/llvm-files"
@@ -308,10 +317,11 @@ def main():
         with tempfile.TemporaryDirectory(prefix="hirsel-http-keyed-") as temp:
             cc = keyed_clock_linker(Path(temp))
             with ThreadPoolExecutor(max_workers=2) as pool:
-                jobs = [pool.submit(keyed_replay, compiler, runtime, engine, cc, Path(temp) / engine)
+                jobs = [pool.submit(keyed_replay, compiler, runtime, engine, cc, Path(temp) / engine, args.keyed_replay)
                         for engine in ("cranelift", "llvm")]
-                for job in jobs:
-                    job.result()
+                errors = [error for job in jobs if (error := job.exception())]
+                if errors:
+                    raise ExceptionGroup("keyed replay failed", errors)
         return
     if args.record_runtime:
         parser.error("--record-runtime requires --keyed-replay")
@@ -321,7 +331,8 @@ def main():
         cc = delivery_linker(work)
         verdict = run([
             compiler, "test", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
-            "--libraries", ROOT / "core", "--filter", "/test_l15", "--cc", cc, "-o", work / "l15-programs", "-j", "4", "--json", "--rerun",
+            "--libraries", ROOT / "core", "--exact", "runner@1/runner/test_l15", "--cc", cc,
+            "-o", work / "l15-programs", "-j", "2", "--json", "--rerun", "--test-timeout", "300",
             "--test-outputs", work / "l15-outputs",
         ], expected=3, json_output=True)
         test, = executed_laws(verdict, {"runner@1/runner/test_l15"})
@@ -330,7 +341,8 @@ def main():
         print("L15 | 3 body runs, bounded expiry and retirement")
         joined = run([
             compiler, "test", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
-            "--libraries", ROOT / "core", "--filter", "/keyed_http_join_on_cold_read", "--cc", cc, "-o", work / "l17-programs", "-j", "4", "--json", "--rerun",
+            "--libraries", ROOT / "core", "--exact", "runner@1/runner/keyed_http_join_on_cold_read", "--cc", cc,
+            "-o", work / "l17-programs", "-j", "2", "--json", "--rerun", "--test-timeout", "300",
             "--test-outputs", work / "l17-outputs",
         ], expected=2, json_output=True)
         test, = executed_laws(joined, {"runner@1/runner/keyed_http_join_on_cold_read"})

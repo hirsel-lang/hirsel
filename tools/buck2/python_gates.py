@@ -3,12 +3,30 @@
 import ast
 import tomllib
 
+from runner_gates import RUNNER_PLACES_ENV, WORKSPACE
 from starlark_emit import Raw, call, starlark
 
 
 def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-source-updates", script="tools/tests/source_updates.py",
                             data=[], host=True, needs_llvm=False, files_env={"HIRSEL_PREPARED_INSTALL": "//:hirsel-repro"}))
+    out.append("\n" + call("hirsel_script_test", name="test-runner-subscriptions",
+                            script="core/programs/runner/models/subs_model.py", needs_llvm=False,
+                            data=["core/programs/runner/models/shared_views.py"]))
+    for part in ("delivery", "runner", "store", "deploy"):
+        name = "core-runner-http-" + ("delivery" if part == "delivery" else f"keyed-{part}")
+        args = [] if part == "delivery" else ["--keyed-replay", part]
+        files = ({"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"} if part == "delivery" else
+                 {"HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic"})
+        if part == "runner":
+            files["HIRSEL_RUNNER_TEST_INSTALL"] = RUNNER_PLACES_ENV["HIRSEL_RUNNER_TEST_INSTALL"]
+        else:
+            files["HIRSEL_HTTP_COMPILER"] = "//:hirsel-cli-bin-hirsel"
+        out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/runner_http_delivery_test.py",
+                                host=True, native_tools=True, args=args, files_env=files,
+                                data=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", '
+                                         '"core/programs/runner/tests/http_*_trace.c", '
+                                         '"crates/hirsel-core-rt/include/**", ' + WORKSPACE + '])')))
     exporter = {"HIRSEL_CONFIG_EXPORTER": "//:hirsel-config-export-bin-hirsel-config-export"}
     perf_feed = ["tools/perf-board", "tools/perf_board/catalog.py", "tools/perf_board/store.py", "tools/perf_board/wire.py",
                  "tools/perf_board/projection.py", "tools/perf_board/reader.py",
