@@ -32,8 +32,8 @@ pub(crate) fn configured() -> Result<Option<Coordinates>, Error> {
     let bucket = bucket.ok_or_else(|| missing(2))?;
     let prefix = prefix.unwrap_or_default();
     let coordinates = Coordinates::fleet(&endpoint, &region, &bucket, &prefix)?;
-    if super::aws_endpoint::endpoint_class(&coordinates.endpoint, &coordinates.region)
-        == super::aws_endpoint::EndpointClass::Refused
+    if crate::aws_endpoint_class(&coordinates.endpoint, &coordinates.region)?
+        == crate::AwsEndpointClass::Refused
     {
         return Err("unsupported AWS S3 endpoint for the configured Fleet region".into());
     }
@@ -206,5 +206,22 @@ mod tests {
             "a control writer sharing the Place writer's key was accepted"
         );
         super::scoped(&credential("AKIAPLACE"), &credential("AKIACONTROL")).unwrap();
+    }
+
+    #[test]
+    fn sealed_aws_endpoint_classifier_routes_aws_other_and_refused() {
+        use crate::{AwsEndpointClass, aws_endpoint_class};
+        assert_eq!(
+            aws_endpoint_class("https://s3.us-east-1.amazonaws.com", "us-east-1").unwrap(),
+            AwsEndpointClass::Aws
+        );
+        assert_eq!(
+            aws_endpoint_class("https://fly.storage.tigris.dev", "auto").unwrap(),
+            AwsEndpointClass::Other
+        );
+        assert_eq!(
+            aws_endpoint_class("https://s3.us-west-2.amazonaws.com", "us-east-1").unwrap(),
+            AwsEndpointClass::Refused
+        );
     }
 }

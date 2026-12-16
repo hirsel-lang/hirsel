@@ -10,7 +10,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(crate) mod aws_endpoint;
 pub mod bounds;
 pub mod bucket;
 pub mod class_history;

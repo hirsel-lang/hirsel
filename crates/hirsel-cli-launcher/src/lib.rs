@@ -33,6 +33,30 @@ pub mod toolchain;
 use hirsel_core_ids::{DefPath, encoding};
 use std::io;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AwsEndpointClass {
+    Aws,
+    Other,
+    Refused,
+}
+
+pub(crate) fn aws_endpoint_class(endpoint: &str, aws_region: &str) -> io::Result<AwsEndpointClass> {
+    let facts = encoding::encode_fixed(&(endpoint, aws_region))?;
+    let bytes = hirsel_core_eval::validate::run_program(
+        "hirsel.aws-endpoint.v1",
+        include_bytes!(concat!("../aws-endpoint.", "ir")),
+        include_bytes!(concat!("../aws-endpoint.", "digest")),
+        facts,
+    )
+    .map_err(io::Error::other)?;
+    match bytes.as_slice() {
+        [0] => Ok(AwsEndpointClass::Aws),
+        [1] => Ok(AwsEndpointClass::Other),
+        [2] => Ok(AwsEndpointClass::Refused),
+        _ => Err(io::Error::other("invalid aws endpoint classification")),
+    }
+}
+
 // Both replay and compiler requests use this pinned program. Only a
 // successful library lookup returns a record. All misses return a message.
 fn suggestion(facts: Vec<u8>) -> io::Result<Vec<u8>> {
