@@ -634,12 +634,13 @@ pub unsafe extern "C" fn hirsel_core_places_call(
                 ..Outcome::default()
             };
         }
-        // Tag 7 (`RESOLVE_CUT`) and selector 3 (`ForkAt::Cut`) are not taped and fail
-        // closed with `Unavailable` under recording before any frame is sent.
         #[cfg(feature = "record")]
         {
             let provider = *entry::hirsel_core_capability_provider(context, grant);
-            if hirsel_rt_kernel::recording::owns(&provider) && fork::cut_surface_request(request) {
+            if hirsel_rt_kernel::recording::owns(&provider)
+                && (matches!(request.first(), Some(&PUBLISH | &STAGE_ASSETS))
+                    || fork::cut_surface_request(request))
+            {
                 return Outcome {
                     value: u64::from(UNAVAILABLE),
                     ..Outcome::default()

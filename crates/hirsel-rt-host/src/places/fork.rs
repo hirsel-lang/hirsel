@@ -312,7 +312,11 @@ pub fn check_cut_recording_refusal(
     assert!(cut_surface_request(&ensure_cut));
     assert!(!cut_surface_request(&ensure_latest));
 
-    for request in [&resolve_latest, &ensure_cut] {
+    let mut publish = vec![super::PUBLISH];
+    put_field(&mut publish, &[0; 32]);
+    let mut stage = vec![super::STAGE_ASSETS];
+    put_field(&mut stage, &[0; 17]);
+    for request in [&resolve_latest, &ensure_cut, &publish, &stage] {
         let view = View {
             data: request.as_ptr(),
             len: request.len(),
