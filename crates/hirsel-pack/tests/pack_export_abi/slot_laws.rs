@@ -1,6 +1,82 @@
 use super::*;
 
 #[test]
+fn aggregate_code_slots_release_their_image_and_refund_storage_on_both_backends() {
+    let _alone = alone();
+    let (loader, loader_id) = primary_loader();
+    let source = r#"
+pub type Held {
+    entry: CodeSlot[fn(u64) -> u64],
+    n: u64,
+}
+
+fn increment(n: u64) -> u64 { n + 1 }
+
+fn active(loader: Loader, n: u64) -> Held {
+    let mut slot: CodeSlot[fn(u64) -> u64] = code.slot(loader)
+    let _ = result.unwrap(code.activate(mut slot, 0, code.bind(increment)))
+    Held(entry: take slot, n: n)
+}
+
+fn exercise(loader: Loader, mode: u64) -> u64 {
+    let mut held: Map[Bytes, Held] = map.new()
+    if mode == 0 { return map.len(held) }
+    map.insert(mut held, b"a", active(loader, 1))
+    if mode == 1 { return map.len(held) }
+    map.insert(mut held, b"a", active(loader, 2))
+    let removed = option.unwrap(map.remove(mut held, b"a"))
+    let n = removed.n
+    if mode == 2 { return n + map.len(held) }
+    let mut items: List[Option[Held]] = list.new()
+    list.push(mut items, None)
+    list.push(mut items, Some(take removed))
+    map.insert(mut held, b"a", active(loader, 3))
+    n + map.len(held)
+}
+
+pub fn run(loader: Loader, mode: u64) -> u64 {
+    let body: scoped[view] fn() -> u64 = scoped fn() -> u64 { exercise(loader, mode) }
+    let (Ok(Ok(Ok(n))), left) = runtime.measured_steps(10000, body) else {
+        fail("slot cleanup failed")
+    }
+    assert(n == mode)
+    10000 - left
+}
+"#;
+
+    let [cranelift, llvm] = BACKENDS.map(|backend| {
+        let module = compile_pack_module(source, &["run"], backend);
+        loader.admit_module(&module.bytes).unwrap();
+        let entry = module.load_raw(loader, "run");
+        // SAFETY: the checked export takes a Loader and a u64 and writes a u64.
+        let call: unsafe extern "C" fn(*mut Context, *mut u64, u64, u64) -> u8 =
+            unsafe { std::mem::transmute(entry.entry()) };
+        let installed = loader.installed();
+        assert_ne!(installed, 0);
+        let mut steps = [0; 4];
+        for (mode, used) in steps.iter_mut().enumerate() {
+            let mut balance = None;
+            let status = run_in_worker(1 << 20, |ctx| unsafe {
+                let before = (*ctx).available();
+                let status = call(ctx, used, loader_id, mode as u64);
+                // The worker still owns any missed drops until teardown.
+                balance = Some((before, (*ctx).available(), loader.retired()));
+                status
+            });
+            assert_eq!(status, Ok(0), "{backend:?} mode {mode}");
+            let (before, after, retired) = balance.unwrap();
+            assert_eq!(after, before, "{backend:?} mode {mode}");
+            assert_eq!(retired, if mode == 0 { 0 } else { installed });
+            assert!((1..=10000).contains(used));
+        }
+        drop(entry);
+        assert_eq!((loader.installed(), loader.live_images()), (0, 0));
+        steps
+    });
+    assert_eq!(cranelift, llvm);
+}
+
+#[test]
 fn law_3_same_carrier_wrong_signature_and_waits_mismatch_leave_slab_unchanged_on_both_backends() {
     let _alone = alone();
     let (loader, loader_id) = primary_loader();

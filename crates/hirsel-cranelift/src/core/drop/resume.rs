@@ -539,6 +539,7 @@ impl Glue<'_, '_, '_> {
                     // holder: its last release drains the payload in the runtime.
                     FieldTy::Handle(_)
                     | FieldTy::Code(_)
+                    | FieldTy::CodeSlot(_)
                     | FieldTy::FrozenBytes
                     | FieldTy::Shared(_) => {
                         self.field(base, field)?;
