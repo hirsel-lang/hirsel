@@ -18,6 +18,8 @@ impl PrebuiltStd {
     pub fn lower(self, consumer_llvm: Option<&Path>) -> Result<(), NativeStop> {
         let llvm = crate::tool_inputs::release_std_llvm(consumer_llvm)?;
         use hirsel_core_ids::CodegenProfile::{Size, Speed};
+        // A Place tracks pack owners and uses the module ABI. A standalone
+        // executable needs its own objects even when it uses the same roots.
         let variants: &[_] = if self.units.dependencies.is_some() {
             &[(Speed, true), (Speed, false)]
         } else {
@@ -61,7 +63,7 @@ impl PrebuiltStd {
         for generator in generators {
             let kin = generator.kin(llvm)?;
             let key = side_key(kin, true, prepared, &requested, &rows, &named)?;
-            if let Some(record) = load_record(store, key, kin)?
+            if let Some(record) = load_record(store, key, kin, true)?
                 && whole(store, &record)?
             {
                 store.put_keyed(prebuilt_name(kin, prepared)?, &encode(&key)?)?;
@@ -159,13 +161,14 @@ impl PrebuiltStd {
                     },
                 )?;
                 for (kept, row, generated) in built {
+                    let mut objects = Vec::new();
                     for (((_, _, record), seen_shared), generated) in
                         records.iter_mut().zip(&mut published_shared).zip(generated)
                     {
                         let module = record.modules.len();
                         let mut kept_parts = Vec::with_capacity(generated.parts.len());
-                        for (mut part, (frame, adjacency)) in
-                            generated.parts.into_iter().zip(generated.objects)
+                        let mut staged = Vec::new();
+                        for (mut part, object) in generated.parts.into_iter().zip(generated.objects)
                         {
                             part.module = module;
                             let final_name = part_final_name(&part, &row, &record.shared);
@@ -175,16 +178,18 @@ impl PrebuiltStd {
                             if dedup && !seen_shared.insert(final_name) {
                                 continue;
                             }
-                            let object = stored::put_prebuilt_object(store, &frame, adjacency)?;
-                            kept_parts.push((part, Some(object)));
+                            staged.push(object);
+                            kept_parts.push(part);
                         }
                         let lent = store.put_blob(&generated.lent)?;
                         let row = StdModule {
                             lent,
                             ..row.clone()
                         };
-                        record.keep(&kept, kept_parts, row)?;
+                        let parts = record.keep(&kept, kept_parts, row)?;
+                        objects.extend(parts.iter_mut().zip(staged));
                     }
+                    stored::put_objects(store, objects)?;
                     // A product store holds what it has not published on the heap.
                     store.commit()?;
                 }
@@ -192,7 +197,7 @@ impl PrebuiltStd {
         }
         for (kin, key, mut record) in records {
             record.close(kin, None, &files)?;
-            store.put_keyed(key, &encode(&record)?)?;
+            store.put_keyed(key, &stored::prebuilt_record(&record)?)?;
             store.put_keyed(prebuilt_name(kin, prepared)?, &encode(&key)?)?;
         }
         Ok(store.commit()?)
@@ -284,18 +289,18 @@ impl StdRecord {
     fn keep(
         &mut self,
         kept: &Kept,
-        parts: Vec<(Part, Option<PartObject>)>,
+        parts: Vec<Part>,
         module: StdModule,
-    ) -> Result<(), NativeStop> {
+    ) -> Result<&mut [StdPart], NativeStop> {
+        let start = self.parts.len();
         self.modules.push(module);
-        self.parts
-            .extend(parts.into_iter().map(|(def, object)| StdPart {
-                key: ContentHash::default(),
-                def,
-                unit: None,
-                edges: Vec::new(),
-                object,
-            }));
+        self.parts.extend(parts.into_iter().map(|def| StdPart {
+            key: ContentHash::default(),
+            def,
+            unit: None,
+            edges: Vec::new(),
+            object: None,
+        }));
         self.roots.extend(
             (kept.roots.iter().zip(&kept.codes).zip(&kept.summaries)).map(
                 |((identity, &code), summary)| StdRoot {
@@ -306,7 +311,8 @@ impl StdRecord {
             ),
         );
         crate::source_delta::extend_file_points(&mut self.points, kept.sources.clone())
-            .map_err(NativeStop::Entry)
+            .map_err(NativeStop::Entry)?;
+        Ok(&mut self.parts[start..])
     }
 
     /// Order the record canonically and give each part its key and edges:
@@ -524,7 +530,7 @@ pub(super) fn lower<U: LowerUnit>(
     let named: Vec<_> = files.iter().map(|row| (&*row.path, row.digest)).collect();
     let key = side_key(kin, false, None, &requested, &rows, &named)?;
     let store = cache.side(key);
-    if let Some(record) = load_record(&store, key, kin)?
+    if let Some(record) = load_record(&store, key, kin, false)?
         && whole(&store, &record)?
     {
         remote.iter().for_each(|r| r.offer_side(&store, key));
@@ -532,7 +538,7 @@ pub(super) fn lower<U: LowerUnit>(
     }
     let received = remote.as_deref().map(|r| r.std_side(cache, key));
     if let Some(store) = received.transpose()?.flatten()
-        && let Some(record) = load_record(&store, key, kin)?
+        && let Some(record) = load_record(&store, key, kin, false)?
         && whole(&store, &record)?
     {
         return Ok((store, key, record, 0));
@@ -559,11 +565,7 @@ pub(super) fn lower<U: LowerUnit>(
     let emitted = emit_module(options, &prepared, 0, &store, &module)?;
     let (parts, codes): (Vec<_>, Vec<_>) = emitted.parts.into_iter().unzip();
     let lent = stored::put_lent(&store, &emitted.lent)?;
-    record.keep(
-        &prepared.kept,
-        parts.into_iter().map(|part| (part, None)).collect(),
-        StdModule { lent, ..module },
-    )?;
+    record.keep(&prepared.kept, parts, StdModule { lent, ..module })?;
     record.close(kin, Some(key), &files)?;
     for (part, code) in record.parts.iter().zip(codes) {
         store.put_keyed_blob(code_name(part.key)?, &code.read()?)?;
@@ -789,7 +791,7 @@ fn emit_module(
 
 struct Generated {
     parts: Vec<Part>,
-    objects: Vec<(Vec<u8>, Adjacency)>,
+    objects: Vec<stored::StagedObject>,
     lent: Vec<u8>,
 }
 
@@ -814,6 +816,7 @@ fn generate_module(
         .filter(|part| part.strong && !exports.contains(&part.name) && !shared.contains(&part.name))
         .map(|part| part.name.as_bytes())
         .collect();
+    let spool = crate::native::object_product::Spool::new(store);
     let mut objects = Vec::with_capacity(parts.len());
     deferred::generate(
         codegen,
@@ -831,7 +834,7 @@ fn generate_module(
                 &shared_bytes,
             )
             .map_err(emit)?;
-            objects.push((stored::object_frame(&object)?, adjacency));
+            objects.push(stored::StagedObject::new(&spool, &object, adjacency)?);
             Ok(())
         },
     )?;

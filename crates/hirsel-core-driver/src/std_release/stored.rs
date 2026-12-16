@@ -1,9 +1,9 @@
 //! How a release std side is kept in its store: its record, its parts'
 //! bitcode and objects by part key, and its lent bodies by content. A
-//! prebuilt side's objects, which its record names by content, and every
-//! side's lent bodies are each one Zstandard frame that records its content
-//! size.
+//! prebuilt side's objects share bounded Zstandard frames within a module.
+//! Each prebuilt record and each module's lent bodies have their own frames.
 use super::*;
+use crate::native::object_product::{LinkRange, Spool};
 use hirsel_core_ids::encoding::read_fixed_prefix;
 
 /// The level a release std's frames are written at. Reads cost about the
@@ -11,9 +11,8 @@ use hirsel_core_ids::encoding::read_fixed_prefix;
 /// for minutes more to publish it.
 const LEVEL: i32 = 9;
 
-/// The most bytes one release std frame holds: a frame recording more is
-/// refused before anything is reserved for it, and a side whose lent bodies
-/// or object would be more is refused when it is published.
+/// Refuse an oversized object, loan or prebuilt record at publication.
+/// On read, check the frame size before reserving any space.
 const FRAME_CONTENT_LIMIT: usize = 512 << 20;
 
 fn compress(bytes: &[u8]) -> io::Result<Vec<u8>> {
@@ -38,38 +37,104 @@ pub(super) fn lent_frame(lent: &[u8]) -> io::Result<Vec<u8>> {
     compress(lent)
 }
 
-pub(super) fn object_frame(object: &NativeObject) -> io::Result<Vec<u8>> {
-    compress(&encode(object)?)
-}
-
-pub(super) fn put_prebuilt_object(
-    store: &Store,
-    frame: &[u8],
+/// Keep a run's uncompressed objects off the heap until the caller has
+/// selected the shared definitions and can group the survivors.
+pub(super) struct StagedObject {
+    bytes: LinkRange,
     adjacency: Adjacency,
-) -> io::Result<PartObject> {
-    Ok(PartObject {
-        frame: store.put_blob(frame)?,
-        length: frame.len() as u64,
-        adjacency,
-    })
 }
 
-/// An installed part's object, read and checked against its record: a frame
-/// missing, of another length or not an object is refused.
-pub(super) fn read_prebuilt_object(store: &Store, object: &PartObject) -> io::Result<NativeObject> {
-    let invalid = |what: &str| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("installed release std object {what}"),
-        )
-    };
-    let frame = store
-        .get_blob(object.frame)?
-        .ok_or_else(|| invalid("is missing"))?;
-    if frame.len() as u64 != object.length {
-        return Err(invalid("has another length than its record"));
+impl StagedObject {
+    pub(super) fn new(
+        spool: &Spool,
+        object: &NativeObject,
+        adjacency: Adjacency,
+    ) -> io::Result<Self> {
+        let bytes = encode(object)?;
+        let bytes = spool.put(&bytes, crate::store::checksum(&bytes))?;
+        Ok(Self { bytes, adjacency })
     }
-    decode(&decompress(&frame)?).ok_or_else(|| invalid("is not an object"))
+}
+
+/// Keep like definitions adjacent across variants for compression. Only
+/// their storage is shared. Each part keeps its own bytes, debug rows,
+/// adjacency and position in its generator's record.
+pub(super) fn put_objects(
+    store: &Store,
+    mut objects: Vec<(&mut StdPart, StagedObject)>,
+) -> io::Result<()> {
+    const BLOCK: usize = 512 << 10;
+    objects.sort_by(|a, b| a.0.def.name.cmp(&b.0.def.name));
+    let mut objects = objects.into_iter().peekable();
+    let mut block = Vec::new();
+    let mut pending = Vec::new();
+    while objects.peek().is_some() {
+        block.clear();
+        while let Some((part, object)) =
+            objects.next_if(|(_, obj)| block.is_empty() || block.len() + obj.bytes.len() <= BLOCK)
+        {
+            let start = block.len();
+            block.resize(start + object.bytes.len(), 0);
+            object.bytes.read_into(&mut block[start..])?;
+            pending.push((part, start..block.len(), object.adjacency));
+        }
+        // An individual object larger than BLOCK still has the frame cap.
+        let frame = compress(&block)?;
+        let bare = store.put_blob(&frame)?;
+        for (part, range, adjacency) in pending.drain(..) {
+            part.object = Some(PartObject {
+                frame: bare,
+                length: frame.len() as u64,
+                start: range.start as u32,
+                size: range.len() as u32,
+                check: crate::store::checksum(&block[range]),
+                adjacency,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn invalid_object(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("installed release std object {what}"),
+    )
+}
+
+impl PartObject {
+    pub(super) fn block(&self, store: &Store) -> io::Result<Vec<u8>> {
+        let frame = store
+            .get_blob(self.frame)?
+            .ok_or_else(|| invalid_object("is missing"))?;
+        if frame.len() as u64 != self.length {
+            return Err(invalid_object("has another length than its record"));
+        }
+        decompress(&frame)
+    }
+
+    pub(super) fn read(&self, block: &[u8]) -> io::Result<(Bare, NativeObject)> {
+        let bytes = block
+            .get(self.start as usize..)
+            .and_then(|tail| tail.get(..self.size as usize))
+            .filter(|bytes| crate::store::checksum(bytes) == self.check)
+            .ok_or_else(|| invalid_object("differs from its recorded range"))?;
+        let native: NativeObject =
+            decode(bytes).ok_or_else(|| invalid_object("is not an object"))?;
+        let bare = Bare {
+            address: ContentHash::of_bytes(bytes),
+            check: crate::store::checksum(&native.bytes),
+        };
+        Ok((bare, native))
+    }
+}
+
+/// Keep the schema readable before allocating for an installed record.
+/// A reached side stays in the local cache's ordinary record encoding.
+pub(super) fn prebuilt_record(record: &StdRecord) -> io::Result<Vec<u8>> {
+    let mut bytes = encode(&record.schema)?;
+    bytes.extend(compress(&encode(record)?)?);
+    Ok(bytes)
 }
 
 /// The record under `key`, or none when the store holds none. A record
@@ -78,6 +143,7 @@ pub(super) fn load_record(
     store: &Store,
     key: ContentHash,
     kin: ContentHash,
+    prebuilt: bool,
 ) -> io::Result<Option<StdRecord>> {
     let Some(bytes) = store.get(key)? else {
         return Ok(None);
@@ -88,11 +154,21 @@ pub(super) fn load_record(
             format!("release std record {key} {what}"),
         )
     };
-    let (schema, _) = read_fixed_prefix::<u32>(&bytes).map_err(|_| invalid("is empty"))?;
+    let (schema, payload) = read_fixed_prefix::<u32>(&bytes).map_err(|_| invalid("is empty"))?;
     if schema != STD_SCHEMA {
         return Err(invalid(&format!("has schema {schema}, not {STD_SCHEMA}")));
     }
-    let record = decode::<StdRecord>(&bytes).ok_or_else(|| invalid("does not decode"))?;
+    let expanded;
+    let bytes = if prebuilt {
+        expanded = decompress(payload)?;
+        &expanded[..]
+    } else {
+        &bytes[..]
+    };
+    let record = decode::<StdRecord>(bytes).ok_or_else(|| invalid("does not decode"))?;
+    if record.schema != schema || record.prebuilt != prebuilt {
+        return Err(invalid("does not match its header or side"));
+    }
     if let Some(fault) = unsound(&record) {
         return Err(invalid(fault));
     }
@@ -368,6 +444,67 @@ mod frame_laws {
     use super::*;
 
     #[test]
+    fn variants_share_a_frame_but_keep_their_own_object_and_debug_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::cas_artifact(dir.path()).unwrap();
+        let part = || StdPart {
+            key: ContentHash::default(),
+            def: Part {
+                name: "same".into(),
+                strong: true,
+                module: 0,
+            },
+            unit: None,
+            edges: Vec::new(),
+            object: None,
+        };
+        let mut packed = part();
+        let mut executable = part();
+        let make = |byte: u8, debug| NativeObject {
+            bytes: vec![byte; 64],
+            debug,
+            coverage: None,
+        };
+        let a = make(1, None);
+        let b = make(2, Some(Default::default()));
+        let spool = Spool::new(&store);
+        let input = |obj: &NativeObject| {
+            let adjacency = Adjacency {
+                defined: Vec::new(),
+                referenced: vec![obj.bytes.clone()],
+            };
+            StagedObject::new(&spool, obj, adjacency).unwrap()
+        };
+        put_objects(
+            &store,
+            vec![(&mut packed, input(&a)), (&mut executable, input(&b))],
+        )
+        .unwrap();
+        store.commit().unwrap();
+        let packed = packed.object.unwrap();
+        let mut executable = executable.object.unwrap();
+        assert_eq!(packed.frame, executable.frame);
+        let block = packed.block(&store).unwrap();
+        let (first, original) = packed.read(&block).unwrap();
+        let (second, other) = executable.read(&block).unwrap();
+        assert_ne!(first.address, second.address);
+        assert_eq!(original, a);
+        assert_eq!(other, b);
+        assert_eq!(executable.adjacency.referenced, [b.bytes]);
+        executable.start = packed.start;
+        executable.size = packed.size;
+        assert_eq!(
+            executable.read(&block).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        executable.start = u32::MAX;
+        assert_eq!(
+            executable.read(&block).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn a_prebuilt_frame_recording_past_the_limit_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::cas(dir.path()).unwrap();
@@ -376,8 +513,30 @@ mod frame_laws {
             defined: Vec::new(),
             referenced: Vec::new(),
         };
-        let object = put_prebuilt_object(&store, &forged, adjacency).unwrap();
-        let refused = read_prebuilt_object(&store, &object).err().unwrap();
+        let object = PartObject {
+            frame: store.put_blob(&forged).unwrap(),
+            length: forged.len() as u64,
+            start: 0,
+            size: 1,
+            check: 0,
+            adjacency,
+        };
+        let refused = object.block(&store).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("over the limit"), "{refused}");
+    }
+
+    #[test]
+    fn a_prebuilt_record_recording_past_the_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::cas_artifact(dir.path()).unwrap();
+        let key = ContentHash::of_bytes(b"side");
+        let mut bytes = encode(&STD_SCHEMA).unwrap();
+        bytes.extend(hirsel_zstd::forged_frame(1 << 40));
+        store.put_keyed(key, &bytes).unwrap();
+        let refused = load_record(&store, key, ContentHash::default(), true)
+            .err()
+            .unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
         assert!(refused.to_string().contains("over the limit"), "{refused}");
     }
