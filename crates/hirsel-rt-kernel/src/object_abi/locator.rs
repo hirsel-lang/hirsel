@@ -1,5 +1,22 @@
-//! Region allocation for a clone of an immutable compact value.
+//! Native operations on immutable compact windows.
 use crate::{Context, cause::Cause, causes};
+
+/// # Safety
+/// The layout walker has checked that the whole word fits in the live window.
+#[inline]
+pub(super) unsafe fn read_word(base: u64, off: u64, bytes: usize) -> u64 {
+    let ptr = (base + off) as *const u8;
+    // Packed words have neither alignment nor tail padding.
+    unsafe {
+        match bytes {
+            1 => u64::from(ptr.read()),
+            2 => u64::from(u16::from_le(ptr.cast::<u16>().read_unaligned())),
+            4 => u64::from(u32::from_le(ptr.cast::<u32>().read_unaligned())),
+            8 => u64::from_le(ptr.cast::<u64>().read_unaligned()),
+            _ => unreachable!("invalid compact word width"),
+        }
+    }
+}
 
 /// # Safety
 /// The checked call supplies one live locator, its compiler-generated extent
@@ -17,11 +34,8 @@ pub unsafe extern "C" fn hirsel_core_clone_locator(
     let ctx = unsafe { &mut *context };
     let [base, len, at, width] = unsafe { source.read() };
     let table = unsafe { std::slice::from_raw_parts(table, table_bytes) };
-    let range = hirsel_core_layout::writer::clone::range(table, width, at, len, |off, n| {
-        let mut word = [0; 8];
-        // The layout walk checks every word against the source window.
-        unsafe { std::ptr::copy_nonoverlapping((base + off) as *const u8, word.as_mut_ptr(), n) };
-        u64::from_le_bytes(word)
+    let range = hirsel_core_layout::writer::clone::range(table, width, at, len, |off, n| unsafe {
+        read_word(base, off, n)
     });
     let Some((start, bytes, offset)) = range else {
         unsafe { causes::record(ctx, Cause::new(crate::cause::BOUNDS, site)) };
@@ -84,14 +98,7 @@ pub unsafe extern "C" fn hirsel_core_sequence_offsets(
     if base.checked_add(len).is_none() {
         return bounds();
     }
-    let read = |offset, n| {
-        let mut word = [0; 8];
-        // The layout reader bounds every word against the source locator.
-        unsafe {
-            std::ptr::copy_nonoverlapping((base + offset) as *const u8, word.as_mut_ptr(), n)
-        };
-        u64::from_le_bytes(word)
-    };
+    let read = |offset, n| unsafe { read_word(base, offset, n) };
     let Some(plan) = OffsetSource::read(table, width, at, len, read) else {
         return bounds();
     };
@@ -166,12 +173,8 @@ pub unsafe extern "C" fn hirsel_core_locator_field(
     let [base, len, at, width] = unsafe { source.read() };
     let table = unsafe { std::slice::from_raw_parts(table, table_bytes) };
     let projected = base.checked_add(len).and_then(|_| {
-        hirsel_core_layout::writer::projection::range(table, width, at, len, |off, n| {
-            let mut word = [0; 8];
-            unsafe {
-                std::ptr::copy_nonoverlapping((base + off) as *const u8, word.as_mut_ptr(), n)
-            };
-            u64::from_le_bytes(word)
+        hirsel_core_layout::writer::projection::range(table, width, at, len, |off, n| unsafe {
+            read_word(base, off, n)
         })
     });
     let Some((offset, len, at)) = projected else {
@@ -206,13 +209,7 @@ pub unsafe extern "C" fn hirsel_core_locator_element(
             at,
             len,
             index,
-            |_, off, n| {
-                let mut word = [0; 8];
-                unsafe {
-                    std::ptr::copy_nonoverlapping((base + off) as *const u8, word.as_mut_ptr(), n)
-                };
-                u64::from_le_bytes(word)
-            },
+            |_, off, n| unsafe { read_word(base, off, n) },
             |ctx| {
                 if ctx.execution_ended() {
                     crate::run_stop::leave_on_ended();
@@ -348,13 +345,14 @@ pub unsafe extern "C" fn hirsel_core_locator_step(
     let cur = unsafe { cursor.read() };
     let table = unsafe { std::slice::from_raw_parts(table, table_bytes) };
     let stepped = base.checked_add(len).and_then(|_| {
-        hirsel_core_layout::writer::element::step_range(table, width, at, len, cur, |off, n| {
-            let mut word = [0; 8];
-            unsafe {
-                std::ptr::copy_nonoverlapping((base + off) as *const u8, word.as_mut_ptr(), n)
-            };
-            u64::from_le_bytes(word)
-        })
+        hirsel_core_layout::writer::element::step_range(
+            table,
+            width,
+            at,
+            len,
+            cur,
+            |off, n| unsafe { read_word(base, off, n) },
+        )
     });
     let Some((delta, out_len, out_at, next)) = stepped else {
         unsafe { causes::record(&mut *context, Cause::new(crate::cause::BOUNDS, site)) };
@@ -392,20 +390,8 @@ pub unsafe extern "C" fn hirsel_core_seq_index_element(
             oat,
             olen,
             index,
-            |off, n| {
-                let mut word = [0; 8];
-                unsafe {
-                    std::ptr::copy_nonoverlapping((sbase + off) as *const u8, word.as_mut_ptr(), n)
-                };
-                u64::from_le_bytes(word)
-            },
-            |off, n| {
-                let mut word = [0; 8];
-                unsafe {
-                    std::ptr::copy_nonoverlapping((obase + off) as *const u8, word.as_mut_ptr(), n)
-                };
-                u64::from_le_bytes(word)
-            },
+            |off, n| unsafe { read_word(sbase, off, n) },
+            |off, n| unsafe { read_word(obase, off, n) },
         )
     } else {
         None
@@ -416,4 +402,112 @@ pub unsafe extern "C" fn hirsel_core_seq_index_element(
     };
     unsafe { dest.write([sbase + delta, out_len, out_at, sw]) };
     0
+}
+
+#[test]
+fn link_projection_keeps_the_window_and_checks_the_packed_distance() {
+    use hirsel_core_layout::{
+        Body, Carried, Case, Field, FieldTy, Repr, Row, Shape, TypeRef, Width, compute,
+        writer::projection,
+    };
+    let row = |name: &str, repr, body| {
+        Row::new(Shape {
+            name: name.into(),
+            presentation: Default::default(),
+            repr,
+            carried: Carried::Address,
+            body,
+            finalizer: None,
+            clone: None,
+            codec: None,
+            key_codec: None,
+            grant: 0,
+            send: false,
+            held: None,
+        })
+    };
+    let field = |ty| Field {
+        name: "value".into(),
+        ty,
+    };
+    for niche in [false, true] {
+        let mut cases = vec![
+            Case {
+                name: "End".into(),
+                fields: vec![],
+            },
+            Case {
+                name: "More".into(),
+                fields: vec![field(FieldTy::Link(TypeRef(0)))],
+            },
+        ];
+        if !niche {
+            cases.push(Case {
+                name: "Missing".into(),
+                fields: vec![],
+            });
+        }
+        let rows = [
+            row("Chain", Repr::Compact(Width::U16), Body::Variant(cases)),
+            row(
+                "View",
+                Repr::Scoped,
+                Body::Record(vec![field(FieldTy::Locator(Box::new(FieldTy::Inline(
+                    TypeRef(0),
+                ))))]),
+            ),
+        ];
+        let recipes = compute(&rows).unwrap();
+        let plan = projection::table(&rows, &recipes, TypeRef(1), TypeRef(1), 1, 0).unwrap();
+        for width in Width::ALL {
+            let w = width.bytes();
+            let at = if niche { 2 * w + 1 } else { 2 };
+            let pos = at + u64::from(!niche);
+            for (tag, distance, cut, valid) in [
+                (1, pos - 1, 0, true),
+                (1, pos, 0, true),
+                (0, pos, 0, niche),
+                (1, pos, 1, false),
+                (1, 0, 0, false),
+                (1, pos + 1, 0, false),
+                (1, pos + (1 << (8 * w - 1)), 0, false),
+            ] {
+                let mut ctx = crate::context::new(65536);
+                causes::task_start(&mut ctx).unwrap();
+                let budget = (ctx.available(), ctx.steps);
+                let mut bytes = vec![0u8; at as usize];
+                if !niche {
+                    bytes.push(tag);
+                }
+                bytes.extend_from_slice(&distance.to_le_bytes()[..w as usize]);
+                let source = [bytes.as_ptr() as u64, pos + w - cut, at, w];
+                let mut out = [u64::MAX; 4];
+                // SAFETY: the live packed window and its static plan are disjoint from the output.
+                let status = unsafe {
+                    hirsel_core_locator_field(
+                        &mut ctx,
+                        &mut out,
+                        &source,
+                        plan.as_ptr(),
+                        plan.len(),
+                        17,
+                    )
+                };
+                assert_eq!(
+                    status,
+                    u8::from(!valid),
+                    "{width:?} {niche} {tag} {distance} {cut}"
+                );
+                if valid {
+                    assert_eq!(out, [source[0], source[1], pos - distance, w]);
+                    assert!(ctx.causes.iter().next().is_none());
+                    assert_eq!((ctx.available(), ctx.steps), budget);
+                } else {
+                    assert_eq!(out, [u64::MAX; 4]);
+                    let cause = ctx.causes.iter().next().unwrap();
+                    assert_eq!((cause.kind(), cause.site), (crate::cause::BOUNDS, 17));
+                }
+            }
+        }
+    }
 }

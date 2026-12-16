@@ -119,56 +119,56 @@ pub fn range(
     len: u64,
     read: impl Fn(u64, usize) -> u64,
 ) -> Option<(u64, u64, u64)> {
-    fn take(p: &mut &[u8]) -> Option<u64> {
-        let (word, rest) = p.split_at_checked(8)?;
-        *p = rest;
-        Some(u64::from_le_bytes(word.try_into().ok()?))
-    }
     let slot = match width {
         2 => 0,
-        4 => 8,
-        8 => 16,
+        4 => 1,
+        8 => 2,
         _ => return None,
     };
-    let entry = take(&mut program.get(slot..)?)?;
-    let mut p = program.get(usize::try_from(entry).ok()?..)?;
-    let tag = take(&mut p)?;
-    let case = take(&mut p)?;
+    let header = program.as_chunks::<8>().0.first_chunk::<4>()?;
+    let entry = usize::try_from(u64::from_le_bytes(header[slot])).ok()?;
+    let (fields, tail) = program
+        .get(entry..)?
+        .as_chunks::<8>()
+        .0
+        .split_first_chunk::<5>()?;
+    let [tag, case, link, offset, predecessors] = fields.map(u64::from_le_bytes);
     if at.checked_add(tag)? > len {
         return None;
     }
-    if tag != 0 && {
+    if tag != 0 {
         let value = read(at, tag as usize);
-        if case == u64::MAX {
-            value == 0
+        let matches = if case == u64::MAX {
+            value != 0
         } else {
-            value != case
-        }
-    } {
-        return None;
-    }
-    let link = take(&mut p)? != 0;
-    let mut pos = at.checked_add(take(&mut p)?)?;
-    for _ in 0..take(&mut p)? {
-        let plus = take(&mut p)?;
-        let bytes = usize::try_from(take(&mut p)?).ok()?;
-        let (table, next) = p.split_at_checked(bytes)?;
-        pos = extent::skip(table, width, pos, len, &read)?.checked_add(plus)?;
-        p = next;
-    }
-    if pos > len {
-        return None;
-    }
-    if link {
-        if pos.checked_add(width)? > len {
+            value == case
+        };
+        if !matches {
             return None;
         }
-        let distance = read(pos, width as usize);
-        if distance == 0 {
-            return None;
-        }
-        pos = pos.checked_sub(distance)?;
     }
-    let table = usize::try_from(take(&mut program.get(24..)?)?).ok()?;
-    clone::range(program.get(table..)?, width, pos, len, read)
+    let mut pos = at.checked_add(offset)?;
+    let mut rest = tail.as_flattened();
+    for _ in 0..predecessors {
+        let (plus, tail) = rest.split_first_chunk::<8>()?;
+        let (bytes, tail) = tail.split_first_chunk::<8>()?;
+        let bytes = usize::try_from(u64::from_le_bytes(*bytes)).ok()?;
+        let (table, next) = tail.split_at_checked(bytes)?;
+        pos =
+            extent::skip(table, width, pos, len, &read)?.checked_add(u64::from_le_bytes(*plus))?;
+        rest = next;
+    }
+    let output = usize::try_from(u64::from_le_bytes(header[3])).ok()?;
+    let plan = program.get(output..)?;
+    if link == 0 {
+        return clone::range(plan, width, pos, len, read);
+    }
+    if pos.checked_add(width)? > len || plan != u64::MAX.to_le_bytes() {
+        return None;
+    }
+    let distance = read(pos, width as usize);
+    if distance == 0 {
+        return None;
+    }
+    Some((0, len, pos.checked_sub(distance)?))
 }

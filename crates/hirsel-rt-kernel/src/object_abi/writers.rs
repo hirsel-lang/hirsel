@@ -2,6 +2,7 @@
 mod append;
 mod build;
 mod record;
+use super::locator::read_word;
 use crate::{Context, cause::Cause, causes};
 pub use append::hirsel_core_writer_append;
 pub use build::hirsel_core_build_stream;
@@ -216,14 +217,13 @@ pub unsafe extern "C" fn hirsel_core_writer_close_sequence(
             if !unsafe { crate::steps::take_many(context, 1, site) } {
                 return Err(1);
             }
-            let next =
-                hirsel_core_layout::writer::extent::skip(table, width, at, seq.end, |off, n| {
-                    let mut word = [0; 8];
-                    unsafe {
-                        ptr::copy_nonoverlapping((data + off) as *const u8, word.as_mut_ptr(), n)
-                    };
-                    u64::from_le_bytes(word)
-                });
+            let next = hirsel_core_layout::writer::extent::skip(
+                table,
+                width,
+                at,
+                seq.end,
+                |off, n| unsafe { read_word(data, off, n) },
+            );
             if next.is_some() {
                 put(slot, at - seq.first);
             }
@@ -299,14 +299,13 @@ pub unsafe extern "C" fn hirsel_core_writer_completed(
             }
         },
         |at| {
-            hirsel_core_layout::writer::extent::skip(table, root.width, at, seq.end, |off, n| {
-                let mut word = [0; 8];
-                // The extent reader checks the width and complete span before reading a word.
-                unsafe {
-                    ptr::copy_nonoverlapping((root.data + off) as *const u8, word.as_mut_ptr(), n)
-                };
-                u64::from_le_bytes(word)
-            })
+            hirsel_core_layout::writer::extent::skip(
+                table,
+                root.width,
+                at,
+                seq.end,
+                |off, n| unsafe { read_word(root.data, off, n) },
+            )
             .ok_or_else(bounds)
         },
     );
