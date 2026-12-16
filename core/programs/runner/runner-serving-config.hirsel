@@ -18,15 +18,56 @@ pub opaque type ServingConfig[G: send, H: shareable + inert + send, S: send, A: 
 pub opaque type ServingObserver: send {
     status: Latest[Status],
     ended: Receiver[()],
+    changed: Receiver[()],
+}
+
+pub opaque type ExecutionReader: send {
+    status: Latest[Status],
+}
+
+pub fn execution_reader(observer: ServingObserver) -> ExecutionReader noalloc {
+    ExecutionReader(status: latest.handle(observer.status))
+}
+
+pub fn copy_execution_reader(reader: ExecutionReader) -> ExecutionReader noalloc {
+    ExecutionReader(status: latest.handle(reader.status))
+}
+
+/// Recheck after every wait. This sample does not reserve the execution.
+pub fn execution_current(reader: ExecutionReader, expected: SupervisionEvidence) -> bool noalloc {
+    let current = latest.read(reader.status)
+    let Ready = current.phase else {
+        return false
+    }
+    let Some(execution) = view current.execution else {
+        return false
+    }
+    let Some(opened) = view execution.opened else {
+        return false
+    }
+    execution.evidence == expected && option.is_some(opened.admitted)
+}
+
+/// True wakes the observer to read installed_executions. False is terminal.
+/// There is at most one approval per opening, even across a return to Ready.
+pub fn wait_execution_change(observer: ServingObserver) -> bool waits {
+    match channel.receive(observer.changed) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
 }
 
 resource type ServingLifetime {
     status: Latest[Status],
+    initial: Arc[Status],
+    changes: List[Sender[()]],
     signals: List[Sender[()]],
     workers: List[Task[()]],
     exited: Sender[()],
     worker_exit: Option[Receiver[()]],
 } drop(life) {
+    latest.publish(life.status, arc.share(life.initial))
+    list.clear(mut life.changes)
     list.clear(mut life.signals)
     let mut clean = true
     while let Some(take worker) = list.pop(mut life.workers) {
@@ -82,8 +123,11 @@ pub fn serve_observer[G: send, H: shareable + inert + send, S: send, A: send](
 ) -> Result[ServingObserver, Capacity] {
     if let None = view config.lifetime {
         let (exited, worker_exit): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let status = status_root()?
         let life = ServingLifetime(
-            status: status_root()?,
+            initial: latest.read(status),
+            status: take status,
+            changes: list.new(),
             signals: list.new(),
             workers: list.new(),
             exited: take exited,
@@ -94,9 +138,16 @@ pub fn serve_observer[G: send, H: shareable + inert + send, S: send, A: send](
     }
     if let Some(mut life) = config.lifetime {
         list.try_reserve(mut life.signals, 1u64)?
+        list.try_reserve(mut life.changes, 1u64)?
+        let (wake, changed): (Sender[()], Receiver[()]) = channel.new(1u64)
         let (to, ended): (Sender[()], Receiver[()]) = channel.new(1u64)
+        list.push(mut life.changes, take wake)
         list.push(mut life.signals, take to)
-        return Ok(ServingObserver(status: latest.handle(life.status), ended: take ended))
+        return Ok(ServingObserver(
+            status: latest.handle(life.status),
+            ended: take ended,
+            changed: take changed,
+        ))
     }
     fail("missing serving lifetime")
 }
@@ -136,12 +187,14 @@ pub fn serve_background[G: send, H: shareable + inert + send, S: send, A: send, 
     let observer = serve_observer(mut config)?
     if let Some(mut life) = config.lifetime {
         if let Error(cap) = list.try_reserve(mut life.workers, 1u64) {
+            drop(list.pop(mut life.changes))
             drop(list.pop(mut life.signals))
             return Error(cap)
         }
         let signal = match WorkerExit(to: channel.sender(life.exited), armed: true) {
             Ok(take signal) => take signal,
             Error((cap, _)) => {
+                drop(list.pop(mut life.changes))
                 drop(list.pop(mut life.signals))
                 return Error(cap)
             },
@@ -152,6 +205,7 @@ pub fn serve_background[G: send, H: shareable + inert + send, S: send, A: send, 
             Error((cap, take rejected)) => {
                 let mut unused = take rejected
                 unused.exit.armed = false
+                drop(list.pop(mut life.changes))
                 drop(list.pop(mut life.signals))
                 return Error(cap)
             },
@@ -344,6 +398,7 @@ fn serving_place_run[G: send, H: shareable + inert + send, S: send, A: send](
         ..,
     ) = take config
     Ok(PlaceRun(
+        changes: list.new(),
         worker_exit: None,
         startup: LocalStartup(None),
         front_sockets: HostSockets,
@@ -638,6 +693,7 @@ fn serve_store[G: send, H: shareable + inert + send, S: send, A: send](
     }
     let mut run = serving_place_run(take side, take serving) ?=> Start
     if let Some(mut life) = lifetime {
+        run.changes = replace(mut life.changes, list.new())
         if list.len(life.workers) != 0u64 {
             run.worker_exit = replace(mut life.worker_exit, None)
         }
