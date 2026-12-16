@@ -19,7 +19,7 @@ mod environment_worker;
 pub(crate) mod flags;
 pub use dispatch::{is_compiler_worker, main};
 pub(crate) use {dispatch::watch_resident_scratch, release::run_manifest};
-mod lean;
+mod lean_worker;
 mod module;
 mod objects;
 #[path = "request/output_worker.rs"]

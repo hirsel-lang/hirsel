@@ -174,4 +174,5 @@ impl Snapshot {
 }
 
 #[cfg(test)]
+#[path = "snapshot/tests.rs"]
 mod tests;

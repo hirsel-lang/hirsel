@@ -174,7 +174,7 @@ pub(super) fn run(
         }
         Invocation::Coverage(request) => conclude(crate::coverage::run(request)?),
         Invocation::Lean(request) => {
-            conclude(lean::run(compiler, request).map(|()| Outcome::Exit(0))?)
+            conclude(lean_worker::run(compiler, request).map(|()| Outcome::Exit(0))?)
         }
         Invocation::RegistryKeygen(request) => conclude(Outcome::Exit(
             hirsel_cli_package::registry_publish::keygen::run(request),
