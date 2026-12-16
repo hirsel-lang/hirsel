@@ -399,3 +399,267 @@ pub(super) fn binding(
         report,
     })
 }
+
+pub(crate) mod options {
+    use super::super::{Failure, git};
+    use hirsel_cli_args::{AddOption as Opt, Request};
+    use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
+    use hirsel_pkg::package_content::{Id, Root};
+    use hirsel_pkg::package_manifest::{capability_mask, name::Version};
+    use hirsel_pkg_registry::{package_sources::PackageSources, registry_select::Query};
+    use std::path::PathBuf;
+
+    pub(crate) fn refused(first: &str) -> Failure {
+        format!("{first}\n{}", hirsel_cli_args::ADD_SOURCES.trim_end()).into()
+    }
+
+    pub(crate) enum Source {
+        Registry(Query),
+        Archive(String),
+        Url(String),
+        Git(git::Request),
+        Store(Root),
+        Toolchain(Id),
+        Member(String),
+    }
+
+    #[derive(serde::Deserialize)]
+    enum Wire {
+        Registry(String, Option<u32>, Option<(u32, u32, u32, String)>),
+        Archive(String),
+        Url(String),
+        Git(u8, String),
+        Store([u8; 32]),
+        Toolchain(String, u32),
+        Member(String),
+    }
+
+    fn run(input: Vec<u8>) -> Result<Vec<u8>, Failure> {
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.package-add-options.v1",
+            include_bytes!(concat!("../../package-add-options.", "ir")),
+            include_bytes!(concat!("../../package-add-options.", "digest")),
+            input,
+        )?;
+        match bytes.split_first() {
+            Some((0, payload)) => Ok(payload.to_vec()),
+            Some((1, msg)) => Err(std::str::from_utf8(msg)?.to_owned().into()),
+            Some((2, msg)) => Err(refused(std::str::from_utf8(msg)?)),
+            _ => Err("invalid package-add-options result".into()),
+        }
+    }
+
+    fn decode(wire: Wire) -> Result<Source, Failure> {
+        Ok(match wire {
+            Wire::Registry(name, major, exact) => {
+                let exact = exact.map(|(major, minor, patch, pre)| Version {
+                    major,
+                    minor,
+                    patch,
+                    pre,
+                });
+                Source::Registry(Query { name, major, exact })
+            }
+            Wire::Archive(s) => Source::Archive(s),
+            Wire::Url(s) => Source::Url(s),
+            Wire::Git(0, s) => Source::Git(git::Request::parse_git(&s)?),
+            Wire::Git(1, s) => Source::Git(git::Request::parse_github(&s)?),
+            Wire::Git(_, s) => Source::Git(git::Request::parse_path(&s)?),
+            Wire::Store(bytes) => Source::Store(Root(bytes)),
+            Wire::Toolchain(name, major) => Source::Toolchain(Id { name, major }),
+            Wire::Member(s) => Source::Member(s),
+        })
+    }
+
+    impl Source {
+        pub(crate) fn parse(text: String) -> Result<Self, Failure> {
+            decode(read_fixed(&run(encode_fixed(&(0u8, text))?)?)?)
+        }
+    }
+
+    pub(crate) struct Options {
+        pub(crate) sources: Vec<Source>,
+        pub(crate) expected: Option<Root>,
+        pub(crate) store: PackageSources,
+        pub(crate) libraries: Option<PathBuf>,
+        pub(crate) alias: Option<String>,
+        pub(crate) workspace: bool,
+        pub(crate) plan: bool,
+        pub(crate) allow: u32,
+    }
+
+    impl Options {
+        pub(crate) fn read(inv: Request<Opt>, json: bool) -> Result<Self, Failure> {
+            let mut settings = hirsel_config_schema::launch::Assignments::default();
+            let mut opts: Vec<(u8, String)> = Vec::new();
+            for opt in inv.options {
+                match opt {
+                    Opt::Setting(v) => settings.insert(&v)?,
+                    Opt::AddAllow(v) => {
+                        let m = capability_mask(&v).map_err(|e| format!("--allow: {e}"))?;
+                        opts.push((4, m.to_string()));
+                    }
+                    Opt::Json => {}
+                    Opt::Locked => opts.push((0, String::new())),
+                    Opt::Frozen => opts.push((1, String::new())),
+                    Opt::AddRoot(v) => opts.push((2, v)),
+                    Opt::AddAs(v) => opts.push((3, v)),
+                    Opt::AddWorkspace => opts.push((5, String::new())),
+                    Opt::PackagePlan => opts.push((6, String::new())),
+                    Opt::Offline => opts.push((7, String::new())),
+                    Opt::PackageStore(v) => opts.push((8, v)),
+                    Opt::Libraries(v) => opts.push((9, v)),
+                }
+            }
+            let input = encode_fixed(&(1u8, opts, inv.positional, inv.arguments))?;
+            let (raw, expected, store, libraries, alias, workspace, plan, offline, allow): (
+                Vec<Wire>,
+                Option<[u8; 32]>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                bool,
+                bool,
+                bool,
+                u32,
+            ) = read_fixed(&run(input)?)?;
+            let sources = raw.into_iter().map(decode).collect::<Result<Vec<_>, _>>()?;
+            let mode = hirsel_pkg::package_lock::Mode {
+                locked: false,
+                offline,
+            };
+            let tx = crate::progress::transport("add", mode, json);
+            Ok(Self {
+                sources,
+                expected: expected.map(Root),
+                store: PackageSources::with_transport(store.map(PathBuf::from), tx)?
+                    .bind_registry(settings)?,
+                libraries: libraries.map(PathBuf::from),
+                alias,
+                workspace,
+                plan,
+                allow,
+            })
+        }
+
+        pub(crate) fn alias_for<'a>(&'a self, name: &'a str) -> &'a str {
+            self.alias
+                .as_deref()
+                .unwrap_or_else(|| hirsel_core_resolve::short_name(name))
+        }
+
+        pub(crate) fn cooldown(&self, name: &str, wait: u64, ver: &Version, age: u64) -> Failure {
+            let facts = (
+                name,
+                wait,
+                ver.to_string(),
+                age,
+                &self.alias,
+                self.workspace,
+            );
+            match crate::receipt::render("cooldown", facts) {
+                Ok(t) => hirsel_cli_output::Failure::blocked(
+                    hirsel_envelope::RefusalCode::RegistryCooldown,
+                    &t,
+                )
+                .into(),
+                Err(error) => error.into(),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use hirsel_cli_args::{Action, Invocation, parse};
+
+        fn add_req(args: &[&str]) -> Request<Opt> {
+            let argv = std::iter::once("add")
+                .chain(args.iter().copied())
+                .map(str::to_owned);
+            let Action::Invoke(Invocation::Add(req)) = parse(argv).expect("valid add argv") else {
+                panic!("expected add invocation");
+            };
+            req
+        }
+
+        #[test]
+        fn sealed_source_parse_covers_all_forms_and_refusals() {
+            let root_hex = "sha256:".to_owned() + &"0".repeat(64);
+            assert!(matches!(
+                Source::parse("https://example.com/a.hpkg".into()).unwrap(),
+                Source::Url(_)
+            ));
+            assert!(matches!(
+                Source::parse("git+https://example.com/o/r#main".into()).unwrap(),
+                Source::Git(_)
+            ));
+            assert!(matches!(
+                Source::parse("github:o/r@main".into()).unwrap(),
+                Source::Git(_)
+            ));
+            assert!(matches!(
+                Source::parse("./repo@0123456789abcdef0123456789abcdef01234567".into()).unwrap(),
+                Source::Git(_)
+            ));
+            assert!(matches!(
+                Source::parse(root_hex).unwrap(),
+                Source::Store(r) if r == Root([0; 32])
+            ));
+            assert!(matches!(
+                Source::parse("a.hpkg".into()).unwrap(),
+                Source::Archive(_)
+            ));
+            assert!(
+                matches!(Source::parse("example.com/pkg@1.2.3-rc.1".into()).unwrap(), Source::Registry(q) if q.exact.is_some())
+            );
+            assert!(
+                matches!(Source::parse("example.com/pkg@2".into()).unwrap(), Source::Registry(q) if q.major == Some(2) && q.exact.is_none())
+            );
+            assert!(
+                matches!(Source::parse("std@1".into()).unwrap(), Source::Toolchain(id) if id.name == "std" && id.major == 1)
+            );
+            assert!(matches!(
+                Source::parse("member_dir".into()).unwrap(),
+                Source::Member(_)
+            ));
+            assert!(Source::parse("sha256:bad".into()).is_err());
+            assert!(Source::parse("http://example.com/a.hpkg".into()).is_err());
+            assert!(Source::parse("example.com/pkg@01".into()).is_err());
+            assert!(Source::parse("std@99999999999".into()).is_err());
+        }
+
+        #[test]
+        fn sealed_options_read_validates_flags_and_compatibility() {
+            let root = "sha256:".to_owned() + &"a".repeat(64);
+            assert!(Options::read(add_req(&["--locked", "a.hpkg"]), false).is_err());
+            assert!(Options::read(add_req(&["--frozen", "a.hpkg"]), false).is_err());
+            assert!(Options::read(add_req(&["--as", "core", "a.hpkg"]), false).is_err());
+            assert!(Options::read(add_req(&["--allow", "Net", "std@1"]), false).is_err());
+            assert!(
+                Options::read(add_req(&["--root", &root, "example.com/pkg@1"]), false).is_err()
+            );
+            assert!(Options::read(add_req(&["--root", &root, "a.hpkg", "b.hpkg"]), false).is_err());
+            let ok = Options::read(
+                add_req(&[
+                    "--root",
+                    &root,
+                    "--as",
+                    "dep",
+                    "--allow",
+                    "Net",
+                    "--workspace",
+                    "--plan",
+                    "--offline",
+                    "a.hpkg",
+                ]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok.sources.len(), 1);
+            assert_eq!(ok.expected, Some(Root([0xaa; 32])));
+            assert_eq!(ok.alias.as_deref(), Some("dep"));
+            assert!(ok.workspace && ok.plan && ok.allow != 0);
+        }
+    }
+}

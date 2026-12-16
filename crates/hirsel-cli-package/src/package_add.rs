@@ -385,7 +385,7 @@ pub(crate) mod git {
 }
 #[cfg(test)]
 mod laws_registry;
-pub(crate) mod options;
+pub(crate) use prepare::options;
 pub(crate) mod paths;
 mod prepare;
 use hirsel_pkg_registry::registry_select;
