@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Check repository paths, Hirsel CLI names and Packing terminology.
+"""Check repository paths, Markdown links, Hirsel CLI names and Packing terminology.
+
+A code-span path may name a line or range (`path:N`, `path:N-M`) or a Markdown
+anchor (`doc.md#anchor`). A relative Markdown link may carry a heading or HTML
+anchor fragment, or `#LN`/`#LN-LM` on a non-Markdown file. Every line must lie
+inside the file and every anchor must exist in the target.
 
 An adjacent <!-- doc-ref: historical --> preserves a path quoted from an old
 revision. Use <!-- doc-ref: planned --> for planned CLI and
@@ -7,10 +12,12 @@ revision. Use <!-- doc-ref: planned --> for planned CLI and
 only to the preceding code span.
 """
 
+from functools import cache
 from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = (
@@ -43,6 +50,14 @@ EXEMPT = r'<!-- doc-ref: (historical|planned|external) -->'
 CODE_SPAN = re.compile(r'(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)(?:[ \t]*' + EXEMPT + r')?')
 FENCE = re.compile(r'^\s*(`{3,}|~{3,})([^`~]*)$')
 REPO_PATH = re.compile(r'(?:core|crates|docs|tools)/[^\s:#]+(?::\d+(?:-\d+)?)?(?:#[^\s]+)?$')
+REPO_REF = re.compile(r'(?P<path>[^:#]+)(?::(?P<start>\d+)(?:-(?P<end>\d+))?)?(?:#(?P<anchor>\S+))?')
+INLINE_LINK = re.compile(r'(?<!!)\[(?:[^\]\\]|\\.)*\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)')
+LINK_DEFINITION = re.compile(r'^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?')
+URL_SCHEME = re.compile(r'[a-zA-Z][a-zA-Z0-9+.-]*:')
+LINE_FRAGMENT = re.compile(r'L(\d+)(?:-L(\d+))?')
+ATX_HEADING = re.compile(r'^ {0,3}#{1,6}(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$')
+HTML_ANCHOR = re.compile(r'<[a-zA-Z][^>]*?\s(?:id|name)\s*=\s*["\']([^"\']+)["\']')
+NUMBERED_SLUG = re.compile(r'\d+-(.+)')
 FLAG = re.compile(r'(?<![\w/-])--[a-zA-Z][\w-]*')
 COMMAND = re.compile(r'^hirsel\s+([a-zA-Z][\w-]*)(?=\s|$)(?:\s+([a-zA-Z][\w-]*)(?=\s|$))?')
 SHELL_SEPARATOR = re.compile(r'\s+(?:&&|\|\||[;|])\s+|\s+#.*$')
@@ -100,6 +115,118 @@ def references(document):
             for span in CODE_SPAN.finditer(line):
                 if not span[3]:
                     yield line_no, span[2].strip()
+
+
+def outside_fences(document):
+    fence = None
+    for line_no, line in enumerate(document.splitlines(), 1):
+        marker = FENCE.fullmatch(line)
+        if fence:
+            if marker and not marker[2].strip() and marker[1].startswith(fence):
+                fence = None
+        elif marker:
+            fence = marker[1]
+        else:
+            yield line_no, line
+
+
+def heading_slug(text):
+    text = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text)
+    text = re.sub(r'<[^>]+>', '', text).replace('`', '')
+    return re.sub(r'[^\w\- ]', '', text.strip().lower()).replace(' ', '-')
+
+
+@cache
+def markdown_anchors(path):
+    anchors = set()
+    seen = {}
+    for _, line in outside_fences(path.read_text(encoding='utf-8')):
+        anchors.update(HTML_ANCHOR.findall(line))
+        heading = ATX_HEADING.fullmatch(line)
+        if heading:
+            slug = heading_slug(heading[1] or '')
+            count = seen.get(slug, 0)
+            seen[slug] = count + 1
+            anchors.add(f'{slug}-{count}' if count else slug)
+    return frozenset(anchors)
+
+
+@cache
+def line_count(path):
+    return len(path.read_bytes().splitlines())
+
+
+def relocation(root, target, anchor):
+    """Name the anchor's new home only when exactly one candidate holds it."""
+    renumbered = NUMBERED_SLUG.fullmatch(anchor)
+    if renumbered:
+        found = [a for a in markdown_anchors(target)
+                 if (m := NUMBERED_SLUG.fullmatch(a)) and m[1] == renumbered[1]]
+        if len(found) == 1:
+            return f'{target.relative_to(root)}#{found[0]}'
+    found = [doc for doc in sorted(target.parent.glob('*.md'))
+             if doc != target and anchor in markdown_anchors(doc)]
+    if len(found) == 1:
+        return f'{found[0].relative_to(root)}#{anchor}'
+    return None
+
+
+def check_target(root, target, start=None, end=None, anchor=None):
+    """Return the problem with a repository target, or None when it resolves."""
+    shown = target.relative_to(root) if target.is_relative_to(root) else target
+    if not target.is_relative_to(root) or not target.exists():
+        return f'missing repo path {shown}'
+    if start is not None:
+        if not target.is_file():
+            return f'line reference into directory {shown}'
+        last = start if end is None else end
+        if not 1 <= start <= last:
+            return f'invalid line range {start}-{last} in {shown}'
+        if last > line_count(target):
+            return f'line {last} is past the end of {shown} ({line_count(target)} lines)'
+    if anchor is not None:
+        if not target.is_file() or target.suffix != '.md':
+            return f'anchor #{anchor} needs a Markdown file, not {shown}'
+        if anchor not in markdown_anchors(target):
+            moved = relocation(root, target, anchor)
+            hint = f' (now {moved}?)' if moved else ''
+            return f'missing anchor #{anchor} in {shown}{hint}'
+    return None
+
+
+def markdown_links(document):
+    for line_no, line in outside_fences(document):
+        line = CODE_SPAN.sub('', line)
+        for link in (*INLINE_LINK.finditer(line), LINK_DEFINITION.match(line)):
+            if link and not URL_SCHEME.match(link[1]):
+                yield line_no, link[1]
+
+
+def reference_errors(root, doc, text):
+    """Report each repository path span and relative Markdown link that does not resolve."""
+    shown = doc.relative_to(root)
+    for line, ref in references(text):
+        if REPO_PATH.fullmatch(ref):
+            parts = REPO_REF.fullmatch(ref)
+            start, end = (int(n) if n else None for n in parts.group('start', 'end'))
+            target = (root / parts['path']).resolve()
+            if problem := check_target(root, target, start, end, parts['anchor']):
+                yield f'{shown}:{line}: {problem}'
+    for line, target in markdown_links(text):
+        if problem := check_link(root, doc, target):
+            yield f'{shown}:{line}: {problem}'
+
+
+def check_link(root, doc, target):
+    path, _, fragment = unquote(target).partition('#')
+    resolved = doc if not path else ((root if path.startswith('/') else doc.parent) / path.lstrip('/')).resolve()
+    if not fragment:
+        return check_target(root, resolved)
+    lines = LINE_FRAGMENT.fullmatch(fragment)
+    if lines and resolved.suffix != '.md':
+        start, end = lines.groups()
+        return check_target(root, resolved, int(start), end and int(end))
+    return check_target(root, resolved, anchor=fragment)
 
 
 def release_tag_key(tag):
@@ -196,7 +323,9 @@ def check(root):
     commands, flags = cli_names(root)
     docs = sorted([*(root / name for name in DOCS), *(root / 'docs/spec').glob('*.md')])
     for doc in docs:
-        refs = list(references(doc.read_text(encoding='utf-8')))
+        text = doc.read_text(encoding='utf-8')
+        yield from reference_errors(root, doc, text)
+        refs = list(references(text))
         # Positive control: every checked doc quotes code, so a doc with no
         # references means extraction (CODE_SPAN, FENCE) stopped matching.
         if not refs:
@@ -204,9 +333,6 @@ def check(root):
         for line, ref in refs:
             location = f'{doc.relative_to(root)}:{line}'
             if REPO_PATH.fullmatch(ref):
-                path = re.split(r'[:#]', ref, maxsplit=1)[0]
-                if not (root / path).exists():
-                    yield f'{location}: missing repo path {path}'
                 continue
 
             command = COMMAND.match(ref)

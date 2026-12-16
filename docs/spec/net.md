@@ -101,7 +101,7 @@ reads the socket's address without waiting for network I/O.
 
 ### NET-1a: Socket option, allowance, timestamp and info contract
 
-TCP (`TcpOptions`) and UDP (`UdpOptions`, [NET-16](#net-16-udp-groups)) share one unified
+TCP (`TcpOptions`) and UDP (`UdpOptions`, [NET-16](#net-16-udp-sockets-and-batches)) share one unified
 option and allowance contract under `Net`. No separate `Sys` or `LowLevel` capability is
 minted: every socket option lives under `Net`, absolute kernel timestamps additionally
 require presenting a `Clock` capability (`Stamps`), and host CPU/NIC resources
@@ -413,7 +413,7 @@ pub type Rule = Rule(dir: NetDirection, prefix: Ip, bits: u8, ports: (u16, u16),
 union of `rules`: each parent rule is kept as its intersection with every listed rule of
 its kind, and empty intersections are dropped. A kind the list lacks is dropped, so a
 narrow only removes authority; narrowing by one rule is a list of one. `SocketCeiling`
-bounds socket options monotonically ([CAP-7](capabilities.md#cap-7-monotonic-narrowing)): a
+bounds socket options monotonically ([CAP-7](capabilities.md#cap-7-attenuation)): a
 `Net` grant with no `SocketCeiling` permits all valid `TcpOptions`/`UdpOptions` up to host
 allowances; listing one or more `SocketCeiling` entries installs their pointwise minimum on
 `u32` fields, logical AND on `bool` fields and bitwise AND on `allowed_dscp`; omitting `SocketCeiling` when `n` already

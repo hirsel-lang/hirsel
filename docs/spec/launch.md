@@ -3378,7 +3378,7 @@ bounded by `busy_poll_us <= 50_000`).
 - **Fleet placement.** The Catalog stamps approved `NetAllowances` onto forwarded `Placement`
   commands and signed `PlaceWant` requests so the Fleet controller enforces additive byte
   accounting and capability matching against each host's `NodeNetCapabilities`
-  ([FLT-4](fleet.md#flt-4-placement-and-drain)).
+  ([FLT-4](fleet.md#flt-4-scoped-takeover-barrier-membership-routing-and-drain)).
 Law `class_net_allowances_forces_process_displays_preview_and_holds_on_change`.
 
 #### What `ensure` supplies

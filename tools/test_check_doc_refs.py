@@ -87,5 +87,81 @@ class OnboardingReleaseVersionTest(unittest.TestCase):
             self.assertTrue(any('v0.6.0-pre' in err for err in errors), errors)
 
 
+class ReferenceTargetTest(unittest.TestCase):
+    def setUp(self) -> None:
+        check_doc_refs.markdown_anchors.cache_clear()
+        check_doc_refs.line_count.cache_clear()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        _write(self.root, 'crates/a/src/decls.rs', ''.join(f'line {n}\n' for n in range(1, 31)))
+        _write(
+            self.root,
+            'docs/spec/target.md',
+            '# Target\n\n## CAP-7: Attenuation\n\n## Notes\n\n## Notes\n\n'
+            '<a id="entry-limit"></a>\n\n## 8. High-throughput loops\n\n'
+            '```md\n## Fenced heading\n```\n',
+        )
+
+    def errors(self, body: str) -> list[str]:
+        _write(self.root, 'docs/spec/doc.md', body)
+        doc = self.root / 'docs/spec/doc.md'
+        return list(check_doc_refs.reference_errors(self.root, doc, doc.read_text(encoding='utf-8')))
+
+    def test_real_lines_headings_and_anchors_resolve(self) -> None:
+        self.assertEqual(self.errors(
+            '# Doc\n\n'
+            'See `crates/a/src/decls.rs:30` and `crates/a/src/decls.rs:3-30`.\n'
+            'See `docs/spec/target.md#notes-1`.\n'
+            '[cap](target.md#cap-7-attenuation), [again](target.md#notes-1), '
+            '[setting](target.md#entry-limit), [self](#doc), [code](../../crates/a/src/decls.rs#L2-L4).\n'
+            '[ref]: /crates/a/src/decls.rs\n'
+            '```md\n[example](missing.md#gone)\n```\n'
+            'Literal `[x](missing.md)` stays code.\n'
+        ), [])
+
+    def test_stale_lines_report_the_citing_line(self) -> None:
+        errors = self.errors(
+            '# Doc\n\n| rule | `crates/a/src/decls.rs:31`, `crates/a/src/decls.rs:9-3` |\n'
+            '[zero](../../crates/a/src/decls.rs#L0)\n'
+        )
+        self.assertEqual(errors, [
+            'docs/spec/doc.md:3: line 31 is past the end of crates/a/src/decls.rs (30 lines)',
+            'docs/spec/doc.md:3: invalid line range 9-3 in crates/a/src/decls.rs',
+            'docs/spec/doc.md:4: invalid line range 0-0 in crates/a/src/decls.rs',
+        ])
+
+    def test_stale_anchors_and_bad_paths_fail(self) -> None:
+        errors = self.errors(
+            '# Doc\n\n[old](target.md#cap-7-monotonic-narrowing)\n'
+            '[fenced](target.md#fenced-heading)\n'
+            '[third](target.md#notes-2)\n'
+            '[gone](determinism.md#det-1)\n'
+            '[out](../../../outside.md)\n'
+            '[anchor on code](../../crates/a/src/decls.rs#holds)\n'
+        )
+        self.assertEqual(errors, [
+            'docs/spec/doc.md:3: missing anchor #cap-7-monotonic-narrowing in docs/spec/target.md',
+            'docs/spec/doc.md:4: missing anchor #fenced-heading in docs/spec/target.md',
+            'docs/spec/doc.md:5: missing anchor #notes-2 in docs/spec/target.md',
+            'docs/spec/doc.md:6: missing repo path docs/spec/determinism.md',
+            f'docs/spec/doc.md:7: missing repo path {self.root.parent / "outside.md"}',
+            'docs/spec/doc.md:8: anchor #holds needs a Markdown file, not crates/a/src/decls.rs',
+        ])
+
+    def test_only_an_unambiguous_move_is_suggested(self) -> None:
+        _write(self.root, 'docs/spec/other.md', '# Other\n\n## Shared\n')
+        self.assertEqual(self.errors('# Doc\n\n[loop](target.md#7-high-throughput-loops)\n[moved](target.md#shared)\n'), [
+            'docs/spec/doc.md:3: missing anchor #7-high-throughput-loops in docs/spec/target.md '
+            '(now docs/spec/target.md#8-high-throughput-loops?)',
+            'docs/spec/doc.md:4: missing anchor #shared in docs/spec/target.md (now docs/spec/other.md#shared?)',
+        ])
+        _write(self.root, 'docs/spec/third.md', '# Third\n\n## Shared\n')
+        check_doc_refs.markdown_anchors.cache_clear()
+        self.assertEqual(self.errors('# Doc\n\n[moved](target.md#shared)\n'), [
+            'docs/spec/doc.md:3: missing anchor #shared in docs/spec/target.md',
+        ])
+
+
 if __name__ == '__main__':
     unittest.main()

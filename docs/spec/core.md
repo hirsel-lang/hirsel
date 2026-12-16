@@ -585,7 +585,7 @@ Outcome: success.
   one and `hashbank.seal` shares it; `add` past `rows` and `seal` short of it fail.
   `hashbank.hashes(bank)` lists the hash each row keeps, in row order. The order is a
   function of the drafts and patches that made the bank and nothing else, so it replays
-  ([DET-1](determinism.md#det-1-determinism)); it is not sorted and a caller that
+  ([SEM-8](semantics.md#sem-8-determinism)); it is not sorted and a caller that
   compares banks sorts it. `len` counts hashes. A bank is resident state: it has no
   encoding and nothing persists one.
 

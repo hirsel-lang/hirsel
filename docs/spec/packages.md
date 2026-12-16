@@ -2126,8 +2126,8 @@ give the input bytes and expected results. Each law links to its fixture owner.
 [laws_selection]: ../../crates/hirsel-cli-package/src/package_add/laws_selection.rs
 [laws_update_audit]: ../../crates/hirsel-cli-package/src/package_add/laws_update_audit.rs
 [laws_workspace]: ../../crates/hirsel-cli-package/src/package_add/laws_workspace.rs
-[test_run_native]: ../../crates/hirsel-core-driver/src/test_run_native.rs
-[package_image_native]: ../../crates/hirsel-core-driver/src/package_image_native.rs
+[test_run_native]: ../../crates/hirsel-driver-tests/tests/native_laws/test_run_native.rs
+[package_image_native]: ../../crates/hirsel-driver-tests/tests/native_laws/package_image_native.rs
 [package_command_laws]: ../../crates/hirsel-driver-tests/tests/command/packages.rs
 [test_run_namespace_native]: ../../crates/hirsel-cli/src/test_run_namespace_native.rs
 
