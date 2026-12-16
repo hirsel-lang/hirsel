@@ -49,6 +49,7 @@ pub(in crate::launcher) enum Unstaged {
     LaunchResources,
     Draining(u64),
     Failed(String),
+    StartupRestart(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -251,6 +252,10 @@ impl Wire for Notice {
                         w.u32(2);
                         w.u64(*handle);
                     }
+                    Unstaged::StartupRestart(why) => {
+                        w.u32(5);
+                        w.bytes(why.as_bytes());
+                    }
                 }
             }
         }
@@ -278,6 +283,7 @@ impl Wire for Notice {
                     4 => Unstaged::Busy,
                     1 => Unstaged::Failed(r.string()?),
                     2 => Unstaged::Draining(r.u64()?),
+                    5 => Unstaged::StartupRestart(r.string()?),
                     _ => return Err(malformed("pack host unstaged reason")),
                 };
                 Self::Unstaged(child, why)

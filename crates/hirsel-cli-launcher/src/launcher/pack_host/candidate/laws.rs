@@ -187,10 +187,10 @@ impl Source for Factory {
         }
         let mut request = request.clone();
         match self.missing {
-            7 => request.child.group.incarnation += 1,
-            8 => request.digest = A,
-            9 => request.predecessor += 1,
-            10 => request.revision += 1,
+            8 => request.child.group.incarnation += 1,
+            9 => request.digest = A,
+            10 => request.predecessor += 1,
+            11 => request.revision += 1,
             _ => {}
         }
         Ok(Admission {
@@ -199,6 +199,7 @@ impl Source for Factory {
             wire: self.missing != 1,
             http: self.missing != 2,
             trigger: self.missing != 3,
+            attempt: self.missing != 7,
             bind: self.missing != 4,
             claim: self.missing != 5,
             member: self.missing != 6,
@@ -235,7 +236,7 @@ fn no_binding_unproved_siblings_wrong_identity_and_capacity_refuse_before_take()
     let absent =
         AdmittedCache::default().open_dev(&child(), A, &plan(), 3, Some(1), |_| unreachable!());
     assert_eq!(stage(&absent).err(), Some(denied()));
-    for missing in 1..=10 {
+    for missing in 1..=11 {
         let fixture = Factory::new(100, missing);
         let dev = fixture.resident();
         assert_eq!(stage(&dev).err(), Some(denied()));
@@ -525,4 +526,109 @@ fn foreign_publication_fences_the_actual_pending_owner() {
     drop((a, b, own));
     first.check(88, 0);
     second.check(88, 0);
+}
+
+#[test]
+fn authorized_startup_restart_requires_unrevoked_current_policy() {
+    struct StartupOnlySource {
+        base: Factory,
+        mutate_during_auth: u8,
+    }
+
+    impl Source for StartupOnlySource {
+        fn authorize(&self, _: &Request, _: &LaunchPlan) -> Result<Admission, Unstaged> {
+            match self.mutate_during_auth {
+                1 => {
+                    self.base.revision.fetch_add(1, SeqCst);
+                }
+                2 => {
+                    self.base.refused.store(true, SeqCst);
+                }
+                3 => {
+                    if let Some(control) = self.base.control.lock().unwrap().as_ref() {
+                        control.revoke();
+                    }
+                }
+                _ => {}
+            }
+            Err(Unstaged::StartupRestart(
+                "authorized startup-only resource change".into(),
+            ))
+        }
+
+        fn revision(&self) -> u64 {
+            self.base.revision()
+        }
+
+        fn authorized(&self, req: &Request) -> bool {
+            self.base.authorized(req)
+        }
+    }
+
+    for mutate in 0..=3 {
+        let base = Factory::new(100, 0);
+        let source_base = base.clone();
+        let cache = AdmittedCache::with_dev_open(Box::new(move |_, digest, _, control| {
+            let current = source_base.worker(digest, 31).ok()?;
+            *source_base.control.lock().unwrap() = Some(control);
+            Some(Binding {
+                current,
+                source: Box::new(StartupOnlySource {
+                    base: source_base.clone(),
+                    mutate_during_auth: mutate,
+                }),
+            })
+        }));
+        let dev = cache.open_dev(&child(), A, &plan(), 3, Some(1), |scope| scope.permits(1));
+        let verdict = dev.authorize(&child(), 3, B, &plan()).err();
+        if mutate == 0 {
+            assert_eq!(
+                verdict,
+                Some(Unstaged::StartupRestart(
+                    "authorized startup-only resource change".into()
+                ))
+            );
+            assert!(base.a.valid.load(SeqCst));
+            assert!(!base.a.paused.load(SeqCst));
+        } else {
+            assert_eq!(verdict, Some(denied()));
+        }
+        assert_eq!(base.b.takes.load(SeqCst), 0);
+        base.check(69, 31);
+        drop(dev);
+        base.check(100, 0);
+    }
+}
+
+#[test]
+fn unstaged_wire_preserves_startup_restart_distinct_from_refusals() {
+    use crate::launcher::pack_host::Notice;
+    use crate::launcher::session::Wire;
+    for reason in [
+        Unstaged::LaunchResources,
+        Unstaged::Generation,
+        Unstaged::Busy,
+        Unstaged::Draining(17),
+        Unstaged::Failed("policy denied".into()),
+        Unstaged::StartupRestart("authorized startup-only change".into()),
+    ] {
+        let notice = Notice::Unstaged(child(), reason);
+        let encoded = notice.encode();
+        assert_eq!(Notice::decode(&encoded).unwrap(), notice);
+    }
+}
+
+#[test]
+fn resident_revoke_fences_and_closes_attached_dev_control_channel() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    let fixture = Factory::new(100, 0);
+    let dev = fixture.resident();
+    let (host, mut guest) = UnixStream::pair().unwrap();
+    let channel = super::dev_control::ControlChannel::new(host).unwrap();
+    dev.attach_control(channel);
+    dev.control.revoke();
+    // Host end is closed on revoke, so guest sees EOF immediately.
+    let mut buf = [0u8; 1];
+    assert_eq!(guest.read(&mut buf).unwrap(), 0);
 }

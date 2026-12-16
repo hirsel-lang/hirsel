@@ -57,9 +57,9 @@ mod place_revisions;
 pub use place_image::ServingInput;
 pub use place_image::{
     DescribeProduct, DescribeReader, DescribeReads, DescribeView, EvaluatorPlace, PackedProduct,
-    PackedSource, ServingExecutor, StreamReader, evaluate_packed_describe, packed_build_key,
-    packed_module, packed_product, read_packed_launch, read_serve_bindings, read_serve_services,
-    writer,
+    PackedSource, ServingExecutor, StreamReader, dev_config, evaluate_packed_describe,
+    packed_build_key, packed_module, packed_product, read_packed_launch, read_serve_bindings,
+    read_serve_services, writer,
 };
 pub use place_members::PlaceLink;
 #[path = "release_placement.rs"]

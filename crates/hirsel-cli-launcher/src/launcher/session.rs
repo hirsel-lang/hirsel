@@ -248,6 +248,7 @@ pub enum HostReply {
     OwnedFinished(HubTicket, bool),
     History(u64, Vec<u8>),
     StageDeclined(StageDecline),
+    StageRestart(String),
     ExecutionAsk(Vec<u8>),
 }
 

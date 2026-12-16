@@ -1,4 +1,4 @@
-use super::{AdmittedCache, Child, ContentHash, Error, LaunchPlan, Unstaged};
+use super::{AdmittedCache, Child, ContentHash, Error, LaunchPlan, Unstaged, dev_control};
 use hirsel_rt_host::runner_bindings::candidate::{Owner, Scope};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
@@ -17,6 +17,7 @@ pub(super) struct Admission {
     pub wire: bool,
     pub http: bool,
     pub trigger: bool,
+    pub attempt: bool,
     pub bind: bool,
     pub claim: bool,
     pub member: bool,
@@ -44,6 +45,7 @@ struct Policy {
     closed: bool,
     current: Weak<Scope>,
     pending: Weak<Scope>,
+    channel: Option<dev_control::ControlChannel>,
 }
 
 #[derive(Clone, Default)]
@@ -58,6 +60,10 @@ impl Control {
 impl Policy {
     fn revoke(&mut self) {
         self.closed = true;
+        if let Some(channel) = &mut self.channel {
+            channel.fence_all();
+        }
+        self.channel = None;
         for scope in [&self.current, &self.pending]
             .into_iter()
             .filter_map(Weak::upgrade)
@@ -86,6 +92,18 @@ pub(super) struct Lease {
 }
 
 impl AdmittedCache {
+    pub(super) fn has_dev_open(&self) -> bool {
+        self.dev.is_some()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn with_dev_open(open: Box<Open>) -> Self {
+        Self {
+            dev: Some(open),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn open_dev(
         &self,
         child: &Child,
@@ -127,6 +145,22 @@ impl Drop for Resident {
 }
 
 impl Resident {
+    pub(super) fn is_bound(&self) -> bool {
+        self.binding.is_some()
+    }
+
+    pub(super) fn attach_control(&self, mut channel: dev_control::ControlChannel) {
+        let mut policy = self.control.0.lock().unwrap();
+        if let Some(handle) = self.handle {
+            channel.register_handle(handle);
+        }
+        if policy.closed {
+            channel.fence_all();
+            return;
+        }
+        policy.channel = Some(channel);
+    }
+
     pub fn authorize(
         &self,
         child: &Child,
@@ -156,7 +190,22 @@ impl Resident {
             digest,
             revision,
         };
-        let admission = binding.source.authorize(&request, plan)?;
+        let admission = match binding.source.authorize(&request, plan) {
+            Ok(admission) => admission,
+            Err(Unstaged::StartupRestart(why)) => {
+                let policy = self.control.0.lock().unwrap();
+                if policy.closed
+                    || !binding.current.scope().permits(handle)
+                    || policy.pending.upgrade().is_some()
+                    || request.revision != binding.source.revision()
+                    || !binding.source.authorized(&request)
+                {
+                    return Err(denied());
+                }
+                return Err(Unstaged::StartupRestart(why));
+            }
+            Err(other) => return Err(other),
+        };
         let mut policy = self.control.0.lock().unwrap();
         if policy.closed
             || !binding.current.scope().permits(handle)
@@ -167,6 +216,7 @@ impl Resident {
             || !admission.wire
             || !admission.http
             || !admission.trigger
+            || !admission.attempt
             || !admission.bind
             || !admission.claim
             || !admission.member

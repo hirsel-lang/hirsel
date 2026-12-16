@@ -26,6 +26,27 @@ const CANDIDATES: &[(&str, BindingOperation)] = &[
     ("bound_fenced", BindingOperation::FencedAttempt),
 ];
 const ACCESSORS: [&str; 3] = ["bound_fact", "bound_key", "bound_release"];
+const DEV_HANDOFF: &str = "bound_dev_handoff";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::native) struct DevConstructor {
+    pub constructor: ContentHash,
+    pub table: ContentHash,
+    pub supply: ContentHash,
+    pub output: ContentHash,
+}
+
+impl DevConstructor {
+    pub(in crate::native) fn into_binding(self, config: ContentHash) -> hirsel_mod::DevBinding {
+        hirsel_mod::DevBinding {
+            config,
+            constructor: self.constructor,
+            table: self.table,
+            supply: self.supply,
+            output: self.output,
+        }
+    }
+}
 
 struct PlaceLayout {
     capture_type: hirsel_core_ir::TypeId,
@@ -180,6 +201,137 @@ pub(in crate::native) fn merge_bindings(
         ));
     }
     found.candidates.extend_from_slice(&unit.candidates);
+    Ok(())
+}
+
+pub(in crate::native) fn collect_dev_constructor(
+    module: &hirsel_core_ir::Module,
+    supplied: impl Fn(&hirsel_core_ids::PackageId) -> bool,
+    found: &mut Option<DevConstructor>,
+) -> Result<(), NativeStop> {
+    use hirsel_core_ir::{Callee, Param, PlaceTy, RtOp, Scalar, Ty};
+    for (i, function) in module.functions.iter().enumerate() {
+        let Some(body) = &function.body else {
+            continue;
+        };
+        if !function.pack_export {
+            continue;
+        }
+        let definition = &module.instances[function.instance.index()].definition.0;
+        if !definition
+            .package
+            .is_toolchain_runner(supplied(&definition.package))
+            || definition.modules != ["runner"]
+        {
+            continue;
+        }
+        let Some((source, _)) = definition.name.split_once("$pack_export") else {
+            continue;
+        };
+        if source != DEV_HANDOFF {
+            continue;
+        }
+        if !body.parked_returns.is_empty()
+            || body
+                .calls
+                .iter()
+                .any(|call| matches!(call.callee, Callee::Runtime(RtOp::Returnable(_))))
+        {
+            return Err(build_error("dev candidate constructor must not wait"));
+        }
+        let signature = &module.signatures[function.signature.index()];
+        if !signature.results.is_empty() {
+            return Err(build_error(
+                "dev candidate constructor must return via destination slot",
+            ));
+        }
+        let [
+            Param::Address {
+                place: PlaceTy::Declared(table_ty),
+                ..
+            },
+            Param::Value(Ty::Scalar(Scalar::U64)),
+            Param::Address {
+                place: PlaceTy::Declared(supply_ty),
+                ..
+            },
+        ] = signature.params.as_slice()
+        else {
+            return Err(build_error(
+                "dev candidate constructor has an invalid ABI signature",
+            ));
+        };
+        let output_ty = signature
+            .dest
+            .ok_or_else(|| build_error("dev candidate constructor has no result"))?;
+        let row = hirsel_core_ir::FuncId(i as u32);
+        let candidate = DevConstructor {
+            constructor: module.code_identity(row),
+            table: module.closure(*table_ty).hash,
+            supply: module.closure(*supply_ty).hash,
+            output: module.closure(output_ty).hash,
+        };
+        if found
+            .replace(candidate)
+            .is_some_and(|prior| prior != candidate)
+        {
+            return Err(build_error(
+                "serving factory references conflicting dev constructors",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::native) fn merge_dev_constructor(
+    found: &mut Option<DevConstructor>,
+    unit: Option<DevConstructor>,
+) -> Result<(), NativeStop> {
+    if let Some(candidate) = unit
+        && found
+            .replace(candidate)
+            .is_some_and(|prior| prior != candidate)
+    {
+        return Err(build_error(
+            "serving factory references conflicting dev constructors",
+        ));
+    }
+    Ok(())
+}
+
+pub(in crate::native) fn admit_dev_constructor(
+    activation: &hirsel_core_ir::Module,
+    adapter: hirsel_core_ir::FuncId,
+    handoff: Option<(ContentHash, ContentHash, ContentHash)>,
+    dev: DevConstructor,
+) -> Result<(), NativeStop> {
+    let table = activation.signatures[activation.functions[adapter.index()].signature.index()]
+        .dest
+        .ok_or_else(|| build_error("a Place activation has no table"))?;
+    let table = activation.closure(table).hash;
+    if dev.table != table {
+        return Err(NativeStop::Entry(
+            "dev candidate constructor requires another registration type".into(),
+        ));
+    }
+    let (handoff_id, handoff_table, handoff_output) = handoff.ok_or_else(|| {
+        NativeStop::Entry("dev candidate constructor requires an ordinary serving handoff".into())
+    })?;
+    if handoff_table != dev.table {
+        return Err(NativeStop::Entry(
+            "dev candidate constructor disagrees with handoff table type".into(),
+        ));
+    }
+    if handoff_output != dev.output {
+        return Err(NativeStop::Entry(
+            "dev candidate constructor disagrees with handoff output type".into(),
+        ));
+    }
+    if dev.constructor == handoff_id {
+        return Err(NativeStop::Entry(
+            "dev candidate constructor must be distinct from ordinary handoff".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -360,4 +512,144 @@ fn conflicting_handoff_identity_or_types_are_refused() {
                 if message == "module: serving factory references conflicting handoffs"
         ));
     }
+}
+
+#[test]
+fn dev_constructor_binds_unique_abi_and_refuses_conflicts_and_mismatches() {
+    let valid_ir = r#"core v1
+type t0 = own "BoundTable" send { id: u64 }
+type t1 = own "DevCandidateSupply" send { tag: u64 }
+type t2 = own "ServingActivation" send { handle: u64 }
+sig g0 = (&mut t0, u64, &mut t1) -> () dest t2
+sig g1 = () -> () dest t0
+inst n0 = runner@1/runner/bound_dev_handoff$pack_export [] []
+inst n1 = app@1/main/activate [] []
+fn f0 = n0 g0 pack_export {
+b0(v0: ptr(place t2), v1: ptr(place t0), v2: u64, v3: ptr(place t1)):
+  return
+}
+fn f1 = n1 g1 {
+b0(v0: ptr(place t0)):
+  return
+}
+"#;
+    let module = hirsel_core_ir::text::parse(valid_ir).unwrap();
+    let mut found = None;
+    collect_dev_constructor(&module, |_| true, &mut found).unwrap();
+    let dev = found.expect("bound_dev_handoff$pack_export collected");
+    assert_eq!(
+        dev.constructor,
+        module.code_identity(hirsel_core_ir::FuncId(0))
+    );
+    assert_eq!(dev.table, module.closure(hirsel_core_ir::TypeId(0)).hash);
+    assert_eq!(dev.supply, module.closure(hirsel_core_ir::TypeId(1)).hash);
+    assert_eq!(dev.output, module.closure(hirsel_core_ir::TypeId(2)).hash);
+    let config_digest = ContentHash([5; 32]);
+    assert_eq!(
+        dev.into_binding(config_digest),
+        hirsel_mod::DevBinding {
+            config: config_digest,
+            constructor: dev.constructor,
+            table: dev.table,
+            supply: dev.supply,
+            output: dev.output,
+        }
+    );
+
+    // Non-toolchain package is ignored.
+    let mut ignored = None;
+    collect_dev_constructor(&module, |_| false, &mut ignored).unwrap();
+    assert!(ignored.is_none());
+
+    // Valid admission with matching ordinary handoff succeeds.
+    let handoff_id = ContentHash([9; 32]);
+    let handoff = (handoff_id, dev.table, dev.output);
+    admit_dev_constructor(&module, hirsel_core_ir::FuncId(1), Some(handoff), dev).unwrap();
+
+    // Missing ordinary handoff, mismatched table/output, or colliding constructor id all refuse.
+    assert!(admit_dev_constructor(&module, hirsel_core_ir::FuncId(1), None, dev).is_err());
+    let other = ContentHash([7; 32]);
+    assert!(
+        admit_dev_constructor(
+            &module,
+            hirsel_core_ir::FuncId(1),
+            Some((handoff_id, other, dev.output)),
+            dev,
+        )
+        .is_err()
+    );
+    assert!(
+        admit_dev_constructor(
+            &module,
+            hirsel_core_ir::FuncId(1),
+            Some((handoff_id, dev.table, other)),
+            dev,
+        )
+        .is_err()
+    );
+    assert!(
+        admit_dev_constructor(
+            &module,
+            hirsel_core_ir::FuncId(1),
+            Some((dev.constructor, dev.table, dev.output)),
+            dev,
+        )
+        .is_err()
+    );
+    assert!(
+        admit_dev_constructor(
+            &module,
+            hirsel_core_ir::FuncId(1),
+            Some(handoff),
+            DevConstructor {
+                table: other,
+                ..dev
+            },
+        )
+        .is_err()
+    );
+
+    // Merging identical succeeds; any differing field refuses.
+    let mut merged = Some(dev);
+    merge_dev_constructor(&mut merged, Some(dev)).unwrap();
+    for conflict in [
+        DevConstructor {
+            constructor: other,
+            ..dev
+        },
+        DevConstructor {
+            table: other,
+            ..dev
+        },
+        DevConstructor {
+            supply: other,
+            ..dev
+        },
+        DevConstructor {
+            output: other,
+            ..dev
+        },
+    ] {
+        let mut target = Some(dev);
+        assert!(matches!(
+            merge_dev_constructor(&mut target, Some(conflict)),
+            Err(NativeStop::Link(message))
+                if message == "module: serving factory references conflicting dev constructors"
+        ));
+    }
+
+    // Wrong ABI signature (missing supply param) refuses.
+    let wrong_abi = r#"core v1
+type t0 = own "BoundTable" send { id: u64 }
+type t1 = own "ServingActivation" send { handle: u64 }
+sig g0 = (&mut t0, u64) -> () dest t1
+inst n0 = runner@1/runner/bound_dev_handoff$pack_export [] []
+fn f0 = n0 g0 pack_export {
+b0(v0: ptr(place t1), v1: ptr(place t0), v2: u64):
+  return
+}
+"#;
+    let bad = hirsel_core_ir::text::parse(wrong_abi).unwrap();
+    let mut slot = None;
+    assert!(collect_dev_constructor(&bad, |_| true, &mut slot).is_err());
 }

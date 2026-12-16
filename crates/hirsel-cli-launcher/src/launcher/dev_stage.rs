@@ -26,6 +26,7 @@ impl PackedStage {
                 StageDecline::Stale => Self::Stale,
                 StageDecline::Busy | StageDecline::Expired => Self::Busy,
             },
+            Ok(HostReply::StageRestart(why)) => Self::NeedsRestart(why),
             Ok(HostReply::InstallRefused(reason)) => {
                 let verdict = match reason {
                     InstallRefusal::Predecessor(_)
@@ -154,12 +155,19 @@ mod tests {
             "StageStartupKeyedRecovery",
             "StageBusy",
             "StageExpired",
+            "startup-only resource change requires restart",
         ] {
             assert_eq!(
                 verdict(HostReply::Refused(detail.into())),
                 PackedStage::Denied(detail.into())
             );
         }
+        assert_eq!(
+            verdict(HostReply::StageRestart(
+                "startup-only resource change requires restart".into()
+            )),
+            PackedStage::NeedsRestart("startup-only resource change requires restart".into())
+        );
     }
 
     #[test]

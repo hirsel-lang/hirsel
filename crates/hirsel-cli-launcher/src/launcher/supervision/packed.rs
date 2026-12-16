@@ -942,6 +942,8 @@ impl ChildSupervisor {
                         (Unstaged::Draining(handle), Some(_)) => HostReply::Refused(format!(
                             "the preceding generation {handle} is still draining"
                         )),
+                        (Unstaged::StartupRestart(why), None) => HostReply::StageRestart(why),
+                        (Unstaged::StartupRestart(why), Some(_)) => HostReply::Refused(why),
                         (Unstaged::Failed(why), _) => HostReply::Refused(why),
                     };
                     notices.push(ChildNotice::Reply(child, reply));

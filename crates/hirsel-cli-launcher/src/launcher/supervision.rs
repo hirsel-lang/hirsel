@@ -888,11 +888,12 @@ impl ChildSupervisor {
         for mut reply in process.report.read(conn, &child.group.name, |reply| {
             super::flight::consume(flight, reply)
         }) {
-            // An unsolicited or superseded reply cannot authorize a development restart.
-            if matches!(
-                reply,
-                HostReply::StageDeclined(super::session::StageDecline::StartupKeyedRecovery)
-            ) && (!awaiting_dev_stage || staged.is_some())
+            // An unsolicited, superseded, or guest-forged reply cannot authorize a development restart.
+            if matches!(reply, HostReply::StageRestart(_))
+                || (matches!(
+                    reply,
+                    HostReply::StageDeclined(super::session::StageDecline::StartupKeyedRecovery)
+                ) && (!awaiting_dev_stage || staged.is_some()))
             {
                 reply = HostReply::Uncertain;
             }

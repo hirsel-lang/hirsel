@@ -1,5 +1,6 @@
 mod admitted;
 mod candidate;
+mod dev_control;
 pub mod front;
 #[cfg(test)]
 mod front_law;
@@ -399,6 +400,19 @@ impl Host<'_> {
         };
         let grants = ExecutionGrants::open_serving(&plan, scope, seat, resolver, store, entries)
             .map_err(|refusal| format!("grants: {refusal:?}"))?;
+        let dev_control = if start.dev && self.admitted.has_dev_open() {
+            if image.dev_constructor().is_none() {
+                return Err("development image lacks a checked constructor binding".into());
+            }
+            let stream = grants
+                .serving_startup()
+                .ok_or("development startup lacks a serving startup grant")?
+                .open_dev_control()
+                .map_err(|error| format!("dev control: {error}"))?;
+            Some(dev_control::ControlChannel::new(stream)?)
+        } else {
+            None
+        };
         let drain = grants.stop_request();
         let loader = self.installer.loader();
         let slot = PackedSlot::new(loader);
@@ -423,6 +437,23 @@ impl Host<'_> {
         }
         let head = place.head_checkout();
         let stop = place.stop_handle();
+        let prebound_dev = if let Some(channel) = dev_control {
+            let resident = self.admitted.open_dev(
+                &child,
+                ContentHash(start.digest),
+                &plan,
+                head.version(),
+                head.registration_handle(),
+                |scope| head.bind_current(scope),
+            );
+            resident.attach_control(channel);
+            if !resident.is_bound() {
+                return Err("development issuer refused initial registration binding".into());
+            }
+            Some(resident)
+        } else {
+            None
+        };
         self.board
             .lock()
             .unwrap()
@@ -459,16 +490,18 @@ impl Host<'_> {
                 }
             })
         };
-        let dev = start.dev.then(|| {
-            self.admitted.open_dev(
+        let dev = match prebound_dev {
+            Some(resident) => Some(resident),
+            None if start.dev => Some(self.admitted.open_dev(
                 &child,
                 ContentHash(start.digest),
                 &plan,
                 head.version(),
                 head.registration_handle(),
                 |scope| head.bind_current(scope),
-            )
-        });
+            )),
+            None => None,
+        };
         let mut board = self.board.lock().unwrap();
         let early = match board.places.remove(&child) {
             Some(Phase::Starting(early)) => early,

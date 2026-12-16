@@ -616,6 +616,15 @@ impl<'m> Host<'m> for Pure<'m> {
     fn rt(m: &mut Machine<'m, Self>, _: &mut Task, op: RtOp, a: &[u64]) -> X<Vec<u64>> {
         match op {
             RtOp::CodeBind => Ok(vec![a[0] | 1]),
+            RtOp::CodeIdentity => {
+                let d = a[0] & !1;
+                let len = if d == 0 { 0 } else { m.load(d + 8, 8) };
+                let data = if len == 0 { 0 } else { d + 24 };
+                m.store(a[1], 8, data);
+                m.store(a[1] + 8, 8, len);
+                m.store(a[1] + 16, 8, 0);
+                Ok(vec![])
+            }
             RtOp::CodeRevision if m.host.revised => Ok(vec![m.code_revision(a[0], a[1])]),
             RtOp::CodeRevision => {
                 let index = hirsel_core_ir::CLOSED

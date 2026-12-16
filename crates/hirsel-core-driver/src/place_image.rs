@@ -22,6 +22,8 @@ use runtime::launch_plan;
 pub use runtime::{read_packed_launch, read_serve_bindings, read_serve_services};
 #[path = "place_image/describe.rs"]
 mod describe;
+#[path = "place_image/dev_config.rs"]
+pub mod dev_config;
 pub use describe::{
     DescribeProduct, DescribeReader, DescribeReads, DescribeView, StreamReader,
     evaluate_packed_describe,
