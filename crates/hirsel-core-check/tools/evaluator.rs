@@ -213,6 +213,7 @@ fn main() -> io::Result<()> {
             "remote_build_plan" => "hirsel.remote-build-plan.v1",
             "remote_test_client_plan" => "hirsel.remote-test-client-plan.v1",
             "remote_test_snapshot_plan" => "hirsel.remote-test-snapshot-plan.v1",
+            "remote_test_worker_plan" => "hirsel.remote-test-worker-plan.v1",
             "environment_plan" => "hirsel.environment-plan.v1",
             "compute_parity_plan" => "hirsel.compute-parity-plan.v1",
             "compiler_flags_plan" => "hirsel.compiler-flags-plan.v1",
