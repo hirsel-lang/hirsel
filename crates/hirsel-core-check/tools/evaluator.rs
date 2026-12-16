@@ -162,6 +162,7 @@ fn main() -> io::Result<()> {
             "package_report" => "hirsel.package-report.v1",
             "release_manifest" => "hirsel.release-manifest.v1",
             "release_partition" => "hirsel.release-partition.v1",
+            "std_record_select" => "hirsel.std-record-select.v1",
             "std_side_select" => "hirsel.std-side-select.v1",
             "launch_config" => "hirsel.launch-config.v1",
             "test_report" => "hirsel.test-report.v1",

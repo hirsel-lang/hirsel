@@ -1,0 +1,625 @@
+const EDGE_INLINED: u8 = 0u8
+const EDGE_MODULE: u8 = 1u8
+const EDGE_PART: u8 = 2u8
+
+const SEED_NONE: u8 = 0u8
+const SEED_OWNER: u8 = 1u8
+const SEED_SITE: u8 = 2u8
+const SEED_ENTERED: u8 = 3u8
+
+type Cursor {
+    data: Bytes,
+    at: u64,
+}
+
+type FileChange {
+    changed: bool,
+    path: String,
+    expected: String,
+    actual: String,
+}
+
+type UnitInput {
+    name: String,
+    present: bool,
+    has_owner_mismatch: bool,
+    expected_owner: String,
+    actual_owner: String,
+    entered: bool,
+    files: List[u64],
+    edges: List[u64],
+}
+
+type ModuleInput {
+    namespace: String,
+    lends: bool,
+    members: List[u64],
+    export_roots: List[u64],
+}
+
+type PartEdge {
+    kind: u8,
+    target: u64,
+}
+
+type PartInput {
+    name: String,
+    module: u64,
+    has_unit: bool,
+    unit: u64,
+    edges: List[PartEdge],
+}
+
+type BlockedRow {
+    root: u64,
+    witness: Bytes,
+}
+
+type Selection {
+    parts: List[bool],
+    roots: List[bool],
+    lent: List[bool],
+    files: List[bool],
+    blocked: List[BlockedRow],
+}
+
+fn refuse(message: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 1u32)
+    list.put_word_le(mut out, string.byte_len(message))
+    list.append(mut out, string.as_bytes(message))
+    take out
+}
+
+fn put_bool_list(mut out: Bytes, values: List[bool]) {
+    list.put_word_le(mut out, list.len(values))
+    for i in 0u64 .. list.len(values) {
+        list.push(mut out, if values[i] { 1u8 } else { 0u8 })
+    }
+}
+
+fn ok_selection(selection: Selection) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 0u32)
+    put_bool_list(mut out, selection.parts)
+    put_bool_list(mut out, selection.roots)
+    put_bool_list(mut out, selection.lent)
+    put_bool_list(mut out, selection.files)
+    list.put_word_le(mut out, list.len(selection.blocked))
+    for i in 0u64 .. list.len(selection.blocked) {
+        let row = selection.blocked[i]
+        list.put_word_le(mut out, row.root)
+        list.put_word_le(mut out, list.len(row.witness))
+        list.append(mut out, row.witness)
+    }
+    take out
+}
+
+fn put_str(mut out: Bytes, text: String) {
+    list.append(mut out, string.as_bytes(text))
+}
+
+fn read_u8(mut c: Cursor) -> Result[u8, String] {
+    if c.at >= list.len(c.data) {
+        return Error("truncated std_record_select request")
+    }
+    let b = c.data[c.at]
+    c.at += 1u64
+    Ok(b)
+}
+
+fn read_bool(mut c: Cursor) -> Result[bool, String] {
+    let b = read_u8(mut c)?
+    if b == 0u8 {
+        Ok(false)
+    } else if b == 1u8 {
+        Ok(true)
+    } else {
+        Error("invalid boolean in std_record_select request")
+    }
+}
+
+fn read_u64(mut c: Cursor) -> Result[u64, String] {
+    if list.len(c.data) - c.at < 8u64 {
+        return Error("truncated std_record_select request")
+    }
+    let n: u64 = list.word_le(c.data, c.at)
+    c.at += 8u64
+    Ok(n)
+}
+
+fn read_string(mut c: Cursor) -> Result[String, String] {
+    let len = read_u64(mut c)?
+    if len > list.len(c.data) - c.at {
+        return Error("truncated std_record_select request")
+    }
+    let start = c.at
+    c.at += len
+    let raw = clone(list.slice(c.data, start, c.at))
+    match string.from_utf8(take raw) {
+        Ok(text) => Ok(take text),
+        Error(_) => Error("invalid utf-8 in std_record_select request"),
+    }
+}
+
+fn read_index_list(mut c: Cursor, limit: u64, label: String) -> Result[List[u64], String] {
+    let count = read_u64(mut c)?
+    if count > (list.len(c.data) - c.at) / 8u64 {
+        return Error("truncated std_record_select request")
+    }
+    let mut items: List[u64] = list.new()
+    for _ in 0u64 .. count {
+        let idx = read_u64(mut c)?
+        if idx >= limit {
+            return Error(clone(label))
+        }
+        list.push(mut items, idx)
+    }
+    Ok(take items)
+}
+
+fn finish(c: Cursor) -> Result[(), String] {
+    if c.at != list.len(c.data) {
+        return Error("trailing bytes in std_record_select request")
+    }
+    Ok(())
+}
+
+fn put_node_name(
+    mut out: Bytes,
+    node: u64,
+    units: List[UnitInput],
+    parts: List[PartInput],
+    modules: List[ModuleInput],
+) {
+    let unit_count = list.len(units)
+    let part_count = list.len(parts)
+    if node < unit_count {
+        put_str(mut out, units[node].name)
+    } else if node < unit_count + part_count {
+        put_str(mut out, "part:")
+        put_str(mut out, parts[node - unit_count].name)
+    } else {
+        put_str(mut out, "module:")
+        put_str(mut out, modules[node - unit_count - part_count].namespace)
+    }
+}
+
+fn put_blocker(
+    mut out: Bytes,
+    seed: u8,
+    seed_file: u64,
+    unit: UnitInput,
+    file_changes: List[FileChange],
+) {
+    if seed == SEED_OWNER {
+        put_str(mut out, " kind=owner expected=")
+        put_str(mut out, unit.expected_owner)
+        put_str(mut out, " actual=")
+        put_str(mut out, unit.actual_owner)
+    } else if seed == SEED_ENTERED {
+        put_str(mut out, " kind=entered role=placement")
+    } else if seed == SEED_SITE {
+        let fc = file_changes[seed_file]
+        put_str(mut out, " kind=site file=")
+        put_str(mut out, fc.path)
+        put_str(mut out, " expected=")
+        put_str(mut out, fc.expected)
+        put_str(mut out, " actual=")
+        put_str(mut out, fc.actual)
+    }
+}
+
+fn empty_adj(count: u64) -> List[List[u64]] {
+    let mut adj: List[List[u64]] = list.new()
+    for _ in 0u64 .. count {
+        let empty: List[u64] = list.new()
+        list.push(mut adj, take empty)
+    }
+    take adj
+}
+
+fn select_record(
+    file_changes: List[FileChange],
+    units: List[UnitInput],
+    roots: List[u64],
+    modules: List[ModuleInput],
+    parts: List[PartInput],
+) -> Selection {
+    let unit_count = list.len(units)
+    let part_count = list.len(parts)
+    let module_count = list.len(modules)
+    let modules_base = unit_count + part_count
+    let total_nodes = modules_base + module_count
+
+    let mut seeds: List[u8] = list.new()
+    let mut seed_files: List[u64] = list.new()
+    for at in 0u64 .. unit_count {
+        let unit = units[at]
+        let mut seed = SEED_NONE
+        let mut sfile = 0u64
+        if unit.present {
+            if unit.has_owner_mismatch {
+                seed = SEED_OWNER
+            } else {
+                for j in 0u64 .. list.len(unit.files) {
+                    let f = unit.files[j]
+                    if file_changes[f].changed {
+                        seed = SEED_SITE
+                        sfile = f
+                        break
+                    }
+                }
+            }
+        }
+        if seed == SEED_NONE && unit.entered {
+            seed = SEED_ENTERED
+        }
+        list.push(mut seeds, seed)
+        list.push(mut seed_files, sfile)
+    }
+
+    let mut reverse = empty_adj(total_nodes)
+    for at in 0u64 .. unit_count {
+        let edges = units[at].edges
+        for j in 0u64 .. list.len(edges) {
+            let callee = edges[j]
+            list.push(mut reverse[callee], at)
+        }
+    }
+
+    let mut consumed: List[bool] = list.new()
+    for _ in 0u64 .. module_count {
+        list.push(mut consumed, false)
+    }
+    for p in 0u64 .. part_count {
+        let pedges = parts[p].edges
+        for j in 0u64 .. list.len(pedges) {
+            if pedges[j].kind == EDGE_MODULE {
+                consumed[parts[p].module] = true
+                break
+            }
+        }
+    }
+    for m in 0u64 .. module_count {
+        if consumed[m] {
+            let members = modules[m].members
+            for j in 0u64 .. list.len(members) {
+                let member = members[j]
+                list.push(mut reverse[member], modules_base + m)
+            }
+        }
+    }
+
+    let mut linked = empty_adj(modules_base)
+    for p in 0u64 .. part_count {
+        let part = parts[p]
+        let part_node = unit_count + p
+        let pedges = part.edges
+        for j in 0u64 .. list.len(pedges) {
+            let edge = pedges[j]
+            if edge.kind == EDGE_INLINED {
+                let from = edge.target
+                list.push(mut reverse[from], part_node)
+                list.push(mut linked[from], part_node)
+            } else if edge.kind == EDGE_MODULE {
+                let from = modules_base + part.module
+                list.push(mut reverse[from], part_node)
+            } else {
+                let from = unit_count + edge.target
+                list.push(mut reverse[from], part_node)
+                list.push(mut linked[from], part_node)
+            }
+        }
+        if part.has_unit {
+            list.push(mut reverse[part_node], part.unit)
+            list.push(mut linked[part_node], part.unit)
+        }
+    }
+
+    // via[node]: 0u64 = unreached, 1u64 = seed, 2u64 + prev = reached from prev
+    let mut via: List[u64] = list.new()
+    for _ in 0u64 .. total_nodes {
+        list.push(mut via, 0u64)
+    }
+
+    // Pass 1: changed members (owner/site) over reverse edges.
+    let mut queue: List[u64] = list.new()
+    for at in 0u64 .. unit_count {
+        if (seeds[at] == SEED_OWNER || seeds[at] == SEED_SITE) && via[at] == 0u64 {
+            via[at] = 1u64
+            list.push(mut queue, at)
+        }
+    }
+    let mut head = 0u64
+    while head < list.len(queue) {
+        let node = queue[head]
+        head += 1u64
+        let consumers = reverse[node]
+        for j in 0u64 .. list.len(consumers) {
+            let consumer = consumers[j]
+            if via[consumer] == 0u64 {
+                via[consumer] = 2u64 + node
+                list.push(mut queue, consumer)
+            }
+        }
+    }
+
+    // Pass 2: entered members over linked edges.
+    let mut entered_queue: List[u64] = list.new()
+    for at in 0u64 .. unit_count {
+        if seeds[at] == SEED_ENTERED && via[at] == 0u64 {
+            via[at] = 1u64
+            list.push(mut entered_queue, at)
+        }
+    }
+    let mut ehead = 0u64
+    while ehead < list.len(entered_queue) {
+        let node = entered_queue[ehead]
+        ehead += 1u64
+        if node < modules_base {
+            let consumers = linked[node]
+            for j in 0u64 .. list.len(consumers) {
+                let consumer = consumers[j]
+                if via[consumer] == 0u64 {
+                    via[consumer] = 2u64 + node
+                    list.push(mut entered_queue, consumer)
+                }
+            }
+        }
+    }
+
+    let root_count = list.len(roots)
+    let mut roots_kept: List[bool] = list.new()
+    let mut blocked: List[BlockedRow] = list.new()
+    for r in 0u64 .. root_count {
+        let at = roots[r]
+        let kept = via[at] == 0u64
+        list.push(mut roots_kept, kept)
+        if !kept && units[at].present {
+            let mut w: Bytes = list.new()
+            put_str(mut w, "path=")
+            put_node_name(mut w, at, units, parts, modules)
+            let mut node = at
+            while via[node] >= 2u64 {
+                let next = via[node] - 2u64
+                list.push(mut w, 62u8)
+                put_node_name(mut w, next, units, parts, modules)
+                node = next
+            }
+            put_blocker(mut w, seeds[node], seed_files[node], units[node], file_changes)
+            list.push(mut blocked, BlockedRow(root: r, witness: take w))
+        }
+    }
+
+    let mut parts_kept: List[bool] = list.new()
+    for p in 0u64 .. part_count {
+        list.push(mut parts_kept, via[unit_count + p] == 0u64)
+    }
+
+    let mut lent_kept: List[bool] = list.new()
+    for m in 0u64 .. module_count {
+        let module = modules[m]
+        let mut keep = module.lends
+        if keep {
+            for j in 0u64 .. list.len(module.members) {
+                if via[module.members[j]] != 0u64 {
+                    keep = false
+                    break
+                }
+            }
+        }
+        if keep {
+            let mut has_selected_export = false
+            for j in 0u64 .. list.len(module.export_roots) {
+                let r = module.export_roots[j]
+                if roots_kept[r] && units[roots[r]].present {
+                    has_selected_export = true
+                    break
+                }
+            }
+            keep = has_selected_export
+        }
+        list.push(mut lent_kept, keep)
+    }
+
+    let mut files_kept: List[bool] = list.new()
+    for f in 0u64 .. list.len(file_changes) {
+        list.push(mut files_kept, !file_changes[f].changed)
+    }
+
+    Selection(
+        parts: take parts_kept,
+        roots: take roots_kept,
+        lent: take lent_kept,
+        files: take files_kept,
+        blocked: take blocked,
+    )
+}
+
+fn dispatch(input: Bytes) -> Result[Bytes, String] {
+    let mut c = Cursor(data: clone(input), at: 0u64)
+
+    let file_count = read_u64(mut c)?
+    if file_count > list.len(c.data) - c.at {
+        return Error("truncated std_record_select request")
+    }
+    let mut file_changes: List[FileChange] = list.new()
+    for _ in 0u64 .. file_count {
+        let tag = read_u8(mut c)?
+        if tag == 0u8 {
+            list.push(
+                mut file_changes,
+                FileChange(changed: false, path: "", expected: "", actual: ""),
+            )
+        } else if tag == 1u8 {
+            let path = read_string(mut c)?
+            let expected = read_string(mut c)?
+            let actual = read_string(mut c)?
+            list.push(
+                mut file_changes,
+                FileChange(
+                    changed: true,
+                    path: take path,
+                    expected: take expected,
+                    actual: take actual,
+                ),
+            )
+        } else {
+            return Error("invalid file option tag in std_record_select request")
+        }
+    }
+
+    let unit_count = read_u64(mut c)?
+    if unit_count > (list.len(c.data) - c.at) / 27u64 {
+        return Error("truncated std_record_select request")
+    }
+    let mut units: List[UnitInput] = list.new()
+    for _ in 0u64 .. unit_count {
+        let name = read_string(mut c)?
+        let present = read_bool(mut c)?
+        let om_tag = read_u8(mut c)?
+        let mut has_owner_mismatch = false
+        let mut expected_owner = ""
+        let mut actual_owner = ""
+        if om_tag == 0u8 {
+            has_owner_mismatch = false
+        } else if om_tag == 1u8 {
+            has_owner_mismatch = true
+            expected_owner = read_string(mut c)?
+            actual_owner = read_string(mut c)?
+        } else {
+            return Error("invalid owner option tag in std_record_select request")
+        }
+        let entered = read_bool(mut c)?
+        let files = read_index_list(
+            mut c,
+            file_count,
+            "file index out of range in std_record_select request",
+        )?
+        let edges = read_index_list(
+            mut c,
+            unit_count,
+            "unit edge index out of range in std_record_select request",
+        )?
+        list.push(
+            mut units,
+            UnitInput(
+                name: take name,
+                present: present,
+                has_owner_mismatch: has_owner_mismatch,
+                expected_owner: take expected_owner,
+                actual_owner: take actual_owner,
+                entered: entered,
+                files: take files,
+                edges: take edges,
+            ),
+        )
+    }
+
+    let roots = read_index_list(
+        mut c,
+        unit_count,
+        "root unit index out of range in std_record_select request",
+    )?
+    let root_count = list.len(roots)
+
+    let module_count = read_u64(mut c)?
+    if module_count > (list.len(c.data) - c.at) / 25u64 {
+        return Error("truncated std_record_select request")
+    }
+    let mut modules: List[ModuleInput] = list.new()
+    for _ in 0u64 .. module_count {
+        let namespace = read_string(mut c)?
+        let lends = read_bool(mut c)?
+        let members = read_index_list(
+            mut c,
+            unit_count,
+            "module member index out of range in std_record_select request",
+        )?
+        let export_roots = read_index_list(
+            mut c,
+            root_count,
+            "module export root index out of range in std_record_select request",
+        )?
+        list.push(
+            mut modules,
+            ModuleInput(
+                namespace: take namespace,
+                lends: lends,
+                members: take members,
+                export_roots: take export_roots,
+            ),
+        )
+    }
+
+    let part_count = read_u64(mut c)?
+    if part_count > (list.len(c.data) - c.at) / 25u64 {
+        return Error("truncated std_record_select request")
+    }
+    let mut parts: List[PartInput] = list.new()
+    for _ in 0u64 .. part_count {
+        let name = read_string(mut c)?
+        let module = read_u64(mut c)?
+        if module >= module_count {
+            return Error("part module index out of range in std_record_select request")
+        }
+        let unit_tag = read_u8(mut c)?
+        let mut has_unit = false
+        let mut unit_idx = 0u64
+        if unit_tag == 0u8 {
+            has_unit = false
+        } else if unit_tag == 1u8 {
+            has_unit = true
+            unit_idx = read_u64(mut c)?
+            if unit_idx >= unit_count {
+                return Error("part unit index out of range in std_record_select request")
+            }
+        } else {
+            return Error("invalid part unit option tag in std_record_select request")
+        }
+        let edge_count = read_u64(mut c)?
+        if edge_count > (list.len(c.data) - c.at) / 9u64 {
+            return Error("truncated std_record_select request")
+        }
+        let mut pedges: List[PartEdge] = list.new()
+        for _ in 0u64 .. edge_count {
+            let kind = read_u8(mut c)?
+            let target = read_u64(mut c)?
+            if kind == EDGE_INLINED {
+                if target >= unit_count {
+                    return Error("part inlined unit index out of range in std_record_select request")
+                }
+            } else if kind == EDGE_MODULE {
+                // target ignored
+            } else if kind == EDGE_PART {
+                if target >= part_count {
+                    return Error("part edge index out of range in std_record_select request")
+                }
+            } else {
+                return Error("invalid part edge kind in std_record_select request")
+            }
+            list.push(mut pedges, PartEdge(kind: kind, target: target))
+        }
+        list.push(
+            mut parts,
+            PartInput(
+                name: take name,
+                module: module,
+                has_unit: has_unit,
+                unit: unit_idx,
+                edges: take pedges,
+            ),
+        )
+    }
+
+    finish(c)?
+    Ok(ok_selection(select_record(file_changes, units, roots, modules, parts)))
+}
+
+pub fn worker(input: Bytes) -> Bytes {
+    match dispatch(input) {
+        Ok(reply) => take reply,
+        Error(message) => refuse(take message),
+    }
+}

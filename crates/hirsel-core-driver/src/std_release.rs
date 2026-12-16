@@ -60,11 +60,9 @@ mod prebuild;
 use prebuild::lower;
 #[path = "std_release/objects.rs"]
 mod objects;
-#[path = "std_release/selection.rs"]
-mod selection;
 #[path = "std_release/stored.rs"]
 mod stored;
-use stored::{code_name, load_record, named_rows, record_files, whole};
+use stored::{Selection, code_name, load_record, named_rows, record_files, select_record, whole};
 
 const STD_SCHEMA: u32 = 22;
 
@@ -404,7 +402,7 @@ pub(crate) fn std_side(
     let (shared, remote) = (Store::cas(&options.cas)?, remote::for_build(options));
     let (store, key, record, lowered) = lower(&generator, kin, side_units, &shared, remote)?;
     crate::meter::trace::count(crate::meter::trace::STD_UNITS_LOWERED, lowered);
-    let whole = selection::Selection::whole(&record);
+    let whole = Selection::whole(&record);
     side(vec![(store, key, record, whole)], key, lowered)
 }
 
@@ -522,9 +520,9 @@ fn prebuilt_side(
         .iter()
         .map(|module| !module.exports.is_disjoint(&symbols))
         .collect();
-    let chosen = selection::Selection {
+    let chosen = Selection {
         lent,
-        ..selection::Selection::whole(&record)
+        ..Selection::whole(&record)
     };
     Ok(Some(side(vec![(store, key, record, chosen)], key, 0)?))
 }
@@ -554,11 +552,6 @@ pub(super) fn packed_library_side(
         admitted_owner(identity, unit, installed).map(Some)
     };
     let file = |path: &str| crate::source_delta::file_digest(rows, path);
-    let program = selection::Program {
-        owner: &owner,
-        file: &file,
-        entered,
-    };
     let mut chosen = Vec::new();
     let mut keys = Vec::new();
     for (directory, digest) in libraries {
@@ -570,7 +563,7 @@ pub(super) fn packed_library_side(
         let Some((key, record)) = installed_record(&store, kin, Some(*digest))? else {
             continue;
         };
-        let selection = selection::select(&record, &program)?;
+        let selection = select_record(&record, &owner, &file, entered)?;
         keys.push((key, selection.key(&record)));
         chosen.push((store, key, record, selection));
     }
@@ -697,7 +690,7 @@ use stored::{Generator, side_key};
 /// The side `chosen` exposes: only each record's surviving roots, summaries,
 /// points, lent bodies and parts.
 fn side(
-    chosen: Vec<(Store, ContentHash, StdRecord, selection::Selection)>,
+    chosen: Vec<(Store, ContentHash, StdRecord, Selection)>,
     key: ContentHash,
     lowered: u64,
 ) -> Result<StdSide, NativeStop> {

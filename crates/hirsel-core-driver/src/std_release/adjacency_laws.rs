@@ -135,10 +135,10 @@ pub(super) fn packed_roots<'a>(roots: impl Iterator<Item = &'a Identity>) {
     });
 }
 
-pub(super) fn blocked<'a>(rows: impl Iterator<Item = &'a (Identity, selection::Witness)>) {
+pub(super) fn blocked<'a>(rows: impl Iterator<Item = &'a (Identity, String)>) {
     TRACE.with_borrow_mut(|trace| {
         if let Some(trace) = trace {
-            (trace.blocked).extend(rows.map(|(id, witness)| (id.clone(), witness.to_string())));
+            (trace.blocked).extend(rows.map(|(id, witness)| (id.clone(), witness.clone())));
         }
     });
 }

@@ -606,9 +606,267 @@ pub(crate) fn build_side(
     if wanted.next().is_some() {
         return Err(missing());
     }
-    let chosen = selection::Selection {
+    let chosen = Selection {
         lent,
-        ..selection::Selection::whole(&record)
+        ..Selection::whole(&record)
     };
     side(vec![(store, key, record, chosen)], key, 0).map_err(io::Error::other)
+}
+
+pub(super) struct Selection {
+    pub(super) parts: Vec<bool>,
+    pub(super) roots: Vec<bool>,
+    pub(super) lent: Vec<bool>,
+    pub(super) files: Vec<bool>,
+    pub(super) blocked: Vec<(Identity, String)>,
+}
+
+impl Selection {
+    pub(super) fn whole(record: &StdRecord) -> Self {
+        Self {
+            parts: vec![true; record.parts.len()],
+            roots: vec![true; record.roots.len()],
+            lent: vec![true; record.modules.len()],
+            files: vec![true; record.points.len()],
+            blocked: Vec::new(),
+        }
+    }
+
+    pub(super) fn key(&self, record: &StdRecord) -> Vec<ContentHash> {
+        let mut rows: Vec<ContentHash> = (record.parts.iter().zip(&self.parts))
+            .filter(|(_, kept)| **kept)
+            .map(|(part, _)| part.key)
+            .collect();
+        rows.extend(
+            (record.modules.iter().zip(&self.lent))
+                .filter(|(_, kept)| **kept)
+                .map(|(module, _)| module.lent.address),
+        );
+        rows.extend(
+            (record.roots.iter().zip(&self.roots))
+                .filter(|(_, kept)| **kept)
+                .map(|(root, _)| root.code),
+        );
+        rows
+    }
+}
+
+#[derive(Deserialize)]
+struct SealedRecordSelection {
+    parts: Vec<bool>,
+    roots: Vec<bool>,
+    lent: Vec<bool>,
+    files: Vec<bool>,
+    blocked: Vec<(u64, String)>,
+}
+
+pub(super) fn select_record(
+    record: &StdRecord,
+    owner: &dyn Fn(&Identity, ContentHash) -> io::Result<Option<ContentHash>>,
+    file: &dyn Fn(&str) -> Option<ContentHash>,
+    entered: &[Identity],
+) -> io::Result<Selection> {
+    let files: Vec<Option<(String, String, String)>> = record_files(record)
+        .into_iter()
+        .map(|(path, expected)| {
+            file(path)
+                .filter(|actual| *actual != expected)
+                .map(|actual| (path.to_owned(), expected.to_string(), actual.to_string()))
+        })
+        .collect();
+    let mut units = Vec::with_capacity(record.units.len());
+    for unit in &record.units {
+        let admitted = owner(&unit.identity, unit.owner)?;
+        let name = if unit.identity.closures.is_empty() && unit.identity.dictionaries.is_empty() {
+            unit.identity.definition.to_string()
+        } else {
+            format!("{}[{}]", unit.identity.definition, unit.identity.symbol())
+        };
+        let mismatch = admitted
+            .filter(|actual| *actual != unit.owner)
+            .map(|actual| (unit.owner.to_string(), actual.to_string()));
+        units.push((
+            name,
+            admitted.is_some(),
+            mismatch,
+            entered.binary_search(&unit.identity).is_ok(),
+            unit.files.iter().map(|&f| f as u64).collect::<Vec<_>>(),
+            unit.edges.iter().map(|&e| e as u64).collect::<Vec<_>>(),
+        ));
+    }
+    let root_symbols: Vec<String> = record.roots.iter().map(|r| r.identity.symbol()).collect();
+    let roots: Vec<u64> = record
+        .roots
+        .iter()
+        .map(|root| {
+            record
+                .units
+                .binary_search_by(|u| u.identity.cmp(&root.identity))
+                .expect("a sound record's root is a member") as u64
+        })
+        .collect();
+    let modules: Vec<_> = record
+        .modules
+        .iter()
+        .map(|m| {
+            let export_roots: Vec<u64> = root_symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, sym)| m.exports.contains(*sym))
+                .map(|(i, _)| i as u64)
+                .collect();
+            (
+                m.namespace.clone(),
+                m.lends,
+                m.members.iter().map(|&u| u as u64).collect::<Vec<_>>(),
+                export_roots,
+            )
+        })
+        .collect();
+    let parts: Vec<_> = record
+        .parts
+        .iter()
+        .map(|p| {
+            let edges: Vec<(u8, u64)> = p
+                .edges
+                .iter()
+                .map(|e| match *e {
+                    Edge::Inlined(at) => (0u8, at as u64),
+                    Edge::Module => (1u8, 0u64),
+                    Edge::Private(q) | Edge::Shared(q) | Edge::Imported(q) => (2u8, q as u64),
+                })
+                .collect();
+            (
+                p.def.name.clone(),
+                p.def.module as u64,
+                p.unit.map(|u| u as u64),
+                edges,
+            )
+        })
+        .collect();
+    let encoded = hirsel_core_ids::encoding::encode_fixed(&(files, units, roots, modules, parts))
+        .expect("encode std_record_select request");
+    let reply = hirsel_core_eval::validate::run_program(
+        "hirsel.std-record-select.v1",
+        include_bytes!(concat!("../../std-record-select.", "ir")),
+        include_bytes!(concat!("../../std-record-select.", "digest")),
+        encoded,
+    )
+    .expect("sealed std_record_select program");
+    let chosen =
+        hirsel_core_ids::encoding::read_fixed::<Result<SealedRecordSelection, String>>(&reply)
+            .expect("decode std_record_select reply")
+            .expect("valid std_record_select request");
+    Ok(Selection {
+        parts: chosen.parts,
+        roots: chosen.roots,
+        lent: chosen.lent,
+        files: chosen.files,
+        blocked: chosen
+            .blocked
+            .into_iter()
+            .map(|(r, witness)| (record.roots[r as usize].identity.clone(), witness))
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod select_record_tests {
+    use super::*;
+
+    #[test]
+    fn sealed_std_record_select_filters_roots_parts_lent_and_witnesses() {
+        let id = |name: &str| Identity::plain(DefPath::core(name));
+        let digest = |tag: &str| ContentHash::of_bytes(tag.as_bytes());
+        let mut ids = vec![id("cb_a"), id("cb_b"), id("client_a"), id("client_b")];
+        ids.sort();
+        let at = |name: &str| ids.iter().position(|i| *i == id(name)).unwrap() as u32;
+        let units = ids
+            .iter()
+            .map(|identity| {
+                let name = identity.definition.0.name.as_str();
+                StdUnit {
+                    identity: identity.clone(),
+                    owner: digest(name),
+                    member: Some(digest(&format!("m {name}"))),
+                    files: if name == "cb_b" { vec![0] } else { Vec::new() },
+                    edges: match name {
+                        "client_a" => vec![at("cb_a")],
+                        "client_b" => vec![at("cb_b")],
+                        _ => Vec::new(),
+                    },
+                }
+            })
+            .collect();
+        let record = StdRecord {
+            schema: STD_SCHEMA,
+            prebuilt: true,
+            prepared: Some(digest("prepared")),
+            requested: Vec::new(),
+            roots: ["client_a", "client_b"]
+                .map(|name| StdRoot {
+                    identity: id(name),
+                    code: digest(&format!("code {name}")),
+                    summary: Summary { launches: true },
+                })
+                .into(),
+            units,
+            points: BTreeMap::from([("b.hirsel".to_owned(), (digest("b"), Vec::new()))]),
+            modules: vec![
+                StdModule {
+                    namespace: "$ma$std".into(),
+                    exports: BTreeSet::from([id("client_a").symbol()]),
+                    lends: true,
+                    lent: Bare::of(b"a"),
+                    members: vec![at("cb_a"), at("client_a")],
+                },
+                StdModule {
+                    namespace: "$mb$std".into(),
+                    exports: BTreeSet::from([id("client_b").symbol()]),
+                    lends: true,
+                    lent: Bare::of(b"b"),
+                    members: vec![at("cb_b"), at("client_b")],
+                },
+            ],
+            parts: vec![
+                StdPart {
+                    key: digest("pa"),
+                    def: Part {
+                        name: id("client_a").symbol(),
+                        strong: true,
+                        module: 0,
+                    },
+                    unit: Some(at("client_a")),
+                    edges: vec![Edge::Inlined(at("client_a"))],
+                    object: None,
+                },
+                StdPart {
+                    key: digest("pb"),
+                    def: Part {
+                        name: id("client_b").symbol(),
+                        strong: true,
+                        module: 1,
+                    },
+                    unit: Some(at("client_b")),
+                    edges: vec![Edge::Inlined(at("client_b"))],
+                    object: None,
+                },
+            ],
+            shared: BTreeSet::new(),
+        };
+        let owner = |identity: &Identity, _: ContentHash| {
+            let name = identity.definition.0.name.as_str();
+            let tag = if name == "cb_a" { "cb_a changed" } else { name };
+            Ok(Some(digest(tag)))
+        };
+        let file = |path: &str| (path == "b.hirsel").then(|| digest("b edited"));
+        let chosen = select_record(&record, &owner, &file, &[]).unwrap();
+        assert_eq!(chosen.roots, [false, false]);
+        assert_eq!(chosen.parts, [false, false]);
+        assert_eq!(chosen.lent, [false, false]);
+        assert_eq!(chosen.files, [false]);
+        assert_eq!(chosen.blocked.len(), 2);
+        assert!(chosen.blocked[0].1.contains("kind=owner"));
+        assert!(chosen.blocked[1].1.contains("kind=site file=b.hirsel"));
+    }
 }
