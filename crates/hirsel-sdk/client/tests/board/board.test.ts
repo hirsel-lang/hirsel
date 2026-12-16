@@ -877,6 +877,16 @@ for (const [name, inputs] of Object.entries(examples)) {
   test(`[${runner ? 'hirsel.17' : 'loopback'}] tally: ${name}`, () => tally(runner ? durable : durableLoopback, name, inputs));
 }
 
+test('[loopback] restart: settle outlasts a restored pin\'s snapshot digest, which no storage call spans', async () => {
+  const live = await durableLoopback(seed()).install('A', 'A') as RealInstallation, subtle = crypto.subtle, digest = subtle.digest;
+  const original = local(live.api.boardTally(1n), tallyRules(live.api));
+  await settled(live); assert.equal((await original.pin()).tag, 'Ready'); original.close();
+  subtle.digest = (...args: Parameters<typeof digest>) => new Promise(r => setTimeout(r, 50)).then(() => digest.apply(subtle, args));
+  const a = await live.restart(), view = local(a.api.boardTally(1n), tallyRules(a.api));
+  const saved = await settled(a).then(() => view.read(tallyValue, 1n)).finally(() => delete (subtle as Partial<typeof subtle>).digest);
+  assert.deepEqual(saved.tag === 'Ready' && [saved.observation.basis.freshness, saved.observation.value], ['saved', 4n]);
+});
+
 async function tally(open: Open, name: string, inputs: readonly Input[]) {
   const net = open(seed());
   const live = await net.install('A', 'A'), b = await net.install('B', 'B');

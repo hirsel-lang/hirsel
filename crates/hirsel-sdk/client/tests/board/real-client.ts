@@ -445,9 +445,9 @@ function complete(sub: ServedSub, answer: Answer): Group {
   return {tag: 'Complete', values: [sub.id, Uint8Array.of(SELECTED), rows, [cover]]};
 }
 
-// The storage calls of a durable Loopback's installations still on disk. A disk write finishes outside the turns
-// `settle` counts, so `quiet` waits for these to finish rather than for a guessed delay. A lease's `lost` never
-// settles while it is held and is not counted.
+// The storage calls and snapshot reads of a durable Loopback's installations still in flight. A disk write or
+// digest finishes outside the turns `settle` counts, so `quiet` waits for these to finish rather than for a
+// guessed delay. A lease's `lost` never settles while it is held and is not counted.
 class InFlight {
   private readonly pending = new Set<Promise<unknown>>();
   private started = 0;
@@ -677,6 +677,10 @@ export class RealInstallation implements LimitedInstallation {
       ...(this.durable.offer !== undefined && {open: {required: [{tag: net.crashDurable ? 'CrashDurable' : 'SessionMemory'}],
         hard: {bytes: roomFor(this.durable.offer) + RESERVE.bytes, work: 1048576n}, reserve: RESERVE}}),
     });
+    // A handle restores its snapshot through an asynchronous digest that no storage call spans, so
+    // `quiet` counts the whole read; otherwise a slow digest lets `settle` return before the restore.
+    const snapshots = this.client['snapshots'], read = snapshots.read.bind(snapshots);
+    snapshots.read = (sub, kept) => inFlight.track(read(sub, kept));
     // This device lets its own account reopen a kept image offline.
     if (net.release) await this.client.kept.setOffline(b.caller(this.caller), 'allow');
     this.net.adopt(this);
