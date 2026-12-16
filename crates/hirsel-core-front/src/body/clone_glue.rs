@@ -130,26 +130,9 @@ impl Derive<'_> {
                     address: places[0],
                 });
                 let done = c.block(&[]);
-                let mut arms = vec![];
-                for i in 0..cs.len() {
-                    let target = c.block(&[]);
-                    arms.push(hirsel_core_ir::SwitchArm {
-                        value: i as u64,
-                        edge: c.edge(target, &[]),
-                    });
-                }
-                let otherwise = arms.last().unwrap().edge;
-                let range = PoolRange::push(
-                    &mut c.body.pools.arms,
-                    arms[..arms.len() - 1].iter().copied(),
-                );
-                c.end(Terminator::Switch {
-                    value: tag,
-                    arms: range,
-                    otherwise,
-                });
+                let entries = c.switch_cases(tag, cs.len());
                 for (i, case) in cs.into_iter().enumerate() {
-                    c.start(c.body.edges[arms[i].edge.index()].target);
+                    c.start(entries[i]);
                     self.clone_fields(c, &case.fields, places, Some(i as u32), fail)?;
                     c.jump(done, &[]);
                 }

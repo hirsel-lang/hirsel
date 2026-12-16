@@ -185,26 +185,9 @@ impl Derive<'_> {
                     result: tag,
                     address,
                 });
-                let mut arms = vec![];
-                for i in 0..cs.len() {
-                    let target = c.block(&[]);
-                    arms.push(hirsel_core_ir::SwitchArm {
-                        value: i as u64,
-                        edge: c.edge(target, &[]),
-                    });
-                }
-                let otherwise = arms.last().unwrap().edge;
-                let range = PoolRange::push(
-                    &mut c.body.pools.arms,
-                    arms[..arms.len() - 1].iter().copied(),
-                );
-                c.end(Terminator::Switch {
-                    value: tag,
-                    arms: range,
-                    otherwise,
-                });
+                let entries = c.switch_cases(tag, cs.len());
                 for (i, case) in cs.into_iter().enumerate() {
-                    c.start(c.body.edges[arms[i].edge.index()].target);
+                    c.start(entries[i]);
                     let fields = case.fields.into_iter().map(|f| f.ty).collect::<Vec<_>>();
                     self.clone_walk_fields(c, m, u, Some(i as u32), &fields, a, b)?;
                 }
@@ -820,26 +803,9 @@ impl Derive<'_> {
                         address: from,
                     });
                     let done = c.block(&[]);
-                    let mut arms = vec![];
-                    for i in 0..cs.len() {
-                        let target = c.block(&[]);
-                        arms.push(hirsel_core_ir::SwitchArm {
-                            value: i as u64,
-                            edge: c.edge(target, &[]),
-                        });
-                    }
-                    let otherwise = arms.last().unwrap().edge;
-                    let range = PoolRange::push(
-                        &mut c.body.pools.arms,
-                        arms[..arms.len() - 1].iter().copied(),
-                    );
-                    c.end(Terminator::Switch {
-                        value: tag,
-                        arms: range,
-                        otherwise,
-                    });
+                    let entries = c.switch_cases(tag, cs.len());
                     for (i, case) in cs.into_iter().enumerate() {
-                        c.start(c.body.edges[arms[i].edge.index()].target);
+                        c.start(entries[i]);
                         c.inst(Inst::SetCase {
                             address: to,
                             case: i as u32,

@@ -895,26 +895,9 @@ impl Derive<'_> {
                 }
                 self.order_scalars(c, tags[0], tags[1], different);
                 let done = c.block(&[]);
-                let mut arms = vec![];
-                for i in 0..cs.len() {
-                    let block = c.block(&[]);
-                    arms.push(hirsel_core_ir::SwitchArm {
-                        value: i as u64,
-                        edge: c.edge(block, &[]),
-                    });
-                }
-                let otherwise = arms.last().unwrap().edge;
-                let range = PoolRange::push(
-                    &mut c.body.pools.arms,
-                    arms[..arms.len() - 1].iter().copied(),
-                );
-                c.end(Terminator::Switch {
-                    value: tags[0],
-                    arms: range,
-                    otherwise,
-                });
+                let entries = c.switch_cases(tags[0], cs.len());
                 for (i, case) in cs.iter().enumerate() {
-                    c.start(c.body.edges[arms[i].edge.index()].target);
+                    c.start(entries[i]);
                     let mut pairs = Vec::with_capacity(case.fields.len());
                     for (j, f) in case.fields.iter().enumerate() {
                         let x = c.field_addr(
@@ -1468,26 +1451,9 @@ impl Derive<'_> {
                     address: at,
                 });
                 let done = c.block(&[]);
-                let mut arms = vec![];
-                for (i, _) in cs.iter().enumerate() {
-                    let b = c.block(&[]);
-                    arms.push(hirsel_core_ir::SwitchArm {
-                        value: i as u64,
-                        edge: c.edge(b, &[]),
-                    });
-                }
-                let otherwise = arms.last().unwrap().edge;
-                let arms_range = PoolRange::push(
-                    &mut c.body.pools.arms,
-                    arms[..arms.len() - 1].iter().copied(),
-                );
-                c.end(Terminator::Switch {
-                    value: tag,
-                    arms: arms_range,
-                    otherwise,
-                });
+                let entries = c.switch_cases(tag, cs.len());
                 for (i, case) in cs.into_iter().enumerate() {
-                    c.start(c.body.edges[arms[i].edge.index()].target);
+                    c.start(entries[i]);
                     let mut field_addrs = Vec::with_capacity(case.fields.len());
                     for (j, f) in case.fields.into_iter().enumerate() {
                         let at = c.field_addr(
@@ -1807,26 +1773,9 @@ impl Derive<'_> {
                     address: whole,
                 });
                 let done = c.block(&[]);
-                let mut arms = vec![];
-                for i in 0..cs.len() {
-                    let target = c.block(&[]);
-                    arms.push(hirsel_core_ir::SwitchArm {
-                        value: i as u64,
-                        edge: c.edge(target, &[]),
-                    });
-                }
-                let otherwise = arms.last().unwrap().edge;
-                let range = PoolRange::push(
-                    &mut c.body.pools.arms,
-                    arms[..arms.len() - 1].iter().copied(),
-                );
-                c.end(Terminator::Switch {
-                    value: tag,
-                    arms: range,
-                    otherwise,
-                });
+                let entries = c.switch_cases(tag, cs.len());
                 for (i, case) in cs.iter().enumerate() {
-                    c.start(c.body.edges[arms[i].edge.index()].target);
+                    c.start(entries[i]);
                     let mut field_addrs = Vec::with_capacity(case.fields.len());
                     for (j, f) in case.fields.iter().enumerate() {
                         let x = c.field_addr(
@@ -2031,6 +1980,31 @@ impl Code {
             yes,
             no,
         });
+    }
+    pub(super) fn switch_cases(&mut self, tag: ValueId, count: usize) -> Vec<BlockId> {
+        let entries: Vec<_> = (0..count).map(|_| self.block(&[])).collect();
+        // CoreIR only infers a default case by exclusion for up to 64 variants.
+        let (tested, default) = if count <= 64 {
+            let (last, rest) = entries.split_last().unwrap();
+            (rest, *last)
+        } else {
+            (entries.as_slice(), self.block(&[]))
+        };
+        let start = self.body.pools.arms.len();
+        for (i, &target) in tested.iter().enumerate() {
+            let edge = self.edge(target, &[]);
+            self.body.pools.arms.push(hirsel_core_ir::SwitchArm {
+                value: i as u64,
+                edge,
+            });
+        }
+        let otherwise = self.edge(default, &[]);
+        self.end(Terminator::Switch {
+            value: tag,
+            arms: PoolRange::new(start as u32, tested.len() as u32),
+            otherwise,
+        });
+        entries
     }
     pub(super) fn require(&mut self, on: ValueId, no: BlockId) {
         let yes = self.block(&[]);

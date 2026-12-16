@@ -297,26 +297,7 @@ impl Derive<'_> {
             result: tag,
             address: frame_addr,
         });
-        let mut switch_arms = Vec::with_capacity(arms.len());
-        let mut unpacks = Vec::with_capacity(arms.len());
-        for i in 0..arms.len() {
-            let b = c.block(&[]);
-            unpacks.push(b);
-            switch_arms.push(hirsel_core_ir::SwitchArm {
-                value: i as u64,
-                edge: c.edge(b, &[]),
-            });
-        }
-        let otherwise = switch_arms.last().unwrap().edge;
-        let range = PoolRange::push(
-            &mut c.body.pools.arms,
-            switch_arms[..switch_arms.len() - 1].iter().copied(),
-        );
-        c.end(Terminator::Switch {
-            value: tag,
-            arms: range,
-            otherwise,
-        });
+        let unpacks = c.switch_cases(tag, arms.len());
         for (i, ((&unpack, &target), &pt)) in unpacks.iter().zip(arms).zip(cases).enumerate() {
             c.start(unpack);
             let k = i as u32;
@@ -455,26 +436,9 @@ impl Derive<'_> {
                     Walk::Order => self.order_scalars(c, tags[0], tags[1], m.fail.unwrap()),
                     Walk::Fold => {}
                 }
-                let mut arms = vec![];
-                for i in 0..cs.len() {
-                    let block = c.block(&[]);
-                    arms.push(hirsel_core_ir::SwitchArm {
-                        value: i as u64,
-                        edge: c.edge(block, &[]),
-                    });
-                }
-                let otherwise = arms.last().unwrap().edge;
-                let range = PoolRange::push(
-                    &mut c.body.pools.arms,
-                    arms[..arms.len() - 1].iter().copied(),
-                );
-                c.end(Terminator::Switch {
-                    value: tags[0],
-                    arms: range,
-                    otherwise,
-                });
+                let entries = c.switch_cases(tags[0], cs.len());
                 for (i, case) in cs.into_iter().enumerate() {
-                    c.start(c.body.edges[arms[i].edge.index()].target);
+                    c.start(entries[i]);
                     let fields = case.fields.into_iter().map(|f| f.ty).collect::<Vec<_>>();
                     self.walk_fields(c, m, u, Some(i as u32), &fields, a, b)?;
                 }

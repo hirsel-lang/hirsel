@@ -39,26 +39,9 @@ impl Derive<'_> {
                 let on = c.compare(CompareOp::Eq, tags[0], tags[1]);
                 c.require(on, no);
                 let done = c.block(&[]);
-                let mut arms = vec![];
-                for (i, _) in cs.iter().enumerate() {
-                    let target = c.block(&[]);
-                    arms.push(hirsel_core_ir::SwitchArm {
-                        value: i as u64,
-                        edge: c.edge(target, &[]),
-                    });
-                }
-                let otherwise = arms.last().unwrap().edge;
-                let arms_range = PoolRange::push(
-                    &mut c.body.pools.arms,
-                    arms[..arms.len() - 1].iter().copied(),
-                );
-                c.end(Terminator::Switch {
-                    value: tags[0],
-                    arms: arms_range,
-                    otherwise,
-                });
+                let entries = c.switch_cases(tags[0], cs.len());
                 for (i, case) in cs.into_iter().enumerate() {
-                    c.start(c.body.edges[arms[i].edge.index()].target);
+                    c.start(entries[i]);
                     let mut pairs = Vec::with_capacity(case.fields.len());
                     for (j, f) in case.fields.into_iter().enumerate() {
                         let x = c.field_addr(
