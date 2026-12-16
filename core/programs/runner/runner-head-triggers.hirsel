@@ -1335,12 +1335,21 @@ fn trigger_message[G: send, H: shareable + inert + send](
     take pending: Box[TriggerInput],
     closed: bool,
 ) -> Result[(), store.Error] waits {
+    managed_trigger_message(mut hd, take pending, closed, None)
+}
+
+fn managed_trigger_message[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take pending: Box[TriggerInput],
+    closed: bool,
+    drain: Option[HeadDrain],
+) -> Result[(), store.Error] waits {
     let TriggerInput(action: take action) = box.unbox(take pending)
     let Some(take selected) = replace(mut hd.trigger_drive, None) else {
         return Ok(())
     }
     let mut drive = take selected
-    let result = answer_trigger(mut hd, mut drive, take action, closed)
+    let result = answer_trigger(mut hd, mut drive, take action, closed, drain)
     hd.trigger_drive = Some(take drive)
     take result
 }
@@ -1359,6 +1368,7 @@ fn answer_trigger[G: send, H: shareable + inert + send](
     mut drive: Box[TriggerDrive[G]],
     take action: TriggerAction,
     closed: bool,
+    drain: Option[HeadDrain],
 ) -> Result[(), store.Error] waits {
     if unreleased(hd) {
         gate(mut hd)?
@@ -1369,7 +1379,7 @@ fn answer_trigger[G: send, H: shareable + inert + send](
             let reply: Result[Outcome, TriggerCallError] = if stopped {
                 Error(Closed)
             } else {
-                answer_trigger_call(mut hd, mut drive, a, key, arg, None)?
+                answer_trigger_call(mut hd, mut drive, a, key, arg, None, drain)?
             }
             let _ = channel.send(answer, take reply)
         },
@@ -1377,7 +1387,7 @@ fn answer_trigger[G: send, H: shareable + inert + send](
             let reply: Result[Outcome, TriggerCallError] = if stopped {
                 Error(Closed)
             } else {
-                answer_trigger_call(mut hd, mut drive, a, key, arg, Some(take terminal))?
+                answer_trigger_call(mut hd, mut drive, a, key, arg, Some(take terminal), drain)?
             }
             let _ = channel.send(answer, take reply)
         },
@@ -1435,6 +1445,7 @@ fn answer_trigger_call[G: send, H: shareable + inert + send](
     key: Bytes,
     arg: Bytes,
     take finish: Option[triggers.Terminal],
+    drain: Option[HeadDrain],
 ) -> Result[Result[Outcome, TriggerCallError], store.Error] waits {
     let before = store.main_commit_version(hd.db)
     let reply = trigger_effect_with_finish(
@@ -1445,6 +1456,7 @@ fn answer_trigger_call[G: send, H: shareable + inert + send](
         key,
         arg,
         take finish,
+        drain,
     )?
     let after = store.main_commit_version(hd.db)
     // Both trigger_call_finish and a fenced body can finish the attempt in this
@@ -1530,7 +1542,24 @@ fn trigger_effect[G: send, H: shareable + inert + send](
     key: Bytes,
     arg: Bytes,
 ) -> Result[Result[Outcome, TriggerCallError], store.Error] waits {
-    trigger_effect_with_finish(mut hd, trigger_tables, author, a, key, arg, None)
+    trigger_effect_with_finish(mut hd, trigger_tables, author, a, key, arg, None, None)
+}
+
+fn claim_invoke(control: HeadDrain) -> bool {
+    latest.publish(control.cut.root, arc.share(control.cut.invoking))
+    if option.is_some(drain_window(latest.read(control.window))) {
+        release_invoke(control)
+        return false
+    }
+    true
+}
+
+fn release_invoke(control: HeadDrain) {
+    latest.publish(control.cut.root, arc.share(control.cut.stopped))
+    if option.is_some(drain_window(latest.read(control.window))) {
+        // try_send-drop-ok: a full inbox already wakes Place to recheck the claim.
+        let _ = channel.try_send(control.events, InvokeReleased)
+    }
 }
 
 fn trigger_effect_with_finish[G: send, H: shareable + inert + send](
@@ -1541,8 +1570,14 @@ fn trigger_effect_with_finish[G: send, H: shareable + inert + send](
     key: Bytes,
     arg: Bytes,
     take finish: Option[triggers.Terminal],
+    drain: Option[HeadDrain],
 ) -> Result[Result[Outcome, TriggerCallError], store.Error] waits {
     reserve_event_turn(mut hd, key)?
+    if let Some(control) = drain {
+        if !claim_invoke(control) {
+            return Ok(Error(Closed))
+        }
+    }
     let mut emitted: Option[(store.Snapshot, Arc[Emission])] = None
     let invoked: Result[
         store.Outcome[Outcome, FencedRefusal],
@@ -1559,8 +1594,11 @@ fn trigger_effect_with_finish[G: send, H: shareable + inert + send](
                 a,
                 arg,
                 take finish,
-            )?
-            Ok(unpack_event_local(take ran, take before, mut emitted))
+            )
+            match take ran {
+                Ok(take done) => Ok(unpack_event_local(take done, take before, mut emitted)),
+                Error(take why) => Error(take why),
+            }
         },
         _ => apply_attempt_with_finish(
             mut hd.db,
@@ -1573,6 +1611,9 @@ fn trigger_effect_with_finish[G: send, H: shareable + inert + send](
             arg,
             take finish,
         ),
+    }
+    if let Some(control) = drain {
+        release_invoke(control)
     }
     match take invoked {
         Ok(Committed(store.Done(value: take value, ticket: ticket, ..))) => {

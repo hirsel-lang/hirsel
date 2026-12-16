@@ -477,3 +477,184 @@ fn transactional_dispositions(tasks: Tasks, random: Random) -> Result[(), ()] wa
     }
     Ok(())
 }
+
+type InvokeGateLaw: send {
+    submitted: Receiver[u32],
+    release: Sender[()],
+    cut: Latest[CutStatus],
+    window: Latest[Option[DrainWindow]],
+    clock: Clock,
+    tasks: Tasks,
+    stop: bool,
+}
+
+fn stop_at_invoke_gate(take law: InvokeGateLaw) waits {
+    assert(result.unwrap(channel.receive(law.submitted)) == 1u32)
+    if law.stop {
+        let status = result.unwrap(status_root())
+        let mut current = copy_status(latest.read(status))
+        result.unwrap(publish_phase(status, None, None, mut current, Ready))
+        let (events, inbox): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(2u64)
+        let timer = result
+            .unwrap(start_drain(
+            Stop(lag_ms: 1000u64, grace_ms: 1000u64),
+            host.mono_ns(law.clock),
+            law.clock,
+            law.tasks,
+            events,
+            law.window,
+        ))
+        assert(result.unwrap(publish_draining(law.cut, status, None, None, mut current)))
+        let Draining = latest.read(status).phase else {
+            fail("expected Draining before releasing the journal")
+        }
+    }
+    result.unwrap(channel.send(law.release, ()))
+}
+
+@test
+fn invoke_finish_orders_commit_with_draining(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) waits {
+    for stop in [true, false] {
+        let dir = triggers.law_directory(d)
+        let mut db = result.unwrap(store.open(tasks, dir, c, r, triggers.law_options()))
+        let handles = result.unwrap(store.bind_declaration(mut db, Migrate, trigger_law_schema))
+        let target: triggers.Entry[u64] = result.unwrap(triggers.granted(trigger_law_granted_body))
+        let mut allowed = triggers.empty_entries()
+        result.unwrap(triggers.allow(mut allowed, target))
+        let armed = store.run(
+            mut db,
+            None,
+            (store.copy_env(handles.triggers), store.copy_env(target), store.copy_env(allowed)),
+            fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
+                triggers.write(mut tx, env.0, env.2, env.1, 7u64, AfterCommit)
+            },
+        )
+        let committed = result.unwrap(trigger_commit(take armed))
+        result.unwrap(store.durable(mut db, committed.ticket))
+        let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4u64)
+        let (
+            built,
+            published,
+            grants,
+        ) = trigger_law_head(take db, c, tasks, channel.sender(to), take allowed, trace_sink)
+        let mut head = take built
+        assert(store.manage_journal_groups(mut head.db))
+        let started = store.run(
+            mut head.db,
+            None,
+            (store.copy_env(handles.triggers), committed.value),
+            fn(mut tx, env) -> Result[triggers.Attempt, triggers.Error] {
+                effect_budget_law_attempt(mut tx, env.0, env.1)
+            },
+        )
+        let active = result.unwrap(trigger_commit(take started))
+        assert(!result.unwrap(store.ticket_acknowledged(head.db, active.ticket)))
+        head.last = Some(active.ticket)
+        let before = store.main_commit_version(head.db)
+        let drain = owned_law_drain(c, tasks, to, standalone_fields(launch_env()))
+        let Some(control) = view drain else {
+            fail("missing drain control")
+        }
+        let store.FixtureSyncLatch(
+            submitted: take submitted,
+            release: take release,
+            forwarder: take forwarding,
+        ) = store.fixture_hold_group(mut head.db, tasks)
+        let waiting = task.spawn(
+            tasks,
+            bytes 65536u64,
+            InvokeGateLaw(
+                submitted: take submitted,
+                release: take release,
+                cut: latest.handle(control.cut.root),
+                window: latest.handle(control.window),
+                clock: c,
+                tasks,
+                stop,
+            ),
+            stop_at_invoke_gate,
+        )
+        let (
+            answer,
+            replies,
+        ): (
+            Sender[Result[Outcome, TriggerCallError]],
+            Receiver[Result[Outcome, TriggerCallError]],
+        ) = channel.new(1u64)
+        let action = InvokeFinish(
+            active.value,
+            result.unwrap(trigger_law_entry_key()),
+            result.unwrap(trigger_law_argument(7u64)),
+            Returned(b"done"),
+            take answer,
+        )
+        let request = box.new(TriggerInput(action: take action))
+        let Some(ops) = view head.r.trigger_ops else {
+            fail("missing trigger dispatch")
+        }
+        result.unwrap((ops.message)(mut head, take request, false, drain))
+        result.unwrap(task.join(take waiting))
+        let reply = result.unwrap(channel.receive(replies))
+        assert(result.unwrap(store.ticket_acknowledged(head.db, active.ticket)))
+        assert(!latest.read(control.cut.root).invoking)
+        if stop {
+            let Error(Closed) = take reply else {
+                fail("drained invoke was admitted")
+            }
+            assert(store.main_commit_version(head.db) == before)
+            assert(trigger_law_value(head) == None)
+            assert(option.is_none(trigger_law_outcome(head, committed.value)))
+        } else {
+            let Ok(Returned(_)) = take reply else {
+                fail("open invoke was refused")
+            }
+            assert(trigger_law_synced_next(head.db, before))
+            assert(trigger_law_value(head) == Some(7u64))
+            let Some(Returned(raw)) = trigger_law_outcome(head, committed.value) else {
+                fail("missing terminal in effect commit")
+            }
+            assert(raw == b"done")
+        }
+        let Head(db: take finished, ..) = take head
+        result.unwrap(store.close(take finished))
+        result.unwrap(task.join(take forwarding))
+    }
+}
+
+@test
+fn draining_waits_for_claimed_invoke(c: Clock, tasks: Tasks) waits {
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let mut control = option.unwrap(owned_law_drain(c, tasks, to, standalone_fields(launch_env())))
+    let (wake, wakes): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(1u64)
+    control.events = take wake
+    let status = result.unwrap(status_root())
+    let mut current = copy_status(latest.read(status))
+    result.unwrap(publish_phase(status, None, None, mut current, Ready))
+    assert(claim_invoke(control))
+    let (events, pending): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(2u64)
+    let timer = result
+        .unwrap(start_drain(
+        Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        host.mono_ns(c),
+        c,
+        tasks,
+        events,
+        control.window,
+    ))
+    assert(!result.unwrap(publish_draining(control.cut.root, status, None, None, mut current)))
+    let Ready = latest.read(status).phase else {
+        fail("drain overtook claimed invoke")
+    }
+    release_invoke(control)
+    let Ok(InvokeReleased) = channel.try_receive(wakes) else {
+        fail("missing release wake")
+    }
+    assert(result.unwrap(publish_draining(control.cut.root, status, None, None, mut current)))
+    assert(!claim_invoke(control))
+}
