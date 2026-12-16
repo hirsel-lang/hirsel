@@ -1,6 +1,6 @@
-use super::documents::Encoding;
 use super::navigation::absolute;
 use super::snapshot::{EditorSnapshot, Types};
+use super::text::Encoding;
 use hirsel_core_resolve::{BinderKind, Resolution, Target};
 use hirsel_core_syntax::{Item, NodeId, NodeKind, Span};
 use serde_json::{Value, json};

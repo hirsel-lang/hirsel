@@ -1,7 +1,7 @@
 use super::diagnostics::uri;
-use super::documents::{Encoding, Position};
 use super::navigation::range;
 use super::snapshot::EditorSnapshot;
+use super::text::{Encoding, Position};
 use serde_json::{Value, json};
 use std::path::Path;
 

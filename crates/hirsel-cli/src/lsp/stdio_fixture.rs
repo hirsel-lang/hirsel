@@ -1,7 +1,7 @@
-use super::documents::file_uri;
 use super::tests::{
     APP, Client, LIB_BAD, capture, cli, driver, entry, manifest, point, source_manifest, write,
 };
+use super::text::file_uri;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

@@ -1,12 +1,12 @@
-mod documents;
 mod file_uri;
 mod semantic_tokens;
+mod text;
 
-use documents::{Change, Document, Encoding, SourceOverlay, Text, file_path, file_uri};
 use semantic_tokens::{Kind, provider, tokens};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
+use text::{Change, Document, Encoding, SourceOverlay, Text, file_path, file_uri};
 
 #[test]
 fn token_deltas_use_crlf_lines_and_mark_resolved_constants_readonly() {

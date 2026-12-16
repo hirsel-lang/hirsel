@@ -1,6 +1,5 @@
 mod config;
 mod diagnostics;
-mod documents;
 mod file_uri;
 mod fixes;
 mod hover;
@@ -14,6 +13,7 @@ mod semantic_tokens;
 mod signature_help;
 mod snapshot;
 mod suggestions;
+mod text;
 mod watch;
 mod workspace;
 
@@ -22,8 +22,8 @@ mod stdio_client;
 #[cfg(test)]
 mod tests;
 
-use self::documents::{Change, Document, Encoding, Position, file_path};
 use self::snapshot::EditorSnapshot;
+use self::text::{Change, Document, Encoding, Position, file_path};
 use self::workspace::{EditorInputs, EditorSession};
 use hirsel_core_syntax::Span;
 use serde::Deserialize;

@@ -1,5 +1,5 @@
-use super::super::documents::{Document, Text};
 use super::super::snapshot::EditorSnapshot;
+use super::super::text::{Document, Text};
 use super::super::workspace::EditorInputs;
 use super::super::{Phase, Query, QueryKind, State};
 use super::{Client, cli, driver, file_uri, point, write};

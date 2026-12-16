@@ -52,7 +52,7 @@ fn detached_buffers_use_the_toolchain_without_a_disk_file() {
     );
     let definition = client.response(4);
     let target = definition["result"][0]["uri"].as_str().unwrap();
-    let target = super::super::documents::file_path(target).unwrap();
+    let target = super::super::text::file_path(target).unwrap();
     assert!(
         fs::read_to_string(target)
             .unwrap()

@@ -301,6 +301,12 @@ pub fn worker(input: Bytes) -> Bytes {
             6u8 => code_actions(input),
             7u8 => source_cursor(input),
             8u8 => source_completions(input),
+            9u8 => doc_lines_reply(input),
+            10u8 => doc_offset_reply(input),
+            11u8 => doc_column_reply(input),
+            12u8 => doc_change_reply(input),
+            13u8 => doc_file_path_reply(input),
+            14u8 => doc_encoding_reply(input),
             _ => Error(()),
         }
         return match take reply {
@@ -1075,5 +1081,409 @@ fn source_completions(input: Bytes) -> Result[Bytes, ()] {
         emitted += 1
     }
     list.set_word_le(mut out, 1, emitted)
+    Ok(take out)
+}
+
+fn read_bytes_res(input: Bytes, mut at: u64) -> Result[Bytes, ()] {
+    let Some(raw) = read_bytes(input, mut at) else {
+        return Error(())
+    }
+    Ok(take raw)
+}
+
+fn i64_le(a: u64, b: u64) -> bool {
+    let a_neg = a >= 9223372036854775808u64
+    let b_neg = b >= 9223372036854775808u64
+    if a_neg != b_neg {
+        return a_neg
+    }
+    a <= b
+}
+
+fn split_lines(raw: Bytes) -> List[SpanRange] {
+    let mut lines: List[SpanRange] = list.new()
+    let len = list.len(raw)
+    let mut start = 0u64
+    let mut at = 0u64
+    while at < len {
+        let b = raw[at]
+        if b == 13u8 || b == 10u8 {
+            list.push(mut lines, SpanRange(start: start, end: at))
+            if b == 13u8 && at + 1u64 < len && raw[at + 1u64] == 10u8 {
+                at += 1u64
+            }
+            start = at + 1u64
+        }
+        at += 1u64
+    }
+    list.push(mut lines, SpanRange(start: start, end: len))
+    take lines
+}
+
+fn put_lines(mut out: Bytes, lines: List[SpanRange]) {
+    let count = list.len(lines)
+    list.put_word_le(mut out, count)
+    for i in 0u64 .. count {
+        list.put_word_le(mut out, lines[i].start)
+        list.put_word_le(mut out, lines[i].end)
+    }
+}
+
+fn is_cont(b: u8) -> bool {
+    b >= 128u8 && b <= 191u8
+}
+
+fn valid_second(b0: u8, b1: u8) -> bool {
+    if !is_cont(b1) {
+        return false
+    }
+    if b0 == 224u8 && b1 < 160u8 {
+        return false
+    }
+    if b0 == 237u8 && b1 > 159u8 {
+        return false
+    }
+    if b0 == 240u8 && b1 < 144u8 {
+        return false
+    }
+    if b0 == 244u8 && b1 > 143u8 {
+        return false
+    }
+    true
+}
+
+type Utf8Step {
+    width: u64,
+    units: u64,
+}
+
+fn decode_utf8(data: Bytes, at: u64, end: u64) -> Option[Utf8Step] {
+    let b0 = data[at]
+    if b0 < 128u8 {
+        return Some(Utf8Step(width: 1u64, units: 1u64))
+    }
+    if b0 >= 194u8 && b0 <= 223u8 {
+        if at + 1u64 < end && is_cont(data[at + 1u64]) {
+            return Some(Utf8Step(width: 2u64, units: 1u64))
+        }
+        return None
+    }
+    if b0 >= 224u8 && b0 <= 239u8 {
+        if at + 2u64 < end && valid_second(b0, data[at + 1u64]) && is_cont(data[at + 2u64]) {
+            return Some(Utf8Step(width: 3u64, units: 1u64))
+        }
+        return None
+    }
+    if b0 >= 240u8 && b0 <= 244u8 {
+        if at + 3u64 < end
+            && valid_second(b0, data[at + 1u64])
+            && is_cont(data[at + 2u64])
+            && is_cont(data[at + 3u64])
+        {
+            return Some(Utf8Step(width: 4u64, units: 2u64))
+        }
+        return None
+    }
+    None
+}
+
+fn is_valid_utf8(data: Bytes, lo: u64, hi: u64) -> bool {
+    let mut at = lo
+    while at < hi {
+        let Some(step) = decode_utf8(data, at, hi) else {
+            return false
+        }
+        at += step.width
+    }
+    true
+}
+
+fn line_offset(data: Bytes, lo: u64, hi: u64, encoding: u8, character: u64) -> Result[u64, ()] {
+    if !is_valid_utf8(data, lo, hi) {
+        return Error(())
+    }
+    let len = hi - lo
+    if encoding == 0u8 {
+        let off = if character < len { character } else { len }
+        if off < len && is_cont(data[lo + off]) {
+            return Error(())
+        }
+        return Ok(off)
+    }
+    if encoding != 1u8 {
+        return Error(())
+    }
+    let mut at = lo
+    let mut units = 0u64
+    while at < hi {
+        if units == character {
+            return Ok(at - lo)
+        }
+        let Some(step) = decode_utf8(data, at, hi) else {
+            return Error(())
+        }
+        units += step.units
+        if units > character {
+            return Error(())
+        }
+        at += step.width
+    }
+    Ok(len)
+}
+
+fn utf16_count_lossy(data: Bytes) -> u64 {
+    let len = list.len(data)
+    let mut at = 0u64
+    let mut units = 0u64
+    while at < len {
+        match decode_utf8(data, at, len) {
+            Some(step) => {
+                units += step.units
+                at += step.width
+            }
+            None => {
+                let b0 = data[at]
+                let mut skip = 1u64
+                if b0 >= 224u8 && b0 <= 239u8 && at + 1u64 < len && valid_second(b0, data[at + 1u64]) {
+                    skip = 2u64
+                } else if b0 >= 240u8 && b0 <= 244u8 && at + 1u64 < len && valid_second(b0, data[at + 1u64]) {
+                    if at + 2u64 < len && is_cont(data[at + 2u64]) {
+                        skip = 3u64
+                    } else {
+                        skip = 2u64
+                    }
+                }
+                units += 1u64
+                at += skip
+            }
+        }
+    }
+    units
+}
+
+fn doc_lines_reply(input: Bytes) -> Result[Bytes, ()] {
+    let mut at = 1u64
+    let raw = read_bytes_res(input, mut at)?
+    if at != list.len(input) {
+        return Error(())
+    }
+    let lines = split_lines(raw)
+    let mut out: Bytes = [0u8]
+    put_lines(mut out, lines)
+    Ok(take out)
+}
+
+fn doc_offset_reply(input: Bytes) -> Result[Bytes, ()] {
+    let mut at = 1u64
+    let encoding = byte(input, mut at)?
+    let line = read_bytes_res(input, mut at)?
+    let character = word(input, mut at)?
+    if at != list.len(input) {
+        return Error(())
+    }
+    let off = line_offset(line, 0u64, list.len(line), encoding, character)?
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, off)
+    Ok(take out)
+}
+
+fn doc_column_reply(input: Bytes) -> Result[Bytes, ()] {
+    let mut at = 1u64
+    let encoding = byte(input, mut at)?
+    let slice = read_bytes_res(input, mut at)?
+    if at != list.len(input) {
+        return Error(())
+    }
+    let column = match encoding {
+        0u8 => list.len(slice),
+        1u8 => utf16_count_lossy(slice),
+        _ => return Error(()),
+    }
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, column)
+    Ok(take out)
+}
+
+fn doc_change_reply(input: Bytes) -> Result[Bytes, ()] {
+    let mut at = 1u64
+    let current_version = word(input, mut at)?
+    let next_version = word(input, mut at)?
+    let encoding = byte(input, mut at)?
+    let mut raw = read_bytes_res(input, mut at)?
+    let change_count = word(input, mut at)?
+    if encoding > 1u8 || i64_le(next_version, current_version) {
+        return Error(())
+    }
+    let mut lines = split_lines(raw)
+    for _ in 0u64 .. change_count {
+        let has_range = flag(input, mut at)?
+        if !has_range {
+            let replacement = read_bytes_res(input, mut at)?
+            raw = take replacement
+            lines = split_lines(raw)
+        } else {
+            let start_line = word(input, mut at)?
+            let start_char = word(input, mut at)?
+            let end_line = word(input, mut at)?
+            let end_char = word(input, mut at)?
+            let replacement = read_bytes_res(input, mut at)?
+            if start_line >= list.len(lines) || end_line >= list.len(lines) {
+                return Error(())
+            }
+            let s_start = lines[start_line].start
+            let s_end = lines[start_line].end
+            let e_start = lines[end_line].start
+            let e_end = lines[end_line].end
+            let s_rel = line_offset(raw, s_start, s_end, encoding, start_char)?
+            let e_rel = line_offset(raw, e_start, e_end, encoding, end_char)?
+            let start = s_start + s_rel
+            let end = e_start + e_rel
+            if start > end {
+                return Error(())
+            }
+            let mut edited: Bytes = list.new()
+            append_range(mut edited, raw, 0u64, start)
+            list.append(mut edited, replacement)
+            append_range(mut edited, raw, end, list.len(raw))
+            raw = take edited
+            lines = split_lines(raw)
+        }
+    }
+    if at != list.len(input) {
+        return Error(())
+    }
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, list.len(raw))
+    list.append(mut out, raw)
+    put_lines(mut out, lines)
+    Ok(take out)
+}
+
+fn hex_val(b: u8) -> Option[u8] {
+    if b >= b'0' && b <= b'9' {
+        return Some(b - b'0')
+    }
+    if b >= b'a' && b <= b'f' {
+        return Some(b - b'a' + 10u8)
+    }
+    if b >= b'A' && b <= b'F' {
+        return Some(b - b'A' + 10u8)
+    }
+    None
+}
+
+fn starts_with_bytes(data: Bytes, at: u64, prefix: Bytes) -> bool {
+    let plen = list.len(prefix)
+    if at + plen > list.len(data) {
+        return false
+    }
+    bytes_eq(data, at, prefix, 0u64, plen)
+}
+
+fn doc_file_path_reply(input: Bytes) -> Result[Bytes, ()] {
+    let mut at = 1u64
+    let uri = read_bytes_res(input, mut at)?
+    if at != list.len(input) {
+        return Error(())
+    }
+    if !starts_with_bytes(uri, 0u64, b"file://") {
+        return Error(())
+    }
+    let mut pos = 7u64
+    if starts_with_bytes(uri, pos, b"localhost") {
+        pos += 9u64
+    }
+    let len = list.len(uri)
+    if pos >= len || uri[pos] != b'/' {
+        return Error(())
+    }
+    for i in pos .. len {
+        let b = uri[i]
+        if b == b'?' || b == b'#' {
+            return Error(())
+        }
+    }
+    let mut decoded: Bytes = list.new()
+    while pos < len {
+        let b = uri[pos]
+        pos += 1u64
+        if b == b'%' {
+            if pos + 2u64 > len {
+                return Error(())
+            }
+            let Some(hi) = hex_val(uri[pos]) else {
+                return Error(())
+            }
+            let Some(lo) = hex_val(uri[pos + 1u64]) else {
+                return Error(())
+            }
+            let value = hi * 16u8 + lo
+            if value == 0u8 || value == b'/' {
+                return Error(())
+            }
+            list.push(mut decoded, value)
+            pos += 2u64
+        } else {
+            if b == 0u8 {
+                return Error(())
+            }
+            list.push(mut decoded, b)
+        }
+    }
+    let mut norm: Bytes = [b'/']
+    let dlen = list.len(decoded)
+    let mut i = 1u64
+    let mut wrote_segment = false
+    while i < dlen {
+        while i < dlen && decoded[i] == b'/' {
+            i += 1u64
+        }
+        let seg_start = i
+        while i < dlen && decoded[i] != b'/' {
+            i += 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 0u64 {
+            continue
+        }
+        if seg_len == 1u64 && decoded[seg_start] == b'.' {
+            continue
+        }
+        if seg_len == 2u64 && decoded[seg_start] == b'.' && decoded[seg_start + 1u64] == b'.' {
+            return Error(())
+        }
+        if wrote_segment {
+            list.push(mut norm, b'/')
+        }
+        append_range(mut norm, decoded, seg_start, i)
+        wrote_segment = true
+    }
+    let mut out: Bytes = [0u8]
+    list.put_word_le(mut out, list.len(norm))
+    list.append(mut out, norm)
+    Ok(take out)
+}
+
+fn doc_encoding_reply(input: Bytes) -> Result[Bytes, ()] {
+    let mut at = 1u64
+    let count = word(input, mut at)?
+    let mut chosen = 1u8
+    let mut found = false
+    for _ in 0u64 .. count {
+        let name = text(input, mut at)?
+        if !found {
+            if name == "utf-8" {
+                chosen = 0u8
+                found = true
+            } else if name == "utf-16" {
+                chosen = 1u8
+                found = true
+            }
+        }
+    }
+    if at != list.len(input) {
+        return Error(())
+    }
+    let mut out: Bytes = [0u8, chosen]
     Ok(take out)
 }

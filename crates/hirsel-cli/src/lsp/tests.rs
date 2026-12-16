@@ -11,9 +11,9 @@ mod image_navigation;
 #[path = "workspace_tests.rs"]
 mod workspace_tests;
 
-use super::documents::file_uri;
 pub(super) use super::stdio_client::Client;
 use super::stdio_fixture::{P1_APP, at, compare_cli, p1, p1_with_capabilities};
+use super::text::file_uri;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -158,8 +158,7 @@ fn stdio_editor_queries() {
     client.request(11, "textDocument/definition", query(&app, 3, archived_call));
     let definition = client.response(11);
     let target =
-        super::documents::file_path(definition["result"][0]["targetUri"].as_str().unwrap())
-            .unwrap();
+        super::text::file_path(definition["result"][0]["targetUri"].as_str().unwrap()).unwrap();
     assert_ne!(target, lib);
     assert!(!target.starts_with(&workspace));
     assert_eq!(target.file_name().unwrap(), "main.hirsel");
@@ -254,7 +253,7 @@ fn stdio_editor_queries() {
 
 #[test]
 fn body_edits_reuse_workspace_resolution() {
-    use super::documents::Document;
+    use super::text::Document;
     use super::workspace::{EditorInputs, EditorSession};
     use hirsel_pkg_registry::package_resolve::Resolution;
 
@@ -323,7 +322,7 @@ fn body_edits_reuse_workspace_resolution() {
 
 #[test]
 fn revision_cache_rechecks_owners_and_rebinds_sites() {
-    use super::documents::{Document, Encoding};
+    use super::text::{Document, Encoding};
     use super::workspace::{EditorInputs, EditorSession};
 
     let driver = driver();

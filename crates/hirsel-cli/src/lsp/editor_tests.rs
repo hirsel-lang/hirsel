@@ -497,7 +497,7 @@ fn stdio_watch_comments_render_inline_eval_hints_and_hirsel_eval_request() {
 
 #[test]
 fn projects_unrequested_call_to_the_requested_callback_once() {
-    use super::super::documents::{Document, Encoding};
+    use super::super::text::{Document, Encoding};
     use super::super::workspace::{EditorInputs, EditorSession};
     use super::{cli, driver, file_uri, manifest, write};
     let temp = tempfile::tempdir().unwrap();

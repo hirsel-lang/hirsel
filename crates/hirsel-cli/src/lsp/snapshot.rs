@@ -1,11 +1,11 @@
 use super::diagnostics::{Diagnostic, InputOrigins};
-use super::documents::{Encoding, Position, Text};
 use super::fixes::{Offer, Verdicts};
 use super::hover::{self, Authority};
 use super::inlay_hints::{self, Hint};
 use super::navigation::{self, Location, absolute};
 use super::rename::Graph;
 use super::scope::TypesAt;
+use super::text::{Encoding, Position, Text};
 use super::workspace::{EditorInputs, Project};
 use hirsel_core_driver::analysis::{self, Key, References};
 use hirsel_core_driver::editor_cache::{Check, Stats};

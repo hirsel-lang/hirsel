@@ -1,7 +1,7 @@
 use super::diagnostics::{self, Diagnostic};
-use super::documents::{Encoding, Position, Text};
 use super::navigation::{Location, absolute, project, range};
 use super::snapshot::EditorSnapshot;
+use super::text::{Encoding, Position, Text};
 use crate::data_check::{self, Sites, Verdict};
 use hirsel_core_driver::CheckProduct;
 use hirsel_core_syntax::{

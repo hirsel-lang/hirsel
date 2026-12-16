@@ -1,5 +1,5 @@
 use super::QueryKind;
-use super::documents::{Encoding, Text, file_uri};
+use super::text::{Encoding, Text, file_uri};
 use hirsel_core_syntax::{
     Item, NodeId, NodeKind, ParseMode, Span, Symbols, SyntaxFile, Token, TokenKind,
     format_anchored, format_group_anchored, parse_bytes, verify_format,

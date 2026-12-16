@@ -1,6 +1,6 @@
-use super::documents::{Encoding, Text};
 use super::navigation::range;
 use super::snapshot::Fact;
+use super::text::{Encoding, Text};
 use hirsel_core_driver::reachability::authority::card::{Cards, Verdict, names};
 use hirsel_core_ids::PackageId;
 use serde_json::{Value, json};

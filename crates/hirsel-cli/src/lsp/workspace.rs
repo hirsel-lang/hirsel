@@ -1,8 +1,8 @@
 use super::config::{self, ConfigSchema, Schemas};
 use super::diagnostics::{self, Diagnostic, InputOrigins, Origin};
-use super::documents::{Document, SourceOverlay, Text};
 use super::fixes::{self, Proposals, Verdicts};
 use super::snapshot::{EditorSnapshot, immutable_path};
+use super::text::{Document, SourceOverlay, Text};
 use crate::data_check::{self, Binding, DocumentRoot, Selection, Sites, Unresolved};
 use hirsel_core_driver::editor_cache::{Cache, Check};
 use hirsel_core_driver::{CheckProduct, CheckRequest, CoreImage, Driver, Meter, PackageProduct};

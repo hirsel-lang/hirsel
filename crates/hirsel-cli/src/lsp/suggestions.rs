@@ -1,8 +1,8 @@
-use super::documents::{Encoding, Position};
 use super::navigation::{cursor_tokens, project, range};
 use super::rename::Graph;
 use super::scope::{expected, lexical_scope};
 use super::snapshot::EditorSnapshot;
+use super::text::{Encoding, Position};
 use hirsel_core_ids::DefPath;
 use hirsel_core_resolve::{DefinitionId, DefinitionKind, ModuleId, Namespace};
 use hirsel_core_syntax::{Span, Symbol, Token, TokenKind};

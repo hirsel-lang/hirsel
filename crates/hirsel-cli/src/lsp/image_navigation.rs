@@ -7,8 +7,8 @@ use std::fs;
 #[test]
 fn image_definition_requires_available_source() {
     use super::super::diagnostics::{InputOrigins, Origin};
-    use super::super::documents::{Document, Encoding, Text};
     use super::super::snapshot::EditorSnapshot;
+    use super::super::text::{Document, Encoding, Text};
     use super::super::workspace::EditorInputs;
     use hirsel_core_driver::editor_cache::{Cache, Check};
 
@@ -131,7 +131,7 @@ fn image_definition_requires_available_source() {
         &answered[0]["targetUri"],
         &answered[0]["targetSelectionRange"],
     );
-    let target = super::super::documents::file_path(target.as_str().unwrap()).unwrap();
+    let target = super::super::text::file_path(target.as_str().unwrap()).unwrap();
     assert_eq!(fs::read_to_string(target).unwrap(), lib_text);
     assert_eq!(at["start"], json!({"line": 1, "character": 7}));
 

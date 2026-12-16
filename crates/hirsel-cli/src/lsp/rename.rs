@@ -1,7 +1,7 @@
 use super::diagnostics::uri;
-use super::documents::{Encoding, Position};
 use super::navigation::range;
 use super::snapshot::EditorSnapshot;
+use super::text::{Encoding, Position};
 use hirsel_core_driver::FileProduct;
 use hirsel_core_driver::analysis::Key;
 use hirsel_core_driver::editor_cache::Callable;

@@ -544,7 +544,7 @@ fn d6_stdio_lsp_editable_vs_pinned_read_only_packages() {
         client.request(3, "textDocument/definition", query(4, "apply"));
         let pin_def = client.response(3);
         let pinned_target =
-            crate::lsp::documents::file_path(pin_def["result"][0]["targetUri"].as_str().unwrap())
+            crate::lsp::text::file_path(pin_def["result"][0]["targetUri"].as_str().unwrap())
                 .unwrap();
         assert!(!pinned_target.starts_with(&workspace));
         assert!(pinned_target.metadata().unwrap().permissions().readonly());

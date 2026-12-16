@@ -592,7 +592,7 @@ fn built_in_root_cli_and_editor_agree() {
     client.request(3, "textDocument/definition", on_routes);
     let target = client.response(3);
     let location = &target["result"][0];
-    let path = super::super::documents::file_path(location["uri"].as_str().unwrap()).unwrap();
+    let path = super::super::text::file_path(location["uri"].as_str().unwrap()).unwrap();
     let shipped = fs::read_to_string(&path).unwrap();
     let start = shipped.find("routes:").unwrap();
     let end = start + "routes".len();

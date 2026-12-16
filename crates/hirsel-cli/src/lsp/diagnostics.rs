@@ -1,4 +1,4 @@
-use super::documents::{Encoding, Text, file_uri};
+use super::text::{Encoding, Text, file_uri};
 use hirsel_core_driver::{CheckProduct, RefusalCode};
 use hirsel_core_resolve::Site;
 use hirsel_core_syntax::{ParseMode, Span, Symbols, parse_bytes};
@@ -359,7 +359,7 @@ pub(super) fn syntax(path: &Path, text: &Text, mode: ParseMode) -> Vec<Diagnosti
     diagnostics
 }
 
-pub(super) fn uri(path: &Path, overlay: &super::documents::SourceOverlay) -> String {
+pub(super) fn uri(path: &Path, overlay: &super::text::SourceOverlay) -> String {
     overlay
         .get(path)
         .map_or_else(|| file_uri(path), |document| document.uri.clone())

@@ -1,8 +1,8 @@
 use super::diagnostics::{InputOrigins, uri};
-use super::documents::{Encoding, file_path};
 use super::navigation::project;
 use super::rename::{Edit, Edits};
 use super::snapshot::EditorSnapshot;
+use super::text::{Encoding, file_path};
 use hirsel_core_driver::diagnostics::{Applicability, apply, source_name, verify};
 use hirsel_core_driver::editor_cache::Cache;
 use hirsel_core_driver::{CheckProduct, CheckRequest, Driver};

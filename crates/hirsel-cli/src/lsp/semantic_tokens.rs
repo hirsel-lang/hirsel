@@ -1,4 +1,4 @@
-use super::documents::{Encoding, Text};
+use super::text::{Encoding, Text};
 use hirsel_core_syntax::{Symbols, TokenKind, lex};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
