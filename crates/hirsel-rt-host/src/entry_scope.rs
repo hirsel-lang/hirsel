@@ -367,8 +367,11 @@ impl OsProcess {
                 .map(|ops| ops.receive_rights)
                 .or_else(|| ops.cred_ops.as_ref().map(|ops| ops.receive_rights))
                 .or_else(|| net_ops.filter(|_| !dry_run).map(|ops| ops.receive_rights));
+            let opens_store = wake
+                || (installing && !ops.place_ops.is_null())
+                || (options.prefix == 0 && net_ops.is_some_and(|ops| ops.store_control));
             let seat = match receiver {
-                Some(receive) => receive(wake || installing && !ops.place_ops.is_null())?,
+                Some(receive) => receive(opens_store)?,
                 None => None,
             };
             if dev_install && !seat.as_ref().is_some_and(|seat| seat.has_journal()) {

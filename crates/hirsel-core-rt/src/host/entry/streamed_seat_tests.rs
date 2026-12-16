@@ -7,6 +7,75 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 
+fn run_control_entry(case: &str) -> u8 {
+    use hirsel_core_ids::launch::{GrantKind::*, INHERITED_SLOT};
+    use hirsel_rt_host::{
+        entry::{OsConfig, hirsel_core_os_run_with_sources},
+        os::hirsel_core_os_directory_ops,
+        os_net::{hirsel_core_os_socket_activation, hirsel_core_os_store_control_activation},
+        secret::rights::{JournalStream::*, take_seat_journal},
+    };
+    use hirsel_rt_kernel::{
+        Context,
+        entry::Requirement,
+        process::{Config, MainResult, View},
+    };
+
+    unsafe extern "C" fn opened(ctx: *mut Context, cfg: *const Config, _: *mut MainResult) -> u8 {
+        // SAFETY: the OS entry pins this run and its grants through the callback.
+        unsafe {
+            assert_eq!((*cfg).grants_len, 8);
+            for (stream, fd) in [(Data, 10), (Control, 11), (Object, 14)] {
+                let slot = take_seat_journal(ctx, stream).unwrap();
+                assert_eq!(slot.as_raw_fd(), fd);
+                assert!(take_seat_journal(ctx, stream).is_none());
+            }
+        }
+        0
+    }
+
+    let view = |s: &str| View {
+        data: s.as_ptr(),
+        len: s.len(),
+    };
+    let args = [view(if case == "control-describe" {
+        "--hirsel-describe"
+    } else {
+        "01"
+    })];
+    let dirs = [view(INHERITED_SLOT); 2];
+    let kinds = [Dir, Dir, Clock, Random, Tasks, Stdin, Stdout, Args];
+    let parameters = std::array::from_fn::<_, 8, _>(|i| Requirement {
+        kind: kinds[i] as u8,
+        index: usize::from(i == 1),
+    });
+    let config = OsConfig {
+        root_limit: 128 << 20,
+        args: args.as_ptr(),
+        args_len: args.len(),
+        directories: dirs.as_ptr(),
+        directories_len: dirs.len(),
+        directory_ops: &hirsel_core_os_directory_ops,
+        parameters: parameters.as_ptr(),
+        parameters_len: parameters.len(),
+        grant_mask: Clock.bit() | Random.bit() | Tasks.bit() | Stdin.bit() | Stdout.bit(),
+        stdout_fd: 1,
+        stderr_fd: 2,
+        socket_activation: if case == "ordinary" {
+            &hirsel_core_os_socket_activation
+        } else {
+            &hirsel_core_os_store_control_activation
+        },
+        ..OsConfig::default()
+    };
+    let names = [
+        "d", "scratch", "clock", "random", "tasks", "input", "output", "argv",
+    ]
+    .map(view);
+    // SAFETY: the isolated child owns the inherited slots and pins all tables through entry.
+    unsafe { hirsel_core_os_run_with_sources(&config, names.as_ptr(), std::ptr::null(), opened) }
+}
+
 #[test]
 fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
     const TEST: &str = "host::entry::streamed_seat_tests::streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link";
@@ -18,6 +87,13 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
 
     if let Some(case) = std::env::var_os(CHILD) {
         let case = case.to_string_lossy();
+        if matches!(&*case, "control" | "control-describe" | "ordinary") {
+            assert_eq!(
+                run_control_entry(&case),
+                if case == "control" { 0 } else { 103 }
+            );
+            return;
+        }
         let wake = case != "non-wake";
         // SAFETY: isolated child process startup thread.
         let result = unsafe { inspect_streamed_bootstrap_for_test(wake) };
@@ -139,6 +215,9 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
     // Dedicated bootstrap cases.
     for case in [
         "valid",
+        "control",
+        "control-describe",
+        "ordinary",
         "signed",
         "wrong-signer",
         "legacy-net-and-cred",
@@ -173,6 +252,9 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
         }
         match case {
             "valid"
+            | "control"
+            | "control-describe"
+            | "ordinary"
             | "signed"
             | "wrong-signer"
             | "non-wake"
@@ -213,6 +295,11 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
         let (d_child, _d_peer) = UnixStream::pair().unwrap();
         let (c_child, _c_peer) = UnixStream::pair().unwrap();
         let (o_child, _o_peer) = UnixStream::pair().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir_fd =
+            |d: &tempfile::TempDir| lift(std::fs::File::open(d.path()).unwrap().as_raw_fd());
+        let (store_fd, scratch_fd) = (dir_fd(&store), dir_fd(&scratch));
         let reader = lift(reader.as_raw_fd());
         let d_child = lift(d_child.as_raw_fd());
         let c_child = lift(c_child.as_raw_fd());
@@ -227,6 +314,8 @@ fn streamed_seat_refuses_legacy_bucket_rights_and_requires_object_link() {
             child.pre_exec(move || {
                 for (src, dst) in [
                     (reader.as_raw_fd(), PIPE_FD),
+                    (store_fd.as_raw_fd(), 8),
+                    (scratch_fd.as_raw_fd(), 9),
                     (d_child.as_raw_fd(), DATA_FD),
                     (c_child.as_raw_fd(), CONTROL_FD),
                     (o_child.as_raw_fd(), OBJECT_FD),

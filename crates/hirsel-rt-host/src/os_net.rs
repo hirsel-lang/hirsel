@@ -54,7 +54,14 @@ pub static TLS_OPERATIONS: Operations = Operations {
 };
 
 #[unsafe(no_mangle)]
+pub static hirsel_core_os_store_control_activation: SocketActivation = SocketActivation {
+    store_control: true,
+    ..hirsel_core_os_socket_activation
+};
+
+#[unsafe(no_mangle)]
 pub static hirsel_core_os_socket_activation: SocketActivation = SocketActivation {
+    store_control: false,
     receive: receive_listener,
     rules: |rows| {
         unsafe { RulesStorage::from_views(rows) }.map(hirsel_rt_kernel::installed::Installed::new)

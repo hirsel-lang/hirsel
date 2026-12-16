@@ -517,7 +517,7 @@ pub fn receive(pipe: OwnedFd) -> io::Result<Vec<(u64, Secret)>> {
 /// # Safety
 /// No other thread exists, and the launcher transferred the designated descriptor.
 pub(crate) unsafe fn bootstrap(
-    wake: bool,
+    opens_store: bool,
 ) -> io::Result<Option<hirsel_rt_kernel::installed::Installed<Box<SeatRights>>>> {
     let Some(value) = std::env::var_os(SECRET_RIGHTS_ENV) else {
         return Ok(None);
@@ -540,6 +540,11 @@ pub(crate) unsafe fn bootstrap(
     let seat = (!seat.is_empty())
         .then(|| SeatRights::load(seat, Some(fd), false))
         .transpose()?;
+    if seat.as_ref().is_some_and(|seat| {
+        (!opens_store && seat.has_journal()) || (opens_store && seat.has_fork_link())
+    }) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
     let mut rights = public_rights(public)?;
     // Only the corresponding typed entry can receive its binding. In particular,
     // a credential document cannot be enumerated through runner.secret_rights.
@@ -553,14 +558,6 @@ pub(crate) unsafe fn bootstrap(
     *RIGHTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = rights;
-    // A journal slot belongs to a Store-opening (wake) start; a fork link belongs to a
-    // launcher fork helper, never to a serving start.
-    if seat
-        .as_ref()
-        .is_some_and(|seat| (!wake && seat.has_journal()) || (wake && seat.has_fork_link()))
-    {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    }
     Ok(seat.map(|seat| hirsel_rt_kernel::installed::Installed::new(Box::new(seat))))
 }
 

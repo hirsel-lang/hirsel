@@ -5703,7 +5703,8 @@ participates in no slot traffic. An incomplete or refused transfer closes all th
 A dedicated child inherits the triple in its seat (descriptors `10`, `11` and `14`). The
 seat record designates the three descriptor numbers (`10`, `11`, `13` in set 3) and carries
 no bucket credential or `Net`. Before guest code, the runtime verifies the launcher parent,
-the streamed serving mode and three distinct, connected, unnamed Unix stream sockets,
+a Store-opening mode (serving, Place install or the dedicated Store-control entry)
+and three distinct, connected, unnamed Unix stream sockets,
 rejects collisions with other launch descriptors, takes all three close-on-exec, and
 refuses any set-3 bucket credential or `Net` alongside them. For a packed child the three
 descriptors travel in order (data, control, object link) with that child's authenticated
@@ -5712,7 +5713,7 @@ Start order (after `control`, `front`, `workdir`, `stderr`, optional `places` an
 refuses a packed Fleet seat without a journal slot before dispatch. The pack host
 accepts only a streamed seat and refuses a set-3 pipe carrying a bucket credential or
 `Net`, or a seat with fewer or more than three journal descriptors. Runner
-takes each once from the sealed startup record. Only a streamed serving seat accepts this
+takes each once from the sealed startup record. Only a streamed Store-opening seat accepts this
 right. A missing, extra or malformed descriptor — including an old two-descriptor right —
 refuses the start. The secret-rights pipe still encodes only secret records. Neither
 the group's entry nor `runner.secret_rights()` can take a slot.

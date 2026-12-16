@@ -263,6 +263,59 @@ fn empty_binding() -> EntryAbi {
 }
 
 #[test]
+fn only_store_control_links_the_journal_opening_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = crate::host::HOST_TARGET.triple();
+    let options = NativeOptions::development(
+        CompilerIdentity::new(ContentHash([0; 32])),
+        target.to_owned(),
+        std::path::PathBuf::new(),
+        crate::native::Link::Driver(std::path::PathBuf::new()),
+        dir.path().join("entry.o"),
+        dir.path().join("cas"),
+    );
+    let binding = empty_binding();
+    let launch = launch_plan("main", &[], &options).unwrap();
+    for (identity, control) in [
+        ("platform@1/platform_main/store_control", true),
+        ("app@1/platform_main/store_control", false),
+        ("platform@1/platform_main/main", false),
+    ] {
+        let plan = Plan::new(
+            "h_entry".into(),
+            identity.into(),
+            &binding,
+            None,
+            false,
+            &launch,
+            &options,
+        )
+        .unwrap();
+        let uses = RuntimeUses {
+            reads_seat: true,
+            ..RuntimeUses::default()
+        };
+        let bytes = plan
+            .emit(
+                target,
+                &SourceMap::default(),
+                ContentHash([0; 32]),
+                &[0; 32],
+                &[0; 32],
+                &[],
+                (false, uses, (&[], &[])),
+            )
+            .unwrap();
+        let names = emitted_reloc_names(&bytes);
+        assert_eq!(
+            names.contains("hirsel_core_os_store_control_activation"),
+            control
+        );
+        assert_eq!(names.contains("hirsel_core_os_socket_activation"), !control);
+    }
+}
+
+#[test]
 fn only_live_loader_grants_reference_the_pool_opener() {
     use hirsel_core_net::{LaunchBinding, LaunchParameter};
     let dir = tempfile::tempdir().unwrap();

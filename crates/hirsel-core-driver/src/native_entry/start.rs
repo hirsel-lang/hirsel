@@ -160,7 +160,11 @@ pub(super) fn emit(
     // A seat's Net and resolver arrive on private launcher descriptors.
     let socket_activation = table(
         plan.replay.is_none() && (grant_mask & GrantKind::Net.bit() != 0 || uses.reads_seat),
-        "hirsel_core_os_socket_activation",
+        if uses.reads_seat && plan.identity == "platform@1/platform_main/store_control" {
+            "hirsel_core_os_store_control_activation"
+        } else {
+            "hirsel_core_os_socket_activation"
+        },
     )?;
     let secret_ops = table(
         plan.replay.is_none() && secret_grants_count > 0,
