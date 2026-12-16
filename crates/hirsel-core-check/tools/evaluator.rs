@@ -174,6 +174,7 @@ fn main() -> io::Result<()> {
             "app_image" => "hirsel.app-image.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "doc_examples" => "hirsel.doc-examples.v1",
+            "docs_library" => "hirsel.docs-library.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
             "internal_route" => "hirsel.internal-route.v1",

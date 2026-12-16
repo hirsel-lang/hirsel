@@ -1,0 +1,449 @@
+// Sealed docs library projection and authority policy for hirsel-cli.
+//
+// Wire input starts with a 1-byte operation tag:
+//   0 = classify_export(u8 unresolved, u64 reached_kinds, u64 carried_bits,
+//                       list<bytes> grant_names)
+//       Reply: [u8 verdict, list<bytes> kinds]
+//   1 = combine_authorities(list<bytes> grant_names,
+//                           list<(u8 verdict, list<bytes> kinds)>)
+//       Reply: [u8 verdict, list<bytes> kinds]
+//   2 = format_label(u8 verdict, list<bytes> kinds)
+//       Reply: [bytes label]
+//   3 = project_modules(list<ModInput>, list<SymInput>)
+//       ModInput: (u64 idx, bytes id, bytes title, bytes identity, opt_bytes alias)
+//       SymInput: (u64 idx, bytes id, bytes identity, opt_bytes alias)
+//       Reply: list<(u64 idx, u64 name_offset, bytes use_hint, u8 origin_tag, list<u64> syms)>
+//
+// Verdict tags: 0 = Pure, 1 = Kinds, 2 = Conditional, 3 = Unknown.
+// Origin tags:  0 = builtin, 1 = locked.
+
+fn read_u8(data: Bytes, mut at: u64) -> u8 {
+    if at >= list.len(data) {
+        fail("truncated docs library input")
+    }
+    let v = data[at]
+    at += 1u64
+    v
+}
+
+fn read_u64(data: Bytes, mut at: u64) -> u64 {
+    if at + 8u64 > list.len(data) {
+        fail("truncated docs library u64")
+    }
+    let v = list.word_le(data, at)
+    at += 8u64
+    v
+}
+
+fn read_bytes(data: Bytes, mut at: u64) -> Bytes {
+    let n = read_u64(data, mut at)
+    if at + n > list.len(data) {
+        fail("truncated docs library bytes")
+    }
+    let mut out: Bytes = list.new()
+    for i in at .. (at + n) {
+        list.push(mut out, data[i])
+    }
+    at += n
+    take out
+}
+
+fn read_opt_bytes(data: Bytes, mut at: u64) -> (bool, Bytes) {
+    let present = read_u8(data, mut at)
+    if present == 0u8 {
+        (false, list.new())
+    } else if present == 1u8 {
+        (true, read_bytes(data, mut at))
+    } else {
+        fail("invalid option tag in docs library")
+    }
+}
+
+fn read_bytes_list(data: Bytes, mut at: u64) -> List[Bytes] {
+    let count = read_u64(data, mut at)
+    let mut out: List[Bytes] = list.new()
+    for _ in 0u64 .. count {
+        let item = read_bytes(data, mut at)
+        list.push(mut out, take item)
+    }
+    take out
+}
+
+fn put_bytes(mut out: Bytes, data: Bytes) {
+    list.put_word_le(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn eq_bytes(a: Bytes, b: Bytes) -> bool {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn lt_bytes(a: Bytes, b: Bytes) -> bool {
+    let na = list.len(a)
+    let nb = list.len(b)
+    let n = if na < nb { na } else { nb }
+    for i in 0u64 .. n {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    na < nb
+}
+
+fn starts_with(haystack: Bytes, prefix: Bytes) -> bool {
+    let np = list.len(prefix)
+    if list.len(haystack) < np {
+        return false
+    }
+    for i in 0u64 .. np {
+        if haystack[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn slice_bytes(data: Bytes, start: u64, end: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    for i in start .. end {
+        list.push(mut out, data[i])
+    }
+    take out
+}
+
+fn find_byte_from(data: Bytes, start: u64, target: u8) -> (bool, u64) {
+    let n = list.len(data)
+    for i in start .. n {
+        if data[i] == target {
+            return (true, i)
+        }
+    }
+    (false, 0u64)
+}
+
+fn rfind_byte(data: Bytes, target: u8) -> (bool, u64) {
+    let n = list.len(data)
+    let mut found = false
+    let mut pos = 0u64
+    for i in 0u64 .. n {
+        if data[i] == target {
+            found = true
+            pos = i
+        }
+    }
+    (found, pos)
+}
+
+fn before_first(data: Bytes, target: u8) -> Bytes {
+    let (found, pos) = find_byte_from(data, 0u64, target)
+    if found {
+        slice_bytes(data, 0u64, pos)
+    } else {
+        slice_bytes(data, 0u64, list.len(data))
+    }
+}
+
+fn encode_authority_mask(verdict: u8, mask: u64, grant_names: List[Bytes]) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, verdict)
+    let n = list.len(grant_names)
+    let mut count = 0u64
+    for i in 0u64 .. n {
+        if i < 64u64 && (mask & (1u64 << i)) != 0u64 {
+            count += 1u64
+        }
+    }
+    list.put_word_le(mut out, count)
+    for i in 0u64 .. n {
+        if i < 64u64 && (mask & (1u64 << i)) != 0u64 {
+            put_bytes(mut out, grant_names[i])
+        }
+    }
+    take out
+}
+
+fn classify_export_op(input: Bytes, mut at: u64) -> Bytes {
+    let unresolved = read_u8(input, mut at)
+    let reached_kinds = read_u64(input, mut at)
+    let carried_bits = read_u64(input, mut at)
+    let grant_names = read_bytes_list(input, mut at)
+    if at != list.len(input) {
+        fail("trailing docs library classify_export input")
+    }
+    let verdict = if unresolved != 0u8 {
+        3u8
+    } else if reached_kinds != 0u64 {
+        1u8
+    } else if carried_bits != 0u64 {
+        2u8
+    } else {
+        0u8
+    }
+    encode_authority_mask(verdict, reached_kinds, grant_names)
+}
+
+fn combine_authorities_op(input: Bytes, mut at: u64) -> Bytes {
+    let grant_names = read_bytes_list(input, mut at)
+    let n_grants = list.len(grant_names)
+    let auth_count = read_u64(input, mut at)
+    let mut mask = 0u64
+    let mut conditional = false
+    let mut unknown = false
+    for _ in 0u64 .. auth_count {
+        let verdict = read_u8(input, mut at)
+        let kind_count = read_u64(input, mut at)
+        for _ in 0u64 .. kind_count {
+            let k = read_bytes(input, mut at)
+            for bit in 0u64 .. n_grants {
+                if bit < 64u64 && eq_bytes(grant_names[bit], k) {
+                    mask = mask | (1u64 << bit)
+                }
+            }
+        }
+        if verdict == 3u8 {
+            unknown = true
+        }
+        if verdict == 2u8 {
+            conditional = true
+        }
+    }
+    if at != list.len(input) {
+        fail("trailing docs library combine_authorities input")
+    }
+    let verdict = if unknown {
+        3u8
+    } else if mask != 0u64 {
+        1u8
+    } else if conditional {
+        2u8
+    } else {
+        0u8
+    }
+    encode_authority_mask(verdict, mask, grant_names)
+}
+
+fn format_label_op(input: Bytes, mut at: u64) -> Bytes {
+    let verdict = read_u8(input, mut at)
+    let kinds = read_bytes_list(input, mut at)
+    if at != list.len(input) {
+        fail("trailing docs library format_label input")
+    }
+    let mut label: Bytes = list.new()
+    if verdict == 1u8 {
+        let n = list.len(kinds)
+        for i in 0u64 .. n {
+            if i > 0u64 {
+                list.push(mut label, 43u8)
+            }
+            list.append(mut label, kinds[i])
+        }
+    } else if verdict == 0u8 {
+        list.append(mut label, b"pure")
+    } else if verdict == 2u8 {
+        list.append(mut label, b"conditional")
+    } else if verdict == 3u8 {
+        list.append(mut label, b"unknown")
+    } else {
+        fail("invalid verdict tag in docs library")
+    }
+    let mut out: Bytes = list.new()
+    put_bytes(mut out, label)
+    take out
+}
+
+fn compute_name_offset(title: Bytes, has_alias: bool) -> u64 {
+    if has_alias {
+        let (found, pos) = find_byte_from(title, 0u64, 47u8)
+        if found { pos + 1u64 } else { 0u64 }
+    } else {
+        let (found_at, pos_at) = find_byte_from(title, 0u64, 64u8)
+        if found_at {
+            let rest_start = pos_at + 1u64
+            let (found_slash, pos_slash) = find_byte_from(title, rest_start, 47u8)
+            if found_slash { pos_slash + 1u64 } else { rest_start }
+        } else {
+            0u64
+        }
+    }
+}
+
+fn compute_use_hint(identity: Bytes, has_alias: bool, alias: Bytes, name: Bytes) -> Bytes {
+    let pkg = before_first(identity, 64u8)
+    let import_name = if has_alias {
+        slice_bytes(alias, 0u64, list.len(alias))
+    } else {
+        take pkg
+    }
+    if eq_bytes(name, import_name) {
+        return take import_name
+    }
+    let mut out = take import_name
+    list.push(mut out, 46u8)
+    let n = list.len(name)
+    for i in 0u64 .. n {
+        let b = name[i]
+        list.push(mut out, if b == 47u8 { 46u8 } else { b })
+    }
+    take out
+}
+
+fn project_modules_op(input: Bytes, mut at: u64) -> Bytes {
+    let mod_count = read_u64(input, mut at)
+    let mut prefixes: List[Bytes] = list.new()
+    let mut indices: List[u64] = list.new()
+    let mut name_offsets: List[u64] = list.new()
+    let mut use_hints: List[Bytes] = list.new()
+    let mut origins: List[u8] = list.new()
+
+    for _ in 0u64 .. mod_count {
+        let idx = read_u64(input, mut at)
+        let id = read_bytes(input, mut at)
+        let title = read_bytes(input, mut at)
+        let identity = read_bytes(input, mut at)
+        let (has_alias, alias) = read_opt_bytes(input, mut at)
+
+        let mut prefix = slice_bytes(id, 0u64, list.len(id))
+        list.push(mut prefix, 47u8)
+        let name_off = compute_name_offset(title, has_alias)
+        let name = slice_bytes(title, name_off, list.len(title))
+        let hint = compute_use_hint(identity, has_alias, alias, name)
+        let origin = if has_alias { 1u8 } else { 0u8 }
+
+        let existing = list.len(prefixes)
+        let mut matched = false
+        let mut match_pos = 0u64
+        for j in 0u64 .. existing {
+            if eq_bytes(prefixes[j], prefix) {
+                matched = true
+                match_pos = j
+            }
+        }
+        if matched {
+            indices[match_pos] = idx
+            name_offsets[match_pos] = name_off
+            use_hints[match_pos] = take hint
+            origins[match_pos] = origin
+        } else {
+            list.push(mut prefixes, take prefix)
+            list.push(mut indices, idx)
+            list.push(mut name_offsets, name_off)
+            list.push(mut use_hints, take hint)
+            list.push(mut origins, origin)
+        }
+    }
+
+    let n_mods = list.len(prefixes)
+    let mut order: List[u64] = list.new()
+    for i in 0u64 .. n_mods {
+        list.push(mut order, i)
+    }
+    // Insertion sort order by prefixes[order[k]] lexicographically.
+    for i in 1u64 .. n_mods {
+        let key_idx = order[i]
+        let mut j = i
+        while j > 0u64 && lt_bytes(prefixes[key_idx], prefixes[order[j - 1u64]]) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_idx
+    }
+
+    let mut sym_owners: List[u64] = list.new()
+    let mut sym_indices: List[u64] = list.new()
+
+    let sym_count = read_u64(input, mut at)
+    for _ in 0u64 .. sym_count {
+        let sym_idx = read_u64(input, mut at)
+        let sym_id = read_bytes(input, mut at)
+        let sym_identity = read_bytes(input, mut at)
+        let (has_alias, _alias) = read_opt_bytes(input, mut at)
+
+        let (found_slash, slash_pos) = rfind_byte(sym_id, 47u8)
+        if !found_slash {
+            continue
+        }
+        let parent = slice_bytes(sym_id, 0u64, slash_pos)
+        let mut key: Bytes = list.new()
+        if has_alias {
+            list.append(mut key, parent)
+            list.push(mut key, 47u8)
+        } else {
+            if !starts_with(parent, b"symbol/") {
+                continue
+            }
+            let relative = slice_bytes(parent, 7u64, list.len(parent))
+            if eq_bytes(relative, sym_identity) {
+                let pkg_name = before_first(sym_identity, 64u8)
+                list.append(mut key, b"module/")
+                list.append(mut key, sym_identity)
+                list.push(mut key, 47u8)
+                list.append(mut key, pkg_name)
+                list.push(mut key, 47u8)
+            } else {
+                list.append(mut key, b"module/")
+                list.append(mut key, relative)
+                list.push(mut key, 47u8)
+            }
+        }
+        for k in 0u64 .. n_mods {
+            let slot = order[k]
+            if eq_bytes(prefixes[slot], key) {
+                list.push(mut sym_owners, k)
+                list.push(mut sym_indices, sym_idx)
+            }
+        }
+    }
+
+    if at != list.len(input) {
+        fail("trailing docs library project_modules input")
+    }
+
+    let n_matched_syms = list.len(sym_owners)
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, n_mods)
+    for k in 0u64 .. n_mods {
+        let slot = order[k]
+        list.put_word_le(mut out, indices[slot])
+        list.put_word_le(mut out, name_offsets[slot])
+        put_bytes(mut out, use_hints[slot])
+        list.push(mut out, origins[slot])
+        let mut ns = 0u64
+        for s in 0u64 .. n_matched_syms {
+            if sym_owners[s] == k {
+                ns += 1u64
+            }
+        }
+        list.put_word_le(mut out, ns)
+        for s in 0u64 .. n_matched_syms {
+            if sym_owners[s] == k {
+                list.put_word_le(mut out, sym_indices[s])
+            }
+        }
+    }
+    take out
+}
+
+pub fn worker(input: Bytes) -> Bytes {
+    let mut at = 0u64
+    let op = read_u8(input, mut at)
+    if op == 0u8 {
+        classify_export_op(input, mut at)
+    } else if op == 1u8 {
+        combine_authorities_op(input, mut at)
+    } else if op == 2u8 {
+        format_label_op(input, mut at)
+    } else if op == 3u8 {
+        project_modules_op(input, mut at)
+    } else {
+        fail("unknown docs library op")
+    }
+}
