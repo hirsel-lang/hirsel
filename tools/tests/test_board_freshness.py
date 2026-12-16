@@ -803,6 +803,86 @@ class PerfBoardPageTest(unittest.TestCase):
             self.assertIn("pins/realtime/dtls at aaaaaaaa · dtls law failed", rendered)
             self.assertNotIn("store law failed", rendered)
 
+    def test_sync_vopr_release_ingests_honors_etag_and_poll_interval_and_tolerates_errors(self):
+        from datetime import datetime, timedelta, timezone
+        import io
+        import urllib.error
+        sys.path.insert(0, str(TOOLS))
+        from perf_board.live import VOPR_POLL_INTERVAL, sync_vopr_release
+        from perf_board.render import publish
+        from perf_board_fixture import Feed
+
+        receipt = json.dumps({
+            "scope": "full", "night": "2026-12-16T122159Z-0a29f3",
+            "finished_utc": "2026-12-16T15:16:21.865146+00:00",
+            "commit": "2" * 40, "phase": "finished", "status": 3,
+            "seeds_executed": 6616, "full_sweep": True,
+            "first_seed_red": {"law": "store@1/store/claim_regenerated_admissions", "seed": 695784702565},
+            "deterministic_reds": [], "evidence_errors": [],
+        }).encode() + b"\n"
+
+        class FakeResponse:
+            def __init__(self, body, etag):
+                self._body = body
+                self.headers = {"ETag": etag}
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        calls = []
+        mode = {"kind": "ok"}
+
+        def opener(request, timeout=None):
+            calls.append((request.full_url, request.get_header("If-none-match"), timeout))
+            if mode["kind"] == "ok":
+                return FakeResponse(receipt, '"etag-v1"')
+            if mode["kind"] == "304":
+                raise urllib.error.HTTPError(request.full_url, 304, "Not Modified", {}, io.BytesIO())
+            raise urllib.error.URLError("offline")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            state = base / "state"
+            feed = Feed(state, {"vopr": {"owner": "verification", "shards": {
+                "nightly": {"kind": "check", "hosts": ["receipt-owner"], "subjects": ["nightly"]},
+            }}})
+            t0 = datetime(2026, 12, 16, 16, 0, tzinfo=timezone.utc)
+            url = "https://example.invalid/nightly-vopr/receipts.ndjson"
+
+            self.assertTrue(sync_vopr_release(feed.store, state, url=url, now=t0, opener=opener))
+            self.assertEqual(len(calls), 1)
+            self.assertIsNone(calls[0][1])
+
+            page = base / "PERF.md"
+            publish(feed.store, feed.catalog, page)
+            rendered = page.read_text()
+            self.assertIn("VOPR failed, 6616 seeds", rendered)
+            self.assertNotIn("VOPR stale", rendered)
+            self.assertIn("store@1/store/claim_regenerated_admissions seed 695784702565", rendered)
+
+            # Within the poll interval, no network request is issued.
+            self.assertFalse(sync_vopr_release(feed.store, state, url=url, now=t0 + timedelta(minutes=5), opener=opener))
+            self.assertEqual(len(calls), 1)
+
+            # After the poll interval (or forced), If-None-Match is sent and 304 updates checked_at cleanly.
+            mode["kind"] = "304"
+            t1 = t0 + VOPR_POLL_INTERVAL + timedelta(seconds=1)
+            self.assertFalse(sync_vopr_release(feed.store, state, url=url, now=t1, opener=opener))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][1], '"etag-v1"')
+
+            # Transient network failure never raises and preserves stored VOPR status.
+            mode["kind"] = "error"
+            self.assertFalse(sync_vopr_release(feed.store, state, url=url, now=t1, force=True, opener=opener))
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(feed.store.check_status(job="vopr")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
