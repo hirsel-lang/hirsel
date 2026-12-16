@@ -440,6 +440,7 @@ impl HostOp {
             | HostOp::NetJoin
             | HostOp::SharedRemove
             | HostOp::SharedRemoveWriter
+            | HostOp::SharedAbortWriter
             | HostOp::SharedDetachWriter
             | HostOp::SharedForget => (vec![v(u64_), v(u64_)], outcome),
             HostOp::SharedWatch => (vec![v(u64_), v(conn), v(u64_)], outcome),

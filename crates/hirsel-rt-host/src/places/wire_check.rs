@@ -210,6 +210,66 @@ fn send_with_right(
     peer.write_all(&frame[n..])
 }
 
+fn check_operations(context: &mut Context) -> u64 {
+    use super::{hirsel_core_places_call, hirsel_core_places_narrow, hirsel_core_places_scope};
+    let narrow = |context: &mut Context, grant, how, bytes: &[u8]| {
+        let input = view(bytes);
+        let result = unsafe { hirsel_core_places_narrow(context, grant, &input, how, 0) };
+        assert_eq!(result.error, IoError::OK);
+        result.value
+    };
+    let check = |context: &mut Context, grant, expected: u64| {
+        let mut out = empty_buf();
+        let result = unsafe { hirsel_core_places_scope(context, grant, 1, &mut out, 0) };
+        assert_eq!(result.value, 1);
+        assert_eq!(buf_bytes(&out), expected.to_le_bytes());
+    };
+    check(context, 1, 4095);
+    check(context, 4, 63);
+    let mask = narrow(context, 1, 5, &0x105u64.to_le_bytes());
+    check(context, mask, 0x105);
+    let child = narrow(context, mask, 5, &0x206u64.to_le_bytes());
+    check(context, child, 4);
+    let dropped = narrow(context, 1, 3, &[]);
+    check(context, dropped, 4063);
+    let delegated_without_fork = narrow(context, 4, 3, &[]);
+    check(context, delegated_without_fork, 23);
+    for tag in [5, 14] {
+        let mut frame = [0; 9];
+        frame[0] = tag;
+        let mut out = empty_buf();
+        let reply = unsafe {
+            hirsel_core_places_call(context, delegated_without_fork, &view(&frame), &mut out, 0)
+        };
+        assert_eq!(reply.value, super::DENIED);
+        assert_eq!(out.len, 0);
+    }
+    let delegated = narrow(context, 4, 5, &2u64.to_le_bytes());
+    check(context, delegated, 2);
+    let conflict = narrow(context, 4, 0, b"xyz");
+    check(context, conflict, 0);
+    for bytes in [&[255u8; 7][..], &[255; 9]] {
+        let bad = narrow(context, 1, 5, bytes);
+        check(context, bad, 0);
+    }
+    for (grant, tags) in [
+        (child, &[1u8, 3, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20][..]),
+        (delegated, &[1, 2, 16, 19, 20]),
+        (conflict, &[3]),
+    ] {
+        for &tag in tags {
+            let frame = [tag; 17];
+            let mut out = empty_buf();
+            let reply =
+                unsafe { hirsel_core_places_call(context, grant, &view(&frame), &mut out, 0) };
+            assert_eq!(reply.value, super::DENIED);
+            assert_eq!(out.len, 0);
+        }
+    }
+    check(context, 1, 4095);
+    child
+}
+
 #[expect(
     clippy::unwrap_used,
     reason = "a unit check stops at the first broken op outcome"
@@ -219,7 +279,11 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     let (client, mut peer) = UnixStream::pair()?;
     let binding = Binding::start(
         client,
-        vec![(0, Slot::Manager), (1, Slot::Hub { serving: true })],
+        vec![
+            (0, Slot::Manager),
+            (1, Slot::Hub { serving: true }),
+            (2, Slot::Called(Some(std::sync::Arc::from(&b"abc"[..])))),
+        ],
         false,
         SourceWindow::DEFAULT,
         None,
@@ -250,6 +314,12 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
             kind: GrantKind::Hub as u8,
             provider: &raw const provider,
             handle: binding.places[1].handle(),
+            terminal: false,
+        },
+        Grant {
+            kind: GrantKind::Places as u8,
+            provider: &raw const provider,
+            handle: binding.places[2].handle(),
             terminal: false,
         },
         Grant {
@@ -285,6 +355,9 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     context.run = &raw const config;
 
     let entry = unsafe { link_entry(&execution, &context) }?;
+    let mut files = crate::host_file::Files::default();
+    context.host_files = files.handle().into();
+    let narrowed = check_operations(&mut context);
     let birth = [b'c'; 41];
     let bad_birth = [b'x'; 41];
     let ws_ok = b"ws://127.0.0.1:8080/place/x/hirsel";
@@ -294,12 +367,14 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     let ftp_bad = b"ftp://127.0.0.1:8080/place/x/hirsel";
 
     for (places_grant, place_bytes, base_bytes) in [
-        (3u64, &birth[..], &ws_ok[..]),       // Slot::Hub cannot open links
-        (1, &b"short"[..], &ws_ok[..]),       // wrong birth length
-        (1, &bad_birth[..], &ws_ok[..]),      // invalid birth prefix
-        (1, &birth[..], &ftp_bad[..]),        // non-ws scheme
+        (narrowed, &birth[..], &ws_ok[..]),
+        (4, &birth[..], &ws_ok[..]),
+        (3u64, &birth[..], &ws_ok[..]),  // Slot::Hub cannot open links
+        (1, &b"short"[..], &ws_ok[..]),  // wrong birth length
+        (1, &bad_birth[..], &ws_ok[..]), // invalid birth prefix
+        (1, &birth[..], &ftp_bad[..]),   // non-ws scheme
         (1, &birth[..], &ws_denied_port[..]), // Connect rule denies port 9090
-        (1, &birth[..], &wss_no_tls[..]),     // Tls rule denies other.example
+        (1, &birth[..], &wss_no_tls[..]), // Tls rule denies other.example
     ] {
         let target = [place_bytes, &[1]].concat();
         let p = view(&target);

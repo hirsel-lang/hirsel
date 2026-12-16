@@ -274,7 +274,13 @@ fn append_birth_routes(
             None if dev_group(h, id.hub) => string.from("localhost"),
             None => continue,
         }
-        if option.is_some(class.ending) {
+        if option.is_some(class.ending)
+            || !list.any(
+                class.services,
+                fn(s: BirthService) -> bool {
+                    !s.closed
+                },
+            ) {
             continue
         }
         let Some(hub) = st(store.get(reader, snap, h.t.groups, id.hub))? else {
@@ -473,6 +479,9 @@ fn turned(mut h: Host, take out: List[launcher.Request]) -> List[launcher.Reques
                 }
             }
             let mut reqs = take out
+            if map.len(h.front_relays) != 0u64 {
+                drive_front_wakes(mut h, mut reqs)
+            }
             if committed && h.routes_dirty {
                 sync_edge_routes(mut h, false, mut reqs)
             }
@@ -515,11 +524,13 @@ fn sync_edge_routes(mut h: Host, force: bool, mut out: List[launcher.Request]) w
 
 fn sought(mut h: Host, key: String, now: Now, mut out: List[launcher.Request]) waits {
     let finding: launcher.Finding = match group_row(h, key) {
-        Ok(Some(g)) if option.is_none(g.retiring) && routes_key(key, g) => {
+        Ok(
+            Some(g),
+        ) if option.is_none(g.retiring) && option.is_none(g.class) && routes_key(key, g) => {
             wake_for_arrival(mut h, key, g, now, mut out)
         },
         Ok(Some(_)) => Unregistered,
-        Ok(None) => sought_class_key(mut h, key, now, mut out),
+        Ok(None) => Unregistered,
         Error(_) => Unwakeable,
     }
     list.push(mut out, PlaceFound(string.from(key), finding))
@@ -554,7 +565,7 @@ fn wake_for_arrival(
 
 fn arrived(mut h: Host, g: launcher.Group, now: Now, mut out: List[launcher.Request]) waits {
     if let Ok(Some(r)) = group_row(h, g.name) {
-        if r.incarnation == g.incarnation && !dev_group(h, g.name) {
+        if r.incarnation == g.incarnation && option.is_none(r.class) && !dev_group(h, g.name) {
             let _ = wake_registered(mut h, g.name, r, Arrival, now, mut out)
         }
     }
@@ -660,4 +671,402 @@ fn closed_listener(mut h: Host, g: launcher.Group) {
 
 fn bind_request(name: String, g: GroupRow) -> launcher.Request {
     Bind(group_of(name, g.incarnation), string.from(g.listen), string.from(g.stream_listen))
+}
+
+pub opaque type FrontOpen: send {
+    scope: ServiceScope,
+    issuer: launcher.Child,
+    admission: places.Admission,
+    owner: places.Owner,
+    challenge: runner.WireChallenge,
+    proof: Option[runner.WireDecision],
+    opening: List[runner.FrontExport],
+    slots: List[Option[u64]],
+    placed: u64,
+    response: Option[Bytes],
+    upgraded: bool,
+    attached: bool,
+}
+
+fn front_release_matches(row: ClassRow, group: GroupRow, release: Bytes) -> bool {
+    match view group.class_template {
+        None => {
+            let Some(image) = view row.image else {
+                return false
+            }
+            image.assembly == group.assembly
+                && image.digest == release
+                && option.is_none(group.assets)
+        },
+        Some(selector) => {
+            let Some(at) = held_template(row, selector) else {
+                return false
+            }
+            let held = view row.published[at]
+            let Ok(description) = runner.decode_description(held.describe) else {
+                return false
+            }
+            held.assembly == group.assembly
+                && launch_generation(group.assets) == held.generation
+                && description.digest == release
+        },
+    }
+}
+
+fn approved_service(
+    h: Host,
+    scope: ServiceScope,
+    peer: runner.WirePeer,
+) -> Result[(BirthService, GroupRow, bool), Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let row = st(store.get(reader, snap, h.t.classes, scope.class))? ?=> |_| Unknown
+    let at = service_index(row, peer.birth) ?=> |_| Unknown
+    let service = view row.services[at]
+    let group = st(store.get(reader, snap, h.t.groups, peer.birth))? ?=> |_| Unknown
+    let Some(class) = clone(group.class) else {
+        return Error(Unknown)
+    }
+    let Some(WireOnly(wake, ..)) = view row.ceiling.front else {
+        return Error(Unknown)
+    }
+    let issuer = st(store.get(reader, snap, h.t.groups, scope.class.hub))? ?=> |_| Unknown
+    if option.is_some(row.ending)
+        || option.is_some(row.pending)
+        || option.is_some(group.retiring)
+        || option.is_some(issuer.retiring)
+        || issuer.incarnation != service.issuer.incarnation
+        || service.closed
+        || service.incarnation != scope.incarnation
+        || service.publication != scope.publication
+        || peer.birth != scope.birth
+        || service.incarnation != group.incarnation
+        || !same_class(scope.class, class)
+        || !service_allowed(row, scope.birth, service.surface, service.admission)
+        || !runner.wire_audience(peer, service.surface)
+        || !front_release_matches(row, group, peer.release)
+        || option.is_some(group.readers)
+        || option.is_some(cut_of(h, peer.birth)) {
+        return Error(Denied("inactive service or wrong audience"))
+    }
+    Ok((clone(service), take group, wake))
+}
+
+pub fn front_open_wire(
+    mut h: Host,
+    peer: runner.WirePeer,
+    head: Bytes,
+    now_ms: u64,
+    deadline_ms: u64,
+) -> Result[(FrontOpen, Option[Bytes]), Refused] waits {
+    let (
+        take reply,
+        take credential,
+    ) = runner.wire_upgrade(head, peer) ?=> |_| Denied("invalid Wire upgrade")
+    let mut open = front_reserve(mut h, peer, now_ms, deadline_ms)?
+    open.response = Some(take reply)
+    Ok((take open, take credential))
+}
+
+fn front_reserve(
+    mut h: Host,
+    peer: runner.WirePeer,
+    now_ms: u64,
+    deadline_ms: u64,
+) -> Result[FrontOpen, Refused] waits {
+    let tag = runner.place_key_tag(peer.birth) ?=> |_| Unknown
+    let reader = st(store.reader(h.db))?
+    let class = st(store.get(reader, store.snapshot(h.db), h.t.class_tags, tag))? ?=> |_| Unknown
+    let row = class_catalog_row(h, class)? ?=> |_| Unknown
+    let at = service_index(row, peer.birth) ?=> |_| Unknown
+    let scope = ServiceScope(
+        class: clone(class),
+        birth: clone(peer.birth),
+        incarnation: row.services[at].incarnation,
+        publication: row.services[at].publication,
+    )
+    let (service, _, wake) = approved_service(h, scope, peer)?
+    let generation = match serving_ready(h, peer.birth) {
+        Some(gen) => gen,
+        None if wake => 0u64,
+        None => return Error(Denied("public wake denied")),
+    }
+    let hub_gen = match service.admission {
+        ByHub(_) => serving_ready(h, class.hub) ?=> |_| Busy(0u64),
+        ChildManaged => 0u64,
+    }
+    if deadline_ms <= now_ms || deadline_ms - now_ms > h.policy.admission_ms {
+        return Error(Denied("invalid opening deadline"))
+    }
+    let serial = front_owner_change(mut h, scope, ReserveOwner(runner.WAKE_WAITERS))?
+    Ok(FrontOpen(
+        scope: clone(scope),
+        issuer: child_of(class.hub, service.issuer.incarnation, hub_gen),
+        admission: clone(service.admission),
+        owner: places.Owner(instance: 0u64, generation: 0u64, owner: serial),
+        challenge: runner.WireChallenge(
+            peer: clone(peer),
+            publication: scope.publication,
+            owner: serial,
+            generation,
+            deadline_ms,
+        ),
+        proof: None,
+        opening: list.new(),
+        slots: list.new(),
+        placed: 0u64,
+        response: None,
+        upgraded: false,
+        attached: false,
+    ))
+}
+
+pub fn front_owner(open: FrontOpen) -> (ServiceScope, places.Owner) {
+    (clone(open.scope), open.owner)
+}
+
+pub fn wire_challenge(open: FrontOpen) -> (launcher.Child, places.Admission, runner.WireChallenge) {
+    (clone(open.issuer), clone(open.admission), clone(open.challenge))
+}
+
+fn front_current(h: Host, open: FrontOpen, now_ms: u64) -> Result[(GroupRow, bool), Refused] waits {
+    let (service, group, wake) = approved_service(h, open.scope, open.challenge.peer)?
+    if !list.contains(service.owners, open.owner) || now_ms >= open.challenge.deadline_ms {
+        return Error(Denied("opening expired or ended"))
+    }
+    if let Some(decision) = view open.proof {
+        if now_ms >= decision.expires_ms
+            || service_grant(service, decision.instance) != Some(decision.rights) {
+            return Error(Denied("grant expired or ended"))
+        }
+    }
+    if open.challenge.generation != 0u64 {
+        let live = vol_read(h, open.scope.birth)
+        let Some(Run(gen, phase: Ready(_), selected, ..)) = view live.run else {
+            return Error(Unknown)
+        }
+        if gen != open.challenge.generation
+            || selected.assembly != group.assembly
+            || selected.activation != group.activation
+            || selected.generation != launch_generation(group.assets) {
+            return Error(Denied("serving release changed"))
+        }
+    }
+    Ok((take group, wake))
+}
+
+// The trusted relay supplies the stamped responder and slot, never a peer assertion.
+pub fn front_decide(
+    mut h: Host,
+    mut open: FrontOpen,
+    source: launcher.Child,
+    slot: String,
+    decision: runner.WireDecision,
+    now: Now,
+) -> Result[List[launcher.Request], Refused] waits {
+    let ByHub(expected) = view open.admission else {
+        return Error(Denied("expected Hub admission"))
+    }
+    let Serving(gen) = source.role else {
+        return Error(Denied("expected serving issuer"))
+    }
+    if !launcher.same_child(source, open.issuer)
+        || expected != slot
+        || serving_ready(h, source.group.name) != Some(gen)
+        || open.attached
+        || open.owner.generation != 0u64
+        || !runner.wire_decision_matches(open.challenge, decision, open.proof, now.wall_ms) {
+        return Error(Denied("unmatched Hub decision"))
+    }
+    let (group, wake) = front_current(h, open, now.wall_ms)?
+    let selected = front_selection(h, open, decision)?
+    let cold = open.challenge.generation == 0u64
+    if cold && (!wake || option.is_some(open.proof)) {
+        return Error(Denied("wake decision already consumed"))
+    }
+    let next = places.Owner(
+        instance: decision.instance,
+        generation: open.challenge.generation,
+        owner: open.owner.owner,
+    )
+    let _ = front_owner_change(mut h, open.scope, ReplaceOwner(open.owner, next, decision.rights))?
+    open.owner = next
+    open.proof = Some(take selected)
+    let mut out: List[launcher.Request] = list.new()
+    if cold {
+        let Waking = wake_for_arrival(mut h, open.scope.birth, group, now, mut out) else {
+            return Error(Busy(0u64))
+        }
+    }
+    Ok(take out)
+}
+
+pub fn front_after_wake(h: Host, mut open: FrontOpen, now_ms: u64) -> Result[(), Refused] waits {
+    if open.challenge.generation != 0u64 || open.owner.instance == 0u64 {
+        return Error(Denied("missing wake decision"))
+    }
+    open.challenge.generation = serving_ready(h, open.scope.birth) ?=> |_| Busy(0u64)
+    let _ = front_current(h, open, now_ms)?
+    Ok(())
+}
+
+pub fn front_upgrade_response(
+    h: Host,
+    mut open: FrontOpen,
+    connection: u64,
+    now_ms: u64,
+) -> Result[Bytes, Refused] waits {
+    let _ = front_current(h, open, now_ms)?
+    let Some(proof) = view open.proof else {
+        return Error(Denied("no final decision"))
+    }
+    if open.upgraded
+        || open.owner.generation == 0u64
+        || proof.challenge != open.challenge
+        || connection != open.challenge.peer.connection {
+        return Error(Denied("invalid upgrade"))
+    }
+    let reply = replace(mut open.response, None) ?=> |_| Unknown
+    open.upgraded = true
+    Ok(take reply)
+}
+
+pub fn front_hello(
+    h: Host,
+    mut open: FrontOpen,
+    peer: runner.WirePeer,
+    hello: runner.Frame,
+    now_ms: u64,
+) -> Result[runner.WireDecision, Refused] waits {
+    let _ = front_current(h, open, now_ms)?
+    let Some(proof) = view open.proof else {
+        return Error(Denied("no final decision"))
+    }
+    if !open.upgraded
+        || open.attached
+        || open.owner.generation == 0u64
+        || proof.challenge != open.challenge
+        || peer != open.challenge.peer
+        || !runner.wire_hello_allowed(proof.rights, hello) {
+        return Error(Denied("invalid Wire opening"))
+    }
+    if let ByHub(_) = view open.admission {
+        let Hello(wants, _, None, _) = view hello else {
+            return Error(Denied("unsupported managed bookmark"))
+        }
+        open.opening = clone(proof.permitted)
+        open.slots = front_slots(proof, wants)
+    }
+    open.attached = true
+    Ok(clone(proof))
+}
+
+pub fn front_dispatch(
+    h: Host,
+    open: FrontOpen,
+    input: Option[runner.Frame],
+    now_ms: u64,
+) -> Result[(), Refused] waits {
+    let _ = front_current(h, open, now_ms)?
+    let Some(proof) = view open.proof else {
+        return Error(Unknown)
+    }
+    if !open.attached {
+        return Error(Denied("Wire not attached"))
+    }
+    if let Some(frame) = view input {
+        if !runner.wire_input_allowed(proof.rights, frame)
+            || !front_selected_input(open, proof, frame) {
+            return Error(Denied("operation outside Wire permission"))
+        }
+    }
+    Ok(())
+}
+
+pub fn front_released(mut h: Host, take open: FrontOpen) -> Result[(), Refused] waits {
+    let _ = front_owner_change(mut h, open.scope, ReleaseOwner(open.owner))?
+    Ok(())
+}
+
+pub fn front_child_wake(
+    mut h: Host,
+    mut open: FrontOpen,
+    instance: u64,
+    now: Now,
+) -> Result[List[launcher.Request], Refused] waits {
+    if open.admission != ChildManaged
+        || open.challenge.generation != 0u64
+        || open.owner.instance != 0u64 {
+        return Error(Denied("not a cold child-managed opening"))
+    }
+    let (group, wake) = front_current(h, open, now.wall_ms)?
+    if !wake {
+        return Error(Denied("public wake denied"))
+    }
+    let (service, _, _) = approved_service(h, open.scope, open.challenge.peer)?
+    let rights = service_grant(service, instance) ?=> |_| Unknown
+    let next = places.Owner(instance, generation: 0u64, owner: open.owner.owner)
+    let _ = front_owner_change(mut h, open.scope, ReplaceOwner(open.owner, next, rights))?
+    open.owner = next
+    let mut out: List[launcher.Request] = list.new()
+    let Waking = wake_for_arrival(mut h, open.scope.birth, group, now, mut out) else {
+        return Error(Busy(0u64))
+    }
+    Ok(take out)
+}
+
+pub fn front_child_decide(
+    mut h: Host,
+    mut open: FrontOpen,
+    source: launcher.Child,
+    decision: runner.WireDecision,
+    now_ms: u64,
+) -> Result[(), Refused] waits {
+    let (group, _) = front_current(h, open, now_ms)?
+    let gen = open.challenge.generation
+    if open.admission != ChildManaged
+        || gen == 0u64
+        || option.is_some(open.proof)
+        || !launcher.same_child(source, child_of(open.scope.birth, group.incarnation, gen))
+        || !runner.wire_decision_matches(open.challenge, decision, None, now_ms) {
+        return Error(Denied("unmatched child decision"))
+    }
+    let next = places.Owner(instance: decision.instance, generation: gen, owner: open.owner.owner)
+    let _ = front_owner_change(mut h, open.scope, ReplaceOwner(open.owner, next, decision.rights))?
+    open.owner = next
+    open.proof = Some(clone(decision))
+    Ok(())
+}
+
+pub fn front_renew(
+    h: Host,
+    mut open: FrontOpen,
+    source: launcher.Child,
+    slot: String,
+    decision: runner.WireDecision,
+    now_ms: u64,
+) -> Result[(), Refused] waits {
+    let _ = front_current(h, open, now_ms)?
+    let ByHub(expected) = view open.admission else {
+        return Error(Denied("expected Hub renewal"))
+    }
+    let Serving(gen) = source.role else {
+        return Error(Denied("expected serving issuer"))
+    }
+    let deadline = decision.challenge.deadline_ms
+    let mut challenge = clone(open.challenge)
+    challenge.deadline_ms = deadline
+    if !open.attached
+        || !launcher.same_child(source, open.issuer)
+        || expected != slot
+        || serving_ready(h, source.group.name) != Some(gen)
+        || deadline <= open.challenge.deadline_ms
+        || deadline - now_ms > h.policy.admission_ms
+        || !runner.wire_decision_matches(challenge, decision, open.proof, now_ms) {
+        return Error(Denied("unmatched renewal"))
+    }
+    let selected = front_selection(h, open, decision)?
+    open.challenge = take challenge
+    open.proof = Some(take selected)
+    Ok(())
 }

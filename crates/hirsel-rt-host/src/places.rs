@@ -36,22 +36,8 @@ const UNAVAILABLE: u8 = 5;
 const LAST_TAG: u8 = 12;
 /// The largest reply frame the client reads; a longer one breaks the stream.
 const REPLY_LIMIT: u64 = 1 << 26;
-const ENSURE: u8 = 1;
-const REMOVE: u8 = 2;
-const LIST: u8 = 3;
-const SEED: u8 = 4;
-const PUBLISH: u8 = 5;
-const STAGE_ASSETS: u8 = 14;
-const INSPECT: u8 = 15;
-const INTENT_IN_DOUBT: u8 = 25;
-const UPGRADE: u8 = 6;
-const RESOLVE_CUT: u8 = 7;
-const ENSURE_FROM: u8 = 8;
-const NARROW_PREFIX: u64 = 0;
-const NARROW_ENSURE_ONLY: u64 = 1;
-const NARROW_TEMPLATE: u64 = 2;
-const NARROW_WITHOUT_FORK: u64 = 3;
-const NARROW_PARTITION: u64 = 4;
+mod operations;
+use operations::*;
 
 mod bound;
 mod call;
@@ -191,12 +177,13 @@ fn take_field<'a>(body: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(value)
 }
 
+/// A `Places` grant: the service, its remaining operations, every prefix a key
+/// must start with, every template it was narrowed to, and its manager partition.
 pub(crate) struct Designation {
     service: Arc<Service>,
     param: u64,
     slot: Slot,
-    ensure_only: bool,
-    forks: bool,
+    operations: u64,
     prefixes: Vec<Vec<u8>>,
     templates: Vec<Vec<u8>>,
     partition: Partition,
@@ -253,6 +240,12 @@ impl Designation {
     }
 
     fn admits(&self, request: &[u8]) -> bool {
+        if request
+            .first()
+            .is_none_or(|&tag| self.operations & operation(tag) == 0)
+        {
+            return false;
+        }
         let keyed = |key: &[u8]| {
             self.prefixes.iter().all(|p| key.starts_with(p))
                 && match &self.slot {
@@ -265,23 +258,25 @@ impl Designation {
             return false;
         }
         match request {
-            [PUBLISH | STAGE_ASSETS, body @ ..] => {
-                !self.ensure_only
-                    && (self.forks || matches!(self.slot, Slot::Manager))
+            [16..=20, body @ ..] => {
+                matches!(self.slot, Slot::Manager)
                     && self.prefixes.is_empty()
                     && self.templates.is_empty()
                     && self.partition == Partition::Any
                     && single_field(body).is_some()
             }
+            [PUBLISH | STAGE_ASSETS, body @ ..] => {
+                self.prefixes.is_empty()
+                    && self.templates.is_empty()
+                    && self.partition == Partition::Any
+                    && single_field(body).is_some()
+            }
             [ENSURE_FROM, body @ ..] => {
-                self.forks
-                    && self.template().is_some()
+                self.template().is_some()
                     && fork::fork_keys(body).is_some_and(|(dst, src)| keyed(dst) && keyed(src))
             }
             [RESOLVE_CUT, body @ ..] => {
-                self.forks
-                    && self.template().is_some()
-                    && fork::resolve_cut_key(body).is_some_and(keyed)
+                self.template().is_some() && fork::resolve_cut_key(body).is_some_and(keyed)
             }
             [ENSURE, body @ ..] => {
                 let mut rest = body;
@@ -291,8 +286,7 @@ impl Designation {
             }
             [REMOVE, body @ ..] => {
                 let mut rest = body;
-                !self.ensure_only
-                    && take_field(&mut rest).is_some_and(keyed)
+                take_field(&mut rest).is_some_and(keyed)
                     && fork::take_birth(&mut rest).is_some()
                     && rest.is_empty()
             }
@@ -301,8 +295,7 @@ impl Designation {
                 self.template().is_some() && single_field(body).is_some_and(keyed)
             }
             [UPGRADE, body @ ..] => {
-                !self.ensure_only
-                    && matches!(self.template(), Some(Some(_)))
+                matches!(self.template(), Some(Some(_)))
                     && fork::upgrade_key(body).is_some_and(keyed)
             }
             _ => false,
@@ -533,8 +526,7 @@ impl Binding {
                     service,
                     param: 0,
                     slot: Slot::Accept,
-                    ensure_only: true,
-                    forks: false,
+                    operations: 0,
                     prefixes: Vec::new(),
                     templates: Vec::new(),
                     partition: Partition::Any,
@@ -547,9 +539,12 @@ impl Binding {
                     Box::new(Designation {
                         service: service.clone(),
                         param,
+                        operations: match slot {
+                            Slot::Manager => ALL_OPERATIONS,
+                            Slot::Called(Some(_)) => DELEGATED,
+                            _ => 0,
+                        },
                         slot,
-                        ensure_only: false,
-                        forks: true,
                         prefixes: Vec::new(),
                         templates: Vec::new(),
                         partition: Partition::Any,
@@ -670,7 +665,7 @@ pub unsafe extern "C" fn hirsel_core_places_call(
             let provider = *entry::hirsel_core_capability_provider(context, grant);
             if hirsel_rt_kernel::recording::owns(&provider)
                 && (guarded_intent(request[0])
-                    || matches!(request[0], INSPECT | PUBLISH | STAGE_ASSETS)
+                    || matches!(request[0], INSPECT | PUBLISH | STAGE_ASSETS | 16..=20)
                     || (called && request[0] == REMOVE))
             {
                 return Outcome {
@@ -829,7 +824,7 @@ unsafe fn send_frame(
     }
 }
 
-/// Reads the birth partition. A manager root supplies no partition.
+/// Part zero reads the delegated birth prefix. Part one reads the effective operation mask.
 ///
 /// # Safety
 /// The execution owns the Places designation and lends a fresh Bytes carrier.
@@ -842,18 +837,18 @@ pub unsafe extern "C" fn hirsel_core_places_scope(
     _site: u64,
 ) -> Outcome {
     let d = unsafe { designation(context, grant) };
-    let Slot::Called(ref birth) = d.slot else {
-        return Outcome::default();
+    let bits = d.operations.to_le_bytes();
+    let value = match (&d.slot, part) {
+        (Slot::Manager | Slot::Called(_), 1) => bits.as_slice(),
+        (Slot::Called(Some(birth)), 0) => birth.as_ref(),
+        (Slot::Manager, 0) => return Outcome::default(),
+        _ => {
+            return Outcome {
+                value: DENIED,
+                ..Outcome::default()
+            };
+        }
     };
-    let denied = Outcome {
-        value: DENIED,
-        ..Outcome::default()
-    };
-    let Some(birth) = birth else { return denied };
-    if part != 0 {
-        return denied;
-    }
-    let value = birth.as_ref();
     unsafe {
         crate::host_ops::install_reply(
             context,
@@ -868,8 +863,8 @@ pub unsafe extern "C" fn hirsel_core_places_scope(
 }
 
 /// A narrower designation of `grant`; no host effect. `how` keeps the key prefix `with`
-/// (0), keeps only ensure and inspection (1), keeps the template whose hash is `with` (2),
-/// drops only `ensure_from` (3), or keeps the manager partition `with` (4).
+/// (0), keeps a template (2), drops Fork (3), keeps a manager partition (4), or
+/// intersects the operation mask with one little-endian word (5).
 ///
 /// # Safety
 /// `grant` is a live Places. `with` borrows a live Bytes carrier for the call.
@@ -892,9 +887,35 @@ pub unsafe extern "C" fn hirsel_core_places_narrow(
         let mut prefixes = parent.prefixes.clone();
         let mut templates = parent.templates.clone();
         let mut partition = parent.partition.clone();
+        let mut operations = parent.operations;
         match how {
-            NARROW_PREFIX => prefixes.push(with),
-            NARROW_TEMPLATE => templates.push(with),
+            NARROW_PREFIX => {
+                if prefixes
+                    .iter()
+                    .any(|p| !p.starts_with(&with) && !with.starts_with(p))
+                    || matches!(&parent.slot, Slot::Called(Some(p)) if !p.starts_with(&with) && !with.starts_with(p.as_ref()))
+                {
+                    operations = 0;
+                } else {
+                    prefixes.push(with);
+                }
+            }
+            NARROW_TEMPLATE => {
+                if templates.iter().any(|t| *t != with) {
+                    operations = 0;
+                }
+                templates.push(with);
+            }
+            NARROW_WITHOUT_FORK => {
+                operations &= !FORK;
+                // Delegated staging and publication require the original fork grant.
+                if matches!(parent.slot, Slot::Called(_)) {
+                    operations &= !operation(PUBLISH);
+                }
+            }
+            NARROW_OPERATIONS => {
+                operations &= with.try_into().map(u64::from_le_bytes).unwrap_or(0);
+            }
             NARROW_PARTITION => {
                 // A delegated grant's Room comes from its caller, never from a label.
                 let admitted = matches!(parent.slot, Slot::Manager) && partition_label(&with);
@@ -904,14 +925,16 @@ pub unsafe extern "C" fn hirsel_core_places_narrow(
                     _ => Partition::Contradicted,
                 };
             }
-            _ => {}
+            _ => operations = 0,
+        }
+        if partition == Partition::Contradicted {
+            operations = 0;
         }
         let narrowed = Box::new(Designation {
             service: parent.service.clone(),
             param: parent.param,
             slot: parent.slot.clone(),
-            ensure_only: parent.ensure_only || how == NARROW_ENSURE_ONLY,
-            forks: parent.forks && !matches!(how, NARROW_ENSURE_ONLY | NARROW_WITHOUT_FORK),
+            operations,
             prefixes,
             templates,
             partition,

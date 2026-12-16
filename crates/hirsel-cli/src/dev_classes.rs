@@ -51,6 +51,7 @@ impl Record for CatalogRecord {
 fn ceiling_widens(checked: &ClassCeiling, approved: &ClassCeiling) -> bool {
     let covered = |b: &CeilingBinding| approved.other.contains(b);
     !checked.other.iter().all(covered)
+        || (checked.front.is_some() && checked.front != approved.front)
         || match (&checked.cores, &approved.cores) {
             (None, _) => false,
             (Some(c), Some(a)) => c.dedicated > a.dedicated,

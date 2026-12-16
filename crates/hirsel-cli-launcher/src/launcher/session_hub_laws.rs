@@ -1,6 +1,6 @@
 use super::{
-    CallExecution, CallScope, ChildCall, ClassCountKey, CountWant, HostCommand, HostReply, HubCall,
-    HubLink, HubTicket, OwnerStamp, PinResult, RegistryCount, Wire, hex,
+    CallExecution, CallScope, ChildCall, ClassCountKey, CountWant, FrontCall, HostCommand,
+    HostReply, HubCall, HubLink, HubTicket, OwnerStamp, PinResult, RegistryCount, Wire, hex,
 };
 
 #[test]
@@ -23,6 +23,17 @@ fn hub_lifecycle_literal_frames() {
         arg: b"ab".to_vec(),
     });
     for (command, literal) in [
+        (
+            HostCommand::FrontCall(FrontCall {
+                ticket,
+                slot: "ask".into(),
+                birth: "c".into(),
+                limit: 64,
+                end_ns: 8,
+                arg: b"ab".to_vec(),
+            }),
+            "21000000000102030405060708090a0b0c0d0e0f11000000000000000300000061736b010000006340000000000000000800000000000000020000006162",
+        ),
         (
             call,
             "16000000000102030405060708090a0b0c0d0e0f110000000000000029000000636161616161616161616161616161616161616161616161616161616161616161616161616161616102000000000000000300000000000000030000007372630100000078040000000000000005000000000000000600000000000000070000000800000000000000020000006162",

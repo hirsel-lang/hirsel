@@ -167,6 +167,7 @@ macro_rules! native_imports {
             hirsel_core_host_send_pair_rec Provider,
             hirsel_core_host_send_secret Provider,
             hirsel_core_host_send_to Provider,
+            hirsel_core_host_shared_abort_writer Provider,
             hirsel_core_host_shared_add Provider,
             hirsel_core_host_shared_add_credit Provider,
             hirsel_core_host_shared_add_writer Provider,

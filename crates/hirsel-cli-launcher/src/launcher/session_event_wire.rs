@@ -348,6 +348,47 @@ session_wire!(HandoverRefusal, "handover refusal tag", w, r;
     4 => Fence => Self::Fence,
 );
 
+session_wire!(FrontEvent, "front event tag", w, r;
+    0 => FrontWriterStopped(group, publication, operation, grant, generation, owner) {
+        group.put(w);
+        w.u64(*publication);
+        w.u64(*operation);
+        w.u64(*grant);
+        w.u64(*generation);
+        w.u64(*owner);
+    } => Self::FrontWriterStopped(Group::get(r)?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?),
+    1 => FrontPolicyCommitted(group, publication, operation) {
+        group.put(w);
+        w.u64(*publication);
+        w.u64(*operation);
+    } => Self::FrontPolicyCommitted(Group::get(r)?, r.u64()?, r.u64()?),
+    2 => FrontOpening(id, birth, head) {
+        w.u64(*id);
+        w.bytes(birth.as_bytes());
+        w.bytes(head);
+    } => Self::FrontOpening(r.u64()?, r.string()?, r.bytes()?),
+    3 => FrontReserved(id) {
+        w.u64(*id);
+    } => Self::FrontReserved(r.u64()?),
+    4 => FrontClassified(id) {
+        w.u64(*id);
+    } => Self::FrontClassified(r.u64()?),
+    5 => FrontHello(id, frame) {
+        w.u64(*id);
+        w.bytes(frame);
+    } => Self::FrontHello(r.u64()?, r.bytes()?),
+    6 => FrontAdmitted(id) {
+        w.u64(*id);
+    } => Self::FrontAdmitted(r.u64()?),
+    8 => FrontInput(id, frame) {
+        w.u64(*id);
+        w.bytes(frame);
+    } => Self::FrontInput(r.u64()?, r.bytes()?),
+    7 => FrontReleased(id) {
+        w.u64(*id);
+    } => Self::FrontReleased(r.u64()?),
+);
+
 session_wire!(Event, "event tag", w, r;
     65 => ExecutionCustodyLost => Self::ExecutionCustodyLost,
     63 => ExecutionCustody(child, domain, nonce, custody, previous) {
@@ -441,6 +482,7 @@ session_wire!(Event, "event tag", w, r;
         => Self::HandoverClaimRetained(Child::get(r)?, r.u64()?, HandoverRefusal::get(r)?),
     61 => HandoverClaimLost(c, id) { c.put(w); w.u64(*id); }
         => Self::HandoverClaimLost(Child::get(r)?, r.u64()?),
+    67 => Front(event) { event.put(w); } => Self::Front(FrontEvent::get(r)?),
     3 => Ended(c, end) {
         c.put(w);
         end.put(w);

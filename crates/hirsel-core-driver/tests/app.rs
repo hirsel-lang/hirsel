@@ -940,6 +940,8 @@ fn app_class_ceiling_excludes_store_dir_and_effective_grants_bind_explicitly() {
     assert!(deploy.unresolved.is_empty(), "{:?}", deploy.unresolved);
 }
 
+#[path = "app/class_front.rs"]
+mod class_front;
 #[path = "app/class_policy.rs"]
 mod class_policy;
 #[path = "app/dev_selection.rs"]

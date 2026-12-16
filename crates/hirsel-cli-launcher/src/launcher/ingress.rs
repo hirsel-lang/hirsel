@@ -43,6 +43,7 @@ pub(super) enum Notice {
     Sought(String),
     RowsRefused(Vec<EdgeRefused>),
     Linked(u64, Vec<u8>),
+    Protected(u8, u64, u64, Vec<u8>),
 }
 
 fn refused_rows(count: u64, mut rest: &[u8]) -> Option<Vec<EdgeRefused>> {
@@ -488,6 +489,36 @@ impl Ingress {
         }
     }
 
+    pub(super) fn protected(&mut self, id: u64, serial: u64, upgrade: Option<&[u8]>) {
+        if let Some(running) = self.running.as_mut().filter(|r| r.confirmed) {
+            let mut order = vec![if upgrade.is_some() { 7 } else { 6 }];
+            order.extend_from_slice(&id.to_le_bytes());
+            order.extend_from_slice(&serial.to_le_bytes());
+            if let Some(bytes) = upgrade {
+                order.extend_from_slice(bytes);
+            }
+            running.order(&order);
+        }
+    }
+
+    pub(super) fn protected_output(
+        &mut self,
+        (id, serial): (u64, u64),
+        expires: u64,
+        body: &[u8],
+    ) -> bool {
+        let Some(running) = self.running.as_mut().filter(|r| r.confirmed) else {
+            return false;
+        };
+        let mut order = vec![8];
+        for word in [id, serial, expires] {
+            order.extend_from_slice(&word.to_le_bytes());
+        }
+        order.extend_from_slice(body);
+        running.order(&order);
+        !running.control.closed
+    }
+
     pub(super) fn found(&mut self, key: &str, finding: u64) {
         if let Some(running) = self.running.as_mut().filter(|r| r.confirmed) {
             let mut order = vec![FOUND];
@@ -580,6 +611,10 @@ impl Ingress {
                         Ok(key) => notices.push(Notice::Sought(key.to_owned())),
                         Err(_) => set_lost("invalid UTF-8 in Sought frame from ingress".into()),
                     },
+                    (Some(&kind @ (9..=11)), Some(id), false) if rest.len() >= 8 => {
+                        let serial = u64::from_le_bytes(rest[..8].try_into().unwrap());
+                        notices.push(Notice::Protected(kind, id, serial, rest[8..].to_vec()))
+                    }
                     (Some(8), Some(ticket), false) => {
                         notices.push(Notice::Linked(ticket, rest.to_vec()))
                     }

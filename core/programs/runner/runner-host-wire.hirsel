@@ -120,7 +120,13 @@ fn read_host_frame(
         return None
     }
     let tag: u32 = list.word_le(body, 0u64)
-    let ticketed = tag == 22u32 || tag == 26u32 || tag == 27u32 || tag == 29u32
+    let ticketed = tag == 22u32
+        || tag == 26u32
+        || tag == 27u32
+        || tag == 29u32
+        || tag == 33u32
+        || tag == 34u32
+        || tag == 35u32
     let until: Until = if ticketed || tag == 23u32 || tag == 28u32 {
         if (ticketed && size > hub_limit)
             || (tag == 23u32 && size != 28u64)
@@ -227,7 +233,7 @@ fn send_control_bytes(mut output: WriteHalf, width: u32, tag: u32, raw: Bytes) -
 }
 
 // Streams large-payload `HostReply` variants directly from their existing `Bytes` buffers
-// so `host_writer` sends arbitrarily large `Describe`, `Snapshot`, `Desk` or migration
+// so the control writer sends arbitrarily large `Describe`, `Snapshot`, `Desk` or migration
 // payloads within `HOST_WRITER_BYTES` without copying them into a contiguous frame buffer.
 fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
     let codec: std.codec.Codec[HostReply] = std.codec.of()
@@ -425,7 +431,7 @@ type HostControl {
 }
 
 type HostReader: send {
-    ticket_writer: Option[Sender[HubWrite]],
+    ticket_writer: Sender[HubWrite],
     input: ReadHalf,
     read_control: HostControlRead,
     to_head: Sender[HeadInput],
@@ -438,11 +444,6 @@ type HostReader: send {
     bindings: Option[HubBindings],
     inbound: Option[ChildIn],
     lifecycle_stop: bool,
-}
-
-type HostWriter: send {
-    output: WriteHalf,
-    responses: Receiver[HostOut],
 }
 
 pub type RowApplication: send {
@@ -669,7 +670,12 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
             continue
         }
         let flight: Option[HubTicket] = match request {
-            HostHubCall(ticket, ..) | HostChildCall(ticket, ..) | HostHubLink(ticket, ..) => {
+            HostFrontPolicy(ticket, ..)
+                | HostFrontDelivery(_, ticket, ..)
+                | HostFrontCall(ticket, ..)
+                | HostHubCall(ticket, ..)
+                | HostChildCall(ticket, ..)
+                | HostHubLink(ticket, ..) => {
                 Some(ticket)
             },
             _ => None,
@@ -698,10 +704,12 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
                     a,
                     ..,
                 ) => PlaceCutover(clone(a), CutRefused("Store acceptance required")),
-                HostHubCall(ticket, ..) | HostHubLink(ticket, ..) => {
+                HostFrontCall(ticket, ..) | HostHubCall(ticket, ..) | HostHubLink(ticket, ..) => {
                     PlaceCallAnswer(ticket, b"\x05")
                 },
-                HostChildCall(ticket, ..) => PlaceCallAnswer(ticket, b"\x05"),
+                HostFrontPolicy(ticket, ..)
+                    | HostFrontDelivery(_, ticket, ..)
+                    | HostChildCall(ticket, ..) => PlaceCallAnswer(ticket, b"\x05"),
                 HostPinOwned(ticket, ..) => PlaceOwnedPin(ticket, PinNo(5u8)),
                 HostFinishOwned(ticket, _) => PlaceOwnedFinished(ticket, false),
                 HostCallCancel(_) => continue,
@@ -933,6 +941,61 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
                 }
                 PlaceChild(take key, ask, take child_answer)
             },
+            HostFrontPolicy(ticket, end, take cut) => {
+                let Some(until) = lifecycle_cutoff(clock, end) else {
+                    if !ticket_error(answer, ticket, Unavailable) {
+                        break
+                    }
+                    continue
+                }
+                let op = FrontPolicyWork(
+                    cut: take cut,
+                    end: until,
+                    ticket,
+                    answer: channel.sender(answer),
+                )
+                if let Error(_) = channel.try_send(head, FrontPolicyCommit(box.new(take op))) {
+                    if !ticket_error(answer, ticket, Busy) {
+                        break
+                    }
+                }
+                continue
+            },
+            HostFrontDelivery(id, ticket, end, take payload) => {
+                if !start_front_delivery(
+                    mut hub,
+                    head,
+                    answer,
+                    clock,
+                    tasks,
+                    id,
+                    ticket,
+                    end,
+                    take payload,
+                ) {
+                    break
+                }
+                continue
+            },
+            HostFrontCall(ticket, take slot, take birth, limit, end, take arg) => {
+                if !admit_call(
+                    mut hub,
+                    clock,
+                    tasks,
+                    head,
+                    answer,
+                    FromFront(take slot, take birth, limit),
+                    ticket,
+                    lifecycle_cutoff(clock, end),
+                    take arg,
+                    false,
+                    ticket_writer,
+                    call_relay_allowance(limit),
+                ) {
+                    break
+                }
+                continue
+            },
             HostHubCall(
                 ticket,
                 take birth,
@@ -1136,24 +1199,6 @@ fn finish_control(take host: HostControl, take report: HostReply) -> Result[(), 
     }
 }
 
-fn host_writer(take writer: HostWriter) -> bool waits {
-    let HostWriter(output: take output, responses: take responses) = take writer
-    let mut socket = take output
-    while let Ok(take next) = channel.receive(responses) {
-        let (host_result, last) = match take next {
-            Reply(take reply) => (take reply, false),
-            Last(take reply) => (take reply, true),
-        }
-        if !send_control(mut socket, host_result) {
-            return false
-        }
-        if last {
-            return true
-        }
-    }
-    false
-}
-
 fn start_host_control(
     take startup: Option[LifecycleStartup],
     tasks: Tasks,
@@ -1173,41 +1218,24 @@ fn start_host_control(
     }
     let (take input, take output) = net.split(take control)
     let (answer, responses): (Sender[HostOut], Receiver[HostOut]) = channel.new(2u64)
-    let (
-        take writer,
-        take ticket_writer,
-    ): (
-        Task[bool],
-        Option[Sender[HubWrite]],
-    ) = if option.is_some(bindings) || option.is_some(inbound) {
-        let (queue, requests): (Sender[HubWrite], Receiver[HubWrite]) = channel.new(33u64)
-        let work = HubWriter(
-            tasks: tasks,
-            output: take output,
-            ordinary: take responses,
-            queue: channel.sender(queue),
-            requests: take requests,
-            life: channel.sender(life),
-        )
-        let handle = task.try_spawn(
-            tasks,
-            bytes HOST_WRITER_BYTES + HUB_WRITE_EXTRA,
-            take work,
-            write_hub_control,
-        )
-            ?=> |_| Missing("Hub writer capacity")
-        (take handle, Some(take queue))
-    } else {
-        (
-            task.spawn(
-                tasks,
-                bytes HOST_WRITER_BYTES,
-                HostWriter(output: take output, responses: take responses),
-                host_writer,
-            ),
-            None,
-        )
-    }
+    // Every hosted place can receive ticketed Front, Hub and owner calls, so its control
+    // writer always interleaves ticketed answers with ordinary replies.
+    let (ticket_writer, requests): (Sender[HubWrite], Receiver[HubWrite]) = channel.new(33u64)
+    let work = HubWriter(
+        tasks: tasks,
+        output: take output,
+        ordinary: take responses,
+        queue: channel.sender(ticket_writer),
+        requests: take requests,
+        life: channel.sender(life),
+    )
+    let writer = task.try_spawn(
+        tasks,
+        bytes HOST_WRITER_BYTES + HUB_WRITE_EXTRA,
+        take work,
+        write_hub_control,
+    )
+        ?=> |_| Missing("Hub writer capacity")
     let reader = task.spawn(
         tasks,
         bytes reader_bytes,
@@ -1445,6 +1473,9 @@ pub type HostCommand: codec + send =
     | HostEventMeta(u64, DeskAsker, u64, u64)
     | HostExecutionReceipt(Bytes)
     | HostExecutionPin(Bytes)
+    | HostFrontCall(HubTicket, String, String, u64, u64, Bytes)
+    | HostFrontDelivery(u64, HubTicket, u64, Bytes)
+    | HostFrontPolicy(HubTicket, u64, FrontPolicyCut)
 
 // Reader for Catalogs that stored a whole command before history queries.
 // Only an edit could be staged. Tombstones check the other payload schemas
@@ -1512,6 +1543,9 @@ pub type CatalogCommand: codec + send was runner.HostCommand =
     | removed HostEventMeta(u64, DeskAsker, u64, u64)
     | removed HostExecutionReceipt(Bytes)
     | removed HostExecutionPin(Bytes)
+    | removed HostFrontCall(HubTicket, String, String, u64, u64, Bytes)
+    | removed HostFrontDelivery(u64, HubTicket, u64, Bytes)
+    | removed HostFrontPolicy(HubTicket, u64, FrontPolicyCut)
 
 pub type RowCommand: codec + send =
     AdvanceRows(Option[u64])

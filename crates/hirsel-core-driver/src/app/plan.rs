@@ -1,9 +1,10 @@
 use super::inventory::{digest, identity, ship};
 use super::sink::Decision;
 use super::{
-    Binding, Capture, CheckedPlan, Connect, Diagnostic, Evaluator, Kind, Own, Release, Selection,
-    Ship,
+    Binding, Capture, CheckedPlan, ClassPolicies, Connect, Diagnostic, Evaluator, FrontDecision,
+    Kind, Own, Release, Selection, Ship,
 };
+use hirsel_core_ids::launch::ClassFront;
 use hirsel_pkg::package_dir::path_rule;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -148,15 +149,15 @@ impl Evaluator {
         let functions = result
             .rows
             .iter()
-            .filter(|(r, _)| {
+            .filter(|(r, _, _)| {
                 matches!(
                     r.kind,
                     Kind::Entry | Kind::LocalProgram | Kind::Host | Kind::Local | Kind::Job
                 )
             })
-            .map(|(r, _)| (&r.key, r.value.as_str()))
+            .map(|(r, _, _)| (&r.key, r.value.as_str()))
             .collect::<BTreeMap<_, _>>();
-        for (r, origin) in &result.rows {
+        for (r, origin, _) in &result.rows {
             let span = capture.source.sites.get(*origin).unwrap_or(site);
             let fail = |e: String| {
                 let mut d = span.error("APP-INPUT", e);
@@ -328,6 +329,28 @@ impl Evaluator {
         }
         for (index, decision) in result.choices {
             let r = &result.rows[index].0;
+            if let Some(ceiling) = &result.rows[index].2 {
+                let Some(super::ClassOrigin::Suffix(origin)) =
+                    r.class_policy.as_ref().and_then(|p| p.origin.as_ref())
+                else {
+                    return Err(plan.provenance[index]
+                        .1
+                        .error("APP-INPUT", "missing class Front origin"));
+                };
+                let policy = super::FrontPolicy {
+                    origin: origin.clone(),
+                    ceiling: ceiling.clone(),
+                    decision: FrontDecision::Pending,
+                };
+                let previous = plan
+                    .class_fronts_mut()
+                    .entry(r.key.clone())
+                    .or_default()
+                    .insert(r.slot.clone(), policy);
+                if previous.is_none() {
+                    plan.unresolved.push(front_decision(&r.key, &r.slot));
+                }
+            }
             match decision {
                 Decision::Ship => {
                     plan.ship.slots.push(r.clone());
@@ -443,7 +466,7 @@ impl Evaluator {
                 .iter()
                 .filter(|r| &r.key == key)
                 .collect::<Vec<_>>();
-            for (r, _) in &result.rows {
+            for (r, _, _) in &result.rows {
                 if r.key == *key && r.kind == Kind::Bundle {
                     pins.push(&ids[&r.value])
                 }
@@ -465,7 +488,98 @@ impl Evaluator {
     }
 }
 
+fn front_decision(manager: &str, param: &str) -> String {
+    format!("class Front {manager:?} {param:?}")
+}
+
 impl CheckedPlan {
+    fn class_fronts_mut(&mut self) -> &mut ClassPolicies {
+        if self.selection.command == super::Command::Dev {
+            &mut self.own.class_fronts
+        } else {
+            &mut self.release.class_fronts
+        }
+    }
+
+    /// Bind one verified operator decision. A declaration alone never authorizes a route.
+    pub fn bind_class_front(
+        &mut self,
+        manager: &str,
+        param: &str,
+        origin: &str,
+        approved: Option<ClassFront>,
+    ) -> Result<(), String> {
+        let policy = self
+            .class_fronts_mut()
+            .get_mut(manager)
+            .and_then(|classes| classes.get_mut(param))
+            .ok_or("unknown or private class Front")?;
+        if policy.origin != origin {
+            return Err("unapproved class Front origin suffix".into());
+        }
+        if !matches!(policy.decision, FrontDecision::Pending) {
+            return Err("duplicate class Front decision".into());
+        }
+        policy.decision = match approved {
+            Some(front) => {
+                policy.ceiling.check_narrowing(&front)?;
+                FrontDecision::Approved(front)
+            }
+            None => FrontDecision::Private,
+        };
+        let pending = front_decision(manager, param);
+        self.unresolved.retain(|e| e != &pending);
+        self.desired_state_digest = self.desired_digest();
+        self.operator_decision_digest = None;
+        Ok(())
+    }
+
+    pub fn approved_class_front(
+        &self,
+        manager: &str,
+        param: &str,
+    ) -> Result<Option<&ClassFront>, &'static str> {
+        let policies = if self.selection.command == super::Command::Dev {
+            &self.own.class_fronts
+        } else {
+            &self.release.class_fronts
+        };
+        match policies
+            .get(manager)
+            .and_then(|classes| classes.get(param))
+            .map(|p| &p.decision)
+        {
+            None | Some(FrontDecision::Private) => Ok(None),
+            Some(FrontDecision::Pending) => Err("class Front is not approved"),
+            Some(FrontDecision::Approved(front)) => Ok(Some(front)),
+        }
+    }
+
+    pub fn check_class_front(
+        &self,
+        manager: &str,
+        param: &str,
+        origin: &str,
+        requested: &ClassFront,
+    ) -> Result<(), String> {
+        let policies = if self.selection.command == super::Command::Dev {
+            &self.own.class_fronts
+        } else {
+            &self.release.class_fronts
+        };
+        let policy = policies
+            .get(manager)
+            .and_then(|classes| classes.get(param))
+            .ok_or("unknown or private class Front")?;
+        if policy.origin != origin {
+            return Err("unapproved class Front origin suffix".into());
+        }
+        let FrontDecision::Approved(approved) = &policy.decision else {
+            return Err("class Front is not approved".into());
+        };
+        approved.check_narrowing(requested).map_err(String::from)
+    }
+
     fn desired_digest(&self) -> String {
         hirsel_core_ids::ContentHash::of_parts(
             "hirsel.app.desired.v1",
@@ -488,8 +602,13 @@ impl CheckedPlan {
             .iter()
             .filter(|(k, _)| self.release.packages.contains_key(*k))
             .collect::<BTreeMap<_, _>>();
-        serde_json::to_vec(&(&self.key, &self.release, hosted_files, hosted_grants))
-            .expect("serializable app facts")
+        let hosted = (&self.key, &self.release, hosted_files, hosted_grants);
+        if self.own.class_fronts.is_empty() {
+            serde_json::to_vec(&hosted)
+        } else {
+            serde_json::to_vec(&(hosted, &self.own.class_fronts))
+        }
+        .expect("serializable app facts")
     }
 
     /// Populate effective grants only from verified operator settings/attestation,

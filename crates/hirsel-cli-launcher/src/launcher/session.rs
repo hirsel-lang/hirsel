@@ -110,6 +110,9 @@ pub enum HostCommand {
     HubLink(HubLink),
     ExecutionReceipt(Vec<u8>),
     ExecutionPin(Vec<u8>),
+    FrontCall(FrontCall),
+    FrontDelivery(u64, HubTicket, u64, Vec<u8>),
+    FrontPolicy(HubTicket, u64, FrontPolicyCut),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +324,15 @@ pub enum Request {
     ExportToEscrow(Child, u64, [u8; 32]),
     ClaimEscrow(Child, u64),
     CheckCustody(u64, ExecutionOpening),
+    RegisterFront(Group, u64, u64),
+    EndFront(Group, u64, u64, Vec<u64>),
+    ReserveFront(u64, Group, u64, u64, u64),
+    WakeFront(u64, u64, Launch),
+    ClassifyFront(u64, u64, Selection),
+    UpgradeFront(u64, Vec<u8>),
+    AdmitFront(u64, Selection),
+    ReleaseFront(u64),
+    OutputFront(u64, u64, Vec<u8>),
     Stop(Child),
     Kill(Child),
     Acknowledge(Child),
@@ -419,6 +431,19 @@ pub struct WorkloadSample {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrontEvent {
+    FrontWriterStopped(Group, u64, u64, u64, u64, u64),
+    FrontPolicyCommitted(Group, u64, u64),
+    FrontOpening(u64, String, Vec<u8>),
+    FrontReserved(u64),
+    FrontClassified(u64),
+    FrontHello(u64, Vec<u8>),
+    FrontAdmitted(u64),
+    FrontReleased(u64),
+    FrontInput(u64, Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     ExecutionCustody(Child, (u64, u64), [u8; 32], [u8; 32], u64),
     CustodyChecked(u64, Option<Option<(u64, u64)>>),
@@ -433,6 +458,7 @@ pub enum Event {
     HandoverRefused(Child, u64, HandoverRefusal),
     HandoverClaimRetained(Child, u64, HandoverRefusal),
     HandoverClaimLost(Child, u64),
+    Front(FrontEvent),
     Arrived(Group),
     Bound(Group, String, String),
     BindFailed(Group, String),
@@ -521,143 +547,9 @@ pub fn malformed(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-pub struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
-    }
-
-    pub(super) fn finished(&self) -> bool {
-        self.at == self.bytes.len()
-    }
-
-    pub(super) fn slice(&mut self) -> io::Result<&'a [u8]> {
-        let n = self.u32()? as usize;
-        self.take(n)
-    }
-
-    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        let end = self
-            .at
-            .checked_add(n)
-            .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(|| malformed("truncated session value"))?;
-        let out = &self.bytes[self.at..end];
-        self.at = end;
-        Ok(out)
-    }
-    pub fn fixed<const N: usize>(&mut self) -> io::Result<[u8; N]> {
-        Ok(self.take(N)?.try_into().expect("exact width"))
-    }
-    pub fn u8(&mut self) -> io::Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    pub fn u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    pub fn i32(&mut self) -> io::Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    pub fn u64(&mut self) -> io::Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    pub fn bool(&mut self) -> io::Result<bool> {
-        match self.take(1)?[0] {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(malformed("session bool")),
-        }
-    }
-    pub fn bytes(&mut self) -> io::Result<Vec<u8>> {
-        Ok(self.slice()?.to_vec())
-    }
-    pub fn string(&mut self) -> io::Result<String> {
-        String::from_utf8(self.bytes()?).map_err(|_| malformed("session string"))
-    }
-    pub fn strings(&mut self) -> io::Result<Vec<String>> {
-        (0..self.count(4)?).map(|_| self.string()).collect()
-    }
-    pub fn count(&mut self, least: usize) -> io::Result<usize> {
-        let n = self.u32()? as usize;
-        if n.saturating_mul(least) > self.bytes.len() - self.at {
-            return Err(malformed("session count"));
-        }
-        Ok(n)
-    }
-    pub fn option<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> io::Result<T>,
-    ) -> io::Result<Option<T>> {
-        match self.u32()? {
-            0 => Ok(None),
-            1 => f(self).map(Some),
-            _ => Err(malformed("session option tag")),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct Writer(pub Vec<u8>);
-
-impl Writer {
-    pub fn u32(&mut self, x: u32) {
-        self.0.extend_from_slice(&x.to_le_bytes());
-    }
-    pub fn i32(&mut self, x: i32) {
-        self.0.extend_from_slice(&x.to_le_bytes());
-    }
-    pub fn u64(&mut self, x: u64) {
-        self.0.extend_from_slice(&x.to_le_bytes());
-    }
-    pub fn bool(&mut self, x: bool) {
-        self.0.push(u8::from(x));
-    }
-    pub fn len(&mut self, n: usize) {
-        self.u32(u32::try_from(n).expect("session count fits u32"));
-    }
-    pub fn bytes(&mut self, x: &[u8]) {
-        self.len(x.len());
-        self.0.extend_from_slice(x);
-    }
-    pub fn strings(&mut self, strings: &[String]) {
-        self.len(strings.len());
-        for text in strings {
-            self.bytes(text.as_bytes());
-        }
-    }
-    pub fn option<T>(&mut self, x: &Option<T>, f: impl FnOnce(&mut Self, &T)) {
-        match x {
-            None => self.u32(0),
-            Some(value) => {
-                self.u32(1);
-                f(self, value);
-            }
-        }
-    }
-}
-
-pub trait Wire: Sized {
-    fn put(&self, w: &mut Writer);
-    fn get(r: &mut Reader<'_>) -> io::Result<Self>;
-
-    fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::default();
-        self.put(&mut w);
-        w.0
-    }
-    fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let mut r = Reader { bytes, at: 0 };
-        let value = Self::get(&mut r)?;
-        if r.at != bytes.len() {
-            return Err(malformed("trailing session bytes"));
-        }
-        Ok(value)
-    }
-}
+#[path = "session_codec.rs"]
+mod codec;
+pub use codec::{Reader, Wire, Writer};
 
 #[path = "session_child_wire.rs"]
 mod child_wire;
@@ -665,7 +557,8 @@ mod child_wire;
 #[path = "session_calls.rs"]
 mod session_calls;
 pub use session_calls::{
-    CallExecution, CallScope, ChildCall, HubCall, HubLink, HubTicket, OwnerStamp, PinResult,
+    CallExecution, CallScope, ChildCall, FrontCall, FrontPolicyCut, HubCall, HubLink, HubTicket,
+    OwnerStamp, PinResult,
 };
 
 #[path = "session_execution.rs"]
@@ -736,6 +629,57 @@ session_wire!(Request, "request tag", w, r;
     54 => CheckCustody(id, opening) { w.u64(*id); opening.put(w); }
         => Self::CheckCustody(r.u64()?, ExecutionOpening::get(r)?),
     53 => ClaimEscrow(new,id) { new.put(w);w.u64(*id); } => Self::ClaimEscrow(Child::get(r)?,r.u64()?),
+    57 => ReserveFront(id, group, publication, owner, generation) {
+        w.u64(*id);
+        group.put(w);
+        w.u64(*publication);
+        w.u64(*owner);
+        w.u64(*generation);
+    } => Self::ReserveFront(r.u64()?, Group::get(r)?, r.u64()?, r.u64()?, r.u64()?),
+    58 => WakeFront(id, instance, launch) {
+        w.u64(*id);
+        w.u64(*instance);
+        launch.put(w);
+    } => Self::WakeFront(r.u64()?, r.u64()?, Launch::get(r)?),
+    59 => ClassifyFront(id, instance, selected) {
+        w.u64(*id);
+        w.u64(*instance);
+        selected.put(w);
+    } => Self::ClassifyFront(r.u64()?, r.u64()?, Selection::get(r)?),
+    60 => UpgradeFront(id, head) {
+        w.u64(*id);
+        w.bytes(head);
+    } => Self::UpgradeFront(r.u64()?, r.bytes()?),
+    61 => AdmitFront(id, selected) {
+        w.u64(*id);
+        selected.put(w);
+    } => Self::AdmitFront(r.u64()?, Selection::get(r)?),
+    63 => OutputFront(id, expires, body) {
+        w.u64(*id);
+        w.u64(*expires);
+        w.bytes(body);
+    } => Self::OutputFront(r.u64()?, r.u64()?, r.bytes()?),
+    62 => ReleaseFront(id) {
+        w.u64(*id);
+    } => Self::ReleaseFront(r.u64()?),
+    55 => RegisterFront(group, publication, capacity) {
+        group.put(w);
+        w.u64(*publication);
+        w.u64(*capacity);
+    } => Self::RegisterFront(Group::get(r)?, r.u64()?, r.u64()?),
+    56 => EndFront(group, publication, operation, grants) {
+        group.put(w);
+        w.u64(*publication);
+        w.u64(*operation);
+        w.len(grants.len());
+        for grant in grants { w.u64(*grant); }
+    } => {
+        let group = Group::get(r)?;
+        let publication = r.u64()?;
+        let operation = r.u64()?;
+        let count = r.count(8)?;
+        Self::EndFront(group, publication, operation, (0..count).map(|_| r.u64()).collect::<io::Result<_>>()?)
+    },
     3 => Start(launch) { launch.put(w); } => Self::Start(Launch::get(r)?),
     4 => Stop(c) { c.put(w); } => Self::Stop(Child::get(r)?),
     5 => Kill(c) { c.put(w); } => Self::Kill(Child::get(r)?),

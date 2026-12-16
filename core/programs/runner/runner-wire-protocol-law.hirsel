@@ -1369,3 +1369,149 @@ fn wire_isolated_step_over_budget_closes_without_leak_or_peer_impact(
     let _ = task.cancel_join(take active_relay)
     Ok(())
 }
+
+@test
+fn wire_subscription_and_recovery_are_independent() -> Result[(), ()] {
+    let window = WindowWant(calls: 1u32, byte_count: 128u64, head_bytes: 64u32)
+    let stream = store.StreamId(t: 8u64, n: 9u64)
+    assert(wire_hello_allowed(Subscribe, Hello(list.new(), window, None, 1u32)))
+    for slot in [0u32, 1u32] {
+        let view_frame: Frame = Subscribe(slot + 1u32, slot, b"", None, None, None)
+        let item = QueueCallItem(
+            handle: 1u64,
+            epoch: 1u64,
+            key: b"k",
+            position: int.widen(slot),
+            slot,
+            deadline_ms: 10u32,
+            arg: b"x",
+            trace: None,
+        )
+        let fresh: Frame = Call([NumberedStart(1u32, take item)], list.new())
+        let modes: List[places.Permission] = [Subscribe, Calls(false), Calls(true)]
+        for rights in modes {
+            assert(wire_input_allowed(rights, view_frame))
+            assert(wire_input_allowed(rights, fresh) == (rights != Subscribe))
+            assert(wire_input_allowed(rights, Latest(stream)) == (rights == Calls(true)))
+        }
+    }
+    assert(!wire_input_allowed(Subscribe, CallPiece(4u64, 0u32, b"aa")))
+    assert(!wire_input_allowed(Subscribe, Call(list.new(), list.new())))
+    assert(!wire_input_allowed(Subscribe, Latest(stream)))
+    assert(!wire_input_allowed(Calls(false), Latest(stream)))
+    assert(wire_input_allowed(Calls(true), Latest(stream)))
+    assert(
+        !wire_input_allowed(
+            Subscribe,
+            Window(
+                1u64,
+                window,
+                0u64,
+                0u64,
+                [SettledCursor(handle: 1u64, epoch: 1u64, through: 1u64)],
+            ),
+        ),
+    )
+    Ok(())
+}
+
+@test
+fn direct_wire_binds_head_and_caller() -> Result[(), ()] {
+    let peer = WirePeer(
+        birth: "r",
+        authority: "r.device.example",
+        surface: "measurements",
+        path: "/live",
+        origin: "https://desk.example",
+        carrier: DirectWire,
+        connection: 3u64,
+        release: b"01234567890123456789012345678901",
+    )
+    let request =
+        b"GET /live HTTP/1.1\r\nHost: r.device.example\r\nOrigin: https://desk.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: hirsel.18\r\nAuthorization: Bearer sample\r\n\r\n"
+    let (reply, ticket) = result.unwrap(wire_upgrade(request, peer))
+    assert(ticket == Some(b"Bearer sample"))
+    assert(
+        reply
+            == b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: hirsel.18\r\n\r\n",
+    )
+    let mut other = clone(peer)
+    other.origin = "https://other.example"
+    let Error(403u16) = wire_upgrade(request, other) else {
+        fail("wrong origin")
+    }
+    other.origin = clone(peer.origin)
+    other.path = "/"
+    let Error(400u16) = wire_upgrade(request, other) else {
+        fail("wrong target")
+    }
+    let caller = store.Caller(issuer: 2u8, subject: b"principal")
+    let mut decision = WireDecision(
+        challenge: WireChallenge(
+            peer: clone(peer),
+            publication: 1u64,
+            owner: 2u64,
+            generation: 3u64,
+            deadline_ms: 20u64,
+        ),
+        instance: 5u64,
+        caller: clone(caller),
+        rights: Subscribe,
+        expires_ms: 18u64,
+        permitted: list.new(),
+    )
+    let decision_codec: std.codec.Codec[WireDecision] = std.codec.of()
+    let mut encoded: Bytes = list.new()
+    result.unwrap(std.codec.encode(decision_codec, mut encoded, decision))
+    let Error(
+        _,
+    ) = std.codec.decode(decision_codec, list.slice(encoded, 0u64, list.len(encoded) - 4u64)) else {
+        fail("missing operation selection")
+    }
+    let frame: Frame = Welcome(
+        clone(caller),
+        1u64,
+        CallCredit(calls: 2u64, byte_count: 128u64, share_calls: 2u32, share_bytes: 64u64),
+        1024u32,
+        2048u64,
+        clone(peer.release),
+        "t",
+        1u64,
+        10u64,
+        2u64,
+        store.StoreId(hi: 1u64, lo: 2u64),
+        1u32,
+        QueueLimits(item_bytes: 64u32, positions: 1u32, retained_bytes: 128u64),
+    )
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let mut ordinary: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut ordinary, frame))
+    let n = list.len(ordinary)
+    let managed = option.unwrap(wire_welcome(clone(frame), decision))
+    assert(list.len(managed) == n + 2u64 && list.slice(managed, n, n + 2u64) == b"\x01\x00")
+    let Welcome(
+        _,
+        _,
+        credit,
+        ..,
+    ) = result.unwrap(std.codec.decode(codec, list.slice(managed, 0u64, n))) else {
+        fail("subscription welcome")
+    }
+    assert(credit.calls == 0u64 && credit.byte_count == 0u64)
+    for recovery in [false, true] {
+        decision.rights = Calls(recovery)
+        let active = option.unwrap(wire_welcome(clone(frame), decision))
+        assert(list.slice(active, 0u64, n) == ordinary)
+        assert(
+            list.slice(active, n, n + 2u64)
+                == if recovery {
+                    b"\x02\x01"
+                } else {
+                    b"\x02\x00"
+                },
+        )
+    }
+    decision.caller.subject = b"another"
+    assert(option.is_none(wire_welcome(take frame, decision)))
+    Ok(())
+}

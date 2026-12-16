@@ -226,6 +226,12 @@ impl Inventory {
         Ok(())
     }
 
+    pub(super) fn awaiting_policy(&self, id: u64, instances: &[u64]) -> bool {
+        self.ends.get(&id).is_some_and(|end| {
+            !end.committed && end.owed.is_empty() && end.grants.iter().eq(instances.iter())
+        })
+    }
+
     pub(super) fn commit(&mut self, id: u64) -> io::Result<()> {
         self.ends.get_mut(&id).ok_or_else(denied)?.committed = true;
         Ok(())

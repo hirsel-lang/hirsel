@@ -60,6 +60,8 @@ type H1RelayedState {
 type H1Phase =
     H1Head(Box[H1HeadState])
     | H1Resolving(Box[H1ResolvingState])
+    | H1ProtectedHead(u64, u64)
+    | H1ProtectedHello(u64, u64, Box[std.websocket.Decoder])
     | H1Direct(Box[H1DirectState])
     | H1Relayed(Box[H1RelayedState])
     | H1Upgraded(u64, Option[Box[(u64, LegId, Sender[FrontEvent])]], u64)
@@ -367,6 +369,32 @@ fn h1_step_head(
             if let Some(n) = accepted_policy.body_max {
                 maximum = n
             }
+            if let EdgeBirth(key) = view accepted_policy.target {
+                if place_key_label(key) {
+                    if option.is_some(out)
+                        || id <= INGRESS_H2_ID_BASE
+                        || conn.legs != 0u64
+                        || head.end != list.len(conn.buffered)
+                        || !front_writer_is_shared_stream(group, id) {
+                        return h1_refuse(mut group, id, take conn, 403u16, true, out)
+                    }
+                    let mut data = clone(key)
+                    list.append(mut data, conn.buffered)
+                    conn.buffered = list.new()
+                    conn.legs = 1u64
+                    conn.phase = H1ProtectedHead(1u64, deadline)
+                    if let Error(
+                        _,
+                    ) = channel.try_send(
+                        group.events,
+                        H1Protected(INGRESS_OPENING, id, 1u64, take data),
+                    ) {
+                        return h1_refuse(mut group, id, take conn, 503u16, true, out)
+                    }
+                    map.insert(mut group.h1_readers, id, take conn)
+                    return true
+                }
+            }
             if !edge_request_headers(mut conn.buffered, mut head, accepted_policy) {
                 return h1_refuse(mut group, id, take conn, 400u16, true, out)
             }
@@ -417,6 +445,11 @@ fn h1_step_head(
     if let OwnTarget = target {
         if !front_announce_room(group) {
             return h1_refuse(mut group, id, take conn, 503u16, true, out)
+        }
+    }
+    if let PlaceTarget(key, _) = view target {
+        if place_key_label(key) {
+            return h1_refuse(mut group, id, take conn, 403u16, true, out)
         }
     }
     let inert = place_relay_inert(target)
@@ -1305,6 +1338,40 @@ fn h1_on_shared_piece(
     }
     let mut conn = take held
     match replace(mut conn.phase, H1Ending) {
+        H1ProtectedHello(serial, expiry, take held_decoder) => {
+            let mut decoder = box.unbox(take held_decoder)
+            let mut cursor = 0u64
+            h1_set_credit(mut group, id, 0u64)
+            if !is_eof && host.mono_ns(group.clock) < expiry {
+                match std.websocket.next(mut decoder, piece, mut cursor) {
+                    Need => {
+                        conn.phase = H1ProtectedHello(serial, expiry, box.new(take decoder))
+                        map.insert(mut group.h1_readers, id, take conn)
+                        let maximum = protected_hello_max(group.limits.frame)
+                        h1_set_credit(mut group, id, maximum)
+                        return true
+                    },
+                    Message(take frame) => {
+                        conn.buffered = clone(list.slice(piece, cursor, list.len(piece)))
+                        conn.phase = H1ProtectedHead(serial, expiry)
+                        if let Ok(
+                            (),
+                        ) = channel.try_send(
+                            group.events,
+                            H1Protected(INGRESS_HELLO, id, serial, take frame),
+                        ) {
+                            map.insert(mut group.h1_readers, id, take conn)
+                            return true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            conn.phase = H1ProtectedHead(serial, expiry)
+            map.insert(mut group.h1_readers, id, take conn)
+            h1_cut_protected(mut group, id, serial)
+            true
+        },
         H1Framed(session, None) => {
             conn.phase = H1Framed(session, None)
             map.insert(mut group.h1_readers, id, take conn)
@@ -1543,6 +1610,7 @@ fn h1_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 wait
     for (id, conn) in group.h1_readers {
         let deadline = match view conn.phase {
             H1Head(h) => h.deadline,
+            H1ProtectedHead(_, expiry) | H1ProtectedHello(_, expiry, _) => expiry,
             H1Direct(d) if !d.ex.body_done => d.body_deadline,
             H1Relayed(r) if !r.reuse_asked && !r.ex.body_done => r.body_deadline,
             _ => H1_NEVER_NS,
@@ -1559,6 +1627,11 @@ fn h1_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 wait
         }
         let mut conn = take held
         match replace(mut conn.phase, H1Ending) {
+            H1ProtectedHead(serial, expiry) | H1ProtectedHello(serial, expiry, _) => {
+                conn.phase = H1ProtectedHead(serial, expiry)
+                map.insert(mut group.h1_readers, id, take conn)
+                h1_cut_protected(mut group, id, serial)
+            },
             H1Head(_) => {
                 let _ = h1_refuse(mut group, id, take conn, 408u16, true, out)
             },
@@ -1598,5 +1671,104 @@ fn h1_remove_reader(mut group: FrontGroup, id: u64) waits {
     if let H1Resolving(take res_box) = take phase {
         let H1ResolvingState(resolver: take resolver, ..) = box.unbox(take res_box)
         let _ = task.cancel_join(take resolver)
+    }
+}
+
+fn h1_cut_protected(mut group: FrontGroup, id: u64, serial: u64) waits {
+    let owned = match map.get(group.h1_readers, id) {
+        Some(conn) => match view conn.phase {
+            H1ProtectedHead(s, _) | H1ProtectedHello(s, _, _) => serial == s,
+            _ => false,
+        },
+        None => false,
+    }
+    if !owned || !front_writer_is_shared_stream(group, id) {
+        return
+    }
+    h1_set_credit(mut group, id, 0u64)
+    let stopped = front_abort_origin(mut group, id)
+    let _ = stop_front_client_notify(mut group, id, false)
+    if stopped {
+        // try_send-drop-ok: a lost physical receipt leaves the owner pending.
+        let _ = channel.try_send(group.events, H1Protected(INGRESS_STOPPED, id, serial, list.new()))
+    }
+}
+
+// std.websocket payload caps are powers of two; the group frame is a byte budget.
+// A protected Hello takes the largest power of two inside that budget.
+fn protected_hello_max(frame: u64) -> u64 noalloc {
+    let mut cap = 1u64
+    while cap <= frame / 2u64 {
+        cap = cap * 2u64
+    }
+    cap
+}
+
+fn h1_upgrade_protected(mut group: FrontGroup, id: u64, serial: u64, take head: Bytes) waits {
+    let expiry = match map.get(group.h1_readers, id) {
+        Some(conn) => match view conn.phase {
+            H1ProtectedHead(s, deadline) if s == serial => deadline,
+            _ => return,
+        },
+        None => return,
+    }
+    if host.mono_ns(group.clock) >= expiry
+        || !front_writer_order(mut group, id, WriteFrame(id, take head)) {
+        h1_cut_protected(mut group, id, serial)
+        return
+    }
+    let maximum = protected_hello_max(group.limits.frame)
+    if let Some(take held) = map.remove(mut group.h1_readers, id) {
+        let mut conn = take held
+        conn
+            .phase = H1ProtectedHello(
+            serial,
+            expiry,
+            box.new(std.websocket.decoder(Server, maximum)),
+        )
+        map.insert(mut group.h1_readers, id, take conn)
+    }
+    h1_set_credit(mut group, id, maximum)
+}
+
+// Only a correlated answer restores one read. Keep bytes after the first
+// complete message here until the relay has consumed that message.
+fn h1_output_protected(
+    mut group: FrontGroup,
+    id: u64,
+    serial: u64,
+    expires: u64,
+    take data: Bytes,
+) waits {
+    let deadline = match map.get(group.h1_readers, id) {
+        Some(conn) => match view conn.phase {
+            H1ProtectedHead(s, end) if s == serial => end,
+            _ => return,
+        },
+        None => return,
+    }
+    let clock = group.clock
+    let release = FrontRelease(auth_end: Some(expires), guarded: false, starts_frame: true)
+    if host.mono_ns(clock) >= deadline
+        || host.wall_ms(clock) >= expires
+        || list.len(data) == 0u64
+        || list.len(data) > INGRESS_MAX_FRAME
+        || !front_writer_order(mut group, id, WriteUnit(id, release, take data, 0u64)) {
+        h1_cut_protected(mut group, id, serial)
+        return
+    }
+    let maximum = protected_hello_max(group.limits.frame)
+    let expiry = std.stream.release_deadline(clock, Some(expires), 18446744073709551615u64)
+    let Some(take held) = map.remove(mut group.h1_readers, id) else {
+        return
+    }
+    let mut conn = take held
+    let tail = replace(mut conn.buffered, list.new())
+    conn.phase = H1ProtectedHello(serial, expiry, box.new(std.websocket.decoder(Server, maximum)))
+    map.insert(mut group.h1_readers, id, take conn)
+    if list.len(tail) == 0u64 {
+        h1_set_credit(mut group, id, maximum)
+    } else {
+        let _ = h1_on_shared_piece(mut group, id, tail, false, None)
     }
 }

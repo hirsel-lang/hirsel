@@ -321,7 +321,7 @@ impl Evaluator {
             let mut d = site.error("APP-RESOLVE", &result.error);
             d.sites.clear();
             for index in [result.first, result.second] {
-                if let Some((r, origin)) = result.rows.get(index) {
+                if let Some((r, origin, _)) = result.rows.get(index) {
                     if d.sites.is_empty() {
                         d.key = r.key.clone();
                         d.slot = r.slot.clone()

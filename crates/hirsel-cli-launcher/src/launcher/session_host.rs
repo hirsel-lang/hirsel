@@ -4,8 +4,8 @@ use super::{
     InstallRefusal, Origin, PlaceReady, Reader, ResolvedRoom, Wire, Writer, malformed,
 };
 use super::{
-    ChildCall, ClassCountKey, CountWant, HubCall, HubLink, HubTicket, OwnerStamp, PinResult,
-    RegistryCount,
+    ChildCall, ClassCountKey, CountWant, FrontCall, FrontPolicyCut, HubCall, HubLink, HubTicket,
+    OwnerStamp, PinResult,
 };
 use std::io;
 
@@ -37,26 +37,7 @@ fn get_count_wants(r: &mut Reader<'_>) -> io::Result<Vec<CountWant>> {
         .collect()
 }
 
-fn put_registry_counts(w: &mut Writer, counts: &[RegistryCount]) {
-    w.len(counts.len());
-    for count in counts {
-        w.u32(count.live);
-        w.u32(count.owed);
-        w.u32(count.pools);
-    }
-}
-
-fn get_registry_counts(r: &mut Reader<'_>) -> io::Result<Vec<RegistryCount>> {
-    (0..r.count(12)?)
-        .map(|_| {
-            Ok(RegistryCount {
-                live: r.u32()?,
-                owed: r.u32()?,
-                pools: r.u32()?,
-            })
-        })
-        .collect()
-}
+use super::session_calls::{get_registry_counts, put_registry_counts};
 
 pub(in crate::launcher) use hirsel_core_ids::launch::exchange::valid_reply as valid_hub_reply;
 
@@ -393,6 +374,23 @@ impl Wire for HostCommand {
                 w.u32(21);
                 w.bytes(ask);
             }
+            Self::FrontPolicy(ticket, end, cut) => {
+                w.u32(35);
+                ticket.put(w);
+                w.u64(*end);
+                cut.put(w);
+            }
+            Self::FrontDelivery(id, ticket, end, arg) => {
+                w.u32(34);
+                w.u64(*id);
+                ticket.put(w);
+                w.u64(*end);
+                w.bytes(arg);
+            }
+            Self::FrontCall(call) => {
+                w.u32(33);
+                call.put(w);
+            }
             Self::HubCall(call) => {
                 w.u32(22);
                 call.put(w);
@@ -510,6 +508,9 @@ impl Wire for HostCommand {
                 Self::RegistryCounts(ask, keys, r.option(get_count_wants)?)
             }
             21 => Self::RegistryCountsRelease(r.bytes()?),
+            33 => Self::FrontCall(FrontCall::get(r)?),
+            35 => Self::FrontPolicy(HubTicket::get(r)?, r.u64()?, FrontPolicyCut::get(r)?),
+            34 => Self::FrontDelivery(r.u64()?, HubTicket::get(r)?, r.u64()?, r.bytes()?),
             22 => Self::HubCall(HubCall::get(r)?),
             29 => Self::HubLink(HubLink::get(r)?),
             23 => Self::CallCancel(HubTicket::get(r)?),

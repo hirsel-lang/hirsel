@@ -1,0 +1,147 @@
+use super::*;
+
+#[test]
+fn app_class_front_requires_scoped_approval_before_narrowing() {
+    use hirsel_core_ids::launch::{ClassAdmission, ClassFront};
+    let project = Project::new();
+    let source = r#"pub fn compose() -> app.App {
+        let host = app.place("manager", "services/sync")
+        let worker = app.template("worker", "other")
+        let policy = app.ClassPolicy(children: 8, memory: 2048, retire: app.Keep, room: app.Process, fork: false, origin: Some(app.Suffix("*.jobs.example")), asset_bytes: 0, net_allowances: None, delegation: None)
+        app.new("demo", [
+            app.host(host),
+            http.publish(http.site("*.jobs.example", host)),
+            app.wire_class(host, "jobs", app.published(worker, 3), policy,
+                app.WireOnly(surface: "feed", path: "/live", origins: ["https://a.example", "https://b.example"], wake: true, admission: app.ByHub("admit"))),
+            app.wire_class(host, "trusted", app.pinned(worker), policy,
+                app.WireOnly(surface: "feed", path: "/live", origins: ["https://a.example"], wake: false, admission: app.ChildManaged)),
+            app.class(host, "private", app.pinned(worker), policy),
+        ])
+    }"#;
+    let wire = |origins: &[&str], wake, admission| ClassFront::WireOnly {
+        surface: "feed".into(),
+        path: "/live".into(),
+        origins: origins.iter().map(|s| s.to_string()).collect(),
+        wake,
+        admission,
+    };
+    let a = "https://a.example";
+    let b = "https://b.example";
+    let suffix = "*.jobs.example";
+    let hub = ClassAdmission::ByHub("admit".into());
+    let child = wire(&[a], false, ClassAdmission::ChildManaged);
+    let allowed = wire(&[a], false, hub.clone());
+    for command in [Command::Deploy, Command::Dev] {
+        let mut plan = project.plan(source, command).unwrap();
+        let before = plan.desired_state_digest.clone();
+        let pending = plan.unresolved.clone();
+        plan.operator_decision_digest = Some("old".into());
+        assert_eq!(
+            plan.check_class_front("manager", "jobs", suffix, &allowed)
+                .unwrap_err(),
+            "class Front is not approved"
+        );
+        for (manager, param, origin, request, why) in [
+            (
+                "other",
+                "jobs",
+                suffix,
+                allowed.clone(),
+                "unknown or private class Front",
+            ),
+            (
+                "manager",
+                "private",
+                suffix,
+                allowed.clone(),
+                "unknown or private class Front",
+            ),
+            (
+                "manager",
+                "jobs",
+                "*.other.example",
+                allowed.clone(),
+                "unapproved class Front origin suffix",
+            ),
+            (
+                "manager",
+                "jobs",
+                suffix,
+                child.clone(),
+                "unapproved WireOnly admission",
+            ),
+            (
+                "manager",
+                "jobs",
+                suffix,
+                wire(&["https://c.example"], false, hub.clone()),
+                "missing, duplicate or unapproved WireOnly Origin",
+            ),
+            (
+                "manager",
+                "trusted",
+                "*.jobs.example",
+                allowed.clone(),
+                "unapproved WireOnly admission",
+            ),
+        ] {
+            assert_eq!(
+                plan.bind_class_front(manager, param, origin, Some(request))
+                    .unwrap_err(),
+                why
+            );
+            assert_eq!(plan.unresolved, pending);
+            assert_eq!(plan.desired_state_digest, before);
+            assert_eq!(plan.operator_decision_digest.as_deref(), Some("old"));
+        }
+        plan.bind_class_front(
+            "manager",
+            "jobs",
+            suffix,
+            Some(wire(&[a, b], false, hub.clone())),
+        )
+        .unwrap();
+        assert_eq!(plan.operator_decision_digest, None);
+        assert_ne!(plan.desired_state_digest, before);
+        plan.check_class_front("manager", "jobs", suffix, &allowed)
+            .unwrap();
+        assert_eq!(
+            plan.check_class_front("manager", "jobs", suffix, &wire(&[b], true, hub.clone()))
+                .unwrap_err(),
+            "unapproved WireOnly wake"
+        );
+        assert_eq!(
+            plan.bind_class_front("manager", "jobs", suffix, None)
+                .unwrap_err(),
+            "duplicate class Front decision"
+        );
+        plan.bind_class_front("manager", "trusted", "*.jobs.example", Some(child.clone()))
+            .unwrap();
+        plan.check_class_front("manager", "trusted", "*.jobs.example", &child)
+            .unwrap();
+        assert!(
+            !plan
+                .unresolved
+                .iter()
+                .any(|e| e.starts_with("class Front "))
+        );
+    }
+    let mut private = project.plan(source, Command::Deploy).unwrap();
+    private
+        .bind_class_front("manager", "jobs", suffix, None)
+        .unwrap();
+    assert!(
+        private
+            .check_class_front("manager", "jobs", suffix, &allowed)
+            .is_err()
+    );
+    for bad in [
+        source.replace("app.pinned(worker)", "app.published(worker, 1)"),
+        source.replace("https://b.example", "https://a.example"),
+        source.replace("https://a.example", "http://a.example"),
+        source.replace("/live", "/live?query"),
+        source.replace("ByHub(\"admit\")", "ByHub(\"\")"),
+    ] {
+        assert!(project.plan(&bad, Command::Deploy).is_err());
+    }
+}

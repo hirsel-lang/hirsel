@@ -641,7 +641,10 @@ impl ChildSupervisor {
         conn.flush();
         let _ = conn.watch();
         if conn.closed {
-            return matches!(command, HostCommand::HubCall(_));
+            return matches!(
+                command,
+                HostCommand::HubCall(_) | HostCommand::FrontCall(..)
+            );
         }
         let front_delivered = front_pending && !conn.offering_front();
         let opened = self.finish_open(child);

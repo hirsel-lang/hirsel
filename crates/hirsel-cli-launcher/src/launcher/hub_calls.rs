@@ -11,6 +11,7 @@ struct Flight {
     target: Child,
     bytes: usize,
     cancelled: bool,
+    policy: Option<super::session::FrontPolicyCut>,
 }
 
 pub(super) struct Ask {
@@ -23,6 +24,24 @@ pub(super) struct Ask {
 impl Ask {
     pub(super) fn of(command: &HostCommand) -> Option<Self> {
         match command {
+            HostCommand::FrontPolicy(ticket, end_ns, cut) => Some(Self {
+                ticket: *ticket,
+                arg: cut.instances.len() * 8 + cut.group.name.len() + 40,
+                end_ns: *end_ns,
+                frame: 36,
+            }),
+            HostCommand::FrontDelivery(_, ticket, end_ns, arg) => Some(Self {
+                ticket: *ticket,
+                arg: arg.len(),
+                end_ns: *end_ns,
+                frame: 48,
+            }),
+            HostCommand::FrontCall(call) => Some(Self {
+                ticket: call.ticket,
+                arg: call.arg.len(),
+                end_ns: call.end_ns,
+                frame: 128 + call.slot.len() + call.birth.len(),
+            }),
             HostCommand::HubCall(call) => Some(Self {
                 ticket: call.ticket,
                 arg: call.arg.len(),
@@ -123,6 +142,7 @@ impl HubCalls {
                 target: target.clone(),
                 bytes,
                 cancelled: false,
+                policy: None,
             },
         );
         self.bytes += bytes;
@@ -145,8 +165,21 @@ impl<I: Images> Launcher<I> {
         let refusal = match self.hub_calls.reserve(&child, &call) {
             Admission::Ignore => return,
             Admission::Refuse(tag) => tag,
-            Admission::Forward if self.supervisor.send_command(&child, command) => return,
             Admission::Forward => {
+                let allowed = if let HostCommand::FrontPolicy(_, _, cut) = command {
+                    if self.front_policy_ready(&child, cut) {
+                        self.hub_calls.flights.get_mut(&call.ticket).unwrap().policy =
+                            Some(cut.clone());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if allowed && self.supervisor.send_command(&child, command) {
+                    return;
+                }
                 self.hub_calls.release(call.ticket, &child);
                 5
             }
@@ -169,8 +202,24 @@ impl<I: Images> Launcher<I> {
     }
 
     pub(super) fn hub_answer(&mut self, child: Child, ticket: HubTicket, reply: Vec<u8>) {
+        let policy = self.hub_calls.flights.get(&ticket).and_then(|flight| {
+            flight
+                .policy
+                .as_ref()
+                .map(|cut| (cut.clone(), flight.cancelled))
+        });
         if self.hub_calls.release(ticket, &child) && !self.hub_calls.detached {
-            self.emit(Event::Placed(child, HostReply::CallAnswer(ticket, reply)));
+            if let Some((cut, cancelled)) = policy {
+                if !cancelled
+                    && reply.len() == 9
+                    && reply[0] == 0
+                    && reply[1..].iter().any(|b| *b != 0)
+                {
+                    self.accept_front_policy(&child, &cut);
+                }
+            } else {
+                self.emit(Event::Placed(child, HostReply::CallAnswer(ticket, reply)));
+            }
         }
         self.finish_hub_drain();
     }

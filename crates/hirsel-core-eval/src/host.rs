@@ -162,6 +162,7 @@ impl Machine<'_> {
                 | HostOp::SharedHints
                 | HostOp::SharedAddWriter
                 | HostOp::SharedRemoveWriter
+                | HostOp::SharedAbortWriter
                 | HostOp::SharedDetachWriter
                 | HostOp::SharedSend
                 | HostOp::SharedCommit
@@ -467,6 +468,7 @@ impl Machine<'_> {
             | HostOp::SharedTakeSelected
             | HostOp::SharedAddWriter
             | HostOp::SharedRemoveWriter
+            | HostOp::SharedAbortWriter
             | HostOp::SharedDetachWriter
             | HostOp::SharedWatch
             | HostOp::SharedReserve

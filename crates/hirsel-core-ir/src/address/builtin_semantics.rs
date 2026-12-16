@@ -225,6 +225,7 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
             ("send_datagram", 1),
             ("send_pair", 1),
             ("send_to", 1),
+            ("shared_abort_writer", 1),
             ("shared_add", 1),
             ("shared_add_credit", 1),
             ("shared_add_writer", 1),

@@ -214,7 +214,7 @@ impl Declaration {
                 manifest_digest,
             };
             for fact in plan.release.configuration.iter().filter(|f| &f.key == key) {
-                lower(&mut root, fact, &plan.ship.files, &manifest)?;
+                lower(&mut root, fact, plan, &manifest)?;
             }
             roots.push(root);
         }
@@ -253,8 +253,35 @@ fn captured_manifest(capture: &Capture, selector: &str) -> Result<(h::Package, [
     Ok((package(bytes, &path)?, sha256(bytes)))
 }
 
-fn class(fact: &Fact, package: h::Package) -> Result<Class, Error> {
+fn class(plan: &CheckedPlan, fact: &Fact, package: h::Package) -> Result<Class, Error> {
+    use hirsel_core_ids::launch::{ClassAdmission, ClassFront};
+    let front = plan
+        .approved_class_front(&fact.key, &fact.slot)?
+        .cloned()
+        .map(
+            |ClassFront::WireOnly {
+                 surface,
+                 path,
+                 origins,
+                 wake,
+                 admission,
+             }| {
+                crate::operator::ClassFront::WireOnly(
+                    surface,
+                    path,
+                    origins,
+                    wake,
+                    match admission {
+                        ClassAdmission::ByHub(slot) => crate::operator::ClassAdmission::ByHub(slot),
+                        ClassAdmission::ChildManaged => {
+                            crate::operator::ClassAdmission::ChildManaged
+                        }
+                    },
+                )
+            },
+        );
     Ok(Class {
+        front,
         param: fact.slot.clone(),
         template: fact.peer.clone(),
         pinned: fact.required,
@@ -386,7 +413,7 @@ pub fn dev_class_lines(
     classes
         .map(|fact| {
             refuse_managed_delegation(&hub, &fact.slot)?;
-            let class = class(fact, captured_manifest(capture, &fact.selector)?.0)?;
+            let class = class(plan, fact, captured_manifest(capture, &fact.selector)?.0)?;
             let code = if class.pinned {
                 let root = recipes
                     .roots
@@ -404,9 +431,10 @@ pub fn dev_class_lines(
 fn lower(
     root: &mut Root,
     fact: &Fact,
-    files: &[app::File],
+    plan: &CheckedPlan,
     manifest: &dyn Fn(&str) -> Result<(h::Package, [u8; 32]), Error>,
 ) -> Result<(), Error> {
+    let files = &plan.ship.files;
     let unsupported = |what: &str| -> Error {
         format!("{}: {what} is not supported by this host", root.name).into()
     };
@@ -473,7 +501,8 @@ fn lower(
         }
         Kind::Class => {
             refuse_managed_delegation(&root.grants, &fact.slot)?;
-            root.classes.push(class(fact, manifest(&fact.selector)?.0)?)
+            root.classes
+                .push(class(plan, fact, manifest(&fact.selector)?.0)?)
         }
         Kind::Export | Kind::ProgramExport | Kind::Bundle | Kind::Link | Kind::Default => {}
         Kind::Policy => return Err(unsupported(&format!("policy `{}`", fact.slot))),

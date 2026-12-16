@@ -102,6 +102,7 @@ impl HostOp {
                     | HostOp::SharedTakeStamped
                     | HostOp::SharedAddWriter
                     | HostOp::SharedRemoveWriter
+                    | HostOp::SharedAbortWriter
                     | HostOp::HandoverInspect
                     | HostOp::HandoverAdopt
                     | HostOp::HandoverMeta

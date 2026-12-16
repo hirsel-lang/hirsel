@@ -1,5 +1,6 @@
 //! Shared compiler boundary for effect-free application inspection and execution.
 //! The stdlib chooses the work. The driver binds its choices to captured packages and files.
+use hirsel_core_ids::launch::ClassFront;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -221,6 +222,23 @@ pub struct Connect {
     pub exports: Vec<Fact>,
 }
 
+#[derive(Debug, Serialize)]
+enum FrontDecision {
+    Pending,
+    Private,
+    Approved(ClassFront),
+}
+
+#[derive(Debug, Serialize)]
+struct FrontPolicy {
+    origin: String,
+    ceiling: ClassFront,
+    decision: FrontDecision,
+}
+
+// Manager and class parameter identify a class even when templates are shared.
+type ClassPolicies = BTreeMap<MemberKey, BTreeMap<String, FrontPolicy>>;
+
 #[derive(Debug, Default, Serialize)]
 pub struct Own {
     pub foreground: Option<String>,
@@ -229,6 +247,8 @@ pub struct Own {
     pub attached: Vec<String>,
     pub readiness: Vec<Fact>,
     pub configuration: Vec<Fact>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    class_fronts: ClassPolicies,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -237,6 +257,8 @@ pub struct Release {
     pub jobs: Vec<String>,
     pub templates: Vec<String>,
     pub configuration: Vec<Fact>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    class_fronts: ClassPolicies,
     /// Required attestation slots. None is missing local evidence.
     pub recipes: BTreeMap<String, Option<String>>,
     pub packages: BTreeMap<String, String>,

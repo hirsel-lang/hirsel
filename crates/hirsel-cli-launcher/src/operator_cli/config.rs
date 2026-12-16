@@ -210,6 +210,7 @@ fn ceiling(grants: Vec<G>) -> Result<ClassCeiling, Error> {
     }
     Ok(ClassCeiling {
         other,
+        front: None,
         cores: grants
             .cores
             .map(|dedicated| crate::operator::CoreAllowances { dedicated }),
@@ -289,7 +290,10 @@ fn class_line(class: &Class, code: Code) -> Result<ClassLine, Error> {
     let line = ClassLine {
         param: class.param.clone(),
         code,
-        ceiling: ceiling(grants)?,
+        ceiling: ClassCeiling {
+            front: class.front.clone(),
+            ..ceiling(grants)?
+        },
         delegation: class.policy.delegation.as_ref().map(|grant| {
             use crate::operator::{Delegation, PlaceRight};
             use hirsel_core_driver::app::PlaceRight as Right;
@@ -374,6 +378,7 @@ struct Class {
     pinned: bool,
     publications: u64,
     policy: ClassPolicy,
+    front: Option<crate::operator::ClassFront>,
     package: h::Package,
 }
 

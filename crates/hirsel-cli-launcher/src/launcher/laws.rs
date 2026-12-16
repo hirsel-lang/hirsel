@@ -896,6 +896,9 @@ mod live_handover;
 #[path = "admission_hold_law.rs"]
 mod admission_hold_law;
 
+#[path = "packed_front_law.rs"]
+mod packed_front;
+
 fn hosted(rig: &mut Rig, script: &str) -> PathBuf {
     let work = rig.dir.path().to_owned();
     let program = work.join("host");

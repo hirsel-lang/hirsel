@@ -1472,9 +1472,10 @@ handlers. A kernel client publishes its socket peer. An in-process Wire dial
 publishes the distinct `Local` peer and its route on the same session stream.
 The Front owns the dial and its bounded connections through close. A socket
 upgrade hands the Front the original plain client read half and any bytes it read past the HTTP head. Standalone TCP and in-process dial intake use the same host and Place endpoints. Each Open carries the session ID, peer, method, target, matched route key and accept time. HTTP bodies and upgraded data share the session's credit and framing.
-The toolchain Runner's private `front_session()` takes the connected
-stream to that Place's Front once. Its PACK-7 import class is Provider. It has
-no operands and returns an empty option when the stream is absent or already taken. The factory receives
+The toolchain Runner's private `take_front_socket(designation)` requires the
+launcher-supplied `places.ServingEntry` for the serving Execution. It takes the
+connected stream to the Place's Front once. Its PACK-7 import class is Provider.
+An absent or previously taken stream returns an empty option. The factory receives
 no listener grant. The packed factory takes its bindings from the startup record
 once. The handle names the activated checkout and exposes its checked registration,
 HTTP bindings, hooks and captures to Runner. The checkout pins those bindings

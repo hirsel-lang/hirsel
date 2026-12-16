@@ -1,0 +1,349 @@
+type FrontAwait = AwaitSlots | AwaitView(FrontView) | AwaitLocal(runner.Frame, u64, Bytes)
+
+fn front_holder(open: FrontOpen) -> launcher.Child {
+    child_of(open.scope.birth, open.scope.incarnation, open.owner.generation)
+}
+
+fn deliver_front(
+    mut h: Host,
+    mut flight: FrontRelay,
+    take request: runner.FrontRequest,
+    take held: FrontAwait,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] {
+    let Some(proof) = view flight.open.proof else {
+        return Error(Unknown)
+    }
+    let ask = view proof.challenge
+    let origin = h.calls.origin ?=> |_| Unknown
+    if proof.expires_ms <= now.wall_ms {
+        return Error(Unknown)
+    }
+    let remaining = std.order.min(10000u64, proof.expires_ms - now.wall_ms)
+    let end = int.checked_add(origin, std.clock.deadline_after_ms(now.mono_ns, remaining))
+        ?=> |_| Unknown
+    let payload = plan_bytes(runner.FrontDelivery(
+        generation: ask.generation,
+        release: clone(ask.peer.release),
+        caller: clone(proof.caller),
+        request: take request,
+    ))
+    if list.len(payload) > 65536u64 {
+        return Error(Unknown)
+    }
+    let ticket = next_hub_ticket(mut h) ?=> |_| Busy(0u64)
+    list.push(
+        mut out,
+        Command(
+            front_holder(flight.open),
+            HostFrontDelivery(ask.peer.connection, ticket, end, take payload),
+        ),
+    )
+    flight.stage = WaitingFront(ticket, take held)
+    Ok(())
+}
+
+fn front_binary(mut output: Bytes, frame: Bytes) -> Result[(), Refused] {
+    let n = list.len(frame)
+    if n > 65536u64 || list.len(output) + 10u64 + n > 262128u64 {
+        return Error(Unknown)
+    }
+    std.websocket.binary_head(std.websocket.server_encoder(65536u64), mut output, n) ?=> |_| Unknown
+    list.append(mut output, frame)
+    Ok(())
+}
+
+fn relay_output(
+    h: Host,
+    mut flight: FrontRelay,
+    take data: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    front_dispatch(h, flight.open, None, now.wall_ms)?
+    let Some(proof) = view flight.open.proof else {
+        return Error(Unknown)
+    }
+    list.push(mut out, OutputFront(proof.challenge.peer.connection, proof.expires_ms, take data))
+    flight.stage = ServingFront
+    Ok(())
+}
+
+fn relay_frame(
+    h: Host,
+    mut flight: FrontRelay,
+    take frame: runner.Frame,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let mut output: Bytes = list.new()
+    front_binary(mut output, plan_bytes(frame))?
+    relay_output(h, mut flight, take output, now, mut out)
+}
+
+fn front_credit(calls: u64, amount: u64) -> runner.CallCredit {
+    runner.CallCredit(
+        calls,
+        byte_count: amount,
+        share_calls: int.narrow(calls),
+        share_bytes: amount,
+    )
+}
+
+// Only one call frame can be outstanding on this socket. The entire previous
+// allowance is available again when the origin receives its next read credit.
+fn front_window(
+    mut flight: FrontRelay,
+    want: runner.WindowWant,
+    calls: u64,
+    amount: u64,
+) -> Result[(), Refused] {
+    let grant = flight.credit
+    if calls < grant.calls - int.widen(grant.share_calls)
+        || calls > grant.calls
+        || amount < grant.byte_count - grant.share_bytes
+        || amount > grant.byte_count
+        || int.widen(want.head_bytes) > want.byte_count
+        || (want.calls == 0u32 && want.head_bytes != 0u32) {
+        return Error(Unknown)
+    }
+    let Some(proof) = view flight.open.proof else {
+        return Error(Unknown)
+    }
+    if proof.rights == Subscribe {
+        return Ok(())
+    }
+    let count = std.order.max(grant.calls - calls, std.order.min(32u64, int.widen(want.calls)))
+    let size = std.order.max(grant.byte_count - amount, std.order.min(65536u64, want.byte_count))
+    let mut next = front_credit(count, size)
+    next.calls = int.checked_add(calls, count) ?=> |_| Unknown
+    next.byte_count = int.checked_add(amount, size) ?=> |_| Unknown
+    flight.credit = next
+    Ok(())
+}
+
+fn relay_input(
+    mut h: Host,
+    mut flight: FrontRelay,
+    take frame: runner.Frame,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    front_dispatch(h, flight.open, None, now.wall_ms)?
+    if let Window(1u64, want, calls, amount, _) = view frame {
+        front_dispatch(h, flight.open, Some(clone(frame)), now.wall_ms)?
+        front_window(mut flight, want, calls, amount)?
+        let grant = flight.credit
+        return relay_frame(h, mut flight, Credit(1u64, grant), now, mut out)
+    }
+    if let Call(..) = view frame {
+        return relay_batch(mut h, mut flight, take frame, 0u64, list.new(), now, mut out)
+    }
+    if let Subscribe(sub, slot, arg, None, None, _) = view frame {
+        let Ok(viewer) = front_view(h, flight.open, frame, now.wall_ms) else {
+            return relay_frame(h, mut flight, Ended(sub, Refused(NotAllowed)), now, mut out)
+        }
+        let index: u64 = int.widen(slot)
+        let at = flight.open.slots[index] ?=> |_| Unknown
+        let request: runner.FrontRequest = ReadSlot(clone(flight.open.opening[at]), sub, clone(arg))
+        return deliver_front(mut h, mut flight, take request, AwaitView(take viewer), now, mut out)
+    }
+    if let Ping(nonce) = view frame {
+        front_dispatch(h, flight.open, Some(clone(frame)), now.wall_ms)?
+        return relay_frame(h, mut flight, Pong(nonce), now, mut out)
+    }
+    Error(Unknown)
+}
+
+// A holder response is a wait boundary. Retain the original batch and
+// ordinal and check the next member against current authority on resume.
+fn relay_batch(
+    mut h: Host,
+    mut flight: FrontRelay,
+    take batch: runner.Frame,
+    start: u64,
+    take prior: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let mut output = take prior
+    let Call(items, settled) = view batch else {
+        return Error(Unknown)
+    }
+    if list.len(items) == 0u64 || list.len(items) > 32u64 || list.len(settled) != 0u64 {
+        return Error(Unknown)
+    }
+    if start == 0u64 {
+        let amount = list.len(plan_bytes(batch)) - runner.CALL_FRAME_HEADER_BYTES
+        let count = list.len(items)
+        let grant = flight.credit
+        let Some(proof) = view flight.open.proof else {
+            return Error(Unknown)
+        }
+        if proof.rights != Subscribe {
+            if count > int.widen(grant.share_calls) || amount > grant.share_bytes {
+                return Error(Unknown)
+            }
+            flight.credit.calls = int.checked_add(grant.calls, count) ?=> |_| Unknown
+            flight.credit.byte_count = int.checked_add(grant.byte_count, amount) ?=> |_| Unknown
+        }
+    }
+    for i in start .. list.len(items) {
+        let LocalStart(_, item) = view items[i] else {
+            return Error(Unknown)
+        }
+        if let Ok(_) = front_batch_item(h, flight.open, batch, i, now.wall_ms) {
+            let index: u64 = int.widen(item.slot)
+            let at = flight.open.slots[index] ?=> |_| Unknown
+            let request: runner.FrontRequest = InvokeSlot(
+                clone(flight.open.opening[at]),
+                clone(item),
+            )
+            return deliver_front(
+                mut h,
+                mut flight,
+                take request,
+                AwaitLocal(clone(batch), i, take output),
+                now,
+                mut out,
+            )
+        }
+        let denied: List[
+            runner.LocalDone,
+        ] = [runner.LocalDone(id: item.id, outcome: Refused(NotAllowed))]
+        let refusal: runner.Frame = Batch(
+            0u64,
+            Holder,
+            0u64,
+            list.new(),
+            list.new(),
+            take denied,
+            list.new(),
+            None,
+            None,
+        )
+        front_binary(mut output, plan_bytes(refusal))?
+    }
+    if flight.credit.share_calls > 0u32 {
+        let credit: runner.Frame = Credit(1u64, flight.credit)
+        front_binary(mut output, plan_bytes(credit))?
+    }
+    relay_output(h, mut flight, take output, now, mut out)
+}
+
+fn relay_answer(
+    mut h: Host,
+    mut flight: FrontRelay,
+    take held: FrontAwait,
+    take answer: runner.FrontResult,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    front_dispatch(h, flight.open, None, now.wall_ms)?
+    match (take held, take answer) {
+        (AwaitSlots, Slots(take welcome, take placed)) => {
+            if list.len(placed) != list.len(flight.open.slots) {
+                return Error(Unknown)
+            }
+            let Welcome(_, 1u64, credit, 65536u32, _, _, _, _, _, _, _, _, _) = view welcome else {
+                return Error(Unknown)
+            }
+            if credit.calls > 32u64
+                || credit.calls != int.widen(credit.share_calls)
+                || credit.byte_count > 65536u64
+                || credit.byte_count != credit.share_bytes {
+                return Error(Unknown)
+            }
+            flight.credit = credit
+            let encoded = {
+                let Some(proof) = view flight.open.proof else {
+                    return Error(Unknown)
+                }
+                if proof.rights == Subscribe {
+                    flight.credit = front_credit(0u64, 0u64)
+                }
+                runner.wire_welcome(take welcome, proof) ?=> |_| Unknown
+            }
+            let mut output: Bytes = list.new()
+            front_binary(mut output, encoded)?
+            for take entry in take placed {
+                front_placed(h, mut flight.open, entry, now.wall_ms)?
+                let frame: runner.Frame = Placed(take entry)
+                front_binary(mut output, plan_bytes(frame))?
+            }
+            relay_output(h, mut flight, take output, now, mut out)
+        },
+        (AwaitView(viewer), Answer(take frame)) => {
+            {
+                let Batch(_, Holder, _, groups, done, local, queues, None, None) = view frame else {
+                    return Error(Unknown)
+                }
+                if list.len(groups) != 1u64
+                    || list.len(done) + list.len(local) + list.len(queues) != 0u64 {
+                    return Error(Unknown)
+                }
+                front_view_output(h, flight.open, viewer, groups[0u64], now.wall_ms)?
+            }
+            relay_frame(h, mut flight, take frame, now, mut out)
+        },
+        (AwaitLocal(take batch, i, take prior), Answer(frame)) => {
+            let LocalStart(
+                _,
+                original,
+            ) = front_batch_item(h, flight.open, batch, i, now.wall_ms)? else {
+                return Error(Unknown)
+            }
+            let Batch(_, Holder, _, groups, done, local, queues, None, None) = view frame else {
+                return Error(Unknown)
+            }
+            if list.len(local) != 1u64
+                || local[0u64].id != original.id
+                || list.len(groups) + list.len(done) + list.len(queues) != 0u64 {
+                return Error(Unknown)
+            }
+            let mut output = take prior
+            front_binary(mut output, plan_bytes(frame))?
+            relay_batch(mut h, mut flight, take batch, i + 1u64, take output, now, mut out)
+        },
+        _ => Error(Unknown),
+    }
+}
+
+// The synchronized End intent is only the first step. On End or a retry,
+// request a separate application transaction from the authenticated issuer.
+// The supervisor checks its own durable physical inventory independently.
+fn front_policy_order(
+    mut h: Host,
+    source: launcher.Child,
+    order: launcher.Request,
+    status: Bytes,
+) -> Option[launcher.Request] {
+    let EndFront(group, publication, operation, instances) = view order else {
+        return None
+    }
+    let codec: std.codec.Codec[places.EndStatus] = std.codec.of()
+    let Ok(Pending(false, pending)) = std.codec.decode(codec, status) else {
+        return None
+    }
+    let Serving(gen) = source.role else {
+        return None
+    }
+    if list.len(pending) != 0u64 || list.len(instances) > 8181u64 {
+        return None
+    }
+    let end = int.checked_add(
+        h.calls.origin?,
+        std.clock.deadline_after_ms(h.observed_mono_ns, 10000u64),
+    )?
+    let ticket = next_hub_ticket(mut h)?
+    let cut = runner.FrontPolicyCut(
+        birth: clone(group.name),
+        incarnation: group.incarnation,
+        publication,
+        operation,
+        instances: clone(instances),
+        generation: gen,
+    )
+    Some(Command(clone(source), HostFrontPolicy(ticket, end, take cut)))
+}

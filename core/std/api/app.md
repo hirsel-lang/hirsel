@@ -19,6 +19,14 @@ Exec profile. A site input uses `optional` or `require` and needs a matching
 input with `argument`, `program_argument`, `program_input` or `private_env`. An address supplies
 no authority. Only explicit readiness predicates block startup.
 
+A class is private by default. `wire_class` adds a `WireOnly` ceiling to
+the selected template and class policy. The manager must own the matching
+wildcard HTTP site for the class origin. Each allowed browser Origin is an
+exact canonical HTTPS Origin. The operator can keep the class private or
+approve a subset of those Origins and disable wake. Approval cannot change
+the surface, path or issuer. A child-managed surface also requires a trusted
+manager and pinned code. A declaration alone never opens an ingress.
+
 A class names its manager, template, code policy, limits, room and fork
 policy. Any pinned use requires a template recipe. A template used only
 through `published` may provide a manifest with explicit grants and no

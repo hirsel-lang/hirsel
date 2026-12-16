@@ -2,6 +2,7 @@ use super::super::control::{Change, Effect, Open, Signal};
 use super::*;
 use crate::launcher::laws::{self, Scripts};
 use crate::launcher::pack_host::front::{Exchange, Origin, Publication};
+use crate::launcher::session::FrontEvent;
 use crate::launcher::session::{PlaceReady, Request, Selection};
 use crate::launcher::store_open::ServingOpen;
 use crate::launcher::{Launcher, Lifecycle};
@@ -246,7 +247,7 @@ fn draining_writer_and_lost_receipt_survive_restart_and_policy_commit() {
     rig.bind();
     let host = &mut rig.launcher;
     let route = route();
-    host.register_front(route.clone(), 10).unwrap();
+    host.handle(Request::RegisterFront(route.group(), route.publication, 10));
     select(host, &route, 8);
     let (old, mut peer, available) = reserve(host, &route, 8);
     let (waiting, _, _) = reserve(host, &route, 8);
@@ -277,6 +278,31 @@ fn draining_writer_and_lost_receipt_survive_restart_and_policy_commit() {
     assert_eq!(pending.stopped().count(), 2);
     assert_eq!(pending.pending[0].generation, 8);
     assert_eq!(pending.pending[0].grant_instance, 84);
+    let collect = Request::EndFront(route.group(), route.publication, 9, vec![84]);
+    host.handle(collect.clone());
+    let reports = host.take_events();
+    assert!(
+        reports.contains(&Event::Front(FrontEvent::FrontPolicyCommitted(
+            route.group(),
+            route.publication,
+            9
+        )))
+    );
+    for (exchange, generation, stopped) in
+        [(&old, 8, false), (&waiting, 8, true), (&current, 9, true)]
+    {
+        assert_eq!(
+            reports.contains(&Event::Front(FrontEvent::FrontWriterStopped(
+                route.group(),
+                route.publication,
+                9,
+                84,
+                generation,
+                exchange.1
+            ))),
+            stopped
+        );
+    }
     available.store(true, Ordering::Release);
     let mut drained = host.end_front(&route, 9, &[84]).unwrap();
     assert_eq!(drained.len(), 1);
@@ -298,6 +324,19 @@ fn draining_writer_and_lost_receipt_survive_restart_and_policy_commit() {
     assert_eq!(
         reopened.front_status(&route, 9).unwrap().pending,
         pending.pending
+    );
+    reopened.handle(collect);
+    assert!(
+        reopened
+            .take_events()
+            .contains(&Event::Front(FrontEvent::FrontWriterStopped(
+                route.group(),
+                route.publication,
+                9,
+                84,
+                8,
+                old.1
+            )))
     );
     assert!(reopened.reconcile_front(&lost).unwrap().confirmed());
     assert!(reopened.end_front(&route, 9, &[84]).unwrap().is_empty());
@@ -463,4 +502,145 @@ fn reattaching_the_same_generation_does_not_transfer_an_opening() {
     let cuts = host.end_front(&route, 144, &[17]).unwrap();
     assert_eq!(cuts.len(), 3);
     denied(host.front_output(&active, b"q"));
+}
+
+#[test]
+fn ingress_stop_waits_for_the_reserved_socket_and_serial() {
+    let mut rig = laws::rig(&[]);
+    let host = &mut rig.launcher;
+    let mut route = route();
+    route.birth = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+    host.handle(Request::RegisterFront(route.group(), route.publication, 4));
+    let mut received = Vec::new();
+    let mut opening = route.birth.as_bytes().to_vec();
+    opening.extend_from_slice(b"head");
+    host.supervisor
+        .fronts
+        .protected_notice(9, 300, 2, opening, &mut received);
+    let [ChildNotice::Event(Event::Front(FrontEvent::FrontOpening(id, key, head)))] = &received[..]
+    else {
+        panic!("missing opening")
+    };
+    assert_eq!(key, &route.birth);
+    assert_eq!(head, b"head");
+    let id = *id;
+    host.handle(Request::ReserveFront(
+        id,
+        route.group(),
+        route.publication,
+        17,
+        0,
+    ));
+    assert!(
+        host.take_events()
+            .contains(&Event::Front(FrontEvent::FrontReserved(id)))
+    );
+    let cut = Request::EndFront(route.group(), route.publication, 91, vec![8]);
+    host.handle(cut.clone());
+    assert_eq!(host.front_status(&route, 91).unwrap().pending.len(), 1);
+    received.clear();
+    host.supervisor
+        .fronts
+        .protected_notice(10, 300, 1, vec![], &mut received);
+    host.supervisor
+        .fronts
+        .protected_notice(10, 301, 2, vec![], &mut received);
+    host.supervisor
+        .fronts
+        .protected_notice(11, 300, 2, b"late".to_vec(), &mut received);
+    assert!(received.is_empty());
+    host.handle(cut.clone());
+    let stopped = Event::Front(FrontEvent::FrontWriterStopped(
+        route.group(),
+        route.publication,
+        91,
+        0,
+        0,
+        17,
+    ));
+    assert!(!host.take_events().contains(&stopped));
+    host.supervisor
+        .fronts
+        .protected_notice(10, 300, 2, vec![], &mut received);
+    assert!(
+        matches!(&received[..], [ChildNotice::Event(Event::Front(FrontEvent::FrontReleased(n)))] if *n == id)
+    );
+    host.handle(cut.clone());
+    assert!(host.take_events().contains(&stopped));
+    assert!(!host.front_status(&route, 91).unwrap().confirmed());
+    host.front_policy_committed(&route, 91).unwrap();
+    host.handle(cut);
+    assert!(
+        host.take_events()
+            .contains(&Event::Front(FrontEvent::FrontPolicyCommitted(
+                route.group(),
+                route.publication,
+                91
+            )))
+    );
+}
+
+#[test]
+fn policy_receipt_requires_the_selected_hub_and_the_exact_physical_cut() {
+    use crate::launcher::session::{FrontPolicyCut, HostCommand, HubTicket, Wire};
+    let mut rig = laws::rig(&[]);
+    rig.bind();
+    let host = &mut rig.launcher;
+    let route = route();
+    host.register_front(route.clone(), 4).unwrap();
+    select(host, &route, 7);
+    let hub = Child {
+        group: route.group(),
+        role: Role::Serving(7),
+    };
+    let (active, _peer, available) = reserve(host, &route, 7);
+    host.classify_front(&active, 17, &selection(7)).unwrap();
+    host.admit_front(&active, &selection(7)).unwrap();
+    let mut cut = FrontPolicyCut {
+        group: route.group(),
+        publication: route.publication,
+        operation: 44,
+        instances: vec![17],
+        generation: 7,
+    };
+    let ticket = HubTicket {
+        session: [41; 16],
+        sequence: 3,
+    };
+    let policy = HostCommand::FrontPolicy(ticket, 55, cut.clone());
+    let delivery = HostCommand::FrontDelivery(3, ticket, 55, vec![1, 2, 3]);
+    for (tag, command) in [(34u32, delivery), (35u32, policy)] {
+        let wire = command.encode();
+        assert_eq!(&wire[..4], &tag.to_le_bytes());
+        assert_eq!(HostCommand::decode(&wire).unwrap(), command);
+        assert!(HostCommand::decode(&wire[..wire.len() - 1]).is_err());
+    }
+    assert!(!host.front_policy_ready(&hub, &cut));
+    available.store(false, Ordering::Release);
+    host.collect_front_receipts(route.group(), route.publication, 44, &[17])
+        .unwrap();
+    assert!(!host.front_policy_ready(&hub, &cut));
+    available.store(true, Ordering::Release);
+    host.collect_front_receipts(route.group(), route.publication, 44, &[17])
+        .unwrap();
+    assert!(host.front_policy_ready(&hub, &cut));
+    cut.instances = vec![19];
+    host.accept_front_policy(&hub, &cut);
+    assert!(!host.front_status(&route, 44).unwrap().policy_committed);
+    cut.instances = vec![17];
+    cut.generation = 8;
+    host.accept_front_policy(&hub, &cut);
+    assert!(!host.front_status(&route, 44).unwrap().policy_committed);
+    cut.generation = 7;
+    host.accept_front_policy(&hub, &cut);
+    assert!(host.front_status(&route, 44).unwrap().confirmed());
+    assert!(!host.front_policy_ready(&hub, &cut));
+    assert!(
+        host.take_events()
+            .contains(&Event::Front(FrontEvent::FrontPolicyCommitted(
+                route.group(),
+                route.publication,
+                44,
+            )))
+    );
 }

@@ -75,26 +75,6 @@ fn scope<'a>(d: &'a Designation, partition: &'a [u8]) -> Result<(&'a [u8], Optio
     Ok((scope, template))
 }
 
-/// A delegated grant's `0c` tail: `param ‖ 1 ‖ len ‖ scope ‖ t ‖ [len ‖ hash] ‖ 00`, the
-/// scope already reduced as for a `09`.
-pub(super) fn link_tail(d: &Designation) -> Result<Vec<u8>, u8> {
-    let Slot::Called(Some(partition)) = &d.slot else {
-        return Err(DENIED);
-    };
-    let (scope, template) = scope(d, partition)?;
-    let mut tail = d.param.to_le_bytes().to_vec();
-    tail.extend(1u64.to_le_bytes());
-    tail.extend((scope.len() as u64).to_le_bytes());
-    tail.extend_from_slice(scope);
-    tail.extend(u64::from(template.is_some()).to_le_bytes());
-    if let Some(t) = template {
-        tail.extend((t.len() as u64).to_le_bytes());
-        tail.extend_from_slice(t);
-    }
-    tail.push(0);
-    Ok(tail)
-}
-
 pub(super) fn frame(d: &Designation, request: &[u8]) -> Result<Vec<u8>, u8> {
     let Slot::Called(Some(partition)) = &d.slot else {
         return Err(DENIED);

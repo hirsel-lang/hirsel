@@ -216,6 +216,7 @@ impl HostOp {
             HostOp::SharedTakeSelected => "host_shared_take_selected",
             HostOp::SharedAddWriter => "host_shared_add_writer",
             HostOp::SharedRemoveWriter => "host_shared_remove_writer",
+            HostOp::SharedAbortWriter => "host_shared_abort_writer",
             HostOp::SharedDetachWriter => "host_shared_detach_writer",
             HostOp::SharedSend => "host_shared_send",
             HostOp::SharedCommit => "host_shared_commit",

@@ -791,3 +791,386 @@ fn binds(mut h: Host, mut out: List[launcher.Request]) waits {
         map.insert(mut h.binding, string.from(name), g.incarnation)
     }
 }
+
+type BirthService: codec + send {
+    birth: String,
+    incarnation: u64,
+    issuer: launcher.Group,
+    publication: u64,
+    surface: places.Surface,
+    admission: places.Admission,
+    closed: bool,
+    grants: List[(u64, places.Permission)],
+    owners: List[places.Owner],
+    ends: List[ServiceEnd],
+}
+
+type ServiceEnd: codec + send {
+    operation: u64,
+    instances: List[u64],
+    policy: bool,
+    pending: List[places.Owner],
+}
+
+fn service_settled(service: BirthService) -> bool {
+    if !service.closed || list.len(service.owners) != 0u64 {
+        return false
+    }
+    for stop in service.ends {
+        if !stop.policy || list.len(stop.pending) != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+fn service_allowed(
+    row: ClassRow,
+    birth: String,
+    surface: places.Surface,
+    admission: places.Admission,
+) -> bool {
+    let Some(suffix) = view row.origin else {
+        return false
+    }
+    let Some(
+        WireOnly(surface: name, path, origins, admission: approved, ..),
+    ) = view row.ceiling.front else {
+        return false
+    }
+    let WireOnly(authority, requested, target, allowed) = view surface
+    if authority != "\(birth).\(suffix)"
+        || requested != name
+        || target != path
+        || list.len(allowed) == 0u64
+        || plan_bytes(admission) != plan_bytes(approved) {
+        return false
+    }
+    let mut seen: Map[String, ()] = map.new()
+    for origin in allowed {
+        if !list.contains(origins, origin) || map.contains(seen, origin) {
+            return false
+        }
+        map.insert(mut seen, string.from(origin), ())
+    }
+    true
+}
+
+fn service_scope(group: GroupRow, frame: PlaceFrame) -> bool {
+    if !in_scope(group.class_key, frame) {
+        return false
+    }
+    if let Some(t) = frame.template {
+        let Some(recipe) = view group.class_template else {
+            return false
+        }
+        if field_bytes(frame.raw, t) != recipe {
+            return false
+        }
+    }
+    if let Some(p) = frame.partition {
+        let Some(Pool(Scoped(_, _, Chosen(label)))) = view group.room else {
+            return false
+        }
+        if field_bytes(frame.raw, p) != string.as_bytes(label) {
+            return false
+        }
+    }
+    true
+}
+
+fn service_status(stop: ServiceEnd) -> places.EndStatus {
+    if stop.policy && list.len(stop.pending) == 0u64 {
+        Confirmed
+    } else {
+        Pending(stop.policy, clone(stop.pending))
+    }
+}
+
+fn service_grant(service: BirthService, instance: u64) -> Option[places.Permission] {
+    if service.closed {
+        return None
+    }
+    for (id, rights) in service.grants {
+        if instance == id {
+            return Some(rights)
+        }
+    }
+    None
+}
+
+fn service_end(
+    mut service: BirthService,
+    instances: List[u64],
+    operation: u64,
+) -> Result[places.EndStatus, Refused] {
+    if operation == 0u64 {
+        return Error(Denied("empty end operation"))
+    }
+    for stop in service.ends {
+        if operation == stop.operation {
+            if stop.instances != instances {
+                return Error(Denied("operation already has a different scope"))
+            }
+            return Ok(service_status(stop))
+        }
+    }
+    if service.closed {
+        return Error(Unknown)
+    }
+    for i in 0u64 .. list.len(instances) {
+        if option.is_none(service_grant(service, instances[i]))
+            || (i > 0u64 && instances[i - 1u64] >= instances[i]) {
+            return Error(Denied("expected sorted live grant instances"))
+        }
+    }
+    let all = list.len(instances) == 0u64
+    service.closed = all
+    let mut i = list.len(service.grants)
+    while i != 0u64 {
+        i -= 1u64
+        if all || list.contains(instances, service.grants[i].0) {
+            let _ = list.remove(mut service.grants, i)
+        }
+    }
+    let mut pending: List[places.Owner] = list.new()
+    if all {
+        for prior in service.ends {
+            list.append(mut pending, prior.pending)
+        }
+    }
+    i = list.len(service.owners)
+    while i != 0u64 {
+        i -= 1u64
+        let owner = service.owners[i]
+        if all || owner.instance == 0u64 || list.contains(instances, owner.instance) {
+            list.push(mut pending, list.remove(mut service.owners, i))
+        }
+    }
+    let stop = ServiceEnd(
+        operation,
+        instances: clone(instances),
+        policy: false,
+        pending: take pending,
+    )
+    let answer = service_status(stop)
+    list.push(mut service.ends, take stop)
+    Ok(take answer)
+}
+
+fn service_index(row: ClassRow, birth: String) -> Option[u64] {
+    for i in 0u64 .. list.len(row.services) {
+        if row.services[i].birth == birth {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn issue_service_id(mut row: ClassRow) -> Result[u64, Refused] {
+    row.front_serial = int.checked_add(row.front_serial, 1u64) ?=> |_| Busy(0u64)
+    Ok(row.front_serial)
+}
+
+fn service_change(
+    mut row: ClassRow,
+    issuer: launcher.Group,
+    group: GroupRow,
+    request: places.ServiceRequest,
+) -> Result[Bytes, Refused] {
+    let prior = service_index(row, request.birth)
+    if let Expose(surface, admission) = view request.change {
+        if request.publication != 0u64 || !service_allowed(row, request.birth, surface, admission) {
+            return Error(Denied("outside the approved Wire surface"))
+        }
+        if let Some(at) = prior {
+            if !service_settled(row.services[at]) {
+                return Error(Busy(0u64))
+            }
+            let _ = list.remove(mut row.services, at)
+        }
+        let publication = issue_service_id(mut row)?
+        list.push(
+            mut row.services,
+            BirthService(
+                birth: clone(request.birth),
+                incarnation: group.incarnation,
+                issuer: clone(issuer),
+                publication,
+                surface: clone(surface),
+                admission: clone(admission),
+                closed: false,
+                grants: list.new(),
+                owners: list.new(),
+                ends: list.new(),
+            ),
+        )
+        return Ok(plan_bytes(publication))
+    }
+    let at = prior ?=> |_| Unknown
+    if row.services[at].publication != request.publication
+        || row.services[at].incarnation != group.incarnation
+        || row.services[at].issuer != issuer {
+        return Error(Unknown)
+    }
+    match view request.change {
+        Control => Ok(plan_bytes(request.publication)),
+        Grant(rights) => {
+            if row.services[at].closed {
+                return Error(Unknown)
+            }
+            let id = issue_service_id(mut row)?
+            list.push(mut row.services[at].grants, (id, rights))
+            Ok(plan_bytes(id))
+        },
+        End(
+            instances,
+            operation,
+        ) => Ok(plan_bytes(service_end(mut row.services[at], instances, operation)?)),
+        Status(operation) => {
+            for stop in row.services[at].ends {
+                if stop.operation == operation {
+                    return Ok(plan_bytes(service_status(stop)))
+                }
+            }
+            Error(Unknown)
+        },
+        Expose(..) => Error(Denied("invalid publication")),
+    }
+}
+
+fn front_end_order(service: BirthService, operation: u64) -> Option[launcher.Request] {
+    for stop in service.ends {
+        if stop.operation == operation && (!stop.policy || list.len(stop.pending) != 0u64) {
+            return Some(EndFront(
+                group_of(service.birth, service.incarnation),
+                service.publication,
+                operation,
+                clone(stop.instances),
+            ))
+        }
+    }
+    None
+}
+
+fn service_asked(
+    mut h: Host,
+    source: launcher.Child,
+    class: ClassId,
+    frame: PlaceFrame,
+    body: PlaceField,
+    mut out: List[launcher.Request],
+) -> Bytes waits {
+    let codec: std.codec.Codec[places.ServiceRequest] = std.codec.of()
+    let Ok(request) = std.codec.decode(codec, field_bytes(frame.raw, body)) else {
+        return place_tag(PLACE_DENIED)
+    }
+    let expected: u8 = match request.change {
+        Expose(..) => 16u8,
+        Grant(_) => 17u8,
+        End(..) => 18u8,
+        Status(_) => 19u8,
+        Control => 20u8,
+    }
+    let Serving(gen) = source.role else {
+        return place_tag(PLACE_DENIED)
+    }
+    if frame.raw[0u64] != expected
+        || source.group.name != class.hub
+        || serving_ready(h, class.hub) != Some(gen)
+        || runner.place_key_tag(request.birth)
+            != Some(runner.place_class_tag(class.hub, class.param)) {
+        return place_tag(PLACE_DENIED)
+    }
+    if let Expose(surface, admission) = view request.change {
+        match group_row(h, request.birth) {
+            Error(_) => return place_unavailable(),
+            Ok(None) => {
+                let Ok(Some(row)) = class_catalog_row(h, class) else {
+                    return place_unavailable()
+                }
+                if request.publication != 0u64
+                    || option.is_some(row.ending)
+                    || option.is_some(row.pending)
+                    || !service_allowed(row, request.birth, surface, admission) {
+                    return place_tag(PLACE_DENIED)
+                }
+                request_exposure_fill(mut h, class, request.birth, source, mut out)
+                return place_tag(10u8)
+            },
+            Ok(Some(_)) => {},
+        }
+    }
+    let made = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t),
+            store.copy_env(class),
+            clone(source.group),
+            store.copy_env(frame),
+            take request,
+        ),
+        fn(
+            mut tx: store.Tx,
+            e: (Tables, ClassId, launcher.Group, PlaceFrame, places.ServiceRequest),
+        ) -> Result[(Bytes, Option[launcher.Request]), Refused] {
+            let issuer = st(store.fetch(tx, e.0.groups, e.1.hub))? ?=> |_| Unknown
+            let group = st(store.fetch(tx, e.0.groups, e.4.birth))? ?=> |_| Unknown
+            let mut row = st(store.fetch(tx, e.0.classes, e.1))? ?=> |_| Unknown
+            let Some(owner) = view group.class else {
+                return Error(Unknown)
+            }
+            if option.is_some(issuer.retiring)
+                || issuer.incarnation != e.2.incarnation
+                || option.is_some(group.retiring)
+                || option.is_some(row.ending)
+                || !same_class(owner, e.1)
+                || !service_scope(group, e.3) {
+                return Error(Denied("outside the managed birth"))
+            }
+            let result = service_change(mut row, e.2, group, e.4)?
+            let order: Option[launcher.Request] = match view e.4.change {
+                Expose(
+                    ..,
+                ) => Some(RegisterFront(
+                    group_of(e.4.birth, group.incarnation),
+                    list.word_le(result, 0u64),
+                    runner.WAKE_WAITERS,
+                )),
+                End(_, operation) | Status(operation) => {
+                    let at = service_index(row, e.4.birth) ?=> |_| Unknown
+                    front_end_order(row.services[at], operation)
+                },
+                _ => None,
+            }
+            match e.4.change {
+                Status(_) | Control => {},
+                _ => st(store.put(mut tx, e.0.classes, e.1, take row))?,
+            }
+            Ok((take result, take order))
+        },
+    )
+    match decided(mut h, take made) {
+        Ok((data, take order)) => {
+            if let Error(_) = synced(mut h) {
+                return place_unavailable()
+            }
+            if let Some(take request) = take order {
+                cancel_front_owners(mut h, request, data, mut out)
+                let policy = front_policy_order(mut h, source, request, data)
+                list.push(mut out, take request)
+                if let Some(take commit) = take policy {
+                    list.push(mut out, take commit)
+                }
+            }
+            let mut answer = place_tag(PLACE_OK)
+            list.append(mut answer, data)
+            take answer
+        },
+        Error(Unknown) => place_tag(PLACE_GONE),
+        Error(Denied(_)) => place_tag(PLACE_DENIED),
+        Error(Busy(_)) => place_tag(10u8),
+        Error(_) => place_unavailable(),
+    }
+}

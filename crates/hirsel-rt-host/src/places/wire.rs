@@ -3,9 +3,7 @@
 //! decides scope and base, and the launcher mints the carrier. An accept takes the next
 //! `81` offer. Each link gets the run's next ordinal when its op retires; send and receive
 //! carry one frame per op on the link that ordinal names.
-use super::{
-    Call, DENIED, Designation, OK, Outgoing, Partition, Slot, UNAVAILABLE, carrier, delegate, link,
-};
+use super::{Call, DENIED, Designation, OK, Outgoing, Partition, Slot, UNAVAILABLE, carrier, link};
 use crate::{
     entry,
     net::{Address, NetworkRequest, Rules},
@@ -309,17 +307,14 @@ unsafe fn pay(context: *mut Context, room: u64) -> Result<carrier::Room, Outcome
     })
 }
 
-/// The `0c` tail of a designation: a manager grant's own frame suffix, or a delegated
-/// grant's reduced scope. Any other grant, or a contradicted partition, is `Denied`.
 fn tail(d: &Designation) -> Result<Vec<u8>, u8> {
-    if d.partition == Partition::Contradicted {
+    if !matches!(d.slot, Slot::Manager)
+        || d.operations & super::LINK == 0
+        || d.partition == Partition::Contradicted
+    {
         return Err(DENIED as u8);
     }
-    match d.slot {
-        Slot::Manager => Ok(d.frame(&[])),
-        Slot::Called(_) => delegate::link_tail(d),
-        Slot::Hub { .. } | Slot::ChildCall | Slot::Accept => Err(DENIED as u8),
-    }
+    Ok(d.frame(&[]))
 }
 
 /// Open a same-host link to `place` with `room` bytes a direction. Op value 0 installs

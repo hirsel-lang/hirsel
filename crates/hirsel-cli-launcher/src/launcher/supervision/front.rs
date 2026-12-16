@@ -10,6 +10,7 @@ use std::time::Duration;
 mod inventory;
 #[cfg(test)]
 mod laws;
+mod relay;
 mod service;
 
 pub(super) enum FrontEnd {
@@ -29,6 +30,7 @@ struct Accepting {
 #[derive(Default)]
 pub(super) struct Fronts {
     service: service::Service,
+    relay: relay::Relay,
     pub(super) recorded: rustc_hash::FxHashSet<Child>,
     ingress: Option<Ingress>,
     accepting: FxHashMap<Group, Accepting>,
@@ -415,6 +417,7 @@ impl ChildSupervisor {
             for ticket in tickets {
                 self.place_linked(ticket, &[5], out);
             }
+            self.fronts.relay.lost();
             self.fronts.ingress_lost();
             self.fronts.accepting.clear();
             self.fronts.readers.clear();
@@ -447,6 +450,10 @@ impl ChildSupervisor {
                     {
                         child.wake_mark("ingress_attach_confirmed");
                     }
+                    continue;
+                }
+                Notice::Protected(kind, id, serial, data) => {
+                    self.fronts.protected_notice(kind, id, serial, data, out);
                     continue;
                 }
                 Notice::Linked(..) => continue,

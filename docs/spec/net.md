@@ -2026,6 +2026,7 @@ pub fn shared_hints(mut s: SharedReceive, mut keys: List[u64]) -> Result[(u64, b
 pub fn shared_take_selected(mut s: SharedReceive, key: u64, mut buf: Bytes) -> Result[u64, NetError] noalloc
 pub fn shared_add_writer(mut s: SharedReceive, take w: WriteHalf, key: u64) -> Result[(), NetError]
 pub fn shared_remove_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError]
+pub fn shared_abort_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError]
 pub fn shared_detach_writer(mut s: SharedReceive, key: u64) -> Result[WriteHalf, NetError]
 pub fn shared_send(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[u64, NetError]
 pub fn shared_send_stamped(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[(u64, u32), NetError]
@@ -2122,6 +2123,12 @@ removal. With no wake due the result is `Error(TimedOut)`.
 `shared_remove_writer` forgets the name and closes the write half, as dropping it would:
 an owed wake and any uncollected `TxStamp` entries matching `key` are discarded, so a half
 later lent under the same name starts clean.
+
+`shared_abort_writer` removes a dedicated local TCP writer, discards pending TLS
+output without flushing it and shuts down the write direction. Bytes already
+accepted by the OS can still arrive. The owner must withdraw the reader separately.
+Provider and simulated writers return `Other(OPTION_UNSUPPORTED)`. Recording
+returns `Other(RECORDING_UNSUPPORTED)`. Refusal leaves the writer registered.
 
 **Live half detachment.** `shared_detach_reader(mut s, key, mut residual)` removes a plain
 TCP read half named `key` from `s` and returns it owned (without closing) so the caller

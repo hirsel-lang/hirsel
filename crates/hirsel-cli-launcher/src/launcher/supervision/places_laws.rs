@@ -357,6 +357,11 @@ fn request_param_follows_each_request_kind() {
     assert_eq!(request_param(&retire_none), Some(Some(5)));
     let retire_some = frame(&[&[7], &one, b"k", &[1], &two, b"id", &five]);
     assert_eq!(request_param(&retire_some), Some(Some(5)));
+    for tag in 16..=20 {
+        let service = frame(&[&[tag], &two, b"op", &five, &0u64.to_le_bytes()]);
+        assert_eq!(request_param(&service), Some(Some(5)));
+        assert_eq!(request_param(&service[..18]), None);
+    }
     assert_eq!(request_param(&[4]), Some(None));
     assert_eq!(request_param(&ensure[..10]), None);
 }

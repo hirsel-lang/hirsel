@@ -7,6 +7,7 @@ pub(in crate::launcher) fn line(param: &str, children: u64, memory: Option<u64>)
         param: param.into(),
         code: Code::Published(Vec::new(), 2),
         ceiling: ClassCeiling {
+            front: None,
             other: Vec::new(),
             cores: None,
         },

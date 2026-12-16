@@ -3,6 +3,8 @@ use super::{Child, ChildSupervisor, Fronts, Group, Role};
 use crate::launcher::pack_host::front::{
     Action, EndStatus, Exchange, Origin, Owner, Publication, Receipt,
 };
+use crate::launcher::session::Event;
+use crate::launcher::session::{FrontEvent, FrontPolicyCut};
 use crate::launcher::session::{Launch, Mode, Selection, Wire, Writer};
 use crate::launcher::{Images, Launcher};
 use std::collections::BTreeMap;
@@ -307,6 +309,30 @@ impl<I: Images> Launcher<I> {
         self.supervisor.attach_exchange(exchange)
     }
 
+    pub(super) fn delivery_target(&mut self, exchange: &Exchange) -> io::Result<Child> {
+        let supervisor = &mut self.supervisor;
+        let slot = supervisor.fronts.service.open(exchange)?;
+        let target = slot.target.clone();
+        let (expected, transfer) = slot.decision.clone().ok_or_else(denied)?;
+        if slot.holder.is_none()
+            || !supervisor
+                .fronts
+                .accepting
+                .get(&target.group)
+                .is_some_and(|a| a.child == target && !a.withdrawing && a.transfer == transfer)
+            || !supervisor.front_release_matches(&target, &expected)
+            || !matches!(target.role, Role::Serving(g) if supervisor.control.selected(&target.group) == Some(g))
+            || !supervisor
+                .control
+                .inspect(&target)
+                .flatten()
+                .is_some_and(|s| s.store_accepted && s.selection.as_ref() == Some(&expected))
+        {
+            return Err(denied());
+        }
+        Ok(target)
+    }
+
     pub fn front_input(&mut self, exchange: &Exchange, bytes: &[u8]) -> io::Result<usize> {
         let slot = self.supervisor.fronts.service.open(exchange)?;
         slot.holder.as_mut().ok_or_else(denied)?.stream.write(bytes)
@@ -385,6 +411,46 @@ impl<I: Images> Launcher<I> {
         Ok(inventory.issued(operation_id).collect())
     }
 
+    pub(in crate::launcher) fn collect_front_receipts(
+        &mut self,
+        group: Group,
+        publication: u64,
+        operation: u64,
+        grants: &[u64],
+    ) -> io::Result<()> {
+        let route = Publication {
+            birth: group.name.clone(),
+            incarnation: group.incarnation,
+            publication,
+        };
+        let issued = self.end_front(&route, operation, grants)?;
+        self.supervisor.fronts.send_aborts();
+        for receipt in issued {
+            self.reconcile_front(&receipt)?;
+        }
+        let status = self.front_status(&route, operation)?;
+        for receipt in status.stopped() {
+            let owner = receipt.owner();
+            self.supervisor.fronts.relay.forget(&owner.exchange());
+            self.emit(Event::Front(FrontEvent::FrontWriterStopped(
+                group.clone(),
+                publication,
+                operation,
+                owner.grant_instance,
+                owner.generation,
+                owner.owner,
+            )));
+        }
+        if status.policy_committed {
+            self.emit(Event::Front(FrontEvent::FrontPolicyCommitted(
+                group,
+                publication,
+                operation,
+            )));
+        }
+        Ok(())
+    }
+
     pub fn reconcile_front(&mut self, receipt: &Receipt) -> io::Result<EndStatus> {
         let supervisor = &mut self.supervisor;
         let state = &supervisor.protected.state;
@@ -401,6 +467,56 @@ impl<I: Images> Launcher<I> {
             supervisor.release_leg(&holder);
         }
         Ok(status)
+    }
+
+    // A status request cannot attest policy. Only the matching serving Hub's
+    // private ticket can, and both sides of the wait check the saved cut.
+    pub(in crate::launcher) fn front_policy_ready(
+        &mut self,
+        hub: &Child,
+        cut: &FrontPolicyCut,
+    ) -> bool {
+        let supervisor = &mut self.supervisor;
+        if hub.role != Role::Serving(cut.generation)
+            || cut.generation == 0
+            || supervisor.fronts.recorded.contains(hub)
+            || supervisor.control.selected(&hub.group) != Some(cut.generation)
+            || !supervisor
+                .control
+                .inspect(hub)
+                .flatten()
+                .is_some_and(|s| s.store_accepted)
+        {
+            return false;
+        }
+        let route = Publication {
+            birth: cut.group.name.clone(),
+            incarnation: cut.group.incarnation,
+            publication: cut.publication,
+        };
+        Inventory::load(&supervisor.protected.state, &route)
+            .is_ok_and(|i| i.awaiting_policy(cut.operation, &cut.instances))
+    }
+
+    pub(in crate::launcher) fn accept_front_policy(&mut self, hub: &Child, cut: &FrontPolicyCut) {
+        if !self.front_policy_ready(hub, cut) {
+            return;
+        }
+        let route = Publication {
+            birth: cut.group.name.clone(),
+            incarnation: cut.group.incarnation,
+            publication: cut.publication,
+        };
+        if self
+            .front_policy_committed(&route, cut.operation)
+            .is_ok_and(|s| s.confirmed())
+        {
+            self.emit(Event::Front(FrontEvent::FrontPolicyCommitted(
+                cut.group.clone(),
+                cut.publication,
+                cut.operation,
+            )));
+        }
     }
 
     pub fn front_policy_committed(

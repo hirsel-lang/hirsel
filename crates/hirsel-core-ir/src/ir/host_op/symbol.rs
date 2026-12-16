@@ -202,6 +202,7 @@ impl HostOp {
             Self::SharedTakeStamped => native_import::hirsel_core_host_shared_take_stamped,
             Self::SharedAddWriter => native_import::hirsel_core_host_shared_add_writer,
             Self::SharedRemoveWriter => native_import::hirsel_core_host_shared_remove_writer,
+            Self::SharedAbortWriter => native_import::hirsel_core_host_shared_abort_writer,
             Self::SharedDetachWriter => native_import::hirsel_core_host_shared_detach_writer,
             Self::SharedSend => native_import::hirsel_core_host_shared_send,
             Self::SharedSendStamped => native_import::hirsel_core_host_shared_send_stamped,

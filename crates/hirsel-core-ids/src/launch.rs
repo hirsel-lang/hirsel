@@ -392,7 +392,7 @@ pub use slot_binding::SlotBinding;
 
 #[path = "launch_class.rs"]
 mod launch_class;
-pub use launch_class::{LaunchClass, LaunchRoom};
+pub use launch_class::{ClassAdmission, ClassFront, LaunchClass, LaunchRoom};
 #[path = "launch_hub.rs"]
 mod launch_hub;
 pub use launch_hub::{

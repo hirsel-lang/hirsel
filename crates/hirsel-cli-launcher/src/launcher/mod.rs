@@ -533,6 +533,39 @@ impl<I: Images> Launcher<I> {
                 let ev = self.supervisor.close(group);
                 self.emit(ev);
             }
+            Request::ReserveFront(id, group, publication, owner, generation) => {
+                let route = pack_host::front::Publication {
+                    birth: group.name,
+                    incarnation: group.incarnation,
+                    publication,
+                };
+                self.reserve_ingress(id, route, owner, generation);
+            }
+            Request::WakeFront(id, instance, launch) => self.wake_ingress(id, instance, launch),
+            Request::ClassifyFront(id, instance, selection) => {
+                self.classify_ingress(id, instance, selection)
+            }
+            Request::AdmitFront(id, selection) => self.admit_ingress(id, selection),
+            Request::UpgradeFront(id, head) => self.upgrade_ingress(id, &head),
+            Request::ReleaseFront(id) => self.release_ingress(id),
+            Request::OutputFront(id, expires, body) => self.output_ingress(id, expires, &body),
+            Request::RegisterFront(group, publication, capacity) => {
+                let route = pack_host::front::Publication {
+                    birth: group.name,
+                    incarnation: group.incarnation,
+                    publication,
+                };
+                if let Err(error) = self.register_front(route, capacity) {
+                    eprintln!("Front inventory registration failed: {error}");
+                }
+            }
+            Request::EndFront(group, publication, operation, grants) => {
+                if let Err(error) =
+                    self.collect_front_receipts(group, publication, operation, &grants)
+                {
+                    eprintln!("Front receipts pending: {error}");
+                }
+            }
             Request::Start(launch) => self.start(launch),
             Request::StartClaim(launch) => self.start_mode(launch, true),
             Request::WarmOverlap(old, new, id) => {
@@ -732,6 +765,12 @@ impl<I: Images> Launcher<I> {
         }
         if let Some(reply) = self.capture_request(&child, command) {
             self.emit(Event::Placed(child, reply));
+            return;
+        }
+        if let HostCommand::FrontDelivery(id, _, _, arg) = command
+            && !self.dispatch_ingress(*id, &child, arg)
+        {
+            self.release_ingress(*id);
             return;
         }
         if let Some(ask) = hub_calls::Ask::of(command) {

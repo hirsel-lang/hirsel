@@ -18,6 +18,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             | HostOp::SharedTakeSelected
             | HostOp::SharedAddWriter
             | HostOp::SharedRemoveWriter
+            | HostOp::SharedAbortWriter
             | HostOp::SharedDetachWriter
             | HostOp::SharedSend
             | HostOp::SharedCommit
@@ -56,6 +57,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             HostOp::SharedRemove
             | HostOp::SharedRemoveWriter
+            | HostOp::SharedAbortWriter
             | HostOp::SharedDetachWriter
             | HostOp::SharedTake
             | HostOp::SharedHints

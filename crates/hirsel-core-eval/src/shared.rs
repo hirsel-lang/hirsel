@@ -606,6 +606,7 @@ impl Machine<'_> {
                 );
                 vec![0, 0, 0, 0]
             }
+            HostOp::SharedAbortWriter => err_errno(u64::from(OPTION_UNSUPPORTED)),
             HostOp::SharedRemoveWriter => {
                 let set_id = Self::shared_id(a[0]);
                 let name = a[1];

@@ -1,4 +1,4 @@
-use super::{Reader, Wire, Writer, malformed};
+use super::{Group, Reader, RegistryCount, Wire, Writer, malformed};
 use hirsel_core_ids::launch::exchange::MAX_ARGUMENT;
 use std::io;
 
@@ -6,6 +6,38 @@ use std::io;
 pub struct HubTicket {
     pub session: [u8; 16],
     pub sequence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontCall {
+    pub ticket: HubTicket,
+    pub slot: String,
+    pub birth: String,
+    pub limit: u64,
+    pub end_ns: u64,
+    pub arg: Vec<u8>,
+}
+
+impl Wire for FrontCall {
+    fn put(&self, w: &mut Writer) {
+        self.ticket.put(w);
+        w.bytes(self.slot.as_bytes());
+        w.bytes(self.birth.as_bytes());
+        w.u64(self.limit);
+        w.u64(self.end_ns);
+        w.bytes(&self.arg);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            ticket: HubTicket::get(r)?,
+            slot: r.string()?,
+            birth: r.string()?,
+            limit: r.u64()?,
+            end_ns: r.u64()?,
+            arg: r.bytes()?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,4 +311,63 @@ impl Wire for PinResult {
             _ => return Err(malformed("pin result tag")),
         })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontPolicyCut {
+    pub group: Group,
+    pub publication: u64,
+    pub operation: u64,
+    pub instances: Vec<u64>,
+    pub generation: u64,
+}
+
+impl Wire for FrontPolicyCut {
+    fn put(&self, w: &mut Writer) {
+        self.group.put(w);
+        w.u64(self.publication);
+        w.u64(self.operation);
+        w.len(self.instances.len());
+        for grant in &self.instances {
+            w.u64(*grant);
+        }
+        w.u64(self.generation);
+    }
+
+    fn get(r: &mut Reader<'_>) -> io::Result<Self> {
+        let group = Group::get(r)?;
+        let publication = r.u64()?;
+        let operation = r.u64()?;
+        let count = r.count(8)?;
+        let instances = (0..count).map(|_| r.u64()).collect::<io::Result<_>>()?;
+        let generation = r.u64()?;
+        Ok(Self {
+            group,
+            publication,
+            operation,
+            instances,
+            generation,
+        })
+    }
+}
+
+pub(super) fn put_registry_counts(w: &mut Writer, counts: &[RegistryCount]) {
+    w.len(counts.len());
+    for count in counts {
+        w.u32(count.live);
+        w.u32(count.owed);
+        w.u32(count.pools);
+    }
+}
+
+pub(super) fn get_registry_counts(r: &mut Reader<'_>) -> io::Result<Vec<RegistryCount>> {
+    (0..r.count(12)?)
+        .map(|_| {
+            Ok(RegistryCount {
+                live: r.u32()?,
+                owed: r.u32()?,
+                pools: r.u32()?,
+            })
+        })
+        .collect()
 }

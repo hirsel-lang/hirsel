@@ -106,6 +106,7 @@ impl HostOp {
             | Self::SharedTakeStamped
             | Self::SharedAddWriter
             | Self::SharedRemoveWriter
+            | Self::SharedAbortWriter
             | Self::SharedDetachWriter
             | Self::SharedSend
             | Self::SharedSendStamped

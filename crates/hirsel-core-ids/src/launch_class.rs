@@ -114,3 +114,113 @@ pub(super) fn field(out: &mut Vec<u8>, data: &[u8]) {
     );
     out.extend_from_slice(data);
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum ClassAdmission {
+    ByHub(String),
+    ChildManaged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum ClassFront {
+    WireOnly {
+        surface: String,
+        path: String,
+        origins: Vec<String>,
+        wake: bool,
+        admission: ClassAdmission,
+    },
+}
+
+impl ClassFront {
+    /// Compare against a validated class ceiling. Origins are exact serialized
+    /// HTTPS Origins. No normalization or prefix matching at assignment time.
+    pub fn check_narrowing(&self, requested: &Self) -> Result<(), &'static str> {
+        let Self::WireOnly {
+            surface,
+            path,
+            origins,
+            wake,
+            admission,
+        } = self;
+        let Self::WireOnly {
+            surface: name,
+            path: route,
+            origins: peers,
+            wake: cold,
+            admission: authorizer,
+        } = requested;
+        if name != surface {
+            return Err("unapproved WireOnly surface");
+        }
+        if route != path {
+            return Err("unapproved WireOnly path");
+        }
+        if *cold && !wake {
+            return Err("unapproved WireOnly wake");
+        }
+        if authorizer != admission {
+            return Err("unapproved WireOnly admission");
+        }
+        let mut allowed = origins.iter().collect::<std::collections::BTreeSet<_>>();
+        if peers.is_empty() || peers.iter().any(|peer| !allowed.remove(peer)) {
+            return Err("missing, duplicate or unapproved WireOnly Origin");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod front_tests {
+    use super::{ClassAdmission::*, ClassFront::WireOnly};
+
+    #[test]
+    fn wire_only_restrictions_compose_without_restoring_rights() {
+        let policy = |surface: &str, path: &str, origins: &[&str], wake, admission| WireOnly {
+            surface: surface.into(),
+            path: path.into(),
+            origins: origins.iter().map(|s| s.to_string()).collect(),
+            wake,
+            admission,
+        };
+        let hub = ByHub("admit".into());
+        let a = "https://a.example";
+        let b = "https://b.example";
+        let ceiling = policy("feed", "/live", &[a, b], true, hub.clone());
+        let only = policy("feed", "/live", &[a], false, hub.clone());
+        ceiling.check_narrowing(&ceiling).unwrap();
+        ceiling.check_narrowing(&only).unwrap();
+        only.check_narrowing(&only).unwrap();
+        let child = policy("feed", "/live", &[a], false, ChildManaged);
+        child.check_narrowing(&child).unwrap();
+        assert_eq!(
+            child.check_narrowing(&only),
+            Err("unapproved WireOnly admission")
+        );
+        for (request, why) in [
+            (policy("edit", "/live", &[a], false, hub.clone()), "surface"),
+            (
+                policy("feed", "/live/sub", &[a], false, hub.clone()),
+                "path",
+            ),
+            (policy("feed", "/live", &[a], true, hub.clone()), "wake"),
+            (
+                policy("feed", "/live", &[a], false, ByHub("other".into())),
+                "admission",
+            ),
+            (child, "admission"),
+            (policy("feed", "/live", &[], false, hub.clone()), "Origin"),
+            (
+                policy("feed", "/live", &[a, a], false, hub.clone()),
+                "Origin",
+            ),
+            (
+                policy("feed", "/live", &[a, b], false, hub.clone()),
+                "Origin",
+            ),
+            (policy("feed", "/live", &[b], false, hub), "Origin"),
+        ] {
+            assert!(only.check_narrowing(&request).unwrap_err().ends_with(why));
+        }
+    }
+}

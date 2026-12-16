@@ -5,7 +5,10 @@ use super::{
 };
 use hirsel_core_eval::PureStop;
 use hirsel_core_eval::eval_host::{EvalHost, EvalHostCall, EvalHostResult};
-use hirsel_core_ids::DefPath;
+use hirsel_core_ids::{
+    DefPath,
+    launch::{ClassAdmission, ClassFront},
+};
 use hirsel_core_layout::{
     Scalar, case_of,
     show::{Case, Memory, Node, Part, Show},
@@ -36,7 +39,7 @@ pub(super) enum Decision {
 
 pub(super) struct Projection {
     pub key: String,
-    pub rows: Vec<(Fact, usize)>,
+    pub rows: Vec<(Fact, usize, Option<ClassFront>)>,
     pub selected: Vec<String>,
     pub choices: Vec<(usize, Decision)>,
     pub error: String,
@@ -189,7 +192,7 @@ impl<'a> Value<'a> {
             })
             .collect()
     }
-    fn row(self) -> Option<(Fact, usize)> {
+    fn row(self) -> Option<(Fact, usize, Option<ClassFront>)> {
         let kind = self.variant::<Kind>("kind")?;
         let class_policy = self.optional("class_policy", Self::class_policy)?;
         if (kind == Kind::Class) != class_policy.is_some() {
@@ -213,6 +216,21 @@ impl<'a> Value<'a> {
                 publications: self.number("publications")?,
             },
             self.index("origin")?,
+            self.optional("class_front", |v| {
+                let admission = v.field("admission")?;
+                let case = admission.case()?;
+                Some(ClassFront::WireOnly {
+                    surface: v.text("surface")?,
+                    path: v.text("path")?,
+                    origins: v.list("origins", Self::string)?,
+                    wake: v.boolean("wake")?,
+                    admission: match (case.name.as_str(), case.parts.as_slice()) {
+                        ("ByHub", [part]) => ClassAdmission::ByHub(admission.part(part).string()?),
+                        ("ChildManaged", []) => ClassAdmission::ChildManaged,
+                        _ => return None,
+                    },
+                })
+            })?,
         ))
     }
     fn projection(self) -> Option<Projection> {

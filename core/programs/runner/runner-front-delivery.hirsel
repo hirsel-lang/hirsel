@@ -1,0 +1,466 @@
+// The lifecycle stream carries a single selected operation. The admission
+// credential and the rest of the Hub decision stay with the Catalog.
+pub type FrontDelivery: codec + send {
+    generation: u64,
+    release: Bytes,
+    caller: Caller,
+    request: FrontRequest,
+}
+
+pub type FrontRequest: codec + send =
+    PlaceSlots(List[Want], WindowWant)
+    | InvokeSlot(FrontExport, LocalItem)
+    | ReadSlot(FrontExport, u32, Bytes)
+
+pub type FrontResult: codec + send = Slots(Frame, List[Entry]) | Answer(Frame)
+
+type FrontPreparation: send {
+    delivery: FrontDelivery,
+    end: u64,
+    cancelled: Latest[bool],
+    answer: Sender[Result[FrontPlan, places.HubError]],
+}
+
+type FrontPlan: send =
+    PlacedSlots(Frame, List[Entry])
+    | InvokeLocal(u64, LocalSend)
+    | ReadView(PublisherPost, u32, Caller, Bytes, Bytes)
+
+fn front_registered[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    selected: FrontExport,
+    kind: Kind,
+) -> Result[Bytes, places.HubError] {
+    if selected.kind != kind {
+        return Error(Denied)
+    }
+    let mut matched = false
+    for item in r.t.exported {
+        let described = view item.described
+        if described.identity == selected.identity {
+            if matched
+                || described.kind != selected.kind
+                || described.args != selected.args
+                || described.result != selected.result
+                || described.recovery != selected.recovery
+                || item.revision != selected.revision
+                || item.args_fp != selected.args_fp
+                || item.result_fp != selected.result_fp {
+                return Error(Denied)
+            }
+            matched = true
+        }
+    }
+    let key = entry_key(
+        view selected.identity,
+        selected.args_fp,
+        selected.result_fp,
+        selected.recovery,
+    )
+    if !matched
+        || !wire_origin_allows(r, key, false)
+        || option.is_none(registered_ordinal(r, key)) {
+        return Error(Denied)
+    }
+    Ok(take key)
+}
+
+fn front_prepare[G: send, H: shareable + inert + send](
+    db: store.Db,
+    r: Registry[G, H],
+    publisher: PublisherPost,
+    drain: Option[HeadDrain],
+    closed: bool,
+    op: FrontPreparation,
+) -> Result[FrontPlan, places.HubError] waits {
+    let Some(ctl) = view drain else {
+        return Error(Unavailable)
+    }
+    let d = view op.delivery
+    let now = host.mono_ns(ctl.clock)
+    let cancelled: bool = latest.read(op.cancelled)
+    if closed
+        || cancelled
+        || now >= op.end
+        || option.is_some(drain_window(latest.read(ctl.window)))
+        || !managed_caller(d.caller)
+        || ctl.fields.generation != d.generation
+        || deployment_digest(serving_executable(ctl.fields), serving_assets(ctl.fields))
+            != d.release {
+        return Error(Denied)
+    }
+    match view d.request {
+        PlaceSlots(wants, window) => {
+            if list.len(wants) > WIRE_WANTS_MAX || !valid_window_want(window) {
+                return Error(Malformed)
+            }
+            let mut placed: List[Entry] = list.with_capacity(list.len(wants))
+            for i in 0u64 .. list.len(wants) {
+                let key = wire_key(wants[i])
+                let slot: u32 = int.narrow(i)
+                let entry: Entry = if wire_origin_allows(r, key, false) {
+                    answer_want(r, key, slot)
+                } else {
+                    Gone
+                }
+                list.push(mut placed, take entry)
+            }
+            let sample = head_stream_time(db)
+            let calls = order.min(32u64, int.widen(window.calls))
+            let amount = order.min(65536u64, window.byte_count)
+            let credit = CallCredit(
+                calls,
+                byte_count: amount,
+                share_calls: int.narrow(calls),
+                share_bytes: amount,
+            )
+            let welcome: Frame = Welcome(
+                clone(d.caller),
+                1u64,
+                credit,
+                65536u32,
+                65536u64,
+                clone(d.release),
+                clone(ctl.fields.target),
+                ctl.n_place,
+                sample.now_ms,
+                sample.retention_ms,
+                sample.position.store,
+                sample.position.branch,
+                QueueLimits(item_bytes: 65524u32, positions: 0u32, retained_bytes: 0u64),
+            )
+            Ok(PlacedSlots(take welcome, take placed))
+        },
+        InvokeSlot(selected, item) => {
+            let key = front_registered(r, selected, Transact)?
+            if selected.recovery != Some(Unrecovered) {
+                return Error(Denied)
+            }
+            let a = admitted(clone(d.caller), None, [clone(key)], now, now, 65536u64, 65536u64)
+            let deadline = validate_call(r, a, key, item.arg, int.widen(item.deadline_ms))
+                ?=> |_| Denied
+            let maximum = entry_reply_max(r, key)
+            let mut send = prepare_local_send(
+                a,
+                maximum,
+                take key,
+                clone(item.arg),
+                order.min(deadline, op.end),
+            )
+            send.activation = Some(r.activation)
+            Ok(InvokeLocal(item.id, take send))
+        },
+        ReadSlot(selected, sub, arg) => {
+            let key = front_registered(r, selected, Query)?
+            Ok(ReadView(share_post(publisher), sub, clone(d.caller), take key, clone(arg)))
+        },
+    }
+}
+
+type FrontJob: send {
+    ticket: HubTicket,
+    head: Sender[HeadInput],
+    answer: Sender[HostOut],
+    clock: Clock,
+    tasks: Tasks,
+    cancelled: Latest[bool],
+    end: u64,
+    payload: Bytes,
+}
+
+fn front_answer(job: FrontJob) -> Result[FrontResult, places.HubError] waits {
+    let codec: std.codec.Codec[FrontDelivery] = std.codec.of()
+    let delivery = std.codec.decode(codec, job.payload) ?=> |_| Malformed
+    let (
+        to,
+        inbox,
+    ): (
+        Sender[Result[FrontPlan, places.HubError]],
+        Receiver[Result[FrontPlan, places.HubError]],
+    ) = channel.new(1u64)
+    channel.try_send(
+        job.head,
+        FrontPrepare(box
+            .new(FrontPreparation(
+            delivery: take delivery,
+            end: job.end,
+            cancelled: latest.handle(job.cancelled),
+            answer: take to,
+        ))),
+    )
+        ?=> |_| Busy
+    let made = channel.receive_until(inbox, At(job.clock, job.end)) ?=> |_| Deadline
+    let plan = made?
+    let cancelled: bool = latest.read(job.cancelled)
+    let now = host.mono_ns(job.clock)
+    if cancelled || now >= job.end {
+        return Error(Deadline)
+    }
+    match take plan {
+        PlacedSlots(take welcome, take answers) => Ok(Slots(take welcome, take answers)),
+        InvokeLocal(id, take send) => {
+            let lease = head_lease(LifecycleHead(channel.sender(job.head))) ?=> |_| Busy
+            let seed = owner_seed(lease) ?=> |_| Busy
+            let req = prepared_local_request(
+                lease,
+                job.clock,
+                id,
+                take seed,
+                take send,
+                Wire(None),
+                now,
+            )
+            let (port, replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1u64)
+            let mut items: List[HeadIn] = list.new()
+            list.push(mut items, take req)
+            channel.try_send(
+                job.head,
+                RunRequests(Requests(to: Some(wire_port(take port)), items: take items)),
+            )
+                ?=> |_| Busy
+            let response = channel.receive_until(replies, At(job.clock, job.end)) ?=> |_| InDoubt
+            let WireEvent(
+                e: FromRunner(Notice(e: Updated(Update(version, outcomes: take rows, ..)))),
+            ) = take response else {
+                return Error(InDoubt)
+            }
+            let mut done = take rows
+            let Some(LocalDelivery(number, take result, _)) = list.pop(mut done) else {
+                return Error(InDoubt)
+            }
+            if number != id || list.len(done) != 0u64 {
+                return Error(InDoubt)
+            }
+            let mut local: List[LocalDone] = list.new()
+            list.push(mut local, LocalDone(id, outcome: unpack_outcome(take result)))
+            Ok(Answer(Batch(
+                version,
+                Holder,
+                0u64,
+                list.new(),
+                list.new(),
+                take local,
+                list.new(),
+                None,
+                None,
+            )))
+        },
+        ReadView(take publisher, sub, take caller, take key, take arg) => {
+            let input = http_subscription_input(
+                take caller,
+                take key,
+                take arg,
+                1048576u64,
+                65536u64,
+                65536u64,
+                false,
+            )
+                ?=> |_| Denied
+            let (take owned, take ports) = http_owner(publisher, 3u64) ?=> |_| Busy
+            let mut owner = take owned
+            http_join(owner, take ports, take input, None, None) ?=> |_| Busy
+            let frame = http_initial_frame(mut owner, job.clock, job.tasks, job.end)
+                ?=> |_| Deadline
+            let HttpBatch(version, take groups) = take frame else {
+                return Error(Denied)
+            }
+            let Some(round) = view owner.round else {
+                return Error(Denied)
+            }
+            if list.len(groups) != 1u64
+                || !groups[0u64].complete
+                || !release_load(round, owner.fence, version) {
+                return Error(Denied)
+            }
+            let mut rows = take groups
+            rows[0u64].sub = sub
+            let mut answers: List[Group] = list.new()
+            list.push(mut answers, unpack_group(rows[0u64]))
+            Ok(Answer(Batch(
+                version,
+                Holder,
+                0u64,
+                take answers,
+                list.new(),
+                list.new(),
+                list.new(),
+                None,
+                None,
+            )))
+        },
+    }
+}
+
+fn deliver_front_job(take job: FrontJob) waits {
+    let mut reply: Bytes = b"\x00"
+    match front_answer(job) {
+        Ok(result) => {
+            let codec: std.codec.Codec[FrontResult] = std.codec.of()
+            if let Error(_) = std.codec.encode(codec, mut reply, result) {
+                reply = b"\x05"
+            }
+        },
+        Error(why) => {
+            reply = hub_place_tag_reply(hub_error_byte(why))
+        },
+    }
+    if list.len(reply) > 65537u64 {
+        reply = b"\x15"
+    }
+    let _ = channel.send(job.answer, Reply(PlaceCallAnswer(job.ticket, take reply)))
+}
+
+fn start_front_delivery(
+    mut hub: HubIntake,
+    head: Sender[HeadInput],
+    answer: Sender[HostOut],
+    clock: Clock,
+    tasks: Tasks,
+    id: u64,
+    ticket: HubTicket,
+    end: u64,
+    take payload: Bytes,
+) -> bool {
+    reap_hub_flights(mut hub)
+    let Some(cutoff) = lifecycle_cutoff(clock, end) else {
+        return ticket_error(answer, ticket, Unavailable)
+    }
+    if id == 0u64
+        || list.len(payload) > 65536u64
+        || list.len(hub.active) >= 32u64
+        || host.mono_ns(clock) >= cutoff {
+        return ticket_error(answer, ticket, Busy)
+    }
+    let cancelled = latest.new(arc.new(false))
+    let (notice, _): (Sender[HubRelayNote], Receiver[HubRelayNote]) = channel.new(1u64)
+    let job = FrontJob(
+        ticket,
+        head: channel.sender(head),
+        answer: channel.sender(answer),
+        clock,
+        tasks,
+        cancelled: latest.handle(cancelled),
+        end: cutoff,
+        payload: take payload,
+    )
+    let Ok(
+        take running,
+    ) = task.try_spawn(tasks, bytes 2097152u64, take job, deliver_front_job) else {
+        return ticket_error(answer, ticket, Busy)
+    }
+    list.push(
+        mut hub.active,
+        HubFlight(ticket, cancelled: take cancelled, notice: take notice, running: take running),
+    )
+    true
+}
+
+// A Hub may opt in to applying its own durable End intent. This is a private
+// host command, never a Places status reply or an exported Wire operation.
+// The application checks its saved intent against the full scope and must
+// accept a retry only if it represents the same change.
+pub type FrontPolicyCut: codec + send {
+    birth: String,
+    incarnation: u64,
+    publication: u64,
+    operation: u64,
+    instances: List[u64],
+    generation: u64,
+}
+
+type FrontPolicyHook[H]: shareable + send {
+    run: StaticFn[fn(mut store.Tx, H, FrontPolicyCut) -> Result[(), ()]],
+    n: u64,
+    steps: u64,
+}
+
+pub fn on_front_policy[G: send, H: shareable + inert + send](
+    mut r: Registry[G, H],
+    apply: StaticFn[fn(mut store.Tx, H, FrontPolicyCut) -> Result[(), ()]],
+    n: u64,
+    steps: u64,
+) -> Result[(), RegisterError] {
+    check_call_reserve(n)?
+    if option.is_some(r.front_policy) {
+        return Error(AlreadyRegistered(clone(code.identity(apply))))
+    }
+    r.front_policy = Some(FrontPolicyHook(run: apply, n, steps))
+    Ok(())
+}
+
+type FrontPolicyBody[H: shareable + inert + send] {
+    hook: FrontPolicyHook[H],
+    handles: Arc[H],
+    cut: FrontPolicyCut,
+}
+
+fn apply_front_policy[H: shareable + inert + send](
+    mut tx: store.Tx,
+    body: FrontPolicyBody[H],
+) -> Result[u64, ()] {
+    let version = store.info(mut tx).id.version
+    let made: Result[Result[(), ()], Capacity] = bound bytes body.hook.n {
+        store.app_tx(
+            mut tx,
+            (),
+            scoped fn(mut app: store.Tx, take _none: ()) -> Result[(), ()] {
+                (code.callable(body.hook.run))(mut app, body.handles, body.cut)
+            },
+        )
+    }
+    let Ok(Ok(())) = made else {
+        return Error(())
+    }
+    Ok(version)
+}
+
+type FrontPolicyWork: send {
+    cut: FrontPolicyCut,
+    end: u64,
+    ticket: HubTicket,
+    answer: Sender[HostOut],
+}
+
+fn commit_front_policy[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    drain: Option[HeadDrain],
+    closed: bool,
+    work: FrontPolicyWork,
+) -> Result[Bytes, store.Error] waits {
+    let Some(ctl) = view drain else {
+        return Ok(b"\x05")
+    }
+    let Some(hook) = head.r.front_policy else {
+        return Ok(b"\x04")
+    }
+    if closed
+        || head.cut
+        || !ctl.fields.has_places
+        || ctl.fields.generation != work.cut.generation
+        || work.cut.operation == 0u64
+        || work.cut.publication == 0u64
+        || work.cut.incarnation == 0u64
+        || option.is_none(place_key_tag(work.cut.birth)) {
+        return Ok(b"\x04")
+    }
+    gate(mut head)?
+    if head.cut
+        || host.mono_ns(ctl.clock) >= work.end
+        || option.is_some(drain_window(latest.read(ctl.window))) {
+        return Ok(b"\x05")
+    }
+    let body = FrontPolicyBody(hook, handles: arc.share(head.h), cut: clone(work.cut))
+    let decided = store.run(mut head.db, Some(hook.steps), take body, apply_front_policy)?
+    let Committed(done) = take decided else {
+        return Ok(b"\x04")
+    }
+    // publish_trigger goes through gate and release_held(wait=true), including
+    // Store durability. An indeterminate commit never generates an attestation.
+    publish_trigger(mut head, done.ticket)?
+    if head.cut {
+        return Ok(b"\x05")
+    }
+    let mut reply: Bytes = b"\x00"
+    std.codec.put_u64(mut reply, done.value)
+    Ok(take reply)
+}

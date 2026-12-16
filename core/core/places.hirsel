@@ -760,8 +760,8 @@ pub type Fates: codec + send {
 fn call(p: Places, request: Bytes, mut reply: Bytes) -> u64 waits
 
 // A narrower designation of `p`, with no host effect. `how` 0 keeps keys that also start
-// with `with`, 1 drops `remove` and `ensure_from`, 2 keeps the template whose hash
-// is `with`, 3 drops only `ensure_from`, and 4 keeps the manager partition `with`.
+// with `with`, 2 keeps the template whose hash
+// is `with`, 3 drops only `ensure_from`, 4 keeps the manager partition, and 5 intersects operation bits.
 fn narrow(p: Places, with: Bytes, how: u64) -> Places
 
 fn scope(p: Places, part: u64, mut out: Bytes) -> u64
@@ -1001,8 +1001,162 @@ pub fn seed_place(s: Seed) -> PlaceKey {
     PlaceKey(text: result.unwrap(string.from_utf8(take out)))
 }
 
+pub type Operation: key + send =
+    Ensure
+    | List
+    | Remove
+    | Publish
+    | Upgrade
+    | Fork
+    | Expose
+    | Grant
+    | End
+    | Status
+    | Control
+    | Link
+
+fn operation_bit(op: Operation) -> u64 noalloc {
+    match op {
+        Ensure => 1,
+        List => 2,
+        Remove => 4,
+        Publish => 8,
+        Upgrade => 16,
+        Fork => 32,
+        Expose => 64,
+        Grant => 128,
+        End => 256,
+        Status => 512,
+        Control => 1024,
+        Link => 2048,
+    }
+}
+
+// The provider intersects this mask with the existing designation at every narrowing.
+pub fn restrict(p: Places, operations: List[Operation]) -> Places {
+    let mut mask = 0u64
+    for op in operations {
+        mask = mask | operation_bit(op)
+    }
+    let mut bits: Bytes = list.new()
+    list.put_word_le(mut bits, mask)
+    let held = narrow(p, bits, 5)
+    let mut effective: Bytes = list.new()
+    if scope(held, 1, mut effective) != 1
+        || list.len(effective) != 8u64
+        || (list.word_le(effective, 0u64) | mask) != mask {
+        fail("Places provider did not enforce the operation mask")
+    }
+    held
+}
+
 pub fn ensure_only(p: Places) -> Places {
-    narrow(p, b"", 1)
+    restrict(p, [Ensure, List])
+}
+
+pub type Admission: codec + key + send = ByHub(String) | ChildManaged
+
+pub type Surface: codec + key + send = WireOnly(String, String, String, List[String])
+
+pub type Permission: codec + key + send = Subscribe | Calls(bool)
+
+pub type ServiceChange: codec + send =
+    Expose(Surface, Admission)
+    | Grant(Permission)
+    | End(List[u64], u64)
+    | Status(u64)
+    | Control
+
+pub type ServiceRequest: codec + send {
+    birth: String,
+    publication: u64,
+    change: ServiceChange,
+}
+
+pub type Owner: codec + key + send {
+    instance: u64,
+    generation: u64,
+    owner: u64,
+}
+
+pub type EndStatus: codec + send = Pending(bool, List[Owner]) | Confirmed
+
+pub opaque type Route {
+    manager: Places,
+    birth: PlaceKey,
+    publication: u64,
+}
+
+pub fn publication(route: Route) -> u64 noalloc {
+    route.publication
+}
+
+fn service_call[R: codec](
+    p: Places,
+    birth: PlaceKey,
+    expected: u64,
+    take change: ServiceChange,
+) -> Result[R, Refused] waits {
+    let tag: u8 = match change {
+        Expose(..) => 16u8,
+        Grant(_) => 17u8,
+        End(..) => 18u8,
+        Status(_) => 19u8,
+        Control => 20u8,
+    }
+    let body = encode_argument(ServiceRequest(
+        birth: string.from(birth.text),
+        publication: expected,
+        change: take change,
+    ))
+        ?=> |_| RequestTooLarge
+    let mut request: Bytes = [tag]
+    put_bytes(mut request, body)
+    let mut reply: Bytes = list.new()
+    let status = call(p, request, mut reply)
+    if status != 0u64 {
+        return Error(refusal(status, reply))
+    }
+    let decoded: Result[R, HubError] = decode_answer(reply)
+    Ok(decoded ?=> |_| Unavailable)
+}
+
+pub fn expose(
+    p: Places,
+    birth: PlaceKey,
+    surface: Surface,
+    admission: Admission,
+) -> Result[Route, Refused] waits {
+    let id: u64 = service_call(p, birth, 0u64, Expose(clone(surface), clone(admission)))?
+    if id == 0u64 {
+        return Error(Unavailable)
+    }
+    Ok(Route(manager: p, birth: clone(birth), publication: id))
+}
+
+pub fn control(p: Places, birth: PlaceKey, expected: u64) -> Result[Route, Refused] waits {
+    let id: u64 = service_call(p, birth, expected, Control)?
+    if id != expected || id == 0u64 {
+        return Error(Gone)
+    }
+    Ok(Route(manager: p, birth: clone(birth), publication: id))
+}
+
+pub fn grant(route: Route, rights: Permission) -> Result[u64, Refused] waits {
+    service_call(route.manager, route.birth, route.publication, Grant(rights))
+}
+
+// An empty selection ends the publication. Operation IDs are nonzero and retryable.
+pub fn end(
+    route: Route,
+    instances: List[u64],
+    operation_id: u64,
+) -> Result[EndStatus, Refused] waits {
+    service_call(route.manager, route.birth, route.publication, End(clone(instances), operation_id))
+}
+
+pub fn status(route: Route, operation_id: u64) -> Result[EndStatus, Refused] waits {
+    service_call(route.manager, route.birth, route.publication, Status(operation_id))
 }
 
 pub fn without_fork(p: Places) -> Places {
@@ -1243,5 +1397,3 @@ fn refusal(tag: u64, reply: Bytes) -> Refused noalloc {
         _ => Unavailable,
     }
 }
-
-pub type Permission: codec + key + send = Subscribe | Calls(bool)

@@ -914,6 +914,7 @@ tags!(wide HostOp {
     255 => SecretAgreeWith,
     256 => SharedHints,
     257 => SharedTakeSelected,
+    258 => SharedAbortWriter,
 });
 
 tags!(RaiseCause {

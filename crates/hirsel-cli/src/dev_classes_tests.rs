@@ -34,6 +34,7 @@ fn line(param: &str) -> ClassLine {
         param: param.into(),
         code: Code::Published(vec![[1; 32], [2; 32]], 4),
         ceiling: ClassCeiling {
+            front: None,
             other: vec![CeilingBinding {
                 kind: GrantKind::Dir,
                 parameter: None,

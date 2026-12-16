@@ -638,6 +638,39 @@ fn wire_place_frame[G: send](
     }
 }
 
+pub type WirePath: codec + key + send =
+    DirectWire
+    | Http
+    | EventStream
+    | H2
+    | H3
+    | ReaderPath
+    | Link
+
+pub type WirePeer: codec + key + send {
+    birth: String,
+    authority: String,
+    surface: String,
+    path: String,
+    origin: String,
+    carrier: WirePath,
+    connection: u64,
+    release: Bytes,
+}
+
+pub type WireChallenge: codec + key + send {
+    peer: WirePeer,
+    publication: u64,
+    owner: u64,
+    generation: u64,
+    deadline_ms: u64,
+}
+
+pub type FrontConsult: codec + send {
+    challenge: WireChallenge,
+    credential: Option[Bytes],
+}
+
 pub type FrontExport: codec + key + send {
     identity: Bytes,
     kind: Kind,
@@ -668,4 +701,156 @@ pub fn front_exports(rows: List[Exported]) -> List[FrontExport] {
         )
     }
     take out
+}
+
+pub type WireDecision: codec + key + send {
+    challenge: WireChallenge,
+    instance: u64,
+    caller: Caller,
+    rights: places.Permission,
+    expires_ms: u64,
+    permitted: List[FrontExport],
+}
+
+pub fn wire_audience(peer: WirePeer, route: places.Surface) -> bool {
+    let WireOnly(authority, surface, path, origins) = view route
+    peer.carrier == DirectWire
+        && peer.authority == authority
+        && peer.surface == surface
+        && peer.path == path
+        && list.contains(origins, peer.origin)
+        && peer.connection != 0u64
+        && list.len(peer.release) == 32u64
+}
+
+pub fn wire_decision_matches(
+    ask: WireChallenge,
+    decision: WireDecision,
+    previous: Option[WireDecision],
+    now_ms: u64,
+) -> bool {
+    if ask != decision.challenge
+        || ask.deadline_ms <= now_ms
+        || decision.expires_ms <= now_ms
+        || decision.expires_ms > ask.deadline_ms
+        || decision.instance == 0u64
+        || !managed_caller(decision.caller) {
+        return false
+    }
+    if let Some(old) = view previous {
+        return old.expires_ms > now_ms
+            && old.instance == decision.instance
+            && old.caller == decision.caller
+            && old.rights == decision.rights
+            && old.challenge.peer == ask.peer
+            && old.challenge.owner == ask.owner
+            && old.challenge.publication == ask.publication
+    }
+    true
+}
+
+pub fn wire_hello_allowed(rights: places.Permission, frame: Frame) -> bool {
+    let Hello(_, _, bookmark, _) = view frame else {
+        return false
+    }
+    // A Want describes an entry. It grants no call or queue ownership.
+    rights == Calls(true) || option.is_none(bookmark)
+}
+
+pub fn wire_input_allowed(rights: places.Permission, frame: Frame) -> bool {
+    match view frame {
+        Subscribe(_, _, _, None, _, _) | Unsubscribe(_) | Ping(_) | Pong(_) => true,
+        Window(_, _, _, _, settled) => list.len(settled) == 0u64 || rights == Calls(true),
+        Call(items, settled) => {
+            if rights == Subscribe {
+                return false
+            }
+            if rights != Calls(true) {
+                if list.len(settled) != 0u64 {
+                    return false
+                }
+                for item in items {
+                    if let LocalStart(..) | NumberedStart(..) | OnceStart(..) = item {
+                        continue
+                    }
+                    return false
+                }
+            }
+            true
+        },
+        CallPiece(..) => rights != Subscribe,
+        Latest(_) => rights == Calls(true),
+        QueueResume(
+            claim,
+        ) => rights == Calls(true)
+            || (
+                rights == Calls(false)
+                    && claim.genesis
+                    && option.is_none(claim.settled)
+                    && option.is_none(claim.allocated)
+                    && list.len(claim.pending) == 0u64
+            ),
+        _ => false,
+    }
+}
+
+// The returned credential goes to the issuer once. Only the response and
+// connection identity survive the decision, never the incoming head.
+pub fn wire_upgrade(input: Bytes, peer: WirePeer) -> Result[(Bytes, Option[Bytes]), u16] {
+    let mut head = std.http1.head()
+    if peer.carrier != DirectWire
+        || std.http1.request(input, mut head) != Complete
+        || head.end != list.len(input)
+        || list.slice(input, head.target.start, head.target.end) != string.as_bytes(peer.path) {
+        return Error(400u16)
+    }
+    let Some(origin) = std.http_origin.canonical_origin(input, view head) else {
+        return Error(403u16)
+    }
+    if origin != string.as_bytes(peer.origin) {
+        return Error(403u16)
+    }
+    let mut authority = false
+    let mut length = false
+    for i in 0u64 .. head.count {
+        let field = head.fields[i]
+        let name = list.slice(input, field.name.start, field.name.end)
+        let value = list.slice(input, field.value.start, field.value.end)
+        if std.http1.equal_ascii(name, b"host") {
+            if authority || value != string.as_bytes(peer.authority) {
+                return Error(403u16)
+            }
+            authority = true
+        } else if std.http1.equal_ascii(name, b"content-length") {
+            if length || value != b"0" {
+                return Error(400u16)
+            }
+            length = true
+        } else if std.http1.equal_ascii(name, b"transfer-encoding") {
+            return Error(400u16)
+        }
+    }
+    if !authority {
+        return Error(400u16)
+    }
+    let key = std.websocket.accept_head(input, head, Some("hirsel.18"))?
+    let ticket = std.websocket.upgrade_credential(input, head)?
+    let mut reply: Bytes =
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+    std.websocket.accept(mut reply, list.slice(input, key.start, key.end))
+    list.append(mut reply, b"\r\nSec-WebSocket-Protocol: hirsel.18\r\n\r\n")
+    Ok((take reply, take ticket))
+}
+
+// A managed holder accepts only fully assembled fresh starts here. Recovery
+// and standalone continuation frames have no independent dispatch authority.
+pub fn front_call_slot(start: CallStart) -> Option[u32] noalloc {
+    let (declared, length, slot, _) = start_lengths(start)
+    if int.widen(declared) != length {
+        return None
+    }
+    match start {
+        LocalStart(..) | NumberedStart(..) | OnceStart(..) => Some(slot),
+        StreamStart(..) => None,
+    }
 }

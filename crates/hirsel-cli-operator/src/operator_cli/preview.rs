@@ -180,6 +180,17 @@ pub(super) fn class_json(
             "templates": grant.templates, "builds": grant.builds,
         });
     }
+    if let Some(crate::operator::ClassFront::WireOnly(surface, path, origins, wake, admission)) =
+        &class.ceiling.front
+    {
+        let admission = match admission {
+            crate::operator::ClassAdmission::ByHub(slot) => json!({"by_hub": slot}),
+            crate::operator::ClassAdmission::ChildManaged => json!("ChildManaged"),
+        };
+        shown["front"] = json!({"wire_only": {
+            "surface": surface, "path": path, "origins": origins, "wake": wake, "admission": admission,
+        }});
+    }
     if let Some(cores) = &class.ceiling.cores {
         shown["cores"] = json!(cores.dedicated);
     }
@@ -335,6 +346,7 @@ mod tests {
             param: "workers".into(),
             code: Code::Pinned([0xaa; 32]),
             ceiling: crate::operator::ClassCeiling {
+                front: None,
                 cores: None,
                 other: Vec::new(),
             },
@@ -374,6 +386,21 @@ mod tests {
                 process
             );
         }
+        assert!(shown.get("front").is_none());
+        class.ceiling.front = Some(crate::operator::ClassFront::WireOnly(
+            "feed".into(),
+            "/wire".into(),
+            vec!["https://a.example".into()],
+            false,
+            crate::operator::ClassAdmission::ByHub("check".into()),
+        ));
+        assert_eq!(
+            class_json(&class, "acme", "hub", false)["front"],
+            serde_json::json!({
+                "wire_only": {"surface": "feed", "path": "/wire", "origins": ["https://a.example"],
+                    "wake": false, "admission": {"by_hub": "check"}}
+            })
+        );
         class.net_allowances = None;
         class.ceiling.cores = Some(crate::operator::CoreAllowances { dedicated: 2 });
         let shown = class_json(&class, "acme", "hub", false);
