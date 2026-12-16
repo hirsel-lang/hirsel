@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -498,36 +499,78 @@ class DriverBuildTest(unittest.TestCase):
         refused("Unexpected Mac driver build parts")
 
 
+def _fake_llvm_sdk(root):
+    llvm, sdk = root / "llvm", root / "MacOSX.sdk"
+    clang = llvm / "bin/clang"
+    clang.parent.mkdir(parents=True)
+    clang.touch()
+    sdk.mkdir()
+    return llvm, clang, sdk
+
+
 class FastMacTest(unittest.TestCase):
     def test_build_uses_only_cli_and_asan_runtime_harnesses(self):
-        @contextmanager
-        def fake_cargo_home(env=None):
-            yield dict(os.environ if env is None else env, CARGO_HOME="/tmp/patched-cargo")
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            llvm, clang, sdk = _fake_llvm_sdk(root)
 
-        @contextmanager
-        def fake_fixtures(*_args, **_kwargs):
-            yield {}
+            @contextmanager
+            def fake_cargo_home(env=None):
+                yield dict(os.environ if env is None else env, CARGO_HOME="/tmp/patched-cargo",
+                           LLVM_SYS_231_PREFIX=str(llvm), SDKROOT=str(sdk),
+                           CC="/usr/bin/clang", CC_aarch64_apple_darwin="/usr/bin/clang")
 
-        with tempfile.TemporaryDirectory() as scratch, patch.object(
-            mac_native, "patched_cargo_home", side_effect=fake_cargo_home,
-        ), patch.object(
-            mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures,
-        ), patch.object(
-            mac_native, "cargo_executable", side_effect=["launcher", "runtime"],
-        ) as cargo:
-            manifest = Path(scratch) / "native-tests.json"
-            mac_native.build(manifest, mac_native.FAST_SUITES)
+            @contextmanager
+            def fake_fixtures(*_args, **_kwargs):
+                yield {}
+
+            with (patch.object(mac_native, "patched_cargo_home", side_effect=fake_cargo_home),
+                  patch.object(mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures),
+                  patch.object(mac_native, "cargo_executable", side_effect=["launcher", "runtime"]) as cargo):
+                manifest = root / "native-tests.json"
+                mac_native.build(manifest, mac_native.FAST_SUITES)
             self.assertEqual(json.loads(manifest.read_text()),
                              {"hirsel-cli-launcher": "launcher", "hirsel-core-rt": "runtime"})
             launcher, runtime = cargo.call_args_list
             self.assertEqual(launcher.args[0],
                              ["cargo", "test", "--locked", "--no-run", "-p", "hirsel-cli-launcher", "--lib"])
             self.assertEqual(launcher.args[1]["CARGO_HOME"], "/tmp/patched-cargo")
+            self.assertNotIn("-Zsanitizer=address", launcher.args[1].get("RUSTFLAGS", ""))
+            self.assertNotIn("-fsanitize=address", launcher.args[1].get("CFLAGS_aarch64_apple_darwin", ""))
             self.assertEqual(runtime.args[0], ["cargo", "test", "--locked", "--no-run", "-p",
                                                "hirsel-core-rt", "--lib", "--features", "record",
                                                "--target=aarch64-apple-darwin"])
             self.assertEqual(runtime.args[1]["CARGO_HOME"], "/tmp/patched-cargo")
             self.assertIn("-Zsanitizer=address", runtime.args[1]["RUSTFLAGS"])
+            self.assertEqual(runtime.args[1]["CC"], str(clang.absolute()))
+            self.assertEqual(runtime.args[1]["CC_aarch64_apple_darwin"], str(clang.absolute()))
+            self.assertEqual(runtime.args[1]["SDKROOT"], str(sdk))
+            self.assertIn(f"-isysroot {sdk} -arch arm64 -fsanitize=address",
+                          runtime.args[1]["CFLAGS_aarch64_apple_darwin"])
+
+    def test_asan_cc_env_uses_pinned_llvm_clang_and_fails_closed_when_missing(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            pinned, clang, _ = _fake_llvm_sdk(root)
+            with (patch.object(mac_native, "PINNED_LLVM_PREFIX", pinned),
+                  patch.object(mac_native.subprocess, "check_output", return_value="/SDK/MacOSX.sdk\n") as xcrun):
+                cc_env = mac_native.asan_cc_env({"CC": "/usr/bin/clang", "CFLAGS_aarch64_apple_darwin": "-O1"})
+            xcrun.assert_called_once_with(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True)
+            self.assertEqual(cc_env["CC"], str(clang.absolute()))
+            self.assertEqual(cc_env["CC_aarch64_apple_darwin"], str(clang.absolute()))
+            self.assertEqual(cc_env["SDKROOT"], "/SDK/MacOSX.sdk")
+            self.assertEqual(cc_env["CFLAGS_aarch64_apple_darwin"],
+                             "-O1 -isysroot /SDK/MacOSX.sdk -arch arm64 -fsanitize=address")
+            with self.assertRaisesRegex(SystemExit, "Missing pinned LLVM clang"):
+                mac_native.asan_cc_env({"LLVM_SYS_231_PREFIX": str(root / "missing-llvm"), "SDKROOT": "/SDK"})
+            with (patch.object(mac_native, "PINNED_LLVM_PREFIX", pinned),
+                  patch.object(mac_native.subprocess, "check_output", side_effect=FileNotFoundError("xcrun"))):
+                with self.assertRaisesRegex(SystemExit, "Unable to locate macOS SDK"):
+                    mac_native.asan_cc_env({})
+            with (patch.object(mac_native, "PINNED_LLVM_PREFIX", pinned),
+                  patch.object(mac_native.subprocess, "check_output", return_value="   \n")):
+                with self.assertRaisesRegex(SystemExit, "empty macOS SDK path"):
+                    mac_native.asan_cc_env({})
 
     def test_patched_cargo_home_extracts_and_patches_wasmtime_without_touching_base(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -575,11 +618,16 @@ class FastMacTest(unittest.TestCase):
     def test_runs_every_fast_selector_and_refuses_a_zero_body(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
+            supervisor = root / "supervisor"
+            supervisor.mkdir()
+            (supervisor / "supervisor").touch()
             harness = root / "harness"
             harness.write_text(f"#!{sys.executable}\n" + '''\
 import os, sys
 flag, case, capture = sys.argv[1:]
 assert flag == "--exact" and capture == "--nocapture"
+if case.startswith("launcher::"):
+    assert os.environ["HIRSEL_TEST_SUPERVISOR"] == os.environ["EXPECTED_SUPERVISOR"]
 with open(os.environ["FAST_TEST_TRACE"], "a") as trace:
     print(case, file=trace)
 count = int(case != os.environ["ZERO_BODY"])
@@ -588,12 +636,13 @@ print(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filt
             harness.chmod(0o755)
             manifest = root / "native-tests.json"
             manifest.write_text(json.dumps({"hirsel-cli-launcher": str(harness), "hirsel-core-rt": str(harness)}))
-            trace = root / "trace"
-            output = root / "output"
+            trace, output = root / "trace", root / "output"
             absent = "launcher::supervision_laws::slow_exec_does_not_block_unrelated_start"
-            with patch.dict(os.environ, GITHUB_OUTPUT=str(output), FAST_TEST_TRACE=str(trace), ZERO_BODY=absent):
-                with redirect_stdout(StringIO()):
-                    self.assertTrue(mac_native.run(manifest, mac_native.FAST_SUITES))
+            clean_env = {k: v for k, v in os.environ.items() if k != "HIRSEL_TEST_SUPERVISOR"}
+            clean_env.update(GITHUB_OUTPUT=str(output), FAST_TEST_TRACE=str(trace),
+                             ZERO_BODY=absent, EXPECTED_SUPERVISOR=str(supervisor.resolve()))
+            with patch.dict(os.environ, clean_env, clear=True), redirect_stdout(StringIO()):
+                self.assertTrue(mac_native.run(manifest, mac_native.FAST_SUITES))
             self.assertCountEqual(trace.read_text().splitlines(), (
                 "launcher::supervision_laws::old_readiness_batch_cannot_fire_a_replacement_watch",
                 absent,
@@ -607,6 +656,105 @@ print(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filt
             ))
             self.assertEqual(json.loads(output.read_text().removeprefix("failures=")),
                              ["slow_exec_does_not_block_unrelated_start"])
+
+    def test_fast_suites_provisions_supervisor_and_fails_closed_when_missing(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            harness = root / "harness"
+            harness.write_text(f"#!{sys.executable}\n" + '''\
+import os, sys
+flag, case, capture = sys.argv[1:]
+assert flag == "--exact" and capture == "--nocapture"
+with open(os.environ["SUPERVISOR_LOG"], "a") as log:
+    print(f"{case}={os.environ.get('HIRSEL_TEST_SUPERVISOR', '')}", file=log)
+print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0s")
+''')
+            harness.chmod(0o755)
+            manifest = root / "native-tests.json"
+            manifest.write_text(json.dumps({"hirsel-cli-launcher": str(harness), "hirsel-core-rt": str(harness),
+                                            "hirsel-guard": str(harness)}))
+            log, output = root / "supervisor.log", root / "output"
+            base_env = {k: v for k, v in os.environ.items() if k != "HIRSEL_TEST_SUPERVISOR"}
+            base_env.update(GITHUB_OUTPUT=str(output), SUPERVISOR_LOG=str(log))
+            empty_sup, not_a_dir = root / "empty-sup", root / "not-a-dir"
+            empty_sup.mkdir()
+            not_a_dir.touch()
+            for env, kwargs, pattern in (
+                (base_env, {}, "Missing Darwin supervisor directory"),
+                (base_env, {"supervisor_dir": empty_sup}, "Missing Darwin supervisor binary"),
+                ({**base_env, "HIRSEL_TEST_SUPERVISOR": str(not_a_dir)}, {}, "Missing Darwin supervisor directory"),
+            ):
+                with patch.dict(os.environ, env, clear=True):
+                    with self.assertRaisesRegex(SystemExit, pattern):
+                        mac_native.run(manifest, mac_native.FAST_SUITES, **kwargs)
+                self.assertFalse(log.exists())
+            custom_sup = root / "custom-supervisor"
+            custom_sup.mkdir()
+            (custom_sup / "supervisor").touch()
+            with (patch.dict(os.environ, base_env, clear=True),
+                  patch.object(sys, "argv", ["mac_native", "run", str(manifest), "--fast", "--supervisor", str(custom_sup)]),
+                  redirect_stdout(StringIO())):
+                self.assertEqual(mac_native.main(), 0)
+            recorded = dict(line.split("=", 1) for line in log.read_text().splitlines())
+            for case in mac_native.FAST_SUITES["hirsel-cli-launcher"][1]:
+                self.assertEqual(recorded[case], str(custom_sup.resolve()))
+            self.assertEqual(recorded["host::tls::tests::platform::system_trust_laws"], "")
+            log.unlink()
+            with patch.dict(os.environ, base_env, clear=True), redirect_stdout(StringIO()):
+                self.assertFalse(mac_native.run(manifest, {"hirsel-guard": mac_native.SUITES["hirsel-guard"]}))
+            self.assertEqual(log.read_text().splitlines(),
+                             ["tests::an_eight_mib_limit_cannot_allow_a_nine_mib_allocation="])
+
+    def test_export_supervisor_cross_builds_darwin_helper_and_verifies_macho(self):
+        macho = struct.pack("<IiiI", 0xFEEDFACF, 0x0100000C, 0, 2) + b"\x00" * 16
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "buck-out/kit").mkdir(parents=True)
+            (root / "buck-out/place-packages").mkdir(parents=True)
+            (root / "buck-out/hirsel").touch()
+            (root / "buck-out/libhirsel_core_rt.a").touch()
+            (root / "buck-out/place-packages/analytics-1.hpkg").write_text("pkg")
+            dest, calls, helper_builds = root / "exported-supervisor", [], []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd)
+                if cmd[1] == "core-product":
+                    (Path(cmd[3]) / "core-packages").mkdir(parents=True, exist_ok=True)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            class FakeHelpers:
+                def __init__(self, product, prefix, source, work, target=None):
+                    helper_builds.append(("init", target,
+                                          sorted(p.name for p in (prefix / "core-packages").glob("*.hpkg"))))
+
+                def build(self, name, image):
+                    helper_builds.append(("build", name, image))
+                    image.write_bytes(macho)
+
+            buck_map = {
+                mac_native.MAC_COMPILER: "buck-out/hirsel", mac_native.MAC_RUNTIME: "buck-out/libhirsel_core_rt.a",
+                mac_native.LINK_KIT: "buck-out/kit", mac_native.PLACE_PACKAGES: "buck-out/place-packages",
+            }
+            with (patch.object(mac_native, "ROOT", root),
+                  patch.object(mac_native, "buck_outputs", return_value=buck_map) as buck,
+                  patch.object(mac_native.subprocess, "run", side_effect=fake_run),
+                  patch.dict(sys.modules, {"toolchain_programs": type("M", (), {"Helpers": FakeHelpers})})):
+                image = mac_native.export_supervisor(dest)
+            buck.assert_called_once_with(
+                mac_native.MAC_COMPILER, mac_native.MAC_RUNTIME, mac_native.LINK_KIT, mac_native.PLACE_PACKAGES)
+            self.assertEqual(image, dest / "supervisor")
+            self.assertTrue(os.access(image, os.X_OK))
+            self.assertEqual(calls[0][1:3], ["core-product", "--install"])
+            self.assertIn("aarch64-apple-darwin", calls[0])
+            self.assertEqual(calls[1][1:3], ["std-product", "--install"])
+            self.assertEqual(helper_builds, [("init", "aarch64-apple-darwin", ["analytics-1.hpkg"]),
+                                             ("build", "supervisor", dest / "supervisor")])
+            for name, payload, pattern in (("elf", b"\x7fELF" + b"\x00" * 28, "expected an arm64 Mach-O executable"),
+                                           ("short", b"\xcf\xfa\xed\xfe", "incomplete Mach-O header")):
+                bad = root / name
+                bad.write_bytes(payload)
+                with self.assertRaisesRegex(SystemExit, pattern):
+                    mac_native.verify_darwin_macho(bad)
 
     def test_every_suite_selector_exists_in_its_target_crate_and_zero_matches_fail_closed(self):
         def missing_selectors(suites):
@@ -812,16 +960,20 @@ def _rust(rule, name, **attrs):
         self.assertIn("record", cargo_toml["features"])
 
         @contextmanager
-        def fake_cargo_home(env=None):
-            yield dict(os.environ if env is None else env, CARGO_HOME="/tmp/patched-cargo")
-
-        @contextmanager
         def fake_fixtures(*_args, **_kwargs):
             yield {}
 
         for suite_name, suites in (("fast", mac_native.FAST_SUITES), ("full", mac_native.SUITES)):
             with self.subTest(suite=suite_name), tempfile.TemporaryDirectory() as scratch:
-                manifest = Path(scratch) / "native-tests.json"
+                root = Path(scratch)
+                llvm, clang, sdk = _fake_llvm_sdk(root)
+
+                @contextmanager
+                def fake_cargo_home(env=None):
+                    yield dict(os.environ if env is None else env, CARGO_HOME="/tmp/patched-cargo",
+                               LLVM_SYS_231_PREFIX=str(llvm), SDKROOT=str(sdk))
+
+                manifest = root / "native-tests.json"
                 with (patch.object(mac_native, "patched_cargo_home", side_effect=fake_cargo_home),
                       patch.object(mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures),
                       patch.object(mac_native, "cargo_executable",
@@ -836,6 +988,9 @@ def _rust(rule, name, **attrs):
                 ])
                 self.assertEqual(env["RUSTC_BOOTSTRAP"], "1")
                 self.assertIn("-Zsanitizer=address", env["RUSTFLAGS"])
+                self.assertEqual(env["CC"], str(clang.absolute()))
+                self.assertEqual(env["CC_aarch64_apple_darwin"], str(clang.absolute()))
+                self.assertIn(f"-isysroot {sdk} -arch arm64 -fsanitize=address", env["CFLAGS_aarch64_apple_darwin"])
 
 
 if __name__ == "__main__":

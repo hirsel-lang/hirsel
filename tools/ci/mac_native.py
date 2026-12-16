@@ -10,8 +10,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -79,6 +81,7 @@ SUITES = {
 }
 
 ROOT = Path(__file__).resolve().parents[2]
+PINNED_LLVM_PREFIX = ROOT / "tools/buck2/toolchains/llvm-files"
 DRIVER = "hirsel-core-driver"
 DRIVER_DIR = ROOT / "crates" / DRIVER
 CLI_DIR = ROOT / "crates/hirsel-cli"
@@ -116,6 +119,9 @@ COMMAND_DIR = ROOT / "crates" / COMMAND
 LINUX_ONLY = "launcher::laws::cgroup_lifecycle"
 COMPILER_IDENTITY_LAW = "a_link_id_is_not_the_compiler"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
+MAC_COMPILER = "root//:hirsel-cli-bin-hirsel"
+MAC_RUNTIME = "root//:hirsel-core-rt-archives[aarch64-apple-darwin]"
+PLACE_PACKAGES = "root//:place-starter-packages"
 WASMTIME_CRATE = "wasmtime-48.0.10"
 WASMTIME_PATCH = ROOT / "third-party/fixups/wasmtime/checkpoints.py"
 DRIVER_RUNTIMES = {
@@ -289,6 +295,74 @@ def cargo_executable(command, env, *, test):
         return candidates[0]
 
 
+def darwin_sdk_path(base_env):
+    if sdk := base_env.get("SDKROOT"):
+        return sdk
+    try:
+        sdk = subprocess.check_output(
+            ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(
+            f"Unable to locate macOS SDK via xcrun for hirsel-core-rt ASan build: {error}"
+        ) from error
+    if not sdk:
+        raise SystemExit("xcrun returned an empty macOS SDK path for hirsel-core-rt ASan build")
+    return sdk
+
+
+def asan_cc_env(base_env):
+    llvm_prefix = (
+        Path(base_env["LLVM_SYS_231_PREFIX"])
+        if base_env.get("LLVM_SYS_231_PREFIX")
+        else PINNED_LLVM_PREFIX
+    )
+    clang = (llvm_prefix / "bin/clang").absolute()
+    if not clang.is_file():
+        raise SystemExit(
+            f"Missing pinned LLVM clang for hirsel-core-rt ASan build: {clang}; "
+            "run python3 tools/buck2/bootstrap_llvm.py or set LLVM_SYS_231_PREFIX"
+        )
+    sdk = darwin_sdk_path(base_env)
+    extra_cflags = f"-isysroot {shlex.quote(sdk)} -arch arm64 -fsanitize=address"
+    existing_cflags = base_env.get("CFLAGS_aarch64_apple_darwin", "").strip()
+    cflags = f"{existing_cflags} {extra_cflags}".strip() if existing_cflags else extra_cflags
+    return {
+        "CC": str(clang),
+        "CC_aarch64_apple_darwin": str(clang),
+        "SDKROOT": sdk,
+        "CFLAGS_aarch64_apple_darwin": cflags,
+    }
+
+
+def resolve_supervisor_dir(supervisor_dir=None, *, default_dir=None, env=None):
+    environ = os.environ if env is None else env
+    if supervisor_dir is not None:
+        candidate = Path(supervisor_dir)
+    elif env_dir := environ.get("HIRSEL_TEST_SUPERVISOR"):
+        candidate = Path(env_dir)
+    elif default_dir is not None:
+        candidate = Path(default_dir)
+    else:
+        raise SystemExit(
+            "Missing Darwin supervisor directory for HIRSEL_TEST_SUPERVISOR; "
+            "pass --supervisor <dir> or set HIRSEL_TEST_SUPERVISOR"
+        )
+    if not candidate.is_dir():
+        raise SystemExit(
+            f"Missing Darwin supervisor directory: {candidate}; "
+            "pass --supervisor <dir> or set HIRSEL_TEST_SUPERVISOR"
+        )
+    resolved = candidate.resolve(strict=True)
+    binary = resolved / "supervisor"
+    if not binary.is_file():
+        raise SystemExit(
+            f"Missing Darwin supervisor binary: {binary}; "
+            "build the supervisor helper before running hirsel-cli-launcher tests"
+        )
+    return resolved
+
+
 def build(destination, suites=SUITES, *, mapped_srcs_dir=None):
     harnesses = {}
     with (patched_cargo_home(os.environ) as base_env,
@@ -300,6 +374,7 @@ def build(destination, suites=SUITES, *, mapped_srcs_dir=None):
                 command.extend(["--features", "record", "--target=aarch64-apple-darwin"])
                 env["RUSTC_BOOTSTRAP"] = "1"
                 env["RUSTFLAGS"] = f"{env.get('RUSTFLAGS', '')} -Zsanitizer=address"
+                env.update(asan_cc_env(env))
             harnesses[package] = cargo_executable(command, env, test=True)
     destination.write_text(json.dumps(harnesses) + "\n")
 
@@ -310,15 +385,25 @@ def one_pass(output):
         r"ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;.*", summary[0]) is not None
 
 
-def run(source, suites=SUITES):
+def run(source, suites=SUITES, *, supervisor_dir=None):
     binaries = json.loads(source.read_text())
+    needs_supervisor = "hirsel-cli-launcher" in suites
+    resolved_supervisor = None
+    if needs_supervisor or supervisor_dir is not None:
+        resolved_supervisor = resolve_supervisor_dir(
+            supervisor_dir,
+            default_dir=source.resolve().parent / "supervisor",
+        )
     failures = []
     for package, (_, cases) in suites.items():
+        case_env = None
+        if package == "hirsel-cli-launcher" and resolved_supervisor is not None:
+            case_env = dict(os.environ, HIRSEL_TEST_SUPERVISOR=str(resolved_supervisor))
         for case in cases:
             print(f"{package}: {case}", flush=True)
             try:
                 result = subprocess.run([binaries[package], "--exact", case, "--nocapture"],
-                                        stdout=subprocess.PIPE, text=True, timeout=300)
+                                        stdout=subprocess.PIPE, text=True, timeout=300, env=case_env)
                 print(result.stdout, end="", flush=True)
                 if result.returncode == 0 and one_pass(result.stdout):
                     continue
@@ -328,6 +413,54 @@ def run(source, suites=SUITES):
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"failures={json.dumps(failures)}", file=output)
     return bool(failures)
+
+
+def verify_darwin_macho(path):
+    with path.open("rb") as stream:
+        header = stream.read(32)
+    if len(header) != 32:
+        raise SystemExit(f"{path}: incomplete Mach-O header")
+    magic, cpu, _, kind = struct.unpack_from("<IiiI", header)
+    if (magic, cpu, kind) != (0xFEEDFACF, 0x0100000C, 2):
+        raise SystemExit(f"{path}: expected an arm64 Mach-O executable")
+
+
+def export_supervisor(destination):
+    built = buck_outputs(MAC_COMPILER, MAC_RUNTIME, LINK_KIT, PLACE_PACKAGES)
+    compiler = (ROOT / built[MAC_COMPILER]).resolve()
+    runtime = (ROOT / built[MAC_RUNTIME]).resolve()
+    kit = (ROOT / built[LINK_KIT]).resolve()
+    packages = (ROOT / built[PLACE_PACKAGES]).resolve()
+    target = "aarch64-apple-darwin"
+    sys.path.insert(0, str(ROOT / "tools/toolchain-dist"))
+    import toolchain_programs
+
+    destination.mkdir(parents=True, exist_ok=True)
+    image = destination / "supervisor"
+    with tempfile.TemporaryDirectory(prefix="hirsel-mac-supervisor-") as scratch:
+        work = Path(scratch)
+        prefix = work / "prefix"
+        subprocess.run(
+            [compiler, "core-product", "--install", prefix, "--runtime", runtime,
+             "--target", target, "--link-kit", kit],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [compiler, "std-product", "--install", prefix],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        for package in packages.glob("*.hpkg"):
+            shutil.copyfile(package, prefix / "core-packages" / package.name)
+        toolchain_programs.Helpers(
+            ROOT / "tools/toolchain-dist/product.hcfg",
+            prefix,
+            ROOT / "core/programs/platform",
+            work / "helper",
+            target=target,
+        ).build("supervisor", image)
+    verify_darwin_macho(image)
+    image.chmod(0o755)
+    return image
 
 
 def export_mapped_srcs(destination, *, rules_path=RUST_RULES):
@@ -776,11 +909,12 @@ def run_driver(source, inputs, shard=0, shards=1):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("build", "run", "export-driver-inputs", "export-mapped-srcs",
-                                            "build-driver-part", "build-driver", "run-driver"))
+                                            "export-supervisor", "build-driver-part", "build-driver", "run-driver"))
     parser.add_argument("path", type=Path)
     parser.add_argument("inputs", type=Path, nargs="?")
     parser.add_argument("--release-runtimes", type=Path)
     parser.add_argument("--mapped-srcs", type=Path)
+    parser.add_argument("--supervisor", type=Path)
     parser.add_argument("--part")
     parser.add_argument("--parts", type=Path)
     parser.add_argument("--fast", action="store_true")
@@ -798,6 +932,8 @@ def main():
         parser.error("--release-runtimes requires export-driver-inputs --part runtimes")
     if args.mapped_srcs is not None and args.command not in ("build", "build-driver-part"):
         parser.error("--mapped-srcs requires build or build-driver-part")
+    if args.supervisor is not None and args.command != "run":
+        parser.error("--supervisor requires run")
     if args.fast and args.command not in ("build", "run"):
         parser.error("--fast requires build or run")
     if not 0 <= args.shard < args.shards:
@@ -806,11 +942,13 @@ def main():
         case "build":
             build(args.path, FAST_SUITES if args.fast else SUITES, mapped_srcs_dir=args.mapped_srcs)
         case "run":
-            return run(args.path, FAST_SUITES if args.fast else SUITES)
+            return run(args.path, FAST_SUITES if args.fast else SUITES, supervisor_dir=args.supervisor)
         case "export-driver-inputs":
             export_driver_inputs(args.path, args.part, args.release_runtimes)
         case "export-mapped-srcs":
             export_mapped_srcs(args.path)
+        case "export-supervisor":
+            export_supervisor(args.path)
         case "build-driver-part":
             build_driver_part(args.path, args.part, mapped_srcs_dir=args.mapped_srcs)
         case "build-driver":
