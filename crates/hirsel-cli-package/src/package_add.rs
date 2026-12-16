@@ -21,7 +21,187 @@ use std::path::{Path, PathBuf};
 mod batch;
 pub(crate) mod consent;
 pub mod edit;
-pub(crate) mod git;
+pub(crate) mod git {
+    use super::Failure;
+    use hirsel_core_ids::encoding;
+    use hirsel_pkg::package_content::Root;
+    use hirsel_pkg::package_manifest::GitSource;
+    use hirsel_pkg_registry::package_git::{Budget, Remote, list_refs};
+    use hirsel_pkg_registry::package_sources::PackageSources;
+
+    pub(crate) struct Request {
+        pub(crate) url: String,
+        pub(crate) dir: Option<String>,
+        pub(crate) reference: Option<String>,
+    }
+
+    fn run(facts: Vec<u8>) -> Result<Vec<u8>, Failure> {
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.git-source.v1",
+            include_bytes!(concat!("../git-source.", "ir")),
+            include_bytes!(concat!("../git-source.", "digest")),
+            facts,
+        )
+        .map_err(|error| -> Failure { error.into() })?;
+        match bytes.split_first() {
+            Some((0, payload)) => Ok(payload.to_vec()),
+            Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
+            Some((2, message)) => Err(super::options::refused(std::str::from_utf8(message)?)),
+            _ => Err("invalid git source result".into()),
+        }
+    }
+
+    fn decode_request(payload: &[u8]) -> Result<Request, Failure> {
+        let (url, dir, reference) = encoding::read_fixed(payload)?;
+        Ok(Request {
+            url,
+            dir,
+            reference,
+        })
+    }
+
+    impl Request {
+        pub(super) fn parse_git(text: &str) -> Result<Self, Failure> {
+            decode_request(&run(encoding::encode_fixed(&(0u8, text))?)?)
+        }
+
+        pub(super) fn parse_path(text: &str) -> Result<Self, Failure> {
+            decode_request(&run(encoding::encode_fixed(&(1u8, text))?)?)
+        }
+
+        pub(super) fn parse_github(text: &str) -> Result<Self, Failure> {
+            decode_request(&run(encoding::encode_fixed(&(2u8, text))?)?)
+        }
+
+        pub(super) fn located(&self, cwd: &std::path::Path) -> Result<Self, Failure> {
+            let Some(path) = self.url.strip_prefix("file://") else {
+                return Ok(Self {
+                    url: self.url.clone(),
+                    dir: self.dir.clone(),
+                    reference: self.reference.clone(),
+                });
+            };
+            let (top, below) = hirsel_pkg_registry::package_git::local::locate(&cwd.join(path))?;
+            let top = top
+                .to_str()
+                .ok_or_else(|| format!("{} is not UTF-8", top.display()))?;
+            decode_request(&run(encoding::encode_fixed(&(
+                3u8,
+                top,
+                below,
+                &self.dir,
+                &self.reference,
+            ))?)?)
+        }
+
+        pub(super) fn resolve(
+            &self,
+            store: &PackageSources,
+            budget: &mut Budget,
+        ) -> Result<(GitSource, Option<Remote>, Option<String>), Failure> {
+            let plan = run(encoding::encode_fixed(&(4u8, &self.reference))?)?;
+            let (rev, name, remote, chose) = match plan.split_first() {
+                Some((0, payload)) => (encoding::read_fixed(payload)?, None, None, None),
+                Some((1, payload)) => {
+                    let candidates: Vec<String> = encoding::read_fixed(payload)?;
+                    let (remote, listed) = list_refs(store, &self.url, &candidates, budget)
+                        .map_err(|failure| failure.explain_after("", &self.url))?;
+                    let rows: Vec<_> = listed
+                        .iter()
+                        .map(|e| {
+                            (
+                                e.name.as_str(),
+                                e.peeled.unwrap_or(e.id).to_string(),
+                                e.symref.as_deref(),
+                            )
+                        })
+                        .collect();
+                    let (rev, name, chose): (String, String, Option<String>) =
+                        encoding::read_fixed(&run(encoding::encode_fixed(&(
+                            5u8,
+                            &self.url,
+                            &self.reference,
+                            &candidates,
+                            &rows,
+                        ))?)?)?;
+                    (rev, Some(name), Some(remote), chose)
+                }
+                _ => return Err("invalid git resolve plan".into()),
+            };
+            Ok((
+                GitSource {
+                    url: self.url.clone(),
+                    rev,
+                    dir: self.dir.clone(),
+                    reference: name,
+                },
+                remote,
+                chose,
+            ))
+        }
+    }
+
+    pub(super) fn check_moved(
+        alias: &str,
+        bound: &GitSource,
+        bound_root: Root,
+        fetched: &GitSource,
+        fetched_root: Root,
+    ) -> Result<(), Failure> {
+        run(encoding::encode_fixed(&(
+            6u8,
+            alias,
+            &bound.url,
+            &bound.dir,
+            &bound.rev,
+            &bound.reference,
+            bound_root.to_string(),
+            &fetched.url,
+            &fetched.dir,
+            &fetched.rev,
+            &fetched.reference,
+            fetched_root.to_string(),
+        ))?)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sealed_git_source_parses_and_checks_moved() {
+            let req =
+                Request::parse_github("github:hirsel-lang/pkg/sub@main").expect("valid github");
+            assert_eq!(req.url, "https://github.com/hirsel-lang/pkg");
+            assert_eq!(req.dir.as_deref(), Some("sub"));
+            assert_eq!(req.reference.as_deref(), Some("main"));
+
+            let err = Request::parse_git("git+ssh://example.com/repo")
+                .err()
+                .expect("ssh scheme must be refused");
+            assert!(
+                err.to_string()
+                    .contains("the scheme \"ssh\" is not https or file")
+            );
+
+            let bound = GitSource {
+                url: "https://example.com/repo".into(),
+                rev: "0123456789abcdef0123456789abcdef01234567".into(),
+                dir: None,
+                reference: Some("refs/tags/v1".into()),
+            };
+            let fetched = GitSource {
+                rev: "fedcba9876543210fedcba9876543210fedcba98".into(),
+                ..bound.clone()
+            };
+            let moved = check_moved("dep", &bound, Root([0u8; 32]), &fetched, Root([1u8; 32]))
+                .err()
+                .expect("moved tag must fail");
+            assert!(moved.to_string().contains("refs/tags/v1 moved:"));
+        }
+    }
+}
 #[cfg(test)]
 mod laws_registry;
 pub(crate) mod options;

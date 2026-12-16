@@ -278,7 +278,7 @@ def _rust(rule, name, component = None, **attrs):
     programs = {
         "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map"],
         "crates/hirsel-core-driver/src/lib.rs": ["module-plan", "release-partition", "std-record-select", "std-side-select", "launch-config"],
-        "crates/hirsel-cli-package/src/lib.rs": ["package-report"],
+        "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source"],
         "crates/hirsel-cli-launcher/src/lib.rs": ["aws-endpoint", "fleet-settings", "sizing-evidence", "suggestions"],
         "crates/hirsel-cli/src/lib.rs": ["app-image", "submission", "diagnostic", "doc-examples", "lean-bindings", "foreign-header", "interface-view", "internal-route", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
         "crates/hirsel-worker/src/main.rs": ["submission", "registry"],
