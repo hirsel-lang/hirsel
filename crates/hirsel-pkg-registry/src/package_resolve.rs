@@ -923,37 +923,6 @@ impl Resolution {
         pins::fetch_workspace_dependencies(self, offline)
     }
 
-    pub fn pack_checks<'a>(&'a self, selected: &'a Id) -> Vec<&'a Id> {
-        let members = &self.workspace.members;
-        let mut dependents: BTreeMap<&Id, Vec<&Id>> = BTreeMap::new();
-        for (id, member) in members {
-            for (dependency, _) in member.resolution_edges() {
-                dependents.entry(dependency).or_default().push(id);
-            }
-        }
-        for (id, root) in &self.published {
-            if members.contains_key(id) {
-                continue;
-            }
-            for (dependency, _) in self.libraries[root].content.bindings.values() {
-                dependents.entry(dependency).or_default().push(id);
-            }
-        }
-        let mut reached = BTreeSet::new();
-        let mut pending = vec![selected];
-        while let Some(id) = pending.pop() {
-            if reached.insert(id)
-                && let Some(parents) = dependents.get(id)
-            {
-                pending.extend(parents);
-            }
-        }
-        reached.remove(selected);
-        std::iter::once(selected)
-            .chain(reached.into_iter().filter(|id| members.contains_key(*id)))
-            .collect()
-    }
-
     pub fn checked_member_root(&self, id: &Id) -> Option<Root> {
         self.encoded.get(id).map(|(root, _)| *root)
     }

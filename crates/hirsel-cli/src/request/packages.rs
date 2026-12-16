@@ -319,56 +319,54 @@ pub(super) fn run(
             .iter()
             .find(|spec| spec.name == "check")
             .unwrap();
-        for member in resolution.pack_checks(&selected) {
-            let manifest = &resolution.workspace.members[member].manifest_path;
-            let (resolved, checked_id, directory) = match &example {
-                Some((resolved, id, example)) if member == &selected => (resolved, id, *example),
-                _ => (&resolution, member, manifest.parent().unwrap()),
+        let manifest = &resolution.workspace.members[&selected].manifest_path;
+        let (resolved, checked_id, directory) = match &example {
+            Some((resolved, id, example)) => (resolved, id, *example),
+            None => (&resolution, &selected, manifest.parent().unwrap()),
+        };
+        let checked = (|| {
+            let app = resolved.package_dir(
+                checked_id,
+                false,
+                hirsel_core_driver::installation::installed_packages,
+            )?;
+            let invocation = Request {
+                command: check,
+                options: (invocation.options.iter())
+                    .filter(|option| !matches!(option, Opt::ClosedExample(_)))
+                    .cloned()
+                    .collect(),
+                positional: Some(directory.to_str().unwrap().to_owned()),
+                arguments: Vec::new(),
+                typed: Vec::new(),
             };
-            let checked = (|| {
-                let app = resolved.package_dir(
-                    checked_id,
-                    false,
-                    hirsel_core_driver::installation::installed_packages,
-                )?;
-                let invocation = Request {
-                    command: check,
-                    options: (invocation.options.iter())
-                        .filter(|option| !matches!(option, Opt::ClosedExample(_)))
-                        .cloned()
-                        .collect(),
-                    positional: Some(directory.to_str().unwrap().to_owned()),
-                    arguments: Vec::new(),
-                    typed: Vec::new(),
-                };
-                run_compiler_request(
-                    compiler,
-                    invocation,
-                    check.name,
-                    OutputKind::Executable,
-                    false,
-                    None,
-                    None,
-                    PackageInput::Captured(app),
-                    remote.clone(),
-                    Default::default(),
-                    None,
-                    None,
-                    None,
-                )
-            })();
-            match checked {
-                Ok(Outcome::Exit(0)) => (),
-                other => {
-                    if let Err(error) = other {
-                        launch::report_request_error(error.as_ref());
-                    }
-                    return Err(format!(
-                        "pack: {} does not check; nothing was written",
-                        manifest.display()
-                    )
-                    .into());
+            run_compiler_request(
+                compiler,
+                invocation,
+                check.name,
+                OutputKind::Executable,
+                false,
+                None,
+                None,
+                PackageInput::Captured(app),
+                remote.clone(),
+                Default::default(),
+                None,
+                None,
+                None,
+            )
+        })();
+        match checked {
+            Ok(Outcome::Exit(0)) => (),
+            other => {
+                if let Err(error) = other {
+                    launch::report_request_error(error.as_ref());
                 }
+                return Err(format!(
+                    "pack: {} does not check; nothing was written",
+                    manifest.display()
+                )
+                .into());
             }
         }
         let (bytes, archive) = resolution.make_archive(&selected)?;

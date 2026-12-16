@@ -200,14 +200,30 @@ fn package_l40_pack_checks_before_publishing() {
     };
     refused("lib", "json.hirsel");
 
+    let (status, stdout, stderr) = law.run(&["pack", "work/middle", "--output", "middle.hpkg"]);
+    assert_eq!(status, Some(2), "{stdout}\n{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("json.hirsel") && stderr.contains("bool") && stderr.contains("u64"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.ends_with(
+            "hirsel: pack: work/middle/hirsel.hcfg does not check; nothing was written\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!law.path("middle.hpkg").exists());
+    assert!(!law.path("work/hirsel.lock").exists());
+    law.empty_store();
+
     law.write("work/lib/json.hirsel", PACKAGE_X_SOURCE);
     law.write("work/app/app.hirsel", "pub fn answer() -> u64 { true }\n");
-    refused("app", "app.hirsel");
-    law.write("work/app/app.hirsel", app_source);
     assert_eq!(
         PackageLaw::pass(pack()),
         format!("fixture.test/json@1 1.0.0 {PACKAGE_X}\n")
     );
+    law.write("work/app/app.hirsel", app_source);
     assert!(law.path("out.hpkg").is_file());
     assert!(law.path(&package_entry("packages", PACKAGE_X)).is_file());
 

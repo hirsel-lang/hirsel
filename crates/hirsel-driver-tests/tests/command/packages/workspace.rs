@@ -100,3 +100,87 @@ fn a_workspace_member_that_fails_check_fails_alone_and_the_rest_build() {
     err += &format!("hirsel: members that failed: bad (exit {code})\n");
     assert_eq!((status, stdout, stderr), (Some(code), out, err));
 }
+
+#[test]
+fn pack_checks_only_target_member_production_closure() {
+    let law = PackageLaw::new();
+    law.write(
+        "work/hirsel.hcfg",
+        "pkg_v1.Workspace(members: [\"member_a\", \"member_b\", \"member_c\", \"member_d\"])\n",
+    );
+    law.library(
+        "work/member_a",
+        "fixture.test/member_a",
+        "1.0.0",
+        "pub fn ok() -> u64 { 42 }\n",
+        "dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))],",
+    );
+    law.library(
+        "work/member_b",
+        "fixture.test/member_b",
+        "1.0.0",
+        "pub fn broken() -> u64 { true }\n",
+        "",
+    );
+    law.library(
+        "work/member_c",
+        "fixture.test/member_c",
+        "1.0.0",
+        "pub fn uses_b() -> u64 { member_b.broken() }\n",
+        "dependencies: [(\"member_b\", Path(package: \"fixture.test/member_b\", major: 1, path: \"../member_b\", authority: []))],",
+    );
+    law.library(
+        "work/member_d",
+        "fixture.test/member_d",
+        "1.0.0",
+        "pub fn broken_dependent() -> u64 { true }\n",
+        "dependencies: [(\"member_a\", Path(package: \"fixture.test/member_a\", major: 1, path: \"../member_a\", authority: []))],",
+    );
+
+    PackageLaw::pass(law.run(&["lock", "work"]));
+    assert!(law.path("work/hirsel.lock").is_file());
+
+    let packed = PackageLaw::pass(law.run(&[
+        "pack",
+        "work/member_a",
+        "--locked",
+        "--offline",
+        "--output",
+        "member_a.hpkg",
+    ]));
+    assert!(
+        packed.starts_with("fixture.test/member_a@1 1.0.0 "),
+        "{packed}"
+    );
+    let archive =
+        hirsel_pkg::package_content::PackageArchive::open(&law.path("member_a.hpkg"), true)
+            .expect("member_a.hpkg should decode as a valid archive");
+    assert_eq!(
+        archive.entries[&archive.head].content.id.to_string(),
+        "fixture.test/member_a@1"
+    );
+
+    for (member, out) in [("member_b", "member_b.hpkg"), ("member_c", "member_c.hpkg")] {
+        let (status, stdout, stderr) = law.run(&[
+            "pack",
+            &format!("work/{member}"),
+            "--locked",
+            "--offline",
+            "--output",
+            out,
+        ]);
+        assert_eq!(status, Some(2), "{member}: {stdout}\n{stderr}");
+        assert!(stdout.is_empty(), "{member}: {stdout}");
+        assert!(
+            stderr.contains("member_b.hirsel") && stderr.contains("bool") && stderr.contains("u64"),
+            "{member}: {stderr}"
+        );
+        assert!(
+            stderr.ends_with(&format!(
+                "hirsel: pack: work/{member}/hirsel.hcfg does not check; nothing was written\n"
+            )),
+            "{member}: {stderr}"
+        );
+        assert!(!law.path(out).exists(), "{out} must not be written");
+    }
+}
