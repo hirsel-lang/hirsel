@@ -195,6 +195,7 @@ fn main() -> io::Result<()> {
             "eval_desk_package" => "hirsel.eval-desk-package.v1",
             "eval_replay" => "hirsel.eval-replay.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
+            "foreign_imports" => "hirsel.foreign-imports.v1",
             "interface_view" => "hirsel.interface-view.v1",
             "request_envelope" => "hirsel.request-envelope.v1",
             "rebind_plan" => "hirsel.rebind-plan.v1",

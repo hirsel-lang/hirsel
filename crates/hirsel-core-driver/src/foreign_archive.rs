@@ -1,6 +1,7 @@
 //! Validate a sealed archive's own objects before any use as a link input.
 use crate::code_admission::AdmissionError;
-use hirsel_core_ids::{ContentHash, DefPath};
+use crate::tool_inputs::{LinkRecipe, system::SystemSymbol};
+use hirsel_core_ids::{ContentHash, DefPath, encoding};
 use hirsel_core_ir::decode::{Debit, DecodeBudget};
 use hirsel_core_ir::release_recipe::{ForeignLeaf, ObjectRef};
 use hirsel_core_resolve::ForeignArchiveCapture;
@@ -9,7 +10,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod contained;
-mod imports;
+#[cfg(test)]
+mod imports {
+    mod tests;
+}
 pub mod late_load;
 #[cfg(test)]
 mod macho;
@@ -52,9 +56,7 @@ pub(crate) fn select<'a>(
 }
 
 pub(crate) use hirsel_code_admission::foreign::seal;
-use hirsel_code_admission::foreign::{
-    ArchiveInputs, c_name, collision, context, elf_version, refuse,
-};
+use hirsel_code_admission::foreign::{ArchiveInputs, c_name, collision, context, elf_version};
 
 #[derive(Default)]
 pub struct LinkArchives {
@@ -189,4 +191,125 @@ pub(crate) fn recipe_binaries(
         )?
         .binaries
     })
+}
+
+impl ForeignDefinitions<'_> {
+    pub(crate) fn check_tool_inputs(
+        &mut self,
+        runtime: &Path,
+        recipe: &LinkRecipe,
+    ) -> Result<(), AdmissionError> {
+        if self.0.rows.is_empty() {
+            return Ok(());
+        }
+        self.check_link_input(&std::fs::read(runtime)?, "the runtime")?;
+        for input in recipe_binaries(recipe, self.0.macho)? {
+            self.check_input(
+                &std::fs::read(&input)?,
+                &format!("link input {}", input.display()),
+                false,
+            )?;
+        }
+        for (library, symbols) in self.system_lists(recipe) {
+            for name in symbols.keys() {
+                let (name, _) = elf_version(name.as_bytes(), self.0.macho);
+                if let Some(&archive) = self.0.defined.get(name) {
+                    return Err(collision(
+                        name,
+                        archive,
+                        &format!("link input {library}"),
+                        self.0.macho,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_link_input(
+        &mut self,
+        bytes: &[u8],
+        label: &str,
+    ) -> Result<(), AdmissionError> {
+        self.check_input(bytes, label, true)
+    }
+
+    fn check_input(
+        &mut self,
+        bytes: &[u8],
+        label: &str,
+        resolve_imports: bool,
+    ) -> Result<(), AdmissionError> {
+        hirsel_native_link::input_definitions(bytes, &mut |name| {
+            let (base, _) = elf_version(name, self.0.macho);
+            if let Some(&archive) = self.0.defined.get(base) {
+                return Err(collision(base, archive, label, self.0.macho));
+            }
+            if resolve_imports {
+                self.0.unresolved.remove(name);
+            }
+            Ok(())
+        })
+        .ok_or_else(|| {
+            AdmissionError::Refused(format!("FFI-3: cannot read symbol definitions of {label}"))
+        })?
+    }
+
+    fn system_lists<'a>(
+        &self,
+        recipe: &'a LinkRecipe,
+    ) -> impl Iterator<Item = (&'a str, &'a BTreeMap<String, SystemSymbol>)> {
+        let base = if self.0.macho { "libSystem" } else { "glibc" };
+        let base_symbols: &BTreeMap<_, _> = &recipe.system.base;
+        std::iter::once((base, base_symbols)).chain(
+            recipe
+                .system
+                .libraries
+                .iter()
+                .map(|(name, library)| (name.as_str(), &library.symbols)),
+        )
+    }
+
+    pub(crate) fn check_imports(&self, recipe: &LinkRecipe) -> Result<(), AdmissionError> {
+        let mut symbols = BTreeMap::new();
+        let mut archives = Vec::new();
+        for &(archive, origin, system) in &self.0.rows {
+            let label = context(origin.object, origin.module, &recipe.target, origin.path);
+            let mut members = Vec::new();
+            for member in &archive.members {
+                let mut imports = Vec::new();
+                for import in &member.imports {
+                    if self.0.unresolved.contains(import.name.as_slice()) {
+                        let (base, version) = elf_version(&import.name, self.0.macho);
+                        symbols.entry(base).or_insert_with(Vec::new);
+                        imports.push((base, c_name(base, self.0.macho), version, import.kind));
+                    }
+                }
+                members.push((&member.name, imports));
+            }
+            archives.push((label, system, members));
+        }
+        // Keep every spelling and owner of a requested base in system-list order.
+        for (index, (library, entries)) in self.system_lists(recipe).enumerate() {
+            for (name, entry) in entries {
+                let (base, spelling) = elf_version(name.as_bytes(), self.0.macho);
+                if let Some(rows) = symbols.get_mut(base) {
+                    rows.push((index == 0, library, spelling, entry));
+                }
+            }
+        }
+        let reply = hirsel_core_eval::validate::run_program(
+            "hirsel.foreign-imports.v1",
+            include_bytes!(concat!("../foreign-imports.", "ir")),
+            include_bytes!(concat!("../foreign-imports.", "digest")),
+            encoding::encode_fixed(&(symbols, archives))?,
+        )
+        .map_err(AdmissionError::Refused)?;
+        match reply.as_slice() {
+            [0] => Ok(()),
+            _ => Err(AdmissionError::Refused(
+                String::from_utf8_lossy(&reply).into_owned(),
+            )),
+        }
+    }
 }

@@ -277,7 +277,7 @@ def _rust(rule, name, component = None, **attrs):
     root = attrs.get("crate_root", "")
     programs = {
         "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map"],
-        "crates/hirsel-core-driver/src/lib.rs": ["module-plan", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config"],
+        "crates/hirsel-core-driver/src/lib.rs": ["module-plan", "foreign-imports", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config"],
         "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-add-options", "package-consent"],
         "crates/hirsel-cli-launcher/src/lib.rs": ["aws-endpoint", "fleet-settings", "net-allowances", "sizing-evidence", "source-tree", "suggestions", "operator-preview", "tape-report", "tape-verdict"],
         "crates/hirsel-cli/src/lib.rs": ["app-image", "submission", "dev-classes", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "lean-bindings", "lean-audit", "lean-syntax", "foreign-header", "interface-view", "internal-route", "request-envelope", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "environment-plan", "compute-parity-plan", "compiler-flags-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
