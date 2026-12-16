@@ -3,6 +3,7 @@
 //! resident worker or shared store participates in this check.
 use hirsel_core_check::{CheckRequest, Driver, LibraryInput, Meter, package};
 use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath, encoding};
+use hirsel_core_ir::{FuncId, Module};
 use hirsel_core_layout::{BuildTarget, Target};
 use hirsel_core_resolve::{CorpusManifest, PackageManifest};
 use std::io;
@@ -26,11 +27,48 @@ fn modules(
     )
 }
 
+fn verifier() -> io::Result<[u8; 32]> {
+    let mut sha = hirsel_core_ids::sha256::Sha256Writer::default();
+    io::copy(
+        &mut std::fs::File::open(std::env::current_exe()?)?,
+        &mut sha,
+    )?;
+    Ok(sha.finish())
+}
+
+fn seal_evaluator(bytes: &[u8]) -> io::Result<ContentHash> {
+    let mut rest = bytes;
+    for name in ["document", "rule"] {
+        let ((_, module), tail) = encoding::read_compact_prefix::<(FuncId, Module)>(rest)?;
+        hirsel_core_ir::wf::module(&module)
+            .map_err(|why| io::Error::other(format!("{name}: {why}")))?;
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(io::Error::other("trailing evaluator bytes"));
+    }
+    Ok(ContentHash::of_parts(
+        "hirsel.verified-evaluator.v1",
+        [verifier()?.as_slice(), bytes],
+    ))
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [sources, output, digest, program, scratch] = args.as_slice() else {
+    if let [flag, output] = args.as_slice()
+        && flag == "--verifier"
+    {
+        return std::fs::write(output, verifier()?);
+    }
+    if let [flag, package, output] = args.as_slice()
+        && flag == "--seal-evaluator"
+    {
+        let seal = seal_evaluator(&std::fs::read(package)?)?;
+        return std::fs::write(output, seal.0);
+    }
+    let [sources, output, program, digest @ .., scratch] = args.as_slice() else {
         return Err(io::Error::other(
-            "expected staged sources, output, digest, program and work directory",
+            "expected staged sources, output, program, optional digest and work directory",
         ));
     };
     let sources = Path::new(sources);
@@ -51,7 +89,7 @@ fn main() -> io::Result<()> {
         PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
     ];
     let (worker, entry);
-    let (domain, roots): (&str, &[&str]) = if program == "registry" {
+    let (domain, roots): (Option<&str>, &[&str]) = if program == "registry" {
         packages.insert(
             0,
             modules(
@@ -66,7 +104,7 @@ fn main() -> io::Result<()> {
             ),
         );
         (
-            "hirsel.registry-check.v2",
+            Some("hirsel.registry-check.v2"),
             &["hirsel.ai/registry_check@1/manifest/worker"],
         )
     } else if program == "evaluator" {
@@ -108,7 +146,7 @@ fn main() -> io::Result<()> {
             ),
         );
         (
-            "hirsel.closed-evaluator.v1",
+            None,
             &[
                 "hirsel.ai/guest_eval@1/evaluator/document",
                 "hirsel.ai/guest_eval@1/evaluator/rule",
@@ -153,7 +191,7 @@ fn main() -> io::Result<()> {
         );
         worker = format!("hirsel.ai/guest_eval@1/{name}/worker");
         entry = [worker.as_str()];
-        (domain, &entry)
+        (Some(domain), &entry)
     };
     let inputs = CorpusManifest {
         core: package("core"),
@@ -187,5 +225,11 @@ fn main() -> io::Result<()> {
         encoding::write_compact_vec(&mut bytes, &(entry, &module))?;
     }
     std::fs::write(output, &bytes)?;
-    std::fs::write(digest, ContentHash::of_parts(domain, [&bytes[..]]).0)
+    match (domain, digest) {
+        (None, []) => Ok(()),
+        (Some(domain), [path]) => {
+            std::fs::write(path, ContentHash::of_parts(domain, [&bytes[..]]).0)
+        }
+        _ => Err(io::Error::other("wrong digest outputs for closed program")),
+    }
 }

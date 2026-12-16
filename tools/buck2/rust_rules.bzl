@@ -15,6 +15,7 @@ CARGO_TARGET_TMPDIR and CARGO_BIN_EXE_<name>.
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
 load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PACK_CASE_FILES", "PACK_RECIPE_FILES", "PACK_SUITE", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES")
+load(":evaluator.bzl", "evaluator_packages")
 load(":exec_sizes.bzl", "COMPILE_CLASSES", "COMPILE_REQUESTS")
 load(":leaf_timeouts.bzl", "LEAF_TIMEOUTS_S", "LEAF_TIMEOUT_DEFAULT_S")
 load(":profile.bzl", "runtime_profile_flags", "workspace_profile_flags")
@@ -295,7 +296,8 @@ def _rust(rule, name, component = None, **attrs):
             "root//tools/buck2:eval_generator": {},
             "DEFAULT": {
                 "//:eval-package": "crates/hirsel-core-eval/evaluator.ir",
-                "//:eval-package[digest]": "crates/hirsel-core-eval/evaluator.digest",
+                "//:eval-package[seal]": "crates/hirsel-core-eval/evaluator.seal",
+                "//:eval-package[verifier]": "crates/hirsel-core-eval/evaluator.verifier",
             },
         })
         attrs["rustc_flags"] = attrs["rustc_flags"] + select({
@@ -349,30 +351,6 @@ def dist_link_probe(name, crate_root, srcs):
         visibility = ["PUBLIC"],
     )
 
-def _eval_package_impl(ctx):
-    tree = ctx.actions.symlinked_dir("inputs", {src.short_path: src for src in ctx.attrs.sources})
-    package = ctx.actions.declare_output("evaluator.ir")
-    digest = ctx.actions.declare_output("evaluator.digest")
-    ctx.actions.run(
-        cmd_args("/bin/sh", "-ec", SCRATCH_SH + 'exec "$@" "$scratch"', "sh",
-                 ctx.attrs.producer[DefaultInfo].default_outputs[0], tree,
-                 package.as_output(), digest.as_output(), ctx.attrs.program),
-        category = "closed_evaluator",
-        env = {"HIRSEL_NO_RESIDENT": "1", "HIRSEL_JOBS": "1"},
-    )
-    return [DefaultInfo(default_output = package, sub_targets = {
-        "digest": [DefaultInfo(default_output = digest)],
-    })]
-
-_eval_package = rule(
-    impl = _eval_package_impl,
-    attrs = {
-        "program": attrs.string(default = "evaluator"),
-        "producer": attrs.transition_dep(cfg = "root//tools/buck2:eval_transition"),
-        "sources": attrs.list(attrs.source()),
-    },
-)
-
 def _eval_producer(deps):
     source = "crates/hirsel-core-check/tools/evaluator.rs"
     native.rust_binary(
@@ -388,29 +366,7 @@ def _eval_producer(deps):
         exec_compatible_with = _compile_constraints("eval-package-producer"),
         target_compatible_with = ["root//tools/buck2:eval_generator"],
     )
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "compute_map", "diagnostic", "foreign_header", "interface_view", "suggestions", "test_report", "package_report", "release_manifest"]}
-    common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
-    std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
-    tests = ["core/core/tests/**", "core/std/tests/**"]
-    _eval_package(
-        name = "eval-package",
-        producer = ":eval-package-producer",
-        sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel"] + workers.values()),
-    )
-    for name, source in workers.items():
-        inputs = common + [source] + (std if name in ["interface_view", "suggestions", "test_report", "package_report", "release_manifest"] else [])
-        _eval_package(
-            name = name.replace("_", "-") + "-package",
-            program = name,
-            producer = ":eval-package-producer",
-            sources = native.glob(inputs, exclude = tests),
-        )
-    _eval_package(
-        name = "registry-package",
-        program = "registry",
-        producer = ":eval-package-producer",
-        sources = native.glob(common + ["compiler/hirsel-registry-check/*.hirsel"], exclude = tests + ["compiler/**/*_law.hirsel"]),
-    )
+    evaluator_packages(SCRATCH_SH)
 
 def _pool_opener_impl(ctx):
     rust = ctx.attrs._rust_toolchain[RustToolchainInfo]

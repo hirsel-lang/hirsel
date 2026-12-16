@@ -14,7 +14,6 @@ struct Root {
 
 fn root<'a>(bytes: &'a [u8], name: &str) -> Option<(Root, &'a [u8])> {
     let ((entry, module), rest) = encoding::read_compact_prefix::<(FuncId, Module)>(bytes).ok()?;
-    hirsel_core_ir::wf::module(&module).ok()?;
     let function = module.functions.get(entry.index())?;
     let def = &module.instances.get(function.instance.index())?.definition;
     if *def != DefPath::from_full(name)? {
@@ -66,10 +65,15 @@ fn root<'a>(bytes: &'a [u8], name: &str) -> Option<(Root, &'a [u8])> {
 }
 
 const PACKAGE: &[u8] = include_bytes!(concat!("../evaluator.", "ir"));
-const DIGEST: &[u8; 32] = include_bytes!(concat!("../evaluator.", "digest"));
+const SEAL: &[u8; 32] = include_bytes!(concat!("../evaluator.", "seal"));
+const VERIFIER: &[u8; 32] = include_bytes!(concat!("../evaluator.", "verifier"));
 
-fn open(bytes: &[u8], digest: &[u8; 32]) -> Option<[Root; 2]> {
-    if ContentHash::of_parts("hirsel.closed-evaluator.v1", [bytes]).0 != *digest {
+// The build pins the verifier separately from its seal over both decoded,
+// verified roots. Neither pin comes from the package being opened.
+fn open(bytes: &[u8], verifier: &[u8; 32]) -> Option<[Root; 2]> {
+    if ContentHash::of_parts("hirsel.verified-evaluator.v1", [verifier.as_slice(), bytes]).0
+        != *SEAL
+    {
         return None;
     }
     let (document, bytes) = root(bytes, "hirsel.ai/guest_eval@1/evaluator/document")?;
@@ -78,7 +82,7 @@ fn open(bytes: &[u8], digest: &[u8; 32]) -> Option<[Root; 2]> {
 }
 
 thread_local! {
-    static ROOTS: Option<[Root;2]> = open(PACKAGE, DIGEST);
+    static ROOTS: Option<[Root;2]> = open(PACKAGE, VERIFIER);
 }
 
 pub(super) struct Inputs {
@@ -186,14 +190,33 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_build_sealed_roots_execute() {
-        assert!(open(PACKAGE, DIGEST).is_some());
-        assert!(open(&[], DIGEST).is_none());
+        assert!(open(PACKAGE, VERIFIER).is_some());
+        assert!(open(&[], VERIFIER).is_none());
+        let mut stale = *VERIFIER;
+        stale[0] ^= 1;
+        assert!(open(PACKAGE, &stale).is_none());
         let mut bytes = PACKAGE.to_vec();
         bytes[0] ^= 1;
-        assert!(open(&bytes, DIGEST).is_none());
+        assert!(open(&bytes, VERIFIER).is_none());
         bytes[0] ^= 1;
         bytes.push(0);
-        let digest = ContentHash::of_parts("hirsel.closed-evaluator.v1", [bytes.as_slice()]);
-        assert!(open(&bytes, &digest.0).is_none());
+        assert!(open(&bytes, VERIFIER).is_none());
+    }
+
+    #[test]
+    fn both_sealed_entries_are_well_formed_in_the_consumer() {
+        let ((entry, mut document), rest) =
+            encoding::read_compact_prefix::<(FuncId, Module)>(PACKAGE).unwrap();
+        let (_, rule) = encoding::read_compact::<(FuncId, Module)>(rest).unwrap();
+        hirsel_core_ir::wf::module(&document).unwrap();
+        hirsel_core_ir::wf::module(&rule).unwrap();
+        assert!(root(rest, "hirsel.ai/guest_eval@1/evaluator/document").is_none());
+
+        document.functions[entry.index()].signature = SigId(u32::MAX);
+        assert!(hirsel_core_ir::wf::module(&document).is_err());
+        let mut malformed = Vec::new();
+        encoding::write_compact_vec(&mut malformed, &(entry, document)).unwrap();
+        malformed.extend_from_slice(rest);
+        assert!(open(&malformed, VERIFIER).is_none());
     }
 }

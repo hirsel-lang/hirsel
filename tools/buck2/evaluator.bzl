@@ -1,0 +1,61 @@
+"""Closed compiler programs and the independently verified evaluator package."""
+
+def _eval_package_impl(ctx):
+    tree = ctx.actions.symlinked_dir("inputs", {src.short_path: src for src in ctx.attrs.sources})
+    package = ctx.actions.declare_output("evaluator.ir")
+    producer = ctx.attrs.producer[DefaultInfo].default_outputs[0]
+    evaluator = ctx.attrs.program == "evaluator"
+    digest = None if evaluator else ctx.actions.declare_output("evaluator.digest")
+    ctx.actions.run(
+        cmd_args("/bin/sh", "-ec", ctx.attrs.scratch_sh + 'exec "$@" "$scratch"', "sh",
+                 producer, tree, package.as_output(), ctx.attrs.program, [] if evaluator else [digest.as_output()]),
+        category = "closed_evaluator",
+        env = {"HIRSEL_NO_RESIDENT": "1", "HIRSEL_JOBS": "1"},
+    )
+    if not evaluator:
+        return [DefaultInfo(default_output = package, sub_targets = {"digest": [DefaultInfo(default_output = digest)]})]
+    # The verifier pin depends only on the executable. Even a cached package
+    # must pass this verifier before its bytes can be embedded with a seal.
+    verifier = ctx.actions.declare_output("evaluator.verifier")
+    seal = ctx.actions.declare_output("evaluator.seal")
+    ctx.actions.run(cmd_args(producer, "--verifier", verifier.as_output()), category = "evaluator_verifier")
+    ctx.actions.run(cmd_args(producer, "--seal-evaluator", package, seal.as_output()), category = "seal_evaluator")
+    return [DefaultInfo(default_output = package, sub_targets = {
+        "seal": [DefaultInfo(default_output = seal)],
+        "verifier": [DefaultInfo(default_output = verifier)],
+    })]
+
+_eval_package = rule(
+    impl = _eval_package_impl,
+    attrs = {
+        "scratch_sh": attrs.string(),
+        "program": attrs.string(default = "evaluator"),
+        "producer": attrs.transition_dep(cfg = "root//tools/buck2:eval_transition", default = "root//:eval-package-producer"),
+        "sources": attrs.list(attrs.source()),
+    },
+)
+
+def evaluator_packages(scratch_sh):
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "compute_map", "diagnostic", "foreign_header", "interface_view", "suggestions", "test_report", "package_report", "release_manifest"]}
+    common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
+    std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
+    tests = ["core/core/tests/**", "core/std/tests/**"]
+    _eval_package(
+        name = "eval-package",
+        scratch_sh = scratch_sh,
+        sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel"] + workers.values()),
+    )
+    for name, source in workers.items():
+        inputs = common + [source] + (std if name in ["interface_view", "suggestions", "test_report", "package_report", "release_manifest"] else [])
+        _eval_package(
+            name = name.replace("_", "-") + "-package",
+            program = name,
+            scratch_sh = scratch_sh,
+            sources = native.glob(inputs, exclude = tests),
+        )
+    _eval_package(
+        name = "registry-package",
+        program = "registry",
+        scratch_sh = scratch_sh,
+        sources = native.glob(common + ["compiler/hirsel-registry-check/*.hirsel"], exclude = tests + ["compiler/**/*_law.hirsel"]),
+    )
