@@ -577,7 +577,7 @@ export class OrderedDispatch {
             }
         }
         const list = this.claimList;
-        if (list.length !== 0 && calls < callsMax) {
+        if (list.length !== 0 && calls < callsMax && !this.host.queues.allBusy) {
             const candidates = this.scratchCandidates;
             empty(candidates);
             for (let ci = 0; ci < list.length && calls < callsMax; ci++) {
@@ -716,7 +716,7 @@ export class OrderedDispatch {
                                 if (once || first.record.position !== undefined || Number((h.allocated ?? -1n) - (h.settled ?? -1n)) < Math.min(64, this.limits.positions)) {
                                     if (window.availableCallsNum < 1 || window.availableBytesNum < price)
                                         return;
-                                    const issued = this.issueSingle(claim, first, price, window);
+                                    const issued = this.issueSingle(claim, first, price, window, once);
                                     return issued !== true && issued !== false && issued instanceof Promise ? issued.then(() => { }) : undefined;
                                 }
                                 return;
@@ -978,9 +978,10 @@ export class OrderedDispatch {
      * @param {Item} item
      * @param {number} price
      * @param {SendWindow} window
+     * @param {boolean} [once]
      * @returns {boolean | Promise<boolean>}
      */
-    issueSingle(claim, item, price, window) {
+    issueSingle(claim, item, price, window, once = unrecovered(item.record.want)) {
         const sendOne = this.host.sendOrderedOne;
         if (!sendOne)
             return this.issueBatch([claim], [item], [price], 1, price, window);
@@ -989,7 +990,7 @@ export class OrderedDispatch {
             return this.issueBatch([claim], [item], [price], 1, price, window);
         if (acquired instanceof Promise)
             return acquired.then(() => this.host.fail().then(() => false));
-        const ledger = acquired, r = item.record, once = unrecovered(r.want);
+        const ledger = acquired, r = item.record;
         const key = this.key(item), physical = callHeader + 52 + key.length + r.args.length;
         if (physical > window.frameMax) {
             this.host.releaseLedger();

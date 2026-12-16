@@ -104,25 +104,28 @@ test('memory ledger isolates colliding queues, replacement slots and retained re
   } finally { await lease.release(); }
 });
 
-test('interleaved ordered replies advance each durable prefix through its last row', async t => {
-  const storage = new sdk.MemoryStorage(), calls = [], none = {tag: 'None'};
+const none = {tag: 'None'};
+async function openOrdered(t, wants, credit) {
+  const storage = new sdk.MemoryStorage(), calls = [], windows = [];
   let emit, handle = 0n;
   const client = await sdk.Client.open({
-    storage, url: 'wss://service.invalid/', wants: [want], kinds: ['transact'],
+    storage, url: 'wss://service.invalid/', wants, kinds: wants.map(() => 'transact'),
     socket() {
       const link = {close() {}, bufferedAmount: 0, send(raw) {
         const frame = Frame.decode(raw);
         if (frame.tag === 'Hello') {
           emit({tag: 'Welcome', values: [{issuer: 1, subject: new Uint8Array(16)}, 1n,
-            {calls: 64n, byte_count: 65536n, share_calls: 64, share_bytes: 65536n}, 65536, 65536n,
+            {calls: BigInt(credit), byte_count: 65536n, share_calls: credit, share_bytes: 65536n}, 65536, 65536n,
             bytes(3), 'test', 1024n, 14000000n, 5184000000n, {hi: 0n, lo: 0n}, 0,
             {item_bytes: 65524, positions: 64, retained_bytes: 65536n}]});
-          emit({tag: 'Placed', value: {tag: 'Ready', value: 0}});
+          for (let i = 0; i < wants.length; i++) emit({tag: 'Placed', value: {tag: 'Ready', value: i}});
+        } else if (frame.tag === 'Window') {
+          windows.push(frame.values[1]);
         } else if (frame.tag === 'QueueResume') {
           const {stream, epoch, settled} = frame.value;
           emit({tag: 'QueueReady', values: [stream, epoch, {tag: 'Owned', values: [++handle, settled, settled]}]});
         } else if (frame.tag === 'Call') {
-          for (const {values: [, start]} of frame.values[0]) calls.push({...start, send_id: BigInt(calls.length)});
+          for (const {tag, values: [, start]} of frame.values[0]) calls.push({tag, ...start, send_id: BigInt(calls.length)});
         }
       }};
       emit = frame => link.onmessage({data: Frame.encode(frame)});
@@ -132,6 +135,11 @@ test('interleaved ordered replies advance each durable prefix through its last r
   });
   t.after(() => client.close());
   await client.whenReady();
+  return {client, storage, calls, windows, emit};
+}
+
+test('interleaved ordered replies advance each durable prefix through its last row', async t => {
+  const {client, storage, calls, emit} = await openOrdered(t, [want], 64);
   const pending = ['a', 'b', 'a', 'b'].map((queue, i) => client.call(want, bytes(i), raw => raw[0], {queue}));
   await t.waitFor(() => assert.equal(calls.length, 4));
   const replies = calls.sort((a, b) => a.arg[0] - b.arg[0]).map(({handle, epoch, position, send_id, arg}) =>
@@ -142,4 +150,50 @@ test('interleaved ordered replies advance each durable prefix through its last r
   const saved = await storage.read();
   assert.deepEqual(saved.queue, {});
   assert.deepEqual(Object.values(saved.streams).filter(s => s.ordered).map(s => s.ordered.settled), [1n, 1n]);
+});
+
+test('a numbered successor requests credit as soon as the last busy scan word reopens', async t => {
+  const once = {...want, identity: bytes(2), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const {client, storage, calls, windows, emit} = await openOrdered(t, [once, want], 33);
+  const pending = Array.from({length: 33}, (_, i) => client.call(once, bytes(i), raw => raw[0], {queue: String(i)}));
+  await t.waitFor(() => assert.equal(calls.length, 33));
+  assert.ok(calls.every(c => c.tag === 'OnceStart' && c.position === c.send_id));
+  const next = client.call(want, bytes(33), raw => raw[0], {queue: '32'});
+  await next.stored;
+  const reply = ({handle, epoch, position, send_id, arg, tag}) => ({handle, epoch, position, send_id,
+    result: {tag: tag === 'OnceStart' ? 'OnceDecided' : 'Decided', value: {tag: 'Returned', value: arg}}});
+  const first = calls.find(c => c.arg[0] === 32);
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], [reply(first)], none, none]});
+  assert.deepEqual(await pending[32], {tag: 'Returned', value: 32});
+  await t.waitFor(() => assert.deepEqual(windows.at(-1), {calls: 33, byte_count: 33n * 71n, head_bytes: 71}));
+  assert.equal(calls.length, 33);
+  emit({tag: 'Credit', values: [1n, {calls: 34n, byte_count: 65536n, share_calls: 33, share_bytes: 65536n}]});
+  await t.waitFor(() => assert.equal(calls.length, 34));
+  const last = calls.at(-1);
+  assert.deepEqual([last.tag, last.handle, last.position, last.arg], ['NumberedStart', first.handle, 0n, bytes(33)]);
+  emit({tag: 'Batch', values: [2n, {tag: 'Holder'}, 0n, [], [], [], calls.filter(c => c !== first).map(reply), none, none]});
+  assert.deepEqual(await Promise.all([...pending, next]), Array.from({length: 34}, (_, value) => ({tag: 'Returned', value})));
+  assert.deepEqual((await storage.read()).queue, {});
+});
+
+test('revoking a busy once queue retains the unknown outcome and sends only the successor', async t => {
+  const once = {...want, identity: bytes(2), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const {client, storage, calls, emit} = await openOrdered(t, [once], 2);
+  const submit = n => client.call(once, bytes(n), raw => raw[0], {queue: 'same'});
+  const head = submit(1), next = submit(2);
+  await t.waitFor(() => assert.equal(calls.length, 1));
+  const before = await storage.read();
+  const token = Object.values(before.queue)[0].queue;
+  emit({tag: 'Revoked', value: calls[0].send_id});
+  await t.waitFor(() => assert.equal(calls.length, 2));
+  assert.deepEqual(await head, {tag: 'LocallyUnknown'});
+  assert.deepEqual(calls.map(c => [c.tag, c.arg[0], c.epoch]), [['OnceStart', 1, 1n], ['OnceStart', 2, 2n]]);
+  const {handle, epoch, position, send_id, arg} = calls[1];
+  assert.notEqual(handle, calls[0].handle);
+  const row = {handle, epoch, position, send_id, result: {tag: 'OnceDecided', value: {tag: 'Returned', value: arg}}};
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], [row], none, none]});
+  assert.deepEqual(await next, {tag: 'Returned', value: 2});
+  const retained = Object.values((await storage.read()).queue);
+  assert.deepEqual(retained.map(r => [r.queue, r.intent, r.retained?.outcome]), [[token, head.intent, {tag: 'LocallyUnknown'}]]);
+  assert.equal(calls.length, 2);
 });

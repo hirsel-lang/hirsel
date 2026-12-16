@@ -308,6 +308,15 @@ export class Queues {
             this.scan[index >>> 5] |= 1 << index;
     }
     /**
+     * @returns {boolean}
+     */
+    get allBusy() {
+        for (let i = 0; i < this.scan.length; i++)
+            if (this.scan[i])
+                return false;
+        return true;
+    }
+    /**
      * @param {Queue[]} queues
      * @returns {Item[] | undefined}
      */

@@ -140,6 +140,7 @@ export declare class Queues {
     private addHeld;
     private removeHeld;
     updateScan(queue: Queue): void;
+    get allBusy(): boolean;
     collectDispatch(queues: Queue[]): Item[] | undefined;
     owned(): readonly Queue[];
     get width(): number;

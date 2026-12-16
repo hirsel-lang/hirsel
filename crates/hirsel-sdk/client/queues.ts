@@ -190,6 +190,10 @@ export class Queues {
     if (queue.claim?.onceInFlight) this.scan[index >>> 5] &= ~(1 << index);
     else this.scan[index >>> 5] |= 1 << index;
   }
+  get allBusy(): boolean {
+    for (let i = 0; i < this.scan.length; i++) if (this.scan[i]) return false;
+    return true;
+  }
   collectDispatch(queues: Queue[]): Item[] | undefined {
     let owed: Item[] | undefined;
     const words = this.scan, owned = this.heldList;
