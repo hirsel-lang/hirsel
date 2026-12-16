@@ -237,6 +237,7 @@ DEV_TEST_CASES = ["native::tests::dev_laws::" + case for case in [
     "place_starter::nested_exec_dies_with_its_caller",
     "place_starter::packed_dev_keeps_the_selected_store_on_a_body_edit",
     "place_starter::workspace_serves_edits_and_restarts",
+    "receipt_law::packed_dev_denies_effect_dependent_grants_without_running_startup",
     "package_dev_public_identity_vectors",
     "package_dev_releases_held_runs",
     "package_dev_s1_excludes_conflicting_store_supervisors",

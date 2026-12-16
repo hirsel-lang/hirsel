@@ -61,6 +61,68 @@ pub(super) fn assert_install_refusal(fixture: &Fixture, active: &Value) {
     );
 }
 
+#[test]
+fn packed_dev_denies_effect_dependent_grants_without_running_startup() {
+    let fixture = Fixture::new();
+    let save = |marker: &str, inspect: bool| {
+        let startup = format!(
+            r#"let mut inspect = match host.open(d, "{marker}", CreateNew) {{
+                Ok(take file) => {{
+                    let _ = host.close(take file)
+                    {inspect}
+                }},
+                Error(_) => return Error(Usage(Exit(status: 1u8))),
+            }}"#
+        );
+        fixture.law.write(
+            "runner/dev_place.hirsel",
+            FIXTURE.replace("let mut inspect = false", &startup),
+        );
+    };
+    save("opened-first", false);
+    let mut dev = fixture.dev("grant-edit", &["--json"]);
+    dev.wait_for("\"Activated\"");
+    let serving = place_starter::serving_event(&dev);
+    let address = serving["listen"].as_str().unwrap();
+    let state = fixture.state();
+    let active = &state[2]["active"];
+    hirsel_mod::Module::parse(&fs::read(fixture.executable(active)).unwrap()).unwrap();
+    let directory = fixture.store().join("app");
+    fs::remove_file(directory.join("opened-first")).unwrap();
+    diff_law::dev_call_entry(&fixture, address, "runner/dev_fixture_seed", &[]);
+    let read = || diff_law::dev_call_entry(&fixture, address, "runner/dev_fixture_read", &[]);
+    assert_eq!(read()["value"], 271828);
+    let head = loopback_law::store_head(&fixture.store());
+
+    save("opened-candidate", true);
+    let (exit, receipt) = machine(&fixture, &["dev", "wait"]);
+    assert_eq!(exit, Some(1), "{receipt}");
+    let result = &receipt["result"];
+    assert_eq!(result["state"], "Failed", "{receipt}");
+    assert_eq!(result["cause"]["summary"], "stage refused", "{receipt}");
+    assert_ne!(
+        result["attempted"]["generation"],
+        result["active"]["generation"]
+    );
+    assert!(result["superseded"].is_null());
+    assert_eq!(&fixture.state()[2]["active"], active);
+    assert_eq!(place_starter::serving_event(&dev), serving);
+    let after = loopback_law::store_head(&fixture.store());
+    assert_eq!(
+        (after.store, after.activation, after.binding),
+        (head.store, head.activation, head.binding)
+    );
+    assert_eq!(read()["value"], 271828);
+    let log = dev.stop();
+    assert!(
+        log.contains("the candidate has no authorized supplier for this generation"),
+        "{log}"
+    );
+    for marker in ["opened-first", "opened-candidate"] {
+        assert!(!directory.join(marker).try_exists().unwrap(), "{marker}");
+    }
+}
+
 pub(super) fn check_failed_edit() {
     let fixture = Fixture::new();
     let target_dir = fixture.law.path("runner/inputs");
