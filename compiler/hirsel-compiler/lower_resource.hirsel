@@ -1,0 +1,253 @@
+// Native resources. A resource value is one word: the header of a list whose data block
+// holds the resource's fields, their words in declaration order, or zero once it has
+// moved out. A resource literal admits the header and the block and gives `Ok` of the
+// header; a refused admission is a `Capacity` failure. Releasing a resource runs its
+// finalizer, a body of its own that borrows the resource, then releases its fields and
+// frees both blocks. A whole destructure takes the fields into the enclosing scope and
+// frees both blocks without the finalizer. Scopes hold resources like any other owner,
+// so every exit edge (block end, `return`, `?`, `break`, `continue`) and every overwrite
+// finalizes each live resource once. A failing finalizer propagates from the release.
+
+const FINALIZE: u8 = 3
+
+// The record of resource type `t`, if `t` is one.
+fn resource_of(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[u64] {
+    let at: u64 = int.widen(t)
+    if at < types.FIRST_COMPOSITE || at >= list.len(c.tys) {
+        return None
+    }
+    match c.tys[at] {
+        types.RecordOf(r) if m.records[int.widen(r)].is_resource => Some(int.widen(r)),
+        _ => None,
+    }
+}
+
+/// Refuse program resource `r` when native cleanup cannot finalize it: a generic
+/// resource, a finalizer grant, or a finalizer the checker bound no receiver for.
+pub fn resource_layout(m: source.syntax.Module, c: check.Checked, r: u64) -> Result[(), String] {
+    let d = m.records[r]
+    let at = source.syntax.token(m, d.name).span.start
+    if d.generics.len > 0 {
+        return Error("@\(at): generic resource layouts are outside the native subset")
+    }
+    if d.grant_bytes != source.syntax.NO_TOKEN {
+        return Error("@\(at): finalizer grants are outside the native subset")
+    }
+    if d.finalizer != None && receiver(c, r) == check.NONE {
+        return Error("@\(at): resource cleanup is outside the native subset")
+    }
+    Ok(())
+}
+
+fn receiver(c: check.Checked, r: u64) -> u32 {
+    if r >= list.len(c.finalizer_self) {
+        return check.NONE
+    }
+    c.finalizer_self[r]
+}
+
+// Whether releasing a value of type `t` can run a finalizer, and so fail.
+fn finalizes(m: source.syntax.Module, c: check.Checked, t: u32, depth: u64) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE || depth > 64 {
+        return false
+    }
+    if let Some(r) = resource_of(m, c, t) {
+        if m.records[r].finalizer != None {
+            return true
+        }
+    }
+    if let Some(el) = list_element(c, t) {
+        return finalizes(m, c, el, depth + 1)
+    }
+    if let Some((key, item)) = types.map_parts(c.tys, t) {
+        return finalizes(m, c, key, depth + 1) || finalizes(m, c, item, depth + 1)
+    }
+    if let Some((el, _)) = types.inline_parts(c.tys, t) {
+        return finalizes(m, c, el, depth + 1)
+    }
+    let tags = if types.is_product(c.tys, t) {
+        1u32
+    } else {
+        types.tags(m, c.tys, t)
+    }
+    for k in 0u32 .. tags {
+        let ps = types.payload(m, c.tys, c.field_ty, t, k)
+        for i in 0u64 .. list.len(ps) {
+            if finalizes(m, c, ps[i], depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// `Ok` of a new resource of result type `ty` holding the field words `values`.
+fn resource_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    values: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    let h = one(runtime(mut l, "list_new", list.new(), 1, true))
+    let n = list.len(values)
+    if n > 0 {
+        let size = constant(mut l, 8)
+        let count = constant(mut l, n)
+        let first = one(runtime(mut l, "list_reserve", [h, size, count], 1, true))
+        for j in 0u64 .. n {
+            store_word(mut l, first, int.narrow(j), values[j])
+        }
+    }
+    variant_value(m, c, mut l, ty, 0, [h])
+}
+
+// The words of all fields of the resource of type `t` whose header is `h`.
+fn resource_fields(m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32, h: ir.ValueId) -> List[ir.ValueId] {
+    let n = field_words(m, c, t)
+    let mut out: List[ir.ValueId] = list.new()
+    if n == 0 {
+        return out
+    }
+    let data = read_word(mut l, h, 0)
+    for j in 0u64 .. n {
+        let w = read_word(mut l, data, int.narrow(j))
+        list.push(mut out, w)
+    }
+    out
+}
+
+fn field_words(m: source.syntax.Module, c: check.Checked, t: u32) -> u64 {
+    let fs = types.payload(m, c.tys, c.field_ty, t, 0)
+    let mut n = 0u64
+    for i in 0u64 .. list.len(fs) {
+        n += words(m, c, fs[i])
+    }
+    n
+}
+
+// The `n` words of field `k` of the resource of type `t` whose header is `h`.
+fn resource_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    h: ir.ValueId,
+    k: u64,
+    n: u64,
+) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = list.new()
+    if n == 0 {
+        return out
+    }
+    let data = read_word(mut l, h, 0)
+    let at = offset_of(m, c, t, k)
+    for j in 0u64 .. n {
+        let w = read_word(mut l, data, int.narrow(at + j))
+        list.push(mut out, w)
+    }
+    out
+}
+
+// Field `k` of the resource at place `p`: word `offset_of` of its data block.
+fn resource_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: Place,
+    t: u32,
+    k: u64,
+) -> Place {
+    let a = spot(mut l, p, 0)
+    let h = load(mut l, a)
+    let data = read_word(mut l, h, 0)
+    Place(local: p.local, at: Some(data), offset: offset_of(m, c, t, k), byte: false)
+}
+
+// The fields of match subject `h` of resource type `t`, with the subject's ownership
+// and spill. An owned subject is destructured whole: its fields move to slots that the
+// scope holds, field by field, and its blocks are freed without the finalizer.
+fn resource_subject(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    h: ir.ValueId,
+    owned: bool,
+) -> (List[ir.ValueId], u8, u32) {
+    let v = resource_fields(m, c, mut l, t, h)
+    if !owned {
+        return (v, 0, check.NONE)
+    }
+    let mut spilled = check.NONE
+    if list.len(v) > 0 {
+        spilled = slots_for(mut l, list.len(v))
+        for j in 0u64 .. list.len(v) {
+            let a = slot_address(mut l, spilled - int.narrow(j))
+            emit(mut l, ir.Store(address: a, value: v[j]))
+        }
+        let fs = types.payload(m, c.tys, c.field_ty, t, 0)
+        let mut at = 0u64
+        for i in 0u64 .. list.len(fs) {
+            if needs_drop(m, c, mut l, fs[i]) {
+                list.push(mut l.scope, Spill(slot: spilled - int.narrow(at), ty: fs[i]))
+            }
+            at += words(m, c, fs[i])
+        }
+    }
+    let _ = runtime(mut l, "free_list", [h], 0, false)
+    let own = if spilled == check.NONE {
+        0u8
+    } else {
+        1u8
+    }
+    (v, own, spilled)
+}
+
+// Release the resource of type `t` whose header is `h`, unless it has moved out.
+fn drop_resource(m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32, r: u64, h: ir.ValueId) {
+    let zero = constant(mut l, 0)
+    let none = compare(mut l, ir.Eq, types.U64, h, zero)
+    let some = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, none, done, some)
+    l.cur = Some(some)
+    if m.records[r].finalizer != None {
+        let target = helper(mut l, FINALIZE, t)
+        let _ = call(mut l, target, [ir.ByValue(h)], 0, true)
+    }
+    let fs = types.payload(m, c.tys, c.field_ty, t, 0)
+    let v = resource_fields(m, c, mut l, t, h)
+    drop_fields(m, c, mut l, fs, v, 0)
+    let _ = runtime(mut l, "free_list", [h], 0, false)
+    jump(mut l, done, list.new())
+    l.cur = Some(done)
+}
+
+// The finalizer of resource type `t` as a body taking the resource's header. Its
+// receiver lives in a slot, so field writes reach the block; it owns nothing.
+fn finalize_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut helpers: List[(u8, u32)],
+) -> Result[ir.Body, String] {
+    let Some(r) = resource_of(m, c, t) else {
+        return Error("a finalizer of a non-resource")
+    }
+    let Some(dropper) = m.records[r].finalizer else {
+        return Error("a resource without a finalizer")
+    }
+    let local = receiver(c, r)
+    if local == check.NONE {
+        return Error("resource cleanup is outside the native subset")
+    }
+    let mut l = fresh(c, types.UNIT, replace(mut helpers, list.new()))
+    let entry = block(mut l, 1)
+    let ps = params_of(l, entry)
+    l.cur = Some(entry)
+    settle(mut l, int.widen(local), [ps[0]])
+    let _ = tail_value(m, c, mut l, dropper.body, OWN, 0)?
+    ret(m, c, mut l, list.new())
+    assemble(take l, mut helpers)
+}

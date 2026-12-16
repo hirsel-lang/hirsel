@@ -1,0 +1,689 @@
+// Native resource cleanup end to end: a program's lowered bodies run on an evaluator of
+// the graph IR written here from the contracts `ir.hirsel` and `native.hirsel` state (a
+// slot `k` at `frame - 8k`, a field step `8n` bytes on, the runtime routines' comments),
+// sharing no code with lowering. The evaluator never reuses a block, so a block freed
+// twice, or freed and then read, faults. Each program's finalizers write their tag to
+// standard output, so the expected output is the order FAIL-8 and FAIL-11 fix for
+// cleanup, worked by hand. Every run must also end with no block still live.
+
+const RN_STACK: u64 = 0x7000000000
+
+const RN_HEAP: u64 = 0x10000000
+
+const RN_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+const RN_FUEL: u64 = 2000000
+
+type RnVm {
+    mem: Map[u64, u64],
+    // Live blocks by address, each with its size in bytes.
+    live: Map[u64, u64],
+    next: u64,
+    sp: u64,
+    out: List[u8],
+    fuel: u64
+}
+
+// What a run gives: the entry's result words or a failure, the bytes written, and how
+// many blocks stayed live.
+type RnRan {
+    result: Option[List[u64]],
+    out: String,
+    leaked: u64
+}
+
+fn rn_load(vm: RnVm, addr: u64) -> u64 {
+    if addr % 8 != 0 {
+        fail("unaligned word read at \(addr)")
+    }
+    rn_check(vm, addr, 8)
+    match option.copied(map.get(vm.mem, addr)) {
+        Some(w) => w,
+        None => 0,
+    }
+}
+
+fn rn_store(mut vm: RnVm, addr: u64, w: u64) {
+    if addr % 8 != 0 {
+        fail("unaligned word write at \(addr)")
+    }
+    rn_check(vm, addr, 8)
+    map.insert(mut vm.mem, addr, w)
+}
+
+fn rn_byte(vm: RnVm, addr: u64) -> u64 {
+    let at = addr % 8
+    (rn_load(vm, addr - at) >> (at * 8)) & 255
+}
+
+fn rn_put_byte(mut vm: RnVm, addr: u64, v: u64) {
+    let at = addr % 8
+    let base = addr - at
+    let old = rn_load(vm, base)
+    let mask = 255u64 << (at * 8)
+    rn_store(mut vm, base, (old & (mask ^ RN_NONE)) | ((v & 255) << (at * 8)))
+}
+
+// A heap access must fall inside a live block: a read or write through a freed block is
+// a use after free.
+fn rn_check(vm: RnVm, addr: u64, n: u64) {
+    if addr < RN_HEAP || addr >= vm.next {
+        return
+    }
+    let mut start = addr - (addr - RN_HEAP) % 16
+    loop {
+        if let Some(size) = option.copied(map.get(vm.live, start)) {
+            // A block holds its size rounded up to 16 bytes.
+            if addr + n <= start + (size + 15) / 16 * 16 {
+                return
+            }
+            fail("access of \(n) bytes at \(addr) past the block at \(start)")
+        }
+        if start < RN_HEAP + 16 {
+            fail("access at \(addr) outside every live block")
+        }
+        start -= 16
+    }
+}
+
+fn rn_alloc(mut vm: RnVm, size: u64) -> u64 {
+    let at = vm.next
+    let room = (size + 15) / 16 * 16 + 16
+    vm.next += room
+    map.insert(mut vm.live, at, size)
+    for w in 0u64 .. (size + 7) / 8 {
+        map.insert(mut vm.mem, at + 8 * w, 0)
+    }
+    at
+}
+
+fn rn_free(mut vm: RnVm, p: u64) {
+    if p == 0 {
+        return
+    }
+    if map.remove(mut vm.live, p) == None {
+        fail("free of \(p), which is not a live block")
+    }
+}
+
+fn rn_copy(mut vm: RnVm, dst: u64, src: u64, n: u64) {
+    let mut held: List[u64] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut held, rn_byte(vm, src + i))
+    }
+    for i in 0u64 .. n {
+        rn_put_byte(mut vm, dst + i, held[i])
+    }
+}
+
+// The routine named by `r` on `args`: its results, or `None` for a failure.
+fn rn_runtime(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[List[u64]] {
+    if ir.spelled(b, r, "list_new") {
+        let h = rn_alloc(mut vm, 24)
+        return Some([h])
+    }
+    if ir.spelled(b, r, "list_reserve") {
+        let (l, size, count) = (args[0], args[1], args[2])
+        let data = rn_load(vm, l)
+        let len = rn_load(vm, l + 8)
+        let cap = rn_load(vm, l + 16)
+        let need = len + count
+        let mut at = data
+        if need > cap {
+            at = rn_alloc(mut vm, need * size)
+            rn_copy(mut vm, at, data, len * size)
+            if cap > 0 {
+                rn_free(mut vm, data)
+            }
+            rn_store(mut vm, l, at)
+            rn_store(mut vm, l + 16, need)
+        }
+        rn_store(mut vm, l + 8, need)
+        return Some([at + len * size])
+    }
+    if ir.spelled(b, r, "list_at") {
+        if args[1] >= rn_load(vm, args[0] + 8) {
+            return None
+        }
+        return Some([rn_load(vm, args[0]) + args[1] * args[2]])
+    }
+    if ir.spelled(b, r, "narrow") {
+        if args[0] > args[1] {
+            return None
+        }
+        return Some([args[0]])
+    }
+    if ir.spelled(b, r, "write_bytes") {
+        let data = rn_load(vm, args[0])
+        for i in 0u64 .. rn_load(vm, args[0] + 8) {
+            list.push(mut vm.out, int.narrow(rn_byte(vm, data + i)))
+        }
+        return Some([0])
+    }
+    if ir.spelled(b, r, "move_bytes") {
+        rn_copy(mut vm, args[0], args[1], args[2])
+        return Some([])
+    }
+    if ir.spelled(b, r, "free") {
+        rn_free(mut vm, args[0])
+        return Some([])
+    }
+    if ir.spelled(b, r, "free_list") {
+        if args[0] != 0 {
+            rn_free(mut vm, rn_load(vm, args[0]))
+            rn_free(mut vm, args[0])
+        }
+        return Some([])
+    }
+    fail("no evaluator routine for this runtime call")
+}
+
+fn rn_slots(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. list.len(b.addresses) {
+        if let ir.SlotBase(s) = b.addresses[i].base {
+            let need: u64 = int.widen(s.id) + 1
+            if need > n {
+                n = need
+            }
+        }
+    }
+    n
+}
+
+fn rn_place(b: ir.Body, names: List[u64], frame: u64, a: ir.AddressId) -> u64 {
+    let row = b.addresses[int.widen(a.id)]
+    let mut at = match row.base {
+        ir.SlotBase(s) => frame - 8 * int.widen(s.id),
+        ir.ValueBase(v) => names[ir.value_name(v)],
+        ir.BaseAddress(x) => names[ir.address_name(b, x)],
+    }
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        match b.steps[i] {
+            ir.Field(n) => {
+                at += 8 * int.widen(n)
+            }
+            ir.Byte(v) => {
+                at += names[ir.value_name(v)]
+            }
+            _ => fail("no evaluator form for this address step"),
+        }
+    }
+    at
+}
+
+fn rn_signed(ty: ir.Int) -> bool {
+    ty == ir.I64 || ty == ir.I32 || ty == ir.I16 || ty == ir.I8
+}
+
+// A binary operation's word, or `None` where the language fails: an unsigned add or
+// subtract out of range, or a division by zero.
+fn rn_binary(op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64) -> Option[u64] {
+    let unsigned = !rn_signed(ty)
+    match op {
+        ir.Add => if unsigned && x > RN_NONE - y {
+            None
+        } else {
+            Some(int.wrapping_add(x, y))
+        },
+        ir.Sub => if unsigned && x < y {
+            None
+        } else {
+            Some(int.wrapping_sub(x, y))
+        },
+        ir.Mul => Some(int.wrapping_mul(x, y)),
+        ir.Div => if y == 0 || !unsigned {
+            None
+        } else {
+            Some(x / y)
+        },
+        ir.Rem => if y == 0 || !unsigned {
+            None
+        } else {
+            Some(x % y)
+        },
+        ir.Shl => Some(x << (y & 63)),
+        ir.Shr => Some(x >> (y & 63)),
+        ir.BitAnd => Some(x & y),
+        ir.BitOr => Some(x | y),
+        ir.BitXor => Some(x ^ y),
+        ir.Min => Some(if x < y { x } else { y }),
+        ir.Max => Some(if x > y { x } else { y }),
+    }
+}
+
+fn rn_compare(op: ir.CompareOp, ty: ir.Int, x: u64, y: u64) -> u64 {
+    let flip = if rn_signed(ty) {
+        0x8000000000000000u64
+    } else {
+        0
+    }
+    let (a, b) = (x ^ flip, y ^ flip)
+    let holds = match op {
+        ir.Eq => a == b,
+        ir.Ne => a != b,
+        ir.Lt => a < b,
+        ir.Le => a <= b,
+        ir.Gt => a > b,
+        ir.Ge => a >= b,
+    }
+    if holds {
+        1
+    } else {
+        0
+    }
+}
+
+fn rn_fails(target: Option[ir.BlockId]) -> u64 {
+    match target {
+        Some(t) => int.widen(t.id),
+        None => fail("an operation without a failure edge failed"),
+    }
+}
+
+// Run instruction `k`: `RN_NONE`, or the block its failure continues in.
+fn rn_inst(
+    mut vm: RnVm,
+    bodies: List[ir.Body],
+    b: ir.Body,
+    mut names: List[u64],
+    frame: u64,
+    k: u64,
+) -> u64 {
+    if vm.fuel == 0 {
+        fail("ran out of fuel")
+    }
+    vm.fuel -= 1
+    match b.insts[k] {
+        ir.Const(result: r, bits: bits) => {
+            names[ir.value_name(r)] = bits
+        }
+        ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f) => {
+            let Some(w) = rn_binary(op, ty, names[ir.value_name(x)], names[ir.value_name(y)]) else {
+                return rn_fails(f)
+            }
+            names[ir.value_name(r)] = w
+        }
+        ir.Compare(op: op, ty: ty, result: r, left: x, right: y) => {
+            names[ir.value_name(r)] = rn_compare(op, ty, names[ir.value_name(x)], names[ir.value_name(y)])
+        }
+        ir.Place(address: a, ..) => {
+            names[ir.address_name(b, a)] = rn_place(b, names, frame, a)
+        }
+        ir.Read(result: r, address: a) => {
+            let at = names[ir.address_name(b, a)]
+            names[ir.value_name(r)] = if direct.byte_address(b, a) {
+                rn_byte(vm, at)
+            } else {
+                rn_load(vm, at)
+            }
+        }
+        ir.Locate(result: r, address: a) => {
+            names[ir.value_name(r)] = names[ir.address_name(b, a)]
+        }
+        ir.Store(address: a, value: v) => {
+            let at = names[ir.address_name(b, a)]
+            if direct.byte_address(b, a) {
+                rn_put_byte(mut vm, at, names[ir.value_name(v)])
+            } else {
+                rn_store(mut vm, at, names[ir.value_name(v)])
+            }
+        }
+        ir.Tick(..) => {}
+        ir.Drop(..) => fail("no evaluator form for a runtime drop"),
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let mut args: List[u64] = list.new()
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                match b.args[i] {
+                    ir.ByValue(v) => list.push(mut args, names[ir.value_name(v)]),
+                    ir.ByAddress(a) => list.push(mut args, names[ir.address_name(b, a)]),
+                }
+            }
+            let got = match row.callee {
+                ir.Direct(f) => rn_body(mut vm, bodies, int.widen(f), args),
+                ir.Runtime(r) => rn_runtime(mut vm, b, r, args),
+                _ => fail("no evaluator form for an indirect call"),
+            }
+            let Some(results) = got else {
+                return rn_fails(row.fail)
+            }
+            if list.len(results) != int.widen(row.results.len) {
+                fail("a call gave \(list.len(results)) results for \(row.results.len)")
+            }
+            for j in 0u64 .. list.len(results) {
+                names[ir.value_name(b.pool[int.widen(row.results.start) + j])] = results[j]
+            }
+        }
+    }
+    RN_NONE
+}
+
+fn rn_edge(b: ir.Body, names: List[u64], e: ir.EdgeId) -> (u64, List[u64]) {
+    let edge = b.edges[int.widen(e.id)]
+    let mut args: List[u64] = list.new()
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        list.push(mut args, names[ir.value_name(b.pool[i])])
+    }
+    (int.widen(edge.target.id), args)
+}
+
+// Run body `f` on `args`: its result words, or `None` when it propagates a failure.
+fn rn_body(mut vm: RnVm, bodies: List[ir.Body], f: u64, args: List[u64]) -> Option[List[u64]] {
+    rn_exec(mut vm, bodies, bodies[f], args)
+}
+
+fn rn_exec(mut vm: RnVm, bodies: List[ir.Body], b: ir.Body, args: List[u64]) -> Option[List[u64]] {
+    let mut names: List[u64] = list.new()
+    list.fill(mut names, ir.names(b), 0)
+    let caller = vm.sp
+    let frame = caller - 8
+    vm.sp = caller - 8 * (rn_slots(b) + 2)
+    let mut at = 0u64
+    let mut incoming = clone(args)
+    loop {
+        let blk = b.blocks[at]
+        if int.widen(blk.params.len) != list.len(incoming) {
+            fail("block \(at) takes \(blk.params.len) values, given \(list.len(incoming))")
+        }
+        for j in 0u64 .. list.len(incoming) {
+            names[ir.value_name(ir.param(b, at, j))] = incoming[j]
+        }
+        let mut failed = RN_NONE
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            failed = rn_inst(mut vm, bodies, b, mut names, frame, k)
+            if failed != RN_NONE {
+                break
+            }
+        }
+        if failed != RN_NONE {
+            at = failed
+            incoming = list.new()
+            continue
+        }
+        let (next, given) = match blk.term {
+            ir.Jump(e) => rn_edge(b, names, e),
+            ir.Branch(condition: x, yes: y, no: n) => if names[ir.value_name(x)] != 0 {
+                rn_edge(b, names, y)
+            } else {
+                rn_edge(b, names, n)
+            },
+            ir.Switch(value: x, arms: arms, otherwise: o) => {
+                let key = names[ir.value_name(x)]
+                let mut edge = o
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    if b.arms[i].key == key {
+                        edge = b.arms[i].edge
+                    }
+                }
+                rn_edge(b, names, edge)
+            }
+            ir.Raise(cleanup: Some(c), ..) => (int.widen(c.id), list.new()),
+            ir.Raise(cleanup: None, ..) => {
+                vm.sp = caller
+                return None
+            }
+            ir.Propagate => {
+                vm.sp = caller
+                return None
+            }
+            ir.Return(r) => {
+                let mut out: List[u64] = list.new()
+                for i in int.widen(r.start) .. ir.end(r) {
+                    list.push(mut out, names[ir.value_name(b.pool[i])])
+                }
+                vm.sp = caller
+                return Some(out)
+            }
+            ir.Unreachable => fail("reached an unreachable terminator"),
+        }
+        at = next
+        incoming = given
+    }
+}
+
+// Check and lower `text`, then run its `main` with no arguments.
+fn rn_run(text: String) -> RnRan {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("refused: \(r.message)"),
+    }
+    let bodies = match native.bodies(m, c) {
+        Ok(take b) => b,
+        Error(why) => fail("not lowered: \(why)"),
+    }
+    let Some(entry) = c.entry else {
+        fail("no main")
+    }
+    let mut vm = RnVm(
+        mem: map.new(),
+        live: map.new(),
+        next: RN_HEAP,
+        sp: RN_STACK,
+        out: list.new(),
+        fuel: RN_FUEL,
+    )
+    for i in 0u64 .. list.len(c.statics) {
+        rn_put_byte(mut vm, check.STATIC + i, int.widen(c.statics[i]))
+    }
+    let result = rn_body(mut vm, bodies, int.widen(entry), list.new())
+    let Ok(out) = string.from_utf8(clone(vm.out)) else {
+        fail("output is not UTF-8")
+    }
+    RnRan(result: result, out: out, leaked: map.len(vm.live))
+}
+
+// `main` returned `value` after writing `out`, with every block freed.
+fn rn_gave(text: String, value: u64, out: String) -> bool {
+    let ran = rn_run(text)
+    let Some(words) = clone(ran.result) else {
+        return false
+    }
+    list.len(words) == 1 && words[0] == value && ran.out == out && ran.leaked == 0
+}
+
+fn rn_note() -> String {
+    #|resource type Note { out: Stdout, tag: String } drop(n) { let _ = stdout.write(n.out, n.tag) }
+    #|fn note(out: Stdout, tag: String) -> Note { match Note(out: out, tag: clone(tag)) { Ok(n) => n, Error(_) => core.fail("note") } }
+    #|fn mark(out: Stdout, tag: String) waits { let _ = stdout.write(out, tag) }
+    #|
+}
+
+@test
+fn native_finalizers_run_once_on_every_exit_edge_in_reverse_declaration_order() -> Result[(), ()] {
+    let scope =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let a = note(out, "a")
+        #|    let b = note(out, "b")
+        #|    {
+        #|        let c = note(out, "c")
+        #|        mark(out, "1")
+        #|    }
+        #|    mark(out, "2")
+        #|    7
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(scope)", 7, "1c2ba"))
+    let early =
+        #|fn early(out: Stdout, k: u64) -> u64 waits {
+        #|    let a = note(out, "a")
+        #|    if k == 1 {
+        #|        let b = note(out, "b")
+        #|        return 3u64
+        #|    }
+        #|    let d = note(out, "d")
+        #|    5
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let x = early(out, 1)
+        #|    mark(out, "|")
+        #|    x * 10u64 + early(out, 0u64)
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(early)", 35, "ba|da"))
+    let tried =
+        #|fn some(k: u64) -> Option[u64] {
+        #|    if k == 1 {
+        #|        Some(4u64)
+        #|    } else {
+        #|        None
+        #|    }
+        #|}
+        #|fn tried(out: Stdout, k: u64) -> Option[u64] waits {
+        #|    let a = note(out, "a")
+        #|    let v = some(k)?
+        #|    let b = note(out, "b")
+        #|    Some(v)
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let none = match tried(out, 0) {
+        #|        Some(_) => 1u64,
+        #|        None => 0u64,
+        #|    }
+        #|    mark(out, "|")
+        #|    let four = match tried(out, 1) {
+        #|        Some(v) => v,
+        #|        None => 0u64,
+        #|    }
+        #|    none * 10u64 + four
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(tried)", 4, "a|ba"))
+    let looped =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut n = 0u64
+        #|    for i in 0u64 .. 5 {
+        #|        let x = note(out, "x")
+        #|        n += 1
+        #|        if i == 1 {
+        #|            let c = note(out, "c")
+        #|            continue
+        #|        }
+        #|        if i == 2 {
+        #|            let k = note(out, "k")
+        #|            break
+        #|        }
+        #|        mark(out, "-")
+        #|    }
+        #|    mark(out, "|")
+        #|    n
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(looped)", 3, "-xcxkx|"))
+    let replaced =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut a = note(out, "1")
+        #|    a = note(out, "2")
+        #|    mark(out, "|")
+        #|    a = note(out, "3")
+        #|    mark(out, "|")
+        #|    0
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(replaced)", 0, "1|2|3"))
+    Ok(())
+}
+
+@test
+fn a_moved_resource_is_finalized_by_its_new_owner_and_a_destructure_skips_the_finalizer() -> Result[(), ()] {
+    let moved =
+        #|fn sink(take n: Note) waits {
+        #|    mark(n.out, "<")
+        #|}
+        #|fn pass(take n: Note) -> Note {
+        #|    take n
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let a = note(out, "a")
+        #|    let b = note(out, "b")
+        #|    sink(take a)
+        #|    let c = pass(take b)
+        #|    mark(out, "|")
+        #|    let d = note(out, "d")
+        #|    drop(take d)
+        #|    mark(out, "|")
+        #|    1
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(moved)", 1, "<a|d|b"))
+    let ended =
+        #|fn close(take n: Note) -> u64 waits {
+        #|    let Note(out: o, tag: t) = take n
+        #|    mark(o, "!")
+        #|    string.byte_len(t)
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let a = note(out, "a")
+        #|    let b = note(out, "bb")
+        #|    let n = close(take b)
+        #|    mark(out, "|")
+        #|    n
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(ended)", 2, "!|a"))
+    Ok(())
+}
+
+@test
+fn a_failing_finalizer_fails_the_edge_that_drops_it() -> Result[(), ()] {
+    let failing =
+        #|resource type Bad { out: Stdout, d: u64 } drop(b) { let _ = stdout.write(b.out, "f")
+        #| let _ = 1u64 / b.d }
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let a = note(out, "a")
+        #|    let b = match Bad(out: out, d: 0) { Ok(b) => b, Error(_) => core.fail("bad") }
+        #|    mark(out, "|")
+        #|    9
+        #|}
+        #|
+    // FAIL-9 also runs the remaining drops after the failed one; native failure edges
+    // leave owners to the end of the process, so only the prefix is fixed here.
+    let ran = rn_run("\(rn_note())\(failing)")
+    assert(ran.result == None)
+    assert(string.slice(ran.out, 0, 2) == "|f")
+    assert(rn_gave("\(rn_note())\(swap(failing, "d: 0", "d: 1"))", 9, "|fa"))
+    Ok(())
+}
+
+@test
+fn resource_misuse_is_refused_before_lowering() -> Result[(), ()] {
+    let base = rn_note()
+    let once = "fn main(out: Stdout) -> u64 waits { let a = note(out, \"a\")\n let b = take a\n 0 }\n"
+    assert(twins(
+        "\(base)fn main(out: Stdout) -> u64 waits { let a = note(out, \"a\")\n let b = take a\n let c = take a\n 0 }\n",
+        "\(base)\(once)", "`a` was moved",
+    ))
+    assert(twins(
+        "\(base)fn main(out: Stdout) -> u64 waits { let a = note(out, \"a\")\n let b = clone(a)\n 0 }\n",
+        "\(base)\(once)", "cannot clone a resource or scoped value",
+    ))
+    assert(twins(
+        "\(base)fn tag(take n: Note) -> String { n.tag }\n",
+        "\(base)fn tag(n: Note) -> String { clone(n.tag) }\n", "only a whole owning slot can move",
+    ))
+    let fallible = "fn may(k: u64) -> Option[u64] { Some(k) }\n"
+    assert(twins(
+        "\(fallible)resource type R { k: u64 } drop(r) { let _ = may(r.k)? }\n",
+        "\(fallible)resource type R { k: u64 } drop(r) { let _ = may(r.k) }\n", "`?` of an Option needs a function that returns an Option",
+    ))
+    assert(twins(
+        "type R { k: u64 } drop(r) {}\n", "resource type R { k: u64 } drop(r) {}\n",
+        "unread",
+    ))
+    Ok(())
+}
+
+@test
+fn native_lowering_refuses_resources_it_cannot_finalize() -> Result[(), ()] {
+    let plain = "resource type R { k: u64 } drop(r) {}\nfn main() -> i64 { 42 }\n"
+    assert(image_status(plain, true) == Ok(true))
+    assert(image_only(swap(plain, "R { k: u64 }", "R[T] { k: T }")) == Ok(false))
+    assert(image_only(swap(plain, "R { k", "R grant bytes 8 { k")) == Ok(false))
+    Ok(())
+}
