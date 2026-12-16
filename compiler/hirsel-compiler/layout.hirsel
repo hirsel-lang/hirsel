@@ -39,6 +39,65 @@ pub type LinkFault: key =
 // describe the same members.
 pub type Outcome: key = Repaired(rewritten: u64, kept: u64) | Relinked
 
+pub type RelinkCause: key =
+    PlanChanged
+    | MemberCount(was: u64, now: u64)
+    | LayoutMismatch
+    | ImageLength(was: u64, now: u64)
+    | TargetChanged(was: member.Target, now: member.Target)
+    | OriginChanged(index: u64, was: member.Symbol, now: member.Symbol)
+
+pub type MemberCause: key =
+    Unchanged
+    | PlacementMoved(was: u64, now: u64)
+    | CellsChanged(was: u64, now: u64)
+    | SectionsChanged
+    | BytesChanged
+    | ReferencesChanged
+    | ReferenceTargetMoved(reference: u64, target: member.Symbol, was: u64, now: u64)
+
+pub type Diagnosis =
+    RepairedWindow(rewritten: u64, kept: u64, causes: List[MemberCause])
+    | FullRelink(cause: RelinkCause)
+
+pub type Retained: key {
+    members: u64,
+    sections: u64,
+    defs: u64,
+    refs: u64,
+    member_bytes: u64,
+    image_bytes: u64
+}
+
+pub fn outcome_of(d: Diagnosis) -> Outcome {
+    match d {
+        RepairedWindow(rewritten: w, kept: k, ..) => Repaired(rewritten: w, kept: k),
+        FullRelink(..) => Relinked,
+    }
+}
+
+pub fn retained(l: Link) -> Retained {
+    let mut sections = 0u64
+    let mut defs = 0u64
+    let mut refs = 0u64
+    let mut member_bytes = 0u64
+    for i in 0u64 .. list.len(l.members) {
+        let m = view l.members[i]
+        sections += list.len(m.sections)
+        defs += list.len(m.defs)
+        refs += list.len(m.refs)
+        member_bytes += list.len(m.bytes)
+    }
+    Retained(
+        members: list.len(l.members),
+        sections: sections,
+        defs: defs,
+        refs: refs,
+        member_bytes: member_bytes,
+        image_bytes: list.len(l.image),
+    )
+}
+
 // The most bytes an image may hold.
 pub const LIMIT: u64 = 268435456
 
@@ -262,23 +321,49 @@ pub fn link(plan: Plan, members: List[member.Member]) -> Result[Link, LinkFault]
     Ok(Link(plan: plan, starts: starts, cells: cells, members: clone(members), image: image))
 }
 
-fn same_members(prev: Link, plan: Plan, members: List[member.Member]) -> bool {
-    if prev.plan != plan || list.len(prev.members) != list.len(members) {
-        return false
+fn relink_cause(prev: Link, plan: Plan, members: List[member.Member]) -> Option[RelinkCause] {
+    if prev.plan != plan {
+        return Some(PlanChanged)
     }
-    let n = list.len(members)
-    if n == 0 {
-        return true
+    let was_n = list.len(prev.members)
+    let now_n = list.len(members)
+    if was_n != now_n {
+        return Some(MemberCount(was: was_n, now: now_n))
     }
-    if list.len(prev.image) != prev.starts[n - 1] + prev.cells[n - 1] * plan.cell {
-        return false
+    if list.len(prev.starts) != was_n || list.len(prev.cells) != was_n {
+        return Some(LayoutMismatch)
     }
-    for i in 0u64 .. n {
+    if now_n == 0 {
+        if list.len(prev.image) != 0 {
+            return Some(ImageLength(was: list.len(prev.image), now: 0))
+        }
+        return None
+    }
+    let Some(tail) = int.checked_mul(prev.cells[now_n - 1], plan.cell) else {
+        return Some(LayoutMismatch)
+    }
+    let Some(expected) = int.checked_add(prev.starts[now_n - 1], tail) else {
+        return Some(LayoutMismatch)
+    }
+    if list.len(prev.image) != expected {
+        return Some(ImageLength(was: list.len(prev.image), now: expected))
+    }
+    for i in 0u64 .. now_n {
+        if prev.members[i].header.target != members[i].header.target {
+            return Some(TargetChanged(
+                was: prev.members[i].header.target,
+                now: members[i].header.target,
+            ))
+        }
         if prev.members[i].header.origin != members[i].header.origin {
-            return false
+            return Some(OriginChanged(
+                index: i,
+                was: prev.members[i].header.origin,
+                now: members[i].header.origin,
+            ))
         }
     }
-    true
+    None
 }
 
 fn same_sections(a: member.Member, b: member.Member) -> bool {
@@ -298,52 +383,64 @@ fn same_sections(a: member.Member, b: member.Member) -> bool {
     true
 }
 
-// Whether member `i` lays out the same bytes as in `prev`: same window, same sections and
-// bytes, and every reference resolving to the same address.
-fn unchanged(
+fn member_cause(
     prev: Link,
     members: List[member.Member],
     starts: List[u64],
     cells: List[u64],
     i: u64,
-) -> Result[bool, LinkFault] {
-    if prev.starts[i] != starts[i] || prev.cells[i] != cells[i] {
-        return Ok(false)
+) -> Result[MemberCause, LinkFault] {
+    if prev.starts[i] != starts[i] {
+        return Ok(PlacementMoved(was: prev.starts[i], now: starts[i]))
+    }
+    if prev.cells[i] != cells[i] {
+        return Ok(CellsChanged(was: prev.cells[i], now: cells[i]))
     }
     let old = view prev.members[i]
     let new = view members[i]
-    if old.bytes != new.bytes || old.refs != new.refs || !same_sections(old, new) {
-        return Ok(false)
+    if !same_sections(old, new) {
+        return Ok(SectionsChanged)
+    }
+    if old.bytes != new.bytes {
+        return Ok(BytesChanged)
+    }
+    if old.refs != new.refs {
+        return Ok(ReferencesChanged)
     }
     for r in 0u64 .. list.len(new.refs) {
         let was = resolve(prev.members, prev.starts, new.refs[r], i, r)?
         let now = resolve(members, starts, new.refs[r], i, r)?
         if was != now {
-            return Ok(false)
+            return Ok(ReferenceTargetMoved(
+                reference: r,
+                target: new.refs[r].target,
+                was: was,
+                now: now,
+            ))
         }
     }
-    Ok(true)
+    Ok(Unchanged)
 }
 
-// Link `members` again from `prev`, rewriting only the windows of members whose bytes,
-// placement or reference targets changed. Falls back to a full link when `prev` was made
-// with another plan or another sequence of members.
-pub fn repair(take prev: Link, members: List[member.Member]) -> Result[(Link, Outcome), LinkFault] {
-    if !same_members(prev, prev.plan, members) {
-        let fresh = link(prev.plan, members)?
-        return Ok((fresh, Relinked))
+pub fn repair_diagnosed(
+    take prev: Link,
+    plan: Plan,
+    members: List[member.Member],
+) -> Result[(Link, Diagnosis), LinkFault] {
+    if let Some(cause) = relink_cause(prev, plan, members) {
+        let fresh = link(plan, members)?
+        return Ok((fresh, FullRelink(cause: cause)))
     }
-    let plan = prev.plan
     let (starts, cells) = place(plan, members)?
     let n = list.len(members)
-    let mut dirty: List[bool] = list.new()
+    let mut causes: List[MemberCause] = list.new()
     let mut rewritten = 0u64
     for i in 0u64 .. n {
-        let d = !unchanged(prev, members, starts, cells, i)?
-        list.push(mut dirty, d)
-        if d {
+        let cause = member_cause(prev, members, starts, cells, i)?
+        if cause != Unchanged {
             rewritten += 1
         }
+        list.push(mut causes, cause)
     }
     let Link(plan: _, starts: _, cells: _, members: _, image: take kept) = take prev
     let mut image = take kept
@@ -359,10 +456,19 @@ pub fn repair(take prev: Link, members: List[member.Member]) -> Result[(Link, Ou
         list.push(mut image, plan.fill)
     }
     for i in 0u64 .. n {
-        if dirty[i] {
+        if causes[i] != Unchanged {
             write(mut image, plan, members, starts, cells, i)?
         }
     }
     let next = Link(plan: plan, starts: starts, cells: cells, members: clone(members), image: image)
-    Ok((next, Repaired(rewritten: rewritten, kept: n - rewritten)))
+    Ok((next, RepairedWindow(rewritten: rewritten, kept: n - rewritten, causes: causes)))
+}
+
+// Link `members` again from `prev`, rewriting only the windows of members whose bytes,
+// placement or reference targets changed. Falls back to a full link when `prev` was made
+// with another plan or another sequence of members.
+pub fn repair(take prev: Link, members: List[member.Member]) -> Result[(Link, Outcome), LinkFault] {
+    let plan = prev.plan
+    let (next, diagnosis) = repair_diagnosed(take prev, plan, members)?
+    Ok((next, outcome_of(diagnosis)))
 }
