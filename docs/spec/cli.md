@@ -2380,6 +2380,42 @@ non-recording Cranelift and LLVM development builds.
   is the machine channel for a test's exact output bytes; the JSON report carries
   `stdout` only. It cannot be combined with `--link-only`.
 
+### Law report file
+
+`HIRSEL_LAW_REPORT=PATH` gives `hirsel test` a phase-timing sink. Leave it unset
+to read the JSON envelope on stdout as usual.
+
+- **Sink.** Create a fresh, private, writable file for each invocation before
+  setting the variable. The compiler opens it for append and never creates it; a
+  missing or unwritable file fails the request on stderr before any test runs.
+  Do not share one file between concurrent invocations.
+- **Records.** The compiler and its test workers append newline-terminated JSON
+  records, one write each. A phase record has `phase`, `start_ns`, `end_ns` and
+  `pid`, plus `store` timing when the phase touched the store. Clock values are
+  monotonic nanoseconds and only comparable within one invocation.
+- **Envelope.** With `--json`, the `test` result envelope (an executed run or
+  `--list`) is appended to the file in place of stdout. It is the one record with
+  `v: 2` and `command: "test"`. For one local package, its `result.mode` is
+  `"list"` for `--list`, and otherwise `result` holds `tests` and `summary`.
+  Workspace, remote and `--link-only` reports use the same sink with their own
+  `result` shapes. Phases that enclose the report,
+  such as `test_planning` and `request_setup`, end after it, so completed phase
+  records may follow the envelope. Without `--json` the terminal report goes to
+  stdout and the file holds phase records only.
+- **Other failures.** The variable does not reroute every diagnostic. A request
+  that fails before the test report, such as an argument refusal or a check or
+  setup failure, reports on stdout and stderr through the ordinary
+  [machine output](#machine-output) path, and the file may hold only phase records.
+- **Reading.** Read the file after the process exits. Select the single `test`
+  envelope by `command` and mode, and accept trailing phase records after it.
+  Check the process exit status as well as the file: treat a missing envelope, a
+  second envelope, an unterminated last line or a malformed record as incomplete
+  evidence. If a phase append fails, the compiler warns on stderr and the request
+  fails instead of writing the envelope.
+
+Setting the variable runs the request in the invoking process rather than the
+[resident compiler](#resident-compiler).
+
 ### Test debugging
 
 `hirsel test --debug` builds the selected tests on the recording build and records each
