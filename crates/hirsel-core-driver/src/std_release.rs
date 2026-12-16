@@ -60,8 +60,6 @@ mod prebuild;
 use prebuild::lower;
 #[path = "std_release/objects.rs"]
 mod objects;
-#[path = "std_release/select.rs"]
-mod select;
 #[path = "std_release/selection.rs"]
 mod selection;
 #[path = "std_release/stored.rs"]
@@ -377,11 +375,11 @@ pub(crate) fn std_side(
     }
     #[cfg(any(test, feature = "native-test-fixtures"))]
     adjacency_laws::before_fallback()?;
-    let (roots, reached) = if options.output_kind == hirsel_core_layout::OutputKind::Module {
-        select::module_side(units, entry)
-    } else {
-        select::program_side(units, entry)
-    };
+    let (roots, reached) = select_side(
+        units,
+        entry,
+        options.output_kind == hirsel_core_layout::OutputKind::Module,
+    );
     if roots.is_empty() {
         return Ok(StdSide::empty(side_key(kin, false, None, &[], &[], &[])?));
     }
@@ -810,9 +808,136 @@ fn private_names<'a>(
     names
 }
 
+#[derive(Default, Serialize)]
+struct SealedUnitFact {
+    is_entry: bool,
+    is_library: bool,
+    has_closures: bool,
+    has_dictionaries: bool,
+    held_root: bool,
+    dependencies: Vec<u64>,
+    helper_calls: Vec<u64>,
+}
+
+fn run_std_side_select(module_mode: bool, facts: &[SealedUnitFact]) -> (Vec<u64>, Vec<u64>) {
+    let encoded = hirsel_core_ids::encoding::encode_fixed(&(module_mode, facts))
+        .expect("encode std_side_select request");
+    let reply = hirsel_core_eval::validate::run_program(
+        "hirsel.std-side-select.v1",
+        include_bytes!(concat!("../std-side-select.", "ir")),
+        include_bytes!(concat!("../std-side-select.", "digest")),
+        encoded,
+    )
+    .expect("sealed std_side_select program");
+    hirsel_core_ids::encoding::read_fixed::<Result<(Vec<u64>, Vec<u64>), String>>(&reply)
+        .expect("decode std_side_select reply")
+        .expect("valid std_side_select request")
+}
+
+fn select_side(
+    units: &BTreeMap<Identity, Unit>,
+    entry: &Identity,
+    module_mode: bool,
+) -> (Vec<Identity>, BTreeSet<Identity>) {
+    let identities: Vec<&Identity> = units.keys().collect();
+    let index: BTreeMap<&Identity, u64> = identities
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, i as u64))
+        .collect();
+    let facts: Vec<SealedUnitFact> = units
+        .iter()
+        .map(|(identity, unit)| {
+            let (is_entry, is_library) = (identity == entry, library(&identity.definition));
+            let has_closures = !identity.closures.is_empty();
+            let has_dictionaries = !identity.dictionaries.is_empty();
+            let plain = !is_entry && is_library && !has_closures && !has_dictionaries;
+            let mut fact = SealedUnitFact {
+                is_entry,
+                is_library,
+                has_closures,
+                has_dictionaries,
+                ..Default::default()
+            };
+            if module_mode && !is_library {
+                return fact;
+            }
+            let module = unit.unbound();
+            if is_library {
+                fact.dependencies = (module.functions.iter())
+                    .filter(|f| f.body.is_none())
+                    .filter_map(|f| index.get(&module.identity(f.instance)).copied())
+                    .collect();
+            }
+            fact.held_root = plain && held::root(&module, FuncId(0));
+            if !module_mode && !plain {
+                for function in &module.functions[usize::from(is_entry)..] {
+                    for call in function.body.iter().flat_map(|b| &b.calls) {
+                        let hirsel_core_ir::Callee::Direct(callee) = call.callee else {
+                            continue;
+                        };
+                        let callee = &module.functions[callee.index()];
+                        let sig = &module.signatures[callee.signature.index()];
+                        let float_only = sig.dest.is_none()
+                            && matches!(sig.results.as_slice(), [r] if r.ty().is_float())
+                            && sig.params.iter().all(
+                                |p| matches!(p, hirsel_core_ir::Param::Value(ty) if ty.is_float()),
+                            );
+                        if !float_only
+                            && let Some(&i) = index.get(&module.identity(callee.instance))
+                        {
+                            fact.helper_calls.push(i);
+                        }
+                    }
+                }
+            }
+            fact
+        })
+        .collect();
+    let (roots, reached) = run_std_side_select(module_mode, &facts);
+    (
+        roots
+            .into_iter()
+            .map(|i| identities[i as usize].clone())
+            .collect(),
+        reached
+            .into_iter()
+            .map(|i| identities[i as usize].clone())
+            .collect(),
+    )
+}
+
 #[cfg(any(test, feature = "native-test-fixtures"))]
 #[path = "std_release/adjacency_laws.rs"]
 pub mod adjacency_laws;
 
 #[cfg(feature = "native-test-fixtures")]
 pub(crate) use stored::without_lent;
+
+#[cfg(test)]
+mod select_tests {
+    use super::*;
+
+    #[test]
+    fn sealed_std_side_select_program_and_module_modes() {
+        let plain = |dependencies: Vec<u64>| SealedUnitFact {
+            is_library: true,
+            dependencies,
+            ..Default::default()
+        };
+        let facts = vec![
+            SealedUnitFact {
+                helper_calls: vec![1],
+                ..Default::default()
+            },
+            plain(vec![2]),
+            plain(Vec::new()),
+            plain(vec![2]),
+        ];
+        assert_eq!(run_std_side_select(false, &facts), (vec![3], vec![2, 3]));
+        assert_eq!(
+            run_std_side_select(true, &facts),
+            (vec![1, 2, 3], vec![1, 2, 3])
+        );
+    }
+}

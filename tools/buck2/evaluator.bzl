@@ -36,7 +36,7 @@ _eval_package = rule(
 )
 
 def evaluator_packages(scratch_sh):
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "diagnostic", "foreign_header", "interface_view", "suggestions", "test_report", "package_report", "release_manifest", "release_partition"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "diagnostic", "foreign_header", "interface_view", "suggestions", "test_report", "package_report", "release_manifest", "release_partition", "std_side_select"]}
     common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
     std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     tests = ["core/core/tests/**", "core/std/tests/**"]
