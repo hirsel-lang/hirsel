@@ -613,44 +613,38 @@ fn inst_ops(
         }
         ir.Place(address: a, ..) => {
             let row = b.addresses[int.widen(a.id)]
+            let name = ir.address_name(b, a)
+            let dst = if h.locs[name] == machine.Reg(machine.R10) { machine.R10 } else { machine.RAX }
+            let tmp = if dst == machine.R10 { machine.RAX } else { machine.R10 }
             match row.base {
                 ir.SlotBase(s) => {
-                    if row.steps.len != 0 {
-                        return Error(Unsupported(inst: k))
-                    }
-                    list.push(
-                        mut ops,
-                        machine.Lea(dst: machine.RAX, slot: h.slots[int.widen(s.id)]),
-                    )
+                    if row.steps.len != 0 { return Error(Unsupported(inst: k)) }
+                    list.push(mut ops, machine.Lea(dst: dst, slot: h.slots[int.widen(s.id)]))
                 }
                 ir.ValueBase(v) => {
-                    if row.steps.len != 1 {
-                        return Error(Unsupported(inst: k))
-                    }
-                    load_expect(mut ops, machine.RAX, h.locs[ir.value_name(v)], ir.value_name(v))
+                    if row.steps.len != 1 { return Error(Unsupported(inst: k)) }
+                    load_expect(mut ops, dst, h.locs[ir.value_name(v)], ir.value_name(v))
                     match b.steps[int.widen(row.steps.start)] {
+                        ir.Field(0) => {
+                            // Like Locate, give the unchanged address its own result name.
+                            list.push(mut ops, machine.Arith(op: machine.Or, dst: dst, src: dst))
+                        }
                         ir.Field(n) => {
                             let offset: u64 = int.widen(n)
-                            list.push(mut ops, machine.Imm(dst: machine.R10, bits: offset * 8))
+                            list.push(mut ops, machine.Imm(dst: tmp, bits: offset * 8))
+                            list.push(mut ops, machine.Arith(op: machine.Add, dst: dst, src: tmp))
                         }
-                        ir.Byte(
-                            x,
-                        ) => load_expect(
-                            mut ops,
-                            machine.R10,
-                            h.locs[ir.value_name(x)],
-                            ir.value_name(x),
-                        ),
+                        ir.Byte(x) => {
+                            load_expect(mut ops, tmp, h.locs[ir.value_name(x)], ir.value_name(x))
+                            list.push(mut ops, machine.Arith(op: machine.Add, dst: dst, src: tmp))
+                        }
                         _ => return Error(Unsupported(inst: k)),
                     }
-                    list.push(
-                        mut ops,
-                        machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.R10),
-                    )
                 }
                 _ => return Error(Unsupported(inst: k)),
             }
-            result_to(mut ops, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
+            transfer(mut ops, h.locs[name], machine.Reg(dst))
+            list.push(mut ops, machine.Define(loc: h.locs[name], name: name))
         }
         ir.Read(result: r, address: a) => {
             load_expect(mut ops, machine.R10, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
@@ -978,14 +972,88 @@ fn term_ops(
     Ok(())
 }
 
+// A name whose definition and uses all lie in one straight-line interval
+// needs no spill. Calls and drops end the interval before clobbering registers.
+fn local_registers(b: ir.Body, mut h: Homes) {
+    let large = ir.names(b) > COLOR_LIMIT
+    let regs = pool()
+    let mut last: List[u64] = list.new()
+    let mut start: List[u64] = list.new()
+    let mut used: List[u64] = list.new()
+    let mut defs: List[u64] = list.new()
+    list.fill(mut last, ir.names(b), 0)
+    list.fill(mut start, ir.names(b), int.U64_MAX)
+    for t in 0u64 .. list.len(b.blocks) {
+        list.clear(mut used)
+        ir.terminator_uses(b, t, mut used)
+        for x in used { last[x] = int.U64_MAX }
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        list.clear(mut used)
+        list.clear(mut defs)
+        ir.operands(b, b.insts[k], mut used, mut defs)
+        for x in used {
+            if k < start[x] { start[x] = k }
+            if k > last[x] { last[x] = k }
+        }
+    }
+    let mut free: List[u64] = list.new()
+    list.fill(mut free, list.len(regs), 0)
+    for block in b.blocks {
+        let mut stop = ir.end(block.insts)
+        let mut k = stop
+        list.fill_slice(mut free, 0, list.len(regs), stop)
+        while k > int.widen(block.insts.start) {
+            k -= 1
+            list.clear(mut used)
+            list.clear(mut defs)
+            ir.operands(b, b.insts[k], mut used, mut defs)
+            for x in defs {
+                if start[x] <= k || last[x] >= stop || start[x] == int.U64_MAX { continue }
+                // A single adjacent read or store consumes the address directly
+                // in the selector's scratch register. No call or edge intervenes.
+                if let machine.Slot(off) = h.locs[x] {
+                    if off <= h.status { continue }
+                }
+                if last[x] == k + 1 {
+                    if let ir.Place(..) = b.insts[k] {
+                        match b.insts[k + 1] {
+                            ir.Read(..) | ir.Store(..) => {
+                                h.locs[x] = machine.Reg(machine.R10)
+                                continue
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !large { continue }
+                for j in 0u64 .. list.len(regs) {
+                    if last[x] <= free[j] {
+                        h.locs[x] = machine.Reg(regs[j])
+                        free[j] = k
+                        break
+                    }
+                }
+            }
+            match b.insts[k] {
+                ir.Call(..) | ir.Drop(..) => { stop = k + 1 }
+                _ => {}
+            }
+        }
+    }
+}
+
 // The machine plan of a body.
 pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
-    let h = allocate(b, pool())?
+    let mut h = allocate(b, pool())?
+    local_registers(b, mut h)
     plan(b, h)
 }
 
 pub fn selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
-    let (h, live) = allocation(b, pool())?
+    let (take homes, live) = allocation(b, pool())?
+    let mut h = take homes
+    local_registers(b, mut h)
     let p = plan(b, h)?
     Ok((take p, take h, take live))
 }

@@ -287,6 +287,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"compiler/**/*.hirsel"]) + '
                                      '["crates/hirsel-cli-launcher/Cargo.toml", "//tools/target-shell:identifiers.hirsel", '
                                      '"crates/hirsel-rt-kernel/src/size_class/small_classes.bin", '
+                                     '"core/std/float.hirsel", "core/std/float-ieee.hirsel", "core/std/float-math.hirsel", '
                                      '"core/std/sha256.hirsel", "core/core/sha3.hirsel", "compiler/hirsel-pin-source/hirsel.lock", '
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
                                      '"tools/self-hosting/bootstrap.py", "//tools/target-shell:child.hirsel", '

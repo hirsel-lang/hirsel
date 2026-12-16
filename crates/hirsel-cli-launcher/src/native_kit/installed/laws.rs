@@ -635,6 +635,8 @@ fn compile_with_source(
             name,
             if name == "core.sha3" {
                 fs::read("../../core/core/sha3.hirsel").unwrap()
+            } else if name.starts_with("std.") {
+                fs::read(format!("../../core/std/{file}.hirsel")).unwrap()
             } else {
                 fs::read(format!("../../compiler/hirsel-{file}.hirsel")).unwrap()
             },
@@ -650,7 +652,8 @@ fn compile_with_source(
 }
 
 fn registered_workers(compiler: &Path, work: &Path) {
-    for group in ["workers", "reports"] {
+    let groups = fs::read_to_string(work.join("worker-groups")).unwrap();
+    for group in groups.lines() {
         let names = fs::read_to_string(work.join(format!("{group}.units"))).unwrap();
         let mut sources = vec![
             ("registry.manifest", "registry-check/manifest"),

@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 sys.path.insert(0, str(Path("tools/self-hosting").resolve()))
 import bootstrap
@@ -23,8 +24,8 @@ def worker_units(work):
     root = Path("compiler/hirsel-guest-eval")
     declared = {module for file, module in sources
                 if re.search(r"^pub fn worker\(", (root / f"{file}.hirsel").read_text(), re.M)}
-    # Compact JSON regions and composite map keys still lack native layouts.
-    pending = {"lean_audit", "mcp_schema", "show_settings", "test_report"}
+    # Compact JSON regions still lack native layouts.
+    pending = {"ci_oidc", "mcp_schema", "show_settings"}
     if declared != workers | pending or workers & pending:
         raise SystemExit(f"unexpected worker inventory: {declared ^ (workers | pending)}")
     # Keep each published program inside the same 4 MiB output budget.
@@ -34,14 +35,27 @@ def worker_units(work):
                "foreign_header", "lean_bindings", "lsp_format", "sizing_evidence"}
     if not reports < workers:
         raise SystemExit(f"unexpected report workers: {reports - workers}")
-    for group, members in (("workers", workers - reports), ("reports", reports)):
+    audits = {"lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package", "dev_session_plan"}
+    groups = {"workers": workers - reports - audits, "reports": reports, "audits": audits}
+    (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
+    graph = ["core.sha3 sha3", "std.sha256 sha256", "std.float float", "std.float float-ieee", "std.float float-math"]
+    graph.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module not in declared)
+    (work / "graph.units").write_text("\n".join(graph) + "\n")
+    # The graph entry needs no registry, verifier or worker dispatch.
+    entry = shell[shell.index("pub fn main("):]
+    entry = entry[:entry.index("    let response =")] + "    let response = graph(frame)\n" + entry[entry.index("    stdout.write_bytes"):]
+    graph_shell = shell[:shell.index("fn evaluate(")] + shell[shell.index("fn admit("):shell.index("fn dispatch(")]
+    (work / "graph.hirsel").write_text(graph_shell + entry)
+    shell = shell[:shell.index("fn admit(")] + shell[shell.index("fn dispatch("):]
+    shell = shell.replace('        "graph" => graph(frame),', "")
+    for group, members in groups.items():
         selected = members | {"meter", "exec", "guest", "ml_verify"}
         units = ["core.sha3 sha3"]
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
         (work / f"{group}.units").write_text("\n".join(units) + "\n")
         main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
         (work / f"{group}.hirsel").write_text(main)
-    return {name: "reports" if name in reports else "workers" for name in workers}
+    return {name: group for group, members in groups.items() for name in members}
 
 
 def worker_reference(driver, work):
@@ -77,6 +91,8 @@ def check_workers(work, workers):
         if args:
             exercised.add(args[0])
         group = workers.get(args[0], "workers") if args else "workers"
+        if args == ("graph",):
+            group = "graph"
         for program in (work / "reference-workers", work / f"published-{group}/item-0"):
             result = subprocess.run([program, *args], input=frame, capture_output=True)
             if expected is None:
@@ -86,6 +102,7 @@ def check_workers(work, workers):
             if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
                 raise SystemExit(f"{program.name} {args} for {frame[:80]!r}: expected {expected!r}, got {result}")
         comparisons += 1
+        return expected
 
     def words(*values):
         return struct.pack(f"<{len(values)}Q", *values)
@@ -168,6 +185,35 @@ def check_workers(work, workers):
     compare("app_image", tags(0) + b"\x01")
     compare("aws_endpoint", fields(b"https://s3.us-east-1.amazonaws.com", b"us-east-1"))
     compare("diagnostic", b"\x04\x01\x01" + fields(b"f") + words(9, 12))
+
+    for enabled in (False, True):
+        header = bytes([enabled, 0, 0]) + fields(b"demo")
+        compare("dev_session_plan", header + words(0, 0) + b"\0" + words(0, 0, 0, 0, 0, 0))
+    compare("eval_desk_package", b"\0")
+    compare("eval_desk_package", b"\1" + words(2) + b"\1\1" + fields(b"example") + b"\0\1" + fields(b"hidden"))
+    for args, reply in (((b"run", b"--json"), b"true"), ((b"run", b"--", b"--json"), b"false")):
+        observe(fields(b"structured") + words(len(args)) + fields(*args), reply, "request_envelope")
+
+    def node(kind, name, *children):
+        return tags(42) + fields(kind, name, name) + words(len(children), *children)
+
+    for width in (b"08", b"18446744073709551616"):
+        compare("lean_syntax", fields(b"render") + words(1) + fields(b"T") + words(0) + b"\0" + words(4)
+                + node(b"TypePath", b"Inline") + node(b"TypePath", b"T") + node(b"Number", width)
+                + node(b"TypeArguments", b"Inline[T,n]", 0, 1, 2))
+
+    audit = fields(b"body", b"f") + b"\1" + words(0, 0, 1) + tags(3, 8) + fields(b"core@1/list/new")
+    for pos in (8, 9):
+        site = b"\1" + tags(3, pos) + b"\1\1\1"
+        compare("lean_audit", audit + words(1) + fields(b"Carrier") + bytes(1) + site
+                + fields(b"Empty") + bytes(10) + words(0))
+
+    def failure(seed, detail):
+        return (fields(b"case") + bytes(10) + b"\1" + fields(b"direct") + b"\1" + words(seed)
+                + b"\1" + fields(b"run") + b"\0" + words(1) + fields(b"failure", b"") + b"\1" + fields(detail))
+
+    compare("test_report", b"\0" + failure(7, b"a") + failure(4, b"b") + failure(2, b"a"))
+    compare("test_report", b"\0" + b"".join(failure(i, str(i % 23).encode()) for i in range(60)))
     compare("lean_bindings", b"runner@1/triggers")
     compare("compute_frame", bytes(18) + fields(b"// base\n", b"", b"", b""))
     compare("compute_map", fields(b"    Addr      Off     Size Out     In      Symbol\n") + words(80) + bytes(9))
@@ -202,7 +248,30 @@ def check_workers(work, workers):
     compare("module_plan", b"\0" + words(3) + candidate(b"b") + candidate(b"aa") + candidate(b"a"))
     compare("module_plan", b"\0" + words(2) + candidate(b"a") * 2)
 
-    expected = workers.keys() | {"evaluate", "shake", "ml_verify", "words"}
+    fixture = Path("compiler/hirsel-guest-eval/fixtures.hirsel").read_text()
+    packed = re.search(r'1 => \{\s+inflate\(\s+"([0-9a-f]+)",\s+(\d+),', fixture)
+    raw = zlib.decompress(bytes.fromhex(packed[1]))
+    if len(raw) != int(packed[2]):
+        raise SystemExit("invalid validation fixture")
+    plan, = struct.unpack_from("<Q", raw)
+    ops = len(raw) - 8 - plan
+    # The fixture executes the Port hook. Check both step boundaries independently
+    # of byte parity, so an identical refusal or skipped hook cannot pass.
+    for steps, value in ((17, 7), (18, 7), (19, 7), (697, 101), (698, 101), (699, 101)):
+        frame = words(steps, plan, ops) + raw[8:] + f"app.Port(n: {value})".encode()
+        reply = observe(frame, None, "graph")
+        cost = 18 if value == 7 else 698
+        if not reply.startswith(words(min(steps, cost)) + b"\0" + words(80)):
+            raise SystemExit(f"unexpected validation accounting: {reply!r}")
+        if steps < cost:
+            valid = reply[17:25] == words(1) and fields(b"validation_steps") in reply
+        elif value == 7:
+            valid = len(reply) == 97 and reply[17:25] == words(value)
+        else:
+            valid = fields(b"port.range", b"Use at most 100") in reply and reply.endswith(fields(b"n"))
+        if not valid:
+            raise SystemExit(f"unexpected validation outcome: {reply!r}")
+    expected = workers.keys() | {"evaluate", "graph", "shake", "ml_verify", "words"}
     if exercised != expected:
         raise SystemExit(f"worker coverage mismatch: {exercised ^ expected}")
     print(f"registered Direct: {len(workers)} guest workers, evaluator, SHAKE and verifier, {comparisons} matches")

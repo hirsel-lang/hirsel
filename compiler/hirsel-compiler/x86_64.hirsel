@@ -94,6 +94,10 @@ fn frame_op(mut a: Asm, at: At, opcode: u8, reg: u8, off: u64) -> Result[(), Enc
     start(mut a)
     byte(mut a, rex(true, reg, 0))?
     byte(mut a, opcode)?
+    if off <= 120 {
+        byte(mut a, modrm(1, reg, machine.RBP))?
+        return byte(mut a, int.narrow(248 - off))
+    }
     byte(mut a, modrm(2, reg, machine.RBP))?
     disp(mut a, at, off)
 }
@@ -157,9 +161,15 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
         machine.Move(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.Imm(dst: d, bits: bits) => {
             start(mut a)
-            byte(mut a, rex(true, 0, d))?
-            byte(mut a, 0xB8 + (d & 7))?
-            le64(mut a, bits)?
+            if bits <= 4294967295 {
+                if d >= 8 { byte(mut a, rex(false, 0, d))? }
+                byte(mut a, 0xB8 + (d & 7))?
+                le32(mut a, int.truncate(bits))?
+            } else {
+                byte(mut a, rex(true, 0, d))?
+                byte(mut a, 0xB8 + (d & 7))?
+                le64(mut a, bits)?
+            }
         }
         machine.Status(code: c) => {
             if c > 2147483647 {
@@ -326,6 +336,23 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
     Ok(())
 }
 
+// Failure branches keep separate site metadata. Stubs can share bytes only
+// when both the status operation and the cleanup destination agree.
+fn failure_key(p: machine.Plan, block: machine.MBlock) -> Option[u64] {
+    let machine.Fail(..) = block.kind else { return None }
+    if list.len(block.ops) != 2 { return None }
+    let machine.Jump(to: to) = block.ops[1] else { return None }
+    if to >= list.len(p.blocks) || to > 4294967295 { return None }
+    let code: u64 = match block.ops[0] {
+        machine.Status(code: c) if c <= 2147483647 => int.widen(c),
+        machine.KeepStatus => 2147483648,
+        machine.Move(dst: machine.Slot(off), src: machine.Reg(r))
+            if off == p.status && r == machine.RDX => 2147483649,
+        _ => return None,
+    }
+    Some((to << 32) | code)
+}
+
 // The member of function `id` at body revision `revision`.
 pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFault] {
     let mut a = Asm(
@@ -338,10 +365,32 @@ pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, 
         fails: list.new(),
     )
     let mut starts: List[u64] = list.new()
+    let mut stubs: Map[u64, u64] = map.new()
     for i in 0u64 .. list.len(p.blocks) {
-        list.push(mut starts, list.len(a.bytes))
         let blk = view p.blocks[i]
+        if let Some(key) = failure_key(p, blk) {
+            if let Some(start) = map.get(stubs, key) {
+                list.push(mut starts, start)
+                continue
+            }
+            map.insert(mut stubs, key, list.len(a.bytes))
+        }
+        list.push(mut starts, list.len(a.bytes))
+        let mut copied: Option[(u8, u8)] = None
         for j in 0u64 .. list.len(blk.ops) {
+            match blk.ops[j] {
+                machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => continue,
+                machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) => {
+                    if copied == Some((r, d)) || copied == Some((d, r)) { continue }
+                    copied = Some((d, r))
+                }
+                machine.Jump(to: to) if to == i + 1 && to < list.len(p.blocks)
+                    && j + 1 == list.len(blk.ops) => {
+                    // A shared failure stub need not be physically adjacent.
+                    if failure_key(p, p.blocks[to]) == None { continue }
+                }
+                _ => { copied = None }
+            }
             op(mut a, p, At(block: i, op: j), blk.ops[j])?
         }
     }
