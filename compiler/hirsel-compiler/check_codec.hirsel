@@ -275,3 +275,186 @@ fn codec_via(
     c.generic.schema = false
     Ok(())
 }
+
+// Keep the original range for schema checks. Only live variants contribute
+// constructor tags, exhaustiveness, layout or ownership.
+fn schema_variants(mut m: source.syntax.Module) -> Result[List[source.syntax.Range], Refusal] {
+    let mut schemas: List[source.syntax.Range] = list.new()
+    for i in 0u64 .. list.len(m.sums) {
+        let x = m.sums[i]
+        let vs = x.variants
+        list.push(mut schemas, vs)
+        let mut history = x.previous != None
+        let mut removed = false
+        for j in low(vs) .. high(vs) {
+            let v = m.variants[j]
+            removed = removed || v.removed != source.syntax.NO_TOKEN
+            history = history || v.previous != source.syntax.NO_TOKEN
+        }
+        if !history && !removed { continue }
+        if !declares(m, x.bounds, "codec") || x.via != None {
+            return Error(refuse(m, x.name, "schema history requires a structural codec sum"))
+        }
+        if x.generics.len > 0 || x.is_scoped || x.compact != source.syntax.NO_TOKEN {
+            return Error(refuse(m, x.name, "expected a concrete codec sum"))
+        }
+        for j in low(vs) .. high(vs) {
+            let v = m.variants[j]
+            if v.previous != source.syntax.NO_TOKEN {
+                for k in low(vs) .. high(vs) {
+                    let other = m.variants[k]
+                    if same_name(m, v.previous, other.name)
+                        || k < j && other.previous != source.syntax.NO_TOKEN
+                            && same_name(m, v.previous, other.previous) {
+                        return Error(refuse(m, v.previous, "former variant name already taken"))
+                    }
+                }
+            }
+        }
+        if removed {
+            let start: u32 = int.narrow(list.len(m.variants))
+            for j in low(vs) .. high(vs) {
+                let v = m.variants[j]
+                if v.removed == source.syntax.NO_TOKEN {
+                    list.push(mut m.variants, v)
+                }
+            }
+            let len = (int.narrow(list.len(m.variants)) : u32) - start
+            if len == 0 {
+                return Error(refuse(m, x.name, "expected a live variant"))
+            }
+            m.sums[i].variants = source.syntax.Range(start: start, len: len)
+        }
+    }
+    Ok(take schemas)
+}
+
+fn former_path(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> Result[String, Refusal] {
+    let (first, last) = match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) if a.len == 0 => (n, n),
+        Qualified(module: q, name: n, args: a) if a.len == 0 => (q, n),
+        _ => return Error(refuse(m, type_token(m, id), "expected a former definition path")),
+    }
+    if id.anchor != source.syntax.NO_TOKEN {
+        return Error(refuse(m, id.anchor, "expected a former definition path"))
+    }
+    let mut path = package_of(m, unit)
+    let mut i = first
+    while i <= last {
+        if path != "" { string.push(mut path, ".") }
+        string.push(mut path, token_text(m, i))
+        i += 2
+    }
+    Ok(take path)
+}
+
+fn schema_fields(
+    m: source.syntax.Module,
+    unit: u32,
+    fs: source.syntax.Range,
+    mut pending: List[(u32, source.syntax.TypeId)],
+) {
+    for k in low(fs) .. high(fs) {
+        list.push(mut pending, (unit, m.fields[k].ty))
+    }
+}
+
+fn schema_reach(
+    m: source.syntax.Module,
+    schemas: List[source.syntax.Range],
+    root: u64,
+    mut seen: List[bool],
+) {
+    let records = list.len(m.records)
+    let sums = list.len(schemas)
+    let mut pending: List[(u32, source.syntax.TypeId)] = list.new()
+    let mut work: List[u64] = [root]
+    loop {
+        if let Some(i) = list.pop(mut work) {
+            if seen[i] { continue }
+            seen[i] = true
+            if i < records {
+                let r = m.records[i]
+                schema_fields(m, r.unit, r.fields, mut pending)
+                if let Some(via) = r.via { list.push(mut pending, (r.unit, via.wire)) }
+            } else if i < records + sums {
+                let x = m.sums[i - records]
+                let vs = schemas[i - records]
+                for j in low(vs) .. high(vs) {
+                    schema_fields(m, x.unit, m.variants[j].fields, mut pending)
+                }
+                if let Some(via) = x.via { list.push(mut pending, (x.unit, via.wire)) }
+            } else {
+                let a = m.aliases[i - records - sums]
+                list.push(mut pending, (a.unit, a.ty))
+            }
+            continue
+        }
+        let Some((u, t)) = list.pop(mut pending) else { break }
+        let args = match source.syntax.type_expr_of(m, t) {
+            Named(args: a, ..) | Qualified(args: a, ..) | TupleType(items: a, ..) => a,
+            _ => continue,
+        }
+        for j in low(args) .. high(args) {
+            list.push(mut pending, (u, m.type_args[j]))
+        }
+        if let Some((unit, n, _)) = named_in(m, u, t) {
+            if let Some(r) = record_in(m, unit, n) {
+                list.push(mut work, int.widen(r))
+            } else if let Some(x) = sum_in(m, unit, n) {
+                list.push(mut work, records + int.widen(x))
+            } else if let Some(a) = alias_in(m, unit, n) {
+                list.push(mut work, records + sums + int.widen(a))
+            }
+        }
+    }
+}
+
+fn schema_paths(m: source.syntax.Module, schemas: List[source.syntax.Range]) -> Result[(), Refusal] {
+    let records = list.len(m.records)
+    let count = records + list.len(schemas)
+    let mut paths: List[(u64, String)] = list.new()
+    for i in 0u64 .. list.len(schemas) {
+        let x = m.sums[i]
+        if let Some(t) = x.previous {
+            list.push(mut paths, (records + i, former_path(m, x.unit, t)?))
+        }
+    }
+    if list.is_empty(paths) { return Ok(()) }
+    let old = list.len(paths)
+    let mut roots: List[u64] = list.new()
+    for i in 0u64 .. count {
+        let (u, n, bounds) = if i < records {
+            let r = m.records[i]
+            (r.unit, r.name, r.bounds)
+        } else {
+            let x = m.sums[i - records]
+            (x.unit, x.name, x.bounds)
+        }
+        if declares(m, bounds, "codec") { list.push(mut roots, i) }
+        let prefix = m.units[int.widen(u)].name
+        let name = token_text(m, n)
+        let path = if prefix == "" { clone(name) } else { "\(prefix).\(name)" }
+        list.push(mut paths, (i, take path))
+    }
+    for i in 0u64 .. old {
+        let a = paths[i].0
+        let at = m.sums[a - records].name
+        for j in i + 1 .. list.len(paths) {
+            if paths[i].1 != paths[j].1 { continue }
+            let b = paths[j].0
+            if a == b {
+                return Error(refuse(m, at, "a former path cannot name its own definition"))
+            }
+            for k in 0u64 .. list.len(roots) {
+                let mut seen: List[bool] = list.new()
+                list.fill(mut seen, count + list.len(m.aliases), false)
+                schema_reach(m, schemas, roots[k], mut seen)
+                if seen[a] && seen[b] {
+                    return Error(refuse(m, at, "two definitions in one codec share a stored path"))
+                }
+            }
+        }
+    }
+    Ok(())
+}
