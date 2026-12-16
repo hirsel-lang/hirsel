@@ -1384,6 +1384,17 @@ fn checked_boundary(take seen: Result[bool, triggers.Error]) -> Result[(), Trigg
     }
 }
 
+type TriggerAnswer {
+    to: Sender[Result[Outcome, TriggerCallError]],
+    reply: Result[Outcome, TriggerCallError],
+}
+
+fn deliver_trigger_answer(take call: TriggerAnswer) {
+    let TriggerAnswer(to: take to, reply: take reply) = take call
+    // try_send-drop-ok: one reply on a fresh one-slot channel, requester may have left
+    let _ = channel.try_send(to, take reply)
+}
+
 fn answer_trigger[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut drive: Box[TriggerDrive[G]],
@@ -1391,7 +1402,13 @@ fn answer_trigger[G: send, H: shareable + inert + send](
     closed: bool,
     drain: Option[HeadDrain],
 ) -> Result[(), store.Error] waits {
-    if unreleased(hd) {
+    let join = hd.wakes
+        && !closed
+        && match action {
+            Invoke(..) | InvokeFinish(..) => true,
+            _ => false,
+        }
+    if !join && unreleased(hd) {
         gate(mut hd)?
     }
     let attempt = match action {
@@ -1420,20 +1437,20 @@ fn answer_trigger[G: send, H: shareable + inert + send](
         }
     match take action {
         Invoke(a, take key, take arg, take answer) => {
-            let reply: Result[Outcome, TriggerCallError] = if stopped {
-                Error(Closed)
-            } else {
-                answer_trigger_call(mut hd, mut drive, a, key, arg, None, drain)?
-            }
-            let _ = channel.send(answer, take reply)
+            answer_trigger_call(mut hd, mut drive, a, key, arg, None, drain, stopped, take answer)?
         },
         InvokeFinish(a, take key, take arg, take terminal, take answer) => {
-            let reply: Result[Outcome, TriggerCallError] = if stopped {
-                Error(Closed)
-            } else {
-                answer_trigger_call(mut hd, mut drive, a, key, arg, Some(take terminal), drain)?
-            }
-            let _ = channel.send(answer, take reply)
+            answer_trigger_call(
+                mut hd,
+                mut drive,
+                a,
+                key,
+                arg,
+                Some(take terminal),
+                drain,
+                stopped,
+                take answer,
+            )?
         },
         Boundary(a, take answer) => {
             let reply: Result[(), TriggerCallError] = if stopped {
@@ -1490,18 +1507,24 @@ fn answer_trigger_call[G: send, H: shareable + inert + send](
     arg: Bytes,
     take finish: Option[triggers.Terminal],
     drain: Option[HeadDrain],
-) -> Result[Result[Outcome, TriggerCallError], store.Error] waits {
+    stopped: bool,
+    take to: Sender[Result[Outcome, TriggerCallError]],
+) -> Result[(), store.Error] waits {
     let before = store.main_commit_version(hd.db)
-    let reply = trigger_effect_with_finish(
-        mut hd,
-        drive.tables,
-        drive.author,
-        a,
-        key,
-        arg,
-        take finish,
-        drain,
-    )?
+    let reply = if stopped {
+        Error(Closed)
+    } else {
+        trigger_effect_with_finish(
+            mut hd,
+            drive.tables,
+            drive.author,
+            a,
+            key,
+            arg,
+            take finish,
+            drain,
+        )?
+    }
     let after = store.main_commit_version(hd.db)
     // Both trigger_call_finish and a fenced body can finish the attempt in this
     // commit. Its new granted triggers share the version and wait for TriggerDone's join.
@@ -1516,7 +1539,19 @@ fn answer_trigger_call[G: send, H: shareable + inert + send](
             },
         )
     }
-    Ok(take reply)
+    // Even an abort or read may have observed an earlier, unsynced sibling.
+    let call = TriggerAnswer(to: take to, reply: take reply)
+    if hd.wakes && option.is_some(hd.last) {
+        list.push(mut hd.group, TriggerReply(take call))
+    } else {
+        if unreleased(hd) {
+            gate(mut hd)?
+        }
+        if !hd.cut {
+            deliver_trigger_answer(take call)
+        }
+    }
+    Ok(())
 }
 
 fn mark_trigger_hold[G: send, H: shareable + inert + send](
@@ -1586,7 +1621,11 @@ fn trigger_effect[G: send, H: shareable + inert + send](
     key: Bytes,
     arg: Bytes,
 ) -> Result[Result[Outcome, TriggerCallError], store.Error] waits {
-    trigger_effect_with_finish(mut hd, trigger_tables, author, a, key, arg, None, None)
+    let reply = trigger_effect_with_finish(mut hd, trigger_tables, author, a, key, arg, None, None)?
+    if unreleased(hd) {
+        gate(mut hd)?
+    }
+    Ok(take reply)
 }
 
 fn claim_invoke(control: HeadDrain) -> bool {
@@ -1660,21 +1699,23 @@ fn trigger_effect_with_finish[G: send, H: shareable + inert + send](
         release_invoke(control)
     }
     match take invoked {
-        Ok(Committed(store.Done(value: take value, ticket: ticket, ..))) => {
+        Ok(Committed(store.Done(value: take value, ticket: ticket, info: info, ..))) => {
             if let Some((take before, take tail)) = take emitted {
                 seal_before_events(mut hd, take before)
                 hd.last = Some(ticket)
                 seal_event(mut hd, take tail)?;
                 gate(mut hd)?
-            } else {
-                publish_trigger(mut hd, ticket)?
+            } else if option.is_some(info) {
+                hd.last = Some(ticket)
+            } else if option.is_none(hd.last) {
+                store.durable(mut hd.db, ticket)?
             }
             Ok(Ok(take value))
         },
         Ok(Aborted(store.Undone(value: BodyOutcome(take outcome), ..))) => Ok(Ok(take outcome)),
         Ok(Aborted(store.Undone(value: Refusal(take problem), ..))) => Ok(Error(take problem)),
         Ok(Failed(Raised(causes))) => Ok(Ok(Failed(Raised(raised(causes))))),
-        Ok(Failed(Conflict(take name))) => Error(Conflict(take name)),
+        Ok(Failed(Conflict(take name))) => Ok(Ok(Failed(Conflict(take name)))),
         Ok(Failed(Drift(take name))) => Error(Drift(take name)),
         Ok(Stopped(limit)) => Ok(Ok(Failed(OutOfTime(limit.steps)))),
         Ok(Refused(cap)) => Ok(Error(Capacity(store_capacity(cap)))),
@@ -1756,59 +1797,45 @@ pub fn apply_attempt_with_finish[G: send, H: shareable + inert + send](
     arg: Bytes,
     take finish: Option[triggers.Terminal],
 ) -> Result[store.Outcome[Outcome, FencedRefusal], store.Error] waits {
-    match registered_adapter(registered, key) {
-        Some(
-            Transact(_, s, _, go),
-        ) => store.run_draft_scoped(
-            mut db,
-            Some(s),
-            scoped fn(
-                mut draft: store.BodyDraft,
-                writes: store.WriteIndexes,
-            ) -> Result[Outcome, FencedRefusal] {
-                let outcome = (go.attempt)(mut draft, writes, h, author, trigger_tables, a, arg)?
-                if let Some(terminal) = view finish {
-                    store.apply_body(
-                        mut draft,
-                        writes,
-                        scoped fn(mut tx: store.Tx) -> Result[(), FencedRefusal] {
-                            finish_attempt_in_tx(mut tx, trigger_tables, a, terminal)
-                        },
-                    )?
-                }
-                Ok(take outcome)
-            },
-        ),
-        Some(
-            Fenced(_, s, go),
-        ) => store.run_draft_scoped(
-            mut db,
-            Some(s),
-            scoped fn(
-                mut draft: store.BodyDraft,
-                writes: store.WriteIndexes,
-            ) -> Result[Outcome, FencedRefusal] {
-                let outcome = go(mut draft, writes, h, trigger_tables, a, arg)?
-                if let Some(terminal) = view finish {
-                    store.apply_body(
-                        mut draft,
-                        writes,
-                        scoped fn(mut tx: store.Tx) -> Result[(), FencedRefusal] {
-                            finish_attempt_in_tx(mut tx, trigger_tables, a, terminal)
-                        },
-                    )?
-                }
-                Ok(take outcome)
-            },
-        ),
-        _ => store.run(
-            mut db,
-            None,
-            (store.copy_env(trigger_tables), store.copy_env(a)),
-            fn(mut tx, env) -> Result[Outcome, FencedRefusal] {
-                check_attempt(mut tx, env.0, env.1)?
-                Error(BodyOutcome(Refused(NoEntry)))
-            },
-        ),
+    let entry = registered_adapter(registered, key)
+    let steps = match entry {
+        Some(Transact(_, s, ..)) | Some(Fenced(_, s, _)) => Some(s),
+        _ => None,
     }
+    // Both adapters borrow the same main-branch draft. Taking CallInfo just
+    // to identify its owner would force a journal frame for a read-only body.
+    let branch = store.main_branch(db)
+    store.run_draft_scoped(
+        mut db,
+        steps,
+        scoped fn(
+            mut draft: store.BodyDraft,
+            writes: store.WriteIndexes,
+        ) -> Result[Outcome, FencedRefusal] {
+            store.apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: store.Tx) -> Result[(), FencedRefusal] {
+                    check_attempt(tx, trigger_tables, branch, a)
+                },
+            )?
+            let outcome = match entry {
+                Some(
+                    Transact(_, _, _, go),
+                ) => (go.attempt)(mut draft, writes, h, author, trigger_tables, a, arg)?,
+                Some(Fenced(_, _, go)) => go(mut draft, writes, h, trigger_tables, a, arg)?,
+                _ => return Error(BodyOutcome(Refused(NoEntry))),
+            }
+            if let Some(terminal) = view finish {
+                store.apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: store.Tx) -> Result[(), FencedRefusal] {
+                        finish_attempt_in_tx(mut tx, trigger_tables, a, terminal)
+                    },
+                )?
+            }
+            Ok(take outcome)
+        },
+    )
 }

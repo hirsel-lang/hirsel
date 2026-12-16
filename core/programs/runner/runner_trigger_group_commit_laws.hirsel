@@ -1,0 +1,208 @@
+fn group_attempt_read(
+    mut tx: store.Tx,
+    h: TriggerLawTables,
+    _attempt: triggers.Attempt,
+    take _arg: u64,
+    _env: (),
+) -> Result[u64, store.Error] {
+    Ok(option.unwrap(store.fetch(tx, h.effects, 0u64)?))
+}
+
+fn group_attempt_start(
+    mut head: Head[TriggerContext, TriggerLawTables],
+    cancel: bool,
+) -> triggers.Attempt waits {
+    let id = effect_budget_law_start(mut head, 1u64, Invocation)
+    let started = store.run(
+        mut head.db,
+        None,
+        (store.copy_env(head.h.triggers), id, cancel),
+        fn(
+            mut tx: store.Tx,
+            env: (triggers.Tables, triggers.Id, bool),
+        ) -> Result[triggers.Attempt, triggers.Error] {
+            let a = effect_budget_law_attempt(mut tx, env.0, env.1)?
+            if env.2 {
+                triggers.request_cancel(mut tx, env.0, env.1)?
+            }
+            Ok(a)
+        },
+    )
+    write_amp_commit(mut head.db, take started)
+}
+
+fn group_attempt_request(
+    to: Sender[HeadInput],
+    a: triggers.Attempt,
+    digit: u64,
+) -> Receiver[Result[Outcome, TriggerCallError]] waits {
+    let (
+        answer,
+        replies,
+    ): (
+        Sender[Result[Outcome, TriggerCallError]],
+        Receiver[Result[Outcome, TriggerCallError]],
+    ) = channel.new(1u64)
+    let key = match digit {
+        5u64 => list.new(),
+        6u64 => {
+            let c: std.codec.Codec[u64] = std.codec.of()
+            result.unwrap(attempt_key(group_attempt_read, c, c))
+        },
+        _ => result.unwrap(trigger_law_entry_key()),
+    }
+    let raw = result.unwrap(trigger_law_argument(digit))
+    let action = if digit == 7u64 {
+        InvokeFinish(a, take key, take raw, Returned(b"done"), take answer)
+    } else {
+        Invoke(a, take key, take raw, take answer)
+    }
+    result.unwrap(channel.send(to, TriggerMessage(box.new(TriggerInput(action: take action)))))
+    take replies
+}
+
+fn group_attempt_result(take reply: Result[Outcome, TriggerCallError], digit: u64) {
+    match (digit, take reply) {
+        (3u64, Ok(Failed(Raised(_)))) => (),
+        (5u64, Ok(Refused(NoEntry))) => (),
+        (8u64, Error(StaleAttempt)) => (),
+        (9u64, Error(Cancelled)) => (),
+        (6u64, Ok(Returned(raw))) => assert(raw == result.unwrap(trigger_law_argument(1u64))),
+        (_, Ok(Returned(raw))) => {
+            let codec: std.codec.Codec[Result[u64, u64]] = std.codec.of()
+            match (digit, result.unwrap(std.codec.decode(codec, raw))) {
+                (1u64, Ok(1u64))
+                    | (2u64, Error(22u64))
+                    | (7u64, Ok(17u64))
+                    | (4u64, Ok(174u64)) => (),
+                _ => fail("trigger result does not match its serial prefix"),
+            }
+        },
+        _ => fail("wrong trigger reply"),
+    }
+}
+
+@test
+fn trigger_group_orders_isolates_and_fences(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), store.Error] waits {
+    for broken in [false, true] {
+        let dir = triggers.law_directory(d)
+        let mut options = triggers.law_options()
+        options.settings.pack_bytes = Some(1048576u64)
+        let mut db = store.open(tasks, dir, c, r, options)?
+        let _ = store.bind_declaration(mut db, Migrate, trigger_law_schema)?
+        let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(16u64)
+        let (
+            built,
+            published,
+            grants,
+        ) = trigger_law_head(
+            take db,
+            c,
+            tasks,
+            channel.sender(to),
+            effect_budget_law_entries(),
+            trace_sink,
+        )
+        let mut head = take built
+        result
+            .unwrap(register_attempt(
+            mut head.r,
+            group_attempt_read,
+            (),
+            group_attempt_read,
+            131072u64,
+            DEFAULT_STEPS,
+        ))
+        let first = group_attempt_start(mut head, false)
+        let second = group_attempt_start(mut head, false)
+        let cancelled = group_attempt_start(mut head, true)
+        let before = store.main_commit_version(head.db)
+        head.wakes = true
+        assert(store.manage_journal_groups(mut head.db))
+        let digits = [1u64, 2u64, 3u64, 5u64, 6u64, 9u64, 7u64, 8u64, 4u64]
+        let mut replies: List[Receiver[Result[Outcome, TriggerCallError]]] = list.new()
+        for digit in digits {
+            let active = match digit {
+                9u64 => cancelled,
+                7u64 | 8u64 => second,
+                _ => first,
+            }
+            list.push(mut replies, group_attempt_request(to, active, digit))
+        }
+        for _ in digits {
+            effect_budget_law_answer(mut head, inbox)
+        }
+        assert(trigger_law_value(head) == Some(174u64))
+        assert(store.main_commit_version(head.db) == before + 3u64)
+        let ticket = option.unwrap(head.last)
+        if broken {
+            store.fixture_broken_handoff(mut head.db)
+            match gate(mut head) {
+                Error(Poisoned(Closed)) | Error(Io(Closed)) => (),
+                _ => fail("broken journal did not fail the group"),
+            }
+            store.allow_unverified_teardown(mut head.db)
+            let Head(db: take failed, ..) = take head
+            let Error(Poisoned(Closed)) = store.close(take failed) else {
+                fail("expected poisoned close")
+            }
+            for reply in replies {
+                let Error(Closed) = channel.try_receive(reply) else {
+                    fail("undurable trigger returned an answer")
+                }
+            }
+        } else {
+            let store.FixtureSyncLatch(
+                submitted: take submitted,
+                release: take release,
+                forwarder: take forwarding,
+            ) = store.fixture_hold_group(mut head.db, tasks)
+            assert(seal_open(mut head, true)?)
+            assert(result.unwrap(channel.receive(submitted)) == 3u32)
+            release_held(mut head, false)?
+            assert(!store.ticket_acknowledged(head.db, ticket)?)
+            for reply in replies {
+                let Error(Empty) = channel.try_receive(reply) else {
+                    fail("reply escaped before the journal sync")
+                }
+            }
+            result.unwrap(channel.send(release, ()))
+            gate(mut head)?
+            assert(store.ticket_acknowledged(head.db, ticket)?)
+            let mut i = 0u64
+            for reply in replies {
+                group_attempt_result(result.unwrap(channel.try_receive(reply)), digits[i])
+                i += 1u64
+            }
+            let Head(db: take finished, ..) = take head
+            store.close(take finished)?
+            result.unwrap(task.join(take forwarding))
+        }
+        let mut reopened = store.open(tasks, dir, c, r, options)?
+        let h = store.bind_declaration(mut reopened, Open, trigger_law_schema)?
+        let reader = store.reader(reopened)?
+        let snap = store.snapshot(reopened)
+        let terminal = triggers.outcome(reader, snap, h.triggers, triggers.run_id(second))?
+        if broken {
+            assert(store.get(reader, snap, h.effects, 0u64)? == None)
+            assert(option.is_none(terminal))
+            assert(triggers.can_finish(reader, snap, h.triggers, second)?)
+        } else {
+            assert(store.get(reader, snap, h.effects, 0u64)? == Some(174u64))
+            let Some(Returned(raw)) = terminal else {
+                fail("missing durable finish")
+            }
+            assert(raw == b"done")
+            assert(!triggers.can_finish(reader, snap, h.triggers, second)?)
+        }
+        assert(triggers.can_finish(reader, snap, h.triggers, first)?)
+        store.close(take reopened)?
+    }
+    Ok(())
+}
