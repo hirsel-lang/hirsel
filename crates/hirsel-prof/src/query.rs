@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::profile::{Profile, Result, Unsigned, register_totals};
 
 mod joins;
+pub(crate) mod post_release;
 
 const JS_EXACT_U64: u64 = 1 << 53;
 
@@ -110,6 +111,7 @@ pub fn query(path: &Path, query: Query<'_>, limit: usize) -> Result<QueryResult>
                 select_result(db, include_str!("resource_totals.sql"), [], limit)?;
             result["interval_costs"] =
                 select_result(db, include_str!("resource_cost.sql"), [], limit)?;
+            result["post_release"] = post_release::query_json(db, None, limit)?;
             result
         }
         Query::Units => joins::units(db, limit)?,

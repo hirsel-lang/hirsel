@@ -22,6 +22,10 @@ mod unwind;
 pub use panic_trace::{PanicFrame, symbolize_panic};
 pub use pprof::export_pprof;
 pub use profile::{CaptureMode, Profile, ProfileWriter, RunMeta};
+pub use query::post_release::{
+    ArrivalTotalsNs, DisjointTotalsNs, LatencySummaryNs, PostReleaseReport, ReplyUnitSummary,
+    RequestPostReleaseRow, post_release,
+};
 pub use query::{By, Group, Query, QueryResult, query};
 
 #[cfg(test)]

@@ -681,6 +681,20 @@ every request it released and once in `stage_busy`.
   summaries carry no request membership. Separate totals can describe
   the same work and must not be added together.
 
+`prof stages` also computes `post_release` from existing v8 tables without
+changing `request` or `request_stage_span`. Each closed `request` joins its
+reply unit through an explicit `entity_link` from `request` to `reply` (and
+optional transitive `reply` to `reply` write-batch containers), then measures
+post-release time from the end of `request` through the unique closed `output`
+interval on that `reply` whose outcome is `commit`. Multiple requests may share
+one batched `reply`, and a `reply` may span multiple `socket_write` intervals
+across partial writes; each request's post-release window clips linked intervals
+to `[request.end_ns, output.end_ns]` and partitions time disjointly across
+in-request stages, post-release `serve`, `output` queue, `socket_write`,
+inter-chunk write wait and residual time, alongside optional pre-Head arrival
+markers. Missing, open, gapped, reused, ambiguous, inverted, abandoned, refused
+or incomplete-coverage records stay unknown and withhold affected percentiles.
+
 The scheduler keeps each Unit's time per state and cause in cycle-counter
 ticks on the Unit and stores the totals as UnitTime records when the Unit
 ends and at most once a millisecond before, so a capture writes no record
