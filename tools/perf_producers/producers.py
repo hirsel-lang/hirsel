@@ -104,13 +104,12 @@ def install(options, fixture):
 
 class MissingSupplier(ValueError):
     hook = dict(
-        owner="runtime",
+        owner="compiler",
         crate="hirsel-cli-launcher",
         path="crates/hirsel-cli-launcher/src/launcher/pack_host.rs",
-        detail=("In run_worker, supply AdmittedCache.dev from the admitted startup projection. "
-                "Implement pack_host/candidate.rs candidate::Open "
-                "(&Child, ContentHash, &LaunchPlan, Control) -> Option<Binding> with a current Owner "
-                "and revocable Source authorizing the exact generation in Resident::authorize."),
+        detail=("Missing generation authorization for local dev staging: wire the admitted "
+                "startup supplier and resident issuer lifetime bridge into run_worker "
+                "(AdmittedCache.dev) so the launcher authorizes candidate generations."),
     )
 
 

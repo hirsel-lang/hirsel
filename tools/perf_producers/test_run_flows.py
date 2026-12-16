@@ -174,7 +174,7 @@ class FlowTests(unittest.TestCase):
             else:
                 self.assert_blocked(row)
 
-    def test_runtime_hook_only_for_specific_stage_refusal(self):
+    def test_missing_supplier_hook_only_for_specific_stage_refusal(self):
         def new(root, *_args, **kwargs):
             app = root / "demo"
             app.mkdir()
@@ -197,6 +197,13 @@ class FlowTests(unittest.TestCase):
             self.assertIn(reason, row["blocked_reason"])
             self.assertNotIn("sign-in", row["blocked_reason"])
             self.assertEqual(row["upstream_hook_needed"], hook)
+            if hook is not None:
+                self.assertEqual(set(hook), {"owner", "crate", "path", "detail"})
+                self.assertEqual(hook["owner"], "compiler")
+                self.assertIn("generation authorization", hook["detail"])
+                self.assertIn("admitted startup supplier", hook["detail"])
+                self.assertIn("resident issuer lifetime bridge", hook["detail"])
+                self.assertNotIn("candidate::Open", hook["detail"])
 
     def test_build_and_test_require_both_hit_receipts(self):
         for compiled, source, passed in [(0, "executed", True), (1, "cached", True), (0, "cached", False)]:
