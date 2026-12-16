@@ -1,12 +1,12 @@
 import type {BatchFrame} from './image.js';
 import {WindowRefused} from './client-api.js';
-import {empty, KeyTable} from './fifo.js';
+import {empty} from './fifo.js';
 import {callHeader, callsMax, entryKey, OrderedFrameScratch, startCost, type SendWindow} from './credit.js';
 import {mintStream, unrecovered, type Binding} from './lanes.js';
 import {emptyStream, maxU64, sameCaller, streamHex, type InstallationRows, type MemoryIssueEntry, type MemoryLedger,
   type MemorySettleEntry, type MemorySlot, type OwedDelivery, type QueueHeader, type Stored, type StreamRecord} from './persistence.js';
 import {intentBytes} from './publication-driver.js';
-import {idle, type AdjacentRow, type Claim, type Issued, type Item, type OrderedHost, type Queue, type ReplySettlement} from './queues.js';
+import {idle, OrderedSends, type AdjacentRow, type Claim, type Issued, type Item, type OrderedHost, type Queue, type ReplySettlement} from './queues.js';
 import type {CallStart, Frame, QueueBinding, QueueLimits, QueueReply, SettledCursor, StoreId, WindowWant} from './protocol/frame.js';
 import type {Option} from './protocol/codec.js';
 
@@ -21,9 +21,8 @@ const makeClaim = (queue: Queue, record: StreamRecord & {ordered: QueueHeader}, 
     issueStamp: 0, issueAllocated: undefined, replyStamp: 0, replyThrough: undefined});
 export class OrderedDispatch {
   private history?: StoreId; private branch = 0; private limits?: QueueLimits; private mayHaveCursors = false;
-  private readonly claimList: Claim[] = []; private readonly sends = new KeyTable<Issued>();
-  private hasSingleSend = false; private singleSendId = -1n; private singleSend?: Issued;
-  private readonly entryKeys = new WeakMap<Binding, Uint8Array>(); private sentBytes = 0n;
+  private readonly claimList: Claim[] = []; private readonly sends = new OrderedSends();
+  private readonly entryKeys = new WeakMap<Binding, Uint8Array>();
   private claiming?: Claim; private opening = new Set<Queue>();
   private readonly stagedItems: Item[] = []; private stagedSingle?: Item; private stagedCount = 0;
   private mismatch?: Issued; private adjacentStamp = 0; private issueStamp = 0;
@@ -33,7 +32,7 @@ export class OrderedDispatch {
   private readonly frameScratch = new OrderedFrameScratch();
   private readonly scratchThrough: Claim[] = []; private readonly scratchRows: (AdjacentRow & Partial<MemorySettleEntry>)[] = [];
   private readonly scratchSettledStreams: string[] = []; private readonly scratchSettledPositions: bigint[] = [];
-  private readonly scratchReceiptSlots: MemorySlot[] = []; private readonly issuedPool: Issued[] = [];
+  private readonly scratchReceiptSlots: MemorySlot[] = [];
   constructor(private readonly host: OrderedHost, private readonly nativeCodec: boolean) {}
 
   private setOwner(queue: Queue, claim: Claim): void {
@@ -58,23 +57,7 @@ export class OrderedDispatch {
     claim.onceInFlight = item;
     if (claim.owned) this.host.queues.updateScan(claim.queue);
   }
-  private putSend(id: bigint, issued: Issued): void {
-    if (!this.hasSingleSend && this.sends.size === 0) { this.hasSingleSend = true; this.singleSendId = id; this.singleSend = issued; return; }
-    if (this.hasSingleSend) { this.hasSingleSend = false; this.sends.set(this.singleSendId, this.singleSend!); this.singleSend = undefined; }
-    this.sends.set(id, issued);
-  }
-  private getSend(id: bigint, offset = 0): Issued | undefined {
-    return this.hasSingleSend ? (this.singleSendId === id ? this.singleSend : undefined) : this.sends.get(id, offset);
-  }
-  private takeIssued(claim: Claim, item: Item, position: bigint, bytes: number, once: boolean): Issued {
-    const slot = this.issuedPool.pop();
-    if (!slot) return {claim, item, position, bytes: BigInt(bytes), once, seenStamp: 0};
-    slot.claim = claim; slot.item = item; slot.position = position; slot.once = once; slot.seenStamp = 0;
-    if (Number(slot.bytes) !== bytes) slot.bytes = BigInt(bytes);
-    return slot;
-  }
-
-  get inFlight(): number { return this.hasSingleSend ? 1 : this.sends.size; }
+  get inFlight(): number { return this.sends.size; }
   get cursorBuffer(): readonly SettledCursor[] { return this.frameScratch.cursors; }
   queueOf(handle: bigint): bigint | undefined {
     for (const claim of this.claimList) if (claim.handle === handle) return claim.queue.token;
@@ -82,16 +65,15 @@ export class OrderedDispatch {
 
   open(history: StoreId, branch: number, limits: QueueLimits): void { this.history = history; this.branch = branch; this.limits = limits; }
   close(): void {
-    if (this.hasSingleSend) { this.singleSend!.item.inFlight = undefined; this.hasSingleSend = false; this.singleSend = undefined; }
-    for (const {item} of this.sends.values()) item.inFlight = undefined;
+    this.sends.clear();
     for (const claim of this.claimList) {
       claim.owned = false; claim.queue.claim = undefined;
       if (claim.onceInFlight) this.host.queues.updateScan(claim.queue);
     }
     this.mayHaveCursors = false;
     this.claimList.length = 0; this.stagedItems.length = this.stagedCount = 0; this.stagedSingle = undefined;
-    this.mismatch = undefined; this.sends.clear(); this.opening.clear(); this.claiming = undefined;
-    this.sentBytes = 0n; this.history = this.limits = undefined;
+    this.mismatch = undefined; this.opening.clear(); this.claiming = undefined;
+    this.history = this.limits = undefined;
   }
 
   private async claim(queue: Queue, window: SendWindow): Promise<void> {
@@ -175,8 +157,7 @@ export class OrderedDispatch {
   demandInto(want: WindowWant, window?: SendWindow): WindowWant {
     if (!window) return want;
     let {calls, byte_count, head_bytes} = want; const sendCount = this.inFlight;
-    if (calls + sendCount <= callsMax) { calls += sendCount; byte_count += this.sentBytes; }
-    else if (this.hasSingleSend) { if (calls < callsMax) { calls++; byte_count += this.singleSend!.bytes; } }
+    if (calls + sendCount <= callsMax) { calls += sendCount; byte_count += this.sends.bytes; }
     else for (const {bytes} of this.sends.values()) { if (calls === callsMax) break; calls++; byte_count += bytes; }
     if (this.opening.size) {
       const availCalls = window.availableCalls, availBytes = window.availableBytes;
@@ -287,11 +268,16 @@ export class OrderedDispatch {
     if (!this.claiming && this.opening.size) {
       let next: Queue | undefined;
       for (const queue of this.opening) if (queues.includes(queue) && !queue.claim) { next = queue; break; }
-      if (next) { const savedQueues = queues.slice(); empty(queues); return this.claim(next, window).then(() => this.pumpQueues(savedQueues, window, 0)); }
+      if (next) return this.claimAndPump(next, window, queues);
       this.opening.clear();
     }
     const result = this.pumpQueues(queues, window, 0);
     empty(queues); return result;
+  }
+  private claimAndPump(next: Queue, window: SendWindow, queues: Queue[]): Promise<void> {
+    const savedQueues = queues.slice();
+    empty(queues);
+    return this.claim(next, window).then(() => this.pumpQueues(savedQueues, window, 0));
   }
   private async pumpOwed(owed: Item[], window: SendWindow): Promise<void> {
     for (const {queue} of owed) {
@@ -395,12 +381,15 @@ export class OrderedDispatch {
     if (items.length && !await this.issueBatch(claims, items, prices, items.length, size, window)) return;
     await this.pumpQueues(queues, window, qi + 1);
   }
+  private issueFailed(acquired: Promise<undefined>): Promise<boolean> {
+    return acquired.then(() => this.host.fail().then(() => false));
+  }
   private issueSingle(claim: Claim, item: Item, price: number, window: SendWindow, once: boolean = unrecovered(item.record.want)): boolean | Promise<boolean> {
     const sendOne = this.host.sendOrderedOne;
     if (!sendOne) return this.issueBatch([claim], [item], [price], 1, price, window);
     const acquired = this.host.acquireLedger();
     if (acquired === undefined) return this.issueBatch([claim], [item], [price], 1, price, window);
-    if (acquired instanceof Promise) return acquired.then(() => this.host.fail().then(() => false));
+    if (acquired instanceof Promise) return this.issueFailed(acquired);
     const ledger = acquired, r = item.record;
     const key = this.key(item), physical = callHeader + 52 + key.length + r.args.length;
     if (physical > window.frameMax) { this.host.releaseLedger(); return this.issueBatch([claim], [item], [price], 1, price, window); }
@@ -417,8 +406,8 @@ export class OrderedDispatch {
           if (allocate) claim.record.ordered.allocated = position;
           if (!once) { claim.dispatched = item; (r as {position?: bigint}).position = position; }
           else { this.setOnce(claim, item); (r as {sent?: true}).sent = true; }
-          const issued = this.takeIssued(claim, item, position, price, once);
-          item.inFlight = id; this.putSend(id, issued); this.sentBytes += issued.bytes;
+          const issued = this.sends.take(id, claim, item, position, price, once);
+          this.sends.add(issued);
           this.host.queues.dispatchedOne(item); ok = true;
         }
       }
@@ -436,7 +425,7 @@ export class OrderedDispatch {
   private issueBatch(claims: readonly Claim[], items: readonly Item[], prices: readonly number[], count: number,
     totalCost: number, window: SendWindow): boolean | Promise<boolean> {
     const acquired = this.host.acquireLedger();
-    if (acquired !== undefined && acquired instanceof Promise) return acquired.then(() => this.host.fail().then(() => false));
+    if (acquired !== undefined && acquired instanceof Promise) return this.issueFailed(acquired);
     if (acquired) {
       const ledger = acquired, entries = this.scratchIssueEntries, fs = this.frameScratch;
       const {handles, epochs, keys, positions, slots, deadlines, args, onces} = fs, stamp = ++this.issueStamp;
@@ -474,9 +463,10 @@ export class OrderedDispatch {
             if (e.allocate) claim.record.ordered.allocated = e.position;
             if (!e.once) { claim.dispatched = item; (item.record as {position?: bigint}).position = e.position; }
             else { this.setOnce(claim, item); (item.record as {sent?: true}).sent = true; }
-            item.inFlight = e.sendId; this.putSend(e.sendId, this.takeIssued(claim, item, e.position, prices[i], e.once));
+            const issued = this.sends.take(e.sendId, claim, item, e.position, prices[i], e.once);
+            this.sends.add(issued, i === 0 ? BigInt(totalCost) : 0n);
           }
-          this.sentBytes += BigInt(totalCost); this.host.queues.dispatched(items, count);
+          this.host.queues.dispatched(items, count);
         }
       } finally {
         for (let i = 0; i < count && i < entries.length; i++) entries[i].slot = undefined as unknown as MemorySlot;
@@ -506,8 +496,8 @@ export class OrderedDispatch {
     const batchPrices = prices === this.scratchBatchPrices ? prices.slice(0, count) : prices;
     const save = this.host.rows(state => {
       const edits: Record<string, Stored> = {}, records: Record<string, Claim['record']> = {};
-      const starts: CallStart[] = [], issued: Issued[] = [], id = window.nextSend;
-      let positionInFrame = id;
+      const starts: CallStart[] = [], issued: Issued[] = [];
+      let positionInFrame = window.nextSend;
       for (let i = 0; i < count; i++) {
         const claim = batchClaims[i], item = batchItems[i], price = batchPrices[i], name = claim.queue.stream!;
         if (!records[name]) {
@@ -516,7 +506,6 @@ export class OrderedDispatch {
         }
         const ordered = records[name].ordered, r = item.record, once = unrecovered(r.want);
         const position = once ? positionInFrame : r.position ?? sequence(ordered.allocated);
-        positionInFrame++;
         const stored = state.intent(item.key);
         if (position > maxU64 || !stored || stored.intent !== r.intent || stored.managedScope !== r.managedScope ||
             !sameCaller(stored.caller, this.host.caller())) return;
@@ -526,15 +515,14 @@ export class OrderedDispatch {
         starts.push({tag: once ? 'OnceStart' : 'NumberedStart', values: [r.args.length, {
           handle: claim.handle!, epoch: ordered.epoch, key: this.key(item), position, slot: item.call.binding?.slot ?? 0xffffffff,
           deadline_ms: remaining, arg: r.args, trace: {tag: 'None'}}]});
-        issued.push({claim, item, position, bytes: BigInt(price), once, seenStamp: 0});
+        issued.push({id: positionInFrame++, claim, item, position, bytes: BigInt(price), once, seenStamp: 0});
       }
       const commit = () => {
-        let send = id;
         for (const entry of issued) {
           const {item, claim} = entry;
           claim.record = records[claim.queue.stream!];
           if (entry.once) this.setOnce(claim, item); else claim.dispatched = item;
-          item.record = edits[item.key]; item.inFlight = send; this.putSend(send++, entry); this.sentBytes += entry.bytes;
+          item.record = edits[item.key]; this.sends.add(entry);
         }
         this.host.queues.dispatched(batchItems, count); return starts;
       };
@@ -578,10 +566,10 @@ export class OrderedDispatch {
   }
   async control(frame: Incoming): Promise<void> {
     if (frame.tag === 'Revoked') {
-      const issued = this.getSend(frame.value);
+      const issued = this.sends.get(frame.value);
       if (!issued) { await this.host.fail(); return; }
       const {claim} = issued;
-      this.forgetSend(frame.value, issued);
+      this.forgetSend(issued);
       if (claim.queue.claim === claim) this.deleteOwner(claim.queue);
       this.host.pump(); return;
     }
@@ -672,7 +660,7 @@ export class OrderedDispatch {
   adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined> {
     const unitCount = frames.length;
     if (unitCount === 1 && frames[0].values[6].length === 1) {
-      const frame = frames[0], row = frame.values[6][0], send = this.getSend(row.send_id);
+      const frame = frames[0], row = frame.values[6][0], send = this.sends.get(row.send_id);
       if (!send) return undefined;
       const {claim, item, position, once} = send;
       if (row.result.tag !== (once ? 'OnceDecided' : 'Decided')) return undefined;
@@ -706,7 +694,7 @@ export class OrderedDispatch {
           }
         } finally { this.host.releaseLedger(); }
         if (!ok) return false;
-        this.forgetSend(row.send_id, send); this.host.queues.publish(item, outcome, version);
+        this.forgetSend(send); this.host.queues.publish(item, outcome, version);
         this.stagedSingle = item; this.stagedCount = 1; return publish(frame);
       }
     }
@@ -716,7 +704,7 @@ export class OrderedDispatch {
       for (let group = 0; group < unitCount; group++) {
         const frame = frames[group], frameRows = frame.values[6];
         for (let r = 0; r < frameRows.length; r++) {
-          const row = frameRows[r], send = this.getSend(row.send_id, rowCount);
+          const row = frameRows[r], send = this.sends.get(row.send_id, rowCount);
           if (!send || send.seenStamp === stamp) return undefined;
           const {claim, item, position, once} = send;
           if (row.result.tag !== (once ? 'OnceDecided' : 'Decided')) return undefined;
@@ -735,8 +723,8 @@ export class OrderedDispatch {
           const slot = rows[rowCount];
           if (slot) {
             slot.claim = claim; slot.item = item; slot.outcome = outcome; slot.version = frame.values[0];
-            slot.group = group; slot.sendId = row.send_id; slot.send = send;
-          } else rows.push({claim, item, outcome, version: frame.values[0], group, sendId: row.send_id, send,
+            slot.group = group; slot.send = send;
+          } else rows.push({claim, item, outcome, version: frame.values[0], group, send,
             slot: undefined, delivery: undefined, retained: undefined});
           rowCount++;
         }
@@ -744,7 +732,11 @@ export class OrderedDispatch {
       const settled = this.settle(rows, through, undefined, undefined, rowCount);
       if (settled === false) return false;
       if (settled === true) {
-        for (let i = 0; i < rowCount; i++) this.forgetSend(rows[i].sendId, rows[i].send);
+        if (this.sends.retireRun(rowCount)) {
+          for (let i = 0; i < rowCount; i++) this.releaseSend(rows[i].send);
+        } else {
+          for (let i = 0; i < rowCount; i++) this.forgetSend(rows[i].send);
+        }
         return this.deliverAdjacent(frames, publish, rows, rowCount);
       }
       return this.waitForSettlement(settled, frames, publish, rowCount);
@@ -752,17 +744,17 @@ export class OrderedDispatch {
       empty(through);
       for (let i = 0; i < rowCount; i++) {
         const row: Partial<AdjacentRow & MemorySettleEntry> = rows[i];
-        row.slot = row.delivery = row.retained = row.claim = row.item = row.outcome = row.version = row.send = row.sendId = undefined;
+        row.slot = row.delivery = row.retained = row.claim = row.item = row.outcome = row.version = row.send = undefined;
       }
     }
   }
   private waitForSettlement(done: Promise<boolean>, frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>,
     count: number): Promise<boolean> {
     const saved = this.saveRows(this.scratchRows, 0, count), ids: bigint[] = [];
-    for (let i = 0; i < count; i++) ids.push(this.scratchRows[i].sendId);
+    for (let i = 0; i < count; i++) ids.push(this.scratchRows[i].send.id);
     return done.then(ok => {
       if (!ok) return false;
-      for (const id of ids) this.forgetSend(id, this.getSend(id)!);
+      for (const id of ids) this.forgetSend(this.sends.get(id)!);
       return this.deliverAdjacent(frames, publish, saved, count);
     });
   }
@@ -772,7 +764,7 @@ export class OrderedDispatch {
     empty(this.stagedItems); this.stagedCount = 0; this.stagedSingle = undefined;
     try {
       for (const row of rows) {
-        const send = this.getSend(row.send_id);
+        const send = this.sends.get(row.send_id);
         if (!send || retired.has(row.send_id)) return false;
         retired.add(row.send_id);
         const {item, claim} = send, result = row.result;
@@ -806,20 +798,19 @@ export class OrderedDispatch {
     this.stagedCount = terminal.length;
     for (let i = 0; i < terminal.length; i++) { const {item, outcome} = terminal[i]; this.stagedItems[i] = item; this.host.queues.publish(item, outcome, version); }
     if (this.mismatch) this.host.queues.publish(this.mismatch.item, {tag: 'Refused', value: {tag: 'RequestMismatch'}}, version);
-    for (const id of retired) this.forgetSend(id, this.getSend(id)!);
+    for (const id of retired) this.forgetSend(this.sends.get(id)!);
     for (const claim of ambiguous) this.deleteOwner(claim.queue);
     if (!terminal.length) this.host.pump();
     return true;
   }
-  private forgetSend(id: bigint, issued: Issued): void {
+  private forgetSend(issued: Issued): void {
+    this.sends.delete(issued);
+    this.releaseSend(issued);
+  }
+  private releaseSend(issued: Issued): void {
     if (issued.claim.onceInFlight === issued.item) this.setOnce(issued.claim, undefined);
-    if (issued.item.inFlight === id) issued.item.inFlight = undefined;
-    if (this.hasSingleSend && this.singleSendId === id) { this.hasSingleSend = false; this.singleSend = undefined; }
-    else this.sends.delete(id);
-    this.sentBytes -= issued.bytes;
-    if (issued !== this.mismatch && this.issuedPool.length < callsMax) {
-      issued.claim = undefined as unknown as Claim; issued.item = undefined as unknown as Item; this.issuedPool.push(issued);
-    }
+    if (issued.item.inFlight === issued.id) issued.item.inFlight = undefined;
+    if (issued !== this.mismatch) this.sends.recycle(issued);
   }
 
   private settle(rows: readonly (ReplySettlement & Partial<MemorySettleEntry>)[], through: Map<Claim, bigint> | readonly Claim[], version?: bigint, retiring?: Claim, count = rows.length): boolean | Promise<boolean> {

@@ -497,12 +497,18 @@ export class Client extends Session implements EventTransport {
   protected pump(): void | Promise<void> {
     if (this.phase.tag !== 'Ready' || !this.window || !this.canCall()) return;
     const {epoch} = this.phase, window = this.window;
-    if (this.queues.deadlines.dueClock(this.clock)) return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
+    if (this.queues.deadlines.dueClock(this.clock)) return this.sweepThenPump(epoch, window);
     return this.pumpAfterSweep(epoch, window);
+  }
+  private sweepThenPump(epoch: number, window: SendWindow): Promise<void> {
+    return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
   }
   private pumpAfterSweep(epoch: number, window: SendWindow): void | Promise<void> {
     const done = this.ordered.pump(window);
-    return done !== undefined && done instanceof Promise ? done.then(() => this.pumpFinish(epoch, window)) : this.pumpFinish(epoch, window);
+    return done instanceof Promise ? this.finishAfterIssue(done, epoch, window) : this.pumpFinish(epoch, window);
+  }
+  private finishAfterIssue(done: Promise<void>, epoch: number, window: SendWindow): Promise<void> {
+    return done.then(() => this.pumpFinish(epoch, window));
   }
   private pumpFinish(epoch: number, window: SendWindow): void | Promise<void> {
     if (this.calls.size !== 0 || this.pendingLanes.candidates.size !== 0 || this.hasExpiredLane()) return this.pumpLegacy(epoch, window);

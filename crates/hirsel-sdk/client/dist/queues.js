@@ -1,4 +1,4 @@
-import { empty, Fifo } from './fifo.js';
+import { empty, Fifo, KeyTable } from './fifo.js';
 import { Deadlines } from './deadlines.js';
 /**
  * @import {Clock} from './browser.js'
@@ -22,6 +22,7 @@ import { queueKey, queueLock, randomGeneration, sameCaller } from './persistence
 /**
  * @import {OrderedFrameScratch} from './credit.js'
  */
+import { callsMax } from './credit.js';
 /**
  * @import {Frame, SettledCursor, StoreId, Want} from './protocol/frame.js'
  */
@@ -95,14 +96,163 @@ class QueueItem {
  * @typedef {{ queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean; authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number; handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; unconfirmed?: bigint; issueStamp: number; issueAllocated?: bigint; replyStamp: number; replyThrough?: bigint; dispatched?: Item; onceInFlight?: Item }} Claim
  */
 /**
- * @typedef {{ claim: Claim; item: Item; position: bigint; bytes: bigint; once: boolean; seenStamp: number }} Issued
+ * @typedef {{ id: bigint; claim: Claim; item: Item; position: bigint; bytes: bigint; once: boolean; seenStamp: number }} Issued
  */
 /**
  * @typedef {{ claim: Claim; item: Item; outcome: OwedDelivery['outcome']; version?: bigint; group?: number }} ReplySettlement
  */
 /**
- * @typedef {ReplySettlement & { sendId: bigint; send: Issued }} AdjacentRow
+ * @typedef {ReplySettlement & { send: Issued }} AdjacentRow
  */
+// Send IDs are unique within a window. Keep them in issue order until a
+// reordered reply or partial retirement needs an index.
+export class OrderedSends {
+    indexed = (/**
+     * @type {KeyTable<Issued>}
+     */
+    (new KeyTable()));
+    /**
+     * @type {Issued[]}
+     */
+    run = [];
+    /**
+     * @type {Issued[]}
+     */
+    pool = [];
+    bytes = 0n;
+    /**
+     * @returns {number}
+     */
+    get size() { return this.run.length || this.indexed.size; }
+    /**
+     * @returns {Iterable<Issued>}
+     */
+    values() { return this.run.length ? this.run : this.indexed.values(); }
+    /**
+     * @returns {void}
+     */
+    clear() {
+        for (const { item } of this.values())
+            item.inFlight = undefined;
+        empty(this.run);
+        this.indexed.clear();
+        this.bytes = 0n;
+    }
+    /**
+     * @param {Issued} issued
+     * @param {bigint} [charge]
+     * @returns {void}
+     */
+    add(issued, charge = issued.bytes) {
+        if (charge)
+            this.bytes += charge;
+        issued.item.inFlight = issued.id;
+        if (this.indexed.size === 0 && this.run.length < callsMax)
+            this.run.push(issued);
+        else {
+            if (this.run.length)
+                this.indexRun();
+            this.indexed.set(issued.id, issued);
+        }
+    }
+    /**
+     * @returns {void}
+     */
+    indexRun() {
+        const run = this.run;
+        for (let i = 0; i < run.length; i++)
+            this.indexed.set(run[i].id, run[i]);
+        empty(run);
+    }
+    /**
+     * @param {bigint} id
+     * @returns {Issued | undefined}
+     */
+    get(id, offset = 0) {
+        if (this.run.length) {
+            const issued = this.run[offset];
+            if (issued?.id === id)
+                return issued;
+            this.indexRun();
+        }
+        return this.indexed.get(id, offset);
+    }
+    /**
+     * @param {bigint} id
+     * @param {Claim} claim
+     * @param {Item} item
+     * @param {bigint} position
+     * @param {number} bytes
+     * @param {boolean} once
+     * @returns {Issued}
+     */
+    take(id, claim, item, position, bytes, once) {
+        const slot = this.pool.pop();
+        if (!slot)
+            return { id, claim, item, position, bytes: BigInt(bytes), once, seenStamp: 0 };
+        slot.id = id;
+        slot.claim = claim;
+        slot.item = item;
+        slot.position = position;
+        slot.once = once;
+        slot.seenStamp = 0;
+        if (Number(slot.bytes) !== bytes)
+            slot.bytes = BigInt(bytes);
+        return slot;
+    }
+    /**
+     * @param {Issued} issued
+     * @returns {void}
+     */
+    recycle(issued) {
+        if (this.pool.length >= callsMax)
+            return;
+        issued.id = issued.position = 0n;
+        issued.claim = (/**
+         * @type {Claim}
+         */
+        ((/**
+         * @type {unknown}
+         */
+        (undefined))));
+        issued.item = (/**
+         * @type {Item}
+         */
+        ((/**
+         * @type {unknown}
+         */
+        (undefined))));
+        this.pool.push(issued);
+    }
+    // The caller validated count distinct live sends and committed their settlement.
+    /**
+     * @param {number} count
+     * @returns {boolean}
+     */
+    retireRun(count) {
+        if (!count || count !== this.run.length)
+            return false;
+        empty(this.run);
+        this.bytes = 0n;
+        return true;
+    }
+    /**
+     * @param {Issued} issued
+     * @returns {void}
+     */
+    delete(issued) {
+        if (this.run.length === 1) {
+            this.run.pop();
+            this.bytes = 0n;
+        }
+        else {
+            if (this.run.length)
+                this.indexRun();
+            this.indexed.delete(issued.id);
+            this.bytes -= issued.bytes;
+        }
+    }
+}
 // A replacement claim can still have a head in flight under the previous claim.
 /**
  * @param {Claim} claim

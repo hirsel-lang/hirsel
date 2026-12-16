@@ -81,7 +81,9 @@ export declare class Client extends Session implements EventTransport {
     private readonly fillWindowCursors;
     private refuseWindow;
     protected pump(): void | Promise<void>;
+    private sweepThenPump;
     private pumpAfterSweep;
+    private finishAfterIssue;
     private pumpFinish;
     private hasExpiredLane;
     private pumpLegacy;

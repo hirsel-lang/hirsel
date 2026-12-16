@@ -396,3 +396,76 @@ test('a replaced final slot refuses the whole adjacent settlement without publis
   await client.close();
   assert.ok((await outcomes).every(result => result.value?.tag !== 'Returned'));
 });
+
+test('an immediate refill can overtake the outstanding suffix of an ordered send batch', async t => {
+  const once = {...want, recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const {client, storage, calls, emit} = await openOrdered(t, [once], 10);
+  const call = i => client.call(once, bytes(i), raw => raw[0], {queue: String(i % 4)});
+  const reply = (version, indices) => emit({tag: 'Batch', values: [version, {tag: 'Holder'}, 0n, [], [], [],
+    indices.map(index => {
+      const {handle, epoch, position, send_id, arg} = calls[index];
+      return {handle, epoch, position, send_id, result: {tag: 'OnceDecided', value: {tag: 'Returned', value: arg}}};
+    }), none, none]});
+  const warm = [0, 1, 2, 3].map(call);
+  await t.waitFor(() => assert.equal(calls.length, 4));
+  reply(1n, [0, 1, 2, 3]);
+  await Promise.all(warm);
+  const pending = [4, 5, 6, 7].map(call);
+  await t.waitFor(() => assert.equal(calls.length, 8));
+  reply(2n, [4, 5]);
+  await Promise.all(pending.slice(0, 2));
+  pending.push(call(8), call(9));
+  await t.waitFor(() => assert.equal(calls.length, 10));
+  reply(3n, [9, 6, 8, 7]);
+  assert.deepEqual(await Promise.all(pending), [4, 5, 6, 7, 8, 9].map(value => ({tag: 'Returned', value})));
+  assert.deepEqual((await storage.read()).queue, {});
+});
+
+test('a repeated send ID cannot retire a full run or publish a partial result', async t => {
+  const once = {...want, recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  const {client, storage, calls, emit} = await openOrdered(t, [once], 3);
+  const published = [];
+  client.observe(unit => { if (unit.tag === 'Batch') published.push(...unit.fates); });
+  const pending = [0, 1, 2].map(n => client.call(once, bytes(n), raw => raw[0], {queue: String(n)}));
+  const outcomes = Promise.allSettled(pending);
+  await t.waitFor(() => assert.equal(calls.length, 3));
+  const before = await storage.read();
+  const replies = [calls[0], calls[1], calls[0]].map(({handle, epoch, position, send_id, arg}) =>
+    ({handle, epoch, position, send_id, result: {tag: 'OnceDecided', value: {tag: 'Returned', value: arg}}}));
+  emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], replies, none, none]});
+  await t.waitFor(() => assert.equal(client.state, 'Incompatible'));
+  assert.deepEqual(published, []);
+  assert.deepEqual(await storage.read(), before);
+  await client.close();
+  assert.ok((await outcomes).every(result => result.value?.tag !== 'Returned'));
+});
+
+test('ordered sends keep full IDs, charges and issue order across the run limit', async () => {
+  const {OrderedSends} = await import(`${sdk.dir}/queues.js`);
+  const {callsMax} = await import(`${sdk.dir}/credit.js`);
+  const sends = new OrderedSends();
+  const start = (1n << 64n) - 1n - BigInt(callsMax);
+  const items = Array.from({length: callsMax + 1}, (_, i) =>
+    ({id: start + BigInt(i), item: {}, bytes: BigInt(i + 1)}));
+  const check = rows => {
+    assert.equal(sends.size, rows.length);
+    assert.deepEqual([...sends.values()].map(s => s.id), rows.map(s => s.id));
+    assert.equal(sends.bytes, rows.reduce((total, row) => total + row.bytes, 0n));
+    rows.forEach((row, i) => assert.equal(sends.get(row.id, i), row));
+  };
+  const full = items.slice(0, callsMax);
+  full.forEach(row => sends.add(row));
+  check(full);
+  assert.equal(sends.retireRun(callsMax), true);
+  check([]);
+  items.forEach(row => sends.add(row));
+  check(items);
+  assert.equal(sends.get(start - 1n), undefined);
+  const removed = items.splice(1, 1)[0];
+  sends.delete(removed);
+  assert.equal(sends.get(removed.id), undefined);
+  check(items);
+  sends.clear();
+  check([]);
+  assert.ok(items.every(row => row.item.inFlight === undefined));
+});

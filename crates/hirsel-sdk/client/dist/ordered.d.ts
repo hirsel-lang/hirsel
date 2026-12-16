@@ -14,11 +14,7 @@ export declare class OrderedDispatch {
     private mayHaveCursors;
     private readonly claimList;
     private readonly sends;
-    private hasSingleSend;
-    private singleSendId;
-    private singleSend?;
     private readonly entryKeys;
-    private sentBytes;
     private claiming?;
     private opening;
     private readonly stagedItems;
@@ -39,14 +35,10 @@ export declare class OrderedDispatch {
     private readonly scratchSettledStreams;
     private readonly scratchSettledPositions;
     private readonly scratchReceiptSlots;
-    private readonly issuedPool;
     constructor(host: OrderedHost, nativeCodec: boolean);
     private setOwner;
     private deleteOwner;
     private setOnce;
-    private putSend;
-    private getSend;
-    private takeIssued;
     get inFlight(): number;
     get cursorBuffer(): readonly SettledCursor[];
     queueOf(handle: bigint): bigint | undefined;
@@ -61,11 +53,13 @@ export declare class OrderedDispatch {
     fillCursors(limit: number, defer: boolean): number;
     cursors(limit: number, defer: boolean): SettledCursor[];
     pump(window: SendWindow): void | Promise<void>;
+    private claimAndPump;
     private pumpOwed;
     private finishPumpQueues;
     private pumpQueues;
     private pumpRefuse;
     private pumpContinue;
+    private issueFailed;
     private issueSingle;
     private issueBatch;
     private issueStored;
@@ -80,6 +74,7 @@ export declare class OrderedDispatch {
     private waitForSettlement;
     answers(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     private forgetSend;
+    private releaseSend;
     private settle;
     private settleStored;
     handoff(publish: () => boolean): boolean | Promise<boolean>;

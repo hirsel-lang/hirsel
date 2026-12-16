@@ -853,8 +853,16 @@ export class Client extends Session {
             return;
         const { epoch } = this.phase, window = this.window;
         if (this.queues.deadlines.dueClock(this.clock))
-            return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
+            return this.sweepThenPump(epoch, window);
         return this.pumpAfterSweep(epoch, window);
+    }
+    /**
+     * @param {number} epoch
+     * @param {SendWindow} window
+     * @returns {Promise<void>}
+     */
+    sweepThenPump(epoch, window) {
+        return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
     }
     /**
      * @param {number} epoch
@@ -863,7 +871,16 @@ export class Client extends Session {
      */
     pumpAfterSweep(epoch, window) {
         const done = this.ordered.pump(window);
-        return done !== undefined && done instanceof Promise ? done.then(() => this.pumpFinish(epoch, window)) : this.pumpFinish(epoch, window);
+        return done instanceof Promise ? this.finishAfterIssue(done, epoch, window) : this.pumpFinish(epoch, window);
+    }
+    /**
+     * @param {Promise<void>} done
+     * @param {number} epoch
+     * @param {SendWindow} window
+     * @returns {Promise<void>}
+     */
+    finishAfterIssue(done, epoch, window) {
+        return done.then(() => this.pumpFinish(epoch, window));
     }
     /**
      * @param {number} epoch

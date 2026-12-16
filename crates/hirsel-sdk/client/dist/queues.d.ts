@@ -5,7 +5,7 @@ import type { KernelEvent, Transition } from './kernel.js';
 import { type Binding, type Lane, type QueuedCall, type Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
 import { type Caller, type Installation, type InstallationRows, type InstallationScope, type MemoryLedger, type Lease, type MemorySlot, type OwedDelivery, type QueueHeader, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord } from './persistence.js';
-import type { OrderedFrameScratch } from './credit.js';
+import { type OrderedFrameScratch } from './credit.js';
 import type { Frame, SettledCursor, StoreId, Want } from './protocol/frame.js';
 import type { PendingIntent } from './protocol/step.js';
 import type { Fate } from './publication.js';
@@ -47,6 +47,7 @@ export interface Claim {
     onceInFlight?: Item;
 }
 export interface Issued {
+    id: bigint;
     claim: Claim;
     item: Item;
     position: bigint;
@@ -62,8 +63,23 @@ export interface ReplySettlement {
     group?: number;
 }
 export interface AdjacentRow extends ReplySettlement {
-    sendId: bigint;
     send: Issued;
+}
+export declare class OrderedSends {
+    private readonly indexed;
+    private readonly run;
+    private readonly pool;
+    bytes: bigint;
+    get size(): number;
+    values(): Iterable<Issued>;
+    clear(): void;
+    add(issued: Issued, charge?: bigint): void;
+    private indexRun;
+    get(id: bigint, offset?: number): Issued | undefined;
+    take(id: bigint, claim: Claim, item: Item, position: bigint, bytes: number, once: boolean): Issued;
+    recycle(issued: Issued): void;
+    retireRun(count: number): boolean;
+    delete(issued: Issued): void;
 }
 export declare function idle(claim: Claim): boolean;
 export interface Queue {
