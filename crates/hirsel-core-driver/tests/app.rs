@@ -368,8 +368,8 @@ fn app_routes_templates_and_recipe_identity() {
         http.private_path("sync.example", "/internal", host),
         http.publish(http.site("*.example.org", host)),
         turn.publish(turn.site("turn.example", host, 14400)),
-        app.class(host, "items", app.published(t, 256), 20, 4096, app.Keep, app.Packed, false),
-        app.class(host, "pinned", app.pinned(t), 4, 1024, app.Delete, app.Process, false),
+        app.class(host, "items", app.published(t, 256), app.ClassPolicy(children: 20, memory: 4096, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
+        app.class(host, "pinned", app.pinned(t), app.ClassPolicy(children: 4, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
     ])
 }"#;
     let mut result = p.plan(source, Command::Deploy).unwrap();
@@ -463,13 +463,9 @@ fn app_routes_templates_and_recipe_identity() {
     let published = p.plan(&source, Command::Deploy).unwrap();
     assert_eq!(published.requested_grants["item"], ["Clock"]);
     assert!(!published.release.recipes.contains_key("item"));
-    assert!(
-        published
-            .release
-            .configuration
-            .iter()
-            .any(|r| r.publications == 256 && r.memory == 4096)
-    );
+    assert!(published.release.configuration.iter().any(
+        |r| r.publications == 256 && r.class_policy.as_ref().is_some_and(|p| p.memory == 4096)
+    ));
 }
 
 #[test]
@@ -629,8 +625,8 @@ fn app_dev_carries_checked_classes_without_implicit_release() {
     let worker = app.template("worker", "other")
     app.new("dev_classes", [
         app.host(manager),
-        app.class(manager, "items", app.published(worker, 64), 8, 2048, app.Keep, app.Packed, false),
-        app.class(manager, "pinned", app.pinned(worker), 2, 1024, app.Delete, app.Process, false),
+        app.class(manager, "items", app.published(worker, 64), app.ClassPolicy(children: 8, memory: 2048, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
+        app.class(manager, "pinned", app.pinned(worker), app.ClassPolicy(children: 2, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
     ])
 }"#;
     let dev = p.plan(source, Command::Dev).unwrap();
@@ -668,7 +664,7 @@ fn app_dev_carries_checked_classes_without_implicit_release() {
         app.entry(client),
         app.default(client),
         app.host(manager),
-        app.class(manager, "pinned", app.pinned(worker), 2, 1024, app.Delete, app.Process, false),
+        app.class(manager, "pinned", app.pinned(worker), app.ClassPolicy(children: 2, memory: 1024, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
     ])
 }"#;
     let dev_unselected = p.plan(unselected, Command::Dev).unwrap();
@@ -825,10 +821,23 @@ fn app_place_assets_allows_plus_filenames_and_rejects_dot_segments() {
             .files
             .iter()
             .any(|f| f.source == "web/routes/+layout.ts"
+                && f.len == 24
                 && f.destination == "assets/web/routes/+layout.ts")
     );
-    p.write("web/routes/.hidden", "secret");
-    assert!(p.plan(source, Command::Build).is_err());
+    p.write("web/routes/.hidden", "served");
+    let served = p.plan(source, Command::Build).unwrap();
+    assert!(
+        served
+            .ship
+            .files
+            .iter()
+            .any(|f| f.destination == "assets/web/routes/.hidden" && f.len == 6)
+    );
+    for path in ["web/.", "web/../web"] {
+        let invalid = source.replace(r#""web", "web""#, &format!(r#""web", "{path}""#));
+        let error = p.plan(&invalid, Command::Build).unwrap_err();
+        assert!(error.message.contains("bad component"), "{error}");
+    }
 }
 
 #[test]
@@ -878,7 +887,7 @@ fn app_class_ceiling_excludes_store_dir_and_effective_grants_bind_explicitly() {
     let t = app.template("worker", "ceiling")
     app.new("ceilings", [
         app.host(host),
-        app.class(host, "items", app.published(t, 16), 4, 2048, app.Keep, app.Packed, false),
+        app.class(host, "items", app.published(t, 16), app.ClassPolicy(children: 4, memory: 2048, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
     ])
 }"#;
     let mut deploy = p.plan(source, Command::Deploy).unwrap();
@@ -931,6 +940,8 @@ fn app_class_ceiling_excludes_store_dir_and_effective_grants_bind_explicitly() {
     assert!(deploy.unresolved.is_empty(), "{:?}", deploy.unresolved);
 }
 
+#[path = "app/class_policy.rs"]
+mod class_policy;
 #[path = "app/dev_selection.rs"]
 mod dev_selection;
 #[path = "app/edge_claim.rs"]

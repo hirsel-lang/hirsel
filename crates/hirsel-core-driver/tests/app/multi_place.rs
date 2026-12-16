@@ -289,8 +289,8 @@ fn app_template_root_limit_recorded_and_invalid_refused() {
     app.new("template_limits", [
         app.host(manager),
         app.template_root_limit(published_tpl, 134217728),
-        app.class(manager, "pinned", app.pinned(pinned_tpl), 4, 67108864, app.Delete, app.Process, false),
-        app.class(manager, "published", app.published(published_tpl, 2), 4, 67108864, app.Keep, app.Process, false),
+        app.class(manager, "pinned", app.pinned(pinned_tpl), app.ClassPolicy(children: 4, memory: 67108864, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
+        app.class(manager, "published", app.published(published_tpl, 2), app.ClassPolicy(children: 4, memory: 67108864, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),
         app.template_root_limit(pinned_tpl, 67108864),
     ])
 }"#;

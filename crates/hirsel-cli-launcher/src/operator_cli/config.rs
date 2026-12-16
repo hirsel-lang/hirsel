@@ -7,6 +7,7 @@ use hirsel_config_schema::{
     Config,
     pkg_v1::{self as h, Grant as G, NetRule as N},
 };
+use hirsel_core_driver::app::{ClassOrigin, ClassPolicy, Retire, Room};
 use hirsel_core_ids::hex;
 use hirsel_pkg::package_store::PackageStore;
 use std::path::{Path, PathBuf};
@@ -289,18 +290,28 @@ fn class_line(class: &Class, code: Code) -> Result<ClassLine, Error> {
         param: class.param.clone(),
         code,
         ceiling: ceiling(grants)?,
-        children: class.children,
-        memory: (class.memory > 0).then_some(class.memory),
-        retire: if class.delete {
-            Disposal::Delete
-        } else {
-            Disposal::Keep
+        children: class.policy.children,
+        memory: Some(class.policy.memory),
+        retire: match class.policy.retire {
+            Retire::Delete => Disposal::Delete,
+            Retire::Keep => Disposal::Keep,
         },
-        room: class.process.then_some(ClassRoom::Process),
-        fork: class.fork.then_some(true),
-        origin: None,
-        asset_bytes: 0,
-        net_allowances: None,
+        room: (class.policy.room == Room::Process).then_some(ClassRoom::Process),
+        fork: class.policy.fork.then_some(true),
+        origin: class
+            .policy
+            .origin
+            .as_ref()
+            .map(|ClassOrigin::Suffix(name)| crate::operator::ClassOrigin::Suffix(name.clone())),
+        asset_bytes: class.policy.asset_bytes,
+        net_allowances: class.policy.net_allowances.as_ref().map(|net| {
+            crate::operator::NetAllowances {
+                tcp_kernel_bytes: net.tcp_kernel_bytes,
+                udp_kernel_bytes: net.udp_kernel_bytes,
+                busy_poll_us: net.busy_poll_us,
+                hw_timestamps: net.hw_timestamps,
+            }
+        }),
     };
     line.check_room()?;
     Ok(line)
@@ -337,11 +348,7 @@ struct Class {
     template: String,
     pinned: bool,
     publications: u64,
-    children: u64,
-    memory: u64,
-    delete: bool,
-    process: bool,
-    fork: bool,
+    policy: ClassPolicy,
     package: h::Package,
 }
 

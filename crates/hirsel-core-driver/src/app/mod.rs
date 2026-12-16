@@ -114,11 +114,40 @@ pub enum Kind {
     RootLimit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Retire {
+    Keep,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum ClassOrigin {
+    Suffix(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct NetAllowances {
+    pub tcp_kernel_bytes: u64,
+    pub udp_kernel_bytes: u64,
+    pub busy_poll_us: u32,
+    pub hw_timestamps: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ClassPolicy {
+    pub children: u64,
+    pub memory: u64,
+    pub retire: Retire,
+    pub room: Room,
+    pub fork: bool,
+    pub origin: Option<ClassOrigin>,
+    pub asset_bytes: u64,
+    pub net_allowances: Option<NetAllowances>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Fact {
     pub address: String,
-    pub room: Room,
-    pub fork: bool,
     pub program: bool,
     pub kind: Kind,
     pub key: String,
@@ -130,8 +159,9 @@ pub struct Fact {
     pub protocol: Protocol,
     pub required: bool,
     pub amount: u64,
-    pub memory: u64,
     pub publications: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class_policy: Option<ClassPolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -140,6 +170,7 @@ pub struct File {
     pub destination: String,
     pub source: String,
     pub digest: String,
+    pub len: u64,
     pub reason: Kind,
 }
 

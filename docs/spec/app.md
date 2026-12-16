@@ -64,7 +64,7 @@ All items in the list passed to `app.new` share one opaque declaration type `app
 | `std.app` | `app.sdk(place, language, output)`, `app.template_sdk(template, language, output)`, `app.template_sdk_from(template, source, language, output)`, `app.sdk_protocol(output)`, `app.workdir(place, directory)` | Declare workspace-relative SDK output directories (including template SDKs from an explicit source) and an explicit member working directory. Overlapping SDK outputs fail. |
 | `std.app` | `app.tool(program, input, tool)`, `app.route_tool(site, tool)` | Associate a separately built local development tool with a declared consumer input or published HTTP site route. |
 | `std.app` | `app.pinned(template)`, `app.published(template, publications)` | Select class code policy: a pinned attested template or a published template with a positive publication ceiling. |
-| `std.app` | `app.class(manager, name, code, children, memory, retire, room, fork)` | Bind a Hub manager Place's class parameter to a `Code` policy, child limit, memory allowance, retirement disposition (`Keep \| Delete`), room mode (`Process \| Packed`), and fork permission. |
+| `std.app` | `app.class(manager, name, code, policy)` | Bind one Hub manager parameter to a code selection and an `app.ClassPolicy`. |
 | `std.app` | `app.placement(place, location)`, `app.limits(place, memory_bytes)`, `app.retention(place, seconds)`, `app.policy(place, name, enabled)`, `app.readiness(place, other, predicate)` | Declare hosted placement, memory limits, retention, policy flags, and startup prerequisites (`Predicate`: `Started \| Healthy \| CompletedJob`). |
 | `std.app` | `app.group(decls)`, `app.new(key, decls)` | Group nested declarations or produce the final `app.App`. Nested groups flatten at construction with no name, scope, order, or identity effect. |
 | `std.http_app` | `http.site(host, owner)`, `http.site_path(host, path, owner)`, `http.publish(site)`, `http.private_path(host, path, owner)` | Construct a normalized HTTP site reference, publish its route claim, or mark a path prefix private (404 at the edge). |
@@ -72,6 +72,35 @@ All items in the list passed to `app.new` share one opaque declaration type `app
 | `std.turn` | `turn.site(host, owner, ttl)`, `turn.publish(site)` | Construct and publish a normalized TURN SNI site reference with a positive credential TTL in seconds (`1..=4294967295`). |
 
 Names resolve globally across the flattened declaration list before relationships are validated, so declaration order has no scheduling effect. Order is preserved only where it carries meaning, such as argument order. Callers supply durable keys directly; deriving a key from a module path, local variable name, call order, helper nesting, or source span is forbidden. Source locations and helper call sites travel alongside normalized facts for diagnostics only and never enter persistent keys.
+
+### Class policy
+
+A Hub declares the wildcard and the class together. The class policy enters the checked plan, desired state and operator decision. Changing a limit requires review under the same rules as changing the corresponding host class line.
+
+```hirsel unbuilt
+pub fn compose() -> app.App {
+    let hub = app.place("hub", "hub")
+    let site = app.template("site", "site")
+    app.new("sites", [
+        app.host(hub),
+        http.publish(http.site("*.apps.example", hub)),
+        app.class(hub, "sites", app.published(site, 4), app.ClassPolicy(
+            children: 8, memory: 268435456, retire: app.Keep, room: app.Process, fork: false,
+            origin: Some(app.Suffix("*.apps.example")), asset_bytes: 1048576,
+            net_allowances: Some(app.NetAllowances(
+                tcp_kernel_bytes: 65536, udp_kernel_bytes: 0,
+                busy_poll_us: 0u32, hw_timestamps: false,
+            )),
+        )),
+    ])
+}
+```
+
+`children` and `memory` are positive `u64` limits. `retire` selects `app.Keep` or `app.Delete`, `room` selects `app.Process` or `app.Packed`, and `fork` controls state copying. A published template limit must fit a positive `u32`.
+
+- `origin: None` requests no dedicated origin. A per-birth web origin requires `app.Process` and a canonical lowercase wildcard with at least two suffix labels and space for the birth label. A hosted release requires the same Hub to publish a matching DNS-01 HTTP wildcard. This also applies to code-only web content.
+- `asset_bytes: 0` disables class asset staging. A positive `u64` budget permits data files without requiring a web origin. The release inventory binds each destination to the length and digest of the bytes read during checking.
+- `net_allowances: None` requests no extra resources. The two byte counts are `u64`. Positive `busy_poll_us` or enabled hardware timestamps require `app.Process`. The template's reviewed grants still determine network destinations.
 
 ## APP-2: Discovery and selection
 

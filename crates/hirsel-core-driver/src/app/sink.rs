@@ -1,12 +1,12 @@
 //! Decode the admitted Projection directly from its layout and borrowed evaluator memory.
 //! No display, JSON, or guest-provided length controls an unbounded allocation.
-use super::{Fact, Kind, Protocol};
+use super::{ClassOrigin, ClassPolicy, Fact, Kind, NetAllowances, Protocol};
 use hirsel_core_eval::PureStop;
 use hirsel_core_eval::eval_host::{EvalHost, EvalHostCall, EvalHostResult};
 use hirsel_core_ids::DefPath;
 use hirsel_core_layout::{
     Scalar, case_of,
-    show::{Memory, Node, Show},
+    show::{Case, Memory, Node, Part, Show},
 };
 use serde::{
     Deserialize,
@@ -64,11 +64,7 @@ impl<'a> Value<'a> {
             return None;
         };
         let p = parts.iter().find(|p| p.label.as_deref() == Some(name))?;
-        Some(Self {
-            id: p.node,
-            at: self.at + p.offset,
-            ..self
-        })
+        Some(self.part(p))
     }
     fn number(self, name: &str) -> Option<u64> {
         let v = self.field(name)?;
@@ -94,16 +90,67 @@ impl<'a> Value<'a> {
     fn text(self, name: &str) -> Option<String> {
         self.field(name)?.string()
     }
-    fn variant<T: for<'de> Deserialize<'de>>(self, name: &str) -> Option<T> {
+    fn boolean(self, name: &str) -> Option<bool> {
         let v = self.field(name)?;
-        let Node::Variant { tag, cases } = v.node() else {
+        matches!(v.node(), Node::Scalar(Scalar::Bool)).then(|| v.word(0, 1) != 0)
+    }
+    fn u32(self, name: &str) -> Option<u32> {
+        let v = self.field(name)?;
+        matches!(v.node(), Node::Scalar(Scalar::U32)).then(|| v.word(0, 4) as u32)
+    }
+    fn case(self) -> Option<&'a Case> {
+        let Node::Variant { tag, cases } = self.node() else {
             return None;
         };
         let i = tag
             .as_ref()
-            .map_or(0, |t| case_of(t, v.word(t.offset, t.width as usize)));
-        let name = &cases.get(i as usize)?.name;
-        T::deserialize(StrDeserializer::<Error>::new(name)).ok()
+            .map_or(0, |t| case_of(t, self.word(t.offset, t.width as usize)));
+        cases.get(i as usize)
+    }
+    fn variant<T: for<'de> Deserialize<'de>>(self, name: &str) -> Option<T> {
+        let case = self.field(name)?.case()?;
+        T::deserialize(StrDeserializer::<Error>::new(&case.name)).ok()
+    }
+    fn part(self, p: &Part) -> Self {
+        Self {
+            id: p.node,
+            at: self.at + p.offset,
+            ..self
+        }
+    }
+    fn optional<T>(self, name: &str, read: impl FnOnce(Self) -> Option<T>) -> Option<Option<T>> {
+        let v = self.field(name)?;
+        let case = v.case()?;
+        match (case.name.as_str(), case.parts.as_slice()) {
+            ("None", []) => Some(None),
+            ("Some", [part]) => Some(Some(read(v.part(part))?)),
+            _ => None,
+        }
+    }
+    fn class_policy(self) -> Option<ClassPolicy> {
+        Some(ClassPolicy {
+            children: self.number("children")?,
+            memory: self.number("memory")?,
+            retire: self.variant("retire")?,
+            room: self.variant("room")?,
+            fork: self.boolean("fork")?,
+            origin: self.optional("origin", |v| {
+                let case = v.case()?;
+                let ("Suffix", [part]) = (case.name.as_str(), case.parts.as_slice()) else {
+                    return None;
+                };
+                Some(ClassOrigin::Suffix(v.part(part).string()?))
+            })?,
+            asset_bytes: self.number("asset_bytes")?,
+            net_allowances: self.optional("net_allowances", |v| {
+                Some(NetAllowances {
+                    tcp_kernel_bytes: v.number("tcp_kernel_bytes")?,
+                    udp_kernel_bytes: v.number("udp_kernel_bytes")?,
+                    busy_poll_us: v.u32("busy_poll_us")?,
+                    hw_timestamps: v.boolean("hw_timestamps")?,
+                })
+            })?,
+        })
     }
     fn list<T>(self, name: &str, read: impl Fn(Self) -> Option<T>) -> Option<Vec<T>> {
         let v = self.field(name)?;
@@ -126,17 +173,17 @@ impl<'a> Value<'a> {
             .collect()
     }
     fn row(self) -> Option<(Fact, usize)> {
-        let required = self.field("required")?;
-        if !matches!(required.node(), Node::Scalar(Scalar::Bool)) {
+        let kind = self.variant::<Kind>("kind")?;
+        let class_policy = self.optional("class_policy", Self::class_policy)?;
+        if (kind == Kind::Class) != class_policy.is_some() {
             return None;
         }
         Some((
             Fact {
                 address: self.text("address")?,
-                room: self.variant("room")?,
-                program: self.field("program")?.word(0, 1) != 0,
-                fork: self.field("fork")?.word(0, 1) != 0,
-                kind: self.variant::<Kind>("kind")?,
+                class_policy,
+                program: self.boolean("program")?,
+                kind,
                 key: self.text("key")?,
                 package: self.text("package")?,
                 slot: self.text("slot")?,
@@ -144,9 +191,8 @@ impl<'a> Value<'a> {
                 peer: self.text("peer")?,
                 selector: self.text("selector")?,
                 protocol: self.variant::<Protocol>("protocol")?,
-                required: required.word(0, 1) != 0,
+                required: self.boolean("required")?,
                 amount: self.number("amount")?,
-                memory: self.number("memory")?,
                 publications: self.number("publications")?,
             },
             self.index("origin")?,

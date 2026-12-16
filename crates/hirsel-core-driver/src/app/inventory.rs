@@ -59,11 +59,28 @@ pub fn class_grants(grants: &[Grant]) -> impl Iterator<Item = &Grant> {
         .filter_map(move |(i, grant)| (Some(i) != store).then_some(grant))
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct CapturedFile {
+    digest: String,
+    len: u64,
+}
+
+impl CapturedFile {
+    fn new(bytes: &[u8]) -> Self {
+        Self {
+            digest: digest(bytes),
+            len: bytes.len() as u64,
+        }
+    }
+}
+
+pub(super) type Inventory = BTreeMap<String, CapturedFile>;
+
 pub(super) struct Package {
     pub id: String,
     pub entries: BTreeMap<String, Vec<(String, String)>>,
     pub grants: Vec<Grant>,
-    pub files: BTreeMap<String, String>,
+    pub files: Inventory,
     pub pins: Vec<String>,
 }
 
@@ -187,7 +204,7 @@ impl Capture {
                 let mut file = |path: &str, bytes: &[u8]| {
                     files.insert(
                         prefix.join(path).to_string_lossy().into_owned(),
-                        digest(bytes),
+                        CapturedFile::new(bytes),
                     );
                 };
                 file(
@@ -325,11 +342,14 @@ impl Capture {
             id: format!("{}@{}", manifest.name, manifest.version),
             grants,
             pins,
-            files: BTreeMap::from([(path.to_string_lossy().into_owned(), digest(&bytes))]),
+            files: BTreeMap::from([(
+                path.to_string_lossy().into_owned(),
+                CapturedFile::new(&bytes),
+            )]),
         })
     }
 
-    pub(super) fn assets(&self, directory: &str) -> Result<BTreeMap<String, String>, String> {
+    pub(super) fn assets(&self, directory: &str) -> Result<Inventory, String> {
         path_rule(directory, "")?;
         let mut files = BTreeMap::new();
         let mut todo = vec![Path::new(directory).to_owned()];
@@ -357,7 +377,7 @@ impl Capture {
                         .map_err(|e| e.explain("workspace", "an asset file"))?
                         .bytes;
                     left -= bytes.len();
-                    files.insert(name.to_owned(), digest(&bytes));
+                    files.insert(name.to_owned(), CapturedFile::new(&bytes));
                 } else {
                     return Err("unexpected file in asset tree".into());
                 }
@@ -389,13 +409,13 @@ fn asset_path_rule(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn ship(files: &mut Vec<File>, r: &Fact, inventory: &BTreeMap<String, String>) {
+pub(super) fn ship(files: &mut Vec<File>, r: &Fact, inventory: &Inventory) {
     let directory = match r.kind {
         Kind::Bundle => format!("bundle/{}", r.slot),
         Kind::Assets | Kind::PlaceAssets => format!("assets/{}", r.slot),
         _ => "package".into(),
     };
-    for (source, digest) in inventory {
+    for (source, file) in inventory {
         let relative = if matches!(r.kind, Kind::Assets | Kind::PlaceAssets) {
             source
                 .strip_prefix(&r.value)
@@ -408,7 +428,8 @@ pub(super) fn ship(files: &mut Vec<File>, r: &Fact, inventory: &BTreeMap<String,
             owner: r.key.clone(),
             destination: format!("{directory}/{relative}"),
             source: source.clone(),
-            digest: digest.clone(),
+            digest: file.digest.clone(),
+            len: file.len,
             reason: r.kind,
         });
     }

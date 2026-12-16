@@ -175,7 +175,7 @@ impl Review {
             .iter()
             .map(|w| serde_json::json!({"member": w.member, "class": w.class, "field": w.field}))
             .collect::<Vec<_>>();
-        serde_json::json!({"event": "class-approval", "digest": self.digest, "pending": pending})
+        serde_json::json!({"event": "class-approval", "digest": self.digest, "pending": pending, "lines": self.lines()})
     }
 
     fn lines(&self) -> Vec<String> {
@@ -187,10 +187,11 @@ impl Review {
                     Code::Pinned(_) => (0, 0),
                 };
                 out.push(format!(
-                    "{member}/{}: roots={roots} publications={publications} children={} memory={} ceiling=[{}]",
+                    "{member}/{}: roots={roots} publications={publications} children={} memory={} retire={:?} room={:?} fork={} origin={:?} asset_bytes={} net_allowances={:?} ceiling=[{}]",
                     line.param,
                     line.children,
                     line.memory.map_or("default".into(), |m| m.to_string()),
+                    line.retire, line.room, line.fork.unwrap_or(false), line.origin, line.asset_bytes, line.net_allowances,
                     line.ceiling.lines().collect::<Vec<_>>().join(", "),
                 ));
             }

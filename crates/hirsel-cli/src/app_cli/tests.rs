@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 fn fact(kind: Kind, key: &str, package: &str, slot: &str, value: &str) -> Fact {
     Fact {
         address: String::new(),
-        room: Room::Process,
-        fork: false,
+        class_policy: None,
         program: true,
         kind,
         key: key.into(),
@@ -21,7 +20,6 @@ fn fact(kind: Kind, key: &str, package: &str, slot: &str, value: &str) -> Fact {
         protocol: Protocol::Http,
         required: false,
         amount: 0,
-        memory: 0,
         publications: 0,
     }
 }

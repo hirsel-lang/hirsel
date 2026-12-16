@@ -30,15 +30,15 @@ def render_golden_app(*, include_sidecar=True, published_items=False, allow_fork
     ]
     if item_origin is not None:
         decls.append("        http.publish(item_origin_site),")
+    room = "Process" if item_origin is not None else "Packed"
+    origin = f'Some(app.Suffix("{item_origin}"))' if item_origin is not None else "None"
     decls.extend([
         "        app.limits(hub, 536870912u64),",
         '        app.placement(hub, "local-eu"),',
-        f'        app.class(hub, "items", {item_code}, 4u64, 268435456u64, app.Keep, app.Packed, {str(allow_fork).lower()}),',
-        f'        app.class(hub, "process_items", {item_code}, 4u64, 268435456u64, app.Keep, app.Process, false),',
-        f'        app.class(hub, "sessions", {session_code}, 4u64, 268435456u64, app.Keep, app.Packed, false),',
+        f'        app.class(hub, "items", {item_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.{room}, fork: {str(allow_fork).lower()}, origin: {origin}, asset_bytes: 0, net_allowances: None)),',
+        f'        app.class(hub, "process_items", {item_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),',
+        f'        app.class(hub, "sessions", {session_code}, app.ClassPolicy(children: 4u64, memory: 268435456u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None)),',
     ])
-    if item_origin is not None:
-        decls.append(f'        app.policy(hub, "class.items.origin:{item_origin}", true),')
     if include_sidecar:
         decls.extend([
             "        app.host(sidecar),",

@@ -139,7 +139,7 @@ fn classes_project(pinned: bool) -> tempfile::TempDir {
         );
     }
     let extra = if pinned {
-        r#", app.class(hub, "fixed", app.pinned(room), 1, 4096u64, app.Keep, app.Packed, false)"#
+        r#", app.class(hub, "fixed", app.pinned(room), app.ClassPolicy(children: 1, memory: 4096u64, retire: app.Keep, room: app.Packed, fork: false, origin: None, asset_bytes: 0, net_allowances: None))"#
     } else {
         ""
     };
@@ -151,7 +151,18 @@ fn classes_project(pinned: bool) -> tempfile::TempDir {
     let hub = app.place("hub", "hub")
     let site = app.template("site", "site")
     let room = app.template("room", "room")
-    app.new("classes", [app.host(hub), app.class(hub, "sites", app.published(site, 2), 2, 1048576u64, app.Keep, app.Packed, false), app.class(hub, "rooms", app.published(room, 4), 3, 2097152u64, app.Delete, app.Process, false){extra}])
+    app.new("classes", [
+        app.host(hub),
+        http.publish(http.site("*.apps.example", hub)),
+        app.class(hub, "sites", app.published(site, 2), app.ClassPolicy(
+            children: 2, memory: 1048576u64, retire: app.Keep, room: app.Process, fork: false,
+            origin: Some(app.Suffix("*.apps.example")), asset_bytes: 4096,
+            net_allowances: Some(app.NetAllowances(tcp_kernel_bytes: 8192, udp_kernel_bytes: 128, busy_poll_us: 3u32, hw_timestamps: true)),
+        )),
+        app.class(hub, "rooms", app.published(room, 4), app.ClassPolicy(
+            children: 3, memory: 2097152u64, retire: app.Delete, room: app.Process, fork: false, origin: None, asset_bytes: 0, net_allowances: None,
+        )){extra}
+    ])
 }}
 "#
         ),
@@ -199,6 +210,26 @@ fn dev_class_lines_are_the_release_lines() {
     assert!(matches!(rooms.code, crate::operator::Code::Published(_, 4)));
     assert_eq!((sites.children, sites.memory), (2, Some(1048576)));
     assert_eq!((rooms.children, rooms.memory), (3, Some(2097152)));
+    use crate::operator::{ClassOrigin, ClassRoom, NetAllowances};
+    assert_eq!(
+        sites.origin,
+        Some(ClassOrigin::Suffix("*.apps.example".into()))
+    );
+    assert_eq!(sites.asset_bytes, 4096);
+    assert_eq!(sites.room, Some(ClassRoom::Process));
+    assert_eq!(
+        sites.net_allowances,
+        Some(NetAllowances {
+            tcp_kernel_bytes: 8192,
+            udp_kernel_bytes: 128,
+            busy_poll_us: 3,
+            hw_timestamps: true,
+        })
+    );
+    assert_eq!(
+        (&rooms.origin, rooms.asset_bytes, &rooms.net_allowances),
+        (&None, 0, &None)
+    );
     assert_eq!(sites.ceiling, rooms.ceiling);
     assert_eq!(sites.ceiling.lines().collect::<Vec<_>>(), ["Clock"]);
 

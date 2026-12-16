@@ -9,7 +9,7 @@ use crate::operator::{Record, StackCondition, StackDependency};
 use hirsel_config_schema::{Config, Limits};
 use hirsel_core_driver::app::{
     self, Capture, CheckedPlan, Command, Diagnostic, Discovery, Evaluator, Fact, Kind, Protocol,
-    Room, Selection,
+    Selection,
 };
 use hirsel_pkg_registry::package_sources::PackageSources;
 use std::collections::BTreeMap;
@@ -250,19 +250,18 @@ fn captured_manifest(capture: &Capture, selector: &str) -> Result<(h::Package, [
     Ok((package(&bytes, &path)?, sha256(&bytes)))
 }
 
-fn class(fact: &Fact, package: h::Package) -> Class {
-    Class {
+fn class(fact: &Fact, package: h::Package) -> Result<Class, Error> {
+    Ok(Class {
         param: fact.slot.clone(),
         template: fact.peer.clone(),
         pinned: fact.required,
         publications: fact.publications,
-        children: fact.amount,
-        memory: fact.memory,
-        delete: fact.value == "delete",
-        process: fact.room == Room::Process,
-        fork: fact.fork,
+        policy: fact
+            .class_policy
+            .clone()
+            .ok_or("missing checked class policy")?,
         package,
-    }
+    })
 }
 
 /// The hosted lines of the classes Hub `member` of a checked dev plan declares, lowered as a
@@ -298,7 +297,7 @@ pub fn dev_class_lines(
                 )
                 .into());
             }
-            let class = class(fact, captured_manifest(capture, &fact.selector)?.0);
+            let class = class(fact, captured_manifest(capture, &fact.selector)?.0)?;
             class_line(&class, published(&class)?)
         })
         .collect()
@@ -358,7 +357,7 @@ fn lower(
         }),
         Kind::Class => {
             refuse_managed_delegation(&root.grants, &fact.slot)?;
-            root.classes.push(class(fact, manifest(&fact.selector)?.0))
+            root.classes.push(class(fact, manifest(&fact.selector)?.0)?)
         }
         Kind::Export | Kind::ProgramExport | Kind::Bundle | Kind::Link | Kind::Default => {}
         Kind::Policy => return Err(unsupported(&format!("policy `{}`", fact.slot))),

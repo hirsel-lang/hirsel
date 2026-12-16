@@ -12,7 +12,7 @@ impl Evaluator {
         &self,
         capture: &Capture,
         packages: &BTreeMap<String, super::inventory::Package>,
-        assets: &BTreeMap<String, BTreeMap<String, String>>,
+        assets: &BTreeMap<String, super::inventory::Inventory>,
     ) -> Result<(String, BTreeMap<String, String>), Diagnostic> {
         let compiler = self.compiler.0.to_string();
         let std = crate::PackageProduct::bundled_std_digest().to_string();

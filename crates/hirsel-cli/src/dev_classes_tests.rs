@@ -123,6 +123,38 @@ fn each_widening_names_its_field_and_narrowing_stays_inside() {
     assert!(widened(&held, Some(&unbounded)).is_empty());
 }
 
+#[test]
+fn reviewed_policy_is_visible_and_bound_to_the_verdict() {
+    let mut record = Held::default();
+    let mut asked = line("sites");
+    asked.origin = Some(ClassOrigin::Suffix("*.apps.example".into()));
+    asked.net_allowances = Some(NetAllowances {
+        tcp_kernel_bytes: 4096,
+        udp_kernel_bytes: 256,
+        busy_poll_us: 2,
+        hw_timestamps: true,
+    });
+    let review = Review::new(&record, &requests(vec![asked.clone()])).unwrap();
+    let event = review.event();
+    let text = event["lines"][0].as_str().unwrap();
+    for field in [
+        "*.apps.example",
+        "asset_bytes=10",
+        "tcp_kernel_bytes: 4096",
+        "udp_kernel_bytes: 256",
+        "busy_poll_us: 2",
+        "hw_timestamps: true",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+    asked.asset_bytes += 1;
+    let changed = Review::new(&record, &requests(vec![asked])).unwrap();
+    let stale = Answer::<Empty, Sink>::Digest(review.digest);
+    let error = settle(&changed, &mut record, stale, quiet).unwrap_err();
+    assert!(error.to_string().contains("names another review"));
+    assert_eq!(record.approvals, 0);
+}
+
 /// The first approval records the reviewed lines; the same lines on the next start review
 /// clear and settle without asking.
 #[test]

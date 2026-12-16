@@ -5,7 +5,7 @@ use super::ready::{self, ReadyGate};
 use super::*;
 use hirsel_core_driver::app::{
     Binding, CheckedPlan, Command, Connect, Diagnostic, EndpointValue, Fact, Kind, Own, Protocol,
-    Release, Room, Selection, Ship, Span,
+    Release, Selection, Ship, Span,
 };
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -14,8 +14,7 @@ use std::path::PathBuf;
 fn fact(kind: Kind, key: &str, slot: &str, value: &str, peer: &str) -> Fact {
     Fact {
         address: String::new(),
-        room: Room::Process,
-        fork: false,
+        class_policy: None,
         program: true,
         kind,
         key: key.into(),
@@ -27,7 +26,6 @@ fn fact(kind: Kind, key: &str, slot: &str, value: &str, peer: &str) -> Fact {
         protocol: Protocol::Stream,
         required: true,
         amount: 0,
-        memory: 0,
         publications: 0,
     }
 }
