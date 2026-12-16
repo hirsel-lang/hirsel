@@ -5,9 +5,16 @@ type DevCandidateScope[H: shareable + inert + send] {
     steps: u64,
 }
 
+type DevIssuerState: shareable + send = IssuerLive | IssuerPaused | IssuerRevoked
+
 type DevCandidateIssuer[G: send] {
     valid: Latest[bool],
+    live: Arc[bool],
     revoked: Arc[bool],
+    state: Latest[DevIssuerState],
+    state_live: Arc[DevIssuerState],
+    state_paused: Arc[DevIssuerState],
+    state_revoked: Arc[DevIssuerState],
     running: Option[PlaceGrants[G]],
 }
 
@@ -22,7 +29,8 @@ fn dev_candidate_bytes[G: send, H: shareable + inert + send, S: send](
     grants: Option[Grants[G, H, S]],
 ) -> Result[u64, Capacity] {
     let flag = option.unwrap(charge.counted(bytes[bool]))
-    let cells = option.unwrap(charge.latest()) + 2u64 * flag
+    let mode = option.unwrap(charge.counted(bytes[DevIssuerState]))
+    let cells = 2u64 * option.unwrap(charge.latest()) + 2u64 * flag + 3u64 * mode
     let Some(Grants(call: Some(_), ..)) = view grants else {
         return Ok(cells)
     }
@@ -83,22 +91,34 @@ fn dev_candidate_check[G: send, H: shareable + inert + send, S: send, A: send](
 }
 
 fn serve_dev_candidate[S: shareable + send, H: shareable + inert + send, G: send](
-    take input: (MintWorker[S, H, (), G], Latest[bool]),
+    take input: (MintWorker[S, H, (), G], Latest[DevIssuerState]),
 ) waits {
-    let (take worker, take valid) = take input
+    let (take worker, take state) = take input
     while let Ok(take request) = channel.receive(worker.inbox) {
         let MintRequest(reply: take reply, ..) = take request
-        let live: bool = latest.read(valid)
-        if !live {
-            return
+        let mode: DevIssuerState = latest.read(state)
+        match mode {
+            IssuerRevoked => return,
+            IssuerPaused => {
+                // try_send-drop-ok: a single reply to a caller or pause barrier
+                let _ = channel.try_send(reply, Error(Gone))
+            },
+            IssuerLive => {
+                let made = mint_once(worker.mint, worker.handles, ())
+                let after: DevIssuerState = latest.read(state)
+                match after {
+                    IssuerRevoked => return,
+                    IssuerPaused => {
+                        // try_send-drop-ok: a single reply to a caller or pause barrier
+                        let _ = channel.try_send(reply, Error(Gone))
+                    },
+                    IssuerLive => {
+                        // try_send-drop-ok: a single reply to a caller that may have left
+                        let _ = channel.try_send(reply, take made)
+                    },
+                }
+            },
         }
-        let made = mint_once(worker.mint, worker.handles, ())
-        let current: bool = latest.read(valid)
-        if !current {
-            return
-        }
-        // try_send-drop-ok: a single reply to a caller that may have left
-        let _ = channel.try_send(reply, take made)
     }
 }
 
@@ -120,8 +140,13 @@ fn dev_candidate_grants[G: send, H: shareable + inert + send, S: shareable + sen
     // Spawn outside the step scope. A child would inherit its finite balance.
     let DevCandidateScope(handles: take handles, ..) = take scope
     let reserved = bound bytes needed {
-        let valid = latest.new(arc.new(true))
+        let live = arc.new(true)
         let revoked = arc.new(false)
+        let valid = latest.new(arc.share(live))
+        let state_live = arc.new(IssuerLive)
+        let state_paused = arc.new(IssuerPaused)
+        let state_revoked = arc.new(IssuerRevoked)
+        let state = latest.new(arc.share(state_live))
         let running: Option[PlaceGrants[G]] = match replace(mut cfg.grants, None) {
             Some(Grants(call: Some(CallMint(mint: take m, entries: take entries)), ..)) => {
                 let (
@@ -133,12 +158,12 @@ fn dev_candidate_grants[G: send, H: shareable + inert + send, S: shareable + sen
                 let allowance = m.mint_bytes
                 let worker = MintWorker(mint: take m, handles: take handles, inbox: take inbox)
                 let run: fn(
-                    take (MintWorker[S, H, (), G], Latest[bool]),
+                    take (MintWorker[S, H, (), G], Latest[DevIssuerState]),
                 ) -> () waits = serve_dev_candidate
                 let started = task.try_spawn(
                     cfg.tasks,
                     bytes allowance,
-                    (take worker, latest.handle(valid)),
+                    (take worker, latest.handle(state)),
                     run,
                 )
                     ?=> |(c, _)| CandidateCapacity(c)
@@ -154,7 +179,16 @@ fn dev_candidate_grants[G: send, H: shareable + inert + send, S: shareable + sen
             },
             _ => None,
         }
-        DevCandidateIssuer(valid: take valid, revoked: take revoked, running: take running)
+        DevCandidateIssuer(
+            valid: take valid,
+            live: take live,
+            revoked: take revoked,
+            state: take state,
+            state_live: take state_live,
+            state_paused: take state_paused,
+            state_revoked: take state_revoked,
+            running: take running,
+        )
     }
     let issuer = (take reserved) ?=> CandidateCapacity
     let calls = match issuer.running {
@@ -233,7 +267,65 @@ fn bound_dev_handoff[
     take activation
 }
 
+fn pause_dev_candidate[G: send](
+    issuer: DevCandidateIssuer[G],
+    clock: Clock,
+    deadline: u64,
+) -> bool waits {
+    let mode: DevIssuerState = latest.read(issuer.state)
+    if let IssuerRevoked = mode {
+        return false
+    }
+    latest.publish(issuer.state, arc.share(issuer.state_paused))
+    latest.publish(issuer.valid, arc.share(issuer.revoked))
+    if host.mono_ns(clock) >= deadline {
+        return false
+    }
+    let Some(PlaceGrants(calls: Some(CallGrant(to, ..)), ..)) = view issuer.running else {
+        return true
+    }
+    let (ack, settled): (Sender[Result[G, Fault]], Receiver[Result[G, Fault]]) = channel.new(1u64)
+    let mut pending: Option[MintRequest[(), G]] = Some(MintRequest(input: (), reply: take ack))
+    while let Some(take probe) = replace(mut pending, None) {
+        let current: DevIssuerState = latest.read(issuer.state)
+        if let IssuerRevoked = current {
+            return false
+        }
+        match channel.try_send(to, take probe) {
+            Ok(()) => (),
+            Error(Full(take unsent)) => {
+                let now = host.mono_ns(clock)
+                if now >= deadline {
+                    return false
+                }
+                pending = Some(take unsent)
+                host.sleep_until(clock, order.min(deadline, int.saturating_add(now, 1000000u64)))
+            },
+            Error(Closed(_)) => return false,
+        }
+    }
+    match channel.receive_until(settled, At(clock, deadline)) {
+        Ok(Error(Gone)) => {
+            let after: DevIssuerState = latest.read(issuer.state)
+            match after {
+                IssuerPaused => true,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn resume_dev_candidate[G: send](issuer: DevCandidateIssuer[G]) {
+    let mode: DevIssuerState = latest.read(issuer.state)
+    if let IssuerPaused = mode {
+        latest.publish(issuer.state, arc.share(issuer.state_live))
+        latest.publish(issuer.valid, arc.share(issuer.live))
+    }
+}
+
 fn revoke_dev_candidate[G: send](issuer: DevCandidateIssuer[G]) {
+    latest.publish(issuer.state, arc.share(issuer.state_revoked))
     latest.publish(issuer.valid, arc.share(issuer.revoked))
 }
 

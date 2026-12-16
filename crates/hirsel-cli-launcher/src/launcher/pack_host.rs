@@ -620,10 +620,17 @@ impl Host<'_> {
                         admission.owner.scope().clone(),
                     )
                     .map_err(refusal)?;
-                let handle = place
-                    .registration_handle()
-                    .ok_or(Unstaged::LaunchResources)?;
-                let lease = dev.stage(admission, handle, deadline)?;
+                let Some(handle) = place.registration_handle() else {
+                    let _ = place.abandon(runtime);
+                    return Err(Unstaged::LaunchResources);
+                };
+                let lease = match dev.stage(admission, handle, deadline) {
+                    Ok(lease) => lease,
+                    Err(why) => {
+                        let _ = place.abandon(runtime);
+                        return Err(why);
+                    }
+                };
                 (place, Some(lease))
             }
             _ => return Err(Unstaged::LaunchResources),
