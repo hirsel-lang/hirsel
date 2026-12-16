@@ -5,7 +5,7 @@ Checks, in order:
   1. Baselines: RunnerGate.tla under RUNNER-SPEC H1-H4 and V2-V4 with the
      completion-clocked seal, and RunnerCredit.tla under §3.1 "Call credit",
      every invariant, and OldestServed under fairness on the one-item bound;
-     no error.
+     RetrySpec checks digests at release, FenceSpec checks accounting and progress.
   2. Mutants: every line of mutants.txt must be caught by its named invariant
      or temporal property.
   3. Reachability witnesses: each behaviour the group loop adds (a join
@@ -55,7 +55,10 @@ CREDIT = {"Caller": "<- TwoCallers", "Queue": "<- Items", "Stalled": "{}", "Rogu
           "Givers": "{}", "WCalls": "3", "WBytes": "4", "SP": "3", "Su": "2", "Sig": "1",
           "Pool": "9", "Ceil": "7", "FrameItem": "8", "FloorBytes": "1"}
 FLOOR = {**CREDIT, "Caller": "<- OneEach", "Queue": "<- FloorItems", "Pool": "10"}
-BOUNDS = {"gate": {"NStreams": "2", "MaxPos": "2", "MaxSend": "6", "MaxCrash": "1"},
+GATE = {"NStreams": "2", "MaxPos": "2", "MaxSend": "6", "MaxCrash": "1"}
+BOUNDS = {"gate": GATE, "retry": {**GATE, "MaxSend": "3"},
+          "fence": {**CREDIT, "Caller": "<- FenceCaller", "Queue": "<- FenceQueue", "WCalls": "1",
+                    "WBytes": "1", "SP": "1", "Su": "1", "Pool": "3", "Ceil": "3", "FrameItem": "1"},
           "credit": CREDIT, "credit-live": {**CREDIT, "Queue": "<- OneItem"},
           "credit-adverse": {**CREDIT, "Stalled": "{1}", "Rogue": "{2}"},
           "credit-floor": FLOOR, "credit-giver": {**FLOOR, "Givers": "{1}"}}
@@ -63,13 +66,18 @@ INVARIANTS = {"RunnerGate": ["NoByteBeforeDurable", "FrontWatermarkGate", "Commi
                              "AtMostOnceEffect", "DuplicateEqualsStored"],
               "RunnerCredit": ["Accounting", "Bounds", "NoBypass", "ShareRestored", "Settled",
                              "FloorAccounting", "FloorKept", "FloorFunded"]}
-PROPERTIES = {"RunnerGate": [], "RunnerCredit": ["OldestServed"]}
-# (name, module, bounds, temporal properties checked with every invariant)
-BASELINES = [("gate", "RunnerGate", "gate", []), ("credit", "RunnerCredit", "credit", []),
-             ("credit-live", "RunnerCredit", "credit-live", ["OldestServed"]),
-             ("credit-adverse", "RunnerCredit", "credit-adverse", []),
-             ("credit-floor", "RunnerCredit", "credit-floor", []),
-             ("credit-giver", "RunnerCredit", "credit-giver", [])]
+PROPERTIES = {"RunnerGate": [], "RunnerCredit": ["OldestServed", "FenceProgress"]}
+# (bounds, module, specification, checks)
+BASELINES = [
+    ("gate", "RunnerGate", "Spec", INVARIANTS["RunnerGate"]),
+    ("retry", "RunnerGate", "RetrySpec", ["DigestAtRelease", *INVARIANTS["RunnerGate"]]),
+    ("credit", "RunnerCredit", "Spec", INVARIANTS["RunnerCredit"]),
+    ("credit-live", "RunnerCredit", "Spec", [*INVARIANTS["RunnerCredit"], "OldestServed"]),
+    ("credit-adverse", "RunnerCredit", "Spec", INVARIANTS["RunnerCredit"]),
+    ("credit-floor", "RunnerCredit", "Spec", INVARIANTS["RunnerCredit"]),
+    ("credit-giver", "RunnerCredit", "Spec", INVARIANTS["RunnerCredit"]),
+    ("fence", "RunnerCredit", "FenceSpec", ["Accounting", "Bounds", "FenceAccounting", "FenceProgress"]),
+]
 COVERS = [("NoJoinReleased", "RunnerGate", "gate"), ("NoCommitlessHeld", "RunnerGate", "gate"),
           ("NoSplitGroup", "RunnerGate", "gate"), ("NoRunAhead", "RunnerGate", "gate"),
           ("NoRecoveredDuplicate", "RunnerGate", "gate"), ("NoReclaim", "RunnerCredit", "credit"),
@@ -79,10 +87,10 @@ COVERS = [("NoJoinReleased", "RunnerGate", "gate"), ("NoCommitlessHeld", "Runner
           ("NoWithdraw", "RunnerCredit", "credit-floor"), ("NoGiveBack", "RunnerCredit", "credit-giver")]
 
 
-def tlc(module, mutant, bounds, checks, tmp, violation=None, *, witness=False):
+def tlc(module, mutant, bounds, checks, tmp, violation=None, *, witness=False, spec="Spec"):
     tag = f"{module}-{mutant}-{bounds}-{'-'.join(checks) if len(checks) == 1 else 'all'}"
     cfg = Path(tmp) / f"{tag}.cfg"
-    lines = ["SPECIFICATION Spec", "CONSTANTS"]
+    lines = [f"SPECIFICATION {spec}", "CONSTANTS"]
     lines += [f"    {k} {v}" if v.startswith("<-") else f"    {k} = {v}" for k, v in BOUNDS[bounds].items()]
     lines += [f'    Mutant = "{mutant}"', "INVARIANTS"]
     lines += [f"    {i}" for i in checks if i not in PROPERTIES[module]]
@@ -271,10 +279,10 @@ def main():
                   f"({time.monotonic() - started:.0f}s)", flush=True)
             return 1 if failures else 0
         print("== baselines (every invariant holds)", flush=True)
-        for name, module, bounds, props in BASELINES:
+        for name, module, spec, properties in BASELINES:
             if not checks.want(module, f"baseline/{name}"):
                 continue
-            ok, stats, out = tlc(module, "none", bounds, INVARIANTS[module] + props, tmp)
+            ok, stats, out = tlc(module, "none", name, properties, tmp, spec=spec)
             print(f"  {'PASS' if ok else 'FAIL'}  {name}: {stats}", flush=True)
             if not ok:
                 failures.append(name)
