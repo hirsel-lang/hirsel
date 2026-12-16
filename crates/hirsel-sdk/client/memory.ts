@@ -507,7 +507,7 @@ export class MemoryStorage implements Storage {
       ledger.remove(existing);
     }
     const slot: OwnedSlot = {
-      ...(row.managedScope !== undefined && {managedScope: row.managedScope}),
+      managedScope: row.managedScope,
       queue: row.queue, key: row.key, order: row.order, intent: row.intent,
       caller: ownBuffers ? this.ownedCaller(row.caller) : copyCaller(row.caller),
       want: ownBuffers ? row.want : copyWant(row.want),

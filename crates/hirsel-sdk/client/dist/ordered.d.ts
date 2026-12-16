@@ -1,6 +1,6 @@
 import type { BatchFrame } from './image.js';
 import { type SendWindow } from './credit.js';
-import type { OrderedHost } from './queues.js';
+import { type OrderedHost } from './queues.js';
 import type { Frame, QueueLimits, QueueReply, SettledCursor, StoreId, WindowWant } from './protocol/frame.js';
 type Ready = Extract<Frame, {
     tag: 'QueueReady';
@@ -14,6 +14,7 @@ export declare class OrderedDispatch {
     private history?;
     private branch;
     private limits?;
+    private mayHaveCursors;
     private readonly claimList;
     private readonly sends;
     private hasSingleSend;
@@ -49,6 +50,7 @@ export declare class OrderedDispatch {
     constructor(host: OrderedHost, nativeCodec: boolean);
     private setOwner;
     private deleteOwner;
+    private setOnce;
     private putSend;
     private getSend;
     private takeIssued;

@@ -92,7 +92,20 @@ class QueueItem {
     get key() { return this.keyCache ??= queueKey(this.record.queue, this.record.order); }
 }
 /**
- * @typedef {{ readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; claim?: unknown }} Queue
+ * @typedef {{ queue: Queue; onceInFlight?: Item; retired?: boolean; dispatched?: Item }} QueueClaim
+ */
+// A replacement claim can still have a head in flight under the previous claim.
+/**
+ * @param {QueueClaim} claim
+ * @returns {boolean}
+ */
+export function idle(claim) {
+    const { items } = claim.queue, first = items.first;
+    return first !== undefined && first.inFlight !== undefined &&
+        (items.size === 1 || (claim.dispatched === undefined && unrecovered(first.record.want)));
+}
+/**
+ * @typedef {{ readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; heldIndex?: number; claim?: QueueClaim }} Queue
  */
 /**
  * @typedef {{ readonly edits: QueueEdits; applied(): void }} Settlement
@@ -162,6 +175,10 @@ export class Queues {
      * @type {Queue[]}
      */
     heldList = [];
+    /**
+     * @type {number[]}
+     */
+    scan = [];
     active = 0;
     /**
      * @type {(Queue) | undefined}
@@ -242,7 +259,9 @@ export class Queues {
     addHeld(queue) {
         if (!this.held.has(queue)) {
             this.held.add(queue);
+            queue.heldIndex = this.heldList.length;
             this.heldList.push(queue);
+            this.updateScan(queue);
             this.active += queue.width;
         }
     }
@@ -253,16 +272,68 @@ export class Queues {
     removeHeld(queue) {
         if (this.held.delete(queue)) {
             this.active -= queue.width;
-            const idx = this.heldList.indexOf(queue);
-            if (idx >= 0) {
-                const last = (/**
-                 * @type {Queue}
-                 */
-                (this.heldList.pop()));
-                if (idx < this.heldList.length)
-                    this.heldList[idx] = last;
+            const idx = (/**
+             * @type {number}
+             */
+            (queue.heldIndex)), last = (/**
+             * @type {Queue}
+             */
+            (this.heldList.pop()));
+            queue.heldIndex = undefined;
+            const end = this.heldList.length;
+            if ((end & 31) === 0)
+                this.scan.pop();
+            else
+                this.scan[end >>> 5] &= ~(1 << end);
+            if (idx < end) {
+                this.heldList[idx] = last;
+                last.heldIndex = idx;
+                this.updateScan(last);
             }
         }
+    }
+    // One bit per held queue, in dispatch order. Only an outstanding once send
+    // excludes a queue unconditionally, even when more work arrives behind it.
+    /**
+     * @param {Queue} queue
+     * @returns {void}
+     */
+    updateScan(queue) {
+        const index = queue.heldIndex;
+        if (index === undefined)
+            return;
+        if (queue.claim?.onceInFlight)
+            this.scan[index >>> 5] &= ~(1 << index);
+        else
+            this.scan[index >>> 5] |= 1 << index;
+    }
+    /**
+     * @param {Queue[]} queues
+     * @returns {Item[] | undefined}
+     */
+    collectDispatch(queues) {
+        /**
+         * @type {Item[] | undefined}
+         */
+        let owed;
+        const words = this.scan, owned = this.heldList;
+        for (let w = 0; w < words.length; w++) {
+            for (let bits = words[w]; bits; bits &= bits - 1) {
+                const queue = owned[w * 32 + 31 - Math.clz32(bits & -bits)], claim = queue.claim;
+                const first = queue.items.first;
+                if (first?.durable && !(claim && !claim.retired && idle(claim)))
+                    queues.push(queue);
+                if (first?.record.delivery) {
+                    owed ??= [];
+                    for (const item of queue.items) {
+                        if (!item.record.delivery)
+                            break;
+                        owed.push(item);
+                    }
+                }
+            }
+        }
+        return owed;
     }
     /**
      * @returns {readonly Queue[]}
@@ -1356,8 +1427,10 @@ export class Queues {
             item.withdrawn = true;
         }
         const held = [...this.held];
+        for (const queue of held)
+            queue.heldIndex = undefined;
         this.held.clear();
-        this.heldList.length = 0;
+        this.heldList.length = this.scan.length = 0;
         this.active = 0;
         this.defaultQueue = undefined;
         this.own.clear();

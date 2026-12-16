@@ -36,9 +36,18 @@ class QueueItem implements Item {
   }
   get key(): string { return this.keyCache ??= queueKey(this.record.queue, this.record.order); }
 }
+interface QueueClaim { queue: Queue; onceInFlight?: Item; retired?: boolean; dispatched?: Item }
+
+// A replacement claim can still have a head in flight under the previous claim.
+export function idle(claim: QueueClaim): boolean {
+  const {items} = claim.queue, first = items.first;
+  return first !== undefined && first.inFlight !== undefined &&
+    (items.size === 1 || (claim.dispatched === undefined && unrecovered(first.record.want)));
+}
+
 // A queue this client owns or has adopted (CLIENT-SPEC §6 "Queues"). `items` are its unsettled
 // intents in order. `lane` is the stream it keeps while it holds one.
-export interface Queue { readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; claim?: unknown }
+export interface Queue { readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; heldIndex?: number; claim?: QueueClaim }
 export interface Settlement { readonly edits: QueueEdits; applied(): void }
 export interface Adopted { readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }
 
@@ -120,6 +129,7 @@ export class Queues {
   private readonly own = new Map<string, Queue>();
   private readonly held = new Set<Queue>();
   private readonly heldList: Queue[] = [];
+  private readonly scan: number[] = [];
   private active = 0;
   private defaultQueue?: Queue;
   private readonly byKey = new Map<string, Item>();
@@ -149,7 +159,9 @@ export class Queues {
   private addHeld(queue: Queue): void {
     if (!this.held.has(queue)) {
       this.held.add(queue);
+      queue.heldIndex = this.heldList.length;
       this.heldList.push(queue);
+      this.updateScan(queue);
       this.active += queue.width;
     }
   }
@@ -157,14 +169,40 @@ export class Queues {
   private removeHeld(queue: Queue): void {
     if (this.held.delete(queue)) {
       this.active -= queue.width;
-      const idx = this.heldList.indexOf(queue);
-      if (idx >= 0) {
-        const last = this.heldList.pop()!;
-        if (idx < this.heldList.length) this.heldList[idx] = last;
+      const idx = queue.heldIndex!, last = this.heldList.pop()!;
+      queue.heldIndex = undefined;
+      const end = this.heldList.length;
+      if ((end & 31) === 0) this.scan.pop();
+      else this.scan[end >>> 5] &= ~(1 << end);
+      if (idx < end) {
+        this.heldList[idx] = last;
+        last.heldIndex = idx;
+        this.updateScan(last);
       }
     }
   }
 
+  // One bit per held queue, in dispatch order. Only an outstanding once send
+  // excludes a queue unconditionally, even when more work arrives behind it.
+  updateScan(queue: Queue): void {
+    const index = queue.heldIndex;
+    if (index === undefined) return;
+    if (queue.claim?.onceInFlight) this.scan[index >>> 5] &= ~(1 << index);
+    else this.scan[index >>> 5] |= 1 << index;
+  }
+  collectDispatch(queues: Queue[]): Item[] | undefined {
+    let owed: Item[] | undefined;
+    const words = this.scan, owned = this.heldList;
+    for (let w = 0; w < words.length; w++) {
+      for (let bits = words[w]; bits; bits &= bits - 1) {
+        const queue = owned[w * 32 + 31 - Math.clz32(bits & -bits)], claim = queue.claim;
+        const first = queue.items.first;
+        if (first?.durable && !(claim && !claim.retired && idle(claim))) queues.push(queue);
+        if (first?.record.delivery) { owed ??= []; for (const item of queue.items) { if (!item.record.delivery) break; owed.push(item); } }
+      }
+    }
+    return owed;
+  }
   owned(): readonly Queue[] { return this.heldList; }
 
   // A numbered queue can pipeline its durable submissions. A once-only head
@@ -791,7 +829,8 @@ export class Queues {
       item.withdrawn = true;
     }
     const held = [...this.held];
-    this.held.clear(); this.heldList.length = 0; this.active = 0; this.defaultQueue = undefined; this.own.clear(); this.byKey.clear();
+    for (const queue of held) queue.heldIndex = undefined;
+    this.held.clear(); this.heldList.length = this.scan.length = 0; this.active = 0; this.defaultQueue = undefined; this.own.clear(); this.byKey.clear();
     this.byIntent.clear(); this.hasSingleIntent = false; this.singleIntentItem = undefined;
     for (const {lease} of held) await lease?.release();
   }

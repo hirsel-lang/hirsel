@@ -7,7 +7,7 @@ import {emptyStream, maxU64, sameCaller, streamHex, type Caller, type Installati
   type MemoryLedger, type MemorySettleEntry, type MemorySlot, type OwedDelivery, type QueueHeader, type Stored,
   type StreamRecord} from './persistence.js';
 import {intentBytes} from './publication-driver.js';
-import type {Item, OrderedHost, Queue} from './queues.js';
+import {idle, type Item, type OrderedHost, type Queue} from './queues.js';
 import type {CallStart, Frame, QueueBinding, QueueLimits, QueueReply, SettledCursor, StoreId, Want, WindowWant} from './protocol/frame.js';
 import type {Option} from './protocol/codec.js';
 
@@ -31,15 +31,9 @@ const sameStore = (x: StoreId, y: StoreId) => x.hi === y.hi && x.lo === y.lo;
 const fixedId = (id: bigint) => Array.from(intentBytes(id)) as QueueBinding['token'];
 const makeClaim = (queue: Queue, record: StreamRecord & {ordered: QueueHeader}, reported?: bigint, retired?: boolean): Claim =>
   ({queue, record, owned: false, authEpoch: -1, authBranch: -1, reported, retired, onceInFlight: undefined, issueStamp: 0, issueAllocated: undefined});
-// A replacement claim can still have a head in flight under the previous claim.
-const idle = (claim: Claim) => {
-  const {items} = claim.queue, first = items.first;
-  return first !== undefined && first.inFlight !== undefined &&
-    (items.size === 1 || (claim.dispatched === undefined && unrecovered(first.record.want)));
-};
-
 export class OrderedDispatch {
   private history?: StoreId; private branch = 0; private limits?: QueueLimits;
+  private mayHaveCursors = false;
   private readonly claimList: Claim[] = []; private readonly sends = new KeyTable<Issued>();
   private hasSingleSend = false; private singleSendId = -1n; private singleSend?: Issued;
   private readonly entryKeys = new WeakMap<Binding, Uint8Array>(); private sentBytes = 0n;
@@ -66,13 +60,19 @@ export class OrderedDispatch {
       if (idx >= 0) this.claimList[idx] = claim; else this.claimList.push(claim);
     } else if (!prev) this.claimList.push(claim);
     claim.owned = true; queue.claim = claim;
+    if (prev?.onceInFlight) this.host.queues.updateScan(queue);
   }
   private deleteOwner(queue: Queue): void {
     const prev = queue.claim as Claim | undefined;
     if (!prev) return;
     prev.owned = false; queue.claim = undefined;
+    if (prev.onceInFlight) this.host.queues.updateScan(queue);
     const idx = this.claimList.indexOf(prev);
     if (idx >= 0) { const last = this.claimList.pop()!; if (idx < this.claimList.length) this.claimList[idx] = last; }
+  }
+  private setOnce(claim: Claim, item: Item | undefined): void {
+    claim.onceInFlight = item;
+    if (claim.owned) this.host.queues.updateScan(claim.queue);
   }
   private putSend(id: bigint, issued: Issued): void {
     if (!this.hasSingleSend && this.sends.size === 0) { this.hasSingleSend = true; this.singleSendId = id; this.singleSend = issued; return; }
@@ -98,7 +98,11 @@ export class OrderedDispatch {
   close(): void {
     if (this.hasSingleSend) { this.singleSend!.item.inFlight = undefined; this.hasSingleSend = false; this.singleSend = undefined; }
     for (const {item} of this.sends.values()) item.inFlight = undefined;
-    for (let i = 0; i < this.claimList.length; i++) { this.claimList[i].owned = false; this.claimList[i].queue.claim = undefined; }
+    for (const claim of this.claimList) {
+      claim.owned = false; claim.queue.claim = undefined;
+      if (claim.onceInFlight) this.host.queues.updateScan(claim.queue);
+    }
+    this.mayHaveCursors = false;
     this.claimList.length = 0; this.stagedItems.length = this.stagedCount = 0; this.stagedSingle = undefined;
     this.mismatch = undefined; this.sends.clear(); this.opening.clear(); this.claiming = undefined;
     this.sentBytes = 0n; this.history = this.limits = undefined;
@@ -221,20 +225,22 @@ export class OrderedDispatch {
   }
   fillCursors(limit: number, defer: boolean): number {
     const list = this.claimList, len = list.length;
-    if (len === 0 || limit <= 0) return 0;
+    if (!this.mayHaveCursors || len === 0 || limit <= 0) return 0;
     const out = this.frameScratch.cursors, maxPos = BigInt(Math.min(64, this.limits!.positions));
-    let count = 0;
+    let count = 0, pending = false;
     for (let i = 0; i < len && count < limit; i++) {
       const claim = list[i];
-      if (claim.handle === undefined || claim.cursor === undefined) continue;
+      if (claim.cursor === undefined) continue;
+      if (claim.handle === undefined) { pending = true; continue; }
       if (defer && claim.dispatched?.inFlight !== undefined &&
-          (claim.record.ordered.allocated ?? -1n) - (claim.reported ?? -1n) < maxPos) continue;
+          (claim.record.ordered.allocated ?? -1n) - (claim.reported ?? -1n) < maxPos) { pending = true; continue; }
       if (count < out.length) {
         const slot = out[count];
         slot.epoch = claim.record.ordered.epoch; slot.handle = claim.handle; slot.through = claim.cursor;
       } else out.push({epoch: claim.record.ordered.epoch, handle: claim.handle, through: claim.cursor});
       count++; claim.reported = claim.cursor; claim.cursor = undefined;
     }
+    this.mayHaveCursors = pending || count === limit;
     return count;
   }
   cursors(limit: number, defer: boolean): SettledCursor[] {
@@ -285,14 +291,7 @@ export class OrderedDispatch {
       }
     }
     const queues = this.scratchQueues; empty(queues);
-    let owed: Item[] | undefined;
-    for (let i = 0; i < owned.length; i++) {
-      const queue = owned[i], claim = queue.claim as Claim | undefined;
-      if (claim?.onceInFlight) continue;
-      const first = queue.items.first;
-      if (first?.durable && !(claim && !claim.retired && idle(claim))) queues.push(queue);
-      if (first?.record.delivery) { owed ??= []; for (const item of queue.items) { if (!item.record.delivery) break; owed.push(item); } }
-    }
+    const owed = this.host.queues.collectDispatch(queues);
     if (owed) { empty(queues); return this.pumpOwed(owed, window); }
     for (let i = 0; i < queues.length; i++) { const queue = queues[i]; if ((queue.claim as Claim | undefined)?.retired) { this.deleteOwner(queue); queue.stream = undefined; } }
     if (!this.opening.size) for (let i = 0; i < queues.length; i++) { if (!queues[i].claim) this.opening.add(queues[i]); if (this.opening.size === 64) break; }
@@ -428,7 +427,7 @@ export class OrderedDispatch {
           claim.record.sent = true;
           if (allocate) claim.record.ordered.allocated = position;
           if (!once) { claim.dispatched = item; (r as {position?: bigint}).position = position; }
-          else { claim.onceInFlight = item; (r as {sent?: true}).sent = true; }
+          else { this.setOnce(claim, item); (r as {sent?: true}).sent = true; }
           const bytes = BigInt(price);
           item.inFlight = id; this.putSend(id, this.takeIssued(claim, item, position, bytes)); this.sentBytes += bytes;
           this.host.queues.dispatchedOne(item); ok = true;
@@ -487,7 +486,7 @@ export class OrderedDispatch {
             claim.record.sent = true;
             if (e.allocate) claim.record.ordered.allocated = e.position;
             if (!e.once) { claim.dispatched = item; (item.record as {position?: bigint}).position = e.position; }
-            else { claim.onceInFlight = item; (item.record as {sent?: true}).sent = true; }
+            else { this.setOnce(claim, item); (item.record as {sent?: true}).sent = true; }
             item.inFlight = sendId; this.putSend(sendId++, this.takeIssued(claim, item, e.position, bytes)); this.sentBytes += bytes;
           }
           this.host.queues.dispatched(items, count);
@@ -543,7 +542,7 @@ export class OrderedDispatch {
         for (const entry of issued) {
           const {item, claim} = entry;
           claim.record = records[claim.queue.stream!];
-          if (unrecovered(item.record.want)) claim.onceInFlight = item; else claim.dispatched = item;
+          if (unrecovered(item.record.want)) this.setOnce(claim, item); else claim.dispatched = item;
           item.record = edits[item.key]; item.inFlight = send; this.putSend(send++, entry); this.sentBytes += entry.bytes;
         }
         this.host.queues.dispatched(batchItems, count); return starts;
@@ -701,7 +700,7 @@ export class OrderedDispatch {
                   item.memorySlot = slot;
                   const delivery: OwedDelivery = {unit, index: 0, version, outcome, stream: claim.queue.stream!, epoch: claim.record.ordered.epoch};
                   ledger.commitSettleOne(slot, delivery, retained === null ? undefined : retained, claim.queue.stream!, once ? undefined : position, this.host.shareRequest());
-                  if (!once) claim.record.ordered.settled = claim.cursor = position;
+                  if (!once) { claim.record.ordered.settled = claim.cursor = position; this.mayHaveCursors = true; }
                   const record = item.record as {delivery?: OwedDelivery; retained?: Stored['retained']};
                   record.delivery = delivery; if (retained !== null) record.retained = retained;
                   ok = true;
@@ -812,7 +811,7 @@ export class OrderedDispatch {
     return true;
   }
   private forgetSend(id: bigint, issued: Issued): void {
-    if (issued.claim.onceInFlight === issued.item) issued.claim.onceInFlight = undefined;
+    if (issued.claim.onceInFlight === issued.item) this.setOnce(issued.claim, undefined);
     if (issued.item.inFlight === id) issued.item.inFlight = undefined;
     if (this.hasSingleSend && this.singleSendId === id) { this.hasSingleSend = false; this.singleSend = undefined; }
     else this.sends.delete(id);
@@ -852,7 +851,7 @@ export class OrderedDispatch {
           for (const [claim, settled] of through) { settledStreams[settledCount] = claim.queue.stream!; settledPositions[settledCount] = settled; settledCount++; }
           ledger.commitSettle(entries, settledStreams, settledPositions, this.host.shareRequest(), retiring?.queue.stream, entryCount, settledCount);
           if (retiring) retiring.record.retired = true;
-          for (const [claim, settled] of through) { claim.record.ordered.settled = settled; claim.cursor = settled; }
+          for (const [claim, settled] of through) { claim.record.ordered.settled = settled; claim.cursor = settled; this.mayHaveCursors = true; }
           for (let i = 0; i < entryCount; i++) {
             const record = rows[i].item.record as {delivery?: OwedDelivery; retained?: Stored['retained']};
             record.delivery = entries[i].delivery; if (entries[i].retained) record.retained = entries[i].retained;
@@ -886,7 +885,7 @@ export class OrderedDispatch {
       for (const [claim, settled] of savedThrough) records[claim.queue.stream!] = {...claim.record, ordered: {...claim.record.ordered, settled}};
       const commit = () => {
         if (retiring) retiring.record = records[retiring.queue.stream!] as Claim['record'];
-        for (const [claim, settled] of savedThrough) { claim.record = records[claim.queue.stream!] as Claim['record']; claim.cursor = settled; }
+        for (const [claim, settled] of savedThrough) { claim.record = records[claim.queue.stream!] as Claim['record']; claim.cursor = settled; this.mayHaveCursors = true; }
         for (const {item} of savedRows) item.record = edits[item.key]!;
         return true;
       };

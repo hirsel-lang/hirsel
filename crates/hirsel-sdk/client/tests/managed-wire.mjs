@@ -34,7 +34,7 @@ async function tab(t, storage, managed = true, wants = [edit, read]) {
           sent.push(frame);
           if (frame.tag === 'QueueResume') {
             const {stream, epoch, settled} = frame.value;
-            link.emit({tag: 'QueueReady', values: [stream, epoch, {tag: 'Owned', values: [5n, settled, link.prefix ?? settled]}]});
+            link.emit({tag: 'QueueReady', values: [stream, epoch, {tag: 'Owned', values: [BigInt(link.claims().length), settled, link.prefix ?? settled]}]});
           }
         },
         emit(frame) { link.onmessage({data: Frame.encode(frame)}); },
@@ -351,5 +351,36 @@ test('managed admission governs both call slots and both views by mode', async t
     assert.equal(link.sent.filter(f => f.tag === 'Latest').length, recovery);
     assert.deepEqual(link.calls().map(call => call.slot), mode === 1 ? [] : [0, 2]);
     if (mode === 1) assert.deepEqual(link.claims(), []);
+  }
+});
+
+test('independent once queues refill in held order while other heads remain outstanding', async t => {
+  const once = {...edit, recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  for (const managed of [false, true]) {
+    const {client, link} = await tab(t, new sdk.MemoryStorage(), managed, [once]);
+    await link.welcome(alice);
+    const submit = (queue, value) => client.call(once, bytes(value), raw => raw[0], {queue: String(queue)});
+    const keys = Array.from({length: 34}, (_, i) => i);
+    const first = keys.map(i => submit(i, i));
+    await t.waitFor(() => assert.equal(link.calls().length, keys.length));
+    const sent = () => link.calls().map(call => call.arg[0]);
+    assert.deepEqual(sent(), keys);
+    const refill = [33, 32, 31, 0];
+    const second = refill.map(i => submit(i, i + 100));
+    await drain();
+    assert.deepEqual(sent(), keys);
+    const reply = (version, indices) => {
+      const calls = link.calls();
+      link.batch(version, [], indices.map(i => {
+        const {epoch, handle, position, arg} = calls[i];
+        return {epoch, handle, position, send_id: BigInt(i), result: {tag: 'OnceDecided', value: {tag: 'Returned', value: arg}}};
+      }));
+    };
+    reply(1n, refill);
+    await t.waitFor(() => assert.deepEqual(sent(), [...keys, 100, 131, 132, 133]));
+    reply(2n, [...keys.filter(i => !refill.includes(i)), 34, 35, 36, 37]);
+    assert.deepEqual(await Promise.all([...first, ...second]),
+      [...keys, 133, 132, 131, 100].map(value => ({tag: 'Returned', value})));
+    assert.deepEqual(client.pending(), []);
   }
 });

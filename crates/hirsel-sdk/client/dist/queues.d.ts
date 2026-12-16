@@ -22,6 +22,13 @@ export interface Item {
     local?: bigint;
     memorySlot?: MemorySlot;
 }
+interface QueueClaim {
+    queue: Queue;
+    onceInFlight?: Item;
+    retired?: boolean;
+    dispatched?: Item;
+}
+export declare function idle(claim: QueueClaim): boolean;
 export interface Queue {
     readonly token: bigint;
     stream?: string;
@@ -32,7 +39,8 @@ export interface Queue {
     width: number;
     ownKey?: string;
     lane?: Lane;
-    claim?: unknown;
+    heldIndex?: number;
+    claim?: QueueClaim;
 }
 export interface Settlement {
     readonly edits: QueueEdits;
@@ -109,6 +117,7 @@ export declare class Queues {
     private readonly own;
     private readonly held;
     private readonly heldList;
+    private readonly scan;
     private active;
     private defaultQueue?;
     private readonly byKey;
@@ -132,6 +141,8 @@ export declare class Queues {
     constructor(host: Host);
     private addHeld;
     private removeHeld;
+    updateScan(queue: Queue): void;
+    collectDispatch(queues: Queue[]): Item[] | undefined;
     owned(): readonly Queue[];
     get width(): number;
     private tally;
