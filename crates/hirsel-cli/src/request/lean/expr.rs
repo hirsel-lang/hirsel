@@ -12,7 +12,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         self.f.params.iter().any(|p| p.tx && p.name == name)
     }
 
-    pub(super) fn resolve(&mut self, call: NodeId) -> R<Resolved> {
+    pub(super) fn resolve(&mut self, call: NodeId) -> R<Resolved<'m>> {
         let s = self.s;
         let callee = s.kid(call, 0)?;
         let name = s.text(callee);
@@ -47,7 +47,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             .collect();
         let last = name.rsplit('.').next().unwrap_or(name);
         if let [b] = builtins.as_slice() {
-            let Some((path, _)) = BUILTINS.iter().find(|(p, _)| p == b) else {
+            let Some((path, lean)) = self.m.bindings.builtins.get_key_value(b) else {
                 bail!(
                     "{}: builtin {b} at `{}` has no Lean binding",
                     self.f.name,
@@ -72,7 +72,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             self.stats.builtins_joined += 1;
             self.stats.helpers += directs.len();
             self.joined_ir.insert(span);
-            return Ok(Resolved::Builtin(path));
+            return Ok(Resolved::Builtin(path, lean));
         }
         if !builtins.is_empty() {
             bail!("{}: several builtins at `{}`", self.f.name, s.text(call));
@@ -88,9 +88,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                     if self.m.fns.contains_key(rest) {
                         return Ok(Resolved::Extracted(rest.to_owned()));
                     }
-                    if self.m.prefix == bindings::TRIGGERS
-                        && let Some(p) = bindings::trigger_binding(&self.f.name, rest)
-                    {
+                    if let Some(p) = self.m.bindings.local(&self.f.name, rest) {
                         return Ok(Resolved::Prelude(p));
                     }
                     bail!(
@@ -98,7 +96,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         self.f.name
                     );
                 }
-                if let Some(p) = PRELUDE_FNS.iter().find(|p| p.path == d) {
+                if let Some(p) = self.m.bindings.functions.iter().find(|p| p.path == *d) {
                     return Ok(Resolved::Prelude(p));
                 }
                 bail!(
@@ -487,28 +485,22 @@ impl<'a, 'm> Fx<'a, 'm> {
                         p.path
                     );
                 }
-                let args = self.args(n, p.tx_args)?;
+                let args = self.args(n, &p.tx_args)?;
                 let args = self.arg_list(&args)?;
                 let e = format!("{}{args}", p.lean);
-                Ok(
-                    if matches!(
-                        p.effect,
-                        bindings::Effect::State | bindings::Effect::Program
-                    ) {
-                        lift(e)
-                    } else {
-                        e
-                    },
-                )
+                Ok(if matches!(p.effect, Effect::State | Effect::Program) {
+                    lift(e)
+                } else {
+                    e
+                })
             }
-            Resolved::Builtin(path) => {
+            Resolved::Builtin(path, lean) => {
                 let args: Vec<NodeId> = s.kids(n)[1..].to_vec();
                 match path {
-                    "core@1/list/new" => Ok("[]".into()),
                     "core@1/list/slice" if self.has_causes && self.f.prog.is_none() => {
                         let a = self.arg_list(&args)?;
                         self.joined_failures.insert(s.span(n));
-                        Ok(format!("(← Hirsel.list.slice{a})"))
+                        Ok(format!("(← {lean}{a})"))
                     }
                     "core@1/list/slice" => {
                         bail!("{}: list.slice needs a cause-only body", self.f.name)
@@ -532,7 +524,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         if Some(segs[0]) == self.state_param() && segs.len() == 2 {
                             let f = mangle(segs[1]);
                             let e = format!(
-                                "Hirsel.modify fun s => {{ s with {f} := Hirsel.list.push s.{f} {} }}",
+                                "Hirsel.modify fun s => {{ s with {f} := {lean} s.{f} {} }}",
                                 atom(v)
                             );
                             return Ok(lift(e));
@@ -540,7 +532,6 @@ impl<'a, 'm> Fx<'a, 'm> {
                         bail!("{}: `list.push` on `{text}` in value position", self.f.name)
                     }
                     _ => {
-                        let lean = BUILTINS.iter().find(|(p, _)| *p == path).unwrap().1;
                         let a = self.arg_list(&args)?;
                         Ok(format!("{lean}{a}"))
                     }
@@ -554,7 +545,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         if let [call, arm] = s.kids(n)
             && s.kind(*call) == K::Call
             && let Resolved::Prelude(p) = self.resolve(*call)?
-            && p.effect == bindings::Effect::Result
+            && p.effect == Effect::Result
         {
             let value = self.call(*call, false)?;
             let pat = self.pattern(s.kid(*arm, 0)?)?;
@@ -569,9 +560,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             bail!("{}: `?` on a non-call", self.f.name);
         }
         match self.resolve(inner)? {
-            Resolved::Prelude(p) if p.effect == bindings::Effect::Program => {
-                self.call(inner, false)
-            }
+            Resolved::Prelude(p) if p.effect == Effect::Program => self.call(inner, false),
             Resolved::Extracted(name) if self.m.fns[&name].prog.is_some() => {
                 self.call(inner, false)
             }

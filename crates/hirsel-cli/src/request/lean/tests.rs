@@ -322,7 +322,13 @@ fn extract_fixture(source: &str, names: &[&str], with_std: bool) -> String {
         .iter()
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
-    let extracted = super::extract(&product, "app@1/main", &names).unwrap();
+    let extracted = super::extract(
+        &product,
+        "app@1/main",
+        &names,
+        &super::Bindings::load("app@1/main").unwrap(),
+    )
+    .unwrap();
     assert!(extracted.refusals.is_empty(), "{}", extracted.report);
     extracted.lean
 }
@@ -380,4 +386,52 @@ fn prof_residue_publishes_checked_sites_and_preserves_output_on_refusal() {
         "divide: invalid definition path"
     );
     assert_eq!(std::fs::read_to_string(output).unwrap(), report);
+}
+
+#[test]
+fn lean_extraction_keeps_trigger_bindings_out_of_other_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("inputs.json");
+    let store = dir.path().join("store");
+    let output = dir.path().join("Proof.lean");
+    let inputs = hirsel_driver_fixtures::request_inputs(
+        "fn intern_rev_tx(x: u64) -> u64 { x }\nfn start(x: u64) -> u64 { intern_rev_tx(x) }\n",
+        dir.path(),
+    );
+    std::fs::write(&manifest, serde_json::to_vec(&inputs).unwrap()).unwrap();
+    let extract = |names: &[&str]| {
+        let args = [
+            "lean",
+            "extract",
+            "app@1/main",
+            "--inputs",
+            manifest.to_str().unwrap(),
+            "--store",
+            store.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--",
+        ]
+        .into_iter()
+        .chain(names.iter().copied())
+        .map(str::to_owned)
+        .collect();
+        hirsel_guard::output::capture(|| {
+            crate::request::dispatch::run(hirsel_compiler_id::IDENTITY, args)
+        })
+        .0
+        .unwrap()
+    };
+    assert!(matches!(
+        extract(&["intern_rev_tx", "start"]).unwrap(),
+        crate::request::Outcome::Exit(0)
+    ));
+    let lean = std::fs::read_to_string(&output).unwrap();
+    assert!(lean.contains("intern_rev_tx x"), "{lean}");
+    let err = extract(&["start"]).err().expect("unbound local call");
+    assert_eq!(
+        err.to_string(),
+        "extraction refused: unresolved calls or excluded operations"
+    );
+    assert_eq!(std::fs::read_to_string(output).unwrap(), lean);
 }

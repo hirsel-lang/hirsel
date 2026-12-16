@@ -13,7 +13,6 @@ macro_rules! bail {
     ($($t:tt)*) => { return Err(format!($($t)*)) };
 }
 
-mod bindings;
 mod checks;
 mod coreir;
 mod expr;
@@ -24,7 +23,6 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
-use bindings::{BUILTINS, PRELUDE_CTORS, PRELUDE_FNS, PreludeFn};
 use checks::{audit, check_body, type_audit};
 use hirsel_cli_args::{LeanOption as Opt, Request};
 use syntax::*;
@@ -185,11 +183,11 @@ struct JoinStats {
     kinds: BTreeMap<String, (usize, usize)>,
 }
 
-enum Resolved {
+enum Resolved<'m> {
     Ctor(String, Option<usize>),
     Extracted(String),
-    Prelude(&'static PreludeFn),
-    Builtin(&'static str),
+    Prelude(&'m PreludeFn),
+    Builtin(&'m str, &'m str),
 }
 
 struct Join<'a> {
@@ -257,7 +255,12 @@ struct Extraction {
     refusals: Vec<String>,
 }
 
-fn extract(product: &CheckProduct, prefix: &str, names: &[String]) -> R<Extraction> {
+fn extract(
+    product: &CheckProduct,
+    prefix: &str,
+    names: &[String],
+    bindings: &Bindings,
+) -> R<Extraction> {
     let mut file_index = None;
     let mut items = Vec::new();
     for name in names {
@@ -272,6 +275,7 @@ fn extract(product: &CheckProduct, prefix: &str, names: &[String]) -> R<Extracti
     }
     let file = &product.files[file_index.ok_or("no functions named")?];
     let mut m = ModuleInfo {
+        bindings,
         prefix: prefix.to_owned(),
         types: BTreeMap::new(),
         fns: BTreeMap::new(),
@@ -326,11 +330,11 @@ fn extract(product: &CheckProduct, prefix: &str, names: &[String]) -> R<Extracti
             }
         }
     }
-    for (c, lean, k) in PRELUDE_CTORS {
+    for (c, lean, k) in &bindings.constructors {
         ctors
-            .entry((*c).into())
+            .entry(c.clone())
             .or_default()
-            .push(((*lean).into(), Some(*k), String::new()));
+            .push((lean.clone(), Some(*k), String::new()));
     }
     for (c, v) in ctors {
         match v.as_slice() {
@@ -342,12 +346,12 @@ fn extract(product: &CheckProduct, prefix: &str, names: &[String]) -> R<Extracti
             }
         }
     }
-    if prefix == bindings::TRIGGERS
-        && m.fns.contains_key("write_at")
-        && let Some((lean, Some(0), owner)) = m.ctors.get_mut("Unstamped")
-        && owner == "RevStamp"
+    if let Some((function, ty, name, replacement)) = &bindings.constructor
+        && m.fns.contains_key(function)
+        && let Some((lean, Some(0), owner)) = m.ctors.get_mut(name)
+        && owner == ty
     {
-        *lean = "([] : Hirsel.Bytes)".into();
+        lean.clone_from(replacement);
     }
     let tables: Vec<String> = m
         .types
@@ -408,7 +412,7 @@ fn extract(product: &CheckProduct, prefix: &str, names: &[String]) -> R<Extracti
         }
         if let TypeBody::Record(fields) = &ti.body {
             for (field, n) in fields {
-                if let Some(dep) = m.projected_field(ti, field, *n)
+                if let Some(dep) = m.projected_field(ti, field, *n).map(|p| p.value.as_str())
                     && dep != "Hirsel.Bytes"
                 {
                     if !m.types.contains_key(dep) {
@@ -692,7 +696,7 @@ fn emit_type(m: &ModuleInfo, t: &TypeInfo, out: &mut String) -> R<()> {
                 let key = m.ty(src, k[1], &t.generics)?;
                 let val = m
                     .projected_field(t, f, *n)
-                    .map(str::to_owned)
+                    .map(|p| p.value.clone())
                     .unwrap_or(m.ty(src, k[2], &t.generics)?);
                 writeln!(
                     out,
@@ -822,12 +826,12 @@ fn emit_fn(fx: &mut Fx, out: &mut String) -> R<()> {
             sig,
             " ({} : {})",
             mangle(&p.name),
-            if fx.m.prefix == bindings::TRIGGERS
-                && f.name == "next_index_for_version"
-                && p.name == "origin_id"
-                && s.text(p.ty) == "u32"
+            if let Some((function, name, source, lean)) = &fx.m.bindings.parameter
+                && &f.name == function
+                && &p.name == name
+                && s.text(p.ty) == source
             {
-                "Origin".into()
+                lean.clone()
             } else {
                 fx.m.ty(s, p.ty, &f.generics)?
             }
@@ -941,7 +945,12 @@ pub(crate) fn run(compiler: hirsel_core_ids::CompilerIdentity, invocation: Reque
             snapshot.write(file).map_err(|error| error.to_string())
         });
     }
-    let extracted = extract(&product, module, &invocation.arguments)?;
+    let extracted = extract(
+        &product,
+        module,
+        &invocation.arguments,
+        &Bindings::load(module)?,
+    )?;
     print!("{}", extracted.report);
     if !extracted.refusals.is_empty() {
         bail!("extraction refused: unresolved calls or excluded operations");

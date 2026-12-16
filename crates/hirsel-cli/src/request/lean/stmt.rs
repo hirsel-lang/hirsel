@@ -213,13 +213,13 @@ impl Fx<'_, '_> {
         }
         match s.kind(e) {
             K::Call => {
-                if let Resolved::Builtin("core@1/list/push") = self.resolve(e)? {
+                if let Resolved::Builtin("core@1/list/push", lean) = self.resolve(e)? {
                     let place = s.kid(s.kid(e, 1)?, 0)?;
                     let segs: Vec<&str> = s.text(place).split('.').collect();
                     if Some(segs[0]) != self.state_param() {
                         let v = self.expr(s.kid(e, 2)?)?;
                         let cur = segs.iter().map(|x| mangle(x)).collect::<Vec<_>>().join(".");
-                        let rhs = format!("Hirsel.list.push {cur} {}", atom(v));
+                        let rhs = format!("{lean} {cur} {}", atom(v));
                         writeln!(out, "{p}{} := {}", mangle(segs[0]), update(&segs, &rhs)).unwrap();
                         return Ok(());
                     }
@@ -262,10 +262,8 @@ impl Fx<'_, '_> {
             return Ok(None);
         }
         let (lean, removes) = match self.resolve(call)? {
-            Resolved::Builtin(path @ "core@1/list/clear") => {
-                (BUILTINS.iter().find(|(p, _)| *p == path).unwrap().1, false)
-            }
-            Resolved::Prelude(p) if p.path == "std@1/list/remove" => (p.lean, true),
+            Resolved::Builtin("core@1/list/clear", lean) => (lean, false),
+            Resolved::Prelude(p) if p.path == "std@1/list/remove" => (p.lean.as_str(), true),
             _ => return Ok(None),
         };
         let target = s.kid(call, 1)?;
@@ -315,7 +313,7 @@ impl Fx<'_, '_> {
     pub(super) fn is_prog_call(&mut self, call: NodeId) -> R<bool> {
         Ok(match self.resolve(call)? {
             Resolved::Extracted(name) => self.m.fns[&name].prog.is_some(),
-            Resolved::Prelude(p) => p.effect == bindings::Effect::Program,
+            Resolved::Prelude(p) => p.effect == Effect::Program,
             _ => false,
         })
     }

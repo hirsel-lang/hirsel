@@ -164,6 +164,7 @@ fn main() -> io::Result<()> {
             "release_partition" => "hirsel.release-partition.v1",
             "std_side_select" => "hirsel.std-side-select.v1",
             "test_report" => "hirsel.test-report.v1",
+            "lean_bindings" => "hirsel.lean-bindings.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",

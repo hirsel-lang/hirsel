@@ -99,7 +99,64 @@ pub(super) struct FnInfo<'a> {
     pub(super) refusals: Vec<String>,
 }
 
+#[derive(serde::Deserialize, PartialEq, Eq)]
+pub(super) enum Effect {
+    Pure,
+    Result,
+    State,
+    Program,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct PreludeFn {
+    pub(super) path: String,
+    pub(super) lean: String,
+    pub(super) effect: Effect,
+    pub(super) tx_args: Vec<usize>,
+    pub(super) mut_out: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct Projection {
+    owner: String,
+    name: String,
+    source: String,
+    pub(super) value: String,
+    lean: String,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct Bindings {
+    pub(super) builtins: BTreeMap<String, String>,
+    pub(super) constructors: Vec<(String, String, usize)>,
+    pub(super) functions: Vec<PreludeFn>,
+    local: Vec<(Vec<String>, PreludeFn)>,
+    fields: Vec<Projection>,
+    pub(super) constructor: Option<(String, String, String, String)>,
+    pub(super) parameter: Option<(String, String, String, String)>,
+}
+
+impl Bindings {
+    pub(super) fn load(prefix: &str) -> R<Self> {
+        let bytes = hirsel_core_eval::validate::run_program(
+            "hirsel.lean-bindings.v1",
+            include_bytes!(concat!("../../../lean-bindings.", "ir")),
+            include_bytes!(concat!("../../../lean-bindings.", "digest")),
+            prefix.as_bytes().to_vec(),
+        )?;
+        hirsel_core_ids::encoding::read_fixed(&bytes).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn local(&self, caller: &str, name: &str) -> Option<&PreludeFn> {
+        self.local
+            .iter()
+            .find(|(callers, f)| f.path == name && callers.iter().any(|c| c == caller))
+            .map(|(_, f)| f)
+    }
+}
+
 pub(super) struct ModuleInfo<'a> {
+    pub(super) bindings: &'a Bindings,
     pub(super) prefix: String,
     pub(super) types: BTreeMap<String, TypeInfo<'a>>,
     pub(super) fns: BTreeMap<String, FnInfo<'a>>,
@@ -228,6 +285,26 @@ pub(super) fn fn_info<'a>(
 }
 
 impl<'a> ModuleInfo<'a> {
+    pub(super) fn projected_field(
+        &self,
+        t: &TypeInfo,
+        field: &str,
+        ty: NodeId,
+    ) -> Option<&Projection> {
+        self.tables.as_ref()?;
+        self.bindings
+            .fields
+            .iter()
+            .find(|p| p.owner == t.name && p.name == field && p.source == t.src.text(ty))
+    }
+
+    pub(super) fn field_ty(&self, t: &TypeInfo, field: &str, ty: NodeId) -> R<String> {
+        match self.projected_field(t, field, ty) {
+            Some(p) => Ok(p.lean.clone()),
+            None => self.ty(t.src, ty, &t.generics),
+        }
+    }
+
     pub(super) fn ty(&self, src: Src, n: NodeId, generics: &[String]) -> R<String> {
         Ok(match src.kind(n) {
             K::UnitType => "Unit".into(),

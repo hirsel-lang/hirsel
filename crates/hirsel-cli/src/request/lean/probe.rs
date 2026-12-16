@@ -32,17 +32,29 @@ pub(super) fn run_request(
 
 pub(super) fn probe(product: &CheckProduct, paths: &[DefPath]) -> R<String> {
     let mut out = String::new();
+    let mut modules = BTreeMap::new();
     for path in paths {
-        probe_one(product, path, &mut out)?;
+        let full = path.to_string();
+        let (prefix, name) = full
+            .rsplit_once('/')
+            .ok_or_else(|| format!("{path}: not a definition path"))?;
+        let bindings = match modules.entry(prefix.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(Bindings::load(prefix)?),
+        };
+        probe_one(product, path, prefix, name, bindings, &mut out)?;
     }
     Ok(out)
 }
 
-fn probe_one(product: &CheckProduct, path: &DefPath, out: &mut String) -> R<()> {
-    let full = path.to_string();
-    let (prefix, name) = full
-        .rsplit_once('/')
-        .ok_or_else(|| format!("{path}: not a definition path"))?;
+fn probe_one(
+    product: &CheckProduct,
+    path: &DefPath,
+    prefix: &str,
+    name: &str,
+    bindings: &Bindings,
+    out: &mut String,
+) -> R<()> {
     let (_, file) = item_of(product, path).ok_or_else(|| format!("{path}: no syntax item"))?;
     let mut names = vec![name.to_owned()];
     let mut i = 0;
@@ -72,9 +84,7 @@ fn probe_one(product: &CheckProduct, path: &DefPath, out: &mut String) -> R<()> 
                 let same_file_fn = item_of(product, callee).is_some_and(|(item, fi)| {
                     fi == file && Src { item }.kind(item.root) == K::Function
                 });
-                if prefix == bindings::TRIGGERS
-                    && bindings::trigger_binding(&names[i - 1], rest).is_some()
-                {
+                if bindings.local(&names[i - 1], rest).is_some() {
                     continue;
                 }
                 if same_file_fn && !names.iter().any(|n| n == rest) {
@@ -83,7 +93,7 @@ fn probe_one(product: &CheckProduct, path: &DefPath, out: &mut String) -> R<()> 
             }
         }
     }
-    let extracted = extract(product, prefix, &names)?;
+    let extracted = extract(product, prefix, &names, bindings)?;
     let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
     for r in &extracted.refusals {
         let reason = r
