@@ -22,6 +22,9 @@ import time
 
 from mac_cargo_fixtures import (
     CONFIG_PROJECTIONS,
+    DATA_DECODE_COMPONENT_ENV,
+    DATA_DECODE_COMPONENT_REL,
+    DATA_DECODE_COMPONENT_TARGET,
     MAPPED_SRCS_ENV,
     PROJECTIONS_ENV,
     RUST_RULES,
@@ -121,7 +124,7 @@ COMPILER_IDENTITY_LAW = "a_link_id_is_not_the_compiler"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
 MAC_COMPILER = "root//:hirsel-cli-bin-hirsel"
 MAC_RUNTIME = "root//:hirsel-core-rt-archives[aarch64-apple-darwin]"
-DECODE_COMPONENT = "root//:hirsel-data-decode-component[aarch64-apple-darwin]"
+DECODE_COMPONENT = DATA_DECODE_COMPONENT_TARGET
 PLACE_PACKAGES = "root//:place-starter-packages"
 WASMTIME_CRATE = "wasmtime-48.0.10"
 WASMTIME_PATCH = ROOT / "third-party/fixups/wasmtime/checkpoints.py"
@@ -312,6 +315,12 @@ def darwin_sdk_path(base_env):
     return sdk
 
 
+def ensure_llvm_prefix(env):
+    if not env.get("LLVM_SYS_231_PREFIX"):
+        env["LLVM_SYS_231_PREFIX"] = str(PINNED_LLVM_PREFIX.absolute())
+    return env
+
+
 def asan_cc_env(base_env):
     llvm_prefix = (
         Path(base_env["LLVM_SYS_231_PREFIX"])
@@ -329,6 +338,7 @@ def asan_cc_env(base_env):
     existing_cflags = base_env.get("CFLAGS_aarch64_apple_darwin", "").strip()
     cflags = f"{existing_cflags} {extra_cflags}".strip() if existing_cflags else extra_cflags
     return {
+        "LLVM_SYS_231_PREFIX": str(llvm_prefix.absolute()),
         "CC": str(clang),
         "CC_aarch64_apple_darwin": str(clang),
         "SDKROOT": sdk,
@@ -368,6 +378,7 @@ def build(destination, suites=SUITES, *, mapped_srcs_dir=None):
     harnesses = {}
     with (patched_cargo_home(os.environ) as base_env,
           staged_cargo_fixtures(ROOT, mapped_srcs_dir=mapped_srcs_dir, env=base_env)):
+        ensure_llvm_prefix(base_env)
         for package, (selection, _) in suites.items():
             command = ["cargo", "test", "--locked", "--no-run", "-p", package, selection]
             env = base_env.copy()
@@ -469,6 +480,7 @@ def export_mapped_srcs(destination, *, rules_path=RUST_RULES):
     mapped = discover_mapped_srcs(rules_path)
     if not mapped:
         raise SystemExit(f"No Buck2 mapped_srcs discovered in {rules_path}")
+    mapped[DATA_DECODE_COMPONENT_REL] = DATA_DECODE_COMPONENT_TARGET
     built = buck_outputs(*dict.fromkeys(mapped.values()))
     stage_built_mapped_srcs(destination, mapped, built, root=ROOT)
     projections = ROOT / CONFIG_PROJECTIONS
@@ -614,6 +626,7 @@ def driver_manifest(directory, part):
 def build_driver_part(destination, part, *, mapped_srcs_dir=None):
     with (patched_cargo_home(os.environ) as env,
           staged_cargo_fixtures(ROOT, mapped_srcs_dir=mapped_srcs_dir, env=env)):
+        ensure_llvm_prefix(env)
         files = driver_cargo_outputs(part, env)
         destination.mkdir(parents=True)
         for name, path in files.items():

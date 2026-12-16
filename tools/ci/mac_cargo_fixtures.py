@@ -14,6 +14,9 @@ RUST_RULES = ROOT / "tools/buck2/rust_rules.bzl"
 CONFIG_PROJECTIONS = Path(".buck2/config-projections.json")
 MAPPED_SRCS_ENV = "HIRSEL_MAC_MAPPED_SRCS"
 PROJECTIONS_ENV = "HIRSEL_CONFIG_PROJECTIONS"
+DATA_DECODE_COMPONENT_REL = "crates/hirsel-core-rt/libhirsel_data_decode_component.a"
+DATA_DECODE_COMPONENT_TARGET = "root//:hirsel-data-decode-component[aarch64-apple-darwin]"
+DATA_DECODE_COMPONENT_ENV = "HIRSEL_DATA_DECODE_COMPONENT"
 
 
 class _Unresolved(Exception):
@@ -261,6 +264,29 @@ def _nonempty_file(path):
     return path.is_file() and path.stat().st_size > 0
 
 
+def _find_decode_component_in_dir(directory):
+    for rel in (
+        DATA_DECODE_COMPONENT_REL,
+        "aarch64-apple-darwin/libhirsel_data_decode_component.a",
+        "libhirsel_data_decode_component.a",
+    ):
+        candidate = directory / rel
+        if _nonempty_file(candidate):
+            return candidate
+    return None
+
+
+def _resolve_decode_component_override(override):
+    path = Path(override)
+    if path.is_dir():
+        found = _find_decode_component_in_dir(path)
+        if found is not None:
+            return found
+    elif _nonempty_file(path):
+        return path
+    raise SystemExit(f"Missing decode component at {DATA_DECODE_COMPONENT_ENV}={path}")
+
+
 def stage_built_mapped_srcs(destination, mapped_srcs, built_outputs, *, root=ROOT):
     """Copy Buck2-built mapped_srcs into destination at their workspace-relative paths."""
     missing = []
@@ -329,8 +355,13 @@ def staged_cargo_fixtures(checkout=ROOT, *, mapped_srcs_dir=None, rules_path=Non
     raw_dir = mapped_srcs_dir if mapped_srcs_dir is not None else active_env.get(MAPPED_SRCS_ENV)
     source_dir = Path(raw_dir) if raw_dir else None
     created = []
+    decode_override = active_env.get(DATA_DECODE_COMPONENT_ENV)
+    saved_decode_env = None
+    mutated_decode_env = False
     try:
         _ensure_config_projections(checkout, source_dir, active_env, created)
+        if decode_override:
+            _resolve_decode_component_override(decode_override)
         if source_dir is not None:
             missing = [
                 f"  - {rel_path} ({target})"
@@ -349,12 +380,33 @@ def staged_cargo_fixtures(checkout=ROOT, *, mapped_srcs_dir=None, rules_path=Non
                 shutil.copyfile(source_dir / rel_path, dest)
                 if not existed:
                     created.append(dest)
+            if not decode_override:
+                decode_dest = checkout / DATA_DECODE_COMPONENT_REL
+                decode_source = _find_decode_component_in_dir(source_dir)
+                if decode_source is not None:
+                    existed = decode_dest.exists()
+                    decode_dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(decode_source, decode_dest)
+                    if not existed:
+                        created.append(decode_dest)
+                elif not _nonempty_file(decode_dest):
+                    raise SystemExit(
+                        f"Missing required {DATA_DECODE_COMPONENT_REL} ({DATA_DECODE_COMPONENT_TARGET}) "
+                        f"in {source_dir}; produce it via `python3 tools/ci/mac_native.py export-mapped-srcs <dir>` "
+                        f"or set {DATA_DECODE_COMPONENT_ENV}."
+                    )
+                if env is not None:
+                    saved_decode_env = env.get(DATA_DECODE_COMPONENT_ENV)
+                    env[DATA_DECODE_COMPONENT_ENV] = str(decode_dest.resolve())
+                    mutated_decode_env = True
         else:
             missing = {
                 rel_path: target
                 for rel_path, target in required.items()
                 if not _nonempty_file(checkout / rel_path)
             }
+            if not decode_override and not _nonempty_file(checkout / DATA_DECODE_COMPONENT_REL):
+                missing[DATA_DECODE_COMPONENT_REL] = DATA_DECODE_COMPONENT_TARGET
             if missing:
                 has_buck = buck_builder is not None or (checkout / ".buck2/bin/buck2").is_file()
                 if not has_buck:
@@ -387,7 +439,16 @@ def staged_cargo_fixtures(checkout=ROOT, *, mapped_srcs_dir=None, rules_path=Non
                     shutil.copyfile(source, dest)
                     if not existed:
                         created.append(dest)
+            if not decode_override and env is not None:
+                saved_decode_env = env.get(DATA_DECODE_COMPONENT_ENV)
+                env[DATA_DECODE_COMPONENT_ENV] = str((checkout / DATA_DECODE_COMPONENT_REL).resolve())
+                mutated_decode_env = True
         yield required
     finally:
+        if mutated_decode_env and env is not None:
+            if saved_decode_env is None:
+                env.pop(DATA_DECODE_COMPONENT_ENV, None)
+            else:
+                env[DATA_DECODE_COMPONENT_ENV] = saved_decode_env
         for path in reversed(created):
             path.unlink(missing_ok=True)
