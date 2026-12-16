@@ -69,12 +69,18 @@ else:
     else:
         assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case", "native_case", "check_case", "link_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
     assert os.environ["HIRSEL_JOBS"] == "1"
+    for variable, staged in (("HIRSEL_PLACE_TEST_INSTALL", "place-install"), ("HIRSEL_DEV_TEST_CACHE", "dev-cache"),
+                             ("HIRSEL_PLACE_FAULT_INSTALL", "fault-install"), ("HIRSEL_DEV_FAULT_CACHE", "fault-dev-cache")):
+        assert os.environ[variable] == os.path.join(os.environ["BUNDLE"], staged), variable
     assert os.path.isdir(os.environ["HIRSEL_FLEET_TEST_CONTROL"])
     assert os.path.isdir(os.environ["HIRSEL_FLEET_TEST_JANITOR"])
     assert os.path.isfile(os.environ["HIRSEL_CORE_RT_SCRIPTED_ARCHIVE"])
     assert os.path.isfile(os.environ["HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE"])
     if case == os.environ.get("CLI_SUMMARY_CASE"):
         print("test result: 1 passed, 0 failed, 0 timed out, 0 cached, 0 not run")
+    if case == os.environ.get("REFUSED_CASE"):
+        print("hirsel pack host --describe: start_serving: Loader(Unsupported)")
+        sys.exit(101)
     passed = int(case != os.environ.get("SKIP_CASE"))
     print(f"test result: ok. {passed} passed; 0 failed; {1 - passed} ignored; "
           "0 measured; 2 filtered out; finished in 0.00s")
@@ -109,16 +115,11 @@ class NativeDriverTest(unittest.TestCase):
         (self.inputs / "place-packages").mkdir()
         for archive in mac_native.DRIVER_RUNTIMES.values():
             (self.inputs / f"{archive}.a").touch()
+        for staged in ("place-install", "dev-cache", "fault-install", "fault-dev-cache"):
+            (self.binaries / staged).mkdir()
         self.output = self.enterContext(redirect_stdout(StringIO()))
-        self.seed_dev_cache = self.enterContext(patch.object(mac_native, "seed_dev_cache"))
-        self.place_test_install = self.enterContext(
-            patch.object(mac_native, "place_test_install", side_effect=self.install)
-        )
         self.enterContext(patch.object(mac_native.shutil, "which", return_value=sys.executable))
-
-    @staticmethod
-    def install(_compiler, _inputs, install, _env, _pack_host, **_kwargs):
-        (install / "libexec/hirsel").mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, BUNDLE=str(self.binaries.resolve())))
 
     def test_runs_all_default_cases_with_explicit_exclusions(self):
         self.assertFalse(mac_native.run_driver(self.binaries, self.inputs))
@@ -195,19 +196,39 @@ class NativeDriverTest(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "Unexpected Mac driver inventory"):
                     mac_native.driver_cases(self.harness, {})
 
-    def test_fault_only_shard_skips_normal_dev_cache_and_install(self):
-        self.assertFalse(mac_native.run_driver(self.binaries, self.inputs))
-        self.assertEqual(self.seed_dev_cache.call_count, 1)
-        self.assertEqual(self.seed_dev_cache.call_args.kwargs, {"dedicated": True})
-        self.assertEqual(self.place_test_install.call_count, 1)
-        self.assertEqual(self.place_test_install.call_args.args[0], self.binaries / "fault-compiler")
-        self.assertEqual(self.place_test_install.call_args.kwargs, {"label": "fault-install"})
+    def test_shards_run_on_the_bundle_staging_without_building_any(self):
+        with (patch.object(mac_native, "seed_dev_cache") as seed,
+              patch.object(mac_native, "place_test_install") as install):
+            for shard in range(3):
+                self.assertFalse(mac_native.run_driver(self.binaries, self.inputs, shard=shard, shards=3))
+        seed.assert_not_called()
+        install.assert_not_called()
 
-    def test_reuses_staged_place_and_fault_installs(self):
-        (self.binaries / "place-install").mkdir()
-        (self.binaries / "fault-install").mkdir()
-        self.assertFalse(mac_native.run_driver(self.binaries, self.inputs))
-        self.place_test_install.assert_not_called()
+    def test_absent_staged_dev_cache_fails_before_running_tests(self):
+        for staged in ("dev-cache", "fault-dev-cache"):
+            with self.subTest(staged=staged):
+                (self.binaries / staged).rmdir()
+                with self.assertRaises(FileNotFoundError):
+                    mac_native.run_driver(self.binaries, self.inputs)
+                self.assertEqual(self.output.getvalue(), "")
+                (self.binaries / staged).mkdir()
+
+    def test_loader_refusal_is_attributed_from_the_jit_probe_and_still_fails(self):
+        probe = {"write_protect_supported": 0, "mmap_prot_none": "ok", "mmap_rwx": "skipped",
+                 "mprotect": "ok", "ready": False}
+        for ready, attribution in ((False, "this runner refuses the Darwin JIT window or MAP_JIT reservation"),
+                                   (True, "this runner reserves a Darwin JIT band, so the Unsupported refusal is the product's own")):
+            with (self.subTest(ready=ready),
+                  patch.object(mac_native, "probe_darwin_jit", return_value=dict(probe, ready=ready)),
+                  patch.dict(os.environ, REFUSED_CASE="first")):
+                self.output.seek(0)
+                self.output.truncate()
+                self.assertTrue(mac_native.run_driver(self.binaries, self.inputs))
+                summary = self.output.getvalue()
+                self.assertIn("FAIL first (exit 101)", summary)
+                self.assertIn(f"JIT first: {attribution}", summary)
+                self.assertNotIn("JIT second", summary)
+                self.assertIn("17/18 default driver tests passed", summary)
 
     def test_logs_darwin_jit_probe_result_before_running_cases(self):
         probe = {
@@ -388,11 +409,26 @@ class DriverBuildTest(unittest.TestCase):
             staged.append((destination.name, {name: (compiler.parent / name).read_text() for name in llvm}))
             (destination / "libexec/hirsel").mkdir(parents=True)
 
+        seeded = []
+
+        def seed(compiler, cache, env, *, dedicated=False):
+            seeded.append((compiler, cache, env["HIRSEL_CORE_RT_ARCHIVE"], dedicated))
+            (cache / "compiler").mkdir(parents=True)
+            (cache / "compiler/FORMAT").write_text(compiler.name)
+
         argv = ["mac_native", "build-driver", str(self.bundle), str(inputs), "--parts", str(self.parts)]
         with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", assemble),
               patch.object(mac_native, "place_test_install", side_effect=install) as install,
+              patch.object(mac_native, "seed_dev_cache", side_effect=seed),
               redirect_stdout(StringIO())):
             self.assertEqual(mac_native.main(), 0)
+        # Every shard reads one dev cache per compiler, each built against its own runtime.
+        self.assertCountEqual(seeded, [
+            (self.bundle / "compiler", self.bundle / "dev-cache",
+             str(inputs / "hirsel-core-rt-archives.a"), False),
+            (self.bundle / "fault-compiler", self.bundle / "fault-dev-cache",
+             str(self.bundle / "fault-runtime.a"), True),
+        ])
         self.assertEqual(staged, [
             ("place-install", {name: f"pinned {name}" for name in llvm}),
             ("fault-install", {name: f"pinned {name}" for name in llvm}),
@@ -416,11 +452,14 @@ class DriverBuildTest(unittest.TestCase):
         for prefix in ("place-install", "fault-install"):
             for helper in mac_native.INSTALL_HELPERS:
                 files[f"{prefix}/libexec/hirsel/{helper}"] = f"helper {helper}"
+        files["dev-cache/compiler/FORMAT"] = "compiler"
+        files["fault-dev-cache/compiler/FORMAT"] = "fault-compiler"
         self.assertEqual({str(p.relative_to(self.bundle)): p.read_text()
                           for p in self.bundle.rglob("*") if p.is_file()}, files)
         for name in files:
             if name.startswith(("platform-host/", "supervisor/", "store_desk/", "local_bucket/",
-                                "fleet_control/", "fleet_janitor/", "place-install/", "fault-install/")):
+                                "fleet_control/", "fleet_janitor/", "place-install/", "fault-install/",
+                                "dev-cache/", "fault-dev-cache/")):
                 continue
             self.assertEqual(os.access(self.bundle / name, os.X_OK),
                              name not in ("fault-runtime.a", "scripted_record", "lib/libLLVM.23.1.dylib"))

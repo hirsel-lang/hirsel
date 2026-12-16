@@ -93,8 +93,8 @@ FAULT_DEV_CASES = {
     case for case in MULTI_BUILD_DEV_CASES
     if "recovers_" in case or case.endswith("::package_dev_releases_held_runs")
 }
-# The place_starter laws copy the installation place_test_install makes once
-# per shard, so these budgets hold each law's own exercise only.
+# The place_starter laws copy the installation build-driver stages once in the
+# bundle, so these budgets hold each law's own exercise only.
 PLACE_STARTER = "native::tests::dev_laws::place_starter::"
 PLACE_CASE_SETUP_SECONDS = {
     PLACE_STARTER + "generated_place_serves_authenticated_rows": 660,
@@ -126,6 +126,8 @@ DARWIN_PROT_READ = 0x01
 DARWIN_PROT_WRITE = 0x02
 DARWIN_PROT_EXEC = 0x04
 DARWIN_JIT_WINDOW = 64 * 1024
+# A Loader that cannot register or reserve its MAP_JIT band refuses as Unsupported.
+LOADER_REFUSAL = re.compile(r"\bUnsupported\b")
 
 
 def run_timed(label, command, **kwargs):
@@ -193,6 +195,24 @@ def probe_darwin_jit(libc=None, page_size=None):
         "mprotect": mprotect,
         "ready": bool(supported and reserved),
     }
+
+
+def describe_jit(jit):
+    status = "ok" if jit["ready"] else "unsupported"
+    return (f"Darwin JIT probe ({status}): "
+            f"pthread_jit_write_protect_supported_np={jit['write_protect_supported']} "
+            f"mmap_prot_none={jit['mmap_prot_none']} "
+            f"mmap_rwx={jit['mmap_rwx']} "
+            f"mprotect={jit['mprotect']}")
+
+
+def loader_refusal(failure, jit):
+    """Attribute an Unsupported refusal to the runner or to the product, from the JIT probe."""
+    if jit is None or not LOADER_REFUSAL.search(failure):
+        return None
+    if jit["ready"]:
+        return "this runner reserves a Darwin JIT band, so the Unsupported refusal is the product's own"
+    return "this runner refuses the Darwin JIT window or MAP_JIT reservation, so PACK-5 refuses to serve"
 
 
 def install_helpers(source, install):
@@ -486,12 +506,21 @@ def build_driver(destination, inputs, parts):
          parts / "store-retain-work", destination / "store-retain"],
         check=True, env=dict(env, HIRSEL_JOBS="1"),
     )
-    with tempfile.TemporaryDirectory(prefix="hirsel-ci-platform-host-") as scratch:
+    with (tempfile.TemporaryDirectory(prefix="hirsel-ci-platform-host-") as scratch,
+          ThreadPoolExecutor(max_workers=2) as seeds):
         work = Path(scratch)
         install = destination / "place-install"
         runtime = inputs / f"{DRIVER_RUNTIMES['HIRSEL_CORE_RT_ARCHIVE']}.a"
         helper_env = dict(env, HIRSEL_JOBS="1", HIRSEL_CORE_RT_ARCHIVE=str(runtime),
                           HIRSEL_LINK_KIT=str(kit))
+        fault_env = dict(helper_env, HIRSEL_CORE_RT_ARCHIVE=str(destination / "fault-runtime.a"))
+        # Each dev cache is a chain of compiler builds. Seed both once for every
+        # shard, beside the installations.
+        caches = [
+            seeds.submit(seed_dev_cache, compiler, destination / "dev-cache", helper_env),
+            seeds.submit(seed_dev_cache, destination / "fault-compiler", destination / "fault-dev-cache",
+                         fault_env, dedicated=True),
+        ]
         place_test_install(compiler, inputs, install, helper_env, pack_host, label="place-install")
         for name, folder in (("platform_main", "platform-host"), ("supervisor", "supervisor"),
                              ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
@@ -505,15 +534,17 @@ def build_driver(destination, inputs, parts):
             )
         install_helpers(destination, install)
         fault_install = destination / "fault-install"
-        fault_env = dict(helper_env, HIRSEL_CORE_RT_ARCHIVE=str(destination / "fault-runtime.a"))
         place_test_install(destination / "fault-compiler", inputs, fault_install, fault_env,
                            pack_host, label="fault-install")
         install_helpers(destination, fault_install)
+        for cache in caches:
+            cache.result()
 
 
 def seed_dev_cache(compiler, cache, env, *, dedicated=False):
     testdata = ROOT / "crates/hirsel-cli/src/testdata"
     prefix = "fault-dev-cache" if dedicated else "dev-cache"
+    Path(cache).mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hirsel-ci-dev-") as directory:
         work = Path(directory)
         run_timed(
@@ -636,19 +667,17 @@ def run_driver(source, inputs, shard=0, shards=1):
                HIRSEL_PLACE_TEST_HOST=str((source / "platform-host").resolve(strict=True)),
                HIRSEL_FLEET_TEST_CONTROL=str((source / "fleet_control").resolve(strict=True)),
                HIRSEL_FLEET_TEST_JANITOR=str((source / "fleet_janitor").resolve(strict=True)),
-               HIRSEL_PLACE_TEST_PACKAGES=str((inputs / "place-packages").resolve(strict=True)))
+               HIRSEL_PLACE_TEST_PACKAGES=str((inputs / "place-packages").resolve(strict=True)),
+               # build-driver stages the installations and dev caches once for every shard.
+               HIRSEL_PLACE_TEST_INSTALL=str((source / "place-install").resolve(strict=True)),
+               HIRSEL_DEV_TEST_CACHE=str((source / "dev-cache").resolve(strict=True)),
+               HIRSEL_PLACE_FAULT_INSTALL=str((source / "fault-install").resolve(strict=True)),
+               HIRSEL_DEV_FAULT_CACHE=str((source / "fault-dev-cache").resolve(strict=True)),
+               HIRSEL_DEV_FAULT_RUNTIME=str((source / "fault-runtime.a").resolve(strict=True)))
     for variable, name in DRIVER_RUNTIMES.items():
         env[variable] = str((inputs / f"{name}.a").resolve(strict=True))
     if jit := probe_darwin_jit():
-        status = "ok" if jit["ready"] else "unsupported"
-        print(
-            f"Darwin JIT probe ({status}): "
-            f"pthread_jit_write_protect_supported_np={jit['write_protect_supported']} "
-            f"mmap_prot_none={jit['mmap_prot_none']} "
-            f"mmap_rwx={jit['mmap_rwx']} "
-            f"mprotect={jit['mprotect']}",
-            flush=True,
-        )
+        print(describe_jit(jit), flush=True)
     checks = ROOT / "crates/hirsel-check-tests"
     harnesses = {
         "harness": DRIVER_DIR,
@@ -681,68 +710,24 @@ def run_driver(source, inputs, shard=0, shards=1):
     cases = all_cases[shard::shards]
     if not cases:
         raise SystemExit(f"Empty shard {shard} of {shards} for {len(all_cases)} driver cases")
-    with tempfile.TemporaryDirectory(prefix="hirsel-ci-dev-cache-") as cache:
-        env["HIRSEL_DEV_TEST_CACHE"] = cache
-        fault_cli = source / "fault-cli"
-        package_dev = any(
-            executable != fault_cli
-            and case.startswith("native::tests::dev_laws::")
-            and case.rsplit("::", 1)[-1].startswith("package_dev_")
-            for case, executable, _ in cases
-        )
-        has_fault_dev = any(
-            executable == fault_cli and case in FAULT_DEV_CASES
-            for case, executable, _ in cases
-        )
-        if package_dev:
-            seed_dev_cache(source / "compiler", cache, env)
-        staged_install = source / "place-install"
-        if staged_install.is_dir():
-            env["HIRSEL_PLACE_TEST_INSTALL"] = str(staged_install)
-        else:
-            install = Path(cache) / "place-install"
-            env["HIRSEL_PLACE_TEST_INSTALL"] = str(install)
-            uses_place_install = any(case.startswith((PLACE_STARTER, "native::tests::dev_laws::zero_drop::", "launcher::spawn::tests::"))
-                                     or case in (
-                                         "launcher::laws::assembly_with_a_place_module_is_served_by_the_pack_host",
-                                         "fleet_dev::laws::installed_local_bucket_reopens_named_snapshot",
-                                     ) for case, _, _ in cases)
-            if package_dev or uses_place_install:
-                place_test_install(source / "compiler", inputs, install, env, source / "pack_host")
-                install_helpers(source, install)
-        if has_fault_dev:
-            fault_runtime = str((source / "fault-runtime.a").resolve(strict=True))
-            fault_cache = Path(cache) / "fault-cache"
-            fault_cache.mkdir()
-            law_compiler = source / "fault-compiler"
-            law_env = dict(env, HIRSEL_CORE_RT_ARCHIVE=fault_runtime)
-            seed_dev_cache(law_compiler, fault_cache, law_env, dedicated=True)
-            staged_fault_install = source / "fault-install"
-            if staged_fault_install.is_dir():
-                fault_install = staged_fault_install
+    failures = 0
+    # Some tests launch the driver or mutate process state. Give each
+    # case its own harness and keep APFS contention below the host CPU count.
+    with ThreadPoolExecutor(max_workers=DRIVER_WORKERS) as pool:
+        jobs = {
+            pool.submit(run_driver_case, executable, env, case, cwd=cwd): case
+            for case, executable, cwd in cases
+        }
+        for job in as_completed(jobs):
+            case = jobs[job]
+            failure = job.result()
+            if failure:
+                failures += 1
+                print(f"FAIL {failure}", flush=True)
+                if note := loader_refusal(failure, jit):
+                    print(f"JIT {case}: {note}", flush=True)
             else:
-                fault_install = Path(cache) / "fault-install"
-                place_test_install(law_compiler, inputs, fault_install, law_env, source / "pack_host",
-                                   label="fault-install")
-                install_helpers(source, fault_install)
-            env.update(HIRSEL_DEV_FAULT_CACHE=str(fault_cache), HIRSEL_PLACE_FAULT_INSTALL=str(fault_install),
-                       HIRSEL_DEV_FAULT_RUNTIME=fault_runtime)
-        failures = 0
-        # Some tests launch the driver or mutate process state. Give each
-        # case its own harness and keep APFS contention below the host CPU count.
-        with ThreadPoolExecutor(max_workers=DRIVER_WORKERS) as pool:
-            jobs = {
-                pool.submit(run_driver_case, executable, env, case, cwd=cwd): case
-                for case, executable, cwd in cases
-            }
-            for job in as_completed(jobs):
-                case = jobs[job]
-                failure = job.result()
-                if failure:
-                    failures += 1
-                    print(f"FAIL {failure}", flush=True)
-                else:
-                    print(f"PASS {case}", flush=True)
+                print(f"PASS {case}", flush=True)
     print(f"{len(cases) - failures}/{len(cases)} default driver tests passed "
           f"(shard {shard + 1}/{shards}, inventory {len(all_cases)}).")
     if shard != 0:
