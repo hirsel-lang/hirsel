@@ -1,0 +1,398 @@
+const MAP_HASH: u8 = 2
+
+type Sip {
+    a: ir.ValueId,
+    b: ir.ValueId,
+    c: ir.ValueId,
+    d: ir.ValueId
+}
+
+fn rotate(mut l: Lower, x: ir.ValueId, n: u64) -> ir.ValueId {
+    let lo = constant(mut l, n)
+    let hi = constant(mut l, 64 - n)
+    let left = binary_op(mut l, ir.Shl, types.U64, x, lo)
+    let right = binary_op(mut l, ir.Shr, types.U64, x, hi)
+    wrap(mut l, ir.BitOr, left, right)
+}
+
+fn sip_round(mut l: Lower, mut s: Sip) {
+    s.a = wrap(mut l, ir.Add, s.a, s.b)
+    let b = rotate(mut l, s.b, 13)
+    s.b = wrap(mut l, ir.BitXor, b, s.a)
+    s.a = rotate(mut l, s.a, 32)
+    s.c = wrap(mut l, ir.Add, s.c, s.d)
+    let d = rotate(mut l, s.d, 16)
+    s.d = wrap(mut l, ir.BitXor, d, s.c)
+    s.a = wrap(mut l, ir.Add, s.a, s.d)
+    let next_d = rotate(mut l, s.d, 21)
+    s.d = wrap(mut l, ir.BitXor, next_d, s.a)
+    s.c = wrap(mut l, ir.Add, s.c, s.b)
+    let next_b = rotate(mut l, s.b, 17)
+    s.b = wrap(mut l, ir.BitXor, next_b, s.c)
+    s.c = rotate(mut l, s.c, 32)
+}
+
+fn compress_word(mut l: Lower, mut s: Sip, w: ir.ValueId) {
+    s.d = wrap(mut l, ir.BitXor, s.d, w)
+    sip_round(mut l, mut s)
+    s.a = wrap(mut l, ir.BitXor, s.a, w)
+}
+
+fn sip_lane(mut l: Lower, key: ir.ValueId, bits: u64) -> ir.ValueId {
+    let x = constant(mut l, bits)
+    wrap(mut l, ir.BitXor, key, x)
+}
+
+fn map_hash_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut helpers: List[(u8, u32)],
+) -> Result[ir.Body, String] {
+    let mut l = fresh(c, types.U64, replace(mut helpers, list.new()))
+    let entry = block(mut l, 1)
+    l.cur = Some(entry)
+    let key = one(params_of(l, entry))
+    let seed = constant(mut l, native.MAP_SEED)
+    let k0 = read_word(mut l, seed, 0)
+    let k1 = read_word(mut l, seed, 1)
+    let mut s = Sip(
+        a: sip_lane(mut l, k0, 0x736F6D6570736575),
+        b: sip_lane(mut l, k1, 0x646F72616E646F6D),
+        c: sip_lane(mut l, k0, 0x6C7967656E657261),
+        d: sip_lane(mut l, k1, 0x7465646279746573),
+    )
+    let eight = constant(mut l, 8)
+    let mut length = eight
+    if t == types.STRING {
+        let data = read_word(mut l, key, 0)
+        let n = read_word(mut l, key, 1)
+        compress_word(mut l, mut s, n)
+        let zero = constant(mut l, 0)
+        let unit = constant(mut l, 1)
+        let head = block(mut l, 5)
+        let body = block(mut l, 0)
+        let done = block(mut l, 0)
+        jump(mut l, head, [zero, s.a, s.b, s.c, s.d])
+        l.cur = Some(head)
+        let p = params_of(l, head)
+        s = Sip(a: p[1], b: p[2], c: p[3], d: p[4])
+        let more = compare(mut l, ir.Lt, types.U64, p[0], n)
+        branch(mut l, more, body, done)
+        l.cur = Some(body)
+        let byte_loop = block(mut l, 2)
+        let read = block(mut l, 0)
+        let pack = block(mut l, 0)
+        jump(mut l, byte_loop, [zero, zero])
+        l.cur = Some(byte_loop)
+        let q = params_of(l, byte_loop)
+        let at = wrap(mut l, ir.Add, p[0], q[0])
+        let within = compare(mut l, ir.Lt, types.U64, at, n)
+        let room = compare(mut l, ir.Lt, types.U64, q[0], eight)
+        let both = wrap(mut l, ir.BitAnd, within, room)
+        branch(mut l, both, read, pack)
+        l.cur = Some(read)
+        let addr = address(mut l, ir.ValueBase(data), [ir.Byte(at)])
+        let byte = load(mut l, addr)
+        let shift = wrap(mut l, ir.Mul, q[0], eight)
+        let part = binary_op(mut l, ir.Shl, types.U64, byte, shift)
+        let word = wrap(mut l, ir.BitOr, q[1], part)
+        let next = wrap(mut l, ir.Add, q[0], unit)
+        jump(mut l, byte_loop, [next, word])
+        l.cur = Some(pack)
+        let mut step = s
+        compress_word(mut l, mut step, q[1])
+        let end = wrap(mut l, ir.Add, p[0], eight)
+        jump(mut l, head, [end, step.a, step.b, step.c, step.d])
+        l.cur = Some(done)
+        length = wrap(mut l, ir.Add, p[0], eight)
+    } else {
+        compress_word(mut l, mut s, key)
+    }
+    let shift = constant(mut l, 56)
+    let finish = binary_op(mut l, ir.Shl, types.U64, length, shift)
+    compress_word(mut l, mut s, finish)
+    s.c = sip_lane(mut l, s.c, 255)
+    for _ in 0u64 .. 3 {
+        sip_round(mut l, mut s)
+    }
+    let first = wrap(mut l, ir.BitXor, s.a, s.b)
+    let last = wrap(mut l, ir.BitXor, s.c, s.d)
+    let hash = wrap(mut l, ir.BitXor, first, last)
+    ret(m, c, mut l, [hash])
+    assemble(take l, mut helpers)
+}
+
+// The packed prefix holds (key, value, hash) in insertion order. The last
+// two words per capacity slot are buckets, zero or a one-based entry index.
+// Doubling moves the buckets beyond the copied prefix, into zeroed storage.
+type MapBlock {
+    data: ir.ValueId,
+    stride: ir.ValueId,
+    buckets: ir.ValueId,
+    mask: ir.ValueId
+}
+
+fn map_block(mut l: Lower, ptr: ir.ValueId, size: u64) -> MapBlock {
+    let data = read_word(mut l, ptr, 0)
+    let capacity = read_word(mut l, ptr, 2)
+    let stride = constant(mut l, size)
+    let span = wrap(mut l, ir.Mul, capacity, stride)
+    let buckets = wrap(mut l, ir.Add, data, span)
+    let count = wrap(mut l, ir.Add, capacity, capacity)
+    let unit = constant(mut l, 1)
+    let mask = wrap(mut l, ir.Sub, count, unit)
+    MapBlock(data: data, stride: stride, buckets: buckets, mask: mask)
+}
+
+fn map_row(mut l: Lower, table: MapBlock, i: ir.ValueId) -> ir.ValueId {
+    let offset = wrap(mut l, ir.Mul, i, table.stride)
+    wrap(mut l, ir.Add, table.data, offset)
+}
+
+// With no query the key is known absent and only the vacant bucket is needed.
+fn map_probe(
+    mut l: Lower,
+    table: MapBlock,
+    hash: ir.ValueId,
+    query: Option[(u32, ir.ValueId, u32)],
+    vacant: u32,
+    found: u32,
+) -> ir.ValueId {
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let eight = constant(mut l, 8)
+    let head = block(mut l, 1)
+    let occupied = block(mut l, 0)
+    let advance = block(mut l, 0)
+    jump(mut l, head, [hash])
+    l.cur = Some(head)
+    let probe = one(params_of(l, head))
+    let slot = wrap(mut l, ir.BitAnd, probe, table.mask)
+    let offset = wrap(mut l, ir.Mul, slot, eight)
+    let bucket = wrap(mut l, ir.Add, table.buckets, offset)
+    let ordinal = read_word(mut l, bucket, 0)
+    let empty = compare(mut l, ir.Eq, types.U64, ordinal, zero)
+    branch(mut l, empty, vacant, occupied)
+    l.cur = Some(occupied)
+    if let Some((k, key, field)) = query {
+        let i = wrap(mut l, ir.Sub, ordinal, unit)
+        let row = map_row(mut l, table, i)
+        let stored = read_word(mut l, row, field)
+        let candidate = compare(mut l, ir.Eq, types.U64, stored, hash)
+        let check_key = block(mut l, 0)
+        branch(mut l, candidate, check_key, advance)
+        l.cur = Some(check_key)
+        let old = read_word(mut l, row, 0)
+        let equal = if k == types.STRING {
+            same_list(mut l, old, key, 1)
+        } else {
+            compare(mut l, ir.Eq, types.U64, old, key)
+        }
+        let hit = block(mut l, 0)
+        branch(mut l, equal, hit, advance)
+        l.cur = Some(hit)
+        jump(mut l, found, [row])
+    } else {
+        jump(mut l, advance, list.new())
+    }
+    l.cur = Some(advance)
+    let next = wrap(mut l, ir.Add, slot, unit)
+    jump(mut l, head, [next])
+    bucket
+}
+
+fn map_install(mut l: Lower, table: MapBlock, hash: ir.ValueId, ordinal: ir.ValueId) {
+    let vacant = block(mut l, 0)
+    let bucket = map_probe(mut l, table, hash, None, vacant, vacant)
+    l.cur = Some(vacant)
+    store_word(mut l, bucket, 0, ordinal)
+}
+
+fn map_append(mut l: Lower, ptr: ir.ValueId, n: ir.ValueId, hash: ir.ValueId, args: List[ir.ValueId]) {
+    let field: u32 = int.narrow(list.len(args) - 1)
+    let size = list.len(args) * 8
+    let old_cap = read_word(mut l, ptr, 2)
+    let _ = reserve_one(mut l, ptr, size + 16)
+    let table = map_block(mut l, ptr, size)
+    let full = compare(mut l, ir.Eq, types.U64, n, old_cap)
+    let rebuild = block(mut l, 0)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let append_row = block(mut l, 0)
+    let unit = constant(mut l, 1)
+    branch(mut l, full, rebuild, append_row)
+    l.cur = Some(rebuild)
+    let zero = constant(mut l, 0)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let i = one(params_of(l, head))
+    let more = compare(mut l, ir.Lt, types.U64, i, n)
+    branch(mut l, more, body, append_row)
+    l.cur = Some(body)
+    let row = map_row(mut l, table, i)
+    let saved = read_word(mut l, row, field)
+    let next = wrap(mut l, ir.Add, i, unit)
+    map_install(mut l, table, saved, next)
+    jump(mut l, head, [next])
+    l.cur = Some(append_row)
+    let dest = map_row(mut l, table, n)
+    for j in 1u64 .. list.len(args) {
+        store_word(mut l, dest, int.narrow(j - 1), args[j])
+    }
+    store_word(mut l, dest, field, hash)
+    let ordinal = wrap(mut l, ir.Add, n, unit)
+    map_install(mut l, table, hash, ordinal)
+}
+
+fn map_expr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    insert: bool,
+) -> Result[Values, String] {
+    let first = check.low(args)
+    let receiver = m.args[first].value
+    let Some((k, v)) = types.map_parts(c.tys, type_at(c, receiver)) else {
+        return refuse(m, e, "map operation on a non-map")
+    }
+    let Some(root) = place_root(m, c, receiver) else {
+        return refuse(m, e, "a native map needs a stable place")
+    }
+    if l.captured[root] {
+        return refuse(m, e, "captured map cleanup is outside the native subset")
+    }
+    if !insert {
+        let table = sub(m, c, mut l, receiver)?
+        let key = sub(m, c, mut l, m.args[first + 1].value)?
+        if l.cur == None { return Ok(None) }
+        return Ok(Some(map_access(m, c, mut l, k, v, [table[0], key[0]], false)))
+    }
+    let Some(p) = place(m, c, mut l, receiver)? else { return Ok(None) }
+    let key = owned_value(m, c, mut l, m.args[first + 1].value)?
+    let item = owned_value(m, c, mut l, m.args[first + 2].value)?
+    if l.cur == None { return Ok(None) }
+    let a = spot(mut l, p, 0)
+    let table = load(mut l, a)
+    let empty = constant(mut l, native.EMPTY_MAP)
+    let fresh = compare(mut l, ir.Eq, types.U64, table, empty)
+    let create = block(mut l, 0)
+    let ready = block(mut l, 0)
+    branch(mut l, fresh, create, ready)
+    l.cur = Some(create)
+    let header = one(runtime(mut l, "list_new", list.new(), 1, true))
+    let dst = spot(mut l, p, 0)
+    emit(mut l, ir.Store(address: dst, value: header))
+    jump(mut l, ready, list.new())
+    l.cur = Some(ready)
+    let src = spot(mut l, p, 0)
+    let mut values: List[ir.ValueId] = [load(mut l, src), key[0]]
+    list.append(mut values, item)
+    Ok(Some(map_access(m, c, mut l, k, v, values, true)))
+}
+
+fn map_access(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: u32,
+    v: u32,
+    args: List[ir.ValueId],
+    insert: bool,
+) -> List[ir.ValueId] {
+    let ptr = args[0]
+    let key = args[1]
+    let width = words(m, c, v)
+    let hashing = helper(mut l, MAP_HASH, if k == types.STRING { k } else { types.U64 })
+    let hash = one(call(mut l, hashing, [ir.ByValue(key)], 1, true))
+    let n = read_word(mut l, ptr, 1)
+    let zero = constant(mut l, 0)
+    let empty = compare(mut l, ir.Eq, types.U64, n, zero)
+    let search = block(mut l, 0)
+    let miss = block(mut l, 0)
+    let found = block(mut l, 1)
+    let done = block(mut l, if insert { 0 } else { 1 + width })
+    branch(mut l, empty, miss, search)
+    l.cur = Some(search)
+    let table = map_block(mut l, ptr, (width + 2) * 8)
+    let _ = map_probe(mut l, table, hash, Some((k, key, int.narrow(width + 1))), miss, found)
+    l.cur = Some(miss)
+    if insert {
+        map_append(mut l, ptr, n, hash, args)
+        jump(mut l, done, list.new())
+    } else {
+        let mut none: List[ir.ValueId] = list.new()
+        zeros(mut l, width + 1, mut none)
+        jump(mut l, done, none)
+    }
+    l.cur = Some(found)
+    let row = one(params_of(l, found))
+    let mut old: List[ir.ValueId] = list.new()
+    for j in 0u64 .. width {
+        let w = read_word(mut l, row, int.narrow(j + 1))
+        list.push(mut old, w)
+    }
+    if insert {
+        for j in 0u64 .. width {
+            store_word(mut l, row, int.narrow(j + 1), args[j + 2])
+        }
+        drop_value(m, c, mut l, v, old)
+        drop_value(m, c, mut l, k, [key])
+        jump(mut l, done, list.new())
+    } else {
+        let mut some: List[ir.ValueId] = [constant(mut l, 1)]
+        list.append(mut some, old)
+        jump(mut l, done, some)
+    }
+    l.cur = Some(done)
+    params_of(l, done)
+}
+
+fn drop_map(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: u32,
+    v: u32,
+    ptr: ir.ValueId,
+) {
+    let zero = constant(mut l, 0)
+    let empty = constant(mut l, native.EMPTY_MAP)
+    let moved = compare(mut l, ir.Le, types.U64, ptr, empty)
+    let live = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, moved, done, live)
+    l.cur = Some(live)
+    if needs_drop(m, c, mut l, k) || needs_drop(m, c, mut l, v) {
+        let width = words(m, c, v)
+        let n = read_word(mut l, ptr, 1)
+        let table = map_block(mut l, ptr, (width + 2) * 8)
+        let head = block(mut l, 1)
+        let body = block(mut l, 0)
+        let free = block(mut l, 0)
+        jump(mut l, head, [zero])
+        l.cur = Some(head)
+        let i = one(params_of(l, head))
+        let more = compare(mut l, ir.Lt, types.U64, i, n)
+        branch(mut l, more, body, free)
+        l.cur = Some(body)
+        let row = map_row(mut l, table, i)
+        let key = read_word(mut l, row, 0)
+        drop_value(m, c, mut l, k, [key])
+        let mut item: List[ir.ValueId] = list.new()
+        for j in 0u64 .. width {
+            let w = read_word(mut l, row, int.narrow(j + 1))
+            list.push(mut item, w)
+        }
+        drop_value(m, c, mut l, v, item)
+        let unit = constant(mut l, 1)
+        let next = wrap(mut l, ir.Add, i, unit)
+        jump(mut l, head, [next])
+        l.cur = Some(free)
+    }
+    let _ = runtime(mut l, "free_list", [ptr], 0, false)
+    jump(mut l, done, list.new())
+    l.cur = Some(done)
+}
