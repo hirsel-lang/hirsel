@@ -36,7 +36,7 @@ _eval_package = rule(
 )
 
 def evaluator_packages(scratch_sh):
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "aws_endpoint", "fleet_settings", "net_allowances", "ci_oidc", "git_source", "diagnostic", "doc_examples", "docs_library", "eval_desk_package", "eval_replay", "lean_bindings", "lean_audit", "lean_syntax", "foreign_header", "interface_view", "internal_route", "lsp_format", "mcp_schema", "place_url", "resident_route", "show_settings", "sim_flags", "sizing_evidence", "suggestions", "test_report", "package_report", "release_manifest", "release_partition", "std_record_select", "std_side_select", "launch_config"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "aws_endpoint", "fleet_settings", "net_allowances", "ci_oidc", "git_source", "diagnostic", "doc_examples", "docs_library", "eval_desk_package", "eval_replay", "lean_bindings", "lean_audit", "lean_syntax", "foreign_header", "interface_view", "request_envelope", "internal_route", "lsp_format", "mcp_schema", "place_url", "resident_route", "show_settings", "sim_flags", "sizing_evidence", "suggestions", "test_report", "package_report", "release_manifest", "release_partition", "std_record_select", "std_side_select", "launch_config"]}
     common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
     std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     tests = ["core/core/tests/**", "core/std/tests/**"]
@@ -46,7 +46,7 @@ def evaluator_packages(scratch_sh):
         sources = native.glob(common + std + ["compiler/hirsel-guest-eval/*.hirsel"], exclude = tests + ["compiler/**/*_laws.hirsel"] + workers.values()),
     )
     for name, source in workers.items():
-        inputs = common + [source] + (std if name in ["ci_oidc", "lean_syntax", "compute_descriptor", "interface_view", "mcp_schema", "show_settings", "suggestions", "test_report", "package_report", "release_manifest"] else [])
+        inputs = common + [source] + (std if name in ["ci_oidc", "lean_syntax", "compute_descriptor", "interface_view", "request_envelope", "mcp_schema", "show_settings", "suggestions", "test_report", "package_report", "release_manifest"] else [])
         _eval_package(
             name = name.replace("_", "-") + "-package",
             program = name,

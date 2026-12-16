@@ -8,7 +8,7 @@ use hirsel_cli_args::{ExplainOption, FmtOption, Invocation, NewOption};
 use publish_minimum::prove_registry_minimum;
 #[path = "compute.rs"]
 mod compute;
-#[path = "envelope.rs"]
+#[path = "envelope_worker.rs"]
 pub(crate) mod envelope;
 #[path = "internal_route.rs"]
 mod internal;
@@ -662,7 +662,7 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
     } else {
         None
     };
-    let bypass_resident = structured_execution(&args).is_some()
+    let bypass_resident = structured_execution(&args)
         || args
             .iter()
             .take_while(|arg| *arg != "--")

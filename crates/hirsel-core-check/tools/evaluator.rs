@@ -183,6 +183,7 @@ fn main() -> io::Result<()> {
             "eval_replay" => "hirsel.eval-replay.v1",
             "foreign_header" => "hirsel.foreign-header.v1",
             "interface_view" => "hirsel.interface-view.v1",
+            "request_envelope" => "hirsel.request-envelope.v1",
             "internal_route" => "hirsel.internal-route.v1",
             "show_settings" => "hirsel.show-settings.v1",
             "sim_flags" => "hirsel.sim-flags.v1",
@@ -199,6 +200,7 @@ fn main() -> io::Result<()> {
             "ci_oidc"
                 | "compute_descriptor"
                 | "lean_syntax"
+                | "request_envelope"
                 | "interface_view"
                 | "show_settings"
                 | "mcp_schema"
