@@ -951,6 +951,29 @@ fn release_selector(recipe: Bytes, generation: Inline[u8, 32]) -> Bytes {
     digest_of(subject)
 }
 
+fn pin_usage_tag(usage: places.PinUse) -> u8 noalloc {
+    match usage {
+        NeedsApproval => 0u8,
+        SuppliedPure => 1u8,
+    }
+}
+
+fn same_publish_metadata(held: HeldTemplate, candidate: HeldTemplate) -> bool noalloc {
+    let a = view held.evidence.rows
+    let b = view candidate.evidence.rows
+    if held.describe != candidate.describe || list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0 .. list.len(a) {
+        if a[i].id != b[i].id
+            || a[i].root != b[i].root
+            || pin_usage_tag(a[i].usage) != pin_usage_tag(b[i].usage) {
+            return false
+        }
+    }
+    true
+}
+
 fn publish_reply(row: HeldTemplate) -> Bytes {
     let mut out = place_tag(PLACE_OK)
     put_place_bytes(mut out, row.selector)
@@ -959,11 +982,7 @@ fn publish_reply(row: HeldTemplate) -> Bytes {
     for pin in row.evidence.rows {
         put_place_bytes(mut out, string.as_bytes(pin.id))
         list.append(mut out, bytebuf.view_inline(pin.root, 0, 32))
-        let usage = match pin.usage {
-            NeedsApproval => 0u8,
-            SuppliedPure => 1u8,
-        }
-        list.push(mut out, usage)
+        list.push(mut out, pin_usage_tag(pin.usage))
     }
     out
 }
@@ -1192,6 +1211,7 @@ fn publish_stop(why: Refused) -> Bytes {
         Full(DeployRate) => publish_full(12u8, 0u64),
         Busy(_) => place_tag(10u8),
         Denied(detail) => place_denied(detail),
+        Invalid(detail) => publish_text(9u8, detail),
         _ => place_unavailable(),
     }
 }
@@ -1644,52 +1664,54 @@ fn publish_record(
         Published(_, templates) => templates,
         Pinned(_) => return Error(Denied("the class pins its code")),
     }
-    if let Some(at) = held_template(updated, candidate.selector) {
-        template_touch(mut updated, at)
-        let reply = publish_reply(candidate)
-        st(store.put(mut tx, t.classes, class, take updated))?
-        return Ok(take reply)
+    let at = match held_template(updated, candidate.selector) {
+        Some(i) => {
+            if !same_publish_metadata(updated.published[i], candidate) {
+                return Error(Invalid("conflicting metadata for held template"))
+            }
+            i
+        },
+        None => {
+            let mut u = usage_of(tx, t, tenant)?
+            let i = if list.len(updated.published) >= int.widen(slots) {
+                let evict = template_evictable(tx, t, class, updated, held_by_children)?
+                    ?=> |_| Full(Templates(slots))
+                {
+                    let old = view updated.published[evict]
+                    u.template_bytes -= old.image_bytes + old.recipe_bytes + old.asset_bytes
+                }
+                updated.published[evict] = take candidate
+                evict
+            } else {
+                list.push(mut updated.published, take candidate)
+                list.len(updated.published) - 1u64
+            }
+            charge_template(mut tx, t, tenant, take u, updated.published[i])?
+            i
+        },
     }
-    let added = take candidate
-    let mut u = usage_of(tx, t, tenant)?
-    if list.len(updated.published) >= int.widen(slots) {
-        let at = template_evictable(tx, t, class, updated, held_by_children)?
-            ?=> |_| Full(Templates(slots))
-        u
-            .template_bytes -= updated.published[at].image_bytes
-            + updated.published[at].recipe_bytes
-            + updated.published[at].asset_bytes
-        updated.published[at] = take added
-        template_touch(mut updated, at)
-        return commit_template(mut tx, t, class, tenant, take updated, u, at)
-    }
-    list.push(mut updated.published, take added)
-    let at = list.len(updated.published) - 1u64
     template_touch(mut updated, at)
-    commit_template(mut tx, t, class, tenant, take updated, u, at)
+    let reply = publish_reply(updated.published[at])
+    st(store.put(mut tx, t.classes, class, take updated))?
+    Ok(take reply)
 }
 
-fn commit_template(
+fn charge_template(
     mut tx: store.Tx,
     t: Tables,
-    class: ClassId,
     tenant: String,
-    take row: ClassRow,
     take usage: Usage,
-    at: u64,
-) -> Result[Bytes, Refused] {
+    item: HeldTemplate,
+) -> Result[(), Refused] {
     let mut u = take usage
     let quota = quota_of(tx, t, tenant)?
     let maximum = match quota {
         Some(Quota(template_bytes: Some(n), ..)) => n,
         _ => 18446744073709551615u64,
     }
-    let charge = {
-        let item = view row.published[at]
-        let code = int.checked_add(item.image_bytes, item.recipe_bytes)
-            ?=> |_| Full(TenantStorage(maximum))
-        int.checked_add(code, item.asset_bytes) ?=> |_| Full(TenantStorage(maximum))
-    }
+    let code = int.checked_add(item.image_bytes, item.recipe_bytes)
+        ?=> |_| Full(TenantStorage(maximum))
+    let charge = int.checked_add(code, item.asset_bytes) ?=> |_| Full(TenantStorage(maximum))
     let Some(n) = int.checked_add(u.template_bytes, charge) else {
         return Error(Full(TenantStorage(maximum)))
     }
@@ -1697,10 +1719,7 @@ fn commit_template(
         return Error(Full(TenantStorage(maximum)))
     }
     u.template_bytes = n
-    let reply = publish_reply(row.published[at])
-    st(store.put(mut tx, t.usage, tenant, take u))?
-    st(store.put(mut tx, t.classes, class, take row))?
-    Ok(take reply)
+    st(store.put(mut tx, t.usage, tenant, take u))
 }
 
 fn publish_assembled(
