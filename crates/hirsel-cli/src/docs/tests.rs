@@ -221,6 +221,13 @@ Budget prose.
     assert!(slice.contains("Ownership prose."));
     assert!(slice.contains("### Borrowing"));
     assert!(!slice.contains("Budget prose."));
+
+    let md = "## Café / API\r\nfirst\r\n## Caf_API\r\nsecond";
+    let headings = parse_headings(md);
+    let (heading, slice) = extract_anchor_text(md, &headings, "caf-api-1").unwrap();
+    assert_eq!((heading.start_line, heading.end_line), (3, 4));
+    assert_eq!(slice, "## Caf_API\nsecond\n");
+    assert!(extract_anchor_text("", &headings, "caf-api").is_none());
 }
 
 #[test]

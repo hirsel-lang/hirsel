@@ -1,7 +1,7 @@
 use super::library::PackageFacts;
 use super::{
-    ALLOWLISTED_GUIDES, DOCS_CORPUS_SCHEMA, DocDocument, DocKind, DocsIndex, DocsSectionData,
-    IndexRecord, ZSTD_LEVEL, extract_keywords, parse_headings, store, summarize_markdown,
+    DOCS_CORPUS_SCHEMA, DocDocument, DocKind, DocsIndex, DocsSectionData, IndexRecord, ZSTD_LEVEL,
+    allowlisted_guides, extract_keywords, parse_headings, store, summarize_markdown,
     truncate_chars,
 };
 use hirsel_config_schema::install_layout;
@@ -302,7 +302,7 @@ fn collect_guides(
     index: &mut Vec<IndexRecord>,
 ) -> Result<Vec<DocDocument>, Box<dyn Error>> {
     let mut docs = Vec::new();
-    for &(id, title, rel_path, dump_path) in ALLOWLISTED_GUIDES {
+    for (id, title, rel_path, dump_path) in &allowlisted_guides() {
         let full = source_root.join(rel_path);
         if !full.is_file() {
             continue;
