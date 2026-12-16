@@ -42,7 +42,6 @@ pub const DEV_PLACE_ROOT: u64 = 1536 * 1024 * 1024;
 pub const TEST_DEFAULT_ROOT: u64 = 64 * 1024 * 1024;
 pub const PLACE_DEFAULT_BYTES: u64 = 16 * 1024 * 1024;
 pub const PLACE_TIMEOUT_MS: u64 = 10_000;
-pub const CALL_TIMEOUT_MS: u64 = 10_000;
 const TIME_S_MAX: u64 = u64::MAX / 1_000_000_000;
 
 pub const BUILD_ROOT: Number = Number {
@@ -132,8 +131,8 @@ pub const PLACE_TIMEOUT: Number = Number {
 };
 pub const CALL_TIMEOUT: Number = Number {
     key: "cli.call_timeout_ms",
-    default: Some(CALL_TIMEOUT_MS),
-    effect: "Bounds the CLI's connection and call. A timeout after a possible send leaves the remote outcome unknown.",
+    default: Some(30_000),
+    effect: "Bounds manifest fetches, connections and calls for `hirsel call` and `hirsel mcp`. A timeout after a possible send leaves the remote outcome unknown.",
     ..PLACE_TIMEOUT
 };
 pub const MAX_PLACES: Number = Number {

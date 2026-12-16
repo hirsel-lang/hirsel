@@ -110,6 +110,8 @@ struct StreamPlace {
     latest: std::collections::HashMap<(u64, u64), (u64, Vec<u8>, wire::Outcome)>,
     rows: Vec<u64>,
     ran: Vec<u64>,
+    deadlines: Vec<u32>,
+    withhold: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl StreamPlace {
@@ -273,6 +275,7 @@ fn serve_stream_place(
         send(&mut stream, &welcome);
         send(&mut stream, &wire::Frame::Placed(wire::Entry::Ready(3)));
         let mut version = 7;
+        let mut withheld = None;
         while let Some(payload) = message(&mut stream) {
             let mut place = place.lock().unwrap();
             let reply = match codec::decode::<wire::Frame>(&payload).unwrap() {
@@ -287,7 +290,14 @@ fn serve_stream_place(
                     let wire::CallStart::StreamStart(_, item) = &items[0] else {
                         panic!("expected stream call")
                     };
+                    assert_eq!(items.len(), 1);
+                    place.deadlines.push(item.deadline_ms);
                     let outcome = place.admit(&item.stream, item.p, &item.arg);
+                    if let Some(sent) = place.withhold.take() {
+                        sent.send(()).unwrap();
+                        withheld = Some(sent);
+                        continue;
+                    }
                     version += 1;
                     let done = wire::Done {
                         stream: item.stream.clone(),
@@ -309,6 +319,9 @@ fn serve_stream_place(
                 _ => continue,
             };
             send(&mut stream, &reply);
+        }
+        if let Some(closed) = withheld {
+            closed.send(()).unwrap();
         }
     }
 
@@ -467,6 +480,23 @@ fn stream_place() -> (
     (place, Url::parse(&url).unwrap(), peer)
 }
 
+fn driver() -> PathBuf {
+    std::env::var_os("HIRSEL_DEV_TEST_DRIVER").map_or_else(
+        || {
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("../hirsel")
+        },
+        |path| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path)
+        },
+    )
+}
+
 #[test]
 fn call_each_rerun_applies_nothing() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -499,20 +529,7 @@ fn call_each_rerun_applies_nothing() {
     let (url, _peer) = serve_stream_place(Arc::clone(&place), Some(Arc::new(tls)));
     let file = dir.path().join("calls.jsonl");
     std::fs::write(&file, "{\"arg\": 1}\n{\"arg\": 2}\n{\"arg\": 3}\n").unwrap();
-    let driver = std::env::var_os("HIRSEL_DEV_TEST_DRIVER").map_or_else(
-        || {
-            std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("../hirsel")
-        },
-        |path| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(path)
-        },
-    );
+    let driver = driver();
     let call = |url: &str| {
         Command::new(&driver)
             .env("SSL_CERT_FILE", &ca)
@@ -646,4 +663,164 @@ fn call_each_refuses_a_line_edited_after_it_ran() {
         Err("line 3 changed after it ran on this stream; use a new --stream".into())
     );
     assert_eq!(place.lock().unwrap().rows, [1, 2, 3]);
+}
+
+#[test]
+fn call_and_mcp_reject_invalid_settings_before_connecting() {
+    for command in ["call", "mcp"] {
+        let numeric = "cli.call_timeout_ms requires a u64 in milliseconds";
+        let cases: &[(&[&str], &str)] = &[
+            (&["cli.call_timeout_ms"], "--set requires KEY=VALUE"),
+            (
+                &["cli.timeout=10"],
+                "unknown setting for this command: cli.timeout",
+            ),
+            (&["cli.call_timeout_ms="], numeric),
+            (&["cli.call_timeout_ms=-1"], numeric),
+            (
+                &["cli.call_timeout_ms=0"],
+                "cli.call_timeout_ms: 0 is outside",
+            ),
+            (
+                &["cli.call_timeout_ms=18446744073709551615"],
+                "cli.call_timeout_ms: 18446744073709551615 is outside",
+            ),
+            (
+                &["cli.call_timeout_ms=10000", "cli.call_timeout_ms=20000"],
+                "cli.call_timeout_ms: repeated setting",
+            ),
+        ];
+        for &(values, error) in cases {
+            let result = std::process::Command::new(driver())
+                .arg(command)
+                .args(values.iter().flat_map(|&value| ["--set", value]))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && stderr.contains(error),
+                "{command} {values:?}: {stderr}"
+            );
+        }
+    }
+}
+
+fn mcp_put(cmd: &mut std::process::Command) -> std::process::Child {
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .env("TEST_CREDENTIAL", "aa")
+        .args(["--credential-env", "TEST_CREDENTIAL", "--allow", "m/put"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"m.put","arguments":{"arg":7}}})
+    )
+    .unwrap();
+    child
+}
+
+#[test]
+fn call_and_mcp_send_one_deadline_and_report_missing_replies() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Command;
+    use std::sync::{Arc, mpsc};
+
+    for command in ["call", "mcp"] {
+        for (setting, deadline) in [(None, 30_000), (Some(10_000), 10_000), (Some(500), 500)] {
+            let place = Arc::default();
+            let (url, peer) = serve_stream_place(Arc::clone(&place), None);
+            let mut cmd = Command::new(driver());
+            cmd.args([command, "--url", &format!("{url}place?from=test")]);
+            if let Some(ms) = setting {
+                cmd.args(["--set", &format!("cli.call_timeout_ms={ms}")]);
+            }
+            let timeout = deadline == 500;
+            let (tx, _rx) = mpsc::channel();
+            if timeout {
+                place.lock().unwrap().withhold = Some(tx);
+            }
+            let fate: Value = if command == "call" {
+                let output = cmd.args(["--", "m/put", "--arg", "7"]).output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(i32::from(timeout)),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                serde_json::from_slice(&output.stdout).unwrap()
+            } else {
+                let mut child = mcp_put(&mut cmd);
+                let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+                let reply: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+                assert!(child.wait().unwrap().success());
+                assert!(replies.next().is_none());
+                assert_eq!(reply["result"]["isError"], timeout, "{reply}");
+                let fate = &reply["result"]["structuredContent"];
+                if timeout {
+                    assert!(
+                        fate["guidance"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Read the Place")
+                    );
+                }
+                fate.clone()
+            };
+            drop(peer);
+            let place = place.lock().unwrap();
+            assert_eq!(place.deadlines, [deadline], "{command}");
+            assert_eq!(place.rows, [7]);
+            if timeout {
+                assert_eq!(fate["tag"], "LocallyUnknown", "{fate}");
+                assert_eq!(fate["reason"], "timed out waiting for the server", "{fate}");
+            } else {
+                assert_eq!(fate["tag"], "Returned", "{fate}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mcp_cancel_closes_the_sent_call_without_a_reply_or_retry() {
+    use std::process::Command;
+    use std::sync::{Arc, mpsc};
+
+    let place = Arc::default();
+    let (url, peer) = serve_stream_place(Arc::clone(&place), None);
+    let (tx, events) = mpsc::channel();
+    place.lock().unwrap().withhold = Some(tx);
+    let mut child = mcp_put(Command::new(driver()).args([
+        "mcp",
+        "--url",
+        &format!("{url}place?from=test"),
+        "--set",
+        "cli.call_timeout_ms=10000",
+    ]));
+    let mut input = child.stdin.take().unwrap();
+    events.recv_timeout(Duration::from_secs(5)).unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+    )
+    .unwrap();
+    events.recv_timeout(Duration::from_secs(5)).unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"jsonrpc":"2.0","id":2,"result":{}})
+    );
+    drop(peer);
+    let place = place.lock().unwrap();
+    assert_eq!(place.deadlines, [10_000]);
+    assert_eq!(place.rows, [7]);
 }

@@ -100,7 +100,7 @@ another host; that refusal removes the pending state. See [Starting the host](la
 
 ## Calling Place entries
 
-`hirsel call [SERVER] --url URL -- ENTRY [--FLAG VALUE...]`
+`hirsel call [SERVER] --url URL [--set cli.call_timeout_ms=MS] -- ENTRY [--FLAG VALUE...]`
 calls or reads an entry using the Place's codec schemas. With SERVER, the
 command reads Describe from the built artifact. For a retained Packed module,
 the launcher can provide the full Describe reported by Runner at the requested
@@ -133,11 +133,15 @@ carries no reserved tables, schema numbers or index state, and Hirsel has no
 
 ## Driving a Place from an agent
 
-`hirsel mcp --url URL --credential-env VAR [--allow ENTRY...]`
+`hirsel mcp --url URL --credential-env VAR [--allow ENTRY...] [--set cli.call_timeout_ms=MS]`
 serves one running Place to an agent as an MCP server on stdin and stdout.
 It reads the published SDK manifest the way `hirsel call` does. The process
 is one Drive session that holds only the credential in VAR. It never acts as
 another caller, and the Place's credential binding decides which rows it sees.
+
+Both `hirsel call` and `hirsel mcp` use [`cli.call_timeout_ms`](../launch-settings.md#cli-call-timeout-ms)
+for manifest fetches, connections and calls. The default is 30 seconds.
+Use `--set cli.call_timeout_ms=10000` for a 10-second timeout.
 
 Compute entries become tools. Transact and granted entries become tools only
 when `--allow` names them, and an `--allow` naming no such entry is an error.

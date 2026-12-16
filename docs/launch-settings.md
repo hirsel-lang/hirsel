@@ -134,9 +134,9 @@ Bounds the local Describe child. Expiry kills and reaps the child before returni
 
 ## `cli.call_timeout_ms`
 
-Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 10000 milliseconds.
+Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000 milliseconds.
 
-Bounds the CLI's connection and call. A timeout after a possible send leaves the remote outcome unknown.
+Bounds manifest fetches, connections and calls for `hirsel call` and `hirsel mcp`. A timeout after a possible send leaves the remote outcome unknown.
 
 <a id="host-max-places"></a>
 

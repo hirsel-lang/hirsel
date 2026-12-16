@@ -15,11 +15,13 @@ const URI_PREFIX: &str = "hirsel://place/";
 const GUIDANCE: &str = "The Place may or may not have applied this call. Read the Place's state before deciding whether to call again.";
 
 pub(crate) fn run(request: Request<McpOption>) -> Result<i32, Error> {
+    let mut settings = settings::Assignments::default();
     let mut url = None;
     let mut credential_env = None;
     let mut allowed = BTreeSet::new();
     for option in request.options {
         match option {
+            McpOption::Setting(value) => settings.insert(&value)?,
             McpOption::Url(value) => url = Some(value),
             McpOption::CredentialEnv(value) => credential_env = Some(value),
             McpOption::DriveAllow(value) => {
@@ -27,10 +29,10 @@ pub(crate) fn run(request: Request<McpOption>) -> Result<i32, Error> {
             }
         }
     }
+    let timeout = call_timeout(settings)?;
     let url = Url::parse(&url.ok_or("mcp requires --url with a ws:// or wss:// Place address")?)?;
     let credential =
         super::credential(&credential_env.ok_or("mcp requires --credential-env VAR")?)?;
-    let timeout = Duration::from_millis(settings::CALL_TIMEOUT_MS);
     let catalog = Catalog::fetch(&url, timeout)?;
     let drive = Drive::new(catalog, url, credential, timeout, &allowed)?;
     drive.serve(std::io::stdin().lock())

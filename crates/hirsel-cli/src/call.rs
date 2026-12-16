@@ -34,55 +34,64 @@ pub struct Options {
 
 use crate::launch_settings as settings;
 
+fn call_timeout(mut settings: settings::Assignments) -> Result<Duration, String> {
+    let field = settings::CALL_TIMEOUT;
+    let ms = settings.number(field)?.or(field.default).unwrap();
+    settings.finish()?;
+    settings::duration(field, ms)
+}
+
 impl Options {
     pub fn read(invocation: Request<Opt>) -> Result<Self, Error> {
         let server = invocation.positional.map(PathBuf::from);
         let allowance = server.as_deref().and_then(hirsel_launch::allowance);
         let mut settings = settings::Assignments::default();
-        let mut options = Self {
-            server,
-            url: None,
-            n_place: allowance.unwrap_or(settings::PLACE_DEFAULT_BYTES),
-            place_timeout: Duration::from_millis(settings::PLACE_TIMEOUT_MS),
-            timeout: Duration::from_millis(settings::CALL_TIMEOUT_MS),
-            stream: None,
-            credential: None,
-            follow: false,
-            list: false,
-            each: None,
-            call: invocation.arguments,
-        };
+        let mut url = None;
+        let mut stream = None;
+        let mut credential_bytes = None;
+        let mut follow = false;
+        let mut list = false;
+        let mut each = None;
         for option in invocation.options {
             match option {
-                Opt::Url(text) => options.url = Some(text),
-                Opt::CredentialEnv(name) => options.credential = Some(credential(&name)?),
-                Opt::Follow => options.follow = true,
-                Opt::CallList => options.list = true,
-                Opt::CallEach(path) => options.each = Some(PathBuf::from(path)),
+                Opt::Url(text) => url = Some(text),
+                Opt::CredentialEnv(name) => credential_bytes = Some(credential(&name)?),
+                Opt::Follow => follow = true,
+                Opt::CallList => list = true,
+                Opt::CallEach(path) => each = Some(PathBuf::from(path)),
                 Opt::Setting(value) => settings.insert(&value)?,
                 Opt::CallStream(text) => {
                     let bytes: [u8; 16] = hex::decode(&text)
                         .and_then(|bytes| bytes.try_into().ok())
                         .ok_or("--stream expects exactly 32 hexadecimal digits")?;
                     let (t, n) = bytes.split_at(8);
-                    options.stream = Some((
+                    stream = Some((
                         u64::from_be_bytes(t.try_into()?),
                         u64::from_be_bytes(n.try_into()?),
                     ));
                 }
             }
         }
-        if let Some(bytes) = settings.number(settings::PLACE_BYTES)? {
-            options.n_place = bytes;
-        }
-        if let Some(ms) = settings.number(settings::PLACE_TIMEOUT)? {
-            options.place_timeout = settings::duration(settings::PLACE_TIMEOUT, ms)?;
-        }
-        if let Some(ms) = settings.number(settings::CALL_TIMEOUT)? {
-            options.timeout = settings::duration(settings::CALL_TIMEOUT, ms)?;
-        }
-        settings.finish()?;
-        Ok(options)
+        let n_place = settings
+            .number(settings::PLACE_BYTES)?
+            .or(allowance)
+            .unwrap_or(settings::PLACE_DEFAULT_BYTES);
+        let place_timeout = settings
+            .number(settings::PLACE_TIMEOUT)?
+            .unwrap_or(settings::PLACE_TIMEOUT_MS);
+        Ok(Self {
+            server,
+            url,
+            n_place,
+            place_timeout: settings::duration(settings::PLACE_TIMEOUT, place_timeout)?,
+            timeout: call_timeout(settings)?,
+            stream,
+            credential: credential_bytes,
+            follow,
+            list,
+            each,
+            call: invocation.arguments,
+        })
     }
 }
 

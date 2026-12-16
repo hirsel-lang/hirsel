@@ -503,6 +503,7 @@ pub enum CallOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpOption {
+    Setting(String),
     Url(String),
     CredentialEnv(String),
     DriveAllow(String),
