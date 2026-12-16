@@ -1,9 +1,9 @@
+use super::OverlayDiffEntry;
 use super::desk::{
     Collection, DeskReply, DeskRequest, DeskWriteOp, Form, KeyBound, PageLimits, Row, State,
     decode, encode,
 };
 use super::render::render_json;
-use super::wire::OverlayDiffEntry;
 use crate::launcher::session::DeskTarget;
 use hirsel_core_eval::PureStop;
 use hirsel_core_eval::eval_host::{EvalHost, EvalHostCall, EvalHostResult};
@@ -752,13 +752,8 @@ pub(super) fn plan_eval_desk_package(
     } else {
         input.push(0);
     }
-    let reply = hirsel_core_eval::validate::run_program(
-        "hirsel.eval-desk-package.v1",
-        include_bytes!(concat!("../../eval-desk-package.", "ir")),
-        include_bytes!(concat!("../../eval-desk-package.", "digest")),
-        input,
-    )
-    .map_err(|err| format!("eval desk package planner failed: {err}"))?;
+    let reply = super::eval_program(input)
+        .map_err(|err| format!("eval desk package planner failed: {err}"))?;
     let mut at = 0usize;
     let take_bytes = |at: &mut usize| -> Result<Vec<u8>, String> {
         let len_bytes: [u8; 8] = reply

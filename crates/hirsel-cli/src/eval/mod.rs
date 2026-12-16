@@ -1,11 +1,9 @@
 pub(crate) mod desk;
 pub(crate) mod desk_host;
 pub(crate) mod render;
-pub(crate) mod wire;
 
-pub(crate) use wire::{
-    EvalDiagnostic, EvalHistory, EvalReceipt, EvalReplaySpec, EvalWireReply, EvalWireRequest,
-    OverlayDiffEntry, reply_to_lsp_json,
+pub(crate) use render::{
+    EvalDiagnostic, EvalReceipt, EvalWireReply, OverlayDiffEntry, reply_to_lsp_json,
 };
 
 use crate::launcher::session::DeskTarget;
@@ -23,13 +21,15 @@ use hirsel_core_driver::{
 use hirsel_core_eval::eval_host::{EvalStatus, run_eval};
 use hirsel_core_ids::{CompilerIdentity, DefPath, PackageId};
 use hirsel_core_resolve::{CapturedSource, CorpusManifest, ModuleSource, PackageManifest};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use wire::{DEFAULT_ACTIVATIONS, render_cli_reply};
+
+const DEFAULT_ACTIVATIONS: usize = 64;
 
 const EVAL_MODULE: &str = "__hirsel_eval";
 const EVAL_ENTRY: &str = "__eval_main";
@@ -50,6 +50,76 @@ fn cached_std_image(compiler: CompilerIdentity) -> Result<(Arc<CoreImage>, bool)
         .image;
     *guard = Some((compiler, Arc::clone(&image)));
     Ok((image, false))
+}
+
+fn eval_program(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
+    static PROGRAM: OnceLock<Result<Box<Program>, String>> = OnceLock::new();
+    let run = PROGRAM
+        .get_or_init(|| {
+            hirsel_core_eval::validate::prepare_program(
+                "hirsel.eval-desk-package.v1",
+                include_bytes!(concat!("../../eval-desk-package.", "ir")),
+                include_bytes!(concat!("../../eval-desk-package.", "digest")),
+            )
+            .map(|f| Box::new(f) as Box<Program>)
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    run(input)
+}
+
+fn report<T: serde::de::DeserializeOwned>(facts: &impl serde::Serialize) -> Result<T, String> {
+    use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
+    let input = encode_fixed(facts).map_err(|e| e.to_string())?;
+    read_fixed(&eval_program(input)?).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct EvalReplaySpec {
+    pub(crate) entry_path: String,
+    pub(crate) entry_kind: String,
+    pub(crate) args_hex: String,
+    pub(crate) caller_issuer: u8,
+    pub(crate) caller_subject_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) history: Option<EvalHistory>,
+}
+
+/// The dev history reader lease a replay reads through, and the call context it replays with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct EvalHistory {
+    pub(crate) token: u64,
+    pub(crate) version: u64,
+    pub(crate) at: u64,
+    pub(crate) seed: u64,
+    pub(crate) trace_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct EvalWireRequest {
+    pub(crate) source: String,
+    pub(crate) is_module: bool,
+    pub(crate) in_package: Option<String>,
+    pub(crate) dev_dir: Option<String>,
+    pub(crate) at_selector: Option<String>,
+    pub(crate) step_limit: u64,
+    pub(crate) byte_limit: u64,
+    pub(crate) row_limit: u64,
+    pub(crate) read_limit: u64,
+    pub(crate) trace: bool,
+    #[serde(default)]
+    pub(crate) what_if: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replay: Option<EvalReplaySpec>,
+    pub(crate) libraries: Option<String>,
+}
+
+impl Default for EvalWireRequest {
+    fn default() -> Self {
+        serde_json::from_slice(&eval_program(vec![5]).expect("sealed eval defaults"))
+            .expect("eval request")
+    }
 }
 
 fn parse_u64_flag(name: &str, text: &str) -> Result<u64, Box<dyn std::error::Error>> {
@@ -186,7 +256,9 @@ pub(crate) fn run(
         execute_standalone(compiler, &wire)
     };
 
-    render_cli_reply(&reply, json_output);
+    let (stdout, stderr) = reply.terminal(json_output)?;
+    print!("{stdout}");
+    eprint!("{stderr}");
     Ok(reply.exit_code)
 }
 
@@ -453,123 +525,57 @@ fn execute_at_head(
         }
         None => (0, 0, 0, 0, None, Vec::new(), Vec::new()),
     };
-    let mut notes = Vec::new();
-    if serial_gets > 64 {
-        notes.push(format!("serial gets: {serial_gets}; use desk.get_many_raw"));
+    let (kind, causes, stop, reached) = match outcome.status {
+        EvalStatus::Returned => (0u8, vec![], None, None),
+        EvalStatus::OutOfTime => (1, vec![], None, None),
+        EvalStatus::Capacity => (2, vec![], None, None),
+        EvalStatus::Activations => (3, vec![], None, None),
+        EvalStatus::HostMemory => (4, vec![], None, None),
+        EvalStatus::Failed(causes) => (5, causes, None, None),
+        EvalStatus::Stopped(stop, at) => (6, vec![], Some(format!("{stop:?}")), at),
+    };
+    #[derive(Deserialize)]
+    struct Outcome {
+        exit: u8,
+        status: String,
+        cap: Option<String>,
+        notes: Vec<String>,
+        causes: Vec<String>,
     }
-
-    match outcome.status {
-        EvalStatus::Returned => {
-            let (value, json_val) = host.captured.unwrap_or_else(|| ("()".into(), Value::Null));
-            EvalWireReply {
-                exit_code: 0,
-                value: Some(value),
-                json: Some(json_val),
-                diagnostics: Vec::new(),
-                causes: Vec::new(),
-                trace,
-                diff,
-                receipt: EvalReceipt {
-                    status: "complete".into(),
-                    cap: None,
-                    steps: outcome.steps,
-                    peak_bytes: outcome.peak_bytes,
-                    rows_read,
-                    bytes_read,
-                    exchanges,
-                    check_ms,
-                    eval_ms,
-                    warm,
-                    notes,
-                },
-                desk_head: None,
-            }
-        }
-        EvalStatus::OutOfTime
-        | EvalStatus::Capacity
-        | EvalStatus::Activations
-        | EvalStatus::HostMemory => {
-            let cap_name = desk_cap.unwrap_or(match outcome.status {
-                EvalStatus::OutOfTime => "step-limit",
-                EvalStatus::Capacity => "byte-limit",
-                EvalStatus::Activations => "activations",
-                EvalStatus::HostMemory => "host-memory",
-                _ => "limit",
-            });
-            EvalWireReply {
-                exit_code: 3,
-                value: None,
-                json: None,
-                diagnostics: Vec::new(),
-                causes: Vec::new(),
-                trace,
-                diff: Vec::new(),
-                receipt: EvalReceipt {
-                    status: format!("capped {cap_name}"),
-                    cap: Some(cap_name.into()),
-                    steps: outcome.steps,
-                    peak_bytes: outcome.peak_bytes,
-                    rows_read,
-                    bytes_read,
-                    exchanges,
-                    check_ms,
-                    eval_ms,
-                    warm,
-                    notes,
-                },
-                desk_head: None,
-            }
-        }
-        EvalStatus::Failed(causes) => EvalWireReply {
-            exit_code: 2,
-            value: None,
-            json: None,
-            diagnostics: Vec::new(),
-            causes,
-            trace,
-            diff: Vec::new(),
-            receipt: EvalReceipt {
-                status: "failed".into(),
-                cap: None,
-                steps: outcome.steps,
-                peak_bytes: outcome.peak_bytes,
-                rows_read,
-                bytes_read,
-                exchanges,
-                check_ms,
-                eval_ms,
-                warm,
-                notes,
-            },
-            desk_head: None,
+    let Outcome {
+        exit,
+        status,
+        cap,
+        notes,
+        causes,
+    } = report(&(3u8, kind, desk_cap, serial_gets, causes, stop, reached))
+        .expect("sealed eval outcome");
+    let mut reply = EvalWireReply {
+        exit_code: exit.into(),
+        causes,
+        trace,
+        receipt: EvalReceipt {
+            status,
+            cap,
+            steps: outcome.steps,
+            peak_bytes: outcome.peak_bytes,
+            rows_read,
+            bytes_read,
+            exchanges,
+            check_ms,
+            eval_ms,
+            warm,
+            notes,
         },
-        EvalStatus::Stopped(stop, reached) => EvalWireReply {
-            exit_code: 2,
-            value: None,
-            json: None,
-            diagnostics: Vec::new(),
-            causes: vec![match reached {
-                Some(name) => format!("stopped: {stop:?} at {name}"),
-                None => format!("stopped: {stop:?}"),
-            }],
-            trace,
-            diff: Vec::new(),
-            receipt: EvalReceipt {
-                status: "stopped".into(),
-                cap: None,
-                steps: outcome.steps,
-                peak_bytes: outcome.peak_bytes,
-                rows_read,
-                bytes_read,
-                exchanges,
-                check_ms,
-                eval_ms,
-                warm,
-                notes,
-            },
-            desk_head: None,
-        },
+        ..Default::default()
+    };
+    if exit == 0 {
+        let (value, json) = host.captured.unwrap_or_else(|| ("()".into(), Value::Null));
+        reply.value = Some(value);
+        reply.json = Some(json);
+        reply.diff = diff;
     }
+    reply
 }
 
 fn diagnostics_reply(product: &CheckProduct, started: Instant, warm: bool) -> EvalWireReply {
@@ -612,29 +618,10 @@ fn diagnostics_reply(product: &CheckProduct, started: Instant, warm: bool) -> Ev
             column: None,
         });
     }
-    EvalWireReply {
-        exit_code: 1,
-        value: None,
-        json: None,
-        diagnostics,
-        causes: Vec::new(),
-        trace: Vec::new(),
-        diff: Vec::new(),
-        receipt: EvalReceipt {
-            status: "diagnostics".into(),
-            cap: None,
-            steps: 0,
-            peak_bytes: 0,
-            rows_read: 0,
-            bytes_read: 0,
-            exchanges: 0,
-            check_ms: started.elapsed().as_secs_f64() * 1000.0,
-            eval_ms: 0.0,
-            warm,
-            notes: Vec::new(),
-        },
-        desk_head: None,
-    }
+    let mut reply = EvalWireReply::diagnostics(1, diagnostics);
+    reply.receipt.check_ms = started.elapsed().as_secs_f64() * 1000.0;
+    reply.receipt.warm = warm;
+    reply
 }
 
 fn build_check_request(

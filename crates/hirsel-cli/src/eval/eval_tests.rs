@@ -313,6 +313,17 @@ pub fn main(db: desk.Db) -> (u64, u64, bool, bool) {
     assert_eq!(reply.diff[2].key_hex, "0000000000000003");
     assert!(reply.diff[2].before_hex.is_none());
     assert_eq!(reply.diff[2].after_hex.as_deref(), Some("21"));
+    let (out, err) = reply.terminal(false).unwrap();
+    assert_eq!(
+        out,
+        concat!(
+            "(2, 2, true, true)\n",
+            "~ notes 0000000000000001 01000a -> 63\n",
+            "- notes 0000000000000002 010014\n",
+            "+ notes 0000000000000003 21\n"
+        )
+    );
+    assert!(err.is_empty());
 }
 
 #[test]
@@ -411,4 +422,79 @@ fn desk_catalog_checks_nested_metadata_before_exposing_the_head() {
     assert_eq!(cols[0].values[0].schema, [255, 0]);
     reply.push(0);
     assert_eq!(read(reply).unwrap_err(), "TrailingBytes");
+}
+
+#[test]
+fn eval_reply_keeps_diagnostics_exclusive_and_machine_fields_distinct() {
+    let mut reply = super::EvalWireReply::error_reply(1, "bad input", "EVAL");
+    reply.diagnostics[0].file = Some("main.hirsel".into());
+    reply.diagnostics[0].line = Some(8);
+    reply.diagnostics[0].column = Some(13);
+    reply.diagnostics.push(super::EvalDiagnostic {
+        message: "no location".into(),
+        ..Default::default()
+    });
+    reply.trace.push("extra".into());
+    reply.desk_head = Some(999);
+    assert_eq!(
+        reply.terminal(false).unwrap(),
+        (
+            String::new(),
+            "error[EVAL]: main.hirsel:8:13: bad input\nerror: no location\n".into()
+        )
+    );
+    let (machine, stderr) = reply.terminal(true).unwrap();
+    assert!(machine.ends_with('\n') && stderr.is_empty());
+    let json: serde_json::Value = serde_json::from_str(&machine).unwrap();
+    assert_eq!(json["desk_head"], 999);
+    assert_eq!(json["exit_code"], 1);
+    assert!(json.get("causes").is_none());
+    assert_eq!(
+        super::reply_to_lsp_json(&reply),
+        json!({
+            "exitCode": 1, "status": "diagnostics", "value": null, "json": null,
+            "diagnostics": json["diagnostics"], "trace": ["extra"], "diff": [], "causes": [],
+            "receipt": json["receipt"],
+        })
+    );
+}
+
+#[test]
+fn eval_reply_preserves_nested_values_and_orders_terminal_details() {
+    let defaults = EvalWireRequest::default();
+    assert_eq!(
+        (
+            defaults.step_limit,
+            defaults.byte_limit,
+            defaults.row_limit,
+            defaults.read_limit
+        ),
+        (50_000_000, 64 << 20, 100_000, 64 << 20)
+    );
+    let reply = super::EvalWireReply {
+        value: Some("λ".into()),
+        json: Some(json!({"key": [u64::MAX, "/receipt/status"]})),
+        trace: vec!["a".into(), "b".into()],
+        causes: vec!["outer".into(), "inner".into()],
+        receipt: super::EvalReceipt {
+            status: "capped row-limit".into(),
+            cap: Some("row-limit".into()),
+            steps: 42,
+            rows_read: 2,
+            bytes_read: 99,
+            check_ms: 0.0001234567890123456,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(reply.terminal(false).unwrap(), ("λ\n".into(),
+        "trace: a\ntrace: b\nfailed: outer -> inner\ncapped row-limit (42 steps, 2 rows, 99 bytes)\n".into()));
+    let editor = super::reply_to_lsp_json(&reply);
+    assert_eq!(
+        editor["json"],
+        json!({"key": [u64::MAX, "/receipt/status"]})
+    );
+    assert_eq!(editor["receipt"]["check_ms"], reply.receipt.check_ms);
+    assert_eq!(editor["status"], "capped row-limit");
+    assert_eq!(editor["diagnostics"], json!([]));
 }
