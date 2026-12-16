@@ -79,9 +79,25 @@ fn check_serving_end(checks: ServingChecks, served: bool) {
     }
 }
 
-type ServingTrial: send = BeforeStartup | DuringStartup | WhileReady | WrongRegistration
+type ServingTrial: send =
+    BeforeStartup
+    | DuringStartup
+    | WhileReady
+    | WrongRegistration
+    | EarlyReturn
+    | ReadyReturn
+    | ReadyFailure
+
+fn exit_serving_worker(take input: (Receiver[bool], ServingObserver)) waits {
+    let (take trigger, take observer) = take input
+    drop(take observer)
+    if result.unwrap(channel.receive(trigger)) {
+        fail("worker failure")
+    }
+}
 
 type ServingLaunch: send {
+    trigger: Option[Receiver[bool]],
     to: Sender[ServingChecks],
     side: ServingStore[(), ()],
     startup: ServingStartup,
@@ -90,6 +106,7 @@ type ServingLaunch: send {
 
 fn launch_serving_trial(take launch: ServingLaunch) -> Result[Ended, MainError] waits {
     let ServingLaunch(
+        trigger: take trigger,
         to: take to,
         side: take side,
         startup: take startup,
@@ -101,7 +118,24 @@ fn launch_serving_trial(take launch: ServingLaunch) -> Result[Ended, MainError] 
     serve_session(mut config, take session)
     serve_max_sessions(mut config, 1u64)
     serve_publisher_bytes(mut config, Some(1048576u64))
+    let (to_unused, unused): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    if let Ok(
+        (),
+    ) = serve_background(mut config, side.tasks, 268435456u64, take unused, exit_serving_worker) {
+        fail("admitted a worker beyond the entire serving budget")
+    }
+    drop(take to_unused)
     let checks = observe_serving(mut config, side.tasks, side.clock)
+    if let Some(take quit) = take trigger {
+        result
+            .unwrap(serve_background(
+            mut config,
+            side.tasks,
+            65536u64,
+            take quit,
+            exit_serving_worker,
+        ))
+    }
     result.unwrap(channel.send(to, take checks))
     let mut image = activate_place(code.describe(empty_place), side.policy.allowance)
     let activation = result.unwrap(activation_owners(mut image))
@@ -156,15 +190,29 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
     if let BeforeStartup = trial {
         result.unwrap(channel.send(halt, ()))
     }
+    let (quit, trigger): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let online = match trial {
+        WhileReady | ReadyReturn | ReadyFailure => true,
+        _ => false,
+    }
     let running = task.spawn(
         tasks,
         bytes 134217728u64,
-        ServingLaunch(to: take to, side: take side, startup: take startup, stop: take stop),
+        ServingLaunch(
+            trigger: match trial {
+                EarlyReturn | ReadyReturn | ReadyFailure => Some(take trigger),
+                _ => None,
+            },
+            to: take to,
+            side: take side,
+            startup: take startup,
+            stop: take stop,
+        ),
         launch_serving_trial,
     )
     let checks = result.unwrap(channel.receive(from))
     match trial {
-        WhileReady | DuringStartup => {
+        WhileReady | DuringStartup | EarlyReturn | ReadyReturn | ReadyFailure => {
             let Some(PlaceOpened(_)) = deploy_law_receive(mut lifecycle, c) else {
                 if let Ok(Error(Start(why))) = task.join(take running) {
                     fail(start_text(why))
@@ -176,36 +224,50 @@ fn serving_trial(d: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trial: Servi
                 fail("ready before store acceptance")
             }
             assert(opening.n_place == 262144u64)
-            if let WhileReady = trial {
+            if online {
                 deploy_law_send(mut commands, HostStoreAccepted)
                 result.unwrap(channel.receive(checks.ready))
                 let Ready = option.unwrap(serving_status(checks.observer)).phase else {
                     fail("ready not shared across observers")
                 }
             }
-            result.unwrap(channel.send(halt, ()))
+            match trial {
+                EarlyReturn | ReadyReturn => result.unwrap(channel.send(quit, false)),
+                ReadyFailure => result.unwrap(channel.send(quit, true)),
+                _ => result.unwrap(channel.send(halt, ())),
+            }
         },
         _ => (),
     }
-    let ended = result.unwrap(task.join(take running))
+    let joined = task.join(take running)
+    if let ReadyFailure = trial {
+        let Error(Failed(causes)) = take joined else {
+            fail("worker failure did not propagate")
+        }
+        let mut failed = false
+        for cause in causes {
+            if let Fail(detail) = cause.kind {
+                failed = failed || detail == "serving background task failed"
+            }
+        }
+        assert(failed)
+        check_serving_end(checks, true)
+        return
+    }
+    let ended = result.unwrap(take joined)
     match (trial, take ended) {
         (
             WrongRegistration,
             Error(Start(Missing(reason))),
         ) => assert(reason == "installed registration"),
         (WhileReady, Ok(Stopped(_))) => (),
+        (EarlyReturn, Error(Start(Missing(reason)))) => assert(reason == "serving background task"),
+        (ReadyReturn, Error(Start(Missing(reason)))) => assert(reason == "serving background task"),
         (BeforeStartup, Ok(Unstarted)) | (DuringStartup, Ok(Unstarted)) => (),
         (_, Error(Start(why))) => fail(start_text(why)),
         _ => fail("unexpected serving result"),
     }
-    check_serving_end(
-        checks,
-        if let WhileReady = trial {
-            true
-        } else {
-            false
-        },
-    )
+    check_serving_end(checks, online)
     drop(take front_peer)
 }
 
@@ -215,6 +277,9 @@ fn serving_application_lifecycle(d: Dir, c: Clock, r: Random, tasks: Tasks, n: N
     serving_trial(d, c, r, tasks, n, BeforeStartup)
     serving_trial(d, c, r, tasks, n, DuringStartup)
     serving_trial(d, c, r, tasks, n, WrongRegistration)
+    serving_trial(d, c, r, tasks, n, EarlyReturn)
+    serving_trial(d, c, r, tasks, n, ReadyReturn)
+    serving_trial(d, c, r, tasks, n, ReadyFailure)
 }
 
 type PendingServing: send {

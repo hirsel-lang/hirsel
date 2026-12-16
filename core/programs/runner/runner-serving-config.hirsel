@@ -24,6 +24,8 @@ resource type ServingLifetime {
     status: Latest[Status],
     signals: List[Sender[()]],
     workers: List[Task[()]],
+    exited: Sender[()],
+    worker_exit: Option[Receiver[()]],
 } drop(life) {
     list.clear(mut life.signals)
     let mut clean = true
@@ -79,7 +81,14 @@ pub fn serve_observer[G: send, H: shareable + inert + send, S: send, A: send](
     mut config: ServingConfig[G, H, S, A],
 ) -> Result[ServingObserver, Capacity] {
     if let None = view config.lifetime {
-        let life = ServingLifetime(status: status_root()?, signals: list.new(), workers: list.new())
+        let (exited, worker_exit): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let life = ServingLifetime(
+            status: status_root()?,
+            signals: list.new(),
+            workers: list.new(),
+            exited: take exited,
+            worker_exit: Some(take worker_exit),
+        )
             ?=> |(cap, _)| cap
         config.lifetime = Some(take life)
     }
@@ -92,6 +101,29 @@ pub fn serve_observer[G: send, H: shareable + inert + send, S: send, A: send](
     fail("missing serving lifetime")
 }
 
+resource type WorkerExit: send {
+    to: Sender[()],
+    armed: bool,
+} drop(exit) {
+    if exit.armed {
+        // try_send-drop-ok: one early exit suffices, and teardown closes the receiver.
+        let _ = channel.try_send(exit.to, ())
+    }
+}
+
+type ServingWorker[W: send]: send {
+    input: (W, ServingObserver),
+    run: fn(take (W, ServingObserver)) -> () waits,
+    exit: WorkerExit,
+}
+
+fn run_serving_worker[W: send](take worker: ServingWorker[W]) waits {
+    let ServingWorker(input: take input, run, exit: take exit) = take worker
+    run(take input)
+    drop(take exit)
+}
+
+/// A worker must stay alive until shutdown. Early exit requests a Place drain.
 /// Starts the worker now. The config wakes all observers before joining any
 /// worker, including when configuration is abandoned before serving.
 pub fn serve_background[G: send, H: shareable + inert + send, S: send, A: send, W: send](
@@ -107,9 +139,19 @@ pub fn serve_background[G: send, H: shareable + inert + send, S: send, A: send, 
             drop(list.pop(mut life.signals))
             return Error(cap)
         }
-        match task.try_spawn(tasks, bytes allowance, (take input, take observer), run) {
-            Ok(take worker) => list.push(mut life.workers, take worker),
+        let signal = match WorkerExit(to: channel.sender(life.exited), armed: true) {
+            Ok(take signal) => take signal,
             Error((cap, _)) => {
+                drop(list.pop(mut life.signals))
+                return Error(cap)
+            },
+        }
+        let job = ServingWorker(input: (take input, take observer), run, exit: take signal)
+        match task.try_spawn(tasks, bytes allowance, take job, run_serving_worker) {
+            Ok(take worker) => list.push(mut life.workers, take worker),
+            Error((cap, take rejected)) => {
+                let mut unused = take rejected
+                unused.exit.armed = false
                 drop(list.pop(mut life.signals))
                 return Error(cap)
             },
@@ -302,6 +344,7 @@ fn serving_place_run[G: send, H: shareable + inert + send, S: send, A: send](
         ..,
     ) = take config
     Ok(PlaceRun(
+        worker_exit: None,
         startup: LocalStartup(None),
         front_sockets: HostSockets,
         backing: take backing,
@@ -538,12 +581,17 @@ fn serve_store[G: send, H: shareable + inert + send, S: send, A: send](
     errors: Option[Stderr],
 ) -> Result[Ended, MainError] waits {
     let mut serving = take config
-    let lifetime = replace(mut serving.lifetime, None)
+    let mut lifetime = replace(mut serving.lifetime, None)
     let status = match lifetime {
         Some(life) => latest.handle(life.status),
         None => status_root() ?=> |cap| Start(hosting_shortage(cap)),
     }
-    let run = serving_place_run(take side, take serving) ?=> Start
+    let mut run = serving_place_run(take side, take serving) ?=> Start
+    if let Some(mut life) = lifetime {
+        if list.len(life.workers) != 0u64 {
+            run.worker_exit = replace(mut life.worker_exit, None)
+        }
+    }
     let ended = serve_registration(take entry, take run, take stop, status, errors)
     drop(take lifetime)
     Ok(ended ?=> Start)
