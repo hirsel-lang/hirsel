@@ -373,10 +373,20 @@ fn real_kits_relocate_with_new_mtimes_and_no_relinks() {
 }
 
 fn registered_program(units: &[(&str, &[u8])], grants: &[&str], out: &Path) -> PathBuf {
+    let compiler = PathBuf::from(std::env::var_os("HIRSEL_DIRECT_COMPILER").unwrap());
+    compile_registered(&compiler, units, grants, out)
+}
+
+fn compile_registered(
+    compiler_path: &Path,
+    units: &[(&str, &[u8])],
+    grants: &[&str],
+    out: &Path,
+) -> PathBuf {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut compiler = Command::new(std::env::var_os("HIRSEL_DIRECT_COMPILER").unwrap())
+    let mut compiler = Command::new(compiler_path)
         .arg("native-object")
         .args(grants)
         .args(
@@ -580,6 +590,23 @@ fn self_compiled_compiler_runs_through_registered_shell() {
     fs::write(&program, result.stdout).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(Command::new(program).status().unwrap().code(), Some(42));
+
+    let classes = fs::read("../../compiler/hirsel-size-class/classes.hirsel").unwrap();
+    let main = fs::read("../../compiler/hirsel-size-class/main.hirsel").unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let generator = compile_registered(
+        &compiler,
+        &[("classes", &classes), ("main", &main)],
+        &[],
+        dest.path(),
+    );
+    let table = Command::new(generator).output().unwrap();
+    assert!(table.status.success(), "{table:?}");
+    assert!(table.stderr.is_empty());
+    assert_eq!(
+        table.stdout,
+        fs::read("../hirsel-rt-kernel/src/size_class/small_classes.bin").unwrap()
+    );
 }
 
 #[test]
@@ -594,19 +621,28 @@ fn source_process_runs_through_registered_shell() {
     let child = fs::read("../../tools/target-shell/child.hirsel").unwrap();
     let source = fs::read("../../tools/target-shell/process.hirsel").unwrap();
     let tool_dir = tempfile::tempdir().unwrap();
-    let tool = registered_program(&[("main", &child)], &["--dir", "."], tool_dir.path());
+    let tool = registered_program(
+        &[("main", &child)],
+        &["--dir", ".", "--grant", "Env=INPUT,FIXED"],
+        tool_dir.path(),
+    );
     let pin = Sha256::digest(fs::read(&tool).unwrap());
     let hex = pin.iter().map(|b| format!("{b:02X}")).collect::<String>();
-    let grant = format!("Exec=tool:{hex}");
+    let grant = format!(
+        "Exec=tool:{hex}:tool:?:INPUT,FIXED=assigned:work;second:{hex}:alternate:=env:INPUT,FIXED=assigned:work"
+    );
     let out = tempfile::tempdir().unwrap();
     let path = registered_program(
         &[("main", &source)],
-        &["--grant", "Process", "--grant", &grant],
+        &[
+            "--grant", "Process", "--grant", &grant, "--grant", "Clock", "--dir", ".",
+        ],
         out.path(),
     );
     let cwd = tempfile::tempdir().unwrap();
     let anchor = tempfile::tempdir().unwrap();
     let runs = anchor.path().join("runs");
+    fs::create_dir(anchor.path().join("nested")).unwrap();
     let launch = |image: &Path| {
         let slot = |file: &Path| {
             crate::launcher::above_launch_slots(fs::File::open(file).unwrap().as_raw_fd()).unwrap()
@@ -621,10 +657,17 @@ fn source_process_runs_through_registered_shell() {
         // SAFETY: descriptors are owned across fork and dup2 is async-signal-safe.
         unsafe {
             command.pre_exec(move || {
-                for (file, target) in [(&image, 3), (&directory, 4)] {
+                for (file, target) in [(&image, 3), (&directory, 4), (&image, 5), (&directory, 6)] {
                     if libc::dup2(file.as_raw_fd(), target) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
+                }
+                let limit = libc::rlimit {
+                    rlim_cur: 32,
+                    rlim_max: 32,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             });
@@ -642,7 +685,9 @@ fn source_process_runs_through_registered_shell() {
     }
     assert_eq!(&observed, b"hello");
     assert_eq!(fs::read(&runs).unwrap(), b"argument");
+    assert_eq!(fs::read(anchor.path().join("nested/runs")).unwrap(), b"env");
     assert!(!cwd.path().join("runs").exists());
+    assert_eq!(fs::read(cwd.path().join("held")).unwrap(), b"");
     let pid = parent.id();
     assert!(parent.try_wait().unwrap().is_none());
     // SAFETY: this is our own unreaped child, still waiting in host.stopped.

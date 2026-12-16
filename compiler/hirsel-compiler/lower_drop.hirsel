@@ -5,7 +5,7 @@
 // result is always owned. A local that owns its value lives in frame slots and moving it
 // out zeroes them, so releasing all-zero words does nothing. Each scope holds its owning
 // locals, matched subjects and fresh values, and leaving it releases them in reverse; a
-// failure leaves them to the end of the process. A string or a list of values that own
+// failure follows the same ownership stack. A string or a list of values that own
 // nothing goes back with one runtime call; any other type gets a body after the source
 // functions that releases its parts. Releasing a resource runs its finalizer first
 // (`lower_resource`), so a release that can reach one propagates its failure.
@@ -38,6 +38,42 @@ const PASSED: u8 = 2
 const RELEASE: u8 = 0
 
 const COPY: u8 = 1
+
+fn needs_unwind(c: check.Checked) -> bool {
+    for local in c.finalizer_self {
+        if local != check.NONE { return true }
+    }
+    if list.len(c.lifted) > 0 {
+        for row in c.tys {
+            if let types.ResultOf(err: err, ..) = row {
+                if err == types.CAUSES { return true }
+            }
+        }
+    }
+    false
+}
+
+fn fail_block(mut l: Lower) -> ir.BlockId {
+    if let Some(b) = l.fail { return b }
+    let depth = least(l.depth, list.len(l.scope))
+    if l.unwind && depth > 0 {
+        while list.len(l.cleanup) < depth {
+            let id = block(mut l, 0)
+            list.push(mut l.cleanup, id)
+        }
+        return ir.BlockId(id: l.cleanup[depth - 1])
+    }
+    match l.propagate {
+        Some(b) => b,
+        None => {
+            let id = block(mut l, 0)
+            l.drafts[int.widen(id)].term = ir.Propagate
+            let b = ir.BlockId(id: id)
+            l.propagate = Some(b)
+            b
+        }
+    }
+}
 
 fn needs_drop(m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32) -> bool {
     let at: u64 = int.widen(t)
@@ -279,15 +315,16 @@ fn release_slot(m: source.syntax.Module, c: check.Checked, mut l: Lower, slot: u
 
 // Release everything held above `mark`, innermost first, and leave it held.
 fn drop_above(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) {
+    let depth = l.depth
     let mut i = list.len(l.scope)
     while i > mark {
         i -= 1
-        if l.cur == None {
-            return
-        }
+        if l.cur == None { break }
+        l.depth = i
         let h = clone(l.scope[i])
         release(m, c, mut l, h)
     }
+    l.depth = depth
 }
 
 // Release everything held above `mark`, innermost first, and close it.
@@ -296,6 +333,15 @@ fn close_to(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) 
     while list.len(l.scope) > mark {
         let Some(h) = list.pop(mut l.scope) else {
             return
+        }
+        if list.len(l.cleanup) > list.len(l.scope) {
+            let Some(id) = list.pop(mut l.cleanup) else { fail("missing cleanup") }
+            let saved = l.cur
+            l.cur = Some(id)
+            let next = fail_block(mut l)
+            release(m, c, mut l, h)
+            jump(mut l, next.id, [])
+            l.cur = saved
         }
         if let Owner(local) = h {
             l.held[local] = NO_MARK
@@ -312,6 +358,10 @@ fn drop_value(
     v: List[ir.ValueId],
 ) {
     if l.cur == None || !needs_drop(m, c, mut l, t) {
+        return
+    }
+    if t == types.CAUSES {
+        let _ = runtime(mut l, "free", [v[0]], 0, false)
         return
     }
     if t == types.STRING {

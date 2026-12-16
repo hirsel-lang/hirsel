@@ -108,15 +108,27 @@ Opening a root or constructing a snapshot must succeed before calling user
 code. The wrapper returns the program's `Result[(), Exit]` unchanged.
 
 On Linux x86-64, `--grant Process` installs the SIGINT/SIGTERM stop latch.
-One internal `--grant Exec=NAME:SHA256` binds a profile to an uppercase
-hexadecimal digest. The launcher passes the approved readable ELF on descriptor
-3 and the working directory on descriptor 4, with all three streams open.
-Entry and spawn check the image digest. The child executes that descriptor
-directly with the profile name as argv[0]. A profile admits NUL-free byte
-arguments, an empty environment, directory label `work`, an empty relative path
-and three `Discard` or `Piped` streams. A different request returns `Denied`.
-Pipe operations and wait support `Never`. A deadline returns `Other(95)`.
-This internal ABI does not admit public Exec policies.
+`--grant Clock` supplies the monotonic nanosecond clock. Child waits and pipe
+operations accept `Never` and absolute `At(clock, ns)` deadlines. A timeout
+leaves the process waitable. Releasing it terminates the group and reaps the
+leader. An `isolate` catches failure after releasing the body's live owners.
+
+One internal `--grant Exec=...` carries semicolon-separated profiles. Each is
+`NAME:SHA256:ARGV0:FORMS:ENV:DIRS`. Names, environment keys and directory labels
+use ASCII letters, digits, hyphens and underscores. Digests are uppercase hex.
+The launcher supplies descriptors starting at 3 in profile order, one readable
+ELF followed by one directory per label. Entry checks every descriptor and
+digest. Each spawn rechecks the selected image and executes that descriptor.
+
+Forms are alternatives separated by `|`. Each form is a comma-separated
+sequence of `=literal`, `?` (one argument) and a final optional `*` (rest).
+An empty form accepts no arguments. Comma-separated environment entries are
+`KEY=value` (fixed) or `KEY` (caller-settable). Directory labels are comma
+separated. An empty path selects the directory itself. A relative path opens
+beneath it. The short form `NAME:SHA256` sets argv[0] to the name and grants
+`*`, an empty environment and label `work`. Only streams are admitted.
+`exec.narrow` intersects profiles with the requested rule. This internal
+descriptor ABI does not admit public Exec policies.
 
 Without a mode, `hirsel run` reads one graph on standard input. It exits 65 when the text is refused,
 writing `raw graph refused at line L: <fault>` to standard error, and exits 70 if
