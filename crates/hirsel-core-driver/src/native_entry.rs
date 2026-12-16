@@ -21,7 +21,7 @@ mod data;
 mod embed;
 pub use embed::APPLE_MANIFEST_SECTION;
 mod foreign;
-pub mod launch_config;
+pub use start::launch_config;
 mod policy;
 pub(crate) mod release_points;
 mod report;

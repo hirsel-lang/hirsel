@@ -163,6 +163,7 @@ fn main() -> io::Result<()> {
             "release_manifest" => "hirsel.release-manifest.v1",
             "release_partition" => "hirsel.release-partition.v1",
             "std_side_select" => "hirsel.std-side-select.v1",
+            "launch_config" => "hirsel.launch-config.v1",
             "test_report" => "hirsel.test-report.v1",
             "lean_bindings" => "hirsel.lean-bindings.v1",
             "diagnostic" => "hirsel.diagnostic.v1",

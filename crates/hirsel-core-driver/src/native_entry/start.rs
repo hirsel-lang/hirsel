@@ -440,3 +440,291 @@ fn argv(f: &mut Code<'_, '_>, argv: Value, args: Value, n: Value) -> Result<()> 
     f.b.switch_to_block(done);
     Ok(())
 }
+
+pub mod launch_config {
+    use super::super::*;
+    use hirsel_core_ids::launch::GrantKind;
+    use hirsel_core_layout::ObjectFormat;
+    use hirsel_core_net::{GrantRule, LaunchBinding, LaunchParameter, LaunchPlan, UnixDirection};
+    use hirsel_launch::{ELF_SECTION, MACHO_SEGMENT_SECTION, PlacesService, Services};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize)]
+    enum SealedBinding<'a> {
+        Other,
+        Cores(u32),
+        ClassChild,
+        OwningHub(&'a str),
+        Places,
+    }
+
+    #[derive(Serialize)]
+    struct SealedParam<'a> {
+        kind: u8,
+        name: &'a str,
+        granted: bool,
+        binding: SealedBinding<'a>,
+    }
+
+    #[derive(Default, Serialize)]
+    struct EvalReq<'a> {
+        op: u8,
+        has_replay: bool,
+        has_net_rules: bool,
+        has_unix_roots: bool,
+        uses_places_stream: bool,
+        has_exec: bool,
+        resolver_needed: bool,
+        place: bool,
+        place_allowance: Option<u64>,
+        params: Vec<SealedParam<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    struct SealedEval {
+        output_streams_only: bool,
+        designates_compiler: bool,
+        cores: Option<u32>,
+        handover: Option<(u16, u16, bool)>,
+        places: Option<PlacesService>,
+        launch_word: u64,
+        emit_services: bool,
+    }
+
+    fn kind_tag(kind: GrantKind) -> u8 {
+        match kind {
+            GrantKind::Args => 1,
+            GrantKind::Stdout => 2,
+            GrantKind::Stderr => 3,
+            GrantKind::Stdin => 4,
+            GrantKind::Process => 5,
+            GrantKind::Net => 6,
+            GrantKind::Handover => 7,
+            GrantKind::Foreign => 8,
+            GrantKind::Compiler => 9,
+            GrantKind::Seed => 10,
+            _ => 0,
+        }
+    }
+
+    fn seal_params(parameters: &[LaunchParameter]) -> Vec<SealedParam<'_>> {
+        parameters
+            .iter()
+            .map(|p| SealedParam {
+                kind: kind_tag(p.kind()),
+                name: &p.name,
+                granted: p.is_granted(),
+                binding: match &p.binding {
+                    LaunchBinding::Cores(Some(c)) => SealedBinding::Cores(*c),
+                    LaunchBinding::DelegatedPlaces(_) | LaunchBinding::Hub(Some(_)) => {
+                        SealedBinding::ClassChild
+                    }
+                    LaunchBinding::ChildCall(Some((m, _))) => SealedBinding::OwningHub(m),
+                    LaunchBinding::Places => SealedBinding::Places,
+                    _ => SealedBinding::Other,
+                },
+            })
+            .collect()
+    }
+
+    fn run<T: serde::de::DeserializeOwned>(
+        request: &impl Serialize,
+    ) -> std::result::Result<T, String> {
+        let encoded =
+            hirsel_core_ids::encoding::encode_fixed(request).expect("encode launch_config request");
+        let reply = hirsel_core_eval::validate::run_program(
+            "hirsel.launch-config.v1",
+            include_bytes!(concat!("../../launch-config.", "ir")),
+            include_bytes!(concat!("../../launch-config.", "digest")),
+            encoded,
+        )
+        .expect("sealed launch_config program");
+        hirsel_core_ids::encoding::read_fixed::<std::result::Result<T, String>>(&reply)
+            .expect("decode launch_config reply")
+    }
+
+    impl Plan<'_> {
+        pub(in crate::native_entry) fn output_streams_only(&self) -> bool {
+            run::<SealedEval>(&EvalReq {
+                has_replay: self.replay.is_some(),
+                has_net_rules: !self.net_rules.is_empty(),
+                has_unix_roots: !self.unix_roots.is_empty(),
+                params: seal_params(self.parameters),
+                ..Default::default()
+            })
+            .expect("valid launch_config eval")
+            .output_streams_only
+        }
+
+        pub(in crate::native_entry) fn designates_compiler(&self) -> bool {
+            run::<SealedEval>(&EvalReq {
+                has_replay: self.replay.is_some(),
+                params: seal_params(self.parameters),
+                ..Default::default()
+            })
+            .expect("valid launch_config eval")
+            .designates_compiler
+        }
+    }
+
+    /// What a launch of `plan` needs from its launcher, as a linked image's launch section
+    /// records it.
+    pub fn services(plan: &LaunchPlan) -> Services {
+        let evaluated = run::<SealedEval>(&EvalReq {
+            uses_places_stream: plan.uses_places_stream(),
+            params: seal_params(&plan.parameters),
+            ..Default::default()
+        })
+        .expect("valid launch_config eval");
+        Services {
+            handover: evaluated.handover,
+            cores: evaluated.cores,
+            resolver: super::super::resolver::from_grants(
+                &plan.net_rules,
+                plan.cred_grants().flatten(),
+            ),
+            compiler: evaluated.designates_compiler,
+            places: evaluated.places,
+            exec: false,
+        }
+    }
+
+    /// Only the direct service build can claim the reload input. Grant labels and
+    /// a program argument alone must never change another image's HUP disposition.
+    pub(in crate::native_entry) fn front_reload_stdin(
+        identity: &str,
+        launch: &LaunchPlan,
+        options: &NativeOptions,
+    ) -> bool {
+        let is_linux = match Target::from_triple(&options.target) {
+            Some(target) => match target.os() {
+                hirsel_core_layout::Os::Linux => true,
+                hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => false,
+            },
+            None => false,
+        };
+        let grants: Vec<_> = launch
+            .parameters
+            .iter()
+            .map(|p| (kind_tag(p.kind()), p.name.as_str(), p.is_granted()))
+            .collect();
+        let endpoints: Vec<_> = launch
+            .net_rules
+            .iter()
+            .filter_map(|r| match r {
+                GrantRule::Unix(u) if u.direction == UnixDirection::Listen => u.endpoint(),
+                _ => None,
+            })
+            .collect();
+        run::<bool>(&(
+            1u8,
+            identity,
+            options.standalone,
+            options.output_kind == hirsel_core_layout::OutputKind::Executable,
+            options.replay.is_some(),
+            is_linux,
+            grants,
+            endpoints,
+        ))
+        .expect("valid front_reload_stdin eval")
+    }
+
+    pub(crate) fn cores(parameters: &[LaunchParameter]) -> Option<u32> {
+        run::<SealedEval>(&EvalReq {
+            params: seal_params(parameters),
+            ..Default::default()
+        })
+        .expect("valid launch_config eval")
+        .cores
+    }
+
+    pub(in crate::native_entry) fn emit(
+        object: &mut ObjectModule,
+        format: ObjectFormat,
+        plan: &Plan<'_>,
+    ) -> Result<DataId> {
+        let word = object.declare_anonymous_data(false, false).map_err(error)?;
+        let mut data = DataDescription::new();
+        let ceiling = if plan.replay.is_none() {
+            crate::native_entry::resolver::from_grants(
+                plan.net_rules,
+                hirsel_core_net::bound_cred_grants(plan.parameters).flatten(),
+            )
+        } else {
+            Default::default()
+        };
+        let evaluated = run::<SealedEval>(&EvalReq {
+            has_replay: plan.replay.is_some(),
+            has_net_rules: !plan.net_rules.is_empty(),
+            has_unix_roots: !plan.unix_roots.is_empty(),
+            uses_places_stream: plan.uses_places_stream(),
+            has_exec: !plan.exec.is_empty(),
+            resolver_needed: ceiling.needed(),
+            place: plan.place,
+            place_allowance: plan.place_allowance,
+            params: seal_params(plan.parameters),
+            ..Default::default()
+        })?;
+        let mut bytes = evaluated.launch_word.to_le_bytes().to_vec();
+        if evaluated.emit_services {
+            let services = Services {
+                handover: evaluated.handover,
+                cores: evaluated.cores,
+                resolver: ceiling,
+                compiler: evaluated.designates_compiler,
+                places: evaluated.places,
+                exec: !plan.exec.is_empty(),
+            };
+            serde_json::to_writer(&mut bytes, &services).map_err(error)?;
+        }
+        data.define(bytes.into_boxed_slice());
+        data.set_align(8);
+        data.set_custom_section(match format {
+            ObjectFormat::Elf => ELF_SECTION,
+            ObjectFormat::MachO => MACHO_SEGMENT_SECTION,
+        });
+        object.define_data(word, &data).map_err(error)?;
+        Ok(word)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sealed_launch_config_evaluates_word_and_front_reload_policy() {
+            let eval = run::<SealedEval>(&EvalReq {
+                place: true,
+                place_allowance: Some(64),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(eval.output_streams_only && !eval.designates_compiler && !eval.emit_services);
+            assert_eq!(eval.launch_word, 65);
+            assert!(
+                run::<SealedEval>(&EvalReq {
+                    place: true,
+                    place_allowance: Some(u64::MAX),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            let reload = run::<bool>(&(
+                1u8,
+                "hirsel.ai/front@1/main/main",
+                true,
+                true,
+                false,
+                true,
+                vec![
+                    (kind_tag(GrantKind::Stdin), "reload_wake", true),
+                    (kind_tag(GrantKind::Process), "p", true),
+                    (kind_tag(GrantKind::Net), "n", true),
+                ],
+                vec![("control", "reload.sock")],
+            ))
+            .unwrap();
+            assert!(reload);
+        }
+    }
+}
